@@ -18,7 +18,7 @@ phase scaffolding still describes where each crate sits in the
 dependency graph.
 
 Nine new crates land as part of the buildout, plus the peer-side
-Erlang library `rizer_companion`. Four existing crates widen
+Erlang library `erly_companion`. Four existing crates widen
 their declared scope (the already-shipped narrower surface
 remains in tree; the at-a-glance Status flips to
 `anticipated (widened scope)` until the new work catches up).
@@ -31,37 +31,37 @@ The buildout proceeds in five waves, sequenced by dependency
 order rather than priority. Nothing downstream moves until its
 predecessor wave is solid.
 
-- **Wave 1 -- protocol-stack widening.** Fill out `rizer-erldist`,
-  `rizer-erldist-blocking`, and `rizer-rpc` against their widened
+- **Wave 1 -- protocol-stack widening.** Fill out `erly-erldist`,
+  `erly-erldist-blocking`, and `erly-rpc` against their widened
   scope: atom-cache + SPAWN family + typed handshake errors;
   acceptor flow + lifecycle event stream + proactive
   backpressure + clock-source + health-check + stats;
   `erpc_call` + `server_call` + direct `gen_server_call` +
   cancellation. See the three scope docs for the full surface.
-- **Wave 2 -- anchor and pool primitives.** `rizer-anchor` (plus
-  the peer-side `rizer_companion` library), `rizer-dist-pool-blocking`,
-  and `rizer-cluster-strategy` land together. The companion
-  library also unblocks `rizer-cluster`'s `ets::first_keys`
+- **Wave 2 -- anchor and pool primitives.** `erly-anchor` (plus
+  the peer-side `erly_companion` library), `erly-dist-pool-blocking`,
+  and `erly-cluster-strategy` land together. The companion
+  library also unblocks `erly-cluster`'s `ets::first_keys`
   helper and the `Session` delegation to net-kernel / global
   codecs that the widened cluster scope declares.
-- **Wave 3 -- fanout, TLS, rewriter.** `rizer-cluster-fanout`
+- **Wave 3 -- fanout, TLS, rewriter.** `erly-cluster-fanout`
   composes pool + strategy + cluster into multi-node fan-out
-  with per-target failure isolation. `rizer-erldist-tls-blocking`
+  with per-target failure isolation. `erly-erldist-tls-blocking`
   ships rustls-backed TLS dist as sibling of the plaintext
-  adapter. `rizer-erl-rewrite` lands as the AST-rewriter
+  adapter. `erly-erl-rewrite` lands as the AST-rewriter
   framework (desugar, renumber, instrument, uninstrument).
-- **Wave 4 -- node participation.** `rizer-node-blocking` brings Mode B
+- **Wave 4 -- node participation.** `erly-node-blocking` brings Mode B
   (peer-only) and Mode C (full listener + peer registry +
   mailbox + process registry), built on the pool, strategy,
   fanout, and the widened erldist-blocking acceptor flow. The
-  first crate that makes a rizer process *act* as a BEAM node
+  first crate that makes a erly process *act* as a BEAM node
   rather than only talking to one.
-- **Wave 5 -- live coverage capstone.** `rizer-cover-blocking`
-  composes `rizer-cover` (sans-io codec), `rizer-rpc`
-  (native-path BIF calls), `rizer-erl-rewrite` (form-patch
-  Instrument pass), `rizer-anchor` (cleanup-on-disconnect),
-  `rizer-dist-pool-blocking` + `rizer-cluster-fanout` (fleet-wide
-  surveys), and the widened `rizer-cluster` into one
+- **Wave 5 -- live coverage capstone.** `erly-cover-blocking`
+  composes `erly-cover` (sans-io codec), `erly-rpc`
+  (native-path BIF calls), `erly-erl-rewrite` (form-patch
+  Instrument pass), `erly-anchor` (cleanup-on-disconnect),
+  `erly-dist-pool-blocking` + `erly-cluster-fanout` (fleet-wide
+  surveys), and the widened `erly-cluster` into one
   consumer-facing handle. This is the "last mile" application
   that motivates the buildout; it sits on essentially
   everything the earlier waves land.
@@ -73,21 +73,21 @@ scope doc for the design contract.
 
 | Crate                          | Tier | Wave | Status                       | Scope doc |
 | ------------------------------ | ---- | ---- | ---------------------------- | --------- |
-| `rizer-erldist`                | 4    | 1    | ready (v0.1)                 | `docs/crates/rizer-erldist.md` |
-| `rizer-erldist-blocking`       | 5    | 1    | ready (v0.1)                 | `docs/crates/rizer-erldist-blocking.md` |
-| `rizer-rpc`                    | 4    | 1    | ready (v0.1)                 | `docs/crates/rizer-rpc.md` |
-| `rizer-anchor`                 | 6    | 2    | ready (v0.1)                 | `docs/crates/rizer-anchor.md` |
-| `rizer-companion-beams`        | 2    | 2    | ready (v0.1)                 | `docs/crates/rizer-companion-beams.md` |
-| `rizer_companion` (Erlang lib) | --   | 2    | ready (v0.1)                 | (peer-side `.erl` source shipped via `rizer-companion-beams`) |
-| `rizer-dist-pool-blocking`     | 6    | 2    | ready (v0.1)                 | `docs/crates/rizer-dist-pool-blocking.md` |
-| `rizer-cluster-strategy`       | 6    | 2    | ready (v0.1)                 | `docs/crates/rizer-cluster-strategy.md` |
-| `rizer-cluster` (widened)      | 6    | 2    | ready (v0.1)                 | `docs/crates/rizer-cluster.md` |
-| `rizer-cluster-blocking`       | 7    | 3    | ready (v0.1)                 | `docs/crates/rizer-cluster-blocking.md` |
-| `rizer-cluster-fanout`         | 7    | 3    | ready (v0.1)                 | `docs/crates/rizer-cluster-fanout.md` |
-| `rizer-erldist-tls-blocking`   | 5    | 3    | ready (v0.1)                 | `docs/crates/rizer-erldist-tls-blocking.md` |
-| `rizer-erl-rewrite`            | 3    | 3    | ready (v0.1)                 | `docs/crates/rizer-erl-rewrite.md` |
-| `rizer-node-blocking`          | 7    | 4    | ready (v0.1)                 | `docs/crates/rizer-node-blocking.md` |
-| `rizer-cover-blocking`             | 7    | 5    | ready (v0.1)                 | `docs/crates/rizer-cover-blocking.md` |
+| `erly-erldist`                | 4    | 1    | ready (v0.1)                 | `docs/crates/erly-erldist.md` |
+| `erly-erldist-blocking`       | 5    | 1    | ready (v0.1)                 | `docs/crates/erly-erldist-blocking.md` |
+| `erly-rpc`                    | 4    | 1    | ready (v0.1)                 | `docs/crates/erly-rpc.md` |
+| `erly-anchor`                 | 6    | 2    | ready (v0.1)                 | `docs/crates/erly-anchor.md` |
+| `erly-companion-beams`        | 2    | 2    | ready (v0.1)                 | `docs/crates/erly-companion-beams.md` |
+| `erly_companion` (Erlang lib) | --   | 2    | ready (v0.1)                 | (peer-side `.erl` source shipped via `erly-companion-beams`) |
+| `erly-dist-pool-blocking`     | 6    | 2    | ready (v0.1)                 | `docs/crates/erly-dist-pool-blocking.md` |
+| `erly-cluster-strategy`       | 6    | 2    | ready (v0.1)                 | `docs/crates/erly-cluster-strategy.md` |
+| `erly-cluster` (widened)      | 6    | 2    | ready (v0.1)                 | `docs/crates/erly-cluster.md` |
+| `erly-cluster-blocking`       | 7    | 3    | ready (v0.1)                 | `docs/crates/erly-cluster-blocking.md` |
+| `erly-cluster-fanout`         | 7    | 3    | ready (v0.1)                 | `docs/crates/erly-cluster-fanout.md` |
+| `erly-erldist-tls-blocking`   | 5    | 3    | ready (v0.1)                 | `docs/crates/erly-erldist-tls-blocking.md` |
+| `erly-erl-rewrite`            | 3    | 3    | ready (v0.1)                 | `docs/crates/erly-erl-rewrite.md` |
+| `erly-node-blocking`          | 7    | 4    | ready (v0.1)                 | `docs/crates/erly-node-blocking.md` |
+| `erly-cover-blocking`             | 7    | 5    | ready (v0.1)                 | `docs/crates/erly-cover-blocking.md` |
 
 ### First steps
 
@@ -104,29 +104,29 @@ it.
   (see the at-a-glance table). `cargo xtask check-layers`
   refuses to build dependents until each is registered.
 - **Companion library + bundled-beam crate.** The peer-side
-  Erlang library `rizer_companion` lives inside the new Rust
-  crate `rizer-companion-beams` (under `companion/` in the
+  Erlang library `erly_companion` lives inside the new Rust
+  crate `erly-companion-beams` (under `companion/` in the
   crate's tree). xtask's `gen-companion-beams` target compiles
   the `.erl` source to `.beam` against each peer-OTP-range
   major via the mise registry, ships the `.beam` blobs as
   `include_bytes!()` constants, and exposes a tiny picker API
   for selecting the right blob at runtime. Required for
-  `rizer-anchor`'s cleanup-on-disconnect path AND
-  `rizer-cluster`'s `ets::first_keys` key iteration helper;
+  `erly-anchor`'s cleanup-on-disconnect path AND
+  `erly-cluster`'s `ets::first_keys` key iteration helper;
   both consumers `code:load_binary/3` the matching `.beam`
   over rpc before invoking the companion's entry points.
   Deployment story resolved (bundled `.beam` matrix as the
   default; rebar3 / mix.exs publication of the same `.erl`
   source as a parallel path when a consumer asks). See
-  `docs/crates/rizer-companion-beams.md`.
+  `docs/crates/erly-companion-beams.md`.
 - **Wave 1 widening.** Catch up the four widened crates against
   their scope docs: atom cache + SPAWN family on
-  `rizer-erldist`; acceptor + lifecycle stream + backpressure +
+  `erly-erldist`; acceptor + lifecycle stream + backpressure +
   clock + health + stats + send_blocking on
-  `rizer-erldist-blocking`; `erpc_call` + `server_call` +
-  `gen_server_call` + cancellation on `rizer-rpc`;
+  `erly-erldist-blocking`; `erpc_call` + `server_call` +
+  `gen_server_call` + cancellation on `erly-rpc`;
   `ets::first_keys` + Session-level codec delegation on
-  `rizer-cluster`.
+  `erly-cluster`.
 - **Differential oracle probes.** Each new wire-format addition
   (atom cache header, SPAWN opcodes, native coverage BIFs, ...)
   gets an ADR-0008 oracle probe under
@@ -134,7 +134,7 @@ it.
   `cargo xtask gen-<crate>-oracle` against the `mise.toml`-
   pinned BEAM toolchain.
 - **`MockAdapter` feature additions.** Extend
-  `rizer-otp-harness::mock::MockAdapter` for the new shapes
+  `erly-otp-harness::mock::MockAdapter` for the new shapes
   wrappers need (acceptor-flow events, lifecycle-stream
   emissions, send-error injection variants). Per the
   `RecordingAdapter` pitfall in `CLAUDE.md`: extend the shared
@@ -164,60 +164,60 @@ with its trigger; the scope doc (where one exists) carries the
 design contract.
 
 - **The analysis substrate** (`docs/design/04-analysis-substrate.md`).
-  The reusable, generic type-analysis machinery rizer hosts, in
-  dependency order: `rizer-types` (the set-theoretic BDD lattice,
-  **ready (v0.1)** -- ADR 0027), `rizer-spec-lower` (the spec->lattice
-  lowering bridge, **ready (v0.1)**), `rizer-types-stdlib` (OTP-faithful
+  The reusable, generic type-analysis machinery erly hosts, in
+  dependency order: `erly-types` (the set-theoretic BDD lattice,
+  **ready (v0.1)** -- ADR 0027), `erly-spec-lower` (the spec->lattice
+  lowering bridge, **ready (v0.1)**), `erly-types-stdlib` (OTP-faithful
   signature corpus, **ready (v0.1)** -- 38-module stdlib + kernel + `erlang`
   surface, completeness gate-enforced; an empirical sweep confirmed every
   documented function carries a `-spec`, so the corpus is complete for its
   declared domain and the `erl_bif_types`-overrides "gap" was a false
   premise -- the spec-less surface is all `-doc false` internals). The
   fan-out drove (and landed) several
-  lower-tier fixes: `rizer-spec` accepting the `_` anonymous wildcard type
-  variable, `rizer-erl-ast` folding binary compile-time integer expressions
-  in type positions (`rand`'s `1 bsl N` range bounds), and `rizer-spec-lower`
+  lower-tier fixes: `erly-spec` accepting the `_` anonymous wildcard type
+  variable, `erly-erl-ast` folding binary compile-time integer expressions
+  in type positions (`rand`'s `1 bsl N` range bounds), and `erly-spec-lower`
   preserving declared parametric polymorphism + resolving erlang's
   predefined-builtin self-ref markers. Then -- shaped now, built when a
   concrete consumer is in view -- a faithful unified
-  IR (`rizer-ir`), a call graph over that IR, and signature inference. The line is
-  fact-computing substrate (rizer / future `erly-*`) vs analysis policy
+  IR (`erly-ir`), a call graph over that IR, and signature inference. The line is
+  fact-computing substrate (erly / future `erly-*`) vs analysis policy
   (rule definitions, severities, presentation -- an analyzer's product,
-  not rizer's). The substrate is salsa-free by design. **Trigger** for
-  items past `rizer-types-stdlib`: an analyzer or other concrete consumer
+  not erly's). The substrate is salsa-free by design. **Trigger** for
+  items past `erly-types-stdlib`: an analyzer or other concrete consumer
   being wired onto the substrate, so the IR and inference design is
   validated against real use rather than guessed. **The named consumer is
   the diarizer adoption** (the campaign's end goal): a thin first slice
-  refactors diarizer's type module onto `rizer-types` + `rizer-types-stdlib`
+  refactors diarizer's type module onto `erly-types` + `erly-types-stdlib`
   (dropping its salsa lattice -- the performance goal), keeping diarizer's
   own IR/inference initially; the IR/callgraph/inference migration is the
   second slice, anchored by that now-real consumer. This is the move that
   un-defers the whole tier. Maintainer greenlight pending; detail in
   `~/diarizer-core-refactor.md` and `docs/process/plan.md` *Now*.
 
-- **`rizer-cluster-mutate`** -- the mutating sibling of
-  `rizer-cluster`. Same `(PendingId, DistMessage, ReplyParser)`
+- **`erly-cluster-mutate`** -- the mutating sibling of
+  `erly-cluster`. Same `(PendingId, DistMessage, ReplyParser)`
   triple shape, same `Session` ergonomics, covering
   `erlang:exit/2`, `code:purge/1`, `application:start/1`,
   `register/2`, and the rest of the mutating BIF set. The
   per-family substrate it composes lands first via the
-  wishlist sweep: `rizer-code`'s `purge` / `soft_purge`,
-  `rizer-sys`'s `suspend` / `resume`, and
-  `rizer-supervisor`'s `restart_child` / `terminate_child` /
+  wishlist sweep: `erly-code`'s `purge` / `soft_purge`,
+  `erly-sys`'s `suspend` / `resume`, and
+  `erly-supervisor`'s `restart_child` / `terminate_child` /
   `delete_child`. Stub scope doc at
-  `docs/crates/rizer-cluster-mutate.md`.
+  `docs/crates/erly-cluster-mutate.md`.
   **Trigger:** real consumer profile drives scope-doc
   finalization; first candidate is the rollout-tooling track
   once HCR safety lands.
-- **`rizer-authorization`** -- capability-tier gating for
+- **`erly-authorization`** -- capability-tier gating for
   tier-2+ operations (read-only / mutate-safe /
   mutate-with-risk / arbitrary-code tiers). Subjects include
-  `rizer-cluster-mutate` and any future crate whose verbs
+  `erly-cluster-mutate` and any future crate whose verbs
   cross tier boundaries. **Trigger:** likely after
-  `rizer-cluster-mutate` lands and a tool-builder profile
+  `erly-cluster-mutate` lands and a tool-builder profile
   demands "let some agents read but not mutate."
-- **Async sibling adapters** (`rizer-erldist-tokio`,
-  `rizer-dist-pool-tokio`, friends). The sans-io codecs work
+- **Async sibling adapters** (`erly-erldist-tokio`,
+  `erly-dist-pool-tokio`, friends). The sans-io codecs work
   uniformly with async adapters by construction; design needs
   to settle on the Tokio integration shape (`impl Adapter for
   async-self` versus a separate `AsyncAdapter` trait family).
@@ -229,7 +229,7 @@ design contract.
   work and obey the same separation.
 
 - **Anchor-paired safe-destructive convenience wrapper.** The
-  primitive already exists: `rizer-anchor`'s
+  primitive already exists: `erly-anchor`'s
   `CleanupAction::Apply { module, function, args }` lets a
   consumer register an arbitrary peer-side cleanup MFA that
   runs on dist-channel disconnect (per its scope doc lines
@@ -254,50 +254,50 @@ design contract.
                     // on consumer crash.
   ```
 
-  Lives in `rizer-sys-blocking` (and analogues in
-  `rizer-supervisor-blocking`) per the capability-family-shape doc, not as
+  Lives in `erly-sys-blocking` (and analogues in
+  `erly-supervisor-blocking`) per the capability-family-shape doc, not as
   a new crate. **Trigger:** an incident-response or rollout tool
   pays the boilerplate cost across enough call sites that the
   wrapper earns its place. Until then, the primitive composition
   (manual `SysClient::suspend` + manual `Anchor::install` +
   manual `Apply` action) is the documented path; the
   doc-comments on the destructive methods point at this. Cross-
-  references: `rizer-anchor`'s scope doc *Public surface* for
+  references: `erly-anchor`'s scope doc *Public surface* for
   the `CleanupAction::Apply` variant, and the destructive-verb
-  doc-comments in `rizer-sys-blocking`, `rizer-supervisor-blocking`,
-  `rizer-code-blocking`.
+  doc-comments in `erly-sys-blocking`, `erly-supervisor-blocking`,
+  `erly-code-blocking`.
 
 ### Application-tier candidates
 
-- **`rizer-rollout`** -- safe staged deployment orchestration.
+- **`erly-rollout`** -- safe staged deployment orchestration.
   Inputs: cluster snapshot, candidate release, intended HCR plan.
   Outputs: stage-by-stage execution with verification gates.
-  Consumes `rizer-cluster-mutate`, `rizer-anchor`, and
-  `rizer-cluster-fanout`. The apex consumer of the foundation
+  Consumes `erly-cluster-mutate`, `erly-anchor`, and
+  `erly-cluster-fanout`. The apex consumer of the foundation
   stack. **Trigger:** when deployment work becomes a forcing
   function for a real consumer profile.
 - **Live-family extensions and candidates.**
-  `rizer-crashdump-trigger` (safe trigger + capture for remote
-  crash dumps; result feeds through `rizer-crashdump`) is a
-  candidate; `rizer-beam-disasm` (ready (v0.1)) decodes the `Code`
-  chunk that `rizer-beam-format` exposes as raw bytes;
-  `rizer-elixir-spec` is a candidate sibling of `rizer-spec`
-  on the Elixir side once `rizer-elixir-dbgi` lands.
-- **`rizer-cover-analyze`** -- coverage diff / delta / baseline
+  `erly-crashdump-trigger` (safe trigger + capture for remote
+  crash dumps; result feeds through `erly-crashdump`) is a
+  candidate; `erly-beam-disasm` (ready (v0.1)) decodes the `Code`
+  chunk that `erly-beam-format` exposes as raw bytes;
+  `erly-elixir-spec` is a candidate sibling of `erly-spec`
+  on the Elixir side once `erly-elixir-dbgi` lands.
+- **`erly-cover-analyze`** -- coverage diff / delta / baseline
   comparison / per-PR attribution over snapshots. Distinct domain
   from rendering: this computes "what newly executed since the
   baseline," trend analysis, canary-promote gates. Consumes
-  `rizer-cover-blocking` snapshots. **Trigger:** a consumer doing a
+  `erly-cover-blocking` snapshots. **Trigger:** a consumer doing a
   canary-promote or PR-coverage gate, where the diff shape
-  stabilises across two or more such tools (see `rizer-cover-blocking`
+  stabilises across two or more such tools (see `erly-cover-blocking`
   open question 7).
 
 ## Phase 9.5: -live family (carve-out)
 
 The static parsers in phase 9 read what BEAM tools wrote.
 Phase 9.5 covers the dual: typed wrappers around live-node
-queries and triggers. Each crate composes `rizer-rpc` and
-`rizer-erldist-blocking` for the wire layer and surfaces
+queries and triggers. Each crate composes `erly-rpc` and
+`erly-erldist-blocking` for the wire layer and surfaces
 BEAM-aware semantics on top -- typed argument shapes, typed
 result values, safety guardrails (match limits, time bounds,
 automatic cleanup on consumer disconnect), and recipe-style
@@ -308,41 +308,41 @@ Per ADR 0017, BIF-query wrappers in this group ship as a
 crate owns the wire encoders / decoders, typed reply shapes,
 and typed error enum; the `-live` sibling owns the
 connection-driving client. Pattern preserves the sans-io
-property of consumers like `rizer-cluster` by construction at
+property of consumers like `erly-cluster` by construction at
 the dep-graph level. Lifecycle-oriented `-live` crates
-(`rizer-trace-blocking`, `rizer-msacc-blocking`, `rizer-anchor`,
-`rizer-cover-blocking`) stay single-crate per ADR 0017's
+(`erly-trace-blocking`, `erly-msacc-blocking`, `erly-anchor`,
+`erly-cover-blocking`) stay single-crate per ADR 0017's
 "split when the seam is load-bearing" rule.
 
 Shipped pairs and single-crate live wrappers are listed in the
 *Foundations laid* section below. Scope docs at
-`docs/crates/rizer-<name>.md` and
-`docs/crates/rizer-<name>-live.md`.
+`docs/crates/erly-<name>.md` and
+`docs/crates/erly-<name>-live.md`.
 
 Three further ADR-0017 pairs are queued by the tool-builder
-wishlist sweep (consumer profile: the rizer-node operator tool in
-`rizer-tools`): `rizer-code` + `rizer-code-blocking` (code-server
-reads + purge mutations), `rizer-port-info` + `rizer-port-info-blocking`
-(port enumeration and per-port info), and `rizer-file` +
-`rizer-file-blocking` (file:read_file / list_dir / read_file_info).
+wishlist sweep (consumer profile: the erly-node operator tool in
+`rizer-tools`): `erly-code` + `erly-code-blocking` (code-server
+reads + purge mutations), `erly-port-info` + `erly-port-info-blocking`
+(port enumeration and per-port info), and `erly-file` +
+`erly-file-blocking` (file:read_file / list_dir / read_file_info).
 Two existing pairs widen to absorb destructive verbs in the same
-sweep: `rizer-sys` + `rizer-sys-blocking` gains `sys:suspend/1` and
-`sys:resume/1`; `rizer-supervisor` + `rizer-supervisor-blocking` gains
+sweep: `erly-sys` + `erly-sys-blocking` gains `sys:suspend/1` and
+`sys:resume/1`; `erly-supervisor` + `erly-supervisor-blocking` gains
 `supervisor:restart_child/2`, `terminate_child/2`, and
 `delete_child/2`. The pre-existing scope-doc framing that
-reserved `rizer-sys-control` / `rizer-supervisor-control`
+reserved `erly-sys-control` / `erly-supervisor-control`
 siblings for the mutating verbs is collapsed: mutations land in
 the existing read-only -blocking crates. Future tier-based crate
 feature flags can carve a read-only-by-construction subset if a
 consumer profile surfaces; not earned at v0.1.
 
-The `rizer-code` purge surface is the BIF-family substrate the
-future `rizer-cluster-mutate` umbrella will compose alongside
+The `erly-code` purge surface is the BIF-family substrate the
+future `erly-cluster-mutate` umbrella will compose alongside
 other mutating BIF families (see *Future foundation work*
 below); the pair lands first as the focused crate, the umbrella
 later as the cross-family orchestration.
 
-**`BlockingClient<A, E>` / `BlockingError` in `rizer-rpc-blocking` -- the shared `-blocking` client base. Built.** (Absorbed from `rizer-rpc-live` per ADR 0032.)
+**`BlockingClient<A, E>` / `BlockingError` in `erly-rpc-blocking` -- the shared `-blocking` client base. Built.** (Absorbed from `erly-rpc-live` per ADR 0032.)
 A survey of the 21 `-blocking` crates found 19 shared a byte-identical
 client core: the struct (`adapter: A`, `rpc: Rpc`,
 `peer_info: PeerInfo`, `rpc_timeout`), the `connect` /
@@ -351,10 +351,10 @@ client core: the struct (`adapter: A`, `rpc: Rpc`,
 error. The base hosts a `BlockingClient<A, E>` core generic over a
 `BlockingError` trait (`from_connect` / `from_adapter` /
 `from_rpc_timeout` / `from_node_down`), so each crate keeps its own
-typed error while the duplicated plumbing lives once. `rizer-cover-blocking`
+typed error while the duplicated plumbing lives once. `erly-cover-blocking`
 (borrow-based) and the `TraceSession` / `CoverSession` lifecycle
 wrappers stay separate; the connection half is what factors. The base
-drives over both `DistConnection` and `rizer-node-blocking`'s `NodePeerHandle`
+drives over both `DistConnection` and `erly-node-blocking`'s `NodePeerHandle`
 (ADR 0025) uniformly, since both are `Adapter`s. Per-instance
 `rpc_timeout` configurability lives here rather than as 17 blind
 field-adds. The 17 uniform wrappers migrate to the base in waves.
@@ -368,74 +368,74 @@ phase, and its status.
 
 - **Phase 0 -- bootstrap.** Workspace skeleton, layer
   enforcement, ADRs, stewardship, design overview.
-- **Phase 1 -- identity foundation.** `rizer-symbols` is the
+- **Phase 1 -- identity foundation.** `erly-symbols` is the
   single layer-1 crate; everything depends on it.
-- **Phase 2 -- BEAM format readers.** `rizer-etf`,
-  `rizer-beam-format`, `rizer-erl-ast`, `rizer-cookie`,
-  `rizer-boot-script`.
-- **Phase 3 -- wire protocol (sans-io).** `rizer-epmd`,
-  the initial narrow `rizer-erldist`, and the initial narrow
-  `rizer-rpc`. The protocol-stack widening lands as Wave 1 of
+- **Phase 2 -- BEAM format readers.** `erly-etf`,
+  `erly-beam-format`, `erly-erl-ast`, `erly-cookie`,
+  `erly-boot-script`.
+- **Phase 3 -- wire protocol (sans-io).** `erly-epmd`,
+  the initial narrow `erly-erldist`, and the initial narrow
+  `erly-rpc`. The protocol-stack widening lands as Wave 1 of
   the buildout above.
-- **Phase 4 -- protocol adapters.** `rizer-epmd-blocking` and
-  the initial narrow `rizer-erldist-blocking`. Async siblings
+- **Phase 4 -- protocol adapters.** `erly-epmd-blocking` and
+  the initial narrow `erly-erldist-blocking`. Async siblings
   remain deferred per ADR 0002.
-- **Phase 5 -- first validation app.** `rizer-cluster` (initial
+- **Phase 5 -- first validation app.** `erly-cluster` (initial
   narrow scope). Cluster-tier widening continues in the
   buildout's Wave 2.
-- **Phase 6 -- HCR safety primitives.** `rizer-spec`,
-  `rizer-beam-diff`, `rizer-appup`, `rizer-relup`,
-  `rizer-release`. `rizer-erl-rewrite` lands in the buildout's
+- **Phase 6 -- HCR safety primitives.** `erly-spec`,
+  `erly-beam-diff`, `erly-appup`, `erly-relup`,
+  `erly-release`. `erly-erl-rewrite` lands in the buildout's
   Wave 3.
-- **Phase 6.5 -- shared substrate.** `rizer-erl-term` factored
+- **Phase 6.5 -- shared substrate.** `erly-erl-term` factored
   out for sys.config / rebar.lock / cprof consumers.
-- **Phase 7 -- HCR safety analyzer.** `rizer-code-server-model`.
+- **Phase 7 -- HCR safety analyzer.** `erly-code-server-model`.
   The HCR safety analyzer (`rizer-hcr-safety`) moved to rizer-tools.
 - **Phase 7.5 -- focused-toolbox follow-on.**
-  `rizer-app-resource`, `rizer-crashdump`.
-- **Phase 8 -- source analysis foundations.** `rizer-source`,
-  `rizer-project`, `rizer-gleam-cache`, `rizer-core-erlang`,
-  `rizer-behaviours`, `rizer-edoc`, `rizer-exdoc`,
-  `rizer-project-lock`. Elixir AST split: `rizer-elixir-quoted`
-  (source-text) and `rizer-elixir-dbgi` (compiled) anticipated
+  `erly-app-resource`, `erly-crashdump`.
+- **Phase 8 -- source analysis foundations.** `erly-source`,
+  `erly-project`, `erly-gleam-cache`, `erly-core-erlang`,
+  `erly-behaviours`, `erly-edoc`, `erly-exdoc`,
+  `erly-project-lock`. Elixir AST split: `erly-elixir-quoted`
+  (source-text) and `erly-elixir-dbgi` (compiled) anticipated
   per their scope docs. **Consumer now concrete:**
-  `rizer-cover-blocking`'s form-patch path reads Elixir line coverage
+  `erly-cover-blocking`'s form-patch path reads Elixir line coverage
   today via the peer-side `elixir_erl:debug_info(erlang_v1, ...)`
   backend conversion (no `-dbgi`/`-quoted` needed for line
   coverage), but Elixir *branch* reverse-mapping (synthetic line
   -> Elixir source position) is deferred precisely because it
-  needs `rizer-elixir-dbgi` + `rizer-elixir-quoted` + a join
+  needs `erly-elixir-dbgi` + `erly-elixir-quoted` + a join
   layer. **Trigger:** schedule the build when Elixir branch
   reverse-mapping (or another Elixir-AST consumer such as
-  `rizer-elixir-spec`) is pulled into active work.
+  `erly-elixir-spec`) is pulled into active work.
 - **Phase 9 -- format coverage, forensics, observability.**
-  `rizer-trace-events`, `rizer-config`, `rizer-dets`,
-  `rizer-ets-snapshot`, `rizer-disk-log`, `rizer-mnesia`,
-  `rizer-ttb`, `rizer-tracer-client`, `rizer-fprof`,
-  `rizer-eprof`, `rizer-cprof`, `rizer-project-probe`,
-  `rizer-cover`, `rizer-msacc`, `rizer-instrument`,
-  `rizer-dialect`.
+  `erly-trace-events`, `erly-config`, `erly-dets`,
+  `erly-ets-snapshot`, `erly-disk-log`, `erly-mnesia`,
+  `erly-ttb`, `erly-tracer-client`, `erly-fprof`,
+  `erly-eprof`, `erly-cprof`, `erly-project-probe`,
+  `erly-cover`, `erly-msacc`, `erly-instrument`,
+  `erly-dialect`.
 - **Phase 9.5 -- live runtime adapters.** Blocking profiler
-  adapters: `rizer-cprof-blocking`, `rizer-eprof-blocking`,
-  `rizer-fprof-blocking`, `rizer-msacc-blocking`,
-  `rizer-instrument-blocking`, `rizer-trace-blocking`. ADR-0017
+  adapters: `erly-cprof-blocking`, `erly-eprof-blocking`,
+  `erly-fprof-blocking`, `erly-msacc-blocking`,
+  `erly-instrument-blocking`, `erly-trace-blocking`. ADR-0017
   sans-io / -blocking pairs (shipped):
-  `rizer-process-info`(+live), `rizer-system-info`(+live),
-  `rizer-app-runtime`(+live), `rizer-pg`(+live),
-  `rizer-global`(+live), `rizer-net-kernel`(+blocking),
-  `rizer-supervisor`(+live), `rizer-persistent-term`(+blocking),
-  `rizer-sys`(+live).
+  `erly-process-info`(+live), `erly-system-info`(+live),
+  `erly-app-runtime`(+live), `erly-pg`(+live),
+  `erly-global`(+live), `erly-net-kernel`(+blocking),
+  `erly-supervisor`(+live), `erly-persistent-term`(+blocking),
+  `erly-sys`(+live).
 - **Phase 10 -- static analysis (partial).**
-  `rizer-childspec`, `rizer-types`, `rizer-spec-lower`,
-  `rizer-types-stdlib`. `rizer-typesig`, `rizer-dataflow`,
-  `rizer-rules`, `rizer-checker` remain anticipated.
-  `rizer-childspec` was built as a focused extractor of supervisor
-  child specs from `supervisor:init/1` over `rizer-core-erlang`
+  `erly-childspec`, `erly-types`, `erly-spec-lower`,
+  `erly-types-stdlib`. `erly-typesig`, `erly-dataflow`,
+  `erly-rules`, `erly-checker` remain anticipated.
+  `erly-childspec` was built as a focused extractor of supervisor
+  child specs from `supervisor:init/1` over `erly-core-erlang`
   cerl, surfacing each child's `{id, start MFA, restart, shutdown,
   type, modules}` as typed values. Named consumers: tooling that
   needs to know which modules are child-spec'd (dead-code analysis,
-  cross-module dependency analysis). Boundary vs `rizer-behaviours`
-  (which records *which* modules are supervisors): `rizer-childspec`
+  cross-module dependency analysis). Boundary vs `erly-behaviours`
+  (which records *which* modules are supervisors): `erly-childspec`
   is the deeper, init/1-return-shape analysis, ADR 0010
   oracle-inheriting view crate. `rizer-diagnostics`, `rizer-callgraph`,
   and `rizer-xref` moved to rizer-tools.
@@ -449,106 +449,106 @@ when the crate actually lands. Scope docs at
 
 | Crate                          | Tier | Phase | Status |
 | ------------------------------ | ---- | ----- | ------ |
-| `rizer-symbols`                | 1    | 1     | ready (v0.1) |
-| `rizer-etf`                    | 2    | 2     | ready (v0.1) |
-| `rizer-beam-format`            | 2    | 2     | ready (v0.1) |
-| `rizer-erl-ast`                | 2    | 2     | ready (v0.1) |
-| `rizer-cookie`                 | 2    | 2     | ready (v0.1) |
-| `rizer-boot-script`            | 2    | 2     | ready (v0.1) |
-| `rizer-epmd`                   | 3    | 3     | ready (v0.1) |
-| `rizer-erldist`                | 4    | 3     | ready (v0.1) |
-| `rizer-rpc`                    | 4    | 3     | ready (v0.1) |
-| `rizer-dist-pool-types`        | 4    | 1.5   | ready (v0.1) |
-| `rizer-epmd-blocking`          | 5    | 4     | ready (v0.1) |
-| `rizer-epmd-tokio`             | 5    | 2     | ready (v0.1) |
-| `rizer-erldist-tokio`          | 5    | 2     | anticipated (Wave 2 of the concurrency buildout) |
-| `rizer-erldist-tls-tokio`      | 5    | 2     | anticipated (Wave 2 of the concurrency buildout) |
-| `rizer-rpc-tokio`              | 5    | 2     | anticipated (Wave 2 of the concurrency buildout) |
-| `rizer-erldist-blocking`       | 5    | 4     | ready (v0.1) |
-| `rizer-erldist-tls-blocking`   | 5    | 4     | ready (v0.1) |
-| `rizer-cluster`                | 6    | 5     | ready (v0.1) |
-| `rizer-cluster-strategy`       | 6    | 5     | ready (v0.1) |
-| `rizer-dist-pool-blocking`     | 6    | 5     | ready (v0.1) |
-| `rizer-anchor`                 | 6    | 5     | ready (v0.1) |
-| `rizer_companion` (Erlang lib) | --   | 5     | anticipated |
-| `rizer-cluster-blocking`       | 7    | 5     | ready (v0.1) |
-| `rizer-cluster-fanout`         | 7    | 5     | ready (v0.1) |
-| `rizer-node-blocking`          | 7    | 5     | ready (v0.1) |
-| `rizer-node-tokio`             | 7    | 6     | anticipated (Mode A shipped; Mode B/C deferred) |
-| `rizer-genserver-tokio`        | 8    | 7     | anticipated (Wave 7 of the concurrency buildout) |
-| `rizer-supervisor-host-tokio`  | 8    | 7     | anticipated (Wave 7 of the concurrency buildout) |
-| `rizer-pg-host-blocking`       | 8    | 8     | anticipated (Wave 8 of the concurrency buildout; local-node surface; peer-broadcast deferred) |
-| `rizer-pg-host-tokio`          | 8    | 8     | anticipated (Wave 8 of the concurrency buildout; Mode A; local-node surface; peer-broadcast deferred) |
-| `rizer-cover-blocking`             | 7    | 5     | ready (v0.1) |
-| `rizer-cover-types`            | 4    | 9     | ready (v0.1) |
-| `rizer-erl-rewrite`            | 3    | 6     | ready (v0.1) |
-| `rizer-spec`                   | 3    | 6     | ready (v0.1) |
-| `rizer-beam-diff`              | 3    | 6     | ready (v0.1) |
-| `rizer-appup`                  | 3    | 6     | ready (v0.1) |
-| `rizer-dialect`                | 3    | 9.5   | ready (v0.1) |
-| `rizer-relup`                  | 3    | 6     | ready (v0.1) |
-| `rizer-release`                | 3    | 6     | ready (v0.1) |
-| `rizer-erl-term`               | 2    | 6.5   | ready (v0.1) |
-| `rizer-code-server-model`      | 5    | 7     | ready (v0.1) |
-| `rizer-source`                 | 2    | 8     | ready (v0.1) |
-| `rizer-project`                | 3    | 8     | ready (v0.1) |
-| `rizer-app-resource`           | 3    | 7.5   | ready (v0.1) |
-| `rizer-gleam-cache`            | 2    | 8     | ready (v0.1) |
-| `rizer-core-erlang`            | 3    | 8     | ready (v0.1) |
-| `rizer-behaviours`             | 4    | 8     | ready (v0.1) |
-| `rizer-edoc`                   | 3    | 8     | ready (v0.1) |
-| `rizer-exdoc`                  | 3    | 8     | ready (v0.1) |
-| `rizer-elixir-quoted`          | 3    | 8     | ready (v0.1) |
-| `rizer-elixir-dbgi`            | 2    | 8     | ready (v0.1) |
-| `rizer-elixir-spec`            | 3    | 8     | ready (v0.1) |
-| `rizer-project-lock`           | 4    | 8     | ready (v0.1) |
-| `rizer-crashdump`              | 3    | 7.5   | ready (v0.1) |
-| `rizer-crashdump-trigger`      | 5    | 9.5   | candidate |
-| `rizer-trace-events`           | 3    | 9     | ready (v0.1) |
-| `rizer-config`                 | 3    | 9     | ready (v0.1) |
-| `rizer-dets`                   | 2    | 9     | ready (v0.1) |
-| `rizer-ets-snapshot`           | 3    | 9     | ready (v0.1) |
-| `rizer-disk-log`               | 2    | 9     | ready (v0.1) |
-| `rizer-mnesia`                 | 3    | 9     | ready (v0.1) |
-| `rizer-ttb`                    | 4    | 9     | ready (v0.1) |
-| `rizer-fprof`                  | 3    | 9     | ready (v0.1) |
-| `rizer-tracer-client`          | 4    | 9     | ready (v0.1) |
-| `rizer-eprof`                  | 3    | 9     | ready (v0.1) |
-| `rizer-cprof`                  | 3    | 9     | ready (v0.1) |
-| `rizer-project-probe`          | 4    | 9     | ready (v0.1) |
-| `rizer-cover`                  | 3    | 9     | anticipated (widened scope) |
-| `rizer-app-src`                | --   | 9     | declined |
-| `rizer-beam-disasm`            | 3    | 9     | ready (v0.1) |
-| `rizer-msacc`                  | 3    | 9     | ready (v0.1) |
-| `rizer-instrument`             | 3    | 9     | ready (v0.1) |
-| `rizer-rpc-blocking` (+ `BlockingClient`)| 5    | 9.5   | ready (v0.1) |
-| `rizer-cprof-blocking`             | 5    | 9.5   | ready (v0.1) |
-| `rizer-eprof-blocking`             | 5    | 9.5   | ready (v0.1) |
-| `rizer-fprof-blocking`         | 5    | 9.5   | ready (v0.1) |
-| `rizer-msacc-blocking`         | 5    | 9.5   | ready (v0.1) |
-| `rizer-instrument-blocking`    | 5    | 9.5   | ready (v0.1) |
-| `rizer-trace-blocking`         | 5    | 9.5   | ready (v0.1) |
-| `rizer-process-info` + `-blocking` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-system-info` + `-blocking`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-app-runtime` + `-blocking`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-pg` + `-blocking`           | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-global` + `-blocking`       | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-net-kernel` + `-blocking` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-supervisor` + `-blocking`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |
-| `rizer-persistent-term` + `-blocking` | 4+5 | 9.5  | ready (v0.1, ADR 0017 pair) |
-| `rizer-sys` + `-blocking`          | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |
-| `rizer-port-info` + `-blocking`    | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-code` + `-blocking`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-file` + `-blocking`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-childspec`              | 5    | 10    | ready (v0.1) |
-| `rizer-types`                  | 2    | 10    | ready (v0.1) |
-| `rizer-spec-lower`             | 4    | 10    | ready (v0.1) |
-| `rizer-types-stdlib`           | 3    | 10    | ready (v0.1) |
-| `rizer-ir`                     | 4    | 10    | anticipated |
-| `rizer-typesig` ...            | 5+   | 10    | anticipated |
-| `rizer-cluster-mutate`         | 6    | --    | anticipated |
-| `rizer-authorization`          | 6    | --    | anticipated |
-| `rizer-rollout`                | 9    | 11    | anticipated |
+| `erly-symbols`                | 1    | 1     | ready (v0.1) |
+| `erly-etf`                    | 2    | 2     | ready (v0.1) |
+| `erly-beam-format`            | 2    | 2     | ready (v0.1) |
+| `erly-erl-ast`                | 2    | 2     | ready (v0.1) |
+| `erly-cookie`                 | 2    | 2     | ready (v0.1) |
+| `erly-boot-script`            | 2    | 2     | ready (v0.1) |
+| `erly-epmd`                   | 3    | 3     | ready (v0.1) |
+| `erly-erldist`                | 4    | 3     | ready (v0.1) |
+| `erly-rpc`                    | 4    | 3     | ready (v0.1) |
+| `erly-dist-pool-types`        | 4    | 1.5   | ready (v0.1) |
+| `erly-epmd-blocking`          | 5    | 4     | ready (v0.1) |
+| `erly-epmd-tokio`             | 5    | 2     | ready (v0.1) |
+| `erly-erldist-tokio`          | 5    | 2     | anticipated (Wave 2 of the concurrency buildout) |
+| `erly-erldist-tls-tokio`      | 5    | 2     | anticipated (Wave 2 of the concurrency buildout) |
+| `erly-rpc-tokio`              | 5    | 2     | anticipated (Wave 2 of the concurrency buildout) |
+| `erly-erldist-blocking`       | 5    | 4     | ready (v0.1) |
+| `erly-erldist-tls-blocking`   | 5    | 4     | ready (v0.1) |
+| `erly-cluster`                | 6    | 5     | ready (v0.1) |
+| `erly-cluster-strategy`       | 6    | 5     | ready (v0.1) |
+| `erly-dist-pool-blocking`     | 6    | 5     | ready (v0.1) |
+| `erly-anchor`                 | 6    | 5     | ready (v0.1) |
+| `erly_companion` (Erlang lib) | --   | 5     | anticipated |
+| `erly-cluster-blocking`       | 7    | 5     | ready (v0.1) |
+| `erly-cluster-fanout`         | 7    | 5     | ready (v0.1) |
+| `erly-node-blocking`          | 7    | 5     | ready (v0.1) |
+| `erly-node-tokio`             | 7    | 6     | anticipated (Mode A shipped; Mode B/C deferred) |
+| `erly-genserver-tokio`        | 8    | 7     | anticipated (Wave 7 of the concurrency buildout) |
+| `erly-supervisor-host-tokio`  | 8    | 7     | anticipated (Wave 7 of the concurrency buildout) |
+| `erly-pg-host-blocking`       | 8    | 8     | anticipated (Wave 8 of the concurrency buildout; local-node surface; peer-broadcast deferred) |
+| `erly-pg-host-tokio`          | 8    | 8     | anticipated (Wave 8 of the concurrency buildout; Mode A; local-node surface; peer-broadcast deferred) |
+| `erly-cover-blocking`             | 7    | 5     | ready (v0.1) |
+| `erly-cover-types`            | 4    | 9     | ready (v0.1) |
+| `erly-erl-rewrite`            | 3    | 6     | ready (v0.1) |
+| `erly-spec`                   | 3    | 6     | ready (v0.1) |
+| `erly-beam-diff`              | 3    | 6     | ready (v0.1) |
+| `erly-appup`                  | 3    | 6     | ready (v0.1) |
+| `erly-dialect`                | 3    | 9.5   | ready (v0.1) |
+| `erly-relup`                  | 3    | 6     | ready (v0.1) |
+| `erly-release`                | 3    | 6     | ready (v0.1) |
+| `erly-erl-term`               | 2    | 6.5   | ready (v0.1) |
+| `erly-code-server-model`      | 5    | 7     | ready (v0.1) |
+| `erly-source`                 | 2    | 8     | ready (v0.1) |
+| `erly-project`                | 3    | 8     | ready (v0.1) |
+| `erly-app-resource`           | 3    | 7.5   | ready (v0.1) |
+| `erly-gleam-cache`            | 2    | 8     | ready (v0.1) |
+| `erly-core-erlang`            | 3    | 8     | ready (v0.1) |
+| `erly-behaviours`             | 4    | 8     | ready (v0.1) |
+| `erly-edoc`                   | 3    | 8     | ready (v0.1) |
+| `erly-exdoc`                  | 3    | 8     | ready (v0.1) |
+| `erly-elixir-quoted`          | 3    | 8     | ready (v0.1) |
+| `erly-elixir-dbgi`            | 2    | 8     | ready (v0.1) |
+| `erly-elixir-spec`            | 3    | 8     | ready (v0.1) |
+| `erly-project-lock`           | 4    | 8     | ready (v0.1) |
+| `erly-crashdump`              | 3    | 7.5   | ready (v0.1) |
+| `erly-crashdump-trigger`      | 5    | 9.5   | candidate |
+| `erly-trace-events`           | 3    | 9     | ready (v0.1) |
+| `erly-config`                 | 3    | 9     | ready (v0.1) |
+| `erly-dets`                   | 2    | 9     | ready (v0.1) |
+| `erly-ets-snapshot`           | 3    | 9     | ready (v0.1) |
+| `erly-disk-log`               | 2    | 9     | ready (v0.1) |
+| `erly-mnesia`                 | 3    | 9     | ready (v0.1) |
+| `erly-ttb`                    | 4    | 9     | ready (v0.1) |
+| `erly-fprof`                  | 3    | 9     | ready (v0.1) |
+| `erly-tracer-client`          | 4    | 9     | ready (v0.1) |
+| `erly-eprof`                  | 3    | 9     | ready (v0.1) |
+| `erly-cprof`                  | 3    | 9     | ready (v0.1) |
+| `erly-project-probe`          | 4    | 9     | ready (v0.1) |
+| `erly-cover`                  | 3    | 9     | anticipated (widened scope) |
+| `erly-app-src`                | --   | 9     | declined |
+| `erly-beam-disasm`            | 3    | 9     | ready (v0.1) |
+| `erly-msacc`                  | 3    | 9     | ready (v0.1) |
+| `erly-instrument`             | 3    | 9     | ready (v0.1) |
+| `erly-rpc-blocking` (+ `BlockingClient`)| 5    | 9.5   | ready (v0.1) |
+| `erly-cprof-blocking`             | 5    | 9.5   | ready (v0.1) |
+| `erly-eprof-blocking`             | 5    | 9.5   | ready (v0.1) |
+| `erly-fprof-blocking`         | 5    | 9.5   | ready (v0.1) |
+| `erly-msacc-blocking`         | 5    | 9.5   | ready (v0.1) |
+| `erly-instrument-blocking`    | 5    | 9.5   | ready (v0.1) |
+| `erly-trace-blocking`         | 5    | 9.5   | ready (v0.1) |
+| `erly-process-info` + `-blocking` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `erly-system-info` + `-blocking`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `erly-app-runtime` + `-blocking`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `erly-pg` + `-blocking`           | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `erly-global` + `-blocking`       | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `erly-net-kernel` + `-blocking` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `erly-supervisor` + `-blocking`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |
+| `erly-persistent-term` + `-blocking` | 4+5 | 9.5  | ready (v0.1, ADR 0017 pair) |
+| `erly-sys` + `-blocking`          | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |
+| `erly-port-info` + `-blocking`    | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `erly-code` + `-blocking`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `erly-file` + `-blocking`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `erly-childspec`              | 5    | 10    | ready (v0.1) |
+| `erly-types`                  | 2    | 10    | ready (v0.1) |
+| `erly-spec-lower`             | 4    | 10    | ready (v0.1) |
+| `erly-types-stdlib`           | 3    | 10    | ready (v0.1) |
+| `erly-ir`                     | 4    | 10    | anticipated |
+| `erly-typesig` ...            | 5+   | 10    | anticipated |
+| `erly-cluster-mutate`         | 6    | --    | anticipated |
+| `erly-authorization`          | 6    | --    | anticipated |
+| `erly-rollout`                | 9    | 11    | anticipated |
 
 Pair rows (`+ -live`) are ADR-0017 sans-io / -live pairs: the
 bare-named crate is the sans-io codec, the `-live` sibling is
@@ -622,7 +622,7 @@ commitments.
 
 ## Cross-cutting concerns
 
-- **Salsa adapters.** Per ADR 0003, `rizer-<base>-salsa`
+- **Salsa adapters.** Per ADR 0003, `erly-<base>-salsa`
   adapter crates land when an incremental consumer demands
   them. **No such consumer is in view:** the analysis
   substrate (`docs/design/04-analysis-substrate.md`) is
@@ -631,22 +631,22 @@ commitments.
   content-hash caching + explicit dependency edges, not
   salsa). ADR 0003 stays valid -- foundations are salsa-free
   regardless -- but the anticipated `-salsa` adapters
-  (`rizer-beam-format-salsa`, `rizer-source-salsa`,
-  `rizer-erl-ast-salsa`) are not being built; salsa stays out
+  (`erly-beam-format-salsa`, `erly-source-salsa`,
+  `erly-erl-ast-salsa`) are not being built; salsa stays out
   of the workspace. If a future incremental consumer surfaces,
   the adapters land then.
-- **Test infrastructure.** `rizer-fixtures` (build-time
+- **Test infrastructure.** `erly-fixtures` (build-time
   xtask) compiles real Erlang / Elixir / Gleam sources to
   BEAMs and captures real ETF blobs and dist sessions, then
-  commits the bytes. `rizer-otp-harness` (test-only) spins
+  commits the bytes. `erly-otp-harness` (test-only) spins
   up an ephemeral epmd + erl pair for the phase-9.5 realotp
-  suites. See `docs/crates/rizer-otp-harness.md`.
+  suites. See `docs/crates/erly-otp-harness.md`.
 - **Multi-OTP fixture support.** Several crates defer
   fixtures against OTP versions other than the pinned
   `mise.toml` version. The blocker is xtask infrastructure
   that regenerates version-tagged fixture sets on demand
   (`cargo xtask gen-<crate>-fixtures --otp 26`).
-- **LSP.** Not on the roadmap. If a rizer LSP server emerges,
+- **LSP.** Not on the roadmap. If a erly LSP server emerges,
   it pulls on the static analysis pipeline and is itself
   application-tier; we will reach for `lsp-server` and
   `lsp-types` directly rather than building LSP framework
@@ -657,7 +657,7 @@ commitments.
 Decisions not yet made; each becomes an ADR or scope-doc
 commitment when the relevant work begins.
 
-1. **`rizer-rpc` shape (widened).** The Wave 1 widening adds
+1. **`erly-rpc` shape (widened).** The Wave 1 widening adds
    `erpc_call`, `server_call`, the direct `gen_server_call`
    shape, and cancellation. Final API surface decides at scope-
    doc finalization.
@@ -665,37 +665,37 @@ commitment when the relevant work begins.
    (ADR 0027).** Copy the *algorithm* out of diarizer, replace
    its salsa interner with a self-contained arena BDD-manager
    (`Type` = `Copy` index into an explicit `TypeCtx`), ship as
-   rizer's own crate. No shared crate; the two diverge. Driven
+   erly's own crate. No shared crate; the two diverge. Driven
    by both ADR 0003 (salsa-free foundations) and hot-path
-   performance. See `docs/crates/rizer-types.md` and
+   performance. See `docs/crates/erly-types.md` and
    `docs/design/04-analysis-substrate.md`.
 3. **Async adapter shape.** Single `AsyncAdapter` re-exported
-   from `rizer-erldist` versus a separate async trait family.
+   from `erly-erldist` versus a separate async trait family.
    Decide if and when an async consumer materialises.
 4. **Authorization seam.** Where does the capability gate
    live -- on the `Session` method, on the underlying verb,
    on a wrapping `AuthorizedSession`? Needs at least one
-   subject crate (`rizer-cluster-mutate`) in hand to nail
+   subject crate (`erly-cluster-mutate`) in hand to nail
    down.
 
 ### Resolved (kept for the audit trail)
 
 - ~~Atom interner shape.~~ Resolved phase 1: `Arc<str>` backed,
-  no global interner. See `docs/crates/rizer-symbols.md`.
+  no global interner. See `docs/crates/erly-symbols.md`.
 - ~~`Pid` ergonomics.~~ Resolved phase 1: private fields, smart
   constructors with typed `ConstructionError`. See
-  `docs/crates/rizer-symbols.md`.
+  `docs/crates/erly-symbols.md`.
 - ~~Differential test harness portability.~~ Resolved by
   ADR 0008: oracles are committed files; OTP is needed only
   for regeneration.
 - ~~`rizer-diagnostics` vs LSP types.~~ Resolved at scope-doc
-  time (phase 10): rizer-native shape. LSP projection deferred
+  time (phase 10): erly-native shape. LSP projection deferred
   to a future bridge crate. (rizer-diagnostics moved to
   rizer-tools; scope doc lives there.)
 - ~~Cluster crate granularity.~~ Resolved by Wave 2 widening:
-  `rizer-cluster` stays single crate with submodules;
+  `erly-cluster` stays single crate with submodules;
   fan-out and pool concerns split into their own crates
-  (`rizer-cluster-fanout`, `rizer-dist-pool-blocking`).
+  (`erly-cluster-fanout`, `erly-dist-pool-blocking`).
 
 ## When to revisit this doc
 
@@ -720,7 +720,7 @@ and detailed wave descriptions: `roadmap/new-crates-and-tiers.md`
 | Wave | New crates | Renames | Notes |
 |---|---|---|---|
 | 0 | 0 | 0 | Docs only (this doc) |
-| 1 | 0 | ~22 | Pure rename sweep per ADR 0032 (21 `-live` crates + `rizer-dist-pool` + `rizer-node`; `rizer-rpc-live` absorbed into `rizer-rpc-blocking` -- done) |
+| 1 | 0 | ~22 | Pure rename sweep per ADR 0032 (21 `-live` crates + `erly-dist-pool` + `erly-node`; `erly-rpc-live` absorbed into `erly-rpc-blocking` -- done) |
 | 2 | 4 | 0 | Async adapter + EPMD + RPC |
 | 3 | 1-2 | 0 | Async pool |
 | 4 | ~17 | 0 | Async clients |
@@ -742,19 +742,19 @@ No new crates. Rename per ADR 0032. Every `-live` crate
 already has a sans-io codec sibling; the sweep is pure rename.
 
 Renames:
-- `rizer-dist-pool` -> `rizer-dist-pool-blocking`
-- `rizer-node` -> `rizer-node-blocking`
-- Every `rizer-*-live` -> `rizer-*-blocking`.
+- `erly-dist-pool` -> `erly-dist-pool-blocking`
+- `erly-node` -> `erly-node-blocking`
+- Every `erly-*-live` -> `erly-*-blocking`.
 
-Special case (done): `rizer-rpc-live` was **absorbed into**
-the existing `rizer-rpc-blocking` (the synchronous RPC driver).
-`LiveClient<A, E>` moved into `rizer-rpc-blocking` and renamed
+Special case (done): `erly-rpc-live` was **absorbed into**
+the existing `erly-rpc-blocking` (the synchronous RPC driver).
+`LiveClient<A, E>` moved into `erly-rpc-blocking` and renamed
 to `BlockingClient<A, E>`; `LiveError` renamed to
-`BlockingError`; `rizer-rpc-live` deleted. See ADR 0032 caveat.
+`BlockingError`; `erly-rpc-live` deleted. See ADR 0032 caveat.
 
 ### Wave 1.5 -- shared pool types
 
-**`rizer-dist-pool-types`** (layer 4, sans-io). Holds
+**`erly-dist-pool-types`** (layer 4, sans-io). Holds
 `PoolConfig`, `PoolEvent`, `PeerDownReason`, `PeerSnapshot`,
 `PeerState`, `ReconnectPolicy`, `FanOutResult`, `FanOutError`,
 `SkipReason`, `PoolError`, `ConnectError`, `ShutdownResult`.
@@ -766,23 +766,23 @@ definitions.
 
 Four new crates + harness surface:
 
-- **`rizer-epmd-tokio`** -- tokio EPMD client.
-- **`rizer-erldist-tokio`** -- tokio `AsyncAdapter` over
+- **`erly-epmd-tokio`** -- tokio EPMD client.
+- **`erly-erldist-tokio`** -- tokio `AsyncAdapter` over
   `tokio::net::TcpStream`. Inherits the differential oracle
-  of `rizer-erldist` per ADR 0016.
-- **`rizer-erldist-tls-tokio`** -- TLS variant using
+  of `erly-erldist` per ADR 0016.
+- **`erly-erldist-tls-tokio`** -- TLS variant using
   `tokio-rustls`.
-- **`rizer-rpc-tokio`** -- async RPC driver; per-peer background
+- **`erly-rpc-tokio`** -- async RPC driver; per-peer background
   task driving `Rpc::on_event`.
-- **`rizer-otp-harness`** async surface -- `MockAsyncAdapter`
+- **`erly-otp-harness`** async surface -- `MockAsyncAdapter`
   behind a `mock-tokio` feature (not a new crate).
 
 ### Wave 3 -- async pool tier
 
-- **`rizer-dist-pool-tokio`** -- task-per-peer pool over
-  `AsyncAdapter`. Public API mirrors `rizer-dist-pool-blocking`.
+- **`erly-dist-pool-tokio`** -- task-per-peer pool over
+  `AsyncAdapter`. Public API mirrors `erly-dist-pool-blocking`.
   Cancellation-safe across all public APIs.
-- **`rizer-dist-pool-tokio-local`** (deferred; see Wave 10) --
+- **`erly-dist-pool-tokio-local`** (deferred; see Wave 10) --
   single-threaded variant for `LocalSet` / per-core consumers.
 
 ### Wave 4 -- async capability client tier
@@ -791,74 +791,74 @@ For every capability codec, add a `-tokio` client (one per
 existing blocking sibling). Mechanical; parallelisable across
 agents.
 
-Landed: `rizer-supervisor-tokio`, `rizer-pg-tokio`, `rizer-global-tokio`,
-`rizer-app-runtime-tokio`, `rizer-net-kernel-tokio`, `rizer-cluster-tokio`,
-`rizer-code-tokio`, `rizer-process-info-tokio`, `rizer-system-info-tokio`,
-`rizer-msacc-tokio`, `rizer-persistent-term-tokio`.
+Landed: `erly-supervisor-tokio`, `erly-pg-tokio`, `erly-global-tokio`,
+`erly-app-runtime-tokio`, `erly-net-kernel-tokio`, `erly-cluster-tokio`,
+`erly-code-tokio`, `erly-process-info-tokio`, `erly-system-info-tokio`,
+`erly-msacc-tokio`, `erly-persistent-term-tokio`.
 
-Remaining: `rizer-trace-tokio`, `rizer-statistics-tokio`,
-`rizer-cover-tokio`, `rizer-cprof-tokio`, `rizer-eprof-tokio`,
-`rizer-fprof-tokio`.
+Remaining: `erly-trace-tokio`, `erly-statistics-tokio`,
+`erly-cover-tokio`, `erly-cprof-tokio`, `erly-eprof-tokio`,
+`erly-fprof-tokio`.
 
 ### Wave 5 -- host tier 1 (blocking)
 
-Builds on `rizer-node-blocking`. Surfaces Node API extensions
+Builds on `erly-node-blocking`. Surfaces Node API extensions
 (handler registration, sys-message routing); the API surface
 stabilises here before the tokio node rewrite.
 
-- **`rizer-genserver-blocking`** -- gen_server callback model.
+- **`erly-genserver-blocking`** -- gen_server callback model.
   Trait `init` / `handle_call` / `handle_cast` / `handle_info`
   / `terminate`. Routes incoming gen_call envelopes; replies
   via `reply_gen_call`. Includes `spawn_genserver` helper.
-- **`rizer-supervisor-host-blocking`** -- local supervisor tree
-  on top of `rizer-node-blocking`. Restart strategies,
+- **`erly-supervisor-host-blocking`** -- local supervisor tree
+  on top of `erly-node-blocking`. Restart strategies,
   intensity, child types, shutdown timeouts.
 
-### Wave 6 -- `rizer-node-tokio`
+### Wave 6 -- `erly-node-tokio`
 
 Tokio implementation of the Mode-B / Mode-C Rust-side BEAM
-node. **This is a rewrite, not a port**: `rizer-node-blocking`
+node. **This is a rewrite, not a port**: `erly-node-blocking`
 uses `Rc<RefCell<NodeCore>>` (it's `!Send`); the tokio variant
 requires either `Arc<Mutex<NodeCore>>` or the actor pattern.
 Choice made against the API surface settled in Wave 5.
 
 ### Wave 7 -- host tier 1 (tokio)
 
-- **`rizer-genserver-tokio`** -- same callback model as the
-  blocking sibling against `rizer-node-tokio`.
-- **`rizer-supervisor-host-tokio`** -- same restart machinery
-  against `rizer-node-tokio`.
+- **`erly-genserver-tokio`** -- same callback model as the
+  blocking sibling against `erly-node-tokio`.
+- **`erly-supervisor-host-tokio`** -- same restart machinery
+  against `erly-node-tokio`.
 
 ### Wave 8 -- host tier 2 (both runtimes)
 
-- **`rizer-pg-host-{blocking,tokio}`** -- local pg scope
+- **`erly-pg-host-{blocking,tokio}`** -- local pg scope
   participant; implements OTP's modern `pg` protocol (CRDT-style
   broadcast; scope doc pins OTP version range, the protocol
   changed in OTP 23).
-- **`rizer-erpc-host-{blocking,tokio}`** -- incoming erpc spawn
+- **`erly-erpc-host-{blocking,tokio}`** -- incoming erpc spawn
   requests; alias-reply pattern, reply-mode flags.
-- **`rizer-code-host-{blocking,tokio}`** -- respond to peer-side
+- **`erly-code-host-{blocking,tokio}`** -- respond to peer-side
   `code:which_module_is_loaded`, `code:get_object_code`,
   `code:load_module` etc.
 
 ### Wave 9 -- host tier 3 (both runtimes)
 
-- **`rizer-global-host-{blocking,tokio}`** -- local participation
+- **`erly-global-host-{blocking,tokio}`** -- local participation
   in the `global` name registry (lock-set protocol; substantially
   heavier than pg).
-- **`rizer-io-host-{blocking,tokio}`** -- handle io_protocol
+- **`erly-io-host-{blocking,tokio}`** -- handle io_protocol
   messages targeting our group leader.
-- **`rizer-net-kernel-host-{blocking,tokio}`** -- respond to peer
+- **`erly-net-kernel-host-{blocking,tokio}`** -- respond to peer
   `net_kernel:nodename`, `get_state`, `get_net_ticktime`, `allowed`.
 
 ### Wave 10 -- opportunistic / deferred
 
 Items from above with deferred-with-trigger status:
-- `rizer-dist-pool-tokio` `Multiplexed` layout (trigger: workload
+- `erly-dist-pool-tokio` `Multiplexed` layout (trigger: workload
   demonstrating `TaskPerPeer` overhead dominance).
-- `rizer-dist-pool-tokio` `tokio-console` integration (behind a
+- `erly-dist-pool-tokio` `tokio-console` integration (behind a
   `console` feature; trigger: consumer debuggability need).
-- `rizer-dist-pool-tokio-local` single-threaded variant (trigger:
+- `erly-dist-pool-tokio-local` single-threaded variant (trigger:
   consumer needs `LocalSet` / per-core architecture).
 
 ### Sequencing constraints
@@ -866,12 +866,12 @@ Items from above with deferred-with-trigger status:
 - Wave 0 lands first (docs / direction).
 - Wave 1 (rename sweep) is mechanical; can be parallelised
   across agents.
-- Wave 2 requires `rizer-erldist`'s `AsyncAdapter` trait to land
+- Wave 2 requires `erly-erldist`'s `AsyncAdapter` trait to land
   (included in Wave 2).
 - Waves 3 and 4 run mostly in parallel after Wave 2.
-- Wave 5 requires Wave 1 settled (`rizer-node-blocking` renamed)
+- Wave 5 requires Wave 1 settled (`erly-node-blocking` renamed)
   and surfaces Node API extensions.
-- Wave 6 (`rizer-node-tokio` rewrite) requires Wave 5's API
+- Wave 6 (`erly-node-tokio` rewrite) requires Wave 5's API
   surface to be stable.
 - Wave 7 requires Wave 6.
 - Waves 8 and 9 require Waves 5-7.

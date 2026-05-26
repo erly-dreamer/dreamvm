@@ -5,7 +5,7 @@ Date: 2026-05-24
 
 ## Context
 
-The current `rizer-dist-pool` is single-threaded: one tick loop
+The current `erly-dist-pool` is single-threaded: one tick loop
 walks every peer sequentially, with each peer's `attempt_connect`,
 `poll_up_peer`, and `maybe_probe_silent_peer` running in the
 same thread. For N peers, one slow peer blocks every other
@@ -33,7 +33,7 @@ only on activity or explicit signal.
 
 ### The `Adapter` trait gains a `Waker` associated type
 
-`rizer-erldist::Adapter` (sans-io) gains:
+`erly-erldist::Adapter` (sans-io) gains:
 
 ```rust
 pub trait Adapter {
@@ -105,7 +105,7 @@ pub trait AdapterWaker {
 
 `Adapter` is consumed generically throughout the workspace
 (`-blocking` clients are `XClient<A: Adapter>`;
-`rizer-dist-pool-blocking::Pool<A: Adapter>`). No `dyn Adapter`
+`erly-dist-pool-blocking::Pool<A: Adapter>`). No `dyn Adapter`
 exists in production code today. The associated-type shape
 returns the concrete waker type directly (e.g. `PipeWaker`)
 without a per-waker heap allocation, which matters in the
@@ -126,7 +126,7 @@ types) can box manually:
 methods) so this works, at the cost of one allocation per
 waker.
 
-### Implementation in `rizer-erldist-blocking::DistConnection`
+### Implementation in `erly-erldist-blocking::DistConnection`
 
 The blocking adapter holds a wakeup descriptor alongside its TCP
 socket. On Linux, `eventfd(2)` is the fast path; for portability,
@@ -195,13 +195,13 @@ impl AdapterWaker for PipeWaker {
 }
 ```
 
-The same shape applies to `rizer-erldist-tls-blocking`: TLS
+The same shape applies to `erly-erldist-tls-blocking`: TLS
 adds rustls-on-blocking-TCP, the wakeup descriptor is
 independent of the TLS layer.
 
 ### Pool topology: thread-per-peer
 
-`rizer-dist-pool-blocking::Pool<A: Adapter + Send + 'static>`
+`erly-dist-pool-blocking::Pool<A: Adapter + Send + 'static>`
 owns:
 
 ```rust
@@ -346,7 +346,7 @@ where F: FnOnce(&mut A, &mut Rpc) -> R + Send + 'static,
 
 Note the closure takes both `&mut A` and `&mut Rpc`. This is
 deliberate: most `-blocking` clients want to drive a typed RPC
-round-trip using `rizer_rpc_blocking::drive(adapter, rpc, ...)`,
+round-trip using `erly_rpc_blocking::drive(adapter, rpc, ...)`,
 which requires both. The pool's `with_peer` exposes the seam
 naturally.
 
@@ -363,7 +363,7 @@ naturally.
 
 All three pool-level findings flip from "soft-declined,
 awaiting parallel-tick reshape" to "resolved by ADR 0030."
-Note: downstream consumers (e.g. `rizer-cluster-fanout`) that
+Note: downstream consumers (e.g. `erly-cluster-fanout`) that
 drive their own loops may have their own instances of similar
 patterns; this ADR closes the pool-tier findings specifically.
 
@@ -388,9 +388,9 @@ patterns; this ADR closes the pool-tier findings specifically.
 
 ### Initiator-only
 
-`rizer-dist-pool-blocking` is initiator-only: it manages
+`erly-dist-pool-blocking` is initiator-only: it manages
 outbound connections to peers. Inbound connections (the
-visible-real-node topology) are owned by `rizer-node-blocking`'s
+visible-real-node topology) are owned by `erly-node-blocking`'s
 listener. The two tiers do not overlap; a consumer building a
 cluster member uses the Node (which has its own per-peer
 connection management), not the Pool. The Pool serves the
@@ -404,7 +404,7 @@ The waker uses POSIX primitives (`socketpair(2)`, `eventfd(2)`,
 illumos. **Windows is out-of-domain** for the blocking
 adapter tier. Tokio's Windows support is intact at the
 async-pool tier; consumers needing Windows deployment use
-`rizer-dist-pool-tokio`. This is a principled non-goal: the
+`erly-dist-pool-tokio`. This is a principled non-goal: the
 target audience (BEAM ecosystem, server-class deployments) is
 overwhelmingly POSIX, and retrofitting Windows-IOCP into the
 blocking adapter is engineering work without a surfacing
@@ -444,19 +444,19 @@ answer.
 
 ## Consequences
 
-- `rizer-erldist::Adapter` trait gains `waker()` method. Every
+- `erly-erldist::Adapter` trait gains `waker()` method. Every
   adapter impl updates: blocking, TLS-blocking, mock harness.
   ~30-50 lines per impl.
 - `nix` joins the workspace as a blocking-adapter dep. Already
   a standard POSIX shim; no concern.
 - `crossbeam-channel` joins the workspace as a blocking-pool
   dep. Already widely used.
-- `rizer-dist-pool` is renamed to `rizer-dist-pool-blocking`
+- `erly-dist-pool` is renamed to `erly-dist-pool-blocking`
   and rebuilt around the new internals. The API is
   redesigned (no `tick`; `with_peer` instead of `get` /
   `get_or_connect`).
-- The `BlockingClient<A, E>` shape in `rizer-rpc-blocking`
-  (renamed from `LiveClient` in `rizer-rpc-live` per ADR
+- The `BlockingClient<A, E>` shape in `erly-rpc-blocking`
+  (renamed from `LiveClient` in `erly-rpc-live` per ADR
   0032) is updated so its `connect` + `run_rpc` methods are
   amenable to being called inside a worker thread's
   `with_peer` closure (which they already are, modulo Send
@@ -495,8 +495,8 @@ answer.
   blocking + tokio pair.
 - ADR 0029 (capability triplet) -- the `-blocking` clients use
   this pool.
-- `docs/crates/rizer-dist-pool.md` -- replaced by
-  `docs/crates/rizer-dist-pool-blocking.md` reflecting this
+- `docs/crates/erly-dist-pool.md` -- replaced by
+  `docs/crates/erly-dist-pool-blocking.md` reflecting this
   ADR.
 - `docs/design/06-concurrency-direction.md` -- master strategy.
 - The three pool-level audit findings (connector-blocks-tick,

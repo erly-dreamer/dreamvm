@@ -1,6 +1,6 @@
 # Simplicity
 
-The bar code in rizer has to clear, and the recurring tradeoffs
+The bar code in erly has to clear, and the recurring tradeoffs
 about structure and abstraction that decide what earns its
 place. This doc states the posture directly so questions about
 "should we extract this" or "is this clear enough" have an
@@ -14,7 +14,7 @@ readability buys.
 
 ## Clarity is a constraint
 
-Code in rizer has to read clearly to an engineer who has not
+Code in erly has to read clearly to an engineer who has not
 been in this codebase before. "It works" is the floor; "it can
 be understood without context" is the bar.
 
@@ -94,16 +94,16 @@ crate against the layer rule is not.
 
 ## Identity types live once
 
-`rizer-symbols` is the single home for atoms, module refs, term
+`erly-symbols` is the single home for atoms, module refs, term
 identities. ADR 0004. If a concrete crate's identity needs do
-not fit, the resolution is to update `rizer-symbols`, not to
+not fit, the resolution is to update `erly-symbols`, not to
 fork a parallel type. Forks of identity types are a recurring
 pre-existing-condition class in cross-crate codebases; the
 project actively rejects the shape.
 
 ## When you fix a pattern in one crate, sweep the workspace for siblings
 
-Bugs and design patterns propagate across rizer's sibling crates
+Bugs and design patterns propagate across erly's sibling crates
 via copy-paste templating. When a buildout copies the shape of an
 existing crate as a starting point -- which is encouraged for
 consistency -- it copies the working patterns AND the bugs. A fix
@@ -193,7 +193,7 @@ the consumer having asked for them -- the right shape is an
 internal queue that callers drain, **not** a wider
 `on_event` return signature.
 
-The canonical case is `rizer_rpc::Rpc::on_event`: when a peer
+The canonical case is `erly_rpc::Rpc::on_event`: when a peer
 sends `MONITOR_P` targeting our synthesised `self_pid`, the
 state machine must answer `MONITOR_P_EXIT` with reason
 `noproc` to mirror OTP's local runtime behaviour (otherwise
@@ -202,7 +202,7 @@ The naive shape would be to change `on_event` from
 `-> Option<PendingId>` to
 `-> (Option<PendingId>, Option<DistMessage>)` (or
 `Vec<DistMessage>`). That breaks every existing driver loop
-across `rizer-anchor`, `rizer-cluster`, `rizer-otp-harness`,
+across `erly-anchor`, `erly-cluster`, `erly-otp-harness`,
 and 17 `-live` wrappers -- 20+ call sites for one new
 auto-emit case.
 
@@ -268,7 +268,7 @@ Why this shape:
 
 This pattern generalises to any sans-io state machine that
 needs to emit unsolicited wire-side messages in response to
-peer signals. `rizer-erldist` does not have this surface
+peer signals. `erly-erldist` does not have this surface
 today (its `DistEvent` returns events and lets callers
 decide what to send); when a `DistEvent` shape arrives that
 demands an auto-emit -- the `mark_pending` -> `ok_simultaneous`

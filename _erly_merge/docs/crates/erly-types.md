@@ -1,0 +1,301 @@
+# erly-types
+
+- **Tier:** 2 (depends only on `erly-symbols`)
+- **Phase:** 10 (analysis tier; the keystone)
+- **Status:** ready (v0.1)
+- **Depends on:** `erly-symbols` (tier 1: `Atom`, `Mfa`, `ModuleRef`,
+  `TypeRef`).
+
+## What this crate is
+
+The BEAM type lattice: a set-theoretic type representation and its
+algebra. Types are sets of values; the operators are union (`|`),
+intersection (`&`), and negation (`~`); subtyping is set inclusion
+(`A <: B` iff `A & ~B` is empty). This is the Castagna / Duboc /
+Petrucciani lineage of set-theoretic types -- the same family Elixir's
+type system is built on -- encoded with binary decision diagrams (BDDs).
+
+It is the keystone of erly's analysis substrate (see
+`docs/design/04-analysis-substrate.md`): signature inference, dataflow,
+and any type-aware tool (an LSP hover, a spec suggester, a doc generator,
+a discrepancy analyzer) build on it. The algebra is borrowed from the
+sister project `diarizer` (per CLAUDE.md; diarizer is not an authority
+erly matches) but re-architected to be sans-io and salsa-free per
+ADR 0027.
+
+## Design (ADR 0027)
+
+A **self-contained BDD manager**:
+
+- `Type` is a `Copy` newtype over a `u32` arena index. Equality is index
+  comparison. No `'db` lifetime.
+- `TypeCtx` owns the unique-table (hash-cons `BddNode -> Type`) and the
+  computed-table (memoized apply results), both behind interior
+  mutability, and is borrowed `&TypeCtx` through the recursive algebra.
+  No global state; no thread-locals (the expand-limit guard and the
+  opaque-body table live on the ctx).
+- Identity from `erly-symbols` (ADR 0004): atoms are
+  `erly_symbols::Atom`; function / type identity uses `Mfa` / `TypeRef`
+  / `ModuleRef`. No identity types defined here.
+- Operations are free functions over the ctx; cross-call memoization is
+  the ctx's computed-table, not salsa.
+
+The BDD node is the classic three-form decision diagram: `True` (the
+universe, `any()`), `False` (the empty set, `none()`), and `Branch {
+atom, if_in, if_out }` deciding membership in a per-kind atom. Per-kind
+emptiness (the satisfiability check at each `True` leaf path) covers all
+the kinds below.
+
+## Scope
+
+### Type kinds
+
+- **Atoms:** literal atoms (`erly_symbols::Atom`) and `atom()`; distinct
+  literals are disjoint.
+- **Integers:** ranges, including unbounded ends; intersection via the
+  gcd-bitstring algorithm.
+- **Floats.**
+- **Bitstrings:** unit + base, gcd intersection.
+- **Tuples:** fixed-arity component products (distinct arities disjoint)
+  and the `tuple()` supremum.
+- **Lists:** the empty list, `cons(head, tail)`, and proper lists.
+- **Maps:** required and optional entries plus a rest pattern.
+- **Functions:** domain -> codomain arrows; emptiness via Frisch's tally
+  rule (contravariant domains).
+- **Pids / ports / references.**
+- **User types and opaques:** body resolution via the ctx's body table,
+  with the D-OPAQUE-VIEW rule (a module sees its own opaques
+  transparently; outside, they are nominal).
+
+### Public API (as shipped)
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq, Hash)] pub struct Type(u32);
+
+impl TypeCtx {
+    pub fn new() -> Self;
+    pub fn with_widening(widening: WideningParams) -> Self;
+    pub fn widening(&self) -> WideningParams;
+
+    // top / bottom
+    pub fn any(&self) -> Type;
+    pub fn none(&self) -> Type;
+
+    // atoms
+    pub fn atom_lit(&self, name: Atom) -> Type;
+    pub fn atom_any(&self) -> Type;
+    pub fn boolean(&self) -> Type;
+
+    // numbers (with the OTP number-tower conveniences)
+    pub fn int_range(&self, range: IntRange) -> Type;
+    pub fn integer(&self) -> Type;
+    pub fn non_neg_integer(&self) -> Type;
+    pub fn pos_integer(&self) -> Type;
+    pub fn float(&self) -> Type;
+    pub fn number(&self) -> Type;
+
+    // bitstrings (unit + base) and the binary/bitstring conveniences
+    pub fn bitstring(&self, unit: u32, base: u32) -> Type;
+    pub fn bitstring_any(&self) -> Type;
+    pub fn binary(&self) -> Type;
+    pub fn nonempty_binary(&self) -> Type;
+    pub fn nonempty_bitstring(&self) -> Type;
+
+    // tuples
+    pub fn tuple(&self, elements: Vec<Type>) -> Type;
+    pub fn tuple_any(&self) -> Type;
+
+    // lists
+    pub fn empty_list(&self) -> Type;     pub fn nil(&self) -> Type;
+    pub fn cons(&self, head: Type, tail: Type) -> Type;
+    pub fn proper_list(&self, element: Type) -> Type;
+    pub fn nonempty_list(&self, element: Type) -> Type;
+
+    // maps
+    pub fn map_with_shape(&self, shape: MapShape) -> Type;
+    pub fn map_any(&self) -> Type;
+
+    // functions
+    pub fn function(&self, domain: Vec<Type>, range: Type) -> Type;
+    pub fn function_any(&self) -> Type;
+
+    // pids / ports / references / type parameters
+    pub fn pid(&self) -> Type; pub fn port(&self) -> Type; pub fn reference(&self) -> Type;
+    pub fn param(&self, idx: u32) -> Type;
+
+    // user types and opaques + their body table
+    pub fn user_type(&self, r: TypeRef, args: Vec<Type>) -> Type;
+    pub fn opaque(&self, r: TypeRef, args: Vec<Type>) -> Type;
+    pub fn define_body(&self, r: &TypeRef, arity: usize, body: Type);
+    pub fn define_opaque_body(&self, r: &TypeRef, arity: usize, body: Type);
+
+    // ctx-level algebra conveniences (n-ary; delegate to `ops`)
+    pub fn union(&self, types: Vec<Type>) -> Type;
+    pub fn intersection(&self, types: Vec<Type>) -> Type;
+    pub fn negation(&self, ty: Type) -> Type;
+
+    // round-trip to the surface `TypeKind` view
+    pub fn kind(&self, t: Type) -> TypeKind;
+    pub fn from_kind(&self, kind: TypeKind) -> Type;
+}
+
+pub mod ops {
+    pub fn sup(ctx: &TypeCtx, a: Type, b: Type) -> Type;     // union
+    pub fn inf(ctx: &TypeCtx, a: Type, b: Type) -> Type;     // intersection
+    pub fn negate(ctx: &TypeCtx, t: Type) -> Type;
+    pub fn is_empty(ctx: &TypeCtx, t: Type) -> bool;
+    pub fn is_empty_in(ctx: &TypeCtx, t: Type, current_module: Option<&ModuleRef>) -> bool;
+    pub fn is_subtype(ctx: &TypeCtx, a: Type, b: Type) -> bool;            // any-module view
+    pub fn is_subtype_in(ctx: &TypeCtx, a: Type, b: Type, current_module: Option<&ModuleRef>) -> bool; // opaque view
+    // BEAM arithmetic number-tower promotion (int/float -> number)
+    pub fn arithmetic_promotion(ctx: &TypeCtx, lhs: Type, rhs: Type) -> Type;
+    pub fn unary_arithmetic_promotion(ctx: &TypeCtx, operand: Type) -> Type;
+}
+```
+
+The opaque view takes `Option<&ModuleRef>`: `Some(m)` sees module `m`'s
+own opaques transparently (D-OPAQUE-VIEW), `None` is the fully-nominal
+outside view. `pretty::render` (re-exported as `render`) reconstructs a
+human-readable type from a BDD in Erlang-canonical form; dialect-aware
+rendering is `erly-dialect`'s job, not this crate's.
+
+### Widening
+
+`WideningParams` (built directly or from a `WideningPreset`) is passed to
+`TypeCtx::with_widening`. Two classes of knob:
+
+- **Bounded-construction guards** the lattice enforces itself: the
+  expand-depth and expand-node-count limits (the `BddOpScope` guard on
+  the ctx) bound every BDD-constructing path (`sup` / `inf` / `negate`
+  and the `is_subtype` / `is_empty` queries that build `A & ~B`), and the
+  set-size / tuple-arity collapse fire during `union` / `intersection`
+  construction so a growing type widens rather than exploding.
+- **Solver convergence** (the fixpoint iteration limit) is the inference
+  crate's concern, not the lattice's; the lattice provides the bounded
+  algebra the solver iterates over.
+
+## Out of scope
+
+### Out of domain
+
+- **Stdlib signatures.** The OTP / Elixir / Gleam standard-library type
+  signatures live in `erly-types-stdlib` (layer 3), generated from real
+  OTP. This crate is the algebra; it defines no library function types.
+- **Type inference.** Deriving a function's signature from its body is
+  the inference crate's job (`docs/design/04-analysis-substrate.md`).
+  This crate provides the lattice the solver computes over.
+- **Spec parsing.** Lifting `-spec` / Elixir `@spec` / Gleam signatures
+  into lattice types belongs to the IR-lift layer, which calls these
+  constructors. The lattice does not parse source.
+- **Identity types.** `Atom` / `Mfa` / `TypeRef` live in `erly-symbols`
+  (ADR 0004).
+
+### Deferred (with engineering reason)
+
+- **`serde` on `Type` / `TypeCtx`.** A `Type` is an arena index,
+  meaningless without its ctx; serializing it is a snapshot-of-the-arena
+  problem, not a derive. No consumer needs it at v0.1 (the inference
+  crate holds the ctx in-process). Trigger: a persistent-cache consumer
+  that wants to serialize a resolved type independent of its arena (e.g.
+  a primed-signature cache) -- at which point a `PrimedType`-style
+  serializable projection is the right shape, per ADR 0014. Diarizer's
+  `PrimedType` is precedent.
+- **Finer map-shape subsumption in the emptiness walk.** When deciding
+  whether a positive map line is cancelled by a negative one, the lattice
+  only treats *identical* map shapes (same required / optional / rest) as
+  subsuming. This is a sound under-approximation -- it never reports a
+  non-empty line empty -- so correctness holds; it can just miss some
+  provably-empty lines whose shapes differ structurally. Trigger: a
+  consumer whose analysis materially loses precision on map negation (the
+  precise rule needs the ctx and in-flight assumptions, both already
+  threaded to the call site). Pre-1.0 the conservative rule is the right
+  shape; the precise rule earns its place on contact.
+- **Differential against Elixir `Module.Types.Descr`.** A strong
+  cross-implementation check, but `Descr` is not a stable public API and
+  wiring it is its own infra task. The lattice laws (property tests) are
+  the v0.1 correctness spine; this is a future hardening option.
+
+## Definition of done for v0.1
+
+- All type kinds above construct, and `sup` / `inf` / `negate` /
+  `is_empty` / `is_subtype` / `is_subtype_in` are implemented over them.
+- The BDD manager (arena unique-table + computed-table, interior
+  mutability, no salsa, no `'db`) is in place; `Type` is a `Copy` index.
+- The view / pretty surface renders a BDD back to a readable
+  (Erlang-canonical) type.
+- The lattice-law property tests pass (see Test strategy) and the ported
+  diarizer test corpus (algebra, substitution, merge, opaque-view,
+  widening) passes.
+- Scope doc matches the shipped API; layer registered at tier 2 in the
+  xtask layer map; `just preflight` green.
+
+## Why no differential oracle (ADR 0008 N/A)
+
+ADR 0008 mandates a differential oracle for crates touching an **OTP
+format or protocol**. A set-theoretic type lattice is neither: it is our
+own analysis construct, and OTP provides no reference type-algebra to
+differential against. The OTP-faithful obligation lands downstream, on
+`erly-types-stdlib` (signatures generated from real OTP) -- not on the
+algebra. Correctness here is against the **lattice laws**, property-
+tested (below). This is the same posture as any pure-algebra crate; it is
+not an oracle gap.
+
+## Trust model
+
+Pure in-process algebra over typed inputs constructed by the consumer. No
+untrusted bytes reach this crate (the format boundary upstream already
+rejected malformed input). The bounded expand limits are correctness
+guards against pathological BDD growth, not security limits (per the
+resilience stewardship doc). `panic!` only on invariant violations
+(e.g. a `Type` index out of the ctx's arena -- a construction bug);
+never on input shape.
+
+## Performance budget
+
+Workload: the inner loop of signature inference -- millions of `sup` /
+`inf` / `is_subtype` calls over a project's functions. This is a **hot
+path**; it is the reason for the salsa-free arena design (ADR 0027).
+Budget: index equality, Vec-backed arena, computed-table hits on
+repeated apply pairs, no per-op allocation storms. Criterion benchmarks
+for the BDD operations (union / intersection / emptiness) are **required
+for v0.1** here (not deferred per ADR 0015): this is the one crate whose
+performance is a stated product driver, so it ships measured. Port
+diarizer's `benches/bdd.rs` as the starting point.
+
+## Test strategy
+
+- **Lattice-law property tests** (the spine, in place of an OTP oracle):
+  `sup` / `inf` commutative, associative, idempotent; `A & any = A`;
+  `A | none = A`; double negation; De Morgan; `A <: B` iff
+  `is_empty(A & ~B)`; subtype reflexive and transitive; constructor
+  round-trips through the view surface. Port diarizer's
+  `lattice_proptest.rs` / `algebra.rs`.
+- **Per-kind unit tests:** integer-range gcd intersection, tuple
+  arity-disjointness, cons / proper-list structure, map required /
+  optional / rest, Frisch arrow emptiness, opaque D-OPAQUE-VIEW. Port
+  diarizer's `bdd_*.rs`, `opaque_view.rs`, `widening.rs`, `view.rs`,
+  `pretty.rs`.
+- **Benchmarks:** `benches/bdd.rs` (see Performance budget).
+- **Fuzz:** N/A -- no parser; constructors take typed inputs.
+
+## Runtime stance
+
+Sans-io, no async, no salsa, no logging (foundation crates return data;
+ADR 0002 / 0003). Single-ctx, single-thread-friendly (interior
+mutability is not `Sync`; a `Send + Sync` ctx is a future concern only if
+a parallel solver demands it, and is the solver's design problem).
+
+## Open questions
+
+- **`TypeCtx` interior-mutability cell choice.** `RefCell` (single
+  thread) vs a sharded/locked table (parallel solver). v0.1 ships
+  single-threaded (`RefCell`); the parallel-fanout solver, if it
+  materialises, decides whether the ctx needs a `Sync` variant. Settle
+  when the inference crate's parallelism story is real.
+- **Ctx-id safety on `Type`.** Whether to tag `Type` with a ctx id for
+  debug-time misuse detection, or document the invariant and skip the
+  cost. Leaning debug-assert only. Decide during implementation.
+- **`WideningParams` ownership split.** Exactly which knobs are
+  ctx-construction params (lattice-level expand limits) vs inference-crate
+  config (convergence). The split is named above; finalize when the
+  inference crate is built.

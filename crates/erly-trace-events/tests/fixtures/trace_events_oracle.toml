@@ -1,0 +1,51 @@
+# trace_events_oracle.toml -- committed differential oracle for erly-trace-events
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-trace-events-oracle
+#
+# OTP release: 28
+# Probe:       crates/xtask/oracles/trace-events/probe.erl
+# Fixtures:    crates/erly-trace-events/tests/fixtures/
+#
+# Schema:
+#   [[entry]]
+#   fixture           -- fixture filename
+#   frame_count       -- total frames in the file
+#   drop_frame_count  -- number of Op==1 or in-band drop frames
+#   event_tags        -- sorted list of distinct trace tag names seen
+#   has_timestamps    -- true if any event carried a timestamp
+
+[[entry]]
+fixture = "basic-procs.trc"
+frame_count = 11
+drop_frame_count = 0
+event_tags = ["exit", "getting_linked", "getting_unlinked", "link", "register", "spawn", "spawned", "unregister"]
+has_timestamps = false
+
+[[entry]]
+fixture = "call-return.trc"
+frame_count = 6
+drop_frame_count = 0
+event_tags = ["call", "exception_from", "return_from", "return_to"]
+has_timestamps = false
+
+[[entry]]
+fixture = "gc-events.trc"
+frame_count = 60
+drop_frame_count = 0
+event_tags = ["gc_major_end", "gc_major_start", "gc_minor_end", "gc_minor_start"]
+has_timestamps = false
+
+[[entry]]
+fixture = "send-recv.trc"
+frame_count = 17
+drop_frame_count = 0
+event_tags = ["receive", "send"]
+has_timestamps = true
+
+[[entry]]
+fixture = "port-link.trc"
+frame_count = 7
+drop_frame_count = 0
+event_tags = ["closed", "getting_linked", "getting_unlinked", "link", "open", "unlink"]
+has_timestamps = false

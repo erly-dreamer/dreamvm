@@ -1,0 +1,67 @@
+# epmd_oracle.toml -- committed differential oracle for erly-epmd
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-epmd-oracle
+#
+# OTP release: 28
+# Probe:       crates/xtask/oracles/epmd/probe.erl
+# Inputs:      crates/xtask/oracles/epmd/inputs.toml
+#
+# Schema:
+#   [[entry]]
+#   description -- human-readable scenario label
+#   req_hex     -- hex-encoded bytes of the complete request frame
+#                  (2-byte length prefix + tag + body, as written to wire)
+#   resp_hex    -- hex-encoded bytes of the daemon's response
+#
+# Reproducibility caveat: the `creation` field in ALIVE2_X_RESP
+# responses (register_*) is nondeterministic per fresh daemon, so
+# the trailing 4 bytes of those resp_hex values drift across regens.
+# The Rust oracle test asserts structural fields (accepted, raw_result)
+# rather than byte-equality on resp_hex for register entries; all
+# other entries are byte-stable.
+
+[[entry]]
+description = "register_normal_foo"
+req_hex = "00107815B34D00000600060003666F6F0000"
+resp_hex = "760069FDFE7B"
+
+[[entry]]
+description = "register_hidden_secret"
+req_hex = "001378177048000006000600067365637265740000"
+resp_hex = "760069FDFE7B"
+
+[[entry]]
+description = "port_lookup_found_alpha"
+req_hex = "00067A616C706861"
+resp_hex = "770015B44D00000600060005616C7068610000"
+
+[[entry]]
+description = "port_lookup_absent_ghost"
+req_hex = "00067A67686F7374"
+resp_hex = "7701"
+
+[[entry]]
+description = "names_empty_cluster"
+req_hex = "00016E"
+resp_hex = "00003821"
+
+[[entry]]
+description = "names_three_node_cluster"
+req_hex = "00016E"
+resp_hex = "000038216E616D652067616D6D6120617420706F727420353535380A6E616D65206265746120617420706F727420353535370A6E616D6520616C70686120617420706F727420353535360A"
+
+[[entry]]
+description = "port_lookup_long_name"
+req_hex = "007A7A746869736973616E6F646577697468616E616D656E656172746865323535627974656361706C6F6E676E616D65666F7265786572636973696E677468656C656E6774686669656C646163636F756E74696E67696E636C7564696E67736F6D656D6F726564617461746F66696C6C69747570616269746D6F7265"
+resp_hex = "770015B74D00000600060079746869736973616E6F646577697468616E616D656E656172746865323535627974656361706C6F6E676E616D65666F7265786572636973696E677468656C656E6774686669656C646163636F756E74696E67696E636C7564696E67736F6D656D6F726564617461746F66696C6C69747570616269746D6F72650000"
+
+[[entry]]
+description = "kill_ok_empty_cluster"
+req_hex = "00016B"
+resp_hex = "4F4B"
+
+[[entry]]
+description = "kill_no_with_node"
+req_hex = "00016B"
+resp_hex = "4E4F"

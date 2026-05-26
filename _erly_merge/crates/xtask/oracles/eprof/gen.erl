@@ -294,7 +294,7 @@ ensure_unicode_worker(UMod) ->
 mfa_to_string({M, F, A}) ->
     %% Use ~tw for both module and function so that Unicode codepoints are
     %% emitted as raw characters (single-quoted when needed), matching
-    %% what rizer's push_atom_name produces. This ensures the oracle MFA
+    %% what erly's push_atom_name produces. This ensures the oracle MFA
     %% strings round-trip through the Rust parser's mfa.to_string() without
     %% the \x{HEX}-vs-raw-Unicode mismatch that ~w would introduce for
     %% module atoms with codepoints > 255.

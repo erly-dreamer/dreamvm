@@ -1,0 +1,26 @@
+[package]
+name = "erly-rpc-blocking"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Synchronously drive a sans-io erly-rpc Rpc to completion over a blocking erly-erldist Adapter (std-only, no async)."
+
+# Layer 5: blocking driver over erly-rpc (layer 4) and erly-erldist (layer 4).
+# Same-layer DAG with the -live client crates (also layer 5) per ADR 0009; this
+# crate depends only on layer-4 crates, so there is no cycle. Sans-io rule: std
+# only, no tokio / async-std. The blocking lives in the consumer's Adapter; this
+# crate only orchestrates the sans-io Rpc poll/drain/send loop.
+# See docs/crates/erly-rpc-blocking.md for scope and open questions.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+erly-rpc = { path = "../erly-rpc" }
+erly-erldist = { path = "../erly-erldist" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
+erly-symbols = { path = "../erly-symbols" }

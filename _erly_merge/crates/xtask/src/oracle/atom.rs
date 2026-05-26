@@ -1,4 +1,4 @@
-//! Atom oracle (rizer-symbols::Atom vs OTP binary_to_atom/2)
+//! Atom oracle (erly-symbols::Atom vs OTP binary_to_atom/2)
 
 use std::process::Command;
 
@@ -10,7 +10,7 @@ use super::shared::{
 
 const ATOM_PROBE_REL: &str = "oracles/atom/probe.erl";
 const ATOM_INPUTS_REL: &str = "oracles/atom/inputs.toml";
-const ATOM_ORACLE_REL: &str = "../rizer-symbols/tests/fixtures/atom_oracle.toml";
+const ATOM_ORACLE_REL: &str = "../erly-symbols/tests/fixtures/atom_oracle.toml";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,7 +109,7 @@ pub fn gen_atom_oracle() -> Result<(), String> {
     entries.sort_by(|a, b| a.description.cmp(&b.description));
 
     let header = format!(
-        "# atom_oracle.toml -- committed differential oracle for rizer_symbols::Atom\n\
+        "# atom_oracle.toml -- committed differential oracle for erly_symbols::Atom\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-atom-oracle\n\

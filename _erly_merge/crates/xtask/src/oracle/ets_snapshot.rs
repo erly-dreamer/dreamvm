@@ -1,4 +1,4 @@
-//! ETS snapshot fixtures + oracle (rizer-ets-snapshot differential oracle)
+//! ETS snapshot fixtures + oracle (erly-ets-snapshot differential oracle)
 
 use std::fs;
 use std::process::Command;
@@ -20,9 +20,9 @@ use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtas
 //   gen-ets-snapshot-oracle   -- runs oracles/ets-snapshot/probe.erl over
 //                                each fixture and writes ets_oracle.toml.
 
-const ETS_SNAPSHOT_FIXTURE_DIR_REL: &str = "crates/rizer-ets-snapshot/tests/fixtures";
+const ETS_SNAPSHOT_FIXTURE_DIR_REL: &str = "crates/erly-ets-snapshot/tests/fixtures";
 const ETS_SNAPSHOT_PROBE_REL: &str = "oracles/ets-snapshot/probe.erl";
-const ETS_SNAPSHOT_ORACLE_REL: &str = "../rizer-ets-snapshot/tests/fixtures/ets_oracle.toml";
+const ETS_SNAPSHOT_ORACLE_REL: &str = "../erly-ets-snapshot/tests/fixtures/ets_oracle.toml";
 
 /// Fixture scenario directory names. Each maps to a `<name>/snapshot.ets` file.
 const ETS_SNAPSHOT_FIXTURE_NAMES: &[&str] = &[
@@ -143,7 +143,7 @@ struct EtsSnapshotOracleEntry {
     trailer_md5_hex: Option<String>,
 }
 
-/// Regenerate the rizer-ets-snapshot differential oracle.
+/// Regenerate the erly-ets-snapshot differential oracle.
 pub fn gen_ets_snapshot_oracle() -> Result<(), String> {
     let xtask_dir = xtask_dir();
     let workspace_root = xtask_dir
@@ -199,7 +199,7 @@ pub fn gen_ets_snapshot_oracle() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
 
     let header = format!(
-        "# ets_oracle.toml -- committed differential oracle for rizer-ets-snapshot\n\
+        "# ets_oracle.toml -- committed differential oracle for erly-ets-snapshot\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-ets-snapshot-fixtures\n\
@@ -207,7 +207,7 @@ pub fn gen_ets_snapshot_oracle() -> Result<(), String> {
          #\n\
          # OTP release: {release}\n\
          # Probe:       crates/xtask/oracles/ets-snapshot/probe.erl\n\
-         # Fixtures:    crates/rizer-ets-snapshot/tests/fixtures/\n\
+         # Fixtures:    crates/erly-ets-snapshot/tests/fixtures/\n\
          #\n\
          # Schema:\n\
          #   [[entry]]\n\

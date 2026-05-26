@@ -1,10 +1,10 @@
-# rizer documentation
+# erly documentation
 
 Navigation guide for the design, stewardship, and decision docs.
 
 ## Where to start
 
-- Making progress on rizer right now: `process/loop.md` ->
+- Making progress on erly right now: `process/loop.md` ->
   `process/plan.md`. Hot path; read every session.
 - New to the project: `stewardship/README.md` ->
   `design/00-overview.md` -> `design/02-roadmap.md`.

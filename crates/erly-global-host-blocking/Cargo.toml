@@ -1,0 +1,23 @@
+[package]
+name = "erly-global-host-blocking"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Local global name registry hosted by erly-node-blocking. Provides register_name/unregister_name/whereis_name/send with local-node state. Cluster-wide lock-set protocol deferred."
+
+# Layer 8: depends on erly-node-blocking (layer 7). Provides GlobalHost with
+# local register_name/unregister_name/whereis_name/send surface per OTP global
+# semantics. The cluster-wide lock-set protocol (new_nodes, lock_set,
+# async_del_name, collision resolution) is deferred with engineering reasons;
+# see docs/crates/erly-global-host-blocking.md Out-of-scope section.
+# Surface declared in `docs/crates/erly-global-host-blocking.md`.
+
+[dependencies]
+erly-node-blocking = { path = "../erly-node-blocking" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+thiserror.workspace = true
+
+[dev-dependencies]
+erly-epmd-blocking = { path = "../erly-epmd-blocking" }

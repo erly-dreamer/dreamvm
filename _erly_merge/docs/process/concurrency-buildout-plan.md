@@ -37,8 +37,8 @@ xtask checks).
 ## Phase 1 -- naming sweep (no code changes)
 
 Rename `-live` crates to `-blocking`. Every `-live` crate has
-a sans-io codec sibling (verify via `ls crates/rizer-X` for
-each `rizer-X-live` at sweep start). The sweep is pure rename
+a sans-io codec sibling (verify via `ls crates/erly-X` for
+each `erly-X-live` at sweep start). The sweep is pure rename
 -- no code logic changes; just package names, import paths,
 and scope-doc filenames.
 
@@ -47,17 +47,17 @@ and scope-doc filenames.
 Before the parallel fan-out, do **one pilot rename** to refine
 the template against the most-varied transition.
 
-**Pilot: `rizer-cluster-live`.** Reasons:
+**Pilot: `erly-cluster-live`.** Reasons:
 - It rolls its own client struct (`ClusterLive`) instead of
   wrapping the shared `BlockingClient<A, E>`. Most other
   `-live` crates DO use `BlockingClient`, so renaming
   cluster-live first exercises the path that doesn't
   inherit the rename-of-shared-base mechanically.
-- Its codec sibling (`rizer-cluster`) is the introspection
+- Its codec sibling (`erly-cluster`) is the introspection
   toolkit at layer 6, not a phase-9.5 codec at layer 4 --
   another atypical position worth exercising first.
 - It has several downstream consumers
-  (`rizer-cover-blocking`, `rizer-cluster-fanout`), so the
+  (`erly-cover-blocking`, `erly-cluster-fanout`), so the
   cross-crate update pattern surfaces immediately rather
   than at the tail of the sweep.
 
@@ -72,38 +72,38 @@ sweep start: `ls crates/ | grep -- '-live$'`. Same
 operation also renames the two unsuffixed crates that gain
 the `-blocking` suffix:
 
-- `rizer-dist-pool` -> `rizer-dist-pool-blocking`
-- `rizer-node` -> `rizer-node-blocking`
+- `erly-dist-pool` -> `erly-dist-pool-blocking`
+- `erly-node` -> `erly-node-blocking`
 
 Remaining `-live` crates after Wave 1 pilot + fan-out: (none from the
-original list; `rizer-rpc-live` was absorbed into `rizer-rpc-blocking`
+original list; `erly-rpc-live` was absorbed into `erly-rpc-blocking`
 per ADR 0032 in a separate commit.) (Verify exhaustively at apply time --
 new `-live` crates may have been added since this doc.)
 
 ### Rename steps per crate
 
-a. `git mv crates/rizer-X-live crates/rizer-X-blocking` (or
-   `rizer-X` -> `rizer-X-blocking`).
-b. Update `crates/rizer-X-blocking/Cargo.toml` `name` field.
+a. `git mv crates/erly-X-live crates/erly-X-blocking` (or
+   `erly-X` -> `erly-X-blocking`).
+b. Update `crates/erly-X-blocking/Cargo.toml` `name` field.
 c. Update workspace `Cargo.toml` member list.
-d. Across the workspace, replace `rizer-X-live` references in
-   `Cargo.toml`s with `rizer-X-blocking`.
-e. Across the workspace, replace `rizer_X_live::` with
-   `rizer_X_blocking::` in source.
-f. Rename `docs/crates/rizer-X-live.md` to `docs/crates/rizer-X-
+d. Across the workspace, replace `erly-X-live` references in
+   `Cargo.toml`s with `erly-X-blocking`.
+e. Across the workspace, replace `erly_X_live::` with
+   `erly_X_blocking::` in source.
+f. Rename `docs/crates/erly-X-live.md` to `docs/crates/erly-X-
    blocking.md`. Update the doc's "Crate" header.
 g. Update any cross-references to the old crate name in other
    scope docs.
 h. Run `just gate` (must pass).
 i. Run `just preflight` (must pass).
-j. Commit: `rename(rizer-X-live -> rizer-X-blocking): per ADR 0032`.
+j. Commit: `rename(erly-X-live -> erly-X-blocking): per ADR 0032`.
 
 ### Specific sequencing details
 
-**`rizer-rpc-live` was an absorption, not a rename (done)**. The
-existing `rizer-rpc-blocking` now holds `BlockingClient<A, E>` and
+**`erly-rpc-live` was an absorption, not a rename (done)**. The
+existing `erly-rpc-blocking` now holds `BlockingClient<A, E>` and
 `BlockingError` (renamed from `LiveClient<A, E>` / `LiveError`).
-`crates/rizer-rpc-live` has been deleted. See ADR 0032 caveat.
+`crates/erly-rpc-live` has been deleted. See ADR 0032 caveat.
 
 **`Cargo.toml` `-tokio` stubs in Wave 1**: do NOT create
 placeholder `Cargo.toml` entries for the future `-tokio`
@@ -113,15 +113,15 @@ stub.
 
 **`crates/xtask/src/main.rs::layer_map` updates during
 rename**: required for the renamed crate. Each rename PR
-updates the layer map entry from `rizer-X-live` to
-`rizer-X-blocking` at the same layer. No new layer-map entries
+updates the layer map entry from `erly-X-live` to
+`erly-X-blocking` at the same layer. No new layer-map entries
 in Wave 1.
 
 **`-blocking` siblings AND the renamed `dist-pool` /
 `node` crates AND scope-doc renames**: do `git mv` first,
 then content rewrite, as ONE commit per crate. The
-pre-drafted content for `rizer-dist-pool-blocking.md` and
-`rizer-dist-pool-tokio.md` in `scope-docs/` is REPLACEMENT
+pre-drafted content for `erly-dist-pool-blocking.md` and
+`erly-dist-pool-tokio.md` in `scope-docs/` is REPLACEMENT
 content for the renamed file -- do not create both a
 renamed file and a new-content file in parallel; the apply
 sequence is `git mv && replace-content && git add` as one
@@ -132,38 +132,38 @@ multiple agents, one per crate (or small groups), with PM
 coordinating.
 
 **Subagent brief notes**:
-- Pre-stage check: `git ls-files crates/rizer-X-live` should
+- Pre-stage check: `git ls-files crates/erly-X-live` should
   list all source files. Compare to the post-rename file list.
-- Verify imports: `rg 'rizer_X_live' crates/` should be empty
+- Verify imports: `rg 'erly_X_live' crates/` should be empty
   after the rename.
-- Verify Cargo.toml refs: `rg 'rizer-X-live' --type toml`
+- Verify Cargo.toml refs: `rg 'erly-X-live' --type toml`
   should be empty.
 
 ## Phase 2 -- async adapter tier
 
 Once Phase 1 settles, build out the async adapter tier:
 
-a. `rizer-erldist`: add `AsyncAdapter` trait via
+a. `erly-erldist`: add `AsyncAdapter` trait via
    `trait-variant` (sans-io; the trait machinery does not pull
    in tokio). Add `Adapter::waker()` per ADR 0030 (blocking-
    tier change). Update existing impls.
-b. `rizer-erldist-blocking`: implement `Adapter::waker()` via
+b. `erly-erldist-blocking`: implement `Adapter::waker()` via
    `nix`. Add tests for the waker behaviour (call wake, verify
    poll returns promptly).
-c. `rizer-epmd-tokio` (new crate): async EPMD client. Scope
-   doc pre-drafted in `scope-docs/rizer-epmd-tokio.md`.
-d. `rizer-erldist-tokio` (new crate): tokio TCP + async
+c. `erly-epmd-tokio` (new crate): async EPMD client. Scope
+   doc pre-drafted in `scope-docs/erly-epmd-tokio.md`.
+d. `erly-erldist-tokio` (new crate): tokio TCP + async
    handshake + framing + decode. Implements `AsyncAdapter`.
-   Uses `rizer-epmd-tokio` for EPMD lookup. Scope doc
-   pre-drafted in `scope-docs/rizer-erldist-tokio.md`.
-e. `rizer-erldist-tls-tokio` (new crate): rustls-over-tokio.
-   Mirrors `rizer-erldist-tls-blocking`'s shape. Scope doc
-   pre-drafted in `scope-docs/rizer-erldist-tls-tokio.md`.
-f. `rizer-rpc-tokio` (new crate): `AsyncRpcDriver<A>` with
+   Uses `erly-epmd-tokio` for EPMD lookup. Scope doc
+   pre-drafted in `scope-docs/erly-erldist-tokio.md`.
+e. `erly-erldist-tls-tokio` (new crate): rustls-over-tokio.
+   Mirrors `erly-erldist-tls-blocking`'s shape. Scope doc
+   pre-drafted in `scope-docs/erly-erldist-tls-tokio.md`.
+f. `erly-rpc-tokio` (new crate): `AsyncRpcDriver<A>` with
    `step()`-based driver primitives plus `AsyncClient<A, E>`
    standalone wrapper. Scope doc pre-drafted in
-   `scope-docs/rizer-rpc-tokio.md`.
-g. Add `MockAsyncAdapter` to `rizer-otp-harness` behind a
+   `scope-docs/erly-rpc-tokio.md`.
+g. Add `MockAsyncAdapter` to `erly-otp-harness` behind a
    `mock-tokio` feature for unit tests.
 
 Each is committed independently. `just preflight` after each.
@@ -209,10 +209,10 @@ no new layer-map entries beyond rename-in-place.
 
 ## Phase 3 -- async pool tier
 
-a. `rizer-dist-pool-blocking`: re-architect per ADR 0030.
+a. `erly-dist-pool-blocking`: re-architect per ADR 0030.
    Remove `tick`; add `with_peer`/`fan_out`/`poll_events`.
    Thread-per-peer with adapter waker.
-b. `rizer-dist-pool-tokio` (new crate): task-per-peer pool with
+b. `erly-dist-pool-tokio` (new crate): task-per-peer pool with
    `PoolLayout::TaskPerPeer` default. `Multiplexed` deferred.
 c. Add lifecycle tests (panic isolation, shutdown ordering,
    reconnect).
@@ -226,38 +226,38 @@ crate (~200-400 LOC). Parallelisable.
 
 Priority order (capabilities the orchestration-controller use
 case most needs first):
-1. `rizer-supervisor-tokio`
-2. `rizer-pg-tokio`
-3. `rizer-global-tokio`
-4. `rizer-net-kernel-tokio`
-5. `rizer-app-runtime-tokio`
-6. `rizer-cluster-tokio`
-7. `rizer-code-tokio`
-8. `rizer-process-info-tokio`
-9. `rizer-system-info-tokio`
+1. `erly-supervisor-tokio`
+2. `erly-pg-tokio`
+3. `erly-global-tokio`
+4. `erly-net-kernel-tokio`
+5. `erly-app-runtime-tokio`
+6. `erly-cluster-tokio`
+7. `erly-code-tokio`
+8. `erly-process-info-tokio`
+9. `erly-system-info-tokio`
 10. Remaining (msacc, trace, statistics, persistent-term,
     cover, cprof, eprof, fprof) as needed.
 
 ## Phase 5 -- host tier 1 (blocking)
 
-`rizer-node-blocking` already exists. Add the host crates on
-top of it before doing the `rizer-node-tokio` rewrite, so the
+`erly-node-blocking` already exists. Add the host crates on
+top of it before doing the `erly-node-tokio` rewrite, so the
 API surface stabilises on one runtime before being locked into
 two.
 
 Crates to add:
-- `rizer-genserver-blocking`
-- `rizer-supervisor-host-blocking`
+- `erly-genserver-blocking`
+- `erly-supervisor-host-blocking`
 
-Required `rizer-node-blocking` API extensions surface during
+Required `erly-node-blocking` API extensions surface during
 this phase (handler registration, sys-message routing, etc.);
-land them in `rizer-node-blocking` as the host crates surface
+land them in `erly-node-blocking` as the host crates surface
 the need.
 
-## Phase 6 -- `rizer-node-tokio`
+## Phase 6 -- `erly-node-tokio`
 
 The async node. Substantial work -- NOT a mechanical translation
-of `rizer-node-blocking`. The blocking node holds state in
+of `erly-node-blocking`. The blocking node holds state in
 `Rc<RefCell<NodeCore>>` (it's `!Send`); the tokio variant
 requires either `Arc<Mutex<NodeCore>>` or the actor pattern.
 The choice surfaces during the buildout against the API the
@@ -270,13 +270,13 @@ Subphases:
 4. Async mailbox primitive (tokio MPSC).
 5. Async drive loop (task-per-peer).
 6. `SendableReply` equivalent of `NodeReplyHandle`.
-7. Public API mirror of `rizer-node-blocking` per the API
+7. Public API mirror of `erly-node-blocking` per the API
    surface settled in Phase 5.
 8. Tests including differential against the blocking node.
 
 ## Phase 7 -- host tier 1 (tokio)
 
-Build `rizer-genserver-tokio` and `rizer-supervisor-host-tokio`
+Build `erly-genserver-tokio` and `erly-supervisor-host-tokio`
 against the async node from Phase 6.
 
 ## Phase 8 -- host tier 2
@@ -284,15 +284,15 @@ against the async node from Phase 6.
 Blocking and tokio variants together (the API surface is now
 stable across both Nodes):
 
-- `rizer-pg-host-{blocking,tokio}`
-- `rizer-erpc-host-{blocking,tokio}`
-- `rizer-code-host-{blocking,tokio}`
+- `erly-pg-host-{blocking,tokio}`
+- `erly-erpc-host-{blocking,tokio}`
+- `erly-code-host-{blocking,tokio}`
 
 ## Phase 9 -- host tier 3
 
-- `rizer-global-host-{blocking,tokio}`
-- `rizer-io-host-{blocking,tokio}`
-- `rizer-net-kernel-host-{blocking,tokio}`
+- `erly-global-host-{blocking,tokio}`
+- `erly-io-host-{blocking,tokio}`
+- `erly-net-kernel-host-{blocking,tokio}`
 
 ## Phase 10 -- opportunistic improvements
 
@@ -313,7 +313,7 @@ Per the memory feedback discipline:
   touching workspace-public surfaces.
 - Verify subagent commit-message claims at review time
   (especially "all tests passing"; grep the diff yourself).
-- After each crate rename: `git ls-files crates/rizer-X-blocking`
+- After each crate rename: `git ls-files crates/erly-X-blocking`
   should match the file list from the pre-rename crate, minus
   any stale references.
 
@@ -322,14 +322,14 @@ Per the memory feedback discipline:
 The sweep is complete when:
 
 1. Every `-live` crate is renamed to `-blocking` per ADR 0032.
-2. `rizer-dist-pool` is renamed and re-architected per ADR 0030.
-3. `rizer-node` is renamed per ADR 0032 (the tokio rewrite
+2. `erly-dist-pool` is renamed and re-architected per ADR 0030.
+3. `erly-node` is renamed per ADR 0032 (the tokio rewrite
    happens in Phase 6).
-4. `rizer-erldist-tokio`, `rizer-erldist-tls-tokio`,
-   `rizer-rpc-tokio`, `rizer-epmd-tokio`,
-   `rizer-dist-pool-tokio` exist and are `ready (v0.1)`.
+4. `erly-erldist-tokio`, `erly-erldist-tls-tokio`,
+   `erly-rpc-tokio`, `erly-epmd-tokio`,
+   `erly-dist-pool-tokio` exist and are `ready (v0.1)`.
 5. Every capability has a `-tokio` client.
-6. `rizer-node-tokio` exists and is `ready (v0.1)`.
+6. `erly-node-tokio` exists and is `ready (v0.1)`.
 7. Host tier 1 crates exist in both blocking and tokio
    variants.
 8. The roadmap reflects current status; deferred host tiers

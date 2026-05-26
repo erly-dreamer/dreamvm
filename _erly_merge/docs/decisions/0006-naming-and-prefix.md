@@ -16,38 +16,38 @@ crates.io: it implies coverage broader than what this workspace
 provides, and would conflict with any future BEAM-ecosystem crate
 that picks the same name.
 
-`rizer-*` is the disambiguator: it brands the crates as
+`erly-*` is the disambiguator: it brands the crates as
 belonging to this workspace's design, leaves room for parallel
 ecosystems to coexist, and matches the workspace name.
 
 ## Decision
 
-All crates in the workspace use the `rizer-` prefix:
+All crates in the workspace use the `erly-` prefix:
 
-- `rizer-symbols`, `rizer-etf`, `rizer-beam-format`,
-  `rizer-source`, `rizer-project`.
-- `rizer-epmd`, `rizer-erldist`, `rizer-rpc`.
-- `rizer-types`, `rizer-childspec`, etc.
-- `rizer-rollout`, etc. for applications.
-- Salsa adapters use `rizer-<base>-salsa`.
-- Runtime adapters use `rizer-<base>-<runtime>` (e.g.
-  `rizer-erldist-blocking`).
+- `erly-symbols`, `erly-etf`, `erly-beam-format`,
+  `erly-source`, `erly-project`.
+- `erly-epmd`, `erly-erldist`, `erly-rpc`.
+- `erly-types`, `erly-childspec`, etc.
+- `erly-rollout`, etc. for applications.
+- Salsa adapters use `erly-<base>-salsa`.
+- Runtime adapters use `erly-<base>-<runtime>` (e.g.
+  `erly-erldist-blocking`).
 
 Module paths inside a crate do not repeat the prefix. The crate
-`rizer-etf` exposes `rizer_etf::Term`, not `rizer_etf::etf::Term`.
+`erly-etf` exposes `erly_etf::Term`, not `erly_etf::etf::Term`.
 
 The `xtask` crate is exempt from the prefix because it is
 build-time tooling, not part of the public toolbox.
 
 ## Consequences
 
-- Crate names are slightly verbose. `rizer-beam-format` is
+- Crate names are slightly verbose. `erly-beam-format` is
   longer than `beam-format`. Acceptable; the prefix is the
   identity.
 - crates.io publication later (if it happens) lands cleanly
-  under the `rizer-` namespace.
-- `grep rizer-` across a downstream codebase identifies all
-  rizer dependencies in one shot.
+  under the `erly-` namespace.
+- `grep erly-` across a downstream codebase identifies all
+  erly dependencies in one shot.
 - We give up the chance to use bare names like `etf` on
   crates.io. Acceptable; bare names risk collision and convey
   no ownership.

@@ -1,0 +1,22 @@
+[package]
+name = "erly-genserver-blocking"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "gen_server callback model for blocking Rust-side BEAM processes hosted by erly-node-blocking."
+
+# Layer 8: depends on erly-node-blocking (layer 7). Provides the GenServer trait
+# and spawn_genserver helper that drive a mailbox loop against the host-crate
+# API extensions added in Wave 5 (MailboxEvent::GenCall, MailboxEvent::SysCall,
+# Node::spawn_local_named).
+# Surface declared in `docs/crates/erly-genserver-blocking.md`.
+
+[dependencies]
+erly-node-blocking = { path = "../erly-node-blocking" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+thiserror.workspace = true
+
+[dev-dependencies]
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }

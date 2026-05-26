@@ -1,0 +1,668 @@
+//! Reply-shape unwrapping tests.
+//!
+//! Exercises all reply paths without going through the network. Uses a
+//! `MockAdapter` that injects canned reply terms so the `Rpc` state
+//! machine can match them.
+//!
+//! Per the scope doc DoD:
+//! - `start` returns `{ok, Pid}` -> `Ok(())`.
+//! - `start` returns `{error, {already_started, _}}` -> `Ok(())`.
+//! - `start` returns unexpected shape -> `UnexpectedReply`.
+//! - `log` returns `ok` -> `Ok(())`.
+//! - `log` returns unexpected shape -> `UnexpectedReply`.
+//! - `start_profiling` returns `profiling` -> `Ok(())`.
+//! - `start_profiling` returns non-`profiling` -> `UnexpectedReply`.
+//! - `stop_profiling` returns `profiling_stopped` -> `Ok(())`.
+//! - `stop_profiling` returns `profiling_already_stopped` -> `Ok(())`.
+//! - `stop_profiling` returns unexpected shape -> `UnexpectedReply`.
+//! - `analyze` returns `ok` + valid file content -> `EprofAnalysis`.
+//! - `analyze` returns `nothing_to_analyze` -> `NothingToAnalyze`.
+//! - `analyze` returns unexpected shape -> `UnexpectedReply`.
+//! - `analyze` + bad file read -> `FileRead(FileError)`.
+//! - `analyze` + invalid UTF-8 in file -> `FileReadUtf8`.
+//! - `analyze` + parse failure -> `Decode`.
+//! - `stop` returns `stopped` -> `Ok(())`.
+//! - `stop` returns unexpected shape -> `UnexpectedReply`.
+//! - `sample` happy flow -> `EprofAnalysis`.
+//! - `sample` with zero duration -> `InvalidWindow` (no RPC sent).
+//! - `start` returns `{badrpc, _}` -> `BadRpc`.
+//! - `start_profiling` returns `{badrpc, _}` -> `BadRpc`.
+//! - `stop_profiling` returns `{badrpc, _}` -> `BadRpc`.
+//! - `analyze` returns `{badrpc, _}` -> `BadRpc`.
+//! - `stop` returns `{badrpc, _}` -> `BadRpc`.
+//! - `probe` returns `{badrpc, _}` -> `BadRpc`.
+//! - `sample` sleep returns `{badrpc, _}` -> `BadRpc`.
+//! - `UnexpectedReply` does not invalidate the connection.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use erly_eprof_blocking::{EprofClient, EprofClientError, EprofMode, EprofPattern, EprofScope};
+use erly_erldist::DistMessage;
+use erly_etf::Term;
+use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+use erly_symbols::Atom;
+
+fn build_live(replies: Vec<Term>) -> (EprofClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+    let (adapter, sent) = MockAdapter::new(replies);
+    let live = EprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    (live, sent)
+}
+
+/// Minimal valid eprof total-mode analysis text.
+fn valid_analysis_text() -> String {
+    concat!(
+        "FUNCTION          CALLS        %  TIME  [uS / CALLS]\n",
+        "--------          -----  -------  ----  [----------]\n",
+        "lists:seq/2           1   100.00     5       [5.00]\n",
+        "---------         -----  -------  ----  [----------]\n",
+        "Total:                1  100.00%     5       [5.00]\n",
+    )
+    .to_string()
+}
+
+/// `{ok, Binary}` reply for file:read_file with valid eprof text.
+fn read_file_ok_reply() -> Term {
+    let text = valid_analysis_text();
+    Term::Tuple(vec![atom_term("ok"), Term::Binary(text.into_bytes())])
+}
+
+/// Minimal valid Procs-mode analysis text with two process blocks.
+///
+/// Matches the format written by eprof:analyze(procs, []):
+///   ****** Process <Pid> -- pct% of profiled time ***
+///   FUNCTION  CALLS  %  TIME  [uS / CALLS]
+///   ...rows...
+///   Total: ...
+fn valid_procs_analysis_text() -> String {
+    concat!(
+        "\n",
+        "****** Process <0.84.0>    -- 60.00 % of profiled time *** \n",
+        "FUNCTION          CALLS        %  TIME  [uS / CALLS]\n",
+        "--------          -----  -------  ----  [----------]\n",
+        "lists:seq/2           1   100.00     3       [3.00]\n",
+        "---------         -----  -------  ----  [----------]\n",
+        "Total:                1  100.00%     3       [3.00]\n",
+        "\n",
+        "****** Process <0.85.0>    -- 40.00 % of profiled time *** \n",
+        "FUNCTION          CALLS        %  TIME  [uS / CALLS]\n",
+        "--------          -----  -------  ----  [----------]\n",
+        "lists:seq/2           1   100.00     2       [2.00]\n",
+        "---------         -----  -------  ----  [----------]\n",
+        "Total:                1  100.00%     2       [2.00]\n",
+    )
+    .to_string()
+}
+
+/// `{ok, Binary}` reply for file:read_file with valid procs-mode eprof text.
+fn read_file_procs_ok_reply() -> Term {
+    let text = valid_procs_analysis_text();
+    Term::Tuple(vec![atom_term("ok"), Term::Binary(text.into_bytes())])
+}
+
+/// `{ok, Binary}` reply with invalid (non-UTF8) bytes.
+fn read_file_ok_bad_utf8_reply() -> Term {
+    Term::Tuple(vec![atom_term("ok"), Term::Binary(vec![0xff, 0xfe])])
+}
+
+/// `{error, enoent}` reply for file:read_file.
+fn read_file_error_reply() -> Term {
+    Term::Tuple(vec![atom_term("error"), atom_term("enoent")])
+}
+
+// ---------------------------------------------------------------------------
+// eprof:start/0 reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn start_ok_pid_reply_returns_unit() {
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("fake_pid")]);
+    let (mut live, _) = build_live(vec![reply]);
+    let result = live.start();
+    assert!(result.is_ok(), "expected Ok(()), got {result:?}");
+}
+
+#[test]
+fn start_already_started_reply_returns_unit() {
+    let already = Term::Tuple(vec![atom_term("already_started"), atom_term("fake_pid")]);
+    let reply = Term::Tuple(vec![atom_term("error"), already]);
+    let (mut live, _) = build_live(vec![reply]);
+    let result = live.start();
+    assert!(result.is_ok(), "already_started must be Ok");
+}
+
+#[test]
+fn start_unexpected_reply_is_unexpected() {
+    let (mut live, _) = build_live(vec![atom_term("nope")]);
+    let err = live.start().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::UnexpectedReply {
+                call: "eprof:start/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// eprof:log/1 reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn log_ok_reply_returns_unit() {
+    let (mut live, _) = build_live(vec![atom_term("ok")]);
+    let result = live.log();
+    assert!(result.is_ok(), "expected Ok(()), got {result:?}");
+}
+
+#[test]
+fn log_error_reply_is_unexpected() {
+    let (mut live, _) = build_live(vec![atom_term("bad_reply")]);
+    let err = live.log().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::UnexpectedReply {
+                call: "eprof:log/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for log, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// eprof:start_profiling/1 reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn start_profiling_profiling_reply_returns_unit() {
+    let (mut live, _) = build_live(vec![atom_term("profiling")]);
+    let result = live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY);
+    assert!(result.is_ok(), "expected Ok(()), got {result:?}");
+}
+
+#[test]
+fn start_profiling_error_tuple_is_unexpected() {
+    let err_reply = Term::Tuple(vec![atom_term("error"), atom_term("already_profiling")]);
+    let (mut live, _) = build_live(vec![err_reply]);
+    let err = live
+        .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
+        .unwrap_err();
+    assert!(
+        matches!(err, EprofClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn start_profiling_atom_error_is_unexpected() {
+    let (mut live, _) = build_live(vec![atom_term("error")]);
+    let err = live
+        .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::UnexpectedReply {
+                call: "eprof:start_profiling/2",
+                ..
+            }
+        ),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// eprof:stop_profiling/0 reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stop_profiling_stopped_reply_returns_unit() {
+    let (mut live, _) = build_live(vec![atom_term("profiling_stopped")]);
+    let result = live.stop_profiling();
+    assert!(result.is_ok(), "expected Ok(()), got {result:?}");
+}
+
+#[test]
+fn stop_profiling_already_stopped_reply_returns_unit() {
+    let (mut live, _) = build_live(vec![atom_term("profiling_already_stopped")]);
+    let result = live.stop_profiling();
+    assert!(result.is_ok(), "profiling_already_stopped must be Ok");
+}
+
+#[test]
+fn stop_profiling_unexpected_reply_is_unexpected() {
+    let (mut live, _) = build_live(vec![atom_term("nope")]);
+    let err = live.stop_profiling().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::UnexpectedReply {
+                call: "eprof:stop_profiling/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// analyze() reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn analyze_ok_with_valid_file_returns_analysis() {
+    let replies = vec![
+        atom_term("ok"),      // eprof:analyze -> ok
+        read_file_ok_reply(), // file:read_file -> {ok, Binary}
+        atom_term("ok"),      // file:delete -> ok
+    ];
+    let (mut live, _) = build_live(replies);
+    let result = live.analyze();
+    assert!(result.is_ok(), "expected Ok(EprofAnalysis), got {result:?}");
+    let analysis = result.unwrap();
+    // Total mode: single process entry.
+    assert_eq!(analysis.processes().len(), 1);
+    let (total_calls, _) = analysis.totals();
+    assert_eq!(total_calls, 1);
+}
+
+#[test]
+fn analyze_nothing_to_analyze_returns_error() {
+    let (mut live, _) = build_live(vec![atom_term("nothing_to_analyze")]);
+    let err = live.analyze().unwrap_err();
+    assert!(
+        matches!(err, EprofClientError::NothingToAnalyze),
+        "expected NothingToAnalyze, got {err:?}"
+    );
+}
+
+#[test]
+fn analyze_unexpected_reply_is_unexpected() {
+    let (mut live, _) = build_live(vec![atom_term("unexpected_atom")]);
+    let err = live.analyze().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::UnexpectedReply {
+                call: "eprof:analyze/2",
+                ..
+            }
+        ),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn analyze_file_read_error_returns_file_read_error() {
+    let replies = vec![
+        atom_term("ok"),         // eprof:analyze -> ok
+        read_file_error_reply(), // file:read_file -> {error, enoent}
+    ];
+    let (mut live, _) = build_live(replies);
+    let err = live.analyze().unwrap_err();
+    assert!(
+        matches!(err, EprofClientError::FileRead(_)),
+        "expected FileRead, got {err:?}"
+    );
+}
+
+#[test]
+fn analyze_invalid_utf8_in_file_returns_file_read_utf8() {
+    let replies = vec![
+        atom_term("ok"),               // eprof:analyze -> ok
+        read_file_ok_bad_utf8_reply(), // file:read_file -> {ok, BadUtf8}
+    ];
+    let (mut live, _) = build_live(replies);
+    let err = live.analyze().unwrap_err();
+    assert!(
+        matches!(err, EprofClientError::FileReadUtf8),
+        "expected FileReadUtf8 for bad UTF-8, got {err:?}"
+    );
+}
+
+#[test]
+fn analyze_malformed_text_returns_decode_error() {
+    let bad_text = b"this is not eprof output at all";
+    let bad_reply = Term::Tuple(vec![atom_term("ok"), Term::Binary(bad_text.to_vec())]);
+    let replies = vec![atom_term("ok"), bad_reply];
+    let (mut live, _) = build_live(replies);
+    let err = live.analyze().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::Decode {
+                call: "eprof:analyze/2",
+                ..
+            }
+        ),
+        "expected Decode error, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// analyze_procs() reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn analyze_procs_ok_with_procs_file_returns_procs_mode_analysis() {
+    let replies = vec![
+        atom_term("ok"),            // eprof:analyze -> ok
+        read_file_procs_ok_reply(), // file:read_file -> {ok, Binary}
+        atom_term("ok"),            // file:delete -> ok
+    ];
+    let (mut live, _) = build_live(replies);
+    let result = live.analyze_procs();
+    assert!(result.is_ok(), "expected Ok(EprofAnalysis), got {result:?}");
+    let analysis = result.unwrap();
+    assert_eq!(
+        analysis.mode(),
+        EprofMode::Procs,
+        "analyze_procs must return Procs mode"
+    );
+    assert_eq!(
+        analysis.processes().len(),
+        2,
+        "expected two process blocks, got {}",
+        analysis.processes().len()
+    );
+}
+
+#[test]
+fn analyze_procs_nothing_to_analyze_returns_error() {
+    let (mut live, _) = build_live(vec![atom_term("nothing_to_analyze")]);
+    let err = live.analyze_procs().unwrap_err();
+    assert!(
+        matches!(err, EprofClientError::NothingToAnalyze),
+        "expected NothingToAnalyze, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// eprof:stop/0 reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stop_stopped_reply_returns_unit() {
+    let (mut live, _) = build_live(vec![atom_term("stopped")]);
+    let result = live.stop();
+    assert!(result.is_ok(), "expected Ok(()), got {result:?}");
+}
+
+#[test]
+fn stop_unexpected_reply_is_unexpected() {
+    let (mut live, _) = build_live(vec![atom_term("nope")]);
+    let err = live.stop().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::UnexpectedReply {
+                call: "eprof:stop/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// sample() happy path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sample_valid_flow_returns_analysis() {
+    let replies = vec![
+        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // eprof:start
+        atom_term("ok"),                                     // eprof:log
+        atom_term("profiling"),                              // start_profiling
+        atom_term("ok"),                                     // timer:sleep
+        atom_term("profiling_stopped"),                      // stop_profiling
+        atom_term("ok"),                                     // analyze
+        read_file_ok_reply(),                                // file:read_file
+        atom_term("ok"),                                     // file:delete
+        atom_term("stopped"),                                // eprof:stop
+    ];
+    let (mut live, _) = build_live(replies);
+    let result = live.sample(
+        &EprofScope::Empty,
+        &EprofPattern::ANY,
+        Duration::from_millis(1),
+    );
+    assert!(result.is_ok(), "expected Ok(EprofAnalysis), got {result:?}");
+    let analysis = result.unwrap();
+    let (total_calls, _) = analysis.totals();
+    assert_eq!(total_calls, 1);
+}
+
+#[test]
+fn sample_zero_duration_is_invalid_window() {
+    let (mut live, sent) = build_live(vec![]);
+    let err = live
+        .sample(&EprofScope::Empty, &EprofPattern::ANY, Duration::ZERO)
+        .unwrap_err();
+    assert!(
+        matches!(err, EprofClientError::InvalidWindow(_)),
+        "expected InvalidWindow, got {err:?}"
+    );
+    assert!(
+        sent.borrow().is_empty(),
+        "no RPC must be sent for zero-duration sample"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Error does not invalidate the connection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unexpected_reply_does_not_prevent_subsequent_call() {
+    // First start_profiling: unexpected atom -> UnexpectedReply.
+    // Second start_profiling: -> Ok.
+    let replies = vec![atom_term("nope"), atom_term("profiling")];
+    let (mut live, _) = build_live(replies);
+
+    let first = live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY);
+    assert!(
+        matches!(first, Err(EprofClientError::UnexpectedReply { .. })),
+        "first call should fail with UnexpectedReply, got {first:?}"
+    );
+
+    let second = live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY);
+    assert!(
+        second.is_ok(),
+        "second call on same EprofClient should succeed; got {second:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Named scope smoke test
+// ---------------------------------------------------------------------------
+
+#[test]
+fn start_profiling_named_scope_sends_correctly() {
+    let names = vec![
+        Atom::from_utf8(b"worker").unwrap(),
+        Atom::from_utf8(b"scheduler").unwrap(),
+    ];
+    let (mut live, _sent) = build_live(vec![atom_term("profiling")]);
+    let result = live.start_profiling(&EprofScope::Named(names), &EprofPattern::ANY);
+    assert!(result.is_ok(), "expected Ok, got {result:?}");
+}
+
+// ---------------------------------------------------------------------------
+// BadRpc detection -- OTP rpc:call/4 envelope (rpc.erl:306-323, 540-563)
+// ---------------------------------------------------------------------------
+
+/// Build a `{badrpc, Reason}` envelope -- the shape OTP's `rpc:call/4`
+/// wraps remote crashes, nodedown, and timeout failures in.
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+#[test]
+fn start_badrpc_surfaces_typed_error() {
+    // {badrpc, nodedown} injected as the reply to eprof:start/0.
+    // Before this fix it would fall through to the tuple-shape matcher and
+    // surface as UnexpectedReply; now it must be BadRpc.
+    let reply = badrpc(atom_term("nodedown"));
+    let (mut live, _) = build_live(vec![reply]);
+    let err = live.start().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::BadRpc {
+                call: "eprof:start/0",
+                ..
+            }
+        ),
+        "expected BadRpc for eprof:start/0, got {err:?}"
+    );
+}
+
+#[test]
+fn start_profiling_badrpc_surfaces_typed_error() {
+    // {badrpc, {'EXIT', {undef, _}}} injected as the reply to
+    // eprof:start_profiling/2.  Before this fix the atom-guard fell through
+    // and surfaced UnexpectedReply; now it must be BadRpc.
+    let reason = Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Tuple(vec![atom_term("undef"), Term::Nil]),
+    ]);
+    let reply = badrpc(reason);
+    let (mut live, _) = build_live(vec![reply]);
+    let err = live
+        .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::BadRpc {
+                call: "eprof:start_profiling/2",
+                ..
+            }
+        ),
+        "expected BadRpc for eprof:start_profiling/2, got {err:?}"
+    );
+}
+
+#[test]
+fn stop_profiling_badrpc_surfaces_typed_error() {
+    // {badrpc, nodedown} injected as the reply to eprof:stop_profiling/0.
+    // Before this fix the atom-guard fell through and surfaced
+    // UnexpectedReply; now it must be BadRpc.
+    let reply = badrpc(atom_term("nodedown"));
+    let (mut live, _) = build_live(vec![reply]);
+    let err = live.stop_profiling().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::BadRpc {
+                call: "eprof:stop_profiling/0",
+                ..
+            }
+        ),
+        "expected BadRpc for eprof:stop_profiling/0, got {err:?}"
+    );
+}
+
+#[test]
+fn analyze_badrpc_surfaces_typed_error() {
+    // {badrpc, {'EXIT', {system_limit, _}}} injected as the reply to
+    // eprof:analyze/2.  Before this fix the tuple would bypass the atom
+    // check and surface as UnexpectedReply; now it must be BadRpc.
+    let reason = Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Tuple(vec![atom_term("system_limit"), Term::Nil]),
+    ]);
+    let reply = badrpc(reason);
+    let (mut live, _) = build_live(vec![reply]);
+    let err = live.analyze().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::BadRpc {
+                call: "eprof:analyze/2",
+                ..
+            }
+        ),
+        "expected BadRpc for eprof:analyze/2, got {err:?}"
+    );
+}
+
+#[test]
+fn stop_badrpc_surfaces_typed_error() {
+    // {badrpc, nodedown} injected as the reply to eprof:stop/0.
+    // Before this fix the atom-guard fell through and surfaced
+    // UnexpectedReply; now it must be BadRpc.
+    let reply = badrpc(atom_term("nodedown"));
+    let (mut live, _) = build_live(vec![reply]);
+    let err = live.stop().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::BadRpc {
+                call: "eprof:stop/0",
+                ..
+            }
+        ),
+        "expected BadRpc for eprof:stop/0, got {err:?}"
+    );
+}
+
+#[test]
+fn probe_badrpc_surfaces_typed_error() {
+    // {badrpc, nodedown} injected as the reply to erlang:node/0.
+    // Before this fix the Atom guard fell through and surfaced
+    // UnexpectedReply; now it must be BadRpc.
+    let reply = badrpc(atom_term("nodedown"));
+    let (mut live, _) = build_live(vec![reply]);
+    let err = live.probe().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::BadRpc {
+                call: "erlang:node/0",
+                ..
+            }
+        ),
+        "expected BadRpc for erlang:node/0, got {err:?}"
+    );
+}
+
+#[test]
+fn sample_sleep_badrpc_surfaces_typed_error() {
+    // sample() sequence: start -> {ok, pid}, log -> ok,
+    // start_profiling -> profiling, timer:sleep -> {badrpc, nodedown}.
+    // Before this fix the sleep_result? arm silently dropped the badrpc
+    // reply; now it must short-circuit as BadRpc.
+    let replies = vec![
+        Term::Tuple(vec![atom_term("ok"), atom_term("fake_pid")]), // eprof:start
+        atom_term("ok"),                                           // eprof:log
+        atom_term("profiling"),                                    // start_profiling
+        badrpc(atom_term("nodedown")),                             // timer:sleep badrpc
+        atom_term("profiling_stopped"), // stop_profiling (cleanup attempted)
+    ];
+    let (mut live, _) = build_live(replies);
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::BadRpc {
+                call: "timer:sleep/1",
+                ..
+            }
+        ),
+        "expected BadRpc for timer:sleep/1, got {err:?}"
+    );
+}

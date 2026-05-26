@@ -2,7 +2,7 @@
 #
 # Each entry feeds binary_to_atom/2 in `probe.erl` and the resulting
 # behaviour is captured in the committed oracle at
-# crates/rizer-symbols/tests/fixtures/atom_oracle.toml.
+# crates/erly-symbols/tests/fixtures/atom_oracle.toml.
 #
 # An entry uses one of two input shapes:
 #

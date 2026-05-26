@@ -1,4 +1,4 @@
-# inputs.toml -- curated rizer-cookie oracle inputs.
+# inputs.toml -- curated erly-cookie oracle inputs.
 #
 # Each entry describes a cookie-file scenario: arbitrary content (as
 # hex bytes) and a Unix file mode. xtask creates a temp file per

@@ -1,10 +1,10 @@
 # Supported peer-OTP range
 
-The OTP version range a rizer crate connects to or parses
+The OTP version range a erly crate connects to or parses
 output from is distinct from the version pinned in
 `mise.toml`. The mise pin is **what we generate fixtures
 and oracles against**; the peer-OTP range is **what
-consumers can target with a tool built on rizer**.
+consumers can target with a tool built on erly**.
 
 This doc is the policy on declaring, upholding, and
 bumping the peer-OTP range.
@@ -16,7 +16,7 @@ bumping the peer-OTP range.
   `gen-<crate>-fixtures`, and integration tests that spawn
   a real BEAM. Single version, deliberately bumped.
 - **Peer-OTP range** -- the range of OTP versions a tool
-  built on rizer can target. Declared per crate in the
+  built on erly can target. Declared per crate in the
   scope doc when it matters. Wider than the mise pin.
 
 The mise pin is the *proof*; the peer-OTP range is the
@@ -76,7 +76,7 @@ when X." A crate that goes wider than the default (OTP 25 /
 
 Pre-LTS-EOL OTPs are out of scope by default. A consumer
 running a BEAM older than the LTS floor is operating
-unsupported regardless of rizer; we do not extend our floor
+unsupported regardless of erly; we do not extend our floor
 below upstream's.
 
 ## When to bump
@@ -139,9 +139,9 @@ scope-doc gap.
 
 ## Bundled `.beam` matrix
 
-The `rizer-companion-beams` crate ships pre-compiled `.beam`
-blobs of the `rizer_companion` peer-side library so consumers
-(starting with `rizer-anchor`) can load the companion on a
+The `erly-companion-beams` crate ships pre-compiled `.beam`
+blobs of the `erly_companion` peer-side library so consumers
+(starting with `erly-anchor`) can load the companion on a
 peer at runtime via `code:load_binary/3` without requiring the
 peer to have a build toolchain or a rebar3 / mix.exs dep. The
 bundled matrix is in lock-step with the peer-OTP range:
@@ -162,7 +162,7 @@ bundled matrix is in lock-step with the peer-OTP range:
 - **Bumping the range adds an entry; dropping the range
   removes one.** Both are mechanical: invoke
   `gen-companion-beams`, commit the diff in the
-  `rizer-companion-beams/beams/` directory plus the
+  `erly-companion-beams/beams/` directory plus the
   `for_otp_major` constant list. The `vsn` attribute is
   consistent across the matrix (a single companion protocol
   contract); the xtask enforces this.

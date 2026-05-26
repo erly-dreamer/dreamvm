@@ -1,6 +1,6 @@
 # Scope and completeness
 
-What "complete" means for a rizer crate, and how we decide what
+What "complete" means for a erly crate, and how we decide what
 is in scope versus out of scope. This is the doc that
 distinguishes a toolbox crate from "scaffolding for our own
 roadmap."
@@ -20,7 +20,7 @@ Two principles pull against each other in every scope decision:
   systems, observability agents, language servers, forensic
   tools, custom RPC clients, and long-running Rust-side
   services that participate as BEAM cluster peers" -- not us,
-  and not the next rizer crate on our roadmap.
+  and not the next erly crate on our roadmap.
 
 Without an explicit resolution, the YAGNI side wins silently:
 "out of scope" decisions get made against "does our next crate
@@ -30,7 +30,7 @@ up as principled cuts.
 
 ## What "ready" means
 
-A rizer crate is ready when it is **complete and fit for
+A erly crate is ready when it is **complete and fit for
 production use within its declared domain.** This is the bar
 for *every* release we cut, not a milestone we move toward.
 
@@ -102,7 +102,7 @@ entry needs a **specific engineering reason** that makes it
 honest to ship the crate without the feature now while
 acknowledging the gap. The bar:
 
-- "Blocked on `rizer-erldist` adding spawn opcodes (DFLAG_SPAWN
+- "Blocked on `erly-erldist` adding spawn opcodes (DFLAG_SPAWN
   follow-on release; not yet shipped)." Concrete upstream dep
   that has not yet landed.
 - "Needs a benchmark we have not built; the perf-budget
@@ -114,7 +114,7 @@ acknowledging the gap. The bar:
 
 The bar a deferred reason does **not** clear:
 
-- "No internal rizer crate consumes this yet." That polls
+- "No internal erly crate consumes this yet." That polls
   the wrong audience.
 - "We will get to it in a later phase." Without a concrete
   engineering blocker, that is incompleteness, not a
@@ -165,7 +165,7 @@ not a deliberate cut and not a soft "maybe later."
 Concrete deferred entries that pass the bar cleanly, kept here
 for calibration:
 
-- **`rizer-net-kernel::nodes_info/0`.** Returns
+- **`erly-net-kernel::nodes_info/0`.** Returns
   `{ok, [{Node, [NodeInfo]}]} | ignored` where each
   `NodeInfo` includes `{address, NetAddress}`. `NetAddress`
   is defined in `~/github/erlang/otp/lib/kernel/include/net_address.hrl`
@@ -176,7 +176,7 @@ for calibration:
   fabrication. *Engineering reason:* OTP labels the field
   opaque; committing to a wire shape inferred from one peer
   version risks shipping a decoder that doesn't generalize.
-- **`rizer-supervisor::which_child/2`.** OTP-28+ only; the
+- **`erly-supervisor::which_child/2`.** OTP-28+ only; the
   supported peer-OTP floor is 26+. *Engineering reason:*
   calling a BIF absent on the peer surfaces as a `badrpc`
   shape that varies by OTP version; shipping the wrapper
@@ -193,7 +193,7 @@ deferral.
 
 ##### Counter-example: a deferral that did not pass the bar
 
-`rizer-fprof-blocking` initially listed `{procs, PidSpec}` as a
+`erly-fprof-blocking` initially listed `{procs, PidSpec}` as a
 deferred option. The reasoning was thin: it noted that
 without the option, `fprof:trace/1` defaults to tracing the
 calling process -- but did not articulate an engineering
@@ -232,7 +232,7 @@ For any candidate "out of scope" item, the test is:
 
 If yes, the item is in scope by default unless there is a
 concrete engineering reason it cannot be (a deferred entry
-with a real reason). The internal rizer roadmap does not get
+with a real reason). The internal erly roadmap does not get
 a vote. (The name "tool-builder test" predates the audience
 broadening; the test applies equally to service developers,
 who have the same expectation of completeness.)
@@ -269,7 +269,7 @@ internal consumer needs it" and **not** "we will get to it
 later." A scope doc that fails this walk does not clear the
 ready bar; the crate is not ready.
 
-When in doubt, the question to ask is: "if `rizer-X` were the
+When in doubt, the question to ask is: "if `erly-X` were the
 only crate in its space and a third-party tool builder or
 service developer picked it up tomorrow, would the *Out of
 scope* list look principled or would it look like backlog with
@@ -342,10 +342,10 @@ hand-rolled RPC plumbing.
 
 The shape applies at two levels:
 
-1. **Live counterparts to static parsers.** `rizer-cprof-blocking`
-   triggers + collects what `rizer-cprof` parses;
-   `rizer-trace-blocking` triggers what `rizer-tracer-client` /
-   `rizer-trace-events` consume. The static and live crates
+1. **Live counterparts to static parsers.** `erly-cprof-blocking`
+   triggers + collects what `erly-cprof` parses;
+   `erly-trace-blocking` triggers what `erly-tracer-client` /
+   `erly-trace-events` consume. The static and live crates
    share the typed result shapes; the static crate is the
    parser, the live crate is the trigger + collect harness.
 
@@ -361,8 +361,8 @@ Phase 9.5 of the roadmap names the current candidate set.
 
 Some pre-existing scope docs say "this control / runner
 adapter is deferred until a consumer surfaces" (e.g.
-`rizer-cprof::rizer-cprof-control`,
-`rizer-eprof::rizer-eprof-control`). Under the toolbox
+`erly-cprof::erly-cprof-control`,
+`erly-eprof::erly-eprof-control`). Under the toolbox
 philosophy this is too conservative for clean live-adapter
 shapes; they are candidates, not "waiting on a consumer."
 A future cleanup sweep should walk the existing scope docs

@@ -1,5 +1,5 @@
 #!/usr/bin/env escript
-%% spec_probe.erl -- Erlang side of the rizer-spec structural oracle.
+%% spec_probe.erl -- Erlang side of the erly-spec structural oracle.
 %%
 %% Reads from stdin a series of blocks. Each block consists of:
 %%   - A header line:  <description>
@@ -122,7 +122,7 @@ fingerprint(Forms) ->
     Specs    = [fmt_fa(N, A) || {attribute, _, spec, {{N, A}, _}} <- Forms],
     %% Remote -spec M:N/A: emit the M:N/A form unless M is the home
     %% module (in which case the remote shape is semantically a local
-    %% spec; rizer-spec collapses both to the same FunctionRef and we
+    %% spec; erly-spec collapses both to the same FunctionRef and we
     %% match that view here).
     RemoteSpecs = [case M =:= Home of
                        true  -> fmt_fa(N, A);
@@ -181,7 +181,7 @@ make_temp_dir() ->
     %% PID-scoped path so concurrent runs (two devs, parallel CI
     %% shards) do not collide on a fixed /tmp directory.
     TmpRoot = os:getenv("TMPDIR", "/tmp"),
-    Base = filename:join(TmpRoot, "rizer-spec-probe-" ++ os:getpid()),
+    Base = filename:join(TmpRoot, "erly-spec-probe-" ++ os:getpid()),
     file:del_dir_r(Base),
     ok = file:make_dir(Base),
     Base.

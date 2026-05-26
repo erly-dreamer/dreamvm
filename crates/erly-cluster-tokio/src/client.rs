@@ -1,0 +1,807 @@
+//! `ClusterTokioClient` -- connection-owning async client over the cluster codec.
+//!
+//! # Why this crate does not build on `erly-rpc-tokio::AsyncClient`
+//!
+//! Most `-tokio` crates are thin newtypes over `AsyncClient<A, E>`, which owns
+//! the adapter + Rpc in a driver task and exposes `run_rpc(RpcEnvelope)` for a
+//! single round-trip.
+//!
+//! `erly-cluster`'s submodule API is different: each verb returns a
+//! `(PendingId, DistMessage, ReplyParser<T>)` triple, not an `RpcEnvelope`.
+//! The `PendingId` is allocated from `Rpc` by the verb itself; `AsyncClient`
+//! owns `Rpc` behind a channel, so we would have to reconstruct the call from
+//! module/function/args -- losing the cluster codec's per-verb reply parsers.
+//!
+//! `ClusterTokioClient` therefore holds `adapter` and `rpc` directly (behind a
+//! `tokio::sync::Mutex`) and drives each round trip with its own async loop.
+//! This mirrors `erly-cluster-blocking` and `erly-cover-blocking`, which hold
+//! state directly for analogous reasons.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use erly_cluster::{ReplyParser, SessionError, app, code, ets, process, system};
+use erly_erldist::{AsyncAdapter, DistMessage, HandshakeIdentity, PeerInfo};
+use erly_etf::Term;
+use erly_rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status};
+use erly_symbols::{Atom, NodeName, Pid};
+use tokio::sync::Mutex;
+
+use crate::error::{ClusterTokioClientError, map_session_error};
+
+/// Default per-call timeout: 5s (matches the blocking sibling).
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Inner<A> {
+    adapter: A,
+    rpc: Rpc,
+}
+
+/// A connection-owning async client for BEAM-cluster introspection.
+///
+/// Wraps the cluster codec (`erly-cluster`) and drives it with an async
+/// adapter. Each method allocates a `(PendingId, DistMessage, ReplyParser<T>)`
+/// triple from the codec, sends the message, then polls the adapter until the
+/// reply arrives.
+///
+/// Methods take `&self` -- the adapter and rpc are wrapped in a
+/// `tokio::sync::Mutex` so concurrent calls are sound (though in practice the
+/// BEAM RPC model is request-reply and calls are sequential).
+///
+/// Generic over the dist-adapter `A` so tests can substitute a mock.
+/// Production code uses [`erly_erldist_tokio::DistConnection`] via
+/// [`ClusterTokioClient::connect`].
+pub struct ClusterTokioClient<A: AsyncAdapter + Send + 'static = erly_erldist_tokio::DistConnection>
+{
+    inner: Mutex<Inner<A>>,
+    peer_info: PeerInfo,
+    timeout_ns: AtomicU64,
+}
+
+impl ClusterTokioClient<erly_erldist_tokio::DistConnection> {
+    /// Connect to a remote BEAM node and prepare for cluster queries.
+    ///
+    /// Performs the full EPMD lookup + dist handshake via
+    /// [`erly_erldist_tokio::connect`], synthesises the local-caller
+    /// identity for the [`Rpc`] state machine, and sets the default per-call
+    /// timeout to [`DEFAULT_TIMEOUT`] (5s).
+    pub async fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &erly_erldist_tokio::ConnectOptions,
+    ) -> Result<Self, ClusterTokioClientError> {
+        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+            .await
+            .map_err(ClusterTokioClientError::Connect)?;
+        let peer_info = conn.peer().clone();
+        let lc = LocalCaller::try_from(local).map_err(ClusterTokioClientError::ZeroCreation)?;
+        let rpc = Rpc::new(lc, false);
+        Ok(Self::with_adapter(conn, rpc, peer_info))
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> ClusterTokioClient<A>
+where
+    A::Error: std::error::Error + Send + Sync + 'static,
+{
+    /// Build a `ClusterTokioClient` from caller-supplied parts.
+    ///
+    /// Composition point for non-default adapters: tests substitute a
+    /// [`erly_otp_harness::mock_async::MockAsyncAdapter`]; Node-bound
+    /// constructors (per ADR 0025, on `erly-node-tokio`) build the adapter and
+    /// `Rpc` themselves, then call this.
+    ///
+    /// The default per-call timeout is [`DEFAULT_TIMEOUT`] (5s).
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        Self {
+            inner: Mutex::new(Inner { adapter, rpc }),
+            peer_info,
+            timeout_ns: AtomicU64::new(DEFAULT_TIMEOUT.as_nanos() as u64),
+        }
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        &self.peer_info
+    }
+
+    /// Graceful shutdown. Equivalent to dropping the client.
+    pub async fn close(self) {}
+
+    /// Override the default per-call timeout.
+    ///
+    /// Applies to every subsequent call on this client. Initial default: 5s.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout_ns
+            .store(timeout.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    fn timeout(&self) -> Duration {
+        Duration::from_nanos(self.timeout_ns.load(Ordering::Relaxed))
+    }
+
+    // ------------------------------------------------------------------
+    // Internal async drive loops
+    // ------------------------------------------------------------------
+
+    /// Drive one async RPC round trip using the cluster codec's triple API.
+    ///
+    /// Called after the triple has been allocated under the lock. Sends `msg`,
+    /// polls the adapter until the reply for `pending_id` arrives, applies
+    /// `parser`, and maps errors with `call` as the label.
+    ///
+    /// Takes a lock-guard for `inner` so we continue holding the lock from the
+    /// allocation step through the full drive -- the Rpc state machine and
+    /// adapter are always accessed together.
+    async fn drive_inner<T>(
+        inner: &mut Inner<A>,
+        pending_id: PendingId,
+        msg: DistMessage,
+        parser: ReplyParser<T>,
+        call: &'static str,
+        deadline: Instant,
+    ) -> Result<T, ClusterTokioClientError>
+    where
+        T: Send + 'static,
+    {
+        // Short-circuit on a once-closed connection.
+        if inner.rpc.close_reason().is_some() {
+            inner.rpc.cancel(pending_id);
+            return Err(ClusterTokioClientError::NodeDown { call });
+        }
+
+        inner
+            .adapter
+            .send(msg)
+            .await
+            .map_err(|e| map_session_error(SessionError::Adapter(e), call))?;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                inner.rpc.cancel(pending_id);
+                return Err(ClusterTokioClientError::RpcTimeout { call });
+            }
+
+            let events = tokio::time::timeout(remaining, inner.adapter.poll())
+                .await
+                .map_err(|_| {
+                    inner.rpc.cancel(pending_id);
+                    ClusterTokioClientError::RpcTimeout { call }
+                })?
+                .map_err(|e| map_session_error(SessionError::Adapter(e), call))?;
+
+            for event in &events {
+                inner.rpc.on_event(event);
+            }
+
+            match inner.rpc.poll(pending_id) {
+                Status::Ready(reply) => {
+                    if let Some(reason) = is_badrpc(&reply) {
+                        return Err(map_session_error(
+                            SessionError::<A::Error>::BadRpc(reason.clone()),
+                            call,
+                        ));
+                    }
+                    return parser.parse(reply).map_err(|reason| {
+                        map_session_error(SessionError::<A::Error>::BadReply { reason }, call)
+                    });
+                }
+                Status::Pending => {
+                    if Instant::now() >= deadline {
+                        inner.rpc.cancel(pending_id);
+                        return Err(ClusterTokioClientError::RpcTimeout { call });
+                    }
+                }
+                Status::Unknown => {
+                    return Err(ClusterTokioClientError::NodeDown { call });
+                }
+            }
+        }
+    }
+
+    /// Drive a codec-delegated RPC call (for net_kernel / global delegates).
+    ///
+    /// Takes an `RpcEnvelope` from a codec sibling's encoder. The `parse`
+    /// closure receives the raw reply term and the call label.
+    async fn drive_codec<T, F>(
+        &self,
+        env: RpcEnvelope,
+        parse: F,
+        call: &'static str,
+    ) -> Result<T, ClusterTokioClientError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Term, &'static str) -> Result<T, erly_cluster::ReplyParseError> + Send + 'static,
+    {
+        let RpcEnvelope {
+            module,
+            function,
+            args,
+            ..
+        } = env;
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+
+        let (pending_id, msg) = inner.rpc.call(module, function, args);
+
+        if inner.rpc.close_reason().is_some() {
+            inner.rpc.cancel(pending_id);
+            return Err(ClusterTokioClientError::NodeDown { call });
+        }
+
+        inner
+            .adapter
+            .send(msg)
+            .await
+            .map_err(|e| map_session_error(SessionError::Adapter(e), call))?;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                inner.rpc.cancel(pending_id);
+                return Err(ClusterTokioClientError::RpcTimeout { call });
+            }
+
+            let events = tokio::time::timeout(remaining, inner.adapter.poll())
+                .await
+                .map_err(|_| {
+                    inner.rpc.cancel(pending_id);
+                    ClusterTokioClientError::RpcTimeout { call }
+                })?
+                .map_err(|e| map_session_error(SessionError::Adapter(e), call))?;
+
+            for event in &events {
+                inner.rpc.on_event(event);
+            }
+
+            match inner.rpc.poll(pending_id) {
+                Status::Ready(reply) => {
+                    if let Some(reason) = is_badrpc(&reply) {
+                        return Err(map_session_error(
+                            SessionError::<A::Error>::BadRpc(reason.clone()),
+                            call,
+                        ));
+                    }
+                    return parse(reply, call).map_err(|reason| {
+                        map_session_error(SessionError::<A::Error>::BadReply { reason }, call)
+                    });
+                }
+                Status::Pending => {
+                    if Instant::now() >= deadline {
+                        inner.rpc.cancel(pending_id);
+                        return Err(ClusterTokioClientError::RpcTimeout { call });
+                    }
+                }
+                Status::Unknown => {
+                    return Err(ClusterTokioClientError::NodeDown { call });
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Liveness probe
+    // ------------------------------------------------------------------
+
+    /// Zero-side-effect liveness probe via `erlang:node/0`.
+    ///
+    /// Returns the peer's own node name atom.
+    pub async fn probe(&self) -> Result<Atom, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = system::node(&mut inner.rpc)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "probe"))?;
+        Self::drive_inner(&mut inner, pending_id, msg, parser, "probe", deadline).await
+    }
+
+    // ------------------------------------------------------------------
+    // process verbs
+    // ------------------------------------------------------------------
+
+    /// Call `erlang:processes/0` and return the list of all pids.
+    pub async fn process_list(&self) -> Result<Vec<Pid>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = process::list(&mut inner.rpc)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "process_list"))?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "process_list",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `erlang:process_info/2` for `pid` with `keys`.
+    ///
+    /// Returns `Ok(None)` if the process has exited (OTP returns `undefined`);
+    /// `Ok(Some(info))` otherwise.
+    pub async fn process_info(
+        &self,
+        pid: Pid,
+        keys: process::ProcessInfoKeys,
+    ) -> Result<Option<process::ProcessInfo>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = process::info(&mut inner.rpc, pid, keys)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "process_info"))?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "process_info",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `erlang:registered/0` and return the registered names.
+    pub async fn registered(
+        &self,
+    ) -> Result<Vec<process::RegisteredEntry>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = process::registered(&mut inner.rpc)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "registered"))?;
+        Self::drive_inner(&mut inner, pending_id, msg, parser, "registered", deadline).await
+    }
+
+    /// Call `erlang:whereis/1` for `name`.
+    pub async fn whereis(
+        &self,
+        name: Atom,
+    ) -> Result<Option<process::WhereisTarget>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = process::whereis(&mut inner.rpc, name)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "whereis"))?;
+        Self::drive_inner(&mut inner, pending_id, msg, parser, "whereis", deadline).await
+    }
+
+    /// Call `erlang:is_process_alive/1` for `pid`.
+    pub async fn is_alive(&self, pid: Pid) -> Result<bool, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = process::is_alive(&mut inner.rpc, pid)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "is_alive"))?;
+        Self::drive_inner(&mut inner, pending_id, msg, parser, "is_alive", deadline).await
+    }
+
+    // ------------------------------------------------------------------
+    // app verbs
+    // ------------------------------------------------------------------
+
+    /// Call `application:which_applications/0`.
+    pub async fn which_applications(
+        &self,
+    ) -> Result<Vec<app::ApplicationEntry>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = app::which_applications(&mut inner.rpc).map_err(|e| {
+            map_session_error(SessionError::<A::Error>::Cluster(e), "which_applications")
+        })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "which_applications",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `application:loaded_applications/0`.
+    pub async fn loaded_applications(
+        &self,
+    ) -> Result<Vec<app::ApplicationEntry>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = app::loaded_applications(&mut inner.rpc).map_err(|e| {
+            map_session_error(SessionError::<A::Error>::Cluster(e), "loaded_applications")
+        })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "loaded_applications",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `supervisor:which_children/1` for `root` (one level only).
+    pub async fn supervision_tree(
+        &self,
+        root: app::SupervisorRef,
+    ) -> Result<app::SupervisionTree, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) =
+            app::supervision_tree(&mut inner.rpc, root).map_err(|e| {
+                map_session_error(SessionError::<A::Error>::Cluster(e), "supervision_tree")
+            })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "supervision_tree",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `application_controller:get_master/1` for `app`.
+    pub async fn application_master(
+        &self,
+        app_name: Atom,
+    ) -> Result<Option<Pid>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) =
+            app::application_master(&mut inner.rpc, app_name).map_err(|e| {
+                map_session_error(SessionError::<A::Error>::Cluster(e), "application_master")
+            })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "application_master",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `application_master:get_child/1` for an application master.
+    pub async fn application_master_child(
+        &self,
+        master: Pid,
+    ) -> Result<Option<Pid>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = app::application_master_child(&mut inner.rpc, master)
+            .map_err(|e| {
+                map_session_error(
+                    SessionError::<A::Error>::Cluster(e),
+                    "application_master_child",
+                )
+            })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "application_master_child",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `supervisor:count_children/1` for `root`.
+    pub async fn count_children(
+        &self,
+        root: app::SupervisorRef,
+    ) -> Result<app::ChildCounts, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = app::count_children(&mut inner.rpc, root).map_err(|e| {
+            map_session_error(SessionError::<A::Error>::Cluster(e), "count_children")
+        })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "count_children",
+            deadline,
+        )
+        .await
+    }
+
+    // ------------------------------------------------------------------
+    // code verbs
+    // ------------------------------------------------------------------
+
+    /// Call `code:all_loaded/0`.
+    pub async fn code_all_loaded(&self) -> Result<Vec<code::ModuleEntry>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = code::all_loaded(&mut inner.rpc).map_err(|e| {
+            map_session_error(SessionError::<A::Error>::Cluster(e), "code_all_loaded")
+        })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "code_all_loaded",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `code:module_status/0`.
+    pub async fn code_module_status_all(
+        &self,
+    ) -> Result<Vec<(Atom, code::ModuleStatus)>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = code::module_status_all(&mut inner.rpc).map_err(|e| {
+            map_session_error(
+                SessionError::<A::Error>::Cluster(e),
+                "code_module_status_all",
+            )
+        })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "code_module_status_all",
+            deadline,
+        )
+        .await
+    }
+
+    // ------------------------------------------------------------------
+    // ets verbs
+    // ------------------------------------------------------------------
+
+    /// Call `ets:all/0`.
+    pub async fn ets_all(&self) -> Result<Vec<ets::EtsTableId>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = ets::all(&mut inner.rpc)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "ets_all"))?;
+        Self::drive_inner(&mut inner, pending_id, msg, parser, "ets_all", deadline).await
+    }
+
+    /// Call `ets:info/1` for `table`, filtered to `keys`.
+    pub async fn ets_info(
+        &self,
+        table: ets::EtsTableId,
+        keys: ets::EtsInfoKeys,
+    ) -> Result<ets::EtsInfo, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = ets::info(&mut inner.rpc, table, keys)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "ets_info"))?;
+        Self::drive_inner(&mut inner, pending_id, msg, parser, "ets_info", deadline).await
+    }
+
+    /// Call `ets:info(Table, fixed)` -- whether the table is currently fixed.
+    ///
+    /// Returns `Ok(None)` if the table does not exist.
+    pub async fn ets_fixed(
+        &self,
+        table: ets::EtsTableId,
+    ) -> Result<Option<bool>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = ets::fixed(&mut inner.rpc, table)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "ets_fixed"))?;
+        Self::drive_inner(&mut inner, pending_id, msg, parser, "ets_fixed", deadline).await
+    }
+
+    /// Call `ets:info(Table, safe_fixed_monotonic_time)`.
+    ///
+    /// Returns `Ok(None)` if the table does not exist.
+    pub async fn ets_fixation(
+        &self,
+        table: ets::EtsTableId,
+    ) -> Result<Option<ets::EtsFixation>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = ets::fixation(&mut inner.rpc, table)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "ets_fixation"))?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "ets_fixation",
+            deadline,
+        )
+        .await
+    }
+
+    // ------------------------------------------------------------------
+    // system verbs
+    // ------------------------------------------------------------------
+
+    /// Call `erlang:system_info/1` for a single key.
+    pub async fn system_info_one(
+        &self,
+        key: system::SystemInfoKey,
+    ) -> Result<system::SystemInfoValue, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = system::system_info(&mut inner.rpc, key).map_err(|e| {
+            map_session_error(SessionError::<A::Error>::Cluster(e), "system_info_one")
+        })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "system_info_one",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `erlang:memory/0`.
+    pub async fn memory(&self) -> Result<system::MemorySnapshot, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = system::memory(&mut inner.rpc)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "memory"))?;
+        Self::drive_inner(&mut inner, pending_id, msg, parser, "memory", deadline).await
+    }
+
+    /// Call `erlang:statistics/1` for `key`.
+    pub async fn statistics(
+        &self,
+        key: system::StatisticsKey,
+    ) -> Result<system::StatisticsValue, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = system::statistics(&mut inner.rpc, key)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "statistics"))?;
+        Self::drive_inner(&mut inner, pending_id, msg, parser, "statistics", deadline).await
+    }
+
+    /// Call `erlang:system_info(schedulers_online)`.
+    pub async fn schedulers_online(&self) -> Result<u32, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = system::schedulers_online(&mut inner.rpc).map_err(|e| {
+            map_session_error(SessionError::<A::Error>::Cluster(e), "schedulers_online")
+        })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "schedulers_online",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `erlang:nodes/0`.
+    pub async fn nodes(&self) -> Result<Vec<erly_symbols::NodeName>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = system::nodes(&mut inner.rpc)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "nodes"))?;
+        Self::drive_inner(&mut inner, pending_id, msg, parser, "nodes", deadline).await
+    }
+
+    /// Call `erlang:nodes(Filter)`.
+    pub async fn nodes_filtered(
+        &self,
+        filter: system::NodeFilter,
+    ) -> Result<Vec<erly_symbols::NodeName>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) =
+            system::nodes_filtered(&mut inner.rpc, filter).map_err(|e| {
+                map_session_error(SessionError::<A::Error>::Cluster(e), "nodes_filtered")
+            })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "nodes_filtered",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `erlang:system_flag(Flag, Value)`.
+    pub async fn system_flag(
+        &self,
+        flag: system::SystemFlag,
+    ) -> Result<system::SystemFlagPrevious, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = system::system_flag(&mut inner.rpc, flag)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "system_flag"))?;
+        Self::drive_inner(&mut inner, pending_id, msg, parser, "system_flag", deadline).await
+    }
+
+    // ------------------------------------------------------------------
+    // net_kernel codec verbs
+    // ------------------------------------------------------------------
+
+    /// Call `net_kernel:get_state/0` and decode the distribution state map.
+    ///
+    /// Requires OTP 25.0 or later.
+    pub async fn net_kernel_state(
+        &self,
+    ) -> Result<erly_net_kernel::DistState, ClusterTokioClientError> {
+        self.drive_codec(
+            erly_net_kernel::encode_get_state_call(),
+            |t, label| erly_net_kernel::parse_get_state_reply(t, label).map_err(Into::into),
+            "net_kernel_state",
+        )
+        .await
+    }
+
+    /// Call `net_kernel:nodename/0` and return the peer's node name.
+    pub async fn peer_node_name(
+        &self,
+    ) -> Result<erly_net_kernel::NodeName, ClusterTokioClientError> {
+        self.drive_codec(
+            erly_net_kernel::encode_nodename_call(),
+            |t, label| erly_net_kernel::parse_nodename_reply(t, label).map_err(Into::into),
+            "peer_node_name",
+        )
+        .await
+    }
+
+    /// Call `net_kernel:get_net_ticktime/0` and return the tick-time setting.
+    pub async fn net_ticktime(
+        &self,
+    ) -> Result<erly_net_kernel::NetTicktime, ClusterTokioClientError> {
+        self.drive_codec(
+            erly_net_kernel::encode_get_net_ticktime_call(),
+            |t, label| erly_net_kernel::parse_get_net_ticktime_reply(t, label).map_err(Into::into),
+            "net_ticktime",
+        )
+        .await
+    }
+
+    // ------------------------------------------------------------------
+    // global codec verbs
+    // ------------------------------------------------------------------
+
+    /// Call `global:registered_names/0` and return the list of globally
+    /// registered names as raw terms.
+    pub async fn globally_registered_names(&self) -> Result<Vec<Term>, ClusterTokioClientError> {
+        self.drive_codec(
+            erly_global::encode_registered_names_call(),
+            |t, label| erly_global::parse_registered_names_reply(t, label).map_err(Into::into),
+            "globally_registered_names",
+        )
+        .await
+    }
+
+    /// Call `global:whereis_name(name)` and return the registered pid if found.
+    pub async fn whereis_globally(
+        &self,
+        name: Term,
+    ) -> Result<Option<Pid>, ClusterTokioClientError> {
+        self.drive_codec(
+            erly_global::encode_whereis_name_call(name),
+            |t, label| erly_global::parse_whereis_name_reply(t, label).map_err(Into::into),
+            "whereis_globally",
+        )
+        .await
+    }
+}
+
+/// Check whether `reply` is a `{badrpc, Reason}` tuple.
+///
+/// Returns `Some(reason)` on a `{badrpc, Reason}` shape, `None` otherwise.
+fn is_badrpc(reply: &Term) -> Option<&Term> {
+    if let Term::Tuple(elements) = reply
+        && elements.len() == 2
+        && let Term::Atom(tag) = &elements[0]
+        && tag.as_str() == "badrpc"
+    {
+        return Some(&elements[1]);
+    }
+    None
+}

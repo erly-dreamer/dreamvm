@@ -8,7 +8,7 @@ sharing across services in one process, and resource-limit guidance.
 
 Per-crate scope docs cover individual concerns. This doc shows the
 compositions a real production service ends up assembling. The node-
-shape spectrum (`01-architecture.md`) and the `erly-` / `rizer-` split
+shape spectrum (`01-architecture.md`) and the `erly-` / `erly-` split
 framing (`00-overview.md`) name the audience; this doc names the
 patterns that audience reaches for.
 
@@ -35,7 +35,7 @@ the following sequence:
 4. Pool::tick() one final time to drain pending events; then drop
    the Pool. Per-peer connections close cleanly via DistConnection's
    Drop impl (sends pending writes + closes socket).
-5. Node::shutdown() if running rizer-node-blocking (Mode B/C). The acceptor
+5. Node::shutdown() if running erly-node-blocking (Mode B/C). The acceptor
    stops; all subscribed mailboxes receive a terminal NodeDown event;
    peer registry drained.
 6. Process exits.
@@ -103,12 +103,12 @@ assumptions about node identity, discovery, and reconnection.
   `app@pod-name.headless-svc.namespace.svc.cluster.local` or similar.
   StatefulSets give sticky names that survive restarts; Deployments
   give random suffixes that change on every roll.
-- **Discovery.** `rizer-cluster-strategy::DnsStrategy` polls
+- **Discovery.** `erly-cluster-strategy::DnsStrategy` polls
   A-record changes against a headless service; pods coming and going
   surface as added / removed peers.
 - **Cookie distribution.** Typically a Kubernetes Secret mounted
   into pods. Cookie file path is configurable via
-  `rizer-cookie::ConnectOptions`.
+  `erly-cookie::ConnectOptions`.
 - **Reconnection.** Aggressive backoff suits pods that churn often.
   Recommended: `ReconnectPolicy::ExponentialBackoff { initial: 1s,
   max: 30s, multiplier: 2.0, jitter_fraction: 0.3, max_attempts:
@@ -121,7 +121,7 @@ assumptions about node identity, discovery, and reconnection.
 ### Bare-metal / VM
 
 - **Fixed node names.** Set at deployment time; rarely change.
-- **Discovery.** `rizer-cluster-strategy::StaticStrategy` with a
+- **Discovery.** `erly-cluster-strategy::StaticStrategy` with a
   configured node list, or `EpmdLocalStrategy` for peers on the same
   host.
 - **Reconnection.** Moderate backoff. Peers are expected to be
@@ -129,7 +129,7 @@ assumptions about node identity, discovery, and reconnection.
 
 ### Local development / CI
 
-- **Ephemeral nodes.** `rizer-otp-harness::OtpFixture` for tests
+- **Ephemeral nodes.** `erly-otp-harness::OtpFixture` for tests
   and local repro; spins up real BEAM nodes against the pinned
   `mise.toml` toolchain.
 - **Reconnection.** Rarely needed. Tests cycle nodes deliberately;
@@ -144,20 +144,20 @@ structured logs / whatever the deployment uses.
 
 The event surface across the foundation:
 
-- **`rizer-dist-pool-blocking::PoolEvent` (or `rizer-dist-pool-tokio::PoolEvent`).** `PeerUp` / `PeerDown` /
+- **`erly-dist-pool-blocking::PoolEvent` (or `erly-dist-pool-tokio::PoolEvent`).** `PeerUp` / `PeerDown` /
   `ReconnectAttempt` / `ReconnectFailed` / `ReconnectGaveUp`.
-- **`rizer-erldist-blocking::DistConnectionEvent`
-  (or `rizer-erldist-tokio::DistConnectionEvent`).**
+- **`erly-erldist-blocking::DistConnectionEvent`
+  (or `erly-erldist-tokio::DistConnectionEvent`).**
   `HandshakeBegin` / `HandshakeComplete` / `TickSent` / `TickReceived`
   / `BackpressureWarning` / `BackpressureRecovered` /
   `PeerNotResponding` / `PeerClosed`. The tokio sibling emits
   symmetric event surfaces with matching variant names.
-- **`rizer-node-blocking::NodeEvent` (or `rizer-node-tokio::NodeEvent`).** `PeerConnected` / `PeerDisconnected`
+- **`erly-node-blocking::NodeEvent` (or `erly-node-tokio::NodeEvent`).** `PeerConnected` / `PeerDisconnected`
   / `InboundHandshakeFailed` / `SpawnRequest` / `NetKernelQuery` /
   `GlobalProtocol` / `MailboxBackpressureEngaged` /
   `MailboxBackpressureReleased` / `SubscriptionKilled` /
   `HandlerPanicked`.
-- **`rizer-erldist-blocking::DistConnectionStats`.** Per-connection
+- **`erly-erldist-blocking::DistConnectionStats`.** Per-connection
   counters readable on demand (bytes in / out, ticks, RPC counts,
   backpressure waterline). Sampled, not pushed.
 
@@ -169,7 +169,7 @@ Consumer's observability adapter:
 1. Subscribe to PoolEvents (Pool::poll_events on tick).
 2. Subscribe to DistConnectionEvents per peer
    (DistConnection::lifecycle_events).
-3. Subscribe to NodeEvents if running rizer-node-blocking or rizer-node-tokio.
+3. Subscribe to NodeEvents if running erly-node-blocking or erly-node-tokio.
 4. Periodically read DistConnectionStats for each peer.
 5. Translate each event / stat into the metrics or tracing system
    of choice.
@@ -181,7 +181,7 @@ trees and per-deployment policy choices (label cardinality, scrape
 endpoint shape, tracer init). The foundation provides the event
 surface; the consumer wraps.
 
-Future direction: a sibling `rizer-observability` crate could
+Future direction: a sibling `erly-observability` crate could
 provide canned adapters when a forcing function appears (a real
 consumer asking for one). Out of scope today.
 
@@ -208,7 +208,7 @@ event fan-out is preferable to N parallel pools.
 
 ## Resource limits
 
-`rizer-node-blocking` does not impose hard limits on the number of
+`erly-node-blocking` does not impose hard limits on the number of
 subscriptions, named processes, or in-flight RPCs. A misbehaving
 consumer can exhaust memory before the OS or the orchestrator
 notices. A production deployment configures its own limits.
@@ -216,12 +216,12 @@ notices. A production deployment configures its own limits.
 Current shape:
 
 - **Max subscriptions per Node.** Consumer-configurable in a future
-  release; currently unlimited. Deferred per the `rizer-node-blocking`
+  release; currently unlimited. Deferred per the `erly-node-blocking`
   scope doc.
 - **Max in-flight RPCs per Rpc state machine.** Same; deferred.
 - **Mailbox memory.** Covered today by
   `MailboxOverflowPolicy::Backpressure` or
-  `MailboxOverflowPolicy::KillSubscription`, per the `rizer-node-blocking`
+  `MailboxOverflowPolicy::KillSubscription`, per the `erly-node-blocking`
   scope doc. The policy is per-mailbox; consumers pick.
 
 The deferred items have explicit engineering reasons in the scope

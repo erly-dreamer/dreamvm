@@ -1,0 +1,577 @@
+//! Ill-founded (uninhabited) type detection over a [`SpecDb`].
+//!
+//! A local type declaration is **ill-founded** if no finite term inhabits it.
+//! The canonical motivating cases are direct self-reference (`-type t() ::
+//! t().`) and mutual recursion with no base case (`-type a() :: b(). -type
+//! b() :: a().`).
+//!
+//! # Algorithm
+//!
+//! Least-fixpoint inhabitation over the type-declaration graph. Start every
+//! local type-ref as UNKNOWN (not yet known to be inhabited). Each iteration
+//! marks a type inhabited when its body is inhabited under current knowledge.
+//! Repeat until no type changes state. Any type still not inhabited at
+//! fixpoint has no finite inhabitant and is reported.
+//!
+//! This is a **least**-fixpoint question ("does a finite inhabitant exist?"),
+//! which is the opposite of the greatest-fixpoint question that `erly-types`
+//! answers. `erly-types` conservatively answers "non-empty" for `t() :: t()`
+//! (greatest-fixpoint / widening semantics); that is the correct answer for
+//! subtyping and refinement but the wrong answer for inhabitation. This
+//! analysis does NOT use `erly-types`.
+//!
+//! # Parametric types
+//!
+//! When evaluating a declaration's inhabitance we treat every type parameter
+//! (`Var`) as inhabited -- a parameter can always be instantiated to an
+//! inhabited type. So `-type box(A) :: {A}.` is well-founded: the tuple has
+//! one element, a `Var`, which is inhabited. Use-site emptiness (e.g.
+//! `box(none())`) is out of scope; we validate declarations.
+//!
+//! # Precision boundary
+//!
+//! Two rules that are easy to get wrong:
+//!
+//! - `[T]` (proper list) is ALWAYS inhabited -- `[]` inhabits it even when `T`
+//!   is ill-founded. `[T, ...]` (nonempty) requires at least one `T`, so it is
+//!   inhabited only when `T` is.
+//! - A map is inhabited unless it has at least one *required* (`:=`) entry
+//!   whose value type is uninhabited -- a required key with an empty value type
+//!   cannot be filled. Optional (`=>`) entries never block inhabitation.
+//!
+//! # Cycle-witness detail
+//!
+//! The witnessing cycle (the set of type-refs forming a recursive loop) could
+//! be recovered by inspecting which types remained uninhabited after fixpoint
+//! and tracing their reference edges. That enrichment is speculative future
+//! work; the current surface returns the uninhabited `TypeRef`s only.
+
+use std::collections::HashMap;
+
+use erly_erl_ast::{ListKind, MapEntryKind, TypeExpr};
+use erly_symbols::TypeRef;
+
+use crate::types::SpecDb;
+
+/// Return local type declarations that have no finite inhabitant
+/// (ill-founded), sorted by [`TypeRef`].
+///
+/// Recursive types with no base case are the motivating case; an
+/// explicitly-empty alias such as `-type t() :: none().` is also reported.
+///
+/// The result is sorted for determinism. Only local declarations (those
+/// inside `db.types`) are considered; remote type references are assumed
+/// inhabited (single-module analysis cannot inspect foreign bodies).
+pub fn ill_founded_types(db: &SpecDb) -> Vec<TypeRef> {
+    // Map from TypeRef to current inhabitance belief: `false` = unknown /
+    // not yet known inhabited, `true` = known inhabited.  We start all
+    // local types at `false` and iterate to a least fixpoint.
+    let mut inhabited: HashMap<&TypeRef, bool> = db.types.keys().map(|tr| (tr, false)).collect();
+
+    // Iterate until stable.
+    loop {
+        let mut changed = false;
+        for (tr, decl) in &db.types {
+            if inhabited[tr] {
+                // Already known inhabited; nothing to do.
+                continue;
+            }
+            if expr_inhabited(&decl.body, &inhabited) {
+                *inhabited.get_mut(tr).unwrap() = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Collect type-refs that are NOT inhabited at fixpoint.
+    let mut result: Vec<TypeRef> = inhabited
+        .into_iter()
+        .filter_map(|(tr, inh)| if !inh { Some(tr.clone()) } else { None })
+        .collect();
+    result.sort();
+    result
+}
+
+/// Return `true` iff `expr` is inhabited under the current `known` map.
+///
+/// `known` maps each local `TypeRef` to whether it is currently believed
+/// inhabited.  Types not in `known` are remote (or built-in aliases not
+/// declared locally) and are conservatively treated as inhabited.
+fn expr_inhabited(expr: &TypeExpr, known: &HashMap<&TypeRef, bool>) -> bool {
+    match expr {
+        // ------------------------------------------------------------------
+        // Type variables: a parameter can always be instantiated to something
+        // inhabited.
+        // ------------------------------------------------------------------
+        TypeExpr::Var { .. } => true,
+
+        // ------------------------------------------------------------------
+        // Atom / integer / char / big-integer literals are always inhabited.
+        // ------------------------------------------------------------------
+        TypeExpr::Atom { .. }
+        | TypeExpr::Integer { .. }
+        | TypeExpr::Char { .. }
+        | TypeExpr::BigInteger { .. } => true,
+
+        // ------------------------------------------------------------------
+        // Integer range: inhabited iff the bounds define a non-empty range.
+        // If the bounds are not simple integer literals we assume inhabited.
+        // ------------------------------------------------------------------
+        TypeExpr::Range { low, high, .. } => {
+            match (low.as_ref(), high.as_ref()) {
+                (TypeExpr::Integer { value: lo, .. }, TypeExpr::Integer { value: hi, .. }) => {
+                    lo <= hi
+                }
+                // BigInteger bounds -- conservatively inhabited (ranges that
+                // span the bigint domain always contain something).
+                _ => true,
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Binary / bitstring spec: always inhabited (e.g. <<>> inhabits
+        // <<_:0>> and <<>> inhabits `binary()`).
+        // ------------------------------------------------------------------
+        TypeExpr::Binary { .. } => true,
+
+        // ------------------------------------------------------------------
+        // Union: inhabited iff ANY variant is inhabited.
+        // ------------------------------------------------------------------
+        TypeExpr::Union { variants, .. } => variants.iter().any(|v| expr_inhabited(v, known)),
+
+        // ------------------------------------------------------------------
+        // Annotated (`Name :: Type`): inhabited iff the body is.
+        // ------------------------------------------------------------------
+        TypeExpr::Annotated { body, .. } => expr_inhabited(body, known),
+
+        // ------------------------------------------------------------------
+        // Tuple: inhabited iff ALL elements are inhabited.
+        // ------------------------------------------------------------------
+        TypeExpr::Tuple { elements, .. } => elements.iter().all(|e| expr_inhabited(e, known)),
+
+        // ------------------------------------------------------------------
+        // List: depends on ListKind.
+        //
+        // Proper list `[T]`: ALWAYS inhabited -- `[]` is a proper list even
+        // when `T` is uninhabited.
+        //
+        // Nonempty list `[T, ...]`: needs at least one element of type `T`,
+        // so inhabited iff `T` is.
+        //
+        // Note: `maybe_improper_list` / `nonempty_improper_list` do NOT come
+        // through here -- `erly-erl-ast` routes them to `TypeExpr::Call`
+        // (preserving the tail type), so they hit the `Call` arm and resolve
+        // via `builtin_inhabited` -> inhabited. That is sound:
+        // `maybe_improper_list` includes the empty list (genuinely inhabited),
+        // and `nonempty_improper_list(none(), _)` is the only imprecise case --
+        // reported inhabited when it is not, a safe false-negative.
+        // ------------------------------------------------------------------
+        TypeExpr::List {
+            element, list_kind, ..
+        } => match list_kind {
+            ListKind::Proper => true,
+            ListKind::Nonempty => expr_inhabited(element, known),
+        },
+
+        // ------------------------------------------------------------------
+        // Map: inhabited unless a REQUIRED (`:=`) entry has an uninhabited
+        // value type (you cannot construct a value for that key).  Optional
+        // (`=>`) entries are skippable -- `#{}` always inhabits a map with
+        // only optional entries.
+        // ------------------------------------------------------------------
+        TypeExpr::Map { entries, .. } => !entries
+            .iter()
+            .any(|e| e.kind == MapEntryKind::Exact && !expr_inhabited(&e.value, known)),
+
+        // ------------------------------------------------------------------
+        // Record: conservative -- record tuples always exist (the record
+        // type does not impose a recursive self-reference by construction).
+        // ------------------------------------------------------------------
+        TypeExpr::Record { .. } => true,
+
+        // ------------------------------------------------------------------
+        // Function type: inhabited (function values exist).
+        // ------------------------------------------------------------------
+        TypeExpr::Fun { .. } => true,
+
+        // ------------------------------------------------------------------
+        // Type call: local vs remote vs builtin.
+        // ------------------------------------------------------------------
+        TypeExpr::Call {
+            module, name, args, ..
+        } => {
+            match module {
+                Some(_) => {
+                    // Remote type: single-module analysis cannot inspect the
+                    // body.  Conservative: assume inhabited.
+                    true
+                }
+                None => {
+                    // Could be a builtin or a locally-declared type.
+                    let name_str = name.as_str();
+
+                    // Resolve whether this name is a locally-declared type.
+                    // Every key in `known` shares the SpecDb's single module,
+                    // so a (name, arity) pair uniquely identifies at most one
+                    // local `TypeRef`. We scan by (name, arity) rather than
+                    // reconstructing the `TypeRef`: the type-decl set is small
+                    // and this is a cold validation path, so the linear scan
+                    // is the right shape (no profile justifies a by-name index).
+                    let arity = args.len();
+                    let local_match = known.iter().find(|(tr, _)| {
+                        tr.name().as_str() == name_str && usize::from(tr.arity()) == arity
+                    });
+
+                    if let Some((_, &inh)) = local_match {
+                        // This call refers to a locally-declared type.
+                        inh
+                    } else {
+                        // Not a local type: must be a builtin (or an
+                        // out-of-scope remote that slipped through).
+                        builtin_inhabited(name_str)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Return `true` for builtins that are inhabited, `false` for empty types.
+///
+/// Everything is inhabited except the empty-type builtins (`none`,
+/// `no_return`, `never`).  Unknown names (future OTP builtins, third-party
+/// type aliases not declared locally) are conservatively treated as inhabited.
+fn builtin_inhabited(name: &str) -> bool {
+    !matches!(name, "none" | "no_return" | "never")
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_erl_ast::{Anno, MapTypeEntry};
+    use erly_symbols::{Atom, ModuleRef};
+
+    use crate::types::{SpecDb, TypeDecl, TypeDeclKind};
+
+    fn atom(s: &str) -> Atom {
+        s.parse().unwrap()
+    }
+
+    fn module() -> ModuleRef {
+        ModuleRef::Erlang(atom("m"))
+    }
+
+    fn tref(name: &str) -> TypeRef {
+        TypeRef::new(module(), atom(name), 0)
+    }
+
+    fn tref_arity(name: &str, arity: u8) -> TypeRef {
+        TypeRef::new(module(), atom(name), arity)
+    }
+
+    /// Make a SpecDb that contains only the given type declarations.
+    fn db_with_types(decls: Vec<(TypeRef, TypeExpr)>) -> SpecDb {
+        let module = module();
+        let mut types = std::collections::BTreeMap::new();
+        for (tr, body) in decls {
+            let decl = TypeDecl {
+                kind: TypeDeclKind::Type,
+                type_ref: tr.clone(),
+                params: Vec::new(),
+                body,
+                anno: Anno::default(),
+            };
+            types.insert(tr, decl);
+        }
+        SpecDb {
+            module,
+            specs: std::collections::BTreeMap::new(),
+            types,
+            callbacks: std::collections::BTreeMap::new(),
+            optional_callbacks: std::collections::BTreeSet::new(),
+            exported_types: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// Make a local Call with no module qualifier.
+    fn local_call(name: &str, arity: usize) -> TypeExpr {
+        TypeExpr::Call {
+            module: None,
+            name: atom(name),
+            args: vec![
+                TypeExpr::Var {
+                    name: atom("_"),
+                    anno: Anno::default()
+                };
+                arity
+            ],
+            anno: Anno::default(),
+        }
+    }
+
+    fn builtin(name: &str) -> TypeExpr {
+        TypeExpr::Call {
+            module: None,
+            name: atom(name),
+            args: Vec::new(),
+            anno: Anno::default(),
+        }
+    }
+
+    fn remote_call(module_name: &str, name: &str) -> TypeExpr {
+        TypeExpr::Call {
+            module: Some(atom(module_name)),
+            name: atom(name),
+            args: Vec::new(),
+            anno: Anno::default(),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Ill-founded cases: must be flagged
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn direct_self_reference_is_ill_founded() {
+        // -type t() :: t().
+        let db = db_with_types(vec![(tref("t"), local_call("t", 0))]);
+        assert_eq!(ill_founded_types(&db), vec![tref("t")]);
+    }
+
+    #[test]
+    fn mutual_recursion_no_base_case_is_ill_founded() {
+        // -type a() :: b().   -type b() :: a().
+        let db = db_with_types(vec![
+            (tref("a"), local_call("b", 0)),
+            (tref("b"), local_call("a", 0)),
+        ]);
+        let result = ill_founded_types(&db);
+        assert!(result.contains(&tref("a")), "expected a in {result:?}");
+        assert!(result.contains(&tref("b")), "expected b in {result:?}");
+    }
+
+    #[test]
+    fn stream_tuple_self_ref_is_ill_founded() {
+        // -type stream() :: {integer(), stream()}.
+        let body = TypeExpr::Tuple {
+            elements: vec![builtin("integer"), local_call("stream", 0)],
+            anno: Anno::default(),
+        };
+        let db = db_with_types(vec![(tref("stream"), body)]);
+        assert_eq!(ill_founded_types(&db), vec![tref("stream")]);
+    }
+
+    #[test]
+    fn explicit_none_alias_is_ill_founded() {
+        // -type e() :: none().
+        let db = db_with_types(vec![(tref("e"), builtin("none"))]);
+        assert_eq!(ill_founded_types(&db), vec![tref("e")]);
+    }
+
+    #[test]
+    fn tuple_all_union_branches_are_self_ref_is_ill_founded() {
+        // -type t() :: {a | t()}.  All union branches in the element
+        // are either the atom `a` (inhabited) or self-ref ... but the
+        // element itself is inhabited because the union has `a`.
+        // Let's do a truly all-ill case: t() :: {t() | t()}.
+        let all_ill_union = TypeExpr::Union {
+            variants: vec![local_call("t", 0), local_call("t", 0)],
+            anno: Anno::default(),
+        };
+        let body = TypeExpr::Tuple {
+            elements: vec![all_ill_union],
+            anno: Anno::default(),
+        };
+        let db = db_with_types(vec![(tref("t"), body)]);
+        assert_eq!(ill_founded_types(&db), vec![tref("t")]);
+    }
+
+    #[test]
+    fn nonempty_list_of_ill_founded_element_is_ill_founded() {
+        // -type t() :: t().
+        // -type nonempty_lst() :: [t(), ...].
+        // nonempty needs an element of type t() which is ill-founded.
+        let body_t = local_call("t", 0);
+        let body_lst = TypeExpr::List {
+            element: Box::new(local_call("t", 0)),
+            list_kind: ListKind::Nonempty,
+            anno: Anno::default(),
+        };
+        let db = db_with_types(vec![(tref("t"), body_t), (tref("nonempty_lst"), body_lst)]);
+        let result = ill_founded_types(&db);
+        assert!(result.contains(&tref("t")), "t must be flagged");
+        assert!(
+            result.contains(&tref("nonempty_lst")),
+            "nonempty_lst must be flagged"
+        );
+    }
+
+    #[test]
+    fn map_with_required_key_of_ill_founded_value_is_ill_founded() {
+        // -type t() :: t().
+        // -type m() :: #{integer() := t()}.
+        let body_t = local_call("t", 0);
+        let body_m = TypeExpr::Map {
+            entries: vec![MapTypeEntry {
+                kind: MapEntryKind::Exact,
+                key: builtin("integer"),
+                value: local_call("t", 0),
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        };
+        let db = db_with_types(vec![(tref("t"), body_t), (tref("m"), body_m)]);
+        let result = ill_founded_types(&db);
+        assert!(result.contains(&tref("t")), "t must be flagged");
+        assert!(result.contains(&tref("m")), "m must be flagged");
+    }
+
+    // ------------------------------------------------------------------
+    // Well-founded cases: must NOT be flagged
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn tree_with_base_case_is_well_founded() {
+        // -type tree() :: leaf | {tree(), tree()}.
+        // `leaf` is an atom literal -> inhabited -> union is inhabited.
+        let body = TypeExpr::Union {
+            variants: vec![
+                TypeExpr::Atom {
+                    value: atom("leaf"),
+                    anno: Anno::default(),
+                },
+                TypeExpr::Tuple {
+                    elements: vec![local_call("tree", 0), local_call("tree", 0)],
+                    anno: Anno::default(),
+                },
+            ],
+            anno: Anno::default(),
+        };
+        let db = db_with_types(vec![(tref("tree"), body)]);
+        assert_eq!(ill_founded_types(&db), vec![]);
+    }
+
+    #[test]
+    fn proper_list_of_ill_founded_element_is_well_founded() {
+        // -type t() :: t().           -- ill-founded
+        // -type lst() :: [t()].       -- proper list: [] inhabits it, well-founded
+        let body_t = local_call("t", 0);
+        let body_lst = TypeExpr::List {
+            element: Box::new(local_call("t", 0)),
+            list_kind: ListKind::Proper,
+            anno: Anno::default(),
+        };
+        let db = db_with_types(vec![(tref("t"), body_t), (tref("lst"), body_lst)]);
+        let result = ill_founded_types(&db);
+        // t is ill-founded, but lst is NOT
+        assert!(result.contains(&tref("t")), "t must be flagged");
+        assert!(
+            !result.contains(&tref("lst")),
+            "lst must NOT be flagged ([] inhabits [t()])"
+        );
+    }
+
+    #[test]
+    fn parametric_box_is_well_founded() {
+        // -type box(A) :: {A}.
+        // A is a Var -> inhabited; tuple of inhabited -> inhabited.
+        let mut db = db_with_types(vec![]);
+        let tr = tref_arity("box", 1);
+        let decl = TypeDecl {
+            kind: TypeDeclKind::Type,
+            type_ref: tr.clone(),
+            params: vec![atom("A")],
+            body: TypeExpr::Tuple {
+                elements: vec![TypeExpr::Var {
+                    name: atom("A"),
+                    anno: Anno::default(),
+                }],
+                anno: Anno::default(),
+            },
+            anno: Anno::default(),
+        };
+        db.types.insert(tr.clone(), decl);
+        assert_eq!(ill_founded_types(&db), vec![]);
+    }
+
+    #[test]
+    fn remote_type_reference_is_assumed_inhabited() {
+        // -type t() :: other_mod:thing().
+        // We cannot see the other module; conservatively inhabited.
+        let body = remote_call("other_mod", "thing");
+        let db = db_with_types(vec![(tref("t"), body)]);
+        assert_eq!(ill_founded_types(&db), vec![]);
+    }
+
+    #[test]
+    fn map_with_only_optional_entries_of_ill_founded_is_well_founded() {
+        // -type t() :: t().
+        // -type m() :: #{integer() => t()}.  -- optional entry, #{} inhabits
+        let body_t = local_call("t", 0);
+        let body_m = TypeExpr::Map {
+            entries: vec![MapTypeEntry {
+                kind: MapEntryKind::Assoc,
+                key: builtin("integer"),
+                value: local_call("t", 0),
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        };
+        let db = db_with_types(vec![(tref("t"), body_t), (tref("m"), body_m)]);
+        let result = ill_founded_types(&db);
+        assert!(result.contains(&tref("t")), "t must be flagged");
+        assert!(
+            !result.contains(&tref("m")),
+            "m must NOT be flagged (empty map inhabits it)"
+        );
+    }
+
+    #[test]
+    fn integer_builtin_is_well_founded() {
+        // -type t() :: integer().
+        let db = db_with_types(vec![(tref("t"), builtin("integer"))]);
+        assert_eq!(ill_founded_types(&db), vec![]);
+    }
+
+    #[test]
+    fn empty_db_returns_empty() {
+        let db = db_with_types(vec![]);
+        assert_eq!(ill_founded_types(&db), vec![]);
+    }
+
+    #[test]
+    fn result_is_sorted() {
+        // Three ill-founded types; result should come back in BTreeMap order.
+        let db = db_with_types(vec![
+            (tref("z"), local_call("z", 0)),
+            (tref("a"), local_call("a", 0)),
+            (tref("m"), local_call("m", 0)),
+        ]);
+        let result = ill_founded_types(&db);
+        let mut sorted = result.clone();
+        sorted.sort();
+        assert_eq!(result, sorted, "result must be sorted");
+        assert_eq!(result.len(), 3);
+    }
+
+    #[test]
+    fn no_return_alias_is_ill_founded() {
+        // -type t() :: no_return().
+        let db = db_with_types(vec![(tref("t"), builtin("no_return"))]);
+        assert_eq!(ill_founded_types(&db), vec![tref("t")]);
+    }
+
+    #[test]
+    fn any_builtin_is_well_founded() {
+        // -type t() :: any().
+        let db = db_with_types(vec![(tref("t"), builtin("any"))]);
+        assert_eq!(ill_founded_types(&db), vec![]);
+    }
+}

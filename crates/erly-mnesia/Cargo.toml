@@ -1,0 +1,24 @@
+[package]
+name = "erly-mnesia"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Read-only reader for an offline mnesia data directory (schema.DAT, .DCD, .DCL, disc_only_copies .DAT)."
+
+# Layer 3 (see crates/xtask/src/main.rs::layer_map). Layer-3 composition
+# crate; per-file parsers are sans-io, the directory walker uses std::fs.
+# Public surface declared in docs/crates/erly-mnesia.md.
+
+[dependencies]
+erly-dets = { path = "../erly-dets" }
+erly-disk-log = { path = "../erly-disk-log" }
+erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"
+toml = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"

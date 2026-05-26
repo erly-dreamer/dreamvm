@@ -1,5 +1,5 @@
 #!/usr/bin/env escript
-%% erl_term_probe.erl -- Erlang side of the rizer-erl-term differential oracle.
+%% erl_term_probe.erl -- Erlang side of the erly-erl-term differential oracle.
 %%
 %% Reads `<description>\t<source_text>` from stdin, one pair per line.
 %% For each line the script:

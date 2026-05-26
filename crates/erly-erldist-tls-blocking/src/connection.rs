@@ -1,0 +1,435 @@
+//! `TlsDistConnection` -- post-handshake distribution connection over TLS.
+//!
+//! Thin wrapper around `erly_erldist_blocking::BlockingDistState` and the
+//! shared driver functions. The transport-specific type `TlsStream` lives here
+//! alongside the `BlockingTransport` impl that lets the shared driver operate
+//! over it.
+
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use erly_erldist::{DFlags, DistEvent, DistMessage, PeerInfo};
+use erly_erldist_blocking::{
+    BlockingTransport, DistConnectionEvent, DistConnectionStats, PipeWaker, waker::WakeupPipe,
+};
+
+use crate::error::TlsDistBlockingError;
+
+// Re-export Adapter so consumers can `use erly_erldist_tls_blocking::Adapter`
+// interchangeably with `use erly_erldist::Adapter`.
+pub use erly_erldist_blocking::Adapter;
+
+// ---------------------------------------------------------------------------
+// TlsDistConnectionStats
+// ---------------------------------------------------------------------------
+
+/// Cumulative statistics for a [`TlsDistConnection`].
+///
+/// Carries the shared `DistConnectionStats` shape under `inner` and adds
+/// the TLS-specific snapshot fields alongside. The nested shape keeps the
+/// common-field set in one place: when `DistConnectionStats` grows a new
+/// counter, this struct picks it up automatically.
+#[derive(Debug, Clone)]
+pub struct TlsDistConnectionStats {
+    /// Shared connection counters (byte / message / tick totals,
+    /// lifecycle timestamps, negotiated flags, atom-cache stats).
+    pub inner: DistConnectionStats,
+    /// Negotiated TLS protocol version.
+    pub tls_version: rustls::ProtocolVersion,
+    /// Negotiated cipher suite.
+    pub cipher_suite: rustls::SupportedCipherSuite,
+}
+
+/// Project the TLS stats snapshot to the common plaintext-compatible shape.
+impl From<&TlsDistConnectionStats> for DistConnectionStats {
+    fn from(s: &TlsDistConnectionStats) -> Self {
+        s.inner.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsStream -- type-erased wrapper over client / server StreamOwned
+// ---------------------------------------------------------------------------
+
+/// Type-erased TLS stream that can be either client-side or server-side.
+///
+/// Using an enum avoids generics on `TlsDistConnection` while still keeping
+/// the two concrete types separate at construction.
+pub(crate) enum TlsStream {
+    Client(rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>),
+    Server(rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>),
+}
+
+impl TlsStream {
+    pub fn get_ref_tcp(&self) -> &std::net::TcpStream {
+        match self {
+            TlsStream::Client(s) => s.get_ref(),
+            TlsStream::Server(s) => s.get_ref(),
+        }
+    }
+
+    pub fn tls_version(&self) -> Option<rustls::ProtocolVersion> {
+        match self {
+            TlsStream::Client(s) => s.conn.protocol_version(),
+            TlsStream::Server(s) => s.conn.protocol_version(),
+        }
+    }
+
+    pub fn cipher_suite(&self) -> Option<rustls::SupportedCipherSuite> {
+        match self {
+            TlsStream::Client(s) => s.conn.negotiated_cipher_suite(),
+            TlsStream::Server(s) => s.conn.negotiated_cipher_suite(),
+        }
+    }
+}
+
+impl Read for TlsStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            TlsStream::Client(s) => s.read(buf),
+            TlsStream::Server(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for TlsStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            TlsStream::Client(s) => s.write(buf),
+            TlsStream::Server(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            TlsStream::Client(s) => s.flush(),
+            TlsStream::Server(s) => s.flush(),
+        }
+    }
+}
+
+impl BlockingTransport for TlsStream {
+    fn set_read_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
+        match self {
+            TlsStream::Client(s) => s.sock.set_read_timeout(t),
+            TlsStream::Server(s) => s.sock.set_read_timeout(t),
+        }
+    }
+
+    fn set_write_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
+        match self {
+            TlsStream::Client(s) => s.sock.set_write_timeout(t),
+            TlsStream::Server(s) => s.sock.set_write_timeout(t),
+        }
+    }
+
+    fn write_timeout(&self) -> io::Result<Option<Duration>> {
+        match self {
+            TlsStream::Client(s) => s.sock.write_timeout(),
+            TlsStream::Server(s) => s.sock.write_timeout(),
+        }
+    }
+
+    /// Half-close the write side of the connection.
+    ///
+    /// rustls's `StreamOwned` does not expose a direct half-close. The
+    /// canonical graceful shutdown for TLS is: send a `close_notify` alert,
+    /// flush it to the peer, then half-close the underlying TCP write side.
+    /// `conn.send_close_notify()` queues the alert;
+    /// `conn.complete_io(&mut sock)` drives it onto the wire.
+    /// The TCP `shutdown(Write)` signals EOF on the plaintext side after the
+    /// TLS record is flushed.
+    ///
+    /// After the write half-close, the peer's `close_notify` is drained from
+    /// the read side with a bounded 500 ms timeout, mirroring OTP's
+    /// `tls_gen_connection:close/2` (`tls_gen_connection.erl:562-574`).
+    /// Drain errors are not fatal -- the close is already in progress; they
+    /// are discarded silently.
+    fn shutdown_write(&mut self) -> io::Result<()> {
+        // Macro-like helper to avoid repeating the drain logic for each arm.
+        macro_rules! do_shutdown {
+            ($s:expr) => {{
+                $s.conn.send_close_notify();
+                let _ = $s.conn.complete_io(&mut $s.sock);
+                $s.sock.shutdown(Shutdown::Write)?;
+
+                // Bounded drain of the peer's close_notify. 500 ms matches
+                // the posture OTP's tls_gen_connection uses for its
+                // read-side drain. Failure (timeout, broken pipe) is
+                // intentionally ignored -- the close is already in progress
+                // and a drain error does not change the outcome for the caller.
+                let _ = $s.sock.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut drain_buf = [0u8; 256];
+                loop {
+                    match $s.read(&mut drain_buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {} // discard peer bytes until EOF or error
+                    }
+                }
+                Ok(())
+            }};
+        }
+
+        match self {
+            TlsStream::Client(s) => do_shutdown!(s),
+            TlsStream::Server(s) => do_shutdown!(s),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsDistConnection
+// ---------------------------------------------------------------------------
+
+/// A fully-established Erlang distribution connection over TLS.
+///
+/// Owns the `TlsStream` transport and delegates all post-handshake I/O loop
+/// logic to the shared `erly_erldist_blocking::driver` module via
+/// [`BlockingDistState`]. The TLS-specific snapshot fields
+/// (`tls_version`, `cipher_suite`) are cached at construction from the
+/// post-handshake stream state.
+///
+/// Created by [`crate::connect`] (initiator) or [`crate::TlsListener::accept`]
+/// (acceptor). The consumer cannot tell which role a `TlsDistConnection` was
+/// established in; the post-handshake surface is identical.
+///
+/// Drive via `poll` / `send`. Implements [`Adapter`] so a consumer with a
+/// generic driver that takes `impl Adapter` can swap transports without
+/// code changes.
+///
+/// Reference: `lib/kernel/src/dist_util.erl` `con_loop`.
+pub struct TlsDistConnection {
+    // `Option` so `Drop` can take ownership without unsafe code.
+    // Invariant: `Some` for the entire live lifetime; `None` only after
+    // `close` or `drop` runs.
+    stream: Option<TlsStream>,
+    state: erly_erldist_blocking::BlockingDistState,
+    // TLS-specific snapshot fields captured once at construction from the
+    // post-handshake stream; the connection is only built after the TLS
+    // handshake completes so these are always populated.
+    tls_version: rustls::ProtocolVersion,
+    cipher_suite: rustls::SupportedCipherSuite,
+    /// Read end of the wakeup descriptor. Reserved for a future non-blocking
+    /// TLS poll variant; the current `Adapter::poll` doesn't interrupt mid-read.
+    #[allow(dead_code)]
+    wakeup_rx: std::os::unix::io::OwnedFd,
+    /// Write end of the wakeup descriptor, shared with [`PipeWaker`] clones.
+    wakeup_tx: Arc<std::os::unix::io::OwnedFd>,
+}
+
+impl fmt::Debug for TlsDistConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsDistConnection")
+            .field("peer_info", self.state.peer_info())
+            .field("negotiated_flags", &self.state.negotiated_flags())
+            .field("write_buf_len", &self.state.write_buf_len())
+            .field("tls_version", &self.tls_version)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TlsDistConnection {
+    /// Construct a `TlsDistConnection` from its constituent parts.
+    ///
+    /// Called by `connect` and `TlsListener::accept` after both the TLS
+    /// and dist handshakes complete.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build(
+        stream: TlsStream,
+        state: erly_erldist_blocking::BlockingDistState,
+    ) -> Self {
+        let tls_version = stream
+            .tls_version()
+            .expect("TLS version invariant: connection only built after handshake completes");
+        let cipher_suite = stream
+            .cipher_suite()
+            .expect("cipher suite invariant: connection only built after handshake completes");
+
+        let wakeup = WakeupPipe::new();
+        TlsDistConnection {
+            stream: Some(stream),
+            state,
+            tls_version,
+            cipher_suite,
+            wakeup_rx: wakeup.rx,
+            wakeup_tx: wakeup.tx,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Accessors
+    // -----------------------------------------------------------------------
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        self.state.peer_info()
+    }
+
+    /// The capability flags negotiated during the dist handshake.
+    pub fn negotiated_flags(&self) -> DFlags {
+        self.state.negotiated_flags()
+    }
+
+    /// Register a [`erly_erldist::TrafficObserver`] to observe every frame
+    /// this connection decodes or encodes, with the raw wire bytes. Intended
+    /// for diagnostic tooling (conversation recorders, protocol tracers).
+    pub fn set_traffic_observer(
+        &mut self,
+        observer: std::sync::Arc<dyn erly_erldist::TrafficObserver>,
+    ) {
+        self.state.set_traffic_observer(observer);
+    }
+
+    /// Remove any registered traffic observer.
+    pub fn clear_traffic_observer(&mut self) {
+        self.state.clear_traffic_observer();
+    }
+
+    /// The TLS protocol version negotiated during the TLS handshake.
+    pub fn negotiated_tls_version(&self) -> rustls::ProtocolVersion {
+        self.tls_version
+    }
+
+    /// The cipher suite negotiated during the TLS handshake.
+    pub fn negotiated_cipher_suite(&self) -> rustls::SupportedCipherSuite {
+        self.cipher_suite
+    }
+
+    /// Number of bytes currently queued in the write buffer.
+    pub fn pending_write_bytes(&self) -> usize {
+        self.state.write_buf_len()
+    }
+
+    /// Drain and return all queued lifecycle events.
+    ///
+    /// The internal queue is bounded at 4096 entries; the oldest entry is
+    /// dropped when the queue is full. Call this periodically to avoid
+    /// missing events under sustained load.
+    pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent> {
+        self.state.drain_lifecycle_events()
+    }
+
+    /// Return a snapshot of cumulative connection statistics.
+    pub fn stats(&self) -> TlsDistConnectionStats {
+        TlsDistConnectionStats {
+            inner: self.state.stats(),
+            tls_version: self.tls_version,
+            cipher_suite: self.cipher_suite,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Public API
+    // -----------------------------------------------------------------------
+
+    /// Encode `msg` and queue the resulting bytes for transmission.
+    ///
+    /// Attempts a best-effort flush immediately. Bytes that the OS / TLS
+    /// record layer does not accept stay queued for the next `poll` call.
+    ///
+    /// Returns `Err(WriteBufferFull)` if the total queued bytes would exceed
+    /// `TickConfig::max_pending_writes_bytes` after appending the encoded message.
+    pub fn send(&mut self, msg: DistMessage) -> Result<(), TlsDistBlockingError> {
+        let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
+        erly_erldist_blocking::driver::send(&mut self.state, stream, msg).map_err(Into::into)
+    }
+
+    /// Block until `msg` is fully written to the socket or `deadline` passes.
+    ///
+    /// Encodes the message once, queues it, then loops flushing until the
+    /// write buffer drains or the deadline is reached. Returns
+    /// `Err(Timeout { stage: Write })` if the deadline expires before the
+    /// buffer drains.
+    pub fn send_blocking(
+        &mut self,
+        msg: DistMessage,
+        deadline: Instant,
+    ) -> Result<(), TlsDistBlockingError> {
+        let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
+        erly_erldist_blocking::driver::send_blocking(&mut self.state, stream, msg, deadline)
+            .map_err(Into::into)
+    }
+
+    /// Send a minimal health-check probe to the peer's `rex` server and
+    /// wait for a reply.
+    ///
+    /// Sends a `{$gen_call, {FromPid, Tag}, {call, erlang, node, [], none}}`
+    /// `RegSend` to `rex` and waits for the first `DistEvent::Message` reply
+    /// within `timeout`.
+    ///
+    /// Returns the elapsed round-trip time on success.
+    pub fn health_check(&mut self, timeout: Duration) -> Result<Duration, TlsDistBlockingError> {
+        let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
+        erly_erldist_blocking::driver::health_check(&mut self.state, stream, timeout)
+            .map_err(Into::into)
+    }
+
+    /// Drive the connection for up to `timeout`.
+    ///
+    /// In one call:
+    /// 1. Returns any buffered events immediately.
+    /// 2. Checks the dead-peer deadline (`now - last_read_at > net_ticktime`).
+    /// 3. Flushes the write buffer opportunistically.
+    /// 4. Sends a tick frame if the tick interval has elapsed.
+    /// 5. Reads available bytes from the TLS stream.
+    /// 6. Feeds read bytes through `Connection::feed_bytes`.
+    /// 7. Loops until `timeout` elapses or at least one event is ready.
+    ///
+    /// Returns `Ok(Vec<DistEvent>)`, possibly empty if `timeout` elapsed
+    /// without inbound data. Returns `Err(PeerNotResponding)` if the
+    /// dead-peer deadline fires.
+    pub fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, TlsDistBlockingError> {
+        let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
+        erly_erldist_blocking::driver::poll(&mut self.state, stream, timeout).map_err(Into::into)
+    }
+
+    /// Flush pending writes and close the TLS connection gracefully.
+    ///
+    /// Best-effort: tries to flush queued writes before sending a TLS
+    /// `close_notify` and half-closing the TCP write side.
+    /// Returns `Err` if the flush or shutdown errors.
+    ///
+    /// The `Drop` impl calls this and ignores the result.
+    pub fn close(mut self) -> Result<(), TlsDistBlockingError> {
+        self.close_in_place()
+    }
+
+    /// Internal close that works on `&mut self` so `Drop` can call it.
+    fn close_in_place(&mut self) -> Result<(), TlsDistBlockingError> {
+        let mut stream = match self.stream.take() {
+            Some(s) => s,
+            None => return Ok(()), // already closed (double-drop or after close())
+        };
+        erly_erldist_blocking::driver::close(&mut self.state, &mut stream).map_err(Into::into)
+    }
+}
+
+impl Drop for TlsDistConnection {
+    fn drop(&mut self) {
+        let _ = self.close_in_place();
+    }
+}
+
+impl Adapter for TlsDistConnection {
+    type Error = TlsDistBlockingError;
+    type Waker = PipeWaker;
+
+    fn send(&mut self, msg: DistMessage) -> Result<(), TlsDistBlockingError> {
+        TlsDistConnection::send(self, msg)
+    }
+
+    /// Poll for inbound events using `select(2)` over the TLS socket and the
+    /// implementation. See ADR 0030 (Wave 3 will plumb wake() through the
+    /// pool tier; the trait-level interruption-during-poll is best-effort).
+    fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, TlsDistBlockingError> {
+        let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
+        erly_erldist_blocking::driver::poll(&mut self.state, stream, timeout).map_err(Into::into)
+    }
+
+    fn waker(&self) -> PipeWaker {
+        PipeWaker::from_tx(Arc::clone(&self.wakeup_tx))
+    }
+}

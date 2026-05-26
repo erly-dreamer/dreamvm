@@ -27,7 +27,7 @@ When the pin moves to the next major OTP version:
 
 ### OTP 29: `beam_lib:md5_chunks/0` adds `Recs` and `DbgB`
 
-**Where:** `crates/rizer-beam-format/src/iff.rs::SIGNIFICANT_CHUNKS`
+**Where:** `crates/erly-beam-format/src/iff.rs::SIGNIFICANT_CHUNKS`
 (currently 9 entries matching OTP 28.5's `md5_chunks/0`).
 
 **Why deferred:** OTP 28 emits `DbgB` as part of `ExtraChunks`
@@ -55,11 +55,11 @@ beam-format oracle.
 ### OTP 29: native records become first-class in our fixture corpus
 
 **Where:**
-- `crates/rizer-erl-ast/` (already supports `Form::NativeRecord`
+- `crates/erly-erl-ast/` (already supports `Form::NativeRecord`
   via the parser).
-- `crates/rizer-beam-diff/src/diff.rs::records_map` (already
+- `crates/erly-beam-diff/src/diff.rs::records_map` (already
   handles `Form::NativeRecord`).
-- `crates/rizer-types/`, `crates/rizer-types-stdlib/` if either
+- `crates/erly-types/`, `crates/erly-types-stdlib/` if either
   encodes record types.
 
 **Why deferred:** Native records (EEP-79) first landed in OTP
@@ -78,7 +78,7 @@ F-XXXX" comments about native records.
 
 ### OTP 29: `erlang:is_record/3` becomes a two-clause spec
 
-**Where:** `crates/rizer-types-stdlib/src/generated/erlang.rs::build_is_record_3`
+**Where:** `crates/erly-types-stdlib/src/generated/erlang.rs::build_is_record_3`
 (generated against the OTP-pinned `mise.toml`).
 
 **Why deferred:** OTP-28's `is_record/3` has a single-clause spec
@@ -105,7 +105,7 @@ Update any consumer relying on the old single-clause shape.
 
 ### OTP 29: `DFLAG_NATIVE_RECORDS` joins `DFLAG_DIST_HOPEFULLY`
 
-**Where:** `crates/rizer-erldist/src/dflags.rs::DFlag::NativeRecords`
+**Where:** `crates/erly-erldist/src/dflags.rs::DFlag::NativeRecords`
 doc comment (notes the OTP-29 HOPEFULLY membership).
 
 **Why deferred:** `DFLAG_NATIVE_RECORDS` is defined across OTP
@@ -127,8 +127,8 @@ that pins the default flag set.
 
 ### OTP 27 / OTP 28: allocator-histogram formula and carrier offset
 
-**Where:** `crates/rizer-instrument/src/types.rs` and
-`docs/crates/rizer-instrument.md` (scope doc).
+**Where:** `crates/erly-instrument/src/types.rs` and
+`docs/crates/erly-instrument.md` (scope doc).
 
 **Why deferred:** The allocator histogram slot formula changed at
 OTP 27 (`u64_log2(v+1)` → `get_hist_slot(v)`) and OTP 27+ added a
@@ -147,9 +147,9 @@ table to the scope doc.
 
 ---
 
-### Pre-existing: `rizer-erl-ast` audit F-0001..F-0005 / F-0008
+### Pre-existing: `erly-erl-ast` audit F-0001..F-0005 / F-0008
 
-**Where:** `~/audits/rizer/false-positives.md` (decline stanzas
+**Where:** `~/audits/erly/false-positives.md` (decline stanzas
 for the native-record family).
 
 **Why deferred:** Auditor misattributed the OTP version. "Implement

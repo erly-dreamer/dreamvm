@@ -1,0 +1,190 @@
+//! `CodeTokioClient` connection type and async BIF wrappers.
+
+use std::time::Duration;
+
+use erly_code::{
+    CodeMode, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult,
+    encode_all_loaded_call, encode_get_mode_call, encode_get_path_call,
+    encode_module_status_all_call, encode_module_status_call, encode_purge_call,
+    encode_soft_purge_call, encode_which_call, parse_all_loaded_reply, parse_get_mode_reply,
+    parse_get_path_reply, parse_module_status_all_reply, parse_module_status_reply,
+    parse_purge_reply, parse_soft_purge_reply, parse_which_reply,
+};
+use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_rpc::{LocalCaller, Rpc};
+use erly_rpc_tokio::AsyncClient;
+use erly_symbols::{Atom, NodeName};
+
+use crate::error::CodeTokioClientError;
+
+/// An async connection to a remote BEAM node for querying and managing the
+/// code server.
+///
+/// Wraps `code:all_loaded/0`, `code:which/1`, `code:module_status/1`,
+/// `code:module_status_all/0`, `code:get_path/0`, `code:get_mode/0`,
+/// `code:purge/1`, and `code:soft_purge/1` via the BEAM distribution protocol.
+///
+/// A thin newtype over [`AsyncClient`] (which owns the adapter task, the RPC
+/// correlation state machine, and the per-call timeout); this type adds the
+/// typed code-server query and mutation surface. Generic over the control-plane
+/// adapter so tests can substitute a recording mock; production code uses the
+/// default [`erly_erldist_tokio::DistConnection`] adapter via
+/// [`CodeTokioClient::connect`].
+pub struct CodeTokioClient<A: AsyncAdapter + Send + 'static>(
+    AsyncClient<A, CodeTokioClientError>,
+    PeerInfo,
+);
+
+impl CodeTokioClient<erly_erldist_tokio::DistConnection> {
+    /// Connect to a remote BEAM node and prepare for code-server queries.
+    ///
+    /// Performs the full EPMD lookup + dist handshake via
+    /// [`erly_erldist_tokio::connect`], then synthesises the local
+    /// caller identity for the RPC state machine.
+    pub async fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &erly_erldist_tokio::ConnectOptions,
+    ) -> Result<Self, CodeTokioClientError> {
+        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+            .await
+            .map_err(CodeTokioClientError::Connect)?;
+        let peer_info = conn.peer().clone();
+        let lc = LocalCaller::try_from(local).map_err(CodeTokioClientError::ZeroCreation)?;
+        let rpc = Rpc::new(lc, false);
+        let inner = AsyncClient::spawn(conn, rpc);
+        Ok(Self(inner, peer_info))
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
+    /// Build a `CodeTokioClient` from caller-supplied parts.
+    ///
+    /// Test-only entry point used to drive the lifecycle through a mock async
+    /// adapter; production code calls [`CodeTokioClient::connect`].
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        Self(AsyncClient::spawn(adapter, rpc), peer_info)
+    }
+
+    /// The per-call RPC timeout. Defaults to 5s.
+    pub fn rpc_timeout(&self) -> Duration {
+        self.0.rpc_timeout()
+    }
+
+    /// Set the per-call RPC timeout. Applies to every subsequent query.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.0.set_rpc_timeout(timeout);
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        &self.1
+    }
+
+    /// Graceful shutdown of the async driver task.
+    pub async fn close(self) {
+        let _ = self.0.shutdown().await;
+    }
+
+    // ----- all_loaded -----
+
+    /// Query `code:all_loaded()`.
+    ///
+    /// Returns the list of all currently loaded modules with their source
+    /// locations (`File(path)`, `Preloaded`, or `CoverCompiled`).
+    ///
+    /// Reference: `lib/kernel/src/code.erl:794-797`.
+    pub async fn all_loaded(&self) -> Result<Vec<ModuleEntry>, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_all_loaded_call()).await?;
+        parse_all_loaded_reply(reply).map_err(Into::into)
+    }
+
+    // ----- which -----
+
+    /// Query `code:which(Module)`.
+    ///
+    /// Returns the source location of the given module's object code.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:1779-1789`.
+    pub async fn which(&self, module: &Atom) -> Result<Option<ModuleSource>, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_which_call(module)).await?;
+        parse_which_reply(reply).map_err(Into::into)
+    }
+
+    // ----- module_status -----
+
+    /// Query `code:module_status(Module)`.
+    ///
+    /// Returns one of `NotLoaded`, `Loaded`, `Modified`, or `Removed`.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:2083-2089`.
+    pub async fn module_status(&self, module: &Atom) -> Result<ModuleStatus, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_module_status_call(module)).await?;
+        parse_module_status_reply(reply).map_err(Into::into)
+    }
+
+    // ----- purge -----
+
+    /// Query `code:purge(Module)`.
+    ///
+    /// **DESTRUCTIVE.** Removes old (replaced) code for `Module`. Any
+    /// process still executing old code is killed by the VM.
+    ///
+    /// Reference: `lib/kernel/src/code_server.erl:1202-1204`.
+    pub async fn purge(&self, module: &Atom) -> Result<PurgeResult, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_purge_call(module)).await?;
+        parse_purge_reply(reply).map_err(Into::into)
+    }
+
+    // ----- soft_purge -----
+
+    /// Query `code:soft_purge(Module)`.
+    ///
+    /// **DESTRUCTIVE, but safe.** Removes old code for `Module` only if no
+    /// process is currently executing it.
+    ///
+    /// Returns:
+    /// - `Ok(SoftPurgeResult::Purged)` -- the purge succeeded.
+    /// - `Ok(SoftPurgeResult::BlockedByProcess)` -- NOT an error; the purge
+    ///   was skipped because a process is still using the old version.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:738-740`.
+    pub async fn soft_purge(&self, module: &Atom) -> Result<SoftPurgeResult, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_soft_purge_call(module)).await?;
+        parse_soft_purge_reply(reply).map_err(Into::into)
+    }
+
+    // ----- module_status_all -----
+
+    /// Query `code:module_status/0` -- the bulk form.
+    ///
+    /// Returns the status for every module the code server tracks, in one RPC.
+    pub async fn module_status_all(
+        &self,
+    ) -> Result<Vec<(Atom, ModuleStatus)>, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_module_status_all_call()).await?;
+        parse_module_status_all_reply(reply).map_err(Into::into)
+    }
+
+    // ----- get_path -----
+
+    /// Query `code:get_path/0`.
+    ///
+    /// Returns the code server's current load path.
+    pub async fn get_path(&self) -> Result<Vec<String>, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_get_path_call()).await?;
+        parse_get_path_reply(reply).map_err(Into::into)
+    }
+
+    // ----- get_mode -----
+
+    /// Query `code:get_mode/0`.
+    ///
+    /// Returns `CodeMode::Interactive` or `CodeMode::Embedded`.
+    pub async fn get_mode(&self) -> Result<CodeMode, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_get_mode_call()).await?;
+        parse_get_mode_reply(reply).map_err(Into::into)
+    }
+}

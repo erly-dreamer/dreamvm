@@ -1,6 +1,6 @@
-# rizer working loop
+# erly working loop
 
-How to make progress on rizer. Read end-to-end at session start; the
+How to make progress on erly. Read end-to-end at session start; the
 loop is short by design.
 
 Target: <=200 lines. Content over budget is a smell, not a victory.
@@ -172,7 +172,7 @@ checkpoint sits on top.
 **Phase boundary** (when a phase's last item lands and the next
 phase begins): a longer reflection. Five questions:
 
-- What did this phase teach us about how rizer wants to be built?
+- What did this phase teach us about how erly wants to be built?
 - Does the roadmap still feel right? Any phase to split, merge,
   reorder, or drop?
 - Any axes-of-growth observations worth recording?

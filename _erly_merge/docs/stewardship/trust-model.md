@@ -1,6 +1,6 @@
 # Trust model
 
-What rizer's crates protect, what they do not protect against,
+What erly's crates protect, what they do not protect against,
 and how those choices shape design and triage.
 
 The trust model is per-crate-tier because the input shape and
@@ -10,7 +10,7 @@ broaden them without an ADR.
 
 ## Format crates
 
-`rizer-beam-format`, `rizer-etf`, source-format crates: trust
+`erly-beam-format`, `erly-etf`, source-format crates: trust
 user-supplied bytes from the user's own toolchain.
 
 In scope:
@@ -43,7 +43,7 @@ Out of scope:
 
 ## Protocol crates
 
-`rizer-cookie`, `rizer-epmd`, `rizer-erldist`, `rizer-rpc`, and
+`erly-cookie`, `erly-epmd`, `erly-erldist`, `erly-rpc`, and
 future protocol-tier crates: trust authenticated peers
 (cookie-based, where applicable) for the protocol's claims about
 identity and framing. Do not trust message contents to be well-
@@ -55,7 +55,7 @@ In scope:
   tag tables. Malformed inputs surface as typed errors; the
   caller decides whether to disconnect, log, or recover.
 - **Cookie-based authentication semantics where the protocol
-  defines them.** `rizer-cookie` is the home for the cookie
+  defines them.** `erly-cookie` is the home for the cookie
   primitive itself; protocol crates use it in the standard
   shape OTP defines. We do not invent a parallel auth scheme.
 - **State-machine correctness under accidentally-malformed
@@ -74,7 +74,7 @@ Out of scope:
 
 ## Adapter crates
 
-`rizer-erldist-blocking` and similar runtime adapters: inherit
+`erly-erldist-blocking` and similar runtime adapters: inherit
 the underlying protocol crate's trust model and add their own
 runtime concerns (timeouts, deadline wheels, connection
 lifecycle). Adversarial-peer caveats from above stay out of
@@ -106,8 +106,8 @@ service's own scope doc.
 
 ## Host crates
 
-Host crates (`rizer-X-host-{blocking,tokio}`) trust validated
-inputs from their `rizer-node-{blocking,tokio}` instance plus
+Host crates (`erly-X-host-{blocking,tokio}`) trust validated
+inputs from their `erly-node-{blocking,tokio}` instance plus
 the configured peer trust level. Local process registration /
 supervision / mailbox routing are consumer-supplied
 configurations, not network inputs. The host crate's API
@@ -117,13 +117,13 @@ of the application tier does.
 ## Same-access caveat
 
 Same-access scenarios are out of scope across the board. A
-user running rizer-based tools against their own filesystem,
+user running erly-based tools against their own filesystem,
 their own cluster, or their own BEAMs is operating with their
 own access; we do not protect them from themselves.
 
 ## Direction under consideration
 
-If rizer-based tools are ever embedded in a shared service or
+If erly-based tools are ever embedded in a shared service or
 a CI sandbox consuming BEAMs from less-trusted sources, the
 threat model changes. Tighter caps, message size limits,
 sandbox-friendly resource bounds, and capability-style

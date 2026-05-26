@@ -15,60 +15,60 @@
 [[input]]
 description = "handshake_ok_basic"
 scenario_op = "handshake_ok"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "handshake_bad_cookie"
 scenario_op = "handshake_bad_cookie"
 cookie = "wrong_cookie"
-acceptor_cookie = "rizer_test_cookie_42"
+acceptor_cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "post_send_atom_message"
 scenario_op = "post_send"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 target = "registered_name"
 message = "hello"
 
 [[input]]
 description = "post_tick"
 scenario_op = "post_tick"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "post_monitor"
 scenario_op = "post_monitor"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "post_link"
 scenario_op = "post_link"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "atom_cache_cold"
 scenario_op = "atom_cache_cold"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "atom_cache_warm"
 scenario_op = "atom_cache_warm"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "atom_cache_full"
 scenario_op = "atom_cache_full"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "spawn_request_basic"
 scenario_op = "spawn_request_basic"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "spawn_request_with_options"
 scenario_op = "spawn_request_with_options"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 # Reply scenarios (spawn_reply_success / spawn_reply_error) deferred:
 # would require the probe to fabricate SPAWN_REPLY frames, which is more

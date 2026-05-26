@@ -52,7 +52,7 @@ workload() ->
 
 worker(Parent, _N) ->
     Bins = [crypto:strong_rand_bytes(256) || _ <- lists:seq(1, 32)],
-    Tab = ets:new(rizer_instrument_workload, [set, public]),
+    Tab = ets:new(erly_instrument_workload, [set, public]),
     [ets:insert(Tab, {K, B}) || {K, B} <- lists:zip(lists:seq(1, length(Bins)), Bins)],
     ets:delete(Tab),
     erlang:garbage_collect(),

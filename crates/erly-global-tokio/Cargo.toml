@@ -1,0 +1,27 @@
+[package]
+name = "erly-global-tokio"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Async tokio client over the global query surface (registered_names, whereis_name). Pairs with the sans-io `erly-global` codec per ADR 0017."
+
+# Layer 5 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
+# erly-erldist-tokio (also layer 5) per ADR 0009. Tokio only; no blocking
+# I/O per ADR 0002.
+# See docs/crates/erly-global-tokio.md for scope and open questions.
+
+[dependencies]
+erly-global = { path = "../erly-global" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+erly-rpc = { path = "../erly-rpc" }
+erly-rpc-tokio = { path = "../erly-rpc-tokio" }
+erly-erldist = { path = "../erly-erldist" }
+erly-erldist-tokio = { path = "../erly-erldist-tokio" }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+
+[dev-dependencies]
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock-tokio"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

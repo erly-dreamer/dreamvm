@@ -1,6 +1,6 @@
 %% Curated oracle input: sup_tuple_form.erl
 %% Exercises legacy 6-tuple child spec form with multiple children.
-%% Used by rizer-childspec tests (ADR 0010 oracle inheritance).
+%% Used by erly-childspec tests (ADR 0010 oracle inheritance).
 -module(sup_tuple_form).
 -behaviour(supervisor).
 -export([init/1]).

@@ -1,4 +1,4 @@
-//! Mnesia fixtures + oracle (rizer-mnesia differential oracle)
+//! Mnesia fixtures + oracle (erly-mnesia differential oracle)
 
 use std::fs;
 use std::io::Write as _;
@@ -10,14 +10,14 @@ use serde::Serialize;
 use super::shared::{otp_release, render_body, write_oracle_file, xtask_dir};
 
 // ===========================================================================
-// mnesia fixtures + oracle (rizer-mnesia differential oracle)
+// mnesia fixtures + oracle (erly-mnesia differential oracle)
 // ===========================================================================
 //
 // Two commands:
 //
 //   gen-mnesia-fixtures -- runs `erl -noshell` to produce four mnesia data
 //                          directories under
-//                          crates/rizer-mnesia/tests/fixtures/:
+//                          crates/erly-mnesia/tests/fixtures/:
 //                            schema-only/ (two tables, no inserts)
 //                            disc-copies-typical/ (DCD via ets2dcd + DCL)
 //                            disc-only-typical/ (DETS-backed table)
@@ -25,9 +25,9 @@ use super::shared::{otp_release, render_body, write_oracle_file, xtask_dir};
 //   gen-mnesia-oracle   -- runs oracles/mnesia/probe.erl against each
 //                          fixture directory and writes mnesia_oracle.toml.
 
-const MNESIA_FIXTURE_DIR_REL: &str = "crates/rizer-mnesia/tests/fixtures";
+const MNESIA_FIXTURE_DIR_REL: &str = "crates/erly-mnesia/tests/fixtures";
 const MNESIA_PROBE_REL: &str = "oracles/mnesia/probe.erl";
-const MNESIA_ORACLE_REL: &str = "../rizer-mnesia/tests/fixtures/mnesia_oracle.toml";
+const MNESIA_ORACLE_REL: &str = "../erly-mnesia/tests/fixtures/mnesia_oracle.toml";
 
 const MNESIA_FIXTURE_NAMES: &[&str] = &[
     "schema-only",
@@ -124,7 +124,7 @@ enum MnesiaOracleEntry {
     },
 }
 
-/// Regenerate the rizer-mnesia differential oracle.
+/// Regenerate the erly-mnesia differential oracle.
 pub fn gen_mnesia_oracle() -> Result<(), String> {
     let xtask_dir = xtask_dir();
     let workspace_root = xtask_dir
@@ -182,7 +182,7 @@ pub fn gen_mnesia_oracle() -> Result<(), String> {
     let entries: Vec<MnesiaOracleEntry> = parse_mnesia_oracle_lines(&stdout)?;
 
     let header = format!(
-        "# mnesia_oracle.toml -- committed differential oracle for rizer-mnesia\n\
+        "# mnesia_oracle.toml -- committed differential oracle for erly-mnesia\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-mnesia-fixtures\n\
@@ -190,7 +190,7 @@ pub fn gen_mnesia_oracle() -> Result<(), String> {
          #\n\
          # OTP release: {release}\n\
          # Probe:       crates/xtask/oracles/mnesia/probe.erl\n\
-         # Fixtures:    crates/rizer-mnesia/tests/fixtures/\n\
+         # Fixtures:    crates/erly-mnesia/tests/fixtures/\n\
          #\n\
          # Schema is per-entry-tagged via `kind`:\n\
          #   kind = \"table\" -- one per (fixture, table); fields:\n\

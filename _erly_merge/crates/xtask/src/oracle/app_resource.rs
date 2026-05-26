@@ -1,8 +1,8 @@
-//! App-resource fixtures (rizer-app-resource source corpus)
+//! App-resource fixtures (erly-app-resource source corpus)
 //!
 //! Copies OTP-shipped `.app.src` files from the project-local OTP source
 //! cache (`target/fixture-cache/otp/lib/`) into
-//! `crates/rizer-app-resource/tests/fixtures/`. No OTP toolchain invocation
+//! `crates/erly-app-resource/tests/fixtures/`. No OTP toolchain invocation
 //! required -- the command copies text files directly.
 //!
 //! The cache is populated on first use via `ensure_otp_cache()`, which clones
@@ -43,13 +43,13 @@ const APP_RESOURCE_FIXTURES: &[AppResourceFixture] = &[
     },
 ];
 
-/// Copy OTP-shipped `.app.src` fixtures into the rizer-app-resource test
+/// Copy OTP-shipped `.app.src` fixtures into the erly-app-resource test
 /// fixtures directory.
 ///
 /// The hand-crafted `minimal_invalid.app.src` fixture is not touched.
 pub fn gen_app_resource_fixtures() -> Result<(), String> {
     let workspace_root = workspace_root()?;
-    let fixtures_dest = workspace_root.join("crates/rizer-app-resource/tests/fixtures");
+    let fixtures_dest = workspace_root.join("crates/erly-app-resource/tests/fixtures");
 
     let otp_root = ensure_otp_cache()?;
 

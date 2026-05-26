@@ -1,0 +1,258 @@
+//! Mock-adapter lifecycle tests.
+//!
+//! Per the scope doc DoD:
+//! - A sequence of `system_info -> statistics -> memory -> nodes -> system_flag`
+//!   on one `SystemInfoClient` records five RPC envelopes in order
+//!   (Behavioural guarantee 2: reentrant in sequence).
+//! - Dropping `SystemInfoClient` does not send any extra envelopes.
+//! - After a `DecodeKey` error, the next call still sends a fresh envelope
+//!   (connection remains usable per Behavioural guarantee 4).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use erly_erldist::DistMessage;
+use erly_etf::Term;
+use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+use erly_system_info_blocking::{
+    MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoClient,
+    SystemInfoClientError, SystemInfoKey,
+};
+
+fn build_live_with_replies(
+    replies: Vec<Term>,
+) -> (SystemInfoClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+    let (adapter, sent) = MockAdapter::new(replies);
+    let live = SystemInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    (live, sent)
+}
+
+fn uint(n: i32) -> Term {
+    Term::Integer(n)
+}
+
+/// A valid system_info reply (integer).
+fn si_reply() -> Term {
+    uint(4)
+}
+
+/// A valid statistics reply (integer for run_queue).
+fn stats_reply() -> Term {
+    uint(1)
+}
+
+/// A valid memory() proplist reply.
+fn memory_reply() -> Term {
+    Term::List {
+        elements: vec![Term::Tuple(vec![atom_term("total"), uint(1024)])],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// A valid nodes() reply (empty list).
+fn nodes_reply() -> Term {
+    Term::Nil
+}
+
+/// A valid system_flag reply (previous = false boolean).
+fn flag_reply() -> Term {
+    atom_term("false")
+}
+
+/// Extract the call target `(M, F)` from a RegSend envelope.
+fn extract_call_target(msg: &DistMessage) -> (String, String) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex", "RegSend should target rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    assert_eq!(envelope.len(), 3);
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    assert!(request.len() >= 3);
+    let Term::Atom(m) = &request[1] else {
+        panic!("M is atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F is atom");
+    };
+    (m.as_str().to_string(), f.as_str().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// Behavioural guarantee 2: five sequential calls record five envelopes.
+/// The call sequence: system_info -> statistics -> memory -> nodes -> system_flag.
+#[test]
+fn sequential_calls_send_five_envelopes_in_order() {
+    let replies = vec![
+        si_reply(),
+        stats_reply(),
+        memory_reply(),
+        nodes_reply(),
+        flag_reply(),
+    ];
+    let (mut live, sent) = build_live_with_replies(replies);
+
+    live.system_info(SystemInfoKey::SchedulersOnline)
+        .expect("system_info");
+    live.statistics(StatisticsKey::RunQueue)
+        .expect("statistics");
+    live.memory().expect("memory");
+    live.nodes().expect("nodes");
+    live.system_flag(SystemFlag::SchedulerWallTime(true))
+        .expect("system_flag");
+
+    let messages = sent.borrow();
+    assert_eq!(
+        messages.len(),
+        5,
+        "expected 5 envelopes, got {}",
+        messages.len()
+    );
+
+    let (m0, f0) = extract_call_target(&messages[0]);
+    assert_eq!(m0, "erlang");
+    assert_eq!(f0, "system_info");
+
+    let (m1, f1) = extract_call_target(&messages[1]);
+    assert_eq!(m1, "erlang");
+    assert_eq!(f1, "statistics");
+
+    let (m2, f2) = extract_call_target(&messages[2]);
+    assert_eq!(m2, "erlang");
+    assert_eq!(f2, "memory");
+
+    let (m3, f3) = extract_call_target(&messages[3]);
+    assert_eq!(m3, "erlang");
+    assert_eq!(f3, "nodes");
+
+    let (m4, f4) = extract_call_target(&messages[4]);
+    assert_eq!(m4, "erlang");
+    assert_eq!(f4, "system_flag");
+}
+
+/// Drop does not send any cleanup RPC.
+#[test]
+fn drop_does_not_send_any_envelope() {
+    let (live, sent) = build_live_with_replies(vec![]);
+    drop(live);
+    let messages = sent.borrow();
+    assert_eq!(messages.len(), 0, "Drop must not send any envelope");
+}
+
+/// Behavioural guarantee 4: a `DecodeKey` error leaves the connection
+/// usable. The next call sends a fresh envelope.
+#[test]
+fn decode_error_connection_remains_usable() {
+    // First reply: a tuple (wrong shape for a single integer)
+    let bad = Term::Tuple(vec![atom_term("bad")]);
+    // Second reply: a valid integer (for a second call)
+    let good = uint(8);
+    let (mut live, sent) = build_live_with_replies(vec![bad, good]);
+
+    let first = live.system_info(SystemInfoKey::SchedulersOnline);
+    assert!(
+        matches!(first, Err(SystemInfoClientError::DecodeKey { .. })),
+        "first call should fail with DecodeKey, got {first:?}"
+    );
+
+    let second = live.system_info(SystemInfoKey::ProcessCount);
+    assert!(second.is_ok(), "second call should succeed, got {second:?}");
+
+    let messages = sent.borrow();
+    assert_eq!(
+        messages.len(),
+        2,
+        "two envelopes must have been sent, got {}",
+        messages.len()
+    );
+}
+
+/// `memory_one` uses the correct function name.
+#[test]
+fn memory_one_sends_memory_function() {
+    let (mut live, sent) = build_live_with_replies(vec![uint(999)]);
+    live.memory_one(MemoryType::Total).expect("memory_one");
+    let messages = sent.borrow();
+    let (m, f) = extract_call_target(&messages[0]);
+    assert_eq!(m, "erlang");
+    assert_eq!(f, "memory");
+}
+
+/// `system_info_many` sends N envelopes for N keys.
+#[test]
+fn system_info_many_sends_n_envelopes() {
+    let replies = vec![uint(4), uint(1000), uint(2000)];
+    let (mut live, sent) = build_live_with_replies(replies);
+    let keys = &[
+        SystemInfoKey::SchedulersOnline,
+        SystemInfoKey::ProcessCount,
+        SystemInfoKey::AtomCount,
+    ];
+    live.system_info_many(keys).expect("system_info_many");
+    let messages = sent.borrow();
+    assert_eq!(messages.len(), 3);
+}
+
+/// `Status::Unknown` -> `SystemInfoClientError::NodeDown` routing path.
+/// `MockAdapter::dropping_after_send` records the outgoing call
+/// envelope, then on the next `poll` emits `DistEvent::Closed`.
+/// `Rpc::on_event` handles `Closed` by calling `on_disconnect()`
+/// internally, draining pending state; `rpc.poll(pending_id)` then
+/// returns `Status::Unknown`, which `drive_pending` surfaces as
+/// `NodeDown { call }`.
+#[test]
+fn channel_close_after_send_surfaces_as_nodedown() {
+    let (adapter, _sent) = MockAdapter::dropping_after_send();
+    let mut live = SystemInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let result = live.schedulers_online();
+    assert!(
+        matches!(result, Err(SystemInfoClientError::NodeDown { .. })),
+        "expected NodeDown after channel closure, got {result:?}"
+    );
+}
+
+/// `nodes_filtered(Visible)` sends one envelope targeting `erlang:nodes`.
+/// Verifies that the request encoding path is exercised and the reply
+/// (an empty node list) is accepted as `Ok`.
+#[test]
+fn nodes_filtered_sends_one_envelope_and_accepts_empty_reply() {
+    let (mut live, sent) = build_live_with_replies(vec![nodes_reply()]);
+    let names = live
+        .nodes_filtered(NodeFilter::Visible)
+        .expect("nodes_filtered");
+    assert!(names.is_empty(), "expected empty list, got {names:?}");
+    let messages = sent.borrow();
+    assert_eq!(messages.len(), 1, "expected one envelope");
+    let (m, f) = extract_call_target(&messages[0]);
+    assert_eq!(m, "erlang");
+    assert_eq!(f, "nodes");
+}
+
+/// `nodes_with_info(Connected, {connection_id: false, node_type: false})`
+/// sends one envelope targeting `erlang:nodes` and accepts an empty reply.
+/// Exercises the request-encoding path and the reply-unwrapping path for
+/// the two-argument BIF variant.
+#[test]
+fn nodes_with_info_sends_one_envelope_and_accepts_empty_reply() {
+    let (mut live, sent) = build_live_with_replies(vec![nodes_reply()]);
+    let opts = NodesInfoOptions::default();
+    let infos = live
+        .nodes_with_info(NodeFilter::Connected, opts)
+        .expect("nodes_with_info");
+    assert!(infos.is_empty(), "expected empty list, got {infos:?}");
+    let messages = sent.borrow();
+    assert_eq!(messages.len(), 1, "expected one envelope");
+    let (m, f) = extract_call_target(&messages[0]);
+    assert_eq!(m, "erlang");
+    assert_eq!(f, "nodes");
+}

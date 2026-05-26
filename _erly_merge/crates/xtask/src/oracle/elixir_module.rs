@@ -1,4 +1,4 @@
-//! Elixir-module oracle (rizer-symbols cross-language conversions vs
+//! Elixir-module oracle (erly-symbols cross-language conversions vs
 //! Elixir Module.concat)
 
 use std::process::Command;
@@ -11,7 +11,7 @@ use super::shared::{
 
 const ELIXIR_PROBE_REL: &str = "oracles/elixir-module/probe.exs";
 const ELIXIR_INPUTS_REL: &str = "oracles/elixir-module/inputs.toml";
-const ELIXIR_ORACLE_REL: &str = "../rizer-symbols/tests/fixtures/elixir_module_oracle.toml";
+const ELIXIR_ORACLE_REL: &str = "../erly-symbols/tests/fixtures/elixir_module_oracle.toml";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,7 +108,7 @@ pub fn gen_elixir_module_oracle() -> Result<(), String> {
 
     let header = format!(
         "# elixir_module_oracle.toml -- committed differential oracle for\n\
-         # rizer_symbols Elixir-module conversions.\n\
+         # erly_symbols Elixir-module conversions.\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-elixir-module-oracle\n\

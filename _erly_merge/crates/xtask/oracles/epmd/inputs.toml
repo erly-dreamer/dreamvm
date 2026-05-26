@@ -1,4 +1,4 @@
-# inputs.toml -- curated rizer-epmd oracle inputs.
+# inputs.toml -- curated erly-epmd oracle inputs.
 #
 # Each entry describes one EPMD operation and its parameters. The xtask
 # serialises each entry to a TSV line, passes it to probe.erl, and

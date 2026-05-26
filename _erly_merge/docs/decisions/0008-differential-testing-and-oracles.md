@@ -85,7 +85,7 @@ the ones convenient to extract. Clean decode is necessary but
 not sufficient: the oracle bytes can be correct while the assertion
 silently ignores the field that diverges. See
 `docs/stewardship/test-discipline.md` "rhetorical shortcuts that
-look reasonable and are not" for the rizer-rpc erpc-options
+look reasonable and are not" for the erly-rpc erpc-options
 precedent.
 
 Oracles are regenerated deliberately, not automatically. The
@@ -95,8 +95,8 @@ OTP version bump in `mise.toml`. Regeneration goes through a PR with
 the oracle diff visible for review. The CI gate runs against the
 committed oracle; it does not regenerate in CI.
 
-Cross-crate generalisation: `rizer-etf` will commit a
-term-roundtrip oracle, `rizer-erldist` a protocol-handshake oracle.
+Cross-crate generalisation: `erly-etf` will commit a
+term-roundtrip oracle, `erly-erldist` a protocol-handshake oracle.
 The xtask pattern and the oracle TOML schema are the template;
 each crate adapts the schema to its domain.
 

@@ -1,8 +1,8 @@
-# rizer - agent bootstrap
+# erly - agent bootstrap
 
 ## What this project is
 
-`rizer` is the **production-grade Rust toolbox for BEAM tool
+`erly` is the **production-grade Rust toolbox for BEAM tool
 builders.** Primary audience: people writing static analysers,
 deployment systems, observability agents, language servers,
 forensic tools, custom RPC clients, and long-running Rust-side
@@ -21,7 +21,7 @@ Identity types flow without conversion noise; foundations do not
 impose runtime or framework choices on consumers; layered
 architecture is enforced.
 
-## To make progress on rizer right now
+## To make progress on erly right now
 
 After this file, read `docs/process/bootstrap.md` for current-
 state orientation: project posture, the foundation-buildout
@@ -47,7 +47,7 @@ static analyzer for the BEAM languages. Many of the disciplines
 this repo carries forward were forged there. The two repos are
 not coupled; code may be borrowed in either direction, with the
 understanding that they will diverge. Diarizer is not an
-authority rizer matches; rizer's design stands on its own.
+authority erly matches; erly's design stands on its own.
 
 ## Stewardship
 
@@ -76,8 +76,8 @@ sans-io for foundation, protocol, and capability codec crates
 (ADR 0002, re-narrowed by ADR 0028 -- no tokio / async-std at
 those tiers); salsa is opt-in via `<base>-salsa`
 adapter crates (ADR 0003); identity types live once in
-`rizer-symbols` (ADR 0004); per-crate scope doc required before
-dependents (ADR 0005); all crates use the `rizer-` prefix (ADR
+`erly-symbols` (ADR 0004); per-crate scope doc required before
+dependents (ADR 0005); all crates use the `erly-` prefix (ADR
 0006); real fixtures (committed BEAM bytes / ETF captures / dist
 recordings); differential testing against OTP for format and
 protocol crates (ADR 0008, not optional); no fabrication --
@@ -88,7 +88,7 @@ verify against OTP source, RFCs, or actual code.
 Composable toolbox feel (small focused crates, identity types
 flow without conversion noise); toolbox-grade completeness per
 declared scope (each crate covers what a third-party tool builder
-in its domain would expect, not just what the next rizer crate on
+in its domain would expect, not just what the next erly crate on
 the roadmap needs); production-safety per declared scope; per-
 crate performance budget, measured (cold-path "don't be
 embarrassing" is acceptable when named); correctness via real
@@ -115,13 +115,13 @@ new crates, which are welcome).
 
 ### Scope and completeness
 
-The load-bearing rizer-specific axis. **Every release we cut
+The load-bearing erly-specific axis. **Every release we cut
 is complete and fit for production use within its declared
 domain** -- not "v0.1 partial, more in v0.2." Version numbers
 are bookkeeping, not stages. Each crate's *Out of scope*
 section classifies entries as **out-of-domain** (permanent,
 principled) or **deferred** (engineering-bounded with concrete
-reasons). "No internal rizer crate consumes this yet" is
+reasons). "No internal erly crate consumes this yet" is
 **not** a sufficient reason to leave an in-domain feature out
 of a release; that polls the wrong audience. "We will get to
 it later" is also **not** sufficient; without an engineering
@@ -209,7 +209,7 @@ commitment; single-user abstraction = costume; "we might need
 this someday" = reason not to extract. Layer cuts are
 load-bearing; the layer rule fighting you is signal that a dep
 needs to move (not that xtask needs an exception). Identity
-types live once in `rizer-symbols`; forks of identity types are
+types live once in `erly-symbols`; forks of identity types are
 rejected. Local complexity > global complexity; cohesion across
 file > brevity of any one file. Functional flavor: pure where
 possible, immutable preferred, sum types over flag-state-
@@ -223,7 +223,7 @@ File OTP issues upstream when differential testing surfaces
 ambiguities or doc gaps. Cite OTP source as authority (local
 `~/github/erlang/otp/` and published OTP docs); no fabrication
 from memory or training data. Stay compatible with what tools
-expect (no "rizer-flavoured" variants of canonical formats). No
+expect (no "erly-flavoured" variants of canonical formats). No
 silent OTP-version drift -- supported range is named in scope
 docs and bumped deliberately with regenerated fixtures. See
 `docs/stewardship/ecosystem-citizenship.md`.
@@ -239,9 +239,9 @@ docs and bumped deliberately with regenerated fixtures. See
 - "Add salsa to a foundation crate" -> decline; adapter crate.
   ADR 0003.
 - "Define another atom / module / term type" -> decline; update
-  `rizer-symbols`. ADR 0004.
+  `erly-symbols`. ADR 0004.
 - "Ship a crate without a scope doc" -> decline. ADR 0005.
-- "Drop the `rizer-` prefix" -> decline. ADR 0006.
+- "Drop the `erly-` prefix" -> decline. ADR 0006.
 - "Skip the differential oracle, property tests cover it"
   -> decline for format / protocol crates. ADR 0008.
 - "Capability crate decision" -> ship the triplet (codec +
@@ -249,21 +249,21 @@ docs and bumped deliberately with regenerated fixtures. See
   clients are runtime-specific.
 - "Local protocol participation (we host the protocol; peers
   call us)" -> goes in a `-host` crate per ADR 0031, not in
-  `rizer-node-blocking`. Host crates are layer 8.
-- "Naming a new crate" -> `rizer-<capability>` for sans-io,
-  `rizer-<capability>-blocking` for sync runtime,
-  `rizer-<capability>-tokio` for async runtime,
-  `rizer-<capability>-host-{blocking,tokio}` for hosts.
+  `erly-node-blocking`. Host crates are layer 8.
+- "Naming a new crate" -> `erly-<capability>` for sans-io,
+  `erly-<capability>-blocking` for sync runtime,
+  `erly-<capability>-tokio` for async runtime,
+  `erly-<capability>-host-{blocking,tokio}` for hosts.
   Per ADR 0032.
-- "Build a `rizer-X-tokio` against an unstable Node API"
+- "Build a `erly-X-tokio` against an unstable Node API"
   -> wait; host-tier-1-blocking lands first and stabilises
-  the Node API surface before `rizer-node-tokio` rewrite.
+  the Node API surface before `erly-node-tokio` rewrite.
 - "Add the live `XLive::connect` client to a sans-io BIF
   codec crate" -> decline; the codec and the live client live
   in separate crates per ADR 0017. (Applies to phase-9.5
   BIF-query wrapper pairs; lifecycle-oriented `-blocking` crates
-  like `rizer-trace-blocking` stay single-crate.)
-- "This out-of-scope item is just because no rizer crate
+  like `erly-trace-blocking` stay single-crate.)
+- "This out-of-scope item is just because no erly crate
   consumes it" -> wrong reason; run the tool-builder test.
 - "Defer this in-domain feature until a consumer anchors the
   API shape" -> wrong reason; pre-1.0 shape is cheap to change,
@@ -278,7 +278,7 @@ docs and bumped deliberately with regenerated fixtures. See
 - "This is O(n) on a hot path" -> need realistic N + profile.
 - "Split this large module" -> need forcing function.
 - "Match Dialyzer behaviour byte-for-byte" -> decline.
-- "Position rizer as a Dialyzer / diarizer competitor"
+- "Position erly as a Dialyzer / diarizer competitor"
   -> decline; we serve tool builders, we are not an analyser.
 - "Bump a crate to ready without walking the release-readiness
   checklist" -> decline; ADR 0005 mandates it for every
@@ -326,22 +326,22 @@ For deeper orientation (when designing or evaluating proposals):
    wrapper sans-io / -live split; 0018 standardises the
    `probe()` convention for file-reading crates so format
    detection is cheap and unambiguous; 0019 establishes the
-   canonical MFA identity type in rizer-symbols (consolidation
+   canonical MFA identity type in erly-symbols (consolidation
    sweep under ADR 0011); 0020 adopts streaming resync iterators
    for binary-framed trace crates; 0021 establishes
-   `rizer-dialect` as the consolidated language-dialect
+   `erly-dialect` as the consolidated language-dialect
    rendering crate; 0022 splits client-style crate constructors
    into standalone (fabricated identity) vs Node-bound (real pid
-   from `rizer-node-blocking`); 0023 establishes the consumer-controlled
-   deferred-reply pattern for `rizer-node-blocking`'s `SpawnHandler`
-   (rizer-node-blocking owns no executor; consumers compose with whatever
+   from `erly-node-blocking`); 0023 establishes the consumer-controlled
+   deferred-reply pattern for `erly-node-blocking`'s `SpawnHandler`
+   (erly-node-blocking owns no executor; consumers compose with whatever
    runtime / thread pool they already use); 0024 closes
    ADR 0017's deferred multi-family question by establishing
    `with_node(&Node)` as the canonical multi-family adapter-
    sharing entry point on phase-9.5 `-live` wrappers, with
    `connect` for standalone and `with_adapter` for non-default
    transports (TLS, bespoke); 0025 amends ADR 0024 by hosting
-   the Node-bound constructor on `rizer-node-blocking` as
+   the Node-bound constructor on `erly-node-blocking` as
    `Node::start_X` (the layer rule blocks client-crate
    ownership of `with_node(&Node, ...)`; sibling adapter
    crates per family fail the shapeless-new-crates non-goal);
@@ -350,12 +350,12 @@ For deeper orientation (when designing or evaluating proposals):
    `NetTickTimeout` / `SendNetTickFailed`), derived at
    `signal_closed_or_err` and mapped onto the pool's
    `PeerDownReason`; scoped to not collapse `DistBlockingError`
-   variants nor thread through `rizer-rpc` to `-live` `NodeDown`.
-   0027 establishes `rizer-types` as a sans-io, salsa-free arena
+   variants nor thread through `erly-rpc` to `-live` `NodeDown`.
+   0027 establishes `erly-types` as a sans-io, salsa-free arena
    BDD-manager set-theoretic type lattice (`Type` = `Copy` u32
    index into an explicit interior-mutable `TypeCtx`; ops as free
-   functions; identity from `rizer-symbols`; stdlib signatures
-   split into `rizer-types-stdlib`; lattice-law proptests, not an
+   functions; identity from `erly-symbols`; stdlib signatures
+   split into `erly-types-stdlib`; lattice-law proptests, not an
    ADR-0008 oracle).
    ADRs 0028 through 0032 cover the concurrency direction:
    0028 tokio adoption strategy; 0029 capability crate triplet
@@ -363,7 +363,7 @@ For deeper orientation (when designing or evaluating proposals):
    (adapter waker + thread-per-peer); 0031 host crates for
    local protocol participation; 0032 naming convention.
 8. `docs/design/00-overview.md` -> ecosystem vision, planned
-   tiers; includes the future `erly-` / `rizer-` split
+   tiers; includes the future `erly-` / `erly-` split
    direction (generic BEAM building blocks vs analysis-
    specific machinery).
 9. `docs/design/01-architecture.md` -> crate map and dataflow;
@@ -403,15 +403,15 @@ expensive mistakes.
   Banned in those tiers; runtime choice belongs to the
   application.
 - **Defining a parallel atom / module / term type.** Identity
-  types live in `rizer-symbols`. If yours does not fit, update
-  `rizer-symbols`.
+  types live in `erly-symbols`. If yours does not fit, update
+  `erly-symbols`.
 - **Redefining the blocking `Adapter` trait per crate.** The
-  trait is canonical at `rizer-erldist` (sans-io tier) next to
+  trait is canonical at `erly-erldist` (sans-io tier) next to
   the `DistMessage` / `DistEvent` types it returns. Concrete
-  impls live in `rizer-erldist-blocking::DistConnection`
-  (plaintext) and `rizer-erldist-tls-blocking::TlsDistConnection`
+  impls live in `erly-erldist-blocking::DistConnection`
+  (plaintext) and `erly-erldist-tls-blocking::TlsDistConnection`
   (TLS). New phase-9.5 wrappers should
-  `pub use rizer_erldist::Adapter;` rather than redefining the
+  `pub use erly_erldist::Adapter;` rather than redefining the
   same shape locally.
 - **Putting a runtime-specific surface (blocking or tokio) into
   a sans-io codec crate.** Per ADR 0029 (broadening ADR 0017),
@@ -419,11 +419,11 @@ expensive mistakes.
   `-blocking` client, `-tokio` client. The codec stays
   runtime-neutral; runtime-specific code lives in the client
   crates. Same discipline applies to the host crates:
-  `rizer-X-host-{blocking,tokio}` crates exist; the sans-io
-  hosting machinery (if any) lives in `rizer-X` or
-  `rizer-X-host` (without runtime suffix), used by both.
+  `erly-X-host-{blocking,tokio}` crates exist; the sans-io
+  hosting machinery (if any) lives in `erly-X` or
+  `erly-X-host` (without runtime suffix), used by both.
 - **Duplicating the `RecordingAdapter` test-mock pattern.** The
-  shared mock lives at `rizer_otp_harness::mock::MockAdapter`
+  shared mock lives at `erly_otp_harness::mock::MockAdapter`
   behind `features = ["mock"]`. New phase-9.5 wrappers depend
   on it from day one for their lifecycle / reply-unwrapping
   unit tests. Only keep a local adapter if the test exercises a
@@ -467,18 +467,18 @@ expensive mistakes.
   self-review step (loop.md Q2 / Q3) exists precisely to catch
   these before they reach review.
 - **Defining a local `TermDescription` in a new phase-9.5 BIF
-  codec crate.** The canonical type lives in `rizer-etf`; new
-  BIF-wrapper codec crates do `pub use rizer_etf::TermDescription;`
-  in their `error.rs`. The older `rizer-erl-ast` and
-  `rizer-cluster` local types are domain-specific and predate
+  codec crate.** The canonical type lives in `erly-etf`; new
+  BIF-wrapper codec crates do `pub use erly_etf::TermDescription;`
+  in their `error.rs`. The older `erly-erl-ast` and
+  `erly-cluster` local types are domain-specific and predate
   the consolidation -- they stay. The recurring pitfall is
   newly-built phase-9.5 codecs reintroducing a six-variant
   local copy because the buildout template's `error.rs` is
-  read selectively; check `rizer-supervisor` for the canonical
+  read selectively; check `erly-supervisor` for the canonical
   idiom before shipping a sibling.
 - **Hand-rolling `expect_*` / `decode_string` helpers in a new
   phase-9.5 BIF-codec crate.** The canonical set lives in
-  `rizer-etf`: `expect_atom`, `expect_bool`, `expect_nonneg_integer`,
+  `erly-etf`: `expect_atom`, `expect_bool`, `expect_nonneg_integer`,
   `expect_list_ref`, `expect_tuple_ref`, `expect_pid`, and
   `decode_string`. Each returns `Result<T, TermDescription>`;
   call sites `.map_err(|got| MyError::DecodeX { call, key, got })` to
@@ -487,7 +487,7 @@ expensive mistakes.
   canonical location, do not copy.
 - **Skipping `is_badrpc` detection in a new phase-9.5 BIF codec
   crate's `parse_*_reply`.** Every `parse_*_reply` must call
-  `rizer_rpc::is_badrpc(&reply)` BEFORE pattern-matching on the
+  `erly_rpc::is_badrpc(&reply)` BEFORE pattern-matching on the
   success shape; on hit, surface
   `Err(MyError::BadRpc { call, reason: Box::new(reason.clone()) })`.
   The codec's error enum must carry
@@ -495,13 +495,13 @@ expensive mistakes.
   a remote crash (system_limit on spawn, code_server crash, node going
   down mid-call) surfaces as either `Ok(Term)` (silent fabrication) or
   `UnexpectedReply` (typed source discarded). The `is_badrpc` helper
-  now lives at `rizer-rpc` (lifted from `rizer-cluster`). The
+  now lives at `erly-rpc` (lifted from `erly-cluster`). The
   `{badrpc, Reason}` envelope is generated by OTP's `rpc:call/4` at
   `rpc.erl::execute_call/3` lines 306-323 and
   `rpcify_exception/1` lines 550-563 in
   `~/github/erlang/otp/lib/kernel/src/rpc.erl`. Check
-  `rizer-supervisor`'s `error.rs` and `decoding.rs` for the canonical
-  idiom; tests live in `rizer-supervisor/tests/decoding.rs` in the
+  `erly-supervisor`'s `error.rs` and `decoding.rs` for the canonical
+  idiom; tests live in `erly-supervisor/tests/decoding.rs` in the
   "BadRpc detection" section.
 - **Declaring "complete" without a scope doc.** Without a written
   scope, "complete" is a vibe.
@@ -513,8 +513,8 @@ expensive mistakes.
   will get to it later" are not valid for either.
 - **Borrowing diarizer code without divergence-honesty.** It is
   fine to copy from diarizer as a starting point. It is not
-  fine to assume diarizer and rizer will stay in sync; they
-  will not. Diarizer is not an authority rizer matches.
+  fine to assume diarizer and erly will stay in sync; they
+  will not. Diarizer is not an authority erly matches.
 - **Writing a parser without round-trip property tests.** Format
   and protocol crates round-trip or they don't ship.
 - **Treating "no obvious footguns" as enforceable by tooling.**
@@ -551,7 +551,7 @@ expensive mistakes.
   chunk 1," "the ADR-0017 sans-io / -live split"), not by its
   current SHA. Commit message bodies are exempt -- those rebase
   with the work.
-- **Treating `rizer-node-tokio` as a port of `rizer-node-blocking`.**
+- **Treating `erly-node-tokio` as a port of `erly-node-blocking`.**
   It is a rewrite. The blocking node holds state in
   `Rc<RefCell<NodeCore>>` (it is `!Send` by design). The tokio
   sibling requires a different ownership model -- either

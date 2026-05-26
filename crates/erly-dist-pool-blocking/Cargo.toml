@@ -1,0 +1,24 @@
+[package]
+name = "erly-dist-pool-blocking"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Blocking thread-per-peer connection pool with reconnect and fan-out for erly-erldist adapters."
+
+# Layer 6 per crates/xtask/src/main.rs::layer_map. Generic over
+# erly_erldist::Adapter; blocking thread-per-peer per ADR 0030; no async runtime.
+# See docs/crates/erly-dist-pool-blocking.md for scope, reconnect semantics,
+# and fan-out design.
+
+[dependencies]
+erly-dist-pool-types = { path = "../erly-dist-pool-types" }
+erly-symbols = { path = "../erly-symbols" }
+erly-erldist = { path = "../erly-erldist" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking" }
+thiserror = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
+erly-epmd-blocking = { path = "../erly-epmd-blocking" }

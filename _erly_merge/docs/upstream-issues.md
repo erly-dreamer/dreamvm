@@ -1,7 +1,7 @@
 # Upstream issues
 
 Findings worth filing against upstream projects (OTP, rebar3, etc.)
-surfaced while building rizer. An entry stays here even after the
+surfaced while building erly. An entry stays here even after the
 upstream issue is filed (with the link) so we keep an audit trail;
 entries are pruned only when the underlying issue is fixed *and*
 the fix has shipped in a release we support.
@@ -15,7 +15,7 @@ or `fixed: <release>` (merged + shipped).
 ## OTP `pg`: `which_groups` non-empty-groups invariant is local-only
 
 - **Project / module:** `erlang/otp`, `lib/kernel/src/pg.erl`
-- **Found while:** building `rizer-pg`.
+- **Found while:** building `erly-pg`.
 - **Status:** noted
 - **Body:**
 
@@ -51,7 +51,7 @@ or `fixed: <release>` (merged + shipped).
 ## EPMD `verify_utf8` counts the tag byte in `PORT2_REQ`, giving an effective name cap of 254 chars instead of 255
 
 - **Project / module:** `erlang/otp`, `erts/epmd/src/epmd_srv.c`
-- **Found while:** building `rizer-epmd` encode validation.
+- **Found while:** building `erly-epmd` encode validation.
 - **Status:** noted
 - **Body:**
 
@@ -93,7 +93,7 @@ or `fixed: <release>` (merged + shipped).
   `erts/emulator/beam/jit/beam_jit_common.cpp`,
   `erts/emulator/beam/erl_trace.c`)
 - **Found while:** investigating a false-negative report from the
-  rizer-tools `rizer-trace-engine` Msg011 heuristic
+  rizer-tools `erly-trace-engine` Msg011 heuristic
   (send-to-receive-ratio detector).
 - **Status:** noted (documentation gap candidate, not a bug)
 - **Body:**
@@ -144,11 +144,11 @@ or `fixed: <release>` (merged + shipped).
   behaviour change requested. Low risk; high clarity benefit for
   tool builders consuming trace events.
 
-  **Status update (absorbed in foundation):** rizer now handles the
-  disambiguation at the foundation tier. `rizer-trace-events`
+  **Status update (absorbed in foundation):** erly now handles the
+  disambiguation at the foundation tier. `erly-trace-events`
   surfaces a typed `ReceiveMessage` enum with three variants:
   `Consumed(Term)`, `TimeoutBranch`, and `UndiscriminatedTimeoutAtom`.
-  `rizer-trace-blocking` installs an `erlang:trace_pattern('receive',
+  `erly-trace-blocking` installs an `erlang:trace_pattern('receive',
   [{['$1','_','_'],[],[{message,'$1'}]}], [])` match spec whenever a
   recipe enables the `'receive'` flag; the spec binds the trace-arg
   Node and emits it as the 5th element of receive trace events. The
@@ -160,7 +160,7 @@ or `fixed: <release>` (merged + shipped).
   `{'CHANGE', Ref, time_offset, ..., NewOffset}` messages, never
   the bare atom `timeout`).
 
-  Traces captured *without* rizer-trace-blocking's match-spec setup
+  Traces captured *without* erly-trace-blocking's match-spec setup
   (external tools using `dbg`, `recon`, or hand-rolled
   `erlang:trace/3` calls) carry the 4-element wire shape and
   remain ambiguous when `Msg == atom("timeout")`. The typed
@@ -168,7 +168,7 @@ or `fixed: <release>` (merged + shipped).
   consumers apply policy.
 
   The OTP-side doc patch is still worth filing as a clarification
-  -- this is "the rizer foundation absorbs the footgun for
+  -- this is "the erly foundation absorbs the footgun for
   consumers using our tracing path, but the underlying contract
   remains ambiguous for everyone else."
 
@@ -177,7 +177,7 @@ or `fixed: <release>` (merged + shipped).
   Trivial to reconstruct: install the bind-Node match spec and
   emit Node as PAM; after-N timeout shows `Node == clock_service`,
   all other receives show the real node atom. See
-  `crates/rizer-trace-events/tests/unit_tests.rs` for the typed
+  `crates/erly-trace-events/tests/unit_tests.rs` for the typed
   decoder coverage that codifies the discriminator.
 
 ---
@@ -186,7 +186,7 @@ or `fixed: <release>` (merged + shipped).
 
 - **Project / module:** `erlang/otp`, `lib/dialyzer/src/erl_bif_types.erl`
 - **Found while:** restoring diarizer's arg-aware BIF refinement table
-  on top of `rizer-types`'s ctx-threaded lattice (diarizer Track B
+  on top of `erly-types`'s ctx-threaded lattice (diarizer Track B
   ckpt 9 partial).
 - **Status:** noted
 - **Body:**
@@ -207,10 +207,10 @@ or `fixed: <release>` (merged + shipped).
   `non_neg_integer()`.
 
   Diarizer's old hand-written override mirrored the dialyzer entry
-  and inherited the bug. The Track B port to `rizer-types-stdlib` +
+  and inherited the bug. The Track B port to `erly-types-stdlib` +
   diarizer-side arg-aware table fixed this to `integer()` (see
   `crates/diarizer-typesig/src/bif.rs` in the diarizer
-  `track-b-rizer-types-adoption` branch, commit `19e1339`).
+  `track-b-erly-types-adoption` branch, commit `19e1339`).
 
   This is dialyzer's bug, not OTP runtime's. Worth filing against
   the erl_bif_types module when there's an opportunity; the fix is
@@ -223,7 +223,7 @@ or `fixed: <release>` (merged + shipped).
 ## OTP `erlang:process_info/2` type spec omits `time_offset` monitor tag
 
 - **Project / module:** `erlang/otp`, `erts/preloaded/src/erlang.erl`
-- **Found while:** building `rizer-process-info`.
+- **Found while:** building `erly-process-info`.
 - **Status:** noted
 - **Body:**
 
@@ -268,7 +268,7 @@ filtering on the acceptor side; any peer can connect regardless of
 subnet.
 
 Verified at the inspected OTP revision; likely present across all
-supported OTP versions. `rizer-erldist-tls-blocking` implements
+supported OTP versions. `erly-erldist-tls-blocking` implements
 `check_ip` correctly (uses `peer_addr.ip()` from
 `TcpListener::accept`), so the crate is not affected; this is a
 report to file upstream.

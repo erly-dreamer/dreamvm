@@ -1,0 +1,400 @@
+//! Decoding of `sys` BIF RPC replies.
+//!
+//! Entry points:
+//! - [`parse_get_status_reply`]: decodes `{status, Pid, {module, Mod}, [SItem]}`.
+//! - [`parse_get_state_reply`]: passes the raw state term through unchanged.
+//! - [`parse_log_reply`]: decodes `ok` or `{ok, [system_event()]}`.
+//! - [`parse_statistics_reply`]: decodes `ok`, `{ok, no_statistics}`, or
+//!   `{ok, [StatTuple]}`.
+
+use erly_etf::{Term, describe_term, term_to_u64};
+use erly_rpc::is_badrpc;
+
+use crate::error::SysError;
+use crate::types::{LogReply, Statistics, StatisticsReply, SysState, SysStatus};
+
+// ---------------------------------------------------------------------------
+// get_status
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `sys:get_status(Name)`.
+///
+/// OTP returns `{status, Pid, {module, Module}, [SItem]}` where `[SItem]`
+/// is the positional 5-list `[PDict, SysState, Parent, Debug, Misc]`
+/// constructed by `sys:get_status/5` (sys.erl lines 1005-1016).
+///
+/// Decodes:
+/// - the outer 4-tuple shape (`status`, pid, `{module, atom}`, list);
+/// - the 5-element items list by position;
+/// - `SysState` atom (`running` -> `Running`, `suspended` -> `Suspended`);
+/// - `pdict`, `debug`, and `misc` are preserved as opaque `Term`.
+///
+/// Returns `Err(SysError::UnexpectedReply)` when the outer shape is wrong.
+/// Returns `Err(SysError::DecodeStatus)` when the items list length is wrong,
+/// the `{module, Atom}` pair is malformed, `SysState` is unrecognised, or
+/// the pid fields are not pids.
+///
+/// Reference: `lib/stdlib/src/sys.erl::get_status/5` lines 1005-1016.
+pub fn parse_get_status_reply(term: Term, call: &'static str) -> Result<SysStatus, SysError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SysError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    // Outer shape: {status, Pid, {module, Module}, [SItem]}
+    let Term::Tuple(outer) = &term else {
+        return Err(SysError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        });
+    };
+    if outer.len() != 4 {
+        return Err(SysError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        });
+    }
+    // outer[0] must be `status` atom
+    match &outer[0] {
+        Term::Atom(a) if a.as_str() == "status" => {}
+        _ => {
+            return Err(SysError::UnexpectedReply {
+                call,
+                term: Box::new(term),
+            });
+        }
+    }
+    // outer[1] must be a pid
+    let pid = match &outer[1] {
+        Term::Pid(p) => p.clone(),
+        _ => {
+            return Err(SysError::DecodeStatus {
+                call,
+                got: describe_term(&outer[1]),
+            });
+        }
+    };
+    // outer[2] must be {module, Atom}
+    let module = match &outer[2] {
+        Term::Tuple(pair) if pair.len() == 2 => match (&pair[0], &pair[1]) {
+            (Term::Atom(tag), Term::Atom(m)) if tag.as_str() == "module" => m.clone(),
+            _ => {
+                return Err(SysError::DecodeStatus {
+                    call,
+                    got: describe_term(&outer[2]),
+                });
+            }
+        },
+        _ => {
+            return Err(SysError::DecodeStatus {
+                call,
+                got: describe_term(&outer[2]),
+            });
+        }
+    };
+    // outer[3] must be a 5-element list [PDict, SysState, Parent, Debug, Misc]
+    let items = match &outer[3] {
+        Term::List { elements, .. } => elements,
+        Term::Nil => {
+            return Err(SysError::DecodeStatus {
+                call,
+                got: describe_term(&outer[3]),
+            });
+        }
+        _ => {
+            return Err(SysError::DecodeStatus {
+                call,
+                got: describe_term(&outer[3]),
+            });
+        }
+    };
+    if items.len() != 5 {
+        return Err(SysError::DecodeStatus {
+            call,
+            got: describe_term(&outer[3]),
+        });
+    }
+    let pdict = items[0].clone();
+    let sys_state = decode_sys_state(&items[1], call)?;
+    let parent = match &items[2] {
+        Term::Pid(p) => p.clone(),
+        _ => {
+            return Err(SysError::DecodeStatus {
+                call,
+                got: describe_term(&items[2]),
+            });
+        }
+    };
+    let debug = items[3].clone();
+    let misc = items[4].clone();
+
+    Ok(SysStatus {
+        pid,
+        module,
+        pdict,
+        sys_state,
+        parent,
+        debug,
+        misc,
+    })
+}
+
+/// Decode the `SysState` atom from the items list.
+fn decode_sys_state(term: &Term, call: &'static str) -> Result<SysState, SysError> {
+    match term {
+        Term::Atom(a) if a.as_str() == "running" => Ok(SysState::Running),
+        Term::Atom(a) if a.as_str() == "suspended" => Ok(SysState::Suspended),
+        _ => Err(SysError::DecodeStatus {
+            call,
+            got: describe_term(term),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// get_state
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `sys:get_state(Name)`.
+///
+/// `sys:get_state/1` unwraps `{ok, State} -> State` internally; rex returns
+/// the bare `State` value. The decoder passes it through unchanged without
+/// imposing any shape constraint -- except that `{badrpc, Reason}` is
+/// detected first and surfaced as `BadRpc` rather than silently returned as
+/// a "state" term.
+///
+/// Reference: `lib/stdlib/src/sys.erl::get_state/1` lines 338-345.
+pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<Term, SysError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SysError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    Ok(term)
+}
+
+// ---------------------------------------------------------------------------
+// suspend / resume
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `sys:suspend(Name)`.
+///
+/// OTP returns the bare atom `ok`. Anything else is a typed error -- the
+/// decoder does not coerce other shapes into success.
+///
+/// Reference: `lib/stdlib/src/sys.erl::suspend/1`.
+pub fn parse_suspend_reply(term: Term, call: &'static str) -> Result<(), SysError> {
+    parse_bare_ok_reply(term, call)
+}
+
+/// Parse the reply from `sys:resume(Name)`.
+///
+/// OTP returns the bare atom `ok`. Anything else is a typed error.
+///
+/// Reference: `lib/stdlib/src/sys.erl::resume/1`.
+pub fn parse_resume_reply(term: Term, call: &'static str) -> Result<(), SysError> {
+    parse_bare_ok_reply(term, call)
+}
+
+fn parse_bare_ok_reply(term: Term, call: &'static str) -> Result<(), SysError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SysError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        _ => Err(SysError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// log
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `sys:log(Name, Flag)`.
+///
+/// OTP returns:
+/// - `ok` atom for `true`, `{true, N}`, `false`, `print` flags.
+/// - `{ok, [system_event()]}` 2-tuple for the `get` flag.
+///
+/// Reference: `lib/stdlib/src/sys.erl::debug_cmd({log, ...}, ...)` lines
+/// 1033-1042.
+pub fn parse_log_reply(term: Term, call: &'static str) -> Result<LogReply, SysError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SysError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Atom(a) if a.as_str() == "ok" => return Ok(LogReply::Ok),
+        Term::Tuple(fields) if fields.len() == 2 => {
+            if let Term::Atom(tag) = &fields[0]
+                && tag.as_str() == "ok"
+            {
+                let events = decode_event_list(&fields[1], call)?;
+                return Ok(LogReply::Events(events));
+            }
+        }
+        _ => {}
+    }
+    Err(SysError::UnexpectedReply {
+        call,
+        term: Box::new(term),
+    })
+}
+
+/// Decode the event list from `{ok, [system_event()]}`.
+fn decode_event_list(term: &Term, call: &'static str) -> Result<Vec<Term>, SysError> {
+    match term {
+        Term::Nil => Ok(vec![]),
+        Term::List { elements, .. } => Ok(elements.clone()),
+        _ => Err(SysError::UnexpectedReply {
+            call,
+            term: Box::new(term.clone()),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// statistics
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `sys:statistics(Name, Flag)`.
+///
+/// OTP returns:
+/// - `ok` atom for the `true` and `false` flags.
+/// - `{ok, no_statistics}` for `get` when stats are not enabled.
+/// - `{ok, [StatTuple]}` for `get` when stats are enabled.
+///
+/// Unknown extra keys in the statistics proplist are silently tolerated.
+/// Missing required keys surface as `MissingStatisticsKey`.
+///
+/// Reference: `lib/stdlib/src/sys.erl::statistics/2` spec, lines 639-652.
+pub fn parse_statistics_reply(term: Term, call: &'static str) -> Result<StatisticsReply, SysError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SysError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Atom(a) if a.as_str() == "ok" => return Ok(StatisticsReply::Ok),
+        Term::Tuple(fields) if fields.len() == 2 => {
+            if let Term::Atom(tag) = &fields[0]
+                && tag.as_str() == "ok"
+            {
+                return decode_statistics_payload(&fields[1], call);
+            }
+        }
+        _ => {}
+    }
+    Err(SysError::UnexpectedReply {
+        call,
+        term: Box::new(term),
+    })
+}
+
+/// Decode the statistics payload: `no_statistics` atom or `[StatTuple]` list.
+fn decode_statistics_payload(
+    payload: &Term,
+    call: &'static str,
+) -> Result<StatisticsReply, SysError> {
+    match payload {
+        Term::Atom(a) if a.as_str() == "no_statistics" => Ok(StatisticsReply::NoStatistics),
+        Term::List { elements, .. } => {
+            let stats = decode_statistics_proplist(elements, call)?;
+            Ok(StatisticsReply::Stats(Box::new(stats)))
+        }
+        _ => Err(SysError::UnexpectedReply {
+            call,
+            term: Box::new(payload.clone()),
+        }),
+    }
+}
+
+/// Decode the five required keys from the statistics proplist.
+fn decode_statistics_proplist(
+    elements: &[Term],
+    call: &'static str,
+) -> Result<Statistics, SysError> {
+    let mut start_time: Option<Term> = None;
+    let mut current_time: Option<Term> = None;
+    let mut reductions: Option<u64> = None;
+    let mut messages_in: Option<u64> = None;
+    let mut messages_out: Option<u64> = None;
+
+    for item in elements {
+        let Term::Tuple(pair) = item else {
+            continue;
+        };
+        if pair.len() != 2 {
+            continue;
+        }
+        let Term::Atom(key) = &pair[0] else {
+            continue;
+        };
+        match key.as_str() {
+            "start_time" => start_time = Some(pair[1].clone()),
+            "current_time" => current_time = Some(pair[1].clone()),
+            "reductions" => {
+                reductions = term_to_u64(&pair[1]);
+                if reductions.is_none() {
+                    return Err(SysError::DecodeStatistics {
+                        call,
+                        got: describe_term(&pair[1]),
+                    });
+                }
+            }
+            "messages_in" => {
+                messages_in = term_to_u64(&pair[1]);
+                if messages_in.is_none() {
+                    return Err(SysError::DecodeStatistics {
+                        call,
+                        got: describe_term(&pair[1]),
+                    });
+                }
+            }
+            "messages_out" => {
+                messages_out = term_to_u64(&pair[1]);
+                if messages_out.is_none() {
+                    return Err(SysError::DecodeStatistics {
+                        call,
+                        got: describe_term(&pair[1]),
+                    });
+                }
+            }
+            _ => {} // unknown future key; tolerated per scope doc
+        }
+    }
+
+    Ok(Statistics {
+        start_time: start_time.ok_or(SysError::MissingStatisticsKey {
+            call,
+            key: "start_time",
+        })?,
+        current_time: current_time.ok_or(SysError::MissingStatisticsKey {
+            call,
+            key: "current_time",
+        })?,
+        reductions: reductions.ok_or(SysError::MissingStatisticsKey {
+            call,
+            key: "reductions",
+        })?,
+        messages_in: messages_in.ok_or(SysError::MissingStatisticsKey {
+            call,
+            key: "messages_in",
+        })?,
+        messages_out: messages_out.ok_or(SysError::MissingStatisticsKey {
+            call,
+            key: "messages_out",
+        })?,
+    })
+}

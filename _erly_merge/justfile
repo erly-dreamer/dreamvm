@@ -1,4 +1,4 @@
-# rizer task runner
+# erly task runner
 #
 # `just gate`      -- fast pre-commit check (~2-3s warm). Covers the three
 #                     gates that have actually failed post-commit:

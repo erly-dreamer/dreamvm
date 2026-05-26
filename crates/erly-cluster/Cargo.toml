@@ -1,0 +1,41 @@
+[package]
+name = "erly-cluster"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Read-only BEAM-cluster introspection toolkit for the erly toolbox."
+
+# Layer 6 per crates/xtask/src/main.rs::layer_map. Sans-io per ADR 0002.
+# Depends on erly-symbols (identity types), erly-etf (Term),
+# erly-rpc (Rpc, PendingId, DistMessage), and erly-erldist (Adapter
+# trait, DistMessage, DistEvent). The blocking adapter impl lives in
+# erly-erldist-blocking; consumers needing it bring that dep
+# themselves (cluster stays runtime-agnostic).
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+erly-erldist = { path = "../erly-erldist" }
+erly-rpc = { path = "../erly-rpc" }
+# Sans-io codec crates (ADR 0017 pairs) this crate's submodules delegate to
+# for their wire shapes. The codec siblings live at layer 4 -- no I/O dep
+# bleeds in here.
+erly-app-runtime = { path = "../erly-app-runtime" }
+erly-code = { path = "../erly-code" }
+erly-process-info = { path = "../erly-process-info" }
+erly-system-info = { path = "../erly-system-info" }
+erly-net-kernel = { path = "../erly-net-kernel" }
+erly-global = { path = "../erly-global" }
+
+[dev-dependencies]
+# Test dependencies used by the realotp integration test and the unit-test
+# routing mock (erly_otp_harness::mock::MockAdapter).
+# Run realotp with: cargo test -p erly-cluster --test realotp -- --ignored
+erly-erldist = { path = "../erly-erldist" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking" }
+erly-rpc = { path = "../erly-rpc" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+erly-symbols = { path = "../erly-symbols" }
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
+erly-companion-beams = { path = "../erly-companion-beams" }

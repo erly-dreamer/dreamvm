@@ -1,0 +1,445 @@
+# erly-supervisor
+
+Status: ready (v0.1, ADR 0017 pair, widened with destructive verbs)
+Release: v0.1
+Layer: 4 (depends on `erly-symbols`, `erly-etf`, `erly-rpc`)
+Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
+the `supervisor` module has been part of stdlib since the earliest
+supported BEAM, so no version asymmetry within our range for the
+three v0.1 BIFs; see Deferred for `which_child/2`)
+
+## What this crate is
+
+The sans-io codec for the query-only surface of the OTP `supervisor`
+module:
+
+- `supervisor:which_children/1` -- list of all child specs and their
+  current process state for a given supervisor.
+- `supervisor:count_children/1` -- four-counter summary (`specs`,
+  `active`, `supervisors`, `workers`) of a supervisor's child
+  population.
+- `supervisor:get_childspec/2` -- retrieve a single child spec by id.
+
+This crate owns the wire encoders, the reply decoders, the typed reply
+shapes, and the codec error type. Pure functions over `erly_etf::Term`;
+no I/O, no connection management, no `Adapter`.
+
+Two consumer profiles compose against this surface:
+
+- **Blocking**: `erly-supervisor-blocking::SupervisorClient` owns a
+  `erly-erldist-blocking` adapter, calls these encoders, drives the
+  RPC round trip, and feeds the reply through these decoders. Tool
+  builders that want a synchronous client use that crate.
+- **Sans-io**: `erly-cluster` may delegate to these encoders when
+  its session earns supervisor verbs. Not wired at v0.1 -- the codec
+  ships ready for that delegation when cluster's surface widens.
+
+ADR 0017 is the sans-io / -blocking split this crate follows: each
+phase-9.5 BIF-query wrapper ships as a codec at layer 4 + a blocking
+client at layer 5.
+
+References:
+
+- `~/github/erlang/otp/lib/stdlib/src/supervisor.erl`:
+  - `which_children/1` spec lines 777-784; handler lines 1162-1191
+  - `count_children/1` spec lines 822-830; handler lines 1213-1235
+  - `get_childspec/2` spec lines 752-758; handler lines 1154-1161
+  - `which_child/2` spec lines 795-808 (OTP-28+ only; deferred)
+  - `child_spec()` type definition lines 410-421
+  - `sup_ref()` type definition lines 401-409
+  - `child_id()` type alias line 343
+  - `workers()` type notation lines 355-356
+
+## Scope
+
+### Crate-wide shape
+
+```text
+// Encoders -- one per BIF plus two sup_ref helpers.
+pub fn encode_which_children_call(sup_ref: Term) -> RpcEnvelope;
+pub fn encode_count_children_call(sup_ref: Term) -> RpcEnvelope;
+pub fn encode_get_childspec_call(sup_ref: Term, id: Term) -> RpcEnvelope;
+
+pub fn sup_local(name: Atom) -> Term;   // bare atom form
+pub fn sup_pid(pid: Pid) -> Term;       // pid form
+
+pub struct RpcEnvelope {
+    pub module: Atom,
+    pub function: Atom,
+    pub args: Term,            // proper list or Nil
+    pub label: &'static str,   // diagnostic; not on the wire
+}
+
+// Typed reply shapes.
+pub struct ChildInfo {
+    pub id: Option<Term>,       // None when atom `undefined` (simple_one_for_one)
+    pub child: ChildState,
+    pub child_type: ChildType,
+    pub modules: ChildModules,
+}
+
+pub enum ChildState { Pid(Pid), Restarting, Undefined }
+pub enum ChildType  { Worker, Supervisor }
+pub enum ChildModules { Static(Vec<Atom>), Dynamic }
+
+pub struct ChildCounts {
+    pub specs: u64,
+    pub active: u64,
+    pub supervisors: u64,
+    pub workers: u64,
+}
+
+// Decoders -- one per BIF.
+pub fn parse_which_children_reply(
+    term: Term, call: &'static str,
+) -> Result<Vec<ChildInfo>, SupervisorError>;
+
+pub fn parse_count_children_reply(
+    term: Term, call: &'static str,
+) -> Result<ChildCounts, SupervisorError>;
+
+pub fn parse_get_childspec_reply(
+    term: Term, call: &'static str,
+) -> Result<Option<Term>, SupervisorError>;
+```
+
+### SupRef and child_id representation
+
+`sup_ref() :: atom() | {Name, Node} | {global, Name} | {via, Mod, Name} | pid()`
+per the OTP type definition (supervisor.erl line 401-409). Encoders take
+`Term` directly so all five wire forms compose without conversion noise.
+`sup_local(name: Atom)` and `sup_pid(pid: Pid)` are ergonomic helpers for
+the two most common forms. No `SupRef` enum -- the open-Term approach
+matches the `Group = Term` choice in `erly-pg` and avoids boxing all
+five variants for no benefit at v0.1.
+
+`child_id() :: term()` per supervisor.erl line 343. Encoders take `Term`
+directly. No helper -- the id is always caller-supplied.
+
+### `which_children` reply shape
+
+OTP returns a list of `{Id, Child, Type, Modules}` 4-tuples.
+
+- **Id**: `undefined` atom (for `simple_one_for_one` supervisors where
+  all children share one spec) maps to `None`; anything else is
+  `Some(Term)`.
+- **Child**: decoded as `ChildState`. Three valid wire atoms / types:
+  `pid()` -> `Pid(p)`, `restarting` atom -> `Restarting`, `undefined`
+  atom -> `Undefined` (terminated temporary children).
+- **Type**: decoded as `ChildType`. Two valid wire atoms: `worker` ->
+  `Worker`, `supervisor` -> `Supervisor`.
+- **Modules**: decoded as `ChildModules`. `dynamic` atom -> `Dynamic`;
+  `[module()]` list of atoms -> `Static(vec)`.
+
+Any unrecognised discriminant in Child, Type, or Modules fields surfaces
+as `DecodeChild` with the full parent tuple described.
+
+### `count_children` reply shape
+
+OTP returns a proplist `[{specs,N}, {active,N}, {supervisors,N},
+{workers,N}]` (supervisor.erl lines 1213-1235). All four keys are
+guaranteed by the OTP source. Unknown extra keys are silently tolerated
+-- future OTP versions could add new counters and rejecting them would
+be brittle. Missing required keys surface as `MissingCountKey`.
+
+### `get_childspec` reply shape
+
+OTP returns `{ok, ChildSpec}` when found or `{error, not_found}` when
+the id does not exist (supervisor.erl lines 752-758, 1154-1161).
+
+The decoder maps:
+- `{ok, Spec}` -> `Ok(Some(Term))` -- spec is returned opaque at v0.1.
+- `{error, not_found}` -> `Ok(None)`.
+- Any other shape -> `Err(UnexpectedReply)`.
+
+`child_to_spec/1` has always returned `ChildSpec` as a map since
+`get_childspec/2` was introduced in OTP-18.0.
+The `child_spec()` type definition accepts both map and tuple forms as
+*input* (e.g. for `start_child/2`), but `get_childspec/2` exclusively
+returns the map form. Both pass through unchanged since the Term is
+opaque at v0.1.
+
+### Destructive verbs
+
+`restart_child/2`, `terminate_child/2`, and `delete_child/2` are
+mutating verbs. They land in this crate alongside the read-only
+queries per the canonical session decision (see
+`docs/process/wishlist-session-bootstrap.md`); future tier-based
+crate feature flags can carve out a read-only-by-construction
+subset if a consumer surfaces who needs that property.
+
+**`restart_child(SupRef, Id)` returns
+`Result<RestartChildOk, SupervisorError>`.** OTP returns
+`{ok, Pid}` or `{ok, Pid, Info}`; the typed result collapses both
+into `RestartChildOk { pid, info: Option<Term> }` where `info` is
+`Some` only for the 3-tuple form. Documented `{error, Reason}`
+outcomes (`running`, `restarting`, `not_found`, `simple_one_for_one`,
+plus term-shaped start-link failures like `{already_started, Pid}`)
+surface via `SupervisorError::ChildMutationFailed { reason:
+ChildMutationReason }`. The `simple_one_for_one` arm fires for every
+`restart_child` call against a `simple_one_for_one` supervisor
+(`supervisor.erl:1113-1114`).
+
+**`terminate_child(SupRef, Id)` returns
+`Result<(), SupervisorError>`.** OTP returns `ok` on success;
+typed reasons `not_found` and `simple_one_for_one` surface via
+`ChildMutationFailed`.
+
+**`delete_child(SupRef, Id)` returns
+`Result<(), SupervisorError>`.** OTP returns `ok` on success;
+typed reasons `running`, `restarting`, `not_found`, and
+`simple_one_for_one` surface via `ChildMutationFailed`.
+
+**`start_child(SupRef, ChildSpecOrArgs)` returns
+`Result<StartChildResult, SupervisorError>`.** OTP's
+`startchild_ret()` covers five wire shapes:
+
+```text
+{ok, Child :: pid() | 'undefined'}      -- Started { child: Option<Pid> }
+{ok, Child, Info :: term()}             -- StartedWithInfo { child, info }
+{error, already_present}                -- AlreadyPresent
+{error, {already_started, Child}}       -- AlreadyStarted { child: Option<Pid> }
+{error, Reason :: term()}               -- StartError { reason: Term }
+```
+
+`child` is `Option<Pid>` because `undefined` (ignore case) is a valid
+return in both the 2-tuple and 3-tuple forms (`supervisor.erl:1049-1053`).
+`child_spec_or_args` is an open `Term`: for regular supervisors this is a
+child spec (map form since OTP-18, or legacy 6-tuple for backward compat);
+for `simple_one_for_one` supervisors it is a list of extra args. The typed
+`ChildSpec` builder is deferred; see *Deferred* below.
+
+`ChildMutationReason::Other(Box<Term>)` is the forward-compatible
+catch-all (and is what `restart_child`'s arbitrary start-link
+failure terms route through). Unknown atoms in the failure
+position also route there rather than fabricating a typed reason
+-- consistent with the no-fabrication discipline.
+
+Encoders: `encode_restart_child_call(sup_ref, id) -> RpcEnvelope`,
+`encode_terminate_child_call(sup_ref, id) -> RpcEnvelope`,
+`encode_delete_child_call(sup_ref, id) -> RpcEnvelope`,
+`encode_start_child_call(sup_ref, child_spec_or_args) -> RpcEnvelope`.
+
+Decoders: `parse_restart_child_reply(term, call) ->
+Result<RestartChildOk, SupervisorError>`,
+`parse_terminate_child_reply(term, call) ->
+Result<(), SupervisorError>`,
+`parse_delete_child_reply(term, call) ->
+Result<(), SupervisorError>`,
+`parse_start_child_reply(term, call) ->
+Result<StartChildResult, SupervisorError>`.
+
+### Error type
+
+```text
+pub enum SupervisorError {
+    UnexpectedReply { call: &'static str, term: Box<Term> },
+    DecodeChild     { call: &'static str, got: TermDescription },
+    MissingCountKey { call: &'static str, key: &'static str },
+}
+```
+
+The blocking wrapping (`erly-supervisor-blocking::SupervisorClientError`) re-surfaces
+all three variants verbatim and adds four blocking-only variants (`Connect`,
+`Adapter`, `RpcTimeout`, `NodeDown`). `From<SupervisorError>` lets blocking
+methods `?`-propagate.
+
+`TermDescription` is defined in `erly-etf` and re-exported from this
+crate; it carries a lightweight shape description for error messages
+without cloning sub-trees.
+
+The former `RpcEncode` variant is gone: `Rpc::new` is infallible
+(`LocalCaller::creation` is `NonZeroU32`; ADR 0012), so the encode path
+cannot fail.
+
+### Behavioural guarantees
+
+1. **Pure functions.** Encoders and decoders are pure; same input always
+   produces same output. No interior mutability, no I/O, no `Adapter`.
+2. **`undefined` id -> `None`.** The `simple_one_for_one` wire shape
+   uses `undefined` for child ids. The decoder translates to `None`;
+   it does not treat `undefined` as an error.
+3. **Unknown count keys tolerated.** `count_children` decoders skip
+   unknown keys; only missing required keys surface as errors.
+4. **`{error, not_found}` -> `Ok(None)`.** `get_childspec` maps the
+   not-found reply to `Ok(None)` rather than an error variant.
+5. **ChildSpec is opaque at v0.1.** `parse_get_childspec_reply` returns
+   the spec as `Term` without deep-parsing. Both map and tuple forms
+   pass through unchanged.
+
+## Out of scope
+
+### Out of domain
+
+- **Blocking drive loop.** `SupervisorClient`, `connect`, `peer`, `close`,
+  and the four blocking-only error variants live in
+  `erly-supervisor-blocking`. ADR 0017 split that surface out so the
+  sans-io property is preserved by construction.
+  (`restart_child/2`, `terminate_child/2`, `delete_child/2`, and
+  `start_child/2` ship in this crate under *Destructive verbs* above.)
+- **Supervisor lifecycle.** `start_link/2,3`, `stop/1,3` are
+  lifecycle operations, not queries.
+- **`check_childspecs/1,2`.** Static validation of child spec shapes
+  without a running supervisor. Out of domain for a live-query codec;
+  a future `erly-supervisor-validate` if a static-analysis consumer
+  surfaces.
+- **Supervision tree walk.** Recursive `which_children` traversal across
+  nested supervisor trees is live-tier composition out of scope for the
+  codec. Design only when a consumer profile surfaces.
+- **Salsa, async, logging.** ADRs 0002 / 0003 / foundation rule.
+  Sans-io foundation tier; no runtime, no log calls.
+
+### Must build before ready
+
+(None outstanding.) `supervisor:get_callback_module/1` shipped:
+`encode_get_callback_module_call(pid)` + `parse_get_callback_module_reply`
+(`SupervisorClient::get_callback_module(pid)` on the blocking side).
+**Correction to the original framing:** OTP's spec is
+`get_callback_module(Pid) -> Module when Module :: atom()`
+(`supervisor.erl:917-929`) -- it returns a *bare atom*, not
+`{ok, atom() | undefined}`, and the function is itself a thin wrapper
+over `sys:get_status/1`, so the RPC runs that introspection on the peer
+and we decode just the module atom (a non-supervisor pid fails peer-side
+and surfaces as an RPC error, hence no `undefined` decode case). The
+pid-not-sup_ref calling convention was correct, so the argument is typed
+`Pid` rather than an open sup_ref `Term`.
+
+### Deferred (with engineering reason)
+
+- **`supervisor:which_child/2` (OTP-28+ only).** Returns `{ok, {Id,
+  Child, Type, Modules}}` for a single child by pid or id.
+  `which_child/2` does not exist on OTP-26 or OTP-27 peers; our
+  supported peer range starts at OTP-26 (`docs/stewardship/
+  peer-otp-range.md`). *Engineering reason:* calling a BIF absent on
+  the peer will surface as an `UnexpectedReply` ({badrpc, ...}) at
+  best and as an undecodeable term at worst; shipping it without the
+  multi-OTP CI lane to verify the failure mode is wrong. Earns its
+  place when our peer-OTP floor moves to OTP-28 OR when the
+  multi-OTP fixture CI lane graduates to mandatory for this pair.
+- **Typed ChildSpec builder for `start_child/2`.** The v0.1 encoder
+  `encode_start_child_call(sup_ref, child_spec_or_args)` takes an open
+  `Term` -- callers construct the spec or extra-arg list themselves.
+  A typed `ChildSpec` builder (id, start MFA, restart, shutdown, type,
+  modules) would let consumers produce the wire shape without hand-assembling
+  a `Term`. *Engineering reason:* the `child_spec()` type accepts both
+  map-form (canonical since OTP-18) and legacy 6-tuple (backward compat);
+  a typed builder that produces both without committed fixtures for the
+  tuple input form is non-trivial to test correctly. Earns its place when
+  a consumer profile surfaces that needs structured spec construction --
+  at that point `encode_start_child_call` is refined to accept the typed
+  struct and the `Term`-passthrough overload is deprecated.
+## Definition of done for v0.1
+
+- All three encoders return correctly-shaped `RpcEnvelope`s per the
+  OTP source citations above.
+- All three decoders implemented: `which_children`, `count_children`,
+  `get_childspec`.
+- `sup_local` and `sup_pid` helpers produce the expected wire terms.
+- Encoder unit tests pin the module / function / args shape
+  (`tests/encoding.rs`).
+- Decoder unit tests cover: `which_children` (empty, pid/restarting/
+  undefined child states, worker/supervisor types, static/dynamic
+  modules, simple_one_for_one undefined id, multiple entries in order,
+  malformed shapes); `count_children` (happy path, all-zero, unknown
+  extra key tolerated, each required key missing, nil reply);
+  `get_childspec` (ok found, not_found, non-tuple reply, wrong tag,
+  map-spec passthrough).
+- Real-fixture / differential oracle: blocking-side integration tests in
+  `erly-supervisor-blocking::tests::realotp` validate the end-to-end
+  shape against an OTP node; per ADR 0016 the codec itself does not
+  need a separate committed-oracle file at v0.1.
+- Layer 4 entry in `crates/xtask/src/main.rs::layer_map`; same-layer
+  DAG over `erly-rpc` per ADR 0009 (no `erly-erldist` dep -- the
+  sans-io codec does not need it).
+- All five workspace gates green.
+- Scope-doc Status set to `ready`; roadmap at-a-glance row reflects
+  the post-split pair and ADR 0017 reference.
+
+## Trust model
+
+Per-format crate tier. The decoders trust their input is the bytes of a
+real OTP reply (delivered by an authenticated peer, via a
+verified-cookie dist channel). Malformed bytes surface as
+`SupervisorError::UnexpectedReply` or `DecodeChild`, not panics. No DoS
+hardening, no adversarial-input expectations.
+
+## Performance budget
+
+- **Workload.** Encoder + decoder calls are microseconds of work each;
+  live consumers serialise many calls per session but the BIF round-trip
+  dominates total cost. `which_children` on a busy supervisor with many
+  children returns a list; decoding cost stays linear in the wire size.
+- **Budget.** "Don't be embarrassing." No bench earned.
+- **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a
+  workload that issues hundreds of `which_children` calls per second
+  against a supervisor with hundreds of children, or a consumer that
+  needs sub-microsecond decode latency.
+
+## Test strategy
+
+- **Unit tests of encoders** (`tests/encoding.rs`): call `encode_*_call`
+  and assert the `(module, function, args)` shape directly. Sans-io.
+- **Unit tests of decoders** (`tests/decoding.rs`): construct reply
+  `Term` values directly and call `parse_*_reply` functions; assert typed
+  results and per-error-variant shape. Sans-io; no `Adapter`, no
+  `SupervisorClient`.
+- **Blocking-driven invariants** (in `erly-supervisor-blocking::tests::
+  lifecycle` / `reply_unwrapping`): mock-adapter tests cover lifecycle
+  invariants and reply-shape envelopes for each BIF.
+- **Real-OTP integration** (in `erly-supervisor-blocking::tests::realotp`):
+  end-to-end against an `OtpFixture` ephemeral node querying `kernel_sup`.
+  Per ADR 0016, no separate codec oracle.
+- **Round-trip property tests** (`tests/proptest_round_trip.rs`): 3
+  proptest cases (256 each) covering the three BIF decoders:
+  `which_children` (Vec<ChildInfo> over all ChildState/ChildType/
+  ChildModules variant combinations), `count_children` (ChildCounts
+  proplist), and `get_childspec` (Some(Term)/None for present/not_found).
+
+## Runtime stance
+
+`Send` (no interior mutability, no non-`Send` fields); `Sync` (pure
+functions). Sans-io per ADR 0002 -- this crate is foundation-tier for
+the `supervisor` codec.
+
+## Open questions
+
+1. **Typed ChildSpec.** When a consumer profile surfaces that needs
+   structured spec fields (id, start MFA, restart, shutdown), promote
+   the deferred typed-ChildSpec parser. The primary design question is
+   how to handle both map-form (`get_childspec/2` always returns this
+   since OTP-18) and tuple-form (accepted as input by `start_child/2`
+   etc.) in the same typed struct without introducing a Deprecated
+   variant that silently passes through on old peers.
+2. **Cluster delegation.** `erly-cluster` does not currently expose
+   supervisor verbs; the codec ships ready for that delegation when
+   cluster's surface widens. Trigger is a `Session::which_children()` /
+   `Session::count_children()` consumer profile.
+3. **`which_child/2` error-shape prediction is untested.** The Deferred
+   section says calling a BIF absent on the peer surfaces as
+   `UnexpectedReply` ({badrpc, ...}) at best or undecodeable at worst.
+   Nobody has actually run `which_child/2` against an OTP-26 peer to
+   confirm. When multi-OTP fixture CI graduates to mandatory (per
+   `docs/stewardship/multi-otp-fixtures.md`), the first regression test
+   in the matrix should call `which_child/2` against an OTP-26 peer and
+   pin the actual error shape.
+
+## Notes on design choices
+
+- **`SupRef = Term`, not an enum.** All five `sup_ref()` forms are open;
+  an enum would need a `Via(Term, Term)` arm and still accept arbitrary
+  inner terms. Open `Term` is simpler and consistent with `Group = Term`
+  in `erly-pg`. The two helpers (`sup_local`, `sup_pid`) cover the
+  most common forms with named entry points.
+- **`ChildSpec` is opaque at v0.1.** `get_childspec/2` has always
+  returned map-form ChildSpecs since OTP-18.0; the opaqueness is about
+  deferred typed parsing, not version asymmetry. The `child_spec()` type
+  accepts both map and tuple forms as *input* (e.g. for `start_child/2`,
+  kept for backward compat), but that concern belongs to the `start_child`
+  encoder which is deferred. The opaque `Term` is a safe starting point.
+- **`count_children` unknown-key tolerance.** Rejecting unknown keys
+  would be brittle against new OTP versions that add counters. The four
+  required keys are already guaranteed by the OTP source; tolerating
+  extras costs nothing.
+- **No `erly-erldist` dep.** The sans-io codec needs only
+  `erly-symbols`, `erly-etf`, and `erly-rpc`. Same-layer DAG over
+  `erly-rpc` per ADR 0009. The live sibling pulls in the dist stack.

@@ -1,6 +1,6 @@
 %% Curated oracle input: sup_map_form.erl
 %% Exercises map-form child specs with explicit values for all fields.
-%% Used by rizer-childspec tests (ADR 0010 oracle inheritance).
+%% Used by erly-childspec tests (ADR 0010 oracle inheritance).
 -module(sup_map_form).
 -behaviour(supervisor).
 -export([init/1]).

@@ -1,6 +1,6 @@
 # 06: Concurrency Direction
 
-This document is the master strategy for concurrency in rizer.
+This document is the master strategy for concurrency in erly.
 It defines who the toolbox serves, what runtimes are supported
 at each tier, how capability crates are split, how the pool
 tier (blocking and async) is built, and how local protocol
@@ -49,7 +49,7 @@ Rust software that participates in BEAM clusters. Specifically:
   their own actor system, scheduler, or OTP-equivalent in Rust
   who need to speak Erlang distribution as their inter-node
   protocol. They bring their own scheduler and process model;
-  they consume rizer's sans-io codecs and state machines without
+  they consume erly's sans-io codecs and state machines without
   inheriting a runtime.
 
 - **Cluster-member orchestration controllers and Rust-side
@@ -81,8 +81,8 @@ themselves.
 
 The following remain non-negotiable across this strategy:
 
-- **ADR 0002 (sans-io foundation and protocol)**: `rizer-erldist`,
-  `rizer-epmd`, `rizer-rpc`, `rizer-etf`, format crates, and
+- **ADR 0002 (sans-io foundation and protocol)**: `erly-erldist`,
+  `erly-epmd`, `erly-rpc`, `erly-etf`, format crates, and
   every other foundation-tier crate stays sans-io. No `tokio`,
   no `async-std`, no `mio` at those tiers. ADR 0028 (below)
   clarifies that the sans-io discipline applies to where I/O is
@@ -92,7 +92,7 @@ The following remain non-negotiable across this strategy:
   carry their oracle. Async I/O adapters inherit the oracle of
   their sans-io codec per ADR 0016.
 
-- **ADR 0004 (identity types live once)**: `rizer-symbols` owns
+- **ADR 0004 (identity types live once)**: `erly-symbols` owns
   atoms, pids, refs, node names. Async / sync clients share
   these identity types byte-for-byte; no parallel hierarchies.
 
@@ -118,30 +118,30 @@ without inter-tier dependency).
                   +------------------------------------------------+
    Application -- |             end-user binaries / libraries      |
                   +------------------------------------------------+
-                  | Layer 8: rizer-pg-host-blocking,               |
-   Host         --|          rizer-supervisor-host-blocking,       |
-                  |          rizer-genserver-blocking, ...         |
+                  | Layer 8: erly-pg-host-blocking,               |
+   Host         --|          erly-supervisor-host-blocking,       |
+                  |          erly-genserver-blocking, ...         |
                   |          (also: -tokio siblings)               |
                   +------------------------------------------------+
-                  | Layer 7: rizer-node-blocking | rizer-node-tokio |
+                  | Layer 7: erly-node-blocking | erly-node-tokio |
    Node         --+------------------------------------------------+
-                  | Layer 6: rizer-dist-pool-blocking | -tokio     |
+                  | Layer 6: erly-dist-pool-blocking | -tokio     |
    Pool         --+------------------------------------------------+
-                  | Layer 5: rizer-supervisor-blocking | -tokio,   |
-   Client       --|          rizer-pg-blocking | -tokio, ...       |
+                  | Layer 5: erly-supervisor-blocking | -tokio,   |
+   Client       --|          erly-pg-blocking | -tokio, ...       |
                   +------------------------------------------------+
-                  | Layer 5: rizer-rpc-blocking | rizer-rpc-tokio  |
+                  | Layer 5: erly-rpc-blocking | erly-rpc-tokio  |
    RPC driver   --+------------------------------------------------+
-                  | Layer 4: rizer-supervisor (codec), rizer-pg,    |
-   Codec        --|          rizer-cluster, ... (sans-io, shared)  |
+                  | Layer 4: erly-supervisor (codec), erly-pg,    |
+   Codec        --|          erly-cluster, ... (sans-io, shared)  |
                   +------------------------------------------------+
-                  | Layer 3: rizer-erldist-blocking | -tokio,       |
-   I/O adapter  --|          rizer-erldist-tls-blocking | -tokio   |
+                  | Layer 3: erly-erldist-blocking | -tokio,       |
+   I/O adapter  --|          erly-erldist-tls-blocking | -tokio   |
                   +------------------------------------------------+
-                  | Layer 2: rizer-erldist, rizer-epmd, rizer-rpc  |
+                  | Layer 2: erly-erldist, erly-epmd, erly-rpc  |
    Protocol     --|          (sans-io, shared)                     |
                   +------------------------------------------------+
-                  | Layer 1: rizer-symbols, rizer-etf, rizer-iff,  |
+                  | Layer 1: erly-symbols, erly-etf, erly-iff,  |
    Foundation   --|          ...  (sans-io, shared)                |
                   +------------------------------------------------+
 ```
@@ -175,18 +175,18 @@ Tiers from bottom up, with runtime allowance at each:
 
 | Tier | Examples | Runtime allowed |
 |---|---|---|
-| Foundation (formats, identity) | `rizer-etf`, `rizer-symbols`, `rizer-iff` | sans-io only |
-| Protocol (sans-io codecs) | `rizer-erldist`, `rizer-epmd`, `rizer-rpc` | sans-io only |
-| I/O adapter | `rizer-erldist-blocking`, `rizer-erldist-tokio` | runtime-specific |
-| Capability codec | `rizer-supervisor`, `rizer-pg`, `rizer-cluster` | sans-io only |
-| Capability client (sync) | `rizer-supervisor-blocking`, `rizer-pg-blocking` | blocking |
-| Capability client (async) | `rizer-supervisor-tokio`, `rizer-pg-tokio` | tokio |
-| Pool (sync) | `rizer-dist-pool-blocking` | blocking |
-| Pool (async) | `rizer-dist-pool-tokio` | tokio |
-| Node (sync) | `rizer-node-blocking` (rename from `rizer-node`) | blocking |
-| Node (async) | `rizer-node-tokio` (rewrite, see below) | tokio |
-| Protocol host (sync) | `rizer-pg-host-blocking`, `rizer-supervisor-host-blocking` | blocking (paired with sync Node) |
-| Protocol host (async) | `rizer-pg-host-tokio`, `rizer-supervisor-host-tokio` | tokio (paired with async Node) |
+| Foundation (formats, identity) | `erly-etf`, `erly-symbols`, `erly-iff` | sans-io only |
+| Protocol (sans-io codecs) | `erly-erldist`, `erly-epmd`, `erly-rpc` | sans-io only |
+| I/O adapter | `erly-erldist-blocking`, `erly-erldist-tokio` | runtime-specific |
+| Capability codec | `erly-supervisor`, `erly-pg`, `erly-cluster` | sans-io only |
+| Capability client (sync) | `erly-supervisor-blocking`, `erly-pg-blocking` | blocking |
+| Capability client (async) | `erly-supervisor-tokio`, `erly-pg-tokio` | tokio |
+| Pool (sync) | `erly-dist-pool-blocking` | blocking |
+| Pool (async) | `erly-dist-pool-tokio` | tokio |
+| Node (sync) | `erly-node-blocking` (rename from `erly-node`) | blocking |
+| Node (async) | `erly-node-tokio` (rewrite, see below) | tokio |
+| Protocol host (sync) | `erly-pg-host-blocking`, `erly-supervisor-host-blocking` | blocking (paired with sync Node) |
+| Protocol host (async) | `erly-pg-host-tokio`, `erly-supervisor-host-tokio` | tokio (paired with async Node) |
 | Application | end-user binaries / libraries | whatever the consumer picks |
 
 The principle: each tier admits exactly the runtimes its
@@ -201,7 +201,7 @@ updated alongside the rename pass to reflect this.
 
 ## Adapter trait split
 
-The `Adapter` trait at `rizer-erldist::connection::Adapter` is
+The `Adapter` trait at `erly-erldist::connection::Adapter` is
 the seam between the sans-io distribution-protocol state machine
 and a concrete I/O implementation. Today it is sync-only:
 
@@ -219,7 +219,7 @@ The `Waker` associated type and `waker()` method are added per
 ADR 0030 so the blocking pool can interrupt a worker's `poll()`
 without spawning a second thread per peer.
 
-The async sibling lives next to it, also in `rizer-erldist`
+The async sibling lives next to it, also in `erly-erldist`
 (sans-io; just type machinery; brings no runtime dep). Using the
 [`trait-variant`](https://docs.rs/trait-variant/) crate (tokio-
 developed, widely deployed):
@@ -263,10 +263,10 @@ Two differences from the sync trait:
    consumer level. Keep the batched shape; preserve the
    codec contract for free.
 
-Both traits live in `rizer-erldist`. Neither pulls in tokio: the
+Both traits live in `erly-erldist`. Neither pulls in tokio: the
 async trait is just type machinery (RPITIT under the hood). The
 runtime arrives only at the adapter-tier *implementor*
-(`rizer-erldist-tokio`).
+(`erly-erldist-tokio`).
 
 ADR 0028 formalises this split.
 
@@ -294,7 +294,7 @@ pub trait AdapterWaker: Send + Sync {
 }
 ```
 
-The blocking adapter (`rizer-erldist-blocking::DistConnection`)
+The blocking adapter (`erly-erldist-blocking::DistConnection`)
 implements `waker` via a self-pipe (`socketpair(2)` on POSIX,
 `eventfd(2)` as a Linux fast path). The adapter's blocking
 `poll` does `select(2)` (or `epoll_wait(2)`) over both the TCP
@@ -309,13 +309,13 @@ formalises this design.
 
 ## RPC state machine and driver tiers
 
-The `rizer-rpc::Rpc` state machine already supports many
+The `erly-rpc::Rpc` state machine already supports many
 concurrent pending calls via `HashMap<PendingId, PendingEntry>`
 plus reverse alias and spawn-ref indices. The state-machine
 crate stays sans-io; what changes is the *driver* -- and the
 driver tier doubles to match the runtime split.
 
-### `rizer-rpc-blocking`
+### `erly-rpc-blocking`
 
 The existing crate. `drive(adapter, rpc, pending_id, timeout)`
 drives ONE pending to completion synchronously by alternating
@@ -326,12 +326,12 @@ or the timeout elapses. Outbound messages get pulled via
 any late reply is absorbed silently.
 
 Adds a `BlockingClient<A: Adapter, E>` reusable base (absorbed
-from `rizer-rpc-live`; formerly `LiveClient<A, E>`), with
+from `erly-rpc-live`; formerly `LiveClient<A, E>`), with
 `BlockingError` as the trait each wrapper error implements.
-Used by `rizer-X-blocking` capability clients that want pre-built
+Used by `erly-X-blocking` capability clients that want pre-built
 lifecycle / `run_rpc` machinery instead of rolling their own.
 
-### `rizer-rpc-tokio` (new)
+### `erly-rpc-tokio` (new)
 
 Provides the per-peer driver primitives consumed by the pool
 and node tiers. It does NOT spawn its own per-peer task by
@@ -407,11 +407,11 @@ own driver task using the same `step()` loop. Most consumers
 use the pool's `with_peer` instead and never touch the
 driver directly.
 
-`Rpc::take_status(id)` is added to `rizer-rpc` as part of
+`Rpc::take_status(id)` is added to `erly-rpc` as part of
 this work -- it replaces the existing `Rpc::poll(id)` for the
 async path (the blocking driver's `Rpc::poll` continues to
 exist; `take_status` is the resolution-by-id helper). See
-the rizer-rpc-tokio scope doc for the full API.
+the erly-rpc-tokio scope doc for the full API.
 
 ### Supervision
 
@@ -423,7 +423,7 @@ panic, peer disconnect, or shutdown -- all outstanding
 and the corresponding `with_peer` / typed-method callers see
 `PoolError::WorkerGone` or `NodeDown`.
 
-This matches `rizer-node-blocking`'s deferred-reply pattern (ADR 0023):
+This matches `erly-node-blocking`'s deferred-reply pattern (ADR 0023):
 the consumer owns the executor; the rpc crate owns the
 protocol semantics; the seam between them is the channel.
 
@@ -471,25 +471,25 @@ behaviour (one dist connection, ordered).
 
 | Tier | Uses rpc how |
 |---|---|
-| `rizer-erldist-{blocking,tokio}` | Provides the `Adapter` / `AsyncAdapter` impl; not an rpc consumer itself |
-| `rizer-rpc-blocking` | Owns the state machine + the blocking `drive()` driver + `BlockingClient<A, E>` base |
-| `rizer-rpc-tokio` | Owns the `AsyncRpcDriver<A>` state container + `step()` method + `AsyncClient<A, E>` standalone wrapper |
-| `rizer-dist-pool-blocking` | One worker thread per peer; the worker holds `AsyncRpcDriver`-blocking equivalent (the existing per-peer `Rpc` + drive loop) inline |
-| `rizer-dist-pool-tokio` | One tokio task per peer; the task drives `AsyncRpcDriver<A>::step()` interleaved with command intake. Pool owns task spawning; rpc-tokio is a library used by the pool |
-| `rizer-node-{blocking,tokio}` | Same pattern as pool, plus the inbound path: a `NodePeerHandle` is itself an `Adapter` whose `poll` split-routes inbound (RPC replies to the rpc driver; everything else into the Node) |
-| `rizer-X-{blocking,tokio}` (capability clients) | Wrap `BlockingClient<A, E>` / `AsyncClient<A, E>` -- the standalone-shape entry point |
-| `rizer-X-host-{blocking,tokio}` | Hosts gen_server-style logic against the Node's mailbox primitives; does not use rpc directly |
+| `erly-erldist-{blocking,tokio}` | Provides the `Adapter` / `AsyncAdapter` impl; not an rpc consumer itself |
+| `erly-rpc-blocking` | Owns the state machine + the blocking `drive()` driver + `BlockingClient<A, E>` base |
+| `erly-rpc-tokio` | Owns the `AsyncRpcDriver<A>` state container + `step()` method + `AsyncClient<A, E>` standalone wrapper |
+| `erly-dist-pool-blocking` | One worker thread per peer; the worker holds `AsyncRpcDriver`-blocking equivalent (the existing per-peer `Rpc` + drive loop) inline |
+| `erly-dist-pool-tokio` | One tokio task per peer; the task drives `AsyncRpcDriver<A>::step()` interleaved with command intake. Pool owns task spawning; rpc-tokio is a library used by the pool |
+| `erly-node-{blocking,tokio}` | Same pattern as pool, plus the inbound path: a `NodePeerHandle` is itself an `Adapter` whose `poll` split-routes inbound (RPC replies to the rpc driver; everything else into the Node) |
+| `erly-X-{blocking,tokio}` (capability clients) | Wrap `BlockingClient<A, E>` / `AsyncClient<A, E>` -- the standalone-shape entry point |
+| `erly-X-host-{blocking,tokio}` | Hosts gen_server-style logic against the Node's mailbox primitives; does not use rpc directly |
 
 No tier spawns a per-peer task on top of the pool's per-peer
 task. One physical task per peer; the task owns the driver
 state. Standalone `AsyncClient` consumers (no pool) spawn
 their own task and call the same `drive_loop` helper that
 the pool's per-peer task calls -- the loop body is defined
-once in `rizer-rpc-tokio` and used by both.
+once in `erly-rpc-tokio` and used by both.
 
 ## Pool tier: two pools, both first-class
 
-### Blocking pool (`rizer-dist-pool-blocking`)
+### Blocking pool (`erly-dist-pool-blocking`)
 
 - **Topology**: thread-per-peer. Each peer owns one OS thread
   running a `worker_loop` that holds the adapter and the per-peer
@@ -512,7 +512,7 @@ once in `rizer-rpc-tokio` and used by both.
   three resolve simultaneously because per-peer work happens on
   per-peer threads.
 
-### Async pool (`rizer-dist-pool-tokio`)
+### Async pool (`erly-dist-pool-tokio`)
 
 - **Topology**: task-per-peer by default. One `tokio::spawn`-ed
   task per peer owns the adapter and `Rpc`. Internal config
@@ -589,20 +589,20 @@ The canonical shape for "talk to OTP module X over distribution"
 is three crates:
 
 ```
-rizer-X            sans-io codec
+erly-X            sans-io codec
                    encoders, decoders, typed shapes, codec error
-                   pure functions over `rizer_etf::Term`
+                   pure functions over `erly_etf::Term`
                    no `Adapter`, no I/O, no runtime
 
-rizer-X-blocking   blocking client
+erly-X-blocking   blocking client
                    `XClient<A: Adapter>` wrapping
                    `BlockingClient<A, XError>`
-                   methods drive via `rizer-rpc-blocking::drive`
+                   methods drive via `erly-rpc-blocking::drive`
 
-rizer-X-tokio      async client
+erly-X-tokio      async client
                    `XClient<A: AsyncAdapter>` wrapping
                    the async equivalent
-                   methods drive via `rizer-rpc-tokio`
+                   methods drive via `erly-rpc-tokio`
 ```
 
 The codec is the hard work (~70% of LOC in practice). Each
@@ -612,7 +612,7 @@ the codec to its runtime's driver.
 ### Why three crates, not feature-gated
 
 Cargo features are additive. If consumer A depends on
-`rizer-supervisor` with `tokio` and consumer B depends on
+`erly-supervisor` with `tokio` and consumer B depends on
 it with `blocking`, both flags become active in the workspace,
 producing either a compile error or undefined behaviour from
 cfg conflicts. Mutually-exclusive runtime selection via Cargo
@@ -627,10 +627,10 @@ glommio, smol, etc.) can use the codec directly without pulling
 in any client crate:
 
 ```rust
-use rizer_supervisor::{
+use erly_supervisor::{
     encode_which_children_call, parse_which_children_reply, sup_local
 };
-use rizer_etf::{Atom, Term};
+use erly_etf::{Atom, Term};
 
 let envelope = encode_which_children_call(sup_local(Atom::from("my_sup")));
 // ... user's own scheduler sends the envelope and receives the reply ...
@@ -649,7 +649,7 @@ peeking at private modules.
 | Wire-shape change blast | All clients | One crate | One crate (codec) |
 | BYO-scheduler DX | Reverse-engineer | Plug into Driver | Use the codec directly |
 | Function-color barrier | Unaffected (two impls) | Hits it | Avoids it (codec is color-blind) |
-| Existing precedent | Older `-live` crates | None | `rizer-supervisor`, `rizer-pg`, `rizer-global`, `rizer-net-kernel` |
+| Existing precedent | Older `-live` crates | None | `erly-supervisor`, `erly-pg`, `erly-global`, `erly-net-kernel` |
 | Feature-flag risk | n/a | n/a | n/a |
 
 The codec + thin clients pattern wins on every axis. The
@@ -660,9 +660,9 @@ shape.
 ## `-live` rename sweep
 
 Every `-live` capability crate already has a sans-io codec
-sibling. The sweep is pure rename: `rizer-X-live` becomes
-`rizer-X-blocking`. The unsuffixed `rizer-dist-pool` and
-`rizer-node` gain the `-blocking` suffix as well. See ADR 0032
+sibling. The sweep is pure rename: `erly-X-live` becomes
+`erly-X-blocking`. The unsuffixed `erly-dist-pool` and
+`erly-node` gain the `-blocking` suffix as well. See ADR 0032
 for the full convention and `sweep/rename-and-async-buildout.md`
 for the execution plan.
 
@@ -673,61 +673,61 @@ one), it needs to respond to peer queries against OTP modules
 that the peer expects to be available. The host-side surface is
 distinct from the client-side codec and warrants its own crate.
 
-Naming: `rizer-X-host` is the local-server-side participant in
-protocol X. It composes with `rizer-node-blocking` or
-`rizer-node-tokio` to register handlers for incoming peer
+Naming: `erly-X-host` is the local-server-side participant in
+protocol X. It composes with `erly-node-blocking` or
+`erly-node-tokio` to register handlers for incoming peer
 messages and reply on their behalf.
 
 ### Initial set
 
-- `rizer-pg-host` -- local participation in `pg` process-group
+- `erly-pg-host` -- local participation in `pg` process-group
   scopes. Cluster-wide multi-node lock-set protocol; non-trivial
   but well-documented in OTP `kernel/src/pg.erl`.
-- `rizer-global-host` -- local participation in `global` (cluster-
+- `erly-global-host` -- local participation in `global` (cluster-
   wide name registry with quorum locking). Heavier than pg
   (`new_nodes`, `lock_set`, `async_del_name`, ...). Many
   consumers will not need this and can use pg instead.
-- `rizer-supervisor-host` -- local supervisor tree built atop
-  `rizer-node-blocking`'s mailbox + spawn + link/monitor machinery.
+- `erly-supervisor-host` -- local supervisor tree built atop
+  `erly-node-blocking`'s mailbox + spawn + link/monitor machinery.
   Restart strategies (`one_for_one`, `one_for_all`,
   `rest_for_one`, `simple_one_for_one`).
-- `rizer-genserver` -- gen_server callback model. `init`,
+- `erly-genserver` -- gen_server callback model. `init`,
   `handle_call`, `handle_cast`, `handle_info`, `terminate`.
   Sync (consumer-drives) and async (tokio task-per-process)
   variants both useful.
-- `rizer-code-host` -- respond to peer `code:*` queries
+- `erly-code-host` -- respond to peer `code:*` queries
   against a consumer-supplied module table.
-- `rizer-erpc-host` -- ergonomic wrapper over
+- `erly-erpc-host` -- ergonomic wrapper over
   `Node::SpawnDecision::Defer` with a worker pool. Sync and
   tokio variants; the sync variant uses a `crossbeam` channel
   with a thread pool, the tokio variant spawns a task per
   request.
-- `rizer-io-host` -- handle io_protocol messages targeting our
+- `erly-io-host` -- handle io_protocol messages targeting our
   group leader. Peer-side `io:format` traffic gets dispatched
   to a consumer-supplied sink (stdout, log, capture buffer).
-- `rizer-net-kernel-host` -- respond to `net_kernel:nodename`,
+- `erly-net-kernel-host` -- respond to `net_kernel:nodename`,
   `get_state`, etc. Some consumers will want this to look like
   a normal-shaped node; others will not bother.
 
 ### Layer position
 
-`rizer-X-host` crates are inherently `rizer-node-blocking`-bound (or `-tokio`). They
-sit above `rizer-node-blocking` / `rizer-node-tokio` in the
+`erly-X-host` crates are inherently `erly-node-blocking`-bound (or `-tokio`). They
+sit above `erly-node-blocking` / `erly-node-tokio` in the
 layer map. They are not sans-io; they hold mutable state
 (registries, group memberships, supervision trees) and run
 inside the node's drive loop or task.
 
 ### Naming distinction with codecs
 
-The capability codec `rizer-X` and the host crate `rizer-X-host`
+The capability codec `erly-X` and the host crate `erly-X-host`
 are two different things:
 
-- `rizer-X` (codec): encode/decode the wire shape; used both by
+- `erly-X` (codec): encode/decode the wire shape; used both by
   clients (calling out) and by hosts (responding in).
-- `rizer-X-host`: the hosting machinery, registration, callbacks.
+- `erly-X-host`: the hosting machinery, registration, callbacks.
 
-A future `rizer-pg-host` would depend on `rizer-pg` (codec) for
-wire encoding and `rizer-node-tokio` (or `-blocking`) for the
+A future `erly-pg-host` would depend on `erly-pg` (codec) for
+wire encoding and `erly-node-tokio` (or `-blocking`) for the
 node it composes with.
 
 ADR 0031 formalises the host-crate family.
@@ -754,7 +754,7 @@ No exotic deps.
 - `tokio` -- runtime, `net`, `time`, `sync`. The de facto Rust
   async runtime.
 - `tokio-rustls` -- TLS over tokio sockets. `rustls` is already
-  in the workspace for `rizer-erldist-tls-blocking`.
+  in the workspace for `erly-erldist-tls-blocking`.
 - `bytes` -- buffer management. Likely already in use; the codec
   may benefit from `Bytes` for zero-copy decoding.
 - `futures-util` -- basic combinators (`FuturesUnordered`,
@@ -815,7 +815,7 @@ until the first consumer surfaces a need.
   pool today).
 
 ### Blocking path
-- Existing pattern continues: `rizer-otp-harness::MockAdapter`
+- Existing pattern continues: `erly-otp-harness::MockAdapter`
   for unit tests; `OtpFixture` for real-OTP integration tests.
 
 ### Async path
@@ -833,14 +833,14 @@ until the first consumer surfaces a need.
   queries rather than initiate them. The test scaffolding is
   "spin up a real OTP peer that issues the query; verify our
   host responded the way OTP itself would respond." For
-  `rizer-pg-host`, that means a real BEAM node running pg
+  `erly-pg-host`, that means a real BEAM node running pg
   against our node and asserting it sees us in the scope.
-  For `rizer-supervisor-host`, it means a real peer calling
+  For `erly-supervisor-host`, it means a real peer calling
   `supervisor:which_children` and getting an OTP-shaped reply.
   This is differential testing of host behaviour, but with the
   oracle role reversed -- OTP is the consumer and we are the
   service.
-- `rizer-otp-harness` needs to gain a "real-OTP-as-client"
+- `erly-otp-harness` needs to gain a "real-OTP-as-client"
   fixture shape alongside its existing "real-OTP-as-server"
   shape.
 
@@ -858,7 +858,7 @@ until the first consumer surfaces a need.
 ## Cancellation safety and drop semantics
 
 Tokio cancellation is dropping a future mid-`await`. Every async
-public API in rizer must be cancellation-safe: dropping the
+public API in erly must be cancellation-safe: dropping the
 returned future at any await point must leave the pool, RPC
 state, and adapter in a consistent state.
 
@@ -967,9 +967,9 @@ This composes naturally with tokio's `mpsc::channel` (returns
 `crossbeam_channel::bounded` (returns `SendError` when closed,
 blocks when full).
 
-## `rizer-node-tokio` is a rewrite, not a port
+## `erly-node-tokio` is a rewrite, not a port
 
-`rizer-node-blocking` today is single-threaded by design, with state in
+`erly-node-blocking` today is single-threaded by design, with state in
 `Rc<RefCell<NodeCore>>`. The scope doc explicitly notes
 "cross-thread use is the actor pattern via `NodeReplyHandle`."
 This means `Node` is `!Send`.
@@ -987,13 +987,13 @@ ownership model needs redesign:
   lock contention.
 
 The right choice surfaces with the host-tier-1 buildout  -- 
-host crates (`rizer-genserver`, `rizer-supervisor-host`) need
+host crates (`erly-genserver`, `erly-supervisor-host`) need
 specific Node API patterns (handler registration, sys-message
 routing) not yet built. Building those host crates on
-`rizer-node-blocking` first lets the API surface stabilise
-before it's locked into both runtimes. `rizer-node-tokio`
+`erly-node-blocking` first lets the API surface stabilise
+before it's locked into both runtimes. `erly-node-tokio`
 therefore lands after host tier 1 (blocking) settles the Node
-API; host tier 1 (tokio) follows `rizer-node-tokio`. See
+API; host tier 1 (tokio) follows `erly-node-tokio`. See
 the roadmap for the full sequence.
 
 ## Stewardship updates required
@@ -1011,13 +1011,13 @@ Headline items:
 - ADR 0017 broadens from "phase-9.5 BIF wrappers" to "the
   general capability-triplet pattern" -- ADR 0029 supersedes
   with the broader framing.
-- `docs/crates/rizer-dist-pool.md` is rewritten as
-  `rizer-dist-pool-blocking.md` plus a sibling
-  `rizer-dist-pool-tokio.md`. The "async runtimes are out of
+- `docs/crates/erly-dist-pool.md` is rewritten as
+  `erly-dist-pool-blocking.md` plus a sibling
+  `erly-dist-pool-tokio.md`. The "async runtimes are out of
   scope" section is removed.
-- `docs/crates/rizer-node.md` is rewritten as
-  `rizer-node-blocking.md` plus a sibling
-  `rizer-node-tokio.md`.
+- `docs/crates/erly-node.md` is rewritten as
+  `erly-node-blocking.md` plus a sibling
+  `erly-node-tokio.md`.
 - The roadmap (`docs/design/02-roadmap.md`) gains the host-crate
   tier and the tokio-buildout wave.
 - The architecture doc (`docs/design/01-architecture.md`) is
@@ -1046,14 +1046,14 @@ closure direction:
 
 - **`Multiplexed` pool layout** (`PoolLayout::Multiplexed`):
   shipped alongside `TaskPerPeer` in v0.1 of
-  `rizer-dist-pool-tokio`. The `PeerActor::step` abstraction
+  `erly-dist-pool-tokio`. The `PeerActor::step` abstraction
   is shared between the two layouts; multiplexed mode adds
   a coordinator task that drives N actors via
   `FuturesUnordered`. ~200 lines on top of the task-per-peer
   path. No reason to ship it later.
 
-- **Single-threaded async pool** (`rizer-dist-pool-tokio-local`):
-  ships in Wave 3 alongside `rizer-dist-pool-tokio`. Serves
+- **Single-threaded async pool** (`erly-dist-pool-tokio-local`):
+  ships in Wave 3 alongside `erly-dist-pool-tokio`. Serves
   Pattern G consumers. ~200 lines of internal differences
   (Rc / LocalAsyncAdapter instead of Arc / AsyncAdapter);
   same public API surface.
@@ -1071,8 +1071,8 @@ closure direction:
   remain silent.
 
 - **`tokio-console` integration**: shipped behind a `console`
-  Cargo feature in `rizer-dist-pool-tokio` and
-  `rizer-node-tokio`. Opt-in only; no runtime cost when the
+  Cargo feature in `erly-dist-pool-tokio` and
+  `erly-node-tokio`. Opt-in only; no runtime cost when the
   feature is off.
 
 - **Per-peer reconnect policy override**: `Pool::add_peer`
@@ -1080,13 +1080,13 @@ closure direction:
   policy_override)` that supersedes the pool-wide
   `PoolConfig::reconnect` for that specific peer. Closes the
   "per-peer reconnect" open question from the prior
-  `rizer-dist-pool.md`.
+  `erly-dist-pool.md`.
 
 ## Open questions
 
 These remain deferred with named engineering reasons:
 
-1. **`rizer-node-tokio` ownership model**: `Arc<Mutex<NodeCore>>`
+1. **`erly-node-tokio` ownership model**: `Arc<Mutex<NodeCore>>`
    vs actor pattern. Decision deferred to the Wave 5 host
    tier 1 buildout, which stabilises the Node API surface
    first. Not a "no consumer yet" deferral; sequencing.

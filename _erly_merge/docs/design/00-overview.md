@@ -2,7 +2,7 @@
 
 ## Identity
 
-`rizer` is the **production-grade Rust toolbox for BEAM tool
+`erly` is the **production-grade Rust toolbox for BEAM tool
 builders.** Primary audience: people writing static analysers,
 deployment systems, observability agents, language servers,
 forensic tools, custom RPC clients. Secondary audiences
@@ -35,7 +35,7 @@ architecture, ADRs, real fixtures, scope honesty) transfer
 directly. The architectural choices (salsa coupling, sans-io-at-all-tiers
 discipline, single canonical IR) do not.
 
-`rizer` builds out a parallel ecosystem with foundation crates
+`erly` builds out a parallel ecosystem with foundation crates
 that don't presume:
 
 - which incremental engine the application uses (salsa is opt-in
@@ -50,9 +50,9 @@ Code may be borrowed from diarizer as a starting point. The two
 repos are not coupled; they are free to evolve independently and
 will diverge.
 
-## Future direction: `erly-` / `rizer-` split
+## Future direction: `erly-` / `erly-` split
 
-The foundation crates currently ship under the `rizer-` prefix,
+The foundation crates currently ship under the `erly-` prefix,
 but their audience spans two roles:
 
 - **Generic BEAM building blocks.** Usable by anyone building a
@@ -62,14 +62,14 @@ but their audience spans two roles:
   primitives, node participation, connection pool, discovery,
   anchor lifecycle primitive, cluster introspection toolkit,
   fan-out -- all domain-agnostic.
-- **rizer / analysis-specific.** Static analysers, coverage
+- **erly / analysis-specific.** Static analysers, coverage
   live-control, language-server backends, deployment systems,
   forensic tools. These compose the generic building blocks with
   analysis-specific machinery.
 
 The eventual direction is to split these into two crate
 families: generic building blocks become `erly-` prefixed
-crates; rizer / analysis-specific machinery stays `rizer-`. The
+crates; erly / analysis-specific machinery stays `erly-`. The
 exact split (which crates go which way) and the work to rename
 and restructure are out of scope for the current foundation
 buildout. The decision is named here because it influences
@@ -80,9 +80,9 @@ generic-building-block-shaped or analysis-specific-shaped should
 prefer the generic shape. The future split is cheaper if the
 generic-side crates already have a shape that doesn't depend on
 analysis use cases. Recent foundation-buildout work
-(`rizer-anchor`, `rizer-dist-pool-blocking`, `rizer-cluster-strategy`,
-`rizer-erldist*`, `rizer-rpc`, `rizer-node-blocking`,
-`rizer-cluster-fanout`, and others) was scoped this way -- these
+(`erly-anchor`, `erly-dist-pool-blocking`, `erly-cluster-strategy`,
+`erly-erldist*`, `erly-rpc`, `erly-node-blocking`,
+`erly-cluster-fanout`, and others) was scoped this way -- these
 crates are positioned to become `erly-*` when the time comes,
 without rework.
 
@@ -104,46 +104,46 @@ sequencing. The tier sketch below is for orientation.
 
 ### Tier 1: identity foundation
 
-- `rizer-symbols`: atoms, module refs, pids / refs / ports,
+- `erly-symbols`: atoms, module refs, pids / refs / ports,
   node names.
 
 ### Tier 2: format readers
 
-- `rizer-etf`: external term format (encode + decode).
-- `rizer-beam-format`: IFF + chunks (`Dbgi`, `AtU8`, `ExpT`,
+- `erly-etf`: external term format (encode + decode).
+- `erly-beam-format`: IFF + chunks (`Dbgi`, `AtU8`, `ExpT`,
   `ImpT`, `Attr`, `CInf`, `Line`, `LitT`, `LocT`, `Type`,
   `Spec`, `Docs`).
-- `rizer-erl-ast`: Erlang abstract format AST + parser.
-- `rizer-cookie`: `~/.erlang.cookie` reader.
-- `rizer-source` (anticipated): tree-sitter + rowan per language.
-- `rizer-gleam-cache` (anticipated): Gleam build cache reader.
+- `erly-erl-ast`: Erlang abstract format AST + parser.
+- `erly-cookie`: `~/.erlang.cookie` reader.
+- `erly-source` (anticipated): tree-sitter + rowan per language.
+- `erly-gleam-cache` (anticipated): Gleam build cache reader.
 
 ### Tier 3: project / build-tool, EPMD, smaller readers
 
-- `rizer-project` (anticipated): Mix / rebar3 / Gleam discovery.
-- `rizer-app-resource` (anticipated): `.app` / `.app.src`.
-- `rizer-epmd`: port mapper client.
-- `rizer-spec`: spec / type / callback parser.
-- `rizer-beam-diff`: binary-level module diff.
-- `rizer-appup`, `rizer-relup`, `rizer-release`.
-- `rizer-crashdump`, `rizer-trace-events` (anticipated).
+- `erly-project` (anticipated): Mix / rebar3 / Gleam discovery.
+- `erly-app-resource` (anticipated): `.app` / `.app.src`.
+- `erly-epmd`: port mapper client.
+- `erly-spec`: spec / type / callback parser.
+- `erly-beam-diff`: binary-level module diff.
+- `erly-appup`, `erly-relup`, `erly-release`.
+- `erly-crashdump`, `erly-trace-events` (anticipated).
 
 ### Tier 4: protocol core, code model
 
-- `rizer-erldist`: distribution protocol (sans-io).
-- `rizer-rpc`: typed RPC.
-- `rizer-epmd-blocking`: sync adapter for EPMD.
-- `rizer-core-erlang` (anticipated): Core Erlang AST + lifter.
+- `erly-erldist`: distribution protocol (sans-io).
+- `erly-rpc`: typed RPC.
+- `erly-epmd-blocking`: sync adapter for EPMD.
+- `erly-core-erlang` (anticipated): Core Erlang AST + lifter.
 
 ### Tier 5: protocol adapter, HCR primitives
 
-- `rizer-erldist-blocking`: sync adapter for distribution.
-- `rizer-code-server-model`: code server load/purge model.
+- `erly-erldist-blocking`: sync adapter for distribution.
+- `erly-code-server-model`: code server load/purge model.
 
 ### Tier 6+: cluster toolkit, applications
 
-- `rizer-cluster`: process / app / ETS / system / trace introspection.
-- `rizer-rollout` (anticipated): safe staged deployment.
+- `erly-cluster`: process / app / ETS / system / trace introspection.
+- `erly-rollout` (anticipated): safe staged deployment.
 
 ### Salsa adapters
 
@@ -157,19 +157,19 @@ Wave 2 onward. See `06-concurrency-direction.md`.
 The phased plan with per-crate scope sketches lives in
 `02-roadmap.md`. Summary:
 
-1. **Foundations first.** `rizer-symbols`, then the format trio
-   (`rizer-etf`, `rizer-beam-format`, `rizer-erl-ast`) plus
-   `rizer-cookie`. Nothing above ships without these solid.
-2. **Wire protocol next.** `rizer-epmd`, `rizer-erldist`,
-   `rizer-rpc` (sans-io) plus a blocking adapter pair.
-3. **Validate with real use.** `rizer-cluster` toolkit proves the
+1. **Foundations first.** `erly-symbols`, then the format trio
+   (`erly-etf`, `erly-beam-format`, `erly-erl-ast`) plus
+   `erly-cookie`. Nothing above ships without these solid.
+2. **Wire protocol next.** `erly-epmd`, `erly-erldist`,
+   `erly-rpc` (sans-io) plus a blocking adapter pair.
+3. **Validate with real use.** `erly-cluster` toolkit proves the
    foundation under non-trivial use before we layer more on top.
-4. **HCR safety primitives.** `rizer-spec`, `rizer-beam-diff`,
-   `rizer-appup`, `rizer-relup`, `rizer-release`.
+4. **HCR safety primitives.** `erly-spec`, `erly-beam-diff`,
+   `erly-appup`, `erly-relup`, `erly-release`.
 5. **Source / static analysis.** Land only when an analyzer
-   consumer demands them. `rizer-types` stays in diarizer until
+   consumer demands them. `erly-types` stays in diarizer until
    a second consumer materialises.
-6. **Rollout.** `rizer-rollout` is the user-facing safe-deploy
+6. **Rollout.** `erly-rollout` is the user-facing safe-deploy
    orchestrator, far enough out that we revisit its design when
    phases 5-7 land.
 

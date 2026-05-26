@@ -1,0 +1,1955 @@
+//! Unit tests for frame parsing and event parsing error paths.
+
+use erly_etf::{BigInt, Sign, Term};
+use erly_symbols::{Atom, Pid};
+use erly_trace_events::{
+    ReceiveMessage, TraceError, TraceEvent, TraceEventKind, Tracee, frames, parse_event,
+};
+use std::str::FromStr;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Term {
+    Term::Atom(Atom::from_str(s).unwrap())
+}
+
+fn pid_term() -> Term {
+    let node = Atom::from_str("nonode@nohost").unwrap();
+    Term::Pid(Pid::new(node, 1, 0, 1))
+}
+
+fn tuple(els: Vec<Term>) -> Term {
+    Term::Tuple(els)
+}
+
+fn proper_list(els: Vec<Term>) -> Term {
+    if els.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: els,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TruncatedFrameHeader
+// ---------------------------------------------------------------------------
+
+#[test]
+fn truncated_frame_header_1_byte() {
+    let bytes = [0u8];
+    let mut it = frames(&bytes);
+    let err = it.next().unwrap().unwrap_err();
+    assert!(
+        matches!(err, TraceError::TruncatedFrameHeader { remaining: 1 }),
+        "got {err:?}"
+    );
+    assert!(it.next().is_none());
+}
+
+#[test]
+fn truncated_frame_header_4_bytes() {
+    let bytes = [0u8, 0, 0, 0];
+    let mut it = frames(&bytes);
+    let err = it.next().unwrap().unwrap_err();
+    assert!(
+        matches!(err, TraceError::TruncatedFrameHeader { remaining: 4 }),
+        "got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TruncatedFrameBody
+// ---------------------------------------------------------------------------
+
+#[test]
+fn truncated_frame_body() {
+    // Op=0, Size=10, but only 2 bytes of body.
+    let mut bytes = vec![0u8, 0, 0, 0, 10];
+    bytes.extend_from_slice(&[0xAB, 0xCD]);
+    let mut it = frames(&bytes);
+    let err = it.next().unwrap().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::TruncatedFrameBody {
+                declared_size: 10,
+                remaining: 2
+            }
+        ),
+        "got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// UnknownFrameOp
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unknown_frame_op() {
+    let bytes = [42u8, 0, 0, 0, 0];
+    let mut it = frames(&bytes);
+    let err = it.next().unwrap().unwrap_err();
+    assert!(
+        matches!(err, TraceError::UnknownFrameOp { op: 42 }),
+        "got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Op==1 (Drop frame)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn drop_frame_op1() {
+    // Op=1, Size=42 -> Frame::Drop { dropped: 42 }
+    let bytes = [1u8, 0, 0, 0, 42];
+    let mut it = frames(&bytes);
+    let frame = it.next().unwrap().unwrap();
+    assert!(
+        matches!(frame, erly_trace_events::Frame::Drop { dropped: 42 }),
+        "got {frame:?}"
+    );
+    assert!(it.next().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Clean end-of-input
+// ---------------------------------------------------------------------------
+
+#[test]
+fn empty_input_yields_none() {
+    let mut it = frames(&[]);
+    assert!(it.next().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// InvalidTracee
+// ---------------------------------------------------------------------------
+
+#[test]
+fn invalid_tracee_not_pid_or_port() {
+    // {trace, some_atom, exit, normal}
+    let t = tuple(vec![
+        atom("trace"),
+        atom("not_a_pid"),
+        atom("exit"),
+        atom("normal"),
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(matches!(err, TraceError::InvalidTracee), "got {err:?}");
+}
+
+// ---------------------------------------------------------------------------
+// UnknownTraceShape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unknown_trace_shape_non_tuple() {
+    let t = atom("hello");
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(err, TraceError::UnknownTraceShape { .. }),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn unknown_trace_shape_empty_tuple() {
+    let t = tuple(vec![]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(err, TraceError::UnknownTraceShape { .. }),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn unknown_trace_shape_unknown_tag() {
+    let t = tuple(vec![atom("foobar"), atom("x")]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(err, TraceError::UnknownTraceShape { .. }),
+        "got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// UnknownTraceTag: {trace, Pid, future_tag, ...} -- outer shape is `trace`
+// but the inner tag is not in the known set.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unknown_trace_tag_in_trace_tuple() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("some_future_tag"),
+        atom("payload"),
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(err, TraceError::UnknownTraceTag { ref tag } if tag == "some_future_tag"),
+        "got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// InvalidTagPayload: call with malformed MFA
+// ---------------------------------------------------------------------------
+
+#[test]
+fn invalid_tag_payload_call_bad_mfa() {
+    // {trace, Pid, call, not_a_tuple}
+    let t = tuple(vec![atom("trace"), pid_term(), atom("call"), atom("oops")]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(err, TraceError::InvalidTagPayload { tag: "call", .. }),
+        "got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// InvalidTagPayload: gc_minor_start with non-list payload
+// ---------------------------------------------------------------------------
+
+#[test]
+fn invalid_tag_payload_gc_not_a_list() {
+    // {trace, Pid, gc_minor_start, not_a_list}
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("gc_minor_start"),
+        atom("bad"),
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::InvalidTagPayload {
+                tag: "gc_minor_start",
+                ..
+            }
+        ),
+        "got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: send
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_send() {
+    // {trace, Pid, send, hello, Pid}
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("send"),
+        atom("hello"),
+        pid_term(),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::Send { .. })
+        ),
+        "got {ev:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Receive: ReceiveMessage variants
+// ---------------------------------------------------------------------------
+
+// 1. 4-element, non-timeout msg -> Consumed.
+#[test]
+fn receive_4el_non_timeout_is_consumed() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("receive"),
+        atom("real_msg"),
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::Receive {
+                message: ReceiveMessage::Consumed(inner),
+            } => {
+                assert_eq!(
+                    *inner,
+                    Term::Atom(erly_symbols::Atom::from_str("real_msg").unwrap())
+                );
+            }
+            other => panic!("expected Consumed, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// 2. 4-element, msg == atom("timeout") -> UndiscriminatedTimeoutAtom.
+#[test]
+fn receive_4el_timeout_atom_is_undiscriminated() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("receive"),
+        atom("timeout"),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m)
+                if matches!(m.event, TraceEventKind::Receive {
+                    message: ReceiveMessage::UndiscriminatedTimeoutAtom
+                })
+        ),
+        "expected UndiscriminatedTimeoutAtom, got {ev:?}"
+    );
+}
+
+// 3. 5-element, msg = real_msg, PAM Node = nonode@nohost -> Consumed.
+// Node is a real node name, not clock_service.
+#[test]
+fn receive_5el_real_node_pam_is_consumed() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("receive"),
+        atom("real_msg"),
+        atom("nonode@nohost"), // PAM Node: real node name
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m)
+                if matches!(
+                    m.event,
+                    TraceEventKind::Receive {
+                        message: ReceiveMessage::Consumed(_)
+                    }
+                )
+        ),
+        "expected Consumed, got {ev:?}"
+    );
+}
+
+// 4. 5-element, msg = atom("timeout"), PAM Node = atom("clock_service") -> TimeoutBranch.
+// Both conditions: Node == clock_service AND Msg == timeout uniquely identify
+// the after-N timeout path.
+#[test]
+fn receive_5el_clock_service_and_timeout_is_timeout_branch() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("receive"),
+        atom("timeout"),
+        atom("clock_service"), // PAM Node: ERTS-internal clock_service origin
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m)
+                if matches!(m.event, TraceEventKind::Receive {
+                    message: ReceiveMessage::TimeoutBranch
+                })
+        ),
+        "expected TimeoutBranch, got {ev:?}"
+    );
+}
+
+// 5. 5-element, msg = atom("timeout"), PAM Node = real node -> Consumed(timeout).
+// Real `Pid ! timeout` send; Node is not clock_service so condition fails.
+#[test]
+fn receive_5el_real_node_pam_timeout_msg_is_consumed() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("receive"),
+        atom("timeout"),
+        atom("nonode@nohost"), // PAM Node: real node name, not clock_service
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::Receive {
+                message: ReceiveMessage::Consumed(inner),
+            } => {
+                assert_eq!(
+                    *inner,
+                    Term::Atom(erly_symbols::Atom::from_str("timeout").unwrap())
+                );
+            }
+            other => panic!("expected Consumed(timeout), got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: call with args list
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_call_with_args() {
+    let mfa = tuple(vec![
+        atom("lists"),
+        atom("seq"),
+        proper_list(vec![Term::SmallInteger(1), Term::SmallInteger(5)]),
+    ]);
+    let t = tuple(vec![atom("trace"), pid_term(), atom("call"), mfa]);
+    let ev = parse_event(t).unwrap();
+    assert!(matches!(
+        ev,
+        TraceEvent::Trace(ref m) if matches!(
+            m.event,
+            TraceEventKind::Call { ref extra, .. } if extra.is_none()
+        )
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: return_from
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_return_from() {
+    let mfa = tuple(vec![atom("lists"), atom("seq"), Term::SmallInteger(2)]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("return_from"),
+        mfa,
+        proper_list(vec![Term::SmallInteger(1), Term::SmallInteger(2)]),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(matches!(
+        ev,
+        TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::ReturnFrom { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: spawn
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_spawn() {
+    let mfa = tuple(vec![atom("foo"), atom("bar"), proper_list(vec![])]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("spawn"),
+        pid_term(),
+        mfa,
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(matches!(
+        ev,
+        TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::Spawn { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: exit
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_exit() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(matches!(
+        ev,
+        TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::Exit { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: gc_minor_start with proper proplist
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_gc_minor_start() {
+    let proplist = proper_list(vec![
+        tuple(vec![atom("heap_size"), Term::SmallInteger(100)]),
+        tuple(vec![atom("old_heap_size"), Term::SmallInteger(0)]),
+        tuple(vec![atom("stack_size"), Term::SmallInteger(10)]),
+        tuple(vec![atom("recent_size"), Term::SmallInteger(50)]),
+        tuple(vec![atom("mbuf_size"), Term::SmallInteger(0)]),
+    ]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("gc_minor_start"),
+        proplist,
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::GcMinorStart { info } => {
+                assert_eq!(info.heap_size, Some(100));
+                assert_eq!(info.stack_size, Some(10));
+            }
+            other => panic!("expected GcMinorStart, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp: trace_ts with now-style timestamp
+// ---------------------------------------------------------------------------
+
+#[test]
+fn timestamp_now_style() {
+    let ts = tuple(vec![
+        Term::SmallInteger(1),
+        Term::SmallInteger(2),
+        Term::SmallInteger(3),
+    ]);
+    let t = tuple(vec![
+        atom("trace_ts"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+        ts,
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => {
+            assert!(
+                matches!(
+                    m.timestamp,
+                    Some(erly_trace_events::Timestamp::NowStyle {
+                        mega_seconds: 1,
+                        seconds: 2,
+                        micro_seconds: 3
+                    })
+                ),
+                "unexpected timestamp: {:?}",
+                m.timestamp
+            );
+        }
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp: monotonic
+// ---------------------------------------------------------------------------
+
+#[test]
+fn timestamp_monotonic() {
+    let t = tuple(vec![
+        atom("trace_ts"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+        Term::Integer(12345),
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => {
+            assert!(
+                matches!(
+                    m.timestamp,
+                    Some(erly_trace_events::Timestamp::Monotonic(12345))
+                ),
+                "unexpected timestamp: {:?}",
+                m.timestamp
+            );
+        }
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp: strict monotonic
+// ---------------------------------------------------------------------------
+
+#[test]
+fn timestamp_strict_monotonic() {
+    let ts = tuple(vec![Term::Integer(1000), Term::Integer(42)]);
+    let t = tuple(vec![
+        atom("trace_ts"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+        ts,
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => {
+            assert!(
+                matches!(
+                    m.timestamp,
+                    Some(erly_trace_events::Timestamp::StrictMonotonic {
+                        monotonic: 1000,
+                        unique: 42
+                    })
+                ),
+                "unexpected timestamp: {:?}",
+                m.timestamp
+            );
+        }
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// in-band {drop, N} term surfaces as TraceEvent::Drop
+// ---------------------------------------------------------------------------
+
+#[test]
+fn inband_drop_term() {
+    let t = tuple(vec![atom("drop"), Term::SmallInteger(7)]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(ev, TraceEvent::Drop(7)),
+        "expected Drop(7), got {ev:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// link / unlink dispatch by tracee type (pid vs port)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn link_with_pid_tracee() {
+    let t = tuple(vec![atom("trace"), pid_term(), atom("link"), pid_term()]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::Link { .. })
+        ),
+        "got {ev:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// return_to with atom `undefined` (unresolvable return PC)
+//
+// OTP emits atom `undefined` when erts_find_function_from_pc returns NULL
+// (BIF returns, fun exits, NIF returns). See erl_trace.c:1046.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn return_to_undefined_sentinel_yields_none_mfa() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("return_to"),
+        atom("undefined"),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::ReturnTo { mfa: None })
+        ),
+        "expected ReturnTo {{ mfa: None }}, got {ev:?}"
+    );
+}
+
+#[test]
+fn return_to_integer_zero_is_invalid() {
+    // OTP never emits integer 0 for return_to (that sentinel belongs to the
+    // running_procs in/out tags). Integer 0 is not a valid return_to payload.
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("return_to"),
+        Term::SmallInteger(0),
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::InvalidTagPayload {
+                tag: "return_to",
+                ..
+            }
+        ),
+        "expected InvalidTagPayload for integer 0 on return_to, got {err:?}"
+    );
+}
+
+#[test]
+fn return_to_resolved_mfa_yields_some() {
+    // {trace, Pid, return_to, {lists, seq, 2}} -- resolved return PC.
+    let mfa = tuple(vec![atom("lists"), atom("seq"), Term::SmallInteger(2)]);
+    let t = tuple(vec![atom("trace"), pid_term(), atom("return_to"), mfa]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(
+                m.event,
+                TraceEventKind::ReturnTo { mfa: Some(_) }
+            )
+        ),
+        "expected ReturnTo {{ mfa: Some(_) }}, got {ev:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// exception_from
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_exception_from() {
+    let mfa = tuple(vec![atom("foo"), atom("bar"), Term::SmallInteger(1)]);
+    let class_val = tuple(vec![atom("error"), atom("badarg")]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("exception_from"),
+        mfa,
+        class_val,
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(
+                m.event,
+                TraceEventKind::ExceptionFrom { class: erly_trace_events::ExceptionClass::Error, .. }
+            )
+        ),
+        "got {ev:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp::delta_to
+// ---------------------------------------------------------------------------
+
+use erly_trace_events::Timestamp;
+
+#[test]
+fn delta_to_now_style_positive() {
+    let a = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 1,
+        micro_seconds: 0,
+    };
+    let b = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 1,
+        micro_seconds: 500,
+    };
+    assert_eq!(a.delta_to(&b), Some(500));
+}
+
+#[test]
+fn delta_to_now_style_negative() {
+    let a = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 1,
+        micro_seconds: 500,
+    };
+    let b = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 1,
+        micro_seconds: 0,
+    };
+    assert_eq!(a.delta_to(&b), Some(-500));
+}
+
+#[test]
+fn delta_to_now_style_zero() {
+    let a = Timestamp::NowStyle {
+        mega_seconds: 1,
+        seconds: 2,
+        micro_seconds: 3,
+    };
+    assert_eq!(a.delta_to(&a), Some(0));
+}
+
+#[test]
+fn delta_to_now_style_large_micro_seconds_crossing_second() {
+    // a = 0 mega, 1 sec, 999_999 us  -- just under the second boundary
+    // b = 0 mega, 2 sec, 0 us        -- just over; delta should be 1 us
+    let a = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 1,
+        micro_seconds: 999_999,
+    };
+    let b = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 2,
+        micro_seconds: 0,
+    };
+    assert_eq!(a.delta_to(&b), Some(1));
+}
+
+#[test]
+fn delta_to_now_style_mega_seconds_boundary() {
+    // 1 mega-second = 1_000_000 seconds = 1_000_000_000_000 us
+    let a = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 0,
+        micro_seconds: 0,
+    };
+    let b = Timestamp::NowStyle {
+        mega_seconds: 1,
+        seconds: 0,
+        micro_seconds: 0,
+    };
+    assert_eq!(a.delta_to(&b), Some(1_000_000_000_000_i64));
+}
+
+#[test]
+fn delta_to_monotonic_positive() {
+    let a = Timestamp::Monotonic(1000);
+    let b = Timestamp::Monotonic(2500);
+    assert_eq!(a.delta_to(&b), Some(1500));
+}
+
+#[test]
+fn delta_to_monotonic_negative() {
+    let a = Timestamp::Monotonic(2500);
+    let b = Timestamp::Monotonic(1000);
+    assert_eq!(a.delta_to(&b), Some(-1500));
+}
+
+#[test]
+fn delta_to_monotonic_zero() {
+    let a = Timestamp::Monotonic(42);
+    assert_eq!(a.delta_to(&a), Some(0));
+}
+
+#[test]
+fn delta_to_strict_monotonic_uses_monotonic_field() {
+    let a = Timestamp::StrictMonotonic {
+        monotonic: 100,
+        unique: 1,
+    };
+    let b = Timestamp::StrictMonotonic {
+        monotonic: 200,
+        unique: 99,
+    };
+    // unique suffix is irrelevant to the time delta
+    assert_eq!(a.delta_to(&b), Some(100));
+}
+
+#[test]
+fn delta_to_strict_monotonic_negative() {
+    let a = Timestamp::StrictMonotonic {
+        monotonic: 500,
+        unique: 10,
+    };
+    let b = Timestamp::StrictMonotonic {
+        monotonic: 300,
+        unique: 20,
+    };
+    assert_eq!(a.delta_to(&b), Some(-200));
+}
+
+#[test]
+fn delta_to_cross_variant_returns_none() {
+    let now = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 0,
+        micro_seconds: 0,
+    };
+    let mono = Timestamp::Monotonic(0);
+    let strict = Timestamp::StrictMonotonic {
+        monotonic: 0,
+        unique: 0,
+    };
+
+    assert_eq!(now.delta_to(&mono), None);
+    assert_eq!(now.delta_to(&strict), None);
+    assert_eq!(mono.delta_to(&now), None);
+    assert_eq!(mono.delta_to(&strict), None);
+    assert_eq!(strict.delta_to(&now), None);
+    assert_eq!(strict.delta_to(&mono), None);
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp::Ord (same-variant ordering)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn timestamp_ord_now_style() {
+    let earlier = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 1,
+        micro_seconds: 0,
+    };
+    let later = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 1,
+        micro_seconds: 500,
+    };
+    assert!(earlier < later);
+    assert!(later > earlier);
+}
+
+#[test]
+fn timestamp_ord_monotonic() {
+    assert!(Timestamp::Monotonic(10) < Timestamp::Monotonic(20));
+    assert!(Timestamp::Monotonic(20) > Timestamp::Monotonic(10));
+}
+
+#[test]
+fn timestamp_ord_strict_monotonic() {
+    let a = Timestamp::StrictMonotonic {
+        monotonic: 100,
+        unique: 1,
+    };
+    let b = Timestamp::StrictMonotonic {
+        monotonic: 200,
+        unique: 1,
+    };
+    assert!(a < b);
+}
+
+// ---------------------------------------------------------------------------
+// BigInt in timestamp
+// ---------------------------------------------------------------------------
+
+#[test]
+fn timestamp_bigint_monotonic() {
+    // BigInt encoding of value 256 (2-byte little-endian: [0x00, 0x01])
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0x01],
+    });
+    let t = tuple(vec![
+        atom("trace_ts"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+        big,
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => {
+            assert!(
+                matches!(
+                    m.timestamp,
+                    Some(erly_trace_events::Timestamp::Monotonic(256))
+                ),
+                "unexpected timestamp: {:?}",
+                m.timestamp
+            );
+        }
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BigInt overflow -- format-boundary resilience
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bigint_overflow_more_than_8_digits_in_timestamp() {
+    // Nine magnitude bytes. Previously the high byte was silently dropped
+    // by `take(8)`, producing a wrong-but-plausible Monotonic value.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01],
+    });
+    let t = tuple(vec![
+        atom("trace_ts"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+        big,
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::IntegerOverflow {
+                context: "timestamp monotonic component",
+                ..
+            }
+        ),
+        "expected IntegerOverflow, got {err:?}"
+    );
+}
+
+#[test]
+fn bigint_overflow_positive_2_pow_63_in_timestamp() {
+    // 2^63: low 8 bytes are [0,0,0,0,0,0,0,0x80]. Previously the high bit
+    // landed in the i64 sign position and the result became i64::MIN
+    // instead of overflowing.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80],
+    });
+    let t = tuple(vec![
+        atom("trace_ts"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+        big,
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(err, TraceError::IntegerOverflow { .. }),
+        "expected IntegerOverflow, got {err:?}"
+    );
+}
+
+#[test]
+fn bigint_negative_i64_min_in_timestamp_is_accepted() {
+    // -(2^63) is exactly i64::MIN; the only representable negative whose
+    // magnitude lands on the sign bit. Must decode cleanly, not overflow.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Negative,
+        digits: vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80],
+    });
+    let t = tuple(vec![
+        atom("trace_ts"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+        big,
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => {
+            assert!(
+                matches!(
+                    m.timestamp,
+                    Some(erly_trace_events::Timestamp::Monotonic(i64::MIN))
+                ),
+                "unexpected timestamp: {:?}",
+                m.timestamp
+            );
+        }
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+#[test]
+fn bigint_negative_overflow_below_i64_min_in_timestamp() {
+    // Magnitude 2^63 + 1: not representable as i64. Previously `-val`
+    // would overflow on `i64::MIN.checked_neg()`-equivalent; current
+    // implementation surfaces a typed IntegerOverflow.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Negative,
+        digits: vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80],
+    });
+    let t = tuple(vec![
+        atom("trace_ts"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+        big,
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(err, TraceError::IntegerOverflow { .. }),
+        "expected IntegerOverflow, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Helper-fn narrowing -- format-boundary resilience
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bigint_fits_i64_but_exceeds_u32_in_mfa_arity() {
+    // Arity is a u32 in our model. A BigInt whose value fits i64 but
+    // exceeds u32::MAX used to flow through `bigint_to_i64(b).map(|n|
+    // n as u32)` and silently drop the high 32 bits. Surface the
+    // overflow as `IntegerOverflow` so consumers see "this didn't fit"
+    // rather than a wrapped value pretending to be the answer.
+    //
+    // 2^33 == 0x2_0000_0000: low 8 bytes are [0,0,0,0,2,0,0,0]. Fits
+    // i64 cleanly; does not fit u32.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00],
+    });
+    let mfa = tuple(vec![atom("mod"), atom("fun"), big]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("return_from"),
+        mfa,
+        atom("ok"),
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::IntegerOverflow {
+                context: "MFA arity",
+                ..
+            }
+        ),
+        "expected IntegerOverflow{{context: \"MFA arity\"}}, got {err:?}"
+    );
+}
+
+#[test]
+fn negative_integer_for_u32_field_in_mfa_arity() {
+    // `Term::Integer(i32)` carries a signed i32; a negative value
+    // for a u32 field used to wrap to a large u32 under `as`.
+    // Surface as `IntegerOverflow` instead.
+    let mfa = tuple(vec![atom("mod"), atom("fun"), Term::Integer(-1)]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("return_from"),
+        mfa,
+        atom("ok"),
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::IntegerOverflow {
+                context: "MFA arity",
+                ..
+            }
+        ),
+        "expected IntegerOverflow{{context: \"MFA arity\"}}, got {err:?}"
+    );
+}
+
+#[test]
+fn strict_monotonic_bigint_overflow_preserves_overflow_specificity() {
+    // The StrictMonotonic 2-tuple {Monotonic, Unique} previously
+    // routed BigInt overflow through `term_to_i64`, whose `Option`
+    // return collapsed both "not an integer" and "BigInt did not
+    // fit i64" onto the same `InvalidTagPayload { detail: "monotonic
+    // component not an integer" }`. Inline the BigInt arm so the
+    // overflow case keeps its `IntegerOverflow` specificity.
+    //
+    // 2^63: positive, low 8 bytes are [0,0,0,0,0,0,0,0x80]. Does not
+    // fit i64.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80],
+    });
+    let ts = tuple(vec![big, Term::SmallInteger(7)]);
+    let t = tuple(vec![
+        atom("trace_ts"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+        ts,
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::IntegerOverflow {
+                context: "timestamp StrictMonotonic monotonic component",
+                ..
+            }
+        ),
+        "expected IntegerOverflow at StrictMonotonic monotonic, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// register / unregister
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_register() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("register"),
+        atom("my_server"),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(matches!(
+        ev,
+        TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::Register { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// ProcIn with None (integer 0)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn proc_in_port_boundary() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("in"),
+        Term::SmallInteger(0),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::ProcIn { mfa: None })
+        ),
+        "expected ProcIn {{ mfa: None }}, got {ev:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tracee type
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pid_tracee_is_pid_variant() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => {
+            assert!(matches!(m.tracee, Tracee::Pid(_)));
+        }
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TraceError::Etf: Op=0 frame with an invalid ETF body
+// ---------------------------------------------------------------------------
+
+#[test]
+fn etf_decode_error_on_invalid_body() {
+    // Op=0 header, Size=2, body is [0xAA, 0xBB] -- not valid ETF.
+    let bytes: &[u8] = &[0x00, 0x00, 0x00, 0x00, 0x02, 0xAA, 0xBB];
+    let mut events = erly_trace_events::events(bytes);
+    let err = events.next().unwrap().unwrap_err();
+    assert!(matches!(err, TraceError::Etf(_)), "got {err:?}");
+}
+
+// ---------------------------------------------------------------------------
+// TimestampUnit conversion helpers
+// ---------------------------------------------------------------------------
+
+use erly_trace_events::TimestampUnit;
+
+#[test]
+fn timestamp_unit_microsecond_to_microseconds() {
+    assert_eq!(
+        TimestampUnit::Microsecond.delta_to_microseconds(1000),
+        Some(1000)
+    );
+    assert_eq!(
+        TimestampUnit::Microsecond.delta_to_microseconds(-42),
+        Some(-42)
+    );
+    assert_eq!(TimestampUnit::Microsecond.delta_to_microseconds(0), Some(0));
+}
+
+#[test]
+fn timestamp_unit_microsecond_to_nanoseconds() {
+    assert_eq!(
+        TimestampUnit::Microsecond.delta_to_nanoseconds(1),
+        Some(1_000)
+    );
+    assert_eq!(
+        TimestampUnit::Microsecond.delta_to_nanoseconds(-5),
+        Some(-5_000)
+    );
+    assert_eq!(TimestampUnit::Microsecond.delta_to_nanoseconds(0), Some(0));
+}
+
+#[test]
+fn timestamp_unit_nanosecond_to_microseconds() {
+    assert_eq!(
+        TimestampUnit::Nanosecond.delta_to_microseconds(1_000),
+        Some(1)
+    );
+    assert_eq!(
+        TimestampUnit::Nanosecond.delta_to_microseconds(999),
+        Some(0)
+    );
+    assert_eq!(
+        TimestampUnit::Nanosecond.delta_to_microseconds(-3_000),
+        Some(-3)
+    );
+}
+
+#[test]
+fn timestamp_unit_nanosecond_to_nanoseconds() {
+    assert_eq!(
+        TimestampUnit::Nanosecond.delta_to_nanoseconds(500),
+        Some(500)
+    );
+    assert_eq!(TimestampUnit::Nanosecond.delta_to_nanoseconds(0), Some(0));
+}
+
+#[test]
+fn timestamp_unit_native_monotonic_returns_none() {
+    assert_eq!(
+        TimestampUnit::NativeMonotonic.delta_to_microseconds(100),
+        None
+    );
+    assert_eq!(
+        TimestampUnit::NativeMonotonic.delta_to_nanoseconds(100),
+        None
+    );
+    // Even zero: None, because the unit is unresolved.
+    assert_eq!(
+        TimestampUnit::NativeMonotonic.delta_to_microseconds(0),
+        None
+    );
+    assert_eq!(TimestampUnit::NativeMonotonic.delta_to_nanoseconds(0), None);
+}
+
+// ---------------------------------------------------------------------------
+// Programmatic constructors: TraceEvent, TraceMessage, SeqTraceMessage
+// ---------------------------------------------------------------------------
+
+use erly_trace_events::{
+    SeqEndpoint, SeqLabel, SeqSerial, SeqTraceInfo, SeqTraceMessage, TraceMessage,
+};
+
+fn make_tracee() -> erly_trace_events::Tracee {
+    let node = Atom::from_str("nonode@nohost").unwrap();
+    erly_trace_events::Tracee::Pid(Pid::new(node, 1, 0, 1))
+}
+
+#[test]
+fn trace_event_trace_constructor() {
+    let tracee = make_tracee();
+    let event = erly_trace_events::TraceEventKind::Exit {
+        reason: Term::Atom(Atom::from_str("normal").unwrap()),
+    };
+    let msg = TraceMessage::new(tracee.clone(), event.clone(), None);
+    assert_eq!(msg.tracee, tracee);
+    assert_eq!(msg.timestamp, None);
+    assert!(matches!(
+        msg.event,
+        erly_trace_events::TraceEventKind::Exit { .. }
+    ));
+
+    let ev = TraceEvent::trace(msg);
+    assert!(matches!(ev, TraceEvent::Trace(_)));
+}
+
+#[test]
+fn trace_event_trace_constructor_with_timestamp() {
+    let tracee = make_tracee();
+    let event = erly_trace_events::TraceEventKind::Exit {
+        reason: Term::Atom(Atom::from_str("normal").unwrap()),
+    };
+    let ts = Timestamp::Monotonic(12345);
+    let msg = TraceMessage::new(tracee, event, Some(ts.clone()));
+    assert_eq!(msg.timestamp, Some(ts));
+}
+
+#[test]
+fn trace_event_seq_trace_constructor() {
+    let label = SeqLabel(42);
+    let serial = SeqSerial {
+        previous: 0,
+        current: 1,
+    };
+    let node = Atom::from_str("nonode@nohost").unwrap();
+    let from = SeqEndpoint::Pid(Pid::new(node.clone(), 1, 0, 1));
+    let to = SeqEndpoint::Pid(Pid::new(node, 2, 0, 1));
+    let msg_term = Term::Atom(Atom::from_str("hello").unwrap());
+    let info = SeqTraceInfo::Send {
+        serial,
+        from,
+        to,
+        message: msg_term,
+    };
+
+    let seq_msg = SeqTraceMessage::new(label.clone(), info, None);
+    assert_eq!(seq_msg.label, label);
+    assert_eq!(seq_msg.timestamp, None);
+    assert!(matches!(seq_msg.info, SeqTraceInfo::Send { .. }));
+
+    let ev = TraceEvent::seq_trace(seq_msg);
+    assert!(matches!(ev, TraceEvent::SeqTrace(_)));
+}
+
+#[test]
+fn seq_trace_message_new_with_timestamp() {
+    let label = SeqLabel(0);
+    let serial = SeqSerial {
+        previous: 5,
+        current: 6,
+    };
+    let node = Atom::from_str("nonode@nohost").unwrap();
+    let endpoint = SeqEndpoint::Pid(Pid::new(node, 1, 0, 1));
+    let info = SeqTraceInfo::Print {
+        serial,
+        from: endpoint,
+        info: Term::Atom(Atom::from_str("ok").unwrap()),
+    };
+    let ts = Timestamp::NowStyle {
+        mega_seconds: 1,
+        seconds: 2,
+        micro_seconds: 3,
+    };
+    let msg = SeqTraceMessage::new(label, info, Some(ts.clone()));
+    assert_eq!(msg.timestamp, Some(ts));
+}
+
+// ---------------------------------------------------------------------------
+// GC known-key with wrong type goes to extra, not silently dropped
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gc_known_key_wrong_type_goes_to_extra() {
+    // heap_size with a non-integer value: should land in GcInfo::extra, not
+    // silently discarded (the "anything else" clause in the scope doc applies
+    // to keys with unexpected types, not just unknown keys).
+    let proplist = proper_list(vec![
+        tuple(vec![atom("heap_size"), atom("not_an_integer")]),
+        tuple(vec![atom("stack_size"), Term::SmallInteger(10)]),
+    ]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("gc_minor_start"),
+        proplist,
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::GcMinorStart { info } => {
+                // heap_size was non-integer: field stays None but the entry
+                // must appear in extra.
+                assert!(
+                    info.heap_size.is_none(),
+                    "heap_size should be None for non-integer value"
+                );
+                assert_eq!(
+                    info.stack_size,
+                    Some(10),
+                    "stack_size (valid integer) must be lifted"
+                );
+                assert_eq!(
+                    info.extra.len(),
+                    1,
+                    "non-integer heap_size must appear in extra, got {:?}",
+                    info.extra
+                );
+                assert_eq!(
+                    info.extra[0].0.as_str(),
+                    "heap_size",
+                    "extra entry should carry the key"
+                );
+            }
+            other => panic!("expected GcMinorStart, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// seq_trace parse error paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn seq_trace_non_integer_label() {
+    // {seq_trace, not_an_int, {send, ...}} -- label must be an integer.
+    let t = tuple(vec![
+        atom("seq_trace"),
+        atom("not_an_integer"),
+        atom("payload"),
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::InvalidTagPayload {
+                tag: "seq_trace",
+                ..
+            }
+        ),
+        "expected InvalidTagPayload for non-integer seq_trace label, got {err:?}"
+    );
+}
+
+#[test]
+fn seq_trace_too_short() {
+    // {seq_trace} -- not enough elements.
+    let t = tuple(vec![atom("seq_trace")]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::InvalidTagPayload {
+                tag: "seq_trace",
+                ..
+            }
+        ),
+        "expected InvalidTagPayload for short seq_trace tuple, got {err:?}"
+    );
+}
+
+#[test]
+fn seq_trace_malformed_serial() {
+    // {seq_trace, 1, {send, not_a_serial_pair, from, to, msg}}
+    // serial must be {PrevSerial, ThisSerial}.
+    let info = tuple(vec![
+        atom("send"),
+        atom("not_a_pair"),
+        atom("from"),
+        atom("to"),
+        atom("msg"),
+    ]);
+    let t = tuple(vec![atom("seq_trace"), Term::SmallInteger(1), info]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(err, TraceError::InvalidTagPayload { .. }),
+        "expected InvalidTagPayload for malformed serial, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// SendTarget variants beyond Pid
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_send_to_registered_name() {
+    // {trace, Pid, send, Msg, my_server} -- RegisteredName target.
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("send"),
+        atom("hello"),
+        atom("my_server"),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(
+                m.event,
+                TraceEventKind::Send { to: erly_trace_events::SendTarget::RegisteredName(_), .. }
+            )
+        ),
+        "expected Send with RegisteredName target, got {ev:?}"
+    );
+}
+
+#[test]
+fn happy_send_to_registered_on_node() {
+    // {trace, Pid, send, Msg, {my_server, 'node@host'}} -- RegisteredOnNode.
+    let target = tuple(vec![atom("my_server"), atom("node@host")]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("send"),
+        atom("hello"),
+        target,
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(
+                m.event,
+                TraceEventKind::Send {
+                    to: erly_trace_events::SendTarget::RegisteredOnNode { .. },
+                    ..
+                }
+            )
+        ),
+        "expected Send with RegisteredOnNode target, got {ev:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ExceptionClass::Other
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exception_from_other_class() {
+    // exception_from with an unrecognised exception class atom.
+    let mfa = tuple(vec![atom("foo"), atom("bar"), Term::SmallInteger(1)]);
+    let class_val = tuple(vec![atom("unknown_class"), atom("reason")]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("exception_from"),
+        mfa,
+        class_val,
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(
+                m.event,
+                TraceEventKind::ExceptionFrom {
+                    class: erly_trace_events::ExceptionClass::Other(_),
+                    ..
+                }
+            )
+        ),
+        "expected ExceptionFrom with Other class, got {ev:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Port as tracee
+// ---------------------------------------------------------------------------
+
+fn port_term() -> Term {
+    use erly_symbols::Port;
+    let node = Atom::from_str("nonode@nohost").unwrap();
+    Term::Port(Port::new(node, 42, 1))
+}
+
+#[test]
+fn port_tracee_gc_minor_start() {
+    // Port as tracee: exercises the Tracee::Port path and port-group tag routing.
+    let proplist = proper_list(vec![tuple(vec![
+        atom("heap_size"),
+        Term::SmallInteger(100),
+    ])]);
+    let t = tuple(vec![
+        atom("trace"),
+        port_term(),
+        atom("gc_minor_start"),
+        proplist,
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(m.tracee, Tracee::Port(_))
+        ),
+        "expected Port tracee, got {ev:?}"
+    );
+}
+
+#[test]
+fn port_tracee_open() {
+    // {trace, Port, open, Pid, Driver} -- PortOpen tag with port tracee.
+    let t = tuple(vec![
+        atom("trace"),
+        port_term(),
+        atom("open"),
+        pid_term(),
+        atom("my_driver"),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(m.tracee, Tracee::Port(_))
+                && matches!(m.event, TraceEventKind::PortOpen { .. })
+        ),
+        "expected PortOpen with port tracee, got {ev:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PortRunningWhat variants
+// ---------------------------------------------------------------------------
+
+#[test]
+fn port_in_callback_atom() {
+    // {trace, Port, in, command} -- PortRunningWhat::Callback.
+    let t = tuple(vec![
+        atom("trace"),
+        port_term(),
+        atom("in"),
+        atom("command"),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(
+                m.event,
+                TraceEventKind::PortIn {
+                    what: erly_trace_events::PortRunningWhat::Callback(_)
+                }
+            )
+        ),
+        "expected PortIn with Callback what, got {ev:?}"
+    );
+}
+
+#[test]
+fn port_in_integer_zero_yields_idle() {
+    // {trace, Port, in, 0} -- normal scheduling path via trace_sched_ports
+    // at erl_trace.c:2300 and erl_port_task.c:1715.
+    // PortRunningWhat::Idle (integer 0 on the wire).
+    let t = tuple(vec![
+        atom("trace"),
+        port_term(),
+        atom("in"),
+        Term::SmallInteger(0),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(
+                m.event,
+                TraceEventKind::PortIn {
+                    what: erly_trace_events::PortRunningWhat::Idle
+                }
+            )
+        ),
+        "expected PortIn with Idle, got {ev:?}"
+    );
+}
+
+#[test]
+fn port_out_integer_zero_yields_idle() {
+    // {trace, Port, out, 0} -- normal scheduling path, erl_port_task.c:1112.
+    let t = tuple(vec![
+        atom("trace"),
+        port_term(),
+        atom("out"),
+        Term::SmallInteger(0),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(
+                m.event,
+                TraceEventKind::PortOut {
+                    what: erly_trace_events::PortRunningWhat::Idle
+                }
+            )
+        ),
+        "expected PortOut with Idle, got {ev:?}"
+    );
+}
+
+#[test]
+fn port_in_port_term_is_invalid() {
+    // A port term as the `where` argument is dead code -- no OTP call site
+    // passes a port here. Verify it surfaces as InvalidTagPayload rather
+    // than silently producing a variant that OTP never emits.
+    let t = tuple(vec![atom("trace"), port_term(), atom("in"), port_term()]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::InvalidTagPayload {
+                tag: "port_running",
+                ..
+            }
+        ),
+        "expected InvalidTagPayload for port term in port running, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// SeqEndpoint variants
+// ---------------------------------------------------------------------------
+
+#[test]
+fn seq_trace_send_with_pid_endpoints() {
+    // {seq_trace, 1, {send, {0, 1}, From, To, Msg}} -- Pid endpoints.
+    let serial = tuple(vec![Term::SmallInteger(0), Term::SmallInteger(1)]);
+    let info = tuple(vec![
+        atom("send"),
+        serial,
+        pid_term(),
+        pid_term(),
+        atom("hello"),
+    ]);
+    let t = tuple(vec![atom("seq_trace"), Term::SmallInteger(1), info]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(ev, TraceEvent::SeqTrace(_)),
+        "expected SeqTrace, got {ev:?}"
+    );
+    match ev {
+        TraceEvent::SeqTrace(ref msg) => match &msg.info {
+            erly_trace_events::SeqTraceInfo::Send { from, to, .. } => {
+                assert!(
+                    matches!(from, erly_trace_events::SeqEndpoint::Pid(_)),
+                    "expected Pid from, got {from:?}"
+                );
+                assert!(
+                    matches!(to, erly_trace_events::SeqEndpoint::Pid(_)),
+                    "expected Pid to, got {to:?}"
+                );
+            }
+            other => panic!("expected SeqTraceInfo::Send, got {other:?}"),
+        },
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn seq_trace_send_with_registered_name_endpoint() {
+    // {seq_trace, 1, {send, {0, 1}, my_server, my_client, msg}} -- atom endpoints.
+    let serial = tuple(vec![Term::SmallInteger(0), Term::SmallInteger(1)]);
+    let info = tuple(vec![
+        atom("send"),
+        serial,
+        atom("my_server"),
+        atom("my_client"),
+        atom("hello"),
+    ]);
+    let t = tuple(vec![atom("seq_trace"), Term::SmallInteger(1), info]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(ev, TraceEvent::SeqTrace(_)),
+        "expected SeqTrace, got {ev:?}"
+    );
+    match ev {
+        TraceEvent::SeqTrace(ref msg) => match &msg.info {
+            erly_trace_events::SeqTraceInfo::Send { from, .. } => {
+                assert!(
+                    matches!(from, erly_trace_events::SeqEndpoint::RegisteredName(_)),
+                    "expected RegisteredName from, got {from:?}"
+                );
+            }
+            other => panic!("expected SeqTraceInfo::Send, got {other:?}"),
+        },
+        _ => unreachable!(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// integer arity (MfaArgs::Arity) on call tag
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_call_with_integer_arity() {
+    // {trace, Pid, call, {lists, seq, 2}} -- arity as integer, not arg list.
+    // parse_mfa_with_args accepts both; verify the integer path works for call.
+    let mfa = tuple(vec![atom("lists"), atom("seq"), Term::SmallInteger(2)]);
+    let t = tuple(vec![atom("trace"), pid_term(), atom("call"), mfa]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::Call { mfa, args, .. } => {
+                assert_eq!(mfa.arity, 2, "arity should be 2");
+                assert!(
+                    args.is_none(),
+                    "integer arity form must yield args == None, got {args:?}"
+                );
+            }
+            other => panic!("expected Call, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gc_max_heap_size (F-0001)
+//
+// OTP emits {trace, Pid, gc_max_heap_size, Info} when a process with
+// max_heap_size set exceeds the limit during GC (erl_gc.c:3767,
+// trace.erl:581-586). Previously fell through to UnknownTraceTag.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gc_max_heap_size_unknown_tag_before_fix() {
+    // Demonstrate the pre-fix behaviour by asserting we NO LONGER get
+    // UnknownTraceTag: the variant must now parse successfully.
+    let proplist = proper_list(vec![
+        tuple(vec![atom("heap_size"), Term::Integer(4096)]),
+        tuple(vec![atom("old_heap_size"), Term::SmallInteger(0)]),
+        tuple(vec![atom("stack_size"), Term::SmallInteger(8)]),
+        tuple(vec![atom("recent_size"), Term::SmallInteger(0)]),
+        tuple(vec![atom("mbuf_size"), Term::SmallInteger(0)]),
+    ]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("gc_max_heap_size"),
+        proplist,
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::GcMaxHeapSize { info } => {
+                assert_eq!(info.heap_size, Some(4096));
+                assert_eq!(info.stack_size, Some(8));
+            }
+            other => panic!("expected GcMaxHeapSize, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GcInfo typed heap_block_size / old_heap_block_size fields (F-0004)
+//
+// OTP always emits both keys in the GC info proplist (erl_gc.c:3631-3632).
+// Previously they fell to GcInfo::extra; now they are typed fields.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gc_info_heap_block_size_is_typed() {
+    let proplist = proper_list(vec![
+        tuple(vec![atom("heap_size"), Term::SmallInteger(100)]),
+        tuple(vec![atom("heap_block_size"), Term::Integer(1024)]),
+        tuple(vec![atom("old_heap_size"), Term::SmallInteger(50)]),
+        tuple(vec![atom("old_heap_block_size"), Term::Integer(2048)]),
+        tuple(vec![atom("stack_size"), Term::SmallInteger(10)]),
+        tuple(vec![atom("recent_size"), Term::SmallInteger(5)]),
+        tuple(vec![atom("mbuf_size"), Term::SmallInteger(0)]),
+    ]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("gc_minor_start"),
+        proplist,
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::GcMinorStart { info } => {
+                assert_eq!(
+                    info.heap_block_size,
+                    Some(1024),
+                    "heap_block_size must be a typed field, not in extra"
+                );
+                assert_eq!(
+                    info.old_heap_block_size,
+                    Some(2048),
+                    "old_heap_block_size must be a typed field, not in extra"
+                );
+                assert!(
+                    info.extra.is_empty(),
+                    "no leftover entries in extra, got {:?}",
+                    info.extra
+                );
+            }
+            other => panic!("expected GcMinorStart, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SeqLabel Display
+// ---------------------------------------------------------------------------
+
+#[test]
+fn seq_label_display() {
+    use erly_trace_events::SeqLabel;
+    let label = SeqLabel(42);
+    assert_eq!(label.to_string(), "42");
+    let neg = SeqLabel(-1);
+    assert_eq!(neg.to_string(), "-1");
+}

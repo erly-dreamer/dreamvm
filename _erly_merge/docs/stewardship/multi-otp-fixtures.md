@@ -57,7 +57,7 @@ under `multi-otp/otp-<major>/<scenario>/` so:
   `"27"`, `"28"`), keeping it simple to map between probe
   output and fixture path.
 
-For crates with multiple "scenarios" (rizer-msacc has
+For crates with multiple "scenarios" (erly-msacc has
 `typical-data` and `typical-stats`), the scenario directory
 nests inside the version directory, not the other way round.
 A consumer interested in "typical-data across all versions"
@@ -130,7 +130,7 @@ reference host (a CI image with every pinned OTP version
 installed via mise). The workflow commits the regenerated
 fixtures and oracle as a PR for review rather than failing the
 build. This is by design: fixtures drift run-to-run on
-contributor hardware, and a CI auto-PR is how rizer
+contributor hardware, and a CI auto-PR is how erly
 incorporates the changes deliberately rather than via local
 regenerate-and-commit cycles that vary by host.
 
@@ -200,8 +200,8 @@ The cache is never populated automatically by `cargo test`.
 ## What this is not
 
 - This is not a "test against every OTP version" runtime
-  matrix. Rizer's tests run against committed fixtures; the
-  fixtures encode what specific OTP versions emit. Rizer
+  matrix. Erly's tests run against committed fixtures; the
+  fixtures encode what specific OTP versions emit. Erly
   itself is OTP-version-agnostic at runtime.
 - This is not adversarial-input or fuzzing infrastructure.
   ADR 0008 / `trust-model.md` apply unchanged.

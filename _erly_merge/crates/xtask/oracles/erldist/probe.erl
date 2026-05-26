@@ -1,6 +1,6 @@
 #!/usr/bin/env escript
 %%! -noshell
-%% erldist_probe.erl -- Erlang side of the rizer-erldist differential oracle.
+%% erldist_probe.erl -- Erlang side of the erly-erldist differential oracle.
 %%
 %% Architecture: this probe is the TCP ACCEPTOR.  For each scenario it:
 %%   1. Starts a fresh epmd on port 14369 (shared across all scenarios).
@@ -10,7 +10,7 @@
 %%   4. Launches an 'erl' subprocess as the INITIATOR that:
 %%        - Starts a named node with -setcookie.
 %%        - Calls net_kernel:connect_node('fake_node@<HOST>').
-%%        - For post_send: sends {rizer_test_name, FakeNode} ! hello.
+%%        - For post_send: sends {erly_test_name, FakeNode} ! hello.
 %%        - For post_monitor: monitors a remote registered name (MONITOR_P).
 %%        - For post_link: links to a fabricated fake_node Pid (LINK frame).
 %%        - Calls init:stop().
@@ -30,7 +30,7 @@
 -define(EPMD_PORT, 14369).
 
 %% Fixed acceptor challenge so the oracle TOML is reproducible and the
-%% rizer oracle test can replay captured bytes through
+%% erly oracle test can replay captured bytes through
 %% Handshake::with_accept_challenge with this exact value.
 -define(ACCEPTOR_CHALLENGE, 16#11223344).
 
@@ -50,7 +50,7 @@
 %% and DFLAG_DIST_MANDATORY_26) so that OTP's check_dflags accepts our
 %% send_challenge.  We add SEND_SENDER and EXIT_PAYLOAD for the post-handshake
 %% message tests, and omit DIST_HDR_ATOM_CACHE and FRAGMENTS (rejectable;
-%% rizer-erldist v0.1 explicitly rejects these).
+%% erly-erldist v0.1 explicitly rejects these).
 %%
 %% Bit values from dist.h -- DFLAG_DIST_MANDATORY_25:
 %%   DFLAG_EXTENDED_REFERENCES   = 16#0000_0004
@@ -198,11 +198,11 @@ run_scenario("handshake_bad_cookie", Desc, Host, OtpCookie, AcceptorCookie) ->
     end);
 
 %% post_send: handshake + capture one REG_SEND frame.
-%% OTP client sends {rizer_test_name, FakeNode} ! hello after connecting.
+%% OTP client sends {erly_test_name, FakeNode} ! hello after connecting.
 run_scenario("post_send", Desc, Host, Cookie, _AcceptorCookie) ->
     FakeNode = "fake_node@" ++ Host,
     SendEval = "timer:sleep(200),"
-               " {rizer_test_name, '" ++ FakeNode ++ "'} ! hello,"
+               " {erly_test_name, '" ++ FakeNode ++ "'} ! hello,"
                " timer:sleep(300)",
     with_listener(Desc, Host, Cookie, SendEval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
@@ -229,7 +229,7 @@ run_scenario("post_tick", Desc, Host, Cookie, _AcceptorCookie) ->
 run_scenario("post_monitor", Desc, Host, Cookie, _AcceptorCookie) ->
     FakeNode = "fake_node@" ++ Host,
     MonitorEval = "timer:sleep(200),"
-                  " erlang:monitor(process, {rizer_test_name, '" ++ FakeNode ++ "'}),"
+                  " erlang:monitor(process, {erly_test_name, '" ++ FakeNode ++ "'}),"
                   " timer:sleep(500)",
     with_listener(Desc, Host, Cookie, MonitorEval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
@@ -270,7 +270,7 @@ run_scenario("post_link", Desc, Host, Cookie, _AcceptorCookie) ->
 run_scenario("atom_cache_cold", Desc, Host, Cookie, _AcceptorCookie) ->
     FakeNode = "fake_node@" ++ Host,
     SendEval = "timer:sleep(200),"
-               " {rizer_test_name, '" ++ FakeNode ++ "'} ! hello,"
+               " {erly_test_name, '" ++ FakeNode ++ "'} ! hello,"
                " timer:sleep(300)",
     with_listener(Desc, Host, Cookie, SendEval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake_with_atom_cache(Sock, Cookie),
@@ -288,11 +288,11 @@ run_scenario("atom_cache_warm", Desc, Host, Cookie, _AcceptorCookie) ->
     FakeNode = "fake_node@" ++ Host,
     %% Send the same message three times with a brief delay between each.
     SendEval = "timer:sleep(200),"
-               " {rizer_test_name, '" ++ FakeNode ++ "'} ! hello,"
+               " {erly_test_name, '" ++ FakeNode ++ "'} ! hello,"
                " timer:sleep(50),"
-               " {rizer_test_name, '" ++ FakeNode ++ "'} ! hello,"
+               " {erly_test_name, '" ++ FakeNode ++ "'} ! hello,"
                " timer:sleep(50),"
-               " {rizer_test_name, '" ++ FakeNode ++ "'} ! hello,"
+               " {erly_test_name, '" ++ FakeNode ++ "'} ! hello,"
                " timer:sleep(300)",
     with_listener(Desc, Host, Cookie, SendEval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake_with_atom_cache(Sock, Cookie),
@@ -311,12 +311,12 @@ run_scenario("atom_cache_full", Desc, Host, Cookie, _AcceptorCookie) ->
     FakeNode = "fake_node@" ++ Host,
     %% Build a 255-atom tuple in the eval string.
     %% erlang:list_to_atom(integer_to_list(N)) yields 'N' as atom for each N.
-    AtomListStr = "lists:map(fun(N) -> list_to_atom(\"rizer_ac_\" ++ integer_to_list(N)) end,"
+    AtomListStr = "lists:map(fun(N) -> list_to_atom(\"erly_ac_\" ++ integer_to_list(N)) end,"
                   " lists:seq(1, 254))",
     SendEval = "timer:sleep(200),"
                " Atoms = " ++ AtomListStr ++ ","
                " Msg = list_to_tuple([hello | Atoms]),"
-               " {rizer_test_name, '" ++ FakeNode ++ "'} ! Msg,"
+               " {erly_test_name, '" ++ FakeNode ++ "'} ! Msg,"
                " timer:sleep(300)",
     with_listener(Desc, Host, Cookie, SendEval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake_with_atom_cache(Sock, Cookie),
@@ -423,7 +423,7 @@ do_handshake(Sock, Cookie) ->
     StatusBytes = encode_hs_frame(<<$s, "ok">>),
     ok = gen_tcp:send(Sock, StatusBytes),
 
-    %% send_challenge. Use a fixed challenge so the rizer oracle test can
+    %% send_challenge. Use a fixed challenge so the erly oracle test can
     %% replay the captured bytes deterministically (the captured peer's
     %% challenge_reply digest is computed against THIS challenge).
     OurChallenge = ?ACCEPTOR_CHALLENGE,
@@ -591,7 +591,7 @@ gen_digest(Challenge, Cookie) when is_binary(Cookie) ->
 %% Sanitize a scenario description for use as an OTP sname.
 %% OTP snames must be alphanumeric + hyphen; underscores are also accepted.
 %% Replace any other character with an underscore and truncate to 40 chars
-%% (leaving room for the "rizer_" prefix within the 63-char sname limit).
+%% (leaving room for the "erly_" prefix within the 63-char sname limit).
 sanitize_sname(Desc) ->
     Sanitized = lists:map(fun(C) ->
         if C >= $a, C =< $z -> C;
@@ -606,7 +606,7 @@ sanitize_sname(Desc) ->
 spawn_otp_initiator(Desc, FakeNode, Cookie, Eval) ->
     %% Use the scenario description as the sname suffix so the OTP node name
     %% is stable across runs (Layer 1 determinism: replaces unique_integer).
-    SName = "rizer_" ++ sanitize_sname(Desc),
+    SName = "erly_" ++ sanitize_sname(Desc),
     %% Seed rand so any OTP-internal rand callers are deterministic.
     %% (Does not affect crypto:strong_rand_bytes -- that is handled by
     %% Layer 2 post-processing canonicalization in xtask.)

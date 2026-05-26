@@ -1,4 +1,4 @@
-//! eprof fixtures + oracle (rizer-eprof differential oracle)
+//! eprof fixtures + oracle (erly-eprof differential oracle)
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,9 +12,9 @@ use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtas
 // gen-eprof-fixtures / gen-eprof-oracle
 // ===========================================================================
 
-const EPROF_FIXTURE_DIR_REL: &str = "crates/rizer-eprof/tests/fixtures";
+const EPROF_FIXTURE_DIR_REL: &str = "crates/erly-eprof/tests/fixtures";
 const EPROF_PROBE_REL: &str = "oracles/eprof/probe.erl";
-const EPROF_ORACLE_REL: &str = "../rizer-eprof/tests/fixtures/eprof_oracle.toml";
+const EPROF_ORACLE_REL: &str = "../erly-eprof/tests/fixtures/eprof_oracle.toml";
 
 const EPROF_FIXTURE_NAMES: &[&str] = &[
     "procs-typical",
@@ -181,7 +181,7 @@ pub fn gen_eprof_oracle() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
 
     let header = format!(
-        "# eprof_oracle.toml -- committed differential oracle for rizer-eprof\n\
+        "# eprof_oracle.toml -- committed differential oracle for erly-eprof\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-eprof-fixtures\n\
@@ -189,7 +189,7 @@ pub fn gen_eprof_oracle() -> Result<(), String> {
          #\n\
          # OTP release: {release}\n\
          # Probe:       crates/xtask/oracles/eprof/probe.erl\n\
-         # Fixtures:    crates/rizer-eprof/tests/fixtures/\n\
+         # Fixtures:    crates/erly-eprof/tests/fixtures/\n\
          #\n\
          # Schema:\n\
          #   kind = \"analysis\" -- one per fixture; fields:\n\

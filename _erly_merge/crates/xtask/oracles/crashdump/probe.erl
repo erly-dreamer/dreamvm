@@ -1,7 +1,7 @@
 #!/usr/bin/env escript
 %% vim: ft=erlang
 %%
-%% crashdump oracle probe for rizer-crashdump.
+%% crashdump oracle probe for erly-crashdump.
 %%
 %% Usage: escript probe.erl
 %%   Reads one fixture path per line from stdin.

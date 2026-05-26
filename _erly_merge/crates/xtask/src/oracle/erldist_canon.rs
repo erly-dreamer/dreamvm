@@ -62,7 +62,7 @@
 //! Handled. The dispatcher recognises the OTP-native `[131, 'D', ...]`
 //! shape (ETF version magic followed by the distribution-header tag) plus
 //! the legacy direct-`'D'` shape. The header is skipped by
-//! `skip_dist_header` (mirrors `rizer-erldist::decode_dist_header`'s
+//! `skip_dist_header` (mirrors `erly-erldist::decode_dist_header`'s
 //! nibble-packed layout) and the ETF body that follows is walked with the
 //! same scanner as `'p'` frames -- Pid/Port/Ref creation, ID, and serial
 //! fields are substituted identically.
@@ -200,7 +200,7 @@ fn canonicalize_from_peer(bytes: &mut [u8], ids: &mut IdMap) -> Result<(), Strin
     // `erl` startup).
     //
     // Wire layout (DFLAG_HANDSHAKE_23, per erl_dist_protocol.md and
-    // rizer-erldist's `handle_recv_name`):
+    // erly-erldist's `handle_recv_name`):
     //   `[tag:1][Flags:8][Creation:4][NameLen:2][Name]`
     //
     // Bytes 9..13 are Creation; substitute with CANONICAL_CREATION.
@@ -282,7 +282,7 @@ fn canonicalize_post_hs_frames(
         }
 
         // Distribution frame body can start with several shapes per
-        // rizer-erldist `parse_dist_frame`:
+        // erly-erldist `parse_dist_frame`:
         //   - 'p'(1) + 131 + ETF_control_term [+ 131 + ETF_payload]
         //     (legacy pass-through; control / payload prefixed by version magic)
         //   - 131 + 'D' + AtomRefHeader + ETF_control_term [+ ETF_payload]
@@ -835,7 +835,7 @@ fn skip_atom_at(bytes: &[u8], off: usize, _end: usize) -> Result<usize, String> 
 /// Skip past a distribution header ('D' frame), returning the offset of
 /// the first byte of the ETF body that follows.
 ///
-/// Wire shape (per `external.c:1006-1108` / rizer-erldist `decode_dist_header`):
+/// Wire shape (per `external.c:1006-1108` / erly-erldist `decode_dist_header`):
 ///   `'D'(1) + N:u8 + Flags(N/2+1 bytes if N>0) + [refs * N]`
 ///
 /// Each ref consists of `lower_cix:u8` plus, if the ref is "new" (high
@@ -1091,10 +1091,10 @@ mod tests {
     /// Check that the canonical ack digest is MD5(cookie + CANONICAL_CHALLENGE_DECIMAL).
     #[test]
     fn canonical_ack_digest_correct() {
-        let cookie = "rizer_test_cookie_42";
+        let cookie = "erly_test_cookie_42";
         let digest = md5_digest(cookie, CANONICAL_CHALLENGE_DECIMAL);
-        // Pre-computed: MD5("rizer_test_cookie_42" ++ "2864434397")
-        let expected = hex_decode("738ad561c31f63156f54c3082e3283a6", "expected").unwrap();
+        // Pre-computed: MD5("erly_test_cookie_42" ++ "2864434397")
+        let expected = hex_decode("930a5d04c8b6ba4c59abb72adb8b9c73", "expected").unwrap();
         assert_eq!(digest.as_ref(), expected.as_slice());
     }
 
@@ -1110,7 +1110,7 @@ mod tests {
         // These match the fixture format (OTP release 28, host=mizu).
         // The challenge/creation/digest values are the random fields that
         // need canonicalization.
-        let cookie = "rizer_test_cookie_42";
+        let cookie = "erly_test_cookie_42";
 
         // from_peer: N (send_name) frame + r (challenge_reply) frame.
         //
@@ -1123,7 +1123,7 @@ mod tests {
         // The OTP-side challenge appears only in the 'r' frame, not in
         // send_name.
         let otp_creation: u32 = 0x0019_7269;
-        let name_bytes = b"rizer_handshake_ok_basic@mizu";
+        let name_bytes = b"erly_handshake_ok_basic@mizu";
         let name_len = name_bytes.len() as u16;
         let mut n_body = Vec::new();
         n_body.push(b'N');

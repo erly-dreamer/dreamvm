@@ -1,0 +1,28 @@
+[package]
+name = "erly-elixir-spec"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Typed view over an Elixir module's @spec / @type / @callback declarations. Thin adapter: reuses erly-erl-ast's typespec parser and erly-spec's SpecDb output."
+
+# Layer 3 per ADR 0001. Sans-io per ADR 0002.
+# Depends on erly-elixir-dbgi (input), erly-erl-ast (parser reuse),
+# erly-spec (output type), erly-symbols (identity types), erly-etf
+# (TermDescription). See docs/crates/erly-elixir-spec.md.
+
+[dependencies]
+erly-elixir-dbgi = { path = "../erly-elixir-dbgi" }
+erly-erl-ast = { path = "../erly-erl-ast" }
+erly-spec = { path = "../erly-spec" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+erly-beam-format = { path = "../erly-beam-format" }
+erly-elixir-dbgi = { path = "../erly-elixir-dbgi" }
+erly-erl-ast = { path = "../erly-erl-ast" }
+erly-symbols = { path = "../erly-symbols" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

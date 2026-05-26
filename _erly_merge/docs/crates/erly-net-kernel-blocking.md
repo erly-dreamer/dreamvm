@@ -1,0 +1,244 @@
+# erly-net-kernel-blocking
+
+Status: ready (ADR 0017 pair)
+Release: v0.1
+Layer: 5 (depends on `erly-net-kernel`, `erly-symbols`, `erly-etf`,
+`erly-rpc`, `erly-erldist`, `erly-erldist-blocking`)
+Peer-OTP: 26.0+ (inherits from `erly-net-kernel`)
+
+## What this crate is
+
+The blocking client half of ADR 0017's sans-io / -blocking pair for the OTP
+`net_kernel` module. Pairs with `erly-net-kernel` (the sans-io codec,
+layer 4); this crate owns the connection-driving wrapper:
+
+- `NetKernelClient<A: Adapter>` -- a connection-owning client generic over
+  the `erly-erldist::Adapter` trait (re-exported via
+  `erly-erldist-blocking`).
+- `NetKernelClient::connect(local, peer, cookie, options)` -- performs
+  the EPMD lookup + dist handshake + local-caller synthesis, returning a
+  ready-to-use client. The **standalone** constructor per ADR 0022;
+  fabricates a `self_pid`.
+- **Node-bound construction** lives on the host crate as
+  [`Node::start_net_kernel_blocking`](erly-node-blocking.md), per ADR 0025.
+  The Node-bound entry point cannot live on `NetKernelClient`
+  itself without violating the layer rule (`erly-node-blocking` is layer 7,
+  this crate is layer 5); `Node::start_net_kernel_blocking` borrows a
+  real local pid from the Node's `ProcessRegistry`, wires this
+  client to the Node-owned adapter, and returns
+  `(NetKernelClient, Pid)` so the consumer can `recv` on the
+  mailbox. See *Identity sources* below.
+- Three typed methods, one per BIF (`nodename`, `get_state`,
+  `get_net_ticktime`), each of which encodes its arguments via the
+  sans-io sibling's encoder, drives the RPC round trip, and decodes the
+  reply via the sibling's decoder.
+- `NetKernelClientError` -- the blocking error type, with nine variants
+  covering both codec-side failures (re-surfaced via
+  `From<NetKernelError>`) and blocking-only failures (`Connect`, `Adapter`,
+  `RpcTimeout`, `NodeDown`, `ZeroCreation`). Includes `BadRpc` lifted
+  from the codec so remote crash envelopes are visible at the top level.
+
+Per ADR 0017, the sans-io codec is `erly-net-kernel`. Tool builders
+that want only the encoders / decoders without the I/O stack compose
+against that crate directly.
+
+This crate is the blocking client half of the `erly-net-kernel` capability
+triplet (ADR 0029). The sans-io codec is `erly-net-kernel`; the tokio sibling
+is `erly-net-kernel-tokio` (Wave 4 work). All three share the same wire shape
+and method names.
+
+See `docs/stewardship/capability-family-shape.md` for the cross-crate shape
+conventions (entry points, BadRpc lifting, group-leader handling, test strategy).
+
+Reference: `lib/kernel/src/net_kernel.erl`.
+
+## Identity sources
+
+Per ADR 0022, every client-style crate that synthesises caller
+identity exposes two constructors -- one for the **standalone**
+shape (no `erly-node-blocking` present; identity is fabricated) and one
+for the **Node-bound** shape (a hosting `erly-node-blocking`'s
+`ProcessRegistry` is the source of truth for the local pid).
+
+- **Standalone** (`NetKernelClient::connect`). The constructor
+  above synthesises a fabricated `self_pid` against the
+  supplied `LocalCaller`. The pid is never registered with any
+  peer, serves only as the originator-slot value the wire
+  format demands, and inherits the `block_call` Gleader
+  divergence (see `docs/by-design.md`). Mode-A initiator-only
+  consumers with no `erly-node-blocking` use this path. This is the
+  only constructor shipping today.
+
+- **Node-bound** (`Node::start_net_kernel_blocking`, anticipated;
+  hosted on `erly-node-blocking` per ADR 0025).
+  When a consumer is running a `erly_node_blocking::Node`, the
+  Node-bound constructor borrows a real local pid from the
+  Node's `ProcessRegistry`, binds this client to it, and
+  returns the pid to the consumer so they can `recv` on the
+  mailbox. Reply routing lands in a real mailbox;
+  `group_leader: self_pid` becomes meaningful (IO arrives as
+  messages, not silent drops); peer-side
+  `process_info(Pid, ...)` sees a real live pid. Lands when
+  the first Node-hosted consumer materialises (likely Wave-4
+  alongside `erly-node-blocking`'s buildout).
+
+The two constructors share the rest of the public surface; the
+typed BIF methods and the error type are identical on either
+path. State-machine logic does not branch on which constructor
+was used.
+
+## Scope
+
+This crate adds nothing to the BIF family that `erly-net-kernel` does
+not already cover -- it is the I/O adapter for the codec, no more. The
+full BIF coverage, behavioural guarantees, type rationale, performance
+budget, test strategy, and design notes live in
+`docs/crates/erly-net-kernel.md`. The shared content is deliberately
+not duplicated here: the codec doc is the authority.
+
+What this crate adds on top of the codec:
+
+- The `NetKernelClient` type and its `connect` constructor.
+- The three blocking methods that drive each BIF round trip through an
+  `Adapter`.
+- The four blocking-only `NetKernelClientError` variants (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`) plus `BadRpc` lifted from the
+  codec for top-level visibility.
+- `From<NetKernelError>` so codec errors flatten naturally into the
+  blocking error during `?` propagation.
+
+## Out of scope
+
+### Out of domain
+
+- **Sans-io codec.** Encoders, decoders, typed shapes, and the codec
+  error type all live in `erly-net-kernel`. Adding any of those here
+  would re-introduce the conflation ADR 0017 split apart.
+- **Wire-format hardening / DoS resistance.** Per the trust model: this
+  crate trusts its peer is cookie-authenticated. Adversarial-input
+  handling is not a goal.
+- **Subscription / monitoring.** `monitor_nodes/1,2` push events require
+  a different abstraction (event loop or async receive). Out of domain
+  for this synchronous RPC wrapper.
+- **Tokio runtime -- handled by the sibling crate `erly-net-kernel-tokio` per
+  ADR 0028. This crate is blocking-only.**
+
+### Deferred (with engineering reason)
+
+- **`erly-net-kernel-tokio`.** Async sibling. Planned Wave 4
+  work per ADR 0028 / ADR 0029 (the capability triplet); not
+  deferred.
+
+## Definition of done for v0.1
+
+- All three methods (`nodename`, `get_state`, `get_net_ticktime`)
+  work end-to-end against a real OTP node (realotp integration test).
+- Mock-adapter lifecycle tests confirm: reentrant in sequence, no extra
+  envelopes on drop, connection remains usable after a decoder error,
+  `MockAdapter::dropping_after_send` surfaces as `NodeDown` (the
+  `Status::Unknown -> NodeDown` routing path is exercised).
+- Reply-unwrapping tests cover the happy and malformed paths for each
+  BIF.
+- `From<NetKernelError>` flattens each codec variant into the matching
+  live variant.
+- All five workspace gates green.
+- Scope-doc Status = `ready`, table row + ADR 0017 reference in
+  `02-roadmap.md`.
+
+## Trust model
+
+Inherits from `erly-erldist-blocking`'s peer model: the peer has
+presented a valid cookie at handshake time. Same posture as the rest of
+the phase-9.5 live family.
+
+## Performance budget
+
+Per-call overhead dominated by the underlying RPC round trip
+(sub-millisecond on loopback, tens of milliseconds on a typical LAN).
+Crate-local work -- envelope construction (sans-io sibling) + decode
+(sans-io sibling) + drive loop (this crate) -- is microseconds.
+Benchmarks not earned (deferred-with-trigger per ADR 0015).
+
+## Test strategy
+
+- **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`,
+  `tests/reply_unwrapping.rs`): drive each blocking method through
+  `erly_otp_harness::mock::MockAdapter` with canned replies; assert
+  lifecycle invariants and reply-shape envelopes. Pure decoder
+  edge-cases live next to the codec in
+  `erly-net-kernel::tests::decoding`; this crate covers the
+  live-driven surface.
+- **Real-OTP integration test** (`tests/realotp.rs`, `#[ignore]` by
+  default): runs the three BIFs end-to-end against an ephemeral `erl`
+  node from `erly-otp-harness::OtpFixture`. Assertions:
+  - `nodename()` matches the fixture peer node name.
+  - `get_state()` returns `started = Static` (fixture uses `-sname`,
+    so the `net_sup` supervisor path fires -- `net_kernel.erl`
+    lines 1323-1325).
+  - `get_net_ticktime()` returns `Seconds(n)` with `n > 0`.
+  Per ADR 0016, no separate oracle file.
+
+## Runtime stance
+
+`Send + Sync` (all fields are `Send + Sync`; no interior
+mutability). All BIF methods take `&mut self`, so shared access
+across threads requires wrapping in `Arc<Mutex<NetKernelClient>>` --
+but moving a `NetKernelClient` to another thread is safe. Matches the
+rest of the phase-9.5 live family.
+
+## Open questions
+
+1. **Connection re-use across multiple `XLive` families.** A tool
+   builder driving cluster-style queries across multiple BIF families
+   currently builds one `XLive` per family. A shared-connection
+   abstraction earns its place when a consumer surfaces multi-wrapper
+   composition; not earned at v0.1.
+2. **`nodes_info/0` blocking method.** If the codec crate adds
+   `nodes_info` support (see the codec's Deferred section), a
+   corresponding blocking method would land here. The codec defers first;
+   this crate inherits the deferral.
+
+## Notes on design choices
+
+- **Connection-owning, not borrowing.** Same call as the rest of the
+  phase-9.5 live family. v0.1 keeps the connection-owning shape for
+  symmetry.
+- **Error wrapping over flattening.** `NetKernelClientError` has its own
+  variants (`UnexpectedReply`, `MissingStateKey`, `DecodeState`) that
+  mirror the codec's `NetKernelError` rather than carrying a
+  `Codec(NetKernelError)` wrapper. `From<NetKernelError>` flattens at
+  the boundary so call sites use `?` naturally.
+- **realotp test uses a fixture `-sname` node.** The OTP harness starts
+  a short-named ephemeral node, so `get_state` will reliably return
+  `started = Static`. This is the most common production shape and avoids
+  the need to configure a dynamic-name node for the test.
+
+## Cross-references
+
+Foundation primitives this live crate composes with:
+
+- **Adapter trait.** Canonical at `erly-erldist` (sans-io tier, next to
+  `DistMessage` / `DistEvent`); concrete impls in
+  `erly-erldist-blocking::DistConnection` (plaintext) and
+  `erly-erldist-tls-blocking::TlsDistConnection` (TLS). `NetKernelClient`
+  is generic over the trait, so either transport works without code
+  change at the call site.
+- **Multi-peer.** Drive multiple `NetKernelClient` instances from a
+  `erly-dist-pool-blocking::Pool` for cluster-wide `nodename` / `get_state` /
+  `get_net_ticktime` queries. Each peer gets its own live wrapper
+  sharing the pool's connection lifecycle.
+- **Discovery.** `erly-cluster-strategy` + `erly-cluster-fanout` for
+  the fan-out pattern when a tool wants "ask every peer at once" rather
+  than sequential per-peer driving.
+- **Connection health.** `DistConnection::health_check` and
+  `DistConnection::stats` (`DistConnectionStats`) for observability
+  around long-running monitoring sessions; `lifecycle_events()` returns
+  a `DistConnectionEvent` stream for reacting to disconnect / reconnect
+  in supervisor-style consumers.
+- **Backpressure.** `DistConnection::send_blocking` for OTP-faithful
+  sender suspension when the dist port is busy. The non-blocking `send`
+  returning `WriteBufferFull` is the right call for event-loop
+  consumers that prefer to surface backpressure to the application.
+
+This crate installs no peer-side state, so the `erly-anchor`
+cleanup-on-disconnect pattern is not relevant here.

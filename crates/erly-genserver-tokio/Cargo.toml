@@ -1,0 +1,23 @@
+[package]
+name = "erly-genserver-tokio"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "gen_server callback model for tokio async Rust-side BEAM processes hosted by erly-node-tokio."
+
+# Layer 8: depends on erly-node-tokio (layer 7). Provides the AsyncGenServer
+# trait and spawn_genserver helper that drive an async mailbox loop against
+# the host-crate API exposed by erly-node-tokio (spawn_local_named,
+# reply_gen_call, decode_gen_call).
+# Surface declared in `docs/crates/erly-genserver-tokio.md`.
+
+[dependencies]
+erly-node-tokio = { path = "../erly-node-tokio" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "macros"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

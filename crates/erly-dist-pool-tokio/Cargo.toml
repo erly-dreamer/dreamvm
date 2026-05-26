@@ -1,0 +1,33 @@
+[package]
+name = "erly-dist-pool-tokio"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Tokio async multi-peer connection pool for erly-erldist async adapters: task-per-peer or multiplexed coordinator layout, reconnect, fan-out, broadcast event stream."
+
+# Layer 6 per crates/xtask/src/main.rs::layer_map. Generic over
+# erly_erldist::AsyncAdapter; tokio async task-per-peer (default) and
+# multiplexed layouts per the Wave 3 concurrency buildout.
+# See docs/crates/erly-dist-pool-tokio.md for scope, layouts, and design.
+
+[features]
+default = []
+# Wire up console-subscriber for tokio-console debugging.
+console = ["dep:console-subscriber"]
+
+[dependencies]
+erly-dist-pool-types = { path = "../erly-dist-pool-types" }
+erly-erldist = { path = "../erly-erldist" }
+erly-rpc = { path = "../erly-rpc" }
+erly-rpc-tokio = { path = "../erly-rpc-tokio" }
+erly-symbols = { path = "../erly-symbols" }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
+thiserror = { workspace = true }
+rand = { workspace = true }
+console-subscriber = { version = "0.4", optional = true }
+
+[dev-dependencies]
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock-tokio"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros"] }

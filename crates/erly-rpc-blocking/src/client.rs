@@ -1,0 +1,150 @@
+//! The shared blocking RPC client.
+
+use std::marker::PhantomData;
+use std::time::Duration;
+
+use erly_erldist::{HandshakeIdentity, PeerInfo};
+use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_etf::Term;
+use erly_rpc::{LocalCaller, Rpc, RpcEnvelope};
+use erly_symbols::{NodeName, Pid};
+
+use crate::blocking_error::BlockingError;
+use crate::drive::{DriveError, drive};
+
+/// The default per-call RPC round-trip deadline (5s) a freshly-built
+/// [`BlockingClient`] uses until [`BlockingClient::set_rpc_timeout`] overrides it.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The blocking RPC client shared by the `-blocking` wrapper crates.
+///
+/// Holds the dist-control-plane adapter, the [`Rpc`] correlation state machine,
+/// the validated peer identity, and the per-call timeout, and drives one
+/// request/reply round-trip per [`run_rpc`](BlockingClient::run_rpc) call. A
+/// wrapper crate composes this as `XClient<A>(BlockingClient<A, XClientError>)`,
+/// delegating the lifecycle methods and calling `run_rpc` from each typed
+/// query method.
+///
+/// Generic over the adapter `A` (so tests substitute a recording mock) and the
+/// wrapper's error type `E` (which implements [`BlockingError`] so this base can
+/// build the `Connect` / `Adapter` / `RpcTimeout` / `NodeDown` variants).
+pub struct BlockingClient<A: Adapter, E: BlockingError> {
+    adapter: A,
+    rpc: Rpc,
+    peer_info: PeerInfo,
+    rpc_timeout: Duration,
+    // `E` is used only to build error values in `connect` / `run_rpc`; it is
+    // never stored. `fn() -> E` keeps the marker from imposing Send/Sync
+    // bounds on `E`.
+    _marker: PhantomData<fn() -> E>,
+}
+
+impl<E: BlockingError> BlockingClient<DistConnection, E> {
+    /// Connect to a remote BEAM node and prepare for RPC.
+    ///
+    /// Performs the full EPMD lookup + dist handshake via
+    /// [`erly_erldist_blocking::connect`], then synthesises the local caller
+    /// identity for the [`Rpc`] state machine.
+    pub fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, E> {
+        let conn = erly_erldist_blocking::connect(local, peer, cookie, options)
+            .map_err(E::from_connect)?;
+        let peer_info = conn.peer().clone();
+        let lc = LocalCaller::try_from(local).map_err(E::from_zero_creation)?;
+        Ok(Self::with_adapter(conn, Rpc::new(lc, false), peer_info))
+    }
+}
+
+impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
+    /// Build a `BlockingClient` from caller-supplied parts.
+    ///
+    /// The composition point for non-default adapters: a wrapper's
+    /// `with_adapter` (recording mock) and any Node-bound constructor build the
+    /// adapter + [`Rpc`] themselves, then hand them here.
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        Self {
+            adapter,
+            rpc,
+            peer_info,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
+            _marker: PhantomData,
+        }
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        &self.peer_info
+    }
+
+    /// The per-call RPC timeout (the round-trip deadline each query waits for a
+    /// reply before returning a timeout error). Defaults to
+    /// [`DEFAULT_RPC_TIMEOUT`].
+    pub fn rpc_timeout(&self) -> Duration {
+        self.rpc_timeout
+    }
+
+    /// Set the per-call RPC timeout. Applies to every subsequent
+    /// [`run_rpc`](BlockingClient::run_rpc) (but not calls that pass their own
+    /// timeout via [`run_rpc_with_timeout`](BlockingClient::run_rpc_with_timeout)).
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.rpc_timeout = timeout;
+    }
+
+    /// Set the default group leader the [`Rpc`] state machine attributes to
+    /// calls (forwards to [`Rpc::set_default_gleader`]).
+    ///
+    /// A wrapper whose remote calls produce IO -- the profilers
+    /// (`eprof` / `fprof`) bootstrap the peer-side `user` pid here after
+    /// connecting so profiler output is routed correctly -- sets this once
+    /// before issuing queries.
+    pub fn set_default_gleader(&mut self, gleader: Option<Pid>) {
+        self.rpc.set_default_gleader(gleader);
+    }
+
+    /// Explicit close. Equivalent to dropping the client; surfaced for symmetry
+    /// with `erly_erldist_blocking::DistConnection`.
+    pub fn close(self) {
+        drop(self);
+    }
+
+    /// Drive one RPC round-trip with the client's configured
+    /// [`rpc_timeout`](BlockingClient::rpc_timeout). Returns the raw reply
+    /// [`Term`]; the wrapper's query method decodes it.
+    pub fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, E> {
+        self.run_rpc_with_timeout(env, self.rpc_timeout)
+    }
+
+    /// Drive one RPC round-trip with an explicit per-call `timeout`, overriding
+    /// the client default. For calls whose round-trip deadline is intrinsic to
+    /// the operation (a `timer:sleep` leg, a long `analyze`) rather than the
+    /// caller's general preference.
+    pub fn run_rpc_with_timeout(&mut self, env: RpcEnvelope, timeout: Duration) -> Result<Term, E> {
+        let RpcEnvelope {
+            module,
+            function,
+            args,
+            label,
+        } = env;
+        // Short-circuit on a once-closed connection so post-NodeDown calls
+        // surface the same `NodeDown` shape as the call that first observed
+        // the close. Without this, the adapter's `send` returns its own
+        // closed error and the consumer would see `Adapter(_)` for every
+        // call after the first.
+        if self.rpc.close_reason().is_some() {
+            return Err(E::from_node_down(label));
+        }
+        let (pending_id, msg) = self.rpc.call(module, function, args);
+        self.adapter
+            .send(msg)
+            .map_err(|e| E::from_adapter(Box::new(e)))?;
+        drive(&mut self.adapter, &mut self.rpc, pending_id, timeout).map_err(|e| match e {
+            DriveError::Timeout => E::from_rpc_timeout(label),
+            DriveError::NodeDown => E::from_node_down(label),
+            DriveError::Adapter(e) => E::from_adapter(Box::new(e)),
+        })
+    }
+}

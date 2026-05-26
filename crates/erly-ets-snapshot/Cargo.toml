@@ -1,0 +1,26 @@
+[package]
+name = "erly-ets-snapshot"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Read-only parser for OTP ets:tab2file/2,3 snapshot files: typed header, object sequence, and optional trailer."
+
+# Layer 3 (see crates/xtask/src/main.rs::layer_map). Composes
+# erly-disk-log for framing and erly-etf for ETF decode. `parse`
+# is sans-io; `open` uses std::fs. Public surface declared in
+# docs/crates/erly-ets-snapshot.md.
+
+[dependencies]
+erly-disk-log = { path = "../erly-disk-log" }
+erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols" }
+thiserror = { workspace = true }
+# MD5 trailer verification per ADR 0013 (workspace hash-crate policy).
+md-5 = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"
+toml = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+md-5 = { workspace = true }

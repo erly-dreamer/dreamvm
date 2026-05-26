@@ -1,0 +1,232 @@
+//! Per-pid async mailbox.
+//!
+//! `AsyncMailbox` is built on `tokio::sync::mpsc` rather than the blocking
+//! `Arc<Mutex<VecDeque>>` used by `erly-node-blocking`. Callers `recv().await`
+//! or `try_recv()` from their task; the `MailboxManager` sends into the
+//! channel's `Sender` half.
+
+use tokio::sync::mpsc;
+
+use erly_etf::Term;
+use erly_symbols::Pid;
+
+// ---------------------------------------------------------------------------
+// MailboxOverflowPolicy
+// ---------------------------------------------------------------------------
+
+/// What to do when a mailbox fills up.
+#[derive(Clone)]
+pub enum MailboxOverflowPolicy {
+    /// Unbounded mailbox. Matches OTP semantics: no bounds check on enqueue.
+    Unbounded,
+    /// Drop the message when the channel is full.
+    DropNewest {
+        /// Channel capacity (number of messages buffered before dropping).
+        capacity: usize,
+    },
+}
+
+/// Per-pid mailbox configuration.
+pub struct MailboxOptions {
+    /// Overflow policy for this mailbox.
+    pub policy: MailboxOverflowPolicy,
+    /// Whether EXIT signals are delivered as messages.
+    pub trap_exit: bool,
+}
+
+// ---------------------------------------------------------------------------
+// MailboxEvent
+// ---------------------------------------------------------------------------
+
+/// Events that can arrive in a pid's mailbox.
+#[derive(Debug, Clone)]
+pub enum MailboxEvent {
+    /// A regular term message.
+    Message(Term),
+    /// An EXIT signal (only delivered when `trap_exit = true`).
+    Exit {
+        /// The pid that sent the exit.
+        from: Pid,
+        /// The exit reason.
+        reason: Term,
+    },
+    /// The subscription was killed (KillSubscription policy fired, or a
+    /// non-trapping EXIT terminated the mailbox).
+    Killed {
+        /// The exit reason.
+        reason: Term,
+    },
+    /// A monitor fired: the monitored process or name went down.
+    ///
+    /// Delivered when a monitored local pid's mailbox subscription is removed
+    /// (via `Node::exit`) or when a remote monitor fires. At v0.1 (Mode A)
+    /// only local-pid monitors produce `MonitorDown` events.
+    ///
+    /// `target` is the `Object` term as it appears in the canonical OTP
+    /// `{'DOWN', Ref, Type, Object, Reason}` message per
+    /// `erlang.erl:4546-4560`:
+    ///
+    /// - `Term::Pid(...)` when monitoring a process by pid (the pid carries
+    ///   its node).
+    /// - `Term::Tuple([Atom(name), Atom(node)])` when monitoring a process
+    ///   by registered name (the node is the node where the registered
+    ///   name was looked up).
+    ///
+    /// Pre-built at the node layer so consumers can embed `target` directly
+    /// in their `'DOWN'` tuple without needing to know which kind of target
+    /// it was.
+    MonitorDown {
+        /// The monitor reference returned by `Node::monitor`.
+        ref_: erly_symbols::Ref,
+        /// The monitored `Object` term, ready to drop into the `'DOWN'`
+        /// 5-tuple.
+        target: Term,
+        /// The exit reason.
+        reason: Term,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// MailboxError
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `AsyncMailbox::recv`.
+#[derive(Debug)]
+pub enum MailboxError {
+    /// The sender half was dropped: no more messages will arrive.
+    Closed,
+}
+
+impl std::fmt::Display for MailboxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => write!(f, "mailbox channel closed"),
+        }
+    }
+}
+
+impl std::error::Error for MailboxError {}
+
+// ---------------------------------------------------------------------------
+// AsyncMailbox
+// ---------------------------------------------------------------------------
+
+/// Handle to a per-pid async message queue. Obtained via `Node::subscribe`.
+///
+/// `recv().await` waits for the next event. `try_recv()` returns immediately.
+/// `AsyncMailbox` is `Send` but not `Sync`; only one consumer task should
+/// drive a mailbox.
+pub struct AsyncMailbox {
+    pub(crate) pid: Pid,
+    pub(crate) rx: mpsc::UnboundedReceiver<MailboxEvent>,
+}
+
+impl AsyncMailbox {
+    /// The pid this mailbox belongs to.
+    pub fn pid(&self) -> &Pid {
+        &self.pid
+    }
+
+    /// Wait asynchronously for the next mailbox event.
+    ///
+    /// Returns `Ok(event)` when a message arrives or `Err(MailboxError::Closed)`
+    /// when the sender half has been dropped (the node's core was shut down or
+    /// the mailbox slot was unsubscribed).
+    pub async fn recv(&mut self) -> Result<MailboxEvent, MailboxError> {
+        self.rx.recv().await.ok_or(MailboxError::Closed)
+    }
+
+    /// Non-blocking attempt to receive the next event.
+    ///
+    /// Returns `Ok(Some(event))` if one is queued, `Ok(None)` if the queue is
+    /// empty, or `Err(MailboxError::Closed)` if the sender was dropped.
+    pub fn try_recv(&mut self) -> Result<Option<MailboxEvent>, MailboxError> {
+        match self.rx.try_recv() {
+            Ok(ev) => Ok(Some(ev)),
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(MailboxError::Closed),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MailboxSlot (internal)
+// ---------------------------------------------------------------------------
+
+/// The sender half of a mailbox channel, held by `MailboxManager`.
+pub(crate) struct MailboxSlot {
+    pub(crate) tx: mpsc::UnboundedSender<MailboxEvent>,
+    #[allow(dead_code)]
+    pub(crate) trap_exit: bool,
+}
+
+// ---------------------------------------------------------------------------
+// MailboxManager (internal)
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+
+/// Manages the set of active mailbox subscriptions for a node.
+pub(crate) struct MailboxManager {
+    slots: HashMap<Pid, MailboxSlot>,
+}
+
+impl MailboxManager {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: HashMap::new(),
+        }
+    }
+
+    /// Create a mailbox subscription for `pid`.
+    ///
+    /// Returns the `AsyncMailbox` consumer handle. The corresponding
+    /// `MailboxSlot` sender is stored internally.
+    pub(crate) fn subscribe(&mut self, pid: Pid, options: MailboxOptions) -> AsyncMailbox {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.slots.insert(
+            pid.clone(),
+            MailboxSlot {
+                tx,
+                trap_exit: options.trap_exit,
+            },
+        );
+        AsyncMailbox { pid, rx }
+    }
+
+    /// Remove the mailbox slot for `pid`. The consumer's `AsyncMailbox::recv`
+    /// will return `Err(Closed)` after the slot is removed.
+    ///
+    /// Used by NodeCore::unsubscribe_pid and by Mode B/C cleanup paths.
+    #[allow(dead_code)]
+    pub(crate) fn unsubscribe(&mut self, pid: &Pid) {
+        self.slots.remove(pid);
+    }
+
+    /// Deliver `event` to `pid`'s mailbox if subscribed.
+    ///
+    /// Returns `true` if the slot existed, `false` if not (foreign or
+    /// unsubscribed pid).
+    pub(crate) fn enqueue(&self, pid: &Pid, event: MailboxEvent) -> bool {
+        if let Some(slot) = self.slots.get(pid) {
+            // `send` only fails if the receiver is closed; silently drop.
+            let _ = slot.tx.send(event);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether `pid` has a live mailbox subscription.
+    #[allow(dead_code)]
+    pub(crate) fn contains(&self, pid: &Pid) -> bool {
+        self.slots.contains_key(pid)
+    }
+
+    /// Return whether the mailbox for `pid` has `trap_exit = true`.
+    ///
+    /// Returns `false` if `pid` is not subscribed.
+    pub(crate) fn trap_exit_for(&self, pid: &Pid) -> bool {
+        self.slots.get(pid).map(|s| s.trap_exit).unwrap_or(false)
+    }
+}

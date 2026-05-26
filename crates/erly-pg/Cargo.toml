@@ -1,0 +1,23 @@
+[package]
+name = "erly-pg"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Sans-io codec over the pg query surface (which_groups, get_members, get_local_members). Pairs with erly-pg-blocking per ADR 0017."
+
+# Layer 4 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
+# erly-rpc per ADR 0009. Sans-io per ADR 0002 (this crate is
+# foundation-tier for the pg codec).
+# See docs/crates/erly-pg.md for scope, behavioural guarantees,
+# and open questions.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+erly-rpc = { path = "../erly-rpc" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
+proptest = "1"

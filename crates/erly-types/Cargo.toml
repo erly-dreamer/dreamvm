@@ -1,0 +1,25 @@
+[package]
+name = "erly-types"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Set-theoretic BEAM type lattice (arena BDD manager, salsa-free)."
+
+# Layer 2: analysis-substrate foundation crate (see
+# crates/xtask/src/main.rs::layer_map). Sans-io and salsa-free per
+# ADR 0027; depends only on erly-symbols (ADR 0004 identity types).
+# No differential oracle: a set-theoretic lattice is not an OTP format
+# or protocol (ADR 0008 N/A; see docs/crates/erly-types.md). Public
+# surface declared in docs/crates/erly-types.md.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+
+[dev-dependencies]
+proptest = "1"
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "bdd"
+harness = false

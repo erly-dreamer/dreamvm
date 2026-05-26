@@ -1,4 +1,4 @@
-//! Core Erlang oracle (rizer-core-erlang)
+//! Core Erlang oracle (erly-core-erlang)
 //!
 //! For each curated `.erl` input in `oracles/core-erlang/inputs/`, drives
 //! `oracles/core-erlang/probe.erl` (an escript) which compiles each module
@@ -13,7 +13,7 @@ use std::process::Command;
 
 use super::shared::xtask_dir;
 
-/// Regenerate the rizer-core-erlang differential oracle.
+/// Regenerate the erly-core-erlang differential oracle.
 pub fn gen_core_erlang_oracle() -> Result<(), String> {
     let xtask = xtask_dir();
     let oracle_dir = xtask.join("oracles/core-erlang");

@@ -1,0 +1,883 @@
+//! Decoded trace event types.
+
+use std::fmt;
+
+use erly_etf::Term;
+use erly_symbols::{Atom, NodeName, Pid, Port};
+
+/// Canonical `{Module, Function, Arity}` identity triple. Re-exported from
+/// `erly-symbols` per ADR 0019. For call events that carry actual argument
+/// values (when the trace flag captures args rather than arity), see
+/// [`TraceEventKind::Call`]'s `args: Option<Vec<Term>>` field.
+pub use erly_symbols::Mfa;
+
+/// A decoded trace event.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TraceEvent {
+    /// A normal `{trace, ...}` or `{trace_ts, ...}` message.
+    Trace(TraceMessage),
+    /// A drop notification. Count of dropped messages.
+    Drop(u32),
+    /// A `{seq_trace, ...}` message.
+    SeqTrace(SeqTraceMessage),
+}
+
+impl TraceEvent {
+    /// Programmatic constructor for test harnesses and simulators.
+    /// Wraps a [`TraceMessage`] in [`TraceEvent::Trace`].
+    /// For parsed data use [`crate::parse_event`] / [`crate::events`].
+    pub fn trace(message: TraceMessage) -> Self {
+        TraceEvent::Trace(message)
+    }
+
+    /// Programmatic constructor for test harnesses and simulators.
+    /// Wraps a [`SeqTraceMessage`] in [`TraceEvent::SeqTrace`].
+    /// For parsed data use [`crate::parse_event`] / [`crate::events`].
+    pub fn seq_trace(message: SeqTraceMessage) -> Self {
+        TraceEvent::SeqTrace(message)
+    }
+}
+
+/// A normal `{trace, ...}` or `{trace_ts, ...}` message.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TraceMessage {
+    /// The process or port that was traced.
+    pub tracee: Tracee,
+    /// `Some` when the original tuple was `trace_ts`; `None` for `trace`.
+    pub timestamp: Option<Timestamp>,
+    /// The per-tag payload.
+    pub event: TraceEventKind,
+}
+
+impl TraceMessage {
+    /// Programmatic constructor for test harnesses and simulators.
+    /// No validation; structural shape only.
+    /// For parsed data use [`crate::parse_event`] / [`crate::events`].
+    pub fn new(tracee: Tracee, event: TraceEventKind, timestamp: Option<Timestamp>) -> Self {
+        Self {
+            tracee,
+            timestamp,
+            event,
+        }
+    }
+}
+
+/// A `{seq_trace, Label, SeqInfo}` or `{seq_trace, Label, SeqInfo, Timestamp}`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SeqTraceMessage {
+    /// The sequential trace label.
+    pub label: SeqLabel,
+    /// `Some` when the original tuple carried a timestamp.
+    pub timestamp: Option<Timestamp>,
+    /// The sequential trace info payload.
+    pub info: SeqTraceInfo,
+}
+
+impl SeqTraceMessage {
+    /// Programmatic constructor for test harnesses and simulators.
+    /// No validation; structural shape only.
+    /// For parsed data use [`crate::parse_event`] / [`crate::events`].
+    pub fn new(label: SeqLabel, info: SeqTraceInfo, timestamp: Option<Timestamp>) -> Self {
+        Self {
+            label,
+            timestamp,
+            info,
+        }
+    }
+}
+
+/// Either a process pid or a port.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Tracee {
+    /// A process.
+    Pid(Pid),
+    /// A port.
+    Port(Port),
+}
+
+/// A timestamp as it appeared on the wire.
+///
+/// The three variants correspond to the three timestamp flags of
+/// `erlang:trace/3`. Cross-variant comparison is not defined (the
+/// units and epochs differ), so `PartialOrd`/`Ord` order same-variant
+/// values only; the derived impl orders enum variants by declaration
+/// order (NowStyle < Monotonic < StrictMonotonic) for collections that
+/// need a total order, but mixing variants in a single sorted set is
+/// generally a consumer bug.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Timestamp {
+    /// `{MegaSec, Sec, MicroSec}` -- emitted under the `timestamp` flag.
+    NowStyle {
+        /// Mega-seconds component of `erlang:now()`.
+        mega_seconds: u32,
+        /// Seconds component.
+        seconds: u32,
+        /// Micro-seconds component.
+        micro_seconds: u32,
+    },
+    /// Native-monotonic integer -- emitted under the `monotonic_timestamp` flag.
+    Monotonic(i64),
+    /// `{MonotonicTime, UniqueInteger}` -- emitted under the
+    /// `strict_monotonic_timestamp` flag.
+    StrictMonotonic {
+        /// Native monotonic time value.
+        monotonic: i64,
+        /// Strictly monotonic unique integer.
+        unique: i64,
+    },
+}
+
+impl Timestamp {
+    /// Compute the signed delta from `self` to `later`, in the same units as
+    /// the source variant.
+    ///
+    /// The returned `i64` is in the **native unit of the variant**:
+    ///
+    /// - `NowStyle`: microseconds since the Unix epoch (computed as
+    ///   `mega_seconds * 1_000_000_000_000 + seconds * 1_000_000 + micro_seconds`,
+    ///   cast to `i64`; see note on overflow below).
+    /// - `Monotonic`: native time units as returned by
+    ///   `erlang:system_info(time_unit)` on the originating VM. On Linux this
+    ///   is typically nanoseconds but is **not guaranteed** -- the caller must
+    ///   resolve the unit via `TimestampUnit::NativeMonotonic` and a
+    ///   recording-time annotation.
+    /// - `StrictMonotonic`: same native time units as `Monotonic`; the
+    ///   `unique` suffix is ignored for delta purposes.
+    ///
+    /// Returns `None` when `self` and `later` are different variants (they are
+    /// not comparable: different units, different epochs).
+    ///
+    /// Negative results are valid when `later` is before `self`.
+    ///
+    /// ## NowStyle overflow note
+    ///
+    /// `mega_seconds * 1_000_000_000_000` as `i64` is safe for any `u32`
+    /// mega-seconds value: the maximum representable mega-seconds for an `i64`
+    /// microsecond epoch is ~9_223_372 (year ~2262); real OTP traces are far
+    /// below that. Overflow would only occur for timestamps beyond year 2262.
+    pub fn delta_to(&self, later: &Timestamp) -> Option<i64> {
+        match (self, later) {
+            (
+                Timestamp::NowStyle {
+                    mega_seconds: ma,
+                    seconds: sa,
+                    micro_seconds: ua,
+                },
+                Timestamp::NowStyle {
+                    mega_seconds: mb,
+                    seconds: sb,
+                    micro_seconds: ub,
+                },
+            ) => {
+                let to_us = |mega: u32, sec: u32, micro: u32| -> i64 {
+                    (mega as i64) * 1_000_000_000_000_i64
+                        + (sec as i64) * 1_000_000_i64
+                        + (micro as i64)
+                };
+                Some(to_us(*mb, *sb, *ub) - to_us(*ma, *sa, *ua))
+            }
+            (Timestamp::Monotonic(a), Timestamp::Monotonic(b)) => Some(b - a),
+            (
+                Timestamp::StrictMonotonic { monotonic: a, .. },
+                Timestamp::StrictMonotonic { monotonic: b, .. },
+            ) => Some(b - a),
+            _ => None,
+        }
+    }
+}
+
+/// The time unit associated with a `Timestamp` delta.
+///
+/// `Timestamp::delta_to` returns a value in the **native unit of the source
+/// variant**. This enum names those units and provides conversion helpers so
+/// tools can render deltas in a portable unit without embedding the conversion
+/// constants themselves.
+///
+/// ## Why units are not stored per-event
+///
+/// A trace file can contain millions of events. Storing a `TimestampUnit` on
+/// every `Timestamp` variant would add 1--2 bytes per event in memory and is
+/// redundant: all events in a single recording share the same unit (the flag
+/// that was active when the trace was started). The unit is a file-level
+/// annotation, not a per-event field. Tools attach it once (from a config flag
+/// or a recording-time annotation) and pass it alongside the event stream.
+///
+/// ## Unit semantics
+///
+/// - `Microsecond`: the unit for `Timestamp::NowStyle` deltas (OTP
+///   convention; `erlang:now()` returns `{MegaSec, Sec, MicroSec}`).
+/// - `Nanosecond`: uncommon but possible for custom recording setups.
+/// - `NativeMonotonic`: the unit for `Timestamp::Monotonic` and
+///   `Timestamp::StrictMonotonic` deltas. The native unit is returned by
+///   `erlang:system_info(time_unit)` on the originating VM; on Linux it is
+///   typically nanoseconds but is **not guaranteed by OTP** -- the VM may
+///   choose a different resolution on other platforms. Conversion to a
+///   portable unit requires a runtime query or recording-time annotation.
+///   `delta_to_microseconds` and `delta_to_nanoseconds` both return `None`
+///   for `NativeMonotonic`; the tool must resolve the unit itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TimestampUnit {
+    /// Microseconds. Used by `Timestamp::NowStyle`.
+    Microsecond,
+    /// Nanoseconds. Uncommon; may be used by custom recording setups.
+    Nanosecond,
+    /// Native VM monotonic time unit (`erlang:system_info(time_unit)`).
+    /// Platform-specific and not resolvable from the trace file alone.
+    NativeMonotonic,
+}
+
+impl TimestampUnit {
+    /// Convert a delta value (in this unit) to microseconds.
+    ///
+    /// Returns `None` for `NativeMonotonic` because the native unit is
+    /// platform-specific and cannot be resolved from the parse alone --
+    /// the tool must supply it from a config flag or recording-time annotation.
+    pub fn delta_to_microseconds(self, delta: i64) -> Option<i64> {
+        match self {
+            TimestampUnit::Microsecond => Some(delta),
+            TimestampUnit::Nanosecond => Some(delta / 1_000),
+            TimestampUnit::NativeMonotonic => None,
+        }
+    }
+
+    /// Convert a delta value (in this unit) to nanoseconds.
+    ///
+    /// Returns `None` for `NativeMonotonic` for the same reason as
+    /// `delta_to_microseconds`.
+    pub fn delta_to_nanoseconds(self, delta: i64) -> Option<i64> {
+        match self {
+            TimestampUnit::Microsecond => Some(delta * 1_000),
+            TimestampUnit::Nanosecond => Some(delta),
+            TimestampUnit::NativeMonotonic => None,
+        }
+    }
+}
+
+/// Per-tag trace event payload, one variant per `erl_tracer:trace_tag()`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TraceEventKind {
+    // -- send group --
+    /// `{trace, Pid, send, Msg, To}`.
+    Send {
+        /// The message sent.
+        message: Term,
+        /// The recipient.
+        to: SendTarget,
+    },
+    /// `{trace, Pid, send_to_non_existing_process, Msg, To}`.
+    SendToNonExistingProcess {
+        /// The message sent.
+        message: Term,
+        /// The target that no longer exists.
+        to: SendTarget,
+    },
+
+    // -- receive group --
+    /// `{trace, Pid, receive, Msg}` or the 5-element form
+    /// `{trace, Pid, receive, Msg, PAM}` emitted when a
+    /// `receive`-flag match spec is active.
+    ///
+    /// The `message` field carries a typed `ReceiveMessage` that
+    /// distinguishes three cases: confirmed mailbox consumption,
+    /// confirmed after-N timeout-branch (5th-element PAM Node ==
+    /// `clock_service` AND `Msg == timeout`), and the undiscriminated
+    /// `timeout`-atom case from traces without the match-spec setup.
+    /// See `ReceiveMessage` for the full discriminator logic.
+    Receive {
+        /// Typed receive classification. See `ReceiveMessage`.
+        message: ReceiveMessage,
+    },
+
+    // -- call group --
+    /// `{trace, Pid, call, {M,F,Args}}` or with an extra value from a match
+    /// spec `message` action.
+    ///
+    /// `mfa` carries the arity-only identity (module, function, arity count).
+    /// `args` is `Some` when the trace flag captured the actual argument list;
+    /// `None` when only the arity was recorded (the common case).
+    Call {
+        /// The module:function/arity identity.
+        mfa: Mfa,
+        /// Captured argument list, when the trace flag produced args rather
+        /// than arity. `None` means the call was recorded in arity-only mode.
+        args: Option<Vec<Term>>,
+        /// Extra value from a match spec `message` action, if any.
+        extra: Option<Term>,
+    },
+    /// `{trace, Pid, return_to, {M,F,A}}`. `None` when the MFA was the atom
+    /// `undefined` (no function found at return PC -- BIF returns, fun exits,
+    /// NIF returns). See `erl_trace.c:1046` (`erts_trace_return_to`).
+    ReturnTo {
+        /// The function being returned to. `None` when the return PC could
+        /// not be resolved to a function (atom `undefined` on the wire).
+        mfa: Option<Mfa>,
+    },
+    /// `{trace, Pid, return_from, {M,F,A}, ReturnValue}`.
+    ReturnFrom {
+        /// The function that returned (arity-only MFA).
+        mfa: Mfa,
+        /// The value returned.
+        return_value: Term,
+    },
+    /// `{trace, Pid, exception_from, {M,F,A}, {Class, Value}}`.
+    ExceptionFrom {
+        /// The function that raised (arity-only MFA).
+        mfa: Mfa,
+        /// Exception class: `error`, `exit`, or `throw`.
+        class: ExceptionClass,
+        /// The exception value.
+        value: Term,
+    },
+
+    // -- procs group --
+    /// `{trace, ParentPid, spawn, ChildPid, {M,F,Args}}`.
+    Spawn {
+        /// The newly spawned process.
+        child: Pid,
+        /// The function the child was started with (arity-only identity).
+        mfa: Mfa,
+        /// Captured argument list when spawn was recorded with args form;
+        /// `None` in arity form.
+        args: Option<Vec<Term>>,
+    },
+    /// `{trace, ChildPid, spawned, ParentPid, {M,F,Args}}`.
+    Spawned {
+        /// The parent that spawned this process.
+        parent: Pid,
+        /// The function this process was started with (arity-only identity).
+        mfa: Mfa,
+        /// Captured argument list when spawned was recorded with args form;
+        /// `None` in arity form.
+        args: Option<Vec<Term>>,
+    },
+    /// `{trace, Pid, exit, Reason}`.
+    Exit {
+        /// The exit reason (any term).
+        reason: Term,
+    },
+    /// `{trace, Pid, link, ToPid}` (procs context).
+    Link {
+        /// The pid that was linked.
+        to: Pid,
+    },
+    /// `{trace, Pid, unlink, ToPid}` (procs context).
+    Unlink {
+        /// The pid that was unlinked.
+        to: Pid,
+    },
+    /// `{trace, Pid, getting_linked, FromPid}`.
+    GettingLinked {
+        /// The pid that initiated the link.
+        from: Pid,
+    },
+    /// `{trace, Pid, getting_unlinked, FromPid}`.
+    GettingUnlinked {
+        /// The pid that initiated the unlink.
+        from: Pid,
+    },
+    /// `{trace, Pid, register, Name}`.
+    Register {
+        /// The name registered.
+        name: Atom,
+    },
+    /// `{trace, Pid, unregister, Name}`.
+    Unregister {
+        /// The name unregistered.
+        name: Atom,
+    },
+
+    // -- ports group --
+    /// `{trace, Port, open, Pid, Driver}`.
+    PortOpen {
+        /// The pid that opened (or is connected to) this port.
+        connected_pid: Pid,
+        /// The driver name atom.
+        driver: Atom,
+    },
+    /// `{trace, Port, closed, Reason}`.
+    PortClosed {
+        /// The reason the port was closed.
+        reason: Term,
+    },
+    /// `{trace, Port, link, ToPid}` (port-tracee context -- port linking to a pid).
+    PortLink {
+        /// The pid that was linked.
+        to: Pid,
+    },
+    /// `{trace, Pid, link, ToPort}` (pid-tracee context -- pid linking to a port).
+    ///
+    /// `link/1` in Erlang accepts both pids and ports. When a traced PID calls
+    /// `link(Port)`, the emulator calls `trace_proc(c_p, ..., am_link, other)`
+    /// where `other` is the port (bif.c:142-144). The same OTP tag `link` fires
+    /// regardless of target type; the target term shape is the discriminator.
+    LinkPort {
+        /// The port that was linked.
+        to: Port,
+    },
+    /// `{trace, Port, unlink, ToPid}` (port-tracee context -- port unlinking from a pid).
+    PortUnlink {
+        /// The pid that was unlinked.
+        to: Pid,
+    },
+    /// `{trace, Pid, unlink, ToPort}` (pid-tracee context -- pid unlinking from a port).
+    ///
+    /// Symmetric to `LinkPort`: same `unlink` tag, port-shaped target,
+    /// pid-shaped tracee.
+    UnlinkPort {
+        /// The port that was unlinked.
+        to: Port,
+    },
+    /// `{trace, Port, getting_linked, FromPid}` (port-tracee context -- port notified of link).
+    PortGettingLinked {
+        /// The pid that initiated the link.
+        from: Pid,
+    },
+    /// `{trace, Pid, getting_linked, FromPort}` (pid-tracee context -- pid notified of link from port).
+    ///
+    /// When a port initiates a link to a traced pid, the pid receives a
+    /// `getting_linked` event with the port as the `from` term.
+    GettingLinkedPort {
+        /// The port that initiated the link.
+        from: Port,
+    },
+    /// `{trace, Port, getting_unlinked, FromPid}` (port-tracee context -- port notified of unlink).
+    PortGettingUnlinked {
+        /// The pid that initiated the unlink.
+        from: Pid,
+    },
+    /// `{trace, Pid, getting_unlinked, FromPort}` (pid-tracee context -- pid notified of unlink from port).
+    ///
+    /// Symmetric to `GettingLinkedPort`: same `getting_unlinked` tag,
+    /// port-shaped `from`, pid-shaped tracee.
+    GettingUnlinkedPort {
+        /// The port that initiated the unlink.
+        from: Port,
+    },
+
+    // -- running_procs group --
+    /// `{trace, Pid, in, MFA}`. `None` when MFA is integer 0 (port boundary).
+    ProcIn {
+        /// The function being scheduled in. `None` on a port boundary.
+        mfa: Option<Mfa>,
+    },
+    /// `{trace, Pid, out, MFA}`.
+    ProcOut {
+        /// The function being scheduled out. `None` on a port boundary.
+        mfa: Option<Mfa>,
+    },
+    /// `{trace, Pid, in_exiting, MFA}`.
+    ProcInExiting {
+        /// The function being scheduled in during exit.
+        mfa: Option<Mfa>,
+    },
+    /// `{trace, Pid, out_exiting, MFA}`.
+    ProcOutExiting {
+        /// The function being scheduled out during exit.
+        mfa: Option<Mfa>,
+    },
+    /// `{trace, Pid, out_exited, MFA}`.
+    ProcOutExited {
+        /// The function being scheduled out after exit.
+        mfa: Option<Mfa>,
+    },
+
+    // -- running_ports group --
+    /// `{trace, Port, in, AtomOrPort}`.
+    PortIn {
+        /// The driver callback or port that was scheduled in.
+        what: PortRunningWhat,
+    },
+    /// `{trace, Port, out, AtomOrPort}`.
+    PortOut {
+        /// The driver callback or port that was scheduled out.
+        what: PortRunningWhat,
+    },
+    /// `{trace, Port, in_exiting, AtomOrPort}`.
+    PortInExiting {
+        /// The driver callback or port during exit scheduling-in.
+        what: PortRunningWhat,
+    },
+    /// `{trace, Port, out_exiting, AtomOrPort}`.
+    PortOutExiting {
+        /// The driver callback or port during exit scheduling-out.
+        what: PortRunningWhat,
+    },
+    /// `{trace, Port, out_exited, AtomOrPort}`.
+    PortOutExited {
+        /// The driver callback or port after exit scheduling-out.
+        what: PortRunningWhat,
+    },
+
+    // -- gc group --
+    /// `{trace, Pid, gc_minor_start, GcInfo}`.
+    GcMinorStart {
+        /// Heap/stack accounting at the start of minor GC.
+        info: GcInfo,
+    },
+    /// `{trace, Pid, gc_minor_end, GcInfo}`.
+    GcMinorEnd {
+        /// Heap/stack accounting at the end of minor GC.
+        info: GcInfo,
+    },
+    /// `{trace, Pid, gc_major_start, GcInfo}`.
+    GcMajorStart {
+        /// Heap/stack accounting at the start of major GC.
+        info: GcInfo,
+    },
+    /// `{trace, Pid, gc_major_end, GcInfo}`.
+    GcMajorEnd {
+        /// Heap/stack accounting at the end of major GC.
+        info: GcInfo,
+    },
+    /// `{trace, Pid, gc_max_heap_size, GcInfo}`.
+    ///
+    /// Emitted when a process with `max_heap_size` set exceeds the limit
+    /// during GC (`erl_gc.c:3767`, `trace.erl:581-586`). Not enumerated in
+    /// `erl_tracer.erl:207-232` but present in OTP since at least OTP 19.
+    /// Requires both the `garbage_collection` trace flag and the
+    /// `max_heap_size` process flag to be active.
+    GcMaxHeapSize {
+        /// Heap/stack accounting at the point the max heap size was reached.
+        info: GcInfo,
+    },
+}
+
+/// Typed classification of a `receive` trace event.
+///
+/// ERTS emits `'receive'` events for both real mailbox consumption and the
+/// `receive ... after N` timeout branch. Without a discriminator the two are
+/// structurally ambiguous when `Msg == timeout`.
+///
+/// A match spec installed by `erly-trace-blocking` when the `'receive'` flag is
+/// enabled binds the Node element of the match-spec head `[Node, Sender, Msg]`
+/// and emits it as the 5th-element PAM result:
+/// `[{['$1', '_', '_'], [], [{message, '$1'}]}]`.
+///
+/// The reliable discriminator is **both** conditions together:
+/// `Node == atom("clock_service") AND Msg == atom("timeout")`.
+/// `clock_service` is the ERTS-internal origin for the after-N timeout path;
+/// it is distinct from any real node name. `Msg == timeout` additionally rules
+/// out `clock_service`-originated time-offset monitor messages, which carry a
+/// structured 5-tuple, not the bare `timeout` atom.
+///
+/// This enum encodes the result of that three-way decode.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ReceiveMessage {
+    /// Confirmed real consumption from the mailbox. Either:
+    /// - the wire shape carried a 5th-element PAM Node that is NOT the
+    ///   literal atom `clock_service` combined with `Msg == timeout`
+    ///   (match-spec discriminator confirmed real consumption), OR
+    /// - the wire shape was 4-element (no discriminator) and the
+    ///   message is anything other than the literal atom `timeout`
+    ///   (unambiguous by construction -- the timeout-branch always
+    ///   emits the atom `timeout`).
+    Consumed(Term),
+
+    /// Confirmed `receive ... after N` timeout-branch fired. The wire
+    /// shape carried a 5th-element PAM Node of `atom("clock_service")` AND
+    /// `Msg == atom("timeout")`. Both conditions together uniquely identify
+    /// ERTS's after-N timeout path. No message was consumed from the mailbox.
+    TimeoutBranch,
+
+    /// Wire shape was `{trace, Pid, 'receive', timeout}` with no
+    /// 5th-element discriminator. Fundamentally ambiguous: either a real
+    /// `Pid ! timeout` consumption from a trace captured without the
+    /// match-spec setup, OR an after-N timeout branch. Consumer applies
+    /// policy (e.g. count separately, treat as timeout).
+    UndiscriminatedTimeoutAtom,
+}
+
+/// Target of a `send` or `send_to_non_existing_process` event.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SendTarget {
+    /// A live process.
+    Pid(Pid),
+    /// A port.
+    Port(Port),
+    /// A registered name on the local node.
+    RegisteredName(Atom),
+    /// A registered name on a remote node (`{Name, Node}` shape).
+    RegisteredOnNode {
+        /// The registered name.
+        name: Atom,
+        /// The node the name is registered on.
+        node: NodeName,
+    },
+    /// A process alias (OTP 24+). `erlang:alias/0` returns a reference;
+    /// sending to a reference sends to the alias target process.
+    /// Verified: `erlang:alias/0` spec is `-> Alias :: reference()` per
+    /// `erlang.erl:2129`.
+    Alias(erly_symbols::Ref),
+}
+
+/// What a port was running when the `in`/`out` event fired.
+///
+/// OTP emits an atom (driver-callback name) for specific driver-callback
+/// transitions (`open`, `flush`, `sp->port_op` from `io.c:691,733,1009,1043,
+/// 3674,3680`) or integer 0 for normal port scheduling (from
+/// `trace_sched_ports` at `erl_trace.c:2300` and `erl_port_task.c:1112,1715`).
+/// No OTP call site ever passes a port term as the `where` argument.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PortRunningWhat {
+    /// A driver-callback atom (e.g. `open`, `command`, `flush`).
+    /// Emitted for specific driver-callback transitions.
+    Callback(Atom),
+    /// Normal port scheduling with no specific driver callback (integer 0 on
+    /// the wire). Emitted by `trace_sched_ports` for the common in/out path.
+    Idle,
+}
+
+/// Exception class from `exception_from`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ExceptionClass {
+    /// An `error` exception.
+    Error,
+    /// An `exit` exception.
+    Exit,
+    /// A `throw` exception.
+    Throw,
+    /// An unrecognised exception class atom.
+    Other(Atom),
+}
+
+/// Heap/stack accounting from `gc_*` events.
+///
+/// Fields are lifted from the proplist emitted by `erts_process_gc_info` in
+/// `erl_gc.c:3618-3650`. All sizes are in heap words unless otherwise noted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct GcInfo {
+    /// Current (young) heap size in words (`heap_size`).
+    pub heap_size: Option<u64>,
+    /// Old-generation heap size in words (`old_heap_size`).
+    pub old_heap_size: Option<u64>,
+    /// Stack size in words (`stack_size`).
+    pub stack_size: Option<u64>,
+    /// High-water-mark size in words -- recently allocated data
+    /// that survived the last minor GC (`recent_size`).
+    pub recent_size: Option<u64>,
+    /// Message-buffer (mbuf) size in words (`mbuf_size`).
+    pub mbuf_size: Option<u64>,
+    /// Binary virtual heap used in words (`bin_vheap_size`).
+    /// Tracks `MSO(p).overhead`: total off-heap binary bytes referenced
+    /// by this process, in words (erl_gc.c:3640).
+    pub bin_vheap_size: Option<u64>,
+    /// Allocated (young) heap block capacity in words (`heap_block_size`).
+    /// The total allocated size of the young heap slab, as distinct from
+    /// `heap_size` which is the used portion (erl_gc.c:3632).
+    pub heap_block_size: Option<u64>,
+    /// Allocated old-generation heap block capacity in words (`old_heap_block_size`).
+    /// The total allocated size of the old heap slab (erl_gc.c:3631).
+    /// Together with `heap_block_size` and `mbuf_size` this gives
+    /// `total_heap_size` per the formula at `erl_gc.c:3676`.
+    pub old_heap_block_size: Option<u64>,
+    /// Binary virtual heap limit in words (`bin_vheap_block_size`).
+    /// The threshold at which ERTS triggers a minor GC to reclaim
+    /// off-heap binary references (erl_gc.c:3641, `p->bin_vheap_sz`).
+    pub bin_vheap_block_size: Option<u64>,
+    /// Old-generation binary virtual heap used in words (`bin_old_vheap_size`).
+    /// Off-heap binary bytes referenced by the old heap (erl_gc.c:3642,
+    /// `p->bin_old_vheap`).
+    pub bin_old_vheap_size: Option<u64>,
+    /// Old-generation binary virtual heap limit in words (`bin_old_vheap_block_size`).
+    /// Threshold for triggering a major GC to reclaim old off-heap binary
+    /// references (erl_gc.c:3643, `p->bin_old_vheap_sz`).
+    pub bin_old_vheap_block_size: Option<u64>,
+    /// Word size in bytes (present in OTP 26+ GC traces).
+    pub wordsize: Option<u32>,
+    /// Property-list entries not lifted into typed fields. Order preserved.
+    pub extra: Vec<(Atom, Term)>,
+}
+
+/// Sequential trace label.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SeqLabel(pub i64);
+
+/// Body of a sequential trace event.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SeqTraceInfo {
+    /// `{send, Serial, From, To, Msg}`.
+    Send {
+        /// The send/receive serial pair.
+        serial: SeqSerial,
+        /// The sending endpoint.
+        from: SeqEndpoint,
+        /// The receiving endpoint.
+        to: SeqEndpoint,
+        /// The message.
+        message: Term,
+    },
+    /// `{receive, Serial, From, To, Msg}`.
+    Receive {
+        /// The send/receive serial pair.
+        serial: SeqSerial,
+        /// The sending endpoint.
+        from: SeqEndpoint,
+        /// The receiving endpoint.
+        to: SeqEndpoint,
+        /// The message.
+        message: Term,
+    },
+    /// `{print, Serial, From, _, Info}`. The fourth element is unused per `dbg.erl`.
+    Print {
+        /// The serial pair.
+        serial: SeqSerial,
+        /// The printing endpoint.
+        from: SeqEndpoint,
+        /// The info term.
+        info: Term,
+    },
+}
+
+/// `{PreviousSerial, ThisSerial}` -- the seq_trace serial pair.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SeqSerial {
+    /// The previous (incoming) serial.
+    pub previous: u64,
+    /// The current (outgoing) serial.
+    pub current: u64,
+}
+
+/// A seq_trace From/To endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SeqEndpoint {
+    /// A process.
+    Pid(Pid),
+    /// A port.
+    Port(Port),
+    /// A registered name on the local node.
+    RegisteredName(Atom),
+    /// A registered name on a remote node (`{Name, Node}` shape).
+    RegisteredOnNode {
+        /// The registered name.
+        name: Atom,
+        /// The node.
+        node: NodeName,
+    },
+}
+
+// -- Display impls --
+
+impl fmt::Display for SeqLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl fmt::Display for TraceEventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send { .. } => f.write_str("send"),
+            Self::SendToNonExistingProcess { .. } => f.write_str("send_to_non_existing_process"),
+            Self::Receive { .. } => f.write_str("receive"),
+            Self::Call { .. } => f.write_str("call"),
+            Self::ReturnTo { .. } => f.write_str("return_to"),
+            Self::ReturnFrom { .. } => f.write_str("return_from"),
+            Self::ExceptionFrom { .. } => f.write_str("exception_from"),
+            Self::Spawn { .. } => f.write_str("spawn"),
+            Self::Spawned { .. } => f.write_str("spawned"),
+            Self::Exit { .. } => f.write_str("exit"),
+            Self::Link { .. } => f.write_str("link"),
+            Self::Unlink { .. } => f.write_str("unlink"),
+            Self::GettingLinked { .. } => f.write_str("getting_linked"),
+            Self::GettingUnlinked { .. } => f.write_str("getting_unlinked"),
+            Self::Register { .. } => f.write_str("register"),
+            Self::Unregister { .. } => f.write_str("unregister"),
+            Self::PortOpen { .. } => f.write_str("open"),
+            Self::PortClosed { .. } => f.write_str("closed"),
+            Self::PortLink { .. } => f.write_str("port_link"),
+            Self::LinkPort { .. } => f.write_str("link_port"),
+            Self::PortUnlink { .. } => f.write_str("port_unlink"),
+            Self::UnlinkPort { .. } => f.write_str("unlink_port"),
+            Self::PortGettingLinked { .. } => f.write_str("port_getting_linked"),
+            Self::GettingLinkedPort { .. } => f.write_str("getting_linked_port"),
+            Self::PortGettingUnlinked { .. } => f.write_str("port_getting_unlinked"),
+            Self::GettingUnlinkedPort { .. } => f.write_str("getting_unlinked_port"),
+            Self::ProcIn { .. } => f.write_str("in"),
+            Self::ProcOut { .. } => f.write_str("out"),
+            Self::ProcInExiting { .. } => f.write_str("in_exiting"),
+            Self::ProcOutExiting { .. } => f.write_str("out_exiting"),
+            Self::ProcOutExited { .. } => f.write_str("out_exited"),
+            Self::PortIn { .. } => f.write_str("in"),
+            Self::PortOut { .. } => f.write_str("out"),
+            Self::PortInExiting { .. } => f.write_str("in_exiting"),
+            Self::PortOutExiting { .. } => f.write_str("out_exiting"),
+            Self::PortOutExited { .. } => f.write_str("out_exited"),
+            Self::GcMinorStart { .. } => f.write_str("gc_minor_start"),
+            Self::GcMinorEnd { .. } => f.write_str("gc_minor_end"),
+            Self::GcMajorStart { .. } => f.write_str("gc_major_start"),
+            Self::GcMajorEnd { .. } => f.write_str("gc_major_end"),
+            Self::GcMaxHeapSize { .. } => f.write_str("gc_max_heap_size"),
+        }
+    }
+}
+
+impl fmt::Display for Timestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NowStyle {
+                mega_seconds,
+                seconds,
+                micro_seconds,
+            } => {
+                let total_us: u64 = (*mega_seconds as u64) * 1_000_000_000_000
+                    + (*seconds as u64) * 1_000_000
+                    + (*micro_seconds as u64);
+                let secs = total_us / 1_000_000;
+                let frac = total_us % 1_000_000;
+                write!(f, "{secs}.{frac:06}")
+            }
+            Self::Monotonic(v) => write!(f, "mono({v})"),
+            Self::StrictMonotonic { monotonic, unique } => {
+                write!(f, "strict_mono({monotonic}, {unique})")
+            }
+        }
+    }
+}
+
+impl fmt::Display for Tracee {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pid(pid) => write!(f, "{pid}"),
+            Self::Port(port) => write!(f, "{port}"),
+        }
+    }
+}
+
+impl fmt::Display for ExceptionClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Error => f.write_str("error"),
+            Self::Exit => f.write_str("exit"),
+            Self::Throw => f.write_str("throw"),
+            Self::Other(atom) => write!(f, "{atom}"),
+        }
+    }
+}
+
+impl fmt::Display for SendTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pid(pid) => write!(f, "{pid}"),
+            Self::Port(port) => write!(f, "{port}"),
+            Self::RegisteredName(name) => write!(f, "{name}"),
+            Self::RegisteredOnNode { name, node } => write!(f, "{name}@{node}"),
+            Self::Alias(r) => write!(f, "alias({r})"),
+        }
+    }
+}

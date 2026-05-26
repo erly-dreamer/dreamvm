@@ -62,7 +62,7 @@ scenario_op = "rpc_call"
 module = "erlang"
 function = "node"
 args = "[]"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "rpc_call_abs"
@@ -70,7 +70,7 @@ scenario_op = "rpc_call"
 module = "erlang"
 function = "abs"
 args = "[-7]"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "rpc_call_lists_sum"
@@ -78,7 +78,7 @@ scenario_op = "rpc_call"
 module = "lists"
 function = "sum"
 args = "[[1, 2, 3]]"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "rpc_cast_basic"
@@ -86,7 +86,7 @@ scenario_op = "rpc_cast"
 module = "erlang"
 function = "garbage_collect"
 args = "[]"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "rpc_call_with_string_arg"
@@ -94,7 +94,7 @@ scenario_op = "rpc_call"
 module = "lists"
 function = "reverse"
 args = "[[97,98,99]]"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "rpc_block_call"
@@ -102,7 +102,7 @@ scenario_op = "rpc_block_call"
 module = "erlang"
 function = "node"
 args = "[]"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "rpc_server_call"
@@ -110,7 +110,7 @@ scenario_op = "rpc_server_call"
 module = "my_server"
 function = "ping"
 args = "{hello, 1}"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "erpc_call"
@@ -118,7 +118,7 @@ scenario_op = "erpc_call"
 module = "erlang"
 function = "node"
 args = "[]"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "erpc_cast"
@@ -126,7 +126,7 @@ scenario_op = "erpc_cast"
 module = "erlang"
 function = "garbage_collect"
 args = "[]"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"
 
 [[input]]
 description = "erpc_call_with_group_leader"
@@ -134,4 +134,4 @@ scenario_op = "erpc_call_with_group_leader"
 module = "erlang"
 function = "node"
 args = "[]"
-cookie = "rizer_test_cookie_42"
+cookie = "erly_test_cookie_42"

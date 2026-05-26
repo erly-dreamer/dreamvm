@@ -1,4 +1,4 @@
-//! Appup fixtures (rizer-appup ETF fixture corpus)
+//! Appup fixtures (erly-appup ETF fixture corpus)
 //!
 //! The probe calls file:consult/1 on each .appup source file and emits the
 //! resulting term as ETF hex. The Rust realfixture test decodes each ETF
@@ -6,7 +6,7 @@
 //! equality on both round-trip legs.
 //!
 //! Inputs index a workspace-relative path to each .appup source file.
-//! Output goes to crates/rizer-appup/tests/fixtures/ as a TOML oracle file.
+//! Output goes to crates/erly-appup/tests/fixtures/ as a TOML oracle file.
 
 use std::process::Command;
 
@@ -18,7 +18,7 @@ use super::shared::{
 
 const APPUP_PROBE_REL: &str = "oracles/appup/probe.erl";
 const APPUP_INPUTS_REL: &str = "oracles/appup/inputs.toml";
-const APPUP_ORACLE_REL: &str = "../rizer-appup/tests/fixtures/appup_fixtures.toml";
+const APPUP_ORACLE_REL: &str = "../erly-appup/tests/fixtures/appup_fixtures.toml";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,7 +56,7 @@ fn parse_appup_line(input: &AppupInput, line: &str) -> Result<AppupEntry, String
     })
 }
 
-/// Regenerate the rizer-appup fixture ETF corpus by driving
+/// Regenerate the erly-appup fixture ETF corpus by driving
 /// `oracles/appup/probe.erl` over the curated `.appup` source files in
 /// `oracles/appup/inputs.toml`.
 ///
@@ -102,7 +102,7 @@ pub fn gen_appup_fixtures() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
 
     let header = format!(
-        "# appup_fixtures.toml -- ETF fixture corpus for rizer-appup\n\
+        "# appup_fixtures.toml -- ETF fixture corpus for erly-appup\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-appup-fixtures\n\

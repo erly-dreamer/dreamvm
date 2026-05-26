@@ -1,0 +1,1970 @@
+//! Post-handshake connection state machine.
+//!
+//! [`Connection`] parses the 4-byte-prefixed distribution message stream
+//! once the handshake is complete. Construct via
+//! [`crate::Handshake::into_connection`].
+
+use std::sync::Arc;
+
+use erly_etf::{
+    Term, decode_term, decode_term_resolving_cache_refs, describe_term, encode_with_prefix,
+};
+use erly_symbols::{Atom, Pid, Ref};
+
+use crate::atom_cache::{
+    AtomCache, AtomCacheStats, collect_atoms, decode_dist_header, encode_dist_header,
+    encode_term_with_refs,
+};
+use crate::message::{AltactTarget, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
+use crate::{DFlag, DFlags, DistError, DistMessage, IdentityKind, TrafficObserver};
+
+// ETF version magic byte.
+const ETF_VERSION: u8 = 131;
+
+/// Maximum inbound frame body length we will buffer.
+///
+/// 64 MiB matches a reasonable upper bound for distribution messages in
+/// practice.  OTP does not document a hard cap; this is a correctness bound
+/// that prevents runaway allocation before a byte is read from the socket.
+/// We surface `DistError::FrameLengthExceedsCap` rather than crashing or
+/// silently allocating.
+pub const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
+
+// Distribution-header tag bytes.
+const TAG_DIST_HEADER: u8 = b'D'; // 68
+const TAG_PASSTHROUGH: u8 = b'p'; // 112
+const TAG_FRAG_HEADER: u8 = b'E'; // 69
+const TAG_FRAG_CONT: u8 = b'F'; // 70
+
+/// Known-but-unsupported opcodes (in `enum dop` per `dist.h`) that the
+/// state machine surfaces as [`DistEvent::UnsupportedOp`] rather than
+/// treating as a protocol error.
+///
+/// Ops 1-3, 6-8, 12-13, 16, 18-27, 28-37 are handled by v0.1 (op 37 is
+/// `DOP_ALTACT_SIG_SEND` -> [`DistMessage::AltactSigSend`]).
+/// The remainder (listed here) are decoded as no-ops that leave the
+/// connection open.
+pub const UNSUPPORTED_OPS: &[u8] = &[
+    4, // DOP_UNLINK (obsolete since OTP 26)
+      // 5 is not in the enum ("was here, can be reused") -- treated as BadOp
+      // 12 (DOP_SEND_TT) is supported -- collapses onto DistMessage::Send.
+      // 13 (DOP_EXIT_TT) is supported -- collapses onto DistMessage::Exit.
+      // 16 (DOP_REG_SEND_TT) is supported -- collapses onto DistMessage::RegSend.
+      // 18 (DOP_EXIT2_TT) is supported -- collapses onto DistMessage::Exit2.
+      // 23 (DOP_SEND_SENDER_TT) is supported -- collapses onto DistMessage::SendSender.
+      // 25 (DOP_PAYLOAD_EXIT_TT) is supported -- collapses onto DistMessage::PayloadExit.
+      // 27 (DOP_PAYLOAD_EXIT2_TT) is supported -- collapses onto DistMessage::PayloadExit2.
+      // 29-32 (DOP_SPAWN_REQUEST, _TT, DOP_SPAWN_REPLY, _TT) are supported.
+      // 33 (DOP_ALIAS_SEND) is supported -- see DistMessage::AliasSend.
+      // 34 (DOP_ALIAS_SEND_TT) is supported -- collapses onto DistMessage::AliasSend.
+      // 37 (DOP_ALTACT_SIG_SEND) is supported -- see DistMessage::AltactSigSend.
+];
+
+/// Why an established distribution connection went down.
+///
+/// Mirrors OTP's `net_kernel` `nodedown_reason` vocabulary (the post-handshake
+/// subset a dist link can actually produce), so a consumer familiar with
+/// `net_kernel:monitor_nodes/2`'s `nodedown_reason` recognises these directly.
+/// Carried by [`DistEvent::Closed`]. Handshake-phase closure has its own,
+/// transport-shaped [`CloseReason`](crate::CloseReason) -- this type is for an
+/// already-established link going down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NodeDownReason {
+    /// The connection was closed: the peer sent EOF, the transport failed
+    /// (reset / broken pipe), or a post-handshake frame failed to decode and
+    /// the socket had to be torn down. OTP folds all of these into one reason;
+    /// the precise typed cause (an `io::Error` or a [`DistError`]), when there
+    /// is one, is on the `Err(..)` the adapter returns on the poll/operation
+    /// that detected the closure. OTP `nodedown_reason`: `connection_closed`.
+    ConnectionClosed,
+    /// No inbound traffic -- not even a keepalive tick -- arrived within
+    /// `net_ticktime`; the peer is presumed dead.
+    /// OTP `nodedown_reason`: `net_tick_timeout`.
+    NetTickTimeout,
+    /// Sending a keepalive tick to the peer failed (the transport write
+    /// errored). OTP `nodedown_reason`: `{send_net_tick_failed, Error}` (a
+    /// 2-tuple in OTP; this variant is the erly-side flattening of it).
+    SendNetTickFailed,
+    /// A connection that had previously triggered a `nodeup` notification
+    /// fails during the handshake setup phase after that notification was
+    /// sent. OTP `nodedown_reason`: `connection_setup_failed`.
+    ///
+    /// In OTP's `net_kernel` this reason is emitted at
+    /// `net_kernel.erl:567` when a `{connection_id, Id}` message arrives
+    /// but the associated connection entry can no longer be found -- the
+    /// connection was torn down between the `nodeup` event and the setup
+    /// completion. Distinct from `connection_closed`: `connection_closed`
+    /// is a post-handshake close of an established link; this variant
+    /// covers the narrower window between `nodeup` and handshake commit.
+    ///
+    /// No erly emit site currently corresponds to this path. The erly
+    /// state machine surfaces `ConnectionClosed` for all transport-level
+    /// teardowns including those that occur during setup. This variant is
+    /// exposed so consumers mapping the full OTP `nodedown_reason`
+    /// vocabulary can pattern-match it; a future state-machine extension
+    /// that tracks the `nodeup`-before-handshake-commit window will emit
+    /// it here.
+    ConnectionSetupFailed,
+}
+
+/// Events emitted by [`Connection::feed_bytes`].
+#[derive(Debug)]
+pub enum DistEvent {
+    /// A successfully-parsed distribution control message.
+    ///
+    /// [`DistMessage`] is boxed so that the cheap variants (`Tick`,
+    /// `BadFrame`, `Closed`, `UnsupportedOp`) remain stack-small.
+    /// The `SpawnRequest` variant alone is ~400 bytes, which triggered
+    /// `clippy::large_enum_variant` without boxing.
+    Message(Box<DistMessage>),
+
+    /// A keepalive tick frame (4 bytes of zero).
+    ///
+    /// The adapter resets its inbound-tick deadline; the state machine
+    /// itself owns no clock. Reference: `dist_util.erl` tick convention.
+    Tick,
+
+    /// A control-tuple opcode that is outside the v0.1 supported set.
+    ///
+    /// `raw` carries the full frame bytes for forensics. The connection
+    /// remains open; the consumer may log and ignore.
+    UnsupportedOp {
+        /// The opcode byte that was not handled.
+        op: u8,
+        /// The full frame bytes for forensic logging.
+        raw: Vec<u8>,
+    },
+
+    /// A frame that could not be decoded.
+    ///
+    /// The state machine transitions to a failed state; the adapter must
+    /// close the socket.
+    BadFrame {
+        /// The typed decode error.
+        source: DistError,
+    },
+
+    /// The dist channel has closed.
+    ///
+    /// Emitted at most once per connection lifetime, at the moment
+    /// closure is detected (peer EOF, dead-peer timeout, decode failure
+    /// requiring socket shutdown). After this event, the adapter
+    /// returns errors on further `send`/`poll` calls; consumers should
+    /// stop using the connection.
+    ///
+    /// The companion `Rpc` state machine handles this event by calling
+    /// `Rpc::on_disconnect()` internally, so generic `drive_pending`-
+    /// style loops that feed every `DistEvent` to `Rpc::on_event` and
+    /// then check `Rpc::poll(pending_id)` will see `Status::Unknown` for
+    /// any in-flight call -- the natural signal for "peer went down."
+    /// Consumers that drive the wire directly without `Rpc` can match on
+    /// this variant themselves.
+    ///
+    /// `reason` carries the OTP-`nodedown_reason`-faithful coarse cause at
+    /// event-emission time, so a consumer no longer needs a second `poll` to
+    /// learn *why* the channel went down. The precise typed cause (an
+    /// `io::Error` or a [`DistError`]), where there is one, is still available
+    /// on the `Err(..)` the adapter returns on the next poll/operation; the
+    /// reason here mirrors the coarse vocabulary OTP itself reports via
+    /// `net_kernel:monitor_nodes`.
+    Closed {
+        /// Why the channel went down. See [`NodeDownReason`].
+        reason: NodeDownReason,
+    },
+}
+
+/// The post-handshake distribution connection state machine.
+///
+/// Construct via [`crate::Handshake::into_connection`] after the
+/// handshake completes. Feed incoming bytes with
+/// [`Connection::feed_bytes`]; encode outbound messages with
+/// [`Connection::send`]; emit keepalive ticks with
+/// [`Connection::send_tick`].
+///
+/// The 4-byte big-endian length prefix for post-handshake frames (per
+/// `erl_dist_protocol.md` message-protocol section) is consumed inside
+/// `feed_bytes`.
+pub struct Connection {
+    /// Partial-frame accumulator. Reused across `feed_bytes` calls to
+    /// avoid per-call allocation.
+    buffer: Vec<u8>,
+    /// The capability flags negotiated during the handshake.
+    negotiated_flags: DFlags,
+    /// The local node's creation value (for encoding outbound identities).
+    local_creation: u32,
+    /// The peer node's creation value (for validating inbound identities).
+    peer_creation: u32,
+    /// Set to `true` when a fatal decode error has been seen. Subsequent
+    /// `feed_bytes` calls return immediately.
+    failed: bool,
+    /// Per-connection bidirectional atom cache.
+    /// Populated only when `DFLAG_DIST_HDR_ATOM_CACHE` is in the
+    /// negotiated flag set; `None` when the flag is absent.
+    atom_cache: Option<AtomCache>,
+    /// Optional consumer hook observing every decoded / encoded frame.
+    /// `None` (the default) is zero-cost; set via [`Connection::set_traffic_observer`].
+    observer: Option<Arc<dyn TrafficObserver>>,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `TrafficObserver` is not `Debug` (it is consumer-supplied); show only
+        // whether one is registered.
+        f.debug_struct("Connection")
+            .field("buffer_len", &self.buffer.len())
+            .field("negotiated_flags", &self.negotiated_flags)
+            .field("local_creation", &self.local_creation)
+            .field("peer_creation", &self.peer_creation)
+            .field("failed", &self.failed)
+            .field("atom_cache", &self.atom_cache)
+            .field("observer", &self.observer.is_some())
+            .finish()
+    }
+}
+
+impl Connection {
+    /// Construct a `Connection` from the negotiated handshake state.
+    ///
+    /// Called exclusively by [`crate::Handshake::into_connection`]; not part
+    /// of the public API.
+    pub(crate) fn from_handshake(
+        negotiated_flags: DFlags,
+        local_creation: u32,
+        peer_creation: u32,
+    ) -> Self {
+        let atom_cache = if negotiated_flags.contains(DFlag::DistHdrAtomCache) {
+            Some(AtomCache::default())
+        } else {
+            None
+        };
+        Self {
+            buffer: Vec::new(),
+            negotiated_flags,
+            local_creation,
+            peer_creation,
+            failed: false,
+            atom_cache,
+            observer: None,
+        }
+    }
+
+    /// Register a [`TrafficObserver`] to observe every frame this connection
+    /// decodes (`feed_bytes`) or encodes (`send`), with the raw wire bytes.
+    ///
+    /// Replaces any previously-set observer. Intended for diagnostic tooling
+    /// (conversation recorders, protocol tracers); the observer owns its own
+    /// buffering. Observation is zero-cost when no observer is set.
+    pub fn set_traffic_observer(&mut self, observer: Arc<dyn TrafficObserver>) {
+        self.observer = Some(observer);
+    }
+
+    /// Remove any registered [`TrafficObserver`].
+    pub fn clear_traffic_observer(&mut self) {
+        self.observer = None;
+    }
+
+    /// Construct a [`Connection`] from externally negotiated handshake values.
+    ///
+    /// For adapter crates that drive the distribution handshake manually (for
+    /// example the `ok_simultaneous` acceptor path), this constructor produces
+    /// the post-handshake state machine from the values exchanged on the wire
+    /// without requiring the [`crate::Handshake`] state machine to be replayed.
+    ///
+    /// `negotiated_flags` is the bitwise intersection of the local and peer
+    /// advertised flags. `local_creation` and `peer_creation` are the creation
+    /// values exchanged in the `send_name` / `send_challenge` frames.
+    pub fn establish(negotiated_flags: DFlags, local_creation: u32, peer_creation: u32) -> Self {
+        Self::from_handshake(negotiated_flags, local_creation, peer_creation)
+    }
+
+    /// Feed bytes from the socket into the post-handshake state machine.
+    ///
+    /// Parses one or more 4-byte-prefixed distribution frames per call
+    /// per `erl_dist_protocol.md`. Emits a [`DistEvent::Message`] per
+    /// parsed control message, [`DistEvent::Tick`] for keepalive frames,
+    /// [`DistEvent::UnsupportedOp`] for known-but-out-of-scope opcodes,
+    /// and [`DistEvent::BadFrame`] for decode errors (fatal).
+    ///
+    /// EOF / socket closure is the adapter's concern, not the state
+    /// machine's: an empty `bytes` slice is a no-op here.
+    pub fn feed_bytes(&mut self, bytes: &[u8]) -> Vec<DistEvent> {
+        if self.failed {
+            return vec![];
+        }
+
+        self.buffer.extend_from_slice(bytes);
+        let mut events = Vec::new();
+
+        loop {
+            // Need 4 bytes for length prefix.
+            if self.buffer.len() < 4 {
+                break;
+            }
+
+            let len_u32 = u32::from_be_bytes([
+                self.buffer[0],
+                self.buffer[1],
+                self.buffer[2],
+                self.buffer[3],
+            ]);
+
+            if len_u32 == 0 {
+                // Tick frame: 4 bytes of zero.
+                if let Some(obs) = &self.observer {
+                    obs.on_inbound(&self.buffer[..4], &DistEvent::Tick);
+                }
+                events.push(DistEvent::Tick);
+                self.buffer.drain(..4);
+                continue;
+            }
+
+            // Guard against runaway allocation: reject frames that exceed the cap
+            // before touching the rest of the buffer.  `usize::try_from` is
+            // infallible on 64-bit; on 32-bit a u32 > usize::MAX is also caught.
+            let len = match usize::try_from(len_u32) {
+                Ok(n) if n <= MAX_FRAME_LEN => n,
+                Ok(n) => {
+                    let err = DistError::FrameLengthExceedsCap {
+                        declared: n,
+                        cap: MAX_FRAME_LEN,
+                    };
+                    events.push(DistEvent::BadFrame { source: err });
+                    self.failed = true;
+                    return events;
+                }
+                Err(_) => {
+                    let err = DistError::FrameLengthExceedsCap {
+                        declared: len_u32 as usize,
+                        cap: MAX_FRAME_LEN,
+                    };
+                    events.push(DistEvent::BadFrame { source: err });
+                    self.failed = true;
+                    return events;
+                }
+            };
+
+            if self.buffer.len() < 4 + len {
+                // Not enough bytes yet; wait for more.
+                break;
+            }
+
+            // Extract the body bytes.
+            let body = self.buffer[4..4 + len].to_vec();
+
+            match parse_dist_frame(&body, self.atom_cache.as_mut()) {
+                Ok(evt) => {
+                    if let Some(obs) = &self.observer {
+                        obs.on_inbound(&self.buffer[..4 + len], &evt);
+                    }
+                    events.push(evt);
+                }
+                Err(e) => {
+                    let bad = DistEvent::BadFrame { source: e };
+                    if let Some(obs) = &self.observer {
+                        obs.on_inbound(&self.buffer[..4 + len], &bad);
+                    }
+                    events.push(bad);
+                    self.failed = true;
+                    self.buffer.drain(..4 + len);
+                    return events;
+                }
+            }
+
+            self.buffer.drain(..4 + len);
+        }
+
+        events
+    }
+
+    /// Encode a typed control message into a length-prefixed frame.
+    ///
+    /// When `DFLAG_DIST_HDR_ATOM_CACHE` is negotiated the frame uses the
+    /// `'D'` distribution-header path: atoms are assigned cache slots and
+    /// replaced with `ATOM_CACHE_REF` (tag 82) in the encoded body.
+    ///
+    /// When the flag is not negotiated the frame uses the `'p'`
+    /// PASS_THROUGH path, matching what real OTP nodes emit per
+    /// `erts/emulator/beam/external.c:407-411`.
+    ///
+    /// Returns `Err(DistError)` if the message cannot be encoded given
+    /// the negotiated flags.
+    pub fn send(&mut self, msg: DistMessage) -> Result<Vec<u8>, DistError> {
+        // Guard: check that the message's required dflag was negotiated.
+        if let Some(required) = msg.required_dflag()
+            && !self.negotiated_flags.contains(required)
+        {
+            return Err(DistError::FeatureNotNegotiated { flag: required });
+        }
+
+        // Clone the message for the observer only when one is registered, so
+        // the no-observer path stays allocation-free.
+        let observed_msg = self.observer.as_ref().map(|_| msg.clone());
+
+        let (control_tuple, payload) = encode_dist_message(msg);
+
+        let frame = if let Some(ref mut cache) = self.atom_cache {
+            // Atom-cache path: collect atoms from control + payload, build
+            // the distribution header, encode the body with ATOM_CACHE_REF.
+
+            let mut atoms: Vec<Atom> = Vec::new();
+            collect_atoms(&control_tuple, &mut atoms);
+            if let Some(ref p) = payload {
+                collect_atoms(p, &mut atoms);
+            }
+
+            // encode_dist_header may deduplicate and cap at 255 entries.
+            let header_out = encode_dist_header(atoms, cache);
+            let attab = &header_out.attab;
+
+            // Encode body: control term with ATOM_CACHE_REF substitutions.
+            // Per OTP external.c:500 the wire format is:
+            //   VERSION_MAGIC, DIST_HEADER, ..., CtrlTerm [, MsgTerm]
+            // The CtrlTerm and MsgTerm are NOT preceded by a VERSION_MAGIC byte;
+            // that byte is omitted from all terms following the distribution header.
+            let mut body_payload = encode_term_with_refs(&control_tuple, attab);
+
+            if let Some(ref p) = payload {
+                let pay_body = encode_term_with_refs(p, attab);
+                body_payload.extend_from_slice(&pay_body);
+            }
+
+            // Assemble: header_bytes ++ body_payload
+            let mut body = header_out.bytes;
+            body.extend_from_slice(&body_payload);
+
+            let len = u32::try_from(body.len())
+                .map_err(|_| DistError::FrameTooLarge { len: body.len() })?;
+            let mut frame = Vec::with_capacity(4 + body.len());
+            frame.extend_from_slice(&len.to_be_bytes());
+            frame.extend_from_slice(&body);
+            frame
+        } else {
+            // Pass-through path: no atom cache.
+            // Body: ['p', 131, ...control..., (131, ...payload...)]
+            //
+            // Per `erts/emulator/beam/external.c:407-411` real OTP nodes emit
+            // the `'p'` PASS_THROUGH header when neither atom cache nor
+            // fragments are negotiated. The decoder side (`feed_bytes`) accepts
+            // both shapes for forward-compat; the encoder always emits `'p'`
+            // on the no-cache path.
+            let control_bytes = encode_with_prefix(&control_tuple);
+            let payload_bytes: Option<Vec<u8>> = payload.map(|p| encode_with_prefix(&p));
+
+            let body_capacity =
+                1 + control_bytes.len() + payload_bytes.as_ref().map_or(0, Vec::len);
+            let mut body = Vec::with_capacity(body_capacity);
+            body.push(TAG_PASSTHROUGH);
+            body.extend_from_slice(&control_bytes);
+            if let Some(ref pb) = payload_bytes {
+                body.extend_from_slice(pb);
+            }
+
+            let len = u32::try_from(body.len())
+                .map_err(|_| DistError::FrameTooLarge { len: body.len() })?;
+            let mut frame = Vec::with_capacity(4 + body.len());
+            frame.extend_from_slice(&len.to_be_bytes());
+            frame.extend_from_slice(&body);
+            frame
+        };
+
+        if let (Some(obs), Some(m)) = (self.observer.as_ref(), observed_msg.as_ref()) {
+            obs.on_outbound(&frame, m);
+        }
+        Ok(frame)
+    }
+
+    /// Emit a keepalive tick frame.
+    ///
+    /// Returns 4 bytes of zero (the tick convention from
+    /// `dist_util.erl`). The adapter's timer wheel calls this on its
+    /// tick interval; the state machine itself owns no clock.
+    pub fn send_tick(&mut self) -> Vec<u8> {
+        let frame = vec![0u8, 0, 0, 0];
+        if let Some(obs) = &self.observer {
+            obs.on_outbound_tick(&frame);
+        }
+        frame
+    }
+
+    /// Returns `true` if the connection has transitioned to a failed
+    /// state due to a fatal decode error.
+    ///
+    /// Once failed, [`Connection::feed_bytes`] returns immediately
+    /// with no events. The adapter must close the socket.
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Returns the capability flags negotiated during the handshake.
+    pub fn negotiated_flags(&self) -> DFlags {
+        self.negotiated_flags
+    }
+
+    /// Returns the local node's creation value.
+    pub fn local_creation(&self) -> u32 {
+        self.local_creation
+    }
+
+    /// Returns the peer node's creation value.
+    pub fn peer_creation(&self) -> u32 {
+        self.peer_creation
+    }
+
+    /// Returns a snapshot of the atom-cache statistics for this connection.
+    ///
+    /// Returns `None` when `DFLAG_DIST_HDR_ATOM_CACHE` was not negotiated
+    /// (i.e. the connection is using the `'p'` pass-through path).
+    pub fn atom_cache_stats(&self) -> Option<AtomCacheStats> {
+        self.atom_cache.as_ref().map(|c| c.stats())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame parser (private)
+// ---------------------------------------------------------------------------
+
+/// Shared implementation for the `'D'` distribution-header body parse.
+///
+/// `hdr_body` points at the N byte (first byte of the atom-cache header
+/// section, i.e. everything after the `'D'` tag byte in the frame).
+/// Returns `(payload_start, attab)` on success.
+fn parse_dist_header_body<'a>(
+    hdr_body: &'a [u8],
+    cache: Option<&mut AtomCache>,
+) -> Result<(&'a [u8], Vec<erly_symbols::Atom>), DistError> {
+    if hdr_body.is_empty() {
+        return Err(DistError::BadFraming {
+            reason: "distribution header body is empty (missing N byte)",
+        });
+    }
+    let n = hdr_body[0] as usize;
+    if n == 0 {
+        // Zero-entry: body starts immediately after the N byte.
+        return Ok((&hdr_body[1..], Vec::new()));
+    }
+    // Non-zero atoms require the cache.
+    let cache = match cache {
+        Some(c) => c,
+        None => {
+            return Err(DistError::UnsupportedDistributionHeader {
+                reason: "peer sent atom-cache entries but DFLAG_DIST_HDR_ATOM_CACHE was not negotiated",
+            });
+        }
+    };
+    let (attab_atoms, consumed) =
+        decode_dist_header(hdr_body, cache).map_err(|e| DistError::AtomCache { source: e })?;
+    let rest = &hdr_body[consumed..];
+    Ok((rest, attab_atoms))
+}
+
+/// Parse one distribution frame body into a [`DistEvent`].
+///
+/// `body` is the bytes after the 4-byte length prefix; the tick case
+/// (len == 0) is handled by the caller.
+///
+/// `cache` is the per-connection atom cache, present when
+/// `DFLAG_DIST_HDR_ATOM_CACHE` was negotiated.
+///
+/// ## Wire format at `body[0]`
+///
+/// OTP encodes distribution frames in two shapes:
+///
+/// - Pass-through (`'p'`):   `['p', 131, ctrl_term, (131, payload_term)]`
+/// - Atom-cache (`'D'`):     `[131, 'D', N, flags, refs, ctrl_term, (payload_term)]`
+///
+/// In the atom-cache path the version byte (131) is omitted before ctrl_term
+/// and payload_term; the OTP ETF spec states: "when a distribution header is
+/// used, the first byte containing the version number (131) is omitted from
+/// the terms that follow the distribution header."
+///
+/// The pass-through path puts `'p'` at position 0.
+/// The atom-cache path puts `131` (VERSION_MAGIC) at position 0 and `'D'` at 1.
+///
+/// This function also accepts:
+/// - `'D'` at position 0 directly (legacy "D0" shape used in tests and
+///   some non-OTP implementations) for the zero-atom case.
+///
+/// OTP's authoritative wire shapes are `'D'` (68, dist header) at byte 0 and
+/// `'p'` (112, pass-through) at byte 0; the native OTP path is `131 'D' ...`.
+/// Any other first byte (including 131 not followed by `'D'`) is a protocol
+/// error and surfaces as [`DistError::UnknownTag`].
+///
+/// Reference: `erts/emulator/beam/dist.c`, `erts/doc/guides/erl_dist_protocol.md`.
+fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEvent, DistError> {
+    if body.is_empty() {
+        return Err(DistError::BadFraming {
+            reason: "distribution frame body is empty",
+        });
+    }
+
+    // `attab` holds the per-message atom translation table when the 'D'
+    // atom-cache path is active.  Empty for the 'p' pass-through path.
+    //
+    // `has_version_prefix`: true when the payload bytes start with an ETF
+    // version byte (131) that must be stripped before term decoding.
+    //
+    // Per the OTP ETF spec: "when a distribution header is used, the first
+    // byte containing the version number (131) is omitted from the terms that
+    // follow the distribution header."  This applies to the native OTP 'D'
+    // path (`ETF_VERSION + TAG_DIST_HEADER`).  The 'p' pass-through path and
+    // the legacy bare-131 path both retain the version byte.
+    let (payload_start, attab, has_version_prefix): (&[u8], Vec<erly_symbols::Atom>, bool) =
+        match body[0] {
+            TAG_PASSTHROUGH => {
+                // 'p' legacy pass-through: skip the tag; body[1] is the 131 prefix.
+                (&body[1..], Vec::new(), true)
+            }
+            ETF_VERSION if body.len() >= 2 && body[1] == TAG_DIST_HEADER => {
+                // OTP's native atom-cache format: [131, 'D', N, flags, refs, terms...].
+                // Per the OTP spec the control term is NOT preceded by a version byte.
+                let (rest, tab) = parse_dist_header_body(&body[2..], cache)?;
+                (rest, tab, false)
+            }
+            TAG_DIST_HEADER => {
+                // Legacy `'D'` at position 0 (no preceding 131).  Only valid for
+                // N = 0 in our implementation; non-zero atoms without a cache
+                // are a protocol error.
+                if body.len() < 2 {
+                    return Err(DistError::BadFraming {
+                        reason: "distribution header truncated (need at least 2 bytes)",
+                    });
+                }
+                let n = body[1] as usize;
+                if n == 0 {
+                    (&body[2..], Vec::new(), false)
+                } else {
+                    // Non-zero atoms in legacy D0 style: route through normal path.
+                    let (rest, tab) = parse_dist_header_body(&body[1..], cache)?;
+                    (rest, tab, false)
+                }
+            }
+            TAG_FRAG_HEADER | TAG_FRAG_CONT => {
+                return Err(DistError::UnknownTag { tag: body[0] });
+            }
+            ETF_VERSION => {
+                // 131 at byte 0 without 'D' at byte 1 is not a valid OTP
+                // distribution frame.  The authoritative shapes are 'p' (PASS_THROUGH)
+                // and [131, 'D', ...] (OTP native atom-cache path); bare ETF without
+                // a distribution header has no OTP authority.
+                // Reference: erts/emulator/beam/dist.c, erl_dist_protocol.md.
+                return Err(DistError::UnknownTag { tag: body[0] });
+            }
+            other => {
+                return Err(DistError::UnknownTag { tag: other });
+            }
+        };
+
+    // Strip the ETF version byte (131) when the path includes one.
+    // The native 'D' atom-cache path omits this byte per the OTP ETF spec.
+    let after_version: &[u8] = if has_version_prefix {
+        if payload_start.is_empty() {
+            return Err(DistError::BadFraming {
+                reason: "missing ETF version byte before control tuple",
+            });
+        }
+        if payload_start[0] != ETF_VERSION {
+            return Err(DistError::BadFraming {
+                reason: "expected ETF version byte (131) before control tuple",
+            });
+        }
+        &payload_start[1..]
+    } else {
+        payload_start
+    };
+
+    // Decode the control tuple.  When an attab is present, use the
+    // resolving decoder so ATOM_CACHE_REF bytes (both top-level and inside
+    // compound terms like Pid.node) are replaced inline with concrete atoms.
+    let (control_term, remainder) = if attab.is_empty() {
+        decode_term(after_version).map_err(|e| DistError::EtfDecode { source: e })?
+    } else {
+        decode_term_resolving_cache_refs(after_version, &attab)
+            .map_err(|e| DistError::EtfDecode { source: e })?
+    };
+
+    let elements = match &control_term {
+        Term::Tuple(elems) => elems,
+        _ => {
+            return Err(DistError::BadFraming {
+                reason: "distribution control message is not a tuple",
+            });
+        }
+    };
+
+    if elements.is_empty() {
+        return Err(DistError::BadFraming {
+            reason: "distribution control tuple is empty",
+        });
+    }
+
+    // Extract the opcode from element 0.
+    let op = extract_op_u8(&elements[0])?;
+
+    // Dispatch on opcode, passing attab and version-prefix flag for payload resolution.
+    dispatch_op(op, elements, remainder, body, &attab, has_version_prefix)
+}
+
+/// Extract an opcode byte from a Term that should be a small integer.
+fn extract_op_u8(term: &Term) -> Result<u8, DistError> {
+    match term {
+        Term::SmallInteger(v) => Ok(*v),
+        Term::Integer(v) if *v >= 0 && *v <= 255 => Ok(*v as u8),
+        _ => Err(DistError::BadFraming {
+            reason: "control tuple op is not a small integer",
+        }),
+    }
+}
+
+/// Extract a Pid from a Term.
+fn extract_pid(term: &Term) -> Result<Pid, DistError> {
+    match term {
+        Term::Pid(p) => Ok(p.clone()),
+        _ => Err(DistError::IdentityKindMismatch {
+            expected: IdentityKind::Pid,
+        }),
+    }
+}
+
+/// Extract a Ref from a Term.
+fn extract_ref(term: &Term) -> Result<Ref, DistError> {
+    match term {
+        Term::Reference(r) => Ok(r.clone()),
+        _ => Err(DistError::IdentityKindMismatch {
+            expected: IdentityKind::Reference,
+        }),
+    }
+}
+
+/// Extract an Atom from a Term.
+fn extract_atom(term: &Term) -> Result<Atom, DistError> {
+    match term {
+        Term::Atom(a) => Ok(a.clone()),
+        _ => Err(DistError::IdentityKindMismatch {
+            expected: IdentityKind::Atom,
+        }),
+    }
+}
+
+/// Extract a MonitorTarget (Pid or Atom) from a Term.
+fn extract_monitor_target(term: &Term) -> Result<MonitorTarget, DistError> {
+    match term {
+        Term::Pid(p) => Ok(MonitorTarget::Pid(p.clone())),
+        Term::Atom(a) => Ok(MonitorTarget::Name(a.clone())),
+        _ => Err(DistError::BadFraming {
+            reason: "expected Pid or Atom for MonitorTarget in control tuple",
+        }),
+    }
+}
+
+/// Extract a u64 from a Term.
+///
+/// Used for integer-typed fields in control tuples (unlink id, spawn-reply
+/// flags). OTP encodes large u64 values as `SMALL_BIG_EXT` little-endian
+/// digits; small values fit in `SmallInteger` or `Integer`.
+fn extract_u64(term: &Term) -> Result<u64, DistError> {
+    match term {
+        Term::SmallInteger(v) => Ok(*v as u64),
+        Term::Integer(v) => {
+            if *v >= 0 {
+                Ok(*v as u64)
+            } else {
+                Err(DistError::BadFraming {
+                    reason: "value is a negative integer",
+                })
+            }
+        }
+        Term::BigInt(b) => {
+            use erly_etf::Sign;
+            if b.sign == Sign::Negative {
+                return Err(DistError::BadFraming {
+                    reason: "value is a negative bigint",
+                });
+            }
+            if b.digits.len() > 8 {
+                return Err(DistError::BadFraming {
+                    reason: "value bigint exceeds u64 range",
+                });
+            }
+            // digits are little-endian base-256.
+            let mut val: u64 = 0;
+            for (i, &byte) in b.digits.iter().enumerate() {
+                val |= (byte as u64) << (i * 8);
+            }
+            Ok(val)
+        }
+        _ => Err(DistError::BadFraming {
+            reason: "value is not a small integer or integer or small big",
+        }),
+    }
+}
+
+/// Extract the least-significant byte of a non-negative integer term.
+///
+/// OTP documents that the Flags field of `DOP_ALTACT_SIG_SEND` "may be a
+/// bignum of arbitrary size; only the least significant byte is meaningful"
+/// (dist.c:2602). Negative values are a protocol error.
+fn extract_flag_byte(term: &Term) -> Result<u8, DistError> {
+    match term {
+        Term::SmallInteger(v) => Ok(*v),
+        Term::Integer(v) => {
+            if *v >= 0 {
+                Ok((*v & 0xff) as u8)
+            } else {
+                Err(DistError::BadFraming {
+                    reason: "ALTACT_SIG_SEND Flags is a negative integer",
+                })
+            }
+        }
+        Term::BigInt(b) => {
+            use erly_etf::Sign;
+            if b.sign == Sign::Negative {
+                return Err(DistError::BadFraming {
+                    reason: "ALTACT_SIG_SEND Flags is a negative bignum",
+                });
+            }
+            // digits are little-endian base-256; LSB is digits[0].
+            Ok(b.digits.first().copied().unwrap_or(0))
+        }
+        _ => Err(DistError::BadFraming {
+            reason: "ALTACT_SIG_SEND Flags is not an integer",
+        }),
+    }
+}
+
+/// Decode the optional payload term from the remainder after the control tuple.
+///
+/// When `has_version_prefix` is true the payload is prefixed with ETF version
+/// magic (131) which is stripped before decoding.  The native OTP 'D'
+/// atom-cache path omits the version byte (per the OTP ETF spec); the 'p'
+/// pass-through path includes it.
+///
+/// When `attab` is non-empty, uses the resolving decoder to expand
+/// `ATOM_CACHE_REF` bytes (including inside compound terms) inline.
+fn decode_payload(
+    remainder: &[u8],
+    attab: &[erly_symbols::Atom],
+    has_version_prefix: bool,
+) -> Result<Term, DistError> {
+    if remainder.is_empty() {
+        return Err(DistError::BadFraming {
+            reason: "expected payload after control tuple but remainder is empty",
+        });
+    }
+    let term_bytes: &[u8] = if has_version_prefix {
+        if remainder[0] != ETF_VERSION {
+            return Err(DistError::BadFraming {
+                reason: "expected ETF version byte (131) before payload term",
+            });
+        }
+        &remainder[1..]
+    } else {
+        remainder
+    };
+    let (term, _) = if attab.is_empty() {
+        decode_term(term_bytes).map_err(|e| DistError::EtfDecode { source: e })?
+    } else {
+        decode_term_resolving_cache_refs(term_bytes, attab)
+            .map_err(|e| DistError::EtfDecode { source: e })?
+    };
+    Ok(term)
+}
+
+/// Check arity and return BadControlTupleArity if it doesn't match.
+fn check_arity(op: u8, elements: &[Term], expected: usize) -> Result<(), DistError> {
+    if elements.len() != expected {
+        return Err(DistError::BadControlTupleArity {
+            op,
+            expected,
+            got: elements.len(),
+        });
+    }
+    Ok(())
+}
+
+/// Dispatch on opcode, parsing the control tuple elements into a DistMessage.
+fn dispatch_op(
+    op: u8,
+    elements: &[Term],
+    remainder: &[u8],
+    raw_frame: &[u8],
+    attab: &[erly_symbols::Atom],
+    has_version_prefix: bool,
+) -> Result<DistEvent, DistError> {
+    // Check if this is a known-but-unsupported op.
+    if UNSUPPORTED_OPS.contains(&op) {
+        return Ok(DistEvent::UnsupportedOp {
+            op,
+            raw: raw_frame.to_vec(),
+        });
+    }
+
+    match op {
+        // Op 1: LINK -- {1, FromPid, ToPid}
+        1 => {
+            check_arity(op, elements, 3)?;
+            let from = extract_pid(&elements[1])?;
+            let to = extract_pid(&elements[2])?;
+            Ok(DistEvent::Message(Box::new(DistMessage::Link { from, to })))
+        }
+
+        // Op 2: SEND -- {2, Unused, ToPid} + payload
+        // Op 12: SEND_TT -- {12, Unused, ToPid, Token} + payload
+        //
+        // elements[1] is the Unused sentinel.  OTP's dist.c:2532-2534 asserts
+        // (debug-only) that this position is `am_Empty` (the empty atom `''`).
+        // We surface non-am_Empty values as a typed error to catch protocol
+        // drift early -- silently accepting an unexpected shape here is the
+        // fabrication antipattern.
+        //
+        // REG_SEND (ops 6/16) is deliberately excluded: dist.c:2472 documents
+        // that the cookie position in REG_SEND is intentionally not validated.
+        2 | 12 => {
+            let expected_arity = if op == 2 { 3 } else { 4 };
+            check_arity(op, elements, expected_arity)?;
+            // Validate that elements[1] is am_Empty (the empty atom '').
+            match &elements[1] {
+                Term::Atom(a) if a.as_str() == "" => {}
+                other => {
+                    return Err(DistError::SendUnusedNotEmpty {
+                        op,
+                        got: describe_term(other),
+                    });
+                }
+            }
+            let to = extract_pid(&elements[2])?;
+            let trace_token = if op == 12 {
+                Some(elements[3].clone())
+            } else {
+                None
+            };
+            let message = decode_payload(remainder, attab, has_version_prefix)?;
+            Ok(DistEvent::Message(Box::new(DistMessage::Send {
+                to,
+                message,
+                trace_token,
+            })))
+        }
+
+        // Op 3: EXIT -- {3, FromPid, ToPid, Reason}
+        // Op 13: EXIT_TT -- {13, FromPid, ToPid, TraceToken, Reason}
+        // Per erl_dist_protocol.md: the _TT form inserts TraceToken BEFORE
+        // Reason (not after), unlike most other _TT opcodes which append.
+        3 | 13 => {
+            let expected_arity = if op == 3 { 4 } else { 5 };
+            check_arity(op, elements, expected_arity)?;
+            let from = extract_pid(&elements[1])?;
+            let to = extract_pid(&elements[2])?;
+            let (trace_token, reason) = if op == 13 {
+                (Some(elements[3].clone()), elements[4].clone())
+            } else {
+                (None, elements[3].clone())
+            };
+            Ok(DistEvent::Message(Box::new(DistMessage::Exit {
+                from,
+                to,
+                reason,
+                trace_token,
+            })))
+        }
+
+        // Op 6: REG_SEND -- {6, FromPid, Unused, ToName} + payload
+        // Op 16: REG_SEND_TT -- {16, FromPid, Unused, ToName, Token} + payload
+        //
+        // elements[2] is the Unused (cookie) position.  Unlike SEND (ops 2/12),
+        // this field is intentionally NOT validated: OTP dist.c:2472 explicitly
+        // documents "There is intentionally no testing of the cookie" here.
+        // We follow OTP's lead and leave it unvalidated.
+        6 | 16 => {
+            let expected_arity = if op == 6 { 4 } else { 5 };
+            check_arity(op, elements, expected_arity)?;
+            let from = extract_pid(&elements[1])?;
+            // elements[2] is Unused (cookie); intentionally not validated per dist.c:2472.
+            let to_name = extract_atom(&elements[3])?;
+            let trace_token = if op == 16 {
+                Some(elements[4].clone())
+            } else {
+                None
+            };
+            let message = decode_payload(remainder, attab, has_version_prefix)?;
+            Ok(DistEvent::Message(Box::new(DistMessage::RegSend {
+                from,
+                to_name,
+                message,
+                trace_token,
+            })))
+        }
+
+        // Op 7: GROUP_LEADER -- {7, FromPid, ToPid}
+        7 => {
+            check_arity(op, elements, 3)?;
+            let from = extract_pid(&elements[1])?;
+            let to = extract_pid(&elements[2])?;
+            Ok(DistEvent::Message(Box::new(DistMessage::GroupLeader {
+                from,
+                to,
+            })))
+        }
+
+        // Op 8: EXIT2 -- {8, FromPid, ToPid, Reason}
+        // Op 18: EXIT2_TT -- {18, FromPid, ToPid, TraceToken, Reason}
+        // Per erl_dist_protocol.md: the _TT form inserts TraceToken BEFORE
+        // Reason (not after), unlike most other _TT opcodes which append.
+        8 | 18 => {
+            let expected_arity = if op == 8 { 4 } else { 5 };
+            check_arity(op, elements, expected_arity)?;
+            let from = extract_pid(&elements[1])?;
+            let to = extract_pid(&elements[2])?;
+            let (trace_token, reason) = if op == 18 {
+                (Some(elements[3].clone()), elements[4].clone())
+            } else {
+                (None, elements[3].clone())
+            };
+            Ok(DistEvent::Message(Box::new(DistMessage::Exit2 {
+                from,
+                to,
+                reason,
+                trace_token,
+            })))
+        }
+
+        // Op 19: MONITOR_P -- {19, FromPid, ToProc, Ref}
+        19 => {
+            check_arity(op, elements, 4)?;
+            let from = extract_pid(&elements[1])?;
+            let to = extract_monitor_target(&elements[2])?;
+            let ref_ = extract_ref(&elements[3])?;
+            Ok(DistEvent::Message(Box::new(DistMessage::MonitorP {
+                from,
+                to,
+                ref_,
+            })))
+        }
+
+        // Op 20: DEMONITOR_P -- {20, FromPid, ToProc, Ref}
+        20 => {
+            check_arity(op, elements, 4)?;
+            let from = extract_pid(&elements[1])?;
+            let to = extract_monitor_target(&elements[2])?;
+            let ref_ = extract_ref(&elements[3])?;
+            Ok(DistEvent::Message(Box::new(DistMessage::DemonitorP {
+                from,
+                to,
+                ref_,
+            })))
+        }
+
+        // Op 21: MONITOR_P_EXIT -- {21, FromProc, ToPid, Ref, Reason}
+        21 => {
+            check_arity(op, elements, 5)?;
+            let from = extract_monitor_target(&elements[1])?;
+            let to = extract_pid(&elements[2])?;
+            let ref_ = extract_ref(&elements[3])?;
+            let reason = elements[4].clone();
+            Ok(DistEvent::Message(Box::new(DistMessage::MonitorPExit {
+                from,
+                to,
+                ref_,
+                reason,
+            })))
+        }
+
+        // Op 22: SEND_SENDER -- {22, FromPid, ToPid} + payload
+        // Op 23: SEND_SENDER_TT -- {23, FromPid, ToPid, Token} + payload
+        22 | 23 => {
+            let expected_arity = if op == 22 { 3 } else { 4 };
+            check_arity(op, elements, expected_arity)?;
+            let from = extract_pid(&elements[1])?;
+            let to = extract_pid(&elements[2])?;
+            let trace_token = if op == 23 {
+                Some(elements[3].clone())
+            } else {
+                None
+            };
+            let message = decode_payload(remainder, attab, has_version_prefix)?;
+            Ok(DistEvent::Message(Box::new(DistMessage::SendSender {
+                from,
+                to,
+                message,
+                trace_token,
+            })))
+        }
+
+        // Op 24: PAYLOAD_EXIT -- {24, FromPid, ToPid} + reason payload
+        // Op 25: PAYLOAD_EXIT_TT -- {25, FromPid, ToPid, Token} + reason payload
+        24 | 25 => {
+            let expected_arity = if op == 24 { 3 } else { 4 };
+            check_arity(op, elements, expected_arity)?;
+            let from = extract_pid(&elements[1])?;
+            let to = extract_pid(&elements[2])?;
+            let trace_token = if op == 25 {
+                Some(elements[3].clone())
+            } else {
+                None
+            };
+            let reason = decode_payload(remainder, attab, has_version_prefix)?;
+            Ok(DistEvent::Message(Box::new(DistMessage::PayloadExit {
+                from,
+                to,
+                reason,
+                trace_token,
+            })))
+        }
+
+        // Op 26: PAYLOAD_EXIT2 -- {26, FromPid, ToPid} + reason payload
+        // Op 27: PAYLOAD_EXIT2_TT -- {27, FromPid, ToPid, Token} + reason payload
+        26 | 27 => {
+            let expected_arity = if op == 26 { 3 } else { 4 };
+            check_arity(op, elements, expected_arity)?;
+            let from = extract_pid(&elements[1])?;
+            let to = extract_pid(&elements[2])?;
+            let trace_token = if op == 27 {
+                Some(elements[3].clone())
+            } else {
+                None
+            };
+            let reason = decode_payload(remainder, attab, has_version_prefix)?;
+            Ok(DistEvent::Message(Box::new(DistMessage::PayloadExit2 {
+                from,
+                to,
+                reason,
+                trace_token,
+            })))
+        }
+
+        // Op 28: PAYLOAD_MONITOR_P_EXIT -- {28, FromProc, ToPid, Ref} + reason payload
+        28 => {
+            check_arity(op, elements, 4)?;
+            let from = extract_monitor_target(&elements[1])?;
+            let to = extract_pid(&elements[2])?;
+            let ref_ = extract_ref(&elements[3])?;
+            let reason = decode_payload(remainder, attab, has_version_prefix)?;
+            Ok(DistEvent::Message(Box::new(
+                DistMessage::PayloadMonitorPExit {
+                    from,
+                    to,
+                    ref_,
+                    reason,
+                },
+            )))
+        }
+
+        // Op 29: SPAWN_REQUEST -- {29, Ref, From, GL, {Mod, Fun, Arity}, Opts} + ArgList
+        // Op 30: SPAWN_REQUEST_TT -- same + Token in the control tuple
+        // Reference: erts/emulator/beam/dist.c spawn-request receive path.
+        29 | 30 => {
+            let expected_arity = if op == 29 { 6 } else { 7 };
+            check_arity(op, elements, expected_arity)?;
+            let request_id = extract_ref(&elements[1])?;
+            let from = extract_pid(&elements[2])?;
+            let group_leader = extract_pid(&elements[3])?;
+            // Element 4 is {Mod, Fun, Arity} tuple.
+            let (module, function, arity) = extract_mfa(&elements[4])?;
+            let options = decode_spawn_opts(&elements[5])?;
+            let trace_token = if op == 30 {
+                Some(elements[6].clone())
+            } else {
+                None
+            };
+            let arg_list = decode_payload(remainder, attab, has_version_prefix)?;
+            Ok(DistEvent::Message(Box::new(DistMessage::SpawnRequest {
+                request_id,
+                from,
+                group_leader,
+                module,
+                function,
+                arity,
+                arg_list,
+                options,
+                trace_token,
+            })))
+        }
+
+        // Op 31: SPAWN_REPLY -- {31, Ref, To, Flags, Result} (no payload)
+        // Op 32: SPAWN_REPLY_TT -- {32, Ref, To, Flags, Result, Token} (no payload)
+        // Reference: erts/emulator/beam/dist.c spawn-reply receive path.
+        31 | 32 => {
+            let expected_arity = if op == 31 { 5 } else { 6 };
+            check_arity(op, elements, expected_arity)?;
+            let request_id = extract_ref(&elements[1])?;
+            let to = extract_pid(&elements[2])?;
+            let raw_flags = extract_u64(&elements[3])?;
+            let flags = SpawnReplyFlags::from_raw(raw_flags);
+            let result = match &elements[4] {
+                Term::Pid(p) => SpawnResult::Spawned(p.clone()),
+                Term::Atom(a) => SpawnResult::Error(a.clone()),
+                _ => {
+                    return Err(DistError::BadFraming {
+                        reason: "SpawnReply result must be Pid or Atom",
+                    });
+                }
+            };
+            let trace_token = if op == 32 {
+                Some(elements[5].clone())
+            } else {
+                None
+            };
+            Ok(DistEvent::Message(Box::new(DistMessage::SpawnReply {
+                request_id,
+                to,
+                flags,
+                result,
+                trace_token,
+            })))
+        }
+
+        // Op 33: ALIAS_SEND -- {33, FromPid, AliasRef} + payload
+        // Op 34: ALIAS_SEND_TT -- {34, FromPid, AliasRef, Token} + payload
+        // Reference: erts/emulator/beam/dist.c:1675-1681 (emit) and
+        // dist.c:2555-2576 (receive).
+        33 | 34 => {
+            let expected_arity = if op == 33 { 3 } else { 4 };
+            check_arity(op, elements, expected_arity)?;
+            let from = extract_pid(&elements[1])?;
+            let alias = extract_ref(&elements[2])?;
+            let trace_token = if op == 34 {
+                Some(elements[3].clone())
+            } else {
+                None
+            };
+            let message = decode_payload(remainder, attab, has_version_prefix)?;
+            Ok(DistEvent::Message(Box::new(DistMessage::AliasSend {
+                from,
+                alias,
+                message,
+                trace_token,
+            })))
+        }
+
+        // Op 35: UNLINK_ID -- {35, Id, FromPid, ToPid}
+        35 => {
+            check_arity(op, elements, 4)?;
+            let id = extract_u64(&elements[1])?;
+            let from = extract_pid(&elements[2])?;
+            let to = extract_pid(&elements[3])?;
+            Ok(DistEvent::Message(Box::new(DistMessage::UnlinkId {
+                id,
+                from,
+                to,
+            })))
+        }
+
+        // Op 36: UNLINK_ID_ACK -- {36, Id, FromPid, ToPid}
+        36 => {
+            check_arity(op, elements, 4)?;
+            let id = extract_u64(&elements[1])?;
+            let from = extract_pid(&elements[2])?;
+            let to = extract_pid(&elements[3])?;
+            Ok(DistEvent::Message(Box::new(DistMessage::UnlinkIdAck {
+                id,
+                from,
+                to,
+            })))
+        }
+
+        // Op 37: ALTACT_SIG_SEND
+        // Wire shape: {37, Flags, From, To} (4-tuple) or
+        //             {37, Flags, From, To, Token} (5-tuple when TOKEN flag set).
+        // Followed by a payload term (message or exit reason).
+        //
+        // OTP explicitly notes the tuple may be extended in future versions,
+        // so we require >= 4 elements rather than an exact arity.
+        // Reference: erts/emulator/beam/dist.c:2579 (decode), dist.c:1646 (encode),
+        // dist.h:182 (op), dist.h:188-192 (flag bits).
+        37 => {
+            if elements.len() < 4 {
+                return Err(DistError::BadFraming {
+                    reason: "ALTACT_SIG_SEND control tuple has fewer than 4 elements",
+                });
+            }
+            let flags = extract_flag_byte(&elements[1])?;
+            let from = extract_pid(&elements[2])?;
+
+            // Flag bit definitions (low byte):
+            //   0x01 PRIO  -- priority message
+            //   0x02 TOKEN -- trace token present (5-tuple)
+            //   0x04 ALIAS -- To is a reference (process alias)
+            //   0x08 NAME  -- To is an atom (registered name)
+            //   0x10 EXIT  -- exit signal (payload is exit reason)
+            let flag_alias = flags & 0x04 != 0;
+            let flag_name = flags & 0x08 != 0;
+            let flag_token = flags & 0x02 != 0;
+            let is_exit = flags & 0x10 != 0;
+            let prio = flags & 0x01 != 0;
+
+            // ALIAS and NAME are mutually exclusive; OTP does `goto invalid_message`
+            // if both are set (dist.c:2649-2651). Surface a typed error per
+            // resilience rules: do NOT coerce or fabricate.
+            if flag_alias && flag_name {
+                return Err(DistError::BadFraming {
+                    reason: "ALTACT_SIG_SEND has both ALIAS and NAME flags set (invalid per OTP)",
+                });
+            }
+
+            let to = if flag_alias {
+                AltactTarget::Alias(extract_ref(&elements[3])?)
+            } else if flag_name {
+                AltactTarget::Name(extract_atom(&elements[3])?)
+            } else {
+                AltactTarget::Pid(extract_pid(&elements[3])?)
+            };
+
+            let trace_token = if flag_token {
+                if elements.len() < 5 {
+                    return Err(DistError::BadFraming {
+                        reason: "ALTACT_SIG_SEND TOKEN flag set but control tuple has fewer than 5 elements",
+                    });
+                }
+                Some(elements[4].clone())
+            } else {
+                None
+            };
+
+            let payload = decode_payload(remainder, attab, has_version_prefix)?;
+
+            Ok(DistEvent::Message(Box::new(DistMessage::AltactSigSend {
+                from,
+                to,
+                is_exit,
+                prio,
+                payload,
+                trace_token,
+            })))
+        }
+
+        // Totally unknown op (not in OTP's enum dop).
+        other => Err(DistError::BadOp { op: other }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Message encoder (private)
+// ---------------------------------------------------------------------------
+
+/// Encode a [`DistMessage`] into a `(control_tuple, Option<payload>)` pair.
+///
+/// The caller wraps these in the distribution header and length prefix.
+fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
+    match msg {
+        // Op 1: LINK -- {1, FromPid, ToPid}
+        DistMessage::Link { from, to } => {
+            let tuple = Term::Tuple(vec![Term::SmallInteger(1), Term::Pid(from), Term::Pid(to)]);
+            (tuple, None)
+        }
+
+        // Op 2/12: SEND / SEND_TT -- {op, am_Empty, ToPid[, Token]} + payload
+        //
+        // OTP uses `am_Empty` (the empty atom `''`) for the Unused sentinel
+        // field in DOP_SEND / DOP_SEND_TT.  See dist.c:1692 where OTP sets
+        // `sender_id = am_Empty` for the DOP_SEND path.  NIL_EXT (tag 106,
+        // the empty list) is the wrong encoding; OTP asserts `tuple[2] ==
+        // am_Empty` on receive (dist.c:2534).
+        DistMessage::Send {
+            to,
+            message,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 12u8 } else { 2u8 };
+            let am_empty =
+                Term::Atom(erly_symbols::Atom::from_utf8(b"").expect("empty atom is valid"));
+            let mut fields = vec![Term::SmallInteger(op), am_empty, Term::Pid(to)];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(message))
+        }
+
+        // Op 3:  EXIT     -- {3,  FromPid, ToPid, Reason}
+        // Op 13: EXIT_TT  -- {13, FromPid, ToPid, TraceToken, Reason}
+        // Per erl_dist_protocol.md: TraceToken precedes Reason (unlike most
+        // other _TT opcodes which append the token).
+        DistMessage::Exit {
+            from,
+            to,
+            reason,
+            trace_token,
+        } => {
+            let fields = match trace_token {
+                Some(token) => vec![
+                    Term::SmallInteger(13),
+                    Term::Pid(from),
+                    Term::Pid(to),
+                    token,
+                    reason,
+                ],
+                None => vec![
+                    Term::SmallInteger(3),
+                    Term::Pid(from),
+                    Term::Pid(to),
+                    reason,
+                ],
+            };
+            (Term::Tuple(fields), None)
+        }
+
+        // Op 6/16: REG_SEND / REG_SEND_TT -- {op, FromPid, am_Empty, ToName[, Token]} + payload
+        //
+        // OTP uses `am_Empty` for the Cookie sentinel field in DOP_REG_SEND /
+        // DOP_REG_SEND_TT.  See dist.c:1672-1673 `TUPLE4(..., am_Empty, remote)`.
+        DistMessage::RegSend {
+            from,
+            to_name,
+            message,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 16u8 } else { 6u8 };
+            let am_empty =
+                Term::Atom(erly_symbols::Atom::from_utf8(b"").expect("empty atom is valid"));
+            let mut fields = vec![
+                Term::SmallInteger(op),
+                Term::Pid(from),
+                am_empty,
+                Term::Atom(to_name),
+            ];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(message))
+        }
+
+        // Op 7: GROUP_LEADER -- {7, FromPid, ToPid}
+        DistMessage::GroupLeader { from, to } => {
+            let tuple = Term::Tuple(vec![Term::SmallInteger(7), Term::Pid(from), Term::Pid(to)]);
+            (tuple, None)
+        }
+
+        // Op 8:  EXIT2    -- {8,  FromPid, ToPid, Reason}
+        // Op 18: EXIT2_TT -- {18, FromPid, ToPid, TraceToken, Reason}
+        // Per erl_dist_protocol.md: TraceToken precedes Reason (unlike most
+        // other _TT opcodes which append the token).
+        DistMessage::Exit2 {
+            from,
+            to,
+            reason,
+            trace_token,
+        } => {
+            let fields = match trace_token {
+                Some(token) => vec![
+                    Term::SmallInteger(18),
+                    Term::Pid(from),
+                    Term::Pid(to),
+                    token,
+                    reason,
+                ],
+                None => vec![
+                    Term::SmallInteger(8),
+                    Term::Pid(from),
+                    Term::Pid(to),
+                    reason,
+                ],
+            };
+            (Term::Tuple(fields), None)
+        }
+
+        // Op 19: MONITOR_P -- {19, FromPid, ToProc, Ref}
+        DistMessage::MonitorP { from, to, ref_ } => {
+            let to_term = monitor_target_to_term(to);
+            let tuple = Term::Tuple(vec![
+                Term::SmallInteger(19),
+                Term::Pid(from),
+                to_term,
+                Term::Reference(ref_),
+            ]);
+            (tuple, None)
+        }
+
+        // Op 20: DEMONITOR_P -- {20, FromPid, ToProc, Ref}
+        DistMessage::DemonitorP { from, to, ref_ } => {
+            let to_term = monitor_target_to_term(to);
+            let tuple = Term::Tuple(vec![
+                Term::SmallInteger(20),
+                Term::Pid(from),
+                to_term,
+                Term::Reference(ref_),
+            ]);
+            (tuple, None)
+        }
+
+        // Op 21: MONITOR_P_EXIT -- {21, FromProc, ToPid, Ref, Reason}
+        DistMessage::MonitorPExit {
+            from,
+            to,
+            ref_,
+            reason,
+        } => {
+            let from_term = monitor_target_to_term(from);
+            let tuple = Term::Tuple(vec![
+                Term::SmallInteger(21),
+                from_term,
+                Term::Pid(to),
+                Term::Reference(ref_),
+                reason,
+            ]);
+            (tuple, None)
+        }
+
+        // Op 22/23: SEND_SENDER / SEND_SENDER_TT -- {op, FromPid, ToPid[, Token]} + payload
+        DistMessage::SendSender {
+            from,
+            to,
+            message,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 23u8 } else { 22u8 };
+            let mut fields = vec![Term::SmallInteger(op), Term::Pid(from), Term::Pid(to)];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(message))
+        }
+
+        // Op 24/25: PAYLOAD_EXIT / PAYLOAD_EXIT_TT -- {op, FromPid, ToPid[, Token]} + reason
+        DistMessage::PayloadExit {
+            from,
+            to,
+            reason,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 25u8 } else { 24u8 };
+            let mut fields = vec![Term::SmallInteger(op), Term::Pid(from), Term::Pid(to)];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(reason))
+        }
+
+        // Op 26/27: PAYLOAD_EXIT2 / PAYLOAD_EXIT2_TT -- {op, FromPid, ToPid[, Token]} + reason
+        DistMessage::PayloadExit2 {
+            from,
+            to,
+            reason,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 27u8 } else { 26u8 };
+            let mut fields = vec![Term::SmallInteger(op), Term::Pid(from), Term::Pid(to)];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(reason))
+        }
+
+        // Op 28: PAYLOAD_MONITOR_P_EXIT -- {28, FromProc, ToPid, Ref} + reason payload
+        DistMessage::PayloadMonitorPExit {
+            from,
+            to,
+            ref_,
+            reason,
+        } => {
+            let from_term = monitor_target_to_term(from);
+            let tuple = Term::Tuple(vec![
+                Term::SmallInteger(28),
+                from_term,
+                Term::Pid(to),
+                Term::Reference(ref_),
+            ]);
+            (tuple, Some(reason))
+        }
+
+        // Op 33/34: ALIAS_SEND / ALIAS_SEND_TT -- {op, FromPid, AliasRef[, Token]} + payload
+        DistMessage::AliasSend {
+            from,
+            alias,
+            message,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 34u8 } else { 33u8 };
+            let mut fields = vec![
+                Term::SmallInteger(op),
+                Term::Pid(from),
+                Term::Reference(alias),
+            ];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(message))
+        }
+
+        // Op 29/30: SPAWN_REQUEST / SPAWN_REQUEST_TT
+        // {29, Ref, From, GL, {Mod, Fun, Arity}, Opts} + ArgList
+        // {30, ...same..., Token} + ArgList
+        DistMessage::SpawnRequest {
+            request_id,
+            from,
+            group_leader,
+            module,
+            function,
+            arity,
+            arg_list,
+            options,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 30u8 } else { 29u8 };
+            let mfa = Term::Tuple(vec![
+                Term::Atom(module),
+                Term::Atom(function),
+                encode_u64_as_term(arity as u64),
+            ]);
+            let opts_list = encode_spawn_opts(options);
+            let mut fields = vec![
+                Term::SmallInteger(op),
+                Term::Reference(request_id),
+                Term::Pid(from),
+                Term::Pid(group_leader),
+                mfa,
+                opts_list,
+            ];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(arg_list))
+        }
+
+        // Op 31/32: SPAWN_REPLY / SPAWN_REPLY_TT  (no payload)
+        // {31, Ref, To, Flags, Result}
+        // {32, Ref, To, Flags, Result, Token}
+        DistMessage::SpawnReply {
+            request_id,
+            to,
+            flags,
+            result,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 32u8 } else { 31u8 };
+            let result_term = match result {
+                SpawnResult::Spawned(pid) => Term::Pid(pid),
+                SpawnResult::Error(atom) => Term::Atom(atom),
+            };
+            let flags_term = encode_u64_as_term(flags.to_raw());
+            let mut fields = vec![
+                Term::SmallInteger(op),
+                Term::Reference(request_id),
+                Term::Pid(to),
+                flags_term,
+                result_term,
+            ];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), None)
+        }
+
+        // Op 35: UNLINK_ID -- {35, Id, FromPid, ToPid}
+        DistMessage::UnlinkId { id, from, to } => {
+            let id_term = encode_u64_as_term(id);
+            let tuple = Term::Tuple(vec![
+                Term::SmallInteger(35),
+                id_term,
+                Term::Pid(from),
+                Term::Pid(to),
+            ]);
+            (tuple, None)
+        }
+
+        // Op 36: UNLINK_ID_ACK -- {36, Id, FromPid, ToPid}
+        DistMessage::UnlinkIdAck { id, from, to } => {
+            let id_term = encode_u64_as_term(id);
+            let tuple = Term::Tuple(vec![
+                Term::SmallInteger(36),
+                id_term,
+                Term::Pid(from),
+                Term::Pid(to),
+            ]);
+            (tuple, None)
+        }
+
+        // Op 37: ALTACT_SIG_SEND
+        // Wire shape: {37, Flags, From, To} or {37, Flags, From, To, Token}
+        // followed by the payload term.
+        //
+        // Flag bits (low byte):
+        //   0x01 PRIO  -- priority message
+        //   0x02 TOKEN -- trace token present (5-tuple)
+        //   0x04 ALIAS -- To is a reference
+        //   0x08 NAME  -- To is an atom
+        //   0x10 EXIT  -- exit signal
+        DistMessage::AltactSigSend {
+            from,
+            to,
+            is_exit,
+            prio,
+            payload,
+            trace_token,
+        } => {
+            let mut flags: u8 = 0;
+            if prio {
+                flags |= 0x01;
+            }
+            if trace_token.is_some() {
+                flags |= 0x02;
+            }
+            if matches!(to, AltactTarget::Alias(_)) {
+                flags |= 0x04;
+            }
+            if matches!(to, AltactTarget::Name(_)) {
+                flags |= 0x08;
+            }
+            if is_exit {
+                flags |= 0x10;
+            }
+
+            let to_term = match to {
+                AltactTarget::Pid(p) => Term::Pid(p),
+                AltactTarget::Alias(r) => Term::Reference(r),
+                AltactTarget::Name(a) => Term::Atom(a),
+            };
+
+            let mut fields = vec![
+                Term::SmallInteger(37),
+                Term::SmallInteger(flags),
+                Term::Pid(from),
+                to_term,
+            ];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(payload))
+        }
+    }
+}
+
+/// Convert a [`MonitorTarget`] to a [`Term`].
+fn monitor_target_to_term(target: MonitorTarget) -> Term {
+    match target {
+        MonitorTarget::Pid(p) => Term::Pid(p),
+        MonitorTarget::Name(a) => Term::Atom(a),
+    }
+}
+
+/// Extract a `{Module, Function, Arity}` MFA tuple from a term.
+///
+/// Arity is typed as `u32`.  `encode_u64_as_term(arity as u64)` produces
+/// `BigInt` for values in `i32::MAX+1..=u32::MAX`, so this decoder handles
+/// that shape to keep encode/decode symmetric.
+fn extract_mfa(term: &Term) -> Result<(Atom, Atom, u32), DistError> {
+    match term {
+        Term::Tuple(elems) if elems.len() == 3 => {
+            let module = extract_atom(&elems[0])?;
+            let function = extract_atom(&elems[1])?;
+            let arity = match &elems[2] {
+                Term::SmallInteger(v) => *v as u32,
+                Term::Integer(v) if *v >= 0 => *v as u32,
+                Term::BigInt(b) => {
+                    use erly_etf::Sign;
+                    if b.sign == Sign::Negative {
+                        return Err(DistError::BadFraming {
+                            reason: "MFA arity is negative",
+                        });
+                    }
+                    // digits are little-endian base-256; u32 fits in 4 bytes.
+                    if b.digits.len() > 4 {
+                        return Err(DistError::BadFraming {
+                            reason: "MFA arity exceeds u32 range",
+                        });
+                    }
+                    let mut val: u32 = 0;
+                    for (i, &byte) in b.digits.iter().enumerate() {
+                        val |= (byte as u32) << (i * 8);
+                    }
+                    val
+                }
+                _ => {
+                    return Err(DistError::BadFraming {
+                        reason: "MFA arity is not a non-negative integer",
+                    });
+                }
+            };
+            Ok((module, function, arity))
+        }
+        _ => Err(DistError::BadFraming {
+            reason: "MFA field must be a 3-tuple {Module, Function, Arity}",
+        }),
+    }
+}
+
+/// Decode a proper list of spawn options.
+///
+/// Each element is either a bare atom (`link`, `monitor`) or a 2-tuple
+/// `{Key, Value}`. Unknown forms are preserved as `SpawnOption::Other`.
+fn decode_spawn_opts(term: &Term) -> Result<Vec<SpawnOption>, DistError> {
+    match term {
+        Term::Nil => Ok(Vec::new()),
+        Term::List { elements, tail } => {
+            // Require a proper list (tail == Nil).
+            if !matches!(tail.as_ref(), Term::Nil) {
+                return Err(DistError::BadFraming {
+                    reason: "SpawnRequest Opts must be a proper list (improper tail)",
+                });
+            }
+            let mut opts = Vec::with_capacity(elements.len());
+            for elem in elements {
+                opts.push(decode_one_spawn_opt(elem)?);
+            }
+            Ok(opts)
+        }
+        _ => Err(DistError::BadFraming {
+            reason: "SpawnRequest Opts must be a proper list",
+        }),
+    }
+}
+
+fn decode_one_spawn_opt(term: &Term) -> Result<SpawnOption, DistError> {
+    match term {
+        Term::Atom(a) if a.as_bytes() == b"link" => Ok(SpawnOption::Link),
+        Term::Atom(a) if a.as_bytes() == b"monitor" => Ok(SpawnOption::Monitor),
+        Term::Tuple(elems) if elems.len() == 2 => match &elems[0] {
+            Term::Atom(key) if key.as_bytes() == b"priority" => {
+                let p = extract_atom(&elems[1])?;
+                Ok(SpawnOption::Priority(p))
+            }
+            Term::Atom(key) if key.as_bytes() == b"group_leader" => {
+                let pid = extract_pid(&elems[1])?;
+                Ok(SpawnOption::GroupLeader(pid))
+            }
+            Term::Atom(key) if key.as_bytes() == b"max_heap_size" => {
+                let n = extract_u64(&elems[1])?;
+                Ok(SpawnOption::MaxHeapSize(n))
+            }
+            _ => Ok(SpawnOption::Other(term.clone())),
+        },
+        _ => Ok(SpawnOption::Other(term.clone())),
+    }
+}
+
+/// Encode a `Vec<SpawnOption>` back into a proper ETF list term.
+fn encode_spawn_opts(opts: Vec<SpawnOption>) -> Term {
+    if opts.is_empty() {
+        return Term::Nil;
+    }
+    let elements: Vec<Term> = opts.into_iter().map(encode_one_spawn_opt).collect();
+    Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+fn encode_one_spawn_opt(opt: SpawnOption) -> Term {
+    match opt {
+        SpawnOption::Link => Term::Atom(Atom::from_utf8(b"link").expect("static")),
+        SpawnOption::Monitor => Term::Atom(Atom::from_utf8(b"monitor").expect("static")),
+        SpawnOption::Priority(p) => Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(b"priority").expect("static")),
+            Term::Atom(p),
+        ]),
+        SpawnOption::GroupLeader(pid) => Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(b"group_leader").expect("static")),
+            Term::Pid(pid),
+        ]),
+        SpawnOption::MaxHeapSize(n) => Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(b"max_heap_size").expect("static")),
+            encode_u64_as_term(n),
+        ]),
+        SpawnOption::Other(t) => t,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adapter trait
+// ---------------------------------------------------------------------------
+
+/// Generic dist-channel I/O contract.
+///
+/// Waker handle for interrupting a blocked [`Adapter::poll`] call.
+///
+/// Returned by [`Adapter::waker`]. Implementors hold a write-end reference
+/// (typically an `Arc<OwnedFd>` over an eventfd or socketpair) that can be
+/// cheaply cloned across threads.
+///
+/// # Contract
+///
+/// - **Idempotent and coalescing**: multiple `wake()` calls before the next
+///   `poll` coalesce. Lost wakeups are not allowed; spurious wakeups are.
+/// - **Level-triggered**: the underlying pipe / eventfd is level-triggered.
+///   A `poll` that drains the pipe immediately re-arms on the next wake.
+/// - **Drop safety**: `wake()` after the adapter has been dropped silently
+///   no-ops. The trait does not surface this as an error.
+/// - **Object-safe**: no associated types or generic methods; can be
+///   boxed as `Box<dyn AdapterWaker + Send + Sync>` when type erasure is
+///   needed across heterogeneous adapter types.
+pub trait AdapterWaker: Send + Sync {
+    /// Interrupt the next or in-progress `poll` on the corresponding adapter.
+    ///
+    /// Idempotent: multiple consecutive calls before a `poll` drain have no
+    /// additional effect beyond the first. The adapter's `poll` returns
+    /// promptly with whatever events arrived concurrently (possibly empty).
+    fn wake(&self);
+}
+
+/// Synchronous, blocking I/O adapter for the distribution state machine.
+///
+/// Wraps a live transport (TCP socket, TLS stream, test mock, etc.) and
+/// drives the post-handshake [`Connection`] state machine. Concrete
+/// implementations live in the I/O adapter crates:
+/// `erly-erldist-blocking::DistConnection` (plaintext TCP) and
+/// `erly-erldist-tls-blocking::TlsDistConnection` (rustls). Test mocks
+/// (e.g. `erly_otp_harness::mock::MockAdapter`) implement the trait
+/// directly so unit tests do not need real sockets.
+///
+/// # Closure contract
+///
+/// When an adapter's underlying transport closes (peer EOF, missed-tick
+/// timeout, socket I/O error, post-handshake decode failure), the adapter
+/// MUST emit [`DistEvent::Closed`] exactly once before returning errors on
+/// further `send`/`poll` calls. The companion `Rpc` state machine's
+/// `on_event` handles `Closed` by calling `Rpc::on_disconnect()` internally,
+/// so generic `drive_pending`-style loops surface the closure as
+/// `Status::Unknown` without needing per-adapter closure detection. Adapters
+/// that do not honour this contract leak the peer-drop signal into the
+/// generic `Adapter(_)` error variant of their consumers.
+pub trait Adapter {
+    /// Errors this adapter can produce.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Concrete waker type for this adapter.
+    ///
+    /// `Send + Sync + Clone` so consumers can hand wakers to other threads
+    /// cheaply. The `Clone` bound allows the pool coordinator, worker
+    /// thread, and consumer code to each hold an independent waker handle
+    /// without additional heap allocation (the concrete impl shares the
+    /// write-end fd via `Arc`).
+    ///
+    /// Consumers who need type erasure can box manually:
+    /// `let boxed: Box<dyn AdapterWaker + Send + Sync> = Box::new(adapter.waker());`
+    type Waker: AdapterWaker + Send + Sync + Clone + 'static;
+
+    /// Encode and send a distribution message.
+    fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
+
+    /// Receive available events, blocking for at most `timeout`.
+    fn poll(&mut self, timeout: std::time::Duration) -> Result<Vec<DistEvent>, Self::Error>;
+
+    /// Return a handle that can interrupt the next (or in-progress) `poll`.
+    ///
+    /// Cheap to call repeatedly; the returned waker is `Clone`. The caller
+    /// may hold multiple clones and call `wake()` from any thread.
+    fn waker(&self) -> Self::Waker;
+}
+
+/// Encode a `u64` as the canonical ETF integer term.
+///
+/// OTP uses `SMALL_INTEGER_EXT` for 0-255, `INTEGER_EXT` for i32 range,
+/// and `SMALL_BIG_EXT` for larger values. For u64 values that exceed i32
+/// range we emit `SMALL_BIG_EXT` with little-endian digits.
+fn encode_u64_as_term(v: u64) -> Term {
+    if v <= 255 {
+        Term::SmallInteger(v as u8)
+    } else if v <= i32::MAX as u64 {
+        Term::Integer(v as i32)
+    } else {
+        // Encode as BigInt (SMALL_BIG_EXT), little-endian digits.
+        use erly_etf::{BigInt, Sign};
+        let mut digits = Vec::with_capacity(8);
+        let mut remaining = v;
+        while remaining > 0 {
+            digits.push((remaining & 0xff) as u8);
+            remaining >>= 8;
+        }
+        Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits,
+        })
+    }
+}

@@ -1,0 +1,1672 @@
+// Per-expression unit tests for the erly-erl-ast expression parser.
+//
+// Each test constructs a hand-assembled `Term` matching an absform wire shape
+// and asserts the expected `Expr` (or `ParseError`).  No I/O; no compiled
+// BEAM bytes.  Real-fixture and oracle tests land in a later slice.
+//
+// `parse_expr` and `parse_clause` are exposed as `pub #[doc(hidden)]` from
+// lib.rs so integration tests can reach them.  They do not appear in the
+// rendered crate docs.
+
+use erly_erl_ast::{
+    Anno, BinOpKind, BinTypeSpec, Expr, MapEntryKind, ParseError, Qualifier, UnaryOpKind,
+};
+use erly_etf::Term;
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+mod common {
+    use erly_etf::Term;
+    use erly_symbols::Atom;
+
+    pub fn atom_val(s: &str) -> Atom {
+        s.parse().expect("atom")
+    }
+
+    pub fn term_atom(s: &str) -> Term {
+        Term::Atom(atom_val(s))
+    }
+
+    pub fn small_int(n: u8) -> Term {
+        Term::SmallInteger(n)
+    }
+
+    pub fn int_i32(n: i32) -> Term {
+        Term::Integer(n)
+    }
+
+    pub fn tuple(elems: Vec<Term>) -> Term {
+        Term::Tuple(elems)
+    }
+
+    pub fn list(elems: Vec<Term>) -> Term {
+        Term::List {
+            elements: elems,
+            tail: Box::new(Term::Nil),
+        }
+    }
+
+    pub fn nil() -> Term {
+        Term::Nil
+    }
+
+    /// {atom, ANNO, A}
+    pub fn atom_expr(line: u8, a: &str) -> Term {
+        tuple(vec![term_atom("atom"), small_int(line), term_atom(a)])
+    }
+
+    /// {integer, ANNO, N}
+    pub fn integer_expr(line: u8, n: i32) -> Term {
+        tuple(vec![term_atom("integer"), small_int(line), int_i32(n)])
+    }
+
+    /// {var, ANNO, V}
+    pub fn var_expr(line: u8, name: &str) -> Term {
+        tuple(vec![term_atom("var"), small_int(line), term_atom(name)])
+    }
+
+    /// {nil, ANNO}
+    pub fn nil_expr(line: u8) -> Term {
+        tuple(vec![term_atom("nil"), small_int(line)])
+    }
+
+    /// {clause, ANNO, Patterns, Guards, Body}
+    pub fn clause(line: u8, patterns: Vec<Term>, guards: Vec<Term>, body: Vec<Term>) -> Term {
+        tuple(vec![
+            term_atom("clause"),
+            small_int(line),
+            list(patterns),
+            list(guards),
+            list(body),
+        ])
+    }
+}
+
+use common::*;
+use erly_erl_ast::{parse_clause, parse_expr};
+
+// ---------------------------------------------------------------------------
+// Literals
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expr_atom_literal() {
+    let term = atom_expr(1, "ok");
+    let expr = parse_expr(term).unwrap();
+    assert_eq!(
+        expr,
+        Expr::Atom {
+            value: "ok".parse().unwrap(),
+            anno: Anno::new(1),
+        }
+    );
+}
+
+#[test]
+fn expr_atom_true() {
+    let term = atom_expr(2, "true");
+    let expr = parse_expr(term).unwrap();
+    assert_eq!(
+        expr,
+        Expr::Atom {
+            value: "true".parse().unwrap(),
+            anno: Anno::new(2),
+        }
+    );
+}
+
+#[test]
+fn expr_integer_small() {
+    let term = integer_expr(1, 42);
+    let expr = parse_expr(term).unwrap();
+    assert_eq!(
+        expr,
+        Expr::Integer {
+            value: 42,
+            anno: Anno::new(1)
+        }
+    );
+}
+
+#[test]
+fn expr_integer_negative() {
+    let term = integer_expr(1, -7);
+    let expr = parse_expr(term).unwrap();
+    assert_eq!(
+        expr,
+        Expr::Integer {
+            value: -7,
+            anno: Anno::new(1)
+        }
+    );
+}
+
+#[test]
+fn expr_big_integer() {
+    use erly_etf::{BigInt, Sign};
+    // A value beyond i64: 2^64 (little-endian, 9 bytes: 0x00*8 + 0x01)
+    let big = BigInt {
+        sign: Sign::Positive,
+        digits: vec![0, 0, 0, 0, 0, 0, 0, 0, 1], // 2^64
+    };
+    let term = Term::Tuple(vec![
+        term_atom("integer"),
+        small_int(1),
+        Term::BigInt(big.clone()),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    assert!(matches!(expr, Expr::BigInteger { .. }));
+}
+
+#[test]
+fn expr_float() {
+    use erly_etf::EtfFloat;
+    let f = EtfFloat::try_from(2.71_f64).unwrap();
+    let term = Term::Tuple(vec![term_atom("float"), small_int(1), Term::Float(f)]);
+    let expr = parse_expr(term).unwrap();
+    assert_eq!(
+        expr,
+        Expr::Float {
+            value: f,
+            anno: Anno::new(1)
+        }
+    );
+}
+
+#[test]
+fn expr_char() {
+    // {char, 1, 65}  -- 'A'
+    let term = tuple(vec![term_atom("char"), small_int(1), small_int(65)]);
+    let expr = parse_expr(term).unwrap();
+    assert_eq!(
+        expr,
+        Expr::Char {
+            value: 65,
+            anno: Anno::new(1)
+        }
+    );
+}
+
+#[test]
+fn expr_string_codepoints() {
+    // {string, 1, [104, 105]}  -- "hi"
+    let codepoints: Vec<Term> = vec![small_int(104), small_int(105)];
+    let term = tuple(vec![term_atom("string"), small_int(1), list(codepoints)]);
+    let expr = parse_expr(term).unwrap();
+    assert_eq!(
+        expr,
+        Expr::String {
+            value: vec![104, 105],
+            anno: Anno::new(1),
+        }
+    );
+}
+
+#[test]
+fn expr_string_empty() {
+    // {string, 1, []}
+    let term = tuple(vec![term_atom("string"), small_int(1), nil()]);
+    let expr = parse_expr(term).unwrap();
+    assert_eq!(
+        expr,
+        Expr::String {
+            value: vec![],
+            anno: Anno::new(1),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Variables / structural
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expr_var() {
+    let term = var_expr(1, "X");
+    let expr = parse_expr(term).unwrap();
+    assert_eq!(
+        expr,
+        Expr::Var {
+            name: "X".parse().unwrap(),
+            anno: Anno::new(1),
+        }
+    );
+}
+
+#[test]
+fn expr_var_underscore() {
+    let term = var_expr(1, "_");
+    let expr = parse_expr(term).unwrap();
+    assert_eq!(
+        expr,
+        Expr::Var {
+            name: "_".parse().unwrap(),
+            anno: Anno::new(1),
+        }
+    );
+}
+
+#[test]
+fn expr_match() {
+    // {match, 1, {var, 1, 'X'}, {integer, 1, 0}}
+    let term = tuple(vec![
+        term_atom("match"),
+        small_int(1),
+        var_expr(1, "X"),
+        integer_expr(1, 0),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    let expected_pat = Box::new(Expr::Var {
+        name: "X".parse().unwrap(),
+        anno: Anno::new(1),
+    });
+    let expected_val = Box::new(Expr::Integer {
+        value: 0,
+        anno: Anno::new(1),
+    });
+    assert_eq!(
+        expr,
+        Expr::Match {
+            pattern: expected_pat,
+            expr: expected_val,
+            anno: Anno::new(1),
+        }
+    );
+}
+
+#[test]
+fn expr_maybe_match() {
+    // {maybe_match, 1, {var, 1, 'X'}, {atom, 1, ok}}
+    let term = tuple(vec![
+        term_atom("maybe_match"),
+        small_int(1),
+        var_expr(1, "X"),
+        atom_expr(1, "ok"),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    assert!(matches!(expr, Expr::MaybeMatch { .. }));
+}
+
+#[test]
+fn expr_nil() {
+    let term = nil_expr(1);
+    let expr = parse_expr(term).unwrap();
+    assert_eq!(expr, Expr::Nil { anno: Anno::new(1) });
+}
+
+// ---------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expr_tuple_empty() {
+    // {tuple, 1, []}
+    let term = tuple(vec![term_atom("tuple"), small_int(1), nil()]);
+    let expr = parse_expr(term).unwrap();
+    assert_eq!(
+        expr,
+        Expr::Tuple {
+            elements: vec![],
+            anno: Anno::new(1),
+        }
+    );
+}
+
+#[test]
+fn expr_tuple_two_elements() {
+    // {tuple, 1, [{atom, 1, a}, {integer, 1, 1}]}
+    let elems = list(vec![atom_expr(1, "a"), integer_expr(1, 1)]);
+    let term = tuple(vec![term_atom("tuple"), small_int(1), elems]);
+    let expr = parse_expr(term).unwrap();
+    assert!(matches!(expr, Expr::Tuple { ref elements, .. } if elements.len() == 2));
+}
+
+#[test]
+fn expr_cons() {
+    // {cons, 1, {atom, 1, h}, {nil, 1}}
+    let term = tuple(vec![
+        term_atom("cons"),
+        small_int(1),
+        atom_expr(1, "h"),
+        nil_expr(1),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    assert!(matches!(expr, Expr::Cons { .. }));
+}
+
+#[test]
+fn expr_map_construction() {
+    // {map, 1, [{map_field_assoc, 1, {atom, 1, k}, {atom, 1, v}}]}
+    let entry = tuple(vec![
+        term_atom("map_field_assoc"),
+        small_int(1),
+        atom_expr(1, "k"),
+        atom_expr(1, "v"),
+    ]);
+    let term = tuple(vec![term_atom("map"), small_int(1), list(vec![entry])]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Map { entries, anno } => {
+            assert_eq!(anno, Anno::new(1));
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].kind, MapEntryKind::Assoc);
+        }
+        other => panic!("expected Map, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_map_update() {
+    // {map, 1, {var, 1, 'M'}, [{map_field_exact, 1, {atom, 1, k}, {atom, 1, v}}]}
+    let entry = tuple(vec![
+        term_atom("map_field_exact"),
+        small_int(1),
+        atom_expr(1, "k"),
+        atom_expr(1, "v"),
+    ]);
+    let term = tuple(vec![
+        term_atom("map"),
+        small_int(1),
+        var_expr(1, "M"),
+        list(vec![entry]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    assert!(matches!(expr, Expr::MapUpdate { .. }));
+}
+
+#[test]
+fn expr_bin_empty() {
+    // {bin, 1, []}
+    let term = tuple(vec![term_atom("bin"), small_int(1), nil()]);
+    let expr = parse_expr(term).unwrap();
+    assert_eq!(
+        expr,
+        Expr::Bin {
+            elements: vec![],
+            anno: Anno::new(1),
+        }
+    );
+}
+
+#[test]
+fn expr_bin_element_default_size_and_type() {
+    // {bin, 1, [{bin_element, 1, {var, 1, 'X'}, default, default}]}
+    let elem = tuple(vec![
+        term_atom("bin_element"),
+        small_int(1),
+        var_expr(1, "X"),
+        term_atom("default"),
+        term_atom("default"),
+    ]);
+    let term = tuple(vec![term_atom("bin"), small_int(1), list(vec![elem])]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Bin { elements, .. } => {
+            assert_eq!(elements.len(), 1);
+            assert!(elements[0].size.is_none());
+            assert!(elements[0].type_specs.is_empty());
+        }
+        other => panic!("expected Bin, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_bin_element_with_size_and_typespecs() {
+    // {bin, 1, [{bin_element, 1, {var, 1, 'X'}, {integer, 1, 8}, [integer, big, signed, {unit, 1}]}]}
+    let specs = list(vec![
+        term_atom("integer"),
+        term_atom("big"),
+        term_atom("signed"),
+        tuple(vec![term_atom("unit"), small_int(1)]),
+    ]);
+    let elem = tuple(vec![
+        term_atom("bin_element"),
+        small_int(1),
+        var_expr(1, "X"),
+        integer_expr(1, 8),
+        specs,
+    ]);
+    let term = tuple(vec![term_atom("bin"), small_int(1), list(vec![elem])]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Bin { elements, .. } => {
+            assert!(elements[0].size.is_some());
+            let specs = &elements[0].type_specs;
+            assert_eq!(specs.len(), 4);
+            assert!(matches!(&specs[0], BinTypeSpec::Type { .. }));
+            assert!(matches!(&specs[1], BinTypeSpec::Endianness { .. }));
+            assert!(matches!(&specs[2], BinTypeSpec::Sign { .. }));
+            assert!(matches!(&specs[3], BinTypeSpec::Unit { size: 1 }));
+        }
+        other => panic!("expected Bin, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expr_record_construction() {
+    // {record, 1, point, [{record_field, 1, {atom,1,x}, {integer, 1, 0}}]}
+    // OTP wraps field names in {atom, ANNO, Name} expression nodes.
+    let field = tuple(vec![
+        term_atom("record_field"),
+        small_int(1),
+        atom_expr(1, "x"),
+        integer_expr(1, 0),
+    ]);
+    let term = tuple(vec![
+        term_atom("record"),
+        small_int(1),
+        term_atom("point"),
+        list(vec![field]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Record {
+            base, name, fields, ..
+        } => {
+            assert!(base.is_none());
+            assert_eq!(name.as_str(), "point");
+            assert_eq!(fields.len(), 1);
+        }
+        other => panic!("expected Record, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_record_update() {
+    // {record, 1, {var,1,'P'}, point, [{record_field, 1, {atom,1,x}, {integer,1,5}}]}
+    // OTP wraps field names in {atom, ANNO, Name} expression nodes.
+    let field = tuple(vec![
+        term_atom("record_field"),
+        small_int(1),
+        atom_expr(1, "x"),
+        integer_expr(1, 5),
+    ]);
+    let term = tuple(vec![
+        term_atom("record"),
+        small_int(1),
+        var_expr(1, "P"),
+        term_atom("point"),
+        list(vec![field]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Record { base, name, .. } => {
+            assert!(base.is_some());
+            assert_eq!(name.as_str(), "point");
+        }
+        other => panic!("expected Record with base, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_record_field_access() {
+    // {record_field, 1, {var,1,'P'}, point, {atom,1,x}}
+    // OTP wraps the field name in an {atom, ANNO, Name} expression node.
+    let term = tuple(vec![
+        term_atom("record_field"),
+        small_int(1),
+        var_expr(1, "P"),
+        term_atom("point"),
+        atom_expr(1, "x"),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::RecordFieldAccess { name, field, .. } => {
+            assert_eq!(name.as_str(), "point");
+            assert_eq!(field.as_str(), "x");
+        }
+        other => panic!("expected RecordFieldAccess, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_record_index() {
+    // {record_index, 1, point, {atom,1,x}}
+    // OTP wraps the field name in an {atom, ANNO, Name} expression node.
+    let term = tuple(vec![
+        term_atom("record_index"),
+        small_int(1),
+        term_atom("point"),
+        atom_expr(1, "x"),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::RecordIndex { name, field, .. } => {
+            assert_eq!(name.as_str(), "point");
+            assert_eq!(field.as_str(), "x");
+        }
+        other => panic!("expected RecordIndex, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operators
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expr_binop_add() {
+    // {op, 1, '+', {integer, 1, 1}, {integer, 1, 2}}
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("+"),
+        integer_expr(1, 1),
+        integer_expr(1, 2),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    assert!(matches!(
+        expr,
+        Expr::BinOp {
+            op: BinOpKind::Add,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn expr_binop_send() {
+    // {op, 1, '!', {var, 1, 'Pid'}, {atom, 1, msg}}
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("!"),
+        var_expr(1, "Pid"),
+        atom_expr(1, "msg"),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    assert!(matches!(
+        expr,
+        Expr::BinOp {
+            op: BinOpKind::Send,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn expr_binop_exact_eq() {
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("=:="),
+        var_expr(1, "A"),
+        var_expr(1, "B"),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    assert!(matches!(
+        expr,
+        Expr::BinOp {
+            op: BinOpKind::ExactEq,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn expr_binop_andalso() {
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("andalso"),
+        atom_expr(1, "true"),
+        atom_expr(1, "false"),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    assert!(matches!(
+        expr,
+        Expr::BinOp {
+            op: BinOpKind::AndAlso,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn expr_binop_list_append() {
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("++"),
+        nil_expr(1),
+        nil_expr(1),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    assert!(matches!(
+        expr,
+        Expr::BinOp {
+            op: BinOpKind::ListAppend,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn expr_unary_minus() {
+    // {op, 1, '-', {integer, 1, 5}}
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("-"),
+        integer_expr(1, 5),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    assert!(matches!(
+        expr,
+        Expr::UnaryOp {
+            op: UnaryOpKind::Minus,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn expr_unary_not() {
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("not"),
+        atom_expr(1, "true"),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    assert!(matches!(
+        expr,
+        Expr::UnaryOp {
+            op: UnaryOpKind::Not,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn expr_unary_bnot() {
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("bnot"),
+        integer_expr(1, 0),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    assert!(matches!(
+        expr,
+        Expr::UnaryOp {
+            op: UnaryOpKind::Bnot,
+            ..
+        }
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expr_local_call() {
+    // {call, 1, {atom, 1, foo}, [{integer, 1, 1}]}
+    let term = tuple(vec![
+        term_atom("call"),
+        small_int(1),
+        atom_expr(1, "foo"),
+        list(vec![integer_expr(1, 1)]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            assert!(matches!(*callee, Expr::Atom { .. }));
+            assert_eq!(args.len(), 1);
+        }
+        other => panic!("expected Call, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_remote_call() {
+    // {call, 1, {remote, 1, {atom, 1, lists}, {atom, 1, map}}, []}
+    let remote = tuple(vec![
+        term_atom("remote"),
+        small_int(1),
+        atom_expr(1, "lists"),
+        atom_expr(1, "map"),
+    ]);
+    let term = tuple(vec![term_atom("call"), small_int(1), remote, nil()]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Call { callee, .. } => {
+            assert!(matches!(*callee, Expr::Remote { .. }));
+        }
+        other => panic!("expected Call with Remote callee, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_remote() {
+    // {remote, 1, {atom, 1, erlang}, {atom, 1, self}}
+    let term = tuple(vec![
+        term_atom("remote"),
+        small_int(1),
+        atom_expr(1, "erlang"),
+        atom_expr(1, "self"),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    assert!(matches!(expr, Expr::Remote { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// Funs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expr_local_fun_ref() {
+    // {'fun', 1, {function, foo, 2}}
+    // OTP emits bare atom/integer for the two-position form; the parser
+    // wraps them as Expr::Atom / Expr::Integer.
+    let body = tuple(vec![term_atom("function"), term_atom("foo"), small_int(2)]);
+    let term = tuple(vec![term_atom("fun"), small_int(1), body]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::LocalFun {
+            module,
+            name,
+            arity,
+            ..
+        } => {
+            assert!(module.is_none());
+            assert!(
+                matches!(*name, Expr::Atom { ref value, .. } if value.as_str() == "foo"),
+                "expected Atom(foo), got {name:?}"
+            );
+            assert!(
+                matches!(*arity, Expr::Integer { value: 2, .. }),
+                "expected Integer(2), got {arity:?}"
+            );
+        }
+        other => panic!("expected LocalFun, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_remote_fun_ref() {
+    // {'fun', 1, {function, {atom,1,lists}, {atom,1,map}, {integer,1,2}}}
+    // OTP wraps module, function, and arity as full expression nodes for
+    // the four-position (remote) form.
+    let body = tuple(vec![
+        term_atom("function"),
+        atom_expr(1, "lists"),
+        atom_expr(1, "map"),
+        integer_expr(1, 2),
+    ]);
+    let term = tuple(vec![term_atom("fun"), small_int(1), body]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::LocalFun {
+            module,
+            name,
+            arity,
+            ..
+        } => {
+            let m = module.expect("module should be Some for remote fun ref");
+            assert!(
+                matches!(*m, Expr::Atom { ref value, .. } if value.as_str() == "lists"),
+                "expected Atom(lists), got {m:?}"
+            );
+            assert!(
+                matches!(*name, Expr::Atom { ref value, .. } if value.as_str() == "map"),
+                "expected Atom(map), got {name:?}"
+            );
+            assert!(
+                matches!(*arity, Expr::Integer { value: 2, .. }),
+                "expected Integer(2), got {arity:?}"
+            );
+        }
+        other => panic!("expected LocalFun (remote), got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_variable_module_fun_ref() {
+    // {'fun', 1, {function, {var,1,'Mod'}, {atom,1,handle_call}, {integer,1,3}}}
+    // Real OTP code: `fun Mod:handle_call/3` where Mod is a variable.
+    // Previously failed with UnknownExpressionTag; now parses as LocalFun
+    // with module=Some(Var(Mod)).
+    let body = tuple(vec![
+        term_atom("function"),
+        var_expr(1, "Mod"),
+        atom_expr(1, "handle_call"),
+        integer_expr(1, 3),
+    ]);
+    let term = tuple(vec![term_atom("fun"), small_int(1), body]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::LocalFun {
+            module,
+            name,
+            arity,
+            ..
+        } => {
+            let m = module.expect("module should be Some for variable-module fun ref");
+            assert!(
+                matches!(*m, Expr::Var { ref name, .. } if name.as_str() == "Mod"),
+                "expected Var(Mod), got {m:?}"
+            );
+            assert!(
+                matches!(*name, Expr::Atom { ref value, .. } if value.as_str() == "handle_call"),
+                "expected Atom(handle_call), got {name:?}"
+            );
+            assert!(
+                matches!(*arity, Expr::Integer { value: 3, .. }),
+                "expected Integer(3), got {arity:?}"
+            );
+        }
+        other => panic!("expected LocalFun (variable-module), got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_lambda_fun() {
+    // {'fun', 1, {clauses, [{clause, 1, [], [], [{atom, 1, ok}]}]}}
+    let cl = clause(1, vec![], vec![], vec![atom_expr(1, "ok")]);
+    let body = tuple(vec![term_atom("clauses"), list(vec![cl])]);
+    let term = tuple(vec![term_atom("fun"), small_int(1), body]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::LambdaFun { clauses, .. } => {
+            assert_eq!(clauses.len(), 1);
+        }
+        other => panic!("expected LambdaFun, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_named_fun() {
+    // {named_fun, 1, 'Loop', [{clause, 1, [], [], [{atom, 1, ok}]}]}
+    let cl = clause(1, vec![], vec![], vec![atom_expr(1, "ok")]);
+    let term = tuple(vec![
+        term_atom("named_fun"),
+        small_int(1),
+        term_atom("Loop"),
+        list(vec![cl]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::NamedFun { name, clauses, .. } => {
+            assert_eq!(name.as_str(), "Loop");
+            assert_eq!(clauses.len(), 1);
+        }
+        other => panic!("expected NamedFun, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Control flow
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expr_case() {
+    // {'case', 1, {var, 1, 'X'}, [{clause, 1, [{atom, 1, ok}], [], [{atom, 1, success}]}]}
+    let cl = clause(
+        1,
+        vec![atom_expr(1, "ok")],
+        vec![],
+        vec![atom_expr(1, "success")],
+    );
+    let term = tuple(vec![
+        term_atom("case"),
+        small_int(1),
+        var_expr(1, "X"),
+        list(vec![cl]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Case {
+            subject,
+            clauses,
+            anno,
+        } => {
+            assert_eq!(anno, Anno::new(1));
+            assert!(matches!(*subject, Expr::Var { .. }));
+            assert_eq!(clauses.len(), 1);
+            assert_eq!(clauses[0].patterns.len(), 1);
+            assert!(clauses[0].guards.is_empty());
+            assert_eq!(clauses[0].body.len(), 1);
+        }
+        other => panic!("expected Case, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_if() {
+    // {'if', 1, [{clause, 1, [], [[{atom, 1, true}]], [{atom, 1, ok}]}]}
+    // Guard: [[{atom, 1, true}]] -- one alternative, one test
+    let guard_seq = list(vec![list(vec![atom_expr(1, "true")])]);
+    let cl = tuple(vec![
+        term_atom("clause"),
+        small_int(1),
+        nil(),
+        guard_seq,
+        list(vec![atom_expr(1, "ok")]),
+    ]);
+    let term = tuple(vec![term_atom("if"), small_int(1), list(vec![cl])]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::If { clauses, .. } => {
+            assert_eq!(clauses.len(), 1);
+            // clause has no patterns (if clause)
+            assert!(clauses[0].patterns.is_empty());
+            // one guard alternative with one test
+            assert_eq!(clauses[0].guards.len(), 1);
+            assert_eq!(clauses[0].guards[0].len(), 1);
+        }
+        other => panic!("expected If, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_receive_no_after() {
+    // {'receive', 1, [{clause, 1, [{var, 1, '_'}], [], [{atom, 1, ok}]}]}
+    let cl = clause(1, vec![var_expr(1, "_")], vec![], vec![atom_expr(1, "ok")]);
+    let term = tuple(vec![term_atom("receive"), small_int(1), list(vec![cl])]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Receive {
+            clauses,
+            after_clause,
+            ..
+        } => {
+            assert_eq!(clauses.len(), 1);
+            assert!(after_clause.is_none());
+        }
+        other => panic!("expected Receive, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_receive_with_after() {
+    // {'receive', 1, [], {integer, 1, 5000}, [{atom, 1, timeout}]}
+    let term = tuple(vec![
+        term_atom("receive"),
+        small_int(1),
+        nil(),
+        integer_expr(1, 5000),
+        list(vec![atom_expr(1, "timeout")]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Receive {
+            clauses,
+            after_clause,
+            ..
+        } => {
+            assert!(clauses.is_empty());
+            let after = after_clause.expect("expected after clause");
+            assert_eq!(after.body.len(), 1);
+        }
+        other => panic!("expected Receive with after, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_try_catch_only() {
+    // {'try', 1, [{atom, 1, ok}], [], [{clause, ...}], []}
+    let catch_cl = clause(
+        1,
+        vec![var_expr(1, "_")],
+        vec![],
+        vec![atom_expr(1, "caught")],
+    );
+    let term = tuple(vec![
+        term_atom("try"),
+        small_int(1),
+        list(vec![atom_expr(1, "ok")]),
+        nil(),
+        list(vec![catch_cl]),
+        nil(),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Try {
+            body,
+            of_clauses,
+            catch_clauses,
+            after_body,
+            ..
+        } => {
+            assert_eq!(body.len(), 1);
+            assert!(of_clauses.is_empty());
+            assert_eq!(catch_clauses.len(), 1);
+            assert!(after_body.is_empty());
+        }
+        other => panic!("expected Try, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_try_with_after() {
+    // {'try', 1, [{atom, 1, ok}], [], [], [{atom, 1, cleanup}]}
+    let term = tuple(vec![
+        term_atom("try"),
+        small_int(1),
+        list(vec![atom_expr(1, "ok")]),
+        nil(),
+        nil(),
+        list(vec![atom_expr(1, "cleanup")]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Try { after_body, .. } => {
+            assert_eq!(after_body.len(), 1);
+        }
+        other => panic!("expected Try, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_catch() {
+    // {'catch', 1, {call, 1, {atom, 1, foo}, []}}
+    let call = tuple(vec![
+        term_atom("call"),
+        small_int(1),
+        atom_expr(1, "foo"),
+        nil(),
+    ]);
+    let term = tuple(vec![term_atom("catch"), small_int(1), call]);
+    let expr = parse_expr(term).unwrap();
+    assert!(matches!(expr, Expr::Catch { .. }));
+}
+
+#[test]
+fn expr_block() {
+    // {'block', 1, [{atom, 1, a}, {atom, 1, b}]}
+    let term = tuple(vec![
+        term_atom("block"),
+        small_int(1),
+        list(vec![atom_expr(1, "a"), atom_expr(1, "b")]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Block { body, .. } => {
+            assert_eq!(body.len(), 2);
+        }
+        other => panic!("expected Block, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_maybe_no_else() {
+    // {'maybe', 1, [{atom, 1, ok}]}
+    let term = tuple(vec![
+        term_atom("maybe"),
+        small_int(1),
+        list(vec![atom_expr(1, "ok")]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Maybe {
+            body, else_clauses, ..
+        } => {
+            assert_eq!(body.len(), 1);
+            assert!(else_clauses.is_empty());
+        }
+        other => panic!("expected Maybe, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_maybe_with_else() {
+    // {'maybe', 1, [{atom, 1, ok}], {'else', 1, [{clause, 1, [{var, 1, 'E'}], [], [{atom, 1, err}]}]}}
+    let else_cl = clause(1, vec![var_expr(1, "E")], vec![], vec![atom_expr(1, "err")]);
+    let else_block = tuple(vec![term_atom("else"), small_int(1), list(vec![else_cl])]);
+    let term = tuple(vec![
+        term_atom("maybe"),
+        small_int(1),
+        list(vec![atom_expr(1, "ok")]),
+        else_block,
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Maybe {
+            body, else_clauses, ..
+        } => {
+            assert_eq!(body.len(), 1);
+            assert_eq!(else_clauses.len(), 1);
+        }
+        other => panic!("expected Maybe with else, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comprehensions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expr_lc_single_element() {
+    // {lc, 1, {var, 1, 'X'}, [{generate, 1, {var, 1, 'X'}, {nil, 1}}]}
+    let qual = tuple(vec![
+        term_atom("generate"),
+        small_int(1),
+        var_expr(1, "X"),
+        nil_expr(1),
+    ]);
+    let term = tuple(vec![
+        term_atom("lc"),
+        small_int(1),
+        var_expr(1, "X"),
+        list(vec![qual]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Lc {
+            elements,
+            qualifiers,
+            ..
+        } => {
+            assert_eq!(elements.len(), 1);
+            assert_eq!(qualifiers.len(), 1);
+            assert!(matches!(
+                &qualifiers[0],
+                Qualifier::Generate { strict: false, .. }
+            ));
+        }
+        other => panic!("expected Lc, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_lc_strict_generator() {
+    // {lc, 1, {var, 1, 'X'}, [{generate_strict, 1, {var, 1, 'X'}, {nil, 1}}]}
+    let qual = tuple(vec![
+        term_atom("generate_strict"),
+        small_int(1),
+        var_expr(1, "X"),
+        nil_expr(1),
+    ]);
+    let term = tuple(vec![
+        term_atom("lc"),
+        small_int(1),
+        var_expr(1, "X"),
+        list(vec![qual]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Lc { qualifiers, .. } => {
+            assert!(matches!(
+                &qualifiers[0],
+                Qualifier::Generate { strict: true, .. }
+            ));
+        }
+        other => panic!("expected Lc, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_lc_with_filter() {
+    // {lc, 1, {var, 1, 'X'}, [{generate, 1, {var, 1, 'X'}, {nil, 1}}, {atom, 1, true}]}
+    let qual = tuple(vec![
+        term_atom("generate"),
+        small_int(1),
+        var_expr(1, "X"),
+        nil_expr(1),
+    ]);
+    let filter = atom_expr(1, "true");
+    let term = tuple(vec![
+        term_atom("lc"),
+        small_int(1),
+        var_expr(1, "X"),
+        list(vec![qual, filter]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Lc { qualifiers, .. } => {
+            assert_eq!(qualifiers.len(), 2);
+            assert!(matches!(&qualifiers[1], Qualifier::Filter { .. }));
+        }
+        other => panic!("expected Lc, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_lc_multi_element_otp28() {
+    // {lc, 1, [{var, 1, 'X'}, {var, 1, 'Y'}], [{generate, 1, {var, 1, 'X'}, {nil, 1}}]}
+    let qual = tuple(vec![
+        term_atom("generate"),
+        small_int(1),
+        var_expr(1, "X"),
+        nil_expr(1),
+    ]);
+    let elem_list = list(vec![var_expr(1, "X"), var_expr(1, "Y")]);
+    let term = tuple(vec![
+        term_atom("lc"),
+        small_int(1),
+        elem_list,
+        list(vec![qual]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Lc { elements, .. } => {
+            assert_eq!(elements.len(), 2);
+        }
+        other => panic!("expected Lc (multi-element), got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_bc() {
+    // {bc, 1, {var, 1, 'X'}, [{b_generate, 1, {var, 1, 'X'}, {var, 1, 'Bin'}}]}
+    let qual = tuple(vec![
+        term_atom("b_generate"),
+        small_int(1),
+        var_expr(1, "X"),
+        var_expr(1, "Bin"),
+    ]);
+    let term = tuple(vec![
+        term_atom("bc"),
+        small_int(1),
+        var_expr(1, "X"),
+        list(vec![qual]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Bc {
+            element,
+            qualifiers,
+            ..
+        } => {
+            assert!(matches!(*element, Expr::Var { .. }));
+            assert_eq!(qualifiers.len(), 1);
+            assert!(matches!(
+                &qualifiers[0],
+                Qualifier::BinGenerate { strict: false, .. }
+            ));
+        }
+        other => panic!("expected Bc, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_bc_strict_generator() {
+    let qual = tuple(vec![
+        term_atom("b_generate_strict"),
+        small_int(1),
+        var_expr(1, "X"),
+        var_expr(1, "Bin"),
+    ]);
+    let term = tuple(vec![
+        term_atom("bc"),
+        small_int(1),
+        var_expr(1, "X"),
+        list(vec![qual]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Bc { qualifiers, .. } => {
+            assert!(matches!(
+                &qualifiers[0],
+                Qualifier::BinGenerate { strict: true, .. }
+            ));
+        }
+        other => panic!("expected Bc with strict generator, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_mc_single_entry() {
+    // {mc, 1, {map_field_assoc, 1, {var, 1, 'K'}, {var, 1, 'V'}}, [{generate, ...}]}
+    let entry = tuple(vec![
+        term_atom("map_field_assoc"),
+        small_int(1),
+        var_expr(1, "K"),
+        var_expr(1, "V"),
+    ]);
+    let qual = tuple(vec![
+        term_atom("generate"),
+        small_int(1),
+        var_expr(1, "K"),
+        nil_expr(1),
+    ]);
+    let term = tuple(vec![term_atom("mc"), small_int(1), entry, list(vec![qual])]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Mc {
+            entries,
+            qualifiers,
+            ..
+        } => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(qualifiers.len(), 1);
+        }
+        other => panic!("expected Mc, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_mc_map_generator() {
+    // {lc, 1, {var, 1, 'V'}, [{m_generate, 1, {map_field_exact, 1, {var, 1, 'K'}, {var, 1, 'V'}}, {var, 1, 'M'}}]}
+    let map_field = tuple(vec![
+        term_atom("map_field_exact"),
+        small_int(1),
+        var_expr(1, "K"),
+        var_expr(1, "V"),
+    ]);
+    let qual = tuple(vec![
+        term_atom("m_generate"),
+        small_int(1),
+        map_field,
+        var_expr(1, "M"),
+    ]);
+    let term = tuple(vec![
+        term_atom("lc"),
+        small_int(1),
+        var_expr(1, "V"),
+        list(vec![qual]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Lc { qualifiers, .. } => {
+            assert!(matches!(
+                &qualifiers[0],
+                Qualifier::MapGenerate { strict: false, .. }
+            ));
+        }
+        other => panic!("expected Lc with MapGenerate, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_lc_zip_qualifier() {
+    // {lc, 1, {var, 1, 'X'}, [{zip, 1, [{generate, ...}, {generate, ...}]}]}
+    let qual1 = tuple(vec![
+        term_atom("generate"),
+        small_int(1),
+        var_expr(1, "X"),
+        nil_expr(1),
+    ]);
+    let qual2 = tuple(vec![
+        term_atom("generate"),
+        small_int(1),
+        var_expr(1, "Y"),
+        nil_expr(1),
+    ]);
+    let zip = tuple(vec![
+        term_atom("zip"),
+        small_int(1),
+        list(vec![qual1, qual2]),
+    ]);
+    let term = tuple(vec![
+        term_atom("lc"),
+        small_int(1),
+        var_expr(1, "X"),
+        list(vec![zip]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Lc { qualifiers, .. } => {
+            assert!(matches!(&qualifiers[0], Qualifier::Zip { qualifiers: q, .. } if q.len() == 2));
+        }
+        other => panic!("expected Lc with Zip, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clause parser
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_clause_no_guard() {
+    // {clause, 1, [{var, 1, 'X'}], [], [{var, 1, 'X'}]}
+    let term = clause(1, vec![var_expr(1, "X")], vec![], vec![var_expr(1, "X")]);
+    let cl = parse_clause(term).unwrap();
+    assert_eq!(cl.patterns.len(), 1);
+    assert!(cl.guards.is_empty());
+    assert_eq!(cl.body.len(), 1);
+}
+
+#[test]
+fn parse_clause_with_guard() {
+    // {clause, 1, [{var, 1, 'X'}], [[{op, 1, '>', {var, 1, 'X'}, {integer, 1, 0}}]], [{var, 1, 'X'}]}
+    let guard_test = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom(">"),
+        var_expr(1, "X"),
+        integer_expr(1, 0),
+    ]);
+    let guards = list(vec![list(vec![guard_test])]);
+    let term = tuple(vec![
+        term_atom("clause"),
+        small_int(1),
+        list(vec![var_expr(1, "X")]),
+        guards,
+        list(vec![var_expr(1, "X")]),
+    ]);
+    let cl = parse_clause(term).unwrap();
+    assert_eq!(cl.guards.len(), 1);
+    assert_eq!(cl.guards[0].len(), 1);
+}
+
+#[test]
+fn parse_clause_if_shape_empty_patterns() {
+    // {clause, 1, [], [[{atom, 1, true}]], [{atom, 1, ok}]}
+    let guard = list(vec![list(vec![atom_expr(1, "true")])]);
+    let term = tuple(vec![
+        term_atom("clause"),
+        small_int(1),
+        nil(),
+        guard,
+        list(vec![atom_expr(1, "ok")]),
+    ]);
+    let cl = parse_clause(term).unwrap();
+    assert!(cl.patterns.is_empty());
+    assert_eq!(cl.guards.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Complex nesting: case over a cons list
+// ---------------------------------------------------------------------------
+
+#[test]
+fn complex_case_with_clause() {
+    // {'case', 1,
+    //   {var, 1, 'X'},
+    //   [{clause, 1, [{atom, 1, ok}], [], [{atom, 1, success}]}]}
+    let cl = clause(
+        1,
+        vec![atom_expr(1, "ok")],
+        vec![],
+        vec![atom_expr(1, "success")],
+    );
+    let term = tuple(vec![
+        term_atom("case"),
+        small_int(1),
+        var_expr(1, "X"),
+        list(vec![cl]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Case {
+            subject,
+            clauses,
+            anno,
+        } => {
+            assert_eq!(anno, Anno::new(1));
+            assert!(matches!(*subject, Expr::Var { ref name, .. } if name.as_str() == "X"));
+            assert_eq!(clauses.len(), 1);
+            assert_eq!(clauses[0].patterns.len(), 1);
+            assert!(matches!(
+                clauses[0].patterns[0],
+                Expr::Atom { ref value, .. } if value.as_str() == "ok"
+            ));
+            assert!(clauses[0].guards.is_empty());
+            assert_eq!(clauses[0].body.len(), 1);
+            assert!(matches!(
+                clauses[0].body[0],
+                Expr::Atom { ref value, .. } if value.as_str() == "success"
+            ));
+        }
+        other => panic!("expected Case, got {other:?}"),
+    }
+}
+
+// Deeply nested: call(remote(M, F), [lambda()])
+#[test]
+fn complex_nested_call() {
+    // {call, 1,
+    //   {remote, 1, {atom, 1, lists}, {atom, 1, map}},
+    //   [{'fun', 1, {clauses, [{clause, 1, [{var, 1, 'X'}], [], [{var, 1, 'X'}]}]}}]}
+    let inner_cl = clause(1, vec![var_expr(1, "X")], vec![], vec![var_expr(1, "X")]);
+    let lambda_body = tuple(vec![term_atom("clauses"), list(vec![inner_cl])]);
+    let lambda = tuple(vec![term_atom("fun"), small_int(1), lambda_body]);
+    let remote = tuple(vec![
+        term_atom("remote"),
+        small_int(1),
+        atom_expr(1, "lists"),
+        atom_expr(1, "map"),
+    ]);
+    let term = tuple(vec![
+        term_atom("call"),
+        small_int(1),
+        remote,
+        list(vec![lambda]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            assert!(matches!(*callee, Expr::Remote { .. }));
+            assert_eq!(args.len(), 1);
+            assert!(matches!(&args[0], Expr::LambdaFun { .. }));
+        }
+        other => panic!("expected Call, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn error_unknown_expression_tag() {
+    // {blorgh, 1, foo}  -- unknown tag
+    let term = tuple(vec![term_atom("blorgh"), small_int(1), term_atom("foo")]);
+    match parse_expr(term) {
+        Err(ParseError::UnknownExpressionTag { tag }) => {
+            assert_eq!(tag.as_str(), "blorgh");
+        }
+        other => panic!("expected UnknownExpressionTag, got {other:?}"),
+    }
+}
+
+#[test]
+fn error_op_wrong_arity() {
+    // {op, 1, '+'}  -- missing operands (only 3 elements instead of 4 or 5)
+    let term = tuple(vec![term_atom("op"), small_int(1), term_atom("+")]);
+    match parse_expr(term) {
+        Err(ParseError::WrongArity { form: "op", .. }) => {}
+        other => panic!("expected WrongArity for op, got {other:?}"),
+    }
+}
+
+#[test]
+fn error_unknown_binary_operator() {
+    // {op, 1, 'walrus', {atom, 1, a}, {atom, 1, b}}  -- bad operator atom
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("walrus"),
+        atom_expr(1, "a"),
+        atom_expr(1, "b"),
+    ]);
+    match parse_expr(term) {
+        Err(ParseError::UnknownExpressionTag { tag }) => {
+            assert_eq!(tag.as_str(), "walrus");
+        }
+        other => panic!("expected UnknownExpressionTag for bad binary op, got {other:?}"),
+    }
+}
+
+#[test]
+fn error_unknown_unary_operator() {
+    // {op, 1, 'lol', {atom, 1, a}}  -- bad unary operator
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("lol"),
+        atom_expr(1, "a"),
+    ]);
+    match parse_expr(term) {
+        Err(ParseError::UnknownExpressionTag { tag }) => {
+            assert_eq!(tag.as_str(), "lol");
+        }
+        other => panic!("expected UnknownExpressionTag for bad unary op, got {other:?}"),
+    }
+}
+
+#[test]
+fn error_not_a_tuple() {
+    // Passing a bare atom instead of a tagged tuple.
+    let term = term_atom("not_a_tuple_at_all");
+    match parse_expr(term) {
+        Err(ParseError::ExpectedTuple { .. }) => {}
+        other => panic!("expected ExpectedTuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn error_clause_wrong_arity() {
+    // A clause tuple with only 3 elements instead of 5.
+    let term = tuple(vec![term_atom("clause"), small_int(1), nil()]);
+    match parse_clause(term) {
+        Err(ParseError::WrongArity {
+            expected: 5,
+            got: 3,
+            form: "clause",
+        }) => {}
+        other => panic!("expected WrongArity for clause, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// All remaining binary operators (coverage)
+// ---------------------------------------------------------------------------
+
+macro_rules! binop_test {
+    ($name:ident, $atom:expr, $expected:pat) => {
+        #[test]
+        fn $name() {
+            let term = tuple(vec![
+                term_atom("op"),
+                small_int(1),
+                term_atom($atom),
+                atom_expr(1, "a"),
+                atom_expr(1, "b"),
+            ]);
+            let expr = parse_expr(term).unwrap();
+            assert!(matches!(expr, Expr::BinOp { op: $expected, .. }));
+        }
+    };
+}
+
+binop_test!(binop_sub, "-", BinOpKind::Sub);
+binop_test!(binop_mul, "*", BinOpKind::Mul);
+binop_test!(binop_div, "/", BinOpKind::Div);
+binop_test!(binop_intdiv, "div", BinOpKind::IntDiv);
+binop_test!(binop_rem, "rem", BinOpKind::Rem);
+binop_test!(binop_band, "band", BinOpKind::Band);
+binop_test!(binop_bor, "bor", BinOpKind::Bor);
+binop_test!(binop_bxor, "bxor", BinOpKind::Bxor);
+binop_test!(binop_bsl, "bsl", BinOpKind::Bsl);
+binop_test!(binop_bsr, "bsr", BinOpKind::Bsr);
+binop_test!(binop_and, "and", BinOpKind::And);
+binop_test!(binop_or, "or", BinOpKind::Or);
+binop_test!(binop_xor, "xor", BinOpKind::Xor);
+binop_test!(binop_orelse, "orelse", BinOpKind::OrElse);
+binop_test!(binop_list_subtract, "--", BinOpKind::ListSubtract);
+binop_test!(binop_ne, "/=", BinOpKind::Ne);
+binop_test!(binop_le, "=<", BinOpKind::Le);
+binop_test!(binop_lt, "<", BinOpKind::Lt);
+binop_test!(binop_ge, ">=", BinOpKind::Ge);
+binop_test!(binop_gt, ">", BinOpKind::Gt);
+binop_test!(binop_exact_ne, "=/=", BinOpKind::ExactNe);
+binop_test!(binop_eq, "==", BinOpKind::Eq);

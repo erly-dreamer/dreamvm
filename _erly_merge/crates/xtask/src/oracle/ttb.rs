@@ -1,4 +1,4 @@
-//! TTB fixtures + oracle (rizer-ttb differential oracle)
+//! TTB fixtures + oracle (erly-ttb differential oracle)
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,12 +9,12 @@ use serde::Serialize;
 use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtask_dir};
 
 // ===========================================================================
-// TTB fixtures + oracle (rizer-ttb differential oracle)
+// TTB fixtures + oracle (erly-ttb differential oracle)
 // ===========================================================================
 
-const TTB_FIXTURE_DIR_REL: &str = "crates/rizer-ttb/tests/fixtures";
+const TTB_FIXTURE_DIR_REL: &str = "crates/erly-ttb/tests/fixtures";
 const TTB_PROBE_REL: &str = "oracles/ttb/probe.erl";
-const TTB_ORACLE_REL: &str = "../rizer-ttb/tests/fixtures/ttb_oracle.toml";
+const TTB_ORACLE_REL: &str = "../erly-ttb/tests/fixtures/ttb_oracle.toml";
 
 const TTB_FIXTURE_NAMES: &[&str] = &["single-node-typical"];
 
@@ -139,7 +139,7 @@ pub fn gen_ttb_oracle() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
 
     let header = format!(
-        "# ttb_oracle.toml -- committed differential oracle for rizer-ttb\n\
+        "# ttb_oracle.toml -- committed differential oracle for erly-ttb\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-ttb-fixtures\n\
@@ -147,7 +147,7 @@ pub fn gen_ttb_oracle() -> Result<(), String> {
          #\n\
          # OTP release: {release}\n\
          # Probe:       crates/xtask/oracles/ttb/probe.erl\n\
-         # Fixtures:    crates/rizer-ttb/tests/fixtures/\n\
+         # Fixtures:    crates/erly-ttb/tests/fixtures/\n\
          #\n\
          # Schema:\n\
          #   kind = \"session\" -- one per fixture; fields:\n\
@@ -155,7 +155,7 @@ pub fn gen_ttb_oracle() -> Result<(), String> {
          #     events_hex (term_to_binary per event, hex, sorted).\n\
          #\n\
          # Note: events_hex carries the literal node atom\n\
-         # (`rizer_ttb_fixture@<host>`), so regenerating on a\n\
+         # (`erly_ttb_fixture@<host>`), so regenerating on a\n\
          # different host produces a diff. The committed bytes\n\
          # always validate; the oracle test asserts node count\n\
          # and event count and treats events_hex as forensic-\n\

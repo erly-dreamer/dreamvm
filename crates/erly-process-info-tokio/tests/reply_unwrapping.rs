@@ -1,0 +1,128 @@
+//! Reply-unwrapping tests for the async process-info client.
+//!
+//! Mirrors `erly-process-info-blocking/tests/reply_unwrapping.rs` with async
+//! shapes. Each test drives the encode -> AsyncClient -> decode path
+//! end-to-end using `MockAsyncAdapter`. Per-decoder edge cases live in
+//! `erly-process-info`'s `tests/decoding.rs`; what stays here:
+//!
+//! - Happy-path "reply through async drive loop" sanity tests.
+//! - The `processes/0` list path.
+//! - The live-only error variants: `NodeDown` (adapter send error in the
+//!   async tier), `BadRpc`.
+
+use erly_etf::Term;
+use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
+use erly_symbols::{Atom, Pid};
+
+use erly_process_info_tokio::{ProcessInfoTokioClient, ProcessInfoTokioClientError};
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("test atom fits OTP cap")
+}
+
+fn atom_term(s: &str) -> Term {
+    Term::Atom(atom(s))
+}
+
+fn proper_list(elems: Vec<Term>) -> Term {
+    if elems.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: elems,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+fn make_pid() -> Pid {
+    Pid::new(atom("peer@host"), 0, 0, 1)
+}
+
+fn build_live(replies: Vec<Term>) -> ProcessInfoTokioClient<MockAsyncAdapter> {
+    let (adapter, _sent) = MockAsyncAdapter::new(replies);
+    ProcessInfoTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+fn build_failing_live() -> ProcessInfoTokioClient<MockAsyncAdapter> {
+    let (adapter, _sent) = MockAsyncAdapter::failing();
+    ProcessInfoTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths: reply envelopes flow end-to-end
+// ---------------------------------------------------------------------------
+
+/// `info` with `undefined` returns `None` (process has exited).
+#[tokio::test]
+async fn info_undefined_returns_none() {
+    let live = build_live(vec![atom_term("undefined")]);
+    let pid = make_pid();
+    let result = live.info(&pid).await.expect("info");
+    assert!(result.is_none());
+}
+
+/// `list_processes` with a single pid returns a one-element vec.
+#[tokio::test]
+async fn list_processes_returns_pid_list() {
+    let pid = make_pid();
+    let reply = proper_list(vec![Term::Pid(pid.clone())]);
+    let live = build_live(vec![reply]);
+    let result = live.list_processes().await.expect("list_processes");
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0], pid);
+}
+
+/// `list_processes` with empty list returns empty vec.
+#[tokio::test]
+async fn list_processes_empty_returns_empty() {
+    let live = build_live(vec![Term::Nil]);
+    let result = live.list_processes().await.expect("list_processes");
+    assert!(result.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Live-only failure paths
+// ---------------------------------------------------------------------------
+
+/// Adapter send error surfaces as `NodeDown` in the async tier.
+///
+/// When `send` fails, the driver drains wakers with `Status::Unknown`, which
+/// the client receives as `NodeDown`. Unlike the blocking path (where the typed
+/// adapter error is returned directly), the async path funnels adapter send
+/// failures through the node-down waker drain.
+#[tokio::test]
+async fn adapter_send_error_surfaces_as_node_down() {
+    let live = build_failing_live();
+    let pid = make_pid();
+    let err = live.info(&pid).await.unwrap_err();
+    assert!(
+        matches!(err, ProcessInfoTokioClientError::NodeDown { .. }),
+        "expected NodeDown (async: adapter send error drains wakers), got {err:?}"
+    );
+}
+
+/// `BadRpc` surfaces when OTP wraps the reply in `{badrpc, Reason}`.
+#[tokio::test]
+async fn list_processes_badrpc_surfaces_bad_rpc() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let live = build_live(vec![reply]);
+    let err = live.list_processes().await.unwrap_err();
+    assert!(
+        matches!(err, ProcessInfoTokioClientError::BadRpc { .. }),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+/// `NodeDown` variant displays the call name.
+#[tokio::test]
+async fn node_down_error_displays_call_name() {
+    let err = ProcessInfoTokioClientError::NodeDown {
+        call: "erlang:processes",
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("erlang:processes"),
+        "NodeDown should display the call name: {msg}"
+    );
+}

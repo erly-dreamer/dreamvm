@@ -1,4 +1,4 @@
-//! Erl-AST oracle (rizer-erl-ast::parse_forms vs OTP compile + beam_lib)
+//! Erl-AST oracle (erly-erl-ast::parse_forms vs OTP compile + beam_lib)
 //!
 //! The probe compiles each curated Erlang source module via compile:file/2
 //! with debug_info, extracts the absform list from the Dbgi chunk, and emits:
@@ -17,7 +17,7 @@ use super::shared::{
 
 const ERL_AST_PROBE_REL: &str = "oracles/erl-ast/probe.erl";
 const ERL_AST_INPUTS_REL: &str = "oracles/erl-ast/inputs.toml";
-const ERL_AST_ORACLE_REL: &str = "../rizer-erl-ast/tests/fixtures/erl_ast_oracle.toml";
+const ERL_AST_ORACLE_REL: &str = "../erly-erl-ast/tests/fixtures/erl_ast_oracle.toml";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,7 +94,7 @@ pub fn gen_erl_ast_oracle() -> Result<(), String> {
     // Preserve input order so entries match the curated progression.
 
     let header = format!(
-        "# erl_ast_oracle.toml -- committed differential oracle for rizer-erl-ast\n\
+        "# erl_ast_oracle.toml -- committed differential oracle for erly-erl-ast\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-erl-ast-oracle\n\

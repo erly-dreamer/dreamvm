@@ -1,15 +1,15 @@
-//! Elixir-spec oracle generator (rizer-elixir-spec cross-language differential).
+//! Elixir-spec oracle generator (erly-elixir-spec cross-language differential).
 //!
 //! Compiles the two fixture sources:
 //!   - `elixir_spec_sample.ex`  (Elixir, via the mise-pinned `elixirc`)
-//!   - `rizer_elixir_spec_sample.erl` (Erlang, via the mise-pinned `erlc`)
+//!   - `erly_elixir_spec_sample.erl` (Erlang, via the mise-pinned `erlc`)
 //!
 //! and writes the resulting `.beam` files into
-//! `crates/rizer-elixir-spec/tests/fixtures/`.
+//! `crates/erly-elixir-spec/tests/fixtures/`.
 //!
 //! The Rust oracle test (`tests/cross_language_oracle.rs`) then:
-//!   1. Loads the Elixir .beam, runs `rizer-elixir-spec::parse` -> `SpecDb`.
-//!   2. Loads the Erlang .beam, runs `rizer-spec::from_forms` -> `SpecDb`.
+//!   1. Loads the Elixir .beam, runs `erly-elixir-spec::parse` -> `SpecDb`.
+//!   2. Loads the Erlang .beam, runs `erly-spec::from_forms` -> `SpecDb`.
 //!   3. For each declaration present in both (types, specs, callbacks),
 //!      asserts the `TypeExpr` body / `FunctionType` clauses are structurally
 //!      equivalent after anno erasure and variable-name normalisation.
@@ -21,9 +21,9 @@ use std::process::Command;
 
 use super::shared::{otp_release, run_command, xtask_dir};
 
-const EX_SOURCE_REL: &str = "crates/rizer-elixir-spec/tests/fixtures/elixir_spec_sample.ex";
-const ERL_SOURCE_REL: &str = "crates/rizer-elixir-spec/tests/fixtures/rizer_elixir_spec_sample.erl";
-const FIXTURES_REL: &str = "crates/rizer-elixir-spec/tests/fixtures";
+const EX_SOURCE_REL: &str = "crates/erly-elixir-spec/tests/fixtures/elixir_spec_sample.ex";
+const ERL_SOURCE_REL: &str = "crates/erly-elixir-spec/tests/fixtures/erly_elixir_spec_sample.erl";
+const FIXTURES_REL: &str = "crates/erly-elixir-spec/tests/fixtures";
 
 /// Expected Elixir version prefix (must match `mise.toml` pin).
 const ELIXIR_EXPECTED_PREFIX: &str = "Elixir 1.19.4";
@@ -97,7 +97,7 @@ fn compile_erl(workspace_root: &Path, source_rel: &str, out_dir: &Path) -> Resul
 }
 
 /// Compile the Elixir and Erlang fixture sources and write the resulting
-/// `.beam` files into `crates/rizer-elixir-spec/tests/fixtures/`.
+/// `.beam` files into `crates/erly-elixir-spec/tests/fixtures/`.
 ///
 /// This is the `gen-elixir-spec-oracle` xtask command. Requires the
 /// mise-pinned Elixir and OTP toolchains.
@@ -112,7 +112,7 @@ pub fn gen_elixir_spec_oracle() -> Result<(), String> {
     // Compile the Elixir fixture.
     compile_ex(&workspace_root, EX_SOURCE_REL, &fixtures)?;
     eprintln!(
-        "compiled {} -> {}/Elixir.RizerElixirSpecSample.beam ({elixir_ver})",
+        "compiled {} -> {}/Elixir.ErlyElixirSpecSample.beam ({elixir_ver})",
         EX_SOURCE_REL,
         fixtures.display()
     );
@@ -120,7 +120,7 @@ pub fn gen_elixir_spec_oracle() -> Result<(), String> {
     // Compile the Erlang fixture.
     compile_erl(&workspace_root, ERL_SOURCE_REL, &fixtures)?;
     eprintln!(
-        "compiled {} -> {}/rizer_elixir_spec_sample.beam (OTP {otp_ver})",
+        "compiled {} -> {}/erly_elixir_spec_sample.beam (OTP {otp_ver})",
         ERL_SOURCE_REL,
         fixtures.display()
     );

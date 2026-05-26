@@ -1,4 +1,4 @@
-//! Trace-events fixtures + oracle (rizer-trace-events binary trace files)
+//! Trace-events fixtures + oracle (erly-trace-events binary trace files)
 //!
 //! Generates the four committed binary trace files by spinning up an ephemeral
 //! OTP node with `-noshell -no_epmd`, running a known trace scenario via
@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtask_dir};
 
-const TRACE_EVENTS_FIXTURE_DIR_REL: &str = "crates/rizer-trace-events/tests/fixtures";
+const TRACE_EVENTS_FIXTURE_DIR_REL: &str = "crates/erly-trace-events/tests/fixtures";
 
 /// Erlang escript source that generates a single trace fixture.
 /// The first argument selects which scenario to run; the second is the output
@@ -97,9 +97,9 @@ pub fn gen_trace_events_fixtures() -> Result<(), String> {
 
 const TRACE_EVENTS_PROBE_REL: &str = "oracles/trace-events/probe.erl";
 const TRACE_EVENTS_ORACLE_REL: &str =
-    "../rizer-trace-events/tests/fixtures/trace_events_oracle.toml";
+    "../erly-trace-events/tests/fixtures/trace_events_oracle.toml";
 // Note: TRACE_EVENTS_ORACLE_REL is joined to xtask_dir (crates/xtask/), so the
-// resolved path is crates/rizer-trace-events/tests/fixtures/trace_events_oracle.toml.
+// resolved path is crates/erly-trace-events/tests/fixtures/trace_events_oracle.toml.
 const TRACE_EVENTS_FIXTURE_NAMES: &[&str] = &[
     "basic-procs.trc",
     "call-return.trc",
@@ -180,14 +180,14 @@ pub fn gen_trace_events_oracle() -> Result<(), String> {
         .collect::<Result<_, String>>()?;
 
     let header = format!(
-        "# trace_events_oracle.toml -- committed differential oracle for rizer-trace-events\n\
+        "# trace_events_oracle.toml -- committed differential oracle for erly-trace-events\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-trace-events-oracle\n\
          #\n\
          # OTP release: {release}\n\
          # Probe:       crates/xtask/oracles/trace-events/probe.erl\n\
-         # Fixtures:    crates/rizer-trace-events/tests/fixtures/\n\
+         # Fixtures:    crates/erly-trace-events/tests/fixtures/\n\
          #\n\
          # Schema:\n\
          #   [[entry]]\n\

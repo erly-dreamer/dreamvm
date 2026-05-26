@@ -1,5 +1,5 @@
 #!/usr/bin/env escript
-%%! -noshell -sname rizer_trace_gen
+%%! -noshell -sname erly_trace_gen
 main([Scenario, OutFile]) ->
     dbg:start(),
     Port = dbg:trace_port(file, OutFile),

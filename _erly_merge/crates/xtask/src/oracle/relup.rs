@@ -1,11 +1,11 @@
-//! Relup fixtures (rizer-relup ETF fixture corpus)
+//! Relup fixtures (erly-relup ETF fixture corpus)
 //!
 //! The probe calls file:consult/1 on each .relup source file and emits the
 //! resulting term as ETF hex. The Rust realfixture test decodes each ETF
 //! blob and calls from_term, asserting success and ASCII print output.
 //!
 //! Inputs index a workspace-relative path to each .relup source file.
-//! Output goes to crates/rizer-relup/tests/fixtures/ as a TOML oracle file.
+//! Output goes to crates/erly-relup/tests/fixtures/ as a TOML oracle file.
 
 use std::process::Command;
 
@@ -17,7 +17,7 @@ use super::shared::{
 
 const RELUP_PROBE_REL: &str = "oracles/relup/probe.erl";
 const RELUP_INPUTS_REL: &str = "oracles/relup/inputs.toml";
-const RELUP_ORACLE_REL: &str = "../rizer-relup/tests/fixtures/relup_fixtures.toml";
+const RELUP_ORACLE_REL: &str = "../erly-relup/tests/fixtures/relup_fixtures.toml";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,7 +55,7 @@ fn parse_relup_line(input: &RelupInput, line: &str) -> Result<RelupEntry, String
     })
 }
 
-/// Regenerate the rizer-relup fixture ETF corpus by driving
+/// Regenerate the erly-relup fixture ETF corpus by driving
 /// `oracles/relup/probe.erl` over the curated `.relup` source files in
 /// `oracles/relup/inputs.toml`.
 ///
@@ -101,7 +101,7 @@ pub fn gen_relup_fixtures() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
 
     let header = format!(
-        "# relup_fixtures.toml -- ETF fixture corpus for rizer-relup\n\
+        "# relup_fixtures.toml -- ETF fixture corpus for erly-relup\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-relup-fixtures\n\

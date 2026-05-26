@@ -44,8 +44,8 @@ wins.
 
 2. **Identity-type fork.** Does the proposal define a parallel
    atom / module / pid / ref / term type because the existing
-   `rizer-symbols` shape does not fit? Decline as proposed; the
-   resolution is to update `rizer-symbols`, not to fork. ADR
+   `erly-symbols` shape does not fit? Decline as proposed; the
+   resolution is to update `erly-symbols`, not to fork. ADR
    0004.
 
 3. **Sans-io violation.** Does the proposal add a runtime
@@ -114,7 +114,7 @@ wins.
    real engineering reason.
 
    This rule is the load-bearing addition that distinguishes
-   rizer from a roadmap-driven half-product. "No internal rizer
+   erly from a roadmap-driven half-product. "No internal erly
    crate consumes this yet" is **not** a sufficient reason to
    leave an in-domain feature out of a release. Every release
    is complete and fit for production within its declared
@@ -123,7 +123,7 @@ wins.
 10. **Toolbox-completeness: out-of-domain ask.** Does the
     proposal ask for a feature that is genuinely out of the
     crate's domain (a higher-tier concern, a different protocol
-    family, a non-rizer responsibility)? Decline; reference
+    family, a non-erly responsibility)? Decline; reference
     `scope-and-completeness.md` and point at where the concern
     actually belongs (an existing crate, a future crate, an
     adapter, a separate project per `posture.md`).
@@ -163,7 +163,7 @@ wins.
     framed; if the deeper concern is a missing 1.0 plan, that
     is a separate stewardship question.
 
-16. **Speculative deployment shape.** Multi-tenant rizer-based
+16. **Speculative deployment shape.** Multi-tenant erly-based
     services, browser-grade isolation, CI sandboxes consuming
     adversarial BEAMs. Defer to `roadmap/shared-service-mode.md`
     if it fits there; otherwise decline as a non-goal.
@@ -188,8 +188,8 @@ wins.
 
 20. **Local protocol participation.** "Where should this 'host
     the protocol locally' concern live?" -> see ADR 0031.
-    `rizer-X-host-{blocking,tokio}` crate at layer 8, NOT in
-    `rizer-node-{blocking,tokio}`.
+    `erly-X-host-{blocking,tokio}` crate at layer 8, NOT in
+    `erly-node-{blocking,tokio}`.
 
 21. **Crate naming.** "How should this new crate be named?" ->
     see ADR 0032. Adapter-suffix everywhere; `-blocking`,
@@ -223,9 +223,9 @@ something.
 
 ## Specific callouts versus general guidance
 
-Specific concrete questions ("why is `rizer-etf`'s decoder
+Specific concrete questions ("why is `erly-etf`'s decoder
 written as a slice walker rather than streaming," "why does
-`rizer-symbols` not expose interner statistics") have answers
+`erly-symbols` not expose interner statistics") have answers
 in `docs/by-design.md`, not in the stewardship docs. by-design
 is the digest of specific decisions that recur; stewardship is
 the generalized guidance.

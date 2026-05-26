@@ -1,13 +1,13 @@
 # Performance bar
 
-Rizer's crates are meant to be reachable for production-like
+Erly's crates are meant to be reachable for production-like
 workloads without surprise. Each crate declares a budget against
 a workload that matters; benchmarks measure against the budget;
 the budget is enforced or honestly named "don't be embarrassing"
 for cold-path crates.
 
 This is not a goal-post-shifted optimization target. It is the
-bar that lets a tool builder or service developer hook a rizer
+bar that lets a tool builder or service developer hook a erly
 crate into a real workload without a profile of their own to
 discover surprises. Long-running cluster-peer services may
 declare stricter per-deployment budgets at their application
@@ -40,8 +40,8 @@ if we are dodging the question.
 
 ### Idle CPU draw at the pool tier
 
-Pool crates (`rizer-dist-pool-blocking`,
-`rizer-dist-pool-tokio`) must respect an idle CPU budget of
+Pool crates (`erly-dist-pool-blocking`,
+`erly-dist-pool-tokio`) must respect an idle CPU budget of
 ~zero on a Raspberry Pi-class deployment. The blocking pool
 achieves this via worker threads parked in `select(2)` at
 kernel level; the tokio pool via parked tasks. Neither pool
@@ -111,8 +111,8 @@ the first.
 
 The split is per-crate, declared in the scope doc. Examples:
 
-- **Hot.** `rizer-etf` decode of a single term, `rizer-erldist`
-  state machine event handling, `rizer-rpc` encode of a `call`,
+- **Hot.** `erly-etf` decode of a single term, `erly-erldist`
+  state machine event handling, `erly-rpc` encode of a `call`,
   any per-message work in a streaming decoder. These get
   measured; regressions block merges.
 - **Cold.** Connection setup, scope-doc-time configuration,

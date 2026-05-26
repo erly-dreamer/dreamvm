@@ -1,0 +1,345 @@
+# erly-beam-disasm
+
+- **Tier:** 3
+- **Phase:** 9
+- **Status:** ready (v0.1)
+- **Depends on:** `erly-beam-format` (tier 2), `erly-etf` (tier 2),
+  `erly-symbols` (tier 1).
+
+## What this crate is
+
+A disassembler for the BEAM generic-instruction stream. It reads the
+`Code` chunk that `erly-beam-format` already exposes as raw bytes and
+turns it into typed, resolved instructions: `move {atom, undef} {x,0}`
+rather than a wall of tagged bytes. It is the missing decoder for the
+one chunk `erly-beam-format` deliberately leaves opaque -- every other
+structural chunk (`AtU8`, `ExpT`, `ImpT`, `LocT`, `LitT`, `Line`,
+`Dbgi`) already has a decoder; `Code` is raw because disassembly is its
+own concern with its own opcode table and its own oracle.
+
+The reference is OTP `beam_disasm` (`lib/compiler/src/beam_disasm.erl`).
+The opcode table is OTP `genop.tab` (`lib/compiler/src/genop.tab`). We
+follow them; we do not guess bit layouts.
+
+Consumer profile: anyone building a static analyser, a bytecode-level
+linter, a coverage/instrumentation tool that reasons about emitted
+code, a "what BIFs does this module actually call" auditor, or a
+teaching/forensic tool that wants to show what the compiler produced.
+This is foundational toolbox surface -- nothing else in the workspace
+decodes the instruction stream, and a third-party tool builder in the
+BEAM-analysis domain expects to be able to.
+
+## Scope
+
+The crate decodes the `Code` chunk of a single module into a
+`Disassembly`: per-function instruction lists, each instruction a typed
+opcode plus a faithful, resolved operand list. Operands are resolved
+against the tables `erly-beam-format` exposes (atoms, imports,
+literals, lines) plus the `StrT` and `FunT` chunks this crate decodes
+itself.
+
+### Public API
+
+```rust
+/// Disassemble the `Code` chunk of an already-parsed module.
+///
+/// Resolves operands against the module's atom / import / literal /
+/// string / lambda / line tables. The whole module is required (not
+/// just the `Code` bytes) because resolution is not optional for a
+/// disassembler -- a bare operand index is not a disassembly.
+pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError>;
+
+pub struct Disassembly {
+    pub module: Atom,
+    /// Always 0 (`BEAM_FORMAT_NUMBER`); validated on decode.
+    pub instruction_set: u32,
+    pub opcode_max: u32,
+    pub functions: Vec<Function>,
+}
+
+pub struct Function {
+    pub name: Atom,
+    pub arity: u32,
+    /// Entry label (the label following `func_info`).
+    pub entry: u32,
+    pub instructions: Vec<Instruction>,
+}
+
+pub struct Instruction {
+    pub op: Opcode,
+    /// Operands in wire order. Semantic roles (which operand is the
+    /// fail label, which is the destination) follow from the opcode;
+    /// this crate does not regroup them the way `beam_disasm` does --
+    /// see "Design choices".
+    pub args: Vec<Operand>,
+    /// Resolved source location, present only on `line` instructions
+    /// whose index resolves against a `Line` chunk. The raw `u` index
+    /// stays in `args`, so the faithful operand list is lossless; this
+    /// surfaces the resolved `(file, line)` the way `beam_disasm`'s
+    /// `{location, F, L}` does.
+    pub location: Option<SourceLocation>,
+}
+
+pub struct SourceLocation {
+    /// Source file. For a line in the module's own source this is the
+    /// `CInf` `source` path (erly-beam-format's `LineFile::Source`,
+    /// which the `Line` chunk cannot name on its own); for a line in an
+    /// `-include`d / `-file` file it is the named entry from the `Line`
+    /// chunk's file list.
+    pub file: String,
+    /// 1-based line number.
+    pub line: u32,
+}
+
+/// Typed opcode name + arity, from `genop.tab`.
+pub struct Opcode {
+    pub num: u8,
+    pub name: &'static str,
+    pub arity: u8,
+    /// True for opcodes carrying a `-` prefix in `genop.tab`: still
+    /// decodable (they appear in pre-OTP-24 `.beam`), no longer emitted.
+    pub deprecated: bool,
+}
+
+pub enum Operand {
+    /// `u` tag: untagged unsigned (counts, arities, flags, raw indices
+    /// the opcode interprets). Resolved positions are upgraded to the
+    /// variants below; everything else stays `U`.
+    U(u64),
+    /// `i` tag: inline signed integer literal. Large integers are
+    /// routed through `LitT` by the compiler, so inline `i` is small
+    /// in practice; a value exceeding `i64` is a typed error, not a
+    /// silent truncation.
+    Integer(i64),
+    /// `a` tag: atom-table reference. `None` is the nil atom (index 0).
+    Atom(Option<Atom>),
+    XReg(u32),
+    YReg(u32),
+    /// `f` tag: code label. 0 is the "no fail label" sentinel.
+    Label(u32),
+    /// `h` tag: character (Unicode codepoint).
+    Char(u32),
+    /// `z=0`: IEEE-754 float (legacy; modern code uses `LitT`).
+    Float(f64),
+    /// `z=1`: operand list (select_val pairs, map K/V lists,
+    /// init_yregs, bs_create_bin op-lists, bs_match command-lists).
+    List(Vec<Operand>),
+    /// `z=2`: floating-point register.
+    FloatReg(u32),
+    /// `z=3`: stack/heap allocation list.
+    AllocList(Vec<Alloc>),
+    /// `z=4`: literal-table reference, resolved to its term.
+    Literal(Term),
+    /// `z=5`: type-annotated register. The annotation index into the
+    /// `Type` chunk is carried raw; see the Type-chunk deferral.
+    TypedReg { reg: Box<Operand>, type_index: u32 },
+    /// Resolve-pass upgrade of a `u` operand in an external-call /
+    /// bif position, via `ImpT`.
+    ExtFunc { module: Atom, function: Atom, arity: u32 },
+    /// Resolve-pass upgrade of a `u` offset+length pair in a
+    /// `bs_put_string` / `bs_match_string` position, via `StrT`.
+    String(Vec<u8>),
+    /// Resolve-pass upgrade of a `u` lambda index in a
+    /// `make_fun2/3` / `call_fun2` position, via `FunT`.
+    Lambda(Lambda),
+}
+
+pub struct Alloc { pub kind: AllocKind, pub value: u64 }   // Words|Floats|Funs
+pub struct Lambda {
+    pub module: Atom, pub function: Atom, pub arity: u32,
+    pub label: u32, pub index: u32, pub num_free: u32, pub old_uniq: u32,
+}
+```
+
+`probe()` is not provided: this crate does not detect a file format; it
+operates on an already-parsed `ParsedBeam`. (ADR 0018 is about
+file-reading crates choosing their format; not applicable.)
+
+### Format details (precise)
+
+**Code sub-header (20 bytes).** `<<SubSize:32, InstructionSet:32,
+OpcodeMax:32, NumLabels:32, NumFunctions:32>>`. `SubSize` is 16 (the
+count of the four words after it). `InstructionSet` is always 0
+(`BEAM_FORMAT_NUMBER`, `genop.tab`); a non-zero value is a typed error.
+The opcode stream starts at byte 20. (`beam_disasm.erl` skips these
+five words; `beam_file.c` confirms `code.data = head + head_size`.)
+
+**Operand encoding (compact term).** First byte's low 3 bits are the
+tag (`u/i/a/x/y/f/h/z` = 0..7). Value size:
+- bit 3 clear: 4-bit value in bits 4-7 (one byte).
+- bit 3 set, bit 4 clear: 11-bit value = `((b & 0xE0) << 3) | next`
+  (two bytes).
+- bits 3 and 4 set: `n = b >> 5`; if `n < 7`, `n + 2` value bytes
+  follow; if `n == 7`, a nested `u` operand gives `len + 9` value
+  bytes. Value bytes are big-endian; for the `i` tag a set high bit
+  means two's-complement negative.
+
+**Extended tag (`z`).** Sub-type from bits 4-7 of the first byte:
+`0` float (8 bytes BE), `1` list, `2` fp-register, `3` alloc-list,
+`4` literal index, `5` type-annotated register. (`beam_disasm.erl`
+`decode_arg` / `decode_z_tagged` / `decode_alloc_list` / `decode_tr`.)
+
+**Opcode table.** `genop.tab` maps opcode number -> `name/arity`; a
+leading `-` marks a deprecated opcode that still appears in older
+`.beam` files and must remain decodable. The table is embedded as
+static data covering the full supported range (see Out of scope for
+the OTP-29 tail).
+
+**Function chunking.** The flat stream is split on the
+`label`/`func_info`/`int_code_end` structure into per-function lists
+(`get_function_chunks` in the reference).
+
+**Resolve pass.** Atom, literal, float, fp-reg, alloc-list, and list
+operands resolve uniformly (no opcode knowledge). Three resolutions
+need a bounded per-opcode table: import index -> `ExtFunc` (the
+`call_ext*` / `bif*` / `gc_bif*` family), string offset+len ->
+`String` (`bs_put_string`, `bs_match_string`, and the `{atom,string}`
+segments inside a `bs_create_bin` op-list), lambda index ->
+`Lambda` (`make_fun2`, `make_fun3`, `call_fun2`). `FunT` is decoded by
+this crate: `<<Count:32, [<<NameIdx:32, Arity:32, Label:32, Index:32,
+NumFree:32, OldUniq:32>>]>>` (`beam_dict.erl`).
+
+## Out of scope
+
+### Out of domain
+
+- **Re-assembly (encode direction).** This crate decodes. Emitting a
+  `Code` chunk is the assembler's job; there is no erly assembler and
+  no consumer profile for one. Round-trip property tests are therefore
+  N/A; correctness rests on the differential oracle (the decode is the
+  whole product, and `beam_disasm` is the reference for it).
+- **Control-flow / data-flow analysis over the instructions.** That is
+  callgraph / dataflow analysis crates' domain (in rizer-tools or
+  future substrate crates). This crate produces the typed instruction
+  stream they would consume; it does not interpret it.
+- **Semantic operand regrouping.** `beam_disasm` reshapes instructions
+  into per-opcode tuples (pulling out fail labels, live counts). We
+  keep operands in faithful wire order; consumers that want the
+  semantic shape layer it on top using opcode knowledge. (Design
+  choice, below.)
+
+### Deferred (with engineering reason)
+
+- **`Type` chunk resolution for `z=5` operands.** Type-annotated
+  registers carry an index into the `Type` chunk; the chunk's format is
+  internal, versioned (v3 on OTP 28, v4 on OTP 29), and decoding it
+  pulls in `beam_types` lattice semantics that are a crate's worth of
+  work on their own. v0.1 carries the index raw in `TypedReg`. Trigger:
+  a consumer needs the resolved type. (`erly-types` has since landed, so
+  the lattice it could decode into now exists; the `beam_types` chunk
+  decode itself remains the crate's-worth-of-work blocker, awaiting
+  consumer demand.) This is in-domain-deferred, not
+  out-of-domain: the operand is decoded and located; only the index ->
+  type lattice step is held back.
+- **OTP-29 opcode tail (185-191) and the v4 `Type` chunk.** The
+  embedded opcode table and oracle fixtures are generated against the
+  `mise.toml`-pinned toolchain (OTP 28, opcodes 1-184). The OTP-29 tail
+  lands with the project-wide OTP-29 adoption pass (a named parked
+  thread): no fixture corpus exists to test 185-191 until the pin
+  moves. The decoder handles unknown opcode numbers as a typed error,
+  not a panic, so an OTP-29 `.beam` fails clean until then.
+
+## Definition of done for v0.1
+
+- `disassemble(&ParsedBeam)` decodes every active opcode in the
+  supported range, all six extended tags, and all size encodings.
+- Operands resolved: atoms, literals, imports (`ExtFunc`), strings,
+  lambdas (`Lambda`), lines attached where the `Line` chunk is present.
+- Deprecated opcodes decode (generic path) without panicking.
+- Differential oracle (ADR 0008) green against `beam_disasm:file/1`
+  over a real multi-construct fixture corpus (see Test strategy).
+- Corrupt / truncated `Code` bytes produce typed `DisasmError`, never a
+  panic (trust model below).
+- Scope doc matches the shipped public API; layer registered in
+  `crates/xtask/src/main.rs`; `just preflight` green.
+
+## Trust model
+
+Format-crate tier. Inputs are user-supplied bytes from the user's own
+toolchain. Caps and bounds fail clean on corrupt/truncated input: a
+short read mid-operand, an opcode number above the table, an arity that
+overruns the stream, a string offset past `StrT`, a literal index past
+`LitT` -- each is a typed `DisasmError` variant carrying enough context
+to locate the fault, never a panic and never a fabricated value. Not
+tuned to defeat an adversary crafting malicious bytecode (out of scope
+per the project trust model); tuned to fail honestly on the corrupt
+output of a real compiler or a truncated file.
+
+## Performance budget
+
+Workload: disassemble one module's `Code` chunk. Cold path (a tool
+runs over a release's worth of `.beam` files once). Budget:
+"don't be embarrassing" -- linear single pass over the byte stream,
+operands resolved by direct table indexing, no quadratic rescans. No
+benchmark gate at v0.1; the named trigger for one is a consumer that
+disassembles a whole release tree in a latency-sensitive loop.
+
+## Test strategy
+
+- **Differential oracle (ADR 0008, the spine).** `cargo xtask
+  gen-beam-disasm-oracle` compiles a fixture corpus against the pinned
+  toolchain and captures `term_to_binary(beam_disasm:file(Bytes))` per
+  module. The Rust test decodes the oracle ETF and compares structurally
+  against our `Disassembly` through an adapter that maps `beam_disasm`'s
+  tuple shapes onto ours (the adapter is the explicit, reviewed bridge
+  between the two operand models). The corpus must exercise: external
+  calls (`ExtFunc`), `select_val` lists, maps, binary construction
+  (`bs_create_bin`) and matching (`bs_match`), `make_fun`,
+  `init_yregs`, gc_bif, float ops, strings, and a module with a `Line`
+  chunk. A decode-only oracle is correct here -- there is no encode
+  direction (see Out of domain).
+- **Unit tests** for the operand decoder's size-encoding boundaries
+  (4-bit / 11-bit / multi-byte / `n==7` nested-length) and each
+  extended tag, on constructed bytes the corpus does not pin precisely.
+- **Corrupt-input tests:** truncated operand, opcode past table, arity
+  overrun, out-of-range string/literal/lambda index, non-label/line
+  instruction before the first `func_info` -> each its typed error.
+- **Fuzz target.** Deferred (engineering reason: fuzz harness and
+  corpus infrastructure are not yet in the workspace -- the same honest
+  deferral as `erly-beam-format` and `erly-etf`; per
+  `test-discipline.md` "no fuzz infra in the workspace yet" is
+  acceptable). In the interim the operand decoder's reject cases are
+  covered by named corrupt-input unit tests and the decode is pinned by
+  the differential oracle. Lands with the workspace fuzz infra.
+
+## Runtime stance
+
+Sans-io, no async, no salsa (ADR 0002 / 0003). Pure function over
+already-parsed bytes. No logging (foundation tier returns data).
+
+## Open questions
+
+- **Semantic instruction view.** Whether a later layer (or this crate
+  behind a feature) should offer the `beam_disasm`-style regrouped
+  shape (named fail label, destination register) on top of the faithful
+  operand list. Deferred until a consumer wants it; the faithful list
+  is the lossless primitive and the regrouped view is derivable from
+  it. Not a v0.1 gap -- speculative ergonomics per the
+  scope-and-completeness bar.
+- **`Type`-chunk decode crate.** If `z=5` resolution, the `Dbgi` type
+  info, and `erly-types` all want the `beam_types` lattice decode, it
+  may earn its own focused crate rather than living here. Revisit when
+  the second consumer appears.
+
+## Notes on design choices
+
+**Faithful operands over `beam_disasm`'s regrouping.** `beam_disasm`
+emits a different tuple shape per instruction family (`{test, Name,
+Fail, Args}`, `{gc_bif, Name, Fail, Live, Args, Dst}`, ...). That zoo
+exists because Erlang has no enums; in Rust it would be 50+ struct
+variants encoding opcode knowledge that belongs in the consumer, not
+the decoder. We keep `Instruction { op, args }` with operands in wire
+order and a rich `Operand` enum. Nothing is lost -- the non-uniformity
+of those instructions lives in the *operand* encoding (extended-tag
+lists, alloc-lists), which the `Operand` enum represents directly. A
+consumer that wants "the fail label of this test" reads it from the
+known operand position for that opcode. The oracle test owns the
+explicit mapping between the two models, which is where the
+correspondence should be pinned.
+
+**Whole-module input.** `disassemble` takes `&ParsedBeam`, not raw
+`Code` bytes, because a disassembly with unresolved atom/import/literal
+indices is not a disassembly -- resolution is the product, and it needs
+the sibling chunks. This keeps the crate at layer 3 (over
+`erly-beam-format`) and matches `beam_disasm:file/1`'s whole-file
+shape.

@@ -1,4 +1,4 @@
-//! BeamFormat oracle (rizer-beam-format structural decoders vs beam_lib)
+//! BeamFormat oracle (erly-beam-format structural decoders vs beam_lib)
 
 use std::process::Command;
 
@@ -10,7 +10,7 @@ use super::shared::{
 
 const BEAM_FORMAT_PROBE_REL: &str = "oracles/beam-format/probe.erl";
 const BEAM_FORMAT_INPUTS_REL: &str = "oracles/beam-format/inputs.toml";
-const BEAM_FORMAT_ORACLE_REL: &str = "../rizer-beam-format/tests/fixtures/beam_oracle.toml";
+const BEAM_FORMAT_ORACLE_REL: &str = "../erly-beam-format/tests/fixtures/beam_oracle.toml";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,7 +71,7 @@ pub fn gen_beam_format_oracle() -> Result<(), String> {
         .collect();
 
     let header = format!(
-        "# beam_oracle.toml -- committed differential oracle for rizer-beam-format\n\
+        "# beam_oracle.toml -- committed differential oracle for erly-beam-format\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-beam-format-oracle\n\

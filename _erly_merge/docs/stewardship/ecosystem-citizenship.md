@@ -1,6 +1,6 @@
 # Ecosystem citizenship
 
-Rizer ships into the BEAM ecosystem and depends on it for its
+Erly ships into the BEAM ecosystem and depends on it for its
 correctness ground truth. Being a good citizen is part of what
 production-grade means; the toolbox claim above other axes
 rests on the ecosystem trusting our outputs and our reads.
@@ -66,9 +66,9 @@ When our outputs are consumable by other tools, we follow the
 canonical format rather than inventing parallel ones. Examples:
 
 - ETF outputs we produce are decodable by stock OTP. We do not
-  invent a "rizer-ETF" variant.
+  invent a "erly-ETF" variant.
 - BEAM bytes we emit are loadable by stock BEAM. We do not
-  invent a "rizer-BEAM" variant.
+  invent a "erly-BEAM" variant.
 - Diagnostic shapes we ship match LSP types when feeding into
   an LSP server, match SARIF or JUnit when feeding CI.
 
@@ -94,7 +94,7 @@ Examples in active use:
 - ELP for Erlang LSP. We may produce LSP servers for our own
   analysers; we are not an LSP framework.
 
-When a user asks "does rizer do X" and X is genuinely served
+When a user asks "does erly do X" and X is genuinely served
 better elsewhere, the right answer is the pointer, not a
 half-feature in our crate.
 
@@ -139,9 +139,9 @@ salsa wiring) were forged there. Code may flow in either
 direction. The discipline:
 
 - Borrowing from diarizer is fine as a starting point.
-- Assuming diarizer and rizer stay in sync is not. They
-  will diverge; rizer's posture stands on its own.
-- Memories or scope-doc claims of the form "rizer matches
+- Assuming diarizer and erly stay in sync is not. They
+  will diverge; erly's posture stands on its own.
+- Memories or scope-doc claims of the form "erly matches
   diarizer's choice for X" are framed as parallel evolution,
   not authority. Diarizer is not a specification we conform
   to.
@@ -154,12 +154,12 @@ durable note here.
 - Findings that surface OTP-side ambiguities or doc gaps:
   capture in a scope-doc *Open questions* entry, file the OTP
   issue, link both ways. Not standalone work.
-- Proposals to invent a "rizer-flavoured" variant of a
+- Proposals to invent a "erly-flavoured" variant of a
   canonical format: declined; the reasoning is here.
 - Proposals to silently bump a supported OTP range: declined;
   the bump is a deliberate scope-doc edit with regenerated
   fixtures.
-- Proposals to position rizer's analyser tooling as a
+- Proposals to position erly's analyser tooling as a
   Dialyzer / diarizer competitor in messaging: declined; the
   audience is tool builders building analysers, not analyser
   end-users.

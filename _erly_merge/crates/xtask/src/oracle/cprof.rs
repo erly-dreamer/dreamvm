@@ -1,4 +1,4 @@
-//! cprof fixtures + oracle (rizer-cprof differential oracle)
+//! cprof fixtures + oracle (erly-cprof differential oracle)
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,9 +12,9 @@ use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtas
 // gen-cprof-fixtures / gen-cprof-oracle
 // ===========================================================================
 
-const CPROF_FIXTURE_DIR_REL: &str = "crates/rizer-cprof/tests/fixtures";
+const CPROF_FIXTURE_DIR_REL: &str = "crates/erly-cprof/tests/fixtures";
 const CPROF_PROBE_REL: &str = "oracles/cprof/probe.erl";
-const CPROF_ORACLE_REL: &str = "../rizer-cprof/tests/fixtures/cprof_oracle.toml";
+const CPROF_ORACLE_REL: &str = "../erly-cprof/tests/fixtures/cprof_oracle.toml";
 
 const CPROF_FIXTURE_NAMES: &[&str] = &["typical-analyse-1", "single-module", "empty"];
 
@@ -167,7 +167,7 @@ pub fn gen_cprof_oracle() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
 
     let header = format!(
-        "# cprof_oracle.toml -- committed differential oracle for rizer-cprof\n\
+        "# cprof_oracle.toml -- committed differential oracle for erly-cprof\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-cprof-fixtures\n\
@@ -175,7 +175,7 @@ pub fn gen_cprof_oracle() -> Result<(), String> {
          #\n\
          # OTP release: {release}\n\
          # Probe:       crates/xtask/oracles/cprof/probe.erl\n\
-         # Fixtures:    crates/rizer-cprof/tests/fixtures/\n\
+         # Fixtures:    crates/erly-cprof/tests/fixtures/\n\
          #\n\
          # Schema:\n\
          #   kind = \"analysis\" -- one per fixture; fields:\n\

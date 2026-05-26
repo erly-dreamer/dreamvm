@@ -1,0 +1,1261 @@
+//! Decoding of system-info BIF RPC replies.
+//!
+//! Entry points:
+//! - [`parse_system_info_reply`]: decodes a single `system_info(Key)` reply.
+//! - [`parse_statistics_reply`]: decodes a `statistics(Key)` reply.
+//! - [`parse_memory_reply`]: decodes a `memory()` proplist reply.
+//! - [`parse_memory_one_reply`]: decodes a `memory(Type)` integer reply.
+//! - [`parse_nodes_reply`]: decodes a `nodes()` or `nodes(Filter)` list reply.
+//! - [`parse_nodes_with_info_reply`]: decodes a `nodes(Filters, Opts)` map-list reply.
+//! - [`parse_system_flag_reply`]: decodes a `system_flag(Flag, Value)` previous-value reply.
+
+use erly_etf::{
+    BigInt, Sign, Term, decode_string as etf_decode_string, describe_term,
+    expect_bool as etf_expect_bool, expect_list_ref as etf_expect_list_ref,
+    expect_nonneg_integer as etf_expect_nonneg_integer, expect_tuple_ref as etf_expect_tuple_ref,
+};
+use erly_rpc::is_badrpc;
+use erly_symbols::NodeName;
+
+use crate::error::{ErrorKey, SystemInfoError, TermDescription};
+use crate::keys::{
+    MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoKey,
+};
+use crate::keys::{MultiSchedulingState, SystemFlagPrevious};
+use crate::types::{
+    BuildKind, DynamicTrace, EmuFlavor, MemorySnapshot, MultiSchedulingStatus, NodeInfo,
+    NodeTypeInfo, SchedulerWallTime, StatisticsValue, SystemInfo, SystemInfoValue, SystemLogger,
+    TimeOffset, TimeWarpMode,
+};
+
+// ---------------------------------------------------------------------------
+// system_info
+// ---------------------------------------------------------------------------
+
+/// Parse the reply term from `erlang:system_info(Key)`.
+///
+/// Returns `Ok(SystemInfoValue)` on success, or an error on shape mismatch.
+pub fn parse_system_info_reply(
+    term: Term,
+    key: SystemInfoKey,
+    call: &'static str,
+) -> Result<SystemInfoValue, SystemInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SystemInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match key {
+        // String keys
+        SystemInfoKey::SystemVersion
+        | SystemInfoKey::OtpRelease
+        | SystemInfoKey::Version
+        | SystemInfoKey::SystemArchitecture
+        | SystemInfoKey::Machine
+        | SystemInfoKey::DriverVersion
+        | SystemInfoKey::NifVersion => {
+            let s = decode_string(&term, ErrorKey::SystemInfo(key), call)?;
+            Ok(SystemInfoValue::String(s))
+        }
+
+        // Unsigned integer (count/limit/scheduler counts/etc.)
+        SystemInfoKey::ProcessCount
+        | SystemInfoKey::ProcessLimit
+        | SystemInfoKey::PortCount
+        | SystemInfoKey::PortLimit
+        | SystemInfoKey::AtomCount
+        | SystemInfoKey::AtomLimit
+        | SystemInfoKey::EtsCount
+        | SystemInfoKey::EtsLimit
+        | SystemInfoKey::Schedulers
+        | SystemInfoKey::SchedulersOnline
+        | SystemInfoKey::DirtyCpuSchedulers
+        | SystemInfoKey::DirtyCpuSchedulersOnline
+        | SystemInfoKey::DirtyIoSchedulers
+        | SystemInfoKey::Wordsize
+        // {wordsize, internal} and {wordsize, external} both return `4 | 8`.
+        // Reference: erlang.erl:10505; erl_bif_info.c:2520-2527.
+        | SystemInfoKey::WordsizeInternal
+        | SystemInfoKey::WordsizeExternal
+        | SystemInfoKey::EndTime
+        | SystemInfoKey::ThreadPoolSize => {
+            let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
+            Ok(SystemInfoValue::UnsignedInteger(n))
+        }
+
+        // Signed integer
+        SystemInfoKey::Creation | SystemInfoKey::StartTime => {
+            let n = expect_integer(&term, ErrorKey::SystemInfo(key), call)?;
+            Ok(SystemInfoValue::Integer(n))
+        }
+
+        // Boolean
+        SystemInfoKey::SmpSupport
+        | SystemInfoKey::TimeCorrection
+        | SystemInfoKey::AsyncDist
+        | SystemInfoKey::KernelPoll
+        | SystemInfoKey::DebugCompiled => {
+            let b = expect_bool(&term, ErrorKey::SystemInfo(key), call)?;
+            Ok(SystemInfoValue::Boolean(b))
+        }
+
+        // emu_flavor
+        SystemInfoKey::EmuFlavor => {
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let f = match a {
+                "emu" => EmuFlavor::Emu,
+                "jit" => EmuFlavor::Jit,
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            };
+            Ok(SystemInfoValue::EmuFlavor(f))
+        }
+
+        // emu_type / build_type
+        SystemInfoKey::EmuType | SystemInfoKey::BuildType => {
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let bk = decode_build_kind(a, key, call)?;
+            Ok(SystemInfoValue::BuildKind(bk))
+        }
+
+        // logical_processors family: integer or atom `unknown`
+        SystemInfoKey::LogicalProcessors
+        | SystemInfoKey::LogicalProcessorsOnline
+        | SystemInfoKey::LogicalProcessorsAvailable => match &term {
+            Term::Atom(a) if a.as_str() == "unknown" => {
+                Ok(SystemInfoValue::LogicalProcessors(None))
+            }
+            _ => {
+                let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+                let n32 = u32::try_from(n).map_err(|_| SystemInfoError::DecodeKey {
+                    call,
+                    key: ErrorKey::SystemInfo(key),
+                    got: TermDescription::Integer(n as i64),
+                })?;
+                Ok(SystemInfoValue::LogicalProcessors(Some(n32)))
+            }
+        },
+
+        // time_offset
+        SystemInfoKey::TimeOffset => {
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let to = match a {
+                "preliminary" => TimeOffset::Preliminary,
+                "final" => TimeOffset::Final,
+                "volatile" => TimeOffset::Volatile,
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            };
+            Ok(SystemInfoValue::TimeOffset(to))
+        }
+
+        // time_warp_mode
+        SystemInfoKey::TimeWarpMode => {
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let twm = match a {
+                "no_time_warp" => TimeWarpMode::NoTimeWarp,
+                "single_time_warp" => TimeWarpMode::SingleTimeWarp,
+                "multi_time_warp" => TimeWarpMode::MultiTimeWarp,
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            };
+            Ok(SystemInfoValue::TimeWarpMode(twm))
+        }
+
+        // heap_sizes: list of non-neg integers
+        SystemInfoKey::HeapSizes => {
+            let elems = expect_list_ref(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let mut sizes = Vec::with_capacity(elems.len());
+            for e in elems {
+                sizes.push(expect_nonneg_integer(e, ErrorKey::SystemInfo(key.clone()), call)?);
+            }
+            Ok(SystemInfoValue::HeapSizes(sizes))
+        }
+
+        // ----- Widened keys -----
+
+        // OpaqueTerm: complex sub-shapes deferred to consumer-side decoders.
+        SystemInfoKey::AllocatedAreas
+        | SystemInfoKey::Allocator
+        // {allocator, Alloc} and {allocator_sizes, Alloc} return allocator-specific
+        // proplists. Typed reply decoder deferred; sub-shape is consumer-specific.
+        // Reference: erlang.erl:10419-10424; erl_bif_info.c:2508-2537.
+        | SystemInfoKey::AllocatorInfo(_)
+        | SystemInfoKey::AllocatorSizes(_)
+        | SystemInfoKey::CCompilerUsed
+        | SystemInfoKey::CheckIo
+        | SystemInfoKey::CpuTopology
+        // {cpu_topology, defined|detected|used} returns a nested topology term.
+        // Typed reply decoder deferred; topology sub-shape is complex.
+        // Reference: erlang.erl:10433; erl_bif_info.c:2541-2545.
+        | SystemInfoKey::CpuTopologyVariant(_)
+        | SystemInfoKey::DistCtrl
+        | SystemInfoKey::Embedded3pps
+        | SystemInfoKey::FullsweepAfter
+        | SystemInfoKey::GarbageCollection
+        | SystemInfoKey::HeapType
+        | SystemInfoKey::MaxHeapSize
+        | SystemInfoKey::MessageQueueData
+        | SystemInfoKey::MinHeapSize
+        | SystemInfoKey::MinBinVheapSize
+        | SystemInfoKey::ModifiedTimingLevel
+        | SystemInfoKey::MultiSchedulingBlockers
+        | SystemInfoKey::NormalMultiSchedulingBlockers
+        | SystemInfoKey::OsMonotonicTimeSource
+        | SystemInfoKey::OsSystemTimeSource
+        | SystemInfoKey::SchedulerBindType
+        | SystemInfoKey::SchedulerBindings => Ok(SystemInfoValue::OpaqueTerm(term)),
+
+        // alloc_util_allocators: list of atoms -- pass through as opaque since
+        // the list element type is arbitrary atom and no typed list shape exists yet.
+        SystemInfoKey::AllocUtilAllocators => Ok(SystemInfoValue::OpaqueTerm(term)),
+
+        // Binary blobs
+        SystemInfoKey::Dist
+        | SystemInfoKey::Info
+        | SystemInfoKey::Loaded
+        | SystemInfoKey::Procs => Ok(SystemInfoValue::OpaqueTerm(term)),
+
+        // cpu_quota: pos_integer() | unknown
+        SystemInfoKey::CpuQuota => match &term {
+            Term::Atom(a) if a.as_str() == "unknown" => Ok(SystemInfoValue::CpuQuota(None)),
+            _ => {
+                let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+                let n32 = u32::try_from(n).map_err(|_| SystemInfoError::DecodeKey {
+                    call,
+                    key: ErrorKey::SystemInfo(key),
+                    got: TermDescription::Integer(n as i64),
+                })?;
+                Ok(SystemInfoValue::CpuQuota(Some(n32)))
+            }
+        },
+
+        // delayed_node_table_gc: infinity | non_neg_integer()
+        SystemInfoKey::DelayedNodeTableGc => match &term {
+            Term::Atom(a) if a.as_str() == "infinity" => {
+                Ok(SystemInfoValue::DelayedNodeTableGc(None))
+            }
+            _ => {
+                let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
+                Ok(SystemInfoValue::DelayedNodeTableGc(Some(n)))
+            }
+        },
+
+        // dist_buf_busy_limit: non_neg_integer()
+        SystemInfoKey::DistBufBusyLimit => {
+            let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
+            Ok(SystemInfoValue::UnsignedInteger(n))
+        }
+
+        // dynamic_trace: none | dtrace | systemtap | lttng
+        // (erlang.erl spec lists none|dtrace|systemtap; the C handler at
+        // erts/emulator/beam/erl_bif_info.c:3458-3460 also returns am_lttng
+        // when OTP is built with --with-dynamic-trace=lttng.)
+        SystemInfoKey::DynamicTrace => {
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let dt = match a {
+                "none" => DynamicTrace::None,
+                "dtrace" => DynamicTrace::DTrace,
+                "systemtap" => DynamicTrace::SystemTap,
+                "lttng" => DynamicTrace::Lttng,
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            };
+            Ok(SystemInfoValue::DynamicTrace(dt))
+        }
+
+        // dynamic_trace_probes / eager_check_io / port_parallelism / threads
+        SystemInfoKey::DynamicTraceProbes
+        | SystemInfoKey::EagerCheckIo
+        | SystemInfoKey::PortParallelism
+        | SystemInfoKey::Threads => {
+            let b = expect_bool(&term, ErrorKey::SystemInfo(key), call)?;
+            Ok(SystemInfoValue::Boolean(b))
+        }
+
+        // halt_flush_timeout: non_neg_integer() | infinity
+        SystemInfoKey::HaltFlushTimeout => match &term {
+            Term::Atom(a) if a.as_str() == "infinity" => {
+                Ok(SystemInfoValue::HaltFlushTimeout(None))
+            }
+            _ => {
+                let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
+                Ok(SystemInfoValue::HaltFlushTimeout(Some(n)))
+            }
+        },
+
+        // multi_scheduling: disabled | blocked | blocked_normal | enabled
+        SystemInfoKey::MultiScheduling => {
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let ms = match a {
+                "disabled" => MultiSchedulingStatus::Disabled,
+                "blocked" => MultiSchedulingStatus::Blocked,
+                "blocked_normal" => MultiSchedulingStatus::BlockedNormal,
+                "enabled" => MultiSchedulingStatus::Enabled,
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            };
+            Ok(SystemInfoValue::MultiScheduling(ms))
+        }
+
+        // outstanding_system_requests_limit / scheduler_id / trace_control_word
+        SystemInfoKey::OutstandingSystemRequestsLimit
+        | SystemInfoKey::SchedulerId
+        | SystemInfoKey::TraceControlWord => {
+            let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
+            Ok(SystemInfoValue::UnsignedInteger(n))
+        }
+
+        // system_logger: logger | undefined | pid()
+        SystemInfoKey::SystemLogger => {
+            let sl = match &term {
+                Term::Atom(a) if a.as_str() == "logger" => SystemLogger::Logger,
+                Term::Atom(a) if a.as_str() == "undefined" => SystemLogger::Undefined,
+                Term::Pid(p) => SystemLogger::Pid(p.clone()),
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: describe_term(other),
+                    });
+                }
+            };
+            Ok(SystemInfoValue::SystemLogger(sl))
+        }
+
+        // tolerant_timeofday: enabled | disabled
+        SystemInfoKey::TolerantTimeofday => {
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let enabled = match a {
+                "enabled" => true,
+                "disabled" => false,
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            };
+            Ok(SystemInfoValue::TolerantTimeofday(enabled))
+        }
+
+        // update_cpu_info: changed | unchanged
+        SystemInfoKey::UpdateCpuInfo => {
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let changed = match a {
+                "changed" => true,
+                "unchanged" => false,
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            };
+            Ok(SystemInfoValue::UpdateCpuInfo(changed))
+        }
+    }
+}
+
+fn decode_build_kind(
+    s: &str,
+    key: SystemInfoKey,
+    call: &'static str,
+) -> Result<BuildKind, SystemInfoError> {
+    match s {
+        "opt" => Ok(BuildKind::Opt),
+        "debug" => Ok(BuildKind::Debug),
+        "gcov" => Ok(BuildKind::Gcov),
+        "valgrind" => Ok(BuildKind::Valgrind),
+        "gprof" => Ok(BuildKind::Gprof),
+        "lcnt" => Ok(BuildKind::Lcnt),
+        "frmptr" => Ok(BuildKind::Frmptr),
+        other => Err(SystemInfoError::DecodeKey {
+            call,
+            key: ErrorKey::SystemInfo(key),
+            got: TermDescription::Atom(other.to_owned()),
+        }),
+    }
+}
+
+/// Apply a decoded `SystemInfoValue` to a `SystemInfo` struct.
+pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: SystemInfoValue) {
+    match key {
+        SystemInfoKey::SystemVersion => {
+            if let SystemInfoValue::String(s) = val {
+                info.system_version = Some(s);
+            }
+        }
+        SystemInfoKey::OtpRelease => {
+            if let SystemInfoValue::String(s) = val {
+                info.otp_release = Some(s);
+            }
+        }
+        SystemInfoKey::Version => {
+            if let SystemInfoValue::String(s) = val {
+                info.version = Some(s);
+            }
+        }
+        SystemInfoKey::SystemArchitecture => {
+            if let SystemInfoValue::String(s) = val {
+                info.system_architecture = Some(s);
+            }
+        }
+        SystemInfoKey::Machine => {
+            if let SystemInfoValue::String(s) = val {
+                info.machine = Some(s);
+            }
+        }
+        SystemInfoKey::DriverVersion => {
+            if let SystemInfoValue::String(s) = val {
+                info.driver_version = Some(s);
+            }
+        }
+        SystemInfoKey::NifVersion => {
+            if let SystemInfoValue::String(s) = val {
+                info.nif_version = Some(s);
+            }
+        }
+        SystemInfoKey::EmuFlavor => {
+            if let SystemInfoValue::EmuFlavor(f) = val {
+                info.emu_flavor = Some(f);
+            }
+        }
+        SystemInfoKey::EmuType => {
+            if let SystemInfoValue::BuildKind(bk) = val {
+                info.emu_type = Some(bk);
+            }
+        }
+        SystemInfoKey::BuildType => {
+            if let SystemInfoValue::BuildKind(bk) = val {
+                info.build_type = Some(bk);
+            }
+        }
+        SystemInfoKey::ProcessCount => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.process_count = Some(n);
+            }
+        }
+        SystemInfoKey::ProcessLimit => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.process_limit = Some(n);
+            }
+        }
+        SystemInfoKey::PortCount => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.port_count = Some(n);
+            }
+        }
+        SystemInfoKey::PortLimit => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.port_limit = Some(n);
+            }
+        }
+        SystemInfoKey::AtomCount => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.atom_count = Some(n);
+            }
+        }
+        SystemInfoKey::AtomLimit => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.atom_limit = Some(n);
+            }
+        }
+        SystemInfoKey::EtsCount => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.ets_count = Some(n);
+            }
+        }
+        SystemInfoKey::EtsLimit => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.ets_limit = Some(n);
+            }
+        }
+        SystemInfoKey::Schedulers => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.schedulers = Some(n);
+            }
+        }
+        SystemInfoKey::SchedulersOnline => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.schedulers_online = Some(n);
+            }
+        }
+        SystemInfoKey::LogicalProcessors => {
+            if let SystemInfoValue::LogicalProcessors(v) = val {
+                info.logical_processors = Some(v);
+            }
+        }
+        SystemInfoKey::LogicalProcessorsOnline => {
+            if let SystemInfoValue::LogicalProcessors(v) = val {
+                info.logical_processors_online = Some(v);
+            }
+        }
+        SystemInfoKey::LogicalProcessorsAvailable => {
+            if let SystemInfoValue::LogicalProcessors(v) = val {
+                info.logical_processors_available = Some(v);
+            }
+        }
+        SystemInfoKey::DirtyCpuSchedulers => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.dirty_cpu_schedulers = Some(n);
+            }
+        }
+        SystemInfoKey::DirtyCpuSchedulersOnline => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.dirty_cpu_schedulers_online = Some(n);
+            }
+        }
+        SystemInfoKey::DirtyIoSchedulers => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.dirty_io_schedulers = Some(n);
+            }
+        }
+        SystemInfoKey::SmpSupport => {
+            if let SystemInfoValue::Boolean(b) = val {
+                info.smp_support = Some(b);
+            }
+        }
+        SystemInfoKey::Wordsize => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.wordsize = Some(n);
+            }
+        }
+        SystemInfoKey::HeapSizes => {
+            if let SystemInfoValue::HeapSizes(v) = val {
+                info.heap_sizes = Some(v);
+            }
+        }
+        SystemInfoKey::Creation => {
+            if let SystemInfoValue::Integer(n) = val {
+                info.creation = Some(n);
+            }
+        }
+        SystemInfoKey::StartTime => {
+            if let SystemInfoValue::Integer(n) = val {
+                info.start_time = Some(n);
+            }
+        }
+        SystemInfoKey::EndTime => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.end_time = Some(n);
+            }
+        }
+        SystemInfoKey::TimeCorrection => {
+            if let SystemInfoValue::Boolean(b) = val {
+                info.time_correction = Some(b);
+            }
+        }
+        SystemInfoKey::TimeOffset => {
+            if let SystemInfoValue::TimeOffset(to) = val {
+                info.time_offset = Some(to);
+            }
+        }
+        SystemInfoKey::TimeWarpMode => {
+            if let SystemInfoValue::TimeWarpMode(twm) = val {
+                info.time_warp_mode = Some(twm);
+            }
+        }
+        SystemInfoKey::AsyncDist => {
+            if let SystemInfoValue::Boolean(b) = val {
+                info.async_dist = Some(b);
+            }
+        }
+        SystemInfoKey::KernelPoll => {
+            if let SystemInfoValue::Boolean(b) = val {
+                info.kernel_poll = Some(b);
+            }
+        }
+        SystemInfoKey::DebugCompiled => {
+            if let SystemInfoValue::Boolean(b) = val {
+                info.debug_compiled = Some(b);
+            }
+        }
+        SystemInfoKey::ThreadPoolSize => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.thread_pool_size = Some(n);
+            }
+        }
+
+        // Widened keys -- typed fields where possible, ignored if value shape mismatch.
+        SystemInfoKey::CpuQuota => {
+            if let SystemInfoValue::CpuQuota(v) = val {
+                info.cpu_quota = Some(v);
+            }
+        }
+        SystemInfoKey::DelayedNodeTableGc => {
+            if let SystemInfoValue::DelayedNodeTableGc(v) = val {
+                info.delayed_node_table_gc = Some(v);
+            }
+        }
+        SystemInfoKey::DistBufBusyLimit => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.dist_buf_busy_limit = Some(n);
+            }
+        }
+        SystemInfoKey::DynamicTrace => {
+            if let SystemInfoValue::DynamicTrace(dt) = val {
+                info.dynamic_trace = Some(dt);
+            }
+        }
+        SystemInfoKey::DynamicTraceProbes => {
+            if let SystemInfoValue::Boolean(b) = val {
+                info.dynamic_trace_probes = Some(b);
+            }
+        }
+        SystemInfoKey::EagerCheckIo => {
+            if let SystemInfoValue::Boolean(b) = val {
+                info.eager_check_io = Some(b);
+            }
+        }
+        SystemInfoKey::HaltFlushTimeout => {
+            if let SystemInfoValue::HaltFlushTimeout(v) = val {
+                info.halt_flush_timeout = Some(v);
+            }
+        }
+        SystemInfoKey::MultiScheduling => {
+            if let SystemInfoValue::MultiScheduling(ms) = val {
+                info.multi_scheduling = Some(ms);
+            }
+        }
+        SystemInfoKey::OutstandingSystemRequestsLimit => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.outstanding_system_requests_limit = Some(n);
+            }
+        }
+        SystemInfoKey::PortParallelism => {
+            if let SystemInfoValue::Boolean(b) = val {
+                info.port_parallelism = Some(b);
+            }
+        }
+        SystemInfoKey::SchedulerId => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.scheduler_id = Some(n);
+            }
+        }
+        SystemInfoKey::SystemLogger => {
+            if let SystemInfoValue::SystemLogger(sl) = val {
+                info.system_logger = Some(sl);
+            }
+        }
+        SystemInfoKey::Threads => {
+            if let SystemInfoValue::Boolean(b) = val {
+                info.threads = Some(b);
+            }
+        }
+        SystemInfoKey::TolerantTimeofday => {
+            if let SystemInfoValue::TolerantTimeofday(b) = val {
+                info.tolerant_timeofday = Some(b);
+            }
+        }
+        SystemInfoKey::TraceControlWord => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.trace_control_word = Some(n);
+            }
+        }
+        SystemInfoKey::UpdateCpuInfo => {
+            if let SystemInfoValue::UpdateCpuInfo(b) = val {
+                info.update_cpu_info = Some(b);
+            }
+        }
+
+        // OpaqueTerm keys: no typed field in SystemInfo; value is available
+        // from the per-key parse_system_info_reply result directly.
+        SystemInfoKey::AllocatedAreas
+        | SystemInfoKey::Allocator
+        | SystemInfoKey::AllocatorInfo(_)
+        | SystemInfoKey::AllocatorSizes(_)
+        | SystemInfoKey::AllocUtilAllocators
+        | SystemInfoKey::CCompilerUsed
+        | SystemInfoKey::CheckIo
+        | SystemInfoKey::CpuTopology
+        | SystemInfoKey::CpuTopologyVariant(_)
+        | SystemInfoKey::Dist
+        | SystemInfoKey::DistCtrl
+        | SystemInfoKey::Embedded3pps
+        | SystemInfoKey::FullsweepAfter
+        | SystemInfoKey::GarbageCollection
+        | SystemInfoKey::HeapType
+        | SystemInfoKey::Info
+        | SystemInfoKey::Loaded
+        | SystemInfoKey::MaxHeapSize
+        | SystemInfoKey::MessageQueueData
+        | SystemInfoKey::MinHeapSize
+        | SystemInfoKey::MinBinVheapSize
+        | SystemInfoKey::ModifiedTimingLevel
+        | SystemInfoKey::MultiSchedulingBlockers
+        | SystemInfoKey::NormalMultiSchedulingBlockers
+        | SystemInfoKey::OsMonotonicTimeSource
+        | SystemInfoKey::OsSystemTimeSource
+        | SystemInfoKey::Procs
+        | SystemInfoKey::SchedulerBindType
+        | SystemInfoKey::SchedulerBindings
+        // Parameterized wordsize variants are per-call; not projected into SystemInfo.
+        | SystemInfoKey::WordsizeInternal
+        | SystemInfoKey::WordsizeExternal => {
+            // OpaqueTerm keys and parameterized keys are not projected into
+            // SystemInfo fields. Access the value directly from parse_system_info_reply.
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// statistics
+// ---------------------------------------------------------------------------
+
+/// Parse the reply term from `erlang:statistics(Key)`.
+pub fn parse_statistics_reply(
+    term: Term,
+    key: StatisticsKey,
+    call: &'static str,
+) -> Result<StatisticsValue, SystemInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SystemInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match key {
+        // Single integer
+        StatisticsKey::RunQueue
+        | StatisticsKey::TotalActiveTasks
+        | StatisticsKey::TotalActiveTasksAll
+        | StatisticsKey::TotalRunQueueLengths
+        | StatisticsKey::TotalRunQueueLengthsAll => {
+            let n = expect_nonneg_integer(&term, ErrorKey::Statistics(key), call)?;
+            Ok(StatisticsValue::Integer(n))
+        }
+
+        // 2-tuple pair
+        StatisticsKey::ContextSwitches
+        | StatisticsKey::ExactReductions
+        | StatisticsKey::Reductions
+        | StatisticsKey::Runtime
+        | StatisticsKey::WallClock => {
+            let elems = expect_tuple_ref(&term, 2, ErrorKey::Statistics(key), call)?;
+            let a = expect_nonneg_integer(&elems[0], ErrorKey::Statistics(key), call)?;
+            let b = expect_nonneg_integer(&elems[1], ErrorKey::Statistics(key), call)?;
+            Ok(StatisticsValue::Pair(a, b))
+        }
+
+        // garbage_collection: {NumberGCs, WordsReclaimed, 0}
+        StatisticsKey::GarbageCollection => {
+            let elems = expect_tuple_ref(&term, 3, ErrorKey::Statistics(key), call)?;
+            let ngcs = expect_nonneg_integer(&elems[0], ErrorKey::Statistics(key), call)?;
+            let words = expect_nonneg_integer(&elems[1], ErrorKey::Statistics(key), call)?;
+            Ok(StatisticsValue::GarbageCollection {
+                number_gcs: ngcs,
+                words_reclaimed: words,
+            })
+        }
+
+        // io: {{input, N}, {output, N}}
+        StatisticsKey::Io => {
+            let elems = expect_tuple_ref(&term, 2, ErrorKey::Statistics(key), call)?;
+            let in_tup = expect_tuple_ref(&elems[0], 2, ErrorKey::Statistics(key), call)?;
+            let out_tup = expect_tuple_ref(&elems[1], 2, ErrorKey::Statistics(key), call)?;
+            let input = expect_nonneg_integer(&in_tup[1], ErrorKey::Statistics(key), call)?;
+            let output = expect_nonneg_integer(&out_tup[1], ErrorKey::Statistics(key), call)?;
+            Ok(StatisticsValue::Io { input, output })
+        }
+
+        // Integer lists: run_queue_lengths, run_queue_lengths_all, active_tasks, active_tasks_all
+        StatisticsKey::RunQueueLengths
+        | StatisticsKey::RunQueueLengthsAll
+        | StatisticsKey::ActiveTasks
+        | StatisticsKey::ActiveTasksAll => {
+            let elems = expect_list_ref(&term, ErrorKey::Statistics(key), call)?;
+            let mut v = Vec::with_capacity(elems.len());
+            for e in elems {
+                v.push(expect_nonneg_integer(e, ErrorKey::Statistics(key), call)?);
+            }
+            Ok(StatisticsValue::IntegerList(v))
+        }
+
+        // scheduler_wall_time / scheduler_wall_time_all
+        StatisticsKey::SchedulerWallTime | StatisticsKey::SchedulerWallTimeAll => match &term {
+            Term::Atom(a) if a.as_str() == "undefined" => {
+                Ok(StatisticsValue::SchedulerWallTime(None))
+            }
+            _ => {
+                let elems = expect_list_ref(&term, ErrorKey::Statistics(key), call)?;
+                let mut v = Vec::with_capacity(elems.len());
+                for e in elems {
+                    let tup = expect_tuple_ref(e, 3, ErrorKey::Statistics(key), call)?;
+                    let id = expect_nonneg_integer(&tup[0], ErrorKey::Statistics(key), call)?;
+                    let active = expect_nonneg_integer(&tup[1], ErrorKey::Statistics(key), call)?;
+                    let total = expect_nonneg_integer(&tup[2], ErrorKey::Statistics(key), call)?;
+                    v.push(SchedulerWallTime {
+                        scheduler_id: id,
+                        active_time: active,
+                        total_time: total,
+                    });
+                }
+                Ok(StatisticsValue::SchedulerWallTime(Some(v)))
+            }
+        },
+
+        // microstate_accounting: [#{type => atom(), id => integer(), counters => #{...}}] | undefined
+        StatisticsKey::MicrostateAccounting => match &term {
+            Term::Atom(a) if a.as_str() == "undefined" => {
+                Ok(StatisticsValue::MicrostateAccounting(None))
+            }
+            _ => Ok(StatisticsValue::MicrostateAccounting(Some(term))),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// memory
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `erlang:memory/0` -- a proplist of all categories.
+///
+/// Unknown keys from newer OTP releases are silently ignored.
+pub fn parse_memory_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<MemorySnapshot, SystemInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SystemInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    let elems =
+        expect_list_ref(&term, ErrorKey::Memory(MemoryType::Total), call).map_err(|_| {
+            SystemInfoError::UnexpectedReply {
+                call,
+                term: Box::new(term.clone()),
+            }
+        })?;
+    let mut snap = MemorySnapshot::default();
+    for e in elems {
+        let tup =
+            expect_tuple_ref(e, 2, ErrorKey::Memory(MemoryType::Total), call).map_err(|_| {
+                SystemInfoError::UnexpectedReply {
+                    call,
+                    term: Box::new(e.clone()),
+                }
+            })?;
+        let key_atom = match &tup[0] {
+            Term::Atom(a) => a.as_str().to_owned(),
+            _ => {
+                return Err(SystemInfoError::UnexpectedReply {
+                    call,
+                    term: Box::new(e.clone()),
+                });
+            }
+        };
+        let val = expect_nonneg_integer(&tup[1], ErrorKey::Memory(MemoryType::Total), call)?;
+        match key_atom.as_str() {
+            "total" => snap.total = Some(val),
+            "processes" => snap.processes = Some(val),
+            "processes_used" => snap.processes_used = Some(val),
+            "system" => snap.system = Some(val),
+            "atom" => snap.atom = Some(val),
+            "atom_used" => snap.atom_used = Some(val),
+            "binary" => snap.binary = Some(val),
+            "code" => snap.code = Some(val),
+            "ets" => snap.ets = Some(val),
+            _ => {} // Unknown keys silently ignored for forward-compat.
+        }
+    }
+    Ok(snap)
+}
+
+/// Parse the reply from `erlang:memory(Type)` -- a single integer.
+pub fn parse_memory_one_reply(
+    term: Term,
+    ty: MemoryType,
+    call: &'static str,
+) -> Result<u64, SystemInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SystemInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    expect_nonneg_integer(&term, ErrorKey::Memory(ty), call)
+}
+
+// ---------------------------------------------------------------------------
+// nodes
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `erlang:nodes/0` or `erlang:nodes(Filter)`.
+///
+/// Returns a list of `NodeName` values.
+pub fn parse_nodes_reply(term: Term, call: &'static str) -> Result<Vec<NodeName>, SystemInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SystemInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Nil => return Ok(Vec::new()),
+        Term::List { .. } => {}
+        _ => {
+            return Err(SystemInfoError::UnexpectedReply {
+                call,
+                term: Box::new(term),
+            });
+        }
+    }
+    let elements: Vec<Term> = match term {
+        Term::List { elements, .. } => elements,
+        _ => unreachable!(),
+    };
+    let mut names = Vec::with_capacity(elements.len());
+    for e in &elements {
+        let a = match e {
+            Term::Atom(a) => a.as_str(),
+            other => {
+                return Err(SystemInfoError::DecodeKey {
+                    call,
+                    key: ErrorKey::Nodes,
+                    got: describe_term(other),
+                });
+            }
+        };
+        match NodeName::parse(a) {
+            Ok(n) => names.push(n),
+            Err(_) => {
+                return Err(SystemInfoError::DecodeKey {
+                    call,
+                    key: ErrorKey::Nodes,
+                    got: TermDescription::Atom(a.to_owned()),
+                });
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// Parse the reply from `erlang:nodes(Filters, Opts)` -- a list of
+/// `{NodeName, #{connection_id => _, node_type => _}}` pairs.
+pub fn parse_nodes_with_info_reply(
+    term: Term,
+    _filter: &NodeFilter,
+    opts: &NodesInfoOptions,
+    call: &'static str,
+) -> Result<Vec<NodeInfo>, SystemInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SystemInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Nil => return Ok(Vec::new()),
+        Term::List { .. } => {}
+        _ => {
+            return Err(SystemInfoError::UnexpectedReply {
+                call,
+                term: Box::new(term),
+            });
+        }
+    }
+    let elements: Vec<Term> = match term {
+        Term::List { elements, .. } => elements,
+        _ => unreachable!(),
+    };
+    let mut result = Vec::with_capacity(elements.len());
+    for e in &elements {
+        let tup = match e {
+            Term::Tuple(t) if t.len() == 2 => t,
+            other => {
+                return Err(SystemInfoError::UnexpectedReply {
+                    call,
+                    term: Box::new(other.clone()),
+                });
+            }
+        };
+        let node_atom = match &tup[0] {
+            Term::Atom(a) => a.as_str(),
+            other => {
+                return Err(SystemInfoError::DecodeKey {
+                    call,
+                    key: ErrorKey::Nodes,
+                    got: describe_term(other),
+                });
+            }
+        };
+        let name = match NodeName::parse(node_atom) {
+            Ok(n) => n,
+            Err(_) => {
+                return Err(SystemInfoError::DecodeKey {
+                    call,
+                    key: ErrorKey::Nodes,
+                    got: TermDescription::Atom(node_atom.to_owned()),
+                });
+            }
+        };
+        let info_map = &tup[1];
+        let connection_id = if opts.connection_id {
+            let v = map_get(info_map, "connection_id");
+            Some(match v {
+                Some(Term::Atom(a)) if a.as_str() == "undefined" => None,
+                Some(t) => {
+                    let n = expect_integer(t, ErrorKey::Nodes, call)?;
+                    Some(n)
+                }
+                None => None,
+            })
+        } else {
+            None
+        };
+        let node_type = if opts.node_type {
+            let v = map_get(info_map, "node_type");
+            match v {
+                Some(Term::Atom(a)) => {
+                    let nt = match a.as_str() {
+                        "visible" => NodeTypeInfo::Visible,
+                        "hidden" => NodeTypeInfo::Hidden,
+                        "this" => NodeTypeInfo::This,
+                        "known" => NodeTypeInfo::Known,
+                        other => {
+                            return Err(SystemInfoError::DecodeKey {
+                                call,
+                                key: ErrorKey::Nodes,
+                                got: TermDescription::Atom(other.to_owned()),
+                            });
+                        }
+                    };
+                    Some(nt)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        result.push(NodeInfo {
+            name,
+            connection_id,
+            node_type,
+        });
+    }
+    Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// system_flag
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `erlang:system_flag(Flag, Value)`.
+///
+/// The BIF returns the previous value directly (not wrapped in `{ok, ...}`).
+pub fn parse_system_flag_reply(
+    term: Term,
+    flag: &SystemFlag,
+    call: &'static str,
+) -> Result<SystemFlagPrevious, SystemInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SystemInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    let flag_name = flag.flag_name();
+    match flag {
+        SystemFlag::SchedulerWallTime(_) | SystemFlag::MicrostateAccounting(_) => {
+            // Previous value is a boolean atom.
+            let b = expect_bool(&term, ErrorKey::SystemFlag(flag_name), call)?;
+            Ok(SystemFlagPrevious::Boolean(b))
+        }
+        SystemFlag::MultiScheduling(_) => {
+            // Previous value is one of: blocked, blocked_normal, disabled, enabled.
+            // The spec at erlang.erl:9944 lists only blocked|disabled|enabled, but
+            // bif.c:4980-4986 and :5431 also return am_blocked_normal; the C runtime
+            // is authoritative here (OTP doc/runtime drift).
+            let a = expect_atom_str(&term, ErrorKey::SystemFlag(flag_name), call)?;
+            let state = match a {
+                "blocked" => MultiSchedulingState::Blocked,
+                "blocked_normal" => MultiSchedulingState::BlockedNormal,
+                "disabled" => MultiSchedulingState::Disabled,
+                "enabled" => MultiSchedulingState::Enabled,
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemFlag(flag_name),
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            };
+            Ok(SystemFlagPrevious::MultiSchedulingState(state))
+        }
+        SystemFlag::BacktraceDepth(_)
+        | SystemFlag::FullsweepAfter(_)
+        | SystemFlag::SchedulersOnline(_)
+        | SystemFlag::DirtyCpuSchedulersOnline(_)
+        | SystemFlag::OutstandingSystemRequestsLimit(_) => {
+            // Previous value is an unsigned integer.
+            let n = expect_nonneg_integer(&term, ErrorKey::SystemFlag(flag_name), call)?;
+            if n > u32::MAX as u64 {
+                return Err(SystemInfoError::DecodeKey {
+                    call,
+                    key: ErrorKey::SystemFlag(flag_name),
+                    got: TermDescription::Integer(n as i64),
+                });
+            }
+            Ok(SystemFlagPrevious::UnsignedInteger(n as u32))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primitive helpers
+// ---------------------------------------------------------------------------
+
+fn expect_atom_str<'a>(
+    t: &'a Term,
+    key: ErrorKey,
+    call: &'static str,
+) -> Result<&'a str, SystemInfoError> {
+    // Reimplement on canonical expect_atom: extract atom then return &str.
+    // Keeps the crate-specific &str return type that call sites rely on.
+    match t {
+        Term::Atom(a) => Ok(a.as_str()),
+        other => Err(SystemInfoError::DecodeKey {
+            call,
+            key,
+            got: describe_term(other),
+        }),
+    }
+}
+
+fn expect_bool(t: &Term, key: ErrorKey, call: &'static str) -> Result<bool, SystemInfoError> {
+    etf_expect_bool(t).map_err(|got| SystemInfoError::DecodeKey { call, key, got })
+}
+
+pub(crate) fn expect_nonneg_integer(
+    t: &Term,
+    key: ErrorKey,
+    call: &'static str,
+) -> Result<u64, SystemInfoError> {
+    etf_expect_nonneg_integer(t).map_err(|got| SystemInfoError::DecodeKey { call, key, got })
+}
+
+fn expect_integer(t: &Term, key: ErrorKey, call: &'static str) -> Result<i64, SystemInfoError> {
+    match t {
+        Term::SmallInteger(n) => Ok(*n as i64),
+        Term::Integer(n) => Ok(*n as i64),
+        // BigInts are surfaced for values outside i32 range. ERTS-internal
+        // u32 values like `nodes/2`'s `connection_id` (per
+        // `erts/emulator/beam/erl_node_tables.h:141`, `Uint32`) encode as
+        // BigInt when the magnitude exceeds i32::MAX. Try to fit in i64;
+        // surface as DecodeKey if the value is too large.
+        Term::BigInt(b) => bigint_to_i64(b).ok_or_else(|| SystemInfoError::DecodeKey {
+            call,
+            key: key.clone(),
+            got: describe_term(t),
+        }),
+        other => Err(SystemInfoError::DecodeKey {
+            call,
+            key,
+            got: describe_term(other),
+        }),
+    }
+}
+
+/// Convert a `BigInt` value to `i64` if it fits; otherwise `None`.
+///
+/// `BigInt::digits` is little-endian base-256. We accumulate up to 8
+/// digits and then apply the sign. Values outside `i64` range return
+/// `None`. Used for the `connection_id` decode path; can be promoted to
+/// a shared helper if a second consumer surfaces.
+fn bigint_to_i64(b: &BigInt) -> Option<i64> {
+    if b.digits.len() > 8 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for (i, d) in b.digits.iter().enumerate() {
+        v |= (*d as u64) << (i * 8);
+    }
+    match b.sign {
+        Sign::Positive => i64::try_from(v).ok(),
+        Sign::Negative => {
+            // -v fits in i64 iff v <= 2^63. Use i128 to avoid overflow
+            // on the magnitude check.
+            if (v as i128) <= -(i64::MIN as i128) {
+                Some(-(v as i128) as i64)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn expect_list_ref<'a>(
+    t: &'a Term,
+    key: ErrorKey,
+    call: &'static str,
+) -> Result<&'a [Term], SystemInfoError> {
+    etf_expect_list_ref(t).map_err(|got| SystemInfoError::DecodeKey { call, key, got })
+}
+
+fn expect_tuple_ref<'a>(
+    t: &'a Term,
+    arity: usize,
+    key: ErrorKey,
+    call: &'static str,
+) -> Result<&'a [Term], SystemInfoError> {
+    etf_expect_tuple_ref(t, arity).map_err(|got| SystemInfoError::DecodeKey { call, key, got })
+}
+
+/// Decode a string from a binary, charlist, or Nil term.
+///
+/// Delegates to `erly_etf::decode_string`, which is strict: invalid
+/// codepoints and improper charlists surface as errors rather than being
+/// silently skipped. This fixes the previous local implementation, which
+/// silently dropped invalid codepoints and did not handle `Term::Nil`.
+fn decode_string(t: &Term, key: ErrorKey, call: &'static str) -> Result<String, SystemInfoError> {
+    etf_decode_string(t).map_err(|got| SystemInfoError::DecodeKey { call, key, got })
+}
+
+/// Look up a key in an Erlang map term. Returns `None` if the map doesn't
+/// contain the key or if the term is not a map.
+fn map_get<'a>(term: &'a Term, key: &str) -> Option<&'a Term> {
+    match term {
+        Term::Map(pairs) => {
+            for (k, v) in pairs {
+                if let Term::Atom(a) = k
+                    && a.as_str() == key
+                {
+                    return Some(v);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}

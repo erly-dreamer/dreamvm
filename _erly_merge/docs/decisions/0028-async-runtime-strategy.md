@@ -7,8 +7,8 @@ Date: 2026-05-24
 
 ADR 0002 banned `tokio`, `async-std`, and `mio` at the
 foundation and protocol tiers, and the prose was read by some
-agents as a workspace-wide ban. The `rizer-dist-pool` scope doc
-inherited that posture and named `rizer-dist-pool-tokio` as a
+agents as a workspace-wide ban. The `erly-dist-pool` scope doc
+inherited that posture and named `erly-dist-pool-tokio` as a
 deferred sibling. The hand-off-doc design discussion on
 2026-05-24 retired that framing: the project's stated audience
 includes high-performance native Rust services (Redis-like
@@ -42,14 +42,14 @@ idle.
 
 ADR 0002's sans-io discipline is preserved for:
 
-- **Foundation tier**: `rizer-etf`, `rizer-symbols`, `rizer-iff`,
+- **Foundation tier**: `erly-etf`, `erly-symbols`, `erly-iff`,
   every format crate. No runtime, ever.
-- **Protocol tier**: `rizer-erldist`, `rizer-epmd`, `rizer-rpc`,
+- **Protocol tier**: `erly-erldist`, `erly-epmd`, `erly-rpc`,
   every state-machine crate. No runtime, ever. Trait machinery
   for async (`AsyncAdapter`, see below) is type-only and does
   not pull in a runtime.
-- **Capability codec tier**: `rizer-supervisor`, `rizer-pg`,
-  `rizer-global`, `rizer-net-kernel`, every encode/decode crate.
+- **Capability codec tier**: `erly-supervisor`, `erly-pg`,
+  `erly-global`, `erly-net-kernel`, every encode/decode crate.
   Sans-io.
 
 ### Tokio is first-class at the I/O adapter, pool, client, and
@@ -57,12 +57,12 @@ ADR 0002's sans-io discipline is preserved for:
 
 At those tiers, the workspace ships paired crates:
 
-- `rizer-erldist-blocking` + `rizer-erldist-tokio`
-- `rizer-erldist-tls-blocking` + `rizer-erldist-tls-tokio`
-- `rizer-rpc-blocking` + `rizer-rpc-tokio`
-- `rizer-dist-pool-blocking` + `rizer-dist-pool-tokio`
-- `rizer-<capability>-blocking` + `rizer-<capability>-tokio`
-- `rizer-node-blocking` + `rizer-node-tokio`
+- `erly-erldist-blocking` + `erly-erldist-tokio`
+- `erly-erldist-tls-blocking` + `erly-erldist-tls-tokio`
+- `erly-rpc-blocking` + `erly-rpc-tokio`
+- `erly-dist-pool-blocking` + `erly-dist-pool-tokio`
+- `erly-<capability>-blocking` + `erly-<capability>-tokio`
+- `erly-node-blocking` + `erly-node-tokio`
 
 Each pair shares the codec and state-machine logic from the
 sans-io tier. The blocking variant uses kernel-level blocking
@@ -71,8 +71,8 @@ variant uses `tokio::net` + `tokio-rustls`.
 
 ### The Adapter trait splits
 
-`rizer-erldist::Adapter` (sync, existing) gains a sibling
-`rizer-erldist::AsyncAdapter` (async). The async trait is
+`erly-erldist::Adapter` (sync, existing) gains a sibling
+`erly-erldist::AsyncAdapter` (async). The async trait is
 defined via the `trait-variant` crate so a single source
 definition produces two flavours:
 
@@ -104,7 +104,7 @@ The async trait differs from the sync trait in two ways:
    adapter's `poll()` directly (they go through `with_peer`
    and typed client methods).
 
-Both traits live in `rizer-erldist`. Neither pulls in tokio.
+Both traits live in `erly-erldist`. Neither pulls in tokio.
 The async trait via `trait-variant` is type-only machinery.
 
 **Send-bound subtlety**: `trait-variant` generates the
@@ -119,16 +119,16 @@ Implementors should verify their error chain is `Send` end-
 to-end. A `static_assertions::assert_impl_all!(MyError: Send)`
 test in each adapter crate catches this at compile time.
 
-### `rizer-node-tokio` is a rewrite, not a port
+### `erly-node-tokio` is a rewrite, not a port
 
-`rizer-node` (today's `rizer-node-blocking` after rename) holds
+`erly-node` (today's `erly-node-blocking` after rename) holds
 its core state in `Rc<RefCell<NodeCore>>` (declared in the
-`rizer-node-blocking` crate's `Node` struct), which makes `Node`
+`erly-node-blocking` crate's `Node` struct), which makes `Node`
 `!Send`
 by design. The scope doc explicitly notes "cross-thread use is
 the actor pattern via `NodeReplyHandle`."
 
-`rizer-node-tokio` cannot simply implement the same surface
+`erly-node-tokio` cannot simply implement the same surface
 async. The ownership model has to change. Two viable shapes:
 
 - **`Arc<Mutex<NodeCore>>`**: straight translation; every
@@ -143,7 +143,7 @@ The right choice surfaces with the host-tier-1 buildout: we
 need to know what API patterns host crates rely on before we
 lock the Node's tokio shape. Per the sequencing in
 `roadmap/new-crates-and-tiers.md`, host tier 1 lands on
-`rizer-node-blocking` first; once the API surface is stable,
+`erly-node-blocking` first; once the API surface is stable,
 the tokio rewrite is designed against it.
 
 This is a substantial-work decision, NOT mechanical
@@ -191,8 +191,8 @@ That implies:
 
 ### Differential testing
 
-`rizer-erldist-tokio` inherits the differential oracle of
-`rizer-erldist` per ADR 0016 (adapter-crate oracle carve-out).
+`erly-erldist-tokio` inherits the differential oracle of
+`erly-erldist` per ADR 0016 (adapter-crate oracle carve-out).
 A direct envelope-equivalence test between the blocking and
 tokio adapters is straightforward to add and worth doing once.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env escript
-%% erl_ast_probe.erl -- Erlang side of the rizer-erl-ast differential oracle.
+%% erl_ast_probe.erl -- Erlang side of the erly-erl-ast differential oracle.
 %%
 %% Reads from stdin a series of blocks. Each block consists of:
 %%   - A header line:  <description>
@@ -188,7 +188,7 @@ format_errors([{_File, ErrList} | _]) ->
 %% a fixed path here.
 make_temp_dir() ->
     TmpRoot = os:getenv("TMPDIR", "/tmp"),
-    Base = filename:join(TmpRoot, "rizer-erl-ast-probe-" ++ os:getpid()),
+    Base = filename:join(TmpRoot, "erly-erl-ast-probe-" ++ os:getpid()),
     %% Remove any stale directory from a previous run, then recreate.
     file:del_dir_r(Base),
     ok = file:make_dir(Base),

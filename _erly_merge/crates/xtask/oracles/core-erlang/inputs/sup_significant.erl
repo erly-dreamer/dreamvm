@@ -2,7 +2,7 @@
 %% Exercises the `significant` map-form field added in OTP 24 alongside
 %% `auto_shutdown`. Three children: explicit true, explicit false, and
 %% absent (default false).
-%% Used by rizer-childspec tests (ADR 0010 oracle inheritance).
+%% Used by erly-childspec tests (ADR 0010 oracle inheritance).
 -module(sup_significant).
 -behaviour(supervisor).
 -export([init/1]).

@@ -1,0 +1,14 @@
+[package]
+name = "erly-epmd-blocking"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Synchronous TCP adapter for the erly-epmd EPMD client (std-only, no async)."
+
+# Layer 5: adapter over erly-epmd (layer 3).
+# Sans-io rule: std::net only; no tokio, mio, async-std, socket2.
+# See docs/crates/erly-epmd-blocking.md for scope, lifecycle, and open questions.
+
+[dependencies]
+erly-epmd = { path = "../erly-epmd" }

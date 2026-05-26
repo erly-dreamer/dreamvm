@@ -1,0 +1,21 @@
+[package]
+name = "erly-code"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Sans-io codec for code:all_loaded/0, code:which/1, code:module_status/1, code:purge/1, code:soft_purge/1. Pairs with erly-code-blocking per ADR 0017."
+
+# Layer 4 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
+# erly-rpc per ADR 0009. Sans-io per ADR 0002.
+# See docs/crates/erly-code.md for scope, behavioural guarantees,
+# and design notes.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+erly-rpc = { path = "../erly-rpc" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }

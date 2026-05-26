@@ -1,4 +1,4 @@
-//! Spec oracle (rizer-spec structural view vs OTP compile + spec/type/callback
+//! Spec oracle (erly-spec structural view vs OTP compile + spec/type/callback
 //!              attribute extraction)
 //!
 //! The probe compiles each curated Erlang source module via compile:file/2 with
@@ -11,7 +11,7 @@
 //!    |exported:[name/A,...]|optional:[name/A,...]"
 //!
 //! The Rust oracle test decodes absform_etf_hex, runs parse_forms, builds a
-//! SpecDb via rizer_spec::from_forms, computes the matching fingerprint,
+//! SpecDb via erly_spec::from_forms, computes the matching fingerprint,
 //! and asserts equality per entry.
 
 use std::process::Command;
@@ -24,7 +24,7 @@ use super::shared::{
 
 const SPEC_PROBE_REL: &str = "oracles/spec/probe.erl";
 const SPEC_INPUTS_REL: &str = "oracles/spec/inputs.toml";
-const SPEC_ORACLE_REL: &str = "../rizer-spec/tests/fixtures/spec_oracle.toml";
+const SPEC_ORACLE_REL: &str = "../erly-spec/tests/fixtures/spec_oracle.toml";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,7 +69,7 @@ fn parse_spec_line(input: &SpecInput, line: &str) -> Result<SpecEntry, String> {
     })
 }
 
-/// Regenerate the rizer-spec structural oracle by driving
+/// Regenerate the erly-spec structural oracle by driving
 /// `oracles/spec/probe.erl` over the curated Erlang source modules in
 /// `oracles/spec/inputs.toml`. Requires OTP on `PATH` (pinned via
 /// `mise.toml`). See ADR 0008.
@@ -102,7 +102,7 @@ pub fn gen_spec_oracle() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
 
     let header = format!(
-        "# spec_oracle.toml -- committed differential oracle for rizer-spec\n\
+        "# spec_oracle.toml -- committed differential oracle for erly-spec\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-spec-oracle\n\

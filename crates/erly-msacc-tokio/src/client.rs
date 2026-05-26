@@ -1,0 +1,239 @@
+//! `MsaccTokioClient` connection type and async BIF wrappers.
+
+use std::time::Duration;
+
+use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_etf::Term;
+use erly_msacc::{MsaccData, parse_term};
+use erly_rpc::{LocalCaller, Rpc, is_badrpc};
+use erly_rpc_tokio::{AsyncClient, DEFAULT_RPC_TIMEOUT};
+use erly_symbols::NodeName;
+
+use crate::error::MsaccTokioClientError;
+use crate::wire::{encode_available_call, encode_start_call, encode_stats_call};
+
+/// An async connection to a remote BEAM node that snapshots microstate
+/// accounting via `msacc:available/0`, `msacc:start/1`, and
+/// `msacc:stats/0`.
+///
+/// A thin newtype over [`AsyncClient`] (which owns the adapter task, the RPC
+/// correlation state machine, and the per-call timeout); this type adds the
+/// typed msacc query surface. Generic over the control-plane adapter so tests
+/// can substitute a recording mock; production code uses the default
+/// [`erly_erldist_tokio::DistConnection`] adapter via
+/// [`MsaccTokioClient::connect`].
+pub struct MsaccTokioClient<A: AsyncAdapter + Send + 'static>(
+    AsyncClient<A, MsaccTokioClientError>,
+    PeerInfo,
+);
+
+impl MsaccTokioClient<erly_erldist_tokio::DistConnection> {
+    /// Connect to a remote BEAM node and prepare for snapshots.
+    ///
+    /// Performs the full EPMD lookup + dist handshake via
+    /// [`erly_erldist_tokio::connect`], then synthesises the local
+    /// caller identity for the RPC state machine.
+    pub async fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &erly_erldist_tokio::ConnectOptions,
+    ) -> Result<Self, MsaccTokioClientError> {
+        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+            .await
+            .map_err(MsaccTokioClientError::Connect)?;
+        let peer_info = conn.peer().clone();
+        let lc = LocalCaller::try_from(local).map_err(MsaccTokioClientError::ZeroCreation)?;
+        let rpc = Rpc::new(lc, false);
+        let inner = AsyncClient::spawn(conn, rpc);
+        Ok(Self(inner, peer_info))
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> MsaccTokioClient<A> {
+    /// Build a `MsaccTokioClient` from caller-supplied parts.
+    ///
+    /// Test-only entry point used to drive the lifecycle through a mock async
+    /// adapter; production code calls [`MsaccTokioClient::connect`].
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        Self(AsyncClient::spawn(adapter, rpc), peer_info)
+    }
+
+    /// The per-call RPC timeout (the round-trip deadline each query waits
+    /// for a reply before returning [`MsaccTokioClientError::RpcTimeout`]).
+    /// Defaults to 5s. For `sample(duration)` the effective deadline is
+    /// this value plus `duration`.
+    pub fn rpc_timeout(&self) -> Duration {
+        self.0.rpc_timeout()
+    }
+
+    /// Set the per-call RPC timeout. Tool builders tune this to their
+    /// deployment: a short timeout for interactive use, a longer one for
+    /// slow operations. Applies to every subsequent query on this client.
+    /// For `sample(duration)` the effective deadline is this value plus
+    /// `duration`.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.0.set_rpc_timeout(timeout);
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        &self.1
+    }
+
+    /// Graceful shutdown of the async driver task.
+    ///
+    /// Equivalent to dropping the client (which triggers a shutdown command);
+    /// surfaced explicitly so callers can `await` the clean exit.
+    pub async fn close(self) {
+        let _ = self.0.shutdown().await;
+    }
+
+    /// Probe `msacc:available/0`.
+    ///
+    /// Returns `true` if microstate accounting is available on the remote
+    /// node, `false` otherwise. Useful before `sample` / `stats` to avoid
+    /// a stats call against a node where microstate accounting was disabled
+    /// at boot.
+    pub async fn available(&self) -> Result<bool, MsaccTokioClientError> {
+        let call = "msacc:available";
+        let reply = self.0.run_rpc(encode_available_call()).await?;
+        if let Some(reason) = is_badrpc(&reply) {
+            return Err(MsaccTokioClientError::BadRpc {
+                call,
+                reason: Box::new(reason.clone()),
+            });
+        }
+        match &reply {
+            Term::Atom(a) if a.as_str() == "true" => Ok(true),
+            Term::Atom(a) if a.as_str() == "false" => Ok(false),
+            _ => Err(MsaccTokioClientError::UnexpectedReply {
+                call,
+                term: Box::new(reply),
+            }),
+        }
+    }
+
+    /// Run a controlled measurement window via `msacc:start(Tmo)` and
+    /// return the resulting `msacc:stats/0` snapshot.
+    ///
+    /// The remote BEAM blocks for `duration`; the per-call RPC timeout
+    /// for the start leg is the underlying base timeout plus `duration`.
+    /// Returns [`MsaccData`] of kind [`MsaccKind::Data`].
+    ///
+    /// `duration` must be non-zero; `Duration::ZERO` is rejected with
+    /// [`MsaccTokioClientError::InvalidWindow`] without sending any RPC.
+    pub async fn sample(&self, duration: Duration) -> Result<MsaccData, MsaccTokioClientError> {
+        if duration.is_zero() {
+            return Err(MsaccTokioClientError::InvalidWindow(
+                "sample requires a non-zero window",
+            ));
+        }
+
+        let duration_ms = duration_to_ms(duration);
+
+        // The start/1 leg blocks on the remote for `duration`; extend the
+        // deadline accordingly so any non-trivial window does not trip
+        // RpcTimeout before the remote has finished.
+        let start_reply = self
+            .0
+            .run_rpc_with_timeout(
+                encode_start_call(duration_ms),
+                sample_start_timeout(duration),
+            )
+            .await?;
+
+        let start_call = "msacc:start";
+        if let Some(reason) = is_badrpc(&start_reply) {
+            return Err(MsaccTokioClientError::BadRpc {
+                call: start_call,
+                reason: Box::new(reason.clone()),
+            });
+        }
+        match &start_reply {
+            Term::Atom(a) if a.as_str() == "true" => {}
+            _ => {
+                return Err(MsaccTokioClientError::UnexpectedReply {
+                    call: start_call,
+                    term: Box::new(start_reply),
+                });
+            }
+        }
+
+        // Follow with a stats() call to collect the results.
+        let stats_reply = self.0.run_rpc(encode_stats_call()).await?;
+        decode_stats_reply(stats_reply)
+    }
+
+    /// Read the current accounting data without starting a window
+    /// (pure `msacc:stats/0`).
+    ///
+    /// Useful when accounting was already running on the remote and the
+    /// consumer just wants a snapshot. Returns [`MsaccData`] of kind
+    /// [`MsaccKind::Data`].
+    pub async fn stats(&self) -> Result<MsaccData, MsaccTokioClientError> {
+        let reply = self.0.run_rpc(encode_stats_call()).await?;
+        decode_stats_reply(reply)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reply decoding
+// ---------------------------------------------------------------------------
+
+/// Decode the reply from `msacc:stats/0`.
+///
+/// Per Behavioural Guarantee 6: `stats/0` returns the list of msacc maps
+/// directly -- no `{ok, _}` envelope. Anything that is not a proper list
+/// (or `Nil` for an empty result) is `UnexpectedReply`. A list that fails
+/// `erly_msacc::parse_term` maps to `Decode`.
+fn decode_stats_reply(reply: Term) -> Result<MsaccData, MsaccTokioClientError> {
+    let call = "msacc:stats";
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(MsaccTokioClientError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &reply {
+        Term::Nil => {}
+        Term::List { tail, .. } if matches!(tail.as_ref(), Term::Nil) => {}
+        _ => {
+            return Err(MsaccTokioClientError::UnexpectedReply {
+                call,
+                term: Box::new(reply),
+            });
+        }
+    }
+    parse_term(reply).map_err(|source| MsaccTokioClientError::Decode { call, source })
+}
+
+// ---------------------------------------------------------------------------
+// Timeout helpers (public for _internals)
+// ---------------------------------------------------------------------------
+
+/// Compute the per-call `run_rpc_with_timeout` deadline for the `msacc:start/1`
+/// leg of a `sample(duration)` call.
+///
+/// Used both by `sample()` (production) and by the window-arithmetic
+/// tests via `_internals`.
+pub fn sample_start_timeout(duration: Duration) -> Duration {
+    DEFAULT_RPC_TIMEOUT + duration
+}
+
+/// Convert a `Duration` to milliseconds, rounding up so any non-zero
+/// duration produces a non-zero ms value.
+///
+/// `as_millis` truncates, which would silently turn a sub-millisecond
+/// window into a 0 ms `msacc:start(0)` call -- a useless measurement
+/// that bypasses the [`MsaccTokioClientError::InvalidWindow`] guard.
+pub fn duration_to_ms(d: Duration) -> u64 {
+    let nanos = d.as_nanos();
+    let ms_u128 = nanos.div_ceil(1_000_000);
+    if ms_u128 > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        ms_u128 as u64
+    }
+}

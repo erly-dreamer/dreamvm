@@ -17,7 +17,7 @@ directions* that may or may not become scheduled crate work.
 
 ## Items
 
-- `shared-service-mode.md` -- Running rizer-based tools as a
+- `shared-service-mode.md` -- Running erly-based tools as a
   shared service or CI sandbox consuming BEAMs from less-
   trusted sources. Pairs with `../trust-model.md`; the items
   deferred today (tighter caps, message size limits, sandbox-

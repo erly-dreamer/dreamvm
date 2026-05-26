@@ -1,0 +1,45 @@
+//! `CprofScope` -- the argument vocabulary for `cprof:start/*` calls.
+
+use erly_symbols::Atom;
+
+/// Argument vocabulary for `cprof:start/*`.
+///
+/// Maps Rust variants to the four OTP arities:
+///
+/// | Variant            | OTP call                    |
+/// |--------------------|-----------------------------|
+/// | `All`              | `cprof:start/0`             |
+/// | `Module(m)`        | `cprof:start/1` (atom arg)  |
+/// | `Function(m, f)`   | `cprof:start/2`             |
+/// | `Mfa(m, f, a)`     | `cprof:start/3`             |
+///
+/// `All` and `Module` are the most common. `Function` and `Mfa` allow
+/// surgical scoping when only specific functions need measurement.
+///
+/// References (`~/github/erlang/otp/lib/tools/src/cprof.erl`):
+/// - `start/0` line 70; `start/1` line 84; `start/2` line 107;
+///   `start/3` line 122.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CprofScope {
+    /// Profile all loaded modules (and modules loaded in future).
+    ///
+    /// Maps to `cprof:start/0`.
+    All,
+
+    /// Profile all functions in a single module.
+    ///
+    /// Maps to `cprof:start/1` with the module name atom.
+    Module(Atom),
+
+    /// Profile all arities of a single function in a module.
+    ///
+    /// Maps to `cprof:start/2` with module and function name atoms.
+    Function(Atom, Atom),
+
+    /// Profile an exact MFA (module, function, arity).
+    ///
+    /// Maps to `cprof:start/3` with module atom, function atom, and
+    /// arity encoded as a small integer. OTP arity fits in `u8` (0-255)
+    /// but we accept `u32` so call sites do not need to cast.
+    Mfa(Atom, Atom, u32),
+}

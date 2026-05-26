@@ -1,0 +1,17 @@
+[package]
+name = "erly-childspec"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Static extractor of supervisor child specs from Core Erlang Module values."
+
+# Layer 5: analysis-tier model crate (see crates/xtask/src/main.rs::layer_map).
+# Sans-io per ADR 0002. Inherits its differential oracle from
+# erly-core-erlang per ADR 0010. Public surface declared in
+# docs/crates/erly-childspec.md.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-core-erlang = { path = "../erly-core-erlang" }
+erly-etf = { path = "../erly-etf" }

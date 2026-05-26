@@ -1,5 +1,5 @@
-//! fprof fixtures + oracle + project-probe oracle (rizer-fprof,
-//! rizer-project-probe differential oracles)
+//! fprof fixtures + oracle + project-probe oracle (erly-fprof,
+//! erly-project-probe differential oracles)
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,12 +10,12 @@ use serde::Serialize;
 use super::shared::{otp_release, render_body, run_command, write_oracle_file, xtask_dir};
 
 // ===========================================================================
-// fprof fixtures + oracle (rizer-fprof differential oracle)
+// fprof fixtures + oracle (erly-fprof differential oracle)
 // ===========================================================================
 
-const FPROF_FIXTURE_DIR_REL: &str = "crates/rizer-fprof/tests/fixtures";
+const FPROF_FIXTURE_DIR_REL: &str = "crates/erly-fprof/tests/fixtures";
 const FPROF_PROBE_REL: &str = "oracles/fprof/probe.erl";
-const FPROF_ORACLE_REL: &str = "../rizer-fprof/tests/fixtures/fprof_oracle.toml";
+const FPROF_ORACLE_REL: &str = "../erly-fprof/tests/fixtures/fprof_oracle.toml";
 
 const FPROF_FIXTURE_NAMES: &[&str] = &[
     "prime-fold-typical",
@@ -244,7 +244,7 @@ pub fn gen_fprof_oracle() -> Result<(), String> {
     }
 
     let header = format!(
-        "# fprof_oracle.toml -- committed differential oracle for rizer-fprof\n\
+        "# fprof_oracle.toml -- committed differential oracle for erly-fprof\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-fprof-fixtures\n\
@@ -252,7 +252,7 @@ pub fn gen_fprof_oracle() -> Result<(), String> {
          #\n\
          # OTP release: {release}\n\
          # Probe:       crates/xtask/oracles/fprof/probe.erl\n\
-         # Fixtures:    crates/rizer-fprof/tests/fixtures/\n\
+         # Fixtures:    crates/erly-fprof/tests/fixtures/\n\
          #\n\
          # Schema:\n\
          #   kind = \"profile\" -- one per fixture; decode-layer oracle.\n\
@@ -477,13 +477,13 @@ fn parse_kv_list(s: &str) -> Result<Vec<(String, u32)>, String> {
 // gen-project-probe-oracle
 // ---------------------------------------------------------------------------
 
-/// Regenerate the rizer-project-probe differential oracle.
+/// Regenerate the erly-project-probe differential oracle.
 ///
 /// Runs `mix deps.tree --format=plain`, `rebar3 tree`, `gleam deps tree`, and
 /// `gleam deps list` against the fixture projects in
-/// `crates/rizer-project-probe/tests/fixtures/projects/` and writes verbatim
+/// `crates/erly-project-probe/tests/fixtures/projects/` and writes verbatim
 /// stdout to the corresponding oracle files under
-/// `crates/rizer-project-probe/tests/fixtures/oracle/`.
+/// `crates/erly-project-probe/tests/fixtures/oracle/`.
 ///
 /// Requires mix, rebar3, and gleam on PATH (pinned via `mise.toml`).
 pub fn gen_project_probe_oracle() -> Result<(), String> {
@@ -495,7 +495,7 @@ pub fn gen_project_probe_oracle() -> Result<(), String> {
             "could not determine workspace root from xtask CARGO_MANIFEST_DIR".to_string()
         })?
         .to_path_buf();
-    let probe_dir = workspace_root.join("crates").join("rizer-project-probe");
+    let probe_dir = workspace_root.join("crates").join("erly-project-probe");
     let fixtures_dir = probe_dir.join("tests").join("fixtures");
     let projects_dir = fixtures_dir.join("projects");
     let oracle_dir = fixtures_dir.join("oracle");
@@ -534,7 +534,7 @@ pub fn gen_project_probe_oracle() -> Result<(), String> {
         }
         let body = String::from_utf8_lossy(&out.stdout);
         let header = format!(
-            "# rizer-project-probe oracle: mix::deps.tree\n\
+            "# erly-project-probe oracle: mix::deps.tree\n\
 # Tool: {mix_version}\n\
 # Captured against fixtures/projects/mix_demo/\n\
 # Regenerate via: cargo xtask gen-project-probe-oracle\n\
@@ -565,7 +565,7 @@ pub fn gen_project_probe_oracle() -> Result<(), String> {
         }
         let body = String::from_utf8_lossy(&out.stdout);
         let header = format!(
-            "# rizer-project-probe oracle: rebar3::tree\n\
+            "# erly-project-probe oracle: rebar3::tree\n\
 # Tool: {rebar3_version}\n\
 # Captured against fixtures/projects/rebar3_demo/\n\
 # Regenerate via: cargo xtask gen-project-probe-oracle\n\
@@ -597,7 +597,7 @@ pub fn gen_project_probe_oracle() -> Result<(), String> {
         }
         let body = String::from_utf8_lossy(&out.stdout);
         let header = format!(
-            "# rizer-project-probe oracle: gleam::deps tree\n\
+            "# erly-project-probe oracle: gleam::deps tree\n\
 # Tool: {gleam_version}\n\
 # Captured against fixtures/projects/gleam_demo/\n\
 # Regenerate via: cargo xtask gen-project-probe-oracle\n\
@@ -628,7 +628,7 @@ pub fn gen_project_probe_oracle() -> Result<(), String> {
         }
         let body = String::from_utf8_lossy(&out.stdout);
         let header = format!(
-            "# rizer-project-probe oracle: gleam::deps list\n\
+            "# erly-project-probe oracle: gleam::deps list\n\
 # Tool: {gleam_version}\n\
 # Captured against fixtures/projects/gleam_demo/\n\
 # Regenerate via: cargo xtask gen-project-probe-oracle\n\

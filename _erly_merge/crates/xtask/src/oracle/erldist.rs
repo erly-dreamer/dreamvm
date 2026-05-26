@@ -1,4 +1,4 @@
-//! Erldist oracle (rizer-erldist handshake + dist-message state machine
+//! Erldist oracle (erly-erldist handshake + dist-message state machine
 //!                 vs real OTP distribution wire bytes)
 //!
 //! The probe acts as a TCP acceptor, runs the OTP distribution handshake
@@ -39,7 +39,7 @@ use super::shared::{
 
 const ERLDIST_PROBE_REL: &str = "oracles/erldist/probe.erl";
 const ERLDIST_INPUTS_REL: &str = "oracles/erldist/inputs.toml";
-const ERLDIST_ORACLE_REL: &str = "../rizer-erldist/tests/fixtures/erldist_oracle.toml";
+const ERLDIST_ORACLE_REL: &str = "../erly-erldist/tests/fixtures/erldist_oracle.toml";
 
 /// One curated erldist input scenario.
 #[derive(Debug, Deserialize)]
@@ -112,7 +112,7 @@ fn parse_erldist_line(input: &ErldistInput, line: &str) -> Result<ErldistEntry, 
     })
 }
 
-/// Regenerate the rizer-erldist differential oracle by driving
+/// Regenerate the erly-erldist differential oracle by driving
 /// `oracles/erldist/probe.erl` against real OTP `erl` subprocesses.
 ///
 /// Requires OTP (`escript`, `erl`, `epmd`) on `PATH` (pinned via
@@ -151,7 +151,7 @@ pub fn gen_erldist_oracle() -> Result<(), String> {
         .collect::<Result<Vec<ErldistEntry>, String>>()?;
 
     let header = format!(
-        "# erldist_oracle.toml -- committed differential oracle for rizer-erldist\n\
+        "# erldist_oracle.toml -- committed differential oracle for erly-erldist\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-erldist-oracle\n\

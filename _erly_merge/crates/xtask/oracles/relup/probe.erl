@@ -1,5 +1,5 @@
 #!/usr/bin/env escript
-%% relup_probe.erl -- Erlang side of the rizer-relup fixture generator.
+%% relup_probe.erl -- Erlang side of the erly-relup fixture generator.
 %%
 %% Reads from stdin a series of lines. Each line is:
 %%   <description>\t<path-to-relup-source-file>

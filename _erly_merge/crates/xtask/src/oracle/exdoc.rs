@@ -1,7 +1,7 @@
-//! ExDoc fixtures (rizer-exdoc source corpus)
+//! ExDoc fixtures (erly-exdoc source corpus)
 //!
-//! All rizer-exdoc fixtures are hand-rolled and committed directly under
-//! `crates/rizer-exdoc/tests/fixtures/`:
+//! All erly-exdoc fixtures are hand-rolled and committed directly under
+//! `crates/erly-exdoc/tests/fixtures/`:
 //!
 //!   - `simple_exdoc.ex`: minimal happy-path fixture with one of each
 //!     recognised attribute name; maintain manually.
@@ -11,19 +11,19 @@
 //!     defmodule scanning, and non-ASCII content; maintain manually.
 //!
 //! No OTP or Elixir toolchain is needed -- both fixtures are hand-written
-//! Elixir source files maintained by the rizer team.
+//! Elixir source files maintained by the erly team.
 
-/// Report that all rizer-exdoc fixtures are hand-maintained and exit cleanly.
+/// Report that all erly-exdoc fixtures are hand-maintained and exit cleanly.
 ///
-/// All rizer-exdoc fixtures are hand-rolled and committed; there is nothing
+/// All erly-exdoc fixtures are hand-rolled and committed; there is nothing
 /// to auto-regenerate. This command is kept for symmetry with other `gen-*`
 /// xtask commands.
 pub fn gen_exdoc_fixtures() -> Result<(), String> {
-    eprintln!("rizer-exdoc: no auto-regenerated fixtures.");
+    eprintln!("erly-exdoc: no auto-regenerated fixtures.");
     eprintln!(
-        "All rizer-exdoc fixtures are hand-rolled and committed: \
+        "All erly-exdoc fixtures are hand-rolled and committed: \
          simple_exdoc.ex, comprehensive_exdoc.ex."
     );
-    eprintln!("Edit them directly under crates/rizer-exdoc/tests/fixtures/.");
+    eprintln!("Edit them directly under crates/erly-exdoc/tests/fixtures/.");
     Ok(())
 }

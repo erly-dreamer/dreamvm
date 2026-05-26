@@ -1,0 +1,18 @@
+[package]
+name = "erly-erl-rewrite"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Erlang abstract-format AST rewriter framework for the erly toolbox."
+
+# Layer 3: AST transformations over erly-erl-ast.
+# Sans-io per ADR 0002. Identity types via erly-symbols (ADR 0004).
+# Scope: docs/crates/erly-erl-rewrite.md.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-erl-ast = { path = "../erly-erl-ast" }
+
+[dev-dependencies]
+erly-beam-format = { path = "../erly-beam-format" }

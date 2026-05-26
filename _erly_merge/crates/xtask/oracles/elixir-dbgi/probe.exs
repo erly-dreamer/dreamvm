@@ -1,4 +1,4 @@
-# probe.exs -- Elixir side of the rizer-elixir-dbgi differential oracle.
+# probe.exs -- Elixir side of the erly-elixir-dbgi differential oracle.
 #
 # Reads one line from stdin: the absolute path to a compiled .beam file.
 # For each .beam path it prints exactly one tab-delimited output line:
@@ -21,7 +21,7 @@
 #
 # Error lines are: <path>\terror:<reason>
 #
-# The Rust oracle test decodes the same .beam via rizer-beam-format,
+# The Rust oracle test decodes the same .beam via erly-beam-format,
 # runs parse_module, computes the same fingerprint, and asserts equality.
 
 defmodule Probe do

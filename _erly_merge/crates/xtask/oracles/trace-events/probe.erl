@@ -1,7 +1,7 @@
 #!/usr/bin/env escript
 %%! -noshell
 %%
-%% Differential oracle probe for rizer-trace-events.
+%% Differential oracle probe for erly-trace-events.
 %%
 %% Reads each trace fixture file passed on stdin (one path per line) and emits
 %% one tab-separated summary line per fixture:

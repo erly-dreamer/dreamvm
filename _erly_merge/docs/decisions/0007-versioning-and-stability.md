@@ -5,14 +5,14 @@ Date: 2026-05-07
 
 ## Context
 
-`rizer` is a multi-crate ecosystem with two distinct kinds of
+`erly` is a multi-crate ecosystem with two distinct kinds of
 crates:
 
-- **Foundation crates** (`rizer-symbols`, `rizer-etf`,
-  `rizer-beam-format`, `rizer-erldist`, ...) that downstream
+- **Foundation crates** (`erly-symbols`, `erly-etf`,
+  `erly-beam-format`, `erly-erldist`, ...) that downstream
   consumers depend on. These accumulate Hyrum's-Law obligations
   the moment they have external users.
-- **Application crates** (`rizer-rollout`, ...) that are end-user
+- **Application crates** (`erly-rollout`, ...) that are end-user
   tools. These are consumed as binaries or as an internal stack, not
   as a library API.
 
@@ -39,7 +39,7 @@ a placeholder (`0.0.0`); each crate's `Cargo.toml` overrides it
 when the crate enters real release management.
 
 Lockstep versioning across the workspace is tempting but rigid:
-`rizer-symbols` and `rizer-rollout` have nothing in common
+`erly-symbols` and `erly-rollout` have nothing in common
 release-cadence-wise. Independent versions are the norm in the
 Rust ecosystem and we follow it.
 
@@ -66,7 +66,7 @@ A crate hits 1.0 when:
   expected functionality present, production-safe per its
   declared scope).
 - It has been used in anger by at least one application crate
-  in the rizer workspace, with the API holding up.
+  in the erly workspace, with the API holding up.
 - The maintainer is willing to commit to the obligations below.
 
 After 1.0:
@@ -118,7 +118,7 @@ feature, it stays on stable until the feature lands; the
 A crate's `publish` flag stays `false` until:
 
 1. The crate has hit 1.0 (per the conditions above), AND
-2. There is a real external consumer (not in the rizer
+2. There is a real external consumer (not in the erly
    workspace) interested in depending on it.
 
 Both conditions matter. A 1.0 crate without an external
@@ -159,8 +159,8 @@ it.
 ## What this does not say
 
 - This ADR does not name specific crates that will hit 1.0
-  first. Phase 1 of the roadmap suggests `rizer-etf` and
-  `rizer-symbols` are the natural early candidates because
+  first. Phase 1 of the roadmap suggests `erly-etf` and
+  `erly-symbols` are the natural early candidates because
   their scope is finite, but the actual 1.0 timing depends on
   use-in-anger.
 - This ADR does not commit to a release schedule. Releases

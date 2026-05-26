@@ -1,0 +1,22 @@
+[package]
+name = "erly-types-stdlib"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "OTP stdlib type-signature corpus over the erly-types lattice."
+
+# Layer 3: analysis-tier data crate (see
+# crates/xtask/src/main.rs::layer_map). Sans-io, salsa-free, no logging
+# per the scope doc. Depends only on erly-types (the lattice + TypeCtx)
+# and erly-symbols (the Mfa identity type). The generated corpus is
+# builder code that needs nothing but the TypeCtx constructor surface;
+# the spec-lowering pipeline runs at generation time in xtask, never at
+# runtime. No differential oracle: the corpus is generated *from* the
+# pinned OTP reference, so generation is the fidelity guarantee and a
+# regenerate-and-diff round-trip is the regression gate (see
+# docs/crates/erly-types-stdlib.md).
+
+[dependencies]
+erly-types = { path = "../erly-types" }
+erly-symbols = { path = "../erly-symbols" }

@@ -2,7 +2,7 @@
 %% Exercises the shutdown default for type=>supervisor children.
 %% - child_a: type=>supervisor, shutdown OMITTED -> default infinity.
 %% - child_b: type=>worker (default), shutdown OMITTED -> default 5000.
-%% Used by rizer-childspec tests (B1: shutdown-default for supervisor type).
+%% Used by erly-childspec tests (B1: shutdown-default for supervisor type).
 -module(sup_supervisor_child).
 -behaviour(supervisor).
 -export([init/1]).

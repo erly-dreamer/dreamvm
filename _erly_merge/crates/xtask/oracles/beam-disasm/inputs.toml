@@ -11,8 +11,8 @@
 
 [[input]]
 description = "disasm_corpus_core.beam (ext calls, bif/gc_bif, select_val/select_tuple_arity, maps, bs_create_bin/bs_match, make_fun3/call_fun2, floats; +debug_info Line chunk)"
-path = "crates/rizer-beam-disasm/tests/fixtures/disasm_corpus_core.beam"
+path = "crates/erly-beam-disasm/tests/fixtures/disasm_corpus_core.beam"
 
 [[input]]
 description = "disasm_corpus_frames.beam (multi-clause stack frames: allocate, test_heap, init_yregs z=1 list; +debug_info Line chunk)"
-path = "crates/rizer-beam-disasm/tests/fixtures/disasm_corpus_frames.beam"
+path = "crates/erly-beam-disasm/tests/fixtures/disasm_corpus_frames.beam"

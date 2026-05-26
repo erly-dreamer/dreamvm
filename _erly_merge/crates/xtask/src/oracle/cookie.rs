@@ -1,4 +1,4 @@
-//! Cookie oracle (rizer-cookie::read_from_path vs OTP auth.erl)
+//! Cookie oracle (erly-cookie::read_from_path vs OTP auth.erl)
 //!
 //! Cookie validation is filesystem-shaped: permissions live on the inode,
 //! not in the content. The xtask creates a temp file per input with the
@@ -18,7 +18,7 @@ use super::shared::{
 
 const COOKIE_PROBE_REL: &str = "oracles/cookie/probe.erl";
 const COOKIE_INPUTS_REL: &str = "oracles/cookie/inputs.toml";
-const COOKIE_ORACLE_REL: &str = "../rizer-cookie/tests/fixtures/cookie_oracle.toml";
+const COOKIE_ORACLE_REL: &str = "../erly-cookie/tests/fixtures/cookie_oracle.toml";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,7 +152,7 @@ pub fn gen_cookie_oracle() -> Result<(), String> {
         .collect::<Result<_, String>>()?;
 
     let header = format!(
-        "# cookie_oracle.toml -- committed differential oracle for rizer-cookie\n\
+        "# cookie_oracle.toml -- committed differential oracle for erly-cookie\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-cookie-oracle\n\

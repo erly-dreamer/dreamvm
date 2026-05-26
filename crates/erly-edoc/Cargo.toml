@@ -1,0 +1,17 @@
+[package]
+name = "erly-edoc"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Scanner for legacy EDoc comment blocks in Erlang source."
+
+# Layer 3: EDoc tag scanner (see crates/xtask/src/main.rs::layer_map).
+# Sans-io per ADR 0002. No library dependencies (std-only); the scanner is
+# a self-contained line walker over UTF-8 source text. No differential
+# oracle: the alternative (OTP edoc:files/1) would conflate scanning with
+# EDoc higher-level semantics (it filters on doc-comment shape and may
+# drop tags we surface as Unknown). ADR 0010's view-crate carve-out does
+# not apply. Public surface declared in docs/crates/erly-edoc.md.
+
+[dependencies]

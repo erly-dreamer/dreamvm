@@ -57,7 +57,7 @@ run(disc_copies_typical, _DestDir) ->
      || N <- lists:seq(6, 10)],
     ok = mnesia:dirty_delete({accounts, 3}),
     %% (update_counter and clear_table op-shapes are exercised in
-    %% rizer-mnesia's unit tests via synthesised DCLs; mnesia's
+    %% erly-mnesia's unit tests via synthesised DCLs; mnesia's
     %% dirty_update_counter requires a counter at record slot 3,
     %% which the accounts schema does not match.)
     mnesia:dump_log(),

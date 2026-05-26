@@ -15,7 +15,7 @@
 %%   3. Writes <output_dir>/<stem>.core.txt -- core_pp:format/1 of the c_module,
 %%      as a UTF-8 text file.
 %%      NOTE: the .core.txt outputs are committed reference material for the
-%%      deferred text-parser follow-on (see docs/crates/rizer-core-erlang.md,
+%%      deferred text-parser follow-on (see docs/crates/erly-core-erlang.md,
 %%      Deferred section). They are not asserted at v0.1.
 %%
 %% The probe is called once per input by `cargo xtask gen-core-erlang-oracle`.

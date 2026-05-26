@@ -1,0 +1,318 @@
+//! `Cookie` newtype and the public read / create entry points.
+
+use std::path::Path;
+
+use erly_symbols::Atom;
+use rand::Rng as _;
+
+use crate::error::{CookieError, FileKind};
+
+/// An Erlang authentication cookie.
+///
+/// Newtype wrapping an [`Atom`] so consumers cannot accidentally
+/// compare a cookie against an unrelated atom. The underlying
+/// `Atom` is recoverable via [`Cookie::as_atom`] / [`Cookie::into_atom`]
+/// for the dist-protocol crate that needs to send it on the wire.
+///
+/// Cookies are only constructed by reading them through
+/// [`read_default`] or [`read_from_path`] -- there is no public
+/// `from_str`-shaped constructor in v0.1. See the scope-doc
+/// open questions for the rationale and the future
+/// `trusted_from_str` shape.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Cookie(Atom);
+
+impl Cookie {
+    /// Borrow the underlying `Atom`.
+    pub fn as_atom(&self) -> &Atom {
+        &self.0
+    }
+
+    /// Consume the cookie and return the underlying `Atom`.
+    pub fn into_atom(self) -> Atom {
+        self.0
+    }
+}
+
+impl std::fmt::Display for Cookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Cookies are an authentication secret; never print the
+        // body in Display. Debug renders the wrapped atom for
+        // dev-time inspection.
+        f.write_str("Cookie(<redacted>)")
+    }
+}
+
+/// Read the Erlang cookie using OTP's two-tier path search
+/// (`auth.erl:432-477`).
+///
+/// Resolution order (Linux; macOS and Windows are out of scope --
+/// see the scope doc's Deferred section):
+///
+/// 1. If `$HOME` is set: try `$HOME/.erlang.cookie`. On `enoent`
+///    only, fall through to (2). On any other filesystem error,
+///    surface it as [`CookieError::Io`] and stop.
+/// 2. Try `$XDG_CONFIG_HOME/erlang/.erlang.cookie`, falling back
+///    to `$HOME/.config/erlang/.erlang.cookie` when `$XDG_CONFIG_HOME`
+///    is unset (but `$HOME` is set).
+/// 3. If `$HOME` is unset and `$XDG_CONFIG_HOME` is also unset, no
+///    path can be derived; returns [`CookieError::NoHomeAndNoXdg`].
+///
+/// Validates owner-only permissions (Unix) and OTP-equivalent
+/// content rules. See [`CookieError`] for the typed reject paths.
+pub fn read_default() -> Result<Cookie, CookieError> {
+    let home = std::env::var_os("HOME");
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
+
+    // Step 1: try $HOME/.erlang.cookie when HOME is set.
+    if let Some(ref home_val) = home {
+        let home_path = std::path::PathBuf::from(home_val).join(".erlang.cookie");
+        match read_from_path(&home_path) {
+            Ok(cookie) => return Ok(cookie),
+            Err(CookieError::NotFound) => {
+                // enoent only: fall through to XDG path per OTP auth.erl:444.
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Step 2: try the XDG config path.
+    let xdg_base = match (xdg_config_home, home) {
+        (Some(xdg), _) if !xdg.is_empty() => std::path::PathBuf::from(xdg),
+        (_, Some(h)) => std::path::PathBuf::from(h).join(".config"),
+        (None, None) | (Some(_), None) => return Err(CookieError::NoHomeAndNoXdg),
+    };
+    let xdg_path = xdg_base.join("erlang").join(".erlang.cookie");
+
+    read_from_path(&xdg_path)
+}
+
+/// Read the cookie from an explicit filesystem path.
+///
+/// Same validation as [`read_default`], but from the supplied
+/// path. Used by tests and by callers that already have the path
+/// (release deployments, container setups, override flags).
+pub fn read_from_path(path: &Path) -> Result<Cookie, CookieError> {
+    // 1. Stat the path, following symlinks. OTP uses
+    //    `file:raw_read_file_info` (stat, not lstat) so symlinks are
+    //    resolved before any type or permission check -- a symlink
+    //    pointing at a valid regular cookie file is accepted. The
+    //    `check_attributes` guard (`Type =/= regular`) then applies to
+    //    the resolved target, not the link itself.
+    let metadata = std::fs::metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CookieError::NotFound
+        } else {
+            CookieError::Io { source: e }
+        }
+    })?;
+    let ft = metadata.file_type();
+    if !ft.is_file() {
+        let kind = classify_file_type(ft);
+        return Err(CookieError::NotRegularFile { kind });
+    }
+
+    // 2. Unix: validate owner-only permissions on the resolved target.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(CookieError::BadPermissions { mode });
+        }
+    }
+
+    // 3. Read file contents.
+    let bytes = std::fs::read(path).map_err(|e| CookieError::Io { source: e })?;
+
+    // 4. Validate body per OTP check_cookie/check_cookie1 rules.
+    let body = validate_cookie_bytes(&bytes)?;
+
+    // 5. Construct Atom from body bytes.
+    let atom = Atom::from_utf8(&body).map_err(|source| CookieError::AtomConstruction { source })?;
+
+    // 6. Wrap and return.
+    Ok(Cookie(atom))
+}
+
+/// Read the Erlang cookie if it exists; create it if it does not.
+///
+/// Matches OTP's `auth:read_cookie/0` read-or-create semantics
+/// (`auth.erl:432-477`). The two-tier path search is the same as
+/// [`read_default`]:
+///
+/// 1. If `$HOME` is set and `$HOME/.erlang.cookie` exists, return it.
+/// 2. If `$HOME` is set and `$HOME/.erlang.cookie` is absent (`enoent`),
+///    fall through to the XDG path.
+/// 3. If the XDG path exists, return it.
+/// 4. If neither path exists, create the cookie file:
+///    - at `$HOME/.erlang.cookie` when `$HOME` is set (OTP `auth.erl:447`);
+///    - at the XDG path when `$HOME` is unset but `$XDG_CONFIG_HOME` is set
+///      (OTP `auth.erl:466`).
+/// 5. If `$HOME` is unset and `$XDG_CONFIG_HOME` is also unset, returns
+///    [`CookieError::NoHomeAndNoXdg`].
+///
+/// The generated cookie is 20 uppercase ASCII letters (`A-Z`), produced by
+/// the thread-local CSPRNG. File mode is `0o400` on Unix.
+///
+/// `create_at_path` uses `std::fs::write`, which truncates and overwrites
+/// any existing file. If another process created the file in the TOCTOU
+/// window, our write wins. OTP's `auth:read_cookie/0` has the same window;
+/// the mitigation is the same: the file belongs to the owner.
+pub fn ensure_default() -> Result<Cookie, CookieError> {
+    let home = std::env::var_os("HOME");
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
+
+    // Determine the two candidate paths upfront so we know where to create
+    // if both are absent.
+    let home_path = home
+        .as_ref()
+        .map(|h| std::path::PathBuf::from(h).join(".erlang.cookie"));
+
+    let xdg_base = match (xdg_config_home.as_ref(), home.as_ref()) {
+        (Some(xdg), _) if !xdg.is_empty() => Some(std::path::PathBuf::from(xdg)),
+        (_, Some(h)) => Some(std::path::PathBuf::from(h).join(".config")),
+        _ => None,
+    };
+    let xdg_path = xdg_base.map(|b| b.join("erlang").join(".erlang.cookie"));
+
+    // Try HOME path first.
+    if let Some(ref hp) = home_path {
+        match read_from_path(hp) {
+            Ok(cookie) => return Ok(cookie),
+            Err(CookieError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Try XDG path.
+    if let Some(ref xp) = xdg_path {
+        match read_from_path(xp) {
+            Ok(cookie) => return Ok(cookie),
+            Err(CookieError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Both absent (or inapplicable): create at the preferred location.
+    // Preference: HOME path if $HOME is set (OTP auth.erl:447), else XDG
+    // path if resolvable (OTP auth.erl:466), else no-path error.
+    let create_path = home_path.or(xdg_path).ok_or(CookieError::NoHomeAndNoXdg)?;
+
+    create_at_path(&create_path)?;
+    // Re-read through the normal validation path.
+    read_from_path(&create_path)
+}
+
+/// Write a fresh cookie to `path`, set mode `0o400`, and return the cookie.
+///
+/// The generated cookie is 20 uppercase letters (`A-Z`) produced by the
+/// thread-local CSPRNG. This is OTP's `create_cookie/1` output alphabet
+/// but with a cryptographically strong RNG instead of OTP's LCG.
+///
+/// Errors on any filesystem failure. Does not check whether `path`
+/// already exists -- callers that want read-or-create semantics should
+/// use [`ensure_default`].
+pub fn create_at_path(path: &Path) -> Result<Cookie, CookieError> {
+    let cookie_str = gen_cookie_string();
+    write_cookie_file(path, cookie_str.as_bytes())?;
+    // Parse through the normal reader to get the Cookie value and to
+    // double-check our own output.
+    read_from_path(path)
+}
+
+/// Generate a 20-character cookie string from `A-Z` using the thread-local
+/// CSPRNG. Matches OTP's `random_cookie/3` output alphabet.
+fn gen_cookie_string() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut rng = rand::rng();
+    (0..20)
+        .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
+        .collect()
+}
+
+/// Write `content` to `path` and set Unix mode `0o400`.
+fn write_cookie_file(path: &Path, content: &[u8]) -> Result<(), CookieError> {
+    std::fs::write(path, content).map_err(|e| CookieError::Io { source: e })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))
+            .map_err(|e| CookieError::Io { source: e })?;
+    }
+    Ok(())
+}
+
+/// Classify a non-regular file type for error reporting.
+///
+/// Called only with metadata from `fs::metadata` (stat), which has already
+/// followed symlinks; `ft.is_symlink()` is always false here.
+fn classify_file_type(ft: std::fs::FileType) -> FileKind {
+    if ft.is_dir() {
+        return FileKind::Directory;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if ft.is_fifo() {
+            return FileKind::Fifo;
+        }
+        FileKind::Other(format!("{ft:?}"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ft;
+        FileKind::Other("unknown".to_string())
+    }
+}
+
+/// Walk bytes per OTP's `check_cookie/2` + `check_cookie1/2` rules.
+///
+/// Returns the body bytes (printable-ASCII portion), or an error.
+/// The body excludes any trailing `\n`, `\r`, or space bytes that
+/// appear after the first non-body character.
+fn validate_cookie_bytes(bytes: &[u8]) -> Result<Vec<u8>, CookieError> {
+    let mut body: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut in_trailing = false;
+
+    for (pos, &byte) in bytes.iter().enumerate() {
+        if in_trailing {
+            // check_cookie1: only \n, \r, space allowed.
+            match byte {
+                b'\n' | b'\r' | b' ' => {}
+                _ => {
+                    return Err(CookieError::BadCharacter {
+                        byte,
+                        position: pos,
+                    });
+                }
+            }
+        } else {
+            // check_cookie: body is 0x20..=0x7E (OTP's $\s..$~).
+            match byte {
+                0x20..=0x7E => body.push(byte),
+                _ => {
+                    // First non-body byte: switch to trailing mode.
+                    // Space (0x20) is in the body range so never reaches
+                    // here; \n and \r are the common triggers.
+                    in_trailing = true;
+                    match byte {
+                        b'\n' | b'\r' => {}
+                        _ => {
+                            return Err(CookieError::BadCharacter {
+                                byte,
+                                position: pos,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if body.is_empty() {
+        return Err(CookieError::EmptyCookie);
+    }
+
+    Ok(body)
+}

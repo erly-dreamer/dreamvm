@@ -1,0 +1,283 @@
+//! Per-error-variant unit tests using hand-corrupted minimal headers.
+//!
+//! Each test builds the smallest byte sequence that exercises one
+//! `DetsError` variant, then asserts the error matches. Also contains
+//! real-fixture and corruption tests for `verify_header_md5`.
+
+use erly_dets::{DetsError, parse, parse_permissive};
+use std::fs;
+use std::path::PathBuf;
+
+/// A v9 header is 312 bytes; we set every field to the smallest
+/// valid value and then point the trailer at EOF so the parsed
+/// file would be considered valid in every other respect. Tests
+/// then mutate one field at a time to exercise specific errors.
+fn minimal_header() -> Vec<u8> {
+    let mut h = vec![0u8; 312];
+
+    let put_u32 = |buf: &mut [u8], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
+    };
+
+    // freelist_pos = 0, cookie = MAGIC.
+    put_u32(&mut h, 4, 0x00ab_cdef);
+    // closed_properly = 1.
+    put_u32(&mut h, 8, 1);
+    // type = 1 (set).
+    put_u32(&mut h, 12, 1);
+    // version = 9.
+    put_u32(&mut h, 16, 9);
+    // m = 0 -- no slots, iterator yields nothing.
+    put_u32(&mut h, 20, 0);
+    // keypos = 1.
+    put_u32(&mut h, 28, 1);
+    // hash_method = 1 (phash2).
+    put_u32(&mut h, 48, 1);
+    // fl_base = 0 (use default BASE).
+
+    // Append 1024 bytes for SegmentArray Pointers (HEADEND=312, SEGARRSZ*4=1024)
+    // so the slice is at least 312+1024 = 1336 bytes; values are zero, meaning
+    // every part is unallocated, which is fine for an m=0 table.
+    h.extend(vec![0u8; 1024]);
+
+    // Trailer: file_size = total_len - fl_base. fl_base is 0 here.
+    let total_len = (h.len() + 4) as u32;
+    h.extend(total_len.to_be_bytes());
+    h
+}
+
+#[test]
+fn minimal_header_parses() {
+    let bytes = minimal_header();
+    let dets = parse(&bytes).expect("parses");
+    assert_eq!(dets.header().no_objects, 0);
+    assert_eq!(dets.header().keypos, 1);
+    assert_eq!(dets.objects().count(), 0);
+}
+
+#[test]
+fn header_truncated_under_312() {
+    let bytes = vec![0u8; 100];
+    let err = parse(&bytes).unwrap_err();
+    assert!(matches!(err, DetsError::HeaderTruncated { .. }));
+}
+
+#[test]
+fn trailer_truncated_when_no_trailer_bytes() {
+    // Build a 312-byte slice (exactly HEADEND) with valid cookie, type,
+    // version, and hash fields so parse_header succeeds, but read_trailer
+    // then fails because there are no trailer bytes. parse must surface
+    // TrailerTruncated, not HeaderTruncated, so a tool builder can
+    // distinguish the two cases.
+    let mut bytes = vec![0u8; 312];
+    let put_u32 = |buf: &mut [u8], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
+    };
+    put_u32(&mut bytes, 4, 0x00ab_cdef); // cookie = MAGIC
+    put_u32(&mut bytes, 8, 1); // closed_properly = 1
+    put_u32(&mut bytes, 12, 1); // type = set
+    put_u32(&mut bytes, 16, 9); // version = 9
+    put_u32(&mut bytes, 48, 1); // hash_method = phash2
+    let err = parse(&bytes).unwrap_err();
+    assert!(
+        matches!(err, DetsError::TrailerTruncated { needed: 316, .. }),
+        "expected TrailerTruncated; got: {err:?}"
+    );
+}
+
+#[test]
+fn not_a_dets_file_when_cookie_wrong() {
+    let mut bytes = minimal_header();
+    // Stomp the cookie.
+    bytes[4..8].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    let err = parse(&bytes).unwrap_err();
+    assert!(matches!(err, DetsError::NotADetsFile { cookie } if cookie == 0xdead_beef));
+}
+
+#[test]
+fn bad_version_when_not_nine() {
+    let mut bytes = minimal_header();
+    bytes[16..20].copy_from_slice(&8u32.to_be_bytes());
+    let err = parse(&bytes).unwrap_err();
+    assert!(matches!(err, DetsError::BadVersion { version: 8 }));
+}
+
+#[test]
+fn invalid_table_type_code() {
+    let mut bytes = minimal_header();
+    bytes[12..16].copy_from_slice(&42u32.to_be_bytes());
+    let err = parse(&bytes).unwrap_err();
+    assert!(matches!(err, DetsError::InvalidTableType { code: 42 }));
+}
+
+#[test]
+fn invalid_hash_method_code() {
+    let mut bytes = minimal_header();
+    bytes[48..52].copy_from_slice(&7u32.to_be_bytes());
+    let err = parse(&bytes).unwrap_err();
+    assert!(matches!(err, DetsError::InvalidHashMethod { code: 7 }));
+}
+
+#[test]
+fn invalid_closed_flag_rejected() {
+    let mut bytes = minimal_header();
+    // closed_properly = 99 -- neither CLOSED_PROPERLY nor
+    // NOT_PROPERLY_CLOSED. OTP returns not_a_dets_file; we surface
+    // a dedicated InvalidClosedFlag.
+    bytes[8..12].copy_from_slice(&99u32.to_be_bytes());
+    let err = parse(&bytes).unwrap_err();
+    assert!(matches!(err, DetsError::InvalidClosedFlag { code: 99 }));
+    // Permissive parser must reject too -- this is corruption,
+    // not an unclosed-file condition.
+    let err2 = parse_permissive(&bytes).unwrap_err();
+    assert!(matches!(err2, DetsError::InvalidClosedFlag { code: 99 }));
+}
+
+#[test]
+fn not_closed_when_strict() {
+    let mut bytes = minimal_header();
+    bytes[8..12].copy_from_slice(&0u32.to_be_bytes());
+    let err = parse(&bytes).unwrap_err();
+    assert!(matches!(err, DetsError::NotClosed));
+}
+
+#[test]
+fn permissive_parser_accepts_not_closed() {
+    let mut bytes = minimal_header();
+    bytes[8..12].copy_from_slice(&0u32.to_be_bytes());
+    let dets = parse_permissive(&bytes).expect("permissive parses");
+    use erly_dets::ClosedStatus;
+    assert_eq!(
+        dets.header().closed_properly,
+        ClosedStatus::NotProperlyClosed
+    );
+}
+
+#[test]
+fn trailer_mismatch_when_strict() {
+    let mut bytes = minimal_header();
+    let total = bytes.len();
+    // Stomp the trailer to a wrong value.
+    bytes[total - 4..].copy_from_slice(&999u32.to_be_bytes());
+    let err = parse(&bytes).unwrap_err();
+    assert!(matches!(err, DetsError::TrailerMismatch { .. }));
+}
+
+#[test]
+fn permissive_parser_accepts_trailer_mismatch() {
+    let mut bytes = minimal_header();
+    let total = bytes.len();
+    bytes[total - 4..].copy_from_slice(&999u32.to_be_bytes());
+    parse_permissive(&bytes).expect("permissive accepts trailer mismatch");
+}
+
+// --- verify_header_md5 tests ------------------------------------------------
+
+fn fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+/// Real-fixture test: load each committed v9(c) fixture and assert that
+/// `verify_header_md5()` returns `Ok(())`. These fixtures were produced by
+/// the OTP toolchain pinned in `mise.toml` and are confirmed v9(c) (non-zero
+/// MD5 at offset 168). This exercises the actual recompute path.
+#[test]
+fn verify_header_md5_real_fixtures_ok() {
+    for name in &[
+        "set-typical.dets",
+        "bag-typical.dets",
+        "duplicate-bag-typical.dets",
+    ] {
+        let bytes = fs::read(fixture_path(name)).expect("read fixture");
+        let dets = parse(&bytes).expect("parse fixture");
+        dets.verify_header_md5()
+            .unwrap_or_else(|e| panic!("{name}: expected Ok(()), got {e:?}"));
+    }
+}
+
+/// v9(a)/v9(b) short-circuit: a header with all-zero MD5 must return
+/// `Ok(())` without attempting to compute or compare anything. We use the
+/// `minimal_header()` helper which leaves the MD5 field zeroed.
+#[test]
+fn verify_header_md5_all_zero_is_noop() {
+    let bytes = minimal_header();
+    // Confirm the MD5 field is zero in the minimal header (offset 168).
+    assert_eq!(
+        &bytes[168..184],
+        &[0u8; 16],
+        "minimal_header md5 field must be zero"
+    );
+    let dets = parse(&bytes).expect("parse");
+    dets.verify_header_md5().expect("all-zero md5 is always Ok");
+}
+
+/// Corruption test: corrupt one byte inside the digested span (bytes 12..168)
+/// of a real fixture, re-parse with `parse_permissive` (bypassing the trailer
+/// check since the md5 field is still present), and assert `verify_header_md5`
+/// returns `Err(Md5Mismatch)` with `stored != computed`.
+#[test]
+fn verify_header_md5_detects_corruption() {
+    let mut bytes = fs::read(fixture_path("set-typical.dets")).expect("read fixture");
+
+    // Corrupt a byte at offset 20 (inside the digested span bytes[12..168]).
+    let original = bytes[20];
+    bytes[20] = original.wrapping_add(1);
+
+    // Use parse_permissive: the MD5 field itself is untouched but the digest
+    // won't match. The trailer is still valid so strict parse would also work,
+    // but permissive is explicit about bypassing any other condition.
+    let dets = parse_permissive(&bytes).expect("parse with corruption");
+    let err = dets
+        .verify_header_md5()
+        .expect_err("corrupted span must fail md5");
+    match err {
+        DetsError::Md5Mismatch { stored, computed } => {
+            assert_ne!(stored, computed, "stored and computed must differ");
+        }
+        other => panic!("expected Md5Mismatch, got {other:?}"),
+    }
+}
+
+// --- parse() mandatory MD5 validation tests (Fix F-0001) --------------------
+
+/// Strict parse must reject a v9(c) file whose MD5 digest region has been
+/// corrupted (OTP dets_v9.erl::check_file_header/2 lines 532-534). Flipping
+/// one byte in the digested span [12..168] leaves the stored MD5 intact but
+/// makes the recomputed digest disagree.
+#[test]
+fn strict_parse_rejects_md5_mismatch() {
+    let mut bytes = fs::read(fixture_path("set-typical.dets")).expect("read fixture");
+
+    // Flip a byte inside the digested span to invalidate the MD5.
+    let original = bytes[20];
+    bytes[20] = original.wrapping_add(1);
+
+    let err = parse(&bytes).unwrap_err();
+    assert!(
+        matches!(err, DetsError::Md5Mismatch { .. }),
+        "expected Md5Mismatch from strict parse; got: {err:?}"
+    );
+}
+
+/// Permissive parse must accept the same MD5-corrupted file that strict parse
+/// rejects. The caller can then call verify_header_md5() explicitly if needed.
+#[test]
+fn permissive_parse_accepts_md5_mismatch() {
+    let mut bytes = fs::read(fixture_path("set-typical.dets")).expect("read fixture");
+
+    // Same corruption as strict_parse_rejects_md5_mismatch.
+    let original = bytes[20];
+    bytes[20] = original.wrapping_add(1);
+
+    // permissive parse must succeed despite the corrupt digest.
+    let dets = parse_permissive(&bytes).expect("permissive parse must accept MD5-corrupted file");
+
+    // Confirm the underlying digest really is invalid so we know the test
+    // exercises the right path.
+    assert!(
+        matches!(dets.verify_header_md5(), Err(DetsError::Md5Mismatch { .. })),
+        "verify_header_md5 must report mismatch after permissive parse"
+    );
+}

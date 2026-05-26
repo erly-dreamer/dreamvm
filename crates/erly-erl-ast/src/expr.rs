@@ -1,0 +1,660 @@
+//! Expressions, patterns, clauses, and bitstring elements.
+//!
+//! A single [`Expr`] enum spans both expression and pattern positions
+//! (mirroring OTP's `expr_max` / `pattern` overlap in `erl_parse.yrl`).
+//! Consumers that want a strict pattern grammar layer their own
+//! predicate on top.
+
+use erly_etf::{BigInt, EtfFloat};
+use erly_symbols::Atom;
+
+use crate::anno::Anno;
+use crate::type_expr::TypeExpr;
+
+/// A clause -- the universal shape used by functions, lambdas,
+/// `case` / `if` / `receive` / `try`, and `maybe ... else` branches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Clause {
+    /// Patterns at the clause head. (`if` clauses carry an empty
+    /// `patterns` and use guards to discriminate.)
+    pub patterns: Vec<Expr>,
+    /// Guard sequences. The outer `Vec` is the list of `;`-separated
+    /// alternatives; the inner `Vec` is the `,`-separated tests of
+    /// one alternative. Empty outer means "no guard".
+    pub guards: Vec<Vec<Expr>>,
+    /// Body expressions.
+    pub body: Vec<Expr>,
+    /// Source position.
+    pub anno: Anno,
+}
+
+/// An expression or pattern. Every variant carries an [`Anno`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    // -- Literals ---------------------------------------------------
+    /// Atom literal.
+    Atom {
+        /// Atom value.
+        value: Atom,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Integer literal that fits `i64`.
+    Integer {
+        /// Integer value.
+        value: i64,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Integer literal that exceeds `i64::MAX`. Carries the wire-shape
+    /// `BigInt` from `erly-etf` because its construction cost was
+    /// already paid at ETF decode; consumers needing arithmetic
+    /// convert at the boundary.
+    BigInteger {
+        /// Big-integer value.
+        value: BigInt,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Float literal. Carries `EtfFloat` so equality and hashing are
+    /// bit-equal (NaN-stable) per the ETF wire-shape contract.
+    Float {
+        /// Float value.
+        value: EtfFloat,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Character literal. Stored as a 32-bit codepoint -- the OTP
+    /// scanner accepts codepoints that Rust's `char` rejects
+    /// (surrogates, values above `0x10FFFF`).
+    Char {
+        /// Codepoint value.
+        value: u32,
+        /// Source position.
+        anno: Anno,
+    },
+    /// String literal. Stored as a sequence of codepoints; a source
+    /// `"abc"` is a syntactic shorthand for an integer list at the
+    /// AST.
+    String {
+        /// Codepoints in order.
+        value: Vec<u32>,
+        /// Source position.
+        anno: Anno,
+    },
+
+    // -- Variables and structural ----------------------------------
+    /// Variable reference. `_` is `Var { name: <atom "_"> }`.
+    Var {
+        /// Variable name.
+        name: Atom,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Match operator (`Pattern = Expression`).
+    Match {
+        /// Left-hand pattern.
+        pattern: Box<Expr>,
+        /// Right-hand expression.
+        expr: Box<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Empty list (`[]`).
+    Nil {
+        /// Source position.
+        anno: Anno,
+    },
+
+    // -- Construction ----------------------------------------------
+    /// Tuple construction.
+    Tuple {
+        /// Tuple elements.
+        elements: Vec<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Cons (`[Head | Tail]`).
+    Cons {
+        /// List head.
+        head: Box<Expr>,
+        /// List tail.
+        tail: Box<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Map construction (`#{K => V, ...}`).
+    Map {
+        /// Map entries in source order.
+        entries: Vec<MapEntry>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Map update (`Base#{K => V, ...}`).
+    MapUpdate {
+        /// Map being updated.
+        base: Box<Expr>,
+        /// Update entries.
+        entries: Vec<MapEntry>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Bitstring (`<<E_1, E_2, ...>>`).
+    Bin {
+        /// Bin elements in source order.
+        elements: Vec<BinElement>,
+        /// Source position.
+        anno: Anno,
+    },
+
+    // -- Records (preserved, not desugared) ------------------------
+    /// Record construction or pattern (`#R{f=V}`) and record update
+    /// (`Base#R{f=V}`) when `base` is `Some`.
+    Record {
+        /// Optional record-update base expression.
+        base: Option<Box<Expr>>,
+        /// Record name.
+        name: Atom,
+        /// Field initialisers / pattern bindings.
+        fields: Vec<RecordFieldInit>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Record field access (`Expr#R.field`).
+    RecordFieldAccess {
+        /// Expression being accessed.
+        base: Box<Expr>,
+        /// Record name.
+        name: Atom,
+        /// Field name.
+        field: Atom,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Record-index expression (`#R.field`).
+    RecordIndex {
+        /// Record name.
+        name: Atom,
+        /// Field name.
+        field: Atom,
+        /// Source position.
+        anno: Anno,
+    },
+
+    // -- Operators -------------------------------------------------
+    /// Binary operator application.
+    BinOp {
+        /// Operator kind.
+        op: BinOpKind,
+        /// Left-hand operand.
+        left: Box<Expr>,
+        /// Right-hand operand.
+        right: Box<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Unary operator application.
+    UnaryOp {
+        /// Operator kind.
+        op: UnaryOpKind,
+        /// Operand.
+        operand: Box<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+
+    // -- Calls -----------------------------------------------------
+    /// Function call. Remote calls (`M:F(...)`) carry a
+    /// [`Expr::Remote`] callee.
+    Call {
+        /// Callee expression.
+        callee: Box<Expr>,
+        /// Argument expressions.
+        args: Vec<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Remote-callee position (`Module:Function`). Always wrapped in
+    /// an enclosing [`Expr::Call`] in source-derived ASTs.
+    Remote {
+        /// Module expression.
+        module: Box<Expr>,
+        /// Function expression.
+        function: Box<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+
+    // -- Funs ------------------------------------------------------
+    /// `fun M:F/A` or `fun F/A` reference. `module = None` for the
+    /// local-fun shape (`fun F/A`).
+    ///
+    /// Each position is an `Expr` rather than a bare scalar because the
+    /// absform grammar allows any expression in the `Module`, `Function`,
+    /// and `Arity` slots of `{'fun', ANNO, {function, Rep(M), Rep(F),
+    /// Rep(A)}}`. The common case is `Expr::Atom` / `Expr::Integer`
+    /// (constant fun refs); the variable case (`fun Mod:handle_call/3`
+    /// where `Mod` is a variable) appears in real OTP stdlib code and
+    /// surfaces as `Expr::Var` in the module slot.
+    ///
+    /// For the two-position form (`{'fun', ANNO, {function, Name, Arity}}`),
+    /// OTP emits bare atoms and integers (not wrapped expression nodes),
+    /// so `name` and `arity` are constructed directly as `Expr::Atom` and
+    /// `Expr::Integer` by the parser.
+    LocalFun {
+        /// Module expression (optional; `None` for the `fun F/A` form).
+        /// Typically `Expr::Atom` for `fun mod:f/n`; `Expr::Var` for
+        /// `fun Mod:f/n`.
+        module: Option<Box<Expr>>,
+        /// Function name expression. Typically `Expr::Atom`.
+        name: Box<Expr>,
+        /// Arity expression. Typically `Expr::Integer`.
+        arity: Box<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Anonymous lambda (`fun(...) -> ... end`).
+    LambdaFun {
+        /// Clauses.
+        clauses: Vec<Clause>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Named anonymous fun (`fun Name(...) -> ... end`).
+    NamedFun {
+        /// Self-reference name.
+        name: Atom,
+        /// Clauses.
+        clauses: Vec<Clause>,
+        /// Source position.
+        anno: Anno,
+    },
+
+    // -- Control flow ---------------------------------------------
+    /// `case Subject of Clauses end`.
+    Case {
+        /// Subject expression.
+        subject: Box<Expr>,
+        /// Clauses.
+        clauses: Vec<Clause>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// `if Clauses end`.
+    If {
+        /// Clauses (each with empty patterns).
+        clauses: Vec<Clause>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// `receive Clauses [after T -> Body] end`.
+    Receive {
+        /// Receive clauses.
+        clauses: Vec<Clause>,
+        /// Optional `after` branch.
+        after_clause: Option<ReceiveAfter>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// `try Body of OfClauses catch CatchClauses after AfterBody end`.
+    Try {
+        /// Body expressions.
+        body: Vec<Expr>,
+        /// `of` clauses (empty if absent).
+        of_clauses: Vec<Clause>,
+        /// `catch` clauses.
+        catch_clauses: Vec<Clause>,
+        /// `after` body (empty if absent).
+        after_body: Vec<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// `catch Expr`.
+    Catch {
+        /// Caught expression.
+        expr: Box<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// `begin Body end`.
+    Block {
+        /// Body expressions.
+        body: Vec<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// `maybe Body [else ElseClauses] end`. (OTP 25 opt-in feature,
+    /// default-enabled in OTP 27.)
+    Maybe {
+        /// Body expressions.
+        body: Vec<Expr>,
+        /// Optional `else` clauses.
+        else_clauses: Vec<Clause>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// `Pattern ?= Expression` inside a `maybe` block.
+    MaybeMatch {
+        /// Pattern.
+        pattern: Box<Expr>,
+        /// Right-hand expression.
+        expr: Box<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+
+    // -- Comprehensions -------------------------------------------
+    /// List comprehension. Multi-element form (OTP 29+; not currently
+    /// parseable from the pinned OTP 28.3 toolchain; scaffolding for
+    /// the forthcoming pin bump) carries `elements.len() > 1`.
+    Lc {
+        /// Result expressions (single element for OTP 27 and earlier).
+        elements: Vec<Expr>,
+        /// Qualifiers.
+        qualifiers: Vec<Qualifier>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Bitstring comprehension.
+    Bc {
+        /// Result expression.
+        element: Box<Expr>,
+        /// Qualifiers.
+        qualifiers: Vec<Qualifier>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Map comprehension. Multi-element form (OTP 29+; not currently
+    /// parseable from the pinned OTP 28.3 toolchain; scaffolding for
+    /// the forthcoming pin bump) carries `entries.len() > 1`.
+    Mc {
+        /// Result map entries.
+        entries: Vec<MapEntry>,
+        /// Qualifiers.
+        qualifiers: Vec<Qualifier>,
+        /// Source position.
+        anno: Anno,
+    },
+}
+
+impl Expr {
+    /// Return the source-position annotation of this expression.
+    ///
+    /// Every [`Expr`] variant carries an [`Anno`]; this accessor lets
+    /// callers reach for it without pattern-matching exhaustively.
+    /// Wrappers that don't have a position of their own (e.g. the
+    /// filter qualifier in a comprehension) borrow this anno so the
+    /// AST never carries a fabricated `Anno::new(0)` value.
+    pub fn anno(&self) -> &Anno {
+        match self {
+            Expr::Atom { anno, .. }
+            | Expr::Integer { anno, .. }
+            | Expr::BigInteger { anno, .. }
+            | Expr::Float { anno, .. }
+            | Expr::Char { anno, .. }
+            | Expr::String { anno, .. }
+            | Expr::Var { anno, .. }
+            | Expr::Match { anno, .. }
+            | Expr::Nil { anno }
+            | Expr::Tuple { anno, .. }
+            | Expr::Cons { anno, .. }
+            | Expr::Map { anno, .. }
+            | Expr::MapUpdate { anno, .. }
+            | Expr::Bin { anno, .. }
+            | Expr::Record { anno, .. }
+            | Expr::RecordFieldAccess { anno, .. }
+            | Expr::RecordIndex { anno, .. }
+            | Expr::BinOp { anno, .. }
+            | Expr::UnaryOp { anno, .. }
+            | Expr::Call { anno, .. }
+            | Expr::Remote { anno, .. }
+            | Expr::LocalFun { anno, .. }
+            | Expr::LambdaFun { anno, .. }
+            | Expr::NamedFun { anno, .. }
+            | Expr::Case { anno, .. }
+            | Expr::If { anno, .. }
+            | Expr::Receive { anno, .. }
+            | Expr::Try { anno, .. }
+            | Expr::Catch { anno, .. }
+            | Expr::Block { anno, .. }
+            | Expr::Maybe { anno, .. }
+            | Expr::MaybeMatch { anno, .. }
+            | Expr::Lc { anno, .. }
+            | Expr::Bc { anno, .. }
+            | Expr::Mc { anno, .. } => anno,
+        }
+    }
+}
+
+/// A single map entry, used in [`Expr::Map`], [`Expr::MapUpdate`],
+/// and [`Expr::Mc`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapEntry {
+    /// `=>` (assoc) or `:=` (exact).
+    pub kind: MapEntryKind,
+    /// Key expression.
+    pub key: Expr,
+    /// Value expression.
+    pub value: Expr,
+    /// Source position.
+    pub anno: Anno,
+}
+
+/// Whether a map entry uses `=>` or `:=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MapEntryKind {
+    /// `K => V`. Permitted in both expression and pattern positions
+    /// for map *construction* (only).
+    Assoc,
+    /// `K := V`. Required for map patterns and map updates.
+    Exact,
+}
+
+/// `after T -> Body` branch on a `receive`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReceiveAfter {
+    /// Timeout expression.
+    pub timeout: Box<Expr>,
+    /// Timeout body expressions.
+    pub body: Vec<Expr>,
+    /// Source position.
+    pub anno: Anno,
+}
+
+/// A field initialiser inside a `Record` expression or pattern. The
+/// field name `_` is the special "all other fields" wildcard.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordFieldInit {
+    /// Field name (or `_` for the wildcard).
+    pub name: Atom,
+    /// Initialiser expression.
+    pub value: Expr,
+    /// Source position.
+    pub anno: Anno,
+}
+
+/// A bin element: `Value : Size / TypeSpecs`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BinElement {
+    /// The value expression / pattern.
+    pub value: Box<Expr>,
+    /// Optional size expression.
+    pub size: Option<Box<Expr>>,
+    /// Type specifier list.
+    pub type_specs: Vec<BinTypeSpec>,
+    /// Source position.
+    pub anno: Anno,
+}
+
+/// A bitstring type specifier element. The list-of-specs form on the
+/// wire allows mixing primitive-name specs (`integer`, `binary`,
+/// ...) with `{Unit, N}`, endianness, and sign atoms.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BinTypeSpec {
+    /// Primitive type-spec atom (`integer`, `binary`, `bitstring`,
+    /// `utf8`, ...).
+    Type {
+        /// Spec atom.
+        name: Atom,
+    },
+    /// Endianness atom (`big`, `little`, `native`).
+    Endianness {
+        /// Endianness atom.
+        name: Atom,
+    },
+    /// Sign atom (`signed`, `unsigned`).
+    Sign {
+        /// Sign atom.
+        name: Atom,
+    },
+    /// `{unit, N}` shape carrying the unit size in bits.
+    Unit {
+        /// Unit size in bits.
+        size: u32,
+    },
+}
+
+/// A comprehension qualifier.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Qualifier {
+    /// `Pattern <- Expr` or `Pattern <:- Expr` (the strict variant
+    /// landed in OTP 28).
+    Generate {
+        /// Whether this is the strict (`<:-`) variant.
+        strict: bool,
+        /// Left-hand pattern.
+        pattern: Box<Expr>,
+        /// Right-hand expression.
+        expr: Box<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// `Pattern <= Expr` or `Pattern <:= Expr` (bitstring generator;
+    /// strict variant landed in OTP 28).
+    BinGenerate {
+        /// Whether this is the strict (`<:=`) variant.
+        strict: bool,
+        /// Left-hand pattern.
+        pattern: Box<Expr>,
+        /// Right-hand expression.
+        expr: Box<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Map generator (`K := V <- Expr`; non-strict variant landed in
+    /// OTP 26, strict in OTP 28).
+    MapGenerate {
+        /// Whether this is the strict variant.
+        strict: bool,
+        /// Key pattern.
+        key_pattern: Box<Expr>,
+        /// Value pattern.
+        value_pattern: Box<Expr>,
+        /// Right-hand expression.
+        expr: Box<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Zip generator (`Q1 && Q2 && ...`; OTP 28+).
+    Zip {
+        /// Zipped sub-qualifiers.
+        qualifiers: Vec<Qualifier>,
+        /// Source position.
+        anno: Anno,
+    },
+    /// Filter expression -- any boolean expression that is not a
+    /// generator.
+    Filter {
+        /// Filter expression.
+        expr: Box<Expr>,
+        /// Source position.
+        anno: Anno,
+    },
+}
+
+/// A binary operator. The grammar admits arithmetic, comparison,
+/// list, boolean, send, and bit operators in this position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BinOpKind {
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*`
+    Mul,
+    /// `/`
+    Div,
+    /// `div`
+    IntDiv,
+    /// `rem`
+    Rem,
+    /// `band`
+    Band,
+    /// `bor`
+    Bor,
+    /// `bxor`
+    Bxor,
+    /// `bsl`
+    Bsl,
+    /// `bsr`
+    Bsr,
+    /// `and`
+    And,
+    /// `or`
+    Or,
+    /// `xor`
+    Xor,
+    /// `andalso`
+    AndAlso,
+    /// `orelse`
+    OrElse,
+    /// `++`
+    ListAppend,
+    /// `--`
+    ListSubtract,
+    /// `==`
+    Eq,
+    /// `/=`
+    Ne,
+    /// `=<`
+    Le,
+    /// `<`
+    Lt,
+    /// `>=`
+    Ge,
+    /// `>`
+    Gt,
+    /// `=:=`
+    ExactEq,
+    /// `=/=`
+    ExactNe,
+    /// `!` (send to pid).
+    Send,
+}
+
+/// A unary operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnaryOpKind {
+    /// `+`
+    Plus,
+    /// `-`
+    Minus,
+    /// `not`
+    Not,
+    /// `bnot`
+    Bnot,
+}
+
+/// A type-level map entry, mirroring [`MapEntry`] but for type
+/// expressions. Re-exported for the type-form API.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapTypeEntry {
+    /// `=>` (assoc) or `:=` (exact).
+    pub kind: MapEntryKind,
+    /// Key type.
+    pub key: TypeExpr,
+    /// Value type.
+    pub value: TypeExpr,
+    /// Source position.
+    pub anno: Anno,
+}

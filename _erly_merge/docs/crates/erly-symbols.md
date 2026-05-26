@@ -1,0 +1,456 @@
+# erly-symbols
+
+Status: ready
+Release: v0.1
+Layer: 1 (see xtask layer map)
+
+## What this crate is
+
+The single foundation crate for cross-cutting BEAM identity types.
+Atoms, module references, pids, ports, references, and node names
+are defined once here and flow through every other crate without
+conversion noise. Per ADR 0004 this is the load-bearing decision
+that protects the toolbox feel; per ADR 0001 it sits at layer 1
+with `std`-only dependencies.
+
+## Scope
+
+Identity types and their construction / conversion helpers:
+
+- **`Atom`** -- an Erlang atom backed by `Arc<str>`: cheap to
+  clone (one atomic increment), content-based equality and
+  hashing. Three fallible construction paths, all returning
+  `Result<Atom, AtomError>`:
+  - `Atom::from_utf8(&[u8])` validates bytes claimed as UTF-8
+    (`ATOM_UTF8_EXT` / `SMALL_ATOM_UTF8_EXT`, tags 118 / 119).
+    Invalid UTF-8 is a typed error.
+  - `Atom::from_latin1(&[u8])` accepts deprecated latin-1 bytes
+    (`ATOM_EXT` / `SMALL_ATOM_EXT`, tags 100 / 115) and decodes
+    them losslessly into UTF-8 at construction. Cannot fail on
+    encoding (every byte in `0..=255` is a valid latin-1
+    codepoint), but can fail on length cap.
+  - `impl FromStr for Atom { type Err = AtomError; }` covers the
+    native Rust call site `"foo".parse::<Atom>()`.
+  - All three enforce a length cap of 255 *characters* per OTP
+    (not bytes; UTF-8 makes those non-equal). Construction
+    returns `AtomError::TooLong` past the cap.
+- **`ModuleRef`** -- a cross-language module reference. Enum keyed
+  by source language, carrying enough to reconstruct the canonical
+  BEAM atom form on demand. Conversion rules per OTP semantics
+  and the respective language compilers' atom-emission contracts:
+  - Erlang: `foo` <-> `Atom("foo")`. No transformation; the source
+    name is the BEAM atom verbatim.
+  - Elixir: `["Foo", "Bar"]` <-> `Atom("Elixir.Foo.Bar")`. The
+    Elixir compiler prefixes every module atom with the literal
+    `"Elixir."`; we keep that prefix as a canonical part rather
+    than implicitly stripping it, so `ModuleRef::Elixir` parts
+    always start with `"Elixir"`. Bare-alias inputs (`Foo.Bar`)
+    normalise to the prefixed form on construction.
+  - Gleam: `["mod", "sub"]` <-> `Atom("mod@sub")`. Gleam's
+    compiler emits nested module names joined by `@` (a character
+    illegal in unquoted Erlang atoms, used precisely so the
+    encoding is unambiguous). Single-segment Gleam modules
+    (`gleam_stdlib`) round-trip but contain no `@`, so the
+    atom -> parts decode is fallible and returns `None` for them;
+    callers that already know the language keep the bare name.
+- **`Pid`** -- canonical OTP-26 `NEW_PID_EXT` shape (tag 88).
+  Fields private; construct via `Pid::new(node: Atom, id: u32,
+  serial: u32, creation: u32) -> Self`. All creation values
+  including 0 are accepted (ADR 0012). Accessors: `node() -> &Atom`,
+  `id() -> u32`, `serial() -> u32`, `creation() -> u32`. Producer
+  crates widen narrower legacy encodings (`PID_EXT` tag 103) before
+  constructing; this crate carries only the canonical form.
+  Crash-dump constructor: `Pid::from_crashdump_text(text: &str,
+  local_node: Atom) -> Option<Self>` parses `<NodeIndex.Id.Serial>`
+  text from `erl_crash.dump` files; discards the node-index slot,
+  uses the caller-supplied `local_node` atom, and sets `creation = 1`
+  (the erly-crashdump convention -- see Notes section).
+- **`Port`** -- canonical OTP-26 `V4_PORT_EXT` shape (tag 120).
+  Fields private; construct via `Port::new(node: Atom, id: u64,
+  creation: u32) -> Self`. All creation values including 0 are
+  accepted (ADR 0012). Accessors: `node()`, `id() -> u64`,
+  `creation() -> u32`. Narrower encodings (`NEW_PORT_EXT` tag 89)
+  widen at the producer.
+- **`Ref`** -- canonical OTP-26 `NEWER_REFERENCE_EXT` shape
+  (tag 90) under `DFLAG_V4_NC`. Fields private; construct via
+  `Ref::new(node: Atom, creation: u32, ids: &[u32]) -> Result<Self,
+  ConstructionError>`. `ids` length must be `1..=REF_MAX_IDS` (5);
+  all creation values including 0 are accepted (ADR 0012). The
+  supplied `ids.len()` is preserved exactly; trailing zero words are
+  NOT stripped. This is load-bearing for OTP alias-pid-refs: OTP's
+  `erts_pid_ref_lookup` rejects refs whose word count differs from
+  `ERTS_PID_REF_NUMBERS`, so `Ref::new(n, c, &[1, 2])` and
+  `Ref::new(n, c, &[1, 2, 0, 0, 0])` produce DIFFERENT (unequal) refs.
+  Accessors: `node()`, `creation() -> u32`, `ids() -> &[u32]`
+  (returns only the significant slice). The fixed-size internal
+  array keeps the type allocation-free.
+- **`NodeName`** -- a validated `name@host` string. Stored as
+  `Arc<str>` plus the byte position of the `@` so name and host
+  are zero-copy slices. Construct via `NodeName::parse(input: &str)
+  -> Result<Self, NodeNameError>`. Validation: exactly one `@`,
+  non-empty `name` and `host`, no ASCII whitespace anywhere.
+  Host is permissive: IPv6 literals (`name@[::1]`) and IDN-style
+  hostnames are accepted; structural host parsing is out of scope.
+  Accessors: `name() -> &str`, `host() -> &str`, `as_str() -> &str`.
+  `NodeNameError` variants: `BadAtCount`, `EmptyName`, `EmptyHost`,
+  `Whitespace`.
+- **`FunctionRef`** -- an `M:F/A` triple naming an
+  Erlang/Elixir/Gleam function. Fields private; construct via
+  `FunctionRef::new(module: ModuleRef, name: Atom, arity: u8)`.
+  Accessors: `module() -> &ModuleRef`, `name() -> &Atom`,
+  `arity() -> u8`. Derives `Debug + Clone + PartialEq + Eq + Hash
+  + PartialOrd + Ord`; `Display` renders the canonical OTP MFA
+  form `module:name/arity`. `arity` is `u8` to match OTP's
+  documented bound (`erlang:fun_info/2`'s `arity` field, 255 max).
+- **`MonitorTarget`** -- the canonical target of a monitor operation:
+  `Pid(Pid)` for a direct process, `Name(Atom)` for a registered name.
+  Used by both wire-protocol consumers (`erly-erldist`: `MONITOR_P`,
+  `DEMONITOR_P`, `MONITOR_P_EXIT` control messages) and static-dump
+  consumers (`erly-crashdump`: `Link list` monitor entries). Note:
+  `erly-cluster`'s `MonitorInfo` extends this shape with a `node`
+  identity in its `Name` variant for the live-introspection case; that
+  extension is a legitimate divergence that lives in `erly-cluster`.
+  Derives `Debug + Clone + PartialEq + Eq + Hash + PartialOrd + Ord`.
+- **`TypeRef`** -- an `M:T/A` triple naming an Erlang `-type`,
+  `-opaque`, or `-nominal` declaration. Fields private; construct
+  via `TypeRef::new(module: ModuleRef, name: Atom, arity: u8)`.
+  Accessors and derives match `FunctionRef`. Distinct type from
+  `FunctionRef` even though the surface is identical: functions
+  and types share neither namespace nor lookup semantics in OTP
+  (no two-table collision risk; the type system prevents
+  cross-namespace lookups). Source-form rendering of type
+  references (`module:name(Arg1, Arg2)`) is the pretty-printer's
+  job in `erly-spec`; this layer carries the identity form.
+
+Public surface beyond the types: `Atom::as_str`, `Atom::as_bytes`,
+the typed `AtomError`, `NodeNameError`, and `ConstructionError`
+(shared by `Pid`, `Port`, `Ref`), the four module conversion
+helpers (`elixir_module_to_erlang_atom`, `erlang_atom_to_elixir_module`,
+`gleam_module_to_erlang_atom`, `erlang_atom_to_gleam_module`),
+`REF_MAX_IDS`, and `Display` / `Debug` impls for all types.
+
+The atom-quoting predicate and source-form printer also live here
+per ADR 0004:
+
+- `is_bare_atom_name(name: &str) -> bool` -- true if `name` can be
+  rendered as a bare (unquoted) atom in Erlang source. Mirrors
+  `erl_scan`'s rules: lowercase ASCII first character, ASCII
+  alphanumerics / `_` / `@` continuation, not a reserved keyword.
+- `is_reserved_word(name: &str) -> bool` -- the OTP-canonical
+  twenty-nine-keyword set per `erl_scan.erl::reserved_word/1`.
+- `push_atom_name(out: &mut String, name: &str)` -- canonical
+  source-form printer: bare if safe, otherwise single-quoted with
+  the standard `\\`, `\'`, `\n`, `\r`, `\t`, `\x{...}` escape
+  sequences. Used by `erly-erl-ast`, `erly-erl-term`, `erly-spec`,
+  and `erly-appup` (consolidated from per-crate copies that had
+  drifted).
+
+OTP versions targeted: OTP 23+, matching the dist-version-6 stance
+of `erly-erldist` (see `02-roadmap.md` phase 3).
+
+## Out of scope
+
+### Out of domain
+
+- **ETF encode / decode of these types.** `erly-etf` owns the
+  byte <-> term mapping, including widening legacy forms (`PID_EXT`,
+  `NEW_PORT_EXT`, `NEW_REFERENCE_EXT`, `ATOM_EXT`,
+  `SMALL_ATOM_EXT`) to the canonical wire shapes carried here. This
+  crate is the identity layer; encoding is a higher-layer concern.
+- **Distribution atom-cache references.** `ATOM_CACHE_REF`
+  (tag 82) requires connection state; it lives in `erly-erldist`
+  and is dereferenced before an `Atom` reaches here. Construction
+  helpers in `erly-symbols` accept only resolved bytes. Different
+  layer, different concern.
+- **Source-language identities other than `FunctionRef` and
+  `TypeRef`** (record names, variable names, behaviour names).
+  Those live with the source crate that produces them, keyed on
+  `Atom` where they need cross-crate equality. Function and type
+  references earn their place here because known consumers
+  (`erly-spec`, and signature-diff tools in rizer-tools) exist,
+  satisfying ADR 0004's identity-once trigger. Other source-language
+  names remain out of domain unless and until the same identity-once
+  trigger fires for them.
+- **File ids and source-position types.** These are analysis and
+  source-crate concerns, not runtime identity types. A tool builder
+  reaching for `erly-symbols` to carry BEAM identity types would not
+  expect source positions here; those belong with the crates that
+  produce and consume them (e.g. `erly-erl-ast`). Out of domain.
+- **Logging, async, or any I/O.** Sans-io per ADR 0002 in spirit.
+  This crate is pure data; no runtime, no logging, no async surface.
+  Logging and I/O are application-layer concerns.
+- **Provenance metadata on identity types** (originating BEAM,
+  originating node, lifecycle). When provenance varies, it lives
+  in a side-table on the consuming crate keyed on the shared
+  identity. ADR 0004 spells this out. Consumer-side concern; not
+  part of the identity layer.
+- **Salsa wiring.** Foundation types here are plain
+  `Send + Sync + 'static` data; salsa integration is a different
+  layer. Per ADR 0003 that lives in a `erly-symbols-salsa` adapter
+  crate, which is a focused crate with clear shape and purpose --
+  it ships when its scope is nailed down, not on consumer demand.
+
+### Deferred (with engineering reason)
+
+No current deferrals. All in-domain, no-blocker items are either
+implemented or classified as out-of-domain above.
+
+## Definition of done for v0.1
+
+- All ten types (`Atom`, `ModuleRef`, `Pid`, `Port`, `Ref`,
+  `NodeName`, `FunctionRef`, `TypeRef`, `MonitorTarget`, plus the
+  `AtomError` / `NodeNameError`) implemented with the surface
+  described above.
+- All four module conversion helpers implemented and verified
+  against the committed Elixir oracle: `elixir_module_to_erlang_atom`,
+  `erlang_atom_to_elixir_module`, `gleam_module_to_erlang_atom`,
+  `erlang_atom_to_gleam_module`. Edge cases landed: Elixir bare-alias
+  normalisation, double-prefix treated as valid unusual module
+  (`Elixir.Elixir.Foo`), Gleam single-segment fallible decode, Gleam
+  multi-segment round-trip, atoms without language markers classified
+  as Erlang. `ModuleRef::Elixir` parts invariant (always start with
+  `"Elixir"`) enforced through the `ModuleRef::elixir(parts)` smart
+  constructor; the variant cannot be constructed with a missing prefix
+  through the public API. The four conversion fns return
+  `Result<Atom, AtomError>` to surface length-cap violations explicitly
+  rather than panicking.
+- Round-trip property tests pass for: latin-1 -> Atom -> latin-1
+  encode; UTF-8 -> Atom -> UTF-8 by identity; ModuleRef across
+  Erlang / Elixir / Gleam encode-decode; `Pid` / `Port` / `Ref`
+  constructor -> accessor round-trip (field values survive the
+  `new()`/accessor cycle); `Ref` trailing-zero normalisation
+  (same significant prefix with different zero padding is equal);
+  `NodeName` `parse` -> `name()`/`host()`/`as_str()` round-trip.
+  ETF byte-level round-trip (encoding `Pid`/`Port`/`Ref` and
+  decoding via `binary_to_term/1`) belongs in `erly-etf`.
+- Real-fixture test interns every atom from a committed real-BEAM
+  atom table and verifies count and content.
+- Hash + clone benchmark for `Atom` lands as a Criterion target;
+  result documented inline in this scope doc once item 3 closes.
+- The `Pid` / `Port` / `Ref` construction discipline open question
+  is resolved: fields are private, constructors enforce invariants
+  (`Ref::ids` length `1..=5`), typed errors via `ConstructionError`.
+  `Pid::new` and `Port::new` return `Self` (total; ADR 0012 relaxed
+  the creation==0 rejection). `Ref::new` still returns `Result`
+  because `ids` length can fail. `Ref` normalises trailing zeros in
+  the `ids` input so equality and hashing are correct by construction.
+  Manual `PartialEq`, `Hash`, `Clone`, and `Debug` impls on `Ref`
+  operate on the significant slice rather than the full fixed array.
+- Layer 1 entry in `crates/xtask/src/main.rs::layer_map`. `cargo build`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace`, `cargo fmt --check --all`, and
+  `cargo xtask check-layers` all green.
+- Public API has no `unsafe`, no panics on user input (`panic!`
+  reserved for invariant violations per stewardship), no `unwrap`
+  in non-test code.
+- `FunctionRef` and `TypeRef` derive `Ord` (consumers like
+  `erly-spec` use them as `BTreeMap` keys for deterministic
+  iteration); `ModuleRef` and `ModuleParts` derive `PartialOrd +
+  Ord` to support that. Lexicographic ordering: variant order,
+  then component-wise (atom or parts vector). Unit tests verify
+  ordering stability and `BTreeMap` / `BTreeSet` membership.
+- `Pid` derives `PartialOrd + Ord` (lexicographic over node, id,
+  serial, creation) for `BTreeSet` membership in
+  `erly-code-server-model`'s `holders_of_old` set, enabling
+  deterministic iteration over holders.
+- `ModuleRef` variant construction bypasses are closed: `Elixir` and `Gleam`
+  variants wrap their parts in `ModuleParts`, a public struct with a private
+  constructor, so direct variant construction from outside the crate is
+  impossible at the type level. `ModuleRef::parts()` accessor exposes the
+  parts slice for pattern-matching callers.
+- `ModuleRef::from_atom(&Atom) -> Self` convenience constructor: three-way
+  classification into `Elixir` (prefix `"Elixir."` or bare `"Elixir"`),
+  `Gleam` (contains `@`), or `Erlang` (everything else). Eliminates
+  manual `Vec<String>` -> `&[&str]` conversion at call sites.
+- `erlang_atom_to_elixir_module` handles the bare `"Elixir"` atom, returning
+  `Some(["Elixir"])`. Closes the `ModuleRef::elixir(&[])` -> `to_atom()` ->
+  decode round-trip gap.
+- `ModuleRef::to_atom()` `TooLong` path covered by unit tests (long Elixir
+  module and long Gleam path exceeding the 255-character cap).
+- `NodeName` multi-byte (non-ASCII) parsing verified by unit tests: latin-
+  extended name part, CJK host, and both-parts-multibyte roundtrip. Confirms
+  byte-position tracking is correct across variable-width UTF-8 sequences.
+- `Ref` all-zero `ids` path covered by unit tests: `&[0]` and `&[0, 0, 0]`
+  both normalize to `ids() == &[0]` via the `map_or(1, ...)` fallback.
+- `Pid::Display` documented honestly as a erly-specific debug-friendly
+  format (not OTP shell output). `NodeName::parse` permissive-validation
+  rationale documented in the struct-level doc comment.
+- `Atom::from_latin1` doc comment records the no-inverse design decision:
+  the wire-format re-encoding inverse is `erly-etf`'s responsibility.
+
+## Performance budget
+
+- Workload: hot in every consumer. Atom equality in chunk readers
+  and identity comparisons; atom hashing for `HashMap` keys; atom
+  cloning when threading through APIs.
+- Budget:
+  - Clone is `O(1)` (`Arc<str>` clone is one atomic increment),
+    bounded at a few nanoseconds.
+  - Equality and hashing are content-based, `O(atom-length)`. The
+    OTP 255-character cap bounds atom length to ~1 KB worst case;
+    typical atoms (`gen_server`, `behaviour_info`) are 5-30 bytes
+    and complete in tens of nanoseconds.
+  - Construction is `from_utf8`-validation cost (a UTF-8 walk)
+    plus an allocation for the `Arc<str>`. Bounded at the same
+    sub-microsecond range.
+- `ModuleRef` / `Pid` / `Port` / `Ref` / `NodeName` clone is also
+  `O(1)`: each contains an `Atom` (which is `Arc<str>`) plus
+  fixed-size scalars or another `Arc<str>`.
+- Measured numbers (rustc 1.92.0, OTP 28, x86_64 Linux, 2026-05-07):
+
+  | Operation          | short (10 B) | medium (50 B) | long (250 B) |
+  | ------------------ | ------------ | ------------- | ------------ |
+  | clone              | 11.58 ns     | 11.58 ns      | 8.01 ns      |
+  | hash               |  6.47 ns     | 10.60 ns      | 35.17 ns     |
+  | eq (equal)         |  1.22 ns     |  1.44 ns      |  2.44 ns     |
+  | eq (diff len)      |  0.44 ns     |  --           |  --          |
+  | eq (same len/diff) |  --          |  1.42 ns      |  --          |
+
+  Clone is dominated by the atomic increment and cache-line effects,
+  not content length -- consistent with `Arc<str>` semantics.
+  Equality benefits from slice length short-circuit; hashing scales
+  linearly with byte count as expected.
+- Benchmarks: Criterion target in `benches/atom.rs`. Re-run when
+  the construction or comparison path changes.
+- Hash / clone / eq of `ModuleRef` / `NodeName` / `Pid` / `Port` /
+  `Ref` derive from their constituent `Atom`s; the atom benchmark is
+  the load-bearing measurement and these types add only fixed-size
+  scalar overhead. Adding per-type benches would not catch a
+  regression that the atom bench misses. No separate Criterion targets
+  are needed for these types.
+- Future opt-in interning: if a profiled workload (likely the
+  deferred analyzer pipeline) shows atom comparison as a
+  bottleneck, a `erly-symbols-intern` adapter crate or an
+  opt-in `Atom::intern()` upgrade path can layer hash-cons on
+  top of the same public type. That adapter crate ships when its
+  scope is nailed down, not on consumer demand.
+
+## Test strategy
+
+- **Real fixtures.** A handful of compiled BEAMs covering the
+  three target languages, including at least one cross-language
+  cluster (an Erlang module that calls a Gleam module so the atom
+  table contains both naming conventions). Bytes committed
+  verbatim under `crates/erly-symbols/tests/fixtures/`. Until
+  the workspace `erly-fixtures` regeneration tool lands per the
+  test-infrastructure note in `02-roadmap.md`, fixtures may be
+  borrowed from any other source of real BEAM artefacts and
+  committed as bytes here.
+- **Property tests.** `proptest` targets:
+  - latin-1 round-trip: arbitrary `Vec<u8>` of length 0..=255 ->
+    `Atom::from_latin1` -> re-encode -> equals original.
+  - UTF-8 round-trip: arbitrary `String` -> `Atom::from_utf8` ->
+    `as_bytes` -> equals original UTF-8 bytes.
+  - ModuleRef round-trip: arbitrary parts vector per language ->
+    encode to atom -> decode -> equals normalised input. Pinned
+    edge cases include `Elixir.Foo.Bar` and `Foo.Bar` both
+    normalising to `["Elixir", "Foo", "Bar"]` (no double-prefix,
+    no missing-prefix), and Gleam single-segment vs multi-segment
+    decode behaviour.
+  - NodeName: well-formed names round-trip; malformed inputs
+    (zero / many `@`, empty parts, whitespace) reject.
+- **Differential / oracle tests.** Two committed oracles:
+  - `crates/erly-symbols/tests/fixtures/atom_oracle.toml` captures
+    OTP 28's behaviour for `binary_to_atom/2` on a curated set of
+    boundary and edge-case inputs. Generated by `cargo xtask gen-atom-oracle`
+    (see ADR 0008) and asserted in `tests/atom_oracle.rs`.
+  - `crates/erly-symbols/tests/fixtures/elixir_module_oracle.toml`
+    captures Elixir 1.19.4's `Module.concat/1` + `Atom.to_string/1`
+    output for curated Elixir module names (bare-alias, prefixed,
+    double-prefix, stdlib names). Generated by
+    `cargo xtask gen-elixir-module-oracle` and asserted in
+    `tests/elixir_module_oracle.rs`. Regenerate deliberately when
+    the Elixir version in `mise.toml` changes; the file diff is the
+    audit trail.
+  - Gleam module-name encoding is currently anchored by the
+    realfixture test against the committed Gleam BEAM
+    (`cross_lang_calls_gleam.beam`); Gleam's encoding rule (parts
+    joined by `@`) is mechanically simple and fully documented. If a
+    future divergence is suspected, regenerating the realfixture or
+    adding a `gen-gleam-module-oracle` subcommand is the path.
+- **Fuzz targets.** Not in v0.1. Atom construction is finite
+  (length-capped, single decode rule); ModuleRef conversions are
+  pure string manipulation. Revisit if a real consumer surfaces
+  a parser shape that warrants fuzzing.
+
+## Runtime stance
+
+Sans-io. Pure data + parsers. `Send + Sync + 'static`. No salsa,
+no tokio, no async-std, no logging dependency.
+
+Serde is opt-in via the `serde` feature per ADR 0014. The feature
+is off by default. `Atom` and `NodeName` deserialize via their
+validating constructors (`Atom::from_str`, `NodeName::parse`) so
+the OTP 255-character cap and `name@host` form are honoured on
+deserialize. `Pid`, `Port`, and `MonitorTarget` deserialize directly
+because their only invariant is structural (any combination of
+fields is valid per ADR 0012). `Ref` round-trips through a private
+`RefRepr` shape so the `1..=REF_MAX_IDS` invariant on `ids` is
+enforced on deserialize.
+
+## Open questions
+
+1. **Language-aware Pid / Port / Ref display formatting.** The
+   default `Display` for `Pid` writes `<node.id.serial>` with
+   the node atom included; the OTP shell shows local pids as
+   `<0.id.serial>` and Elixir's iex shows `#PID<0.id.serial.0>`.
+   Operators expect their language's format. Today consumers
+   that need this carry their own dialect logic
+   (`erly-crashdump-inspector`'s engine has a `Dialect` trait
+   doing exactly this, duplicated across every pid-printing
+   tool). Options when a second consumer surfaces:
+   (a) per-dialect format methods on each identity type
+   (`pid.format_erlang()`, `pid.format_elixir()`); (b) a
+   `Dialect` enum + `format` method; (c) a separate
+   `erly-symbols-display` adapter crate per ADR 0014 (heavier,
+   but matches the adapter pattern when serialization opinions
+   pile up). No commitment yet; the foundation crate stays
+   neutral. Tracked upstream in the rizer-tools project's
+   crashdump wishlist.
+2. **Pid construction from crash-dump text.** Resolved:
+   `Pid::from_crashdump_text(text, local_node)` added. Parses
+   `<NodeIndex.Id.Serial>` from crash-dump text; discards the
+   node-index slot; sets `creation = 1`. Rationale for
+   `creation = 1` (not 0): crash dumps record post-restart
+   pids; using 1 keeps crashdump-origin pids distinguishable
+   from live local-encoding pids (OTP emits `creation = 0` on
+   its `DFLAG_LOCAL_EXT`/`DFLAG_ETS_COMPRESSED` fast path).
+   The convention is now documented in code rather than as
+   tribal knowledge inside `erly-crashdump`'s pid_port module.
+   ADR 0012 permits any creation value. Original question
+   tracked as SYM-002 in the rizer-tools wishlist.
+
+## Notes on design choices
+
+Three load-bearing decisions, surfaced briefly because the
+alternatives are tempting:
+
+- **One `Atom` type, not one per source language.** Splitting
+  atoms by language forces every cross-language consumer to
+  convert at boundaries. The BEAM shares an atom table across
+  languages by design; the crate reflects that. Language flavour
+  lives on `ModuleRef`, which names a producer; `Atom` carries
+  only the canonical bytes.
+- **`Arc<str>` backing, no global interner.** A foundation crate
+  should not impose process-global mutable state on its
+  consumers. `Arc<str>` is `Send + Sync + 'static`, cheap to
+  clone, and content-equal across construction paths -- which
+  is what every realistic consumer in phases 1-9 needs. Hash-
+  consing is a future opt-in if a profiled workload (likely the
+  deferred analyzer pipeline) demands sub-nanosecond equality.
+- **`NodeName` permissive host validation.** The `host` portion is
+  validated only for non-empty and no ASCII whitespace. IPv6
+  literals (`name@[::1]`) and IDN punycode hostnames
+  (`node@xn--example.com`) are accepted. Structural host parsing
+  (RFC 952, RFC 5952) is out of scope: OTP's distribution protocol
+  carries node names as atoms with no structural constraint on the
+  host beyond "it was a valid atom."
+- **`Ref` trailing-zero normalisation.** `Ref::new` preserves input
+  length exactly; trailing zero words are NOT stripped. `&[1, 2]` and
+  `&[1, 2, 0, 0, 0]` produce DIFFERENT `Ref` values with different
+  wire representations. This is load-bearing for OTP alias-pid-refs
+  (`ERTS_PID_REF_NUMBERS = 5` on 64-bit); `erts_pid_ref_lookup` rejects
+  refs whose word count does not match.
+- **Canonical OTP-26 wide forms for `Pid` / `Port` / `Ref`.**
+  Once an identity reaches this crate it is in canonical shape;
+  consumers never branch on encoding age.

@@ -1,0 +1,355 @@
+//! `CprofTokioClient` connection type and async BIF wrappers.
+
+use std::time::Duration;
+
+use erly_cprof::{CprofAnalysis, parse_term};
+use erly_cprof_blocking::{
+    _internals::{
+        duration_to_ms, encode_analyse0_call, encode_analyse1_call, encode_analyse2_call,
+        encode_restart_call, encode_sleep_call, encode_start_call, encode_stop_call,
+        sample_sleep_timeout,
+    },
+    CprofScope,
+};
+use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_etf::Term;
+use erly_rpc::{LocalCaller, Rpc, is_badrpc};
+use erly_rpc_tokio::AsyncClient;
+use erly_symbols::NodeName;
+
+use crate::error::CprofTokioClientError;
+
+/// An async connection to a remote BEAM node for call-count profiling via
+/// `cprof:start/*`, `cprof:analyse/*`, `cprof:stop/0`, and
+/// `cprof:restart/0`.
+///
+/// A thin newtype over [`AsyncClient`] (which owns the adapter task, the RPC
+/// correlation state machine, and the per-call timeout); this type adds the
+/// typed `cprof` query surface. Generic over the control-plane adapter so
+/// tests can substitute a recording mock; production code uses the default
+/// [`erly_erldist_tokio::DistConnection`] adapter via
+/// [`CprofTokioClient::connect`].
+///
+/// ## Lifecycle
+///
+/// The typical profiling session is either the `sample` sugar (start,
+/// sleep remotely, analyse, stop in one call) or the fine-grained
+/// sequence: [`start`], do some work on the remote, [`analyse`],
+/// [`stop`]. Call [`restart`] between passes to zero counters without
+/// removing breakpoints.
+///
+/// [`start`]: CprofTokioClient::start
+/// [`analyse`]: CprofTokioClient::analyse
+/// [`stop`]: CprofTokioClient::stop
+/// [`restart`]: CprofTokioClient::restart
+pub struct CprofTokioClient<A: AsyncAdapter + Send + 'static>(
+    AsyncClient<A, CprofTokioClientError>,
+    PeerInfo,
+);
+
+impl CprofTokioClient<erly_erldist_tokio::DistConnection> {
+    /// Connect to a remote BEAM node and prepare for call-count profiling.
+    ///
+    /// Performs the full EPMD lookup + dist handshake via
+    /// [`erly_erldist_tokio::connect`], then synthesises the local
+    /// caller identity for the RPC state machine.
+    pub async fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &erly_erldist_tokio::ConnectOptions,
+    ) -> Result<Self, CprofTokioClientError> {
+        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+            .await
+            .map_err(CprofTokioClientError::Connect)?;
+        let peer_info = conn.peer().clone();
+        let lc = LocalCaller::try_from(local).map_err(CprofTokioClientError::ZeroCreation)?;
+        let rpc = Rpc::new(lc, false);
+        let inner = AsyncClient::spawn(conn, rpc);
+        Ok(Self(inner, peer_info))
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
+    /// Build a `CprofTokioClient` from caller-supplied parts.
+    ///
+    /// Test-only entry point used to drive the lifecycle through a mock async
+    /// adapter; production code calls [`CprofTokioClient::connect`].
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        Self(AsyncClient::spawn(adapter, rpc), peer_info)
+    }
+
+    /// The per-call RPC timeout (the round-trip deadline each query waits
+    /// for a reply before returning [`CprofTokioClientError::RpcTimeout`]).
+    /// Defaults to 5s. For `sample(duration)` the effective deadline is
+    /// this value plus `duration`.
+    pub fn rpc_timeout(&self) -> Duration {
+        self.0.rpc_timeout()
+    }
+
+    /// Set the per-call RPC timeout. Tool builders tune this to their
+    /// deployment: a short timeout for interactive use, a longer one for
+    /// slow operations. Applies to every subsequent query on this client.
+    /// For `sample(duration)` the effective deadline is this value plus
+    /// `duration`.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.0.set_rpc_timeout(timeout);
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        &self.1
+    }
+
+    /// Graceful shutdown of the async driver task.
+    ///
+    /// Equivalent to dropping the client (which triggers a shutdown command);
+    /// surfaced explicitly so callers can `await` the clean exit.
+    pub async fn close(self) {
+        let _ = self.0.shutdown().await;
+    }
+
+    // -------------------------------------------------------------------------
+    // Fine-grained controls
+    // -------------------------------------------------------------------------
+
+    /// Enable call-count breakpoints via `cprof:start/*`.
+    ///
+    /// The scope maps to the appropriate arity:
+    /// - `All`              -> `cprof:start/0`: all modules + on_load.
+    /// - `Module(m)`        -> `cprof:start/1`: all functions in `m`.
+    /// - `Function(m, f)`   -> `cprof:start/2`: all arities of `m:f`.
+    /// - `Mfa(m, f, a)`     -> `cprof:start/3`: exact `m:f/a`.
+    ///
+    /// Returns the number of matching functions that now have call-count
+    /// breakpoints (same semantics as OTP's return value).
+    ///
+    /// Reference: `cprof.erl` `start/0` (line 72), `start/1` (line 84),
+    /// `start/2` (line 107), `start/3` (line 122).
+    pub async fn start(&self, scope: &CprofScope) -> Result<u64, CprofTokioClientError> {
+        let env = encode_start_call(scope).map_err(CprofTokioClientError::WireEncode)?;
+        let label = env.label;
+        let reply = self.0.run_rpc(env).await?;
+        extract_count(reply, label)
+    }
+
+    /// Collect call-count data via `cprof:analyse/0`.
+    ///
+    /// Returns a [`CprofAnalysis`] covering all loaded modules that had
+    /// at least one call, sorted by descending call count. Equivalent to
+    /// `cprof:analyse(1)` on the remote (minimum call count of 1).
+    ///
+    /// Reference: `cprof.erl` `analyse/0` (line 310).
+    pub async fn analyse(&self) -> Result<CprofAnalysis, CprofTokioClientError> {
+        let reply = self.0.run_rpc(encode_analyse0_call()).await?;
+        decode_analyse_reply(reply, "cprof:analyse/0")
+    }
+
+    /// Collect call-count data via `cprof:analyse(Limit)`.
+    ///
+    /// Like [`analyse`] but excludes individual functions with fewer than
+    /// `limit` calls from the per-module function list (their counts are
+    /// still included in `mod_call_count`).
+    ///
+    /// Reference: `cprof.erl` `analyse/1` (line 333).
+    ///
+    /// [`analyse`]: CprofTokioClient::analyse
+    pub async fn analyse_limit(&self, limit: u32) -> Result<CprofAnalysis, CprofTokioClientError> {
+        let reply = self.0.run_rpc(encode_analyse1_call(limit)).await?;
+        decode_analyse_reply(reply, "cprof:analyse/1")
+    }
+
+    /// Collect call-count data for a single module via `cprof:analyse(Mod, Limit)`.
+    ///
+    /// Returns a single-module [`CprofAnalysis`]. Functions with fewer than
+    /// `limit` calls are excluded from the function list but included in
+    /// `mod_call_count`.
+    ///
+    /// Reference: `cprof.erl` `analyse/2` (line 373).
+    pub async fn analyse_module(
+        &self,
+        module: &erly_symbols::Atom,
+        limit: u32,
+    ) -> Result<CprofAnalysis, CprofTokioClientError> {
+        let reply = self.0.run_rpc(encode_analyse2_call(module, limit)).await?;
+        decode_analyse_reply(reply, "cprof:analyse/2")
+    }
+
+    /// Disable all call-count breakpoints via `cprof:stop/0`.
+    ///
+    /// Returns the number of functions that had breakpoints removed
+    /// (same semantics as OTP's return value).
+    ///
+    /// Reference: `cprof.erl` `stop/0` (line 133).
+    pub async fn stop(&self) -> Result<u64, CprofTokioClientError> {
+        let reply = self.0.run_rpc(encode_stop_call()).await?;
+        extract_count(reply, "cprof:stop/0")
+    }
+
+    /// Zero all running call-count counters via `cprof:restart/0`.
+    ///
+    /// Resets counters to zero without removing breakpoints. Useful
+    /// between profiling passes when the same scope is being re-profiled.
+    /// Returns the number of functions whose counters were reset.
+    ///
+    /// Reference: `cprof.erl` `restart/0` (line 187).
+    pub async fn restart(&self) -> Result<u64, CprofTokioClientError> {
+        let reply = self.0.run_rpc(encode_restart_call()).await?;
+        extract_count(reply, "cprof:restart/0")
+    }
+
+    // -------------------------------------------------------------------------
+    // Sample sugar
+    // -------------------------------------------------------------------------
+
+    /// Run a controlled measurement window and return call-count data.
+    ///
+    /// This is the ergonomic entry point for the common profiling pattern:
+    /// 1. `cprof:start(scope)` -- enable breakpoints.
+    /// 2. `timer:sleep(duration_ms)` -- let the remote accumulate counts.
+    /// 3. `cprof:analyse/0` -- collect the data.
+    /// 4. `cprof:stop/0` -- remove breakpoints.
+    ///
+    /// The remote BEAM blocks for `duration` during the sleep step; the
+    /// per-call RPC timeout for that step is `DEFAULT_RPC_TIMEOUT +
+    /// duration` so the deadline is not exhausted by the window itself.
+    ///
+    /// `duration` must be non-zero; `Duration::ZERO` is rejected with
+    /// [`CprofTokioClientError::InvalidWindow`] without sending any RPC.
+    ///
+    /// If an error occurs after `start` has been sent (during the
+    /// reply decode, sleep, or analyse), `cprof:stop` is still attempted
+    /// before the error is returned. If the stop call itself also fails,
+    /// the first error is returned.
+    pub async fn sample(
+        &self,
+        scope: &CprofScope,
+        duration: Duration,
+    ) -> Result<CprofAnalysis, CprofTokioClientError> {
+        if duration.is_zero() {
+            return Err(CprofTokioClientError::InvalidWindow(
+                "sample requires a non-zero window",
+            ));
+        }
+
+        // Step 1: start. The RPC round-trip completes before extract_count
+        // inspects the reply, so breakpoints may be installed even when
+        // extract_count rejects a malformed reply. Any post-step-1 failure
+        // must attempt cprof:stop to avoid leaving breakpoints installed.
+        let start_env = encode_start_call(scope).map_err(CprofTokioClientError::WireEncode)?;
+        let start_label = start_env.label;
+        let start_reply = self.0.run_rpc(start_env).await?;
+        if let Err(e) = extract_count(start_reply, start_label) {
+            // Best-effort cleanup; preserve the original error.
+            let _ = self.0.run_rpc(encode_stop_call()).await;
+            return Err(e);
+        }
+
+        // Steps 2-3: sleep and analyse.
+        let analyse_result = self.sample_after_start(duration).await;
+
+        // Step 4: stop -- always attempted so breakpoints are removed.
+        let _ = self.0.run_rpc(encode_stop_call()).await;
+
+        analyse_result
+    }
+
+    /// Steps 2-3 of `sample`, executed after `cprof:start` has confirmed
+    /// breakpoints are installed.
+    // erly-no-badrpc-check: matches on Result<Term,_> first; is_badrpc is called
+    // inside the Ok(reply) arm before any term-level match -- ordering is correct.
+    async fn sample_after_start(
+        &self,
+        duration: Duration,
+    ) -> Result<CprofAnalysis, CprofTokioClientError> {
+        // Step 2: sleep remotely for the measurement window.
+        let duration_ms = duration_to_ms(duration);
+        let sleep_env = encode_sleep_call(duration_ms);
+        let sleep_result = self
+            .0
+            .run_rpc_with_timeout(sleep_env, sample_sleep_timeout(duration))
+            .await;
+
+        // Step 3: analyse only if sleep succeeded.
+        match sleep_result {
+            Ok(sleep_reply) => {
+                if let Some(reason) = is_badrpc(&sleep_reply) {
+                    Err(CprofTokioClientError::BadRpc {
+                        call: "timer:sleep/1",
+                        reason: Box::new(reason.clone()),
+                    })
+                } else {
+                    let reply = self.0.run_rpc(encode_analyse0_call()).await;
+                    reply.and_then(|r| decode_analyse_reply(r, "cprof:analyse/0"))
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reply decoding helpers
+// ---------------------------------------------------------------------------
+
+/// Decode an integer count reply from `start/*`, `stop/0`, or `restart/0`.
+fn extract_count(reply: Term, call: &'static str) -> Result<u64, CprofTokioClientError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(CprofTokioClientError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    use erly_etf::Sign;
+    match reply {
+        Term::SmallInteger(n) => Ok(n as u64),
+        Term::Integer(n) if n >= 0 => Ok(n as u64),
+        Term::BigInt(ref bi) if bi.sign == Sign::Negative => {
+            Err(CprofTokioClientError::UnexpectedReply {
+                call,
+                term: Box::new(reply),
+            })
+        }
+        Term::BigInt(ref bi) => {
+            if bi.digits.len() > 8 {
+                return Err(CprofTokioClientError::UnexpectedReply {
+                    call,
+                    term: Box::new(reply),
+                });
+            }
+            let mut v: u64 = 0;
+            for (i, &byte) in bi.digits.iter().enumerate() {
+                v |= (byte as u64) << (8 * i);
+            }
+            Ok(v)
+        }
+        other => Err(CprofTokioClientError::UnexpectedReply {
+            call,
+            term: Box::new(other),
+        }),
+    }
+}
+
+/// Decode the reply from `cprof:analyse/*` via `erly_cprof::parse_term`.
+fn decode_analyse_reply(
+    reply: Term,
+    call: &'static str,
+) -> Result<CprofAnalysis, CprofTokioClientError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(CprofTokioClientError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &reply {
+        Term::Tuple(_) => {}
+        _ => {
+            return Err(CprofTokioClientError::UnexpectedReply {
+                call,
+                term: Box::new(reply),
+            });
+        }
+    }
+    parse_term(reply).map_err(|source| CprofTokioClientError::Decode { call, source })
+}

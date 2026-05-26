@@ -1,6 +1,6 @@
 #!/usr/bin/env escript
 %% instrument/probe.erl -- canonical-implementation probe for the
-%% rizer-instrument differential oracle.
+%% erly-instrument differential oracle.
 %%
 %% Reads one path to an `instrument.etf` file per line on stdin.
 %% Each file was written by the fixture generator as
@@ -14,7 +14,7 @@
 %%   <fixture>\tinstrument_carriers\t<histogram_start>\t<histogram_width>\t<carrier_count>\t<allocator_types>\t<block_types>
 %%
 %% Counts (origin_count, carrier_count) drift run-to-run with NIF /
-%% driver lazy-loading and allocator carrier churn; the rizer-side
+%% driver lazy-loading and allocator carrier churn; the erly-side
 %% oracle compares them as a lower bound, not an exact match. The
 %% `histogram_width` value is asserted equal across every histogram
 %% tuple in the term -- if the BIF ever produced asymmetric widths

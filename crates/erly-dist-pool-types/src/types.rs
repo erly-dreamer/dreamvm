@@ -1,0 +1,393 @@
+//! Shared types for the dist-pool tier: events, config, snapshots, and fan-out results.
+
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use erly_symbols::NodeName;
+
+// ---------------------------------------------------------------------------
+// ReconnectPolicy
+// ---------------------------------------------------------------------------
+
+/// Reconnect behaviour after a peer drops.
+///
+/// `None` means no reconnect: on the first error the peer transitions to
+/// `Failed` and stays there until the consumer re-arms it via
+/// `Pool::add_peer`.
+///
+/// `FixedDelay` fires reconnects at a fixed cadence without jitter.
+/// Consumers wanting jittered fixed delays use `ExponentialBackoff {
+/// multiplier: 1.0, ... }`.
+///
+/// `ExponentialBackoff` scales the delay exponentially up to `max`,
+/// optionally with symmetric jitter. See the scope doc for the exact
+/// formula.
+#[derive(Debug, Clone)]
+pub enum ReconnectPolicy {
+    /// No reconnect attempts. On drop the peer transitions immediately to
+    /// `Failed`.
+    None,
+
+    /// Reconnect after a fixed delay, with an optional attempt cap.
+    FixedDelay {
+        /// How long to wait before each attempt.
+        delay: Duration,
+        /// Maximum number of attempts. `None` means retry forever.
+        max_attempts: Option<u32>,
+    },
+
+    /// Exponential backoff with optional jitter and an attempt cap.
+    ExponentialBackoff {
+        /// Delay before the first attempt (`n = 0`).
+        initial: Duration,
+        /// Cap applied to the unjittered base delay.
+        max: Duration,
+        /// Scale factor per attempt. Typically `2.0`.
+        multiplier: f32,
+        /// Symmetric jitter fraction in `[0.0, 1.0]`. `0.0` is deterministic.
+        jitter_fraction: f32,
+        /// Maximum number of attempts. `None` means retry forever.
+        max_attempts: Option<u32>,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// PoolConfig
+// ---------------------------------------------------------------------------
+
+/// Configuration for a pool.
+///
+/// Passed to the pool constructor. See `PoolConfig::default` for
+/// production-ready defaults.
+pub struct PoolConfig {
+    /// Reconnect behaviour when a peer drops.
+    pub reconnect: ReconnectPolicy,
+
+    /// Maximum time given to any single adapter's `poll` call within one
+    /// tick invocation.
+    ///
+    /// Shorter values keep per-peer fairness tight at the cost of more
+    /// syscall overhead. Typical cluster-scale default: 100 ms.
+    pub tick_interval: Duration,
+
+    /// Maximum number of events buffered in the pool's internal queue.
+    ///
+    /// Events past this cap are dropped oldest-first. Consumers wanting
+    /// lossless delivery drain frequently via `Pool::tick` or
+    /// `Pool::poll_events`.
+    pub max_pending_events: usize,
+
+    /// When `true`, `Pool::fan_out` blocks (up to the per-call adapter
+    /// timeout) waiting for `Connecting` peers to reach `Up` before invoking
+    /// the closure on them. Default: `false`.
+    pub fan_out_wait_connecting: bool,
+
+    /// Custom randomness source for jitter in `ExponentialBackoff`.
+    ///
+    /// `None` uses `rand::rng()` (thread-local OS-seeded RNG). Test
+    /// fixtures can supply a `rand::rngs::StdRng::seed_from_u64(seed)`
+    /// for reproducible reconnect timing.
+    pub jitter_rng: Option<Box<dyn rand::RngCore + Send>>,
+}
+
+impl std::fmt::Debug for PoolConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolConfig")
+            .field("reconnect", &self.reconnect)
+            .field("tick_interval", &self.tick_interval)
+            .field("max_pending_events", &self.max_pending_events)
+            .field("fan_out_wait_connecting", &self.fan_out_wait_connecting)
+            .field("jitter_rng", &self.jitter_rng.as_ref().map(|_| "<rng>"))
+            .finish()
+    }
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            reconnect: ReconnectPolicy::FixedDelay {
+                delay: Duration::from_secs(5),
+                max_attempts: None,
+            },
+            tick_interval: Duration::from_millis(100),
+            max_pending_events: 1024,
+            fan_out_wait_connecting: false,
+            jitter_rng: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PoolEvent
+// ---------------------------------------------------------------------------
+
+/// A lifecycle event emitted by the pool.
+///
+/// All events are queued internally and drained by `Pool::tick` or
+/// `Pool::poll_events`. No event is emitted synchronously inside `add_peer`,
+/// `remove_peer`, `get`, `get_or_connect`, or `fan_out`.
+#[derive(Debug, Clone)]
+pub enum PoolEvent {
+    /// A peer transitioned to the `Up` state.
+    ///
+    /// Fires on initial connect after `add_peer` and on every successful
+    /// reconnect. Consumers distinguishing "first connect" from "reconnect"
+    /// correlate by tracking `PeerSnapshot::failure_count` (zero on cold
+    /// start, non-zero thereafter).
+    PeerUp {
+        /// The peer that came up.
+        node: NodeName,
+        /// When the transition occurred.
+        at: Instant,
+    },
+
+    /// A peer transitioned out of the `Up` state due to a connection loss.
+    PeerDown {
+        /// The peer that went down.
+        node: NodeName,
+        /// The reason for the disconnect.
+        reason: PeerDownReason,
+        /// When the transition occurred.
+        at: Instant,
+    },
+
+    /// A reconnect attempt is about to fire for a peer.
+    ReconnectAttempt {
+        /// The peer being reconnected.
+        node: NodeName,
+        /// One-indexed attempt number.
+        attempt: u32,
+        /// When the attempt fired.
+        at: Instant,
+    },
+
+    /// A reconnect attempt failed.
+    ReconnectFailed {
+        /// The peer whose reconnect attempt failed.
+        node: NodeName,
+        /// One-indexed attempt number.
+        attempt: u32,
+        /// Stringified error from the connector.
+        error: String,
+        /// When the failure was observed.
+        at: Instant,
+    },
+
+    /// The pool has exhausted reconnect attempts for a peer.
+    ReconnectGaveUp {
+        /// The peer that will not be retried.
+        node: NodeName,
+        /// Total attempts made.
+        attempts: u32,
+        /// When the pool gave up.
+        at: Instant,
+    },
+
+    /// One or more events were dropped from the pool's bounded queue
+    /// because the consumer fell behind `PoolConfig::max_pending_events`.
+    ///
+    /// Emitted at the head of the next event drain so the consumer
+    /// learns about the gap before processing any subsequent events.
+    /// The `dropped` count aggregates everything lost since the last
+    /// `EventsDropped` marker; a consumer maintaining a local mirror
+    /// of peer state should reconcile via `Pool::peers` on receipt
+    /// (since lifecycle events -- `PeerUp`, `PeerDown` -- may be
+    /// among the lost ones).
+    EventsDropped {
+        /// Number of events lost since the last `EventsDropped` marker.
+        dropped: usize,
+        /// When the drain that observed the gap was performed.
+        at: Instant,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// PeerDownReason
+// ---------------------------------------------------------------------------
+
+/// Reason for a [`PoolEvent::PeerDown`] event.
+#[derive(Debug, Clone)]
+pub enum PeerDownReason {
+    /// No inbound data within `net_ticktime`; peer is likely dead.
+    PeerNotResponding,
+    /// The peer closed the connection cleanly.
+    Closed,
+    /// A periodic liveness probe failed on a peer that had gone silent.
+    /// Carries the stringified detail.
+    LivenessProbeFailed(String),
+    /// An adapter-level error broke the connection. Carries the stringified
+    /// detail. This also covers a failed keepalive-tick send (OTP's
+    /// `send_net_tick_failed`): the transport write errored, which the pool
+    /// reports here rather than as `Closed` (the peer did not close) or
+    /// `PeerNotResponding` (that is the missed-tick silence path).
+    AdapterError(String),
+    /// The peer's actor panicked. Carries the panic payload as a string
+    /// (`&'static str` and `String` payloads are extracted; other payload
+    /// types render as `<non-string panic payload>`). The pool catches the
+    /// panic (via `catch_unwind`) and emits this event; other peers in the
+    /// same coordinator (under `Multiplexed`) are unaffected. The pool's
+    /// supervisor transitions the entry through `compute_next_state` per
+    /// the configured `ReconnectPolicy`, mirroring the connect-failure path.
+    Panicked(String),
+    /// The local pool initiated the teardown for this peer (via
+    /// `Pool::remove_peer` or `Pool::shutdown`). The connection was not
+    /// lost on its own; the consumer asked for it to go away.
+    ///
+    /// Matches OTP `net_kernel`'s `nodedown_reason => disconnect`, which is
+    /// surfaced via `monitor_nodes/2` when the local node initiated the
+    /// disconnect (see `kernel/src/net_kernel.erl` `do_disconnect/3` and
+    /// the `nodedown_reasons` documentation block). Consumers maintaining
+    /// a mirror of peer state see the same lifecycle shape for every peer
+    /// departure (crash, transport failure, or local removal) and
+    /// distinguish causes via this `reason` rather than by tracking which
+    /// API call caused the change.
+    ///
+    /// No reconnect is scheduled when the reason is `Shutdown`; the entry
+    /// was removed by the originator before the event was emitted.
+    Shutdown,
+}
+
+impl fmt::Display for PeerDownReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PeerNotResponding => write!(f, "peer not responding (net_ticktime exceeded)"),
+            Self::Closed => write!(f, "peer closed the connection"),
+            Self::LivenessProbeFailed(detail) => write!(f, "liveness probe failed: {detail}"),
+            Self::AdapterError(detail) => write!(f, "adapter error: {detail}"),
+            Self::Panicked(payload) => write!(f, "actor panicked: {payload}"),
+            Self::Shutdown => write!(f, "local pool initiated shutdown"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PeerState / PeerSnapshot
+// ---------------------------------------------------------------------------
+
+/// Current lifecycle state of a peer managed by the pool.
+#[derive(Debug, Clone)]
+pub enum PeerState {
+    /// Initial connection is in progress (handshake not yet complete).
+    Connecting,
+    /// The peer is connected and healthy.
+    Up,
+    /// The peer disconnected and a reconnect is scheduled.
+    Reconnecting {
+        /// One-indexed attempt number that will fire next.
+        attempt: u32,
+        /// When the next reconnect will be attempted.
+        next_try_at: Instant,
+    },
+    /// The peer has failed and will not be retried (either
+    /// `ReconnectPolicy::None`, or `max_attempts` exhausted).
+    Failed {
+        /// When the peer entered the `Failed` state.
+        since: Instant,
+        /// Stringified last error.
+        last_error: String,
+    },
+}
+
+/// Snapshot of a single peer's state for observability.
+#[derive(Debug, Clone)]
+pub struct PeerSnapshot {
+    /// The peer's node name.
+    pub node: NodeName,
+    /// Current lifecycle state.
+    pub state: PeerState,
+    /// When the peer last reached `Up` state, if ever.
+    pub connected_at: Option<Instant>,
+    /// Total number of times this peer has disconnected since `add_peer`.
+    pub failure_count: u32,
+}
+
+// ---------------------------------------------------------------------------
+// FanOutResult / FanOutError / SkipReason
+// ---------------------------------------------------------------------------
+
+/// Outcome of a `Pool::fan_out` call.
+///
+/// The peer set is partitioned into three disjoint buckets:
+///
+/// - `successes`: peers whose closure returned `Ok(R)`.
+/// - `failures`: peers whose closure returned `Err(E)`.
+/// - `skipped`: peers not in `Up` state at start-of-call; closure not invoked.
+#[derive(Debug)]
+pub struct FanOutResult<R, E> {
+    /// Peers for which the closure returned `Ok(R)`.
+    pub successes: Vec<(NodeName, R)>,
+    /// Peers for which the closure returned `Err(E)`.
+    pub failures: Vec<(NodeName, E)>,
+    /// Peers not in `Up` state; closure was not invoked.
+    pub skipped: Vec<(NodeName, SkipReason)>,
+}
+
+/// Error emitted per peer in `FanOutResult::failures` when the pool itself
+/// (not the user closure) cannot deliver the operation to the peer.
+///
+/// User-closure errors use the `E` type parameter on [`FanOutResult`]
+/// directly.
+#[derive(Debug)]
+pub enum FanOutError {
+    /// The per-peer deadline elapsed before the operation completed.
+    Timeout,
+    /// An adapter-level transport error prevented delivery.
+    AdapterError(String),
+    /// The user-supplied closure returned an error (boxed for object safety).
+    ClosureError(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl std::fmt::Display for FanOutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FanOutError::Timeout => write!(f, "fan-out timed out"),
+            FanOutError::AdapterError(e) => write!(f, "adapter error: {e}"),
+            FanOutError::ClosureError(e) => write!(f, "closure error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for FanOutError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            FanOutError::ClosureError(e) => Some(e.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+/// Reason a peer was skipped during `Pool::fan_out`.
+#[derive(Debug, Clone)]
+pub enum SkipReason {
+    /// Initial connection is in progress.
+    Connecting,
+    /// Peer is reconnecting; the next attempt is scheduled.
+    Reconnecting {
+        /// Attempt number that will fire next.
+        attempt: u32,
+        /// When the reconnect will fire.
+        next_try_at: Instant,
+    },
+    /// Peer has exhausted reconnect attempts (or policy is `None`).
+    Failed {
+        /// When the peer entered `Failed` state.
+        since: Instant,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// ShutdownResult
+// ---------------------------------------------------------------------------
+
+/// Result of a graceful pool shutdown.
+///
+/// Reports which per-peer workers joined cleanly within the timeout
+/// and which were abandoned when the deadline elapsed. Consumers running
+/// on resource-constrained hardware care about the abandoned set.
+#[derive(Debug)]
+pub struct ShutdownResult {
+    /// Peers whose worker threads joined cleanly before the timeout.
+    pub joined: Vec<NodeName>,
+    /// Peers whose worker threads did not join before the timeout elapsed.
+    pub abandoned: Vec<NodeName>,
+}

@@ -2,15 +2,15 @@
 
 > **Status: target shape, not buildable today.** This
 > walkthrough references crates that exist as drafted scope
-> docs but have not been implemented yet: `rizer-node-tokio`,
-> `rizer-genserver-tokio`, `rizer-supervisor-host-tokio`,
-> `rizer-pg-host-tokio`. The example sketches the shape these
+> docs but have not been implemented yet: `erly-node-tokio`,
+> `erly-genserver-tokio`, `erly-supervisor-host-tokio`,
+> `erly-pg-host-tokio`. The example sketches the shape these
 > crates will compose into. Per the buildout plan, those
 > crates land across Waves 5 -- 8. Read this doc as design
 > intent; do not paste-and-run.
 
 This document is a worked end-to-end example of building a
-Rust-side BEAM cluster member using the rizer toolbox. It
+Rust-side BEAM cluster member using the erly toolbox. It
 serves as the long form of Pattern H from
 `07-concurrency-patterns.md`. The example chosen is a
 **distributed feature-flag service**: a Rust process that
@@ -19,7 +19,7 @@ key/value table, responds to `gen_server:call` from peers
 asking for flag values, and pushes flag changes to peers via
 `pg`.
 
-This walkthrough assumes the tokio path (`rizer-node-tokio`,
+This walkthrough assumes the tokio path (`erly-node-tokio`,
 host-tier-1-tokio crates exist). The blocking equivalent is
 mechanically similar; see "Blocking variant" near the end.
 
@@ -37,7 +37,7 @@ mechanically similar; see "Blocking variant" near the end.
   |              | mailbox      |
   |              v              |
   |  +-----------------------+  |
-  |  |    rizer-node-tokio   |  |     listener + per-peer tasks
+  |  |    erly-node-tokio   |  |     listener + per-peer tasks
   |  |  (NodeName, Mailboxes,|  |
   |  |   register_name, etc.)|  |
   |  +-----------+-----------+  |
@@ -68,17 +68,17 @@ changes.
 # Tokio runtime
 tokio = { version = "1.40", features = ["full"] }
 
-# rizer core (sans-io)
-rizer-symbols = { workspace = true }
-rizer-etf = { workspace = true }
+# erly core (sans-io)
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 
-# rizer node (the substrate)
-rizer-node-tokio = { workspace = true }
+# erly node (the substrate)
+erly-node-tokio = { workspace = true }
 
 # Hosts: gen_server + supervisor + pg
-rizer-genserver-tokio = { workspace = true }
-rizer-supervisor-host-tokio = { workspace = true }
-rizer-pg-host-tokio = { workspace = true }
+erly-genserver-tokio = { workspace = true }
+erly-supervisor-host-tokio = { workspace = true }
+erly-pg-host-tokio = { workspace = true }
 ```
 
 No capability clients (`-blocking` / `-tokio`) are needed for
@@ -87,13 +87,13 @@ this example because we are the SERVER side, not a client.
 ## Bringing up the node
 
 ```rust
-use rizer_node_tokio::{Node, NodeConfig, NetKernelStrategy};
+use erly_node_tokio::{Node, NodeConfig, NetKernelStrategy};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = NodeConfig {
         name: "ff_controller@10.0.0.1".parse()?,
-        cookie: read_secret("/etc/rizer/cookie")?,
+        cookie: read_secret("/etc/erly/cookie")?,
         listen_addr: ([0, 0, 0, 0], 0).into(),  // auto-port
         epmd: true,
         net_kernel_strategy: NetKernelStrategy::Standard,
@@ -117,7 +117,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
    spawns a per-peer task running the dist handshake and then
    the message-routing loop.
 4. Allocates the local node identity (creation u32, atom-cached
-   self_pid pattern from `rizer-rpc`).
+   self_pid pattern from `erly-rpc`).
 
 `Node` is now ready. Peers can connect to `ff_controller@10.0.0.1`
 and send `gen_server:call` to local processes.
@@ -125,9 +125,9 @@ and send `gen_server:call` to local processes.
 ## Defining the feature-flag service
 
 ```rust
-use rizer_genserver_tokio::{GenServer, CallReply, InfoReply};
-use rizer_etf::{Atom, Term};
-use rizer_symbols::Pid;
+use erly_genserver_tokio::{GenServer, CallReply, InfoReply};
+use erly_etf::{Atom, Term};
+use erly_symbols::Pid;
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -182,7 +182,7 @@ impl GenServer for FeatureFlagService {
 
 The `GenServer` trait shape is OTP-faithful in its core (init,
 handle_call, handle_cast, handle_info, terminate). The scope
-doc for `rizer-genserver-tokio` enumerates which OTP-25+
+doc for `erly-genserver-tokio` enumerates which OTP-25+
 extensions land at v0.1 (likely `handle_continue` is in;
 `format_status` / `enter_loop` deferred).
 
@@ -195,10 +195,10 @@ derive macro could generate; out of scope for this walkthrough.
 ## Wiring up the supervisor and pg
 
 ```rust
-use rizer_supervisor_host_tokio::{
+use erly_supervisor_host_tokio::{
     SupervisorHost, RestartStrategy, RestartIntensity, ChildSpec,
 };
-use rizer_pg_host_tokio::PgHost;
+use erly_pg_host_tokio::PgHost;
 
 // Inside main(), after Node::start:
 
@@ -216,7 +216,7 @@ let ff_pid = sup.start_child_registered(
     ChildSpec::permanent(
         "feature_flag_service",
         move |ctx| async move {
-            rizer_genserver_tokio::spawn_genserver(
+            erly_genserver_tokio::spawn_genserver(
                 ctx,
                 FeatureFlagService::default(),
                 (),  // init args
@@ -376,10 +376,10 @@ scope `ff_changes`.
 Same example with the blocking host crates:
 
 ```rust
-use rizer_node_blocking::{Node, NodeConfig};
-use rizer_genserver_blocking::{GenServer, spawn_genserver};
-use rizer_supervisor_host_blocking::{SupervisorHost, ...};
-use rizer_pg_host_blocking::PgHost;
+use erly_node_blocking::{Node, NodeConfig};
+use erly_genserver_blocking::{GenServer, spawn_genserver};
+use erly_supervisor_host_blocking::{SupervisorHost, ...};
+use erly_pg_host_blocking::PgHost;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut node = Node::start(config)?;
@@ -405,13 +405,13 @@ peer is one cross-thread channel hop.
 ## Where to go next
 
 - ADR 0031 -- the host crate family overview.
-- `docs/crates/rizer-node-tokio.md` (future) -- Node API
+- `docs/crates/erly-node-tokio.md` (future) -- Node API
   reference.
-- `docs/crates/rizer-genserver-tokio.md` (future) -- callback
+- `docs/crates/erly-genserver-tokio.md` (future) -- callback
   trait reference and OTP-fidelity notes.
-- `docs/crates/rizer-supervisor-host-tokio.md` (future)  -- 
+- `docs/crates/erly-supervisor-host-tokio.md` (future)  -- 
   restart strategies, intensity, child specs.
-- `docs/crates/rizer-pg-host-tokio.md` (future) -- pg scope
+- `docs/crates/erly-pg-host-tokio.md` (future) -- pg scope
   semantics, OTP version pinning.
 
 This walkthrough will be revisited as the host crates land

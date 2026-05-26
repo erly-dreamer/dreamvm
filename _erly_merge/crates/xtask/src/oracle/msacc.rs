@@ -1,4 +1,4 @@
-//! msacc fixtures + oracle (rizer-msacc differential oracle)
+//! msacc fixtures + oracle (erly-msacc differential oracle)
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,9 +12,9 @@ use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtas
 // gen-msacc-fixtures / gen-msacc-oracle
 // ===========================================================================
 
-const MSACC_FIXTURE_DIR_REL: &str = "crates/rizer-msacc/tests/fixtures";
+const MSACC_FIXTURE_DIR_REL: &str = "crates/erly-msacc/tests/fixtures";
 const MSACC_PROBE_REL: &str = "oracles/msacc/probe.erl";
-const MSACC_ORACLE_REL: &str = "../rizer-msacc/tests/fixtures/msacc_oracle.toml";
+const MSACC_ORACLE_REL: &str = "../erly-msacc/tests/fixtures/msacc_oracle.toml";
 
 const MSACC_FIXTURE_NAMES: &[&str] = &["typical-data", "typical-stats"];
 
@@ -142,7 +142,7 @@ pub fn gen_msacc_oracle() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
 
     let header = format!(
-        "# msacc_oracle.toml -- committed differential oracle for rizer-msacc\n\
+        "# msacc_oracle.toml -- committed differential oracle for erly-msacc\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-msacc-fixtures\n\
@@ -150,7 +150,7 @@ pub fn gen_msacc_oracle() -> Result<(), String> {
          #\n\
          # OTP release: {release}\n\
          # Probe:       crates/xtask/oracles/msacc/probe.erl\n\
-         # Fixtures:    crates/rizer-msacc/tests/fixtures/\n\
+         # Fixtures:    crates/erly-msacc/tests/fixtures/\n\
          #\n\
          # Schema:\n\
          #   kind = \"msacc\" -- one per fixture; fields:\n\

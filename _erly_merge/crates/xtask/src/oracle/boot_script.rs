@@ -1,8 +1,8 @@
-//! Boot-script fixtures (rizer-boot-script real-fixture corpus)
+//! Boot-script fixtures (erly-boot-script real-fixture corpus)
 //!
 //! Copies OTP-shipped `.boot` files from the project-local OTP source cache
 //! (`target/fixture-cache/otp/bootstrap/bin/`) into
-//! `crates/rizer-boot-script/tests/fixtures/`. No OTP toolchain invocation
+//! `crates/erly-boot-script/tests/fixtures/`. No OTP toolchain invocation
 //! required -- the command copies binary files directly.
 //!
 //! The cache is populated on first use via `ensure_otp_cache()`, which clones
@@ -36,14 +36,14 @@ const BOOT_SCRIPT_FIXTURES: &[BootScriptFixture] = &[
     },
 ];
 
-/// Copy OTP-shipped `.boot` fixtures into the rizer-boot-script test
+/// Copy OTP-shipped `.boot` fixtures into the erly-boot-script test
 /// fixtures directory.
 ///
 /// Source: `target/fixture-cache/otp/bootstrap/bin/`.
-/// Destination: `crates/rizer-boot-script/tests/fixtures/`.
+/// Destination: `crates/erly-boot-script/tests/fixtures/`.
 pub fn gen_boot_script_fixtures() -> Result<(), String> {
     let workspace_root = workspace_root()?;
-    let fixtures_dest = workspace_root.join("crates/rizer-boot-script/tests/fixtures");
+    let fixtures_dest = workspace_root.join("crates/erly-boot-script/tests/fixtures");
 
     let otp_root = ensure_otp_cache()?;
 

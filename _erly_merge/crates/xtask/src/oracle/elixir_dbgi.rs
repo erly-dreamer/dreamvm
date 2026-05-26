@@ -1,10 +1,10 @@
-//! Elixir-Dbgi oracle (rizer-elixir-dbgi::parse_module vs :beam_lib + Elixir-side decode)
+//! Elixir-Dbgi oracle (erly-elixir-dbgi::parse_module vs :beam_lib + Elixir-side decode)
 //!
 //! The probe compiles the curated .ex fixture under the mise-pinned Elixir,
 //! extracts the Dbgi chunk via `:beam_lib.chunks/2` Elixir-side, and emits
 //! a structural fingerprint for differential comparison.
 //!
-//! The Rust oracle test decodes the same .beam via `rizer-beam-format`,
+//! The Rust oracle test decodes the same .beam via `erly-beam-format`,
 //! runs `parse_module`, computes a matching fingerprint, and asserts equality.
 
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use super::shared::{
 
 const ELIXIR_DBGI_PROBE_REL: &str = "oracles/elixir-dbgi/probe.exs";
 const ELIXIR_DBGI_INPUTS_REL: &str = "oracles/elixir-dbgi/inputs.toml";
-const ELIXIR_DBGI_ORACLE_REL: &str = "../rizer-elixir-dbgi/tests/fixtures/elixir_dbgi_oracle.toml";
+const ELIXIR_DBGI_ORACLE_REL: &str = "../erly-elixir-dbgi/tests/fixtures/elixir_dbgi_oracle.toml";
 
 /// Expected Elixir version prefix (must match `mise.toml` pin).
 const ELIXIR_EXPECTED_PREFIX: &str = "Elixir 1.19.4";
@@ -156,7 +156,7 @@ pub fn gen_elixir_dbgi_oracle() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
 
     let header = format!(
-        "# elixir_dbgi_oracle.toml -- committed differential oracle for rizer-elixir-dbgi\n\
+        "# elixir_dbgi_oracle.toml -- committed differential oracle for erly-elixir-dbgi\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-elixir-dbgi-oracle\n\

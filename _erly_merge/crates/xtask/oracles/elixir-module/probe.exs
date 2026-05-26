@@ -1,4 +1,4 @@
-# probe.exs -- Elixir side of the rizer-symbols Elixir-module oracle.
+# probe.exs -- Elixir side of the erly-symbols Elixir-module oracle.
 #
 # Reads module name queries from stdin, one per line. Each line contains
 # a dotted Elixir module name as it would appear in source (e.g. `Foo.Bar`

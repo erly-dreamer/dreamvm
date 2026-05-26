@@ -1,4 +1,4 @@
-//! Cover fixtures + oracle (rizer-cover differential oracle)
+//! Cover fixtures + oracle (erly-cover differential oracle)
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,9 +12,9 @@ use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtas
 // gen-cover-fixtures / gen-cover-oracle
 // ===========================================================================
 
-const COVER_FIXTURE_DIR_REL: &str = "crates/rizer-cover/tests/fixtures";
+const COVER_FIXTURE_DIR_REL: &str = "crates/erly-cover/tests/fixtures";
 const COVER_PROBE_REL: &str = "oracles/cover/probe.erl";
-const COVER_ORACLE_REL: &str = "../rizer-cover/tests/fixtures/cover_oracle.toml";
+const COVER_ORACLE_REL: &str = "../erly-cover/tests/fixtures/cover_oracle.toml";
 
 const COVER_FIXTURE_NAMES: &[&str] = &["empty", "single-module", "multi-module"];
 
@@ -163,7 +163,7 @@ pub fn gen_cover_oracle() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
 
     let header = format!(
-        "# cover_oracle.toml -- committed differential oracle for rizer-cover\n\
+        "# cover_oracle.toml -- committed differential oracle for erly-cover\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-cover-fixtures\n\
@@ -171,7 +171,7 @@ pub fn gen_cover_oracle() -> Result<(), String> {
          #\n\
          # OTP release: {release}\n\
          # Probe:       crates/xtask/oracles/cover/probe.erl\n\
-         # Fixtures:    crates/rizer-cover/tests/fixtures/\n\
+         # Fixtures:    crates/erly-cover/tests/fixtures/\n\
          #\n\
          # Schema:\n\
          #   kind = \"cover\" -- one per fixture; fields:\n\

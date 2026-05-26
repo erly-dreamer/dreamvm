@@ -5,7 +5,7 @@ Date: 2026-05-07
 
 ## Context
 
-The bar for a `rizer` crate is "no obvious footguns, no
+The bar for a `erly` crate is "no obvious footguns, no
 surprising missing functionality, production-safe with
 reasonable confidence." Without a written scope, that bar is a
 moving target. "Complete" becomes a vibe, and a crate either
@@ -41,7 +41,7 @@ The doc declares, at minimum:
     would expect, but which the current release ships without
     for a concrete engineering reason (upstream dep blocked,
     fixtures unavailable, fuzz infra not yet in workspace,
-    measurement gap, etc.). "No internal rizer crate consumes
+    measurement gap, etc.). "No internal erly crate consumes
     this yet" is **not** a sufficient reason; that polls the
     wrong audience. "We will get to it later" is also **not**
     sufficient; without an engineering blocker, the right move
@@ -85,7 +85,7 @@ contributor (human or agent) tell whether a crate is ready, what
 ## Template
 
 ```markdown
-# rizer-<name>
+# erly-<name>
 
 Status: not started | in progress | ready | shipped
 Release: v0.1 (or current tag)
@@ -152,7 +152,7 @@ the project audit cycles in the past.
 - Every Out-of-scope entry is classified as out-of-domain or
   deferred (with engineering reason). Out-of-domain entries
   have a one-line reasoning. Deferred entries have a specific
-  engineering reason that is **not** "no internal rizer
+  engineering reason that is **not** "no internal erly
   consumer yet" and **not** "we will get to it later." Run the
   tool-builder test in
   `docs/stewardship/scope-and-completeness.md` for any entry

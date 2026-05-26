@@ -1,5 +1,5 @@
 #!/usr/bin/env escript
-%% etf_probe.erl -- Erlang side of the rizer-etf differential oracle.
+%% etf_probe.erl -- Erlang side of the erly-etf differential oracle.
 %%
 %% Reads Erlang term source from stdin, one term per line. For each
 %% line the script:

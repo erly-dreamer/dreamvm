@@ -1,0 +1,21 @@
+[package]
+name = "erly-rpc"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "OTP rpc:call / rpc:cast sans-io state machine for the erly toolbox."
+
+# Layer 4 same-layer DAG above erly-erldist per ADR 0009. Sans-io per ADR 0002.
+# Depends on erly-symbols (identity types), erly-etf (Term encoding),
+# and erly-erldist (DistMessage / DistEvent).
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+erly-erldist = { path = "../erly-erldist" }
+
+[dev-dependencies]
+proptest = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

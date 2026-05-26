@@ -1,6 +1,6 @@
 #!/usr/bin/env escript
 %% ttb/probe.erl -- canonical-implementation probe for the
-%% rizer-ttb differential oracle.
+%% erly-ttb differential oracle.
 %%
 %% Reads one TTB session directory path per line on stdin.
 %% Drives ttb:format/1 over the session and emits one TSV line
@@ -48,7 +48,7 @@ probe_session(Path, Basename) ->
     Handler = {
         fun(_Fd, Trace, _Traci, Acc) ->
             %% Skip TTB's end-of-stream marker; it is a formatter
-            %% artefact, not a real trace event, and the rizer-ttb
+            %% artefact, not a real trace event, and the erly-ttb
             %% reader does not emit it.
             case Trace of
                 end_of_trace -> Acc;

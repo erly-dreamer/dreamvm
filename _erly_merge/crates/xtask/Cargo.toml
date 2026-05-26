@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Repository maintenance commands for the rizer workspace"
+description = "Repository maintenance commands for the erly workspace"
 
 [dependencies]
 cargo_metadata = { workspace = true }
@@ -26,9 +26,9 @@ md-5 = { workspace = true }
 # in-process (beam -> abstract code -> SpecDb -> lattice types) and emits
 # the resulting types as builder source. Build-time only; xtask is not in
 # the runtime layer DAG (check-layers validates runtime crates only).
-rizer-beam-format = { path = "../rizer-beam-format" }
-rizer-erl-ast = { path = "../rizer-erl-ast" }
-rizer-spec = { path = "../rizer-spec" }
-rizer-spec-lower = { path = "../rizer-spec-lower" }
-rizer-types = { path = "../rizer-types" }
-rizer-symbols = { path = "../rizer-symbols" }
+erly-beam-format = { path = "../erly-beam-format" }
+erly-erl-ast = { path = "../erly-erl-ast" }
+erly-spec = { path = "../erly-spec" }
+erly-spec-lower = { path = "../erly-spec-lower" }
+erly-types = { path = "../erly-types" }
+erly-symbols = { path = "../erly-symbols" }

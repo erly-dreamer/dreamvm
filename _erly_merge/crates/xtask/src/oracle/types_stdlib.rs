@@ -1,15 +1,15 @@
-//! Generator for the `rizer-types-stdlib` corpus.
+//! Generator for the `erly-types-stdlib` corpus.
 //!
 //! Runs the full spec-lowering pipeline in-process against the
 //! `mise.toml`-pinned OTP (`stdlib` and `kernel`) and emits committed Rust
-//! builder source under `crates/rizer-types-stdlib/src/generated/`:
+//! builder source under `crates/erly-types-stdlib/src/generated/`:
 //!
 //! ```text
 //! .beam bytes
-//!   -> rizer_beam_format::ParsedBeam (Dbgi -> DebugInfo::Erlang)
-//!   -> rizer_erl_ast::parse_forms (abstract code -> Module)
-//!   -> rizer_spec::from_forms (forms -> SpecDb)
-//!   -> rizer_spec_lower::lower_spec_db (SpecDb -> LoweredSpecs in a TypeCtx)
+//!   -> erly_beam_format::ParsedBeam (Dbgi -> DebugInfo::Erlang)
+//!   -> erly_erl_ast::parse_forms (abstract code -> Module)
+//!   -> erly_spec::from_forms (forms -> SpecDb)
+//!   -> erly_spec_lower::lower_spec_db (SpecDb -> LoweredSpecs in a TypeCtx)
 //!   -> walk each lowered Type via TypeCtx::kind, emit TypeCtx constructor
 //!      calls as Rust source
 //! ```
@@ -26,7 +26,7 @@
 //!
 //! Adding a module to [`MODULES`] and rerunning is the fan-out mechanism.
 //! The emitted code reconstructs each signature using nothing but the
-//! public `rizer-types` / `rizer-symbols` constructor surface, so the
+//! public `erly-types` / `erly-symbols` constructor surface, so the
 //! corpus stays free of a runtime dependency on the lowering pipeline.
 //!
 //! The generator is also the regression gate: `gen-types-stdlib` is
@@ -39,10 +39,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use rizer_beam_format::{DebugInfo, ParsedBeam};
-use rizer_spec_lower::{LoweredTypeBody, lower_spec_db};
-use rizer_symbols::{Atom, ModuleRef, TypeRef};
-use rizer_types::{AtomKind, IntBound, Type, TypeCtx, TypeKind};
+use erly_beam_format::{DebugInfo, ParsedBeam};
+use erly_spec_lower::{LoweredTypeBody, lower_spec_db};
+use erly_symbols::{Atom, ModuleRef, TypeRef};
+use erly_types::{AtomKind, IntBound, Type, TypeCtx, TypeKind};
 
 use super::shared::{run_probe, xtask_dir};
 
@@ -268,11 +268,11 @@ fn lower_module(module: &str, beam: &[u8], ctx: &TypeCtx) -> Result<ModuleData, 
         }
     };
 
-    let ast = rizer_erl_ast::parse_forms(abstract_code)
+    let ast = erly_erl_ast::parse_forms(abstract_code)
         .map_err(|e| format!("parse_forms {module}: {e:?}"))?;
     let module_atom = atom(module)?;
     let module_ref = ModuleRef::Erlang(module_atom);
-    let spec_db = rizer_spec::from_forms(module_ref, &ast.forms)
+    let spec_db = erly_spec::from_forms(module_ref, &ast.forms)
         .map_err(|e| format!("from_forms {module}: {e:?}"))?;
 
     // Lower into the SHARED ctx (registers this module's bodies as a side
@@ -332,10 +332,10 @@ fn render_module_file(module: &str, otp: &str, entries: &BTreeMap<(String, u8), 
     let _ = writeln!(out, "#![allow(unused_imports, unused, dead_code)]");
     let _ = writeln!(out, "#![allow(clippy::all, nonstandard_style)]");
     let _ = writeln!(out);
-    let _ = writeln!(out, "use rizer_symbols::Atom;");
+    let _ = writeln!(out, "use erly_symbols::Atom;");
     let _ = writeln!(
         out,
-        "use rizer_types::{{IntBound, IntRange, MapShape, TypeCtx}};"
+        "use erly_types::{{IntBound, IntRange, MapShape, TypeCtx}};"
     );
     let _ = writeln!(out);
     let _ = writeln!(
@@ -428,10 +428,10 @@ fn render_types_file(
     let _ = writeln!(out, "#![allow(unused_imports, unused, dead_code)]");
     let _ = writeln!(out, "#![allow(clippy::all)]");
     let _ = writeln!(out);
-    let _ = writeln!(out, "use rizer_symbols::Atom;");
+    let _ = writeln!(out, "use erly_symbols::Atom;");
     let _ = writeln!(
         out,
-        "use rizer_types::{{IntBound, IntRange, MapShape, TypeCtx}};"
+        "use erly_types::{{IntBound, IntRange, MapShape, TypeCtx}};"
     );
     let _ = writeln!(out);
     emit_atom_helper(&mut out);
@@ -450,7 +450,7 @@ fn render_types_file(
         out,
         "/// It is idempotent but O(corpus) -- do not call per lookup."
     );
-    let _ = writeln!(out, "pub(super) fn register(ctx: &rizer_types::TypeCtx) {{");
+    let _ = writeln!(out, "pub(super) fn register(ctx: &erly_types::TypeCtx) {{");
 
     for (type_ref, tb) in registry {
         let tr_expr = emit_type_ref(type_ref)?;
@@ -498,8 +498,8 @@ fn render_mod_file(otp: &str) -> String {
     );
     let _ = writeln!(out, "//! corpus and resolve to `None`.");
     let _ = writeln!(out);
-    let _ = writeln!(out, "use rizer_symbols::Mfa;");
-    let _ = writeln!(out, "use rizer_types::TypeCtx;");
+    let _ = writeln!(out, "use erly_symbols::Mfa;");
+    let _ = writeln!(out, "use erly_types::TypeCtx;");
     let _ = writeln!(out);
     let _ = writeln!(out, "use crate::signature::{{SigBuilder, Signature}};");
     let _ = writeln!(out);
@@ -618,14 +618,14 @@ fn emit_atom_helper(out: &mut String) {
 fn emit_typeref_helper(out: &mut String) {
     let _ = writeln!(
         out,
-        "/// Build a [`rizer_symbols::TypeRef`] from static, known-good components."
+        "/// Build a [`erly_symbols::TypeRef`] from static, known-good components."
     );
     let _ = writeln!(
         out,
-        "fn tr(module: &str, name: &str, arity: u8) -> rizer_symbols::TypeRef {{"
+        "fn tr(module: &str, name: &str, arity: u8) -> erly_symbols::TypeRef {{"
     );
-    let _ = writeln!(out, "    rizer_symbols::TypeRef::new(");
-    let _ = writeln!(out, "        rizer_symbols::ModuleRef::Erlang(a(module)),");
+    let _ = writeln!(out, "    erly_symbols::TypeRef::new(");
+    let _ = writeln!(out, "        erly_symbols::ModuleRef::Erlang(a(module)),");
     let _ = writeln!(out, "        a(name),");
     let _ = writeln!(out, "        arity,");
     let _ = writeln!(out, "    )");
@@ -657,7 +657,7 @@ fn emit_type_ref(r: &TypeRef) -> Result<String, String> {
 
 /// Emit the body of a builder fn: build each clause's args + ret, then
 /// assemble the `Signature`.
-fn emit_signature(ctx: &TypeCtx, spec: &rizer_spec_lower::LoweredSpec) -> Result<String, String> {
+fn emit_signature(ctx: &TypeCtx, spec: &erly_spec_lower::LoweredSpec) -> Result<String, String> {
     let mut body = String::new();
     let _ = writeln!(body, "    Signature {{");
     let _ = writeln!(body, "        clauses: vec![");
@@ -788,7 +788,7 @@ fn emit_atom(ctx: &TypeCtx, atom: &AtomKind) -> Result<String, String> {
         // Opaque reference: emit nominally, no body (D-OPAQUE-VIEW).
         // Outside the defining module an opaque is nominal; its body must
         // not be consulted. The emitter's opaque arm only fires for a
-        // module's own local opaques (rizer-spec-lower renders remote opaque
+        // module's own local opaques (erly-spec-lower renders remote opaque
         // references as user_type). No define_body call is emitted.
         AtomKind::Opaque(r, args) => {
             let tr_expr = emit_type_ref(r)?;
@@ -810,7 +810,7 @@ fn emit_atom(ctx: &TypeCtx, atom: &AtomKind) -> Result<String, String> {
 ///
 /// Map entries are unordered -- sort required and optional entry strings
 /// for canonical, stable output across shared-ctx arena interning orders.
-fn emit_map(ctx: &TypeCtx, shape: &rizer_types::MapShape) -> Result<String, String> {
+fn emit_map(ctx: &TypeCtx, shape: &erly_types::MapShape) -> Result<String, String> {
     let required = emit_pairs_sorted(ctx, &shape.required)?;
     let optional = emit_pairs_sorted(ctx, &shape.optional)?;
     let rest = match &shape.rest {
@@ -937,7 +937,7 @@ fn module_beam_path(module: &str) -> Result<PathBuf, String> {
 
 /// The committed `src/generated/` directory of the corpus crate.
 fn corpus_generated_dir() -> PathBuf {
-    xtask_dir().join("../rizer-types-stdlib/src/generated")
+    xtask_dir().join("../erly-types-stdlib/src/generated")
 }
 
 /// `OTP-NN` release string for the corpus provenance comment.

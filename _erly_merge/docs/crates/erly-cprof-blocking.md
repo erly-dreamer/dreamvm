@@ -1,0 +1,413 @@
+# erly-cprof-blocking
+
+Status: ready
+Release: v0.1
+Layer: 5 (depends on `erly-symbols`, `erly-etf`,
+`erly-cprof`, `erly-rpc`, `erly-erldist-blocking`)
+Peer-OTP: 19.0+ (cprof is a long-standing OTP tool; the module-
+level `since` annotation is absent in cprof.erl but the BIF surface
+wrapped here -- `start/*`, `stop/*`, `restart/*`, `analyse/*` -- has
+been stable since at least OTP 19; default range per
+`docs/stewardship/peer-otp-range.md`)
+
+## What this crate is
+
+A typed blocking wrapper over OTP's call-count profiling API. A tool
+builder calls `CprofClient::sample(scope, duration)` to run a
+controlled measurement window -- start breakpoints, sleep remotely,
+analyse, stop -- and get back a `CprofAnalysis` value. Alternatively
+the fine-grained controls (`start`, `analyse`, `stop`, `restart`)
+are available for longer profiling passes.
+
+The component pieces already exist in the toolbox:
+
+- `erly-rpc` builds `rpc:call` envelopes targeting
+  `cprof:start/*`, `cprof:analyse/*`, `cprof:stop/0`, and
+  `cprof:restart/0`.
+- `erly-erldist-blocking` carries those envelopes over
+  distribution.
+- `erly-cprof` decodes the `analyse/*` reply ETF term into
+  typed `CprofAnalysis` values.
+
+What this crate adds is the glue: a `CprofScope` enum that maps Rust
+variants to the four `start/*` arities, the `sample(scope, duration)`
+sugar that drives the full start-sleep-analyse-stop sequence with
+window-aware timeouts, reply-shape unwrapping, and a connection type
+that carries the dist control plane.
+
+This is a lifecycle-flavoured phase-9.5 wrapper per ADR 0017's
+lifecycle carve-out: the value-add is lifecycle ownership
+(start/analyse/stop/restart orchestration), not a protocol codec
+split. The crate stays single-crate; there is no separate sans-io
+sibling because `erly-cprof` already owns the codec.
+
+This crate is the blocking client half of the `erly-cprof` capability
+triplet (ADR 0029). The sans-io codec is `erly-cprof`; the tokio sibling
+is `erly-cprof-tokio` (Wave 4 work). All three share the same wire shape
+and method names.
+
+See `docs/stewardship/capability-family-shape.md` for the cross-crate shape
+conventions (entry points, BadRpc lifting, group-leader handling, test strategy).
+
+References:
+
+- `~/github/erlang/otp/lib/tools/src/cprof.erl`:
+  - `start/0` (line 72): all modules + on_load.
+  - `start/1` (line 84): single module atom.
+  - `start/2` (line 107): module + function atoms.
+  - `start/3` (line 122): module + function + arity.
+  - `stop/0` (line 133): removes all breakpoints.
+  - `restart/0` (line 187): zeroes counters without removing
+    breakpoints.
+  - `analyse/0` (line 310): delegates to `analyse(1)`.
+  - `analyse/1` (line 333): all modules, configurable limit.
+  - `analyse/2` (line 373): single module, configurable limit.
+
+Tool builders reach for this crate when they need:
+
+- A live call-count profiling primitive that measures what a remote
+  BEAM actually called during a window ("which functions in lists
+  got hot during this request burst?").
+- A diagnostic harness that runs start/analyse/stop against a
+  production-like node without shelling out to `erl` or writing
+  custom RPC glue.
+- A building block for multi-node profiling tools that compose
+  one `CprofClient` per node (via `erly-cluster` for membership).
+
+## Scope
+
+A single connection type with nine BIF wrappers (four `start/*`
+arities via `CprofScope`, three `analyse/*` arities, one `stop/0`,
+one `restart/0`), a `CprofScope` enum, one `sample` sugar method,
+and a typed error.
+
+### Crate-wide shape
+
+```text
+pub enum CprofScope {
+    All,
+    Module(Atom),
+    Function(Atom, Atom),
+    Mfa(Atom, Atom, u32),
+}
+
+pub struct CprofClient<A: Adapter = DistConnection> { /* private */ }
+
+impl CprofClient<DistConnection> {
+    // Standalone constructor per ADR 0022 (fabricated self_pid).
+    pub fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, CprofClientError>;
+
+    // Node-bound construction lives on the host crate per ADR 0025:
+    // see `Node::start_cprof_live` in `erly-node-blocking`. It borrows a
+    // real local pid from the Node's ProcessRegistry, wires this
+    // client to the Node-owned adapter, and returns
+    // `(CprofClient, Pid)`. The entry point cannot live on
+    // `CprofClient` itself without violating the layer rule
+    // (erly-node-blocking is layer 7, this crate is layer 5).
+}
+
+impl<A: Adapter> CprofClient<A> {
+    // Sugar: start -> sleep -> analyse -> stop.
+    pub fn sample(
+        &mut self,
+        scope: &CprofScope,
+        duration: Duration,
+    ) -> Result<CprofAnalysis, CprofClientError>;
+
+    // Fine-grained controls.
+    pub fn start(&mut self, scope: &CprofScope) -> Result<u64, CprofClientError>;
+    pub fn analyse(&mut self) -> Result<CprofAnalysis, CprofClientError>;
+    pub fn analyse_limit(&mut self, limit: u32) -> Result<CprofAnalysis, CprofClientError>;
+    pub fn analyse_module(
+        &mut self,
+        module: &Atom,
+        limit: u32,
+    ) -> Result<CprofAnalysis, CprofClientError>;
+    pub fn stop(&mut self) -> Result<u64, CprofClientError>;
+    pub fn restart(&mut self) -> Result<u64, CprofClientError>;
+
+    pub fn peer(&self) -> &PeerInfo;
+    pub fn close(self);
+}
+```
+
+### Identity sources
+
+Per ADR 0022, every client-style crate that synthesises caller
+identity exposes two constructors -- one for the **standalone**
+shape (no `erly-node-blocking` present; identity is fabricated) and one
+for the **Node-bound** shape (a hosting `erly-node-blocking`'s
+`ProcessRegistry` is the source of truth for the local pid).
+
+- **Standalone** (`CprofClient::connect`). Synthesises a
+  fabricated `self_pid` against the supplied `HandshakeIdentity`.
+  The pid is never registered with any peer, serves only as the
+  originator-slot value the wire format demands, and inherits
+  the `block_call` Gleader divergence (see `docs/by-design.md`).
+  Mode-A initiator-only consumers with no `erly-node-blocking` use this
+  path. This is the only constructor shipping today.
+
+- **Node-bound** (`Node::start_cprof_live`, anticipated; hosted
+  on `erly-node-blocking` per ADR 0025). When a
+  consumer is running a `erly_node_blocking::Node`, the Node-bound
+  constructor borrows a real local pid from the Node's
+  `ProcessRegistry`, binds this client to it, and returns the
+  pid to the consumer so they can `recv` on the mailbox.
+  Reply routing lands in a real mailbox; `group_leader:
+  self_pid` becomes meaningful (IO arrives as messages, not
+  silent drops); peer-side `process_info(Pid, ...)` sees a
+  real live pid. Lands when the first Node-hosted consumer
+  materialises (likely Wave-4 alongside `erly-node-blocking`'s
+  buildout).
+
+Both constructors share the rest of the public surface (sample,
+start, analyse, stop, restart, peer, close); state-machine
+logic does not branch on which constructor was used.
+
+### Error type
+
+```text
+#[derive(Debug, thiserror::Error)]
+pub enum CprofClientError {
+    Connect(DistBlockingError),
+    Adapter(Box<dyn StdError + Send + Sync>),
+    BadRpc { call: &'static str, reason: Box<Term> },
+    UnexpectedReply { call: &'static str, term: Box<Term> },
+    Decode { call: &'static str, source: CprofError },
+    InvalidWindow(&'static str),
+    SpawnNotNegotiated(SpawnNotNegotiated),
+    RpcTimeout { call: &'static str },
+    NodeDown { call: &'static str },
+}
+```
+
+`From<CprofError>` implemented (maps to `Decode { call: "cprof:analyse", source }`).
+`From<SpawnNotNegotiated>` implemented.
+
+### Behavioural guarantees
+
+1. **`sample` drives a complete start-sleep-analyse-stop sequence.**
+   The remote BIF breakpoints are removed regardless of whether
+   analyse succeeds: `stop` is attempted in both branches.
+   - *Analyse fails:* the analyse error is returned; `stop` is
+     still attempted; any `stop` error is silently discarded.
+   - *Analyse succeeds but `stop` fails:* the analyse result is
+     returned; the `stop` error is silently discarded, leaving
+     the consumer unaware that breakpoints remain on the remote.
+   - *Caller wants to detect `stop` failure:* use the fine-grained
+     API (`start` / `analyse` / `stop` called separately) and
+     inspect the `stop` result. The trade-off is documented in
+     `docs/by-design.md` under "Why do `-live` `sample()` wrappers
+     silently discard cleanup errors?".
+2. **`start`/`stop`/`restart` return counts, not unit.** The OTP
+   BIFs return the number of matching instrumented functions as a
+   non-negative integer. This count is surfaced as `u64` so
+   consumers can confirm scope (e.g. `start(Module(m)) == 0` means
+   `m` has no BEAM functions to instrument).
+3. **`analyse/*` passes the reply verbatim to `erly_cprof::parse_term`.**
+   No defensive coercion. `UnexpectedReply` fires for non-tuple
+   shapes; `Decode` fires for tuple shapes that fail parse.
+4. **Sleep timeout is window-aware.** The `timer:sleep/1` RPC deadline
+   is `DEFAULT_RPC_TIMEOUT + duration` so a consumer-supplied 30-
+   second window does not trip the baseline 5-second timeout.
+5. **Decode errors do not invalidate the connection.** A `Decode` or
+   `UnexpectedReply` error ends the call but leaves `CprofClient`
+   usable for subsequent calls. Errors at the dist layer (`Adapter`,
+   `NodeDown`) do invalidate the connection.
+6. **No Drop cleanup RPC.** `cprof:stop/0` is only called explicitly
+   (by the consumer or by `sample`'s cleanup step). Drop closes the
+   dist socket. This matches msacc-live's and instrument-live's
+   pattern: lifecycle responsibility stays with the caller for the
+   fine-grained API; `sample` handles its own teardown.
+
+## Out of scope
+
+### Out of domain
+
+- **`to_file` / output formatting.** I/O and presentation;
+  out-of-domain for a live RPC adapter.
+- **Multi-node fan-out.** "Profile every node in the cluster"
+  composes `erly-cluster` for membership with one `CprofClient`
+  per node. This crate stays single-node.
+- **Salsa, async.** ADR 0002 / 0003. Layer 5 (I/O-allowed, sync).
+- **Logging.** Foundation rule: return data, don't log.
+
+### Deferred (with engineering reason)
+
+- **`cprof:pause/*` wrappers.** The use case (suspend counting,
+  read a clean snapshot, resume counting) is real but the "clean
+  snapshot" goal is served better by restart + analyse. Engineering
+  reason: surfacing pause as a separate wrapper invites consumers
+  to build pause/resume state machines that are harder to reason
+  about than a clean start/restart/stop sequence. Lands when a
+  consumer surfaces a workload that specifically needs the pause
+  semantics.
+- **Scoped `stop` / `restart` wrappers.** `stop/1,2,3` and
+  `restart/1,2,3` mirror the `start/*` arity table. Engineering
+  reason: scoped teardown is only useful if multiple overlapping
+  scopes are active simultaneously, which the current single-scope
+  session model does not encourage. Lands when a consumer surfaces
+  multi-scope interleaving.
+- **`sample` with immediate analysis (no sleep).** A variant of
+  `sample` that issues start, triggers a single RPC on the remote
+  (e.g. a user-supplied function call), then analyses. Engineering
+  reason: requires a way to express the "workload RPC" generically,
+  which is a separate API design question. Lands when a consumer
+  surfaces it.
+- **Criterion benchmarks.** Per ADR 0015. Trigger: a consumer
+  with a sustained high-frequency profiling workload.
+- **Tokio runtime -- handled by the sibling crate `erly-cprof-tokio` per
+  ADR 0028. This crate is blocking-only.**
+
+## Definition of done for v0.1
+
+- `CprofClient::connect`, `CprofClient::start`, `CprofClient::analyse`,
+  `CprofClient::analyse_limit`, `CprofClient::analyse_module`,
+  `CprofClient::stop`, `CprofClient::restart`, `CprofClient::sample`,
+  `CprofClient::peer`, `CprofClient::close` implemented as documented.
+- `CprofScope` enum with `All`, `Module`, `Function`, `Mfa` variants.
+- `CprofClientError` defined with all listed variants.
+- `From<CprofError>` and `From<SpawnNotNegotiated>` implemented.
+- Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
+- Workspace `Cargo.toml` member entry.
+- Unit tests:
+  - `tests/wire_encoding.rs`: argument encoding for all eight
+    envelope encoders (start/0,1,2,3, stop, restart, analyse/0,1,2,
+    sleep). Small/Integer boundary verified for limit and sleep args.
+  - `tests/lifecycle.rs`: mock-adapter sequencing -- start/analyse/stop
+    records three envelopes; sample records four (start, sleep,
+    analyse, stop); drop sends nothing; decode error leaves connection
+    usable; zero-duration sample short-circuits; channel close ->
+    NodeDown; failing adapter -> Adapter; peer() roundtrip; restart
+    envelope.
+  - `tests/reply_unwrapping.rs`: start/stop/restart integer/atom paths;
+    analyse all-form/mod-form; analyse non-tuple/malformed-tuple;
+    analyse_limit/analyse_module happy paths; sample happy flow;
+    zero-duration InvalidWindow; decode-then-start sequence.
+  - `src/error.rs` inline unit tests: per-variant display, From impls.
+- Real-OTP integration tests (`tests/realotp.rs`, `#[ignore]`):
+  sample(All, 50ms) -> non-empty analysis; start/analyse/stop
+  sequence; restart zeroes counters.
+- All five preflight gates green.
+- Roadmap row updated to `ready (v0.1)`.
+
+## Trust model
+
+The remote node is a BEAM the user has chosen to connect to,
+authenticated via cookie at the dist layer. Same-access caveat
+applies. `analyse/*` is read-only. `start` / `restart` / `stop`
+set or remove system-wide call-count breakpoints -- the same
+operations available to any process on the BEAM. No `system_flag`
+poking; no clearing of unrelated profilers.
+
+## Performance budget
+
+- Workload: one profiling pass per diagnostic run or test iteration.
+  Not a high-frequency polling crate.
+- Budget: per-call wrapper overhead under 100 microseconds at typical
+  reply sizes.
+- Memory: O(reply size). The decoder allocates the full `CprofAnalysis`
+  value; v0.1 does not stream.
+- Benchmarks: deferred per ADR 0015. Trigger: a consumer with a
+  sustained high-frequency profiling workload.
+
+## Test strategy
+
+- **Unit tests** for argument encoding (golden ETF shapes),
+  lifecycle sequencing, reply unwrapping, and per-error-variant
+  coverage.
+- **Mock-adapter tests** confirm call sequencing and per-call
+  independence.
+- **Real-fixture integration tests** against the mise-pinned OTP
+  toolchain: sample, start/analyse/stop, restart.
+- **No separate oracle file.** Per ADR 0016 (adapter-crate oracle
+  carve-out), the wire-format oracle lives in `erly-cprof` and
+  `erly-etf`. This crate's added value is RPC encoding (covered by
+  golden-ETF unit tests) and lifecycle wrapping (covered by the
+  mock-adapter and real-OTP tests).
+
+## Runtime stance
+
+I/O-allowed (Layer 5): owns a `DistConnection` (blocking I/O).
+Std-only plus `erly-symbols`, `erly-etf`, `erly-cprof`,
+`erly-rpc`, `erly-erldist-blocking`, and `thiserror`. No tokio,
+no async-std, no salsa, no logging. `Send`; not `Sync`.
+
+## Open questions
+
+1. **Should `sample` expose a configurable per-call timeout?** v0.1
+   uses `DEFAULT_RPC_TIMEOUT` (5s) plus `duration` for the sleep
+   step and `DEFAULT_RPC_TIMEOUT` for the other steps. A consumer
+   with very large modules (slow `analyse`) or very tight latency
+   budgets may want to tune this. Same trigger as msacc-live and
+   instrument-live: surfaces when a consumer hits the default.
+2. **Scoped `stop/restart`.** `cprof:stop/1,2,3` and `restart/1,2,3`
+   are deferred. If a consumer builds a multi-scope profiling harness,
+   scoped teardown becomes necessary. The `CprofScope` enum is already
+   in place; encoding scoped stop/restart is mechanical once the need
+   surfaces.
+## Notes on design choices
+
+- **`sample(scope, duration)` calls `timer:sleep/1` remotely.**
+  Unlike `msacc:start(Tmo)` which blocks on the BEAM side
+  internally, cprof has no built-in windowed start. The cleanest
+  way to hold the remote for a measurement window without requiring
+  the consumer to orchestrate a second connection or a process-based
+  timer is a single `timer:sleep/1` RPC between start and analyse.
+  The remote-sleep approach is standard practice in OTP profiling
+  scripts.
+- **`CprofScope` over raw arities.** Exposing `start/0,1,2,3`
+  as separate methods would work, but a single `start(&scope)`
+  entry point is cleaner for consumers building configurable
+  profiling harnesses. The scope enum also makes the intent clear
+  in test code.
+- **`analyse`, `analyse_limit`, `analyse_module` as separate methods.**
+  Three distinct signatures are cleaner than a single overloaded
+  `analyse` that accepts optional parameters. The names directly
+  mirror the OTP BIF arities.
+- **`start` and `stop` return `u64` counts.** The raw OTP return
+  value is the number of functions instrumented. Surfacing it
+  lets consumers detect scope misses (e.g. `start(Module(m)) == 0`
+  means `m` was not loaded or has no instrumentable functions).
+  Discarding it would require a separate probe call.
+- **No Drop cleanup RPC.** Fine-grained lifecycle is the consumer's
+  responsibility. `sample` handles its own stop cleanup. This
+  mirrors instrument-live and msacc-live and avoids surprising
+  network calls during Drop.
+- **Layer 5 lifecycle carve-out (ADR 0017).** The codec lives in
+  `erly-cprof` (layer 3). The live wrapper is single-crate because
+  the value-add is lifecycle orchestration, not a new protocol
+  surface. Same reasoning as `erly-trace-blocking`, `erly-msacc-blocking`.
+
+## Cross-references
+
+Foundation primitives this live crate composes with:
+
+- **Adapter trait.** Canonical at `erly-erldist` (sans-io tier, next to
+  `DistMessage` / `DistEvent`); concrete impls in
+  `erly-erldist-blocking::DistConnection` (plaintext) and
+  `erly-erldist-tls-blocking::TlsDistConnection` (TLS). The `A: Adapter`
+  generic on `CprofClient` accepts either transport without code change
+  at the call site.
+- **Cleanup on disconnect (high relevance).** `cprof:start/*` installs
+  call-count breakpoints on the remote node; if the consumer hard-exits
+  mid-window, those breakpoints persist until an operator runs
+  `cprof:stop/0`. Pair the start with `erly-anchor` so a remote anchor
+  process trapping EXIT runs `cprof:stop()` when the dist channel drops.
+  `sample()` already wraps `stop` in its drop path for graceful exits;
+  anchor closes the kill-9 gap.
+- **Multi-peer.** Drive multiple `CprofClient` instances from a
+  `erly-dist-pool-blocking::Pool` for cluster-wide call-count profiling.
+- **Discovery + fan-out.** `erly-cluster-strategy` for peer discovery;
+  `erly-cluster-fanout` for "sample every cluster member's call counts
+  during this window."
+- **Connection health.** `DistConnection::health_check` / `stats` /
+  `lifecycle_events()` for observability around long-running profiling
+  passes.
+- **Backpressure.** `DistConnection::send_blocking` for OTP-faithful
+  sender suspension when the dist port is busy.

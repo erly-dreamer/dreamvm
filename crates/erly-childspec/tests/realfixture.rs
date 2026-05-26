@@ -1,0 +1,528 @@
+//! Real-fixture tests for erly-childspec.
+//!
+//! Loads committed Core Erlang ETF fixtures from
+//! `crates/xtask/oracles/core-erlang/outputs/`, decodes each into a
+//! typed `Module` via `erly_core_erlang::from_term`, and asserts
+//! per-fixture child-spec extraction properties.
+//!
+//! Per ADR 0010 this crate inherits the erly-core-erlang oracle: the
+//! `Module` values are already validated against the OTP compiler's cerl
+//! output, so no childspec-specific differential oracle is needed. The
+//! fixtures added to the oracle inputs are:
+//!
+//! - `sup_map_form.erl` -- map-form specs with all fields explicit.
+//! - `sup_tuple_form.erl` -- legacy 6-tuple specs with two children.
+//! - `sup_simple_one_for_one.erl` -- simple_one_for_one with modules=>dynamic.
+//! - `sup_partial.erl` -- one literal branch + one helper-built branch (Partial).
+
+use erly_childspec::{
+    ChildSpec, ChildType, Completeness, Modules, Resolved, RestartType, Shutdown, StartMfa,
+    SupervisorChildSpecs, extract_child_specs,
+};
+use erly_core_erlang::{Module, from_term};
+use erly_etf::Term;
+use erly_symbols::Atom;
+
+const ORACLE_OUTPUTS: &str = "crates/xtask/oracles/core-erlang/outputs";
+
+fn workspace_root() -> std::path::PathBuf {
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root not found")
+        .to_path_buf()
+}
+
+fn load_etf_hex(name: &str) -> Option<Vec<u8>> {
+    let path = workspace_root()
+        .join(ORACLE_OUTPUTS)
+        .join(format!("{name}.cmodule.etf.hex"));
+    if !path.exists() {
+        return None;
+    }
+    let hex = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    let hex = hex.trim();
+    Some(
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("invalid hex"))
+            .collect(),
+    )
+}
+
+fn load_module(name: &str) -> Option<Module> {
+    let bytes = load_etf_hex(name)?;
+    let term = erly_etf::decode_with_prefix(&bytes)
+        .unwrap_or_else(|e| panic!("ETF decode failed for {name}: {e}"));
+    Some(from_term(&term).unwrap_or_else(|e| panic!("from_term failed for {name}: {e}")))
+}
+
+fn atom(s: &str) -> Atom {
+    s.parse().expect("atom")
+}
+
+fn start_mfa(module: &str, function: &str, arity: usize) -> Resolved<StartMfa> {
+    Resolved::Known(StartMfa {
+        module: atom(module),
+        function: atom(function),
+        arity,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// sup_map_form: two children with all map-form fields explicit
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sup_map_form_finds_two_children() {
+    let Some(module) = load_module("sup_map_form") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let result = extract_child_specs(&module);
+    let specs = result.expect("expected Some(SupervisorChildSpecs)");
+    assert_eq!(
+        specs.children.len(),
+        2,
+        "expected 2 children, got {}: {:?}",
+        specs.children.len(),
+        specs.children
+    );
+    assert_eq!(specs.completeness, Completeness::Complete);
+}
+
+#[test]
+fn sup_map_form_worker_a_fields() {
+    let Some(module) = load_module("sup_map_form") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let worker_a = &specs.children[0];
+
+    assert_eq!(worker_a.id, Resolved::Known(Term::Atom(atom("worker_a"))));
+    assert_eq!(worker_a.start, start_mfa("my_worker", "start_link", 0));
+    assert_eq!(worker_a.restart, Resolved::Known(RestartType::Permanent));
+    assert_eq!(worker_a.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
+    assert_eq!(worker_a.child_type, Resolved::Known(ChildType::Worker));
+    assert_eq!(
+        worker_a.modules,
+        Resolved::Known(Modules::List(vec![atom("my_worker")]))
+    );
+    // `significant` is absent from the source: OTP default is false.
+    assert_eq!(worker_a.significant, Resolved::Known(false));
+}
+
+#[test]
+fn sup_map_form_worker_b_fields() {
+    let Some(module) = load_module("sup_map_form") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let worker_b = &specs.children[1];
+
+    assert_eq!(worker_b.id, Resolved::Known(Term::Atom(atom("worker_b"))));
+    assert_eq!(worker_b.start, start_mfa("other_worker", "start_link", 1));
+    assert_eq!(worker_b.restart, Resolved::Known(RestartType::Transient));
+    assert_eq!(worker_b.shutdown, Resolved::Known(Shutdown::BrutalKill));
+    assert_eq!(worker_b.child_type, Resolved::Known(ChildType::Worker));
+    assert_eq!(
+        worker_b.modules,
+        Resolved::Known(Modules::List(vec![atom("other_worker")]))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// sup_tuple_form: legacy 6-tuple child specs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sup_tuple_form_finds_two_children() {
+    let Some(module) = load_module("sup_tuple_form") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("expected Some");
+    assert_eq!(
+        specs.children.len(),
+        2,
+        "expected 2 children, got {}",
+        specs.children.len()
+    );
+    assert_eq!(specs.completeness, Completeness::Complete);
+}
+
+#[test]
+fn sup_tuple_form_worker_a_fields() {
+    let Some(module) = load_module("sup_tuple_form") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let worker_a = &specs.children[0];
+
+    assert_eq!(worker_a.id, Resolved::Known(Term::Atom(atom("worker_a"))));
+    assert_eq!(worker_a.start, start_mfa("my_worker", "start_link", 0));
+    assert_eq!(worker_a.restart, Resolved::Known(RestartType::Permanent));
+    assert_eq!(worker_a.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
+    assert_eq!(worker_a.child_type, Resolved::Known(ChildType::Worker));
+    assert_eq!(
+        worker_a.modules,
+        Resolved::Known(Modules::List(vec![atom("my_worker")]))
+    );
+}
+
+#[test]
+fn sup_tuple_form_worker_b_dynamic_modules() {
+    let Some(module) = load_module("sup_tuple_form") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let worker_b = &specs.children[1];
+
+    assert_eq!(worker_b.id, Resolved::Known(Term::Atom(atom("worker_b"))));
+    assert_eq!(worker_b.start, start_mfa("another_worker", "start_link", 1));
+    assert_eq!(worker_b.restart, Resolved::Known(RestartType::Transient));
+    assert_eq!(worker_b.shutdown, Resolved::Known(Shutdown::BrutalKill));
+    assert_eq!(worker_b.child_type, Resolved::Known(ChildType::Worker));
+    // `modules => dynamic` in the source: should resolve to Dynamic variant.
+    assert_eq!(worker_b.modules, Resolved::Known(Modules::Dynamic));
+    // Tuple form has no `significant` slot; OTP injects `false` during
+    // tuple->map conversion (`supervisor.erl::check_childspec/2`).
+    assert_eq!(worker_b.significant, Resolved::Known(false));
+}
+
+// ---------------------------------------------------------------------------
+// sup_simple_one_for_one: one template child, modules => dynamic
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sup_simple_one_for_one_one_child() {
+    let Some(module) = load_module("sup_simple_one_for_one") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("expected Some");
+    assert_eq!(specs.children.len(), 1, "expected 1 template child");
+    assert_eq!(specs.completeness, Completeness::Complete);
+}
+
+#[test]
+fn sup_simple_one_for_one_modules_dynamic() {
+    let Some(module) = load_module("sup_simple_one_for_one") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let child = &specs.children[0];
+
+    assert_eq!(child.id, Resolved::Known(Term::Atom(atom("dynamic_child"))));
+    assert_eq!(child.start, start_mfa("my_worker", "start_link", 0));
+    // `modules => dynamic` explicitly set.
+    assert_eq!(child.modules, Resolved::Known(Modules::Dynamic));
+    // Omitted fields take OTP defaults.
+    assert_eq!(child.restart, Resolved::Known(RestartType::Permanent));
+    assert_eq!(child.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
+    assert_eq!(child.child_type, Resolved::Known(ChildType::Worker));
+}
+
+// ---------------------------------------------------------------------------
+// sup_partial: one literal branch + one helper-function branch
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sup_partial_finds_one_child_and_marks_partial() {
+    let Some(module) = load_module("sup_partial") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("expected Some");
+    // Only the `static` branch contributes a resolved child spec.
+    assert_eq!(
+        specs.children.len(),
+        1,
+        "expected 1 child from static branch, got {}",
+        specs.children.len()
+    );
+    // The `dynamic` branch uses a helper function -> Partial.
+    assert!(
+        matches!(specs.completeness, Completeness::Partial(_)),
+        "expected Partial, got {:?}",
+        specs.completeness
+    );
+}
+
+#[test]
+fn sup_partial_static_branch_child_fields() {
+    let Some(module) = load_module("sup_partial") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let child = &specs.children[0];
+
+    assert_eq!(child.id, Resolved::Known(Term::Atom(atom("worker_a"))));
+    assert_eq!(child.start, start_mfa("my_worker", "start_link", 0));
+    // Optional fields absent in map form -> OTP defaults.
+    assert_eq!(child.restart, Resolved::Known(RestartType::Permanent));
+    assert_eq!(child.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
+    assert_eq!(child.child_type, Resolved::Known(ChildType::Worker));
+    // modules absent, start is known -> default [start_module]
+    assert_eq!(
+        child.modules,
+        Resolved::Known(Modules::List(vec![atom("my_worker")]))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Non-supervisor: existing fixtures should return None
+// ---------------------------------------------------------------------------
+
+#[test]
+fn non_supervisor_returns_none() {
+    // None of these fixtures (arith, funs, map, records) export init/1.
+    // Verify that non-supervisor modules return None.
+    for name in ["arith", "funs", "map", "records"] {
+        let Some(module) = load_module(name) else {
+            continue;
+        };
+        let result = extract_child_specs(&module);
+        assert!(
+            result.is_none(),
+            "expected None for non-supervisor module {name}, got Some"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Coverage gate: every supervisor fixture loads and extracts without panic
+// ---------------------------------------------------------------------------
+
+#[test]
+fn all_supervisor_fixtures_load_without_panic() {
+    for name in [
+        "sup_map_form",
+        "sup_tuple_form",
+        "sup_simple_one_for_one",
+        "sup_partial",
+        "sup_supervisor_child",
+        "sup_mixed_literal_dynamic",
+    ] {
+        let Some(module) = load_module(name) else {
+            continue;
+        };
+        let result = extract_child_specs(&module);
+        assert!(
+            result.is_some(),
+            "expected Some for supervisor fixture {name}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OTP defaults: map form with omitted optional fields
+// ---------------------------------------------------------------------------
+
+#[test]
+fn map_form_defaults_restart_is_permanent() {
+    // sup_partial's static branch has a child with only `id` and `start`.
+    let Some(module) = load_module("sup_partial") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let child = &specs.children[0];
+    // restart omitted -> Known(Permanent) per OTP default.
+    assert_eq!(child.restart, Resolved::Known(RestartType::Permanent));
+}
+
+#[test]
+fn map_form_defaults_shutdown_is_5000_for_worker() {
+    let Some(module) = load_module("sup_partial") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let child = &specs.children[0];
+    // shutdown omitted, type=worker (default) -> Known(Timeout(5000)).
+    assert_eq!(child.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
+}
+
+#[test]
+fn map_form_defaults_type_is_worker() {
+    let Some(module) = load_module("sup_partial") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let child = &specs.children[0];
+    // type omitted -> Known(Worker) per OTP default.
+    assert_eq!(child.child_type, Resolved::Known(ChildType::Worker));
+}
+
+// ---------------------------------------------------------------------------
+// sup_supervisor_child: shutdown defaults by child type (B1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn supervisor_child_shutdown_defaults_to_infinity() {
+    let Some(module) = load_module("sup_supervisor_child") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("expected Some");
+    assert_eq!(
+        specs.children.len(),
+        2,
+        "expected 2 children, got {}",
+        specs.children.len()
+    );
+    let child_a = &specs.children[0];
+    // type => supervisor, shutdown omitted -> OTP default: infinity.
+    assert_eq!(child_a.child_type, Resolved::Known(ChildType::Supervisor));
+    assert_eq!(child_a.shutdown, Resolved::Known(Shutdown::Infinity));
+}
+
+#[test]
+fn worker_child_shutdown_defaults_to_5000() {
+    let Some(module) = load_module("sup_supervisor_child") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let child_b = &specs.children[1];
+    // type omitted (defaults to worker), shutdown omitted -> OTP default: 5000.
+    assert_eq!(child_b.child_type, Resolved::Known(ChildType::Worker));
+    assert_eq!(child_b.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
+}
+
+// ---------------------------------------------------------------------------
+// gen_server_tuple_state: must return None, not Some (B2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gen_server_tuple_state_returns_none() {
+    // A gen_server returning {ok, {self(), make_ref()}} must NOT be identified
+    // as a supervisor. The inner {Pid, Ref} 2-tuple has a non-list second
+    // element; the shape check must reject it and return None.
+    let Some(module) = load_module("gen_server_tuple_state") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let result = extract_child_specs(&module);
+    assert!(
+        result.is_none(),
+        "gen_server_tuple_state should return None, got Some({result:?})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// sup_mixed_literal_dynamic: Cons-spine sibling extraction (S2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sup_mixed_literal_dynamic_extracts_literal_siblings() {
+    // A child list with 2 literal specs + 1 dynamic (variable) element.
+    // The extractor must yield both literal ChildSpecs and mark Partial.
+    let Some(module) = load_module("sup_mixed_literal_dynamic") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("expected Some");
+    assert_eq!(
+        specs.children.len(),
+        2,
+        "expected 2 literal siblings extracted, got {}: {:?}",
+        specs.children.len(),
+        specs.children
+    );
+    assert!(
+        matches!(specs.completeness, Completeness::Partial(_)),
+        "expected Partial (dynamic element), got {:?}",
+        specs.completeness
+    );
+}
+
+#[test]
+fn sup_mixed_literal_dynamic_worker_a_fields() {
+    let Some(module) = load_module("sup_mixed_literal_dynamic") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let worker_a = &specs.children[0];
+    assert_eq!(worker_a.id, Resolved::Known(Term::Atom(atom("worker_a"))));
+    assert_eq!(worker_a.start, start_mfa("my_worker", "start_link", 0));
+    assert_eq!(worker_a.restart, Resolved::Known(RestartType::Permanent));
+    assert_eq!(worker_a.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
+    assert_eq!(worker_a.child_type, Resolved::Known(ChildType::Worker));
+    assert_eq!(
+        worker_a.modules,
+        Resolved::Known(Modules::List(vec![atom("my_worker")]))
+    );
+}
+
+#[test]
+fn sup_mixed_literal_dynamic_worker_b_fields() {
+    let Some(module) = load_module("sup_mixed_literal_dynamic") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let worker_b = &specs.children[1];
+    assert_eq!(worker_b.id, Resolved::Known(Term::Atom(atom("worker_b"))));
+    assert_eq!(worker_b.start, start_mfa("other_worker", "start_link", 1));
+    assert_eq!(worker_b.restart, Resolved::Known(RestartType::Transient));
+    assert_eq!(worker_b.shutdown, Resolved::Known(Shutdown::BrutalKill));
+    assert_eq!(worker_b.child_type, Resolved::Known(ChildType::Worker));
+    assert_eq!(
+        worker_b.modules,
+        Resolved::Known(Modules::List(vec![atom("other_worker")]))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// sup_significant: three children covering significant => true,
+// significant => false, and significant absent (OTP default false).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sup_significant_three_children_resolved() {
+    let Some(module) = load_module("sup_significant") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("expected Some");
+    assert_eq!(specs.children.len(), 3);
+    assert_eq!(specs.completeness, Completeness::Complete);
+
+    let sig_true = &specs.children[0];
+    assert_eq!(sig_true.id, Resolved::Known(Term::Atom(atom("sig_true"))));
+    assert_eq!(sig_true.significant, Resolved::Known(true));
+
+    let sig_false = &specs.children[1];
+    assert_eq!(sig_false.id, Resolved::Known(Term::Atom(atom("sig_false"))));
+    assert_eq!(sig_false.significant, Resolved::Known(false));
+
+    let sig_default = &specs.children[2];
+    assert_eq!(
+        sig_default.id,
+        Resolved::Known(Term::Atom(atom("sig_default")))
+    );
+    // Absent `significant` key takes the OTP default of `false`.
+    assert_eq!(sig_default.significant, Resolved::Known(false));
+}
+
+// ---------------------------------------------------------------------------
+// Verify that the `SupervisorChildSpecs` type implements Debug and Clone.
+#[test]
+fn types_implement_debug_and_clone() {
+    let spec = ChildSpec {
+        id: Resolved::Known(Term::Atom(atom("test"))),
+        start: start_mfa("mod", "start_link", 0),
+        restart: Resolved::Known(RestartType::Permanent),
+        shutdown: Resolved::Known(Shutdown::Timeout(5000)),
+        child_type: Resolved::Known(ChildType::Worker),
+        modules: Resolved::Known(Modules::List(vec![atom("mod")])),
+        significant: Resolved::Known(false),
+    };
+    let container = SupervisorChildSpecs {
+        children: vec![spec.clone()],
+        completeness: Completeness::Complete,
+    };
+    let _ = format!("{container:?}");
+    let cloned = container.clone();
+    assert_eq!(cloned.children.len(), 1);
+}

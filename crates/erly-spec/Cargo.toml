@@ -1,0 +1,29 @@
+[package]
+name = "erly-spec"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "View over Erlang -spec / -type / -opaque / -nominal / -callback / -export_type / -optional_callbacks forms, plus a source-level pretty-printer."
+
+# Layer 3: project introspection / spec view (see crates/xtask/src/main.rs::layer_map).
+# Sans-io per ADR 0002. Depends only on erly-symbols (identity types) and
+# erly-erl-ast (Form / TypeExpr / FunctionType). Public surface declared in
+# docs/crates/erly-spec.md.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-erl-ast = { path = "../erly-erl-ast" }
+erly-etf = { path = "../erly-etf" }
+
+[dev-dependencies]
+proptest = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+# Used by the oracle integration test to decode the committed
+# absform ETF hex back into a `Module`. These crates are already
+# direct deps; listing them again as dev-deps is a no-op but
+# makes the test's reach explicit.
+erly-etf = { path = "../erly-etf" }
+erly-erl-ast = { path = "../erly-erl-ast" }
+erly-symbols = { path = "../erly-symbols" }

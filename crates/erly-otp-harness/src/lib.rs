@@ -1,0 +1,1327 @@
+//! Test-only harness for erly's real-OTP integration tests.
+//!
+//! This crate exists exclusively to consolidate the boilerplate that
+//! every `tests/realotp.rs` file in the workspace was duplicating:
+//! locating a free TCP port pair, spawning an ephemeral `epmd`,
+//! spawning an `erl` node pinned to that EPMD instance, polling EPMD
+//! until the node has registered (replacing a fixed
+//! `thread::sleep(800ms)` that five crates copied), and tearing the
+//! processes down on `Drop`.
+//!
+//! See `docs/crates/erly-otp-harness.md` for scope, behavioural
+//! guarantees, and the consumer migration plan.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use erly_otp_harness::{OtpFixture, OtpNodeSpec};
+//!
+//! let spec = OtpNodeSpec::new("mytest");
+//! let fixture = match OtpFixture::start(&spec) {
+//!     Some(f) => f,
+//!     None => return, // toolchain unavailable; skip the test.
+//! };
+//! let _opts = fixture.connect_options();
+//! let _peer = fixture.peer_node_name();
+//! ```
+
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::process::{Child, Command};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use erly_etf::Term;
+use erly_rpc::{LocalCaller, Rpc};
+
+// Serialise fixture start across threads within the same test binary.
+//
+// `free_port()` has a TOCTOU window: the port is released between the
+// TcpListener::bind probe and the subsequent epmd/erl bind. When several
+// tests start their OtpFixtures concurrently, two probes can observe the
+// same port, causing EPMD bind conflicts or node drops during handshake.
+// Holding this lock for the duration of OtpFixture::start eliminates the
+// race at the cost of serialising fixture creation (startup is ~100ms; the
+// overhead is negligible compared to the test run time).
+static FIXTURE_START_LOCK: Mutex<()> = Mutex::new(());
+
+use erly_app_runtime_blocking::{AppRuntimeClient, AppRuntimeClientError};
+use erly_epmd_blocking::PortResponse;
+use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+use erly_erldist_blocking::{AddressFamily, ConnectOptions, DistConnection};
+use erly_symbols::{Atom, NodeName};
+
+#[cfg(feature = "mock")]
+pub mod mock;
+
+#[cfg(feature = "mock-tokio")]
+pub mod mock_async;
+
+/// The OTP major-release prefix the mise.toml-pinned toolchain
+/// reports via `erlang:system_info(otp_release)`.
+///
+/// Consumers that need to assert "remote BEAM matches the pinned
+/// toolchain" in a realotp suite do
+/// `assert!(s.starts_with(EXPECTED_OTP_RELEASE))`. The constant lives
+/// here so the assertion does not duplicate the literal across six
+/// crates' realotp tests; bump it in lock-step with `mise.toml`'s
+/// `erlang` entry.
+pub const EXPECTED_OTP_RELEASE: &str = "28";
+
+/// Convenience accessor for [`EXPECTED_OTP_RELEASE`].
+///
+/// Returns the same string the constant carries. Exposed as a function
+/// for symmetry with future variants (e.g. a per-crate override) and so
+/// `use erly_otp_harness::expected_otp_release;` lets test code read
+/// naturally as `assert!(s.starts_with(expected_otp_release()));`.
+pub fn expected_otp_release() -> &'static str {
+    EXPECTED_OTP_RELEASE
+}
+
+const DEFAULT_COOKIE: &str = "erly_testcookie";
+const DEFAULT_EVAL: &str = "timer:sleep(infinity).";
+const DEFAULT_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
+const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Returns a free localhost TCP port. The kernel picks the port by binding
+/// to port 0; the listener is dropped immediately after reading the
+/// assigned port. Under parallel `cargo test` two threads can pick the same
+/// port in the window between the drop and the subsequent bind -- retrying
+/// with a fresh bind on collision reduces but does not eliminate the race.
+///
+/// If 16 attempts all fail to yield an `Ok` addr the function panics; in
+/// practice this cannot happen on a healthy machine.
+pub fn free_port() -> u16 {
+    for _ in 0..16 {
+        if let Ok(l) = TcpListener::bind(("127.0.0.1", 0))
+            && let Ok(addr) = l.local_addr()
+        {
+            return addr.port();
+        }
+    }
+    panic!("free_port: failed to obtain a free port after 16 attempts");
+}
+
+/// Probes whether `epmd` is on PATH. Prints a `mise install` hint to
+/// stderr when it is not, so the realotp test output explains why a
+/// suite skipped itself.
+///
+/// The output check tolerates non-zero exit codes that still emit to
+/// stdout/stderr: some OTP `epmd -version` builds exit non-zero while
+/// printing the version banner. "Spawn succeeded and *something*
+/// arrived" is the practical "epmd is here" signal.
+pub fn epmd_available() -> bool {
+    match Command::new("epmd").arg("-version").output() {
+        Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
+        Err(_) => {
+            eprintln!("hint: `epmd` not found on PATH; install OTP via `mise install`");
+            false
+        }
+    }
+}
+
+/// Probes whether `erl` is on PATH. Prints a `mise install` hint when
+/// it is not.
+pub fn erl_available() -> bool {
+    match Command::new("erl")
+        .arg("-noshell")
+        .arg("-eval")
+        .arg("halt().")
+        .output()
+    {
+        Ok(_) => true,
+        Err(_) => {
+            eprintln!("hint: `erl` not found on PATH; install OTP via `mise install`");
+            false
+        }
+    }
+}
+
+/// Probes whether `elixirc` is on PATH. Prints a `mise install` hint
+/// when it is not.
+///
+/// Tests that compile Elixir source at runtime use this guard alongside
+/// [`epmd_available`] and [`erl_available`] to skip gracefully when the
+/// Elixir toolchain is absent.
+pub fn elixirc_available() -> bool {
+    match Command::new("elixirc").arg("--version").output() {
+        Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
+        Err(_) => {
+            eprintln!("hint: `elixirc` not found on PATH; install Elixir via `mise install`");
+            false
+        }
+    }
+}
+
+/// Return the `lib/elixir/ebin` directory for the `elixirc` binary
+/// currently on PATH, if it can be determined.
+///
+/// The path is needed to add `elixir_erl` and other Elixir OTP
+/// application modules to a peer node's code path via `-pa`. Returns
+/// `None` when `elixirc` is not on PATH or the ebin directory cannot
+/// be located relative to the binary.
+pub fn elixir_ebin_path() -> Option<String> {
+    // `elixirc` lives at <install>/bin/elixirc; the ebin is at
+    // <install>/lib/elixir/ebin relative to the bin's parent.
+    let output = Command::new("elixirc").arg("--version").output().ok()?;
+    // We don't parse the version output; instead we resolve the binary
+    // path via `which` and walk up the tree.
+    let which_out = Command::new("which").arg("elixirc").output().ok()?;
+    let path_str = String::from_utf8_lossy(&which_out.stdout)
+        .trim()
+        .to_string();
+    if path_str.is_empty() {
+        return None;
+    }
+    // path: <install>/bin/elixirc  -> <install>/lib/elixir/ebin
+    let bin_path = std::path::Path::new(&path_str);
+    let install = bin_path.parent()?.parent()?;
+    let ebin = install.join("lib").join("elixir").join("ebin");
+    if ebin.is_dir() {
+        // Consume `output` to silence unused-variable warning.
+        let _ = output;
+        Some(ebin.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+/// Ephemeral `epmd -daemon -port <port>` child. Killed via
+/// `epmd -kill` plus `Child::kill` on `Drop`.
+#[derive(Debug)]
+pub struct EpmdGuard {
+    child: Child,
+    port: u16,
+}
+
+impl EpmdGuard {
+    /// Spawn `epmd -daemon -port <port>`. Returns `None` if the spawn
+    /// itself fails (e.g. `epmd` not on PATH). The caller is expected
+    /// to follow up with [`poll_epmd_for_node`] (or any equivalent
+    /// EPMD round trip) to confirm the daemon is listening; this
+    /// constructor does not block on readiness.
+    pub fn start(port: u16) -> Option<Self> {
+        // `-relaxed_command_check` lets the `epmd -port P -kill` in `Drop`
+        // succeed even when a node is still (transiently) registered. Without
+        // it, `-kill` refuses while a node is alive, and since `epmd -daemon`
+        // double-forks (our `Child` is the already-exited launcher, so
+        // `Child::kill` is a no-op), the daemon would leak. See the Drop impl.
+        let child = Command::new("epmd")
+            .arg("-relaxed_command_check")
+            .arg("-daemon")
+            .arg("-port")
+            .arg(port.to_string())
+            .spawn()
+            .ok()?;
+        Some(Self { child, port })
+    }
+
+    /// The port this epmd instance is listening on.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for EpmdGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("epmd")
+            .arg("-port")
+            .arg(self.port.to_string())
+            .arg("-kill")
+            .output();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Ephemeral `erl` child. Killed via `Child::kill` on `Drop`.
+#[derive(Debug)]
+pub struct OtpNodeGuard {
+    child: Child,
+}
+
+impl Drop for OtpNodeGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Specification for the BEAM node `OtpFixture::start` boots.
+#[derive(Debug, Clone)]
+pub struct OtpNodeSpec {
+    /// Short name (without `@host`); the node registers as
+    /// `<short_name>@127.0.0.1`.
+    pub short_name: String,
+    /// Cookie used by both peers. Default: `erly_testcookie`.
+    pub cookie: String,
+    /// Erlang expression passed via `-eval`. Default:
+    /// `"timer:sleep(infinity)."`.
+    pub eval: String,
+    /// Maximum wall-clock budget for the post-spawn EPMD readiness
+    /// probe. Default: 5 seconds.
+    pub readiness_timeout: Duration,
+    /// `-kernel net_ticktime <secs>` for the peer node. `None` means
+    /// leave OTP's default (60s). Tests run alongside the full
+    /// workspace can starve a peer of CPU long enough that 60s isn't
+    /// enough; a longer value buys headroom. Typical stress-tolerant
+    /// value: 300 (5 minutes).
+    pub net_ticktime: Option<u32>,
+    /// Extra `-pa <path>` entries passed to `erl` at startup. Each
+    /// entry is added as a separate `-pa <path>` argument pair. Used
+    /// by tests that need third-party ebin directories on the peer's
+    /// code path at boot time (e.g. the Elixir ebin directory for
+    /// `elixir_erl` availability).
+    pub extra_pa: Vec<String>,
+}
+
+impl OtpNodeSpec {
+    /// Build a spec with the given short name and the defaults for
+    /// every other field.
+    pub fn new(short_name: impl Into<String>) -> Self {
+        Self {
+            short_name: short_name.into(),
+            cookie: DEFAULT_COOKIE.to_string(),
+            eval: DEFAULT_EVAL.to_string(),
+            readiness_timeout: DEFAULT_READINESS_TIMEOUT,
+            net_ticktime: None,
+            extra_pa: Vec::new(),
+        }
+    }
+
+    /// Override the cookie.
+    pub fn cookie(mut self, c: impl Into<String>) -> Self {
+        self.cookie = c.into();
+        self
+    }
+
+    /// Override the `-eval` expression. Use this for tests that need
+    /// the spawned node to drive workload (e.g. `erly-trace-blocking`'s
+    /// `lists:seq/2` loop).
+    pub fn eval(mut self, e: impl Into<String>) -> Self {
+        self.eval = e.into();
+        self
+    }
+
+    /// Override the readiness-probe budget.
+    pub fn readiness_timeout(mut self, d: Duration) -> Self {
+        self.readiness_timeout = d;
+        self
+    }
+
+    /// Override the peer node's `-kernel net_ticktime` (seconds). Use
+    /// a longer value (e.g. 300) when running alongside the workspace
+    /// test suite to avoid the peer being declared down due to
+    /// scheduler starvation rather than real failure.
+    pub fn net_ticktime(mut self, secs: u32) -> Self {
+        self.net_ticktime = Some(secs);
+        self
+    }
+
+    /// Append an extra `-pa <path>` entry. Each call appends one path.
+    /// Paths are added to the peer's code path at boot time, before the
+    /// `-eval` expression runs. Callers typically use this to make a
+    /// third-party OTP application's ebin directory (e.g. the Elixir
+    /// `lib/elixir/ebin`) available so that callback modules loaded by
+    /// the `-eval` can call into that application.
+    pub fn extra_pa(mut self, path: impl Into<String>) -> Self {
+        self.extra_pa.push(path.into());
+        self
+    }
+}
+
+/// A booted-and-ready epmd + erl pair.
+///
+/// Field order is load-bearing: Rust drops fields top-to-bottom, so
+/// `_node` is declared first to ensure the `erl` child is killed
+/// before the `epmd` daemon. This matches the historical per-crate
+/// guard ordering and keeps the dist port alive while the node
+/// shuts down.
+#[derive(Debug)]
+pub struct OtpFixture {
+    _node: OtpNodeGuard,
+    _epmd: EpmdGuard,
+    epmd_port: u16,
+    node_name: String,
+    cookie: String,
+    peer_node_name: NodeName,
+}
+
+impl OtpFixture {
+    /// Boot epmd + erl per `spec`. Returns `None` when:
+    /// - `epmd` or `erl` are not on PATH (CI without OTP installed),
+    /// - the `epmd` daemon fails to spawn,
+    /// - the `erl` child fails to spawn,
+    /// - the EPMD readiness probe times out within
+    ///   `spec.readiness_timeout`.
+    ///
+    /// All four shapes are handled by skipping the test (the historic
+    /// realotp behaviour) rather than panicking.
+    pub fn start(spec: &OtpNodeSpec) -> Option<Self> {
+        if !epmd_available() || !erl_available() {
+            return None;
+        }
+        let _guard = FIXTURE_START_LOCK
+            .lock()
+            .expect("FIXTURE_START_LOCK poisoned");
+        let epmd_port = free_port();
+        let dist_port = free_port();
+        let epmd = EpmdGuard::start(epmd_port)?;
+        let node_name = format!("{}@127.0.0.1", spec.short_name);
+
+        // ERL_EPMD_PORT is read by erlexec.c's add_epmd_port() and injected
+        // as -epmd_port automatically; passing the flag explicitly alongside
+        // the env var is redundant.
+        let mut cmd = Command::new("erl");
+        cmd.env("ERL_EPMD_PORT", epmd_port.to_string())
+            .arg("-name")
+            .arg(&node_name)
+            .arg("-setcookie")
+            .arg(&spec.cookie)
+            .arg("-noshell")
+            .arg("-noinput")
+            .arg("-kernel")
+            .arg("inet_dist_listen_min")
+            .arg(dist_port.to_string())
+            .arg("-kernel")
+            .arg("inet_dist_listen_max")
+            .arg(dist_port.to_string());
+        if let Some(secs) = spec.net_ticktime {
+            cmd.arg("-kernel").arg("net_ticktime").arg(secs.to_string());
+        }
+        for pa_path in &spec.extra_pa {
+            cmd.arg("-pa").arg(pa_path);
+        }
+        let erl_child = cmd.arg("-eval").arg(&spec.eval).spawn().ok()?;
+        let node_guard = OtpNodeGuard { child: erl_child };
+
+        if !poll_epmd_for_node(epmd_port, &spec.short_name, spec.readiness_timeout) {
+            // node failed to register; node_guard's Drop kills erl,
+            // epmd's Drop kills the daemon.
+            eprintln!(
+                "erly-otp-harness: node `{}` did not register with epmd \
+                 within {:?}; skipping",
+                spec.short_name, spec.readiness_timeout,
+            );
+            return None;
+        }
+
+        let peer_node_name = match NodeName::parse(&node_name) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!(
+                    "erly-otp-harness: invalid node name `{node_name}`: {e}; \
+                     check that short_name does not contain `@`; skipping"
+                );
+                return None;
+            }
+        };
+        let fixture = Self {
+            _node: node_guard,
+            _epmd: epmd,
+            epmd_port,
+            node_name,
+            cookie: spec.cookie.clone(),
+            peer_node_name,
+        };
+
+        // EPMD readiness confirms net_kernel is listening, but the
+        // application_controller's running set is populated slightly
+        // later in the OTP boot sequence. The fresh-connection
+        // NodeDown / RpcTimeout flakes that surface under
+        // workspace-parallel test load almost always trace back to this
+        // gap: a test connects, fires its first RPC, and the peer
+        // hasn't finished promoting kernel/stdlib to running.
+        //
+        // Gating fixture creation on kernel + stdlib readiness here
+        // means every consumer benefits automatically. The wait runs
+        // on a transient connection that we discard before returning,
+        // so the test gets a fresh connection against an already-ready
+        // peer.
+        if !fixture.wait_for_applications(&["kernel", "stdlib"], spec.readiness_timeout) {
+            eprintln!(
+                "erly-otp-harness: node `{}` did not promote kernel + stdlib \
+                 to application_controller running set within {:?}; skipping",
+                spec.short_name, spec.readiness_timeout,
+            );
+            return None;
+        }
+        Some(fixture)
+    }
+
+    /// The port the harness's `epmd` is listening on.
+    pub fn epmd_port(&self) -> u16 {
+        self.epmd_port
+    }
+
+    /// Full node name, e.g. `processinfotest@127.0.0.1`.
+    pub fn node_name(&self) -> &str {
+        &self.node_name
+    }
+
+    /// The cookie shared between both peers.
+    pub fn cookie(&self) -> &str {
+        &self.cookie
+    }
+
+    /// Default `ConnectOptions` pointing at this fixture's EPMD /
+    /// dist pair, with 5-second connect / read / write timeouts.
+    pub fn connect_options(&self) -> ConnectOptions {
+        ConnectOptions {
+            epmd: erly_epmd_blocking::ConnectOptions {
+                port: self.epmd_port,
+                address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                address_family: AddressFamily::V4,
+                connect_timeout: Duration::from_secs(5),
+                read_timeout: Duration::from_secs(5),
+                write_timeout: Duration::from_secs(5),
+            },
+            address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            address_family: AddressFamily::V4,
+            connect_timeout: Duration::from_secs(10),
+            ..Default::default()
+        }
+    }
+
+    /// `HandshakeIdentity` for a local-side initiator with the given
+    /// short name and creation = 1.
+    pub fn local_identity(&self, local_short_name: &str) -> HandshakeIdentity {
+        let local_node = NodeName::parse(&format!("{local_short_name}@127.0.0.1"))
+            .expect("local short name must form a valid NodeName");
+        HandshakeIdentity::new(local_node, 1, HandshakeRole::Initiator, DFlags::default())
+    }
+
+    /// Parsed `NodeName` for the spawned peer.
+    pub fn peer_node_name(&self) -> NodeName {
+        self.peer_node_name.clone()
+    }
+
+    /// Block until `application:which_applications/0` on the peer reports
+    /// every app named in `required` as running, or `budget` elapses.
+    ///
+    /// Opens one connection, polls at 50ms cadence, and only reconnects
+    /// when `which_applications` returns a connection-level error
+    /// (`NodeDown` or `Adapter`). Semantic decode errors (`BadRpc`,
+    /// `UnexpectedReply`, `DecodeKey`) indicate a peer-side problem that
+    /// will not clear on reconnect; they fail fast and return `false`
+    /// immediately rather than spinning until the budget expires.
+    /// The connect attempt uses a 1-second timeout so a failing peer
+    /// cannot burn more than ~1s per attempt rather than the full 10s
+    /// `connect_timeout` from `connect_options()`.
+    /// Returns `true` once all names appear; `false` on budget exhaustion
+    /// or a non-connection error.
+    ///
+    /// Use this before any test that exercises application BIFs to close
+    /// the application_controller boot race: the EPMD readiness probe in
+    /// [`OtpFixture::start`] confirms the dist port is open (net_kernel up),
+    /// but `kernel` and `stdlib` are added to the running set slightly later
+    /// in the OTP boot sequence.
+    pub fn wait_for_applications(&self, required: &[&str], budget: Duration) -> bool {
+        let local = self.local_identity("harness_appwait");
+        let peer = self.peer_node_name();
+        let deadline = Instant::now() + budget;
+
+        // Build a tight-timeout variant of the default options so that a
+        // single failed connect does not burn more than 1s of the budget.
+        let mut opts = self.connect_options();
+        opts.connect_timeout = Duration::from_secs(1);
+
+        // Outer loop: (re)connect, then hand off to the inner polling loop.
+        // We reconnect only when the inner loop surfaces a connection error,
+        // rather than reconnecting on every poll iteration.
+        loop {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let mut live = match AppRuntimeClient::connect(&local, &peer, &self.cookie, &opts) {
+                Ok(l) => l,
+                Err(_) => {
+                    thread::sleep(READINESS_POLL_INTERVAL);
+                    continue;
+                }
+            };
+
+            // Inner loop: poll the open connection until apps appear, the
+            // connection drops, or the deadline elapses.
+            loop {
+                match live.which_applications() {
+                    Ok(apps) => {
+                        let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+                        if required.iter().all(|r| names.contains(r)) {
+                            return true;
+                        }
+                    }
+                    Err(
+                        AppRuntimeClientError::NodeDown { .. } | AppRuntimeClientError::Adapter(_),
+                    ) => {
+                        // Connection lost. Sleep before reconnecting to avoid
+                        // tight-spinning against a hammering peer.
+                        thread::sleep(READINESS_POLL_INTERVAL);
+                        break; // back to outer loop to reconnect.
+                    }
+                    Err(_) => {
+                        // Semantic decode error (BadRpc, UnexpectedReply,
+                        // DecodeKey, RpcTimeout, ZeroCreation). These will
+                        // not resolve on reconnect -- fail fast.
+                        return false;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(READINESS_POLL_INTERVAL);
+            }
+        }
+    }
+
+    /// Wait until `name` is registered on the peer node, or `budget` elapses.
+    ///
+    /// Polls `erlang:whereis(Name)` via a fresh dist connection. Returns
+    /// `true` once whereis returns a Pid (any pid -- the name is registered);
+    /// returns `false` if the budget exhausts.
+    ///
+    /// Companion to [`wait_for_applications`]: that one waits for OTP
+    /// applications (`application:which_applications/0`); this waits for
+    /// arbitrary registered process names, which is the synchronization
+    /// point tests need when their peer-node setup uses `-eval` (e.g.
+    /// `dbg:tracer(), register(tracer_ready, self()), timer:sleep(infinity)`).
+    /// OTP runs `-eval` AFTER net_kernel accepts dist connections, so a
+    /// `connect_live_with_retry`'s `probe()` sentinel does not confirm that
+    /// `-eval` has executed -- this helper closes that gap.
+    ///
+    /// Use a test-controlled sentinel atom (e.g. `tracer_ready`) rather than
+    /// polling for an internal-state atom (e.g. `dbg`) so the test does not
+    /// compete with the peer's own teardown of the internal state.
+    ///
+    /// [`wait_for_applications`]: OtpFixture::wait_for_applications
+    pub fn wait_for_registered_name(&self, name: &str, budget: Duration) -> bool {
+        let deadline = Instant::now() + budget;
+        let mut opts = self.connect_options();
+        opts.connect_timeout = Duration::from_secs(1);
+
+        let name_atom = match Atom::from_utf8(name.as_bytes()) {
+            Ok(a) => a,
+            Err(_) => return false,
+        };
+        let args = Term::List {
+            elements: vec![Term::Atom(name_atom)],
+            tail: Box::new(Term::Nil),
+        };
+
+        // At-least-once semantic: every call performs one full lookup attempt
+        // before consulting `deadline` for retries. `budget = Duration::ZERO`
+        // means "one attempt, no retry" -- not "no attempts."
+        let mut attempted = false;
+        loop {
+            if attempted && Instant::now() >= deadline {
+                return false;
+            }
+            attempted = true;
+            let local_id = self.local_identity("harness_regwait");
+            let peer = self.peer_node_name();
+            let mut conn =
+                match erly_erldist_blocking::connect(&local_id, &peer, self.cookie(), &opts) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        thread::sleep(READINESS_POLL_INTERVAL);
+                        continue;
+                    }
+                };
+            // Canonical LocalCaller path per ADR 0022 -- the
+            // HandshakeIdentity built by `local_identity` always carries
+            // a non-zero creation, so this is infallible in practice.
+            let local_caller = match LocalCaller::try_from(&local_id) {
+                Ok(lc) => lc,
+                Err(_) => return false,
+            };
+            let mut rpc = Rpc::new(local_caller, false);
+            let erlang_atom = Atom::from_utf8(b"erlang").expect("static atom");
+            let whereis_atom = Atom::from_utf8(b"whereis").expect("static atom");
+            let (pending_id, msg) = rpc.call(erlang_atom, whereis_atom, args.clone());
+            if DistConnection::send(&mut conn, msg).is_err() {
+                thread::sleep(READINESS_POLL_INTERVAL);
+                continue;
+            }
+            // Drive the whereis RPC for up to ~1s via the shared loop.
+            // `whereis` returns a Pid once the name is registered, `undefined`
+            // until then. The whole point of this helper is to *wait* for the
+            // `-eval` to register the name, and `-eval` runs after net_kernel
+            // is already accepting connections -- so an early lookup
+            // legitimately sees `undefined`. A Pid means registered; anything
+            // else (`undefined`, or a drive timeout / node-down / adapter
+            // error) is just "not yet" -- reconnect and retry until the budget
+            // is spent rather than failing on the first miss.
+            let attempt_budget = (Instant::now() + Duration::from_secs(1))
+                .min(deadline)
+                .saturating_duration_since(Instant::now());
+            if let Ok(Term::Pid(_)) =
+                erly_rpc_blocking::drive(&mut conn, &mut rpc, pending_id, attempt_budget)
+            {
+                return true;
+            }
+            thread::sleep(READINESS_POLL_INTERVAL);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// compile_and_load -- compile Erlang source against the pinned `erlc` and
+// load the resulting .beam onto the running peer via code:load_binary/3.
+// ---------------------------------------------------------------------------
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COMPILE_AND_LOAD_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Failure modes for [`OtpFixture::compile_and_load`].
+#[derive(Debug)]
+pub enum CompileAndLoadError {
+    /// Source did not contain a parseable `-module(Name).` attribute.
+    /// The harness needs the module name to determine the `.beam`
+    /// filename and the returned atom.
+    NoModuleAttribute,
+    /// Module name in `-module(Name).` was not a valid bare Erlang
+    /// atom (quoted atoms with chars `Atom::from_utf8` rejects are
+    /// not supported by this helper).
+    InvalidModuleName(Vec<u8>),
+    /// Could not create the temp dir for compilation output.
+    TempDir(std::io::Error),
+    /// Could not write the source to a `.erl` file.
+    WriteSource(std::io::Error),
+    /// `erlc` failed to launch (not on `PATH`, etc.).
+    ErlcSpawn(std::io::Error),
+    /// `erlc` ran but exited non-zero. `stderr` is captured for
+    /// diagnostics; do not parse it programmatically.
+    ErlcExit {
+        /// Exit code, when one was reported.
+        exit: Option<i32>,
+        /// `erlc`'s stderr, lossily UTF-8 decoded.
+        stderr: String,
+    },
+    /// `erlc` exited 0 but the expected `.beam` is not in the temp
+    /// dir. Means the source compiled to a different module name
+    /// than the `-module(...)` attribute claimed.
+    ErlcNoOutput {
+        /// The path the helper expected `erlc` to produce.
+        expected: PathBuf,
+    },
+    /// Could not read the produced `.beam` bytes.
+    ReadBeam(std::io::Error),
+    /// Dist connection to the peer failed (transport-level).
+    Connect,
+    /// `code:load_binary/3` failed at the RPC layer (transport
+    /// dropped, timeout, unknown pending id).
+    Rpc,
+    /// `code:load_binary/3` returned `{error, Reason}`. Reason is
+    /// carried verbatim for diagnostic; typical values are atoms
+    /// like `badfile`, `not_purged`, `sticky_directory`.
+    LoadBinaryError(Term),
+    /// `code:load_binary/3` returned a shape the harness did not
+    /// expect (anything other than `{module, Module}` or
+    /// `{error, _}`).
+    UnexpectedReply(Term),
+}
+
+impl std::fmt::Display for CompileAndLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoModuleAttribute => write!(f, "source has no -module(...) attribute"),
+            Self::InvalidModuleName(bytes) => {
+                write!(
+                    f,
+                    "module name not a valid Atom: {:?}",
+                    String::from_utf8_lossy(bytes)
+                )
+            }
+            Self::TempDir(e) => write!(f, "create temp dir: {e}"),
+            Self::WriteSource(e) => write!(f, "write source: {e}"),
+            Self::ErlcSpawn(e) => write!(f, "spawn erlc: {e}"),
+            Self::ErlcExit { exit, stderr } => {
+                write!(f, "erlc exited {exit:?}: {stderr}")
+            }
+            Self::ErlcNoOutput { expected } => {
+                write!(f, "erlc produced no output at {}", expected.display())
+            }
+            Self::ReadBeam(e) => write!(f, "read .beam: {e}"),
+            Self::Connect => write!(f, "dist connect to peer failed"),
+            Self::Rpc => write!(f, "code:load_binary/3 RPC failed"),
+            Self::LoadBinaryError(t) => write!(f, "code:load_binary returned {{error, {t:?}}}"),
+            Self::UnexpectedReply(t) => write!(f, "code:load_binary unexpected reply: {t:?}"),
+        }
+    }
+}
+
+impl std::error::Error for CompileAndLoadError {}
+
+impl OtpFixture {
+    /// Compile Erlang `source` via the mise-pinned `erlc` and load
+    /// the resulting `.beam` onto the running peer via
+    /// `code:load_binary/3`. Returns the loaded module's atom.
+    ///
+    /// Source must begin with `-module(Name).` (whitespace and `%`
+    /// comments before the attribute are tolerated). The harness
+    /// parses the bare-atom form only; quoted atoms or computed
+    /// module names are not supported.
+    ///
+    /// Mirrors the offline compilation pattern in
+    /// `erly-companion-beams` (compile against the mise-pinned
+    /// toolchain, ship `.beam` bytes, `code:load_binary/3`), but
+    /// drives it dynamically at test time. Intended for tests that
+    /// need a realistic OTP callback module (a supervisor
+    /// behaviour, a gen_server, custom code-server entries) that
+    /// stdlib-only `-eval` cannot express.
+    ///
+    /// `erlc` is invoked from `PATH`. The harness assumes the
+    /// surrounding test environment is already running under the
+    /// mise-pinned toolchain (the fact that `OtpFixture::start`
+    /// succeeded implies `erl` resolved correctly).
+    ///
+    /// Side effects on the peer persist until the fixture drops:
+    /// the loaded module stays loaded, processes that called into
+    /// it stay alive.
+    pub fn compile_and_load(&self, source: &str) -> Result<Atom, CompileAndLoadError> {
+        let module_name_bytes =
+            parse_module_attribute(source).ok_or(CompileAndLoadError::NoModuleAttribute)?;
+        let module_atom = Atom::from_utf8(&module_name_bytes)
+            .map_err(|_| CompileAndLoadError::InvalidModuleName(module_name_bytes.clone()))?;
+        let module_name_str = std::str::from_utf8(&module_name_bytes)
+            .expect("ascii after Atom::from_utf8 round-trip");
+
+        let seq = COMPILE_AND_LOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmpdir = std::env::temp_dir().join(format!(
+            "erly-otp-harness-compile-{}-{}",
+            std::process::id(),
+            seq,
+        ));
+        std::fs::create_dir_all(&tmpdir).map_err(CompileAndLoadError::TempDir)?;
+
+        let src_path = tmpdir.join(format!("{module_name_str}.erl"));
+        std::fs::write(&src_path, source).map_err(CompileAndLoadError::WriteSource)?;
+
+        let output = Command::new("erlc")
+            .arg("+deterministic")
+            .arg("-o")
+            .arg(&tmpdir)
+            .arg(&src_path)
+            .output()
+            .map_err(CompileAndLoadError::ErlcSpawn)?;
+        if !output.status.success() {
+            return Err(CompileAndLoadError::ErlcExit {
+                exit: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            });
+        }
+
+        let beam_path = tmpdir.join(format!("{module_name_str}.beam"));
+        if !beam_path.exists() {
+            return Err(CompileAndLoadError::ErlcNoOutput {
+                expected: beam_path,
+            });
+        }
+        let beam_bytes = std::fs::read(&beam_path).map_err(CompileAndLoadError::ReadBeam)?;
+
+        // RPC code:load_binary(Module, Path, Bin) to the peer. Retry the
+        // connect + send + poll cycle a few times to absorb the fresh-
+        // connection NodeDown race documented across the realotp suites
+        // (each attempt uses a fresh local short name so peer-side epmd
+        // does not see a stale registration).
+        let peer = self.peer_node_name();
+        let mut opts = self.connect_options();
+        opts.connect_timeout = Duration::from_secs(5);
+
+        // code:load_binary(Module, Filename, Binary). Filename is
+        // file:filename() | filename:filename_all(); pass a charlist
+        // (list of SmallInteger bytes) so we match the legacy string()
+        // shape across OTP versions rather than relying on the binary-
+        // accepting alias on the latest line.
+        let beam_path_str = beam_path.to_string_lossy();
+        let path_charlist: Vec<Term> = beam_path_str
+            .as_bytes()
+            .iter()
+            .map(|b| Term::SmallInteger(*b))
+            .collect();
+        let code_atom = Atom::from_utf8(b"code").expect("static atom");
+        let load_binary_atom = Atom::from_utf8(b"load_binary").expect("static atom");
+
+        let overall_deadline = Instant::now() + Duration::from_secs(20);
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            if Instant::now() >= overall_deadline {
+                return Err(CompileAndLoadError::Rpc);
+            }
+            let local_short = format!("harness_compile_load_{seq}_{attempt}");
+            let local_id = self.local_identity(&local_short);
+            let mut conn =
+                match erly_erldist_blocking::connect(&local_id, &peer, self.cookie(), &opts) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        thread::sleep(READINESS_POLL_INTERVAL);
+                        continue;
+                    }
+                };
+            // Canonical LocalCaller path per ADR 0022 -- the
+            // HandshakeIdentity built by `local_identity` always carries
+            // a non-zero creation, so this is infallible in practice.
+            let local_caller = match LocalCaller::try_from(&local_id) {
+                Ok(lc) => lc,
+                Err(_) => return Err(CompileAndLoadError::Connect),
+            };
+            let mut rpc = Rpc::new(local_caller, false);
+
+            let args = Term::List {
+                elements: vec![
+                    Term::Atom(module_atom.clone()),
+                    Term::List {
+                        elements: path_charlist.clone(),
+                        tail: Box::new(Term::Nil),
+                    },
+                    Term::Binary(beam_bytes.clone()),
+                ],
+                tail: Box::new(Term::Nil),
+            };
+            let (pending_id, msg) = rpc.call(code_atom.clone(), load_binary_atom.clone(), args);
+            if DistConnection::send(&mut conn, msg).is_err() {
+                thread::sleep(READINESS_POLL_INTERVAL);
+                continue;
+            }
+
+            // Drive the load_binary RPC for up to ~5s via the shared loop. A
+            // reply (Ok) is decoded below; a drive timeout / node-down /
+            // adapter error (Err) reconnects and retries.
+            let attempt_budget = (Instant::now() + Duration::from_secs(5))
+                .min(overall_deadline)
+                .saturating_duration_since(Instant::now());
+            let result =
+                erly_rpc_blocking::drive(&mut conn, &mut rpc, pending_id, attempt_budget).ok();
+
+            match result {
+                Some(reply) => return decode_load_binary_reply(reply, module_atom),
+                None => {
+                    // Transient: NodeDown race, brief peer hiccup, etc.
+                    // Drop the connection and retry until the overall
+                    // deadline elapses.
+                    drop(conn);
+                    thread::sleep(READINESS_POLL_INTERVAL);
+                }
+            }
+        }
+    }
+}
+
+/// Find the bare-atom argument to the first `-module(...)`
+/// attribute. Tolerates leading whitespace and `% to end-of-line`
+/// comments. Quoted atoms (`'My-Module'`), conditional compilation,
+/// and macros are deliberately out of scope -- the helper supports
+/// the test-fixture source the consumer is writing.
+fn parse_module_attribute(source: &str) -> Option<Vec<u8>> {
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 7 <= bytes.len() && &bytes[i..i + 7] == b"-module" {
+            i += 7;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'(' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'@')
+                {
+                    i += 1;
+                }
+                if i > start {
+                    return Some(bytes[start..i].to_vec());
+                }
+            }
+        }
+        // Skip rest of this non-attribute token.
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'%' {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn decode_load_binary_reply(reply: Term, module: Atom) -> Result<Atom, CompileAndLoadError> {
+    if let Term::Tuple(items) = &reply
+        && items.len() == 2
+        && let Term::Atom(tag) = &items[0]
+    {
+        if tag.as_bytes() == b"module" {
+            return Ok(module);
+        }
+        if tag.as_bytes() == b"error" {
+            return Err(CompileAndLoadError::LoadBinaryError(items[1].clone()));
+        }
+    }
+    Err(CompileAndLoadError::UnexpectedReply(reply))
+}
+
+#[cfg(test)]
+mod compile_and_load_tests {
+    use super::parse_module_attribute;
+
+    #[test]
+    fn parses_bare_module_attribute() {
+        let src = "-module(foo).\n-export([f/0]).\nf() -> ok.\n";
+        assert_eq!(
+            parse_module_attribute(src).as_deref(),
+            Some(b"foo".as_slice())
+        );
+    }
+
+    #[test]
+    fn tolerates_leading_whitespace_and_comments() {
+        let src = "\n% hi\n  %% more\n  -module( bar_baz@host ).\n";
+        assert_eq!(
+            parse_module_attribute(src).as_deref(),
+            Some(b"bar_baz@host".as_slice()),
+        );
+    }
+
+    #[test]
+    fn returns_none_when_missing() {
+        assert!(parse_module_attribute("-export([f/0]).\nf() -> ok.\n").is_none());
+    }
+
+    #[test]
+    fn returns_none_for_quoted_atom_module() {
+        // We deliberately do not support quoted atoms; the helper
+        // is for test-fixture source the consumer is writing.
+        let src = "-module('My-Module').\n";
+        assert!(parse_module_attribute(src).is_none());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sentinel-RPC retry helper for fresh-connection NodeDown race
+// ---------------------------------------------------------------------------
+
+/// Result of a sentinel probe in [`OtpFixture::connect_live_with_retry`].
+#[derive(Debug)]
+pub enum SentinelStep {
+    /// The peer is ready; return the live to the caller.
+    Ready,
+    /// A known transient (peer still booting, fresh-connection NodeDown,
+    /// RpcTimeout). The helper drops the live and reconnects.
+    Transient,
+    /// A non-recoverable error. The helper panics with the message;
+    /// retrying would mask a real bug.
+    Fatal(String),
+}
+
+impl OtpFixture {
+    /// Open a `-live` connection that has already round-tripped a sentinel
+    /// RPC, retrying through transient NodeDown / RpcTimeout / connect
+    /// errors until the sentinel returns [`SentinelStep::Ready`] or `budget`
+    /// elapses.
+    ///
+    /// This is the helper that retires the fresh-connection NodeDown race
+    /// flagged in `plan.md`: even after `OtpFixture::start`'s auto-
+    /// readiness gate, a brand-new dist channel can hit NodeDown on its
+    /// first RPC under workspace-parallel load (the gate probe runs on a
+    /// transient connection that is dropped before the test's own
+    /// connection is opened). By baking the sentinel into the helper, the
+    /// returned live has already proven itself with one round-trip.
+    ///
+    /// `connect` builds the live from handshake identity / peer / cookie /
+    /// options; `None` means "treat this connect attempt as transient"
+    /// (cookie mismatches and other permanent failures should be surfaced
+    /// via `panic!` inside the closure, not by returning `None`).
+    /// `sentinel` issues one minimal RPC -- something cheap and
+    /// idempotent like `info()` or `nodename()` -- and classifies the
+    /// result.
+    ///
+    /// Returns `None` only when the budget elapses before a `Ready`
+    /// sentinel; the typical caller follows this with `.expect("warmed
+    /// <Foo>Live within Nm")`.
+    pub fn connect_live_with_retry<L, C, S>(
+        &self,
+        client_name: &str,
+        budget: Duration,
+        mut connect: C,
+        mut sentinel: S,
+    ) -> Option<L>
+    where
+        C: FnMut(&HandshakeIdentity, &NodeName, &str, &ConnectOptions) -> Option<L>,
+        S: FnMut(&mut L) -> SentinelStep,
+    {
+        let deadline = Instant::now() + budget;
+        // Tight connect_timeout so a single bad attempt does not burn more
+        // than ~1s of the budget. Mirrors `wait_for_applications`.
+        let mut opts = self.connect_options();
+        opts.connect_timeout = Duration::from_secs(1);
+
+        loop {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let local = self.local_identity(client_name);
+            let peer = self.peer_node_name();
+            let mut live = match connect(&local, &peer, &self.cookie, &opts) {
+                Some(l) => l,
+                None => {
+                    thread::sleep(READINESS_POLL_INTERVAL);
+                    continue;
+                }
+            };
+
+            match sentinel(&mut live) {
+                SentinelStep::Ready => return Some(live),
+                SentinelStep::Transient => {
+                    drop(live);
+                    thread::sleep(READINESS_POLL_INTERVAL);
+                }
+                SentinelStep::Fatal(msg) => {
+                    panic!("connect_live_with_retry sentinel fatal: {msg}");
+                }
+            }
+        }
+    }
+}
+
+/// Poll EPMD on `epmd_port` for `short_name` registration with a
+/// fixed 50ms cadence until either `Found` or `deadline` elapses.
+/// Returns `true` once the node is registered, `false` on timeout.
+///
+/// Transient errors (node not yet registered, connection refused
+/// while epmd is still binding, OS-level read/write timeouts) are
+/// retried. Persistent failures (unresolvable host, protocol decode
+/// error, unexpected connection closure) abort the loop immediately
+/// and return `false` after logging; continuing to poll a broken
+/// endpoint wastes the entire readiness budget.
+fn poll_epmd_for_node(epmd_port: u16, short_name: &str, deadline: Duration) -> bool {
+    use erly_epmd_blocking::EpmdBlockingError;
+
+    let opts = erly_epmd_blocking::ConnectOptions {
+        port: epmd_port,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(1),
+        read_timeout: Duration::from_secs(1),
+        write_timeout: Duration::from_secs(1),
+    };
+    let start = Instant::now();
+    loop {
+        match erly_epmd_blocking::port_please(short_name, "127.0.0.1", &opts) {
+            Ok(PortResponse::Found(_)) => return true,
+            // Node not yet registered -- transient; keep polling.
+            Ok(PortResponse::NotFound { .. }) => {}
+            // TCP connect refused: epmd is still binding its socket.
+            Err(EpmdBlockingError::Connect { source: ref e, .. })
+                if e.kind() == std::io::ErrorKind::ConnectionRefused =>
+            {
+                // transient
+            }
+            // OS-level read/write timeouts: epmd is slow but present.
+            Err(EpmdBlockingError::Timeout { .. }) => {
+                // transient
+            }
+            Err(EpmdBlockingError::Read { ref source })
+            | Err(EpmdBlockingError::Write { ref source })
+                if source.kind() == std::io::ErrorKind::WouldBlock
+                    || source.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                // transient
+            }
+            // Anything else (Resolve, NoAddress, Decode, Closed, …) is
+            // persistent; abort immediately rather than burning the full
+            // readiness budget against a dead endpoint.
+            Err(e) => {
+                eprintln!(
+                    "erly-otp-harness: persistent EPMD error for `{short_name}`: {e}; \
+                     aborting readiness poll"
+                );
+                return false;
+            }
+        }
+        if start.elapsed() >= deadline {
+            return false;
+        }
+        thread::sleep(READINESS_POLL_INTERVAL);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic polling helper for realotp boot-race waits
+// ---------------------------------------------------------------------------
+
+/// One step of a [`poll_until`] iteration.
+pub enum PollStep<T> {
+    /// Probe succeeded; return `T` from `poll_until` as `Ok(T)`.
+    Found(T),
+    /// Probe is not yet ready (a transient empty / not-found / known-
+    /// retryable error). Sleep one tick and try again.
+    NotYet,
+    /// Probe hit a non-recoverable error. Abort the loop; `poll_until`
+    /// returns `Err(message)`.
+    Fatal(String),
+}
+
+/// Poll `probe` at 50ms cadence until it returns
+/// [`PollStep::Found`], the budget elapses, or it returns
+/// [`PollStep::Fatal`].
+///
+/// Designed for realotp tests that need to wait out a boot race
+/// between EPMD port registration and the peer's `-eval` boot
+/// expression finishing its setup work (registering a name in
+/// `global`, starting `pg`, etc.). The probe closure encapsulates
+/// the per-test "are we there yet?" check and the error-vs-retry
+/// classification; this helper provides the timing and the
+/// fatal-vs-transient dispatch.
+///
+/// Returns `Ok(t)` on `Found(t)`. Returns `Err(msg)` on `Fatal(msg)`
+/// or on budget exhaustion (with a formatted deadline message).
+/// Callers typically `unwrap_or_else(|m| panic!("..."))` to fail
+/// the test with context.
+///
+/// Example:
+///
+/// ```ignore
+/// use erly_otp_harness::{PollStep, poll_until};
+/// poll_until(
+///     || match live.registered_names() {
+///         Ok(names) if names.iter().any(|n| matches!(n, Term::Atom(a) if a.as_str() == "my_name")) => {
+///             PollStep::Found(())
+///         }
+///         Ok(_) => PollStep::NotYet,
+///         Err(GlobalClientError::UnexpectedReply { .. }) => PollStep::NotYet,
+///         Err(e) => PollStep::Fatal(format!("{e:?}")),
+///     },
+///     Duration::from_secs(5),
+/// )
+/// .unwrap_or_else(|msg| panic!("wait_for_my_name: {msg}"));
+/// ```
+pub fn poll_until<T>(
+    mut probe: impl FnMut() -> PollStep<T>,
+    budget: Duration,
+) -> Result<T, String> {
+    let deadline = Instant::now() + budget;
+    loop {
+        match probe() {
+            PollStep::Found(t) => return Ok(t),
+            PollStep::NotYet => {}
+            PollStep::Fatal(msg) => return Err(msg),
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("poll_until exceeded budget {budget:?}"));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Retry a fallible operation a fixed number of times with a delay
+/// between attempts. The classifier decides which errors are
+/// retry-worthy.
+///
+/// Designed for the recurring "fresh dist connect + first RPC
+/// transiently fails because the peer's net_kernel is still cleaning
+/// up the previous connection" race that surfaces in realotp tests as
+/// the consumer's `Rpc(Unknown)` / `NodeDown` error variant. The
+/// classifier returns `true` for transients we want to retry past;
+/// any other error short-circuits as `Err`. Two data points so far:
+/// `erly-anchor`'s install (multi-RPC install on a fresh connection)
+/// and the ets-table-existence probe (single RPC on a fresh
+/// connection); both surface the same race differently because the
+/// crate-specific error types wrap it differently.
+///
+/// `delay` is applied before every attempt after the first. Returns
+/// the final error if all attempts fail; returns the success value
+/// on the first attempt that succeeds.
+pub fn try_with_retry<T, E, F, C>(
+    attempts: u32,
+    delay: Duration,
+    classifier: C,
+    mut op: F,
+) -> Result<T, E>
+where
+    F: FnMut() -> Result<T, E>,
+    C: Fn(&E) -> bool,
+{
+    let attempts = attempts.max(1);
+    let mut last_err: Option<E> = None;
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            thread::sleep(delay);
+        }
+        match op() {
+            Ok(t) => return Ok(t),
+            Err(e) if attempt + 1 < attempts && classifier(&e) => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.expect("attempts >= 1 guarantees at least one error if we reached here"))
+}
+
+/// Retry `op` until `predicate(&result)` is true OR `deadline` is reached.
+///
+/// Returns the last result produced by `op` -- the caller asserts on its shape.
+/// Unlike [`poll_until`] which returns `Result<T, String>` and loses the
+/// partial result on timeout, this primitive returns the value type directly
+/// so the caller can inspect partial-success state (e.g. how many of N peers
+/// responded before the deadline).
+///
+/// `sleep_between` is applied before every attempt after the first. The
+/// deadline is checked AFTER each attempt -- meaning at least one attempt
+/// always runs, and the deadline bounds total elapsed time, not per-attempt
+/// time.
+///
+/// Use this when:
+///   - The operation produces a structured result (e.g. `FleetResult`) whose
+///     partial state the test needs to inspect on timeout.
+///   - The success condition is "good enough" rather than "no error" -- e.g.
+///     "at least N peers responded" vs "the call succeeded."
+///
+/// For binary success/failure with a clear `Result` shape, prefer
+/// [`try_with_retry`].
+///
+/// # Example
+///
+/// ```ignore
+/// use std::time::{Duration, Instant};
+/// use erly_otp_harness::retry_until_threshold;
+///
+/// let deadline = Instant::now() + Duration::from_secs(30);
+/// let result = retry_until_threshold(
+///     deadline,
+///     Duration::from_millis(300),
+///     || run_fleet_survey(&mut pool),
+///     |r| r.success_count() >= 3,
+/// );
+/// assert_eq!(result.success_count(), 3, "3 successes expected");
+/// ```
+pub fn retry_until_threshold<R, F, P>(
+    deadline: Instant,
+    sleep_between: Duration,
+    mut op: F,
+    predicate: P,
+) -> R
+where
+    F: FnMut() -> R,
+    P: Fn(&R) -> bool,
+{
+    loop {
+        let r = op();
+        if predicate(&r) || Instant::now() >= deadline {
+            return r;
+        }
+        thread::sleep(sleep_between);
+    }
+}

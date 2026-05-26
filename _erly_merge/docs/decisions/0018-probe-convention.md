@@ -5,7 +5,7 @@ Date: 2026-05-12
 
 ## Context
 
-`rizer-tools`' umbrella TUI (`rizer-tui::detect_format`) dispatches a
+`rizer-tools`' umbrella TUI (`erly-tui::detect_format`) dispatches a
 file to the right viewer by calling each format crate's full `parse()`
 in turn and returning the first success. This works today only because
 the format families happen not to silently accept each other's bytes
@@ -17,16 +17,16 @@ goal is identification, not analysis.
 The toolbox has 14 file-reading crates in the bytes-level domain
 this ADR applies to:
 
-- `rizer-beam-format`, `rizer-boot-script`, `rizer-cprof`,
-  `rizer-crashdump`, `rizer-dets`, `rizer-disk-log`, `rizer-eprof`,
-  `rizer-erl-term`, `rizer-etf`, `rizer-ets-snapshot`, `rizer-fprof`,
-  `rizer-gleam-cache`, `rizer-msacc`, `rizer-trace-events`
+- `erly-beam-format`, `erly-boot-script`, `erly-cprof`,
+  `erly-crashdump`, `erly-dets`, `erly-disk-log`, `erly-eprof`,
+  `erly-erl-term`, `erly-etf`, `erly-ets-snapshot`, `erly-fprof`,
+  `erly-gleam-cache`, `erly-msacc`, `erly-trace-events`
 
 Two crates fall outside the bytes-level probe shape and document
-themselves as out-of-domain instead: `rizer-erl-ast` (entry point
-takes `rizer_etf::Term`, not raw bytes -- consumers run `rizer-etf`'s
-probe first, then decode and hand the term to `rizer-erl-ast`) and
-`rizer-ttb` (TTB sessions are directory-based; `open` takes a
+themselves as out-of-domain instead: `erly-erl-ast` (entry point
+takes `erly_etf::Term`, not raw bytes -- consumers run `erly-etf`'s
+probe first, then decode and hand the term to `erly-erl-ast`) and
+`erly-ttb` (TTB sessions are directory-based; `open` takes a
 directory path, not a byte slice).
 
 More file-reading crates are anticipated. Every multi-format tool (TUI viewer, CLI
@@ -35,23 +35,23 @@ inspector, forensic script) needs cheap, reliable format detection.
 **Format-family collisions** make ad-hoc per-crate probes unreliable
 without a shared convention:
 
-- **ETF-based** (`rizer-cprof`, `rizer-msacc`, `rizer-boot-script`,
-  `rizer-etf` raw files): all begin with the ETF version byte `0x83`
+- **ETF-based** (`erly-cprof`, `erly-msacc`, `erly-boot-script`,
+  `erly-etf` raw files): all begin with the ETF version byte `0x83`
   (131 decimal; `VERSION_MAGIC` in `erts/emulator/beam/external.h:84`).
   The outermost term tag follows at offset 1.
-- **Op-framed binary** (`rizer-fprof`, `rizer-trace-events`): a 5-byte
+- **Op-framed binary** (`erly-fprof`, `erly-trace-events`): a 5-byte
   frame header `[Op, S0, S1, S2, S3]` where Op is 0 (ETF body) or 1
   (drop count). Both formats share this framing; disambiguation requires
   inspecting the ETF body of the first frame.
-- **Text** (`rizer-crashdump`, `rizer-eprof`, `rizer-erl-term`):
+- **Text** (`erly-crashdump`, `erly-eprof`, `erly-erl-term`):
   distinct ASCII prefix patterns; no collision with each other or with
   binary families.
-- **IFF container** (`rizer-beam-format`): `FOR1....BEAM` magic (bytes
+- **IFF container** (`erly-beam-format`): `FOR1....BEAM` magic (bytes
   0-3 `FOR1`, bytes 8-11 `BEAM`); no collision.
-- **Proprietary binary with header magic** (`rizer-dets`,
-  `rizer-disk-log` / `rizer-ets-snapshot`): distinct fixed-width
+- **Proprietary binary with header magic** (`erly-dets`,
+  `erly-disk-log` / `erly-ets-snapshot`): distinct fixed-width
   headers; no collision within this group or with other families.
-- **Cap'n Proto packed** (`rizer-gleam-cache`): Cap'n Proto packed
+- **Cap'n Proto packed** (`erly-gleam-cache`): Cap'n Proto packed
   framing; no collision.
 
 Without a convention, each multi-format consumer re-invents detection,
@@ -91,14 +91,14 @@ implementation sweep (see Notes) must include cross-family
 mutual-exclusion tests using real fixtures.
 
 **Probe must not full-parse.** Any crate whose `probe` calls its own
-`parse_bytes` is making exactly the mistake `rizer-tui::detect_format`
+`parse_bytes` is making exactly the mistake `erly-tui::detect_format`
 makes. The explicit rule: probe reads raw bytes and checks structural
 markers; it does not instantiate typed domain values.
 
 **ETF-based family -- raw byte inspection.** The probe for ETF-based
 crates checks the version byte (`bytes[0] == 0x83`) and then reads the
 tag byte at `bytes[1]` to identify the outermost term shape. It does
-**not** call `rizer_etf::decode_with_prefix`. Rationale: importing the
+**not** call `erly_etf::decode_with_prefix`. Rationale: importing the
 full ETF decoder into a probe couples every ETF-based crate to the
 decode path and may pull in allocation for the decoded `Term` value.
 The tag byte is one byte; the family can be identified with a single
@@ -108,18 +108,18 @@ raw arity bytes directly and checks them as integers. Each probe includes
 a comment citing the relevant OTP tag constants (sourced from
 `erts/emulator/beam/external.h` and the ETF spec).
 
-**Op-framed family -- one frame, bounded.** Probes for `rizer-fprof`
-and `rizer-trace-events` must first validate the frame header (Op in
+**Op-framed family -- one frame, bounded.** Probes for `erly-fprof`
+and `erly-trace-events` must first validate the frame header (Op in
 {0, 1}, size plausible), then for Op==0 frames read enough of the ETF
 body to identify the outermost term tag. This is more expensive than the
 ETF-family case but still bounded: one frame header (5 bytes) plus the
 ETF tag check (2 bytes). The asymmetry is acceptable and documented
 here so implementers do not optimize it away.
 
-`rizer-fprof`'s probe validates Op==0 and checks that the outermost
+`erly-fprof`'s probe validates Op==0 and checks that the outermost
 term is a tuple (`SMALL_TUPLE_EXT` tag 104 or `LARGE_TUPLE_EXT` tag
 105) with arity >= 4, consistent with `{trace, Pid, Tag, ...}` and
-`{trace_ts, Pid, Tag, ..., Timestamp}` shapes. `rizer-trace-events`'s
+`{trace_ts, Pid, Tag, ..., Timestamp}` shapes. `erly-trace-events`'s
 probe validates Op in {0, 1} without the tuple-shape check, then
 confirms the ETF body (Op==0) is not an fprof-shaped tuple: if the
 outermost term is a tuple with arity >= 4, this is fprof, not a raw
@@ -128,7 +128,7 @@ trace-events probes false for the same bytes.
 
 **No central orchestrator crate.** Each format crate ships its own
 probe. Consumers walk them in their own preferred order. A future
-`rizer-probe` orchestrator that bundles all probes and handles priority
+`erly-probe` orchestrator that bundles all probes and handles priority
 ordering remains open.
 
 ## Consequences
@@ -145,7 +145,7 @@ Families without internal collisions (IFF, text, proprietary-header,
 Cap'n Proto) do not need intra-family tests but must still verify
 their probes return `false` for each other family's fixtures.
 
-**`rizer-tui::detect_format` is replaced.** The TUI walks probes in
+**`erly-tui::detect_format` is replaced.** The TUI walks probes in
 a defined order (IFF first -- unambiguous; ETF-family by structural
 check; op-framed by probe; text by probe; everything else) and calls
 the matching crate's `parse`. The full-parse-to-detect pattern is
@@ -163,7 +163,7 @@ family, the byte-level check, and the structural disambiguator.
 
 **IFF container**
 
-- `rizer-beam-format`: bytes 0-3 == `b"FOR1"` AND bytes 8-11 ==
+- `erly-beam-format`: bytes 0-3 == `b"FOR1"` AND bytes 8-11 ==
   `b"BEAM"`. Minimum probe length: 12 bytes. No collision possible;
   no sibling distinguisher needed.
 
@@ -171,21 +171,21 @@ family, the byte-level check, and the structural disambiguator.
 
 All check `bytes[0] == 0x83` first. Outermost tag is at `bytes[1]`.
 
-- `rizer-etf` (raw ETF file probe, if offered): `bytes[0] == 0x83`
+- `erly-etf` (raw ETF file probe, if offered): `bytes[0] == 0x83`
   with no further structural constraint. Note: this probe cannot
   distinguish raw ETF from the other ETF-family crates; it is only
   useful for a tool that explicitly wants "is this any ETF?" and has
   already run the more specific probes.
-- `rizer-boot-script`: `bytes[0] == 0x83` AND outermost tag ==
+- `erly-boot-script`: `bytes[0] == 0x83` AND outermost tag ==
   `SMALL_TUPLE_EXT` (104) with arity 3 (atom `script` followed by
   a 3-tuple shape). Peek bytes 1 (tag == 104) and 2 (arity == 3);
   optionally verify bytes 3-N contain an atom tag for the `script`
   sentinel.
-- `rizer-cprof`: `bytes[0] == 0x83` AND outermost tag is
+- `erly-cprof`: `bytes[0] == 0x83` AND outermost tag is
   `SMALL_TUPLE_EXT` (104) with arity 2 (analyse/0,1 shape) or 3
   (analyse/2 shape). Does **not** validate the atom tag of the first
   element (that is parse territory).
-- `rizer-msacc`: `bytes[0] == 0x83` AND outermost tag is `LIST_EXT`
+- `erly-msacc`: `bytes[0] == 0x83` AND outermost tag is `LIST_EXT`
   (108) or `NIL_EXT` (106). The top-level msacc term is always a
   list (possibly empty) of thread maps. This is distinct from cprof
   (tuple) and boot-script (3-tuple) without requiring any deeper
@@ -193,14 +193,14 @@ All check `bytes[0] == 0x83` first. Outermost tag is at `bytes[1]`.
 
 **Op-framed family** (bounded frame decode)
 
-- `rizer-trace-events`: first byte in {0, 1} (valid Op). If Op==0:
+- `erly-trace-events`: first byte in {0, 1} (valid Op). If Op==0:
   size field (bytes 1-4) is nonzero and plausible (<= available
   bytes); ETF body starts at byte 5 with `bytes[5] == 0x83`;
   outermost tag at `bytes[6]` is **not** `SMALL_TUPLE_EXT` (104)
   with arity >= 4 (that would be fprof). Drop-only files (Op==1
   on the first frame) probe `true` for trace-events, `false` for
   fprof.
-- `rizer-fprof`: Op==0 (first byte == 0); size field (bytes 1-4)
+- `erly-fprof`: Op==0 (first byte == 0); size field (bytes 1-4)
   nonzero and plausible; ETF body at byte 5 starts with `0x83`;
   outermost tag at `bytes[6]` == `SMALL_TUPLE_EXT` (104) with arity
   (byte 7) >= 4 -- consistent with `{trace, Pid, Tag, ...}` or
@@ -208,27 +208,27 @@ All check `bytes[0] == 0x83` first. Outermost tag is at `bytes[1]`.
 
 **Text formats** (ASCII prefix check)
 
-- `rizer-crashdump`: `bytes.starts_with(b"=erl_crash_dump:")`. The
+- `erly-crashdump`: `bytes.starts_with(b"=erl_crash_dump:")`. The
   sentinel is the mandatory section tag from the crash dump writer
   (`erts/emulator/beam/erl_init.c`).
-- `rizer-eprof`: valid UTF-8 AND first non-blank line starts with
+- `erly-eprof`: valid UTF-8 AND first non-blank line starts with
   `"****** Process "` or `"FUNCTION"`. These are the two mode
   sentinels from `eprof`'s text output.
-- `rizer-erl-term`: valid UTF-8 AND first non-whitespace byte is in
+- `erly-erl-term`: valid UTF-8 AND first non-whitespace byte is in
   the set of legal Erlang term starters: `{`, `[`, `"`, `'`, a digit,
   or an atom-start lower-case ASCII letter. This is a weak probe --
   many text files would match -- so consumers should run it last.
 
 **Proprietary binary with header magic**
 
-- `rizer-dets`: bytes 4-7 == `0x00ab_cdef` big-endian (the `?MAGIC`
+- `erly-dets`: bytes 4-7 == `0x00ab_cdef` big-endian (the `?MAGIC`
   cookie from `dets.hrl:33`). The first four bytes are the freelist
   file-position pointer per `dets_v9.erl:474`; the magic cookie
   follows. Minimum probe length: 8 bytes.
-- `rizer-disk-log`: bytes 0-3 == `0x0102_0304` big-endian (the
+- `erly-disk-log`: bytes 0-3 == `0x0102_0304` big-endian (the
   `?LOGMAGIC` constant from `disk_log.hrl:47`). Minimum probe
   length: 4 bytes.
-- `rizer-ets-snapshot`: wraps `rizer-disk-log` framing; probe
+- `erly-ets-snapshot`: wraps `erly-disk-log` framing; probe
   delegates to the disk-log check (same 4-byte magic) and adds the
   ETS-specific header shape check in the first segment body. The
   disk-log magic is sufficient for the probe; the ETS shape check
@@ -236,7 +236,7 @@ All check `bytes[0] == 0x83` first. Outermost tag is at `bytes[1]`.
 
 **Cap'n Proto packed**
 
-- `rizer-gleam-cache`: Cap'n Proto packed messages begin with a
+- `erly-gleam-cache`: Cap'n Proto packed messages begin with a
   packed-segment-count word. The first byte of a single-segment
   packed message is `0x00` (segment count - 1 = 0, first byte of
   the four-byte count word). This is a weak distinguisher; pair it
@@ -244,7 +244,7 @@ All check `bytes[0] == 0x83` first. Outermost tag is at `bytes[1]`.
   plausible given `bytes.len()`. Consumers should run this probe
   after all other binary-format probes.
 
-**TTB** (`rizer-ttb`): out of domain for the bytes-level probe shape.
+**TTB** (`erly-ttb`): out of domain for the bytes-level probe shape.
 TTB sessions are directory-based -- the `open(path)` entry point takes
 a directory containing metadata + per-node trace data files, not a
 single byte slice. A directory-aware probe is a different shape

@@ -1,4 +1,4 @@
-//! RPC oracle (rizer-rpc gen_call / gen_cast wire shapes vs real OTP
+//! RPC oracle (erly-rpc gen_call / gen_cast wire shapes vs real OTP
 //!             rpc:call / rpc:cast byte streams captured from the wire)
 //!
 //! The probe acts as a TCP acceptor, runs the OTP distribution handshake
@@ -22,7 +22,7 @@ use super::shared::{
 
 const RPC_PROBE_REL: &str = "oracles/rpc/probe.erl";
 const RPC_INPUTS_REL: &str = "oracles/rpc/inputs.toml";
-const RPC_ORACLE_REL: &str = "../rizer-rpc/tests/fixtures/rpc_oracle.toml";
+const RPC_ORACLE_REL: &str = "../erly-rpc/tests/fixtures/rpc_oracle.toml";
 
 /// One curated RPC input scenario.
 #[derive(Debug, Deserialize)]
@@ -84,7 +84,7 @@ fn parse_rpc_line(input: &RpcInput, line: &str) -> Result<RpcEntry, String> {
     })
 }
 
-/// Regenerate the rizer-rpc differential oracle by driving
+/// Regenerate the erly-rpc differential oracle by driving
 /// `oracles/rpc/probe.erl` against real OTP `erl` subprocesses.
 ///
 /// Requires OTP (`escript`, `erl`, `epmd`) on `PATH` (pinned via
@@ -110,7 +110,7 @@ pub fn gen_rpc_oracle() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
 
     let header = format!(
-        "# rpc_oracle.toml -- committed differential oracle for rizer-rpc\n\
+        "# rpc_oracle.toml -- committed differential oracle for erly-rpc\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-rpc-oracle\n\

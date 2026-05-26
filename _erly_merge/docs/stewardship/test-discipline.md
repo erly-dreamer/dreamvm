@@ -31,8 +31,8 @@ shape is **two xtask commands**: `gen-<crate>-fixtures` writes
 the binary blobs into `tests/fixtures/`, then
 `gen-<crate>-oracle` drives the probe over those blobs and
 writes the oracle TOML. Both outputs are committed.
-`rizer-trace-events`, `rizer-dets`, `rizer-disk-log`, and
-`rizer-mnesia` follow this shape. The split lets you regenerate
+`erly-trace-events`, `erly-dets`, `erly-disk-log`, and
+`erly-mnesia` follow this shape. The split lets you regenerate
 fixtures alone (when the toolchain bumps) without re-running the
 probe, and re-run the oracle (when the probe shape evolves)
 without disturbing the binary corpus. When fixture and oracle
@@ -56,8 +56,8 @@ to catch when the mid-write decoder regresses.
 ## Source-text fixtures must compile under the pinned toolchain
 
 For crates whose real fixtures are `.erl`, `.ex`, or `.gleam`
-source files (rizer-edoc, rizer-exdoc, rizer-behaviours,
-rizer-project-lock, rizer-elixir-quoted, and successors), the
+source files (erly-edoc, erly-exdoc, erly-behaviours,
+erly-project-lock, erly-elixir-quoted, and successors), the
 fixture is not "real" unless the Elixir / Erlang / Gleam
 compiler accepts it under the `mise.toml`-pinned toolchain.
 A fixture that is syntactically valid at the tree-sitter or
@@ -72,7 +72,7 @@ and dispatches to `mise exec -- erlc` / `elixirc` / `gleam
 check` per file. Non-zero exit on any failure. Build artifacts
 written into fixture directories are gitignored.
 
-Concrete drift this catches: `rizer-exdoc`'s original real
+Concrete drift this catches: `erly-exdoc`'s original real
 fixture contained `@typedoc 'A charlist alias.'`, which
 tree-sitter accepts but `Module.preprocess_doc_meta/4`
 rejects in Elixir 1.x. The fixture exercised a shape the
@@ -112,7 +112,7 @@ identifiers (MFA strings, table names), and the integer
 counts (call counts, object counts). If any of those drift
 across cycles, the workload is non-deterministic in a way
 that is not load-bearing for the oracle, and that drift
-should be eliminated. `rizer-eprof` documents this pattern
+should be eliminated. `erly-eprof` documents this pattern
 in its scope doc; future time-based-profiler crates should
 adopt the same posture and call it out explicitly.
 
@@ -142,7 +142,7 @@ not:
   oracle-covered shape, so we don't need a new scenario."**
   Structural similarity is what motivates *trying* to skip the
   scenario; it is not evidence the wire shape is in fact the
-  same. The Wave-1 `_TT` opcode chunk in `rizer-erldist`
+  same. The Wave-1 `_TT` opcode chunk in `erly-erldist`
   reasoned that the eight `_TT` variants were "structural" --
   six opcodes append a trace token to the non-TT tuple, two
   (EXIT_TT op 13, EXIT2_TT op 18) insert it before the reason.
@@ -158,7 +158,7 @@ not:
 - **"The oracle scenario decodes cleanly, so the wire shape
   matches what the scope doc claims."** Clean decode means the
   byte stream is parseable, not that every field carries the
-  value the scope doc says it should. The Wave-1 `rizer-rpc`
+  value the scope doc says it should. The Wave-1 `erly-rpc`
   erpc-options chunk passed its oracle scenario for months
   because the structural assertion checked module / function /
   arity / arg-list of the `SpawnRequest`, never the `options`
@@ -166,7 +166,7 @@ not:
   options before they hit the wire (`dist.c:5959`), so the
   scope-doc claim of `[{reply, error_only}, monitor]` was
   wrong about the wire shape; the actual wire is `[monitor]`.
-  Round-trip property tests against rizer's own model passed
+  Round-trip property tests against erly's own model passed
   because encoder and decoder agreed on the wrong shape; the
   oracle's *bytes* were correct but the *assertion* didn't
   inspect the field that diverged. The discipline: **the
@@ -185,19 +185,19 @@ not:
   machine) leaves the *encoder* differentially untested. For a
   crate that emits bytes to OTP -- a protocol crate, or any crate
   that *constructs* wire terms -- the oracle must also exercise
-  the encode direction: encode a value with rizer and byte-compare
+  the encode direction: encode a value with erly and byte-compare
   against OTP's capture of the same value (or, where identity
   fields make byte-equality impractical, canonicalize both sides
   first, as the post-handshake capture path already does). Decode-
   only is ADR-0008-incomplete for a live encoder. This is exactly
-  how the `rizer-erldist` SEND/REG_SEND `Term::Nil`-vs-`am_Empty`
+  how the `erly-erldist` SEND/REG_SEND `Term::Nil`-vs-`am_Empty`
   and atom-cache eviction-on-collision encoder bugs survived:
   round-trip agreed with itself and the decode-only oracle never
-  read rizer's *emitted* bytes. The asymmetry matters: a pure
+  read erly's *emitted* bytes. The asymmetry matters: a pure
   parser with no encoder (`beam_lib`-style readers, crash-dump /
   profiler decoders) has nothing to encode-test and is not a hole
-  -- the rule is about crates that *write* bytes. `rizer-erldist`
-  (Open Q10) and `rizer-rpc` (structural-only encode assertion)
+  -- the rule is about crates that *write* bytes. `erly-erldist`
+  (Open Q10) and `erly-rpc` (structural-only encode assertion)
   carry this gap today; both are engineering-bounded on encode-
   side identity canonicalization, not costumes.
 
@@ -209,7 +209,7 @@ next chunk's scope"). Both are valid; both are written down
 in the scope doc, not inferred at review time.
 
 The discipline catches research-note errors too. During
-`rizer-ets-snapshot` v0.1 the implementer's research note
+`erly-ets-snapshot` v0.1 the implementer's research note
 described the on-disk header as a "flat alternating
 `{k1, v1, k2, v2, ...}` tuple"; the unit tests built around
 that claim would have passed; the parser would have shipped
@@ -229,10 +229,10 @@ script and a curated scenario list).
 ## Discipline survives delegated upstream work
 
 When a sister project's agent is told "if blocked, change the
-upstream rizer crate directly to unblock," the deliverable still
+upstream erly crate directly to unblock," the deliverable still
 goes through ADR 0005's per-crate readiness checklist before it
-counts as landed. The rizer-crashdump expansion driven by
-`rizer-crashdump-inspector` (the
+counts as landed. The erly-crashdump expansion driven by
+`erly-crashdump-inspector` (the
 `docs/design/upstream-wishlist.md` process) shipped on a feature
 branch with correct *shape* (term decoder, typed projections,
 serde, lazy-parse) but skipped the *discipline*: no scope-doc
@@ -356,13 +356,13 @@ call like `erlang:node/0`) so realotp tests have a clean sentinel
 candidate without needing to invent one from the crate's main surface.
 
 Tests that compose `OtpFixture` setup with mailbox or
-`DistConnection` observation -- the rizer-node-blocking and rizer-trace-blocking
+`DistConnection` observation -- the erly-node-blocking and erly-trace-blocking
 realotp shape, not the BIF-wrapper `-blocking` shape -- can flake under
 workspace-parallel load at any stage of the setup (sentinel
 registration, RPC, link, observation poll). When the failure
 signature is intermittent and non-localised -- different failure
 point on each run, passes in isolation -- wrap the entire
-setup-and-observe sequence in `rizer_otp_harness::try_with_retry`
+setup-and-observe sequence in `erly_otp_harness::try_with_retry`
 with a retry-any-error classifier and a small attempt cap (3
 is the documented baseline). The closure owns the fixture by
 value, so each retry gets a fresh `OtpFixture` and a fresh
@@ -370,7 +370,7 @@ value, so each retry gets a fresh `OtpFixture` and a fresh
 deterministic bug as an N-retry timeout; only wrap once the
 parallel-load flake signature is confirmed. The canonical
 example is `mailbox_exit_noconnection_on_fixture_kill` in
-`crates/rizer-node-blocking/tests/realotp.rs`. No dedicated helper
+`crates/erly-node-blocking/tests/realotp.rs`. No dedicated helper
 exists for this shape -- `try_with_retry` with a
 retry-any-error closure is short enough that a wrapper would
 hide the decision (which classifier? why?) without saving
@@ -403,17 +403,17 @@ when the actual cause was OTP 25+ routing `rpc:call` through
 `spawn_request` rather than rex. The eprof/fprof
 `io:format`-dual-write-blocks-on-`-noshell` case attributed
 the hang to user_drv blocking when the actual cause was
-rizer-side: bare `Rpc::call` plants a synthesised pid in the
+erly-side: bare `Rpc::call` plants a synthesised pid in the
 Gleader slot and never replies to `MONITOR_P` against it, so
 OTP's `io.erl:1667-1685` execute_request -- which monitors
 the group_leader before sending the io_request -- blocks
 forever waiting for a `DOWN` that never fires. **When writing
 an `#[ignore]` reason that asserts a mechanism, reproduce it
 standalone first.** A minimal erl/escript script that
-triggers the same hang outside rizer's call path is the bar.
-"It hangs when called from rizer" is a symptom, not a
+triggers the same hang outside erly's call path is the bar.
+"It hangs when called from erly" is a symptom, not a
 mechanism; the diagnosis that lands in the gate must survive
-divorced from rizer's specific call shape.
+divorced from erly's specific call shape.
 
 ## Slow tests are slow code
 
@@ -474,7 +474,7 @@ existing sync discipline:
    byte-identical for the same logical call. A sibling-
    equivalence test runs both clients against the same
    `OtpFixture` and compares wire traces.
-3. **MockAsyncAdapter coverage.** `rizer-otp-harness` gains
+3. **MockAsyncAdapter coverage.** `erly-otp-harness` gains
    a `MockAsyncAdapter` behind a `mock-tokio` feature for
    unit tests of `-tokio` clients.
 

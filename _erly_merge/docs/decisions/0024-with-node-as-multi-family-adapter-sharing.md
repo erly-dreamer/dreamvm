@@ -11,7 +11,7 @@ connection-driving client. The standard constructor shape on
 each `-live` client today is:
 
 - `XLive::connect(local, peer, cookie, options) -> XLive` --
-  opens its own `rizer-erldist-blocking` connection, fabricates
+  opens its own `erly-erldist-blocking` connection, fabricates
   `LocalCaller` identity, owns the adapter for the lifetime of
   the client.
 - `XLive::with_adapter(adapter, rpc, peer_info) -> XLive` --
@@ -27,13 +27,13 @@ ADR 0017's *Consequences* section (this repo's
 `docs/decisions/0017-phase-9.5-sans-io-live-split.md`, lines
 292-296) explicitly deferred the broader question:
 
-> Does not pre-decide what `rizer-cluster`'s Session does when
+> Does not pre-decide what `erly-cluster`'s Session does when
 > an application wants to drive multi-BIF round trips through a
 > single connection... a unified ergonomics surface that drove
 > `XLive` clients per family is a separate question and not
 > earned at this point.
 
-The forcing function has now arrived. The `rizer-node` operator
+The forcing function has now arrived. The `erly-node` operator
 tool (in `rizer-tools`, a consumer of this project) needs to
 issue RPCs across many BIF families against the same remote BEAM
 peer: process_info, system_info, supervisor, sys, app_runtime,
@@ -74,7 +74,7 @@ this project has committed to -- is to recognise that ADR 0022
 has already laid the groundwork. ADR 0022 introduced
 **`with_node`** as the second constructor on each client-style
 crate: a Node-bound entry point that allocates a real local pid
-from `rizer-node-blocking`'s `ProcessRegistry` and binds the client to
+from `erly-node-blocking`'s `ProcessRegistry` and binds the client to
 that pid for identity purposes. The pattern was framed as
 solving the *identity* problem -- the fabricated pid is honest
 only when no Node is running; with a Node, peer-side
@@ -103,7 +103,7 @@ The three entry points and their domains:
 
 1. **`XLive::connect(local, peer, cookie, options) -> XLive`**
    -- standalone Mode-A consumer, no Node, no shared connection.
-   Opens its own `rizer-erldist-blocking` connection,
+   Opens its own `erly-erldist-blocking` connection,
    fabricates `LocalCaller` identity, owns the adapter. The
    simplest path; consumers that want one BIF family from one
    peer keep using this and pay nothing.
@@ -116,7 +116,7 @@ The three entry points and their domains:
    entry), the documented
    role widens: this is also the first-class entry point for
    non-default transports. A consumer that wants TLS dist
-   builds a `rizer_erldist_tls_blocking::TlsDistConnection`
+   builds a `erly_erldist_tls_blocking::TlsDistConnection`
    and hands it to `XLive::with_adapter`. TLS does *not* live
    inside the `-live` crate; the `Adapter` trait at the
    sans-io tier is the seam.
@@ -144,18 +144,18 @@ This ADR governs phase-9.5 `-live` wrappers covered by ADR 0017
 (trigger-and-collect and lifecycle-style BIF-query clients). It
 applies uniformly to:
 
-- All existing `-blocking` crates: `rizer-process-info-blocking`,
-  `rizer-system-info-blocking`, `rizer-app-runtime-blocking`,
-  `rizer-pg-blocking`, `rizer-global-blocking`,
-  `rizer-net-kernel-blocking`, `rizer-supervisor-blocking`,
-  `rizer-persistent-term-blocking`, `rizer-sys-blocking`,
-  `rizer-cprof-blocking`, `rizer-eprof-blocking`, `rizer-fprof-blocking`,
-  `rizer-msacc-blocking`, `rizer-instrument-blocking`,
-  `rizer-trace-blocking`.
+- All existing `-blocking` crates: `erly-process-info-blocking`,
+  `erly-system-info-blocking`, `erly-app-runtime-blocking`,
+  `erly-pg-blocking`, `erly-global-blocking`,
+  `erly-net-kernel-blocking`, `erly-supervisor-blocking`,
+  `erly-persistent-term-blocking`, `erly-sys-blocking`,
+  `erly-cprof-blocking`, `erly-eprof-blocking`, `erly-fprof-blocking`,
+  `erly-msacc-blocking`, `erly-instrument-blocking`,
+  `erly-trace-blocking`.
 - New `-blocking` crates landing in the tool-builder wishlist
-  sweep: `rizer-port-info-blocking`, `rizer-code-blocking`,
-  `rizer-file-blocking`.
-- `rizer-cluster`'s `Session<'a, A>` already follows a
+  sweep: `erly-port-info-blocking`, `erly-code-blocking`,
+  `erly-file-blocking`.
+- `erly-cluster`'s `Session<'a, A>` already follows a
   borrow-based shape (`Session::new(&mut Rpc, &mut Adapter)`);
   it is not a `-live` wrapper and falls outside this ADR's
   surface, but the `Session`-on-`Node` ergonomics surface
@@ -169,25 +169,25 @@ through the shared Node, not through a new umbrella crate.
 
 ### Implementation sequencing
 
-The implementation lands in two phases tied to the rizer-node-blocking
+The implementation lands in two phases tied to the erly-node-blocking
 crate's status:
 
 1. **New `-blocking` crates ship with `connect` + `with_adapter`
    immediately.** Their scope docs declare all three entry
    points in the *Entry points* section, marking `with_node`
-   per ADR 0022's convention (`// requires rizer-node-blocking; lands
+   per ADR 0022's convention (`// requires erly-node-blocking; lands
    when first Node-hosted consumer materialises`). The
    tool-builder wishlist sweep does not pre-empt Wave 4 of the
    foundation buildout for this.
 
 2. **`with_node` constructors land in a sweep across all
-   `-blocking` crates** once Wave 4 ships `rizer-node-blocking` with
+   `-blocking` crates** once Wave 4 ships `erly-node-blocking` with
    `Rpc::with_node` (per ADR 0022) and the Node-side
    adapter-borrow primitive. The exact shape of the borrow
    primitive (whether the Node exposes a `&mut Adapter`
    borrow, a `Rc`/`Arc` over an internal `RefCell`, or a
    typed handle that derefs to the adapter) is settled during
-   the rizer-node-blocking buildout, not pre-decided here.
+   the erly-node-blocking buildout, not pre-decided here.
 
    Existing `-blocking` crates pre-1.0; the constructor addition
    is additive. No backcompat concerns; no version bumps.
@@ -212,15 +212,15 @@ crate's status:
 - **No new umbrella crate.** The "unified ergonomics surface"
   ADR 0017 deferred is achieved through the Node (already a
   planned crate per Wave 4), not through a new
-  `rizer-live-session` crate. Each `-live` crate stays focused
+  `erly-live-session` crate. Each `-live` crate stays focused
   per ADR 0017's discipline.
 
 - **Standalone consumers pay nothing.** `connect` stays the
   simplest path. Mode-A tools that want one family from one
   peer continue to use `connect` and do not depend transitively
-  on `rizer-node-blocking` (layer 7). The layer rule decides at
+  on `erly-node-blocking` (layer 7). The layer rule decides at
   implementation time whether `with_node` lives in a module
-  gated by a `node` feature, in a sibling `rizer-X-blocking-node`
+  gated by a `node` feature, in a sibling `erly-X-blocking-node`
   crate, or behind a transitive dep that the layer-checker
   permits.
 
@@ -240,11 +240,11 @@ crate's status:
   `-live` crates add the section in the Wave 4 sweep that
   introduces `with_node`.
 
-- **`rizer-cluster`'s `Session` ergonomics question is no
+- **`erly-cluster`'s `Session` ergonomics question is no
   longer load-bearing here.** ADR 0017 lines 292-296 paired
   the "shared adapter across `XLive`" question with the
   "Session on Node" question; the answer to the first does
-  not require resolving the second. `rizer-cluster::Session`
+  not require resolving the second. `erly-cluster::Session`
   stays borrow-based; whether a future Node-aware Session
   ergonomics layer earns its place is a separate decision.
 
@@ -272,7 +272,7 @@ crate's status:
   through a single crate that already had a reason to exist.
 
 - **Adding `with_node` only to a subset of `-live` crates.**
-  Considered briefly (only the crates the rizer-node tool
+  Considered briefly (only the crates the erly-node tool
   uses today). Rejected: the pattern is uniform and the
   scope-doc framing is uniform. Selective rollout means
   future `-live` crates need to re-derive the question each
@@ -300,7 +300,7 @@ crate's status:
   every `-live` crate follows. Gains an *Entry points*
   reference and a `with_adapter`-for-TLS clarification in the
   capability-family-shape doc pass that lands alongside this ADR.
-- **`docs/crates/rizer-node-blocking.md`** -- the Node scope doc;
+- **`docs/crates/erly-node-blocking.md`** -- the Node scope doc;
   carries the `ProcessRegistry::allocate_client_pid()` and
   adapter-borrow primitives this ADR builds on.
 - **The rizer-tools project's upstream wishlist** -- contains

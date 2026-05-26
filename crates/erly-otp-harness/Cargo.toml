@@ -1,0 +1,35 @@
+[package]
+name = "erly-otp-harness"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Test-only harness for spawning ephemeral epmd + erl pairs in erly's real-OTP integration tests."
+
+# Test-only crate; not in `crates/xtask/src/main.rs::layer_map`. Excluded
+# in `cmd_check_layers`'s exclusion set alongside `xtask`. Consumers depend
+# on this crate via `[dev-dependencies]` only.
+# See docs/crates/erly-otp-harness.md for scope, behavioural guarantees,
+# and open questions.
+
+[features]
+# The `mock` feature enables the `mock` module's `MockAdapter` and
+# friends. `erly-etf` and `erly-rpc` are now unconditional deps
+# (used by `wait_for_registered_name` in the core harness), so the
+# feature no longer needs to activate them.
+mock = []
+# The `mock-tokio` feature enables `mock_async` module's `MockAsyncAdapter`.
+# Implies `mock` because `MockAsyncAdapter` reuses `extract_alias` and the
+# fixture builders from the blocking mock module.
+mock-tokio = ["mock", "dep:tokio"]
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-erldist = { path = "../erly-erldist" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+erly-app-runtime-blocking = { path = "../erly-app-runtime-blocking" }
+erly-etf = { path = "../erly-etf" }
+erly-rpc = { path = "../erly-rpc" }
+erly-rpc-blocking = { path = "../erly-rpc-blocking" }
+tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros"], optional = true }

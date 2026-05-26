@@ -1,6 +1,6 @@
 # Shared-service / CI-sandbox mode
 
-A direction, not a scheduled item. If rizer-based tools are
+A direction, not a scheduled item. If erly-based tools are
 ever embedded in a shared service or a CI sandbox that consumes
 BEAMs from less-trusted sources, the trust model changes and a
 class of work currently out of scope becomes relevant.
@@ -9,7 +9,7 @@ class of work currently out of scope becomes relevant.
 
 Imagine a hosted service that accepts BEAM uploads from
 multiple tenants and runs analysis or introspection across them.
-Or a CI runner that runs rizer-based tooling against arbitrary
+Or a CI runner that runs erly-based tooling against arbitrary
 BEAMs flagged by a fuzzer. Or a sandbox that consumes BEAMs
 flowing through an artifact pipeline.
 

@@ -5,7 +5,7 @@ Date: 2026-05-07
 
 ## Context
 
-`rizer` is a multi-crate ecosystem intended to grow into many
+`erly` is a multi-crate ecosystem intended to grow into many
 focused units. Without a structural rule, dependency graphs in
 multi-crate workspaces accrete cycles and accidental upward
 dependencies, which compound into "everything depends on

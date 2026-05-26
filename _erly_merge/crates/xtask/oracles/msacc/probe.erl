@@ -1,6 +1,6 @@
 #!/usr/bin/env escript
 %% msacc/probe.erl -- canonical-implementation probe for the
-%% rizer-msacc differential oracle.
+%% erly-msacc differential oracle.
 %%
 %% Reads one path to an `msacc.etf` file per line on stdin. Each
 %% file was written by the fixture generator as

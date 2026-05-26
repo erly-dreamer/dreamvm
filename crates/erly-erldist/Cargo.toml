@@ -1,0 +1,24 @@
+[package]
+name = "erly-erldist"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Erlang distribution protocol sans-io state machine for the erly toolbox."
+
+# Layer 4 per ADR 0001 / 0009. Sans-io per ADR 0002. Depends on
+# erly-symbols (identity types) and erly-etf (Term encoding).
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+md-5 = { workspace = true }
+rand = { workspace = true }
+# trait-variant generates AsyncAdapter (Send) + LocalAsyncAdapter from a single
+# source definition (ADR 0028). Type-only macro; no runtime.
+trait-variant = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

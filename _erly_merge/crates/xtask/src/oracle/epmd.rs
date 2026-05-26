@@ -1,4 +1,4 @@
-//! EPMD oracle (rizer-epmd encoders/decoders vs real OTP epmd daemon)
+//! EPMD oracle (erly-epmd encoders/decoders vs real OTP epmd daemon)
 //!
 //! The probe starts a real epmd on a non-default port (14369) per scenario,
 //! executes the operation, captures the exact bytes exchanged, then kills the
@@ -20,7 +20,7 @@ use super::shared::{
 
 const EPMD_PROBE_REL: &str = "oracles/epmd/probe.erl";
 const EPMD_INPUTS_REL: &str = "oracles/epmd/inputs.toml";
-const EPMD_ORACLE_REL: &str = "../rizer-epmd/tests/fixtures/epmd_oracle.toml";
+const EPMD_ORACLE_REL: &str = "../erly-epmd/tests/fixtures/epmd_oracle.toml";
 
 /// One pre-registration entry: a node to register before the main operation.
 #[derive(Debug, Deserialize, Clone)]
@@ -133,7 +133,7 @@ fn parse_epmd_line(input: &EpmdInput, line: &str) -> Result<EpmdEntry, String> {
     })
 }
 
-/// Regenerate the rizer-epmd differential oracle by driving
+/// Regenerate the erly-epmd differential oracle by driving
 /// `oracles/epmd/probe.erl` against a real EPMD daemon on a non-default
 /// port. Requires OTP (`escript`, `epmd`) on `PATH` (pinned via
 /// `mise.toml`). See ADR 0008.
@@ -159,7 +159,7 @@ pub fn gen_epmd_oracle() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
 
     let header = format!(
-        "# epmd_oracle.toml -- committed differential oracle for rizer-epmd\n\
+        "# epmd_oracle.toml -- committed differential oracle for erly-epmd\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-epmd-oracle\n\

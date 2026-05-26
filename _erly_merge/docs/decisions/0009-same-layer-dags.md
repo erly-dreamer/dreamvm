@@ -12,9 +12,9 @@ less than N," and a later consequence bullet added "a crate cannot
 depend sideways on a sibling at the same layer."
 
 The architecture doc and ADR 0001 were internally inconsistent:
-the doc's diagram placed `rizer-etf` and `rizer-beam-format`
+the doc's diagram placed `erly-etf` and `erly-beam-format`
 together at layer 2 ("format readers") with a one-way
-"`rizer-beam-format` depends on `rizer-etf`" edge, while the
+"`erly-beam-format` depends on `erly-etf`" edge, while the
 doc's Sibling rules prose and ADR 0001's decision text both
 prohibited that. Under the strict rule the diagram is a
 violation; under a relaxed rule (no upward deps; same-layer
@@ -34,7 +34,7 @@ diagram into deeper tiers:
    between sibling crates -- when two crates need to talk
    about the same value, the value lives at a lower layer. It
    does not apply to *services consumed* between siblings:
-   `rizer-beam-format` does not share types with `rizer-etf`,
+   `erly-beam-format` does not share types with `erly-etf`,
    it consumes ETF as a service. The strict rule has no
    architectural benefit in the service-consumption case; it
    only forces cascade-renumbers wherever a "uses" relationship
@@ -53,7 +53,7 @@ appeal to precedent: diarizer's `check-layers` enforces the
 strict rule and its layer-2 crates do not depend on each other,
 so the diarizer precedent is consistent with the strict rule
 rather than the relaxed one. The decision here departs from
-diarizer because the rizer toolbox has explicit
+diarizer because the erly toolbox has explicit
 service-consumption relationships between format-reader siblings
 that diarizer's layer-2 crates happen not to have.
 
@@ -87,10 +87,10 @@ pointing here.
 ## Consequences
 
 - The architecture-doc layout that places format-reader siblings
-  together at layer 2 is now coherent. `rizer-etf` and
-  `rizer-beam-format` are siblings; `rizer-beam-format` consumes
-  `rizer-etf`; no rule violation.
-- The recent reconcile commit (which moved `rizer-beam-format`
+  together at layer 2 is now coherent. `erly-etf` and
+  `erly-beam-format` are siblings; `erly-beam-format` consumes
+  `erly-etf`; no rule violation.
+- The recent reconcile commit (which moved `erly-beam-format`
   to layer 3) is reverted in the same commit that lands this
   ADR: scope doc layer claim returns to 2, layer_map entry
   returns to 2, architecture-doc diagram returns to its

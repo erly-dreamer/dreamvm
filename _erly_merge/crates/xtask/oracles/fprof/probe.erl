@@ -1,6 +1,6 @@
 #!/usr/bin/env escript
 %% fprof/probe.erl -- canonical-implementation probe for the
-%% rizer-fprof differential oracle.
+%% erly-fprof differential oracle.
 %%
 %% Reads one fprof trace file path per line on stdin. Drives
 %% dbg:trace_client(file, Path) with a counting handler over the
@@ -73,7 +73,7 @@ probe_trace(Path, Basename) ->
     HandlerFun = fun(Trace, Acc) ->
         %% Filter the synthetic end_of_trace marker dbg emits when
         %% it reaches EOF -- it is not a record in the file, and
-        %% rizer-fprof's parser does not surface it.
+        %% erly-fprof's parser does not surface it.
         case Trace of
             end_of_trace -> Acc;
             _ -> Self ! {trace_record, Trace}, Acc
@@ -373,7 +373,7 @@ bump(K, M) ->
 %% Collapse a record into its tag string for tag-count tally.
 %% Both pre-OTP-19 `spawn` and OTP-19+ `spawned` are normalised
 %% to `spawned` so the tag-count cardinality matches the typed
-%% rizer-fprof enum (`FprofEvent::Spawned` covers both wire
+%% erly-fprof enum (`FprofEvent::Spawned` covers both wire
 %% forms).
 classify({trace_ts, _Pid, spawn, _, _, _}) -> "spawned";
 classify({trace_ts, _Pid, Tag, _, _, _})   -> atom_to_list(Tag);

@@ -1,5 +1,5 @@
 #!/usr/bin/env escript
-%% appup_probe.erl -- Erlang side of the rizer-appup fixture generator.
+%% appup_probe.erl -- Erlang side of the erly-appup fixture generator.
 %%
 %% Reads from stdin a series of lines. Each line is:
 %%   <description>\t<path-to-appup-source-file>

@@ -1,0 +1,463 @@
+# erly-erl-term
+
+Status: ready
+Release: v0.1
+Layer: 2 (see xtask layer map; depends on `erly-symbols` for
+`Atom` and `erly-etf` for the `Term` value type)
+
+## What this crate is
+
+A parser for Erlang term-source-text -- the subset of Erlang
+source that OTP's `file:consult/1` accepts. Input is a slice
+of source bytes (UTF-8 only; latin-1 deferred -- see Out of scope); output
+is one or more `erly_etf::Term` values, the same value type
+the rest of the erly ecosystem already speaks. The crate
+decides nothing about what the terms *mean*; it surfaces the
+canonical Erlang shape so consumers (`erly-appup`,
+`erly-relup`, `erly-release`, the anticipated
+`erly-app-resource`) can hand the result to their existing
+`from_term` entry points.
+
+This is the foundation crate the phase-6 trio (erly-appup,
+erly-relup, erly-release) named as the forcing function for
+their deferred `from_source_bytes` paths. With four confirmed
+consumers (those three plus the anticipated `erly-app-
+resource`), the scope is fully earned.
+
+Reference: `lib/stdlib/src/erl_parse.yrl` (the canonical
+grammar; `term` and `atomic` productions are the relevant
+rules), `lib/stdlib/src/erl_scan.erl` (the canonical token
+scanner), `lib/kernel/src/file.erl::consult/1` (the
+end-to-end shape), `erts/preloaded/src/erlang.erl::list_to_atom/1`
+and `binary_to_atom/2` for the atom acceptability rules. The
+test fixtures committed with `erly-appup`, `erly-relup`, and
+`erly-release` are the corpus this crate must successfully
+parse.
+
+This is a **format crate** in the ADR 0008 sense: it decodes a
+canonical OTP-defined source format into `erly_etf::Term`
+values, with format-decoder-equivalent bias risk. ADR 0008's
+oracle discipline applies in full -- erly-erl-term ships its
+own oracle.
+
+## Scope
+
+A single crate exposing primary `parse_terms` and `parse_term`
+entry points, a typed `ParseError` carrying source positions,
+and a thin pretty-printer that emits Erlang source from a
+`Term` (for round-trip property tests; not the canonical
+canonical form, since OTP doesn't have one for term-source
+either).
+
+### Entry points
+
+```text
+pub fn probe(bytes: &[u8]) -> bool;
+pub fn parse_terms(bytes: &[u8]) -> Result<Vec<Term>, ParseError>;
+pub fn parse_term(bytes: &[u8]) -> Result<Term, ParseError>;
+```
+
+`probe` returns `true` if `bytes` look like a `file:consult/1`-compatible
+Erlang term source file: valid UTF-8 whose first non-whitespace character
+(after skipping comments) is a legal term starter (`{`, `[`, `"`, `'`, a
+digit, `$`, `<`, `-`, `#`, or a lowercase letter). This is a **weak
+probe** -- consumers must run it last, after all binary-format probes.
+Never panics; no allocation. Per ADR 0018.
+
+`parse_terms` is the general form: parses zero or more
+period-terminated terms, ignoring inter-term whitespace and
+comments. Returns a `Vec<Term>` in source order. This matches
+the shape `file:consult/1` produces.
+
+`parse_term` is the convenience for files containing exactly
+one period-terminated term (the common case for `.appup`,
+`.rel`, `.app`, single-term `.relup` files). It calls
+`parse_terms` internally and rejects empty input or trailing
+content with typed errors.
+
+### Output shape
+
+The output `Term` is `erly_etf::Term` -- the same value the
+ETF decoder produces. No new term type. This is the
+load-bearing decision: a single canonical term shape across
+the workspace means consumers do not need to convert between
+"source-parsed terms" and "ETF-decoded terms" before passing
+to `from_term`.
+
+The `Term` variants this crate produces:
+
+- `Term::Atom(Atom)` for unquoted and single-quoted atoms.
+- `Term::SmallInteger(u8)` for integers in `0..=255`.
+- `Term::Integer(i32)` for integers in `i32` range outside
+  the small-integer range.
+- `Term::BigInt(BigInt)` for integers outside `i32` range
+  (positive and negative).
+- `Term::Float(EtfFloat)` for finite floats; non-finite
+  literals (`inf`, `nan`) are not Erlang term syntax and
+  surface as parse errors.
+- Double-quoted strings ("hello") materialise as `Term::List`
+  of `Term::SmallInteger` codepoints with a `Term::Nil` tail
+  (the charlist form). The `erly-etf` encoder applies the
+  STRING_EXT optimisation at encode time when every element
+  fits in a byte and the list is shorter than 65535 entries.
+  Source-level distinction between `"abc"` and
+  `[$a, $b, $c]` is not preserved (both produce the same
+  charlist shape) -- this matches OTP's `erl_parse:parse_term/1`
+  semantics.
+- `Term::List { elements, tail }` for `[...]` and `[... | tail]`
+  proper and improper lists.
+- `Term::Nil` for the empty list `[]`.
+- `Term::Tuple(Vec<Term>)` for `{...}`.
+- `Term::Map(Vec<(Term, Term)>)` for `#{key => value, ...}`
+  maps. Map literals appear in `Apply.args` of appup
+  instructions in principle; v0.1 accepts them but documents
+  the map-key-ordering caveat (see Open questions).
+- `Term::Binary(Vec<u8>)` for `<<...>>` binaries containing
+  byte-level segments (`<<"text">>`, `<<"text"/utf8>>`,
+  `<<1, 2, 3>>`, `<<255>>`).
+
+The ETF variants this crate does **not** produce:
+
+- `Term::Reference`, `Term::Pid`, `Term::Port`,
+  `Term::ExternalFun`, `Term::NewFun`, `Term::Export`,
+  `Term::BitBinary` -- runtime-only or non-source-form
+  values. A consumer encountering these in a real `.appup` or
+  `.rel` would be a build-pipeline bug or a synthetic input
+  outside `file:consult/1`'s acceptable surface.
+
+Both `"hello"` (double-quoted charlist) and `[$h, $e, $l, $l, $o]`
+(explicit list-of-integer form) decode as a proper list of
+`Term::SmallInteger` values with a `Nil` tail, matching how OTP's
+`erl_parse:parse_term/1` represents each form.
+
+### `ParseError`
+
+```text
+pub struct ParseError {
+    pub line: u32,
+    pub col: u32,
+    pub kind: ParseErrorKind,
+}
+
+pub enum ParseErrorKind {
+    EmptyInput,
+    UnexpectedEndOfInput { expected: &'static str },
+    UnexpectedToken { expected: &'static str, found: String },
+    UnterminatedString,
+    UnterminatedAtom,
+    UnterminatedBinary,
+    BadCharEscape { detail: String },
+    BadStringEscape { detail: String },
+    BadAtomEscape { detail: String },
+    BadInteger { detail: String },
+    BadFloat { detail: String },
+    BadBinarySegment { detail: String },
+    BadMapKeyDuplicate { detail: String },  // strict for v0.1; see Open Q
+    AtomTooLong { detail: String },         // OTP's 255-character cap (per erts/emulator/beam/atom.h::MAX_ATOM_CHARACTERS; erlang:atom_length/1 returns the character length, not byte length)
+    UnsupportedSyntax { shape: &'static str },  // records, variables, expressions
+    TrailingContent,                // for parse_term only
+    InvalidUtf8 { detail: String },
+}
+```
+
+Errors carry source position. This is the first crate in the
+appup/relup/release chain that sees source text, so it is the
+first to surface meaningful line / col positions. The `line`
+counter starts at 1; `col` starts at 1.
+
+`UnsupportedSyntax` covers the documented `file:consult/1`
+boundary: records (`#name{}`), variables (`_X`, `Var`),
+expressions (`1 + 2`), function calls. These are
+syntactically valid Erlang but not term-source; a parser that
+silently accepts them would mask consumer bugs.
+
+`BadMapKeyDuplicate` fires when a `#{...}` literal contains
+the same key twice. Per `erl_parse:parse_term/1`'s behaviour
+(see Open Q), duplicate keys are accepted at parse time and
+the last value wins. v0.1 surfaces them as a typed error,
+matching the conservative "don't paper over a foot-gun" stance
+the rest of erly takes; the lenient mode lands as a
+configuration switch if a consumer surfaces a need.
+
+### Pretty-printer
+
+```text
+pub fn print_term(term: &Term) -> String;
+pub fn print_terms(terms: &[Term]) -> String;
+```
+
+Output is source-level Erlang. ASCII; no smart quotes, no
+em-dashes. Atoms quoted per the canonical
+`erly_symbols::push_atom_name` helper (ADR 0004 -- the same
+helper `erly-erl-ast`, `erly-spec`, and `erly-appup` use,
+mirroring `erl_scan`'s reserved-keyword set and ASCII bare-atom
+rules). Lists of small-integer printable characters print as
+charlist strings (`"hello"`) for round-trip with OTP's reader.
+
+The pretty-printer is **not** the canonical OTP shape -- OTP
+has no canonical term-printer for the source form (`io:format`
+emits a slightly different shape than `erl_pp`). Our printer's
+contract is `parse_term(print_term(t)) == Ok(t)` for any
+parser-producible `t`; byte-for-byte equality with any OTP
+printer is not the bar.
+
+## Out of scope
+
+### Out of domain
+
+- **Erlang expressions.** Parsing `1 + 2`, `case ... of`,
+  function calls, and the full statement-level surface is not
+  in scope. That's `erly-erl-source` (anticipated, layer 2)
+  if a consumer ever wants it. We parse only the term-source
+  subset that `file:consult/1` accepts.
+- **Records.** `#name{f1 = 1}` is part of the `erl_parse`
+  grammar but requires `-record(...)` definitions to lift
+  into a tuple. `file:consult/1` does not accept them; this
+  crate surfaces them as `UnsupportedSyntax`. A future
+  `erly-erl-source` (with preprocessor support) is the right
+  home if needed.
+- **Variables.** `_Foo`, `Var`. Term values do not contain
+  variables. `UnsupportedSyntax`.
+- **Macros.** `?MODULE`, `?LINE`, custom macros. Same -- term
+  source has no macro phase.
+- **Charlist heuristics on lists of integers.** A list
+  `[97, 98, 99]` does not collapse to `Term::String("abc")`
+  on parse. The user-typed `"abc"` form does. Symmetric
+  asymmetry: source distinguishes the two; the AST preserves
+  the distinction. The pretty-printer chooses the
+  charlist-string form for any all-printable-byte list to
+  produce shorter readable output.
+- **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
+  A `erly-erl-term-salsa` adapter is a focused sibling crate
+  that ships when its scope is nailed down.
+
+### Deferred (with engineering reason)
+
+- **Comment-preserving CST.** Tool-builder test: a developer's
+  `%% upgrade from 1.2.3` comment survives a round-trip.
+  Engineering reason: the AST shape `Term` has no place to
+  carry comments; surfacing them requires a separate CST
+  variant tree (probably `erly-erl-source` shape, not this
+  crate's). Comments are stripped at v0.1; round-trip
+  property is structural, not textual.
+- **Lenient duplicate-map-keys mode.** Tool-builder test:
+  `parse_term(b"#{a => 1, a => 2}")` succeeds, last value
+  wins (matching OTP's `erl_parse:parse_term/1`). Engineering
+  reason: making the parser permissive by default papers over
+  a foot-gun consumers should know about. v0.1 surfaces
+  duplicate keys as a typed error; a `parse_terms_lenient`
+  variant lands when a real consumer surfaces a need.
+- **`erlang:abs(-2147483648)`-class integer-min boundary.**
+  Tool-builder test: a literal `-2147483648` parses correctly
+  even though `2147483648` overflows `i32`. Engineering
+  reason: covered already at `Term::BigInt` -- any integer
+  outside `i32` range goes there regardless of sign. No
+  special case needed; just ensure the BigInt encoding round-
+  trips for negative-min values in tests.
+- **Property-tested pretty-printer round trip with Term::Map.**
+  Tool-builder test: a generated map round-trips through
+  print + parse cleanly. Engineering reason: map-key
+  iteration order through the parser-print-parse cycle is
+  deterministic in our representation (`Vec<(Term, Term)>`
+  in insertion order) but the map-equality semantics of `Term`
+  is order-sensitive at v0.1. The proptest excludes
+  `Term::Map` from the round-trip generator and covers maps
+  via per-shape unit tests until the Term-map equality
+  semantics question is settled.
+- **Latin-1 source bytes.** Tool-builder test: a `.appup`
+  file written by an old build pipeline using ISO-8859-1
+  encoding. Engineering reason: Erlang's `file:consult/1`
+  accepts latin-1 by default but reads UTF-8 with a
+  `%% coding: utf-8` directive at the top. Modern tooling
+  (rebar3, Mix) emits UTF-8. v0.1 accepts UTF-8 only and
+  surfaces non-UTF-8 input as `InvalidUtf8`. Latin-1 mode
+  lands when a real-world consumer surfaces a fixture this
+  rejects.
+- **`utf16` and `utf32` binary segment specifiers.** v0.1
+  rejects `<<X/utf16>>` and `<<X/utf32>>` with
+  `BadBinarySegment`. Engineering reason: implementing these
+  requires UCS-2/UTF-16 LE/BE conversion (the OTP semantics
+  depend on endianness flags), which warrants an `encoding_rs`
+  dep evaluation or hand-rolled conversion in its own focused
+  commit. `file:consult/1` files rarely use these specifiers
+  in practice; surfaces when a real consumer hits the gap.
+- **Non-byte-aligned binary segment sizes.** v0.1 rejects
+  segments where `size_bits % 8 != 0` (e.g. `<<X:3>>`).
+  Engineering reason: bit-precision tracking through the term
+  tree adds modelling cost (`Term::Binary` would need to carry
+  sub-byte trailing bits, or a new `Term::Bitstring` variant).
+  `file:consult/1` files rarely carry non-byte-aligned
+  binaries; surfaces when a real consumer hits the gap.
+
+## Definition of done for v0.1
+
+- `parse_terms` and `parse_term` implemented; total over the
+  documented term-source surface (atoms, integers, floats,
+  strings, chars, binaries, tuples, lists, maps, comments
+  stripped).
+- All `ParseErrorKind` variants reachable; each has a unit
+  test triggering it on a constructed input.
+- Round-trip property test: for every parser-producible `Term`
+  excluding `Term::Map` (Open Q), `parse_term(print_term(t))
+  == Ok(t)`.
+- Real-fixture corpus: at minimum the existing committed
+  fixtures from `erly-appup`, `erly-relup`, `erly-release`
+  (their `.appup` / `.relup` / `.rel` source files) parse
+  successfully and produce term values that match the ETF
+  blobs the existing probe escripts emit. This is the
+  primary correctness gate -- the foundation crate must
+  successfully parse what its three consumers' tests produce.
+- Differential oracle (ADR 0008): probe escript runs
+  `file:consult/1` over a curated input set and emits the
+  resulting terms as ETF; our parser's output, encoded back
+  via `erly-etf`, must match byte-for-byte (or
+  structurally, with map-ordering carve-out -- see Open Q).
+  Inputs cover: every syntactic construct, every escape
+  sequence, every base-prefixed integer, byte-aligned binary
+  segments of every documented type specifier (integer with
+  default and explicit sizes, float with default and explicit
+  sizes, binary/bits/bitstring as rest, utf8). utf16/utf32
+  and non-byte-aligned sizes deferred per the Deferred section.
+- Layer 2 entry in `crates/xtask/src/main.rs::layer_map`. All
+  five gates green.
+- Scope-doc Status set to `ready` (Release: v0.1) and the
+  per-crate at-a-glance row in `02-roadmap.md` updated.
+- Sweep across `erly-appup`, `erly-relup`, `erly-release`
+  adds `from_source_bytes` entry points that compose
+  `erly_erl_term::parse_term` with each crate's existing
+  `from_term`. The sweep lands as a separate follow-up commit
+  (not part of `erly-erl-term` v0.1 itself), with the three
+  crates' scope docs flipped from "from_term-only at v0.1"
+  to documented `from_source_bytes` support.
+
+## Trust model
+
+Inputs are user-supplied source bytes. Format-crate trust
+model applies: caps fail clean on malformed input but are not
+tuned to defeat attackers. Same-access caveat applies: a user
+parsing their own `.appup` files. Source positions in errors
+trust the byte stream is consistent with the line / col
+counter (no terminal escape sequences, no exotic UTF-8 BOMs
+that would shift offsets); both are validated at the parser
+boundary.
+
+## Performance budget
+
+- Workload: per-file. Real `.appup` files are tens to
+  hundreds of bytes; `.rel` files are similar. Edge case is
+  a long boot script `.script` (kilobytes), but the
+  bootscript path is deferred -- see `erly-release` Out of
+  scope. v0.1 workload is small files.
+- Budget: under 500 microseconds per typical `.appup` /
+  `.rel` file on a warm cache. Tokenizer is a single linear
+  pass over bytes; parser is a recursive-descent walk over
+  tokens; both are `O(n)` in input size.
+- Benchmarks: not earned at v0.1. The crate is not in any
+  hot loop; consumers parse one source file per artefact per
+  analysis pass. If a future incremental analyzer or LSP-
+  shaped consumer surfaces a perf concern, reconsider.
+
+## Test strategy
+
+- **Unit tests.** Per-syntactic-construct tests exercising
+  every documented surface: atoms (quoted and unquoted, with
+  every escape variant); integers (each base, each sign);
+  floats; strings (each escape); chars; binaries (each
+  segment shape); tuples (zero through several elements);
+  lists (proper, improper, nested); maps. Per-error-variant
+  tests: each `ParseErrorKind` reachable via a constructed
+  malformed input.
+- **Real-fixture round-trip.** Decode every committed `.appup`
+  / `.relup` / `.rel` fixture from the three consumer crates;
+  assert the resulting `Term` matches the ETF blob the
+  existing probe escripts produce.
+- **Differential oracle.** `cargo xtask gen-erl-term-oracle`
+  runs an Erlang escript that calls `file:consult/1` on a
+  curated input set, encodes the resulting terms via
+  `term_to_binary/1`, and emits a TOML fixture mapping
+  source-text inputs to expected ETF outputs. Our parser
+  reads the source, runs `erly_etf::encode_term` on the
+  result, and asserts byte-equality. Map-keyed entries get a
+  structural-equality variant since map iteration order is
+  not preserved by ETF encoders.
+- **Property tests.** `proptest` generator over `Term` values
+  excluding `Term::Map`; assert `parse_term(print_term(t))`
+  produces a structurally-equal `Term`. Map round-trip via
+  per-shape unit tests.
+- **No fuzz target at v0.1.** A targeted fuzz harness over
+  the parser surface is the right next step once the corpus
+  stabilises (likely a follow-on release). The xtask
+  oracle inputs are the high-signal seed corpus when fuzz
+  lands.
+
+## Runtime stance
+
+Sans-io per ADR 0002. Pure data + tokenizer + parser +
+pretty-printer. `Send + Sync + 'static` at the public surface.
+Std-only plus `erly-symbols` and `erly-etf`. No `unsafe`,
+no panics on user input; `unwrap` permitted only on values
+bounds-checked by a preceding guard (peek/match/length-check).
+
+## Open questions
+
+1. **Map-key equality and ordering.** OTP's `Term::Map`
+   semantics are order-insensitive (two maps with the same
+   keys / values are equal regardless of insertion order)
+   but `erly-etf::Term::Map` is `Vec<(Term, Term)>` --
+   order-preserving. Our parser preserves source order. The
+   property-test round-trip excludes maps until the
+   workspace settles on a canonical map-equality semantics
+   for `Term`. Track in plan.md *Open questions*; revisit
+   when `erly-etf` surfaces a forcing function (likely a
+   second consumer of `Term::Map` beyond erly-erl-term).
+2. **Latin-1 source bytes.** Documented as deferred above.
+   If a consumer ships a `.appup` written in latin-1, add a
+   `parse_terms_with_encoding` entry that takes an explicit
+   encoding hint.
+3. **Long-string handling.** The parser always emits
+   `Term::List`-of-`Term::SmallInteger` for double-quoted
+   strings, regardless of length. The `erly-etf` encoder
+   may optimize to `STRING_EXT` at encode time for lists
+   whose elements are all bytes and whose length fits within
+   65,535. The boundary behaviour (parser always List;
+   encoder sometimes STRING_EXT) should be documented with
+   a test asserting the parser-side invariant.
+4. **Comment-preserving variant.** See Out of scope. Tracked
+   here for future visibility; not v0.1.
+5. **Numeric-literal corner cases.** Integers like
+   `16#FFFFFFFF`, `2#11111111111111111111111111111111`,
+   `36#zzzzzz` should round-trip through our parser into
+   `Term::Integer` or `Term::BigInt` at the right boundary.
+   The oracle covers each base; this open question is just a
+   visibility flag for future fixture additions.
+
+## Notes on design choices
+
+Three load-bearing decisions:
+
+- **Output is `erly_etf::Term`, not a parallel
+  `SourceTerm`.** ADR 0004 is non-negotiable: identity types
+  live once. `erly-etf::Term` is the canonical Erlang term
+  shape across the workspace; reusing it for source-parsed
+  terms means `erly-appup`'s `from_term`, etc. just compose.
+  A parallel `SourceTerm` would force every consumer to
+  convert -- pure waste.
+- **Source positions in errors, but not in Terms.** Errors
+  carry `line` / `col` because they are the consumer-visible
+  diagnostic surface. Successful `Term` values have no source
+  positions because `erly-etf::Term` has no `Anno` field --
+  that's a recurring decision back through ADR 0004 and the
+  by-design entry on Anno asymmetry. Adding source positions
+  to terms would require either a wrapper (pure waste, every
+  consumer pays for what most don't use) or a parallel
+  `Term` shape (rejected per ADR 0004). v0.1 keeps positions
+  in errors only; consumers wanting positional diagnostics
+  for *valid* terms re-tokenise the input themselves.
+- **Format-crate, not view-crate.** ADR 0008's oracle
+  discipline applies in full per ADR 0010's criterion: this
+  crate decodes a canonical OTP format (the
+  `file:consult/1`-acceptable subset of Erlang source) with
+  format-decoder-equivalent bias risk. Dispatch across atom-
+  vs-quoted-atom-vs-string-vs-binary-vs-...; arity validation
+  on tuple shapes; default behaviour on omitted clauses. The
+  oracle is load-bearing.

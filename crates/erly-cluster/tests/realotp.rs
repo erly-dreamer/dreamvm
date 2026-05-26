@@ -1,0 +1,599 @@
+//! Real-OTP integration tests for `erly-cluster`.
+//!
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p erly-cluster --test realotp
+//!
+//! Uses `erly-erldist-blocking::DistConnection` (a dev-dep) for the
+//! `Adapter` impl; the canonical `Adapter` trait now lives in
+//! `erly-erldist` and is re-exported here.
+//!
+//! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
+//! toolchain). If either binary is absent the harness skips the test
+//! gracefully.
+//!
+//! Per ADR 0008's adapter-crate carve-out: adapters do not commit oracle
+//! files. The live-differential surface is this test.
+
+use std::time::Duration;
+
+use erly_cluster::{
+    Session,
+    app::SupervisorRef,
+    ets::{EtsInfoKeys, EtsTableId},
+    process::ProcessInfoKeys,
+    system::{StatisticsKey, SystemInfoKey},
+};
+use erly_erldist_blocking::connect;
+use erly_etf::Term;
+use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
+use erly_rpc::{LocalCaller, Rpc, Status};
+use erly_symbols::Atom;
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
+}
+
+/// Establish a warmed `(DistConnection, Rpc)` against `fixture` using
+/// `Session::probe` as the readiness sentinel.
+///
+/// Absorbs the fresh-connection `NodeDown` race documented on
+/// `Session::probe`: under load, BEAM's `net_kernel` accepts handshakes
+/// a beat before the dist control plane is fully stable; the first RPC
+/// can see `Status::Unknown`. `connect_live_with_retry` retries the
+/// whole `connect + probe` sequence until probe returns Ready, giving
+/// every caller a stable transport.
+///
+/// Returns the `(DistConnection, Rpc)` pair ready for `Session::new`.
+fn warmed_dist_session(
+    fixture: &OtpFixture,
+    local_short: &str,
+    budget: Duration,
+) -> (erly_erldist_blocking::DistConnection, Rpc) {
+    fixture
+        .connect_live_with_retry(
+            local_short,
+            budget,
+            |local, peer, cookie, opts| {
+                let conn = connect(local, peer, cookie, opts).ok()?;
+                let local_caller =
+                    LocalCaller::try_from_raw(local.node_name.clone(), 1).expect("nonzero literal");
+                let rpc = Rpc::new(local_caller, false);
+                Some((conn, rpc))
+            },
+            |(conn, rpc)| {
+                let mut session = Session::new(rpc, conn);
+                match session.probe(Duration::from_secs(5)) {
+                    Ok(_) => SentinelStep::Ready,
+                    Err(erly_cluster::SessionError::NodeDown { .. }) => SentinelStep::Transient,
+                    Err(erly_cluster::SessionError::Timeout) => SentinelStep::Transient,
+                    Err(e) => SentinelStep::Fatal(format!("probe sentinel: {e:?}")),
+                }
+            },
+        )
+        .expect("warmed Session within budget")
+}
+
+/// Load `erly_companion` onto the peer node via `code:load_binary/3`.
+///
+/// Issues the RPC directly (no anchor machinery) so the realotp tests for
+/// companion-backed verbs can share the same fixture as the core verb tests.
+fn load_companion_on_peer(
+    conn: &mut erly_erldist_blocking::DistConnection,
+    rpc: &mut Rpc,
+    otp_major: u32,
+    timeout: Duration,
+) {
+    let beam = erly_companion_beams::all()
+        .iter()
+        .find(|b| b.otp_major == otp_major)
+        .unwrap_or_else(|| panic!("no companion beam for OTP {otp_major}"));
+
+    let module = atom("code");
+    let func = atom("load_binary");
+    let companion_module = atom("erly_companion");
+    let filename = Term::List {
+        elements: b"erly_companion.beam"
+            .iter()
+            .map(|&b| Term::SmallInteger(b))
+            .collect(),
+        tail: Box::new(Term::Nil),
+    };
+    let args = Term::List {
+        elements: vec![
+            Term::Atom(companion_module),
+            filename,
+            Term::Binary(beam.bytes.to_vec()),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+
+    let (id, msg) = rpc.call(module, func, args);
+    conn.send(msg).expect("send load_binary");
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timeout waiting for load_binary reply"
+        );
+        let events = conn
+            .poll(remaining.min(Duration::from_millis(200)))
+            .expect("poll");
+        for event in &events {
+            rpc.on_event(event);
+        }
+        if let Status::Ready(reply) = rpc.poll(id) {
+            // {module, erly_companion} is the success shape.
+            match reply {
+                Term::Tuple(ref elems)
+                    if elems.len() == 2
+                        && matches!(&elems[0], Term::Atom(a) if a.as_str() == "module") =>
+                {
+                    return;
+                }
+                other => panic!("unexpected load_binary reply: {other:?}"),
+            }
+        }
+    }
+}
+
+/// Walk every v0.1 cluster verb against a real OTP node.
+///
+/// Asserts structural shape of each result (non-empty lists, expected atoms
+/// in known-present results, expected counts). Does not assert specific
+/// runtime values that would vary between OTP versions or machines.
+#[test]
+fn cluster_verbs_against_real_otp() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("clustertest")) {
+        Some(f) => f,
+        None => return,
+    };
+
+    // Wait out the application_controller boot race before exercising
+    // application BIFs (which_applications, supervision_tree). The EPMD
+    // readiness probe confirms net_kernel is up; kernel/stdlib are added
+    // to the running set slightly later in the OTP boot sequence.
+    assert!(
+        fixture.wait_for_applications(&["kernel", "stdlib"], Duration::from_secs(5)),
+        "kernel and stdlib did not register as running within 5s"
+    );
+
+    let (mut conn, mut rpc) = warmed_dist_session(&fixture, "erly", Duration::from_secs(10));
+    let timeout = Duration::from_secs(5);
+    let mut session = Session::new(&mut rpc, &mut conn);
+
+    // -----------------------------------------------------------------------
+    // process::list -- the OTP node always has processes.
+    // -----------------------------------------------------------------------
+    let pids = session.process_list(timeout).expect("process_list");
+    assert!(!pids.is_empty(), "process list should be non-empty");
+    let self_pid = pids[0].clone();
+
+    // -----------------------------------------------------------------------
+    // process::info -- structural shape on first pid.
+    // -----------------------------------------------------------------------
+    let info = session
+        .process_info(self_pid.clone(), ProcessInfoKeys::default_set(), timeout)
+        .expect("process_info");
+    // The process should be alive (the BIF returns `Some(info)` for live
+    // processes; `None` only when the pid has exited).
+    assert!(info.is_some(), "first pid should be alive");
+
+    // -----------------------------------------------------------------------
+    // process::registered -- `init` and `kernel_sup` are always registered.
+    // -----------------------------------------------------------------------
+    let reg = session.registered(timeout).expect("registered");
+    let names: Vec<&str> = reg.iter().map(|e| e.name.as_str()).collect();
+    assert!(
+        names.contains(&"init"),
+        "expected `init` in registered names, got: {names:?}"
+    );
+    assert!(
+        names.contains(&"kernel_sup"),
+        "expected `kernel_sup` in registered names, got: {names:?}"
+    );
+
+    // -----------------------------------------------------------------------
+    // process::whereis -- `init` is always registered.
+    // -----------------------------------------------------------------------
+    let init_target = session
+        .whereis(atom("init"), timeout)
+        .expect("whereis init");
+    assert!(init_target.is_some(), "init should be a registered process");
+
+    // -----------------------------------------------------------------------
+    // process::is_alive -- the first pid should be alive.
+    // -----------------------------------------------------------------------
+    let alive = session
+        .is_alive(self_pid.clone(), timeout)
+        .expect("is_alive");
+    assert!(alive, "first process should be alive");
+
+    // -----------------------------------------------------------------------
+    // app::which_applications -- `kernel` and `stdlib` are always running.
+    // -----------------------------------------------------------------------
+    let apps = session
+        .which_applications(timeout)
+        .expect("which_applications");
+    let app_names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+    assert!(
+        app_names.contains(&"kernel"),
+        "expected `kernel` in which_applications, got: {app_names:?}"
+    );
+    assert!(
+        app_names.contains(&"stdlib"),
+        "expected `stdlib` in which_applications, got: {app_names:?}"
+    );
+
+    // -----------------------------------------------------------------------
+    // app::loaded_applications -- `kernel` is always loaded.
+    // -----------------------------------------------------------------------
+    let loaded = session
+        .loaded_applications(timeout)
+        .expect("loaded_applications");
+    let loaded_names: Vec<&str> = loaded.iter().map(|a| a.name.as_str()).collect();
+    assert!(
+        loaded_names.contains(&"kernel"),
+        "expected `kernel` in loaded_applications, got: {loaded_names:?}"
+    );
+
+    // -----------------------------------------------------------------------
+    // ets::all -- an OTP node always has ETS tables.
+    // -----------------------------------------------------------------------
+    let tables = session.ets_all(timeout).expect("ets:all");
+    assert!(
+        !tables.is_empty(),
+        "ets:all should return at least one table"
+    );
+
+    // -----------------------------------------------------------------------
+    // ets::info -- use the first table.
+    // -----------------------------------------------------------------------
+    let first_table: EtsTableId = tables[0].clone();
+    let ets_info = session
+        .ets_info(first_table, EtsInfoKeys::all(), timeout)
+        .expect("ets:info");
+    // At minimum memory should be available.
+    assert!(ets_info.memory.is_some(), "ets:info should return memory");
+
+    // -----------------------------------------------------------------------
+    // system::system_info -- otp_release should be non-empty.
+    // -----------------------------------------------------------------------
+    let otp_release_val = session
+        .system_info_one(SystemInfoKey::OtpRelease, timeout)
+        .expect("system_info otp_release");
+    if let erly_cluster::system::SystemInfoValue::String(ref s) = otp_release_val {
+        assert!(!s.is_empty(), "otp_release should be non-empty");
+    } else {
+        panic!("otp_release should be a string, got: {otp_release_val:?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // system::memory -- total should be non-zero.
+    // -----------------------------------------------------------------------
+    let mem = session.memory(timeout).expect("memory");
+    assert!(
+        mem.total.is_some_and(|t| t > 0),
+        "memory total should be non-zero, got: {:?}",
+        mem.total
+    );
+
+    // -----------------------------------------------------------------------
+    // system::statistics -- run_queue should be a non-negative integer.
+    // -----------------------------------------------------------------------
+    let run_queue = session
+        .statistics(StatisticsKey::RunQueue, timeout)
+        .expect("statistics");
+    assert!(
+        matches!(run_queue, erly_cluster::system::StatisticsValue::Integer(_)),
+        "run_queue should be an integer, got: {run_queue:?}"
+    );
+
+    // -----------------------------------------------------------------------
+    // system::schedulers_online -- at least 1.
+    // -----------------------------------------------------------------------
+    let sched = session
+        .schedulers_online(timeout)
+        .expect("schedulers_online");
+    assert!(sched >= 1, "schedulers_online should be >= 1, got: {sched}");
+
+    // -----------------------------------------------------------------------
+    // system::nodes -- returns a list (may be empty or contain the erly
+    // test node if it connected). We only assert the call succeeds.
+    // -----------------------------------------------------------------------
+    let _peers = session.nodes(timeout).expect("nodes");
+
+    // -----------------------------------------------------------------------
+    // app::supervision_tree -- kernel_sup should have at least one child.
+    // -----------------------------------------------------------------------
+    let tree = session
+        .supervision_tree(SupervisorRef::Name(atom("kernel_sup")), timeout)
+        .expect("supervision_tree kernel_sup");
+    assert!(
+        !tree.children.is_empty(),
+        "kernel_sup should have at least one child"
+    );
+}
+
+/// Walk the codec-delegated Session methods against a real OTP node.
+///
+/// Tests `net_kernel_state`, `peer_node_name`, `net_ticktime`,
+/// `globally_registered_names`, and `whereis_globally`. No companion needed.
+#[test]
+fn codec_delegated_session_verbs_against_real_otp() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("clustercodec")) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let timeout = Duration::from_secs(5);
+    let (mut conn, mut rpc) = warmed_dist_session(&fixture, "erly_codec", Duration::from_secs(10));
+    let mut session = Session::new(&mut rpc, &mut conn);
+
+    let state = session.net_kernel_state(timeout).expect("net_kernel_state");
+    assert!(
+        !matches!(state.started, erly_net_kernel::StartedKind::No),
+        "fixture dist should be started, got: {:?}",
+        state.started
+    );
+
+    // net_kernel:nodename/0 -- should return the peer's atom node name.
+    let node_name = session.peer_node_name(timeout).expect("peer_node_name");
+    let node_atom = match node_name {
+        erly_net_kernel::NodeName::Named(a) => a,
+        erly_net_kernel::NodeName::Ignored => {
+            panic!("peer_node_name returned Ignored for a running fixture node")
+        }
+    };
+    let node_str = node_atom.as_str();
+    assert!(
+        node_str.contains('@'),
+        "node name should contain '@', got: {node_str}"
+    );
+
+    // net_kernel:get_net_ticktime/0 -- the default OTP ticktime is 60 seconds.
+    let ticktime = session.net_ticktime(timeout).expect("net_ticktime");
+    assert!(
+        matches!(
+            ticktime,
+            erly_net_kernel::NetTicktime::Seconds(_) | erly_net_kernel::NetTicktime::ChangingTo(_)
+        ),
+        "ticktime should be Seconds or ChangingTo, got: {ticktime:?}"
+    );
+
+    // global:registered_names/0 -- the result may be empty; we only assert the
+    // call succeeds and returns a list.
+    let _names = session
+        .globally_registered_names(timeout)
+        .expect("globally_registered_names");
+
+    // global:whereis_name(init) -- `init` is not a globally-registered name
+    // in a vanilla OTP node; should return None.
+    let pid = session
+        .whereis_globally(Term::Atom(atom("init")), timeout)
+        .expect("whereis_globally");
+    // We don't assert the specific value (None vs Some) because `init` might
+    // be registered globally in some fixture configurations. Just assert the
+    // call succeeds.
+    let _ = pid;
+}
+
+/// Test `ets_first_keys` against a real OTP node with the companion loaded.
+///
+/// Loads `erly_companion` via `code:load_binary/3`, then calls
+/// `ets_first_keys` on a known named ETS table that OTP always has
+/// (the `ac_tab` table from `application_controller`).
+#[test]
+fn ets_first_keys_against_real_otp_with_companion() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("clusterfirstkeys")) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let timeout = Duration::from_secs(5);
+    let (mut conn, mut rpc) = warmed_dist_session(&fixture, "erly_fk", Duration::from_secs(10));
+
+    // Determine the peer OTP major via system_info(otp_release).
+    let otp_major = {
+        let otp_release_atom = atom("otp_release");
+        let args = Term::List {
+            elements: vec![Term::Atom(otp_release_atom)],
+            tail: Box::new(Term::Nil),
+        };
+        let (id, msg) = rpc.call(atom("erlang"), atom("system_info"), args);
+        conn.send(msg).expect("send");
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!rem.is_zero(), "timeout getting otp_release");
+            let events = conn
+                .poll(rem.min(Duration::from_millis(200)))
+                .expect("poll");
+            for event in &events {
+                rpc.on_event(event);
+            }
+            if let Status::Ready(reply) = rpc.poll(id) {
+                // OTP returns a charlist, e.g. [50, 55] for "27".
+                let major_str = match &reply {
+                    Term::List { elements, .. } => {
+                        let chars: Vec<u8> = elements
+                            .iter()
+                            .filter_map(|t| {
+                                if let Term::SmallInteger(n) = t {
+                                    Some(*n)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        String::from_utf8(chars).unwrap_or_default()
+                    }
+                    Term::Binary(b) => String::from_utf8(b.clone()).unwrap_or_default(),
+                    _ => panic!("unexpected otp_release reply: {reply:?}"),
+                };
+                break major_str
+                    .split('.')
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or_else(|| panic!("cannot parse otp_release: {major_str}"));
+            }
+        }
+    };
+
+    // Load the companion beam.
+    load_companion_on_peer(&mut conn, &mut rpc, otp_major, timeout);
+
+    // Now use Session to call ets_first_keys on `ac_tab` (always present).
+    let mut session = Session::new(&mut rpc, &mut conn);
+    let table = EtsTableId::Name(atom("ac_tab"));
+    let keys = session
+        .ets_first_keys(table, 5, timeout)
+        .expect("ets_first_keys");
+    // `ac_tab` has at least one entry (the kernel application entry).
+    assert!(
+        !keys.is_empty(),
+        "ac_tab should have at least one key, got: {keys:?}"
+    );
+}
+
+/// Test the ETS fixation verbs (`ets_fixed` / `ets_fixation`) against real OTP.
+///
+/// A single `rpc:call` cannot leave a table fixed -- the `rex` worker that runs
+/// the call dies immediately and releases the fixation. So the fixation must be
+/// held by a persistent peer process: the boot `-eval` spawns a holder that
+/// creates a public named table, fixes it with `ets:safe_fixtable/2`, registers
+/// itself, and blocks. This differentially validates the
+/// `{FixationTime, [{Pid, RefCount}]}` wire shape that the unit tests can only
+/// assert against our reading of the OTP docs.
+#[test]
+fn ets_fixation_against_real_otp() {
+    // Holder: create a public named table, fix it, register, block forever.
+    // `register` runs after `safe_fixtable`, so the registered name is a
+    // readiness signal that the table exists and is fixed.
+    let eval = "spawn(fun() -> ets:new(erly_fix_tab, [named_table, public]), \
+                ets:safe_fixtable(erly_fix_tab, true), \
+                register(erly_fix_holder, self()), receive _ -> ok end end), \
+                timer:sleep(infinity).";
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("clusterfix").eval(eval)) {
+        Some(f) => f,
+        None => return,
+    };
+
+    assert!(
+        fixture.wait_for_registered_name("erly_fix_holder", Duration::from_secs(10)),
+        "holder process did not register (table not fixed) within 10s"
+    );
+
+    let timeout = Duration::from_secs(5);
+    let (mut conn, mut rpc) = warmed_dist_session(&fixture, "erly_fix", Duration::from_secs(10));
+    let mut session = Session::new(&mut rpc, &mut conn);
+
+    // The fixed table: ets_fixed -> true, ets_fixation -> Fixed with one holder.
+    let fixed_tab = EtsTableId::Name(atom("erly_fix_tab"));
+    let fixed = session
+        .ets_fixed(fixed_tab.clone(), timeout)
+        .expect("ets_fixed");
+    assert_eq!(fixed, Some(true), "erly_fix_tab should be fixed");
+
+    let fixation = session
+        .ets_fixation(fixed_tab, timeout)
+        .expect("ets_fixation");
+    match fixation {
+        Some(erly_cluster::ets::EtsFixation::Fixed { holders, .. }) => {
+            assert_eq!(holders.len(), 1, "exactly one holder, got: {holders:?}");
+            assert!(
+                holders[0].1 >= 1,
+                "refcount should be >= 1, got: {holders:?}"
+            );
+        }
+        other => panic!("expected Fixed with one holder, got {other:?}"),
+    }
+
+    // An unfixed table (`ac_tab` is always present, never fixed): false /
+    // NotFixed.
+    let ac_tab = EtsTableId::Name(atom("ac_tab"));
+    assert_eq!(
+        session
+            .ets_fixed(ac_tab.clone(), timeout)
+            .expect("ets_fixed"),
+        Some(false),
+        "ac_tab should not be fixed"
+    );
+    assert_eq!(
+        session.ets_fixation(ac_tab, timeout).expect("ets_fixation"),
+        Some(erly_cluster::ets::EtsFixation::NotFixed)
+    );
+
+    // A non-existent table returns `undefined` -> None for both verbs.
+    let gone = EtsTableId::Name(atom("erly_no_such_table"));
+    assert_eq!(
+        session.ets_fixed(gone.clone(), timeout).expect("ets_fixed"),
+        None,
+        "missing table -> None"
+    );
+    assert_eq!(
+        session.ets_fixation(gone, timeout).expect("ets_fixation"),
+        None,
+        "missing table -> None"
+    );
+}
+
+/// `erlang:whereis/1` on a name registered to a `port()` returns the port,
+/// not a pid (`erts/preloaded/src/erlang.erl` whereis/1 spec:
+/// `pid() | port() | undefined`). The parser must surface
+/// `WhereisTarget::Port`, not `UnexpectedShape`.
+#[test]
+fn whereis_resolves_a_registered_port() {
+    use erly_cluster::process::WhereisTarget;
+
+    // Open a `gen_tcp:listen` socket on an ephemeral port, register the
+    // resulting port under a known name, and block forever so the holder
+    // (and its registered port) outlive the harness probe.
+    let eval = "spawn(fun() -> {ok, ListenPort} = gen_tcp:listen(0, [{ip, {127,0,0,1}}]), \
+                erlang:register(erly_whereis_port, ListenPort), \
+                register(erly_whereis_port_holder, self()), \
+                receive _ -> ok end end), \
+                timer:sleep(infinity).";
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("clusterwhereisport").eval(eval)) {
+        Some(f) => f,
+        None => return,
+    };
+
+    assert!(
+        fixture.wait_for_registered_name("erly_whereis_port_holder", Duration::from_secs(10)),
+        "port-holder did not register within 10s"
+    );
+
+    let timeout = Duration::from_secs(5);
+    let (mut conn, mut rpc) = warmed_dist_session(&fixture, "erly_wp", Duration::from_secs(10));
+    let mut session = Session::new(&mut rpc, &mut conn);
+
+    let target = session
+        .whereis(atom("erly_whereis_port"), timeout)
+        .expect("whereis registered port");
+    match target {
+        Some(WhereisTarget::Port(_)) => {} // success
+        other => panic!("expected WhereisTarget::Port, got {other:?}"),
+    }
+}
+
+// NOTE: a realotp `supervision_tree_dynamic_modules_against_real_otp`
+// test was scoped but deferred. The straightforward routes both hit
+// engineering complications:
+//
+//   1. `simple_one_for_one` supervisors return `dynamic` natively but
+//      require a callback module on the peer. Shipping one would mean
+//      following the `erly-companion-beams` pattern (a per-OTP-major
+//      beam matrix) for a single test, which is the wrong scope cost.
+//   2. Adding a child spec with `modules => dynamic` to an existing
+//      supervisor (e.g. `kernel_sup`) requires the child's start MFA to
+//      return `{ok, Pid}` synchronously. `timer:sleep(infinity)` blocks
+//      the supervisor itself, and the no-callback OTP modules
+//      (`proc_lib:start_link/3` etc.) still require a module with an
+//      `init` callback.
+//
+// The unit test `supervision_tree_simple_one_for_one_dynamic_modules`
+// pins the parser semantics against the exact ETF shape OTP emits;
+// adding a realotp variant is a separate piece of work (beam shipment
+// or a sturdy callback fixture) that exceeds the scope of this fix.

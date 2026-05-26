@@ -1,8 +1,8 @@
-//! Erl-term oracle (rizer-erl-term vs OTP erl_parse:parse_term/1)
+//! Erl-term oracle (erly-erl-term vs OTP erl_parse:parse_term/1)
 //!
 //! The probe calls erl_parse:parse_term/1 on each curated Erlang source snippet
 //! and emits the resulting term as ETF hex. The Rust oracle test parses the
-//! snippet with our parser, encodes the result via rizer_etf::encode_with_prefix,
+//! snippet with our parser, encodes the result via erly_etf::encode_with_prefix,
 //! and compares byte-for-byte.
 //!
 //! Map entries get a structural-equality variant since ETF map encoding key
@@ -18,7 +18,7 @@ use super::shared::{
 
 const ERL_TERM_PROBE_REL: &str = "oracles/erl-term/probe.erl";
 const ERL_TERM_INPUTS_REL: &str = "oracles/erl-term/inputs.toml";
-const ERL_TERM_ORACLE_REL: &str = "../rizer-erl-term/tests/fixtures/erl_term_oracle.toml";
+const ERL_TERM_ORACLE_REL: &str = "../erly-erl-term/tests/fixtures/erl_term_oracle.toml";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,7 +57,7 @@ fn parse_erl_term_line(input: &ErlTermInput, line: &str) -> Result<ErlTermEntry,
     })
 }
 
-/// Regenerate the rizer-erl-term differential oracle by driving
+/// Regenerate the erly-erl-term differential oracle by driving
 /// `oracles/erl-term/probe.erl` over the curated Erlang source snippets in
 /// `oracles/erl-term/inputs.toml`.
 ///
@@ -89,7 +89,7 @@ pub fn gen_erl_term_oracle() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
 
     let header = format!(
-        "# erl_term_oracle.toml -- committed differential oracle for rizer-erl-term\n\
+        "# erl_term_oracle.toml -- committed differential oracle for erly-erl-term\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-erl-term-oracle\n\
@@ -119,11 +119,11 @@ pub fn gen_erl_term_oracle() -> Result<(), String> {
     Ok(())
 }
 
-/// Regenerate the rizer-release test fixture tarballs.
+/// Regenerate the erly-release test fixture tarballs.
 ///
-/// At v0.1 this invokes `cargo build -p rizer-release` after deleting the
+/// At v0.1 this invokes `cargo build -p erly-release` after deleting the
 /// existing fixture files so that `build.rs` regenerates them. No OTP
-/// required. See `crates/rizer-release/tests/fixtures/README.md`.
+/// required. See `crates/erly-release/tests/fixtures/README.md`.
 pub fn gen_release_fixtures() -> Result<(), String> {
     let xtask_dir = xtask_dir();
     let workspace_root = xtask_dir
@@ -134,7 +134,7 @@ pub fn gen_release_fixtures() -> Result<(), String> {
         })?
         .to_path_buf();
 
-    let fixtures_dir = workspace_root.join("crates/rizer-release/tests/fixtures");
+    let fixtures_dir = workspace_root.join("crates/erly-release/tests/fixtures");
 
     // Delete existing fixture tarballs so build.rs regenerates them.
     for name in &["minimal_release.tar", "comprehensive_release.tar.gz"] {
@@ -145,16 +145,16 @@ pub fn gen_release_fixtures() -> Result<(), String> {
         }
     }
 
-    // Trigger a build of rizer-release; build.rs will regenerate the fixtures.
+    // Trigger a build of erly-release; build.rs will regenerate the fixtures.
     let status = std::process::Command::new("cargo")
-        .args(["build", "-p", "rizer-release"])
+        .args(["build", "-p", "erly-release"])
         .current_dir(&workspace_root)
         .status()
         .map_err(|e| format!("spawning cargo build: {e}"))?;
 
     if !status.success() {
         return Err(format!(
-            "cargo build -p rizer-release failed (exit {})",
+            "cargo build -p erly-release failed (exit {})",
             status.code().unwrap_or(-1)
         ));
     }

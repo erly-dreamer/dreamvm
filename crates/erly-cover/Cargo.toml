@@ -1,0 +1,33 @@
+[package]
+name = "erly-cover"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Read-only parser for OTP cover:export/1,2 .coverdata files: typed file-declarations and bump counters."
+
+# Layer 3 (see crates/xtask/src/main.rs::layer_map). `parse` and
+# `parse_iter` are sans-io; `open` uses std::fs synchronously. No
+# tokio, no async-std, no salsa. Public surface declared in
+# docs/crates/erly-cover.md.
+
+[features]
+# Optional serde derives on public types per ADR 0014. Off by
+# default; foundation crates stay dep-light by default. Tool builders
+# that need to serialize cover items (e.g. for cross-process
+# transport, JSON rendering, or on-disk caching of analyses) opt in.
+serde = ["dep:serde", "erly-symbols/serde"]
+
+[dependencies]
+erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols" }
+thiserror = { workspace = true }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest = "1"
+toml = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+# serde_json drives the serde-feature round-trip tests in
+# tests/serde_roundtrip.rs.
+serde_json = "1"

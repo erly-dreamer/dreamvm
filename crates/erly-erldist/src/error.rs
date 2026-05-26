@@ -1,0 +1,499 @@
+//! Error types for the Erlang distribution protocol state machine.
+
+use std::fmt;
+
+use erly_symbols::NodeName;
+
+use crate::{DFlag, DFlags};
+
+/// Errors returned by the distribution handshake and connection state
+/// machines.
+///
+/// No `panic!` on user input; no `unwrap` outside tests. Every decode
+/// failure produces a typed variant rather than crashing the state
+/// machine.
+#[derive(Debug)]
+pub enum DistError {
+    /// The buffer was shorter than the framing required.
+    ///
+    /// The state machine retains the partial bytes and waits for more;
+    /// this variant is informational rather than fatal when returned from
+    /// `feed_bytes`.
+    Truncated {
+        /// Number of bytes required to complete the frame.
+        needed: usize,
+        /// Number of bytes actually present in the buffer.
+        got: usize,
+    },
+
+    /// A length-prefixed frame declared a body shorter than the minimum
+    /// valid size.
+    ///
+    /// For example, a post-handshake frame needs at least one byte for
+    /// the distribution-header tag plus the ETF version magic.
+    BadFraming {
+        /// Human-readable description of the constraint violated.
+        reason: &'static str,
+    },
+
+    /// The distribution-header tag byte was not one of the recognised
+    /// values: `'D'` (68, distribution header) or `'p'` (112, legacy
+    /// pass-through).
+    ///
+    /// Tick frames are a zero-length frame (length prefix == 0) and are
+    /// handled before the tag dispatch; they do not carry a tag byte and
+    /// never trigger this error.
+    ///
+    /// v0.1 rejects `'E'` (69, fragment header) and `'F'` (70, fragment
+    /// continuation) since `DFLAG_FRAGMENTS` is out of scope.
+    UnknownTag {
+        /// The unrecognised tag byte.
+        tag: u8,
+    },
+
+    /// A `'D'`-tagged distribution header used an unsupported feature.
+    ///
+    /// Kept for non-atom-cache header shapes that are still out of scope
+    /// (e.g. fragmentation-related `'E'`/`'F'` bytes inside the `'D'`
+    /// path). Atom-cache-specific failures surface as [`DistError::AtomCache`]
+    /// instead.
+    UnsupportedDistributionHeader {
+        /// Human-readable description of the unsupported feature.
+        reason: &'static str,
+    },
+
+    /// An atom-cache encode or decode operation failed.
+    ///
+    /// Returned when the inbound distribution header references an untaught
+    /// cache slot, marks a slot new twice, overflows the 255-entry cap, or
+    /// the body contains an `ATOM_CACHE_REF` with an out-of-range index.
+    ///
+    /// This is a protocol error: the connection transitions to `Failed` and
+    /// the adapter must close the socket.  An atom-cache desync is not
+    /// recoverable on the same channel.
+    AtomCache {
+        /// The specific cache failure.
+        source: crate::atom_cache::AtomCacheError,
+    },
+
+    /// The control tuple's first integer was not a recognised opcode.
+    ///
+    /// Distinct from `DistEvent::UnsupportedOp` (which surfaces *known*
+    /// but out-of-scope ops); this fires for values not present in OTP's
+    /// `enum dop`.
+    BadOp {
+        /// The unrecognised opcode byte.
+        op: u8,
+    },
+
+    /// The control tuple's arity did not match the expected shape for
+    /// its opcode.
+    BadControlTupleArity {
+        /// The opcode whose arity was checked.
+        op: u8,
+        /// The arity the opcode requires.
+        expected: usize,
+        /// The arity present in the decoded tuple.
+        got: usize,
+    },
+
+    /// A term in a control tuple was the wrong type for the expected
+    /// identity kind.
+    ///
+    /// For example, a `{19, FromPid, ...}` control tuple where element 1
+    /// is an `Atom` rather than a `Pid`.
+    IdentityKindMismatch {
+        /// The identity kind that was expected.
+        expected: IdentityKind,
+    },
+
+    /// A `Term`-shaped field of a control tuple contained malformed ETF.
+    EtfDecode {
+        /// The underlying decode error from `erly-etf`.
+        source: erly_etf::DecodeError,
+    },
+
+    /// The MD5 digest in `recv_challenge_reply` or `recv_challenge_ack`
+    /// did not match the expected value.
+    ///
+    /// Reference: `dist_util.erl`'s `gen_digest` and the
+    /// challenge-reply / challenge-ack receive paths.
+    BadCookieDigest,
+
+    /// A handshake-stage byte did not match the tag for the expected
+    /// stage.
+    ///
+    /// For example: expected `'s'` for a status message, received
+    /// something else.
+    BadHandshakeMessage {
+        /// The tag byte that was present.
+        tag: u8,
+        /// The tag bytes the state machine expected at this stage.
+        expected: &'static [u8],
+    },
+
+    /// The peer's `recv_challenge` named a different node from the one
+    /// the initiator connected to.
+    NameMismatch {
+        /// The node name the initiator expected.
+        expected: NodeName,
+        /// The node name string actually received from the wire.
+        got: String,
+    },
+
+    /// The peer's capability flag set lacked one or more flags in OTP's
+    /// mandatory set (`DFLAG_DIST_MANDATORY` = `DFLAG_DIST_MANDATORY_25` |
+    /// `DFLAG_DIST_MANDATORY_26`, `dist.h:96`), checked after
+    /// `expand_mandatory_25_flag`.
+    MandatoryFlagsMissing {
+        /// The full set of missing mandatory flags (named and legacy bits).
+        missing: DFlags,
+    },
+
+    /// The encoded message body exceeds the 4-byte length-prefix capacity
+    /// (`u32::MAX` bytes).
+    ///
+    /// In practice this cannot occur with well-formed Erlang terms because
+    /// the distribution protocol predates 4 GB messages; the check is a
+    /// correctness bound, not a resource limit.
+    FrameTooLarge {
+        /// The actual body length that could not be encoded.
+        len: usize,
+    },
+
+    /// An inbound frame declared a length that exceeds the maximum the
+    /// state machine is willing to buffer.
+    ///
+    /// The cap (`MAX_FRAME_LEN`) protects against runaway allocation on
+    /// malformed input before bytes are read from the socket.
+    FrameLengthExceedsCap {
+        /// The length declared by the peer.
+        declared: usize,
+        /// The maximum the state machine accepts.
+        cap: usize,
+    },
+
+    /// The consumer attempted to encode a message whose opcode requires a
+    /// dflag that was not agreed during the handshake.
+    ///
+    /// This is a programmer-error guard: the channel stays open, so the
+    /// caller can attempt a different message.
+    FeatureNotNegotiated {
+        /// The dflag that is required but was not negotiated.
+        flag: DFlag,
+    },
+
+    /// The peer's `recv_status` carried bytes we do not recognise as any
+    /// of the known status responses (`ok`, `ok_simultaneous`, `nok`,
+    /// `not_allowed`, `alive`, or the `named:` prefix).
+    UnknownStatus {
+        /// The raw status bytes from the wire (after the `'s'` tag).
+        bytes: Vec<u8>,
+    },
+
+    /// The acceptor reported `nok`: the connection was rejected because a
+    /// conflicting pending connection already exists.
+    ///
+    /// Maps to OTP `{recv_status_failed, nok}` (dist_util.erl ~1050-1053).
+    PeerStatusNok,
+
+    /// The acceptor reported `not_allowed`: the initiator is not permitted to
+    /// connect to this node (e.g. missing mandatory flags on the acceptor's
+    /// side, or an explicit deny policy).
+    ///
+    /// Maps to OTP `{recv_status_failed, not_allowed}` (dist_util.erl ~1055-1057).
+    PeerStatusNotAllowed,
+
+    /// The acceptor reported `alive` and the initiator replied `false` to
+    /// decline the takeover.
+    ///
+    /// An existing connection to the same node is already up.  The initiator
+    /// declined to replace it: `resolve_alive(false)` was called (or the
+    /// blocking adapter's `AliveResolution::Decline` knob was in effect).
+    ConnectionAliveDeclined,
+
+    /// A handshake frame declared a length exceeding the correctness bound.
+    ///
+    /// Handshake frames are known-small (send_name, challenge, and digest
+    /// frames are all well under a few KiB).  Accepting arbitrarily large
+    /// declared lengths would cause unbounded allocation before any bytes
+    /// are read from the socket.
+    ///
+    /// The cap mirrors the post-handshake `MAX_FRAME_LEN` guard in
+    /// `Connection` and is a correctness bound, not a resource limit.
+    HandshakeFrameTooLarge {
+        /// The length declared in the frame's length prefix.
+        len: usize,
+        /// The maximum the state machine accepts.
+        max: usize,
+    },
+
+    /// The initiator replied `"false"` to the acceptor's `"alive"` status
+    /// in the simultaneous-connect / up_pending path.
+    ///
+    /// During a simultaneous-connect where the acceptor side enters the
+    /// `up_pending` state, the acceptor sends `send_status("alive")` to
+    /// ask whether the initiator wants to continue. When the initiator
+    /// replies `"false"`, the connection is aborted by the initiator's
+    /// choice.
+    ///
+    /// Reference: `dist_util.erl` `do_alive/1` and `recv_status_reply/1`
+    /// ~line 385-388.
+    PeerAbortedAlive,
+
+    /// The acceptor received an unexpected body in the `recv_status_reply`
+    /// frame during the up_pending exchange.
+    ///
+    /// The only valid replies are `"true"` and `"false"` per OTP's
+    /// `recv_status_reply` (`dist_util.erl` ~1092-1110).
+    BadAliveReply {
+        /// The raw status bytes received (after the `'s'` tag was stripped).
+        got: Vec<u8>,
+    },
+
+    /// An initiator with `DFLAG_NAME_ME` set received a non-`named:` status.
+    ///
+    /// OTP's `dist_util.erl:1052-1063` guards each status arm with
+    /// `{_, dynamic}` matching: a dynamic-name initiator is only allowed to
+    /// receive `not_allowed` or a `named:` status. Any other status (including
+    /// `ok`, `ok_simultaneous`, `nok`, and `alive`) is a protocol violation when
+    /// the initiator has requested a dynamic name, because the acceptor should
+    /// have assigned a name via `named:` or rejected with `not_allowed`.
+    ///
+    /// Reference: `dist_util.erl` `recv_status` `{_, dynamic}` guard ~1052-1063.
+    DynamicStatusUnexpected {
+        /// The raw status bytes from the wire (after the `'s'` tag).
+        stat: Vec<u8>,
+    },
+
+    /// The SEND opcode's Unused sentinel field was not `am_Empty` (empty atom).
+    ///
+    /// OTP's `dist.c:2532-2534` asserts (debug-only) that this position is
+    /// `am_Empty` -- the empty atom `''`.  We surface non-`am_Empty` values as
+    /// a typed error to catch protocol drift early: silently accepting an
+    /// unexpected shape here would be the fabrication antipattern named in
+    /// the CLAUDE.md pitfalls.
+    ///
+    /// Note: REG_SEND (ops 6/16) is explicitly excluded from this validation;
+    /// `dist.c:2472` documents that the cookie position is intentionally not
+    /// validated there.
+    SendUnusedNotEmpty {
+        /// The opcode (2 for SEND, 12 for SEND_TT).
+        op: u8,
+        /// A description of the term that was actually present.
+        got: erly_etf::TermDescription,
+    },
+}
+
+/// Which Erlang identity type was expected at a control-tuple position.
+///
+/// Used in [`DistError::IdentityKindMismatch`] to identify the field that
+/// failed validation.
+///
+/// `Port` is absent: no v0.1 control message carries a `Port` identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IdentityKind {
+    /// A `Pid` field.
+    Pid,
+    /// A `Reference` field.
+    Reference,
+    /// An `Atom` field (e.g. a registered name in a control tuple).
+    Atom,
+}
+
+/// Which handshake stage was active when an authentication failure
+/// occurred.
+///
+/// Used in [`HandshakeEvent::AuthFailed`][crate::HandshakeEvent].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuthStage {
+    /// The challenge reply (initiator sends a digest of peer's
+    /// challenge).
+    ChallengeReply,
+    /// The challenge ack (acceptor sends a digest of initiator's
+    /// challenge).
+    ChallengeAck,
+}
+
+/// The reason a peer-side connection was closed.
+///
+/// Used in [`HandshakeEvent::Closed`][crate::HandshakeEvent].
+#[derive(Debug)]
+pub enum CloseReason {
+    /// The peer closed the connection cleanly (EOF on the read side).
+    Eof,
+    /// The connection closed mid-frame (partial data present).
+    Truncated,
+    /// The connection closed because a protocol error was detected.
+    ProtocolError(Box<DistError>),
+}
+
+impl fmt::Display for DistError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated { needed, got } => {
+                write!(f, "frame truncated: needed {needed} bytes, got {got}")
+            }
+            Self::BadFraming { reason } => {
+                write!(f, "bad framing: {reason}")
+            }
+            Self::UnknownTag { tag } => {
+                write!(f, "unknown distribution header tag {tag:#04x}")
+            }
+            Self::UnsupportedDistributionHeader { reason } => {
+                write!(f, "unsupported distribution header: {reason}")
+            }
+            Self::AtomCache { source } => {
+                write!(f, "atom-cache error: {source}")
+            }
+            Self::BadOp { op } => {
+                write!(f, "unknown control-message opcode {op}")
+            }
+            Self::BadControlTupleArity { op, expected, got } => {
+                write!(
+                    f,
+                    "control tuple for op {op} has arity {got}, expected {expected}"
+                )
+            }
+            Self::EtfDecode { source } => {
+                write!(f, "ETF decode error: {source}")
+            }
+            Self::BadCookieDigest => {
+                write!(f, "cookie digest mismatch")
+            }
+            Self::BadHandshakeMessage { tag, expected } => {
+                write!(
+                    f,
+                    "unexpected handshake tag {tag:#04x}; expected one of {expected:?}"
+                )
+            }
+            Self::NameMismatch { expected, got } => {
+                write!(
+                    f,
+                    "peer node name mismatch: expected {expected}, got {got:?}"
+                )
+            }
+            Self::MandatoryFlagsMissing { missing } => {
+                write!(
+                    f,
+                    "peer is missing mandatory capability flags (missing bits {:#x})",
+                    missing.bits()
+                )
+            }
+            Self::IdentityKindMismatch { expected } => {
+                write!(
+                    f,
+                    "control-tuple term is wrong type; expected a {expected:?}"
+                )
+            }
+            Self::FrameTooLarge { len } => {
+                write!(
+                    f,
+                    "encoded message body ({len} bytes) exceeds u32::MAX length-prefix capacity"
+                )
+            }
+            Self::FrameLengthExceedsCap { declared, cap } => {
+                write!(
+                    f,
+                    "peer declared frame length {declared} bytes; exceeds cap of {cap} bytes"
+                )
+            }
+            Self::FeatureNotNegotiated { flag } => {
+                write!(
+                    f,
+                    "cannot encode message: dflag {flag:?} was not negotiated during the handshake"
+                )
+            }
+            Self::UnknownStatus { bytes } => {
+                write!(f, "peer sent unrecognised recv_status bytes: {:?}", bytes)
+            }
+            Self::PeerStatusNok => {
+                write!(f, "acceptor rejected connection with status 'nok'")
+            }
+            Self::PeerStatusNotAllowed => {
+                write!(f, "acceptor rejected connection with status 'not_allowed'")
+            }
+            Self::ConnectionAliveDeclined => {
+                write!(
+                    f,
+                    "acceptor reported existing connection alive; initiator declined takeover"
+                )
+            }
+            Self::HandshakeFrameTooLarge { len, max } => {
+                write!(
+                    f,
+                    "handshake frame declared length {len} bytes; \
+                     exceeds correctness-bound cap of {max} bytes"
+                )
+            }
+            Self::PeerAbortedAlive => {
+                write!(
+                    f,
+                    "initiator replied 'false' to acceptor's 'alive' status \
+                     (up_pending simultaneous-connect path aborted by initiator)"
+                )
+            }
+            Self::BadAliveReply { got } => {
+                write!(
+                    f,
+                    "unexpected reply to 'alive' status in up_pending path: \
+                     expected 'true' or 'false', got {:?}",
+                    got
+                )
+            }
+            Self::DynamicStatusUnexpected { stat } => {
+                write!(
+                    f,
+                    "dynamic-name initiator (DFLAG_NAME_ME) received unexpected status {:?}; \
+                     only 'not_allowed' or 'named:...' are valid for a dynamic initiator",
+                    stat
+                )
+            }
+            Self::SendUnusedNotEmpty { op, got } => {
+                write!(
+                    f,
+                    "SEND op {op}: Unused sentinel must be am_Empty (empty atom ''), got {got}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for DistError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::EtfDecode { source } => Some(source),
+            Self::AtomCache { source } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for CloseReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => write!(f, "peer closed connection (EOF)"),
+            Self::Truncated => write!(f, "peer closed mid-frame (truncated)"),
+            Self::ProtocolError(e) => write!(f, "peer closed due to protocol error: {e}"),
+        }
+    }
+}
+
+impl fmt::Display for IdentityKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pid => write!(f, "Pid"),
+            Self::Reference => write!(f, "Reference"),
+            Self::Atom => write!(f, "Atom"),
+        }
+    }
+}
+
+impl fmt::Display for AuthStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ChallengeReply => write!(f, "challenge_reply"),
+            Self::ChallengeAck => write!(f, "challenge_ack"),
+        }
+    }
+}

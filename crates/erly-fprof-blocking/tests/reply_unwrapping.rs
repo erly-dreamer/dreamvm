@@ -1,0 +1,403 @@
+//! Reply-shape unwrapping tests.
+//!
+//! Exercises all reply paths without going through the network. Uses a
+//! `MockAdapter` that injects canned reply terms so the `Rpc` state
+//! machine can match them.
+//!
+//! Per the scope doc DoD:
+//! - `trace_start` with `ok` reply -> `Ok(())`.
+//! - `trace_start` with non-ok reply -> `UnexpectedReply`.
+//! - `trace_stop` with `ok` reply -> `Ok(())`.
+//! - `trace_stop` with non-ok reply -> `UnexpectedReply`.
+//! - `profile` with `ok` reply -> `Ok(())`.
+//! - `profile` with non-ok reply -> `UnexpectedReply`.
+//! - `profile_file` with `ok` reply -> `Ok(())`.
+//! - `profile_file` with non-ok reply -> `UnexpectedReply`.
+//! - `sample` happy flow: trace_start(ok) + sleep(ok) + trace_stop(ok) + profile(ok).
+//! - `sample` with zero duration -> `InvalidWindow` (no RPC sent).
+//! - `sample` with empty filename -> `InvalidFilename` (no RPC sent).
+//! - `trace_start` with empty filename -> `InvalidFilename` (no RPC sent).
+//! - UnexpectedReply does not invalidate the connection.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use erly_erldist::DistMessage;
+use erly_etf::Term;
+use erly_fprof_blocking::_internals::bootstrap_default_gleader;
+use erly_fprof_blocking::{FprofClient, FprofClientError, FprofProcs};
+use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+use erly_rpc_blocking::BlockingClient;
+
+fn build_live(replies: Vec<Term>) -> (FprofClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+    let (adapter, sent) = MockAdapter::new(replies);
+    let live = FprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    (live, sent)
+}
+
+// ---------------------------------------------------------------------------
+// trace_start reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn trace_start_ok_reply_returns_unit() {
+    let (mut live, _sent) = build_live(vec![atom_term("ok")]);
+    let result = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
+    assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
+}
+
+#[test]
+fn trace_start_error_tuple_is_unexpected() {
+    let bad = Term::Tuple(vec![atom_term("error"), atom_term("noproc")]);
+    let (mut live, _sent) = build_live(vec![bad]);
+    let err = live
+        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FprofClientError::UnexpectedReply {
+                call: "fprof:trace/1 start",
+                ..
+            }
+        ),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn trace_start_atom_non_ok_is_unexpected() {
+    let (mut live, _sent) = build_live(vec![atom_term("error")]);
+    let err = live
+        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .unwrap_err();
+    assert!(
+        matches!(err, FprofClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn trace_start_empty_filename_is_invalid() {
+    let (mut live, _sent) = build_live(vec![]);
+    let err = live
+        .trace_start("", &FprofProcs::CallerSpawned)
+        .unwrap_err();
+    assert!(
+        matches!(err, FprofClientError::InvalidFilename(_)),
+        "expected InvalidFilename, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// trace_stop reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn trace_stop_ok_reply_returns_unit() {
+    let (mut live, _sent) = build_live(vec![atom_term("ok")]);
+    let result = live.trace_stop();
+    assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
+}
+
+#[test]
+fn trace_stop_non_ok_atom_is_unexpected() {
+    let (mut live, _sent) = build_live(vec![atom_term("error")]);
+    let err = live.trace_stop().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FprofClientError::UnexpectedReply {
+                call: "fprof:trace/1 stop",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for stop, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// profile/0 reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn profile_ok_reply_returns_unit() {
+    let (mut live, _sent) = build_live(vec![atom_term("ok")]);
+    let result = live.profile();
+    assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
+}
+
+#[test]
+fn profile_non_ok_is_unexpected() {
+    let bad = Term::Tuple(vec![atom_term("error"), atom_term("no_profile")]);
+    let (mut live, _sent) = build_live(vec![bad]);
+    let err = live.profile().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FprofClientError::UnexpectedReply {
+                call: "fprof:profile/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for profile/0, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// profile_file reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn profile_file_ok_reply_returns_unit() {
+    let (mut live, _sent) = build_live(vec![atom_term("ok")]);
+    let result = live.profile_file("test.trace");
+    assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
+}
+
+#[test]
+fn profile_file_non_ok_is_unexpected() {
+    let (mut live, _sent) = build_live(vec![atom_term("error")]);
+    let err = live.profile_file("test.trace").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FprofClientError::UnexpectedReply {
+                call: "fprof:profile/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for profile_file, got {err:?}"
+    );
+}
+
+#[test]
+fn profile_file_empty_filename_is_invalid() {
+    let (mut live, _sent) = build_live(vec![]);
+    let err = live.profile_file("").unwrap_err();
+    assert!(
+        matches!(err, FprofClientError::InvalidFilename(_)),
+        "expected InvalidFilename, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// sample happy path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sample_valid_flow_returns_unit() {
+    let replies = vec![
+        atom_term("ok"), // trace_start
+        atom_term("ok"), // timer:sleep
+        atom_term("ok"), // trace_stop
+        atom_term("ok"), // profile
+    ];
+    let (mut live, _sent) = build_live(replies);
+    let result = live.sample(
+        "test.trace",
+        &FprofProcs::CallerSpawned,
+        Duration::from_millis(1),
+    );
+    assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
+}
+
+#[test]
+fn sample_zero_duration_is_invalid_window() {
+    let (mut live, sent) = build_live(vec![]);
+    let err = live
+        .sample("test.trace", &FprofProcs::CallerSpawned, Duration::ZERO)
+        .unwrap_err();
+    assert!(
+        matches!(err, FprofClientError::InvalidWindow(_)),
+        "expected InvalidWindow, got {err:?}"
+    );
+    assert!(
+        sent.borrow().is_empty(),
+        "no RPC must be sent for zero-duration sample"
+    );
+}
+
+#[test]
+fn sample_empty_filename_is_invalid() {
+    let (mut live, sent) = build_live(vec![]);
+    let err = live
+        .sample("", &FprofProcs::CallerSpawned, Duration::from_millis(1))
+        .unwrap_err();
+    assert!(
+        matches!(err, FprofClientError::InvalidFilename(_)),
+        "expected InvalidFilename, got {err:?}"
+    );
+    assert!(
+        sent.borrow().is_empty(),
+        "no RPC must be sent for empty filename"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BadRpc detection -- expect_ok path (trace_start / trace_stop / profile)
+// ---------------------------------------------------------------------------
+
+/// `{badrpc, nodedown}` fed to `trace_start` surfaces as `BadRpc`, not
+/// `UnexpectedReply`. The call label in the error must match the helper.
+#[test]
+fn expect_ok_badrpc_nodedown_surfaces_bad_rpc() {
+    let badrpc = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let (mut live, _sent) = build_live(vec![badrpc]);
+    let err = live
+        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .unwrap_err();
+    match err {
+        FprofClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "fprof:trace/1 start");
+            assert_eq!(*reason, atom_term("nodedown"));
+        }
+        other => panic!("expected BadRpc, got {other:?}"),
+    }
+}
+
+/// `{badrpc, {'EXIT', system_limit}}` fed to `trace_stop` surfaces as `BadRpc`
+/// with the EXIT tuple preserved in the reason field.
+#[test]
+fn expect_ok_badrpc_exit_system_limit_surfaces_bad_rpc() {
+    let exit_tuple = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let badrpc = Term::Tuple(vec![atom_term("badrpc"), exit_tuple.clone()]);
+    let (mut live, _sent) = build_live(vec![badrpc]);
+    let err = live.trace_stop().unwrap_err();
+    match err {
+        FprofClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "fprof:trace/1 stop");
+            assert_eq!(*reason, exit_tuple);
+        }
+        other => panic!("expected BadRpc, got {other:?}"),
+    }
+}
+
+/// A happy-path `ok` reply to `profile` continues to work correctly --
+/// the is_badrpc guard does not interfere with legitimate `ok` replies.
+#[test]
+fn expect_ok_ok_reply_still_succeeds_after_badrpc_guard() {
+    let (mut live, _sent) = build_live(vec![atom_term("ok")]);
+    let result = live.profile();
+    assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
+}
+
+// ---------------------------------------------------------------------------
+// BadRpc detection -- probe path
+// ---------------------------------------------------------------------------
+
+/// `{badrpc, nodedown}` from `erlang:node/0` surfaces as `BadRpc`, not
+/// `UnexpectedReply`.
+#[test]
+fn probe_badrpc_nodedown_surfaces_bad_rpc() {
+    let badrpc = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let (mut live, _sent) = build_live(vec![badrpc]);
+    let err = live.probe().unwrap_err();
+    match err {
+        FprofClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "erlang:node/0");
+            assert_eq!(*reason, atom_term("nodedown"));
+        }
+        other => panic!("expected BadRpc from probe, got {other:?}"),
+    }
+}
+
+/// `{badrpc, {'EXIT', system_limit}}` from `erlang:node/0` surfaces as
+/// `BadRpc` with the EXIT tuple in the reason field.
+#[test]
+fn probe_badrpc_exit_system_limit_surfaces_bad_rpc() {
+    let exit_tuple = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let badrpc = Term::Tuple(vec![atom_term("badrpc"), exit_tuple.clone()]);
+    let (mut live, _sent) = build_live(vec![badrpc]);
+    let err = live.probe().unwrap_err();
+    match err {
+        FprofClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "erlang:node/0");
+            assert_eq!(*reason, exit_tuple);
+        }
+        other => panic!("expected BadRpc from probe, got {other:?}"),
+    }
+}
+
+/// A happy-path atom reply to `probe` continues to work correctly.
+#[test]
+fn probe_atom_reply_succeeds_with_badrpc_guard_in_place() {
+    let (mut live, _sent) = build_live(vec![atom_term("mynode@host")]);
+    let result = live.probe();
+    assert!(result.is_ok(), "expected Ok(atom), got {result:?}");
+}
+
+// ---------------------------------------------------------------------------
+// BadRpc detection -- bootstrap_default_gleader path
+// ---------------------------------------------------------------------------
+
+fn build_blocking_client(replies: Vec<Term>) -> BlockingClient<MockAdapter, FprofClientError> {
+    let (adapter, _sent) = MockAdapter::new(replies);
+    BlockingClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+/// `{badrpc, nodedown}` from `erlang:whereis(user)` surfaces as `BadRpc`.
+#[test]
+fn bootstrap_gleader_badrpc_nodedown_surfaces_bad_rpc() {
+    let badrpc = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let mut client = build_blocking_client(vec![badrpc]);
+    let err = bootstrap_default_gleader(&mut client).unwrap_err();
+    match err {
+        FprofClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "erlang:whereis(user)");
+            assert_eq!(*reason, atom_term("nodedown"));
+        }
+        other => panic!("expected BadRpc from bootstrap_gleader, got {other:?}"),
+    }
+}
+
+/// `{badrpc, {'EXIT', system_limit}}` from `erlang:whereis(user)` surfaces as
+/// `BadRpc` with the EXIT tuple in the reason field.
+#[test]
+fn bootstrap_gleader_badrpc_exit_system_limit_surfaces_bad_rpc() {
+    let exit_tuple = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let badrpc = Term::Tuple(vec![atom_term("badrpc"), exit_tuple.clone()]);
+    let mut client = build_blocking_client(vec![badrpc]);
+    let err = bootstrap_default_gleader(&mut client).unwrap_err();
+    match err {
+        FprofClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "erlang:whereis(user)");
+            assert_eq!(*reason, exit_tuple);
+        }
+        other => panic!("expected BadRpc from bootstrap_gleader, got {other:?}"),
+    }
+}
+
+/// A happy-path `undefined` atom from `erlang:whereis(user)` continues to
+/// work (no group leader set; is_badrpc guard does not fire).
+#[test]
+fn bootstrap_gleader_undefined_succeeds_with_badrpc_guard_in_place() {
+    let mut client = build_blocking_client(vec![atom_term("undefined")]);
+    let result = bootstrap_default_gleader(&mut client);
+    assert!(result.is_ok(), "expected Ok(()), got {result:?}");
+}
+
+// ---------------------------------------------------------------------------
+// UnexpectedReply does not invalidate the connection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unexpected_reply_does_not_prevent_subsequent_call() {
+    // First trace_start: non-ok reply -> UnexpectedReply.
+    // Second trace_start: ok -> succeeds.
+    let replies = vec![atom_term("error"), atom_term("ok")];
+    let (mut live, _sent) = build_live(replies);
+
+    let first = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
+    assert!(
+        matches!(first, Err(FprofClientError::UnexpectedReply { .. })),
+        "first call should fail with UnexpectedReply, got {first:?}"
+    );
+
+    let second = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
+    assert!(
+        second.is_ok(),
+        "second call on same FprofClient should succeed; got {second:?}"
+    );
+}

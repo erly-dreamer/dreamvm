@@ -1,0 +1,826 @@
+//! Unit tests: one per `RelupError` variant.
+//!
+//! Each test constructs a malformed input and asserts the specific error fires.
+//! Also covers `HighLevelInstructionInRelup` for every one of the seven
+//! appup high-level instruction tags.
+
+use erly_etf::Term;
+use erly_relup::{
+    LowLevelInstruction,
+    error::{RelupError, ToplevelDetail, VersionSide},
+    from_term,
+};
+use erly_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Term {
+    Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap())
+}
+
+fn charlist(s: &str) -> Term {
+    let elements: Vec<Term> = s.bytes().map(Term::SmallInteger).collect();
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+fn proper_list(items: Vec<Term>) -> Term {
+    if items.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: items,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+fn tuple(elems: Vec<Term>) -> Term {
+    Term::Tuple(elems)
+}
+
+fn minimal_relup(instr: Term) -> Term {
+    tuple(vec![
+        charlist("1.0"),
+        proper_list(vec![tuple(vec![
+            charlist("0.9"),
+            atom("ok"),
+            proper_list(vec![instr]),
+        ])]),
+        Term::Nil,
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// MalformedToplevel
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_toplevel_not_a_tuple() {
+    let err = from_term(&atom("not_a_tuple")).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::MalformedToplevel {
+            detail: ToplevelDetail::NotATuple,
+        }
+    );
+}
+
+#[test]
+fn test_toplevel_bad_arity() {
+    let err = from_term(&tuple(vec![charlist("1.0"), Term::Nil])).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::MalformedToplevel {
+            detail: ToplevelDetail::BadArity { actual_arity: 2 },
+        }
+    );
+}
+
+#[test]
+fn test_toplevel_current_vsn_not_string() {
+    // Integer at position 0 instead of a charlist
+    let err = from_term(&tuple(vec![Term::SmallInteger(42), Term::Nil, Term::Nil])).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::MalformedToplevel {
+            detail: ToplevelDetail::CurrentVsnNotString,
+        }
+    );
+}
+
+#[test]
+fn test_toplevel_upgrades_not_list() {
+    let err = from_term(&tuple(vec![charlist("1.0"), atom("not_a_list"), Term::Nil])).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::MalformedToplevel {
+            detail: ToplevelDetail::UpgradesNotList,
+        }
+    );
+}
+
+#[test]
+fn test_toplevel_downgrades_not_list() {
+    let err = from_term(&tuple(vec![charlist("1.0"), Term::Nil, atom("not_a_list")])).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::MalformedToplevel {
+            detail: ToplevelDetail::DowngradesNotList,
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// MalformedVersion
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_malformed_version_binary_not_allowed() {
+    // Binary is valid in appup but NOT in relup.
+    let t = tuple(vec![
+        charlist("1.0"),
+        proper_list(vec![tuple(vec![
+            Term::Binary(b"0.9".to_vec()), // binary where charlist required
+            atom("ok"),
+            Term::Nil,
+        ])]),
+        Term::Nil,
+    ]);
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RelupError::MalformedVersion {
+                side: VersionSide::Up,
+                ..
+            }
+        ),
+        "expected MalformedVersion(Up), got {err:?}"
+    );
+}
+
+#[test]
+fn test_malformed_version_integer() {
+    let t = tuple(vec![
+        charlist("1.0"),
+        proper_list(vec![tuple(vec![
+            Term::SmallInteger(42), // integer where charlist required
+            atom("ok"),
+            Term::Nil,
+        ])]),
+        Term::Nil,
+    ]);
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RelupError::MalformedVersion {
+                side: VersionSide::Up,
+                ..
+            }
+        ),
+        "expected MalformedVersion(Up), got {err:?}"
+    );
+}
+
+#[test]
+fn test_malformed_version_down_side() {
+    let t = tuple(vec![
+        charlist("1.0"),
+        Term::Nil,
+        proper_list(vec![tuple(vec![
+            Term::Binary(b"0.9".to_vec()),
+            atom("ok"),
+            Term::Nil,
+        ])]),
+    ]);
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RelupError::MalformedVersion {
+                side: VersionSide::Down,
+                ..
+            }
+        ),
+        "expected MalformedVersion(Down), got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// MalformedScriptEntry
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_malformed_script_entry_not_tuple() {
+    // An atom instead of a tuple in the script list
+    let t = tuple(vec![
+        charlist("1.0"),
+        proper_list(vec![atom("not_a_tuple")]),
+        Term::Nil,
+    ]);
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RelupError::MalformedScriptEntry {
+                side: VersionSide::Up,
+                ..
+            }
+        ),
+        "expected MalformedScriptEntry(Up), got {err:?}"
+    );
+}
+
+#[test]
+fn test_malformed_script_entry_two_tuple() {
+    // 2-tuple like appup -- relup requires 3-tuple
+    let t = tuple(vec![
+        charlist("1.0"),
+        proper_list(vec![tuple(vec![
+            charlist("0.9"),
+            Term::Nil, // missing Descr -- this is a 2-tuple, not 3
+        ])]),
+        Term::Nil,
+    ]);
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RelupError::MalformedScriptEntry {
+                side: VersionSide::Up,
+                ..
+            }
+        ),
+        "expected MalformedScriptEntry(Up), got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// UnknownInstructionTag
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_unknown_instruction_tag_tuple() {
+    let t = minimal_relup(tuple(vec![atom("no_such_instruction"), atom("arg")]));
+    let err = from_term(&t).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::UnknownInstructionTag {
+            tag: "no_such_instruction".to_string(),
+        }
+    );
+}
+
+#[test]
+fn test_unknown_instruction_tag_bare_atom() {
+    let t = minimal_relup(atom("no_such_atom"));
+    let err = from_term(&t).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::UnknownInstructionTag {
+            tag: "no_such_atom".to_string(),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// UnsupportedInScript -- restart / reboot are action-level, not script-level
+// ---------------------------------------------------------------------------
+
+/// `{restart, ...}` is accepted by systools_rc:check_op/1 as a valid
+/// action-level tag but release_handler_1:eval/2 never handles it via script
+/// eval. The error must be `UnsupportedInScript`, not `UnknownInstructionTag`.
+#[test]
+fn restart_tag_in_script_returns_unsupported_in_script_error() {
+    let t = minimal_relup(tuple(vec![atom("restart"), atom("arg")]));
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(&err, RelupError::UnsupportedInScript { tag, .. } if tag == "restart"),
+        "expected UnsupportedInScript {{ tag: \"restart\", .. }}, got {err:?}"
+    );
+}
+
+/// `{reboot, ...}` follows the same asymmetry as `restart`.
+#[test]
+fn reboot_tag_in_script_returns_unsupported_in_script_error() {
+    let t = minimal_relup(tuple(vec![atom("reboot"), atom("arg")]));
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(&err, RelupError::UnsupportedInScript { tag, .. } if tag == "reboot"),
+        "expected UnsupportedInScript {{ tag: \"reboot\", .. }}, got {err:?}"
+    );
+}
+
+/// A completely fabricated tag must still return `UnknownInstructionTag`, not
+/// `UnsupportedInScript`, to preserve the semantic distinction.
+#[test]
+fn truly_unknown_tag_still_returns_unknown_instruction_tag() {
+    let t = minimal_relup(tuple(vec![atom("frobulate"), atom("arg")]));
+    let err = from_term(&t).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::UnknownInstructionTag {
+            tag: "frobulate".to_string(),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// UnsupportedInstructionShape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_unsupported_shape_load_object_code() {
+    // load_object_code expects a 2-tuple; give it a 3-tuple
+    let t = minimal_relup(tuple(vec![
+        atom("load_object_code"),
+        atom("extra_arg_1"),
+        atom("extra_arg_2"),
+    ]));
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(err, RelupError::UnsupportedInstructionShape { ref tag, .. } if tag == "load_object_code"),
+        "expected UnsupportedInstructionShape for load_object_code, got {err:?}"
+    );
+}
+
+#[test]
+fn test_unsupported_shape_purge() {
+    let t = minimal_relup(tuple(vec![atom("purge"), Term::Nil, atom("extra")]));
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(err, RelupError::UnsupportedInstructionShape { ref tag, .. } if tag == "purge"),
+        "expected UnsupportedInstructionShape for purge, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BadInstructionField
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_bad_instruction_field_purge_kind() {
+    let t = minimal_relup(tuple(vec![
+        atom("load"),
+        tuple(vec![atom("mod_a"), atom("bad_purge"), atom("brutal_purge")]),
+    ]));
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RelupError::BadInstructionField {
+                tag: "load",
+                field: "pre_purge",
+                ..
+            }
+        ),
+        "expected BadInstructionField for load.pre_purge, got {err:?}"
+    );
+}
+
+#[test]
+fn test_bad_instruction_field_suspend_timeout_negative_smallint() {
+    // OTP's gen.erl:222 guard accepts zero (`Timeout >= 0`); only negative
+    // integers are rejected. SmallInteger is i8, so the boundary case is -1.
+    let t = minimal_relup(tuple(vec![
+        atom("suspend"),
+        proper_list(vec![tuple(vec![atom("mod_a"), Term::Integer(-1)])]),
+    ]));
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RelupError::BadInstructionField {
+                tag: "suspend",
+                field: "timeout",
+                ..
+            }
+        ),
+        "expected BadInstructionField for negative suspend.timeout, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BadInstructionField -- additional suspend timeout shapes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_bad_instruction_field_suspend_timeout_negative_bigint() {
+    use erly_etf::{BigInt, Sign};
+
+    // Negative BigInt timeout: sign == Negative, one digit.
+    let neg_big = Term::BigInt(BigInt {
+        sign: Sign::Negative,
+        digits: vec![1],
+    });
+    let t = minimal_relup(tuple(vec![
+        atom("suspend"),
+        proper_list(vec![tuple(vec![atom("mod_a"), neg_big])]),
+    ]));
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RelupError::BadInstructionField {
+                tag: "suspend",
+                field: "timeout",
+                ..
+            }
+        ),
+        "expected BadInstructionField for negative bigint timeout, got {err:?}"
+    );
+    let detail = match &err {
+        RelupError::BadInstructionField { detail, .. } => detail.clone(),
+        _ => unreachable!(),
+    };
+    assert!(
+        detail.contains("negative"),
+        "detail should mention negative, got: {detail}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// UnsupportedInstructionShape -- code_change wrong arity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_unsupported_shape_code_change_four_tuple() {
+    // code_change accepts 2 or 3 elements; a 4-element tuple is rejected.
+    let t = minimal_relup(tuple(vec![
+        atom("code_change"),
+        Term::Nil,       // targets (arg 1)
+        atom("extra_1"), // extra arg 2 -- makes it 4-element total
+        atom("extra_2"), // extra arg 3 -- 5-element
+    ]));
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(err, RelupError::UnsupportedInstructionShape { ref tag, .. } if tag == "code_change"),
+        "expected UnsupportedInstructionShape for code_change 5-tuple, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BadInstructionField -- code_change unknown mode atom
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_bad_instruction_field_code_change_unknown_mode() {
+    // OTP's release_handler_1.erl:419-423 catch-all maps non-`up` atoms to
+    // `{down, undefined}` at runtime; erly rejects them at parse time and the
+    // error detail notes the OTP runtime behaviour so consumers can correlate.
+    let t = minimal_relup(tuple(vec![
+        atom("code_change"),
+        atom("sideways"),
+        Term::Nil,
+    ]));
+    let err = from_term(&t).unwrap_err();
+    let detail = match &err {
+        RelupError::BadInstructionField {
+            tag: "code_change",
+            field: "mode",
+            detail,
+        } => detail.clone(),
+        other => panic!("expected BadInstructionField for code_change.mode, got {other:?}"),
+    };
+    assert!(
+        detail.contains("rejects them at parse time"),
+        "expected detail to mention OTP runtime behaviour; got: {detail}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// HighLevelInstructionInRelup -- all seven appup high-level tags
+// ---------------------------------------------------------------------------
+
+const HIGH_LEVEL_TAGS: &[&str] = &[
+    "update",
+    "load_module",
+    "add_module",
+    "delete_module",
+    "add_application",
+    "remove_application",
+    "restart_application",
+];
+
+#[test]
+fn test_high_level_instruction_update() {
+    let t = minimal_relup(tuple(vec![atom("update"), atom("my_mod")]));
+    let err = from_term(&t).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::HighLevelInstructionInRelup {
+            tag: "update".to_string(),
+        }
+    );
+}
+
+#[test]
+fn test_high_level_instruction_load_module() {
+    let t = minimal_relup(tuple(vec![atom("load_module"), atom("my_mod")]));
+    let err = from_term(&t).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::HighLevelInstructionInRelup {
+            tag: "load_module".to_string(),
+        }
+    );
+}
+
+#[test]
+fn test_high_level_instruction_add_module() {
+    let t = minimal_relup(tuple(vec![atom("add_module"), atom("my_mod")]));
+    let err = from_term(&t).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::HighLevelInstructionInRelup {
+            tag: "add_module".to_string(),
+        }
+    );
+}
+
+#[test]
+fn test_high_level_instruction_delete_module() {
+    let t = minimal_relup(tuple(vec![atom("delete_module"), atom("my_mod")]));
+    let err = from_term(&t).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::HighLevelInstructionInRelup {
+            tag: "delete_module".to_string(),
+        }
+    );
+}
+
+#[test]
+fn test_high_level_instruction_add_application() {
+    let t = minimal_relup(tuple(vec![atom("add_application"), atom("myapp")]));
+    let err = from_term(&t).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::HighLevelInstructionInRelup {
+            tag: "add_application".to_string(),
+        }
+    );
+}
+
+#[test]
+fn test_high_level_instruction_remove_application() {
+    let t = minimal_relup(tuple(vec![atom("remove_application"), atom("myapp")]));
+    let err = from_term(&t).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::HighLevelInstructionInRelup {
+            tag: "remove_application".to_string(),
+        }
+    );
+}
+
+#[test]
+fn test_high_level_instruction_restart_application() {
+    let t = minimal_relup(tuple(vec![atom("restart_application"), atom("myapp")]));
+    let err = from_term(&t).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::HighLevelInstructionInRelup {
+            tag: "restart_application".to_string(),
+        }
+    );
+}
+
+/// Verify all seven tags are covered (meta-test to catch the static slice drifting).
+#[test]
+fn test_all_seven_high_level_tags_covered() {
+    assert_eq!(HIGH_LEVEL_TAGS.len(), 7);
+    for &tag in HIGH_LEVEL_TAGS {
+        let t = minimal_relup(tuple(vec![atom(tag), atom("arg")]));
+        let err = from_term(&t).unwrap_err();
+        assert!(
+            matches!(&err, RelupError::HighLevelInstructionInRelup { tag: t } if t == tag),
+            "tag {tag:?} did not fire HighLevelInstructionInRelup, got {err:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EtfShapeMismatch
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_etf_shape_mismatch_non_atom_tag() {
+    // A tuple whose first element is an integer, not an atom
+    let t = minimal_relup(tuple(vec![Term::SmallInteger(42), atom("arg")]));
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(err, RelupError::EtfShapeMismatch { .. }),
+        "expected EtfShapeMismatch, got {err:?}"
+    );
+}
+
+#[test]
+fn test_etf_shape_mismatch_empty_tuple() {
+    let t = minimal_relup(Term::Tuple(vec![]));
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(err, RelupError::EtfShapeMismatch { .. }),
+        "expected EtfShapeMismatch for empty tuple, got {err:?}"
+    );
+}
+
+#[test]
+fn test_etf_shape_mismatch_integer_instruction() {
+    let t = minimal_relup(Term::SmallInteger(99));
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(err, RelupError::EtfShapeMismatch { .. }),
+        "expected EtfShapeMismatch for integer instruction, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Printer sanity -- not an error test but covers the print path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_print_low_level_instruction_sanity() {
+    use erly_relup::print_low_level_instruction;
+    let instr = LowLevelInstruction::RestartNewEmulator;
+    let s = print_low_level_instruction(&instr).expect("RestartNewEmulator is always printable");
+    assert_eq!(s, "restart_new_emulator");
+}
+
+// ---------------------------------------------------------------------------
+// PrintError -- exotic Term variants in Descr / Extra surface a typed error
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_print_relup_exotic_descr_surfaces_print_error() {
+    use erly_etf::Term;
+    use erly_relup::{PrintError, Relup, Version, VersionedScript, print_relup};
+    use erly_symbols::Pid;
+
+    // Construct a Pid term -- this has no source-level Erlang literal form.
+    let node_atom = Atom::from_utf8(b"nonode@nohost").unwrap();
+    let pid_term = Term::Pid(Pid::new(node_atom, 1, 0, 0));
+
+    let relup = Relup {
+        current_vsn: Version("1.0".to_string()),
+        upgrades: vec![VersionedScript {
+            from_or_to: Version("0.9".to_string()),
+            descr: pid_term,
+            instructions: vec![],
+        }],
+        downgrades: vec![],
+    };
+
+    let result = print_relup(&relup);
+    assert!(
+        result.is_err(),
+        "expected PrintError for Pid descr, got Ok: {:?}",
+        result.ok()
+    );
+    let err: PrintError = result.unwrap_err();
+    assert_eq!(err.type_name, "pid");
+}
+
+#[test]
+fn test_print_code_change_exotic_extra_surfaces_print_error() {
+    use erly_etf::Term;
+    use erly_relup::{
+        CodeChangeMode, LowLevelInstruction, PrintError, print_low_level_instruction,
+    };
+    use erly_symbols::Atom;
+
+    let mod_a = Atom::from_utf8(b"mod_a").unwrap();
+
+    // Map has no source-level Erlang literal form.
+    let map_extra = Term::Map(vec![]);
+
+    let instr = LowLevelInstruction::CodeChange {
+        mode: CodeChangeMode::Up,
+        targets: vec![(mod_a, map_extra)],
+    };
+
+    let result = print_low_level_instruction(&instr);
+    assert!(
+        result.is_err(),
+        "expected PrintError for Map extra, got Ok: {:?}",
+        result.ok()
+    );
+    let err: PrintError = result.unwrap_err();
+    assert_eq!(err.type_name, "map");
+}
+
+// ---------------------------------------------------------------------------
+// PrintError -- print correctness: Float decimal point, BigInt overflow,
+// improper list with empty elements, AtomCacheRef no panic
+// ---------------------------------------------------------------------------
+
+/// Float whole numbers must carry a decimal point in Erlang source (`1.0`,
+/// not `1`). Rust's f64::Display strips it; we use {:?} format instead.
+#[test]
+fn test_print_float_whole_number_has_decimal_point() {
+    use erly_etf::{EtfFloat, Term};
+    use erly_relup::{CodeChangeMode, LowLevelInstruction, print_low_level_instruction};
+    use erly_symbols::Atom;
+
+    let mod_a = Atom::from_utf8(b"mod_a").unwrap();
+
+    for &v in &[1.0_f64, 0.0_f64, -1.0_f64, 100.0_f64] {
+        let float_extra = Term::Float(EtfFloat::try_from(v).expect("finite float"));
+        let instr = LowLevelInstruction::CodeChange {
+            mode: CodeChangeMode::Up,
+            targets: vec![(mod_a.clone(), float_extra)],
+        };
+        let printed = print_low_level_instruction(&instr)
+            .unwrap_or_else(|e| panic!("print failed for {v}: {e}"));
+        assert!(
+            printed.contains('.'),
+            "float {v} printed as {printed:?} -- missing decimal point"
+        );
+    }
+}
+
+/// BigInt with more than 16 base-256 digits cannot be reconstructed in a
+/// u128 without overflow; push_term must return PrintError rather than
+/// silently emit a truncated value.
+#[test]
+fn test_print_bigint_overflow_surfaces_print_error() {
+    use erly_etf::{BigInt, Sign, Term};
+    use erly_relup::{CodeChangeMode, LowLevelInstruction, print_low_level_instruction};
+    use erly_symbols::Atom;
+
+    let mod_a = Atom::from_utf8(b"mod_a").unwrap();
+
+    // 17 digits -- exceeds the 16-digit u128 capacity.
+    let big_extra = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0xFF; 17],
+    });
+    let instr = LowLevelInstruction::CodeChange {
+        mode: CodeChangeMode::Up,
+        targets: vec![(mod_a, big_extra)],
+    };
+    let result = print_low_level_instruction(&instr);
+    assert!(
+        result.is_err(),
+        "expected PrintError for >16-digit BigInt, got Ok: {:?}",
+        result.ok()
+    );
+    let err = result.unwrap_err();
+    assert_eq!(err.type_name, "bigint_overflow");
+}
+
+/// An ETF LIST_EXT with zero elements and a non-nil tail would produce
+/// the invalid Erlang syntax `[ | foo]`. The printer must emit just the
+/// tail instead (empty list prepended to X is X).
+#[test]
+fn test_print_improper_list_empty_elements_emits_tail_directly() {
+    use erly_etf::Term;
+    use erly_relup::{CodeChangeMode, LowLevelInstruction, print_low_level_instruction};
+    use erly_symbols::Atom;
+
+    let mod_a = Atom::from_utf8(b"mod_a").unwrap();
+    let tail_atom = Atom::from_utf8(b"foo").unwrap();
+
+    // LIST_EXT with zero elements, non-nil tail.
+    let improper = Term::List {
+        elements: vec![],
+        tail: Box::new(Term::Atom(tail_atom)),
+    };
+    let instr = LowLevelInstruction::CodeChange {
+        mode: CodeChangeMode::Up,
+        targets: vec![(mod_a, improper)],
+    };
+    let printed = print_low_level_instruction(&instr).expect("printable");
+    assert!(
+        !printed.contains("[ |"),
+        "improper empty-elements list produced invalid syntax: {printed:?}"
+    );
+    assert!(
+        printed.contains("foo"),
+        "tail atom 'foo' should appear directly in output: {printed:?}"
+    );
+}
+
+/// term_type_name must not panic for Term::AtomCacheRef. Manual construction
+/// of a Relup with AtomCacheRef in a descr field would reach the push_term
+/// fallback, which calls term_type_name; it must return a type string, not
+/// unreachable!().
+#[test]
+fn test_term_type_name_atom_cache_ref_no_panic() {
+    use erly_etf::Term;
+    use erly_relup::{Relup, Version, VersionedScript, print_relup};
+
+    // AtomCacheRef with tag 0. Cannot appear from file:consult but a
+    // tool builder could construct one programmatically.
+    let atom_cache_ref = Term::AtomCacheRef(0);
+
+    let relup = Relup {
+        current_vsn: Version("1.0".to_string()),
+        upgrades: vec![VersionedScript {
+            from_or_to: Version("0.9".to_string()),
+            descr: atom_cache_ref,
+            instructions: vec![],
+        }],
+        downgrades: vec![],
+    };
+
+    // Must return Err(PrintError), not panic.
+    let result = print_relup(&relup);
+    assert!(
+        result.is_err(),
+        "expected PrintError for AtomCacheRef descr, got Ok: {:?}",
+        result.ok()
+    );
+    let err = result.unwrap_err();
+    assert_eq!(err.type_name, "atom_cache_ref");
+}

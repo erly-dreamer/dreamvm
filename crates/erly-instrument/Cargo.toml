@@ -1,0 +1,21 @@
+[package]
+name = "erly-instrument"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Read-only decoder for instrument:allocations and instrument:carriers outputs."
+
+# Layer 3 (see crates/xtask/src/main.rs::layer_map). `parse_*_bytes`
+# is sans-io; `parse_*_term` is pure. No tokio, no async-std, no
+# salsa. Public surface declared in docs/crates/erly-instrument.md.
+
+[dependencies]
+erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"
+toml = { workspace = true }
+serde = { version = "1", features = ["derive"] }

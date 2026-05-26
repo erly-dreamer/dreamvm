@@ -1,0 +1,314 @@
+//! Mock-adapter lifecycle tests for `erly-cluster-blocking`.
+//!
+//! Covers:
+//! - `with_adapter` / `peer` / `close` lifecycle invariants.
+//! - `probe` round-trip via `MockAdapter` (atom reply).
+//! - `From` error-mapping: `Adapter` variant (send failure), `NodeDown`
+//!   variant (channel close after send), `RpcTimeout` path is exercised
+//!   implicitly via the timeout-to-RpcTimeout mapping tested in
+//!   `error_mapping` module.
+//! - Drop does not send any extra envelope.
+//! - After a decode error, the connection remains usable.
+//! - `set_timeout` is accessible (compile-time check; timing is not
+//!   asserted in unit tests).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use erly_erldist::DistMessage;
+use erly_etf::Term;
+use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+
+use erly_cluster_blocking::{ClusterClient, ClusterClientError};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn build_live_with_replies(
+    replies: Vec<Term>,
+) -> (ClusterClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+    let (adapter, sent) = MockAdapter::new(replies);
+    let live = ClusterClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    (live, sent)
+}
+
+fn build_failing_live() -> (ClusterClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+    let (adapter, sent) = MockAdapter::failing();
+    let live = ClusterClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    (live, sent)
+}
+
+/// A valid probe reply: a bare atom (`erlang:node/0` returns the node name).
+fn probe_reply() -> Term {
+    atom_term("peer@host")
+}
+
+/// A valid process_list reply: a proper list of one Pid.
+fn process_list_reply() -> Term {
+    use erly_symbols::{Atom, Pid};
+    let node = Atom::from_utf8(b"peer@host").expect("atom");
+    let pid = Pid::new(node, 42, 0, 1);
+    Term::List {
+        elements: vec![Term::Pid(pid)],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Extract the RPC call target `(module, function)` from a `RegSend` envelope.
+fn extract_call_target(msg: &DistMessage) -> (String, String) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex", "RegSend should target rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    assert_eq!(envelope.len(), 3);
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    assert!(request.len() >= 3);
+    let Term::Atom(m) = &request[1] else {
+        panic!("M is atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F is atom");
+    };
+    (m.as_str().to_string(), f.as_str().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// `peer()` returns the peer info that was passed at construction.
+#[test]
+fn peer_returns_constructed_peer_info() {
+    let (live, _) = build_live_with_replies(vec![]);
+    let peer = live.peer();
+    assert_eq!(peer.name.as_str(), "target@127.0.0.1");
+}
+
+/// Drop does not send any cleanup RPC.
+#[test]
+fn drop_does_not_send_any_envelope() {
+    let (live, sent) = build_live_with_replies(vec![]);
+    drop(live);
+    let messages = sent.borrow();
+    assert_eq!(messages.len(), 0, "Drop must not send any envelope");
+}
+
+/// `close()` does not send any cleanup RPC.
+#[test]
+fn close_does_not_send_any_envelope() {
+    let (live, sent) = build_live_with_replies(vec![]);
+    live.close();
+    let messages = sent.borrow();
+    assert_eq!(messages.len(), 0, "close() must not send any envelope");
+}
+
+/// `set_timeout` is callable (compile-time shape check).
+#[test]
+fn set_timeout_is_callable() {
+    let (mut live, _) = build_live_with_replies(vec![]);
+    live.set_timeout(Duration::from_secs(10));
+}
+
+/// `probe` round-trip: sends `erlang:node/0` and returns the atom.
+#[test]
+fn probe_round_trip_sends_node_call() {
+    let (mut live, sent) = build_live_with_replies(vec![probe_reply()]);
+    let result = live.probe();
+    assert!(result.is_ok(), "probe should succeed, got {result:?}");
+    assert_eq!(result.unwrap().as_str(), "peer@host");
+
+    let messages = sent.borrow();
+    assert_eq!(messages.len(), 1, "probe sends exactly one envelope");
+    let (m, f) = extract_call_target(&messages[0]);
+    assert_eq!(m, "erlang");
+    assert_eq!(f, "node");
+}
+
+/// Two sequential calls (probe + process_list) send two envelopes in order.
+#[test]
+fn sequential_calls_send_envelopes_in_order() {
+    let replies = vec![probe_reply(), process_list_reply()];
+    let (mut live, sent) = build_live_with_replies(replies);
+
+    live.probe().expect("probe");
+    live.process_list().expect("process_list");
+
+    let messages = sent.borrow();
+    assert_eq!(
+        messages.len(),
+        2,
+        "expected 2 envelopes, got {}",
+        messages.len()
+    );
+
+    let (m0, f0) = extract_call_target(&messages[0]);
+    assert_eq!(m0, "erlang");
+    assert_eq!(f0, "node");
+
+    let (m1, f1) = extract_call_target(&messages[1]);
+    assert_eq!(m1, "erlang");
+    assert_eq!(f1, "processes");
+}
+
+/// `MockAdapter::failing()` surfaces as `ClusterClientError::Adapter`.
+///
+/// `SessionError::Adapter(e)` is promoted to the top-level `Adapter(Box<dyn
+/// Error>)` variant by `map_session_error`, so the adapter error is erased
+/// into a `Box` -- not nested inside `Cluster(SessionError::Adapter(...))`.
+/// This lets the generic `ClusterClient<A>` work with any adapter error type.
+#[test]
+fn send_failure_surfaces_as_adapter_variant() {
+    let (mut live, _) = build_failing_live();
+    let err = live.probe().unwrap_err();
+    assert!(
+        matches!(err, ClusterClientError::Adapter(_)),
+        "expected top-level Adapter(_), got {err:?}"
+    );
+}
+
+/// `process_list` send failure also surfaces as `Adapter(_)`.
+#[test]
+fn process_list_send_failure_surfaces_as_adapter_variant() {
+    let (mut live, _) = build_failing_live();
+    let err = live.process_list().unwrap_err();
+    assert!(
+        matches!(err, ClusterClientError::Adapter(_)),
+        "expected top-level Adapter(_), got {err:?}"
+    );
+}
+
+/// `MockAdapter::dropping_after_send` surfaces as `ClusterClientError::NodeDown`.
+///
+/// `dropping_after_send` emits `DistEvent::Closed` on the first `poll`,
+/// causing `Rpc::on_event` to mark all pending ids unknown. The `Session`
+/// drive loop sees `Status::Unknown` -> `SessionError::NodeDown`, which
+/// `map_session_error` promotes to `ClusterClientError::NodeDown { call }`.
+#[test]
+fn channel_close_after_send_surfaces_as_nodedown() {
+    let (adapter, _sent) = MockAdapter::dropping_after_send();
+    let mut live = ClusterClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let result = live.probe();
+    assert!(
+        matches!(
+            result,
+            Err(ClusterClientError::NodeDown { call: "probe", .. })
+        ),
+        "expected NodeDown {{ call: \"probe\" }}, got {result:?}"
+    );
+}
+
+/// A decode error leaves the connection usable for subsequent calls.
+#[test]
+fn decode_error_connection_remains_usable() {
+    // `probe` expects an atom; give it a tuple -> triggers BadReply.
+    let bad = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    // Second reply: valid probe atom.
+    let good = probe_reply();
+    let (mut live, sent) = build_live_with_replies(vec![bad, good]);
+
+    let first = live.probe();
+    assert!(
+        first.is_err(),
+        "first probe with bad reply should fail, got {first:?}"
+    );
+
+    let second = live.probe();
+    assert!(
+        second.is_ok(),
+        "second probe should succeed, got {second:?}"
+    );
+
+    let messages = sent.borrow();
+    assert_eq!(
+        messages.len(),
+        2,
+        "two envelopes must have been sent, got {}",
+        messages.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Error-mapping invariants
+// ---------------------------------------------------------------------------
+
+/// `SessionError::Timeout` maps to `ClusterClientError::RpcTimeout { call }`.
+#[test]
+fn session_timeout_maps_to_rpc_timeout() {
+    use erly_cluster::SessionError;
+    use erly_cluster_blocking::error::map_session_error;
+
+    let err: SessionError<erly_erldist_blocking::DistBlockingError> = SessionError::Timeout;
+    let live_err = map_session_error(err, "process_list");
+    assert!(
+        matches!(
+            live_err,
+            ClusterClientError::RpcTimeout {
+                call: "process_list"
+            }
+        ),
+        "expected RpcTimeout, got {live_err:?}"
+    );
+}
+
+/// `SessionError::NodeDown` maps to `ClusterClientError::NodeDown { call }`.
+#[test]
+fn session_node_down_maps_to_node_down() {
+    use erly_cluster::SessionError;
+    use erly_cluster_blocking::error::map_session_error;
+
+    let err: SessionError<erly_erldist_blocking::DistBlockingError> =
+        SessionError::NodeDown { reason: None };
+    let live_err = map_session_error(err, "probe");
+    assert!(
+        matches!(live_err, ClusterClientError::NodeDown { call: "probe", .. }),
+        "expected NodeDown, got {live_err:?}"
+    );
+}
+
+/// `SessionError::Cluster(_)` maps to `ClusterClientError::Cluster(Cluster(_))`.
+#[test]
+fn session_cluster_error_maps_to_cluster_cluster() {
+    use erly_cluster::{ClusterError, SessionError};
+    use erly_cluster_blocking::error::map_session_error;
+
+    let inner: SessionError<erly_erldist_blocking::DistBlockingError> =
+        SessionError::Cluster(ClusterError::InvalidArgument { reason: "test" });
+    let live_err = map_session_error(inner, "process_list");
+    assert!(
+        matches!(
+            live_err,
+            ClusterClientError::Cluster(SessionError::Cluster(
+                erly_cluster_blocking::ClusterError::InvalidArgument { .. }
+            ))
+        ),
+        "expected Cluster(Cluster(InvalidArgument)), got {live_err:?}"
+    );
+}
+
+/// `SessionError::BadRpc(_)` maps to `ClusterClientError::Cluster(BadRpc(_))`.
+#[test]
+fn session_bad_rpc_maps_to_cluster_bad_rpc() {
+    use erly_cluster::SessionError;
+    use erly_cluster_blocking::error::map_session_error;
+
+    let inner: SessionError<erly_erldist_blocking::DistBlockingError> =
+        SessionError::BadRpc(atom_term("undef"));
+    let live_err = map_session_error(inner, "process_list");
+    assert!(
+        matches!(
+            live_err,
+            ClusterClientError::Cluster(SessionError::BadRpc(_))
+        ),
+        "expected Cluster(BadRpc), got {live_err:?}"
+    );
+}

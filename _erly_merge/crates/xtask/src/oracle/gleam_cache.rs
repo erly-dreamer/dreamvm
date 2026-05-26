@@ -1,4 +1,4 @@
-//! Gleam cache fixtures (rizer-gleam-cache real-fixture corpus)
+//! Gleam cache fixtures (erly-gleam-cache real-fixture corpus)
 //!
 //! Builds all five fixture .cache files from committed .gleam sources in
 //! tests/fixtures/. Each source file is copied into a fresh gleam project in
@@ -12,10 +12,10 @@ use std::process::Command;
 
 use super::shared::{run_command, xtask_dir};
 
-/// Generate the rizer-gleam-cache real-fixture corpus.
+/// Generate the erly-gleam-cache real-fixture corpus.
 ///
 /// Builds all five fixtures from the committed .gleam source files in
-/// `crates/rizer-gleam-cache/tests/fixtures/`. Each source is compiled via a
+/// `crates/erly-gleam-cache/tests/fixtures/`. Each source is compiled via a
 /// fresh `gleam new` project in a temp directory; the resulting `.cache` file
 /// is copied back. Requires `gleam` at the 1.15.x version pinned in
 /// `mise.toml`.
@@ -29,7 +29,7 @@ pub fn gen_gleam_cache_fixtures() -> Result<(), String> {
         })?
         .to_path_buf();
 
-    let fixtures_dest = workspace_root.join("crates/rizer-gleam-cache/tests/fixtures");
+    let fixtures_dest = workspace_root.join("crates/erly-gleam-cache/tests/fixtures");
 
     fs::create_dir_all(&fixtures_dest)
         .map_err(|e| format!("creating {}: {e}", fixtures_dest.display()))?;
@@ -52,12 +52,12 @@ pub fn gen_gleam_cache_fixtures() -> Result<(), String> {
     for (gleam_src, project_name, cache_name) in &[
         (
             "gleam_stdlib_option.gleam",
-            "rizer_fixture_option",
+            "erly_fixture_option",
             "gleam_stdlib_option.cache",
         ),
         (
             "gleam_stdlib_result.gleam",
-            "rizer_fixture_result",
+            "erly_fixture_result",
             "gleam_stdlib_result.cache",
         ),
         ("gleam_external.gleam", "extfixture", "gleam_external.cache"),

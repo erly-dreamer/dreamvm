@@ -1,6 +1,6 @@
 #!/usr/bin/env escript
 %%! -noshell
-%% rpc_probe.erl -- Erlang side of the rizer-rpc differential oracle.
+%% rpc_probe.erl -- Erlang side of the erly-rpc differential oracle.
 %%
 %% Architecture: this probe is the TCP ACCEPTOR.  For each scenario it:
 %%   1. Starts a fresh epmd on port 14369 (shared across all scenarios).
@@ -34,7 +34,7 @@
 -define(EPMD_PORT, 14369).
 
 %% Fixed acceptor challenge so the oracle TOML is reproducible and the
-%% rizer oracle test can replay captured bytes through
+%% erly oracle test can replay captured bytes through
 %% Handshake::with_accept_challenge with this exact value.
 -define(ACCEPTOR_CHALLENGE, 16#11223344).
 
@@ -150,10 +150,10 @@ parse_params(Tokens) ->
 %%
 %% IMPORTANT: OTP >= 23 rpc:call/4,5 delegates internally to erpc:call, which
 %% uses SPAWN_REQUEST/SPAWN_REPLY opcodes (not gen_server:call to rex). To
-%% capture the legacy rex gen_call wire shape that rizer-rpc encodes, the probe
+%% capture the legacy rex gen_call wire shape that erly-rpc encodes, the probe
 %% drives gen_server:call({rex, FakeNode}, {call, M, F, A, group_leader()}, T)
 %% directly -- this is identical to what do_srv_call/3 in rpc.erl does and to
-%% what rizer-rpc's Rpc::call encodes on the wire.
+%% what erly-rpc's Rpc::call encodes on the wire.
 %%
 %% The call times out with 100ms because the fake node (us) never replies.
 %% `catch` swallows the timeout error so init:stop() fires cleanly.
@@ -280,7 +280,7 @@ run_scenario("erpc_call", Host, Cookie, Module, Function, Args) ->
 %% option key; any such 2-tuple sets result=-1 (the badopt rail at line
 %% 12418), `dist.c:2931-2935` maps it to am_badopt, and the peer sends
 %% SpawnReply{error, badopt}. This scenario lets the differential test
-%% confirm OTP's wire shape directly, and that rizer-rpc matches it.
+%% confirm OTP's wire shape directly, and that erly-rpc matches it.
 run_scenario("erpc_call_with_group_leader", Host, Cookie, Module, Function, Args) ->
     FakeNode = "fake_node@" ++ Host,
     %% Spawn a side process to serve as the alternate group_leader.
@@ -402,7 +402,7 @@ do_handshake(Sock, Cookie) ->
     StatusBytes = encode_hs_frame(<<$s, "ok">>),
     ok = gen_tcp:send(Sock, StatusBytes),
 
-    %% send_challenge. Use a fixed challenge so the rizer oracle test can
+    %% send_challenge. Use a fixed challenge so the erly oracle test can
     %% replay the captured bytes deterministically.
     OurChallenge = ?ACCEPTOR_CHALLENGE,
     FakeNodeFull = "fake_node@" ++ get_short_hostname(),
@@ -661,7 +661,7 @@ gen_digest(Challenge, Cookie) when is_binary(Cookie) ->
 
 spawn_otp_initiator(FakeNode, Cookie, Eval) ->
     Seq = integer_to_list(erlang:unique_integer([positive])),
-    SName = "rizer_rpc_probe_client_" ++ Seq,
+    SName = "erly_rpc_probe_client_" ++ Seq,
     FullEval = "net_kernel:connect_node('" ++ FakeNode ++ "')," ++ Eval,
     Cmd = "ERL_EPMD_PORT=" ++ integer_to_list(?EPMD_PORT) ++
           " erl -noshell -sname " ++ SName ++

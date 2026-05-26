@@ -1,0 +1,27 @@
+[package]
+name = "erly-erldist-blocking"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Synchronous TCP adapter for the erly-erldist distribution state machine (std-only, no async)."
+
+# Layer 5: adapter over erly-erldist (layer 4), erly-epmd-blocking (layer 5
+# same-layer DAG per ADR 0009), and erly-symbols (layer 1).
+# Sans-io rule: std::net only; no tokio, mio, async-std, socket2.
+# See docs/crates/erly-erldist-blocking.md for scope, lifecycle, and open questions.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-erldist = { path = "../erly-erldist" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+erly-etf = { path = "../erly-etf" }
+md-5 = "0.10"
+if-addrs = { workspace = true }
+# nix provides POSIX eventfd / socketpair / select for the PipeWaker
+# (ADR 0030). eventfd is the Linux fast path; socketpair + MSG_NOSIGNAL
+# is the POSIX fallback. select watches two fds per connection.
+nix = { workspace = true }
+
+[dev-dependencies]
+erly-rpc = { path = "../erly-rpc" }

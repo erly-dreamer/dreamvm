@@ -6,8 +6,8 @@ Date: 2026-05-24
 ## Context
 
 ADR 0017 established the phase-9.5 sans-io / live split: BIF-
-wrapper crates ship as `rizer-X` (codec) + `rizer-X-live` (live
-client). The split was motivated by the `rizer-cluster`
+wrapper crates ship as `erly-X` (codec) + `erly-X-live` (live
+client). The split was motivated by the `erly-cluster`
 consolidation, where a sans-io consumer needed the codec
 without inheriting the live client's blocking-I/O dep stack.
 
@@ -18,8 +18,8 @@ sync and async clients without duplicating the wire shape.
 
 Three options were evaluated:
 
-1. **Duplicate per runtime.** `rizer-X-live` (sync) and
-   `rizer-X-live-tokio` (async), each a complete client with
+1. **Duplicate per runtime.** `erly-X-live` (sync) and
+   `erly-X-live-tokio` (async), each a complete client with
    its own codec. ~2x crate count, full code duplication of
    encoders / decoders / typed shapes.
 2. **Driver-generic single client.** `LiveClient<D: Driver, E>`
@@ -31,13 +31,13 @@ Three options were evaluated:
    internally) or requires a two-method Driver trait that is
    awkward to use.
 3. **Codec + thin clients.** Three crates per capability:
-   `rizer-X` (sans-io codec), `rizer-X-blocking` (sync client),
-   `rizer-X-tokio` (async client). Codec is shared; clients are
+   `erly-X` (sans-io codec), `erly-X-blocking` (sync client),
+   `erly-X-tokio` (async client). Codec is shared; clients are
    thin wrappers over their respective drivers.
 
 Option 3 matches the existing ADR 0017 discipline (already
-applied to `rizer-supervisor`, `rizer-pg`, `rizer-global`,
-`rizer-net-kernel`), broadened from "phase-9.5 BIF wrappers" to
+applied to `erly-supervisor`, `erly-pg`, `erly-global`,
+`erly-net-kernel`), broadened from "phase-9.5 BIF wrappers" to
 all capability crates across the workspace.
 
 Option 3 also serves the BYO-scheduler consumer (pattern F)
@@ -58,17 +58,17 @@ For every capability that talks to a remote OTP module over the
 distribution protocol, ship three crates:
 
 ```
-rizer-<capability>            sans-io codec
+erly-<capability>            sans-io codec
                               encoders + decoders + typed shapes + codec error
-                              pure functions over `rizer_etf::Term`
+                              pure functions over `erly_etf::Term`
                               no `Adapter`, no I/O, no runtime
 
-rizer-<capability>-blocking   blocking client
-                              wraps `rizer-rpc-blocking`
+erly-<capability>-blocking   blocking client
+                              wraps `erly-rpc-blocking`
                               imports codec for wire shape
 
-rizer-<capability>-tokio      async client
-                              wraps `rizer-rpc-tokio`
+erly-<capability>-tokio      async client
+                              wraps `erly-rpc-tokio`
                               imports codec for wire shape
 ```
 
@@ -90,7 +90,7 @@ rizer-<capability>-tokio      async client
 - Connect entry points (`connect`, `with_adapter`).
 - Typed method bodies that:
   1. Call the codec's `encode_X_call` for the envelope.
-  2. Drive via `rizer-rpc-blocking::drive`.
+  2. Drive via `erly-rpc-blocking::drive`.
   3. Call the codec's `parse_X_reply` to decode.
   4. Map codec / drive / adapter errors into the client's
      wrapping error type.
@@ -118,8 +118,8 @@ impl<A: AsyncAdapter> SupervisorClient<A> {
 
 All three crates use the same struct name (e.g.
 `SupervisorClient`) -- the import path disambiguates. A
-consumer writes `use rizer_supervisor_blocking::SupervisorClient`
-or `use rizer_supervisor_tokio::SupervisorClient`, then uses
+consumer writes `use erly_supervisor_blocking::SupervisorClient`
+or `use erly_supervisor_tokio::SupervisorClient`, then uses
 the identical method names. Switching between them is a
 mechanical import-path change.
 
@@ -143,10 +143,10 @@ catch any crate not listed.
 ### Naming for non-paired crates (lifecycle wrappers)
 
 ADR 0017 carved out lifecycle-oriented crates (e.g.
-`rizer-trace-blocking`, `rizer-msacc-blocking`) as exempt from the
+`erly-trace-blocking`, `erly-msacc-blocking`) as exempt from the
 sans-io / live split -- they were single-crate by ADR-0017's
 intent. Under ADR 0029 + 0032, those crates still get a tokio
-sibling (`rizer-trace-tokio`, `rizer-msacc-tokio`) but the
+sibling (`erly-trace-tokio`, `erly-msacc-tokio`) but the
 "split off a codec" exemption stays: lifecycle wrappers may
 hold integrated codec+client logic if the codec value-add is
 small enough to not warrant a separate crate. The principle is
@@ -160,9 +160,9 @@ The triplet sits at the same layer in `cargo xtask check-layers`:
 
 - Codec: layer 4 (same as today's phase-9.5 codecs).
 - `-blocking` client: layer 5 (depends on codec, on
-  `rizer-rpc-blocking`, on `rizer-erldist-blocking`).
+  `erly-rpc-blocking`, on `erly-erldist-blocking`).
 - `-tokio` client: layer 5 (depends on codec, on
-  `rizer-rpc-tokio`, on `rizer-erldist-tokio`).
+  `erly-rpc-tokio`, on `erly-erldist-tokio`).
 
 The two clients are siblings, not parent/child. The codec is
 parent. Same-layer DAGs (ADR 0009) permit the two clients to
@@ -181,9 +181,9 @@ exist without a layering exception.
   pattern, applied workspace-wide." ADR 0017 is superseded in
   prose by this ADR but its underlying decision (split codec
   from client) is preserved and broadened.
-- The `LiveClient<A, E>` type in `rizer-rpc-live` is renamed to
-  `BlockingClient<A, E>` and re-homed in `rizer-rpc-blocking`.
-  A symmetric `AsyncClient<A, E>` lands in `rizer-rpc-tokio`.
+- The `LiveClient<A, E>` type in `erly-rpc-live` is renamed to
+  `BlockingClient<A, E>` and re-homed in `erly-rpc-blocking`.
+  A symmetric `AsyncClient<A, E>` lands in `erly-rpc-tokio`.
 
 ## Alternatives considered
 

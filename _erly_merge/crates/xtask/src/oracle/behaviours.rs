@@ -1,14 +1,14 @@
-//! Behaviours fixtures (rizer-behaviours real-fixture corpus)
+//! Behaviours fixtures (erly-behaviours real-fixture corpus)
 //!
 //! Copies OTP-installed `gen_server.beam` and `supervisor.beam` from the
-//! active OTP stdlib ebin into `crates/rizer-behaviours/tests/fixtures/`,
+//! active OTP stdlib ebin into `crates/erly-behaviours/tests/fixtures/`,
 //! then compiles the hand-written Erlang sources from
 //! `tests/fixtures/sources/` (using `erlc +debug_info`) into the same
 //! destination directory.
 //!
 //! Hand-written sources (`minimal_gen_server.erl` and
 //! `incomplete_gen_server.erl`) are committed under
-//! `crates/rizer-behaviours/tests/fixtures/sources/` and are not overwritten
+//! `crates/erly-behaviours/tests/fixtures/sources/` and are not overwritten
 //! by this command; only the compiled `.beam` outputs are regenerated.
 //!
 //! The full OTP `gen_server.beam` is now the authoritative source for
@@ -36,7 +36,7 @@ pub fn gen_behaviours_fixtures() -> Result<(), String> {
         })?
         .to_path_buf();
 
-    let fixtures_dest = workspace_root.join("crates/rizer-behaviours/tests/fixtures");
+    let fixtures_dest = workspace_root.join("crates/erly-behaviours/tests/fixtures");
     let sources_dir = fixtures_dest.join("sources");
 
     fs::create_dir_all(&fixtures_dest)
@@ -64,7 +64,7 @@ pub fn gen_behaviours_fixtures() -> Result<(), String> {
         if !src.exists() {
             return Err(format!(
                 "hand-written source not found: {}; it should be committed under \
-                 crates/rizer-behaviours/tests/fixtures/sources/",
+                 crates/erly-behaviours/tests/fixtures/sources/",
                 src.display()
             ));
         }

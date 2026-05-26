@@ -1,0 +1,525 @@
+//! Unit tests for `erly_cprof::parse_term`.
+//!
+//! Per-error-variant coverage using hand-built [`erly_etf::Term`] values.
+//! Covers: 2-tuple form, 3-tuple form, empty module list, single-function
+//! per module, BigInt counts, negative count rejection, improper list
+//! rejection, wrong MFA shape, wrong top-level shape.
+
+use erly_etf::{BigInt, Sign, Term};
+use erly_symbols::Atom;
+
+use erly_cprof::{CprofError, CprofFunction, CprofMfa, CprofModule, parse_term};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Term {
+    Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap())
+}
+
+fn small(n: u8) -> Term {
+    Term::SmallInteger(n)
+}
+
+fn integer(n: i32) -> Term {
+    Term::Integer(n)
+}
+
+fn nil() -> Term {
+    Term::Nil
+}
+
+fn list(elements: Vec<Term>) -> Term {
+    Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+fn improper_list(elements: Vec<Term>, tail: Term) -> Term {
+    Term::List {
+        elements,
+        tail: Box::new(tail),
+    }
+}
+
+fn tuple(elements: Vec<Term>) -> Term {
+    Term::Tuple(elements)
+}
+
+fn mfa_tuple(m: &str, f: &str, a: u8) -> Term {
+    tuple(vec![atom(m), atom(f), small(a)])
+}
+
+fn func_entry(m: &str, f: &str, a: u8, count: u8) -> Term {
+    tuple(vec![mfa_tuple(m, f, a), small(count)])
+}
+
+fn mod_entry(m: &str, mod_count: u8, funcs: Vec<Term>) -> Term {
+    tuple(vec![atom(m), small(mod_count), list(funcs)])
+}
+
+fn analyse_01(total: u8, modules: Vec<Term>) -> Term {
+    tuple(vec![small(total), list(modules)])
+}
+
+// ---------------------------------------------------------------------------
+// 2-tuple form (analyse/0,1): happy path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn analyse_01_empty_module_list() {
+    let term = analyse_01(0, vec![]);
+    let analysis = parse_term(term).unwrap();
+    assert_eq!(analysis.total_call_count(), 0);
+    assert!(analysis.modules().is_empty());
+}
+
+#[test]
+fn analyse_01_single_module_single_function() {
+    let funcs = vec![func_entry("mymod", "do_it", 1, 42)];
+    let mods = vec![mod_entry("mymod", 42, funcs)];
+    let term = analyse_01(42, mods);
+    let analysis = parse_term(term).unwrap();
+
+    assert_eq!(analysis.total_call_count(), 42);
+    assert_eq!(analysis.modules().len(), 1);
+
+    let m = &analysis.modules()[0];
+    assert_eq!(m.module.as_str(), "mymod");
+    assert_eq!(m.mod_call_count, 42);
+    assert_eq!(m.functions.len(), 1);
+
+    let f = &m.functions[0];
+    assert_eq!(f.mfa.module.as_str(), "mymod");
+    assert_eq!(f.mfa.function.as_str(), "do_it");
+    assert_eq!(f.mfa.arity, 1);
+    assert_eq!(f.call_count, 42);
+}
+
+#[test]
+fn analyse_01_multiple_modules() {
+    let mods = vec![
+        mod_entry("lists", 100, vec![func_entry("lists", "foldl", 3, 100)]),
+        mod_entry("mymod", 5, vec![func_entry("mymod", "go", 0, 5)]),
+    ];
+    let term = analyse_01(105, mods);
+    let analysis = parse_term(term).unwrap();
+
+    assert_eq!(analysis.total_call_count(), 105);
+    assert_eq!(analysis.modules().len(), 2);
+    assert_eq!(analysis.modules()[0].module.as_str(), "lists");
+    assert_eq!(analysis.modules()[1].module.as_str(), "mymod");
+}
+
+// ---------------------------------------------------------------------------
+// 3-tuple form (analyse/2): happy path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn analyse_2_single_module() {
+    let funcs = vec![func_entry("worker", "sum_to", 1, 10)];
+    let term = tuple(vec![atom("worker"), small(10), list(funcs)]);
+    let analysis = parse_term(term).unwrap();
+
+    // Lifts to a single-module CprofAnalysis; total_call_count == mod_call_count.
+    assert_eq!(analysis.total_call_count(), 10);
+    assert_eq!(analysis.modules().len(), 1);
+    assert_eq!(analysis.modules()[0].module.as_str(), "worker");
+    assert_eq!(analysis.modules()[0].mod_call_count, 10);
+}
+
+#[test]
+fn analyse_2_empty_func_list() {
+    let term = tuple(vec![atom("idle"), small(0), nil()]);
+    let analysis = parse_term(term).unwrap();
+    assert_eq!(analysis.total_call_count(), 0);
+    assert_eq!(analysis.modules()[0].functions.len(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// BigInt counts
+// ---------------------------------------------------------------------------
+
+fn bigint_u64(n: u64) -> Term {
+    // Encode n as little-endian base-256 digits.
+    let mut digits = Vec::new();
+    let mut v = n;
+    while v > 0 {
+        digits.push((v & 0xff) as u8);
+        v >>= 8;
+    }
+    if digits.is_empty() {
+        digits.push(0);
+    }
+    Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits,
+    })
+}
+
+#[test]
+fn bigint_count_accepted() {
+    // Use a count > u32::MAX to exercise the BigInt path.
+    let large: u64 = u32::MAX as u64 + 1;
+    let term = tuple(vec![bigint_u64(large), nil()]);
+    let analysis = parse_term(term).unwrap();
+    assert_eq!(analysis.total_call_count(), large);
+}
+
+#[test]
+fn bigint_zero_accepted() {
+    let term = tuple(vec![
+        Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0],
+        }),
+        nil(),
+    ]);
+    let analysis = parse_term(term).unwrap();
+    assert_eq!(analysis.total_call_count(), 0);
+}
+
+#[test]
+fn bigint_too_large_rejected() {
+    // 9 bytes -> overflows u64.
+    let term = tuple(vec![
+        Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![1, 0, 0, 0, 0, 0, 0, 0, 1], // 9 digits
+        }),
+        nil(),
+    ]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofError::InvalidCount {
+                field: "total_call_count",
+                ..
+            }
+        ),
+        "expected InvalidCount for total_call_count, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Negative count rejection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn negative_integer_count_rejected() {
+    let term = tuple(vec![integer(-1), nil()]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofError::InvalidCount {
+                field: "total_call_count",
+                ..
+            }
+        ),
+        "expected InvalidCount, got {err:?}"
+    );
+}
+
+#[test]
+fn negative_bigint_count_rejected() {
+    let term = tuple(vec![
+        Term::BigInt(BigInt {
+            sign: Sign::Negative,
+            digits: vec![1],
+        }),
+        nil(),
+    ]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofError::InvalidCount {
+                field: "total_call_count",
+                ..
+            }
+        ),
+        "expected InvalidCount, got {err:?}"
+    );
+}
+
+#[test]
+fn negative_mod_count_rejected() {
+    let bad_mod = tuple(vec![atom("mymod"), integer(-5), nil()]);
+    let term = tuple(vec![small(0), list(vec![bad_mod])]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofError::InvalidCount {
+                field: "mod_call_count",
+                ..
+            }
+        ),
+        "expected InvalidCount for mod_call_count, got {err:?}"
+    );
+}
+
+#[test]
+fn negative_func_count_rejected() {
+    let bad_func = tuple(vec![mfa_tuple("m", "f", 0), integer(-1)]);
+    let bad_mod = tuple(vec![atom("m"), small(1), list(vec![bad_func])]);
+    let term = tuple(vec![small(1), list(vec![bad_mod])]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofError::InvalidCount {
+                field: "func_call_count",
+                ..
+            }
+        ),
+        "expected InvalidCount for func_call_count, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Improper list rejection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn improper_module_list_rejected() {
+    // Tail is an atom instead of Nil.
+    let term = tuple(vec![small(0), improper_list(vec![], atom("tail"))]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidShape { .. }),
+        "expected InvalidShape for improper list, got {err:?}"
+    );
+}
+
+#[test]
+fn improper_func_list_rejected() {
+    let bad_mod = tuple(vec![
+        atom("m"),
+        small(1),
+        improper_list(vec![func_entry("m", "f", 0, 1)], small(99)),
+    ]);
+    let term = tuple(vec![small(1), list(vec![bad_mod])]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidShape { .. }),
+        "expected InvalidShape for improper func list, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Wrong top-level shape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn top_level_not_tuple_rejected() {
+    let err = parse_term(atom("not_a_tuple")).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidShape { .. }),
+        "expected InvalidShape, got {err:?}"
+    );
+}
+
+#[test]
+fn top_level_1_tuple_rejected() {
+    let err = parse_term(tuple(vec![small(0)])).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidShape { .. }),
+        "expected InvalidShape for 1-tuple, got {err:?}"
+    );
+}
+
+#[test]
+fn top_level_4_tuple_rejected() {
+    let err = parse_term(tuple(vec![small(0), nil(), small(0), small(0)])).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidShape { .. }),
+        "expected InvalidShape for 4-tuple, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Wrong MFA shape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mfa_not_tuple_rejected() {
+    let bad_func = tuple(vec![atom("not_an_mfa_tuple"), small(1)]);
+    let bad_mod = tuple(vec![atom("m"), small(1), list(vec![bad_func])]);
+    let term = tuple(vec![small(1), list(vec![bad_mod])]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidMfa { .. }),
+        "expected InvalidMfa, got {err:?}"
+    );
+}
+
+#[test]
+fn mfa_wrong_arity_tuple_rejected() {
+    // 2-tuple MFA instead of 3-tuple.
+    let bad_mfa = tuple(vec![atom("m"), atom("f")]);
+    let bad_func = tuple(vec![bad_mfa, small(1)]);
+    let bad_mod = tuple(vec![atom("m"), small(1), list(vec![bad_func])]);
+    let term = tuple(vec![small(1), list(vec![bad_mod])]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidMfa { .. }),
+        "expected InvalidMfa, got {err:?}"
+    );
+}
+
+#[test]
+fn mfa_arity_not_integer_rejected() {
+    let bad_mfa = tuple(vec![atom("m"), atom("f"), atom("bad_arity")]);
+    let bad_func = tuple(vec![bad_mfa, small(1)]);
+    let bad_mod = tuple(vec![atom("m"), small(1), list(vec![bad_func])]);
+    let term = tuple(vec![small(1), list(vec![bad_mod])]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidMfa { .. }),
+        "expected InvalidMfa for non-integer arity, got {err:?}"
+    );
+}
+
+#[test]
+fn mfa_arity_bigint_overflow_u32_rejected() {
+    // BigInt arity with value > u32::MAX must fail InvalidMfa rather than
+    // silently truncate via `as u32`. Build a 5-byte BigInt magnitude
+    // (2^32, just past the u32 boundary).
+    let big_arity = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0, 0, 0, 0, 1],
+    });
+    let bad_mfa = tuple(vec![atom("m"), atom("f"), big_arity]);
+    let bad_func = tuple(vec![bad_mfa, small(1)]);
+    let bad_mod = tuple(vec![atom("m"), small(1), list(vec![bad_func])]);
+    let term = tuple(vec![small(1), list(vec![bad_mod])]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidMfa { ref detail } if detail.contains("overflows u32")),
+        "expected InvalidMfa(arity overflows u32), got {err:?}"
+    );
+}
+
+#[test]
+fn mfa_module_not_atom_rejected() {
+    let bad_mfa = tuple(vec![small(99), atom("f"), small(0)]);
+    let bad_func = tuple(vec![bad_mfa, small(1)]);
+    let bad_mod = tuple(vec![atom("m"), small(1), list(vec![bad_func])]);
+    let term = tuple(vec![small(1), list(vec![bad_mod])]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidMfa { .. }),
+        "expected InvalidMfa for non-atom module, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Integer(i32) non-negative accepted
+// ---------------------------------------------------------------------------
+
+#[test]
+fn integer_i32_non_negative_accepted() {
+    let term = tuple(vec![integer(1000), nil()]);
+    let analysis = parse_term(term).unwrap();
+    assert_eq!(analysis.total_call_count(), 1000);
+}
+
+// ---------------------------------------------------------------------------
+// Module entry wrong shape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn module_entry_wrong_tuple_arity_rejected() {
+    // 2-tuple module entry instead of 3-tuple.
+    let bad_mod = tuple(vec![atom("m"), small(1)]);
+    let term = tuple(vec![small(1), list(vec![bad_mod])]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidShape { .. }),
+        "expected InvalidShape for wrong module-entry arity, got {err:?}"
+    );
+}
+
+#[test]
+fn module_entry_not_tuple_rejected() {
+    let term = tuple(vec![small(1), list(vec![atom("just_an_atom")])]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidShape { .. }),
+        "expected InvalidShape for non-tuple module entry, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// CprofModule::hidden_call_count
+// ---------------------------------------------------------------------------
+
+fn make_atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn make_module(module: &str, mod_call_count: u64, funcs: &[(&str, &str, u32, u64)]) -> CprofModule {
+    let functions = funcs
+        .iter()
+        .map(|(m, f, a, c)| CprofFunction {
+            mfa: CprofMfa {
+                module: make_atom(m),
+                function: make_atom(f),
+                arity: *a,
+            },
+            call_count: *c,
+        })
+        .collect();
+    CprofModule {
+        module: make_atom(module),
+        mod_call_count,
+        functions,
+    }
+}
+
+#[test]
+fn hidden_call_count_with_filtered_functions() {
+    // mod_call_count 1000, functions sum to 700 -> hidden = 300.
+    let m = make_module(
+        "mymod",
+        1000,
+        &[("mymod", "foo", 0, 400), ("mymod", "bar", 1, 300)],
+    );
+    assert_eq!(m.hidden_call_count(), 300);
+}
+
+#[test]
+fn hidden_call_count_all_visible_is_zero() {
+    // mod_call_count == sum(functions) -> no filtering -> hidden = 0.
+    let m = make_module(
+        "mymod",
+        500,
+        &[("mymod", "foo", 0, 300), ("mymod", "bar", 1, 200)],
+    );
+    assert_eq!(m.hidden_call_count(), 0);
+}
+
+#[test]
+fn hidden_call_count_empty_functions_is_mod_count() {
+    // Empty function list (Limit filtered everything) -> hidden = mod_call_count.
+    let m = make_module("mymod", 42, &[]);
+    assert_eq!(m.hidden_call_count(), 42);
+}
+
+#[test]
+fn hidden_call_count_saturates_on_fabricated_data() {
+    // Fabricated data where sum(functions) > mod_call_count -> saturate to 0.
+    let m = make_module("mymod", 10, &[("mymod", "foo", 0, 20)]);
+    assert_eq!(m.hidden_call_count(), 0);
+}
+
+#[test]
+fn hidden_call_count_zero_mod_count() {
+    let m = make_module("mymod", 0, &[]);
+    assert_eq!(m.hidden_call_count(), 0);
+}

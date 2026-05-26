@@ -1,0 +1,146 @@
+// probe() tests for erly-disk-log.
+//
+// ADR 0018: erly-disk-log::probe checks bytes[0..4] == [0x01, 0x02, 0x03,
+// 0x04] (?LOGMAGIC from disk_log.hrl:47). No collision with other formats.
+//
+// Note: erly-ets-snapshot files share this magic (ETS snapshots are disk_log
+// halt-logs). Both probes return true for ETS bytes; distinguishing them is
+// parse territory per ADR 0018.
+
+use erly_disk_log::probe;
+
+// ---------------------------------------------------------------------------
+// Own fixtures -- positive cases.
+// ---------------------------------------------------------------------------
+
+const HALT_LOG: &[u8] = include_bytes!("fixtures/halt-typical.log");
+const MNESIA_DCL: &[u8] = include_bytes!("fixtures/mnesia-dcl-typical.DCL");
+const WRAP_SEG1: &[u8] = include_bytes!("fixtures/wrap-typical.1");
+const WRAP_SEG2: &[u8] = include_bytes!("fixtures/wrap-typical.2");
+const WRAP_SEG3: &[u8] = include_bytes!("fixtures/wrap-typical.3");
+
+#[test]
+fn probe_true_for_halt_log() {
+    assert!(
+        probe(HALT_LOG),
+        "probe should return true for halt-typical.log"
+    );
+}
+
+#[test]
+fn probe_true_for_mnesia_dcl() {
+    assert!(
+        probe(MNESIA_DCL),
+        "probe should return true for mnesia-dcl-typical.DCL"
+    );
+}
+
+#[test]
+fn probe_true_for_wrap_seg1() {
+    assert!(
+        probe(WRAP_SEG1),
+        "probe should return true for wrap segment 1"
+    );
+}
+
+#[test]
+fn probe_true_for_wrap_seg2() {
+    assert!(
+        probe(WRAP_SEG2),
+        "probe should return true for wrap segment 2"
+    );
+}
+
+#[test]
+fn probe_true_for_wrap_seg3() {
+    assert!(
+        probe(WRAP_SEG3),
+        "probe should return true for wrap segment 3"
+    );
+}
+
+// ETS snapshots share the disk_log magic; probe returns true for them too.
+const ETS_BYTES: &[u8] =
+    include_bytes!("../../erly-ets-snapshot/tests/fixtures/set-typical/snapshot.ets");
+
+#[test]
+fn probe_true_for_ets_snapshot() {
+    // ETS snapshots are disk_log halt-logs; both probes return true.
+    // Disambiguation is parse territory per ADR 0018.
+    assert!(
+        probe(ETS_BYTES),
+        "disk_log::probe returns true for ETS snapshot bytes (shared magic)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Negative cases -- other binary formats.
+// ---------------------------------------------------------------------------
+
+const BEAM_BYTES: &[u8] = include_bytes!("../../erly-symbols/tests/fixtures/test_simple.beam");
+const CPROF_BYTES: &[u8] =
+    include_bytes!("../../erly-cprof/tests/fixtures/typical-analyse-1/cprof.etf");
+const MSACC_BYTES: &[u8] = include_bytes!("../../erly-msacc/tests/fixtures/typical-data/msacc.etf");
+const BOOT_BYTES: &[u8] = include_bytes!("../../erly-boot-script/tests/fixtures/start.boot");
+const DETS_BYTES: &[u8] = include_bytes!("../../erly-dets/tests/fixtures/set-typical.dets");
+const GLEAM_BYTES: &[u8] =
+    include_bytes!("../../erly-gleam-cache/tests/fixtures/gleam_external.cache");
+
+#[test]
+fn probe_false_for_beam_iff() {
+    assert!(!probe(BEAM_BYTES));
+}
+
+#[test]
+fn probe_false_for_cprof_etf() {
+    assert!(!probe(CPROF_BYTES));
+}
+
+#[test]
+fn probe_false_for_msacc_etf() {
+    assert!(!probe(MSACC_BYTES));
+}
+
+#[test]
+fn probe_false_for_boot_script() {
+    assert!(!probe(BOOT_BYTES));
+}
+
+#[test]
+fn probe_false_for_dets() {
+    assert!(!probe(DETS_BYTES));
+}
+
+#[test]
+fn probe_false_for_gleam_cache() {
+    assert!(!probe(GLEAM_BYTES));
+}
+
+#[test]
+fn probe_false_for_crash_dump() {
+    assert!(!probe(b"=erl_crash_dump:1.0\n"));
+}
+
+// ---------------------------------------------------------------------------
+// Edge cases.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn probe_false_for_empty_bytes() {
+    assert!(!probe(b""));
+}
+
+#[test]
+fn probe_false_for_all_zeros() {
+    assert!(!probe(&[0u8; 32]));
+}
+
+#[test]
+fn probe_false_for_3_bytes() {
+    assert!(!probe(&[0x01, 0x02, 0x03]));
+}
+
+#[test]
+fn probe_true_for_exact_4_byte_magic() {
+    assert!(probe(&[0x01, 0x02, 0x03, 0x04]));
+}

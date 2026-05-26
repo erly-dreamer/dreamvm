@@ -1,4 +1,4 @@
-//! Crashdump fixtures + oracle (rizer-crashdump real-fixture corpus +
+//! Crashdump fixtures + oracle (erly-crashdump real-fixture corpus +
 //! differential oracle)
 //!
 //! Spins up ephemeral OTP nodes, triggers erlang:halt/1 with a known reason,
@@ -17,7 +17,7 @@ use serde::Serialize;
 use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtask_dir};
 
 const CRASHDUMP_PROBE_REL: &str = "oracles/crashdump/probe.erl";
-const CRASHDUMP_ORACLE_REL: &str = "../rizer-crashdump/tests/fixtures/crashdump_oracle.toml";
+const CRASHDUMP_ORACLE_REL: &str = "../erly-crashdump/tests/fixtures/crashdump_oracle.toml";
 const CRASHDUMP_FIXTURE_NAMES: &[&str] = &[
     "minimal.dump",
     "with-many-processes.dump",
@@ -86,7 +86,7 @@ struct CrashdumpOracleEntry {
     binary_count: i64,
 }
 
-/// Generate the rizer-crashdump real-fixture crash dumps.
+/// Generate the erly-crashdump real-fixture crash dumps.
 pub fn gen_crashdump_fixtures() -> Result<(), String> {
     let xtask_dir = xtask_dir();
     let workspace_root = xtask_dir
@@ -97,7 +97,7 @@ pub fn gen_crashdump_fixtures() -> Result<(), String> {
         })?
         .to_path_buf();
 
-    let fixtures_dest = workspace_root.join("crates/rizer-crashdump/tests/fixtures");
+    let fixtures_dest = workspace_root.join("crates/erly-crashdump/tests/fixtures");
     fs::create_dir_all(&fixtures_dest)
         .map_err(|e| format!("creating {}: {e}", fixtures_dest.display()))?;
 
@@ -171,7 +171,7 @@ pub fn gen_crashdump_oracle() -> Result<(), String> {
         })?
         .to_path_buf();
 
-    let fixtures_dir = workspace_root.join("crates/rizer-crashdump/tests/fixtures");
+    let fixtures_dir = workspace_root.join("crates/erly-crashdump/tests/fixtures");
     let probe = xtask_dir.join(CRASHDUMP_PROBE_REL);
     let output = xtask_dir.join(CRASHDUMP_ORACLE_REL);
 
@@ -221,14 +221,14 @@ pub fn gen_crashdump_oracle() -> Result<(), String> {
         .collect::<Result<_, String>>()?;
 
     let header = format!(
-        "# crashdump_oracle.toml -- committed differential oracle for rizer-crashdump\n\
+        "# crashdump_oracle.toml -- committed differential oracle for erly-crashdump\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-crashdump-oracle\n\
          #\n\
          # OTP release: {release}\n\
          # Probe:       crates/xtask/oracles/crashdump/probe.erl\n\
-         # Fixtures:    crates/rizer-crashdump/tests/fixtures/\n\
+         # Fixtures:    crates/erly-crashdump/tests/fixtures/\n\
          #\n\
          # Schema:\n\
          #   [[entry]]\n\

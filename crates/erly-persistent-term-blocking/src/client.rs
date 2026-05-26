@@ -1,0 +1,154 @@
+//! `PersistentTermClient` connection type and BIF wrappers.
+
+use std::time::Duration;
+
+use erly_erldist::HandshakeIdentity;
+use erly_erldist::PeerInfo;
+use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_etf::Term;
+use erly_persistent_term::{
+    encode_get_all_call, encode_get_call, encode_get_default_call, encode_info_call,
+    parse_get_all_reply, parse_get_default_reply, parse_get_reply, parse_info_reply,
+};
+use erly_rpc::Rpc;
+use erly_rpc_blocking::BlockingClient;
+use erly_symbols::NodeName;
+
+use crate::error::PersistentTermClientError;
+
+pub(crate) use erly_persistent_term::PersistentTermInfo;
+
+/// A live connection to a remote BEAM node for querying `persistent_term` state.
+///
+/// Wraps `persistent_term:get/0`, `persistent_term:get/1`,
+/// `persistent_term:get/2`, and `persistent_term:info/0` via the BEAM
+/// distribution protocol.
+///
+/// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
+/// the RPC correlation state machine, and the per-call timeout); this type
+/// adds the typed `persistent_term` query surface. Generic over the
+/// control-plane adapter so tests can substitute a recording mock; production
+/// code uses the default [`DistConnection`] adapter via
+/// [`PersistentTermClient::connect`].
+pub struct PersistentTermClient<A: Adapter = DistConnection>(
+    BlockingClient<A, PersistentTermClientError>,
+);
+
+impl PersistentTermClient<DistConnection> {
+    /// Connect to a remote BEAM node and prepare for `persistent_term` queries.
+    ///
+    /// Performs the full EPMD lookup + dist handshake via
+    /// [`erly_erldist_blocking::connect`], then synthesises the local
+    /// caller identity for the RPC state machine.
+    pub fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, PersistentTermClientError> {
+        BlockingClient::connect(local, peer, cookie, options).map(Self)
+    }
+}
+
+impl<A: Adapter> PersistentTermClient<A> {
+    /// Build a `PersistentTermClient` from caller-supplied parts.
+    ///
+    /// Test-only entry point used to drive the lifecycle through a recording
+    /// mock adapter; production code calls [`PersistentTermClient::connect`].
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
+    }
+
+    /// The per-call RPC timeout (the round-trip deadline each query waits
+    /// for a reply before returning [`PersistentTermClientError::RpcTimeout`]).
+    /// Defaults to 5s.
+    pub fn rpc_timeout(&self) -> Duration {
+        self.0.rpc_timeout()
+    }
+
+    /// Set the per-call RPC timeout. Tool builders tune this to their
+    /// deployment: a short timeout for interactive use, a longer one for
+    /// slow operations. Applies to every subsequent query on this client.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.0.set_rpc_timeout(timeout);
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        self.0.peer()
+    }
+
+    /// Explicit close. Equivalent to letting `PersistentTermClient` drop;
+    /// surfaced for symmetry with `erly-erldist-blocking::DistConnection`.
+    pub fn close(self) {
+        self.0.close();
+    }
+
+    // ----- get/0 -----
+
+    /// Query `persistent_term:get/0`.
+    ///
+    /// Returns all stored persistent terms as a list of `(Key, Value)` pairs.
+    /// Both Key and Value are arbitrary `term()` and are returned opaque.
+    /// Returns an empty Vec when the persistent term dictionary is empty.
+    ///
+    /// Reference: `erts/preloaded/src/persistent_term.erl::get/0` spec,
+    /// lines 173-176.
+    pub fn get_all(&mut self) -> Result<Vec<(Term, Term)>, PersistentTermClientError> {
+        let reply = self.0.run_rpc(encode_get_all_call())?;
+        parse_get_all_reply(reply, "persistent_term:get/0").map_err(Into::into)
+    }
+
+    // ----- get/1 -----
+
+    /// Query `persistent_term:get/1`.
+    ///
+    /// Returns `Ok(Some(value))` when the key is present. Returns `Ok(None)`
+    /// when the key is absent (the BIF raises `error:badarg`, which
+    /// `rpc:call/4` wraps as `{badrpc, {'EXIT', {badarg, _}}}`; the codec
+    /// maps that shape to `None`).
+    ///
+    /// `key` is an arbitrary `term()` per `key() :: term()`.
+    ///
+    /// Reference: `erts/preloaded/src/persistent_term.erl::get/1` spec,
+    /// lines 192-196.
+    pub fn get(&mut self, key: Term) -> Result<Option<Term>, PersistentTermClientError> {
+        let reply = self.0.run_rpc(encode_get_call(key))?;
+        Ok(parse_get_reply(reply, "persistent_term:get/1")?)
+    }
+
+    // ----- get/2 -----
+
+    /// Query `persistent_term:get/2`.
+    ///
+    /// Returns the stored value if the key is present, or `default` if the
+    /// key is absent. The BIF never raises; the returned term is the stored
+    /// value or the caller-supplied default. The codec cannot distinguish
+    /// between the two cases.
+    ///
+    /// Reference: `erts/preloaded/src/persistent_term.erl::get/2` spec,
+    /// lines 211-216.
+    pub fn get_with_default(
+        &mut self,
+        key: Term,
+        default: Term,
+    ) -> Result<Term, PersistentTermClientError> {
+        let reply = self.0.run_rpc(encode_get_default_call(key, default))?;
+        Ok(parse_get_default_reply(reply, "persistent_term:get/2")?)
+    }
+
+    // ----- info/0 -----
+
+    /// Query `persistent_term:info/0`.
+    ///
+    /// Returns [`PersistentTermInfo`] with the `count` and `memory` fields
+    /// from OTP's statistics map.
+    ///
+    /// Reference: `erts/preloaded/src/persistent_term.erl::info/0` spec,
+    /// lines 229-234.
+    pub fn info(&mut self) -> Result<PersistentTermInfo, PersistentTermClientError> {
+        let reply = self.0.run_rpc(encode_info_call())?;
+        parse_info_reply(reply, "persistent_term:info").map_err(Into::into)
+    }
+}

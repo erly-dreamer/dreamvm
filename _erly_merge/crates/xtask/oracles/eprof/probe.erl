@@ -1,6 +1,6 @@
 #!/usr/bin/env escript
 %% eprof/probe.erl -- canonical-implementation probe for the
-%% rizer-eprof differential oracle.
+%% erly-eprof differential oracle.
 %%
 %% Reads one path to an `.oracle.term` file per line on stdin. Each
 %% `.oracle.term` file was written by the fixture generator and contains
@@ -33,7 +33,7 @@ main([]) ->
     %% where the module atom's name is a Cyrillic word stored in oracle.term
     %% as a list of Unicode code points). Without this, ~ts on a latin1 fd
     %% renders codepoints > 127 as \x{HEX} escape sequences, which would
-    %% not match rizer's mfa.to_string() output (raw UTF-8 in single quotes).
+    %% not match erly's mfa.to_string() output (raw UTF-8 in single quotes).
     io:setopts([{encoding, unicode}]),
     each_line().
 

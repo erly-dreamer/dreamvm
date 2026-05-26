@@ -1,0 +1,901 @@
+//! `TraceClient` and `TraceSession` runtime.
+
+use std::net::TcpStream;
+use std::time::Duration;
+
+use erly_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
+use erly_erldist_blocking::{ConnectOptions, DistConnection};
+use erly_etf::Term;
+use erly_rpc::{LocalCaller, PendingId, Rpc, is_badrpc};
+use erly_symbols::{Atom, NodeName};
+use erly_tracer_client::{TraceEvent, TracerClient};
+
+use erly_erldist_blocking::Adapter;
+
+use crate::error::TraceClientError;
+use crate::limits::{LimitDecision, LimitTracker};
+use crate::recipe::{
+    Recipe, RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes,
+    encode_stop_clear_call, encode_trace_port_control_call, encode_trace_port_spec_call,
+    encode_tracer_call,
+};
+
+/// Default per-RPC round-trip timeout used during `trace()` setup.
+///
+/// 5 seconds is plenty for `dbg:tp` / `dbg:p` / `dbg:tracer` calls
+/// against a healthy node and short enough to fail visibly when the
+/// node is unhealthy.
+const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn known_atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
+}
+
+/// A live tracer attached to a remote BEAM node.
+///
+/// Owns the dist control plane (an [`Adapter`]) and an [`Rpc`] state
+/// machine. Spawns at most one [`TraceSession`] at a time; the
+/// borrow on `&'a mut self` enforces this at compile time.
+///
+/// Generic over the control-plane adapter so tests can substitute a
+/// recording mock; production code uses the default
+/// [`DistConnection`] adapter via [`TraceClient::connect`].
+pub struct TraceClient<A: Adapter = DistConnection> {
+    adapter: A,
+    rpc: Rpc,
+    peer_info: PeerInfo,
+    /// Whether the sender-discriminator receive match spec has already
+    /// been installed on the remote node for this session. The match
+    /// spec is global per node and idempotent, so we install it at
+    /// most once per `TraceClient` regardless of how many sequential
+    /// `TraceSession`s enable the `recv` flag.
+    recv_match_spec_installed: bool,
+}
+
+impl TraceClient<DistConnection> {
+    /// Connect to a remote BEAM node and prepare for tracing.
+    ///
+    /// Performs the full EPMD lookup + dist handshake via
+    /// [`erly_erldist_blocking::connect`], then synthesises the local
+    /// caller identity for the [`Rpc`] state machine.
+    pub fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, TraceClientError> {
+        let conn = erly_erldist_blocking::connect(local, peer, cookie, options)
+            .map_err(TraceClientError::Connect)?;
+        let peer_info = conn.peer().clone();
+        let lc = LocalCaller::try_from(local).map_err(TraceClientError::ZeroCreation)?;
+        let rpc = Rpc::new(lc, false);
+        Ok(Self {
+            adapter: conn,
+            rpc,
+            peer_info,
+            recv_match_spec_installed: false,
+        })
+    }
+}
+
+impl<A: Adapter> TraceClient<A> {
+    /// Build a `TraceClient` from caller-supplied parts.
+    ///
+    /// Test-only entry point used to drive the lifecycle through a
+    /// recording mock adapter; production code calls
+    /// [`TraceClient::connect`].
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        Self {
+            adapter,
+            rpc,
+            peer_info,
+            recv_match_spec_installed: false,
+        }
+    }
+
+    /// Borrow the underlying adapter.
+    ///
+    /// Test-only access used to inspect the recording mock.
+    /// Production consumers should not depend on this.
+    #[doc(hidden)]
+    pub fn _adapter_for_test(&self) -> &A {
+        &self.adapter
+    }
+
+    /// Construct a [`TraceSession`] without performing any RPC
+    /// setup.
+    ///
+    /// Test-only helper for exercising the cleanup-on-`Drop` and
+    /// cleanup-on-`stop` paths through a recording mock adapter.
+    /// Production code obtains a `TraceSession` via
+    /// [`TraceClient::trace`].
+    #[doc(hidden)]
+    pub fn _test_session(&mut self, limits: crate::Limits) -> TraceSession<'_, A> {
+        TraceSession {
+            parent: self,
+            tracer: None,
+            limits: LimitTracker::new(limits),
+            stopped: true,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: false,
+        }
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        &self.peer_info
+    }
+
+    /// Explicit close. Equivalent to letting `TraceClient` drop;
+    /// surfaced for symmetry with `erly-erldist-blocking::DistConnection`.
+    pub fn close(self) {
+        // Drop ordering on `self` runs the adapter's Drop
+        // (`DistConnection::drop` performs the dist socket
+        // shutdown). No explicit work needed here.
+        drop(self);
+    }
+
+    /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
+    /// peer is reachable and the dist control plane is alive.
+    ///
+    /// Useful as a no-op sentinel for callers that need to check
+    /// liveness without starting a trace, and as the sentinel for
+    /// `erly_otp_harness::OtpFixture::connect_live_with_retry` in
+    /// realotp tests (TraceClient has no other read-only RPC).
+    ///
+    /// Returns the peer's `node()` atom on success.
+    pub fn probe(&mut self) -> Result<Atom, TraceClientError> {
+        let term = self.run_rpc(RpcEnvelope {
+            module: known_atom("erlang"),
+            function: known_atom("node"),
+            args: Term::Nil,
+            label: "erlang:node",
+        })?;
+        if let Some(reason) = is_badrpc(&term) {
+            return Err(TraceClientError::BadRpc {
+                call: "erlang:node",
+                reason: Box::new(reason.clone()),
+            });
+        }
+        match term {
+            Term::Atom(a) => Ok(a),
+            other => Err(TraceClientError::UnexpectedReply {
+                call: "erlang:node",
+                term: Box::new(other),
+            }),
+        }
+    }
+
+    /// Start a trace session per `recipe`.
+    ///
+    /// Issues the setup RPCs (`dbg:trace_port`, `dbg:tracer`, one
+    /// `dbg:tp` / `dbg:tpl` per pattern, one `dbg:p` per process
+    /// selector entry) and connects to the remote tracer port.
+    ///
+    /// Returns a [`TraceSession`] that yields typed events.
+    pub fn trace(&mut self, recipe: &Recipe) -> Result<TraceSession<'_, A>, TraceClientError> {
+        recipe.limits.validate()?;
+
+        // Step 1: ask the remote node for an ip-port spec fun.
+        let port_fun = self.run_rpc(encode_trace_port_spec_call())?;
+
+        // Step 2: install the tracer using the spec fun. Errors
+        // surface as RemoteRefused.
+        let tracer_reply = self.run_rpc(encode_tracer_call(port_fun))?;
+        if let Some(reason) = is_badrpc(&tracer_reply) {
+            return Err(TraceClientError::BadRpc {
+                call: "dbg:tracer",
+                reason: Box::new(reason.clone()),
+            });
+        }
+        match &tracer_reply {
+            Term::Tuple(elements)
+                if elements.len() == 2 && atom_eq(&elements[0], "ok") && is_pid(&elements[1]) =>
+            {
+                // ok
+            }
+            Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
+                return Err(TraceClientError::RemoteRefused {
+                    call: "dbg:tracer",
+                    reason: Box::new(elements[1].clone()),
+                });
+            }
+            _ => {
+                return Err(TraceClientError::UnexpectedReply {
+                    call: "dbg:tracer",
+                    term: Box::new(tracer_reply),
+                });
+            }
+        }
+
+        // Steps 3-5 run after the remote tracer is installed. Any error
+        // here must trigger a best-effort cleanup before propagating,
+        // because the tracer process is already alive on the remote node
+        // and would otherwise leak.
+        let setup_result = self.setup_after_tracer(recipe);
+        match setup_result {
+            Ok(tracer_client) => Ok(TraceSession {
+                parent: self,
+                tracer: Some(tracer_client),
+                limits: LimitTracker::new(recipe.limits),
+                stopped: false,
+                stop_reason: StopReason::UserStop, // updated when the session ends
+                cleanup_done: false,
+            }),
+            Err(setup_err) => {
+                // Best-effort: send dbg:stop_clear() and discard the result.
+                // The original setup error is what the caller needs to see.
+                let _ = self.run_one_shot_cleanup();
+                Err(setup_err)
+            }
+        }
+    }
+
+    /// Steps 3-5 of trace setup, executed after the remote tracer is
+    /// already running.
+    ///
+    /// Extracted so `trace()` can wrap the call and run cleanup on any
+    /// error without a nested closure borrowing `self` mutably twice.
+    fn setup_after_tracer(
+        &mut self,
+        recipe: &Recipe,
+    ) -> Result<TracerClient<TcpStream>, TraceClientError> {
+        // Step 3: ask for the listen port.
+        let listen_port = {
+            let node_atom = node_atom(&self.peer_info.name)?;
+            let reply = self.run_rpc(encode_trace_port_control_call(node_atom))?;
+            parse_listen_port_reply(&reply)?
+        };
+
+        // Step 4a: install the sender-discriminator receive match spec
+        // when the recipe enables the 'receive' flag and we have not
+        // already done so for this TraceClient. The match spec is global
+        // per node (not per-process) and idempotent, so installing it
+        // once per TraceClient is sufficient even across multiple
+        // sequential sessions. See docs/upstream-issues.md
+        // (receive-trace timeout-path disambiguation) for the
+        // motivation.
+        if recipe.flags.recv && !self.recv_match_spec_installed {
+            let env = encode_receive_match_spec_call();
+            let reply = self.run_rpc(env)?;
+            check_trace_pattern_reply(&reply)?;
+            self.recv_match_spec_installed = true;
+        }
+
+        // Step 4b: install patterns and process flags.
+        let envelopes = encode_recipe_envelopes(recipe)?;
+        for env in envelopes {
+            let label = env.label;
+            let reply = self.run_rpc(env)?;
+            check_setup_reply(label, &reply)?;
+        }
+
+        // Step 5: connect to the tracer port.
+        let host = self.peer_info.name.host();
+        connect_tracer_port(host, listen_port)
+    }
+
+    /// Send `dbg:stop_clear()` and drive it to completion, ignoring the
+    /// reply.
+    ///
+    /// Used as best-effort cleanup when setup fails after the remote
+    /// tracer is already running. Errors are swallowed -- the caller
+    /// holds the real error to surface.
+    fn run_one_shot_cleanup(&mut self) -> Result<(), TraceClientError> {
+        let env = encode_stop_clear_call();
+        let RpcEnvelope {
+            module,
+            function,
+            args,
+            label,
+        } = env;
+        let (pending_id, msg) = self.rpc.call(module, function, args);
+        send_msg(&mut self.adapter, msg)?;
+        drive_pending(&mut self.adapter, &mut self.rpc, pending_id, label)?;
+        Ok(())
+    }
+
+    /// Drive one RPC round-trip through the adapter.
+    ///
+    /// Sends the envelope, polls until the reply lands, and returns
+    /// the reply term. Maps adapter / RPC errors into
+    /// [`TraceClientError`].
+    fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, TraceClientError> {
+        let RpcEnvelope {
+            module,
+            function,
+            args,
+            label,
+        } = env;
+        let (pending_id, msg) = self.rpc.call(module, function, args);
+        send_msg(&mut self.adapter, msg)?;
+        drive_pending(&mut self.adapter, &mut self.rpc, pending_id, label)
+    }
+}
+
+/// A live trace session.
+///
+/// Yields typed events from the remote tracer port until a limit is
+/// reached, the consumer calls [`TraceSession::stop`], or the remote
+/// closes. Dropping the session issues a best-effort
+/// `dbg:stop_clear()` cleanup RPC.
+pub struct TraceSession<'a, A: Adapter = DistConnection> {
+    parent: &'a mut TraceClient<A>,
+    tracer: Option<TracerClient<TcpStream>>,
+    limits: LimitTracker,
+    stopped: bool,
+    stop_reason: StopReason,
+    cleanup_done: bool,
+}
+
+impl<'a, A: Adapter> TraceSession<'a, A> {
+    /// Pull the next typed event, blocking up to the recipe's
+    /// `read_timeout` (capped at the remaining wall-clock budget).
+    ///
+    /// Returns `Ok(None)` on clean stop (limit reached, time up, or
+    /// remote tracer closed); `Err(_)` on framing, transport, or RPC
+    /// failure.
+    pub fn next_event(&mut self) -> Result<Option<TraceEvent>, TraceClientError> {
+        if self.stopped {
+            return Ok(None);
+        }
+
+        if let LimitDecision::StopMaxDuration = self.limits.check_duration() {
+            self.stopped = true;
+            self.stop_reason = StopReason::MaxDuration;
+            return Ok(None);
+        }
+
+        let read_timeout = self.limits.effective_read_timeout();
+
+        let tracer = match self.tracer.as_mut() {
+            Some(t) => t,
+            None => {
+                self.stopped = true;
+                self.stop_reason = StopReason::RemoteClosed;
+                return Ok(None);
+            }
+        };
+
+        // The TracerClient's underlying TcpStream has a read timeout
+        // set at connect_tracer_port time. v0.1 does not refresh it
+        // per-call from the LimitTracker's effective budget --
+        // TracerClient does not expose a mutable handle to the
+        // socket, so we cannot tighten the timeout from here without
+        // a new upstream API. The wall-clock cap is still enforced
+        // before each read via `check_duration`, which short-circuits
+        // to `Ok(None)` when expired, so the practical impact is
+        // bounded to one extra `read_timeout` worth of waiting on a
+        // quiet stream after `max_duration` elapses. Tracking this
+        // as an Open question to revisit when a consumer's workload
+        // exposes the gap.
+        let _ = read_timeout;
+
+        match tracer.next_event() {
+            Ok(Some(event)) => {
+                let decision = self.limits.record_event();
+                let result = Ok(Some(event));
+                match decision {
+                    LimitDecision::Continue => {}
+                    LimitDecision::StopMaxEvents => {
+                        self.stopped = true;
+                        self.stop_reason = StopReason::MaxEvents;
+                    }
+                    LimitDecision::StopMaxDuration => {
+                        self.stopped = true;
+                        self.stop_reason = StopReason::MaxDuration;
+                    }
+                }
+                result
+            }
+            Ok(None) => {
+                self.stopped = true;
+                self.stop_reason = StopReason::RemoteClosed;
+                Ok(None)
+            }
+            Err(e) => {
+                self.stopped = true;
+                self.stop_reason = StopReason::Error;
+                Err(TraceClientError::TraceStream(e))
+            }
+        }
+    }
+
+    /// Stop the session early, surfacing the cleanup result.
+    ///
+    /// Sends `dbg:stop_clear()` over RPC, waits for the reply, and
+    /// returns a [`TraceSummary`]. The [`Drop`] impl then runs as a
+    /// no-op because `cleanup_done` is set on success.
+    pub fn stop(mut self) -> Result<TraceSummary, TraceClientError> {
+        let prior_stopped = self.stopped;
+        self.stopped = true;
+        if !prior_stopped {
+            // Caller-driven stop -- the natural reason is UserStop.
+            self.stop_reason = StopReason::UserStop;
+        }
+        let result = self.run_cleanup_rpc_full();
+        self.cleanup_done = true;
+        // Closing the tracer TCP unblocks any future read.
+        drop(self.tracer.take());
+        let summary = TraceSummary {
+            events_seen: self.limits.events_seen(),
+            stop_reason: self.stop_reason,
+            duration: self.limits.duration(),
+        };
+        result.map(|()| summary)
+    }
+
+    /// Send `dbg:stop_clear()` and drive the round-trip to
+    /// completion. Used by [`TraceSession::stop`] which surfaces
+    /// errors.
+    fn run_cleanup_rpc_full(&mut self) -> Result<(), TraceClientError> {
+        let (pending_id, label) = self.send_cleanup_rpc()?;
+        let reply = drive_pending(
+            &mut self.parent.adapter,
+            &mut self.parent.rpc,
+            pending_id,
+            label,
+        )?;
+        if let Some(reason) = is_badrpc(&reply) {
+            return Err(TraceClientError::BadRpc {
+                call: label,
+                reason: Box::new(reason.clone()),
+            });
+        }
+        // dbg:stop_clear/0 returns `ok` on success.
+        match &reply {
+            Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+            _ => Err(TraceClientError::UnexpectedReply {
+                call: label,
+                term: Box::new(reply),
+            }),
+        }
+    }
+
+    /// Send `dbg:stop_clear()` without waiting for the reply.
+    ///
+    /// Used by [`Drop`]: a destructor cannot block on a peer that
+    /// may already be unhealthy. The sent bytes still drain to the
+    /// remote rex server through the kernel socket buffer; the
+    /// server processes the request even if our process exits
+    /// immediately afterwards.
+    fn send_cleanup_rpc(&mut self) -> Result<(PendingId, &'static str), TraceClientError> {
+        let env = encode_stop_clear_call();
+        let RpcEnvelope {
+            module,
+            function,
+            args,
+            label,
+        } = env;
+        let (pending_id, msg) = self.parent.rpc.call(module, function, args);
+        send_msg(&mut self.parent.adapter, msg)?;
+        Ok((pending_id, label))
+    }
+}
+
+impl<'a, A: Adapter> Iterator for TraceSession<'a, A> {
+    type Item = Result<TraceEvent, TraceClientError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.stopped {
+            return None;
+        }
+        match self.next_event() {
+            Ok(Some(event)) => Some(Ok(event)),
+            Ok(None) => None,
+            Err(e) => {
+                // next_event already set stopped + stop_reason.
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+impl<'a, A: Adapter> Drop for TraceSession<'a, A> {
+    fn drop(&mut self) {
+        if self.cleanup_done {
+            return;
+        }
+        // Best-effort: send the cleanup envelope and swallow any
+        // error. We deliberately do not wait for the reply -- a
+        // destructor cannot block the consumer's exit path on a
+        // potentially-unhealthy peer. See scope doc *Behavioural
+        // guarantee #1*.
+        let _ = self.send_cleanup_rpc();
+        self.cleanup_done = true;
+    }
+}
+
+/// Outcome of a [`TraceSession`].
+#[derive(Debug, Clone)]
+pub struct TraceSummary {
+    /// Total events delivered to the consumer (including events
+    /// returned from the most recent `next_event` call).
+    pub events_seen: u64,
+    /// Why the session ended.
+    pub stop_reason: StopReason,
+    /// Wall-clock duration from session start to stop.
+    pub duration: Duration,
+}
+
+/// Reason a [`TraceSession`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// `Limits::max_events` reached.
+    MaxEvents,
+    /// `Limits::max_duration` elapsed.
+    MaxDuration,
+    /// Remote tracer closed the TCP socket (orderly).
+    RemoteClosed,
+    /// Caller invoked [`TraceSession::stop`].
+    UserStop,
+    /// Transport or RPC error -- see the propagated [`TraceClientError`].
+    Error,
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), TraceClientError> {
+    adapter
+        .send(msg)
+        .map_err(|e| TraceClientError::Adapter(Box::new(e)))
+}
+
+/// Drive a pending RPC to completion or timeout.
+fn drive_pending<A: Adapter>(
+    adapter: &mut A,
+    rpc: &mut Rpc,
+    pending_id: PendingId,
+    label: &'static str,
+) -> Result<Term, TraceClientError> {
+    erly_rpc_blocking::drive(adapter, rpc, pending_id, DEFAULT_RPC_TIMEOUT).map_err(|e| match e {
+        erly_rpc_blocking::DriveError::Timeout => TraceClientError::RpcTimeout { call: label },
+        erly_rpc_blocking::DriveError::NodeDown => TraceClientError::NodeDown { call: label },
+        erly_rpc_blocking::DriveError::Adapter(e) => TraceClientError::Adapter(Box::new(e)),
+    })
+}
+
+/// Check the reply from `erlang:trace_pattern/3`.
+///
+/// A successful call returns a non-negative integer (the count of
+/// matching modules / function patterns updated; for `'receive'` the
+/// OTP 28 implementation returns `1`). An error reply is a 2-tuple
+/// `{error, Reason}`. Any other shape is unexpected.
+fn check_trace_pattern_reply(reply: &Term) -> Result<(), TraceClientError> {
+    if let Some(reason) = is_badrpc(reply) {
+        return Err(TraceClientError::BadRpc {
+            call: "erlang:trace_pattern",
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match reply {
+        Term::SmallInteger(_) | Term::Integer(_) => Ok(()),
+        Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
+            Err(TraceClientError::RemoteRefused {
+                call: "erlang:trace_pattern",
+                reason: Box::new(elements[1].clone()),
+            })
+        }
+        _ => Err(TraceClientError::UnexpectedReply {
+            call: "erlang:trace_pattern",
+            term: Box::new(reply.clone()),
+        }),
+    }
+}
+
+fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceClientError> {
+    // dbg:tp / dbg:tpl reply: `{ok, [{matched, _Node, N}]}` or
+    //   `{error, Reason}` or `{ok, []}` for no-match.
+    // dbg:p reply: `{ok, [{matched, _Node, N}]}` or `{error, Reason}`.
+    if let Some(reason) = is_badrpc(reply) {
+        return Err(TraceClientError::BadRpc {
+            call: label,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match reply {
+        Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
+            Err(TraceClientError::RemoteRefused {
+                call: label,
+                reason: Box::new(elements[1].clone()),
+            })
+        }
+        Term::Tuple(elements) if elements.len() == 2 && atom_eq(&elements[0], "ok") => {
+            // Walk the match list: a {matched, Node, 0, Else} 4-tuple signals a
+            // per-node failure from dbg:do_tp_on_nodes (dbg.erl lines 656-665).
+            // The 3-tuple {matched, Node, N} is the success shape.
+            if let Term::List {
+                elements: items, ..
+            } = &elements[1]
+            {
+                for item in items {
+                    if let Term::Tuple(t) = item
+                        && t.len() == 4
+                        && atom_eq(&t[0], "matched")
+                    {
+                        return Err(TraceClientError::TracePatternRefused {
+                            call: label,
+                            node: Box::new(t[1].clone()),
+                            rpc_error: Box::new(t[3].clone()),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(TraceClientError::UnexpectedReply {
+            call: label,
+            term: Box::new(reply.clone()),
+        }),
+    }
+}
+
+fn parse_listen_port_reply(reply: &Term) -> Result<u16, TraceClientError> {
+    // dbg:trace_port_control(Node, get_listen_port) returns
+    // `{ok, Port}` or `{error, Reason}`.
+    if let Some(reason) = is_badrpc(reply) {
+        return Err(TraceClientError::BadRpc {
+            call: "dbg:trace_port_control",
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match reply {
+        Term::Tuple(elements) if elements.len() == 2 && atom_eq(&elements[0], "ok") => {
+            match &elements[1] {
+                Term::SmallInteger(n) => Ok(*n as u16),
+                Term::Integer(n) if (0..=u16::MAX as i32).contains(n) => Ok(*n as u16),
+                _ => Err(TraceClientError::UnexpectedReply {
+                    call: "dbg:trace_port_control",
+                    term: Box::new(reply.clone()),
+                }),
+            }
+        }
+        Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
+            Err(TraceClientError::RemoteRefused {
+                call: "dbg:trace_port_control",
+                reason: Box::new(elements[1].clone()),
+            })
+        }
+        _ => Err(TraceClientError::UnexpectedReply {
+            call: "dbg:trace_port_control",
+            term: Box::new(reply.clone()),
+        }),
+    }
+}
+
+fn connect_tracer_port(host: &str, port: u16) -> Result<TracerClient<TcpStream>, TraceClientError> {
+    // The remote node reports its hostname in `peer.name`. We
+    // connect there directly; v0.1 does not silently rewrite the
+    // host to localhost on failure, since on remote-node deployments
+    // that would mask a misconfiguration by connecting to a
+    // potentially-unrelated local port.
+    let stream = TcpStream::connect((host, port)).map_err(TraceClientError::TracerListen)?;
+    // Reasonable default; the LimitTracker enforces the real
+    // wall-clock cap independently.
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(TraceClientError::TracerListen)?;
+    Ok(TracerClient::new(stream))
+}
+
+fn node_atom(node_name: &NodeName) -> Result<Atom, TraceClientError> {
+    Atom::from_utf8(node_name.as_str().as_bytes())
+        .map_err(|_| TraceClientError::InvalidRecipe("peer node name does not fit in an OTP atom"))
+}
+
+fn atom_eq(t: &Term, name: &str) -> bool {
+    matches!(t, Term::Atom(a) if a.as_str() == name)
+}
+
+fn is_pid(t: &Term) -> bool {
+    matches!(t, Term::Pid(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- is_badrpc detection across all parsers ---
+
+    #[test]
+    fn check_trace_pattern_reply_detects_badrpc() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("badrpc")),
+            Term::Atom(known_atom("nodedown")),
+        ]);
+        let err = check_trace_pattern_reply(&reply).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TraceClientError::BadRpc {
+                    call: "erlang:trace_pattern",
+                    ..
+                }
+            ),
+            "expected BadRpc for erlang:trace_pattern, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn check_setup_reply_detects_badrpc() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("badrpc")),
+            Term::Atom(known_atom("nodedown")),
+        ]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        assert!(
+            matches!(err, TraceClientError::BadRpc { call: "dbg:tp", .. }),
+            "expected BadRpc for dbg:tp, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn parse_listen_port_reply_detects_badrpc() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("badrpc")),
+            Term::Atom(known_atom("nodedown")),
+        ]);
+        let err = parse_listen_port_reply(&reply).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TraceClientError::BadRpc {
+                    call: "dbg:trace_port_control",
+                    ..
+                }
+            ),
+            "expected BadRpc for dbg:trace_port_control, got {err:?}"
+        );
+    }
+
+    // --- TracePatternRefused detection ---
+
+    #[test]
+    fn check_setup_reply_detects_four_tuple_failure() {
+        // {ok, [{matched, 'node@host', 0, {error, some_reason}}]}
+        // models the shape dbg:do_tp_on_nodes emits when per-node tp fails.
+        let rpc_error = Term::Tuple(vec![
+            Term::Atom(known_atom("error")),
+            Term::Atom(known_atom("some_reason")),
+        ]);
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("ok")),
+            Term::List {
+                elements: vec![Term::Tuple(vec![
+                    Term::Atom(known_atom("matched")),
+                    Term::Atom(known_atom("node@host")),
+                    Term::SmallInteger(0),
+                    rpc_error.clone(),
+                ])],
+                tail: Box::new(Term::Nil),
+            },
+        ]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        match err {
+            TraceClientError::TracePatternRefused { call, .. } => {
+                assert_eq!(call, "dbg:tp");
+            }
+            other => panic!("expected TracePatternRefused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_accepts_small_integer() {
+        // erlang:trace_pattern('receive', ..., []) returns 1 on OTP 28.
+        assert!(check_trace_pattern_reply(&Term::SmallInteger(1)).is_ok());
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_accepts_integer() {
+        assert!(check_trace_pattern_reply(&Term::Integer(42)).is_ok());
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_surfaces_error_tuple() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("error")),
+            Term::Atom(known_atom("badarg")),
+        ]);
+        let err = check_trace_pattern_reply(&reply).unwrap_err();
+        assert!(matches!(
+            err,
+            TraceClientError::RemoteRefused {
+                call: "erlang:trace_pattern",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_unexpected_shape() {
+        let reply = Term::Atom(known_atom("wat"));
+        let err = check_trace_pattern_reply(&reply).unwrap_err();
+        assert!(matches!(
+            err,
+            TraceClientError::UnexpectedReply {
+                call: "erlang:trace_pattern",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn check_setup_reply_accepts_ok_match_list() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("ok")),
+            Term::List {
+                elements: vec![Term::Tuple(vec![
+                    Term::Atom(known_atom("matched")),
+                    Term::Atom(known_atom("node@host")),
+                    Term::SmallInteger(3),
+                ])],
+                tail: Box::new(Term::Nil),
+            },
+        ]);
+        assert!(check_setup_reply("dbg:tp", &reply).is_ok());
+    }
+
+    #[test]
+    fn check_setup_reply_surfaces_error() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("error")),
+            Term::Atom(known_atom("badarg")),
+        ]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        match err {
+            TraceClientError::RemoteRefused { call, reason } => {
+                assert_eq!(call, "dbg:tp");
+                assert!(matches!(*reason, Term::Atom(a) if a.as_str() == "badarg"));
+            }
+            other => panic!("expected RemoteRefused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_setup_reply_unexpected_shape() {
+        let reply = Term::Atom(known_atom("yolo"));
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        assert!(matches!(
+            err,
+            TraceClientError::UnexpectedReply { call: "dbg:tp", .. }
+        ));
+    }
+
+    #[test]
+    fn parse_listen_port_reply_ok() {
+        let reply = Term::Tuple(vec![Term::Atom(known_atom("ok")), Term::Integer(54321)]);
+        assert_eq!(parse_listen_port_reply(&reply).unwrap(), 54321);
+    }
+
+    #[test]
+    fn parse_listen_port_reply_small_integer() {
+        let reply = Term::Tuple(vec![Term::Atom(known_atom("ok")), Term::SmallInteger(42)]);
+        assert_eq!(parse_listen_port_reply(&reply).unwrap(), 42);
+    }
+
+    #[test]
+    fn parse_listen_port_reply_error_term() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("error")),
+            Term::Atom(known_atom("not_a_port")),
+        ]);
+        let err = parse_listen_port_reply(&reply).unwrap_err();
+        assert!(matches!(
+            err,
+            TraceClientError::RemoteRefused {
+                call: "dbg:trace_port_control",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_listen_port_reply_unexpected_shape() {
+        let reply = Term::Atom(known_atom("nope"));
+        let err = parse_listen_port_reply(&reply).unwrap_err();
+        assert!(matches!(err, TraceClientError::UnexpectedReply { .. }));
+    }
+}

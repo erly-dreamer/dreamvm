@@ -1,4 +1,4 @@
-# inputs.toml -- curated rizer-spec oracle inputs.
+# inputs.toml -- curated erly-spec oracle inputs.
 #
 # Each [[input]] block supplies one complete Erlang module source that the
 # probe compiles via compile:file/2 with [debug_info] and extracts the

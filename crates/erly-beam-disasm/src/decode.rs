@@ -1,0 +1,400 @@
+//! The disassembly orchestrator: header, instruction loop, function
+//! chunking, and the call into the resolve pass.
+//!
+//! Mirrors `beam_disasm.erl`'s `beam_disasm_code` / `disasm_code` /
+//! `get_function_chunks` / `resolve_names` pipeline.
+
+use erly_beam_format::{LineTable, ParsedBeam};
+use erly_etf::Term;
+use erly_symbols::Atom;
+
+use crate::error::DisasmError;
+use crate::opcodes::{self, Opcode};
+use crate::operand::{Cursor, Operand};
+use crate::resolve::{self, FunctionTable};
+
+/// A fully decoded and resolved module disassembly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Disassembly {
+    /// The module being disassembled (atom-table index 1).
+    pub module: Atom,
+    /// `InstructionSet` from the `Code` sub-header. Always 0
+    /// (`BEAM_FORMAT_NUMBER`); validated on decode.
+    pub instruction_set: u32,
+    /// `OpcodeMax` from the `Code` sub-header.
+    pub opcode_max: u32,
+    /// One entry per function in the module, in code order.
+    pub functions: Vec<Function>,
+}
+
+/// One function's decoded instructions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Function {
+    /// Function name (from the `func_info` instruction).
+    pub name: Atom,
+    /// Function arity.
+    pub arity: u32,
+    /// Entry label (the `label` immediately following `func_info`).
+    pub entry: u32,
+    /// The function body, including the leading `func_info` and entry
+    /// `label`, mirroring `beam_disasm`'s `#function.code`.
+    pub instructions: Vec<Instruction>,
+}
+
+/// One decoded instruction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Instruction {
+    /// The opcode (name + arity + deprecation), from `genop.tab`.
+    pub op: Opcode,
+    /// Operands in wire order. Semantic roles (which operand is the
+    /// fail label, which is the destination) follow from the opcode;
+    /// this crate does not regroup them the way `beam_disasm` does.
+    pub args: Vec<Operand>,
+    /// Source location, present only on `line` instructions whose `u`
+    /// index resolves against a `Line` chunk. `beam_disasm` rewrites
+    /// `{line,[{u,Index}]}` to `{line,[{location,File,Line}]}`; we
+    /// keep the raw operand in `args` and surface the resolved
+    /// location here so the faithful operand list stays lossless.
+    /// `None` when the module has no `Line` chunk or the index is the
+    /// zero sentinel.
+    pub location: Option<SourceLocation>,
+}
+
+/// A resolved source location for a `line` instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLocation {
+    /// Source file name.
+    pub file: String,
+    /// 1-based line number.
+    pub line: u32,
+}
+
+/// A flat decoded instruction before function chunking and resolution.
+pub(crate) struct RawInstruction {
+    pub(crate) op: &'static Opcode,
+    pub(crate) args: Vec<Operand>,
+}
+
+/// Disassemble the `Code` chunk of an already-parsed module.
+///
+/// Resolves operands against the module's atom / import / literal /
+/// string / lambda / line tables. The whole module is required (not
+/// just the `Code` bytes) because resolution is the product: a bare
+/// operand index is not a disassembly.
+pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
+    let code = beam
+        .chunk(b"Code")
+        .ok_or(DisasmError::ChunkDecode {
+            // `Code` is a mandatory chunk in erly-beam-format's parse
+            // gate, so a real ParsedBeam always has it; surface a typed
+            // error rather than panicking if a future caller hands us a
+            // hand-built value without one.
+            table: "Code",
+            detail: "Code chunk absent".to_string(),
+        })?
+        .data;
+
+    // --- Sub-header (20 bytes) -------------------------------------------
+    if code.len() < 20 {
+        return Err(DisasmError::CodeHeaderTruncated { len: code.len() });
+    }
+    let instruction_set = be_u32(code, 4);
+    if instruction_set != 0 {
+        return Err(DisasmError::UnsupportedInstructionSet {
+            found: instruction_set,
+        });
+    }
+    let opcode_max = be_u32(code, 8);
+    // Bytes 0..4 SubSize, 12..16 NumLabels, 16..20 NumFunctions are
+    // skipped exactly as beam_disasm_code does (it binds them with `_`).
+    let stream = &code[20..];
+
+    // --- Tables for the table-only resolutions ---------------------------
+    let atoms = beam.atoms();
+    let literals = match beam.literals() {
+        Some(Ok(lits)) => lits,
+        Some(Err(e)) => return Err(DisasmError::chunk_decode("LitT", e)),
+        None => Vec::new(),
+    };
+
+    // --- Flat instruction decode -----------------------------------------
+    let raw = decode_stream(stream, atoms, &literals)?;
+
+    // --- Function chunking -----------------------------------------------
+    let chunks = chunk_functions(raw)?;
+
+    // --- Resolve pass ----------------------------------------------------
+    let module = module_atom(beam)?;
+    let imports = beam
+        .imports()
+        .map_err(|e| DisasmError::chunk_decode("ImpT", e))?;
+    let strt = beam.chunk(b"StrT").map(|c| c.data).unwrap_or(&[]);
+    let lambdas = resolve::decode_funt(beam, &module)?;
+    let lines: Option<LineTable> = match beam.lines() {
+        Some(Ok(table)) => Some(table),
+        Some(Err(e)) => return Err(DisasmError::chunk_decode("Line", e)),
+        None => None,
+    };
+
+    let source = cinf_source(beam);
+    let table = FunctionTable {
+        imports: &imports,
+        strt,
+        lambdas: &lambdas,
+        lines: lines.as_ref(),
+        source: source.as_deref(),
+    };
+
+    let functions = chunks
+        .into_iter()
+        .map(|chunk| resolve::resolve_function(chunk, &table))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(Disassembly {
+        module,
+        instruction_set,
+        opcode_max,
+        functions,
+    })
+}
+
+/// Extract the module's own source path from the `CInf` chunk's
+/// `source` compile-info key -- the same value `beam_disasm` uses to
+/// name line locations in the module source. `CInf` is
+/// `term_to_binary([{version,_},{options,_} | CompileInfo])`, a proplist
+/// of `{atom, value}` tuples. Returns `None` when `CInf` is absent,
+/// fails to decode, or has no `source` entry. Used only to name
+/// [`erly_beam_format::LineFile::Source`] line entries.
+fn cinf_source(beam: &ParsedBeam) -> Option<String> {
+    let info = beam.compile_info()?.ok()?;
+    let Term::List { elements, .. } = info else {
+        return None;
+    };
+    elements.into_iter().find_map(|item| match item {
+        Term::Tuple(kv) => match kv.as_slice() {
+            [Term::Atom(key), value] if key.as_str() == "source" => term_to_string(value),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Convert an Erlang string term -- a proper list of character codes,
+/// or a binary -- to a Rust `String`. `None` for any other shape.
+fn term_to_string(term: &Term) -> Option<String> {
+    match term {
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+            let mut bytes = Vec::with_capacity(elements.len());
+            for e in elements {
+                let b = match e {
+                    Term::SmallInteger(b) => *b,
+                    Term::Integer(i) if (0..=255).contains(i) => *i as u8,
+                    _ => return None,
+                };
+                bytes.push(b);
+            }
+            String::from_utf8(bytes).ok()
+        }
+        Term::Binary(bytes) => String::from_utf8(bytes.clone()).ok(),
+        Term::Nil => Some(String::new()),
+        _ => None,
+    }
+}
+
+fn be_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+/// The module name is atom-table index 1 (the BEAM convention; the
+/// compiler always emits the module name as the first atom).
+fn module_atom(beam: &ParsedBeam) -> Result<Atom, DisasmError> {
+    beam.atoms()
+        .first()
+        .cloned()
+        .ok_or(DisasmError::AtomIndexOutOfRange { index: 1 })
+}
+
+/// Decode the flat instruction stream. Mirrors `disasm_code`: read an
+/// opcode, then `arity` operands, until the bytes run out.
+fn decode_stream(
+    stream: &[u8],
+    atoms: &[Atom],
+    literals: &[Term],
+) -> Result<Vec<RawInstruction>, DisasmError> {
+    let mut cursor = Cursor::new(stream, atoms, literals);
+    let mut out = Vec::new();
+    while !cursor.is_empty() {
+        let (num, offset) = cursor.read_opcode()?;
+        let op = opcodes::lookup(num).ok_or(DisasmError::UnknownOpcode { num, offset })?;
+        let mut args = Vec::with_capacity(op.arity as usize);
+        for _ in 0..op.arity {
+            args.push(cursor.decode_operand()?);
+        }
+        out.push(RawInstruction { op, args });
+    }
+    Ok(out)
+}
+
+/// A function chunk: the leading module-level labels, the `func_info`,
+/// the entry label, and the body up to the next `func_info` /
+/// `int_code_end`. Carries the decoded MFA so the resolve pass needn't
+/// re-read the `func_info` operands.
+pub(crate) struct FunctionChunk {
+    pub(crate) name: Atom,
+    pub(crate) arity: u32,
+    pub(crate) entry: u32,
+    pub(crate) instructions: Vec<RawInstruction>,
+}
+
+/// Split the flat stream into per-function chunks. Mirrors
+/// `get_function_chunks` / `get_funs` / `get_fun`:
+///
+/// - Leading `label`/`line` instructions before a `func_info` are
+///   prepended to that function (the redundant pre-R8 labels OTP keeps).
+/// - Each function body runs from its `func_info` until just before
+///   the *leading labels of the next* `func_info`, or until
+///   `int_code_end` (which terminates the whole segment).
+///
+/// `get_fun` accumulates the body, and when it reaches the next
+/// `func_info` it peels the trailing `label`/`line` run back off as the
+/// next function's leading labels. We implement that by scanning a
+/// `Vec` with indices: find each `func_info`, then back up over the
+/// labels/lines that immediately precede the *next* `func_info`.
+fn chunk_functions(raw: Vec<RawInstruction>) -> Result<Vec<FunctionChunk>, DisasmError> {
+    if raw.is_empty() {
+        return Err(DisasmError::MalformedFunctionStructure {
+            what: "empty code segment",
+        });
+    }
+
+    // Drop a trailing module-level int_code_end; it belongs to no
+    // function (get_fun stops on it without emitting it into a body).
+    let mut instrs = raw;
+    if instrs.last().map(|i| i.op.name) == Some("int_code_end") {
+        instrs.pop();
+    }
+
+    // Index of every func_info, plus a sentinel at the end.
+    let func_info_idx: Vec<usize> = instrs
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.op.name == "func_info")
+        .map(|(idx, _)| idx)
+        .collect();
+
+    if func_info_idx.is_empty() {
+        return Err(DisasmError::MalformedFunctionStructure {
+            what: "no func_info in code segment",
+        });
+    }
+
+    // Only module-level labels/lines may precede the first func_info
+    // (they lead the first function, per get_funs). Anything else is a
+    // malformed stream -- fail loud rather than sweeping it into the
+    // first function's body.
+    if instrs[..func_info_idx[0]].iter().any(|i| !is_leading(i)) {
+        return Err(DisasmError::MalformedFunctionStructure {
+            what: "non-label/line instruction before the first func_info",
+        });
+    }
+
+    // Each function starts at the leading-label run before its
+    // func_info and ends where the next function's leading-label run
+    // begins. The first function's leading labels start at index 0.
+    let mut starts: Vec<usize> = Vec::with_capacity(func_info_idx.len());
+    starts.push(0);
+    for &fi in &func_info_idx[1..] {
+        // Back up over labels/lines immediately preceding this
+        // func_info; they lead this function, not the previous body.
+        let mut start = fi;
+        while start > 0 && is_leading(&instrs[start - 1]) {
+            start -= 1;
+        }
+        starts.push(start);
+    }
+
+    // Boundaries: function i spans starts[i]..starts[i+1] (last to end).
+    let total = instrs.len();
+    let bounds: Vec<(usize, usize)> = starts
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, starts.get(i + 1).copied().unwrap_or(total)))
+        .collect();
+
+    // Distribute instructions into per-function bodies. The bounds are
+    // contiguous and ascending (function i is starts[i]..starts[i+1],
+    // covering 0..total), so a single forward cursor assigns each
+    // instruction in one pass rather than rescanning the bounds.
+    let mut bodies: Vec<Vec<RawInstruction>> = bounds.iter().map(|_| Vec::new()).collect();
+    let mut which = 0usize;
+    for (idx, instr) in instrs.into_iter().enumerate() {
+        while idx >= bounds[which].1 {
+            which += 1;
+        }
+        bodies[which].push(instr);
+    }
+
+    let mut chunks = Vec::with_capacity(bodies.len());
+    for (i, body) in bodies.into_iter().enumerate() {
+        let fi_offset = func_info_idx[i] - bounds[i].0;
+        let func_info = &body[fi_offset];
+        let (name, arity) = func_info_mfa(func_info)?;
+        let entry = match body.get(fi_offset + 1) {
+            Some(next) if next.op.name == "label" => label_value(next)?,
+            _ => {
+                return Err(DisasmError::MalformedFunctionStructure {
+                    what: "func_info not followed by entry label",
+                });
+            }
+        };
+        chunks.push(FunctionChunk {
+            name,
+            arity,
+            entry,
+            instructions: body,
+        });
+    }
+
+    Ok(chunks)
+}
+
+/// A leading instruction in `get_fun`'s sense: `label` or `line`
+/// (`labels_r` walks both off the front of the next function).
+fn is_leading(instr: &RawInstruction) -> bool {
+    matches!(instr.op.name, "label" | "line")
+}
+
+/// Extract `(name, arity)` from a `func_info/3` instruction. Operands
+/// are `[ModuleAtom, FunctionAtom, ArityU]` in wire order.
+fn func_info_mfa(instr: &RawInstruction) -> Result<(Atom, u32), DisasmError> {
+    match instr.args.as_slice() {
+        [_, Operand::Atom(Some(name)), Operand::U(arity)] => Ok((
+            name.clone(),
+            u32::try_from(*arity).map_err(|_| DisasmError::MalformedFunctionStructure {
+                what: "func_info arity out of range",
+            })?,
+        )),
+        _ => Err(DisasmError::MalformedFunctionStructure {
+            what: "func_info operands not {atom, atom, arity}",
+        }),
+    }
+}
+
+/// Extract the `u`-tagged label value from a `label/1` instruction.
+fn label_value(instr: &RawInstruction) -> Result<u32, DisasmError> {
+    match instr.args.as_slice() {
+        [Operand::U(label)] => {
+            u32::try_from(*label).map_err(|_| DisasmError::MalformedFunctionStructure {
+                what: "label value out of range",
+            })
+        }
+        _ => Err(DisasmError::MalformedFunctionStructure {
+            what: "label operand not a u value",
+        }),
+    }
+}

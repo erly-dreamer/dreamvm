@@ -1,0 +1,32 @@
+[package]
+name = "erly-spec-lower"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Semantic bridge lowering parsed Erlang type syntax (erly-erl-ast TypeExpr / erly-spec SpecDb) into erly-types lattice Type values in a caller-supplied TypeCtx."
+
+# Layer 4: lowers already-parsed -spec / -type / -opaque / -callback
+# forms into the erly-types lattice (see crates/xtask/src/main.rs::
+# layer_map). Sans-io per ADR 0002; no oracle (ADR 0008 N/A -- lowers an
+# already-validated AST into our own lattice; see the scope doc). Depends
+# on erly-symbols (identity types), erly-erl-ast (TypeExpr grammar),
+# erly-spec (SpecDb view), and erly-types (the lattice + TypeCtx).
+# Public surface declared in docs/crates/erly-spec-lower.md.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+# erly-etf carries the `BigInt` / `Sign` types embedded in
+# `erly_erl_ast::TypeExpr::BigInteger`; matching that variant faithfully
+# requires naming them. Tier 1, below every other dependency here.
+erly-etf = { path = "../erly-etf" }
+erly-erl-ast = { path = "../erly-erl-ast" }
+erly-spec = { path = "../erly-spec" }
+erly-types = { path = "../erly-types" }
+
+[dev-dependencies]
+# Real-fixture end-to-end test only: parse a committed OTP `.beam`'s Dbgi
+# chunk to abstract code so the lowering can run against forms from the
+# real compiler, not constructed input. Test-only; does not affect the
+# crate's layer (the public surface still starts from already-parsed AST).
+erly-beam-format = { path = "../erly-beam-format" }

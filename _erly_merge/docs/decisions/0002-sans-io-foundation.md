@@ -5,9 +5,9 @@ Date: 2026-05-07
 
 ## Context
 
-`rizer` will host protocol crates: at minimum the Erlang
-distribution protocol (`rizer-erldist`), EPMD client
-(`rizer-epmd`), and RPC layer (`rizer-rpc`). Future protocol
+`erly` will host protocol crates: at minimum the Erlang
+distribution protocol (`erly-erldist`), EPMD client
+(`erly-epmd`), and RPC layer (`erly-rpc`). Future protocol
 crates (trace event subscriptions, observer data, mnesia client,
 release upgrades) are likely.
 
@@ -28,7 +28,7 @@ well-understood.
 
 The sister project `diarizer` bans `tokio` and `async-std`
 outright because diarizer never opens a socket. That ban does not
-transfer to `rizer`, which fundamentally lives on the wire.
+transfer to `erly`, which fundamentally lives on the wire.
 
 ## Decision
 
@@ -40,8 +40,8 @@ Protocol crates are sans-io. They expose state machines that:
   plus typed events ("got reply", "peer disconnected").
 - Own no sockets, no timers, and no runtime.
 
-I/O drivers live in adapter crates: `rizer-erldist-blocking`,
-`rizer-erldist-tokio`, etc. Foundation, protocol, and capability
+I/O drivers live in adapter crates: `erly-erldist-blocking`,
+`erly-erldist-tokio`, etc. Foundation, protocol, and capability
 codec crates have no `tokio` / `async-std` / `mio` / `socket2`
 dependencies. ADR 0028 narrows the discipline to those tiers
 explicitly.
@@ -78,24 +78,24 @@ adapter.
 
 This ADR's sans-io discipline applies to:
 
-- **Foundation tier**: `rizer-etf`, `rizer-symbols`, `rizer-iff`,
-  `rizer-companion-beams`, every format crate.
-- **Protocol tier**: `rizer-erldist`, `rizer-epmd`, `rizer-rpc`,
+- **Foundation tier**: `erly-etf`, `erly-symbols`, `erly-iff`,
+  `erly-companion-beams`, every format crate.
+- **Protocol tier**: `erly-erldist`, `erly-epmd`, `erly-rpc`,
   every state-machine crate. The async trait surface
   (`AsyncAdapter`) lives here too, but the trait definitions
   are type-only via `trait-variant` -- they do not pull in
   tokio.
-- **Capability codec tier**: `rizer-supervisor`, `rizer-pg`,
-  `rizer-global`, `rizer-net-kernel`, and the other codec
+- **Capability codec tier**: `erly-supervisor`, `erly-pg`,
+  `erly-global`, `erly-net-kernel`, and the other codec
   crates that emit wire shapes for OTP modules.
 
 The discipline does NOT apply to:
 
-- I/O adapter crates (`rizer-erldist-{blocking,tokio}` etc.)
-- Pool crates (`rizer-dist-pool-{blocking,tokio}`)
-- Capability client crates (`rizer-<X>-{blocking,tokio}`)
-- Node crates (`rizer-node-{blocking,tokio}`)
-- Host crates (`rizer-<X>-host-{blocking,tokio}`)
+- I/O adapter crates (`erly-erldist-{blocking,tokio}` etc.)
+- Pool crates (`erly-dist-pool-{blocking,tokio}`)
+- Capability client crates (`erly-<X>-{blocking,tokio}`)
+- Node crates (`erly-node-{blocking,tokio}`)
+- Host crates (`erly-<X>-host-{blocking,tokio}`)
 - Application crates
 
 At those tiers, tokio (and other runtime-specific deps) is

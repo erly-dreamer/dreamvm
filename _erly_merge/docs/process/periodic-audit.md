@@ -87,15 +87,15 @@ template-propagated classes surface; prune ones that stop recurring.
 
    **Swept clean (post-#18):** the protocol/format codecs that own wire
    encoding all byte-verify their encoders against OTP captures --
-   `rizer-etf` (`etf_oracle_roundtrip`: `reencode(decode(otp)) == otp`),
-   `rizer-epmd` (encoder output vs captured `req_hex`), and now
-   `rizer-erldist` + `rizer-rpc` (the `'p'`-path / identity-canon
+   `erly-etf` (`etf_oracle_roundtrip`: `reencode(decode(otp)) == otp`),
+   `erly-epmd` (encoder output vs captured `req_hex`), and now
+   `erly-erldist` + `erly-rpc` (the `'p'`-path / identity-canon
    byte-compare oracles added in #18 -- erldist Open Q10, rpc Open Q5).
    The remaining oracle-bearing crates are decoders/parsers with no wire
    encoder (`beam-format`, `cookie`, `elixir-dbgi`, `elixir-spec`,
    `erl-ast`, `symbols`) -- decode-only is correct for them. The
-   phase-9.5 BIF-codec crates (`rizer-supervisor`, `rizer-sys`,
-   `rizer-code`, ...) do not own a protocol oracle: they build
+   phase-9.5 BIF-codec crates (`erly-supervisor`, `erly-sys`,
+   `erly-code`, ...) do not own a protocol oracle: they build
    application-level call terms encoded by the now-verified
    etf/rpc/erldist layer, and their call correctness is a *functional*
    differential (the realotp suite proves a live OTP server accepts the
@@ -105,7 +105,7 @@ template-propagated classes surface; prune ones that stop recurring.
    encoder-private (the decoder learns slots from the wire), so a byte
    compare against OTP's `'D'` header is the wrong tool -- the realotp
    `connect_and_rpc_call_returns_node_name` test asserts live OTP decodes
-   rizer's `'D'` frame instead. No residual. Re-sweep if a new
+   erly's `'D'` frame instead. No residual. Re-sweep if a new
    protocol-owning encoder crate lands.
 
 4. **Deferral-discipline costumes.** Sweep every scope doc's *Deferred*
@@ -116,10 +116,10 @@ template-propagated classes surface; prune ones that stop recurring.
 
 5. **Identity / pattern duplication.** Sweep for copied-not-shared
    shapes: local `TermDescription` / `expect_*` helpers that should
-   `pub use` from `rizer-etf`; per-crate client/driver structs that
+   `pub use` from `erly-etf`; per-crate client/driver structs that
    should share a base; same-named twin types across a dependency edge
-   (e.g. `rizer_erldist::NodeDownReason` vs
-   `rizer_node_blocking::events::NodeDownReason` -- legitimately distinct, but
+   (e.g. `erly_erldist::NodeDownReason` vs
+   `erly_node_blocking::events::NodeDownReason` -- legitimately distinct, but
    needing an explicit mapping, not silent coarsening).
 
 6. **ADR-0010 misapplication.** Sweep for source-text scanner crates
@@ -130,7 +130,7 @@ template-propagated classes surface; prune ones that stop recurring.
 7. **Citations resolve (fabrication).** Every OTP-source citation in a
    scope doc or source comment must point at a file/function that
    actually exists -- the `no fabrication` discipline. The tell that
-   surfaced this axis: `rizer-app-resource`'s `api_funs` cited
+   surfaced this axis: `erly-app-resource`'s `api_funs` cited
    `xref_parser.erl`, a file that does not exist in OTP-29, and the
    typed `ApiSurface` modelled a property with no provenance anywhere
    (it rode all the way to `ready`). High-signal mechanical check:
@@ -139,11 +139,11 @@ template-propagated classes surface; prune ones that stop recurring.
    `~/github/erlang/otp` (or rebar3/relx/elixir for those few). A cited
    *file that exists nowhere* is the strong fabrication signal; line
    numbers within real files rot harmlessly and are low-signal.
-   Triage: most not-found basenames are rizer's own fixtures (in
+   Triage: most not-found basenames are erly's own fixtures (in
    `crates/*/tests/fixtures/`, `oracles/`), regex artifacts (e.g. `b.c`
    from `<a.b.c>` pid notation), or notes about *removed* fixtures --
    those are fine. Only a cited file that exists in neither OTP nor the
-   rizer tree, presented as a real reference, is a finding.
+   erly tree, presented as a real reference, is a finding.
 
    **Swept clean (174 cited OTP basenames):** `api_funs`/`xref_parser.erl`
    was the only OTP-citation fabrication and is already removed; the

@@ -5,7 +5,7 @@ Date: 2026-05-09
 
 ## Context
 
-`rizer-symbols` defines the identity types `Pid`, `Port`, and
+`erly-symbols` defines the identity types `Pid`, `Port`, and
 `Ref` per ADR 0004. Each type's constructor (`Pid::new`,
 `Port::new`, `Ref::new`) rejects `creation == 0` with
 `ConstructionError::ReservedCreation`. The justification in the
@@ -19,10 +19,10 @@ doc comments cites OTP's external-term documentation:
 The phase-9 tracing slice surfaced empirical evidence that this
 rejection is wrong as a decoder validity rule:
 
-1. **`rizer-ttb` v0.1 fixture generation** failed because
+1. **`erly-ttb` v0.1 fixture generation** failed because
    non-distributed escripts produce trace recordings whose
    pids carry `creation = 0`. The fixture generator was
-   amended to call `net_kernel:start([rizer_ttb_fixture,
+   amended to call `net_kernel:start([erly_ttb_fixture,
    shortnames])` before recording so the produced pids would
    carry non-zero creation. The workaround changes the
    recorded process topology (an extra distribution worker
@@ -31,7 +31,7 @@ rejection is wrong as a decoder validity rule:
    recording," only "a non-distributed escript recording with
    net_kernel running."
 
-2. **`rizer-fprof` v0.1 fixture generation** hit the same
+2. **`erly-fprof` v0.1 fixture generation** hit the same
    issue and inherited the same workaround.
 
 3. The OTP source confirms creation=0 is **deliberately
@@ -57,7 +57,7 @@ indicator.
 
 `Pid::new`, `Port::new`, and `Ref::new` accept `creation = 0`.
 The `ConstructionError::ReservedCreation` variant is removed.
-The `DecodeError::ReservedCreation` variant in `rizer-etf` is
+The `DecodeError::ReservedCreation` variant in `erly-etf` is
 removed (no longer reachable).
 
 Consumers that care about the distinction between
@@ -71,7 +71,7 @@ inputs that violate other invariants (e.g.
 
 ## Consequences
 
-- **Decoder honesty.** rizer-etf and any downstream decoder
+- **Decoder honesty.** erly-etf and any downstream decoder
   now accept the full set of wire-format pids/ports/refs that
   OTP itself emits, including the local-encoding fast path
   values.
@@ -87,7 +87,7 @@ inputs that violate other invariants (e.g.
   semver obligation per ADR 0007). Consumers that pattern-
   matched on these variants will fail to compile and will
   need to drop the arm; in practice the only consumers were
-  rizer-symbols' own tests and rizer-etf's own decoder.
+  erly-symbols' own tests and erly-etf's own decoder.
 - **No functional regression for distributed recordings.**
   Trace recordings, distribution captures, and EPMD-mediated
   inputs that already carried non-zero creation values
@@ -96,7 +96,7 @@ inputs that violate other invariants (e.g.
   (`<node.id.serial>`) does not surface creation in any
   variant, so output is unchanged. `Port` and `Ref` display
   formats likewise do not surface creation.
-- **Round-trip property tests.** rizer-etf's encode/decode
+- **Round-trip property tests.** erly-etf's encode/decode
   round-trip tests gain coverage for the creation=0 case;
   they must round-trip cleanly because the producer emits
   creation=0 and the decoder must accept it.
@@ -107,10 +107,10 @@ This ADR does not add a typed marker (`is_pre_distribution`
 or similar). The `u32` creation field is the marker; the
 extra type would be cosmetic.
 
-This ADR does not change the encoding side of rizer-etf:
+This ADR does not change the encoding side of erly-etf:
 the encoder writes whatever `creation` value the `Pid`
 carries, including zero. There is no producer-side rule
-that says "rizer must not emit creation=0"; if a consumer
+that says "erly must not emit creation=0"; if a consumer
 constructed a `Pid` with creation=0 and asked us to encode
 it, that is the consumer's choice.
 
@@ -124,7 +124,7 @@ not producer-side stylistic guidance from the OTP docs.
 ## Amendment relationship
 
 Amends ADR 0004. ADR 0004's core rule (identity types live
-once in `rizer-symbols`) is unchanged. This ADR refines the
+once in `erly-symbols`) is unchanged. This ADR refines the
 *content* of those types' invariants: structural invariants
 the wire format requires, not producer-side OTP guidance the
 wire format permits exceptions to.

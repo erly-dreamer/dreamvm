@@ -1,6 +1,6 @@
 #!/usr/bin/env escript
 %% disk-log/probe.erl -- canonical-implementation probe for the
-%% rizer-disk-log differential oracle.
+%% erly-disk-log differential oracle.
 %%
 %% Reads one fixture path per line on stdin. The path's *basename*
 %% selects which probe variant to run:
@@ -71,7 +71,7 @@ emit_log(Path, Filename) ->
     %% on-disk shape as halt-logs: an 8-byte file header followed
     %% by internal-format entry frames. Opening one as `type=halt`
     %% in `read_only` mode gives back the segment's terms verbatim
-    %% (validated empirically against rizer-disk-log's parse).
+    %% (validated empirically against erly-disk-log's parse).
     %% Read the file's status byte directly to surface
     %% closed/opened to the oracle (disk_log:open wraps and
     %% normalises this).

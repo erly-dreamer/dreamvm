@@ -1,0 +1,23 @@
+[package]
+name = "erly-dets"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Read-only parser for OTP DETS v9 on-disk files (and mnesia disc_copies .DCD files)."
+
+# Layer 2 (see crates/xtask/src/main.rs::layer_map). Sans-io per ADR 0002.
+# Public surface declared in docs/crates/erly-dets.md.
+
+[dependencies]
+# erly-etf transitively brings erly-symbols (atoms, pids, etc.); we
+# do not depend on erly-symbols directly because no erly-dets type
+# names a erly-symbols identity type at the public surface.
+erly-etf = { path = "../erly-etf" }
+thiserror = { workspace = true }
+md-5 = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"
+toml = { workspace = true }
+serde = { version = "1", features = ["derive"] }

@@ -1,4 +1,4 @@
-//! BeamDisasm oracle (rizer-beam-disasm vs beam_disasm:file/1).
+//! BeamDisasm oracle (erly-beam-disasm vs beam_disasm:file/1).
 
 use std::process::Command;
 
@@ -10,7 +10,7 @@ use super::shared::{
 
 const BEAM_DISASM_PROBE_REL: &str = "oracles/beam-disasm/probe.erl";
 const BEAM_DISASM_INPUTS_REL: &str = "oracles/beam-disasm/inputs.toml";
-const BEAM_DISASM_ORACLE_REL: &str = "../rizer-beam-disasm/tests/fixtures/beam_disasm_oracle.toml";
+const BEAM_DISASM_ORACLE_REL: &str = "../erly-beam-disasm/tests/fixtures/beam_disasm_oracle.toml";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,7 +72,7 @@ pub fn gen_beam_disasm_oracle() -> Result<(), String> {
         .collect();
 
     let header = format!(
-        "# beam_disasm_oracle.toml -- committed differential oracle for rizer-beam-disasm\n\
+        "# beam_disasm_oracle.toml -- committed differential oracle for erly-beam-disasm\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-beam-disasm-oracle\n\

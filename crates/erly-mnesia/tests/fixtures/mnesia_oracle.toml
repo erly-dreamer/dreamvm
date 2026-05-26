@@ -1,0 +1,112 @@
+# mnesia_oracle.toml -- committed differential oracle for erly-mnesia
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-mnesia-fixtures
+#   cargo xtask gen-mnesia-oracle
+#
+# OTP release: 28
+# Probe:       crates/xtask/oracles/mnesia/probe.erl
+# Fixtures:    crates/erly-mnesia/tests/fixtures/
+#
+# Schema is per-entry-tagged via `kind`:
+#   kind = "table" -- one per (fixture, table); fields:
+#     fixture, table, table_type, storage,
+#     records_hex (term_to_binary per record, hex, sorted lex).
+#   kind = "dir"   -- one per fixture; fields:
+#     fixture, table_count, files (sorted basenames).
+
+[[entry]]
+kind = "table"
+fixture = "schema-only"
+table = "schema"
+table_type = "set"
+storage = "disc_copies"
+records_hex = []
+
+[[entry]]
+kind = "table"
+fixture = "schema-only"
+table = "audit_trail"
+table_type = "set"
+storage = "disc_copies"
+records_hex = []
+
+[[entry]]
+kind = "table"
+fixture = "schema-only"
+table = "memcache"
+table_type = "set"
+storage = "ram_copies"
+records_hex = []
+
+[[entry]]
+kind = "dir"
+fixture = "schema-only"
+table_count = 2
+files = ["LATEST.LOG", "audit_trail.DCD", "schema.DAT"]
+
+[[entry]]
+kind = "table"
+fixture = "disc-copies-typical"
+table = "schema"
+table_type = "set"
+storage = "disc_copies"
+records_hex = []
+
+[[entry]]
+kind = "table"
+fixture = "disc-copies-typical"
+table = "accounts"
+table_type = "set"
+storage = "disc_copies"
+records_hex = ["83680477086163636f756e747361016b000575736572316164", "83680477086163636f756e747361026b0005757365723261c8", "83680477086163636f756e747361046b000575736572346200000190", "83680477086163636f756e747361056b0005757365723562000001f4", "83680477086163636f756e747361066b0005757365723662000004b0", "83680477086163636f756e747361076b000575736572376200000578", "83680477086163636f756e747361086b000575736572386200000640", "83680477086163636f756e747361096b000575736572396200000708", "83680477086163636f756e7473610a6b000675736572313062000007d0"]
+
+[[entry]]
+kind = "dir"
+fixture = "disc-copies-typical"
+table_count = 1
+files = ["DECISION_TAB.LOG", "LATEST.LOG", "accounts.DCD", "accounts.DCL", "schema.DAT"]
+
+[[entry]]
+kind = "table"
+fixture = "disc-only-typical"
+table = "schema"
+table_type = "set"
+storage = "disc_copies"
+records_hex = []
+
+[[entry]]
+kind = "table"
+fixture = "disc-only-typical"
+table = "blobs"
+table_type = "set"
+storage = "disc_only_copies"
+records_hex = ["8368037705626c6f627361016d00000006626c6f622d31", "8368037705626c6f627361026d00000006626c6f622d32", "8368037705626c6f627361036d00000006626c6f622d33", "8368037705626c6f627361046d00000006626c6f622d34", "8368037705626c6f627361056d00000006626c6f622d35", "8368037705626c6f627361066d00000006626c6f622d36", "8368037705626c6f627361076d00000006626c6f622d37", "8368037705626c6f627361086d00000006626c6f622d38"]
+
+[[entry]]
+kind = "dir"
+fixture = "disc-only-typical"
+table_count = 1
+files = ["LATEST.LOG", "blobs.DAT", "schema.DAT"]
+
+[[entry]]
+kind = "table"
+fixture = "bag-typical"
+table = "schema"
+table_type = "set"
+storage = "disc_copies"
+records_hex = []
+
+[[entry]]
+kind = "table"
+fixture = "bag-typical"
+table = "tags"
+table_type = "bag"
+storage = "disc_copies"
+records_hex = ["8368037704746167737704626574617703726564", "8368037704746167737704626574617704626c7565", "8368037704746167737705616c7068617703726564", "8368037704746167737705616c7068617704626c7565", "8368037704746167737705616c7068617704676f6c64", "8368037704746167737705616c7068617705677265656e", "836803770474616773770564656c7461770673696c766572", "836803770474616773770567616d6d617703726564", "836803770474616773770567616d6d617704626c7565", "836803770474616773770567616d6d617705677265656e"]
+
+[[entry]]
+kind = "dir"
+fixture = "bag-typical"
+table_count = 1
+files = ["DECISION_TAB.LOG", "LATEST.LOG", "schema.DAT", "tags.DCD", "tags.DCL"]

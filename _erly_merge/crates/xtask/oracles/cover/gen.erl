@@ -9,7 +9,7 @@ main([Scenario, DestDir]) ->
     ok = filelib:ensure_dir(DestDir ++ "/"),
     %% Use a separate tmpdir for worker .erl sources so only the
     %% cover.coverdata fixture lands in the committed fixture dir.
-    {ok, TmpDir} = file_tmpdir("rizer_cover_gen"),
+    {ok, TmpDir} = file_tmpdir("erly_cover_gen"),
     try
         run(list_to_atom(Scenario), TmpDir, DestDir)
     after

@@ -1,0 +1,42 @@
+# cprof_oracle.toml -- committed differential oracle for erly-cprof
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-cprof-fixtures
+#   cargo xtask gen-cprof-oracle
+#
+# OTP release: 28
+# Probe:       crates/xtask/oracles/cprof/probe.erl
+# Fixtures:    crates/erly-cprof/tests/fixtures/
+#
+# Schema:
+#   kind = "analysis" -- one per fixture; fields:
+#     fixture, total_call_count,
+#     modules: list of {module, mod_call_count, top_funcs}
+#       top_funcs: top 20 functions by call count, lex-sorted,
+#                  each entry is [mfa_string, call_count]
+
+[[entry]]
+kind = "analysis"
+fixture = "typical-analyse-1"
+total_call_count = 10001
+
+[[entry.modules]]
+module = "cprof_worker"
+mod_call_count = 10001
+top_funcs = [["cprof_worker:add/2", 10000], ["cprof_worker:module_info/0", 0], ["cprof_worker:module_info/1", 0], ["cprof_worker:sum_to/1", 1]]
+
+[[entry]]
+kind = "analysis"
+fixture = "single-module"
+total_call_count = 10001
+
+[[entry.modules]]
+module = "cprof_worker"
+mod_call_count = 10001
+top_funcs = [["cprof_worker:add/2", 10000], ["cprof_worker:module_info/0", 0], ["cprof_worker:module_info/1", 0], ["cprof_worker:sum_to/1", 1]]
+
+[[entry]]
+kind = "analysis"
+fixture = "empty"
+total_call_count = 0
+modules = []

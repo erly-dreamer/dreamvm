@@ -1,5 +1,5 @@
 #!/usr/bin/env escript
-%% dets/probe.erl -- canonical-implementation probe for the rizer-dets
+%% dets/probe.erl -- canonical-implementation probe for the erly-dets
 %% differential oracle.
 %%
 %% Reads one DETS fixture path per line on stdin. For each fixture:
@@ -28,7 +28,7 @@
 %%        <fixture>\terror:<reason>
 %%
 %% See ADR 0008 for the discipline; oracle entries are committed at
-%% crates/rizer-dets/tests/fixtures/dets_oracle.toml.
+%% crates/erly-dets/tests/fixtures/dets_oracle.toml.
 
 -mode(compile).
 
@@ -91,7 +91,7 @@ handle(Path) ->
                         fun(O, Acc) -> [term_to_binary(O) | Acc] end,
                         [], Tab),
             %% Sort by lexicographic byte order. Same order Rust will
-            %% reproduce after encoding via rizer_etf::encode_with_prefix.
+            %% reproduce after encoding via erly_etf::encode_with_prefix.
             Sorted = lists:sort(Encoded),
             Hexes = [bin_to_hex(B) || B <- Sorted],
             io:format("~s\t~s\t~b\t~b\t~b\t~b\t~b\t~b\t~b\t~b\t~b\t~b\t~b\t~b\t~b\t~s\t~s\t~b\t~s~n",

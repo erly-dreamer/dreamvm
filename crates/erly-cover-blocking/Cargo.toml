@@ -1,0 +1,36 @@
+[package]
+name = "erly-cover-blocking"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Blocking runtime control plane for BEAM coverage (native OTP 27+ path + form-patch path)."
+
+# Layer 7 per crates/xtask/src/main.rs::layer_map. Lifecycle-oriented
+# single crate (ADR 0017 sans-io / -blocking split does NOT apply; the
+# value-add is the composition + lifecycle layer, not BIF wrapping).
+# The BIF codec lives in erly-cover (sans-io); this crate composes
+# erly-anchor, erly-rpc, erly-cluster-fanout, erly-dist-pool-blocking, and
+# erly-erl-rewrite into the consumer-facing session surface.
+# See docs/crates/erly-cover-blocking.md for scope, behavioural guarantees,
+# path selection logic, and design notes.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-cover-types = { path = "../erly-cover-types" }
+erly-erldist = { path = "../erly-erldist" }
+erly-rpc = { path = "../erly-rpc" }
+erly-rpc-blocking = { path = "../erly-rpc-blocking" }
+erly-cluster-fanout = { path = "../erly-cluster-fanout" }
+erly-dist-pool-blocking = { path = "../erly-dist-pool-blocking" }
+erly-anchor = { path = "../erly-anchor" }
+erly-beam-format = { path = "../erly-beam-format" }
+erly-erl-ast = { path = "../erly-erl-ast" }
+erly-erl-rewrite = { path = "../erly-erl-rewrite" }
+erly-etf = { path = "../erly-etf" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
+erly-erldist-blocking = { path = "../erly-erldist-blocking" }
+erly-companion-beams = { path = "../erly-companion-beams" }

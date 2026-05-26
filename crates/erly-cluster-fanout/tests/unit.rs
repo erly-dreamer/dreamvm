@@ -1,0 +1,483 @@
+//! Unit tests for `erly-cluster-fanout`.
+//!
+//! No I/O. No `#[ignore]`. These run in every `cargo test` invocation.
+//!
+//! Coverage:
+//! - `FleetResult` bookkeeping invariants (`is_complete`, `success_count`,
+//!   `failure_count`).
+//! - `FleetError` variant construction and `Display`.
+//! - `FleetError` typed discrimination: consumers can distinguish retryable
+//!   from fatal failures without string-matching.
+//! - `HealthFingerprint` shape construction.
+//! - `PartitionView` consensus-set and disagreement computation against
+//!   hand-constructed `views_by_node` maps.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use erly_cluster::{ClusterError, ReplyParseError, TermDescription};
+use erly_cluster_fanout::{FleetError, FleetResult, HealthFingerprint, PartitionView};
+use erly_etf::Term;
+use erly_symbols::{Atom, NodeName};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn node(s: &str) -> NodeName {
+    NodeName::parse(s).expect("valid node name in test")
+}
+
+fn make_fleet_result<T>(
+    successes: Vec<(&str, T)>,
+    failures: Vec<(&str, FleetError)>,
+    skipped: Vec<&str>,
+) -> FleetResult<T> {
+    FleetResult {
+        successes: successes.into_iter().map(|(n, v)| (node(n), v)).collect(),
+        failures: failures.into_iter().map(|(n, e)| (node(n), e)).collect(),
+        skipped: skipped.into_iter().map(node).collect(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FleetResult bookkeeping
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fleet_result_is_complete_all_success() {
+    let r: FleetResult<u32> = make_fleet_result(
+        vec![("n1@127.0.0.1", 1), ("n2@127.0.0.1", 2)],
+        vec![],
+        vec![],
+    );
+    assert!(r.is_complete());
+    assert_eq!(r.success_count(), 2);
+    assert_eq!(r.failure_count(), 0);
+}
+
+#[test]
+fn fleet_result_is_complete_false_with_failure() {
+    let r: FleetResult<u32> = make_fleet_result(
+        vec![("n1@127.0.0.1", 1)],
+        vec![("n2@127.0.0.1", FleetError::Timeout)],
+        vec![],
+    );
+    assert!(!r.is_complete());
+    assert_eq!(r.success_count(), 1);
+    assert_eq!(r.failure_count(), 1);
+}
+
+#[test]
+fn fleet_result_is_complete_false_with_skipped() {
+    let r: FleetResult<u32> =
+        make_fleet_result(vec![("n1@127.0.0.1", 1)], vec![], vec!["n2@127.0.0.1"]);
+    assert!(!r.is_complete());
+    assert_eq!(r.success_count(), 1);
+    assert_eq!(r.failure_count(), 0);
+    assert_eq!(r.skipped.len(), 1);
+}
+
+#[test]
+fn fleet_result_empty_is_complete() {
+    let r: FleetResult<u32> = make_fleet_result(vec![], vec![], vec![]);
+    assert!(r.is_complete());
+    assert_eq!(r.success_count(), 0);
+    assert_eq!(r.failure_count(), 0);
+}
+
+#[test]
+fn fleet_result_mixed_buckets() {
+    use std::io;
+
+    let io_err: Box<dyn std::error::Error + Send + Sync + 'static> =
+        Box::new(io::Error::new(io::ErrorKind::ConnectionReset, "io error"));
+
+    let r: FleetResult<u32> = make_fleet_result(
+        vec![("n1@127.0.0.1", 42)],
+        vec![("n2@127.0.0.1", FleetError::Adapter(io_err))],
+        vec!["n3@127.0.0.1"],
+    );
+    // Total peer count = 1 + 1 + 1 = 3
+    assert!(!r.is_complete());
+    assert_eq!(r.success_count() + r.failure_count() + r.skipped.len(), 3);
+}
+
+// ---------------------------------------------------------------------------
+// FleetError variant construction and Display
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fleet_error_cluster_display() {
+    let e = FleetError::Cluster(ClusterError::InvalidArgument {
+        reason: "bad argument",
+    });
+    let s = e.to_string();
+    assert!(s.contains("cluster request error"), "got: {s}");
+    assert!(s.contains("bad argument"), "got: {s}");
+}
+
+#[test]
+fn fleet_error_bad_reply_display() {
+    let e = FleetError::BadReply {
+        reason: ReplyParseError::UnexpectedShape {
+            context: "system_info(process_count)",
+            got: TermDescription::Atom("undefined".to_owned()),
+        },
+    };
+    let s = e.to_string();
+    assert!(s.contains("reply parse error"), "got: {s}");
+    assert!(s.contains("system_info"), "got: {s}");
+}
+
+#[test]
+fn fleet_error_bad_rpc_display() {
+    let atom = Atom::from_utf8(b"noconnection").expect("valid atom");
+    let e = FleetError::BadRpc(Term::Atom(atom));
+    let s = e.to_string();
+    assert!(s.contains("badrpc"), "got: {s}");
+    assert!(s.contains("noconnection"), "got: {s}");
+}
+
+#[test]
+fn fleet_error_adapter_display() {
+    use std::io;
+
+    let io_err: Box<dyn std::error::Error + Send + Sync + 'static> = Box::new(io::Error::new(
+        io::ErrorKind::ConnectionReset,
+        "connection reset",
+    ));
+    let e = FleetError::Adapter(io_err);
+    let s = e.to_string();
+    assert!(s.contains("adapter error"), "got: {s}");
+    assert!(s.contains("connection reset"), "got: {s}");
+}
+
+#[test]
+fn fleet_error_timeout_display() {
+    let e = FleetError::Timeout;
+    let s = e.to_string();
+    assert!(s.contains("timeout"), "got: {s}");
+}
+
+#[test]
+fn fleet_error_node_down_display() {
+    let e = FleetError::NodeDown { reason: None };
+    let s = e.to_string();
+    assert!(s.contains("node down"), "got: {s}");
+}
+
+#[test]
+fn fleet_error_no_peers_display() {
+    let e = FleetError::NoPeers;
+    let s = e.to_string();
+    assert!(s.contains("no peers"), "got: {s}");
+}
+
+// ---------------------------------------------------------------------------
+// FleetError typed discrimination
+//
+// Demonstrates that consumers can distinguish retryable from fatal failures
+// programmatically, without string-matching on a flattened message.
+// This is the load-bearing resilience guarantee introduced by the typed
+// variants (docs/stewardship/resilience.md: errors are values, source chain
+// preserved).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fleet_error_typed_discrimination_timeout_vs_bad_rpc() {
+    // A consumer deciding whether to retry a failed peer can distinguish
+    // a transient timeout from a definitive {badrpc, Reason} without
+    // parsing any string.
+    let timeout_err = FleetError::Timeout;
+    let bad_rpc_err = FleetError::BadRpc(Term::Atom(
+        Atom::from_utf8(b"noconnection").expect("valid atom"),
+    ));
+
+    let is_retryable =
+        |e: &FleetError| matches!(e, FleetError::Timeout | FleetError::NodeDown { .. });
+    let is_fatal = |e: &FleetError| {
+        matches!(
+            e,
+            FleetError::BadRpc(_) | FleetError::BadReply { .. } | FleetError::Cluster(_)
+        )
+    };
+
+    assert!(is_retryable(&timeout_err), "Timeout should be retryable");
+    assert!(!is_fatal(&timeout_err), "Timeout should not be fatal");
+
+    assert!(
+        !is_retryable(&bad_rpc_err),
+        "BadRpc should not be retryable"
+    );
+    assert!(is_fatal(&bad_rpc_err), "BadRpc should be fatal");
+}
+
+#[test]
+fn fleet_error_typed_discrimination_cluster_vs_node_down() {
+    // ClusterError (encode failure) is a different failure kind from
+    // NodeDown (connection lost mid-call); both were collapsed into
+    // FleetError::Cluster(String) before this fix.
+    let cluster_err = FleetError::Cluster(ClusterError::InvalidArgument {
+        reason: "spawn not negotiated",
+    });
+    let node_down_err = FleetError::NodeDown { reason: None };
+
+    assert!(
+        matches!(cluster_err, FleetError::Cluster(_)),
+        "encode error should be Cluster"
+    );
+    assert!(
+        matches!(node_down_err, FleetError::NodeDown { .. }),
+        "disconnect mid-call should be NodeDown, not Cluster"
+    );
+}
+
+#[test]
+fn fleet_error_typed_discrimination_bad_reply_inner() {
+    // Consumers can inspect the inner ReplyParseError to decide how to
+    // handle a malformed reply (e.g., surface context for diagnostics).
+    let e = FleetError::BadReply {
+        reason: ReplyParseError::UnexpectedShape {
+            context: "system_info(process_count)",
+            got: TermDescription::Nil,
+        },
+    };
+
+    match &e {
+        FleetError::BadReply {
+            reason:
+                ReplyParseError::UnexpectedShape {
+                    context,
+                    got: TermDescription::Nil,
+                },
+        } => {
+            assert_eq!(*context, "system_info(process_count)");
+        }
+        other => panic!("expected BadReply(UnexpectedShape(Nil)), got: {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HealthFingerprint shape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn health_fingerprint_fields() {
+    let fp = HealthFingerprint {
+        process_count: 1234,
+        memory_total: 67_890_000,
+        run_queue: 3,
+        at: Instant::now(),
+    };
+    assert_eq!(fp.process_count, 1234);
+    assert_eq!(fp.memory_total, 67_890_000);
+    assert_eq!(fp.run_queue, 3);
+}
+
+// ---------------------------------------------------------------------------
+// PartitionView consensus + disagreement
+// ---------------------------------------------------------------------------
+
+fn build_partition_view(raw: Vec<(&str, Vec<&str>)>) -> PartitionView {
+    let views_by_node: HashMap<NodeName, Vec<NodeName>> = raw
+        .iter()
+        .map(|(obs, view)| (node(obs), view.iter().map(|n| node(n)).collect()))
+        .collect();
+    PartitionView::compute(views_by_node)
+}
+
+#[test]
+fn partition_view_healthy_three_nodes() {
+    // All three nodes agree on the same two peers.
+    // OTP semantics: `erlang:nodes()` returns *other* nodes, not self
+    // (erlang.erl:11525-11533: `nodes() -> nodes(visible)`).
+    // So n1 sees [n2, n3]; n2 sees [n1, n3]; n3 sees [n1, n2].
+    // `PartitionView::compute` normalises each observer's view by inserting
+    // the observer into its own view before computing the derived sets, so a
+    // fully-connected cluster yields full consensus and zero disagreement.
+    let pv = build_partition_view(vec![
+        ("n1@127.0.0.1", vec!["n2@127.0.0.1", "n3@127.0.0.1"]),
+        ("n2@127.0.0.1", vec!["n1@127.0.0.1", "n3@127.0.0.1"]),
+        ("n3@127.0.0.1", vec!["n1@127.0.0.1", "n2@127.0.0.1"]),
+    ]);
+
+    // After self-normalisation each observer's effective view is {n1, n2, n3};
+    // intersection = {n1, n2, n3}; disagreement empty.
+    let n1 = node("n1@127.0.0.1");
+    let n2 = node("n2@127.0.0.1");
+    let n3 = node("n3@127.0.0.1");
+    let expected: std::collections::BTreeSet<NodeName> = [n1, n2, n3].into_iter().collect();
+    assert_eq!(
+        pv.consensus_set, expected,
+        "fully-connected cluster should yield full consensus: {:?}",
+        pv.consensus_set
+    );
+    assert!(
+        pv.disagreement.is_empty(),
+        "fully-connected cluster should have no disagreement: {:?}",
+        pv.disagreement
+    );
+    // Raw views_by_node retains the unnormalised `nodes()` output: each
+    // observer's list still excludes self.
+    assert_eq!(pv.views_by_node.len(), 3);
+}
+
+#[test]
+fn partition_view_split_brain() {
+    // n1 sees n2 but not n3; n2 sees n1 but not n3; n3 sees nobody.
+    // After self-normalisation: n1's view = {n1, n2}; n2's view = {n1, n2};
+    // n3's view = {n3}.
+    let pv = build_partition_view(vec![
+        ("n1@127.0.0.1", vec!["n2@127.0.0.1"]),
+        ("n2@127.0.0.1", vec!["n1@127.0.0.1"]),
+        ("n3@127.0.0.1", vec![]),
+    ]);
+
+    // union of normalised views = {n1, n2, n3}.
+    // consensus = {n1,n2} ∩ {n1,n2} ∩ {n3} = {}.
+    // Cross-disagreement pairs (no self-pairs after normalisation):
+    //   n1 missing n3 -> (n3, n1)
+    //   n2 missing n3 -> (n3, n2)
+    //   n3 missing n1 -> (n1, n3)
+    //   n3 missing n2 -> (n2, n3)
+    assert!(
+        pv.consensus_set.is_empty(),
+        "split-brain consensus should be empty: {:?}",
+        pv.consensus_set
+    );
+    assert_eq!(
+        pv.disagreement.len(),
+        4,
+        "expected 4 cross-node disagreements, no self-pairs: {:?}",
+        pv.disagreement
+    );
+    // No self-disagreement pairs after self-normalisation.
+    for (missing, observer) in &pv.disagreement {
+        assert_ne!(
+            missing, observer,
+            "self-normalisation should eliminate self-pairs: {:?}",
+            pv.disagreement
+        );
+    }
+    // n3 should appear as observer for n1 and n2.
+    let n3 = node("n3@127.0.0.1");
+    let n3_as_observer: Vec<&(NodeName, NodeName)> = pv
+        .disagreement
+        .iter()
+        .filter(|(_, obs)| obs == &n3)
+        .collect();
+    assert_eq!(
+        n3_as_observer.len(),
+        2,
+        "n3 should disagree about n1 and n2: {:?}",
+        pv.disagreement
+    );
+}
+
+#[test]
+fn partition_view_single_node() {
+    // Only one Up peer; it sees nobody (no other peers connected).
+    // After self-normalisation its view = {n1}; consensus = {n1};
+    // no disagreement.
+    let pv = build_partition_view(vec![("n1@127.0.0.1", vec![])]);
+    let n1 = node("n1@127.0.0.1");
+    let expected: std::collections::BTreeSet<NodeName> = [n1].into_iter().collect();
+    assert_eq!(pv.consensus_set, expected);
+    assert!(pv.disagreement.is_empty());
+    assert_eq!(pv.views_by_node.len(), 1);
+}
+
+#[test]
+fn partition_view_asymmetric_split() {
+    // n1 sees [n2, n3]; n2 sees [n1]; n3 sees [n1].
+    // n2 and n3 do not see each other.
+    // After self-normalisation:
+    //   n1's view = {n1, n2, n3}
+    //   n2's view = {n1, n2}
+    //   n3's view = {n1, n3}
+    let pv = build_partition_view(vec![
+        ("n1@127.0.0.1", vec!["n2@127.0.0.1", "n3@127.0.0.1"]),
+        ("n2@127.0.0.1", vec!["n1@127.0.0.1"]),
+        ("n3@127.0.0.1", vec!["n1@127.0.0.1"]),
+    ]);
+
+    // consensus = {n1,n2,n3} ∩ {n1,n2} ∩ {n1,n3} = {n1}.
+    // Cross-disagreement (no self-pairs):
+    //   n2 misses n3 -> (n3, n2)
+    //   n3 misses n2 -> (n2, n3)
+    let n1 = node("n1@127.0.0.1");
+    let n2 = node("n2@127.0.0.1");
+    let n3 = node("n3@127.0.0.1");
+    let expected: std::collections::BTreeSet<NodeName> = [n1].into_iter().collect();
+    assert_eq!(
+        pv.consensus_set, expected,
+        "only n1 should be in consensus: {:?}",
+        pv.consensus_set
+    );
+    assert_eq!(
+        pv.disagreement.len(),
+        2,
+        "expected 2 cross-node disagreements: {:?}",
+        pv.disagreement
+    );
+    for (missing, observer) in &pv.disagreement {
+        assert_ne!(
+            missing, observer,
+            "self-normalisation should eliminate self-pairs: {:?}",
+            pv.disagreement
+        );
+    }
+    // n3 is missing from n2's view: (n3, n2) pair should be present.
+    assert!(
+        pv.disagreement
+            .iter()
+            .any(|(missing, obs)| missing == &n3 && obs == &n2),
+        "n3 should be missing from n2's view: {:?}",
+        pv.disagreement
+    );
+    // n2 is missing from n3's view: (n2, n3) pair should be present.
+    assert!(
+        pv.disagreement
+            .iter()
+            .any(|(missing, obs)| missing == &n2 && obs == &n3),
+        "n2 should be missing from n3's view: {:?}",
+        pv.disagreement
+    );
+}
+
+#[test]
+fn partition_view_asymmetric() {
+    // n1 sees [n2], n2 sees []. Post-normalisation: n1's view = {n1, n2};
+    // n2's view = {n2}. Union = {n1, n2}; consensus = {n2}; disagreement:
+    // n2 missing n1 -> (n1, n2). No self-pairs.
+    let pv = build_partition_view(vec![
+        ("n1@127.0.0.1", vec!["n2@127.0.0.1"]),
+        ("n2@127.0.0.1", vec![]),
+    ]);
+
+    let n1 = node("n1@127.0.0.1");
+    let n2 = node("n2@127.0.0.1");
+    let expected: std::collections::BTreeSet<NodeName> = [n2.clone()].into_iter().collect();
+    assert_eq!(
+        pv.consensus_set, expected,
+        "only n2 (visible to both observers post-normalisation) should be in \
+         consensus: {:?}",
+        pv.consensus_set
+    );
+    assert_eq!(
+        pv.disagreement,
+        vec![(n1, n2)],
+        "expected exactly one cross-node pair, no self-pairs: {:?}",
+        pv.disagreement
+    );
+}
+
+#[test]
+fn partition_view_empty() {
+    // Empty input: empty consensus, empty disagreement. Sanity.
+    let pv = build_partition_view(vec![]);
+    assert!(pv.consensus_set.is_empty());
+    assert!(pv.disagreement.is_empty());
+    assert!(pv.views_by_node.is_empty());
+}

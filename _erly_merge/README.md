@@ -1,4 +1,4 @@
-# rizer
+# erly
 
 **Production-grade Rust crates for BEAM tool builders.**
 
@@ -40,7 +40,7 @@ it. See `docs/decisions/0007-versioning-and-stability.md`.
 
 ## See elsewhere for
 
-`rizer` is one piece of a larger landscape. For things outside
+`erly` is one piece of a larger landscape. For things outside
 its scope:
 
 - **Embedding Rust in Erlang/Elixir** -- use `rustler`. We are

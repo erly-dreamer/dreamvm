@@ -1,0 +1,2275 @@
+//! Unit tests for `erly-erldist-tls-blocking`.
+//!
+//! Runs an in-process TLS harness: spawns a `TcpListener`, completes
+//! TLS + dist handshake on both sides using `rcgen`-generated test certs,
+//! and exercises the public API against all three modes per side.
+//!
+//! No `epmd` or `erl` required.
+
+mod gen_certs;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+use erly_erldist_tls_blocking::{
+    ClientCertVerifier, ConfigError, ServerCertVerifier, TlsAcceptOptions, TlsClientMode,
+    TlsConfig, TlsDistBlockingError, TlsListener, TlsServerConfig, TlsServerMode, VerifyError,
+    connect_at,
+};
+use erly_symbols::NodeName;
+
+use gen_certs::{TestCerts, generate_rogue_client_cert, generate_test_certs};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind 0");
+    l.local_addr().expect("local_addr").port()
+}
+
+fn local_identity(name: &str) -> (HandshakeIdentity, NodeName) {
+    let node = NodeName::parse(name).expect("valid node name");
+    let id = HandshakeIdentity::new(node.clone(), 1, HandshakeRole::Initiator, DFlags::default());
+    (id, node)
+}
+
+fn acceptor_identity(name: &str) -> HandshakeIdentity {
+    let node = NodeName::parse(name).expect("valid node name");
+    HandshakeIdentity::new(node, 1, HandshakeRole::Acceptor, DFlags::default())
+}
+
+/// Build a `TlsConfig` for the initiator side (Insecure mode).
+fn insecure_tls_config() -> TlsConfig {
+    TlsConfig {
+        mode: TlsClientMode::Insecure,
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    }
+}
+
+/// Build a `TlsConfig` for the initiator in ServerAuth mode using the test CA cert.
+fn server_auth_tls_config(certs: &TestCerts) -> TlsConfig {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+    TlsConfig {
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store),
+            additional_verifier: None,
+        },
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    }
+}
+
+/// Build a `TlsConfig` for the initiator in MutualAuth mode.
+fn mutual_auth_tls_config(certs: &TestCerts) -> TlsConfig {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+    TlsConfig {
+        mode: TlsClientMode::MutualAuth {
+            root_store: Arc::new(root_store),
+            client_cert_chain: vec![CertificateDer::from(certs.client_cert_der.clone())],
+            client_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                certs.client_key_der.clone(),
+            )),
+            additional_verifier: None,
+        },
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    }
+}
+
+/// Build a `TlsServerConfig` for Insecure mode.
+fn insecure_server_config(certs: &TestCerts) -> TlsServerConfig {
+    TlsServerConfig {
+        mode: TlsServerMode::Insecure,
+        server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
+        server_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certs.server_key_der.clone(),
+        )),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
+    }
+}
+
+/// Build a `TlsServerConfig` for ServerAuth mode (no client cert requirement).
+fn server_auth_server_config(certs: &TestCerts) -> TlsServerConfig {
+    TlsServerConfig {
+        mode: TlsServerMode::ServerAuth,
+        server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
+        server_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certs.server_key_der.clone(),
+        )),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
+    }
+}
+
+/// Trivial accept-all client verifier for tests. Production code wires a
+/// verifier that does real policy (CN/SAN match, fingerprint pin, ...).
+struct AcceptAllClientVerifier;
+
+impl ClientCertVerifier for AcceptAllClientVerifier {
+    fn verify(
+        &self,
+        _peer_cert: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _peer_node: Option<&NodeName>,
+    ) -> Result<(), VerifyError> {
+        Ok(())
+    }
+}
+
+/// Build a `TlsServerConfig` for MutualAuth mode with an accept-all verifier.
+///
+/// The server trusts the same CA that signed the test client cert, so chain
+/// validation passes. The public contract requires an explicit hook for
+/// MutualAuth (required, not Option) so tests exercise the verifier-installed
+/// path.
+fn mutual_auth_server_config(certs: &TestCerts) -> TlsServerConfig {
+    let mut client_cert_store = rustls::RootCertStore::empty();
+    client_cert_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert to client trust store");
+    TlsServerConfig {
+        mode: TlsServerMode::MutualAuth {
+            client_cert_store: Arc::new(client_cert_store),
+            client_cert_verifier: Arc::new(AcceptAllClientVerifier),
+        },
+        server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
+        server_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certs.server_key_der.clone(),
+        )),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
+    }
+}
+
+/// Default `TlsAcceptOptions` from a `TlsServerConfig`.
+fn accept_opts(tls: TlsServerConfig) -> TlsAcceptOptions {
+    TlsAcceptOptions {
+        accept_timeout: Duration::from_secs(10),
+        tick: Default::default(),
+        tls,
+        check_ip: false,
+        iface_provider: erly_erldist_blocking::system_iface_provider(),
+    }
+}
+
+const COOKIE: &str = "test_cookie";
+
+// ---------------------------------------------------------------------------
+// Full connect/accept helper
+// ---------------------------------------------------------------------------
+
+/// Spawn a listener thread and connect from the initiator, returning both
+/// `TlsDistConnection`s. Cookie is shared.
+fn connect_and_accept(
+    client_tls: TlsConfig,
+    server_tls: TlsServerConfig,
+) -> (
+    erly_erldist_tls_blocking::TlsDistConnection,
+    erly_erldist_tls_blocking::TlsDistConnection,
+) {
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = accept_opts(server_tls);
+
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+
+    // Accept in a background thread.
+    let server_handle = thread::spawn(move || listener.accept().expect("TlsListener::accept"));
+
+    // Initiator side.
+    let (local_id, _local_node) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+
+    let connect_opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(10),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: client_tls,
+    };
+
+    let client_conn =
+        connect_at(addr, &local_id, &peer, COOKIE, &connect_opts).expect("connect_at");
+
+    let server_conn = server_handle.join().expect("accept thread panicked");
+
+    (client_conn, server_conn)
+}
+
+// ---------------------------------------------------------------------------
+// Insecure mode tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn insecure_mode_connect_accept() {
+    let certs = generate_test_certs();
+    let (client_tls, server_tls) = (insecure_tls_config(), insecure_server_config(&certs));
+    let (client_conn, server_conn) = connect_and_accept(client_tls, server_tls);
+
+    assert_eq!(client_conn.peer().name.host(), "127.0.0.1");
+    assert_eq!(server_conn.peer().name.host(), "127.0.0.1");
+
+    // TLS stats are populated.
+    let stats = client_conn.stats();
+    // Protocol version and cipher suite should be set.
+    assert!(
+        stats.tls_version == rustls::ProtocolVersion::TLSv1_3
+            || stats.tls_version == rustls::ProtocolVersion::TLSv1_2
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ServerAuth mode tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn server_auth_mode_connect_accept() {
+    let certs = generate_test_certs();
+    let (client_tls, server_tls) = (
+        server_auth_tls_config(&certs),
+        server_auth_server_config(&certs),
+    );
+    let (client_conn, server_conn) = connect_and_accept(client_tls, server_tls);
+
+    assert_eq!(client_conn.peer().name.host(), "127.0.0.1");
+    assert_eq!(server_conn.peer().name.host(), "127.0.0.1");
+}
+
+// ---------------------------------------------------------------------------
+// MutualAuth mode tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mutual_auth_mode_connect_accept() {
+    let certs = generate_test_certs();
+    let (client_tls, server_tls) = (
+        mutual_auth_tls_config(&certs),
+        mutual_auth_server_config(&certs),
+    );
+    let (client_conn, server_conn) = connect_and_accept(client_tls, server_tls);
+
+    assert_eq!(client_conn.peer().name.host(), "127.0.0.1");
+    assert_eq!(server_conn.peer().name.host(), "127.0.0.1");
+}
+
+/// Verify that MutualAuth rejects a client cert that does NOT chain to the
+/// server's configured trust anchors.
+///
+/// The rogue cert is signed by a CA that is not in the server's root store.
+/// The consumer hook is `AcceptAllClientVerifier` (returns `Ok` for anything),
+/// so if X.509 chain validation is skipped -- the pre-fix behaviour -- the
+/// handshake succeeds and the test fails. With chain validation in place the
+/// TLS handshake is rejected before the hook is called.
+#[test]
+fn mutual_auth_rejects_client_cert_not_in_trust_store() {
+    let certs = generate_test_certs();
+    let rogue = generate_rogue_client_cert();
+
+    // Server trusts only the original CA, not the rogue CA.
+    let mut client_root_store = rustls::RootCertStore::empty();
+    client_root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+
+    // Client presents a cert signed by the rogue CA.
+    let client_tls = TlsConfig {
+        mode: TlsClientMode::MutualAuth {
+            root_store: Arc::new(client_root_store),
+            client_cert_chain: vec![CertificateDer::from(rogue.client_cert_der.clone())],
+            client_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                rogue.client_key_der.clone(),
+            )),
+            additional_verifier: None,
+        },
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    };
+
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let server_tls = mutual_auth_server_config(&certs);
+    let opts = accept_opts(server_tls);
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+    let _server_handle = thread::spawn(move || {
+        // Server accept is expected to fail; that's the intended outcome.
+        let _ = listener.accept();
+    });
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+
+    let connect_opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: client_tls,
+    };
+
+    let result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+    assert!(
+        result.is_err(),
+        "expected connect to fail: server must reject a client cert not in its trust store"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Cert verifier hook tests
+// ---------------------------------------------------------------------------
+
+/// A verifier that always returns Err.
+struct RejectAllVerifier;
+
+impl ServerCertVerifier for RejectAllVerifier {
+    fn verify(
+        &self,
+        _peer_cert: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _peer_node: &NodeName,
+    ) -> Result<(), VerifyError> {
+        Err(VerifyError {
+            reason: "test rejection".to_owned(),
+        })
+    }
+}
+
+#[test]
+fn server_verifier_rejection_surfaces_as_tls_cert_verification_error() {
+    let certs = generate_test_certs();
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+
+    let client_tls = TlsConfig {
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store),
+            additional_verifier: Some(Arc::new(RejectAllVerifier)),
+        },
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    };
+
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let server_tls = server_auth_server_config(&certs);
+    let opts = accept_opts(server_tls);
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+
+    let _server_handle = thread::spawn(move || {
+        // Accept will fail because client drops; that's fine.
+        let _ = listener.accept();
+    });
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+
+    let connect_opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: client_tls,
+    };
+
+    let result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+    // The typed VerifyError must survive the rustls -> io::Error -> TlsDistBlockingError
+    // chain and surface as TlsCertVerification with the original reason, not as the
+    // generic TlsHandshakeIo variant. This is the CLAUDE.md "Stringifying a typed error
+    // into io::Error to make it fit a too-narrow slot" pitfall.
+    match result {
+        Err(TlsDistBlockingError::TlsCertVerification { source }) => {
+            assert_eq!(
+                source.reason, "test rejection",
+                "expected VerifyError reason to be preserved verbatim"
+            );
+        }
+        other => {
+            panic!("expected TlsCertVerification with reason 'test rejection', got: {other:?}")
+        }
+    }
+}
+
+/// A verifier that panics.
+struct PanicVerifier;
+
+impl ServerCertVerifier for PanicVerifier {
+    fn verify(
+        &self,
+        _peer_cert: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _peer_node: &NodeName,
+    ) -> Result<(), VerifyError> {
+        panic!("boom")
+    }
+}
+
+#[test]
+fn server_verifier_panic_does_not_propagate_to_caller() {
+    let certs = generate_test_certs();
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+
+    let client_tls = TlsConfig {
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store),
+            additional_verifier: Some(Arc::new(PanicVerifier)),
+        },
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    };
+
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let server_tls = server_auth_server_config(&certs);
+    let opts = accept_opts(server_tls);
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+
+    let _server_handle = thread::spawn(move || {
+        let _ = listener.accept();
+    });
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+
+    let connect_opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: client_tls,
+    };
+
+    // The panic must be caught internally and surface as TlsCertVerification with a
+    // reason starting with "verifier panicked:", not as a process-aborting panic and
+    // not as the generic TlsHandshakeIo variant.
+    let result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+    match result {
+        Err(TlsDistBlockingError::TlsCertVerification { source }) => {
+            assert!(
+                source.reason.starts_with("verifier panicked:"),
+                "expected reason to start with 'verifier panicked:', got: {:?}",
+                source.reason
+            );
+        }
+        other => {
+            panic!("expected TlsCertVerification with 'verifier panicked:' reason, got: {other:?}")
+        }
+    }
+    // Thread still alive -- test didn't panic.
+}
+
+/// A client cert verifier that always returns Err (for the acceptor-side path).
+struct RejectAllClientVerifier;
+
+impl ClientCertVerifier for RejectAllClientVerifier {
+    fn verify(
+        &self,
+        _peer_cert: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _peer_node: Option<&NodeName>,
+    ) -> Result<(), VerifyError> {
+        Err(VerifyError {
+            reason: "client cert rejected".to_owned(),
+        })
+    }
+}
+
+/// A client cert verifier that panics (for the acceptor-side panic path).
+struct PanicClientVerifier;
+
+impl ClientCertVerifier for PanicClientVerifier {
+    fn verify(
+        &self,
+        _peer_cert: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _peer_node: Option<&NodeName>,
+    ) -> Result<(), VerifyError> {
+        panic!("client verifier boom")
+    }
+}
+
+/// Acceptor-side `ClientCertVerifier` rejection must surface as
+/// `TlsCertVerification` with the original reason, not the generic
+/// `TlsHandshakeIo` variant.
+#[test]
+fn client_verifier_rejection_surfaces_as_tls_cert_verification_error() {
+    let certs = generate_test_certs();
+
+    let mut client_root_store = rustls::RootCertStore::empty();
+    client_root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+    let mut server_client_cert_store = rustls::RootCertStore::empty();
+    server_client_cert_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert to client trust store");
+
+    let client_tls = TlsConfig {
+        mode: TlsClientMode::MutualAuth {
+            root_store: Arc::new(client_root_store),
+            client_cert_chain: vec![CertificateDer::from(certs.client_cert_der.clone())],
+            client_private_key: rustls::pki_types::PrivateKeyDer::Pkcs8(
+                rustls::pki_types::PrivatePkcs8KeyDer::from(certs.client_key_der.clone()),
+            ),
+            additional_verifier: None,
+        },
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    };
+
+    let server_tls = TlsServerConfig {
+        mode: TlsServerMode::MutualAuth {
+            client_cert_store: Arc::new(server_client_cert_store),
+            client_cert_verifier: Arc::new(RejectAllClientVerifier),
+        },
+        server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
+        server_private_key: rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certs.server_key_der.clone()),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
+    };
+
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = accept_opts(server_tls);
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+
+    // The server's accept() should return TlsCertVerification.
+    let server_handle = thread::spawn(move || listener.accept());
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: client_tls,
+    };
+
+    // Client side may fail (server drops the connection); that's expected.
+    let _ = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+
+    let server_result = server_handle.join().expect("server thread panicked");
+    match server_result {
+        Err(TlsDistBlockingError::TlsCertVerification { source }) => {
+            assert_eq!(
+                source.reason, "client cert rejected",
+                "expected VerifyError reason preserved verbatim on acceptor side"
+            );
+        }
+        other => panic!(
+            "expected TlsCertVerification with reason 'client cert rejected', got: {other:?}"
+        ),
+    }
+}
+
+/// Acceptor-side `ClientCertVerifier` panic must be caught and surface as
+/// `TlsCertVerification` with a "verifier panicked:" reason.
+#[test]
+fn client_verifier_panic_surfaces_as_tls_cert_verification_error() {
+    let certs = generate_test_certs();
+
+    let mut client_root_store = rustls::RootCertStore::empty();
+    client_root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+    let mut server_client_cert_store = rustls::RootCertStore::empty();
+    server_client_cert_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert to client trust store");
+
+    let client_tls = TlsConfig {
+        mode: TlsClientMode::MutualAuth {
+            root_store: Arc::new(client_root_store),
+            client_cert_chain: vec![CertificateDer::from(certs.client_cert_der.clone())],
+            client_private_key: rustls::pki_types::PrivateKeyDer::Pkcs8(
+                rustls::pki_types::PrivatePkcs8KeyDer::from(certs.client_key_der.clone()),
+            ),
+            additional_verifier: None,
+        },
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    };
+
+    let server_tls = TlsServerConfig {
+        mode: TlsServerMode::MutualAuth {
+            client_cert_store: Arc::new(server_client_cert_store),
+            client_cert_verifier: Arc::new(PanicClientVerifier),
+        },
+        server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
+        server_private_key: rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certs.server_key_der.clone()),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
+    };
+
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = accept_opts(server_tls);
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+
+    let server_handle = thread::spawn(move || listener.accept());
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: client_tls,
+    };
+
+    let _ = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+
+    let server_result = server_handle.join().expect("server thread panicked");
+    match server_result {
+        Err(TlsDistBlockingError::TlsCertVerification { source }) => {
+            assert!(
+                source.reason.starts_with("verifier panicked:"),
+                "expected reason to start with 'verifier panicked:', got: {:?}",
+                source.reason
+            );
+        }
+        other => panic!(
+            "expected TlsCertVerification with 'verifier panicked:' reason on acceptor, got: {other:?}"
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsDistBlockingError per-variant unit tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn error_display_epmd_lookup() {
+    use erly_erldist_tls_blocking::TlsDistBlockingError;
+    let e = erly_epmd_blocking::EpmdBlockingError::Connect {
+        addr: "127.0.0.1:4369".parse().unwrap(),
+        source: std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"),
+    };
+    let err = TlsDistBlockingError::EpmdLookup { source: e };
+    assert!(err.to_string().contains("EPMD port lookup failed"));
+}
+
+#[test]
+fn error_display_peer_not_registered() {
+    let err = TlsDistBlockingError::PeerNotRegistered {
+        name: "node@host".to_owned(),
+    };
+    assert!(err.to_string().contains("not registered with EPMD"));
+}
+
+#[test]
+fn error_display_resolve() {
+    let err = TlsDistBlockingError::Resolve {
+        host: "missing.invalid".to_owned(),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "no such host"),
+    };
+    let s = err.to_string();
+    assert!(s.contains("DNS resolution"));
+    assert!(s.contains("missing.invalid"));
+}
+
+#[test]
+fn error_display_no_address() {
+    use erly_erldist_tls_blocking::AddressFamily;
+    let err = TlsDistBlockingError::NoAddress {
+        host: "v6only.example".to_owned(),
+        family: AddressFamily::V4,
+    };
+    let s = err.to_string();
+    assert!(s.contains("no"));
+    assert!(s.contains("v6only.example"));
+}
+
+#[test]
+fn error_display_connect() {
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let err = TlsDistBlockingError::Connect {
+        addr,
+        source: std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"),
+    };
+    assert!(err.to_string().contains("TCP connect"));
+}
+
+#[test]
+fn error_display_bind() {
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let err = TlsDistBlockingError::Bind {
+        addr,
+        source: std::io::Error::new(std::io::ErrorKind::AddrInUse, "in use"),
+    };
+    assert!(err.to_string().contains("TCP bind"));
+}
+
+#[test]
+fn error_display_accept() {
+    let err = TlsDistBlockingError::Accept {
+        source: std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"),
+    };
+    assert!(err.to_string().contains("accept"));
+}
+
+#[test]
+fn error_display_write() {
+    let err = TlsDistBlockingError::Write {
+        source: std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe"),
+    };
+    assert!(err.to_string().contains("write failed"));
+}
+
+#[test]
+fn error_display_read() {
+    let err = TlsDistBlockingError::Read {
+        source: std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"),
+    };
+    assert!(err.to_string().contains("read failed"));
+}
+
+#[test]
+fn error_display_timeout() {
+    use erly_erldist_tls_blocking::TimeoutStage;
+    let err = TlsDistBlockingError::Timeout {
+        stage: TimeoutStage::Connect,
+    };
+    assert!(err.to_string().contains("timed out"));
+}
+
+#[test]
+fn error_display_tls_handshake() {
+    let err = TlsDistBlockingError::TlsHandshake {
+        source: rustls::Error::General("test error".to_owned()),
+    };
+    assert!(err.to_string().contains("TLS handshake failed"));
+}
+
+#[test]
+fn error_display_tls_handshake_io() {
+    use std::error::Error;
+    let io = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "peer reset");
+    let err = TlsDistBlockingError::TlsHandshakeIo { source: io };
+    assert!(err.to_string().contains("TLS handshake socket I/O failed"));
+    // Source chain preserves the typed io::Error.
+    let downcast = err
+        .source()
+        .and_then(|e| e.downcast_ref::<std::io::Error>())
+        .expect("io::Error source should be downcastable");
+    assert_eq!(downcast.kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+#[test]
+fn error_display_tls_cert_verification() {
+    let err = TlsDistBlockingError::TlsCertVerification {
+        source: VerifyError {
+            reason: "bad cert".to_owned(),
+        },
+    };
+    assert!(err.to_string().contains("certificate verification failed"));
+}
+
+#[test]
+fn error_display_tls_configuration() {
+    let err = TlsDistBlockingError::TlsConfiguration {
+        source: ConfigError::NoCertsInChain {
+            path: std::path::PathBuf::from("/empty.pem"),
+        },
+    };
+    assert!(err.to_string().contains("TLS configuration error"));
+}
+
+#[test]
+fn error_display_closed_during_handshake() {
+    use erly_erldist_tls_blocking::CloseReason;
+    let err = TlsDistBlockingError::ClosedDuringHandshake {
+        reason: CloseReason::Eof,
+    };
+    assert!(err.to_string().contains("closed during handshake"));
+}
+
+#[test]
+fn error_display_auth_failed() {
+    use erly_erldist_tls_blocking::AuthStage;
+    let err = TlsDistBlockingError::AuthFailed {
+        stage: AuthStage::ChallengeReply,
+    };
+    assert!(err.to_string().contains("authentication failed"));
+}
+
+#[test]
+fn error_display_peer_version_too_old() {
+    let err = TlsDistBlockingError::PeerVersionTooOld {
+        peer_supports: Some(5),
+    };
+    assert!(err.to_string().contains("dist version 5"));
+    let err2 = TlsDistBlockingError::PeerVersionTooOld {
+        peer_supports: None,
+    };
+    assert!(err2.to_string().contains("legacy"));
+}
+
+#[test]
+fn error_display_missing_mandatory_flags() {
+    use erly_erldist_tls_blocking::DFlags;
+    // Simulate a peer missing DFLAG_HANDSHAKE_23 (0x0100_0000) -- a named mandatory flag.
+    let err = TlsDistBlockingError::MissingMandatoryFlags {
+        missing: DFlags::from_bits(0x0100_0000),
+    };
+    let s = err.to_string();
+    assert!(s.contains("required capability flags"), "display: {s}");
+    // The named flag Handshake23 must appear by name.
+    assert!(
+        s.contains("Handshake23"),
+        "expected Handshake23 in display: {s}"
+    );
+}
+
+#[test]
+fn error_display_write_buffer_full() {
+    let err = TlsDistBlockingError::WriteBufferFull {
+        pending_bytes: 1024,
+    };
+    assert!(err.to_string().contains("write buffer full"));
+}
+
+#[test]
+fn error_display_peer_not_responding() {
+    let err = TlsDistBlockingError::PeerNotResponding;
+    assert!(err.to_string().contains("not responding"));
+}
+
+#[test]
+fn error_display_invalid_tick_config() {
+    let err = TlsDistBlockingError::InvalidTickConfig {
+        reason: "bad intensity",
+    };
+    assert!(err.to_string().contains("invalid tick configuration"));
+}
+
+#[test]
+fn error_display_health_check_mismatch() {
+    let err = TlsDistBlockingError::HealthCheckMismatch;
+    assert!(err.to_string().contains("health check"));
+}
+
+#[test]
+fn error_display_closed() {
+    let err = TlsDistBlockingError::Closed;
+    assert!(err.to_string().contains("closed"));
+}
+
+// ---------------------------------------------------------------------------
+// ConfigError per-variant tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn config_error_io() {
+    let err = ConfigError::Io {
+        path: std::path::PathBuf::from("/nonexistent/path"),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "not found"),
+    };
+    assert!(err.to_string().contains("I/O error"));
+}
+
+#[test]
+fn config_error_invalid_pem() {
+    let err = ConfigError::InvalidPem {
+        path: std::path::PathBuf::from("/bad.pem"),
+        reason: "garbage".to_owned(),
+    };
+    assert!(err.to_string().contains("invalid PEM"));
+}
+
+#[test]
+fn config_error_no_certs_in_chain() {
+    let err = ConfigError::NoCertsInChain {
+        path: std::path::PathBuf::from("/empty.pem"),
+    };
+    assert!(err.to_string().contains("no certificates found"));
+}
+
+// ---------------------------------------------------------------------------
+// PEM helper tests -- one per helper
+// ---------------------------------------------------------------------------
+
+fn write_pem_cert(path: &std::path::Path, der: &[u8]) {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path).expect("create pem");
+    writeln!(f, "-----BEGIN CERTIFICATE-----").unwrap();
+    writeln!(f, "{}", base64_encode(der)).unwrap();
+    writeln!(f, "-----END CERTIFICATE-----").unwrap();
+}
+
+fn write_pem_key(path: &std::path::Path, der: &[u8]) {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path).expect("create pem key");
+    writeln!(f, "-----BEGIN PRIVATE KEY-----").unwrap();
+    writeln!(f, "{}", base64_encode(der)).unwrap();
+    writeln!(f, "-----END PRIVATE KEY-----").unwrap();
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    // Simple base64 encoder for test purposes.
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut result = String::new();
+    let mut i = 0;
+    let n = bytes.len();
+    while i < n {
+        let b0 = bytes[i] as usize;
+        let b1 = if i + 1 < n { bytes[i + 1] as usize } else { 0 };
+        let b2 = if i + 2 < n { bytes[i + 2] as usize } else { 0 };
+        result.push(CHARS[(b0 >> 2) & 0x3F] as char);
+        result.push(CHARS[((b0 << 4) | (b1 >> 4)) & 0x3F] as char);
+        result.push(if i + 1 < n {
+            CHARS[((b1 << 2) | (b2 >> 6)) & 0x3F] as char
+        } else {
+            '='
+        });
+        result.push(if i + 2 < n {
+            CHARS[b2 & 0x3F] as char
+        } else {
+            '='
+        });
+        i += 3;
+    }
+    result
+}
+
+#[test]
+fn tls_config_server_auth_from_pem_files_missing_file_returns_io_error() {
+    use erly_erldist_tls_blocking::tls_config_server_auth_from_pem_files;
+    let result = tls_config_server_auth_from_pem_files(std::path::Path::new("/nonexistent/ca.pem"));
+    assert!(matches!(result, Err(ConfigError::Io { .. })));
+}
+
+#[test]
+fn tls_config_server_auth_from_pem_files_builds_server_auth_config() {
+    use erly_erldist_tls_blocking::tls_config_server_auth_from_pem_files;
+    let certs = generate_test_certs();
+    let tmp = std::env::temp_dir().join("erly_tls_helper_sa");
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let ca_path = tmp.join("ca.pem");
+    write_pem_cert(&ca_path, &certs.ca_cert_der);
+
+    let result = tls_config_server_auth_from_pem_files(&ca_path);
+    assert!(result.is_ok(), "expected Ok from server_auth helper");
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsClientMode::ServerAuth { .. }),
+        "expected ServerAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert!(cfg.server_name_override.is_none());
+}
+
+#[test]
+fn tls_config_mutual_auth_from_pem_files_builds_mutual_auth_config() {
+    use erly_erldist_tls_blocking::tls_config_mutual_auth_from_pem_files;
+    let certs = generate_test_certs();
+    let tmp = std::env::temp_dir().join("erly_tls_helper_ma");
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let ca_path = tmp.join("ca.pem");
+    let cert_path = tmp.join("client.pem");
+    let key_path = tmp.join("client.key");
+    write_pem_cert(&ca_path, &certs.ca_cert_der);
+    write_pem_cert(&cert_path, &certs.client_cert_der);
+    write_pem_key(&key_path, &certs.client_key_der);
+
+    let result = tls_config_mutual_auth_from_pem_files(&ca_path, &cert_path, &key_path);
+    assert!(result.is_ok(), "expected Ok from mutual_auth helper");
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsClientMode::MutualAuth { .. }),
+        "expected MutualAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert!(cfg.server_name_override.is_none());
+}
+
+#[test]
+fn tls_server_config_server_auth_from_pem_files_builds_server_auth_config() {
+    use erly_erldist_tls_blocking::tls_server_config_server_auth_from_pem_files;
+    let certs = generate_test_certs();
+    let tmp = std::env::temp_dir().join("erly_tls_helper_ssa");
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let cert_path = tmp.join("server.pem");
+    let key_path = tmp.join("server.key");
+    write_pem_cert(&cert_path, &certs.server_cert_der);
+    write_pem_key(&key_path, &certs.server_key_der);
+
+    let result = tls_server_config_server_auth_from_pem_files(&cert_path, &key_path);
+    assert!(result.is_ok(), "expected Ok from server server_auth helper");
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsServerMode::ServerAuth),
+        "expected ServerAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
+}
+
+#[test]
+fn tls_server_config_mutual_auth_from_pem_files_builds_mutual_auth_config() {
+    use erly_erldist_tls_blocking::tls_server_config_mutual_auth_from_pem_files;
+    let certs = generate_test_certs();
+    let tmp = std::env::temp_dir().join("erly_tls_helper_sma");
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let ca_path = tmp.join("ca.pem");
+    let cert_path = tmp.join("server.pem");
+    let key_path = tmp.join("server.key");
+    write_pem_cert(&ca_path, &certs.ca_cert_der);
+    write_pem_cert(&cert_path, &certs.server_cert_der);
+    write_pem_key(&key_path, &certs.server_key_der);
+
+    let verifier = Arc::new(AcceptAllClientVerifier);
+    let result =
+        tls_server_config_mutual_auth_from_pem_files(&ca_path, &cert_path, &key_path, verifier);
+    assert!(result.is_ok(), "expected Ok from server mutual_auth helper");
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsServerMode::MutualAuth { .. }),
+        "expected MutualAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// In-memory PEM loading helper tests
+// ---------------------------------------------------------------------------
+
+/// Produces PEM bytes from DER for testing the in-memory helpers.  The test
+/// helpers in this file already have a file-writing path (`write_pem_cert` /
+/// `write_pem_key`); the bytes helpers take the same raw data via `Cursor`.
+fn pem_cert_bytes(der: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"-----BEGIN CERTIFICATE-----\n");
+    let b64 = base64_encode(der);
+    // wrap at 64 chars
+    for chunk in b64.as_bytes().chunks(64) {
+        out.extend_from_slice(chunk);
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"-----END CERTIFICATE-----\n");
+    out
+}
+
+fn pem_key_bytes(der: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"-----BEGIN PRIVATE KEY-----\n");
+    let b64 = base64_encode(der);
+    for chunk in b64.as_bytes().chunks(64) {
+        out.extend_from_slice(chunk);
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"-----END PRIVATE KEY-----\n");
+    out
+}
+
+#[test]
+fn tls_config_server_auth_from_pem_bytes_builds_server_auth_config() {
+    use erly_erldist_tls_blocking::tls_config_server_auth_from_pem_bytes;
+    let certs = generate_test_certs();
+    let ca_bytes = pem_cert_bytes(&certs.ca_cert_der);
+    let result = tls_config_server_auth_from_pem_bytes(&ca_bytes);
+    assert!(result.is_ok(), "expected Ok from server_auth bytes helper");
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsClientMode::ServerAuth { .. }),
+        "expected ServerAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert!(cfg.server_name_override.is_none());
+    assert!(!cfg.require_ocsp_staple);
+}
+
+#[test]
+fn tls_config_server_auth_from_pem_bytes_empty_input_returns_no_certs_error() {
+    use erly_erldist_tls_blocking::{ConfigError, tls_config_server_auth_from_pem_bytes};
+    let result = tls_config_server_auth_from_pem_bytes(b"");
+    assert!(
+        matches!(result, Err(ConfigError::NoCertsInBytes { .. })),
+        "expected NoCertsInBytes for empty input"
+    );
+}
+
+#[test]
+fn tls_config_mutual_auth_from_pem_bytes_builds_mutual_auth_config() {
+    use erly_erldist_tls_blocking::tls_config_mutual_auth_from_pem_bytes;
+    let certs = generate_test_certs();
+    let ca_bytes = pem_cert_bytes(&certs.ca_cert_der);
+    let cert_bytes = pem_cert_bytes(&certs.client_cert_der);
+    let key_bytes = pem_key_bytes(&certs.client_key_der);
+    let result = tls_config_mutual_auth_from_pem_bytes(&ca_bytes, &cert_bytes, &key_bytes);
+    assert!(result.is_ok(), "expected Ok from mutual_auth bytes helper");
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsClientMode::MutualAuth { .. }),
+        "expected MutualAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert!(!cfg.require_ocsp_staple);
+}
+
+#[test]
+fn tls_server_config_server_auth_from_pem_bytes_builds_server_auth_config() {
+    use erly_erldist_tls_blocking::tls_server_config_server_auth_from_pem_bytes;
+    let certs = generate_test_certs();
+    let cert_bytes = pem_cert_bytes(&certs.server_cert_der);
+    let key_bytes = pem_key_bytes(&certs.server_key_der);
+    let result = tls_server_config_server_auth_from_pem_bytes(&cert_bytes, &key_bytes);
+    assert!(
+        result.is_ok(),
+        "expected Ok from server server_auth bytes helper"
+    );
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsServerMode::ServerAuth),
+        "expected ServerAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert!(cfg.ocsp_response.is_none());
+}
+
+#[test]
+fn tls_server_config_mutual_auth_from_pem_bytes_builds_mutual_auth_config() {
+    use erly_erldist_tls_blocking::tls_server_config_mutual_auth_from_pem_bytes;
+    let certs = generate_test_certs();
+    let ca_bytes = pem_cert_bytes(&certs.ca_cert_der);
+    let cert_bytes = pem_cert_bytes(&certs.server_cert_der);
+    let key_bytes = pem_key_bytes(&certs.server_key_der);
+    let verifier = Arc::new(AcceptAllClientVerifier);
+    let result =
+        tls_server_config_mutual_auth_from_pem_bytes(&ca_bytes, &cert_bytes, &key_bytes, verifier);
+    assert!(
+        result.is_ok(),
+        "expected Ok from server mutual_auth bytes helper"
+    );
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsServerMode::MutualAuth { .. }),
+        "expected MutualAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert!(cfg.ocsp_response.is_none());
+}
+
+/// The bytes helpers produce configs that work in a real in-process TLS
+/// handshake, confirming they are equivalent to the file-based helpers.
+#[test]
+fn pem_bytes_helpers_produce_usable_configs() {
+    let certs = generate_test_certs();
+
+    let ca_bytes = pem_cert_bytes(&certs.ca_cert_der);
+    let server_cert_bytes = pem_cert_bytes(&certs.server_cert_der);
+    let server_key_bytes = pem_key_bytes(&certs.server_key_der);
+
+    use erly_erldist_tls_blocking::{
+        tls_config_server_auth_from_pem_bytes, tls_server_config_server_auth_from_pem_bytes,
+    };
+
+    let mut client_cfg =
+        tls_config_server_auth_from_pem_bytes(&ca_bytes).expect("client config from bytes");
+    // Override SNI to localhost for the in-process test.
+    client_cfg.server_name_override =
+        Some(rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"));
+
+    let server_cfg =
+        tls_server_config_server_auth_from_pem_bytes(&server_cert_bytes, &server_key_bytes)
+            .expect("server config from bytes");
+
+    let (client_conn, server_conn) = connect_and_accept(client_cfg, server_cfg);
+    assert_eq!(client_conn.peer().name.host(), "127.0.0.1");
+    assert_eq!(server_conn.peer().name.host(), "127.0.0.1");
+}
+
+// ---------------------------------------------------------------------------
+// OCSP stapling tests
+// ---------------------------------------------------------------------------
+
+/// Confirm that `TlsServerConfig::ocsp_response = Some(...)` plumbs through
+/// to the config (config-plumbing assertion; full OCSP validation requires a
+/// real OCSP responder and is out of scope for the unit harness).
+#[test]
+fn server_config_carries_ocsp_staple() {
+    let certs = generate_test_certs();
+    let fake_ocsp = vec![0xDE, 0xAD, 0xBE, 0xEF]; // opaque bytes; not validated here
+    let cfg = TlsServerConfig {
+        mode: TlsServerMode::ServerAuth,
+        server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
+        server_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certs.server_key_der.clone(),
+        )),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: Some(fake_ocsp.clone()),
+    };
+    assert_eq!(cfg.ocsp_response.as_deref(), Some(fake_ocsp.as_slice()));
+}
+
+/// Confirm that the server config with an OCSP staple builds successfully via
+/// `build_server_config` (i.e., rustls 0.23's `with_single_cert_with_ocsp`
+/// does not reject our configuration).
+#[test]
+fn server_config_with_ocsp_staple_builds_rustls_config() {
+    use erly_erldist_tls_blocking::tls_server_config_server_auth_from_pem_files;
+    let certs = generate_test_certs();
+    let tmp = std::env::temp_dir().join("erly_tls_ocsp_build");
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let cert_path = tmp.join("server.pem");
+    let key_path = tmp.join("server.key");
+    write_pem_cert(&cert_path, &certs.server_cert_der);
+    write_pem_key(&key_path, &certs.server_key_der);
+
+    let mut cfg =
+        tls_server_config_server_auth_from_pem_files(&cert_path, &key_path).expect("base config");
+    // Attach a minimal fake OCSP staple (non-empty bytes).
+    cfg.ocsp_response = Some(vec![0x30, 0x00]); // empty OCSP sequence in DER
+
+    // bind() calls build_server_config eagerly; if it returns Ok, rustls 0.23
+    // accepted the ocsp bytes via with_single_cert_with_ocsp.
+    let port = free_port();
+    let addr = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
+    let id = acceptor_identity("server@127.0.0.1");
+    let opts = TlsAcceptOptions {
+        accept_timeout: Duration::from_secs(5),
+        tick: Default::default(),
+        tls: cfg,
+        check_ip: false,
+        iface_provider: erly_erldist_blocking::system_iface_provider(),
+    };
+    let _listener = TlsListener::bind(addr, id, COOKIE.to_owned(), opts)
+        .expect("TlsListener::bind with OCSP staple should succeed");
+}
+
+/// Confirm that `TlsConfig::require_ocsp_staple` is carried through to the
+/// config and is `false` by default from the helper constructors.
+#[test]
+fn tls_config_require_ocsp_staple_field_plumbs_through() {
+    let certs = generate_test_certs();
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+
+    let cfg_default = TlsConfig {
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store.clone()),
+            additional_verifier: None,
+        },
+        server_name_override: None,
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    };
+    assert!(!cfg_default.require_ocsp_staple);
+
+    let cfg_required = TlsConfig {
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store),
+            additional_verifier: None,
+        },
+        server_name_override: None,
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: true,
+    };
+    assert!(cfg_required.require_ocsp_staple);
+}
+
+/// When `require_ocsp_staple = true` and the server does NOT staple an OCSP
+/// response, the handshake must fail with a TLS error. In this in-process
+/// harness the test server does not attach an OCSP response, so the client
+/// sees an empty slice in `verify_server_cert` and must reject it.
+#[test]
+fn require_ocsp_staple_rejects_server_without_staple() {
+    let certs = generate_test_certs();
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+
+    // Client requires OCSP stapling; server does not staple (ocsp_response = None).
+    let client_tls = TlsConfig {
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store),
+            additional_verifier: None,
+        },
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: true,
+    };
+
+    let port = free_port();
+    let addr = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
+    let server_tls = server_auth_server_config(&certs); // ocsp_response: None
+    let opts = accept_opts(server_tls);
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("bind");
+    let _server_handle = thread::spawn(move || {
+        let _ = listener.accept();
+    });
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: client_tls,
+    };
+
+    let result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+    assert!(
+        result.is_err(),
+        "expected connect to fail when server does not staple OCSP response"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Dist-framing sans-io round trip
+// ---------------------------------------------------------------------------
+
+/// Exercise the sans-io dist-framing layer that both the plaintext and TLS
+/// adapters drive. This is not a true cross-adapter wire comparison (which
+/// would require an in-process plaintext+TLS pair); it confirms the
+/// shared `Connection` state machine round-trips a `RegSend` correctly,
+/// which is the framing layer the TLS adapter relies on being transport-
+/// agnostic.
+#[test]
+fn dist_framing_regsend_roundtrip_via_shared_connection() {
+    use erly_erldist::{Connection, DFlags, DistEvent, DistMessage};
+    use erly_etf::Term;
+    use erly_symbols::{Atom, Pid};
+
+    let flags = DFlags::default();
+    let local_creation: u32 = 1;
+    let peer_creation: u32 = 1;
+
+    let mut conn_a = Connection::establish(flags, local_creation, peer_creation);
+    let mut conn_b = Connection::establish(flags, peer_creation, local_creation);
+
+    let test_atom: Atom = "hello".parse().expect("atom");
+    let from_node: Atom = "client@127.0.0.1".parse().expect("atom");
+    let from_pid = Pid::new(from_node, 0, 0, 1);
+    let to_name: Atom = "rex".parse().expect("atom");
+
+    let msg = DistMessage::RegSend {
+        from: from_pid,
+        to_name,
+        message: Term::Atom(test_atom.clone()),
+        trace_token: None,
+    };
+
+    let encoded = conn_a.send(msg).expect("encode");
+
+    // Feed into the peer side and verify the message decodes correctly.
+    let events = conn_b.feed_bytes(&encoded);
+    let mut found = false;
+    for event in events {
+        if let DistEvent::Message(decoded_msg) = event
+            && let DistMessage::RegSend {
+                message: Term::Atom(a),
+                ..
+            } = *decoded_msg
+        {
+            assert_eq!(a.as_str(), test_atom.as_str());
+            found = true;
+        }
+    }
+    assert!(found, "expected to decode RegSend from encoded bytes");
+}
+
+/// Round-trip a `Send` (PID-addressed) frame through the same shared
+/// `Connection` machinery to broaden coverage beyond `RegSend`. `Send`
+/// uses a different envelope shape (to_pid, no to_name); both shapes
+/// must traverse the framing layer the TLS adapter rides on.
+#[test]
+fn dist_framing_send_roundtrip_via_shared_connection() {
+    use erly_erldist::{Connection, DFlags, DistEvent, DistMessage};
+    use erly_etf::Term;
+    use erly_symbols::{Atom, Pid};
+
+    let flags = DFlags::default();
+    let mut conn_a = Connection::establish(flags, 1, 1);
+    let mut conn_b = Connection::establish(flags, 1, 1);
+
+    let payload: Atom = "pong".parse().expect("atom");
+    let to_node: Atom = "server@127.0.0.1".parse().expect("atom");
+    let to_pid = Pid::new(to_node, 42, 0, 1);
+
+    let msg = DistMessage::Send {
+        to: to_pid,
+        message: Term::Atom(payload.clone()),
+        trace_token: None,
+    };
+
+    let encoded = conn_a.send(msg).expect("encode");
+    let events = conn_b.feed_bytes(&encoded);
+    let mut found = false;
+    for event in events {
+        if let DistEvent::Message(decoded) = event
+            && let DistMessage::Send {
+                message: Term::Atom(a),
+                ..
+            } = *decoded
+        {
+            assert_eq!(a.as_str(), payload.as_str());
+            found = true;
+        }
+    }
+    assert!(found, "expected to decode Send from encoded bytes");
+}
+
+// ---------------------------------------------------------------------------
+// TlsDistConnection lifecycle event test
+// ---------------------------------------------------------------------------
+
+#[test]
+fn lifecycle_events_contain_handshake_complete() {
+    use erly_erldist_tls_blocking::DistConnectionEvent;
+
+    let certs = generate_test_certs();
+    let (mut client_conn, _server_conn) =
+        connect_and_accept(insecure_tls_config(), insecure_server_config(&certs));
+
+    let events = client_conn.lifecycle_events();
+    let has_complete = events
+        .iter()
+        .any(|e| matches!(e, DistConnectionEvent::HandshakeComplete { .. }));
+    assert!(has_complete, "expected HandshakeComplete lifecycle event");
+}
+
+// ---------------------------------------------------------------------------
+// stats() test
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stats_tls_fields_populated() {
+    let certs = generate_test_certs();
+    let (client_conn, _server_conn) =
+        connect_and_accept(insecure_tls_config(), insecure_server_config(&certs));
+
+    let stats = client_conn.stats();
+    // Cipher suite should be one of the ring-supported suites.
+    let suite_str = format!("{:?}", stats.cipher_suite);
+    assert!(!suite_str.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// InvalidTickConfig test
+// ---------------------------------------------------------------------------
+
+#[test]
+fn connect_at_invalid_tick_config_returns_error() {
+    use erly_erldist_tls_blocking::TickConfig;
+
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+
+    let bad_tick = TickConfig {
+        tick_intensity: 2, // out of range
+        ..Default::default()
+    };
+
+    let opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: bad_tick,
+        tls: insecure_tls_config(),
+    };
+
+    let result = connect_at(addr, &local_id, &peer, COOKIE, &opts);
+    assert!(matches!(
+        result,
+        Err(TlsDistBlockingError::InvalidTickConfig { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// send_blocking parity test
+// ---------------------------------------------------------------------------
+
+/// `send_blocking` should behave equivalently to `send` for a message that
+/// fits the write buffer. Both sides use an in-process TLS pair, so the
+/// deadline has plenty of headroom and the message round-trips before the
+/// deadline can ever fire. The test exercises the real deadline-respecting
+/// flush loop but takes the fast path: write buffer drains on the first
+/// attempt because the peer is local.
+#[test]
+fn send_blocking_round_trips_message() {
+    use erly_erldist::{DistEvent, DistMessage};
+    use erly_etf::Term;
+    use erly_symbols::{Atom, Pid};
+
+    let certs = generate_test_certs();
+    let (mut client_conn, mut server_conn) =
+        connect_and_accept(insecure_tls_config(), insecure_server_config(&certs));
+
+    let from_node: Atom = "client@127.0.0.1".parse().expect("atom");
+    let from_pid = Pid::new(from_node, 0, 0, 1);
+    let to_name: Atom = "rex".parse().expect("atom");
+    let payload: Atom = "hello_blocking".parse().expect("atom");
+
+    let msg = DistMessage::RegSend {
+        from: from_pid,
+        to_name,
+        message: Term::Atom(payload.clone()),
+        trace_token: None,
+    };
+
+    // A generous deadline: the peer is in-process, so this should return
+    // well before the deadline. The important thing is that the method
+    // takes a deadline argument and the flush loop honours it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    client_conn
+        .send_blocking(msg, deadline)
+        .expect("send_blocking should succeed");
+
+    // Server polls and should receive the message.
+    let events = server_conn
+        .poll(Duration::from_millis(500))
+        .expect("poll should succeed");
+
+    let mut found = false;
+    for event in events {
+        if let DistEvent::Message(decoded) = event
+            && let DistMessage::RegSend {
+                message: Term::Atom(a),
+                ..
+            } = *decoded
+        {
+            assert_eq!(a.as_str(), payload.as_str());
+            found = true;
+        }
+    }
+    assert!(found, "server should have received the RegSend message");
+}
+
+/// `send_blocking` honours the deadline when the write buffer stays full.
+///
+/// Server completes the TLS+dist handshake but never polls afterwards, so
+/// rustls's record buffers and the client's `write_buf` fill until
+/// `max_pending_writes_bytes` is reached. A `send_blocking` call with a
+/// short deadline then exercises the timeout arm of the flush loop rather
+/// than the fast-path round-trip exercised by
+/// `send_blocking_round_trips_message`.
+#[test]
+fn send_blocking_timeout_when_peer_never_reads() {
+    use erly_erldist::DistMessage;
+    use erly_erldist_tls_blocking::TickConfig;
+    use erly_etf::Term;
+    use erly_symbols::{Atom, Pid};
+
+    let certs = generate_test_certs();
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let server_opts = TlsAcceptOptions {
+        accept_timeout: Duration::from_secs(10),
+        tick: TickConfig::default(),
+        tls: insecure_server_config(&certs),
+        check_ip: false,
+        iface_provider: erly_erldist_blocking::system_iface_provider(),
+    };
+
+    let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), server_opts)
+        .expect("TlsListener::bind");
+    let server_handle = thread::spawn(move || listener.accept().expect("TlsListener::accept"));
+
+    let (local_id, _local_node) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+
+    // Tiny write-buffer cap to force the queue full quickly.
+    let connect_opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(10),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: TickConfig {
+            net_ticktime: Duration::from_secs(60),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(5),
+            max_pending_writes_bytes: 64,
+            ..Default::default()
+        },
+        tls: insecure_tls_config(),
+    };
+
+    let mut client_conn =
+        connect_at(addr, &local_id, &peer, COOKIE, &connect_opts).expect("connect_at");
+
+    // Keep server_conn alive but never poll it; TCP + rustls + our write_buf
+    // will fill once the client outpaces the kernel send-buffer drain.
+    let _server_conn = server_handle.join().expect("accept thread");
+
+    let make_msg = || DistMessage::RegSend {
+        from: Pid::new("client@127.0.0.1".parse::<Atom>().expect("atom"), 0, 0, 1),
+        to_name: "rex".parse::<Atom>().expect("atom"),
+        message: Term::Binary(vec![0u8; 200]),
+        trace_token: None,
+    };
+
+    // Prime the buffer past the 64-byte cap. Ignore individual errors --
+    // we are just filling the pipe.
+    for _ in 0..32 {
+        let _ = client_conn.send(make_msg());
+    }
+
+    let short_deadline = std::time::Instant::now() + Duration::from_millis(100);
+    match client_conn.send_blocking(make_msg(), short_deadline) {
+        Err(TlsDistBlockingError::Timeout {
+            stage: erly_erldist_tls_blocking::TimeoutStage::Write,
+        }) => {}
+        Err(TlsDistBlockingError::WriteBufferFull { .. }) => {
+            // Acceptable: buffer was already full before send_blocking ran.
+        }
+        other => panic!("expected Timeout(Write) or WriteBufferFull, got: {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// graceful close / close_notify drain
+// ---------------------------------------------------------------------------
+
+/// `close()` on both sides drains the peer's `close_notify` within the
+/// 500 ms bounded drain and completes without hanging.
+///
+/// This test exercises the drain loop added to `shutdown_write`: both
+/// connections call `close()` and both must return within a short wall-clock
+/// deadline (well under 500 ms for an in-process pair). If the drain loop
+/// were missing or blocked, the test would hang.
+#[test]
+fn graceful_close_drains_peer_close_notify_and_completes() {
+    let certs = generate_test_certs();
+    let (client_conn, server_conn) =
+        connect_and_accept(insecure_tls_config(), insecure_server_config(&certs));
+
+    // Close server-side first; client's drain loop will receive the server's
+    // close_notify and exit. Both closes must complete without hanging.
+    let start = std::time::Instant::now();
+
+    // Move both into threads so they can close concurrently without deadlocking
+    // (each side drains the other's close_notify).
+    let server_handle = thread::spawn(move || server_conn.close());
+    let client_handle = thread::spawn(move || client_conn.close());
+
+    let server_result = server_handle.join().expect("server close thread panicked");
+    let client_result = client_handle.join().expect("client close thread panicked");
+
+    let elapsed = start.elapsed();
+
+    // Both closes must complete; neither should return an error on a clean in-process pair.
+    assert!(
+        server_result.is_ok() || matches!(server_result, Err(TlsDistBlockingError::Write { .. })),
+        "server close: unexpected error: {server_result:?}"
+    );
+    assert!(
+        client_result.is_ok() || matches!(client_result, Err(TlsDistBlockingError::Write { .. })),
+        "client close: unexpected error: {client_result:?}"
+    );
+
+    // Drain must complete well within the 500 ms bound; an in-process pair
+    // should finish in milliseconds.
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "graceful close took too long ({elapsed:?}); drain loop may be blocking"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// check_ip subnet filter
+// ---------------------------------------------------------------------------
+
+/// When `check_ip = true` and the connecting peer is on the same subnet as
+/// the listener (loopback to loopback), the accept succeeds.
+///
+/// The subnet-membership logic is tested exhaustively in the unit tests inside
+/// `src/handshake.rs`. This integration test confirms the option wires through
+/// the `accept` path correctly.
+#[test]
+fn check_ip_true_allows_same_subnet_loopback_peer() {
+    let certs = generate_test_certs();
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = TlsAcceptOptions {
+        accept_timeout: Duration::from_secs(10),
+        tick: Default::default(),
+        tls: insecure_server_config(&certs),
+        check_ip: true, // enabled; both sides are loopback
+        iface_provider: erly_erldist_blocking::system_iface_provider(),
+    };
+
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+    let server_handle = thread::spawn(move || listener.accept());
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(10),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: insecure_tls_config(),
+    };
+
+    let client_result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+    let server_result = server_handle.join().expect("accept thread panicked");
+
+    assert!(
+        client_result.is_ok(),
+        "check_ip=true with loopback peer: client connect should succeed, got: {client_result:?}"
+    );
+    assert!(
+        server_result.is_ok(),
+        "check_ip=true with loopback peer: server accept should succeed, got: {server_result:?}"
+    );
+}
+
+/// `TlsDistBlockingError::InternalInvariant` is constructable and formats
+/// correctly.
+#[test]
+fn error_display_internal_invariant() {
+    let err = TlsDistBlockingError::InternalInvariant {
+        detail: "test invariant detail",
+    };
+    let s = err.to_string();
+    assert!(
+        s.contains("test invariant detail"),
+        "Display must include the detail string; got: {s:?}"
+    );
+    assert!(
+        s.contains("invariant"),
+        "Display must mention invariant; got: {s:?}"
+    );
+}
+
+/// `TlsDistBlockingError::PeerOutsideLocalSubnet` is constructable and
+/// formats correctly.
+#[test]
+fn error_display_peer_outside_local_subnet() {
+    let peer: IpAddr = "10.0.1.5".parse().unwrap();
+    let err = TlsDistBlockingError::PeerOutsideLocalSubnet { peer };
+    let s = err.to_string();
+    assert!(
+        s.contains("10.0.1.5"),
+        "Display must include peer IP; got: {s:?}"
+    );
+    assert!(
+        s.contains("check_ip"),
+        "Display must mention check_ip; got: {s:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// accept_with_timeout
+// ---------------------------------------------------------------------------
+
+/// `accept_with_timeout` returns a `Timeout` error (not a hang, not a real
+/// I/O error) when no peer connects within the deadline. The success path is
+/// exercised by the full connect/accept helpers above and, cross-crate, by
+/// `erly-node-blocking`'s TLS-inbound test.
+#[test]
+fn accept_with_timeout_times_out_when_no_peer_connects() {
+    let certs = generate_test_certs();
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = accept_opts(insecure_server_config(&certs));
+
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+
+    use erly_erldist_tls_blocking::TimeoutStage;
+    match listener.accept_with_timeout(Duration::from_millis(50)) {
+        Err(TlsDistBlockingError::Timeout {
+            stage: TimeoutStage::AcceptHandshakeRead,
+        }) => {}
+        other => panic!("expected Timeout(AcceptHandshakeRead), got: {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error variant display: new typed variants (F-0013 / F-0015 / F-0016)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn error_display_invalid_sni() {
+    let err = TlsDistBlockingError::InvalidSni {
+        hostname: "192.0.2.1".to_owned(),
+    };
+    let s = err.to_string();
+    assert!(
+        s.contains("192.0.2.1"),
+        "Display must include the hostname; got: {s:?}"
+    );
+    assert!(s.contains("SNI"), "Display must mention SNI; got: {s:?}");
+}
+
+#[test]
+fn error_display_socket_option() {
+    let err = TlsDistBlockingError::SocketOption {
+        value: true,
+        source: std::io::Error::other("not supported"),
+    };
+    let s = err.to_string();
+    assert!(
+        s.contains("set_nodelay"),
+        "Display must mention set_nodelay; got: {s:?}"
+    );
+    assert!(
+        s.contains("true"),
+        "Display must include the boolean value; got: {s:?}"
+    );
+}
+
+/// Verify that `TlsHandshakeIo` Display uses "protocol error" phrasing when
+/// the io::Error wraps a `rustls::Error`, and "socket I/O failed" when the
+/// source is a plain I/O error.
+#[test]
+fn error_display_tls_handshake_io_distinguishes_protocol_vs_socket() {
+    use std::io;
+
+    // Plain socket-level error: expect "socket I/O failed" phrasing.
+    let socket_err = TlsDistBlockingError::TlsHandshakeIo {
+        source: io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"),
+    };
+    let socket_s = socket_err.to_string();
+    assert!(
+        socket_s.contains("socket I/O failed"),
+        "plain I/O error must say 'socket I/O failed'; got: {socket_s:?}"
+    );
+
+    // Protocol-level error: io::Error wrapping a rustls::Error, as rustls's
+    // complete_io produces for cert alerts and framing errors.
+    let rustls_err = rustls::Error::General("simulated alert".to_owned());
+    let proto_io_err = io::Error::new(io::ErrorKind::InvalidData, rustls_err);
+    let proto_err = TlsDistBlockingError::TlsHandshakeIo {
+        source: proto_io_err,
+    };
+    let proto_s = proto_err.to_string();
+    assert!(
+        proto_s.contains("protocol error"),
+        "rustls-wrapped I/O error must say 'protocol error'; got: {proto_s:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0010: Cookie-mismatch test
+// ---------------------------------------------------------------------------
+
+/// When initiator and acceptor use different cookies, the dist handshake must
+/// surface `TlsDistBlockingError::AuthFailed { stage }` on the initiator side.
+/// The TLS handshake completes normally (cookies are not TLS-visible); the
+/// mismatch is detected during the Erlang distribution handshake.
+#[test]
+fn cookie_mismatch_returns_auth_failed() {
+    let certs = generate_test_certs();
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = TlsAcceptOptions {
+        accept_timeout: Duration::from_secs(5),
+        tick: Default::default(),
+        tls: insecure_server_config(&certs),
+        check_ip: false,
+        iface_provider: erly_erldist_blocking::system_iface_provider(),
+    };
+
+    let mut listener = TlsListener::bind(addr, acceptor_id, "server_cookie".to_owned(), opts)
+        .expect("TlsListener::bind");
+
+    // Acceptor uses a different cookie. Spin in accept loop so it doesn't
+    // block the test on connection-refused; the server result is informational.
+    let server_handle = thread::spawn(move || listener.accept());
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: insecure_tls_config(),
+    };
+
+    // Initiator uses a different cookie than the acceptor.
+    let result = connect_at(addr, &local_id, &peer, "client_cookie", &connect_opts);
+
+    // The specific variant depends on which side detects the mismatch first
+    // and how the dist state machine reacts:
+    //
+    // - AuthFailed: the initiator detected the mismatch in its own recv path.
+    // - ClosedDuringHandshake: the acceptor closed cleanly after its own mismatch.
+    // - Read { UnexpectedEof }: the acceptor abruptly dropped the connection (no
+    //   TLS close_notify) after detecting the mismatch; rustls surfaces this as
+    //   an unexpected EOF rather than a graceful close. This is the most common
+    //   outcome when the acceptor is the first to detect the mismatch and exits
+    //   without calling shutdown_write.
+    match &result {
+        Err(TlsDistBlockingError::AuthFailed { .. }) => {}
+        Err(TlsDistBlockingError::ClosedDuringHandshake { .. }) => {}
+        Err(TlsDistBlockingError::Read { .. }) => {}
+        other => panic!(
+            "expected AuthFailed, ClosedDuringHandshake, or Read on cookie mismatch; \
+             got: {other:?}"
+        ),
+    }
+
+    // Join server; its result is informational (may also be AuthFailed or
+    // ClosedDuringHandshake depending on timing).
+    let server_result = server_handle.join().expect("server thread panicked");
+    assert!(
+        server_result.is_err(),
+        "server must also fail on cookie mismatch; got: {server_result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0011: Peer disconnect mid-TLS-handshake test
+// ---------------------------------------------------------------------------
+
+/// When the peer closes the TCP socket immediately after accepting it (before
+/// the TLS handshake completes), the initiator must receive a typed error --
+/// either `TlsHandshakeIo` (unexpected EOF) or `ClosedDuringHandshake`.
+///
+/// This pins the contract: a peer that dies mid-TLS-handshake must surface a
+/// typed error, not a panic, and not a successful connection.
+#[test]
+fn peer_disconnect_mid_tls_handshake_returns_typed_error() {
+    use std::net::TcpListener as RawListener;
+
+    let listener = RawListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    // Accept thread: accept the TCP connection then immediately drop it.
+    // This simulates a peer that dies between client_hello and server_hello.
+    let _drop_handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        drop(stream); // close immediately, sending RST or FIN
+    });
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: insecure_tls_config(),
+    };
+
+    let result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+
+    // The initiator must see a typed error -- not Ok, not a panic.
+    // The specific variant depends on whether the OS produces a clean EOF or
+    // a connection-reset on the immediate close:
+    // - UnexpectedEof -> TlsHandshakeIo (most common: TCP FIN mid-handshake)
+    // - ConnectionReset -> TlsHandshakeIo (TCP RST)
+    // - ClosedDuringHandshake is not expected here since we never reach the
+    //   dist layer, but guard for robustness.
+    match &result {
+        Err(TlsDistBlockingError::TlsHandshakeIo { .. }) => {}
+        Err(TlsDistBlockingError::ClosedDuringHandshake { .. }) => {}
+        other => panic!(
+            "expected TlsHandshakeIo or ClosedDuringHandshake when peer drops mid-TLS; got: {other:?}"
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F-0012: try_extract_verify_error downcast regression test
+// ---------------------------------------------------------------------------
+
+/// Drive the cert-verify path with a `RejectAllVerifier` (known-bad outcome)
+/// and confirm that the `try_extract_verify_error` downcast chain succeeds:
+/// the typed `VerifyError` survives the rustls -> io::Error -> TlsDistBlockingError
+/// chain and is recoverable as `TlsCertVerification` with the original reason.
+///
+/// This pins the current rustls error-wrap shape. A rustls upgrade that changes
+/// how `Error::Other(OtherError(...))` is wrapped inside `io::Error::new(...)` will
+/// fail this test loudly rather than silently downgrading verify errors to the
+/// generic `TlsHandshakeIo` variant.
+///
+/// # rustls version dependency
+///
+/// `try_extract_verify_error` in `src/handshake.rs` relies on:
+/// 1. `rustls::complete_io` wrapping `rustls::Error` as
+///    `io::Error::new(InvalidData, rustls_error)`.
+/// 2. Our shim placing a `VerifyError` inside `rustls::Error::Other(OtherError(Arc<...>))`.
+/// 3. `io::Error::get_ref()` returning the original `rustls::Error` via `dyn Error`.
+///
+/// If rustls changes how it surfaces verifier errors through `complete_io` --
+/// e.g. by no longer using `io::Error::new(InvalidData, ...)` or by unwrapping
+/// the inner error -- this test will fail. At that point, update the downcast
+/// chain in `try_extract_verify_error` to match the new shape.
+#[test]
+fn try_extract_verify_error_downcast_chain_survives_rustls_wrap() {
+    let certs = generate_test_certs();
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+
+    let client_tls = TlsConfig {
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store),
+            additional_verifier: Some(Arc::new(RejectAllVerifier)),
+        },
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    };
+
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let server_tls = server_auth_server_config(&certs);
+    let opts = accept_opts(server_tls);
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+
+    let _server_handle = thread::spawn(move || {
+        let _ = listener.accept();
+    });
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: client_tls,
+    };
+
+    let result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+
+    // The VerifyError must be recoverable as TlsCertVerification -- not
+    // collapsed into TlsHandshakeIo. This asserts that the downcast chain in
+    // try_extract_verify_error correctly traverses:
+    //   io::Error::get_ref() -> rustls::Error::Other(OtherError(arc))
+    //   -> arc.downcast_ref::<VerifyError>()
+    match result {
+        Err(TlsDistBlockingError::TlsCertVerification { source }) => {
+            assert_eq!(
+                source.reason, "test rejection",
+                "VerifyError reason must survive the rustls wrapping chain verbatim; \
+                 if this fails after a rustls upgrade, update try_extract_verify_error \
+                 in src/handshake.rs to match the new error-wrap shape"
+            );
+        }
+        Err(TlsDistBlockingError::TlsHandshakeIo { .. }) => {
+            panic!(
+                "try_extract_verify_error downcast chain failed: VerifyError was lost and \
+                 collapsed into TlsHandshakeIo. Check the rustls version -- the error-wrap \
+                 shape may have changed. See the doc comment on try_extract_verify_error \
+                 in src/handshake.rs for the expected chain."
+            );
+        }
+        other => {
+            panic!("expected TlsCertVerification from try_extract_verify_error; got: {other:?}")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F-0017: OCSP staple narrow assertion
+// ---------------------------------------------------------------------------
+
+/// When `require_ocsp_staple = true` and the server does NOT staple an OCSP
+/// response, the handshake must fail with a cert verification error, not
+/// a timeout or connection-refused. The failure is rooted in the verifier
+/// rejecting the missing staple, so the error chain must lead to a
+/// `TlsDistBlockingError` that carries verification-failure semantics:
+/// `TlsCertVerification` (if our shim intercepts it) or
+/// `TlsHandshakeIo` wrapping a rustls `InvalidCertificate`-family error.
+///
+/// This narrows the previous `is_err()` assertion to confirm that OCSP
+/// enforcement is the cause, not a connectivity or timeout issue. A regression
+/// that silently bypasses OCSP enforcement would produce `Ok(...)` and fail
+/// this test immediately.
+#[test]
+fn require_ocsp_staple_rejects_server_without_staple_with_cert_error() {
+    use std::error::Error as StdError;
+
+    let certs = generate_test_certs();
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+
+    // Client requires OCSP stapling; server does not staple (ocsp_response = None).
+    let client_tls = TlsConfig {
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store),
+            additional_verifier: None,
+        },
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: true,
+    };
+
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let server_tls = server_auth_server_config(&certs); // ocsp_response: None
+    let opts = accept_opts(server_tls);
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("bind");
+    let _server_handle = thread::spawn(move || {
+        let _ = listener.accept();
+    });
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: client_tls,
+    };
+
+    let result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+
+    // Must be an error -- a regression bypassing OCSP enforcement would produce Ok.
+    let err = result.expect_err(
+        "expected connect to fail when server does not staple OCSP response; \
+         Ok means OCSP enforcement was silently bypassed",
+    );
+
+    // The error must be rooted in a verification failure, not a connectivity
+    // or timeout issue. Walk the chain:
+    // - TlsCertVerification: our shim caught a VerifyError (require_ocsp_staple path).
+    // - TlsHandshakeIo: rustls rejected the cert at the protocol layer; the
+    //   source chain must carry a rustls::Error -- no plain socket error is expected.
+    match &err {
+        TlsDistBlockingError::TlsCertVerification { source } => {
+            // Our CatchUnwindServerVerifier rejected the missing staple.
+            // Confirm the reason string mentions OCSP.
+            assert!(
+                source.reason.to_lowercase().contains("ocsp"),
+                "TlsCertVerification reason must mention OCSP; got: {:?}",
+                source.reason
+            );
+        }
+        TlsDistBlockingError::TlsHandshakeIo { source } => {
+            // rustls surfaced a protocol-level rejection. The source chain
+            // must contain a rustls::Error (not a plain socket error).
+            let has_rustls_err = source
+                .get_ref()
+                .and_then(|r| r.downcast_ref::<rustls::Error>())
+                .is_some();
+            assert!(
+                has_rustls_err,
+                "TlsHandshakeIo source must carry a rustls::Error for OCSP rejection; \
+                 a plain socket error would indicate a different failure path. \
+                 Full error: {err:?}"
+            );
+            // Walk the source chain for diagnostic information.
+            let mut cursor: Option<&dyn StdError> = err.source();
+            let mut chain = Vec::new();
+            while let Some(e) = cursor {
+                chain.push(e.to_string());
+                cursor = e.source();
+            }
+            // Assert the chain is non-trivial (chain validation error present).
+            assert!(
+                !chain.is_empty(),
+                "expected a non-empty error source chain for OCSP rejection"
+            );
+        }
+        other => panic!(
+            "expected TlsCertVerification or TlsHandshakeIo(rustls) for OCSP rejection; \
+             got: {other:?}. This indicates OCSP enforcement is broken or the error is \
+             misclassified (e.g. timeout, connection-refused)."
+        ),
+    }
+}

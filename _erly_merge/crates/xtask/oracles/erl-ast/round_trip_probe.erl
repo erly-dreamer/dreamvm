@@ -1,5 +1,5 @@
 #!/usr/bin/env escript
-%% round_trip_probe.erl -- round-trip validation for rizer-erl-ast's printer.
+%% round_trip_probe.erl -- round-trip validation for erly-erl-ast's printer.
 %%
 %% Reads from stdin a series of blocks.  Each block consists of:
 %%   - A header line:  <description>
@@ -128,7 +128,7 @@ format_errors([{_File, ErrList} | _]) ->
 %% Lifted verbatim from probe.erl in this directory.
 make_temp_dir() ->
     TmpRoot = os:getenv("TMPDIR", "/tmp"),
-    Base = filename:join(TmpRoot, "rizer-erl-ast-roundtrip-" ++ os:getpid()),
+    Base = filename:join(TmpRoot, "erly-erl-ast-roundtrip-" ++ os:getpid()),
     file:del_dir_r(Base),
     ok = file:make_dir(Base),
     Base.

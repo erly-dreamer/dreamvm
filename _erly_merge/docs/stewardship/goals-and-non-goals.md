@@ -13,7 +13,7 @@ are real work.
 - **Composable toolbox feel.** Small crates, clean boundaries.
   Identity types defined once and reused. Foundations do not
   force a framework, runtime, or pattern on consumers. A user
-  picking up two rizer crates does not pay conversion cost
+  picking up two erly crates does not pay conversion cost
   between them. Each crate is purpose-driven and stays
   focused: the `-sync` and `-salsa` adapter crates exist as
   separate crates rather than features on their bases
@@ -21,10 +21,10 @@ are real work.
 - **Toolbox-grade completeness per declared scope.** Each crate
   covers what a reasonable third-party tool builder or service
   developer in that crate's domain would expect, not just what
-  the next rizer crate on the roadmap needs from it. The
+  the next erly crate on the roadmap needs from it. The
   discriminator and
   test live in `scope-and-completeness.md`. This is the load-
-  bearing goal that distinguishes rizer from "scaffolding for
+  bearing goal that distinguishes erly from "scaffolding for
   our own roadmap."
 - **Production-safety per declared scope.** A user can hook a
   crate up to a real workload with reasonable confidence. No
@@ -43,7 +43,7 @@ are real work.
   logic as state machines. I/O adapter, pool, client, node, and
   host crates are the runtime layer (blocking and tokio, both
   first-class per ADR 0028). ADR 0002 (narrowed by ADR 0028).
-- **Identity types defined once.** `rizer-symbols` is the
+- **Identity types defined once.** `erly-symbols` is the
   single home for atoms, module refs, and term identities.
   ADR 0004.
 - **Layered architecture, enforced.** `cargo xtask check-layers`

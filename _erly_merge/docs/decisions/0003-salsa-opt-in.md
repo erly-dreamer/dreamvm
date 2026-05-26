@@ -11,7 +11,7 @@ extend `salsa::Database`, parse functions are `#[salsa::tracked]`.
 This is correct for diarizer, which is a salsa-incremental
 analyzer.
 
-It is not correct for `rizer`. Many anticipated consumers of
+It is not correct for `erly`. Many anticipated consumers of
 foundation crates have nothing to do with incremental analysis:
 
 - A one-off CLI that reads a `.beam` and dumps its chunks does
@@ -28,18 +28,18 @@ If foundations require salsa, every consumer pays the cost.
 Foundation crates expose plain types and plain functions. They
 have no `salsa` dependency. Concretely:
 
-- `rizer-etf::Term` is a plain enum. There is no
+- `erly-etf::Term` is a plain enum. There is no
   `#[salsa::interned]` `Term` in this crate.
-- `rizer-beam-format::ParsedBeam` is a plain struct. Parsing is
+- `erly-beam-format::ParsedBeam` is a plain struct. Parsing is
   a plain function `parse(bytes: &[u8]) -> Result<...>`.
-- `rizer-symbols` defines plain identity types (`Atom`,
+- `erly-symbols` defines plain identity types (`Atom`,
   `ModuleRef`).
 
 Salsa wiring lives in adapter crates with the suffix `-salsa`:
 
-- `rizer-beam-format-salsa` defines a Salsa input keyed on a path
+- `erly-beam-format-salsa` defines a Salsa input keyed on a path
   and a tracked `parse_beam` query that wraps the plain parser.
-- `rizer-source-salsa` does the same for the source crate.
+- `erly-source-salsa` does the same for the source crate.
 - Other foundation crates get their own `*-salsa` adapter as
   consumers demand it, not speculatively.
 

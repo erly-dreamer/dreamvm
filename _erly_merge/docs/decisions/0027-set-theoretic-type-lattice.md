@@ -5,9 +5,9 @@ Date: 2026-05-22
 
 ## Context
 
-The analysis tier (`rizer-types`, `rizer-typesig`, `rizer-dataflow`,
-`rizer-rules`, `rizer-checker`) has been `anticipated` on the roadmap
-since phase 10. `rizer-types` is the keystone: a BEAM type representation
+The analysis tier (`erly-types`, `erly-typesig`, `erly-dataflow`,
+`erly-rules`, `erly-checker`) has been `anticipated` on the roadmap
+since phase 10. `erly-types` is the keystone: a BEAM type representation
 with the algebra a type-aware tool needs (subtyping, union/intersection/
 negation, emptiness). It is the foundation every later analysis layer
 stands on, and the most complex crate in the stack.
@@ -21,7 +21,7 @@ proper), maps (required / optional / rest), functions (Frisch arrow
 tally), and user-types / opaques (with the in-module-transparent /
 outside-opaque view rule). It is well-factored and exercised. Per
 CLAUDE.md the projects may borrow code in either direction; diarizer is
-not an authority rizer matches, but its lattice algebra is the right
+not an authority erly matches, but its lattice algebra is the right
 starting point and reimplementing it from scratch would be wasteful.
 
 Two forces shape how we adopt it:
@@ -29,7 +29,7 @@ Two forces shape how we adopt it:
 1. **ADR 0003 (salsa is opt-in).** diarizer's lattice is salsa-interned
    to the bone: `Type<'db>` is `#[salsa::interned]`, the ops are
    `#[salsa::tracked]`, and `&'db dyn salsa::Database` threads through
-   every operation. Foundation crates in rizer carry no salsa dependency.
+   every operation. Foundation crates in erly carry no salsa dependency.
    So this is a re-architecting, not a verbatim port.
 
 2. **Performance.** Routing a set-theoretic lattice's interning through
@@ -49,7 +49,7 @@ change to construction and caching, with the algebra untouched.
 This crate is also the keystone of a broader direction (see
 `docs/design/04-analysis-substrate.md`): the reusable analysis
 *substrate* (lattice, a faithful unified IR, an IR-callgraph, signature
-inference) is generic BEAM tool-building machinery that belongs in rizer
+inference) is generic BEAM tool-building machinery that belongs in erly
 (future `erly-*` per `docs/design/00-overview.md`), while analysis
 *policy* (rule definitions, severities, presentation) stays in an
 analysis application like diarizer. The lattice API must therefore serve
@@ -58,8 +58,8 @@ consumer's call sites.
 
 ## Decision
 
-`rizer-types` is a sans-io, salsa-free crate at layer 2 (depends only on
-`rizer-symbols`). It implements the set-theoretic BDD lattice as a
+`erly-types` is a sans-io, salsa-free crate at layer 2 (depends only on
+`erly-symbols`). It implements the set-theoretic BDD lattice as a
 **self-contained BDD manager**:
 
 - **Types are arena indices.** `Type` is a `Copy` newtype over a `u32`
@@ -70,12 +70,12 @@ consumer's call sites.
   unique-table (hash-cons: `BddNode -> Type`) and the computed-table
   (memoized apply results), both behind interior mutability so the ctx
   is borrowed `&TypeCtx` through the recursive algebra rather than
-  `&mut`. No global interner (consistent with `rizer-symbols`'s
+  `&mut`. No global interner (consistent with `erly-symbols`'s
   `Arc<str>` no-global-interner precedent); no thread-local state (the
   `BddOpScope` expand-limit guard and the opaque-body table both move
   onto the ctx).
-- **Identity from `rizer-symbols`.** Atoms are `rizer_symbols::Atom`;
-  function/type identity uses `rizer_symbols::Mfa` / `TypeRef` /
+- **Identity from `erly-symbols`.** Atoms are `erly_symbols::Atom`;
+  function/type identity uses `erly_symbols::Mfa` / `TypeRef` /
   `ModuleRef`. The lattice defines no identity types of its own (ADR
   0004).
 - **Operations are free functions over the ctx:** `ops::sup`,
@@ -84,10 +84,10 @@ consumer's call sites.
   computed-table on the ctx (a real BDD apply cache), not salsa.
 - **The lattice ships without stdlib signatures.** The OTP / Elixir /
   Gleam standard-library signature corpus lives in a separate crate,
-  `rizer-types-stdlib` (layer 3), generated against the `mise.toml`-
+  `erly-types-stdlib` (layer 3), generated against the `mise.toml`-
   pinned toolchain by `cargo xtask gen-types-stdlib` (no fabrication).
   This keeps the algebra crate lean and isolates the heavy generated
-  data and its OTP-version lifecycle. `rizer-types` is "complete" as the
+  data and its OTP-version lifecycle. `erly-types` is "complete" as the
   lattice algebra; signature coverage is the stdlib crate's completeness
   bar.
 
@@ -97,14 +97,14 @@ consumer's call sites.
 - The hot path pays no salsa cost: index equality, a Vec-backed arena, a
   purpose-built apply cache, no revision bookkeeping, no `'db` threading.
   This serves the diarizer performance goal directly.
-- ADR 0003 is satisfied by construction; salsa never enters the rizer
+- ADR 0003 is satisfied by construction; salsa never enters the erly
   workspace on account of this crate.
 - The lattice is a pure value algebra usable by any BEAM type tool
   (inference, an LSP hover, a spec suggester, a doc generator), not just
   a Dialyzer-style checker.
 - Resolves roadmap open question #2 ("copy the BDD core out of diarizer
   or share a crate"): copy the *algorithm*, replace the *interner*, ship
-  as rizer's own crate. No shared crate; the two will diverge.
+  as erly's own crate. No shared crate; the two will diverge.
 
 **Costs.**
 - It is a re-architecting, not a copy: every `Type::from_node(db, ..)`
@@ -118,7 +118,7 @@ consumer's call sites.
   (commutativity / associativity / idempotence of `sup`/`inf`, De
   Morgan, `A <: B` iff `A & ~B` is empty, subtype reflexivity /
   transitivity) plus the ported diarizer test corpus. The OTP-faithful
-  obligation lands on `rizer-types-stdlib` (signatures generated from
+  obligation lands on `erly-types-stdlib` (signatures generated from
   real OTP), not on the algebra. (Differential against Elixir's
   `Module.Types.Descr` is noted as a future option, not a v0.1
   requirement; it is not a stable public API.)
@@ -128,11 +128,11 @@ consumer's call sites.
   tagged handle in release builds.
 
 **Forecloses.**
-- A salsa-interned `Type` in `rizer-types`. If an incremental consumer
+- A salsa-interned `Type` in `erly-types`. If an incremental consumer
   ever wants salsa-interned types, that is a `-salsa` adapter's job (ADR
   0003), not a change to the foundation. With diarizer going salsa-free
   (`docs/design/04-analysis-substrate.md`), no such consumer is in view.
 - A global type interner. The ctx is explicit; there is no ambient
   lattice state.
 - Baking stdlib signatures into the algebra crate. Signature coverage,
-  OTP-version drift, and the generator all live in `rizer-types-stdlib`.
+  OTP-version drift, and the generator all live in `erly-types-stdlib`.

@@ -1,0 +1,1510 @@
+//! Core async connection pool.
+//!
+//! `Pool<A>` is cheaply cloneable (internal `Arc`); all clones share the
+//! same peer set. Peer actors run as tokio tasks (`TaskPerPeer` layout, the
+//! default) or in groups under a coordinator task (`Multiplexed` layout).
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::future::Future;
+use std::num::NonZeroUsize;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use erly_dist_pool_types::{
+    ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerSnapshot, PeerState, PoolConfig,
+    PoolError, PoolEvent, ReconnectPolicy, SkipReason,
+};
+use erly_erldist::AsyncAdapter;
+use erly_rpc::{LocalCaller, Rpc};
+use erly_symbols::NodeName;
+use futures_util::future::BoxFuture;
+use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
+use rand::Rng as _;
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use crate::actor::{ActorRequest, PeerActor, make_with_peer_request};
+use crate::coordinator::{CoordinatorId, run_coordinator};
+use crate::layout::PoolLayout;
+
+// ---------------------------------------------------------------------------
+// Internal peer state
+// ---------------------------------------------------------------------------
+
+enum PeerInternalState<A: AsyncAdapter> {
+    Connecting,
+    Up {
+        cmd_tx: mpsc::Sender<ActorRequest<A>>,
+        host: PeerHost,
+        connected_at: Instant,
+        /// Monotonically-increasing per-pool counter stamped at spawn time
+        /// and carried through to the matching [`ExitNotice`]. The supervisor
+        /// only acts on a notice whose `epoch` matches the current `Up`
+        /// generation's epoch -- a stale notice from a prior `Up` (e.g. after
+        /// a remove + add cycle for the same `NodeName`) is ignored. See
+        /// [`Inner::next_epoch`] for allocation.
+        epoch: u64,
+    },
+    Reconnecting {
+        attempt: u32,
+        next_try_at: Instant,
+        #[allow(dead_code)]
+        last_error: String,
+    },
+    Failed {
+        since: Instant,
+        last_error: String,
+    },
+}
+
+/// How a peer's actor future is hosted on the tokio runtime.
+///
+/// `TaskPerPeer` layout produces `OwnTask`; `Multiplexed` layout produces
+/// `Coordinator`. The shape lets `remove_peer` and `shutdown` await the
+/// actor's exit symmetrically across layouts.
+enum PeerHost {
+    /// `tokio::spawn`'d dedicated task (one per peer).
+    OwnTask(tokio::task::JoinHandle<()>),
+    /// Future hosted inside a multiplexed coordinator. `completion_rx`
+    /// resolves when the wrapped actor future returns (normal exit, adapter
+    /// close, or caught panic).
+    Coordinator {
+        #[allow(dead_code)]
+        coord_id: CoordinatorId,
+        completion_rx: oneshot::Receiver<()>,
+    },
+}
+
+impl PeerHost {
+    /// Wait until the peer's actor future has returned.
+    async fn await_completion(self) {
+        match self {
+            Self::OwnTask(join) => {
+                let _ = join.await;
+            }
+            Self::Coordinator { completion_rx, .. } => {
+                let _ = completion_rx.await;
+            }
+        }
+    }
+}
+
+struct PeerEntry<A: AsyncAdapter> {
+    state: PeerInternalState<A>,
+    failure_count: u32,
+    reconnect: ReconnectPolicy,
+}
+
+impl<A: AsyncAdapter> PeerEntry<A> {
+    fn is_up(&self) -> bool {
+        matches!(self.state, PeerInternalState::Up { .. })
+    }
+
+    fn snapshot(&self, node: NodeName) -> PeerSnapshot {
+        let (state, connected_at) = match &self.state {
+            PeerInternalState::Connecting => (PeerState::Connecting, None),
+            PeerInternalState::Up { connected_at, .. } => (PeerState::Up, Some(*connected_at)),
+            PeerInternalState::Reconnecting {
+                attempt,
+                next_try_at,
+                ..
+            } => (
+                PeerState::Reconnecting {
+                    attempt: *attempt,
+                    next_try_at: *next_try_at,
+                },
+                None,
+            ),
+            PeerInternalState::Failed { since, last_error } => (
+                PeerState::Failed {
+                    since: *since,
+                    last_error: last_error.clone(),
+                },
+                None,
+            ),
+        };
+        PeerSnapshot {
+            node,
+            state,
+            connected_at,
+            failure_count: self.failure_count,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared mutable state (behind Arc<Mutex<_>>)
+// ---------------------------------------------------------------------------
+
+struct Inner<A: AsyncAdapter + Send + 'static> {
+    config: PoolConfig,
+    /// Selects per-peer task hosting (`TaskPerPeer`) or coordinator-shared
+    /// hosting (`Multiplexed`). Read at `spawn_peer_task` dispatch time.
+    layout: PoolLayout,
+    local_caller: LocalCaller,
+    #[allow(clippy::type_complexity)]
+    connector: Box<
+        dyn Fn(&NodeName) -> std::pin::Pin<Box<dyn Future<Output = Result<A, ConnectError>> + Send>>
+            + Send
+            + Sync,
+    >,
+    peer_order: Vec<NodeName>,
+    peers: HashMap<NodeName, PeerEntry<A>>,
+    events_tx: mpsc::Sender<PoolEvent>,
+    broadcast_tx: broadcast::Sender<PoolEvent>,
+    events_dropped: usize,
+    /// Multiplexed-only: live coordinator tasks. Empty under `TaskPerPeer`.
+    coordinators: HashMap<CoordinatorId, CoordinatorHandle>,
+    /// Multiplexed-only: monotonically increasing coordinator id source.
+    next_coordinator_id: u64,
+    /// Monotonically-increasing source of per-`Up` epochs, used by the
+    /// supervisor to discard stale [`ExitNotice`]s after a remove + add
+    /// cycle on the same `NodeName`. Global within one pool so different
+    /// `PeerEntry`s never share an epoch value.
+    next_epoch: u64,
+    /// Channel each peer-actor wrapper uses to notify the supervisor of its
+    /// exit. Cloned into every wrapper at spawn time. `None` after
+    /// `shutdown()` has cleared it so the supervisor's `recv()` returns
+    /// `None` and the task exits.
+    exit_tx: Option<mpsc::UnboundedSender<ExitNotice>>,
+    /// `JoinHandle` for the supervisor task spawned at `with_connector`.
+    /// Taken (and awaited) by `shutdown()`.
+    supervisor_join: Option<tokio::task::JoinHandle<()>>,
+    /// Live `JoinHandle`s for in-flight reconnect-timer tasks (each one is
+    /// a `tokio::time::sleep(delay) -> connect_peer_inner(...)`). Tracked
+    /// so a `Pool` drop without `shutdown()` can abort the sleeps instead
+    /// of waiting for the longest pending timer to expire (each timer
+    /// holds an `Arc<Mutex<Inner<A>>>` clone, which would otherwise keep
+    /// `Inner` alive). `Pool::shutdown` also drains and aborts these:
+    /// once peers are drained, the timers have nothing useful to do.
+    ///
+    /// Finished entries are pruned opportunistically before each push.
+    /// Timers are short-lived; a `Vec` with periodic GC is simpler than
+    /// a keyed set and the audit-time count is bounded by the registered
+    /// peer count.
+    reconnect_timers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// Message sent from a peer-actor wrapper to the pool's supervisor on exit.
+///
+/// `reason: None` means the actor exited because it received an explicit
+/// `ActorRequest::Shutdown` (or its command channel was dropped, which
+/// `remove_peer` / `shutdown` use). In that case the supervisor takes no
+/// action -- the originator has already removed the entry.
+///
+/// `reason: Some(_)` means the actor exited because of adapter close,
+/// adapter error, or a caught panic. The supervisor transitions the entry
+/// (`Up` -> `Reconnecting` / `Failed`), emits `PoolEvent::PeerDown` and the
+/// follow-on `ReconnectAttempt` / `ReconnectGaveUp`, and schedules a
+/// reconnect timer if the policy permits.
+pub(crate) struct ExitNotice {
+    pub(crate) node: NodeName,
+    /// Per-`Up` generation epoch stamped at wrapper-spawn time. The
+    /// supervisor compares against the entry's current `Up.epoch` and
+    /// discards the notice if they differ (stale: the original `Up` was
+    /// removed and a fresh one took its place before this notice landed).
+    pub(crate) epoch: u64,
+    pub(crate) reason: Option<PeerDownReason>,
+}
+
+/// Pool-side handle to a live multiplexed coordinator task.
+///
+/// The pool clones `new_peer_tx` to submit new peer futures, reads
+/// `live_count` during placement to decide whether this coordinator still
+/// has capacity, and awaits `join` during `shutdown` after dropping all
+/// senders.
+struct CoordinatorHandle {
+    join: tokio::task::JoinHandle<()>,
+    new_peer_tx: mpsc::Sender<BoxFuture<'static, ()>>,
+    live_count: Arc<AtomicUsize>,
+}
+
+impl<A: AsyncAdapter + Send + 'static> Inner<A> {
+    fn push_event(&mut self, event: PoolEvent) {
+        let _ = self.broadcast_tx.send(event.clone());
+        if self.events_tx.try_send(event).is_err() {
+            self.events_dropped += 1;
+        }
+    }
+
+    fn snapshot_all(&self) -> Vec<PeerSnapshot> {
+        self.peer_order
+            .iter()
+            .filter_map(|n| self.peers.get(n).map(|e| e.snapshot(n.clone())))
+            .collect()
+    }
+
+    /// Track a freshly-spawned reconnect-timer task. Prunes any
+    /// already-finished entries before pushing so the vec does not grow
+    /// unbounded for long-running pools that churn reconnects.
+    fn track_reconnect_timer(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.reconnect_timers.retain(|h| !h.is_finished());
+        self.reconnect_timers.push(handle);
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> Drop for Inner<A> {
+    /// Abort the supervisor task if it is still alive when `Inner` drops.
+    ///
+    /// The supported teardown path is `Pool::shutdown().await`, which takes
+    /// `supervisor_join` in step 1 (so this `Option` is `None` here on the
+    /// graceful path). On the `Pool`-dropped-without-shutdown path,
+    /// `Pool::drop` aborts the reconnect-timer tasks first; once those
+    /// tasks release their `Arc<Mutex<Inner<A>>>` clones the strong
+    /// refcount drops to zero and this `Drop` runs, aborting the
+    /// otherwise-orphaned supervisor task without waiting for its `recv`
+    /// to close. `reconnect_timers` is empty on both paths by the time
+    /// this `Drop` is reached (`Pool::shutdown` drains it explicitly;
+    /// `Pool::drop` aborts and drains it on the implicit path) -- the
+    /// drain here is defensive.
+    fn drop(&mut self) {
+        for h in self.reconnect_timers.drain(..) {
+            h.abort();
+        }
+        if let Some(join) = self.supervisor_join.take() {
+            join.abort();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pool
+// ---------------------------------------------------------------------------
+
+/// Async tokio connection pool over [`AsyncAdapter`] implementations.
+///
+/// Cheaply cloneable via internal `Arc`; clones share the same peer set and
+/// event channel.
+///
+/// See `docs/crates/erly-dist-pool-tokio.md` for scope, layouts, and
+/// performance budget.
+pub struct Pool<A: AsyncAdapter + Send + 'static> {
+    inner: Arc<Mutex<Inner<A>>>,
+    events_rx: Arc<Mutex<mpsc::Receiver<PoolEvent>>>,
+    /// Sentinel `Arc` cloned only on `Pool::clone` (never cloned by any
+    /// other code path). `Pool::drop` checks `Arc::strong_count` to know
+    /// whether it is the last `Pool` clone, which is the trigger to abort
+    /// in-flight reconnect-timer tasks before they keep `Inner` alive
+    /// past consumer expectations.
+    handle: Arc<()>,
+}
+
+impl<A: AsyncAdapter + Send + 'static> Clone for Pool<A>
+where
+    A::Error: Send + Sync + 'static,
+{
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            events_rx: Arc::clone(&self.events_rx),
+            handle: Arc::clone(&self.handle),
+        }
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> Drop for Pool<A> {
+    /// When the last `Pool` clone is dropped (i.e. no consumer holds a
+    /// reference any longer), abort in-flight reconnect-timer tasks so
+    /// they release the `Arc<Mutex<Inner<A>>>` clones they hold. Without
+    /// this, the timers would keep `Inner` alive (and `Inner::drop`
+    /// unreachable) until the longest pending `sleep` expired.
+    ///
+    /// Detection: `Arc::strong_count(&self.handle) == 1` is exact, since
+    /// `handle` is only ever cloned by `Pool::clone`. The aborts are
+    /// fired under the inner lock and produce a deterministic teardown
+    /// independent of how many timers are scheduled.
+    ///
+    /// `Pool::shutdown` makes the same calls explicitly in steps 1-2.
+    /// On that path, this drop is a no-op (the timer vec is already
+    /// empty when the last clone vanishes after the consumer drops the
+    /// `Pool` returned by `shutdown`).
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.handle) > 1 {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            for h in inner.reconnect_timers.drain(..) {
+                h.abort();
+            }
+        }
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> Pool<A>
+where
+    A::Error: Send + Sync + 'static,
+{
+    // -----------------------------------------------------------------------
+    // Construction
+    // -----------------------------------------------------------------------
+
+    /// Build an async pool.
+    ///
+    /// `local_caller` is the identity used to construct per-peer [`Rpc`] state
+    /// machines. It should match the identity the connector uses when
+    /// performing the dist handshake.
+    ///
+    /// `layout` selects the actor hosting strategy (`TaskPerPeer` or
+    /// `Multiplexed`). Use [`PoolLayout::default()`] for `TaskPerPeer`.
+    ///
+    /// The `connector` is called each time a peer needs to be (re)connected.
+    /// It must return an already-live `AsyncAdapter` (handshake complete). See
+    /// `docs/crates/erly-dist-pool-tokio.md` for the "must return a live
+    /// connection" contract and liveness-probe guidance.
+    pub fn with_connector<F, Fut>(
+        config: PoolConfig,
+        local_caller: LocalCaller,
+        layout: PoolLayout,
+        connector: F,
+    ) -> Self
+    where
+        F: Fn(&NodeName) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<A, ConnectError>> + Send + 'static,
+    {
+        let (events_tx, events_rx) = mpsc::channel(config.max_pending_events);
+        let (broadcast_tx, _) = broadcast::channel(config.max_pending_events);
+        let (exit_tx, exit_rx) = mpsc::unbounded_channel::<ExitNotice>();
+
+        let inner = Inner {
+            config,
+            layout,
+            local_caller,
+            connector: Box::new(move |node| Box::pin(connector(node))),
+            peer_order: Vec::new(),
+            peers: HashMap::new(),
+            events_tx,
+            broadcast_tx,
+            events_dropped: 0,
+            coordinators: HashMap::new(),
+            next_coordinator_id: 0,
+            next_epoch: 0,
+            exit_tx: Some(exit_tx),
+            supervisor_join: None,
+            reconnect_timers: Vec::new(),
+        };
+
+        let inner_arc = Arc::new(Mutex::new(inner));
+
+        // Spawn the supervisor task before returning. It holds a `Weak` so
+        // the pool can be dropped without keeping it alive; the supervisor
+        // exits when its `exit_rx` is closed (every wrapper's clone and the
+        // `Inner::exit_tx` slot all dropped) or when its `Weak` upgrade
+        // fails (every pool clone dropped).
+        let supervisor_weak = Arc::downgrade(&inner_arc);
+        let supervisor_join = tokio::spawn(run_supervisor::<A>(supervisor_weak, exit_rx));
+        inner_arc.lock().unwrap().supervisor_join = Some(supervisor_join);
+
+        Self {
+            inner: inner_arc,
+            events_rx: Arc::new(Mutex::new(events_rx)),
+            handle: Arc::new(()),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Peer management
+    // -----------------------------------------------------------------------
+
+    /// Register a peer. The connection attempt fires asynchronously in a
+    /// background task.
+    ///
+    /// Idempotent: re-arms `Failed` or `Reconnecting` peers; leaves `Up` and
+    /// `Connecting` peers alone.
+    pub async fn add_peer(&self, node: NodeName) {
+        let reconnect = self.inner.lock().unwrap().config.reconnect.clone();
+        self.add_peer_with_policy(node, reconnect).await;
+    }
+
+    /// Register a peer with a per-peer reconnect policy override.
+    pub async fn add_peer_with_policy(&self, node: NodeName, reconnect: ReconnectPolicy) {
+        let should_connect = {
+            let mut inner = self.inner.lock().unwrap();
+
+            if let Some(entry) = inner.peers.get_mut(&node) {
+                match &entry.state {
+                    PeerInternalState::Failed { .. } | PeerInternalState::Reconnecting { .. } => {
+                        entry.state = PeerInternalState::Connecting;
+                        entry.reconnect = reconnect;
+                        true
+                    }
+                    PeerInternalState::Connecting | PeerInternalState::Up { .. } => false,
+                }
+            } else {
+                inner.peer_order.push(node.clone());
+                inner.peers.insert(
+                    node.clone(),
+                    PeerEntry {
+                        state: PeerInternalState::Connecting,
+                        failure_count: 0,
+                        reconnect,
+                    },
+                );
+                true
+            }
+        };
+
+        if should_connect {
+            let pool = self.clone();
+            tokio::spawn(async move {
+                pool.connect_peer(node).await;
+            });
+        }
+    }
+
+    /// Remove a peer. Any running actor is signalled to shut down gracefully
+    /// and awaited (semantics are identical across both layouts).
+    ///
+    /// Emits a [`PoolEvent::PeerDown`] with
+    /// [`PeerDownReason::Shutdown`](erly_dist_pool_types::PeerDownReason::Shutdown)
+    /// if the peer was `Up` at removal time. Mirrors OTP `net_kernel`'s
+    /// `nodedown_reason => disconnect` behaviour: `monitor_nodes/2`
+    /// delivers a `nodedown` even when the local node initiates the
+    /// teardown. Eventually-consistent: the event is pushed by the
+    /// supervisor task after `remove_peer` returns, so a `poll_events`
+    /// call immediately after may need a short wait to observe it (as
+    /// with every other lifecycle event).
+    pub async fn remove_peer(&self, node: &NodeName) {
+        let host = {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(entry) = inner.peers.remove(node) {
+                inner.peer_order.retain(|n| n != node);
+                match entry.state {
+                    PeerInternalState::Up { cmd_tx, host, .. } => {
+                        let _ = cmd_tx.try_send(ActorRequest::Shutdown);
+                        Some(host)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(h) = host {
+            h.await_completion().await;
+        }
+    }
+
+    /// Number of registered peers (any state).
+    pub fn peer_count(&self) -> usize {
+        self.inner.lock().unwrap().peers.len()
+    }
+
+    /// Snapshot of all registered peers.
+    pub fn peers(&self) -> Vec<PeerSnapshot> {
+        self.inner.lock().unwrap().snapshot_all()
+    }
+
+    /// Count of currently-`Up` peers.
+    pub fn healthy_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .peers
+            .values()
+            .filter(|e| e.is_up())
+            .count()
+    }
+
+    // -----------------------------------------------------------------------
+    // with_peer
+    // -----------------------------------------------------------------------
+
+    /// Run a closure on the named peer's adapter and [`Rpc`] state machine.
+    ///
+    /// The closure runs inside the peer's actor task. Returns an error if the
+    /// peer is not registered or is not currently `Up`.
+    ///
+    /// The closure must return a `Pin<Box<dyn Future<Output = R> + Send + '_>>`
+    /// so the returned future's lifetime can be tied to the `&mut A` and
+    /// `&mut Rpc` borrows via HRTB. Use `Box::pin(async move { ... })` at the
+    /// call site. Example:
+    ///
+    /// ```ignore
+    /// pool.with_peer(&node, |adapter, rpc| {
+    ///     Box::pin(async move { /* use adapter, rpc */ })
+    /// }).await?;
+    /// ```
+    ///
+    /// ## Cancellation safety
+    ///
+    /// Dropping the returned future before it resolves closes the reply
+    /// oneshot. The actor still runs the closure to completion (preserving
+    /// adapter state consistency); the result is discarded.
+    pub async fn with_peer<F, R>(&self, node: &NodeName, f: F) -> Result<R, PoolError>
+    where
+        F: for<'a> FnOnce(
+                &'a mut A,
+                &'a mut Rpc,
+            ) -> std::pin::Pin<Box<dyn Future<Output = R> + Send + 'a>>
+            + Send
+            + 'static,
+        R: Send + 'static,
+    {
+        let cmd_tx = {
+            let inner = self.inner.lock().unwrap();
+            match inner.peers.get(node) {
+                Some(PeerEntry {
+                    state: PeerInternalState::Up { cmd_tx, .. },
+                    ..
+                }) => cmd_tx.clone(),
+                _ => {
+                    return Err(PoolError::NoSuchPeer { node: node.clone() });
+                }
+            }
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel::<R>();
+        let request = make_with_peer_request(f, reply_tx);
+
+        cmd_tx
+            .send(request)
+            .await
+            .map_err(|_| PoolError::NoSuchPeer { node: node.clone() })?;
+
+        reply_rx
+            .await
+            .map_err(|_| PoolError::NoSuchPeer { node: node.clone() })
+    }
+
+    // -----------------------------------------------------------------------
+    // fan_out
+    // -----------------------------------------------------------------------
+
+    /// Run `op` across every `Up` peer in parallel.
+    ///
+    /// Snapshot is taken at call time in `NodeName` lexicographic order.
+    /// Each `Up` peer receives an independent clone of `op` and runs
+    /// concurrently. `per_peer_timeout` is applied per peer.
+    pub async fn fan_out<F, R>(
+        &self,
+        op: F,
+        per_peer_timeout: Duration,
+    ) -> FanOutResult<R, FanOutError>
+    where
+        F: for<'a> Fn(
+                &'a mut A,
+                &'a mut Rpc,
+            ) -> std::pin::Pin<Box<dyn Future<Output = R> + Send + 'a>>
+            + Send
+            + Sync
+            + Clone
+            + 'static,
+        R: Send + 'static,
+    {
+        let (up_peers, skipped_peers) = {
+            let inner = self.inner.lock().unwrap();
+            let mut sorted: Vec<NodeName> = inner.peer_order.clone();
+            sorted.sort();
+            let mut up = Vec::new();
+            let mut skipped = Vec::new();
+            for node in sorted {
+                if let Some(entry) = inner.peers.get(&node) {
+                    if entry.is_up() {
+                        up.push(node);
+                    } else {
+                        skipped.push((node.clone(), skip_reason(entry)));
+                    }
+                }
+            }
+            (up, skipped)
+        };
+
+        let pool = self.clone();
+        let mut futs: FuturesUnordered<_> = up_peers
+            .iter()
+            .map(|node| {
+                let node = node.clone();
+                let pool = pool.clone();
+                let op = op.clone();
+                async move {
+                    let result = tokio::time::timeout(per_peer_timeout, async {
+                        pool.with_peer(&node, move |adapter, rpc| op(adapter, rpc))
+                            .await
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(r)) => (node, Ok(r)),
+                        Ok(Err(_)) | Err(_) => (node, Err(FanOutError::Timeout)),
+                    }
+                }
+            })
+            .collect();
+
+        let mut successes = Vec::new();
+        let mut failures = Vec::new();
+        while let Some((node, result)) = futs.next().await {
+            match result {
+                Ok(r) => successes.push((node, r)),
+                Err(e) => failures.push((node, e)),
+            }
+        }
+
+        FanOutResult {
+            successes,
+            failures,
+            skipped: skipped_peers,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Events
+    // -----------------------------------------------------------------------
+
+    /// Drain lifecycle events, waiting up to `timeout` for the first event if
+    /// none are immediately available.
+    pub async fn poll_events(&self, timeout: Duration) -> Vec<PoolEvent> {
+        let mut events = Vec::new();
+
+        // Prepend EventsDropped marker if any were lost.
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.events_dropped > 0 {
+                let dropped = std::mem::take(&mut inner.events_dropped);
+                events.push(PoolEvent::EventsDropped {
+                    dropped,
+                    at: Instant::now(),
+                });
+            }
+        }
+
+        // Non-blocking drain.
+        {
+            let mut rx = self.events_rx.lock().unwrap();
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+
+        if !events.is_empty() {
+            return events;
+        }
+
+        // Wait for first event.
+        //
+        // Poll with periodic yields. Each iteration: lock, try_recv, drop lock,
+        // yield. The lock is always released before .await so clippy's
+        // await-holding-lock lint is not triggered.
+        let maybe_ev = {
+            let events_rx = Arc::clone(&self.events_rx);
+            tokio::time::timeout(timeout, async move {
+                loop {
+                    // Try once with the lock held (no .await here).
+                    let maybe = {
+                        let mut rx = events_rx.lock().unwrap();
+                        rx.try_recv().ok()
+                    }; // MutexGuard dropped here, before any .await.
+                    if let Some(ev) = maybe {
+                        return ev;
+                    }
+                    // Yield to allow the pool's background tasks to enqueue.
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+        };
+
+        if let Ok(ev) = maybe_ev {
+            events.push(ev);
+            // Drain any additional events that arrived while we were waiting.
+            let mut rx = self.events_rx.lock().unwrap();
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+
+        events
+    }
+
+    /// Subscribe to lifecycle events as a broadcast stream.
+    ///
+    /// Lagged receivers observe a [`PoolEvent::EventsDropped`] marker when
+    /// the broadcast channel's buffer overflows.
+    pub fn subscribe_events(&self) -> EventStream {
+        let rx = self.inner.lock().unwrap().broadcast_tx.subscribe();
+        EventStream { rx }
+    }
+
+    // -----------------------------------------------------------------------
+    // Shutdown
+    // -----------------------------------------------------------------------
+
+    /// Gracefully shut down the pool, awaiting all peer actors, all
+    /// coordinator tasks (under `Multiplexed`), and the supervisor task.
+    ///
+    /// Emits a [`PoolEvent::PeerDown`] with
+    /// [`PeerDownReason::Shutdown`](erly_dist_pool_types::PeerDownReason::Shutdown)
+    /// for every peer that was `Up` at shutdown time. This matches OTP
+    /// `net_kernel`'s `nodedown_reason => disconnect` semantic
+    /// (`monitor_nodes/2` delivers a `nodedown` even when the local node
+    /// initiated the teardown; the reason field distinguishes cause).
+    /// Consumers maintaining a mirror of peer state see the same lifecycle
+    /// shape for every peer departure regardless of who initiated it.
+    pub async fn shutdown(self) {
+        // Step 1: drain peer entries, signal Shutdown to every Up peer, and
+        // collect their host handles + the coordinator handles + the
+        // supervisor join. Drain and abort any in-flight reconnect timers
+        // (sleeping `tokio::time::sleep` tasks have nothing useful to do
+        // once peers are gone, and the abort releases the
+        // `Arc<Mutex<Inner<A>>>` clones they hold). Done under the lock.
+        let (hosts, coordinators, supervisor_join) = {
+            let mut inner = self.inner.lock().unwrap();
+            let hosts: Vec<PeerHost> = inner
+                .peers
+                .drain()
+                .filter_map(|(_, entry)| match entry.state {
+                    PeerInternalState::Up { cmd_tx, host, .. } => {
+                        let _ = cmd_tx.try_send(ActorRequest::Shutdown);
+                        Some(host)
+                    }
+                    _ => None,
+                })
+                .collect();
+            // Drain coordinator handles. Dropping each `new_peer_tx` (held
+            // inside `CoordinatorHandle`) signals the coordinator to exit
+            // its loop after its `FuturesUnordered` drains.
+            let coordinators: Vec<CoordinatorHandle> =
+                inner.coordinators.drain().map(|(_, h)| h).collect();
+            // Abort pending reconnect timers. The sleeping
+            // `tokio::time::sleep` futures have no peers to reconnect to
+            // once `peers` is empty; cancelling the timer also releases
+            // the `Arc<Mutex<Inner<A>>>` clone each one holds.
+            for h in inner.reconnect_timers.drain(..) {
+                h.abort();
+            }
+            let supervisor_join = inner.supervisor_join.take();
+            (hosts, coordinators, supervisor_join)
+        };
+
+        // Step 2: await each peer's actor completion (the actor exits after
+        // processing the Shutdown request; the wrapper sends its
+        // `ExitNotice { reason: None }` to the supervisor before completion
+        // fires; for `Multiplexed`, completion also means the peer's slot
+        // in its coordinator has been released).
+        for h in hosts {
+            h.await_completion().await;
+        }
+
+        // Step 3: await every coordinator's join. By this point every
+        // peer-future has completed, so the coordinator's `FuturesUnordered`
+        // is empty; the only thing left is for `new_peer_rx.recv()` to
+        // observe the dropped sender and return `None`.
+        for handle in coordinators {
+            // Dropping `new_peer_tx` here closes the channel; the coordinator
+            // sees `recv() = None` and returns. Step 1 drained peer command
+            // senders, not these.
+            drop(handle.new_peer_tx);
+            drop(handle.live_count);
+            let _ = handle.join.await;
+        }
+
+        // Step 4: drop the supervisor's only remaining sender (the one held
+        // inside `Inner`). Every wrapper's clone was dropped during step 2
+        // when their futures completed; this clears the last reference so
+        // the supervisor's `recv()` returns `None`.
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.exit_tx = None;
+        }
+
+        // Step 5: await the supervisor's exit.
+        if let Some(join) = supervisor_join {
+            let _ = join.await;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal: thin wrappers over the free fns below
+    // -----------------------------------------------------------------------
+    //
+    // The connection-management free fns operate on `Arc<Mutex<Inner<A>>>`
+    // directly so the supervisor task (which holds only a `Weak`) can call
+    // the same code paths as `Pool` methods without a Pool clone (avoiding
+    // an Arc cycle through `Inner::supervisor_join`). The wrappers exist so
+    // `add_peer` continues to spawn via `self.clone()` without changes to
+    // its existing call shape.
+
+    async fn connect_peer(&self, node: NodeName) {
+        connect_peer_inner(&self.inner, node).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection management (free fns, operate on &Arc<Mutex<Inner<A>>>)
+// ---------------------------------------------------------------------------
+
+/// Attempt to connect `node` and spawn its actor task.
+///
+/// Never holds the inner lock across `.await`. On failure, schedules a
+/// reconnect task after the appropriate delay (see
+/// [`on_connect_failure_inner`]).
+async fn connect_peer_inner<A>(inner: &Arc<Mutex<Inner<A>>>, node: NodeName)
+where
+    A: AsyncAdapter + Send + 'static,
+    A::Error: Send + Sync + 'static,
+{
+    let (connector_fut, reconnect_policy) = {
+        let inner_g = inner.lock().unwrap();
+        let Some(entry) = inner_g.peers.get(&node) else {
+            return;
+        };
+        match &entry.state {
+            PeerInternalState::Connecting | PeerInternalState::Reconnecting { .. } => {}
+            _ => return,
+        }
+        let fut = (inner_g.connector)(&node);
+        let policy = entry.reconnect.clone();
+        (fut, policy)
+    };
+
+    match connector_fut.await {
+        Ok(adapter) => {
+            spawn_peer_task_inner(inner, node, adapter, reconnect_policy).await;
+        }
+        Err(e) => {
+            on_connect_failure_inner(inner, &node, e, 1, &reconnect_policy);
+        }
+    }
+}
+
+/// Spawn a peer actor (or place it into a multiplexed coordinator),
+/// transition the peer to `Up`, and emit `PeerUp`.
+async fn spawn_peer_task_inner<A>(
+    inner: &Arc<Mutex<Inner<A>>>,
+    node: NodeName,
+    adapter: A,
+    _reconnect: ReconnectPolicy,
+) where
+    A: AsyncAdapter + Send + 'static,
+    A::Error: Send + Sync + 'static,
+{
+    let (cmd_tx, cmd_rx) = mpsc::channel(64);
+
+    let (exit_tx, local_caller, layout, epoch) = {
+        let mut inner_g = inner.lock().unwrap();
+        let Some(exit_tx) = inner_g.exit_tx.as_ref().cloned() else {
+            // Pool is shutting down (shutdown() step 4 cleared `exit_tx`).
+            // The live adapter we were handed has no owner; it drops here,
+            // closing the underlying socket. The peer's remote end sees a
+            // fresh connect immediately followed by a clean close.
+            // Acceptable cost on the shutdown-during-reconnect-window race.
+            return;
+        };
+        let epoch = inner_g.next_epoch;
+        inner_g.next_epoch += 1;
+        (
+            exit_tx,
+            inner_g.local_caller.clone(),
+            inner_g.layout.clone(),
+            epoch,
+        )
+    };
+
+    // Build a fresh Rpc for this peer connection.
+    let rpc = Rpc::new(local_caller, false);
+    let actor = PeerActor::new(adapter, rpc);
+
+    // Build the per-peer body future once. Both layouts use the same wrapper
+    // so panic-to-event and completion-signal semantics are identical
+    // regardless of host. `epoch` is stamped into the eventual `ExitNotice`
+    // so the supervisor can distinguish a stale notice (from a prior `Up`
+    // generation that has since been removed and re-added) from a current
+    // one.
+    let (body, completion_rx) = build_peer_body(node.clone(), epoch, actor, cmd_rx, exit_tx);
+
+    let host = match layout {
+        PoolLayout::TaskPerPeer => {
+            let join = tokio::spawn(body);
+            // Discard the completion oneshot: `JoinHandle` serves the same
+            // role for the `TaskPerPeer` layout.
+            drop(completion_rx);
+            PeerHost::OwnTask(join)
+        }
+        PoolLayout::Multiplexed { peers_per_task } => {
+            let coord_id = place_into_coordinator_inner(inner, body, peers_per_task).await;
+            PeerHost::Coordinator {
+                coord_id,
+                completion_rx,
+            }
+        }
+    };
+
+    let now = Instant::now();
+    let mut inner_g = inner.lock().unwrap();
+    if let Some(entry) = inner_g.peers.get_mut(&node) {
+        entry.state = PeerInternalState::Up {
+            cmd_tx,
+            host,
+            connected_at: now,
+            epoch,
+        };
+        inner_g.push_event(PoolEvent::PeerUp {
+            node: node.clone(),
+            at: now,
+        });
+    }
+    // If the peer was removed while we were connecting, the actor exits when
+    // `cmd_rx` is dropped (its send-side went out of scope above). The host
+    // (task or coordinator slot) cleans itself up.
+}
+
+/// Place a per-peer body future into a multiplexed coordinator.
+///
+/// Fill-up placement: scans existing coordinators for the first one with
+/// `live_count < peers_per_task` and reuses it; otherwise spawns a new
+/// coordinator. Coordinators stay alive until pool shutdown.
+async fn place_into_coordinator_inner<A>(
+    inner: &Arc<Mutex<Inner<A>>>,
+    body: BoxFuture<'static, ()>,
+    peers_per_task: NonZeroUsize,
+) -> CoordinatorId
+where
+    A: AsyncAdapter + Send + 'static,
+{
+    let max = peers_per_task.get();
+
+    // Step 1: under the inner lock, pick (or create) a coordinator, bump its
+    // `live_count`, and clone its sender. The lock is released before any
+    // `.await` (channel sends below).
+    let (coord_id, sender) = {
+        let mut inner_g = inner.lock().unwrap();
+
+        let chosen = inner_g
+            .coordinators
+            .iter()
+            .find(|(_, h)| h.live_count.load(Ordering::Relaxed) < max)
+            .map(|(id, _)| *id);
+
+        let id = match chosen {
+            Some(id) => id,
+            None => {
+                let id = CoordinatorId(inner_g.next_coordinator_id);
+                inner_g.next_coordinator_id += 1;
+                let live_count = Arc::new(AtomicUsize::new(0));
+                let (new_peer_tx, new_peer_rx) = mpsc::channel::<BoxFuture<'static, ()>>(16);
+                let join = tokio::spawn(run_coordinator(new_peer_rx, live_count.clone()));
+                inner_g.coordinators.insert(
+                    id,
+                    CoordinatorHandle {
+                        join,
+                        new_peer_tx,
+                        live_count,
+                    },
+                );
+                id
+            }
+        };
+
+        let handle = inner_g
+            .coordinators
+            .get(&id)
+            .expect("just inserted or found");
+        handle.live_count.fetch_add(1, Ordering::Relaxed);
+        (id, handle.new_peer_tx.clone())
+    };
+
+    // Step 2: send the body to the coordinator. Bounded channel; await is
+    // fine. If send fails (would mean the coordinator task exited
+    // unexpectedly, which it shouldn't while we hold a handle), undo the
+    // load increment so the per-coordinator counter stays accurate.
+    if sender.send(body).await.is_err() {
+        let inner_g = inner.lock().unwrap();
+        if let Some(handle) = inner_g.coordinators.get(&coord_id) {
+            handle.live_count.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    coord_id
+}
+
+/// Handle a connect failure: update state, emit events, schedule retry.
+///
+/// This is a regular (non-async) fn: all state mutations happen under the
+/// `Mutex` without crossing `.await`, and retries are launched via
+/// `tokio::spawn`. Keeps the function out of any async state machine and
+/// avoids Send-propagation issues.
+fn on_connect_failure_inner<A>(
+    inner: &Arc<Mutex<Inner<A>>>,
+    node: &NodeName,
+    error: ConnectError,
+    attempt: u32,
+    reconnect: &ReconnectPolicy,
+) where
+    A: AsyncAdapter + Send + 'static,
+    A::Error: Send + Sync + 'static,
+{
+    let now = Instant::now();
+    let error_str = error.to_string();
+
+    let jitter_rand = {
+        let mut inner_g = inner.lock().unwrap();
+        sample_jitter_rand(&mut inner_g.config.jitter_rng)
+    };
+
+    let next_state = compute_next_state(reconnect, attempt, error_str.clone(), now, jitter_rand);
+
+    let retry_after = {
+        let mut inner_g = inner.lock().unwrap();
+        if inner_g.peers.contains_key(node) {
+            // Collect events to push before any peer.get_mut borrow.
+            let failed_event = PoolEvent::ReconnectFailed {
+                node: node.clone(),
+                attempt,
+                error: error_str.clone(),
+                at: now,
+            };
+
+            let (delay_opt, extra_event) = match &next_state {
+                NextState::Reconnecting {
+                    attempt: next_attempt,
+                    next_try_at,
+                    last_error,
+                } => {
+                    let delay = next_try_at.saturating_duration_since(Instant::now());
+                    let event = PoolEvent::ReconnectAttempt {
+                        node: node.clone(),
+                        attempt: *next_attempt,
+                        at: now,
+                    };
+                    (
+                        Some((delay, *next_attempt, *next_try_at, last_error.clone())),
+                        Some(event),
+                    )
+                }
+                NextState::Failed => {
+                    let event = PoolEvent::ReconnectGaveUp {
+                        node: node.clone(),
+                        attempts: attempt,
+                        at: now,
+                    };
+                    (None, Some(event))
+                }
+            };
+
+            // Now mutate the entry (releases the contains_key borrow).
+            let entry = inner_g.peers.get_mut(node).unwrap();
+            entry.failure_count += 1;
+            match &next_state {
+                NextState::Reconnecting {
+                    attempt: next_attempt,
+                    next_try_at,
+                    last_error,
+                } => {
+                    entry.state = PeerInternalState::Reconnecting {
+                        attempt: *next_attempt,
+                        next_try_at: *next_try_at,
+                        last_error: last_error.clone(),
+                    };
+                }
+                NextState::Failed => {
+                    entry.state = PeerInternalState::Failed {
+                        since: now,
+                        last_error: error_str.clone(),
+                    };
+                }
+            }
+
+            // Push events after the entry borrow is done.
+            inner_g.push_event(failed_event);
+            if let Some(ev) = extra_event {
+                inner_g.push_event(ev);
+            }
+
+            delay_opt.map(|(delay, ..)| delay)
+        } else {
+            None
+        }
+    };
+
+    if let Some(delay) = retry_after {
+        let inner_clone = Arc::clone(inner);
+        let node = node.clone();
+        let join = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            connect_peer_inner(&inner_clone, node).await;
+        });
+        // Track the timer so `Pool::drop` / `Pool::shutdown` can abort it
+        // and release the `Arc<Mutex<Inner<A>>>` clone it holds. See
+        // `Inner::reconnect_timers` and `Pool::drop` for the rationale.
+        inner.lock().unwrap().track_reconnect_timer(join);
+    }
+}
+
+/// Handle an after-`Up` peer exit (adapter close, error, or caught panic).
+///
+/// Mirrors [`on_connect_failure_inner`]'s shape (state transition, event
+/// emission, reconnect scheduling) but starts from a peer that was `Up`
+/// rather than `Connecting` / `Reconnecting`. Called by the supervisor task
+/// for every [`ExitNotice`] whose `reason` is `Some(_)`.
+///
+/// The attempt counter resets to `1` for the first reconnect after a `Up`
+/// loss (matching the connect-failure-after-handshake behaviour: each
+/// fresh disconnect starts its own backoff sequence). `entry.failure_count`
+/// is incremented for observability.
+fn on_peer_exit_inner<A>(
+    inner: &Arc<Mutex<Inner<A>>>,
+    node: NodeName,
+    notice_epoch: u64,
+    reason: PeerDownReason,
+) where
+    A: AsyncAdapter + Send + 'static,
+    A::Error: Send + Sync + 'static,
+{
+    let now = Instant::now();
+    let reason_str = reason.to_string();
+
+    let jitter_rand = {
+        let mut inner_g = inner.lock().unwrap();
+        sample_jitter_rand(&mut inner_g.config.jitter_rng)
+    };
+
+    let retry_after = {
+        let mut inner_g = inner.lock().unwrap();
+        let Some(entry) = inner_g.peers.get_mut(&node) else {
+            return;
+        };
+        // Only transition if the entry is still `Up` AND the notice's epoch
+        // matches the current generation. If the entry was removed and
+        // re-added (or transitioned by a sibling supervisor pass), the
+        // notice is stale and must be ignored -- otherwise we would tear
+        // down a freshly-healthy peer with a spurious `PeerDown`.
+        match &entry.state {
+            PeerInternalState::Up { epoch, .. } if *epoch == notice_epoch => {}
+            _ => return,
+        }
+
+        let reconnect = entry.reconnect.clone();
+        entry.failure_count += 1;
+        let next_state = compute_next_state(&reconnect, 1, reason_str.clone(), now, jitter_rand);
+
+        let (new_state, retry, follow_event) = match &next_state {
+            NextState::Reconnecting {
+                attempt,
+                next_try_at,
+                last_error,
+            } => {
+                let delay = next_try_at.saturating_duration_since(Instant::now());
+                (
+                    PeerInternalState::Reconnecting {
+                        attempt: *attempt,
+                        next_try_at: *next_try_at,
+                        last_error: last_error.clone(),
+                    },
+                    Some(delay),
+                    PoolEvent::ReconnectAttempt {
+                        node: node.clone(),
+                        attempt: *attempt,
+                        at: now,
+                    },
+                )
+            }
+            NextState::Failed => (
+                PeerInternalState::Failed {
+                    since: now,
+                    last_error: reason_str.clone(),
+                },
+                None,
+                PoolEvent::ReconnectGaveUp {
+                    node: node.clone(),
+                    attempts: 1,
+                    at: now,
+                },
+            ),
+        };
+        entry.state = new_state;
+
+        // Push events after the entry mutation completes.
+        inner_g.push_event(PoolEvent::PeerDown {
+            node: node.clone(),
+            reason,
+            at: now,
+        });
+        inner_g.push_event(follow_event);
+
+        retry
+    };
+
+    if let Some(delay) = retry_after {
+        let inner_clone = Arc::clone(inner);
+        let join = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            connect_peer_inner(&inner_clone, node).await;
+        });
+        // Track the timer so `Pool::drop` / `Pool::shutdown` can abort it
+        // and release the `Arc<Mutex<Inner<A>>>` clone it holds. See
+        // `Inner::reconnect_timers` and `Pool::drop` for the rationale.
+        inner.lock().unwrap().track_reconnect_timer(join);
+    }
+}
+
+/// Supervisor task: drains exit notices from peer-actor wrappers and
+/// dispatches them to [`on_peer_exit_inner`] (for non-`Shutdown` exits).
+///
+/// Holds a `Weak` so a dropped pool tears it down cleanly even if some
+/// reconnect-timer task keeps the `Inner` strong refcount alive briefly.
+async fn run_supervisor<A>(
+    inner_weak: Weak<Mutex<Inner<A>>>,
+    mut exit_rx: mpsc::UnboundedReceiver<ExitNotice>,
+) where
+    A: AsyncAdapter + Send + 'static,
+    A::Error: Send + Sync + 'static,
+{
+    while let Some(ExitNotice {
+        node,
+        epoch,
+        reason,
+    }) = exit_rx.recv().await
+    {
+        let Some(inner_arc) = inner_weak.upgrade() else {
+            // Pool dropped; no state left to mutate. Exit.
+            return;
+        };
+        let Some(reason) = reason else {
+            // Clean shutdown (peer received `ActorRequest::Shutdown`). The
+            // `remove_peer` / pool-shutdown path has already removed the
+            // entry, so no state transition is needed -- but we still emit
+            // a `PoolEvent::PeerDown { reason: Shutdown }` so consumers
+            // mirroring peer state see the same lifecycle shape for every
+            // peer departure regardless of who initiated it. Matches OTP
+            // `net_kernel:monitor_nodes`, which delivers `nodedown` with
+            // reason `disconnect` when the local node calls
+            // `net_kernel:disconnect/1`.
+            let now = Instant::now();
+            inner_arc.lock().unwrap().push_event(PoolEvent::PeerDown {
+                node,
+                reason: PeerDownReason::Shutdown,
+                at: now,
+            });
+            continue;
+        };
+        on_peer_exit_inner(&inner_arc, node, epoch, reason);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EventStream: Stream<Item = PoolEvent> backed by broadcast::Receiver
+// ---------------------------------------------------------------------------
+
+/// Lifecycle event stream returned by [`Pool::subscribe_events`].
+///
+/// Backed by `tokio::sync::broadcast`. Lags surface as
+/// [`PoolEvent::EventsDropped`] markers.
+pub struct EventStream {
+    rx: broadcast::Receiver<PoolEvent>,
+}
+
+impl futures_util::Stream for EventStream {
+    type Item = PoolEvent;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        match self.rx.try_recv() {
+            Ok(event) => Poll::Ready(Some(event)),
+            Err(TryRecvError::Lagged(n)) => Poll::Ready(Some(PoolEvent::EventsDropped {
+                dropped: n as usize,
+                at: Instant::now(),
+            })),
+            Err(TryRecvError::Empty) => {
+                // Register waker via a yield trick. Tokio broadcast does not
+                // expose a poll_recv; we wake immediately and the caller will
+                // call us again shortly. For a production-grade stream we'd
+                // use a pinned recv future.
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Err(TryRecvError::Closed) => Poll::Ready(None),
+        }
+    }
+}
+
+impl Unpin for EventStream {}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn skip_reason<A: AsyncAdapter>(entry: &PeerEntry<A>) -> SkipReason {
+    match &entry.state {
+        PeerInternalState::Connecting => SkipReason::Connecting,
+        PeerInternalState::Reconnecting {
+            attempt,
+            next_try_at,
+            ..
+        } => SkipReason::Reconnecting {
+            attempt: *attempt,
+            next_try_at: *next_try_at,
+        },
+        PeerInternalState::Failed { since, .. } => SkipReason::Failed { since: *since },
+        PeerInternalState::Up { .. } => unreachable!("skip_reason called on Up peer"),
+    }
+}
+
+enum NextState {
+    Reconnecting {
+        attempt: u32,
+        next_try_at: Instant,
+        last_error: String,
+    },
+    Failed,
+}
+
+fn compute_next_state(
+    policy: &ReconnectPolicy,
+    current_attempt: u32,
+    last_error: String,
+    now: Instant,
+    jitter_sample: f32,
+) -> NextState {
+    match policy {
+        ReconnectPolicy::None => NextState::Failed,
+
+        ReconnectPolicy::FixedDelay {
+            delay,
+            max_attempts,
+        } => {
+            if let Some(max) = max_attempts
+                && current_attempt >= *max
+            {
+                return NextState::Failed;
+            }
+            NextState::Reconnecting {
+                attempt: current_attempt + 1,
+                next_try_at: now + *delay,
+                last_error,
+            }
+        }
+
+        ReconnectPolicy::ExponentialBackoff {
+            initial,
+            max,
+            multiplier,
+            jitter_fraction,
+            max_attempts,
+        } => {
+            if let Some(m) = max_attempts
+                && current_attempt >= *m
+            {
+                return NextState::Failed;
+            }
+
+            let n = current_attempt.saturating_sub(1) as i32;
+            let base_nanos = initial.as_nanos() as f64 * (*multiplier as f64).powi(n);
+            let max_nanos = max.as_nanos() as f64;
+            let capped_nanos = base_nanos.min(max_nanos);
+
+            let jitter_nanos = if *jitter_fraction == 0.0 {
+                0.0
+            } else {
+                *jitter_fraction as f64 * capped_nanos * (jitter_sample as f64 * 2.0 - 1.0)
+            };
+
+            let final_nanos = (capped_nanos + jitter_nanos).max(0.0) as u64;
+            let delay = Duration::from_nanos(final_nanos);
+
+            NextState::Reconnecting {
+                attempt: current_attempt + 1,
+                next_try_at: now + delay,
+                last_error,
+            }
+        }
+    }
+}
+
+fn sample_jitter_rand(rng: &mut Option<Box<dyn rand::RngCore + Send>>) -> f32 {
+    match rng {
+        Some(r) => rand::Rng::random::<f32>(r.as_mut()),
+        None => rand::rng().random(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Peer body wrapper
+// ---------------------------------------------------------------------------
+
+/// Build the per-peer body future and its completion signal.
+///
+/// The wrapper:
+/// 1. Runs `actor.run(cmd_rx)` inside `AssertUnwindSafe(...).catch_unwind()`.
+///    Both layouts use this so a peer panic surfaces as a typed
+///    [`PeerDownReason::Panicked`] event and never propagates further.
+///    Under `Multiplexed`, this is what preserves per-peer isolation despite
+///    the shared coordinator task.
+/// 2. After the actor returns (normal exit, adapter close, or caught panic),
+///    sends `()` on `completion_tx`. The `oneshot::Receiver<()>` is held by
+///    `PeerHost::Coordinator` so `remove_peer` and `shutdown` can await the
+///    actor's exit symmetrically across layouts. (For `TaskPerPeer`, the
+///    pool discards the receiver and awaits the `JoinHandle` instead.)
+fn build_peer_body<A>(
+    node: NodeName,
+    epoch: u64,
+    actor: PeerActor<A>,
+    cmd_rx: mpsc::Receiver<ActorRequest<A>>,
+    exit_tx: mpsc::UnboundedSender<ExitNotice>,
+) -> (BoxFuture<'static, ()>, oneshot::Receiver<()>)
+where
+    A: AsyncAdapter + Send + 'static,
+    A::Error: Send + Sync + 'static,
+{
+    let (completion_tx, completion_rx) = oneshot::channel();
+    let body: BoxFuture<'static, ()> = Box::pin(async move {
+        // Signal completion via the guard's Drop. This fires when the
+        // *future* is dropped (i.e. after `FuturesUnordered` removes it
+        // under Multiplexed, or after `tokio::spawn` releases the task
+        // under TaskPerPeer) -- strictly after the body's code returns.
+        // Keeps `PeerHost::await_completion` semantics symmetric across
+        // layouts: when `completion_rx` resolves, the actor's future is
+        // truly gone, not just returning.
+        let _completion = CompletionGuard(Some(completion_tx));
+
+        let result = AssertUnwindSafe(actor.run(cmd_rx)).catch_unwind().await;
+        let reason: Option<PeerDownReason> = match result {
+            // Actor returned normally with its exit reason (or `None` for
+            // an explicit `Shutdown`).
+            Ok(maybe) => maybe,
+            // Caught panic. Synthesise a `Panicked` reason from the payload.
+            Err(payload) => Some(PeerDownReason::Panicked(panic_message(&*payload))),
+        };
+        // Notify the supervisor. `let _ = ...` because the supervisor task
+        // may already be gone (pool shutting down); the wrapper's own
+        // CompletionGuard still fires for the host-completion path.
+        let _ = exit_tx.send(ExitNotice {
+            node,
+            epoch,
+            reason,
+        });
+    });
+    (body, completion_rx)
+}
+
+/// Drop guard that fires the completion oneshot when the per-peer body
+/// future is dropped. See [`build_peer_body`].
+struct CompletionGuard(Option<oneshot::Sender<()>>);
+
+impl Drop for CompletionGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// Extract a printable message from a panic payload.
+///
+/// Handles the two common payload types (`&'static str` and `String`); other
+/// payload types fall back to a placeholder string. Matches the behaviour
+/// most users see in default panic hooks.
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic payload>".to_string()
+    }
+}

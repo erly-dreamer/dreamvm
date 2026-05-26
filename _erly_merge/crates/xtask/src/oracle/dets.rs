@@ -1,10 +1,10 @@
-//! DETS fixtures + oracle (rizer-dets differential oracle)
+//! DETS fixtures + oracle (erly-dets differential oracle)
 //!
 //! Two commands, one consumer-facing flow:
 //!
 //!   gen-dets-fixtures -- runs `erl -noshell` to produce three .dets files
 //!                         (set, bag, duplicate_bag) under
-//!                         crates/rizer-dets/tests/fixtures/.
+//!                         crates/erly-dets/tests/fixtures/.
 //!   gen-dets-oracle   -- runs oracles/dets/probe.erl over those fixtures
 //!                         and writes dets_oracle.toml.
 //!
@@ -12,7 +12,7 @@
 //! regenerates byte-identically on the pinned OTP toolchain. The probe
 //! emits per-fixture: type, keypos, no_objects, no_keys, and a sorted list
 //! of `term_to_binary(Object)` hex strings. The Rust side encodes its own
-//! decoded objects via rizer_etf::encode_with_prefix and asserts the sorted
+//! decoded objects via erly_etf::encode_with_prefix and asserts the sorted
 //! hex sequences match. See ADR 0008.
 
 use std::fs;
@@ -23,9 +23,9 @@ use serde::Serialize;
 
 use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtask_dir};
 
-const DETS_FIXTURE_DIR_REL: &str = "crates/rizer-dets/tests/fixtures";
+const DETS_FIXTURE_DIR_REL: &str = "crates/erly-dets/tests/fixtures";
 const DETS_PROBE_REL: &str = "oracles/dets/probe.erl";
-const DETS_ORACLE_REL: &str = "../rizer-dets/tests/fixtures/dets_oracle.toml";
+const DETS_ORACLE_REL: &str = "../erly-dets/tests/fixtures/dets_oracle.toml";
 const DETS_FIXTURE_NAMES: &[&str] = &[
     "set-typical.dets",
     "bag-typical.dets",
@@ -140,7 +140,7 @@ struct DetsOracleEntry {
     objects_hex: Vec<String>,
 }
 
-/// Regenerate the rizer-dets differential oracle.
+/// Regenerate the erly-dets differential oracle.
 pub fn gen_dets_oracle() -> Result<(), String> {
     let xtask_dir = xtask_dir();
     let workspace_root = xtask_dir
@@ -198,7 +198,7 @@ pub fn gen_dets_oracle() -> Result<(), String> {
         .collect::<Result<_, String>>()?;
 
     let header = format!(
-        "# dets_oracle.toml -- committed differential oracle for rizer-dets\n\
+        "# dets_oracle.toml -- committed differential oracle for erly-dets\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-dets-fixtures\n\
@@ -206,7 +206,7 @@ pub fn gen_dets_oracle() -> Result<(), String> {
          #\n\
          # OTP release: {release}\n\
          # Probe:       crates/xtask/oracles/dets/probe.erl\n\
-         # Fixtures:    crates/rizer-dets/tests/fixtures/\n\
+         # Fixtures:    crates/erly-dets/tests/fixtures/\n\
          #\n\
          # Schema:\n\
          #   [[entry]]\n\
@@ -230,7 +230,7 @@ pub fn gen_dets_oracle() -> Result<(), String> {
          #   fl_base         -- buddy-system base offset (0 = use default 1336)\n\
          #   objects_hex     -- term_to_binary(Object) per object, hex-encoded,\n\
          #                      sorted lexicographically. Rust encodes its own\n\
-         #                      decoded objects via rizer_etf::encode_with_prefix\n\
+         #                      decoded objects via erly_etf::encode_with_prefix\n\
          #                      and asserts the sorted hex sequences match.\n",
     );
 

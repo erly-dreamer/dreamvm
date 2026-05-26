@@ -1,0 +1,83 @@
+# eprof_oracle.toml -- committed differential oracle for erly-eprof
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-eprof-fixtures
+#   cargo xtask gen-eprof-oracle
+#
+# OTP release: 28
+# Probe:       crates/xtask/oracles/eprof/probe.erl
+# Fixtures:    crates/erly-eprof/tests/fixtures/
+#
+# Schema:
+#   kind = "analysis" -- one per fixture; fields:
+#     fixture, mode (procs|total),
+#     processes: list of {pid, total_calls, total_us, top_mfa_calls}
+#       top_mfa_calls: top 20 MFAs by call count, lex-sorted,
+#                      each entry is [mfa_string, calls, time_us]
+
+[[entry]]
+kind = "analysis"
+fixture = "procs-typical"
+mode = "procs"
+
+[[entry.processes]]
+pid = "<0.10.0>"
+total_calls = 22512
+total_us = 1742
+top_mfa_calls = [["eprof_worker:add/2", 10000, 472], ["eprof_worker:sum_to/1", 1, 1], ["erlang:demonitor/2", 1, 9], ["erlang:monitor/2", 1, 3], ["erlang:whereis/1", 1, 2], ["gen:'-call/4-fun-0-'/4", 1, 0], ["gen:call/4", 1, 0], ["gen:do_call/4", 1, 9], ["gen:do_for_proc/2", 1, 0], ["gen_server:call/3", 1, 0], ["lists:foldl/3", 1, 0], ["lists:foldl_1/3", 10000, 813], ["lists:seq/2", 1, 0], ["lists:seq_loop/3", 2501, 433]]
+
+[[entry]]
+kind = "analysis"
+fixture = "total-typical"
+mode = "total"
+
+[[entry.processes]]
+pid = "total"
+total_calls = 22512
+total_us = 1250
+top_mfa_calls = [["eprof_worker:add/2", 10000, 358], ["eprof_worker:sum_to/1", 1, 1], ["erlang:demonitor/2", 1, 12], ["erlang:monitor/2", 1, 3], ["erlang:whereis/1", 1, 1], ["gen:'-call/4-fun-0-'/4", 1, 0], ["gen:call/4", 1, 0], ["gen:do_call/4", 1, 6], ["gen:do_for_proc/2", 1, 0], ["gen_server:call/3", 1, 0], ["lists:foldl/3", 1, 0], ["lists:foldl_1/3", 10000, 628], ["lists:seq/2", 1, 0], ["lists:seq_loop/3", 2501, 241]]
+
+[[entry]]
+kind = "analysis"
+fixture = "multi-process"
+mode = "procs"
+
+[[entry.processes]]
+pid = "<0.87.0>"
+total_calls = 11254
+total_us = 768
+top_mfa_calls = [["eprof_worker:add/2", 5000, 243], ["eprof_worker:sum_to/1", 1, 2], ["lists:foldl/3", 1, 0], ["lists:foldl_1/3", 5000, 338], ["lists:seq/2", 1, 0], ["lists:seq_loop/3", 1251, 185]]
+
+[[entry.processes]]
+pid = "<0.88.0>"
+total_calls = 5629
+total_us = 468
+top_mfa_calls = [["eprof_worker:add/2", 2500, 127], ["eprof_worker:sum_to/1", 1, 5], ["lists:foldl/3", 1, 0], ["lists:foldl_1/3", 2500, 206], ["lists:seq/2", 1, 0], ["lists:seq_loop/3", 626, 130]]
+
+[[entry]]
+kind = "analysis"
+fixture = "empty"
+mode = "procs"
+processes = []
+
+[[entry]]
+kind = "analysis"
+fixture = "filtered-empty"
+mode = "procs"
+
+[[entry.processes]]
+pid = "<0.10.0>"
+total_calls = 237
+total_us = 25
+top_mfa_calls = []
+
+[[entry]]
+kind = "analysis"
+fixture = "unicode-module"
+mode = "procs"
+
+[[entry.processes]]
+pid = "<0.10.0>"
+total_calls = 9
+total_us = 17
+top_mfa_calls = [["'привет':greet/0", 1, 0], ["erlang:demonitor/2", 1, 8], ["erlang:monitor/2", 1, 4], ["erlang:whereis/1", 1, 1], ["gen:'-call/4-fun-0-'/4", 1, 0], ["gen:call/4", 1, 0], ["gen:do_call/4", 1, 4], ["gen:do_for_proc/2", 1, 0], ["gen_server:call/3", 1, 0]]

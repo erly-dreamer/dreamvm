@@ -1,0 +1,25 @@
+# ttb_oracle.toml -- committed differential oracle for erly-ttb
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-ttb-fixtures
+#   cargo xtask gen-ttb-oracle
+#
+# OTP release: 28
+# Probe:       crates/xtask/oracles/ttb/probe.erl
+# Fixtures:    crates/erly-ttb/tests/fixtures/
+#
+# Schema:
+#   kind = "session" -- one per fixture; fields:
+#     fixture, node_count, event_count.
+#
+# The oracle pins structural counts only. Pinning the rendered
+# event hex requires a bridge from the erly-ttb TraceEvent type
+# to the {trace_ts, ...} / {trace, ...} tuple shape that
+# ttb:format/1 emits; that bridge is deferred (see the
+# "hex-comparison oracle upgrade" deferred entry in the scope doc).
+
+[[entry]]
+kind = "session"
+fixture = "single-node-typical"
+node_count = 1
+event_count = 10

@@ -1,10 +1,10 @@
-//! Build hand-crafted release tarball fixtures for rizer-release tests.
+//! Build hand-crafted release tarball fixtures for erly-release tests.
 //!
 //! Run via `cargo run --manifest-path crates/xtask/Cargo.toml --bin build-release-fixtures`
 //! or equivalently through `cargo xtask gen-release-fixtures` (which delegates
 //! to this binary when the escript-based systools approach is unavailable).
 //!
-//! See `crates/rizer-release/tests/fixtures/README.md` for the rationale
+//! See `crates/erly-release/tests/fixtures/README.md` for the rationale
 //! behind using hand-built tarballs instead of systools-generated ones.
 
 use std::io::Write;
@@ -14,7 +14,7 @@ fn main() {
         .parent()
         .and_then(|p| p.parent())
         .expect("cannot find workspace root")
-        .join("rizer-release/tests/fixtures");
+        .join("erly-release/tests/fixtures");
 
     std::fs::create_dir_all(&out_dir).expect("creating fixtures dir");
 
@@ -36,7 +36,7 @@ fn etf_charlist(s: &str) -> Vec<u8> {
     }
     let bytes = s.as_bytes();
     // STRING_EXT (107) is the compact form for byte strings up to 65535 chars.
-    // rizer-etf decodes STRING_EXT as List<SmallInteger>; for generation we use
+    // erly-etf decodes STRING_EXT as List<SmallInteger>; for generation we use
     // STRING_EXT to keep things compact.
     if bytes.len() <= 65535 {
         let mut out = vec![107]; // STRING_EXT

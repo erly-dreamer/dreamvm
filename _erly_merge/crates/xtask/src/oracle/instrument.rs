@@ -1,4 +1,4 @@
-//! Instrument fixtures + oracle (rizer-instrument differential oracle)
+//! Instrument fixtures + oracle (erly-instrument differential oracle)
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,12 +9,12 @@ use serde::Serialize;
 use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtask_dir};
 
 // ===========================================================================
-// rizer-instrument
+// erly-instrument
 // ===========================================================================
 
-const INSTRUMENT_FIXTURE_DIR_REL: &str = "crates/rizer-instrument/tests/fixtures";
+const INSTRUMENT_FIXTURE_DIR_REL: &str = "crates/erly-instrument/tests/fixtures";
 const INSTRUMENT_PROBE_REL: &str = "oracles/instrument/probe.erl";
-const INSTRUMENT_ORACLE_REL: &str = "../rizer-instrument/tests/fixtures/instrument_oracle.toml";
+const INSTRUMENT_ORACLE_REL: &str = "../erly-instrument/tests/fixtures/instrument_oracle.toml";
 
 /// (scenario_name, kind, options-erl-source) tuples driving the
 /// fixture-gen escript. The Erlang source for `Options` is spliced
@@ -194,7 +194,7 @@ pub fn gen_instrument_oracle() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
 
     let header = format!(
-        "# instrument_oracle.toml -- committed differential oracle for rizer-instrument\n\
+        "# instrument_oracle.toml -- committed differential oracle for erly-instrument\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-instrument-fixtures\n\
@@ -202,7 +202,7 @@ pub fn gen_instrument_oracle() -> Result<(), String> {
          #\n\
          # OTP release: {release}\n\
          # Probe:       crates/xtask/oracles/instrument/probe.erl\n\
-         # Fixtures:    crates/rizer-instrument/tests/fixtures/\n\
+         # Fixtures:    crates/erly-instrument/tests/fixtures/\n\
          #\n\
          # Schema:\n\
          #   kind = \"instrument_allocations\":\n\

@@ -15,7 +15,7 @@ its own merits and we lose the macro picture.
 
 ## The eight axes
 
-`rizer` grows along eight roughly orthogonal axes. Depth on one
+`erly` grows along eight roughly orthogonal axes. Depth on one
 does not force depth on another, but the most interesting tools
 live at the intersections.
 
@@ -58,7 +58,7 @@ identifiers.
 
 Type theories applied to BEAM code.
 
-- **Started:** none in rizer; set-theoretic lattice lives in
+- **Started:** none in erly; set-theoretic lattice lives in
   diarizer.
 - **Anticipated:** set-theoretic types (port-when-forced),
   gradual types, Hindley-Milner subset for Gleam. Beyond that,
@@ -82,7 +82,7 @@ Type theories applied to BEAM code.
 
 The variety of analyses performed on lifted IR.
 
-- **Started:** none in rizer; callgraph / typesig / dataflow
+- **Started:** none in erly; callgraph / typesig / dataflow
   live in diarizer.
 - **Anticipated:** callgraph, typesig, dataflow as core. Beyond
   that: liveness, reaching definitions, escape analysis, effect
@@ -97,11 +97,11 @@ The variety of analyses performed on lifted IR.
   migration tool author) is the bar, not a named external
   consumer. Scope narrowly; the analysis axes are where scope
   creep is most tempting and most expensive.
-- **Substrate observation (Wave 5):** the `rizer-cover-blocking`
+- **Substrate observation (Wave 5):** the `erly-cover-blocking`
   form-patch buildout incidentally laid most of the plumbing a
-  mutation-testing crate (`rizer-mutate`, notional) would need:
-  `rizer-erl-rewrite`'s `Instrument` pass + the `Custom` bump
-  template, `rizer_erl_ast::print_module`'s round-trip-faithful
+  mutation-testing crate (`erly-mutate`, notional) would need:
+  `erly-erl-rewrite`'s `Instrument` pass + the `Custom` bump
+  template, `erly_erl_ast::print_module`'s round-trip-faithful
   source emission, and the companion's peer-side compile-and-load
   (`cover_instrument`). Mutation testing is "apply a small AST
   mutation -> recompile + reload -> observe whether the test suite
@@ -154,7 +154,7 @@ been profiled.
 Working with Erlang / Elixir / Gleam source text rather than
 compiled artefacts.
 
-- **Started:** none in rizer; modeled on diarizer's
+- **Started:** none in erly; modeled on diarizer's
   `diarizer-syntax`.
 - **Anticipated:** tree-sitter wrappers, rowan trees per language,
   pretty-printers, formatters compatible with existing tools
@@ -215,7 +215,7 @@ compose. Hot code reload safety analysis is the canonical example:
 it pulls on axes 1, 2, 3, 4, 5, and 8 simultaneously.
 
 The toolbox feel is real precisely when our APIs make this
-composition trivial -- when `rizer-cluster` and `rizer-beam-format`
+composition trivial -- when `erly-cluster` and `erly-beam-format`
 use the same `Atom`, the same `ModuleRef`, the same diagnostic
 shape, with no glue code at the boundaries. ADR 0004 (identity
 types in one place) is the load-bearing decision that protects this.
@@ -246,12 +246,12 @@ Some investments do not belong to any one axis but underpin
 all of them. They are persistent commitments, not one-time
 projects.
 
-- **Identity types** (`rizer-symbols`). The single substrate
+- **Identity types** (`erly-symbols`). The single substrate
   every other crate references. ADR 0004 codifies it.
 - **Real-fixture corpus.** Compiled BEAM bytes across OTP
   versions, captured ETF blobs, captured distribution
   sessions, captured trace events. Lives next to the
-  fixture-generation tooling (`rizer-fixtures`-style).
+  fixture-generation tooling (`erly-fixtures`-style).
 - **Differential test harness.** A test-only mechanism for
   spinning up a real OTP subprocess, used to validate format
   and protocol crates. Lands alongside the first crate that
@@ -301,15 +301,15 @@ no amount of catalogue growth makes us a toolbox.
 expansion.** (1) The axis 1 -> axis 8 catalysing prediction
 ("once you can read a thing, you can diff two of them") is now
 on track: phase 2 closed with the read side of BEAM, ETF,
-absform, and cookies; phase 6's diff primitives (`rizer-beam-diff`
+absform, and cookies; phase 6's diff primitives (`erly-beam-diff`
 and others) inherit those readers nearly free. (2) Identity-types-live-once (ADR 0004) cashed in
-repeatedly: `rizer-etf::Term` carries
-`rizer_symbols::Atom`/`Pid`/`Port`/`Ref` directly,
-`rizer-beam-format` reuses the same `Atom` for its atom table,
-`rizer-cookie::Cookie` newtype wraps an `Atom`, and
-`rizer-erl-ast` consumes ETF terms carrying those same atoms.
+repeatedly: `erly-etf::Term` carries
+`erly_symbols::Atom`/`Pid`/`Port`/`Ref` directly,
+`erly-beam-format` reuses the same `Atom` for its atom table,
+`erly-cookie::Cookie` newtype wraps an `Atom`, and
+`erly-erl-ast` consumes ETF terms carrying those same atoms.
 Zero conversion glue across the phase. (3) Axis-3/4 expansion
-into `rizer-erl-ast`'s scope was successfully resisted: the
+into `erly-erl-ast`'s scope was successfully resisted: the
 scope doc out-of-scopes type inference and subtyping with
 explicit pointers to phases 6 and 10. The brake worked.
 
@@ -325,7 +325,7 @@ neutral. When proposing a new capability or host:
 - Pool / node / host: ships in both runtime variants per
   ADR 0028 + ADR 0031.
 
-Single-runtime proposals (e.g. "build only `rizer-X-tokio`,
+Single-runtime proposals (e.g. "build only `erly-X-tokio`,
 skip the `-blocking` sibling") are weighed against the
 consumer-profile asymmetry: short-lived tools and CLIs need
 blocking; high-perf services and observers need tokio. Pre-

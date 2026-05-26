@@ -1,0 +1,140 @@
+//! Microbenches for BDD apply throughput, emptiness checking, and
+//! substitution.
+//!
+//! Inputs are drawn from patterns that appear in real OTP typespecs and
+//! Gleam library signatures -- not random adversarial data. The goal is to
+//! catch regressions in the hot inner loop of the lattice (the reason for
+//! the salsa-free arena design, ADR 0027), not to find worst-case inputs.
+//!
+//! Measured:
+//! - `bdd_union`: repeated pairwise `sup` over atom-literal types (a large
+//!   union typespec, e.g. an OTP return that is a union of 30+ atoms).
+//! - `bdd_intersection`: pairwise `inf` over atom-literal unions (guard
+//!   narrowing).
+//! - `bdd_negation`: `negate` on a union (a subtype-check intermediate).
+//! - `emptiness_check`: `is_empty` on cross-kind-disjoint and self-negation
+//!   intersections (always empty; exercises the emptiness walker).
+//! - `substitution`: `substitute_params` on a parametric type body (a
+//!   UserType expansion inside a solver).
+
+use criterion::{Criterion, criterion_group, criterion_main};
+use erly_types::{IntRange, ParamId, Type, TypeCtx, ops, substitute_params};
+use std::collections::HashMap;
+
+/// Build a union of N distinct atom literals.
+fn atom_union(ctx: &TypeCtx, n: usize) -> Type {
+    let atoms: Vec<Type> = (0..n)
+        .map(|i| ctx.atom_lit(format!("atom_{i}").parse().unwrap()))
+        .collect();
+    atoms
+        .into_iter()
+        .reduce(|acc, t| ops::sup(ctx, acc, t))
+        .unwrap_or_else(|| ctx.none())
+}
+
+/// Build a union of N distinct small integer singleton ranges.
+fn int_union(ctx: &TypeCtx, n: usize) -> Type {
+    let ints: Vec<Type> = (0..n as i64)
+        .map(|i| ctx.int_range(IntRange::singleton(i as i128)))
+        .collect();
+    ints.into_iter()
+        .reduce(|acc, t| ops::sup(ctx, acc, t))
+        .unwrap_or_else(|| ctx.none())
+}
+
+fn bench_bdd_union_atoms(c: &mut Criterion) {
+    let ctx = TypeCtx::new();
+    let atoms: Vec<Type> = (0..30)
+        .map(|i| ctx.atom_lit(format!("tag_{i}").parse().unwrap()))
+        .collect();
+
+    c.bench_function("bdd_union_30_atoms", |b| {
+        b.iter(|| {
+            atoms
+                .iter()
+                .copied()
+                .reduce(|acc, t| ops::sup(&ctx, acc, t))
+                .unwrap_or_else(|| ctx.none())
+        });
+    });
+}
+
+fn bench_bdd_intersection(c: &mut Criterion) {
+    let ctx = TypeCtx::new();
+    let lhs = atom_union(&ctx, 20);
+    let rhs = atom_union(&ctx, 20);
+
+    c.bench_function("bdd_intersection_atom_unions", |b| {
+        b.iter(|| ops::inf(&ctx, lhs, rhs));
+    });
+}
+
+fn bench_bdd_negation(c: &mut Criterion) {
+    let ctx = TypeCtx::new();
+    let t = atom_union(&ctx, 20);
+
+    c.bench_function("bdd_negation_atom_union", |b| {
+        b.iter(|| ops::negate(&ctx, t));
+    });
+}
+
+fn bench_emptiness_check_always_empty(c: &mut Criterion) {
+    let ctx = TypeCtx::new();
+    // atom_union(20) & integer() -- always empty by cross-kind disjointness.
+    let atom_t = atom_union(&ctx, 20);
+    let int_t = ctx.integer();
+    let t = ops::inf(&ctx, atom_t, int_t);
+
+    c.bench_function("emptiness_check_atom_inter_int", |b| {
+        b.iter(|| ops::is_empty(&ctx, t));
+    });
+}
+
+fn bench_emptiness_check_self_negation(c: &mut Criterion) {
+    let ctx = TypeCtx::new();
+    // A & ~A = none() for any A.
+    let t = int_union(&ctx, 15);
+    let neg = ops::negate(&ctx, t);
+    let inter = ops::inf(&ctx, t, neg);
+
+    c.bench_function("emptiness_check_self_negation", |b| {
+        b.iter(|| ops::is_empty(&ctx, inter));
+    });
+}
+
+fn bench_substitution(c: &mut Criterion) {
+    let ctx = TypeCtx::new();
+
+    // Body: union of Param(0)..Param(4), each intersected with a distinct
+    // atom so the BDD has non-trivial structure.
+    let params: Vec<Type> = (0..5u32).map(|i| ctx.param(i)).collect();
+    let tags: Vec<Type> = (0..5usize)
+        .map(|i| ctx.atom_lit(format!("tag_{i}").parse().unwrap()))
+        .collect();
+    let body = params
+        .iter()
+        .zip(tags.iter())
+        .map(|(&p, &tag)| ops::inf(&ctx, p, tag))
+        .reduce(|acc, t| ops::sup(&ctx, acc, t))
+        .unwrap_or_else(|| ctx.none());
+
+    // Substitution map: each Param(i) -> a distinct 10-element atom union.
+    let subst: HashMap<ParamId, Type> = (0..5u32)
+        .map(|i| (ParamId(i), atom_union(&ctx, 10)))
+        .collect();
+
+    c.bench_function("substitution_5_params_into_10_atom_unions", |b| {
+        b.iter(|| substitute_params(&ctx, body, &subst));
+    });
+}
+
+criterion_group!(
+    benches,
+    bench_bdd_union_atoms,
+    bench_bdd_intersection,
+    bench_bdd_negation,
+    bench_emptiness_check_always_empty,
+    bench_emptiness_check_self_negation,
+    bench_substitution,
+);
+criterion_main!(benches);

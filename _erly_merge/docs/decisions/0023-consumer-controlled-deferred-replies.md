@@ -5,7 +5,7 @@ Date: 2026-05-18
 
 ## Context
 
-`rizer-node-blocking`'s public surface exposes three consumer-supplied
+`erly-node-blocking`'s public surface exposes three consumer-supplied
 handler traits invoked from the node's `poll` loop:
 
 - `SpawnHandler` -- replies to inbound `SPAWN_REQUEST` /
@@ -23,7 +23,7 @@ handler traits invoked from the node's `poll` loop:
   arbitrarily-delayed responses break the sequencing
   (`global.erl:1302+`).
 
-The v0.1 scope doc draft for `rizer-node-blocking` had all three handlers
+The v0.1 scope doc draft for `erly-node-blocking` had all three handlers
 returning their reply synchronously from `poll`'s thread, with
 Open question 4 flagging that a long-running `SpawnHandler`
 would block the entire node's poll loop and naming a future
@@ -40,18 +40,18 @@ The reframing surfaces three candidate shapes:
    a consumer surfaces a workload that serialises too
    aggressively.
 2. **Dedicated executor.** `NodeConfig` carries an optional
-   `Box<dyn HandlerExecutor>`; rizer-node-blocking dispatches handler
+   `Box<dyn HandlerExecutor>`; erly-node-blocking dispatches handler
    invocations to it. The crate owns (or accepts) an executor.
 3. **Consumer-chosen async via deferred-reply handles.**
    `SpawnHandler` returns a `SpawnDecision::Reply(_) |
    Defer(SpawnRequestHandle)` enum. The Defer arm transfers
    reply responsibility to the consumer, who eventually calls
    `Node::reply_spawn_request(handle, response)` from any
-   thread. rizer-node-blocking owns no executor; the consumer composes
+   thread. erly-node-blocking owns no executor; the consumer composes
    with whatever runtime / thread pool / channel structure
    their service already uses.
 
-`rizer-node-blocking` already exposes the deferred-reply pattern for
+`erly-node-blocking` already exposes the deferred-reply pattern for
 inbound `'$gen_call'` envelopes: a peer's
 `gen_server:call({my_service, OurNode}, Request)` arrives as a
 `MailboxEvent::Message`, the consumer decodes it via
@@ -76,10 +76,10 @@ The other two handlers do not benefit:
 
 The synchronous-only path (option 1) is the simplest first cut
 but means a v0.2 trait shape change. The dedicated-executor path
-(option 2) costs rizer-node-blocking an executor choice that violates the
-sans-io spirit of ADR 0002 (even though rizer-node-blocking is
+(option 2) costs erly-node-blocking an executor choice that violates the
+sans-io spirit of ADR 0002 (even though erly-node-blocking is
 application-tier, layer 4, and not formally bound by 0002's
-foundation/protocol mandate -- rizer-node-blocking's job is to host
+foundation/protocol mandate -- erly-node-blocking's job is to host
 consumer services, not to opinionate their runtime). The
 consumer-chosen-async path (option 3) preserves the simple
 synchronous path for fast handlers, adds a small enum and one
@@ -106,7 +106,7 @@ re-touching the same code paths twice.
 
 ## Decision
 
-`rizer-node-blocking` v0.1 ships `SpawnHandler` with the deferred-reply
+`erly-node-blocking` v0.1 ships `SpawnHandler` with the deferred-reply
 variant from day one. The trait, response shape, and supporting
 types:
 
@@ -121,7 +121,7 @@ pub enum SpawnDecision {
     /// Take ownership of the reply. The consumer keeps the
     /// `SpawnRequestHandle` and eventually calls
     /// `NodeReplyHandle::reply_spawn_request(handle, response)`
-    /// from any thread. rizer-node-blocking holds the connection slot
+    /// from any thread. erly-node-blocking holds the connection slot
     /// open until then. `NodeEvent::SpawnRequestDeferred` is
     /// emitted with the handle's debug fingerprint so the
     /// consumer can observe the slot is held.
@@ -180,7 +180,7 @@ Decision arm was being constructed.
 **Gains.**
 
 - Consumers compose with their existing concurrency choices --
-  thread pools, runtimes, channels, blocking workers. rizer-node-blocking
+  thread pools, runtimes, channels, blocking workers. erly-node-blocking
   contributes no opinion.
 - Synchronous handlers stay simple: `SpawnDecision::Reply(...)`.
 - Symmetric with the existing `reply_gen_call` pattern; the
@@ -189,9 +189,9 @@ Decision arm was being constructed.
 - The `NodeReplyHandle` clonable side-handle is reusable as
   future inbound-reply protocols arrive (`sys` deferrals,
   `global` deferrals if either ever earns the case).
-- No executor in `rizer-node-blocking`; ADR 0002's "runtime choice at the
+- No executor in `erly-node-blocking`; ADR 0002's "runtime choice at the
   application layer" extends naturally to "and the application
-  layer means the consumer's binary, not rizer-node-blocking itself."
+  layer means the consumer's binary, not erly-node-blocking itself."
 
 **Costs.**
 
@@ -216,11 +216,11 @@ Decision arm was being constructed.
 
 **Forecloses.**
 
-- The "rizer-node-blocking owns a worker pool" path (option 2) is
+- The "erly-node-blocking owns a worker pool" path (option 2) is
   rejected. If a consumer surfaces a workload where every
   handler invocation needs offloading to the same shared pool,
   they wire their own pool inside their handler and call
-  `reply_spawn_request` from there. rizer-node-blocking will not add a
+  `reply_spawn_request` from there. erly-node-blocking will not add a
   built-in executor.
 - The "async-runtime-bound trait" path (option C in the context
   section) is rejected. `SpawnHandler::handle` stays

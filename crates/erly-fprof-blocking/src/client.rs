@@ -1,0 +1,478 @@
+//! `FprofClient` connection type and BIF wrappers.
+
+use std::time::Duration;
+
+use erly_erldist::HandshakeIdentity;
+use erly_erldist::PeerInfo;
+use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_etf::Term;
+use erly_rpc::{Rpc, is_badrpc};
+use erly_rpc_blocking::BlockingClient;
+use erly_symbols::{Atom, NodeName};
+
+use crate::error::FprofClientError;
+use crate::procs::FprofProcs;
+use crate::wire::{
+    self, RpcEnvelope, encode_profile0_call, encode_profile1_call, encode_sleep_call,
+    encode_trace_start_call, encode_trace_stop_call,
+};
+
+/// Default trace filename used by fprof when no `{file, Name}` option
+/// is given. Matches `?TRACE_FILE` in `fprof.erl`.
+pub const DEFAULT_TRACE_FILE: &str = "fprof.trace";
+
+/// Default envelope timeout for fprof BIF calls.
+///
+/// 30 seconds covers the profile step, which reads potentially large
+/// trace files on the remote node. The sub-second trace start/stop calls
+/// are well within this budget; the profile step is the one that can
+/// take meaningful time on large traces.
+///
+/// For `sample(filename, procs, duration)` the per-call sleep deadline is
+/// `DEFAULT_RPC_TIMEOUT + duration`.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A live connection to a remote BEAM node for function-call profiling
+/// via `fprof:trace/1` (start/stop) and `fprof:profile/0,1`.
+///
+/// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
+/// the RPC correlation state machine, and the per-call timeout); this type
+/// adds the typed fprof query surface. Generic over the control-plane adapter
+/// so tests can substitute a recording mock; production code uses the default
+/// [`DistConnection`] adapter via [`FprofClient::connect`].
+///
+/// ## Lifecycle
+///
+/// fprof has a two-stage lifecycle:
+///
+/// 1. **Trace stage**: `trace_start(filename, procs)` -> workload runs ->
+///    `trace_stop()`. The remote node writes trace data to `filename`
+///    on its local filesystem.
+///
+/// 2. **Profile stage**: `profile(filename)` reads the trace file and
+///    loads raw profile data into the fprof server's ETS tables on the
+///    remote node.
+///
+/// The trace file remains on the remote node's filesystem. Retrieval is
+/// the operator's concern (NFS, scp, etc.) -- the live wrapper does not
+/// transfer file contents. See `docs/crates/erly-fprof-blocking.md` for
+/// the design rationale.
+///
+/// The typical session via the `sample` sugar:
+///
+/// ```text
+/// trace_start(filename, procs) -> sleep(duration) -> trace_stop() -> profile(filename)
+/// ```
+///
+/// Fine-grained access is also available for multi-step profiling passes.
+///
+/// [`trace_start`]: FprofClient::trace_start
+/// [`trace_stop`]: FprofClient::trace_stop
+/// [`profile`]: FprofClient::profile
+pub struct FprofClient<A: Adapter = DistConnection>(BlockingClient<A, FprofClientError>);
+
+impl FprofClient<DistConnection> {
+    /// Connect to a remote BEAM node and prepare for function-call profiling.
+    ///
+    /// Performs the full EPMD lookup + dist handshake via
+    /// [`erly_erldist_blocking::connect`], synthesises the local
+    /// caller identity for the [`Rpc`] state machine, and probes the
+    /// peer for its `user` group pid so subsequent calls inherit a
+    /// responsive group leader. See the `bootstrap_default_gleader` note
+    /// below for why.
+    ///
+    /// **Why the gleader bootstrap is mandatory for fprof.** fprof's
+    /// `profile/N` and `analyse/N` capture `group_leader()` from the
+    /// *calling* process at request-build time (`fprof.erl:1084`, `1102`,
+    /// `1259`) and store it on the `#profile{}` / `#analyse{}` records.
+    /// The calling process is the rex worker spawned on the peer; its
+    /// group leader is the `Gleader` slot of our `rpc:call` envelope.
+    /// With the [`Rpc::call`] default of `self_pid` (a synthesised pid
+    /// with no real local process behind it), fprof captures that dead
+    /// pid as its IO target. Subsequent
+    /// `io:format(GroupLeader, "Processing data...~n", [])` at
+    /// `fprof.erl:3148` and similar calls block forever waiting for
+    /// an `io_reply` from our dead synthesised pid.
+    ///
+    /// Setting the peer-side `user` group pid as the default `Gleader`
+    /// makes fprof capture a real, responsive io server. This matches
+    /// the semantics `erpc:call` gets for free.
+    ///
+    /// If `whereis(user)` returns the atom `undefined` (e.g. an embedded
+    /// BEAM without the standard io stack) the default remains `None` and
+    /// the legacy `self_pid` behaviour applies; the documented hang is
+    /// unavoidable in that environment without a real local io server.
+    ///
+    /// References: `rpc.erl:173-200` (rex worker `set_group_leader`),
+    /// `fprof.erl:1259`, `fprof.erl:3148`.
+    pub fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, FprofClientError> {
+        let mut inner = BlockingClient::connect(local, peer, cookie, options)?;
+        // BlockingClient defaults to 5s; override to fprof's 30s budget before the
+        // gleader bootstrap (which issues an RPC under this deadline).
+        inner.set_rpc_timeout(DEFAULT_RPC_TIMEOUT);
+        // Bootstrap the default group leader: fprof's profile/analyse produce
+        // IO that must reach the peer-side `user` server; without this they
+        // block on a dead synthesised pid.
+        bootstrap_default_gleader(&mut inner)?;
+        Ok(Self(inner))
+    }
+}
+
+impl<A: Adapter> FprofClient<A> {
+    /// Build a `FprofClient` from caller-supplied parts.
+    ///
+    /// Test-only entry point used to drive the lifecycle through a
+    /// recording mock adapter; production code calls
+    /// [`FprofClient::connect`].
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        let mut inner = BlockingClient::with_adapter(adapter, rpc, peer_info);
+        inner.set_rpc_timeout(DEFAULT_RPC_TIMEOUT);
+        Self(inner)
+    }
+
+    /// The per-call RPC timeout (the round-trip deadline each query waits
+    /// for a reply before returning [`FprofClientError::RpcTimeout`]).
+    /// Defaults to [`DEFAULT_RPC_TIMEOUT`] (30s).
+    pub fn rpc_timeout(&self) -> Duration {
+        self.0.rpc_timeout()
+    }
+
+    /// Set the per-call RPC timeout. Tool builders tune this to their
+    /// deployment. Applies to every subsequent query on this client.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.0.set_rpc_timeout(timeout);
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        self.0.peer()
+    }
+
+    /// Explicit close. Equivalent to letting `FprofClient` drop;
+    /// surfaced for symmetry with `erly-erldist-blocking::DistConnection`.
+    pub fn close(self) {
+        self.0.close();
+    }
+
+    /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
+    /// peer is reachable and the dist control plane is alive.
+    ///
+    /// Useful as a no-op sentinel for callers that need to check liveness
+    /// without starting fprof, and as the sentinel for
+    /// `erly_otp_harness::OtpFixture::connect_live_with_retry` in
+    /// realotp tests.
+    ///
+    /// Returns the peer's `node()` atom on success.
+    pub fn probe(&mut self) -> Result<Atom, FprofClientError> {
+        let env = RpcEnvelope {
+            module: wire::atom("erlang"),
+            function: wire::atom("node"),
+            args: Term::Nil,
+            label: "erlang:node/0",
+        };
+        let reply = self.0.run_rpc(env)?;
+        if let Some(reason) = is_badrpc(&reply) {
+            return Err(FprofClientError::BadRpc {
+                call: "erlang:node/0",
+                reason: Box::new(reason.clone()),
+            });
+        }
+        match reply {
+            Term::Atom(a) => Ok(a),
+            other => Err(FprofClientError::UnexpectedReply {
+                call: "erlang:node/0",
+                term: Box::new(other),
+            }),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Fine-grained controls
+    // -------------------------------------------------------------------------
+
+    /// Start tracing to a named file via
+    /// `fprof:trace([start, {file, Filename}, {procs, PidSpec}])`.
+    ///
+    /// The trace data is written to `filename` on the remote node's
+    /// filesystem. `procs` controls which processes are traced:
+    ///
+    /// - `FprofProcs::All` -- all processes on the remote node. This is
+    ///   the most useful option for cross-process profiling.
+    /// - `FprofProcs::Existing` -- processes alive at trace start only.
+    /// - `FprofProcs::New` -- only processes spawned after trace starts.
+    /// - `FprofProcs::Listed(pids)` -- a specific set of remote pids.
+    /// - `FprofProcs::CallerSpawned` -- fprof's default: the remote RPC
+    ///   worker process and its spawned descendants. This typically means
+    ///   only the rex worker is traced, which is rarely the target of
+    ///   interest for application profiling.
+    ///
+    /// `filename` must not be empty. The default filename fprof uses
+    /// when no `{file, F}` option is given is `"fprof.trace"`; callers
+    /// should name the file explicitly to avoid collisions.
+    ///
+    /// Returns `Ok(())` when fprof acknowledges the start. Any error
+    /// reply from fprof (e.g. `{error, Reason}`) surfaces as
+    /// [`FprofClientError::UnexpectedReply`].
+    ///
+    /// Reference: `fprof.erl` `trace/1` (line 896), option `start`,
+    /// `pid_spec()` type (line 500), `{procs, _}` handling (lines 931-940).
+    pub fn trace_start(
+        &mut self,
+        filename: &str,
+        procs: &FprofProcs,
+    ) -> Result<(), FprofClientError> {
+        if filename.is_empty() {
+            return Err(FprofClientError::InvalidFilename(
+                "trace filename must not be empty",
+            ));
+        }
+        let reply = self.0.run_rpc(encode_trace_start_call(filename, procs))?;
+        expect_ok(reply, "fprof:trace/1 start")
+    }
+
+    /// Stop tracing via `fprof:trace(stop)`.
+    ///
+    /// Stops fprof tracing and clears all trace flags from the node.
+    /// Returns `Ok(())` on success.
+    ///
+    /// Reference: `fprof.erl` `trace/1` (line 882).
+    pub fn trace_stop(&mut self) -> Result<(), FprofClientError> {
+        let reply = self.0.run_rpc(encode_trace_stop_call())?;
+        expect_ok(reply, "fprof:trace/1 stop")
+    }
+
+    /// Profile the default trace file via `fprof:profile()`.
+    ///
+    /// Reads `fprof.trace` on the remote node's filesystem and loads
+    /// raw profile data into the fprof server's ETS tables. Returns
+    /// `Ok(())` when profiling is complete.
+    ///
+    /// Use [`profile_file`] when the trace was written to a custom
+    /// filename.
+    ///
+    /// Reference: `fprof.erl` `profile/0` (line 958).
+    ///
+    /// [`profile_file`]: FprofClient::profile_file
+    pub fn profile(&mut self) -> Result<(), FprofClientError> {
+        let reply = self.0.run_rpc(encode_profile0_call())?;
+        expect_ok(reply, "fprof:profile/0")
+    }
+
+    /// Profile a named trace file via `fprof:profile([{file, Filename}])`.
+    ///
+    /// Reads the trace file at `filename` on the remote node's filesystem
+    /// and loads raw profile data into the fprof server's ETS tables.
+    /// Returns `Ok(())` when profiling is complete.
+    ///
+    /// `filename` must not be empty.
+    ///
+    /// Reference: `fprof.erl` `profile/1` (line 1056), option `{file, F}`.
+    pub fn profile_file(&mut self, filename: &str) -> Result<(), FprofClientError> {
+        if filename.is_empty() {
+            return Err(FprofClientError::InvalidFilename(
+                "trace filename must not be empty",
+            ));
+        }
+        let reply = self.0.run_rpc(encode_profile1_call(filename))?;
+        expect_ok(reply, "fprof:profile/1")
+    }
+
+    // -------------------------------------------------------------------------
+    // Sample sugar
+    // -------------------------------------------------------------------------
+
+    /// Run a controlled trace window and profile the result.
+    ///
+    /// This is the ergonomic entry point for the common profiling pattern:
+    /// 1. `fprof:trace([start, {file, filename}, {procs, procs}])` -- start tracing.
+    /// 2. `timer:sleep(duration_ms)` -- let the remote accumulate trace.
+    /// 3. `fprof:trace(stop)` -- stop tracing.
+    /// 4. `fprof:profile([{file, filename}])` -- load trace into fprof.
+    ///
+    /// `procs` controls which processes are traced. Use `FprofProcs::All`
+    /// for node-wide profiling. See [`trace_start`] for full details.
+    ///
+    /// The trace file is written to `filename` on the **remote node's
+    /// filesystem**. This method does not transfer the file; retrieval
+    /// is the operator's concern. See `docs/crates/erly-fprof-blocking.md`.
+    ///
+    /// The remote BEAM blocks for `duration` during the sleep step; the
+    /// per-call RPC timeout for that step is `DEFAULT_RPC_TIMEOUT +
+    /// duration` so the deadline is not exhausted by the window itself.
+    ///
+    /// `duration` must be non-zero; `Duration::ZERO` is rejected with
+    /// [`FprofClientError::InvalidWindow`] without sending any RPC.
+    ///
+    /// `filename` must not be empty; an empty string is rejected with
+    /// [`FprofClientError::InvalidFilename`] without sending any RPC.
+    ///
+    /// If `trace_start`'s reply is accepted and an error occurs during the
+    /// sleep, stop, or profile step, `trace_stop` is attempted before the
+    /// error is returned. If `trace_start`'s reply is unexpected (malformed
+    /// shape), `trace_stop` is attempted defensively before returning the
+    /// step-1 error. If both calls fail, the first error is returned.
+    ///
+    /// [`trace_start`]: FprofClient::trace_start
+    pub fn sample(
+        &mut self,
+        filename: &str,
+        procs: &FprofProcs,
+        duration: Duration,
+    ) -> Result<(), FprofClientError> {
+        if duration.is_zero() {
+            return Err(FprofClientError::InvalidWindow(
+                "sample requires a non-zero window",
+            ));
+        }
+        if filename.is_empty() {
+            return Err(FprofClientError::InvalidFilename(
+                "trace filename must not be empty",
+            ));
+        }
+
+        // Step 1: trace start. The RPC round-trip completes before expect_ok
+        // inspects the reply, so the tracer may be running even when
+        // expect_ok rejects a malformed reply. A transport error (run_rpc
+        // returning Err) means the RPC never reached the remote node, so no
+        // tracer was started; propagate immediately. A reply that expect_ok
+        // rejects means the remote did respond but the shape was unexpected;
+        // attempt trace_stop defensively before returning.
+        let start_reply = self.0.run_rpc(encode_trace_start_call(filename, procs))?;
+        if let Err(e) = expect_ok(start_reply, "fprof:trace/1 start") {
+            // Best-effort cleanup; preserve the original error.
+            let _ = self.0.run_rpc(encode_trace_stop_call());
+            return Err(e);
+        }
+
+        // Step 2: sleep remotely for the measurement window. The sleep leg
+        // needs a deadline that covers the window itself; pass it per-call.
+        let duration_ms = duration_to_ms(duration);
+        let sleep_result = self.0.run_rpc_with_timeout(
+            encode_sleep_call(duration_ms),
+            sample_sleep_timeout(duration),
+        );
+
+        // Step 3: stop -- always attempted so tracing is cleared.
+        let stop_result = self.0.run_rpc(encode_trace_stop_call());
+
+        // If sleep failed, stop failure is secondary. Return the first error.
+        if let Err(e) = sleep_result {
+            let _ = stop_result; // stop was attempted; ignore its outcome
+            return Err(e);
+        }
+        // Sleep succeeded; surface stop errors.
+        match stop_result {
+            Err(e) => return Err(e),
+            Ok(stop_reply) => expect_ok(stop_reply, "fprof:trace/1 stop")?,
+        }
+
+        // Step 4: profile the trace file.
+        let profile_reply = self.0.run_rpc(encode_profile1_call(filename))?;
+        expect_ok(profile_reply, "fprof:profile/1")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reply decoding helpers
+// ---------------------------------------------------------------------------
+
+/// Expect an `ok` atom reply from a BIF call.
+///
+/// fprof's `trace/1` and `profile/0,1` return `ok` on success.
+/// `{badrpc, Reason}` is surfaced as `BadRpc` before any other pattern
+/// match so remote crashes are not conflated with legitimate reply shapes.
+/// Any other term is `UnexpectedReply`.
+fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofClientError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(FprofClientError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &reply {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        _ => Err(FprofClientError::UnexpectedReply {
+            call,
+            term: Box::new(reply),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connect-time gleader bootstrap
+// ---------------------------------------------------------------------------
+
+/// Run `erlang:whereis(user)` on the just-connected peer and, if it returns
+/// a pid, install that pid as the [`BlockingClient`]'s default group leader.
+///
+/// Called once during `FprofClient::connect`: fprof's profile/analyse produce
+/// IO that must reach the peer-side `user` server, so the default group leader
+/// is bootstrapped here before any profiling RPC is issued.
+///
+/// Exposed as `pub` so that integration tests in `_internals` can exercise the
+/// `{badrpc, Reason}` path without going through the full `connect` handshake.
+pub fn bootstrap_default_gleader<A: Adapter>(
+    inner: &mut BlockingClient<A, FprofClientError>,
+) -> Result<(), FprofClientError> {
+    const WHEREIS_LABEL: &str = "erlang:whereis(user)";
+    let reply = inner.run_rpc(RpcEnvelope {
+        module: wire::atom("erlang"),
+        function: wire::atom("whereis"),
+        args: Term::List {
+            elements: vec![Term::Atom(wire::atom("user"))],
+            tail: Box::new(Term::Nil),
+        },
+        label: WHEREIS_LABEL,
+    })?;
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(FprofClientError::BadRpc {
+            call: WHEREIS_LABEL,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match reply {
+        Term::Pid(p) => inner.set_default_gleader(Some(p)),
+        Term::Atom(a) if a.as_str() == "undefined" => {}
+        other => {
+            return Err(FprofClientError::UnexpectedReply {
+                call: WHEREIS_LABEL,
+                term: Box::new(other),
+            });
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Timing helpers (pub for _internals)
+// ---------------------------------------------------------------------------
+
+/// Compute the per-call timeout for the `timer:sleep/1` leg of `sample`.
+///
+/// The remote blocks for `duration`; the deadline must include it on top
+/// of the base envelope budget, otherwise any window above 30s would always
+/// trip `RpcTimeout`.
+pub fn sample_sleep_timeout(duration: Duration) -> Duration {
+    DEFAULT_RPC_TIMEOUT + duration
+}
+
+/// Convert a `Duration` to milliseconds, rounding up so any non-zero
+/// duration produces a non-zero ms value.
+///
+/// `as_millis` truncates; ceiling rounding keeps sub-millisecond durations
+/// producing at least a 1ms sleep.
+pub fn duration_to_ms(d: Duration) -> u64 {
+    let nanos = d.as_nanos();
+    let ms_u128 = nanos.div_ceil(1_000_000);
+    if ms_u128 > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        ms_u128 as u64
+    }
+}

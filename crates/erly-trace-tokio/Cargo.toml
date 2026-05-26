@@ -1,0 +1,31 @@
+[package]
+name = "erly-trace-tokio"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Async tokio client for the OTP dbg tracer: recipe-driven, async-shaped TraceClient and TraceSession (phase-9.5 lifecycle wrapper)."
+
+# Layer 5 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
+# erly-erldist-tokio (also layer 5) per ADR 0009. Tokio only; no blocking
+# I/O on the control plane per ADR 0002. The tracer data stream (TCP) is
+# driven via tokio::task::spawn_blocking since erly-tracer-client is
+# built on std::io::Read; the control-plane RPC loop is fully async.
+# See docs/crates/erly-trace-tokio.md for scope and design notes.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+erly-trace-events = { path = "../erly-trace-events" }
+erly-tracer-client = { path = "../erly-tracer-client" }
+erly-trace-blocking = { path = "../erly-trace-blocking" }
+erly-rpc = { path = "../erly-rpc" }
+erly-rpc-tokio = { path = "../erly-rpc-tokio" }
+erly-erldist = { path = "../erly-erldist" }
+erly-erldist-tokio = { path = "../erly-erldist-tokio" }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+
+[dev-dependencies]
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock-tokio"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

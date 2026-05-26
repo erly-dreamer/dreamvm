@@ -5,140 +5,140 @@
 resolver = "3"
 members = [
     "crates/xtask",
-    "crates/rizer-appup",
-    "crates/rizer-relup",
-    "crates/rizer-symbols",
-    "crates/rizer-etf",
-    "crates/rizer-beam-format",
-    "crates/rizer-boot-script",
-    "crates/rizer-cookie",
-    "crates/rizer-erl-ast",
-    "crates/rizer-erl-rewrite",
-    "crates/rizer-spec",
-    "crates/rizer-spec-lower",
-    "crates/rizer-beam-diff",
-    "crates/rizer-beam-disasm",
-    "crates/rizer-epmd",
-    "crates/rizer-erldist",
-    "crates/rizer-rpc",
-    "crates/rizer-epmd-blocking",
-    "crates/rizer-epmd-tokio",
-    "crates/rizer-erldist-tokio",
-    "crates/rizer-erldist-tls-tokio",
-    "crates/rizer-erldist-blocking",
-    "crates/rizer-rpc-blocking",
-    "crates/rizer-rpc-tokio",
-    "crates/rizer-erldist-tls-blocking",
-    "crates/rizer-anchor",
-    "crates/rizer-dist-pool-blocking",
-    "crates/rizer-dist-pool-types",
-    "crates/rizer-cluster",
-    "crates/rizer-cluster-blocking",
-    "crates/rizer-cluster-tokio",
-    "crates/rizer-cluster-strategy",
-    "crates/rizer-cluster-fanout",
-    "crates/rizer-release",
-    "crates/rizer-erl-term",
-    "crates/rizer-code-server-model",
-    "crates/rizer-app-resource",
-    "crates/rizer-app-runtime",
-    "crates/rizer-app-runtime-blocking",
-    "crates/rizer-app-runtime-tokio",
-    "crates/rizer-pg",
-    "crates/rizer-pg-blocking",
-    "crates/rizer-pg-tokio",
-    "crates/rizer-global",
-    "crates/rizer-global-blocking",
-    "crates/rizer-global-tokio",
-    "crates/rizer-supervisor",
-    "crates/rizer-supervisor-blocking",
-    "crates/rizer-supervisor-tokio",
-    "crates/rizer-sys",
-    "crates/rizer-sys-blocking",
-    "crates/rizer-net-kernel",
-    "crates/rizer-net-kernel-blocking",
-    "crates/rizer-net-kernel-tokio",
-    "crates/rizer-node-blocking",
-    "crates/rizer-node-tokio",
-    "crates/rizer-genserver-blocking",
-    "crates/rizer-supervisor-host-blocking",
-    "crates/rizer-genserver-tokio",
-    "crates/rizer-supervisor-host-tokio",
-    "crates/rizer-pg-host-blocking",
-    "crates/rizer-pg-host-tokio",
-    "crates/rizer-erpc-host-blocking",
-    "crates/rizer-erpc-host-tokio",
-    "crates/rizer-code-host-blocking",
-    "crates/rizer-code-host-tokio",
-    "crates/rizer-global-host-blocking",
-    "crates/rizer-global-host-tokio",
-    "crates/rizer-io-host-blocking",
-    "crates/rizer-io-host-tokio",
-    "crates/rizer-net-kernel-host-blocking",
-    "crates/rizer-net-kernel-host-tokio",
-    "crates/rizer-persistent-term",
-    "crates/rizer-persistent-term-blocking",
-    "crates/rizer-persistent-term-tokio",
-    "crates/rizer-crashdump",
-    "crates/rizer-core-erlang",
-    "crates/rizer-gleam-cache",
-    "crates/rizer-project",
-    "crates/rizer-project-lock",
-    "crates/rizer-edoc",
-    "crates/rizer-exdoc",
-    "crates/rizer-elixir-quoted",
-    "crates/rizer-elixir-dbgi",
-    "crates/rizer-elixir-spec",
-    "crates/rizer-source",
-    "crates/rizer-trace-events",
-    "crates/rizer-tracer-client",
-    "crates/rizer-project-probe",
-    "crates/rizer-behaviours",
-    "crates/rizer-childspec",
-    "crates/rizer-config",
-    "crates/rizer-dets",
-    "crates/rizer-disk-log",
-    "crates/rizer-mnesia",
-    "crates/rizer-ttb",
-    "crates/rizer-fprof",
-    "crates/rizer-eprof",
-    "crates/rizer-cprof",
-    "crates/rizer-ets-snapshot",
-    "crates/rizer-cover",
-    "crates/rizer-cover-types",
-    "crates/rizer-cover-blocking",
-    "crates/rizer-msacc",
-    "crates/rizer-instrument",
-    "crates/rizer-trace-blocking",
-    "crates/rizer-instrument-blocking",
-    "crates/rizer-msacc-blocking",
-    "crates/rizer-msacc-tokio",
-    "crates/rizer-cprof-blocking",
-    "crates/rizer-eprof-blocking",
-    "crates/rizer-fprof-blocking",
-    "crates/rizer-code",
-    "crates/rizer-code-blocking",
-    "crates/rizer-code-tokio",
-    "crates/rizer-port-info",
-    "crates/rizer-port-info-blocking",
-    "crates/rizer-file",
-    "crates/rizer-file-blocking",
-    "crates/rizer-process-info",
-    "crates/rizer-process-info-blocking",
-    "crates/rizer-process-info-tokio",
-    "crates/rizer-system-info",
-    "crates/rizer-system-info-blocking",
-    "crates/rizer-system-info-tokio",
-    "crates/rizer-otp-harness",
-    "crates/rizer-companion-beams",
-    "crates/rizer-dialect",
-    "crates/rizer-types",
-    "crates/rizer-types-stdlib",
-    "crates/rizer-dist-pool-tokio",
-    "crates/rizer-cprof-tokio",
-    "crates/rizer-instrument-tokio",
-    "crates/rizer-fprof-tokio",
-    "crates/rizer-trace-tokio",
+    "crates/erly-appup",
+    "crates/erly-relup",
+    "crates/erly-symbols",
+    "crates/erly-etf",
+    "crates/erly-beam-format",
+    "crates/erly-boot-script",
+    "crates/erly-cookie",
+    "crates/erly-erl-ast",
+    "crates/erly-erl-rewrite",
+    "crates/erly-spec",
+    "crates/erly-spec-lower",
+    "crates/erly-beam-diff",
+    "crates/erly-beam-disasm",
+    "crates/erly-epmd",
+    "crates/erly-erldist",
+    "crates/erly-rpc",
+    "crates/erly-epmd-blocking",
+    "crates/erly-epmd-tokio",
+    "crates/erly-erldist-tokio",
+    "crates/erly-erldist-tls-tokio",
+    "crates/erly-erldist-blocking",
+    "crates/erly-rpc-blocking",
+    "crates/erly-rpc-tokio",
+    "crates/erly-erldist-tls-blocking",
+    "crates/erly-anchor",
+    "crates/erly-dist-pool-blocking",
+    "crates/erly-dist-pool-types",
+    "crates/erly-cluster",
+    "crates/erly-cluster-blocking",
+    "crates/erly-cluster-tokio",
+    "crates/erly-cluster-strategy",
+    "crates/erly-cluster-fanout",
+    "crates/erly-release",
+    "crates/erly-erl-term",
+    "crates/erly-code-server-model",
+    "crates/erly-app-resource",
+    "crates/erly-app-runtime",
+    "crates/erly-app-runtime-blocking",
+    "crates/erly-app-runtime-tokio",
+    "crates/erly-pg",
+    "crates/erly-pg-blocking",
+    "crates/erly-pg-tokio",
+    "crates/erly-global",
+    "crates/erly-global-blocking",
+    "crates/erly-global-tokio",
+    "crates/erly-supervisor",
+    "crates/erly-supervisor-blocking",
+    "crates/erly-supervisor-tokio",
+    "crates/erly-sys",
+    "crates/erly-sys-blocking",
+    "crates/erly-net-kernel",
+    "crates/erly-net-kernel-blocking",
+    "crates/erly-net-kernel-tokio",
+    "crates/erly-node-blocking",
+    "crates/erly-node-tokio",
+    "crates/erly-genserver-blocking",
+    "crates/erly-supervisor-host-blocking",
+    "crates/erly-genserver-tokio",
+    "crates/erly-supervisor-host-tokio",
+    "crates/erly-pg-host-blocking",
+    "crates/erly-pg-host-tokio",
+    "crates/erly-erpc-host-blocking",
+    "crates/erly-erpc-host-tokio",
+    "crates/erly-code-host-blocking",
+    "crates/erly-code-host-tokio",
+    "crates/erly-global-host-blocking",
+    "crates/erly-global-host-tokio",
+    "crates/erly-io-host-blocking",
+    "crates/erly-io-host-tokio",
+    "crates/erly-net-kernel-host-blocking",
+    "crates/erly-net-kernel-host-tokio",
+    "crates/erly-persistent-term",
+    "crates/erly-persistent-term-blocking",
+    "crates/erly-persistent-term-tokio",
+    "crates/erly-crashdump",
+    "crates/erly-core-erlang",
+    "crates/erly-gleam-cache",
+    "crates/erly-project",
+    "crates/erly-project-lock",
+    "crates/erly-edoc",
+    "crates/erly-exdoc",
+    "crates/erly-elixir-quoted",
+    "crates/erly-elixir-dbgi",
+    "crates/erly-elixir-spec",
+    "crates/erly-source",
+    "crates/erly-trace-events",
+    "crates/erly-tracer-client",
+    "crates/erly-project-probe",
+    "crates/erly-behaviours",
+    "crates/erly-childspec",
+    "crates/erly-config",
+    "crates/erly-dets",
+    "crates/erly-disk-log",
+    "crates/erly-mnesia",
+    "crates/erly-ttb",
+    "crates/erly-fprof",
+    "crates/erly-eprof",
+    "crates/erly-cprof",
+    "crates/erly-ets-snapshot",
+    "crates/erly-cover",
+    "crates/erly-cover-types",
+    "crates/erly-cover-blocking",
+    "crates/erly-msacc",
+    "crates/erly-instrument",
+    "crates/erly-trace-blocking",
+    "crates/erly-instrument-blocking",
+    "crates/erly-msacc-blocking",
+    "crates/erly-msacc-tokio",
+    "crates/erly-cprof-blocking",
+    "crates/erly-eprof-blocking",
+    "crates/erly-fprof-blocking",
+    "crates/erly-code",
+    "crates/erly-code-blocking",
+    "crates/erly-code-tokio",
+    "crates/erly-port-info",
+    "crates/erly-port-info-blocking",
+    "crates/erly-file",
+    "crates/erly-file-blocking",
+    "crates/erly-process-info",
+    "crates/erly-process-info-blocking",
+    "crates/erly-process-info-tokio",
+    "crates/erly-system-info",
+    "crates/erly-system-info-blocking",
+    "crates/erly-system-info-tokio",
+    "crates/erly-otp-harness",
+    "crates/erly-companion-beams",
+    "crates/erly-dialect",
+    "crates/erly-types",
+    "crates/erly-types-stdlib",
+    "crates/erly-dist-pool-tokio",
+    "crates/erly-cprof-tokio",
+    "crates/erly-instrument-tokio",
+    "crates/erly-fprof-tokio",
+    "crates/erly-trace-tokio",
     # All crates -- foundation, application, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time
@@ -165,36 +165,36 @@ tokio = "1"
 # bytes for buffer management in the async I/O adapter tier.
 bytes = "1"
 # md-5 from RustCrypto/hashes is the workspace MD5 hash policy
-# per ADR 0013. Used by rizer-erldist (dist-handshake challenge),
-# rizer-disk-log (per-large-entry MD5 verification), rizer-dets
-# (v9(c) header MD5 verification), and rizer-ets-snapshot
+# per ADR 0013. Used by erly-erldist (dist-handshake challenge),
+# erly-disk-log (per-large-entry MD5 verification), erly-dets
+# (v9(c) header MD5 verification), and erly-ets-snapshot
 # (trailer MD5 verification).
 md-5 = "0.10"
-# flate2 is used by rizer-beam-format (LitT decompression) and rizer-release
+# flate2 is used by erly-beam-format (LitT decompression) and erly-release
 # (gzip tarball decompression). Pure-Rust miniz_oxide backend by default.
 flate2 = "1"
-# tar is used by rizer-release for OTP release tarball walking.
+# tar is used by erly-release for OTP release tarball walking.
 tar = "0.4"
-# capnp is the Cap'n Proto Rust runtime used by rizer-gleam-cache.
+# capnp is the Cap'n Proto Rust runtime used by erly-gleam-cache.
 capnp = "0.25"
-# tree-sitter and language grammars for rizer-source.
+# tree-sitter and language grammars for erly-source.
 tree-sitter = "0.26.8"
 tree-sitter-erlang = "0.16.0"
 tree-sitter-elixir = "0.3.5"
 tree-sitter-gleam = "1.0.0"
-# rowan lossless syntax tree library for rizer-source.
+# rowan lossless syntax tree library for erly-source.
 rowan = "0.16.1"
-# toml is used by rizer-project for gleam.toml parsing.
+# toml is used by erly-project for gleam.toml parsing.
 toml = "0.8"
-# base64 is used by rizer-crashdump for decoding heap binaries and the
+# base64 is used by erly-crashdump for decoding heap binaries and the
 # crash dump's distributed-external (`E`) term encoding -- both use
 # standard base64. RustCrypto-equivalent crate; pure Rust, std-only.
 base64 = "0.22"
 # num-bigint is the workspace arbitrary-precision integer policy.
-# rizer-etf carries multi-precision integers as wire-shape data
+# erly-etf carries multi-precision integers as wire-shape data
 # (base-256 sign-magnitude) and explicitly defers arithmetic to a
-# bignum crate "at the boundary" (see rizer_etf::term::BigInt docs).
-# rizer-erl-ast needs that arithmetic to fold compile-time integer
+# bignum crate "at the boundary" (see erly_etf::term::BigInt docs).
+# erly-erl-ast needs that arithmetic to fold compile-time integer
 # expressions in type positions (e.g. rand.erl's `0..(1 bsl 64)-1`);
 # num-bigint's div truncates toward zero and rem follows the
 # dividend's sign, matching Erlang `div` / `rem` exactly, and its
@@ -207,28 +207,28 @@ num-bigint = "0.4"
 # expose an optional `serde` feature that pulls in this dep with
 # the `derive` (and `rc` for `Arc<str>`) features.
 serde = { version = "1", features = ["derive", "rc"] }
-# rand 0.9 is the workspace RNG policy. Used by rizer-cookie
-# (handshake challenge nonce), rizer-erldist (atom-cache id
-# allocation), and rizer-dist-pool-blocking (reconnect jitter). Three
+# rand 0.9 is the workspace RNG policy. Used by erly-cookie
+# (handshake challenge nonce), erly-erldist (atom-cache id
+# allocation), and erly-dist-pool-blocking (reconnect jitter). Three
 # consumers earn the workspace-dep promotion; pinning prevents
 # silent multi-copy resolution if a future consumer picks a
 # different minor.
 rand = "0.9"
 # if-addrs is the workspace network-interface enumeration policy.
-# Used by rizer-erldist-tls-blocking for exact-netmask subnet checking
+# Used by erly-erldist-tls-blocking for exact-netmask subnet checking
 # in TlsAcceptOptions::check_ip (mirrors OTP's inet:getifaddrs-based
 # check_ip/1 in inet_tls_dist.erl:713-735). Pure-Rust interface walk
 # via libc getifaddrs; no async, no extra C deps on Linux.
 if-addrs = "0.15"
 # rustls-pki-types provides the PemObject trait (CertificateDer::pem_reader_iter,
-# PrivateKeyDer::from_pem_reader) used by rizer-erldist-tls-blocking for PEM
+# PrivateKeyDer::from_pem_reader) used by erly-erldist-tls-blocking for PEM
 # loading. Replaces the unmaintained rustls-pemfile 2.x (RUSTSEC-2025-0134).
 rustls-pki-types = { version = "1.9", features = ["std"] }
 # trait-variant provides #[trait_variant::make(AsyncAdapter: Send)] for deriving
 # Send-bounded async trait variants from a LocalAsyncAdapter source. Type-only
-# macro machinery; no runtime pull-in. Required by rizer-erldist (ADR 0028).
+# macro machinery; no runtime pull-in. Required by erly-erldist (ADR 0028).
 # Requires Rust >= 1.75 for RPITIT support (workspace MSRV is already 1.75).
 trait-variant = "0.1"
 # nix provides POSIX wrappers (eventfd, socketpair, select) for the blocking
-# adapter waker (ADR 0030). Used by rizer-erldist-blocking and the TLS sibling.
+# adapter waker (ADR 0030). Used by erly-erldist-blocking and the TLS sibling.
 nix = { version = "0.31", default-features = false, features = ["poll", "socket", "event"] }

@@ -1,4 +1,4 @@
-# inputs.toml -- curated .beam fixtures for the rizer-elixir-dbgi oracle.
+# inputs.toml -- curated .beam fixtures for the erly-elixir-dbgi oracle.
 #
 # Each input names a .beam file relative to the workspace root, paired with
 # its .ex source (for the regenerate step). The oracle generator compiles the
@@ -6,6 +6,6 @@
 # to generate ground-truth fingerprints.
 
 [[input]]
-description = "RizerElixirDbgiSample -- comprehensive fixture"
-source = "crates/rizer-elixir-dbgi/tests/fixtures/sample.ex"
-beam_rel = "crates/rizer-elixir-dbgi/tests/fixtures/Elixir.RizerElixirDbgiSample.beam"
+description = "ErlyElixirDbgiSample -- comprehensive fixture"
+source = "crates/erly-elixir-dbgi/tests/fixtures/sample.ex"
+beam_rel = "crates/erly-elixir-dbgi/tests/fixtures/Elixir.ErlyElixirDbgiSample.beam"

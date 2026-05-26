@@ -1,0 +1,21 @@
+[package]
+name = "erly-io-host-blocking"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "io_protocol group-leader host for erly-node-blocking: receives peer-side io:format/write traffic and dispatches it to a consumer-supplied sink."
+
+# Layer 8: depends on erly-node-blocking (layer 7). Provides IoHost which
+# registers a local pid as the group leader and decodes inbound io_protocol
+# messages (OTP `{io_request, From, Ref, Request}` wire shape).
+# Surface declared in `docs/crates/erly-io-host-blocking.md`.
+
+[dependencies]
+erly-node-blocking = { path = "../erly-node-blocking" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+thiserror.workspace = true
+
+[dev-dependencies]
+erly-epmd-blocking = { path = "../erly-epmd-blocking" }

@@ -1,14 +1,14 @@
 # oracles/release/inputs.toml -- inputs for gen-release-fixtures
 #
-# At v0.1 the rizer-release fixtures are hand-built in Rust via build.rs.
+# At v0.1 the erly-release fixtures are hand-built in Rust via build.rs.
 # The `gen-release-fixtures` xtask command deletes the committed fixture
-# files and re-triggers `cargo build -p rizer-release` to regenerate them.
+# files and re-triggers `cargo build -p erly-release` to regenerate them.
 #
 # When the escript-based systools probe is wired up, this file will list
 # the test release configurations to compile and package. Until then it
 # is a placeholder.
 #
-# See crates/rizer-release/tests/fixtures/README.md for the rationale.
+# See crates/erly-release/tests/fixtures/README.md for the rationale.
 
 # Future: list OTP release configurations here.
 # [[input]]

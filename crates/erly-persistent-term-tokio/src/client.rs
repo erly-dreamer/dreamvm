@@ -1,0 +1,165 @@
+//! `PersistentTermTokioClient` connection type and async BIF wrappers.
+
+use std::time::Duration;
+
+use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_etf::Term;
+use erly_persistent_term::{
+    PersistentTermInfo, encode_get_all_call, encode_get_call, encode_get_default_call,
+    encode_info_call, parse_get_all_reply, parse_get_default_reply, parse_get_reply,
+    parse_info_reply,
+};
+use erly_rpc::{LocalCaller, Rpc};
+use erly_rpc_tokio::AsyncClient;
+use erly_symbols::NodeName;
+
+use crate::error::PersistentTermTokioClientError;
+
+/// An async connection to a remote BEAM node for querying `persistent_term` state.
+///
+/// Wraps `persistent_term:get/0`, `persistent_term:get/1`,
+/// `persistent_term:get/2`, and `persistent_term:info/0` via the BEAM
+/// distribution protocol.
+///
+/// A thin newtype over [`AsyncClient`] (which owns the adapter task, the RPC
+/// correlation state machine, and the per-call timeout); this type adds the
+/// typed `persistent_term` query surface. Generic over the control-plane
+/// adapter so tests can substitute a recording mock; production code uses the
+/// default [`erly_erldist_tokio::DistConnection`] adapter via
+/// [`PersistentTermTokioClient::connect`].
+pub struct PersistentTermTokioClient<A: AsyncAdapter + Send + 'static>(
+    AsyncClient<A, PersistentTermTokioClientError>,
+    PeerInfo,
+);
+
+impl PersistentTermTokioClient<erly_erldist_tokio::DistConnection> {
+    /// Connect to a remote BEAM node and prepare for `persistent_term` queries.
+    ///
+    /// Performs the full EPMD lookup + dist handshake via
+    /// [`erly_erldist_tokio::connect`], then synthesises the local
+    /// caller identity for the RPC state machine.
+    pub async fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &erly_erldist_tokio::ConnectOptions,
+    ) -> Result<Self, PersistentTermTokioClientError> {
+        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+            .await
+            .map_err(PersistentTermTokioClientError::Connect)?;
+        let peer_info = conn.peer().clone();
+        let lc =
+            LocalCaller::try_from(local).map_err(PersistentTermTokioClientError::ZeroCreation)?;
+        let rpc = Rpc::new(lc, false);
+        let inner = AsyncClient::spawn(conn, rpc);
+        Ok(Self(inner, peer_info))
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> PersistentTermTokioClient<A> {
+    /// Build a `PersistentTermTokioClient` from caller-supplied parts.
+    ///
+    /// Test-only entry point used to drive the lifecycle through a mock async
+    /// adapter; production code calls [`PersistentTermTokioClient::connect`].
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        Self(AsyncClient::spawn(adapter, rpc), peer_info)
+    }
+
+    /// The per-call RPC timeout (the round-trip deadline each query waits
+    /// for a reply before returning
+    /// [`PersistentTermTokioClientError::RpcTimeout`]). Defaults to 5s.
+    pub fn rpc_timeout(&self) -> Duration {
+        self.0.rpc_timeout()
+    }
+
+    /// Set the per-call RPC timeout. Tool builders tune this to their
+    /// deployment: a short timeout for interactive use, a longer one for
+    /// slow operations. Applies to every subsequent query on this client.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.0.set_rpc_timeout(timeout);
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        &self.1
+    }
+
+    /// Graceful shutdown of the async driver task.
+    ///
+    /// Equivalent to dropping the client (which triggers a shutdown command);
+    /// surfaced explicitly so callers can `await` the clean exit.
+    pub async fn close(self) {
+        let _ = self.0.shutdown().await;
+    }
+
+    // ----- get/0 -----
+
+    /// Query `persistent_term:get/0`.
+    ///
+    /// Returns all stored persistent terms as a list of `(Key, Value)` pairs.
+    /// Both Key and Value are arbitrary `term()` and are returned opaque.
+    /// Returns an empty Vec when the persistent term dictionary is empty.
+    ///
+    /// Reference: `erts/preloaded/src/persistent_term.erl::get/0` spec,
+    /// lines 173-176.
+    pub async fn get_all(&self) -> Result<Vec<(Term, Term)>, PersistentTermTokioClientError> {
+        let reply = self.0.run_rpc(encode_get_all_call()).await?;
+        parse_get_all_reply(reply, "persistent_term:get/0").map_err(Into::into)
+    }
+
+    // ----- get/1 -----
+
+    /// Query `persistent_term:get/1`.
+    ///
+    /// Returns `Ok(Some(value))` when the key is present. Returns `Ok(None)`
+    /// when the key is absent (the BIF raises `error:badarg`, which
+    /// `rpc:call/4` wraps as `{badrpc, {'EXIT', {badarg, _}}}`; the codec
+    /// maps that shape to `None`).
+    ///
+    /// `key` is an arbitrary `term()` per `key() :: term()`.
+    ///
+    /// Reference: `erts/preloaded/src/persistent_term.erl::get/1` spec,
+    /// lines 192-196.
+    pub async fn get(&self, key: Term) -> Result<Option<Term>, PersistentTermTokioClientError> {
+        let reply = self.0.run_rpc(encode_get_call(key)).await?;
+        Ok(parse_get_reply(reply, "persistent_term:get/1")?)
+    }
+
+    // ----- get/2 -----
+
+    /// Query `persistent_term:get/2`.
+    ///
+    /// Returns the stored value if the key is present, or `default` if the
+    /// key is absent. The BIF never raises; the returned term is the stored
+    /// value or the caller-supplied default. The codec cannot distinguish
+    /// between the two cases.
+    ///
+    /// Reference: `erts/preloaded/src/persistent_term.erl::get/2` spec,
+    /// lines 211-216.
+    pub async fn get_with_default(
+        &self,
+        key: Term,
+        default: Term,
+    ) -> Result<Term, PersistentTermTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_get_default_call(key, default))
+            .await?;
+        Ok(parse_get_default_reply(reply, "persistent_term:get/2")?)
+    }
+
+    // ----- info/0 -----
+
+    /// Query `persistent_term:info/0`.
+    ///
+    /// Returns [`PersistentTermInfo`] with the `count` and `memory` fields
+    /// from OTP's statistics map.
+    ///
+    /// Reference: `erts/preloaded/src/persistent_term.erl::info/0` spec,
+    /// lines 229-234.
+    pub async fn info(&self) -> Result<PersistentTermInfo, PersistentTermTokioClientError> {
+        let reply = self.0.run_rpc(encode_info_call()).await?;
+        parse_info_reply(reply, "persistent_term:info").map_err(Into::into)
+    }
+}

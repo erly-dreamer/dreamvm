@@ -1,0 +1,20 @@
+[package]
+name = "erly-behaviours"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "OTP behaviour declaration discovery and callback-surface validation."
+
+# Layer 4: analysis crate (see crates/xtask/src/main.rs::layer_map).
+# Depends on erly-symbols (identity types) and erly-erl-ast (Module, Form).
+# Sans-io per ADR 0002. No oracle per ADR 0010 (view-crate inheritance).
+# Public surface declared in docs/crates/erly-behaviours.md.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+erly-erl-ast = { path = "../erly-erl-ast" }
+
+[dev-dependencies]
+erly-beam-format = { path = "../erly-beam-format" }

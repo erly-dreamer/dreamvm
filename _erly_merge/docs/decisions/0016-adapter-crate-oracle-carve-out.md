@@ -27,12 +27,12 @@ note ("the discipline is scope-doc -> skeleton -> implementation
 one layer down"), and four scope docs cite it as
 "ADR 0008's adapter-crate carve-out":
 
-- `rizer-epmd-blocking` (TCP I/O over `rizer-epmd`)
-- `rizer-erldist-blocking` (TCP I/O over `rizer-erldist`)
-- `rizer-tracer-client` (generic `Read` over
-  `rizer-trace-events` framing)
-- `rizer-trace-blocking` (live-tracing lifecycle composing
-  `rizer-rpc` + `rizer-erldist-blocking` + `rizer-tracer-client`)
+- `erly-epmd-blocking` (TCP I/O over `erly-epmd`)
+- `erly-erldist-blocking` (TCP I/O over `erly-erldist`)
+- `erly-tracer-client` (generic `Read` over
+  `erly-trace-events` framing)
+- `erly-trace-blocking` (live-tracing lifecycle composing
+  `erly-rpc` + `erly-erldist-blocking` + `erly-tracer-client`)
 
 The pattern is real and load-bearing, but it lives only in a
 roadmap note and as scope-doc precedent. Future adapter authors
@@ -92,15 +92,15 @@ trace state, framing byte parity).
 
 | Crate                    | Inherits or owns | Reason |
 | ------------------------ | ---------------- | ------ |
-| `rizer-epmd-blocking`    | Inherits         | Threads TCP bytes through `rizer-epmd`'s sans-io decoder. No own framing, no own behavioural choice. |
-| `rizer-erldist-blocking` | Inherits         | Threads TCP bytes through `rizer-erldist`'s sans-io state machine. Owns the timer wheel + write coalescing; both unit-tested. |
-| `rizer-tracer-client`    | Inherits         | Threads `Read` bytes through `rizer-trace-events` framing. Re-implements the small `dbg.erl:read_term/2` framing locally for `Read` (vs `&[u8]`); the framing is doc-pinned and tested via cursor-fed fixtures from the upstream oracle. |
-| `rizer-trace-blocking`   | Inherits         | Composes `rizer-rpc`, `rizer-erldist-blocking`, `rizer-tracer-client`, `rizer-trace-events`. Adds recipe encoding (golden-ETF unit tests cover) and lifecycle (integration test pair against OTP 28). No new wire format, no behavioural divergence. |
+| `erly-epmd-blocking`    | Inherits         | Threads TCP bytes through `erly-epmd`'s sans-io decoder. No own framing, no own behavioural choice. |
+| `erly-erldist-blocking` | Inherits         | Threads TCP bytes through `erly-erldist`'s sans-io state machine. Owns the timer wheel + write coalescing; both unit-tested. |
+| `erly-tracer-client`    | Inherits         | Threads `Read` bytes through `erly-trace-events` framing. Re-implements the small `dbg.erl:read_term/2` framing locally for `Read` (vs `&[u8]`); the framing is doc-pinned and tested via cursor-fed fixtures from the upstream oracle. |
+| `erly-trace-blocking`   | Inherits         | Composes `erly-rpc`, `erly-erldist-blocking`, `erly-tracer-client`, `erly-trace-events`. Adds recipe encoding (golden-ETF unit tests cover) and lifecycle (integration test pair against OTP 28). No new wire format, no behavioural divergence. |
 
-A future adapter that wraps `rizer-erldist` with `rustls` (a
-hypothetical `rizer-erldist-tls-blocking`) would also inherit:
-the TLS layer below the dist framing has no rizer-side wire
-format to pin. A future async sibling (`rizer-erldist-tokio`)
+A future adapter that wraps `erly-erldist` with `rustls` (a
+hypothetical `erly-erldist-tls-blocking`) would also inherit:
+the TLS layer below the dist framing has no erly-side wire
+format to pin. A future async sibling (`erly-erldist-tokio`)
 would inherit by the same logic.
 
 ## Consequences
@@ -138,7 +138,7 @@ modes (truncated reads, broken pipes, oversized frames) through
 hand-built byte sequences.
 
 It does not generalise to higher-layer composition crates that
-*interpret* the data they receive. `rizer-cluster` (layer 6)
+*interpret* the data they receive. `erly-cluster` (layer 6)
 composes adapters and decoders but adds typed projections of
 RPC replies; it would re-evaluate against this ADR's criterion
 crate-by-crate. The `process_info` reply parser, for instance,

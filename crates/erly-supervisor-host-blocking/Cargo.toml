@@ -1,0 +1,22 @@
+[package]
+name = "erly-supervisor-host-blocking"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Local supervisor tree hosted by erly-node-blocking: restart strategies, intensity, child types, shutdown timeouts."
+
+# Layer 8: depends on erly-node-blocking (layer 7). Provides SupervisorHost
+# with OneForOne / OneForAll / RestForOne / SimpleOneForOne restart strategies,
+# permanent / transient / temporary child types, and restart intensity limiting.
+# Surface declared in `docs/crates/erly-supervisor-host-blocking.md`.
+
+[dependencies]
+erly-node-blocking = { path = "../erly-node-blocking" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+thiserror.workspace = true
+
+[dev-dependencies]
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
+erly-epmd-blocking = { path = "../erly-epmd-blocking" }

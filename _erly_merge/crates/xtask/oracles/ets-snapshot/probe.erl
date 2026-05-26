@@ -1,6 +1,6 @@
 #!/usr/bin/env escript
 %% ets-snapshot/probe.erl -- canonical-implementation probe for the
-%% rizer-ets-snapshot differential oracle.
+%% erly-ets-snapshot differential oracle.
 %%
 %% Reads one path to a `.ets` fixture file per line on stdin. For each
 %% path calls `ets:tabfile_info/1` and emits a TSV line:

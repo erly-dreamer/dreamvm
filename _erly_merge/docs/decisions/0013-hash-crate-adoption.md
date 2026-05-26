@@ -6,35 +6,35 @@ Date: 2026-05-10
 ## Context
 
 Three crates currently defer hash verification with the same
-engineering reason: no rizer crate has yet committed the
+engineering reason: no erly crate has yet committed the
 workspace to a hash-crate dependency, and picking one
 unilaterally would commit the workspace to a default without
 evidence.
 
-- `rizer-dets` defers v9(c) header MD5 verification.
-- `rizer-disk-log` defers per-large-entry MD5 verification
+- `erly-dets` defers v9(c) header MD5 verification.
+- `erly-disk-log` defers per-large-entry MD5 verification
   (entries `>= 65528` bytes carry a 16-byte MD5 in the item
   header that the v0.1 reader extracts but does not verify).
-- `rizer-ets-snapshot` defers trailer MD5 verification (the
+- `erly-ets-snapshot` defers trailer MD5 verification (the
   `{md5, Digest}` trailer field is exposed as `[u8; 16]` but
   the digest is not recomputed against the header + objects).
 
 The plan.md "MD5-deferral / hash-crate ADR" open question
 named the trigger as "the third deferring crate." That trigger
-fired with rizer-ets-snapshot in the 2026-05-10 session.
+fired with erly-ets-snapshot in the 2026-05-10 session.
 
 The audit also surfaced existing hash use the workspace had
 not centralised:
 
-- **`rizer-erldist`** depends on `md-5 = "0.10"` (from
+- **`erly-erldist`** depends on `md-5 = "0.10"` (from
   `RustCrypto/hashes`) for the BEAM distribution
   challenge-response handshake. The OTP formula is
   `md5(cookie_bytes ++ integer_to_list(challenge))`. This is
   a load-bearing dependency that has been in the workspace
-  since rizer-erldist v0.1 shipped; the deferring crates
+  since erly-erldist v0.1 shipped; the deferring crates
   picked their language without knowing the precedent
   existed.
-- **`rizer-beam-format`** does not currently hash. The BEAM
+- **`erly-beam-format`** does not currently hash. The BEAM
   module-checksum attribute (the MD5 of the source-derived
   forms list, recorded in the `Attr` chunk) is exposed as
   raw bytes; verification has not been wired in.
@@ -57,7 +57,7 @@ each time.
 ## Decision
 
 **MD5: `md-5 = "0.10"` from RustCrypto.** Already in use by
-`rizer-erldist`. Adopt as the workspace consensus for
+`erly-erldist`. Adopt as the workspace consensus for
 MD5-typed hashing. Use the `Digest` trait API; do not
 hand-roll an MD5 implementation. New crates that need MD5
 add `md-5 = { workspace = true }` to their Cargo.toml; the
@@ -77,7 +77,7 @@ cited use. Neither is currently a dependency; they land when
 the first consuming crate needs them.
 
 **Blake3: `blake3` crate when needed.** Appropriate for
-performance-critical caching paths internal to rizer where
+performance-critical caching paths internal to erly where
 the hash never crosses a wire-format boundary (e.g.
 content-addressing cached parser outputs in a future
 salsa-flavoured layer). Not appropriate for OTP interop:
@@ -113,14 +113,14 @@ a hash:
   consumer crates depend via `{ workspace = true }`. Adding
   the workspace declaration is the small piece of mechanical
   setup the retrofit chunk handles.
-- **Three deferring crates retrofit cleanly.** rizer-disk-log
-  gains per-large-entry MD5 verification. rizer-dets gains
-  v9(c) header MD5 verification. rizer-ets-snapshot gains
+- **Three deferring crates retrofit cleanly.** erly-disk-log
+  gains per-large-entry MD5 verification. erly-dets gains
+  v9(c) header MD5 verification. erly-ets-snapshot gains
   trailer MD5 verification with `verify_md5(&self) ->
   Result<bool, _>`. Each of the three updates its scope-doc
   Deferred section to remove the entry and adds unit tests
   using known-good fixtures.
-- **rizer-beam-format gains a candidate retrofit too.** The
+- **erly-beam-format gains a candidate retrofit too.** The
   module-checksum attribute the `Attr` chunk carries can be
   verified against `md5(forms_list_etf_bytes)`. Whether to
   do that retrofit at the same time depends on the
@@ -130,7 +130,7 @@ a hash:
   needing SHA-256 for forensic-integrity work, or blake3 for
   caching, has the policy in front of them rather than
   relitigating the decision per-crate.
-- **No backward-compatibility concerns.** rizer-erldist
+- **No backward-compatibility concerns.** erly-erldist
   already uses `md-5`; moving its declaration to the
   workspace level is mechanical. The retrofit adds
   capabilities (verify_md5 methods); it does not change

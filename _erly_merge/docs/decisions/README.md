@@ -14,11 +14,11 @@ one that links the old.
 - [0003](0003-salsa-opt-in.md) -- Salsa is opt-in via adapter
   crates, not a foundation requirement.
 - [0004](0004-identity-types-live-once.md) -- Atoms, module refs,
-  and term ids live in `rizer-symbols`.
+  and term ids live in `erly-symbols`.
 - [0005](0005-per-crate-scope-docs.md) -- Every crate has a scope
   doc declaring what it covers, what it does not, and what "done"
   looks like.
-- [0006](0006-naming-and-prefix.md) -- All crates use the `rizer-`
+- [0006](0006-naming-and-prefix.md) -- All crates use the `erly-`
   prefix; module paths inside a crate do not.
 - [0007](0007-versioning-and-stability.md) -- Per-crate versioning,
   pre-/post-1.0 contracts, MSRV-as-minor, foundation vs application
@@ -46,7 +46,7 @@ one that links the old.
   deliberately for local-encoding fast paths and
   non-distributed nodes, so decoders must accept it.
 - [0013](0013-hash-crate-adoption.md) -- Workspace consensus
-  for hash crates: `md-5` (already in use by `rizer-erldist`)
+  for hash crates: `md-5` (already in use by `erly-erldist`)
   for MD5; `sha1` / `sha2` from RustCrypto when SHA surfaces;
   `blake3` for internal caching; `ring` declined. Includes
   the selection rule for new use sites.
@@ -73,12 +73,12 @@ one that links the old.
 - [0017](0017-phase-9.5-sans-io-live-split.md) -- Phase-9.5
   BIF-query wrappers ship as a sans-io codec crate plus a
   `-live` sibling that adds the I/O drive loop. Preserves the
-  sans-io property of consumers (e.g. `rizer-cluster`) by
+  sans-io property of consumers (e.g. `erly-cluster`) by
   construction at the dep-graph level rather than by feature
-  flag. Mirrors the `rizer-erldist` / `rizer-erldist-blocking`
+  flag. Mirrors the `erly-erldist` / `erly-erldist-blocking`
   split. In scope: BIF-query wrappers whose codec serves a
   sans-io consumer; out of scope: lifecycle-oriented `-live`
-  crates (`rizer-trace-blocking`, `rizer-msacc-blocking`, etc.).
+  crates (`erly-trace-blocking`, `erly-msacc-blocking`, etc.).
 - [0018](0018-probe-convention.md) -- Every file-reading crate
   exports `pub fn probe(bytes: &[u8]) -> bool`. Bounded byte
   inspection only; no full parse. Mutual exclusion within
@@ -89,18 +89,18 @@ one that links the old.
   mutually exclusive by tuple-arity check.
 - [0019](0019-canonical-mfa-identity-type.md) -- Applies ADR
   0011's consolidation discipline to the MFA identity type.
-  Defines `rizer_symbols::Mfa { module, function, arity: u32 }`
+  Defines `erly_symbols::Mfa { module, function, arity: u32 }`
   as the single canonical MFA triple; collapses five duplicate
   crate-local definitions (`FprofMfa`, `EprofMfa`, `CprofMfa`,
-  `rizer-trace-events::Mfa`, `rizer-process-info::Mfa`) into
-  `pub use` aliases. `MfaArgs` stays in `rizer-trace-events`;
+  `erly-trace-events::Mfa`, `erly-process-info::Mfa`) into
+  `pub use` aliases. `MfaArgs` stays in `erly-trace-events`;
   boot-script and crashdump MFA shapes are out of domain.
 - [0020](0020-streaming-resync-iterators.md) -- Streaming resync
-  iterators for binary-framed trace crates (`rizer-trace-events`,
-  `rizer-fprof`). Three-variant `StreamItem<E>` enum; byte-level
+  iterators for binary-framed trace crates (`erly-trace-events`,
+  `erly-fprof`). Three-variant `StreamItem<E>` enum; byte-level
   resync scanner on framing loss; convenience eager APIs unchanged;
   async composition remains the caller's concern.
-- [0021](0021-rizer-dialect-crate.md) -- New `rizer-dialect` crate
+- [0021](0021-erly-dialect-crate.md) -- New `erly-dialect` crate
   at layer 3 consolidates language-dialect rendering (Erlang,
   Elixir, Gleam). `Dialect` is a `Copy` enum; formatter methods
   live on the enum and return `impl Display + '_` wrappers; per-call
@@ -109,16 +109,16 @@ one that links the old.
 - [0022](0022-client-crate-identity-fabricated-vs-node-bound.md) --
   Client-style crates that synthesise caller identity expose two
   constructors: standalone (fabricates pid; current shape) and
-  Node-bound (borrows a real pid from a hosting `rizer-node-blocking`'s
+  Node-bound (borrows a real pid from a hosting `erly-node-blocking`'s
   `ProcessRegistry`). The split lets Mode-A initiator-only consumers
   stay cheap while Mode-B/C node-hosted consumers get honest reply
   routing and IO Gleader semantics.
 - [0023](0023-consumer-controlled-deferred-replies.md) --
-  `rizer-node-blocking`'s `SpawnHandler` returns `SpawnDecision::{ Reply,
+  `erly-node-blocking`'s `SpawnHandler` returns `SpawnDecision::{ Reply,
   Defer }`. The Defer arm transfers reply responsibility to the
   consumer via a Send + Sync `SpawnRequestHandle`; the consumer
   calls `NodeReplyHandle::reply_spawn_request` from any thread.
-  rizer-node-blocking owns no executor; the pattern mirrors the existing
+  erly-node-blocking owns no executor; the pattern mirrors the existing
   `reply_gen_call` shape. `SystemMessageHandler` / `GlobalHandler`
   stay synchronous (protocol-level reasons).
 - [0024](0024-with-node-as-multi-family-adapter-sharing.md) --
@@ -128,19 +128,19 @@ one that links the old.
   entry points map to three consumer profiles: `connect` for
   standalone Mode-A, `with_adapter` for non-default transports
   (TLS, bespoke), `with_node` for Node-hosted multi-family use.
-  Implementation rides Wave 4 once `rizer-node-blocking` materialises
+  Implementation rides Wave 4 once `erly-node-blocking` materialises
   the Node-bound entry points and the Node-side adapter-borrow
   primitive; ADR 0025 closes the layer-rule placement question.
 - [0025](0025-node-owned-node-bound-constructors.md) --
   Amends ADR 0024's `with_node` placement. The Node-bound
   constructor for every client-style crate lives on
-  `rizer-node-blocking` as `Node::start_X` (one method per family),
+  `erly-node-blocking` as `Node::start_X` (one method per family),
   not on the client crate as `XLive::with_node(&Node)`.
   Resolves the layer-rule conflict (client crates at layer
-  4-5 cannot import `rizer-node-blocking` at layer 7) by hosting the
+  4-5 cannot import `erly-node-blocking` at layer 7) by hosting the
   Node-bound surface where its dependencies fit. Rejects
   feature-gated dep (Cargo cycle + layer rule) and sibling
-  `rizer-X-blocking-node` adapter crates (shapeless-new-crates
+  `erly-X-blocking-node` adapter crates (shapeless-new-crates
   non-goal).
 - [0026](0026-closed-event-carries-nodedown-reason.md) --
   `DistEvent::Closed` carries an OTP-`nodedown_reason`-faithful
@@ -151,17 +151,17 @@ one that links the old.
   `PeerNotResponding`, not generic `Closed`). Scoped to NOT
   collapse the per-shape `DistBlockingError` post-handshake
   variants (they carry typed sources used outside closure) nor
-  thread the reason through `rizer-rpc` to the `-live` wrappers'
+  thread the reason through `erly-rpc` to the `-live` wrappers'
   `NodeDown` (deep ripple, marginal value).
-- [0027](0027-set-theoretic-type-lattice.md) -- `rizer-types` is a
+- [0027](0027-set-theoretic-type-lattice.md) -- `erly-types` is a
   sans-io, salsa-free set-theoretic type lattice (Castagna-lineage BDD
   encoding) implemented as a self-contained BDD manager: `Type` is a
   `Copy` arena index into an explicitly-passed `TypeCtx` (unique-table +
   computed-table behind interior mutability), identity from
-  `rizer-symbols`, ops as free functions. Borrows diarizer's lattice
+  `erly-symbols`, ops as free functions. Borrows diarizer's lattice
   algorithm but replaces salsa interning with the arena, for both ADR
   0003 compliance and hot-path performance. Stdlib signatures split into
-  `rizer-types-stdlib`. No ADR-0008 oracle (not an OTP format);
+  `erly-types-stdlib`. No ADR-0008 oracle (not an OTP format);
   correctness via lattice-law property tests. Resolves roadmap open
   question #2.
 - [0028](0028-async-runtime-strategy.md) -- Tokio is first-
@@ -169,23 +169,23 @@ one that links the old.
   sans-io stays at foundation, protocol, and capability
   codec tiers (narrowing ADR 0002). The `Adapter` trait
   gains a sibling `AsyncAdapter` via `trait-variant`.
-  `rizer-node-tokio` is a rewrite, not a port. MSRV 1.75.
+  `erly-node-tokio` is a rewrite, not a port. MSRV 1.75.
 - [0029](0029-capability-crate-triplet.md) -- Every
   capability ships as three crates: sans-io codec
-  (`rizer-X`), blocking client (`rizer-X-blocking`), tokio
-  client (`rizer-X-tokio`). Broadens ADR 0017 workspace-wide.
+  (`erly-X`), blocking client (`erly-X-blocking`), tokio
+  client (`erly-X-tokio`). Broadens ADR 0017 workspace-wide.
 - [0030](0030-blocking-pool-design.md) -- The `Adapter`
   trait gains a `Waker` associated type. Blocking pool runs
   one worker thread per peer; coordinator wakes workers via
   the adapter waker. Idle pool draws zero userspace CPU.
 - [0031](0031-host-crates-local-participation.md) -- Local
   protocol participation lives in `-host` crates
-  (`rizer-pg-host-{blocking,tokio}` etc.). Layer 8. Hosts
+  (`erly-pg-host-{blocking,tokio}` etc.). Layer 8. Hosts
   use `with_node(&Node, ...)`; capability clients use
   `Node::start_X` per ADR 0025.
 - [0032](0032-naming-convention.md) -- Adapter-suffix
-  everywhere: `rizer-X` (sans-io codec), `rizer-X-blocking`,
-  `rizer-X-tokio`, `rizer-X-host-{blocking,tokio}`. The
+  everywhere: `erly-X` (sans-io codec), `erly-X-blocking`,
+  `erly-X-tokio`, `erly-X-host-{blocking,tokio}`. The
   `-live` suffix is retired.
 
 ### Concurrency direction (2026-05)

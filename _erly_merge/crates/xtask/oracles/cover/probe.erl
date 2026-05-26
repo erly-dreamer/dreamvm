@@ -1,6 +1,6 @@
 #!/usr/bin/env escript
 %% cover/probe.erl -- canonical-implementation probe for the
-%% rizer-cover differential oracle.
+%% erly-cover differential oracle.
 %%
 %% Reads one path to a `.coverdata` file per line on stdin. For each
 %% file, the probe is a faithful reimplementation of
@@ -22,7 +22,7 @@
 %%
 %% Bumps are sorted lex by (module, function, arity, clause, line)
 %% for deterministic ordering. The same lex order is what
-%% rizer-cover's tests apply when computing the comparison key.
+%% erly-cover's tests apply when computing the comparison key.
 %% File-decl items are not emitted by the probe -- they are
 %% routing scaffolding, not coverage data.
 %%

@@ -1,12 +1,12 @@
 # Bootstrap: orienting a fresh agent
 
-The entry point for a new agent picking up rizer. Read this first
+The entry point for a new agent picking up erly. Read this first
 after `CLAUDE.md` / `AGENTS.md`. It points at the rest of the doc
 tree; it does not duplicate it.
 
 ## Project posture in one paragraph
 
-`rizer` is a production-grade Rust toolbox for BEAM tool builders
+`erly` is a production-grade Rust toolbox for BEAM tool builders
 AND long-running Rust-side BEAM-connected services: small focused
 crates, sans-io foundations, identity types defined once, layered
 architecture enforced by `cargo xtask check-layers`, real
@@ -21,19 +21,19 @@ Foundation tier is scope-doc-complete and largely implemented.
 The next major buildout adopts tokio at the I/O adapter, pool,
 client, and node tiers per ADR 0028. Sequencing per the
 roadmap:
-1. Naming sweep: `-live` -> `-blocking` workspace-wide; `rizer-
-   dist-pool` and `rizer-node` gain `-blocking` suffix
+1. Naming sweep: `-live` -> `-blocking` workspace-wide; `erly-
+   dist-pool` and `erly-node` gain `-blocking` suffix
    (ADR 0032).
-2. Async adapter tier: `rizer-erldist-tokio`,
-   `rizer-erldist-tls-tokio`, `rizer-epmd-tokio`,
-   `rizer-rpc-tokio`.
-3. Async pool: `rizer-dist-pool-tokio`.
-4. Async capability clients: one `rizer-X-tokio` per
+2. Async adapter tier: `erly-erldist-tokio`,
+   `erly-erldist-tls-tokio`, `erly-epmd-tokio`,
+   `erly-rpc-tokio`.
+3. Async pool: `erly-dist-pool-tokio`.
+4. Async capability clients: one `erly-X-tokio` per
    existing capability codec.
-5. Host tier 1 (blocking): `rizer-genserver-blocking`,
-   `rizer-supervisor-host-blocking` -- surfaces Node API
-   extensions in `rizer-node-blocking`.
-6. `rizer-node-tokio` rewrite against the now-stable API.
+5. Host tier 1 (blocking): `erly-genserver-blocking`,
+   `erly-supervisor-host-blocking` -- surfaces Node API
+   extensions in `erly-node-blocking`.
+6. `erly-node-tokio` rewrite against the now-stable API.
 7. Host tier 1 (tokio).
 8-9. Host tier 2 and 3.
 
@@ -91,7 +91,7 @@ Required:
 Design context:
 
 - `docs/design/00-overview.md` -- ecosystem vision, tier sketch,
-  the `erly-` / `rizer-` split direction.
+  the `erly-` / `erly-` split direction.
 - `docs/design/01-architecture.md` -- crate map, layer rules,
   node-shape spectrum (Mode A / B / C).
 - `docs/design/02-roadmap.md` -- sequencing, foundation buildout
@@ -119,7 +119,7 @@ Per-task:
 
 - `docs/crates/<name>.md` -- per-crate scope doc; the design
   contract for that crate. Read before touching the crate.
-- `docs/companion/rizer_companion.md` -- Erlang-side companion
+- `docs/companion/erly_companion.md` -- Erlang-side companion
   library (peer-side helper for anchor cleanup and ETS key
   iteration).
 
@@ -150,8 +150,8 @@ is the head of the queue:
 
 - Pick a `-live` crate; rename to `-blocking` per ADR 0032.
 - Update `Cargo.toml` package name, workspace member entry,
-  all transitive dep references, all `use rizer_X_live::` ->
-  `use rizer_X_blocking::`.
+  all transitive dep references, all `use erly_X_live::` ->
+  `use erly_X_blocking::`.
 - Update scope-doc filename and reference.
 - `just preflight` must pass.
 - Commit per the loop.
@@ -173,10 +173,10 @@ Pointers; the details live in `CLAUDE.md` and `docs/stewardship/`.
   tiers (ADR 0002 narrowed by ADR 0028). Tokio is first-
   class at the I/O adapter, pool, client, and node tiers.
 - Salsa opt-in via `<base>-salsa` adapter crates (ADR 0003).
-- Identity types live once in `rizer-symbols` (ADR 0004 + 0011
+- Identity types live once in `erly-symbols` (ADR 0004 + 0011
   + 0012 + 0019).
 - Per-crate scope doc required before dependents (ADR 0005).
-- All crates use the `rizer-` prefix (ADR 0006).
+- All crates use the `erly-` prefix (ADR 0006).
 - Differential testing against OTP for format / protocol crates
   (ADR 0008 + 0010 + 0016).
 - Capability triplet (codec + `-blocking` + `-tokio`) per
@@ -206,8 +206,8 @@ The full pitfall list lives in `CLAUDE.md` under "Common
 pitfalls." Read it. Recurring categories include: putting
 salsa or tokio into a sans-io tier crate (foundation,
 protocol, or capability codec); redefining identity types;
-treating `rizer-node-tokio` as a port instead of a rewrite
-of `rizer-node-blocking`; mistaking state-safe for promptly-
+treating `erly-node-tokio` as a port instead of a rewrite
+of `erly-node-blocking`; mistaking state-safe for promptly-
 cancellable in async APIs; mixing `|a| async move` (stable)
 with `async |a|` (nightly-only) closure syntax; coercing
 malformed input at a format boundary; treating a self-flag as

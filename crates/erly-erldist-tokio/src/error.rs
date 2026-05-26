@@ -1,0 +1,162 @@
+//! Error type for the tokio distribution adapter.
+
+use thiserror::Error;
+
+use erly_erldist::{AuthStage, CloseReason, DFlags, DistError};
+use erly_symbols::NodeName;
+
+use crate::options::AcceptDecision;
+
+/// Errors returned by the `erly-erldist-tokio` adapter.
+#[derive(Debug, Error)]
+pub enum DistTokioError {
+    /// The EPMD `port_please` call failed.
+    #[error("EPMD port lookup failed: {0}")]
+    EpmdLookup(#[source] erly_epmd_tokio::EpmdTokioError),
+
+    /// The EPMD registration call failed.
+    #[error("EPMD registration failed: {0}")]
+    EpmdRegister(#[source] erly_epmd_tokio::EpmdTokioError),
+
+    /// The peer node is not registered with EPMD.
+    #[error("peer node {name:?} is not registered with EPMD")]
+    PeerNotRegistered {
+        /// The full node name that was not found.
+        name: String,
+    },
+
+    /// TCP connect to the peer failed.
+    #[error("TCP connect to {addr} failed: {source}")]
+    Connect {
+        /// The address that was attempted.
+        addr: std::net::SocketAddr,
+        /// The underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// TCP bind failed.
+    #[error("TCP bind to {addr} failed: {source}")]
+    Bind {
+        /// The address that was attempted.
+        addr: std::net::SocketAddr,
+        /// The underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// TCP accept failed.
+    #[error("TCP accept failed: {0}")]
+    Accept(#[source] std::io::Error),
+
+    /// A socket write failed.
+    #[error("socket write failed: {0}")]
+    Write(#[source] std::io::Error),
+
+    /// A socket read failed.
+    #[error("socket read failed: {0}")]
+    Read(#[source] std::io::Error),
+
+    /// The connection was closed during the handshake.
+    #[error("connection closed during handshake: {reason}")]
+    ClosedDuringHandshake {
+        /// The reason the connection closed.
+        reason: CloseReason,
+    },
+
+    /// Cookie digest mismatch; the peer used a different cookie.
+    #[error("authentication failed at {stage} stage (bad cookie)")]
+    AuthFailed {
+        /// Which handshake stage produced the failure.
+        stage: AuthStage,
+    },
+
+    /// The peer uses an older dist protocol version than v0.1 supports.
+    #[error("peer supports dist version {peer_supports:?}; v0.1 requires v6 (OTP 23+)")]
+    PeerVersionTooOld {
+        /// The version the peer reported, if it could be parsed.
+        peer_supports: Option<u16>,
+    },
+
+    /// The peer did not set one or more flags that v0.1 requires.
+    #[error("peer is missing required capability flags ({missing:?})")]
+    MissingMandatoryFlags {
+        /// The full set of absent mandatory bits.
+        missing: DFlags,
+    },
+
+    /// `Connection::send` failed to encode the outbound message.
+    #[error("message encode failed on send: {0}")]
+    EncodeOnSend(#[source] DistError),
+
+    /// `Connection::feed_bytes` returned a `BadFrame` event.
+    #[error("distribution frame decode error: {0}")]
+    DecodeAfterHandshake(#[source] DistError),
+
+    /// The internal write buffer exceeded `net_ticktime`-derived cap.
+    #[error("write buffer full: {pending_bytes} bytes pending (exceeds cap)")]
+    WriteBufferFull {
+        /// Current number of bytes queued in the write buffer.
+        pending_bytes: usize,
+    },
+
+    /// No inbound data was received within `net_ticktime`.
+    #[error("peer not responding: no inbound data within net_ticktime")]
+    PeerNotResponding,
+
+    /// An invalid configuration was supplied.
+    #[error("invalid configuration: {reason}")]
+    InvalidConfig {
+        /// Human-readable explanation.
+        reason: &'static str,
+    },
+
+    /// Attempted to use a `DistConnection` that has already been closed.
+    #[error("connection is already closed")]
+    Closed,
+
+    /// A health-check reply did not match the expected shape.
+    #[error("health check reply did not match expected shape")]
+    HealthCheckMismatch,
+
+    /// The accept predicate refused the incoming connection.
+    #[error("accept predicate refused connection from {peer} ({decision:?})")]
+    AcceptRefused {
+        /// The peer node name (best-effort parsed from the wire frame).
+        peer: NodeName,
+        /// The decision that caused the refusal.
+        decision: AcceptDecision,
+    },
+
+    /// The acceptor reported `nok`: rejected due to conflicting pending connection.
+    #[error("acceptor rejected connection with status 'nok'")]
+    PeerStatusNok,
+
+    /// The acceptor reported `not_allowed`.
+    #[error("acceptor rejected connection with status 'not_allowed'")]
+    PeerStatusNotAllowed,
+
+    /// A handshake frame declared a length exceeding the correctness bound.
+    #[error("handshake frame declared length {len} bytes; exceeds cap of {max} bytes")]
+    HandshakeFrameTooLarge {
+        /// The length declared in the frame's length prefix.
+        len: usize,
+        /// The maximum the state machine accepts.
+        max: usize,
+    },
+
+    /// The acceptor reported status `alive` and we declined the takeover.
+    #[error("acceptor reported existing connection alive; initiator declined takeover")]
+    ConnectionAliveDeclined,
+
+    /// The initiator replied `false` to the acceptor's `alive` status.
+    #[error("initiator replied 'false' to acceptor's 'alive' status (up_pending path aborted)")]
+    PeerAbortedAlive,
+
+    /// Unexpected reply to the `alive` status in the up_pending path.
+    #[error("unexpected reply to 'alive' status: expected 'true' or 'false', got {got:?}")]
+    BadAliveReply {
+        /// The raw bytes received.
+        got: Vec<u8>,
+    },
+}

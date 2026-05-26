@@ -1,0 +1,27 @@
+[package]
+name = "erly-erl-ast"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Erlang abstract format AST and parser for the erly toolbox."
+
+# Layer 2: format readers (see crates/xtask/src/main.rs::layer_map).
+# Same-layer DAG with `erly-etf` and `erly-beam-format` per ADR 0009;
+# this crate consumes `erly-etf` Term values produced from a `Dbgi`
+# chunk's abstract_code field. Sans-io per ADR 0002. Surface declared
+# in `docs/crates/erly-erl-ast.md`.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+# Arbitrary-precision integer arithmetic for folding compile-time
+# integer expressions in type positions (e.g. `0..(1 bsl 64)-1`).
+# See the workspace-dep rationale in the root Cargo.toml.
+num-bigint = { workspace = true }
+
+[dev-dependencies]
+erly-beam-format = { path = "../erly-beam-format" }
+proptest = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

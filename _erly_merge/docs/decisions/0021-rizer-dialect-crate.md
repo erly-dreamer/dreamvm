@@ -1,4 +1,4 @@
-# 0021: rizer-dialect -- consolidated language-dialect rendering
+# 0021: erly-dialect -- consolidated language-dialect rendering
 
 Status: Accepted
 Date: 2026-05-11
@@ -11,7 +11,7 @@ or `#PID<0.42.0>` (Elixir iex)? Should an Elixir module appear as
 `Elixir.Foo.Bar` (BEAM atom) or `Foo.Bar` (source alias)? Should
 atoms be bare (`ok`) or colon-prefixed (`:ok`)?
 
-`rizer-symbols` already handles **language classification**: `ModuleRef`
+`erly-symbols` already handles **language classification**: `ModuleRef`
 carries the on-disk fact that an atom is Erlang, Elixir, or Gleam,
 and `ModuleRef::from_atom` is the canonical classifier. What it does
 not carry -- and correctly should not -- is any opinion about
@@ -24,13 +24,13 @@ stay neutral.
 Without a consolidation home for rendering, every tool that wants a
 consistent output dialect reinvents a `Dialect` trait locally:
 
-- `rizer-crashdump-engine` (in the companion `rizer-tools` repo)
+- `erly-crashdump-engine` (in the companion `rizer-tools` repo)
   defines `trait Dialect` with `ErlangDialect` and `ElixirDialect`
   impls. `format_pid`, `format_port`, `format_atom`, `format_module`,
   `format_mfa`, plus internal helpers for map braces and term
   recursion.
-- `rizer-trace-blocking` (TRACE-SYM-080 in its brainstorming) needs the
-  same. `rizer-fprof`, `rizer-eprof`, `rizer-cprof` each face the
+- `erly-trace-blocking` (TRACE-SYM-080 in its brainstorming) needs the
+  same. `erly-fprof`, `erly-eprof`, `erly-cprof` each face the
   same need the moment they produce user-visible output.
 
 Each re-invention drifts slightly: different method names, different
@@ -41,15 +41,15 @@ toolbox grows.
 
 The precedent for this shape is ADR 0003 (salsa adapter crates):
 the foundation carries plain types; the opinion lives in a separate
-crate that the foundation does not depend on. `rizer-dialect` is the
-dialect equivalent of `rizer-symbols-salsa` -- it is the crate that
+crate that the foundation does not depend on. `erly-dialect` is the
+dialect equivalent of `erly-symbols-salsa` -- it is the crate that
 carries the rendering opinion so foundation types stay neutral.
 
 ## Decision
 
-A new crate, `rizer-dialect`, is created at **layer 3**. It depends
-on `rizer-symbols` (layer 1) and `rizer-etf` (layer 2). Foundation
-crates do not depend on `rizer-dialect`. The dependency is
+A new crate, `erly-dialect`, is created at **layer 3**. It depends
+on `erly-symbols` (layer 1) and `erly-etf` (layer 2). Foundation
+crates do not depend on `erly-dialect`. The dependency is
 one-directional and the layer rule enforces it.
 
 **`Dialect` is an enum**, not a trait.
@@ -102,24 +102,24 @@ or a `Vec` without re-calling the method.
 Storing the local node on `Dialect` would require a struct with a
 `kind: DialectKind` + `local_node: Option<NodeName>` and forfeit
 `Copy`. Per-call is consistent with the existing practice in
-`rizer-crashdump-engine` and is the right shape for tools that
+`erly-crashdump-engine` and is the right shape for tools that
 format identifiers from multiple nodes in the same output. A tool
 that always passes the same node can trivially wrap the call site.
 
 **Term depth cap is 10.**
 
-`rizer-etf::Term` is a recursive enum. A `dialect.term(&term)` call
+`erly-etf::Term` is a recursive enum. A `dialect.term(&term)` call
 recurses into `List`, `Tuple`, and `Map` children. An adversarially
 or accidentally deep term would cause unbounded stack growth without
 a cap. The cap is set at 10, matching the established value in
-`rizer-crashdump-engine::display::MAX_TERM_DEPTH`. At depth >= 10
+`erly-crashdump-engine::display::MAX_TERM_DEPTH`. At depth >= 10
 the formatter emits `...` for the truncated sub-term. The cap and
 the truncation token are documented constants in the crate's public
 API, not magic numbers.
 
 **`dialect.mfa(&Mfa)` is the symmetric case to `dialect.function`.**
 
-Once ADR 0019's `rizer-symbols::Mfa` type lands, `rizer-dialect`
+Once ADR 0019's `erly-symbols::Mfa` type lands, `erly-dialect`
 adds `dialect.mfa(&Mfa)` for dialect-aware rendering of the
 four-tuple `{module, function, args, arity}` shape. The method
 follows the same `impl Display + '_` pattern. This is noted here
@@ -144,25 +144,25 @@ have to handle.
 
 **Foundation `Display` impls are unchanged.**
 
-`Pid::fmt`, `Port::fmt`, `Ref::fmt` stay as they are (rizer-debug
+`Pid::fmt`, `Port::fmt`, `Ref::fmt` stay as they are (erly-debug
 format: `<node.id.serial>`, `#Port<node.id>`, `#Ref<node.ids...>`).
-`FunctionRef::fmt` stays as BEAM-canonical Erlang form. `rizer-dialect`
+`FunctionRef::fmt` stays as BEAM-canonical Erlang form. `erly-dialect`
 is opt-in; consumers that do not depend on it pay no cost.
 
 ## Consequences
 
-**New crate.** `rizer-dialect` lands at layer 3 in the xtask layer
-map. A scope doc at `docs/crates/rizer-dialect.md` is required before
+**New crate.** `erly-dialect` lands at layer 3 in the xtask layer
+map. A scope doc at `docs/crates/erly-dialect.md` is required before
 any dependents land, per ADR 0005.
 
-**rizer-tools migration.** `rizer-crashdump-engine::display::Dialect`
-is replaced by `rizer_dialect::Dialect`. The trait impl surface
+**rizer-tools migration.** `erly-crashdump-engine::display::Dialect`
+is replaced by `erly_dialect::Dialect`. The trait impl surface
 (`ErlangDialect`, `ElixirDialect`) is replaced by enum variant
 dispatch. Method names align with the new API. This is a mechanical
 migration; no behaviour changes for the Erlang and Elixir cases.
 
 **Downstream tools.** Any tool that wants dialect-aware output takes
-a `rizer_dialect::Dialect` from config and calls `dialect.pid(...)`,
+a `erly_dialect::Dialect` from config and calls `dialect.pid(...)`,
 `dialect.module(...)`, etc. The plumbing pattern is uniform across
 the toolbox: one dependency, one import, one method family.
 
@@ -173,7 +173,7 @@ known OTP shell output are acceptable; a `cargo xtask gen-dialect-oracle`
 subcommand following the ADR 0008 pattern is the target. The Gleam
 dialect ships hand-curated test cases only at v0.1 (Erlang-form
 fallbacks for primitives, dedicated tests for module / function
-rendering). Per ADR 0008 / 0010, `rizer-dialect` owns its oracle
+rendering). Per ADR 0008 / 0010, `erly-dialect` owns its oracle
 because dialect rendering has dialect-encoder-equivalent bias risk --
 tests against our own model cannot catch a systematically wrong
 rendering.
@@ -182,8 +182,8 @@ rendering.
 
 - Language-aware `Display` on foundation types directly. Foundation
   stays neutral per ADR 0003's precedent. A `Pid` is a `Pid`; its
-  `Display` is the rizer-debug format. A consumer wanting Elixir
-  rendering depends on `rizer-dialect`.
+  `Display` is the erly-debug format. A consumer wanting Elixir
+  rendering depends on `erly-dialect`.
 - A fourth dialect added without an ADR. The enum is closed. Adding
   a dialect is an enum variant, which means an ADR to justify it, an
   implementation with test coverage, and a scope-doc update. Dialects
@@ -230,7 +230,7 @@ ADR 0019's `Mfa` type lands. Implementors should stub it as
 is in the workspace.
 
 The `ElixirDialect::format_module` stripping logic (remove `Elixir.`
-prefix) is borrowed from `rizer-crashdump-engine`'s
+prefix) is borrowed from `erly-crashdump-engine`'s
 `ElixirDialect::format_module`. The bare-`Elixir` module atom (no
 dot suffix) displays as `Elixir` in the Elixir dialect, consistent
 with how Elixir source spells the module.

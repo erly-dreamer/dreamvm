@@ -1,4 +1,4 @@
-# Nextest configuration for rizer
+# Nextest configuration for erly
 # https://nexte.st/docs/configuration/reference/
 
 [profile.default]
@@ -28,9 +28,9 @@ fail-fast = false
 # ---------------------------------------------------------------------------
 # Real-fixture test group
 # ---------------------------------------------------------------------------
-# Tests that spin up BEAM nodes via rizer_otp_harness::OtpFixture cannot
+# Tests that spin up BEAM nodes via erly_otp_harness::OtpFixture cannot
 # run in parallel without hitting CPU-starvation flakes during BEAM startup.
-# Symptoms surfaced under intra-package parallel execution (rizer-cluster-fanout
+# Symptoms surfaced under intra-package parallel execution (erly-cluster-fanout
 # -- five 3-fixture tests racing) and workspace-parallel preflight runs. Capping
 # to a single concurrent real-fixture test trades a bit of wall time for a
 # reliable gate. Documented data points: cluster-fanout, dist-pool, trace-live,
@@ -45,7 +45,7 @@ test-group = "real_fixtures"
 # ---------------------------------------------------------------------------
 # Heavy real-fixture tests: claim all CPUs while running
 # ---------------------------------------------------------------------------
-# `rizer-cluster-fanout::realotp` spins up THREE `OtpFixture` BEAMs per test
+# `erly-cluster-fanout::realotp` spins up THREE `OtpFixture` BEAMs per test
 # (vs one for most realotp suites). Under workspace-parallel preflight load
 # (4800+ tests share the host), the three BEAMs are CPU-starved enough that
 # the per-RPC deadline trips even with the survey's in-process retry helper.
@@ -54,5 +54,5 @@ test-group = "real_fixtures"
 # during the survey. Costs ~30s of preflight wall time; trades it for a
 # reliable gate.
 [[profile.default.overrides]]
-filter = "package(rizer-cluster-fanout) and binary(realotp)"
+filter = "package(erly-cluster-fanout) and binary(realotp)"
 threads-required = "num-cpus"

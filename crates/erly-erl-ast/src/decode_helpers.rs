@@ -1,0 +1,494 @@
+//! `pub(crate)` helper utilities shared across every form / expression
+//! parser.  Nothing in here is part of the public surface.
+
+use erly_etf::Term;
+use erly_symbols::Atom;
+
+use crate::anno::{Anno, AnnoError, EndLocation};
+use crate::error::{ParseError, TermDescription};
+
+// ---------------------------------------------------------------------------
+// Term shape summary
+// ---------------------------------------------------------------------------
+
+/// Return a compact description of a term's top-level shape.  Used in
+/// error messages so we don't embed the full term.
+pub(crate) fn describe(term: &Term) -> TermDescription {
+    match term {
+        Term::Atom(a) => TermDescription::Atom(a.as_str().to_owned()),
+        Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_) => TermDescription::Integer,
+        Term::Float(_) => TermDescription::Float,
+        Term::Tuple(elems) => TermDescription::Tuple { arity: elems.len() },
+        Term::List { elements, .. } => TermDescription::List {
+            length: elements.len(),
+        },
+        Term::Nil => TermDescription::Nil,
+        Term::Map(pairs) => TermDescription::Map {
+            entries: pairs.len(),
+        },
+        Term::Binary(b) => TermDescription::Binary { bytes: b.len() },
+        Term::BitBinary(bb) => TermDescription::BitBinary {
+            bytes: bb.bytes().len(),
+            bits_in_last_byte: bb.bits_in_last_byte(),
+        },
+        Term::Pid(_) => TermDescription::Pid,
+        Term::Port(_) => TermDescription::Port,
+        Term::Reference(_) => TermDescription::Reference,
+        Term::Export(_) => TermDescription::Export,
+        Term::NewFun(_) => TermDescription::NewFun,
+        // Distribution-layer artifact: erly_etf::decode rejects tag 82 with
+        // UnknownTag, so this variant cannot appear in AST decode inputs.
+        Term::AtomCacheRef(_) => {
+            unreachable!("Term::AtomCacheRef in Erlang abstract-format ETF")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar extractors
+// ---------------------------------------------------------------------------
+
+/// Consume a term and return the atom, or `ParseError::ExpectedAtom`.
+pub(crate) fn expect_atom(term: Term) -> Result<Atom, ParseError> {
+    match term {
+        Term::Atom(a) => Ok(a),
+        other => Err(ParseError::ExpectedAtom {
+            got: describe(&other),
+        }),
+    }
+}
+
+/// Consume a term and return its integer value as `i64`, or
+/// `ParseError::ExpectedInteger`. `BigInt` values that exceed `i64`
+/// surface as `ParseError::BadIntegerWidth` rather than
+/// `ExpectedInteger` -- a big integer is still an integer; the
+/// caller asked for a narrower width than it carries.
+pub(crate) fn expect_integer_i64(term: Term, context: &'static str) -> Result<i64, ParseError> {
+    match term {
+        Term::SmallInteger(n) => Ok(i64::from(n)),
+        Term::Integer(n) => Ok(i64::from(n)),
+        Term::BigInt(big) => {
+            // Reconstruct the magnitude from little-endian base-256 digits
+            // and check it fits.
+            let mut acc: i128 = 0;
+            for (i, digit) in big.digits.iter().enumerate() {
+                let shifted = (i128::from(*digit))
+                    .checked_shl((i * 8) as u32)
+                    .ok_or_else(|| make_bad_width(context))?;
+                acc = acc
+                    .checked_add(shifted)
+                    .ok_or_else(|| make_bad_width(context))?;
+            }
+            if matches!(big.sign, erly_etf::Sign::Negative) {
+                acc = -acc;
+            }
+            i64::try_from(acc).map_err(|_| make_bad_width(context))
+        }
+        other => Err(ParseError::ExpectedInteger {
+            got: describe(&other),
+        }),
+    }
+}
+
+/// Construct a `BadIntegerWidth` for a position that overflowed during
+/// magnitude reconstruction.
+fn make_bad_width(context: &'static str) -> ParseError {
+    ParseError::BadIntegerWidth { context }
+}
+
+/// Consume a term and return its value as `u32` (for arity, line, etc.).
+/// Returns `ParseError::BadIntegerWidth` on overflow.
+pub(crate) fn expect_u32_arity(term: Term, context: &'static str) -> Result<u32, ParseError> {
+    let n = expect_integer_i64(term, context)?;
+    u32::try_from(n).map_err(|_| ParseError::BadIntegerWidth { context })
+}
+
+/// Consume an untagged tuple of a known arity, returning its elements.
+///
+/// Distinguishes "not a tuple" (`ExpectedTuple`) from "tuple of the
+/// wrong size" (`WrongArity { form, .. }`) -- both have happened in
+/// review and conflating them gives confusing error messages.
+pub(crate) fn expect_tuple_arity(
+    term: Term,
+    expected_arity: usize,
+    form: &'static str,
+) -> Result<Vec<Term>, ParseError> {
+    match term {
+        Term::Tuple(elems) => {
+            if elems.len() != expected_arity {
+                Err(ParseError::WrongArity {
+                    expected: expected_arity,
+                    got: elems.len(),
+                    form,
+                })
+            } else {
+                Ok(elems)
+            }
+        }
+        other => Err(ParseError::ExpectedTuple {
+            got: describe(&other),
+        }),
+    }
+}
+
+/// Consume a term and produce a UTF-8 `String`.
+///
+/// Accepted shapes:
+/// - `Term::Binary` -- decoded as UTF-8 bytes.
+/// - `Term::List` (proper) of `SmallInteger` / `Integer(>=0)` codepoints.
+/// - `Term::Nil` -- empty string.
+///
+/// Returns `ParseError::ExpectedString` on any shape or encoding mismatch.
+pub(crate) fn expect_string(term: Term) -> Result<String, ParseError> {
+    match term {
+        Term::Binary(bytes) => String::from_utf8(bytes).map_err(|e| {
+            let len = e.as_bytes().len();
+            ParseError::ExpectedString {
+                got: TermDescription::Binary { bytes: len },
+            }
+        }),
+        Term::List { elements, tail } => {
+            if !matches!(*tail, Term::Nil) {
+                return Err(ParseError::ExpectedString {
+                    got: TermDescription::List {
+                        length: elements.len(),
+                    },
+                });
+            }
+            let mut result = String::with_capacity(elements.len());
+            for elem in elements {
+                let raw: u32 = match elem {
+                    Term::SmallInteger(n) => {
+                        u32::try_from(n as i64).map_err(|_| ParseError::CodepointOutOfRange)?
+                    }
+                    Term::Integer(n) if n >= 0 => {
+                        u32::try_from(n).map_err(|_| ParseError::CodepointOutOfRange)?
+                    }
+                    other => {
+                        return Err(ParseError::ExpectedString {
+                            got: describe(&other),
+                        });
+                    }
+                };
+                let c = char::from_u32(raw).ok_or(ParseError::InvalidCodepoint { value: raw })?;
+                result.push(c);
+            }
+            Ok(result)
+        }
+        Term::Nil => Ok(String::new()),
+        other => Err(ParseError::ExpectedString {
+            got: describe(&other),
+        }),
+    }
+}
+
+/// Consume a `Term::List` (proper) or `Term::Nil` and return the
+/// elements as a `Vec<Term>`.  Rejects improper lists with
+/// `ParseError::ExpectedList`.
+pub(crate) fn expect_list_proper(term: Term) -> Result<Vec<Term>, ParseError> {
+    match term {
+        Term::Nil => Ok(Vec::new()),
+        Term::List { elements, tail } => {
+            if !matches!(*tail, Term::Nil) {
+                return Err(ParseError::ExpectedList {
+                    got: TermDescription::List {
+                        length: elements.len(),
+                    },
+                });
+            }
+            Ok(elements)
+        }
+        other => Err(ParseError::ExpectedList {
+            got: describe(&other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Atom-name wrapper
+// ---------------------------------------------------------------------------
+
+/// Extract the atom name from a `{atom, ANNO, Name}` term.
+///
+/// Used wherever the absform wraps a bare name in an `atom` expression
+/// node rather than using an untagged atom: record field names in
+/// `record_field` init / access forms, record names in `record_index`,
+/// and similar positions.
+pub(crate) fn parse_atom_name_term(term: Term) -> Result<Atom, ParseError> {
+    let mut elems = expect_tuple_arity(term, 3, "atom")?;
+    let tag = expect_atom(elems.remove(0))?;
+    if tag.as_str() != "atom" {
+        return Err(ParseError::UnknownFormTag { tag });
+    }
+    elems.remove(0); // discard ANNO
+    expect_atom(elems.remove(0))
+}
+
+// ---------------------------------------------------------------------------
+// Tuple helpers
+// ---------------------------------------------------------------------------
+
+/// Return a reference to the first element of a tuple as an `Atom`, if and
+/// only if the term is a non-empty tuple whose head is an atom.
+pub(crate) fn tuple_tag(term: &Term) -> Option<&Atom> {
+    if let Term::Tuple(elems) = term
+        && let Some(Term::Atom(a)) = elems.first()
+    {
+        return Some(a);
+    }
+    None
+}
+
+/// Consume a tuple, verify its first element is an atom matching
+/// `expected_tag`, verify total element count equals `expected_arity`, and
+/// return the remaining elements (tag stripped).
+///
+/// Error map:
+/// - Not a tuple                     -> `ParseError::ExpectedTuple`
+/// - Tag atom doesn't match          -> `ParseError::UnknownFormTag`
+/// - Wrong element count             -> `ParseError::WrongArity`
+pub(crate) fn expect_tagged_tuple(
+    term: Term,
+    expected_tag: &'static str,
+    expected_arity: usize,
+) -> Result<Vec<Term>, ParseError> {
+    match term {
+        Term::Tuple(mut elems) => {
+            match elems.first() {
+                Some(Term::Atom(a)) if a.as_str() == expected_tag => {}
+                Some(Term::Atom(a)) => {
+                    let tag = a.clone();
+                    return Err(ParseError::UnknownFormTag { tag });
+                }
+                Some(other) => {
+                    return Err(ParseError::ExpectedAtom {
+                        got: describe(other),
+                    });
+                }
+                None => {
+                    return Err(ParseError::ExpectedTuple {
+                        got: TermDescription::Tuple { arity: 0 },
+                    });
+                }
+            }
+            if elems.len() != expected_arity {
+                return Err(ParseError::WrongArity {
+                    expected: expected_arity,
+                    got: elems.len(),
+                    form: expected_tag,
+                });
+            }
+            elems.remove(0);
+            Ok(elems)
+        }
+        other => Err(ParseError::ExpectedTuple {
+            got: describe(&other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ANNO decoder
+// ---------------------------------------------------------------------------
+
+/// Decode an absform ANNO term into an [`Anno`].
+///
+/// Handles the three shapes `erl_anno:from_term/1` emits:
+/// - A bare integer (line number).
+/// - A `{Line, Column}` 2-tuple.
+/// - A property list of `{atom_key, value}` 2-tuples.
+pub(crate) fn decode_anno(term: Term) -> Result<Anno, ParseError> {
+    match term {
+        Term::SmallInteger(n) => decode_anno_line(n as i64).map(Anno::new),
+        Term::Integer(n) => decode_anno_line(n as i64).map(Anno::new),
+        Term::Tuple(elems) if elems.len() == 2 => {
+            let mut it = elems.into_iter();
+            let line = decode_anno_line_term(it.next().unwrap())?;
+            let col = decode_anno_column_term(it.next().unwrap())?;
+            Ok(Anno::new(line).with_column(col))
+        }
+        Term::List { .. } | Term::Nil => {
+            let pairs = expect_list_proper(term)?;
+            decode_anno_proplist(pairs)
+        }
+        _ => Err(ParseError::BadAnnotation {
+            source: AnnoError::UnrecognisedShape,
+        }),
+    }
+}
+
+/// Validate a line number value: must be non-negative and fit in `u32`.
+fn decode_anno_line(value: i64) -> Result<u32, ParseError> {
+    if value < 0 {
+        return Err(ParseError::BadAnnotation {
+            source: AnnoError::NegativeLine { value },
+        });
+    }
+    u32::try_from(value).map_err(|_| ParseError::BadAnnotation {
+        source: AnnoError::LineOutOfRange { value },
+    })
+}
+
+/// Extract a line number from an integer-shaped term.
+fn decode_anno_line_term(term: Term) -> Result<u32, ParseError> {
+    match term {
+        Term::SmallInteger(n) => decode_anno_line(n as i64),
+        Term::Integer(n) => decode_anno_line(n as i64),
+        _ => Err(ParseError::BadAnnotation {
+            source: AnnoError::BadProperty { key: "line" },
+        }),
+    }
+}
+
+/// Extract a column number from a term; column must be a positive integer.
+fn decode_anno_column_term(term: Term) -> Result<u32, ParseError> {
+    match term {
+        Term::SmallInteger(0) => Err(ParseError::BadAnnotation {
+            source: AnnoError::BadColumn { value: 0 },
+        }),
+        Term::SmallInteger(n) => Ok(n as u32),
+        Term::Integer(n) if n <= 0 => Err(ParseError::BadAnnotation {
+            source: AnnoError::BadColumn { value: n as i64 },
+        }),
+        Term::Integer(n) => Ok(n as u32),
+        _ => Err(ParseError::BadAnnotation {
+            source: AnnoError::BadProperty { key: "column" },
+        }),
+    }
+}
+
+/// Decode a property-list ANNO.
+fn decode_anno_proplist(pairs: Vec<Term>) -> Result<Anno, ParseError> {
+    let mut line: u32 = 0;
+    let mut column: Option<u32> = None;
+    let mut end_location: Option<EndLocation> = None;
+    let mut file: Option<String> = None;
+    let mut generated = false;
+    let mut record = false;
+    let mut text: Option<String> = None;
+
+    for pair in pairs {
+        let (key, val) = extract_proplist_pair(pair)?;
+        match key.as_str() {
+            "location" => match val {
+                Term::SmallInteger(n) => {
+                    line = decode_anno_line(n as i64)?;
+                }
+                Term::Integer(n) => {
+                    line = decode_anno_line(n as i64)?;
+                }
+                Term::Tuple(lc) if lc.len() == 2 => {
+                    let mut it = lc.into_iter();
+                    line = decode_anno_line_term(it.next().unwrap())?;
+                    column = Some(decode_anno_column_term(it.next().unwrap())?);
+                }
+                _ => {
+                    return Err(ParseError::BadAnnotation {
+                        source: AnnoError::BadProperty { key: "location" },
+                    });
+                }
+            },
+            "column" => {
+                column = Some(decode_anno_column_term(val)?);
+            }
+            "file" => {
+                file = Some(expect_string(val).map_err(|_| ParseError::BadAnnotation {
+                    source: AnnoError::BadProperty { key: "file" },
+                })?);
+            }
+            "generated" => {
+                generated = decode_bool_atom(val, "generated")?;
+            }
+            "record" => {
+                record = decode_bool_atom(val, "record")?;
+            }
+            "text" => {
+                text = Some(expect_string(val).map_err(|_| ParseError::BadAnnotation {
+                    source: AnnoError::BadProperty { key: "text" },
+                })?);
+            }
+            "end_location" => {
+                end_location = Some(decode_end_location(val)?);
+            }
+            // Unknown keys are silently ignored per erl_anno semantics.
+            _ => {}
+        }
+    }
+
+    let mut anno = Anno::new(line);
+    if let Some(col) = column {
+        anno = anno.with_column(col);
+    }
+    if let Some(el) = end_location {
+        anno = anno.with_end_location(el);
+    }
+    if let Some(f) = file {
+        anno = anno.with_file(f);
+    }
+    if generated {
+        anno = anno.with_generated(true);
+    }
+    if record {
+        anno = anno.with_record(true);
+    }
+    if let Some(t) = text {
+        anno = anno.with_text(t);
+    }
+    Ok(anno)
+}
+
+/// Pull a `{Atom, Value}` pair out of a property-list element.
+fn extract_proplist_pair(pair: Term) -> Result<(Atom, Term), ParseError> {
+    match pair {
+        Term::Tuple(mut elems) if elems.len() == 2 => {
+            let val = elems.remove(1);
+            let key_term = elems.remove(0);
+            let key = expect_atom(key_term).map_err(|_| ParseError::BadAnnotation {
+                source: AnnoError::UnrecognisedShape,
+            })?;
+            Ok((key, val))
+        }
+        _ => Err(ParseError::BadAnnotation {
+            source: AnnoError::UnrecognisedShape,
+        }),
+    }
+}
+
+/// Decode a boolean atom (`true` | `false`).
+fn decode_bool_atom(term: Term, key: &'static str) -> Result<bool, ParseError> {
+    match term {
+        Term::Atom(a) if a.as_str() == "true" => Ok(true),
+        Term::Atom(a) if a.as_str() == "false" => Ok(false),
+        _ => Err(ParseError::BadAnnotation {
+            source: AnnoError::BadProperty { key },
+        }),
+    }
+}
+
+/// Decode an `end_location` value: bare line or `{line, column}`.
+fn decode_end_location(term: Term) -> Result<EndLocation, ParseError> {
+    match term {
+        Term::SmallInteger(n) => {
+            let line = decode_anno_line(n as i64)?;
+            Ok(EndLocation { line, column: None })
+        }
+        Term::Integer(n) => {
+            let line = decode_anno_line(n as i64)?;
+            Ok(EndLocation { line, column: None })
+        }
+        Term::Tuple(lc) if lc.len() == 2 => {
+            let mut it = lc.into_iter();
+            let l = decode_anno_line_term(it.next().unwrap())?;
+            let c = decode_anno_column_term(it.next().unwrap())?;
+            Ok(EndLocation {
+                line: l,
+                column: Some(c),
+            })
+        }
+        _ => Err(ParseError::BadAnnotation {
+            source: AnnoError::BadProperty {
+                key: "end_location",
+            },
+        }),
+    }
+}

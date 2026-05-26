@@ -1,0 +1,22 @@
+[package]
+name = "erly-app-runtime"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Sans-io codec over the application BIF family (which_applications, get_all_env, get_all_key, get_application, get_key). Pairs with erly-app-runtime-blocking per ADR 0017."
+
+# Layer 4 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
+# erly-rpc per ADR 0009. Sans-io per ADR 0002 (this crate is
+# foundation-tier for the application-BIF codec).
+# See docs/crates/erly-app-runtime.md for scope, behavioural guarantees,
+# and open questions.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+erly-rpc = { path = "../erly-rpc" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }

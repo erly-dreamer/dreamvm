@@ -1,9 +1,9 @@
 # 07: Concurrency Patterns
 
 This document enumerates the concurrency and async patterns
-consumers of rizer might use, what crates each composes, and a
+consumers of erly might use, what crates each composes, and a
 sketch of what the consumer code looks like. It is meant to be
-consumer-facing: a developer landing on rizer's docs should be
+consumer-facing: a developer landing on erly's docs should be
 able to find their use case here and trace it to a stack of
 crates.
 
@@ -17,17 +17,17 @@ public-facing pattern map.
 question, print the answer, exit. Latency is not critical.
 
 **Stack**:
-- `rizer-erldist-blocking` (adapter)
-- `rizer-rpc-blocking` (driver)
-- `rizer-<capability>-blocking` (typed client; e.g.
-  `rizer-cluster-blocking`)
+- `erly-erldist-blocking` (adapter)
+- `erly-rpc-blocking` (driver)
+- `erly-<capability>-blocking` (typed client; e.g.
+  `erly-cluster-blocking`)
 
 **Concurrency**: none. One thread, blocking calls.
 
 **Sketch**:
 
 ```rust
-use rizer_cluster_blocking::ClusterClient;
+use erly_cluster_blocking::ClusterClient;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = ClusterClient::connect(&local, &peer, cookie, &opts)?;
@@ -49,11 +49,11 @@ collect results, print summary. Concurrency matters for latency
 but the consumer prefers a synchronous programming model.
 
 **Stack**:
-- `rizer-erldist-blocking`
-- `rizer-rpc-blocking`
-- `rizer-dist-pool-blocking` (thread-per-peer with adapter
+- `erly-erldist-blocking`
+- `erly-rpc-blocking`
+- `erly-dist-pool-blocking` (thread-per-peer with adapter
   waker)
-- `rizer-<capability>-blocking` clients
+- `erly-<capability>-blocking` clients
 - Optional: `rayon` for CPU-bound result processing
 
 **Concurrency**: pool's per-peer worker threads run polls in
@@ -62,8 +62,8 @@ parallel. Main thread blocks on results.
 **Sketch**:
 
 ```rust
-use rizer_dist_pool_blocking::{Pool, PoolConfig};
-use rizer_cluster_blocking::ClusterClient;
+use erly_dist_pool_blocking::{Pool, PoolConfig};
+use erly_cluster_blocking::ClusterClient;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pool = Pool::with_connector(config, |peer| connect_to(peer))?;
@@ -96,10 +96,10 @@ concurrent application-side connections; per-RPC latency
 matters; idle is cheap.
 
 **Stack**:
-- `rizer-erldist-tokio` (adapter)
-- `rizer-rpc-tokio` (driver)
-- `rizer-dist-pool-tokio` (task-per-peer)
-- `rizer-<capability>-tokio` clients
+- `erly-erldist-tokio` (adapter)
+- `erly-rpc-tokio` (driver)
+- `erly-dist-pool-tokio` (task-per-peer)
+- `erly-<capability>-tokio` clients
 - `tokio` + `tokio-rustls` + `bytes` + `futures-util`
 
 **Concurrency**: tokio M:N scheduler. Tasks per peer, tasks per
@@ -110,8 +110,8 @@ incoming client, work-stealing pool.
 nightly-only):
 
 ```rust
-use rizer_dist_pool_tokio::{Pool, PoolConfig};
-use rizer_cluster_tokio::ClusterClient;
+use erly_dist_pool_tokio::{Pool, PoolConfig};
+use erly_cluster_tokio::ClusterClient;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -149,23 +149,23 @@ several capabilities looks like this):
 
 ```rust
 // Codec types (decoded reply shapes, encoders if needed):
-use rizer_supervisor::{ChildInfo, ChildCounts};
-use rizer_pg::Group;
-use rizer_cluster::ClusterState;
+use erly_supervisor::{ChildInfo, ChildCounts};
+use erly_pg::Group;
+use erly_cluster::ClusterState;
 
 // Runtime-specific clients (one per capability used):
-use rizer_supervisor_tokio::SupervisorClient;
-use rizer_pg_tokio::PgClient;
-use rizer_cluster_tokio::ClusterClient;
+use erly_supervisor_tokio::SupervisorClient;
+use erly_pg_tokio::PgClient;
+use erly_cluster_tokio::ClusterClient;
 
 // Pool:
-use rizer_dist_pool_tokio::{Pool, PoolConfig};
+use erly_dist_pool_tokio::{Pool, PoolConfig};
 ```
 
 The split-crate layout doubles the import-block size compared
 to a single-crate-per-capability layout, but each line is
 explicit about what it pulls in. Most projects also `use
-rizer_etf::Term` and `rizer_symbols::{Atom, Pid, NodeName, Ref}`
+erly_etf::Term` and `erly_symbols::{Atom, Pid, NodeName, Ref}`
 once in their prelude.
 
 **Why this stack**: tokio's M:N scheduler handles thousands of
@@ -179,12 +179,12 @@ consumer's own async code.
 a custom executor. They want async but not tokio.
 
 **Stack**:
-- `rizer-erldist` (sans-io codec)
-- `rizer-rpc` (sans-io state machine)
-- `rizer-symbols`
+- `erly-erldist` (sans-io codec)
+- `erly-rpc` (sans-io state machine)
+- `erly-symbols`
 - Consumer-written `impl AsyncAdapter` (or `LocalAsyncAdapter`)
 - Consumer-written driver using their runtime's primitives
-- `rizer-<capability>` codecs (sans-io)
+- `erly-<capability>` codecs (sans-io)
 
 **Concurrency**: the consumer's runtime model.
 
@@ -200,14 +200,14 @@ struct SmolAdapter {
 impl AsyncAdapter for SmolAdapter {
     type Error = SmolAdapterError;
     async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
-        // encode via rizer-erldist codec, write to smol stream
+        // encode via erly-erldist codec, write to smol stream
     }
     async fn poll(&mut self) -> Result<DistEvent, Self::Error> {
-        // read from smol stream, decode via rizer-erldist codec
+        // read from smol stream, decode via erly-erldist codec
     }
 }
 
-// Consumer wires their own driver against rizer-rpc:
+// Consumer wires their own driver against erly-rpc:
 async fn drive_rpc<A: AsyncAdapter>(adapter: &mut A, rpc: &mut Rpc) {
     loop {
         let ev = adapter.poll().await?;
@@ -223,7 +223,7 @@ async fn drive_rpc<A: AsyncAdapter>(adapter: &mut A, rpc: &mut Rpc) {
 
 **Why this stack**: the sans-io discipline at the codec and
 state-machine tiers is precisely what enables this case. The
-consumer brings their runtime; rizer brings the protocol logic.
+consumer brings their runtime; erly brings the protocol logic.
 
 ## Pattern E -- Hybrid sync/async
 
@@ -233,13 +233,13 @@ model (parsing a large crash dump, running a numeric
 computation).
 
 **Stack**: pattern C plus `tokio::task::spawn_blocking`. No new
-rizer crates.
+erly crates.
 
 **Sketch**:
 
 ```rust
 let crash_summary = tokio::task::spawn_blocking(move || {
-    rizer_crashdump::parse(&dump_bytes)
+    erly_crashdump::parse(&dump_bytes)
 }).await??;
 
 let cluster_info = pool.with_peer(&node, |adapter, rpc| async move {
@@ -260,10 +260,10 @@ speak Erlang distribution but do not want to inherit any
 runtime decisions.
 
 **Stack**:
-- `rizer-erldist` (sans-io codec + state machine)
-- `rizer-rpc` (sans-io state machine)
-- `rizer-symbols`
-- `rizer-<capability>` codecs (sans-io, optional, as needed)
+- `erly-erldist` (sans-io codec + state machine)
+- `erly-rpc` (sans-io state machine)
+- `erly-symbols`
+- `erly-<capability>` codecs (sans-io, optional, as needed)
 - Consumer-implemented IO loop driving the codecs
 
 **Concurrency**: consumer's model entirely.
@@ -291,7 +291,7 @@ loop {
 
 **Why this stack**: the consumer has the absolute most freedom.
 Every runtime / topology / lifecycle decision belongs to them.
-rizer provides the protocol semantics; nothing else.
+erly provides the protocol semantics; nothing else.
 
 ## Pattern G -- Single-threaded async (`LocalSet` / per-core)
 
@@ -328,8 +328,8 @@ synchronisation overhead. The `LocalAsyncAdapter` shape allows
 adapters that hold `!Send` state (e.g., thread-local interner
 references, per-core buffer pools).
 
-**Status**: `rizer-dist-pool-tokio-local` ships alongside
-`rizer-dist-pool-tokio` in Wave 3 of the buildout. It is the
+**Status**: `erly-dist-pool-tokio-local` ships alongside
+`erly-dist-pool-tokio` in Wave 3 of the buildout. It is the
 same per-peer-task design with `Rc<RefCell<>>` + `LocalAsyncAdapter`
 substituted for `Arc<Mutex<>>` + `AsyncAdapter`. ~200 lines of
 internal differences; same public API surface as the multi-
@@ -348,17 +348,17 @@ inherits): the tokio column is shown below; the blocking
 column is the same crates with `-blocking` suffix instead of
 `-tokio`.
 
-- `rizer-node-tokio` (async runtime) -- the substrate
-- `rizer-supervisor-host-tokio` for local supervision
-- `rizer-pg-host-tokio` and/or `rizer-global-host-tokio` for
+- `erly-node-tokio` (async runtime) -- the substrate
+- `erly-supervisor-host-tokio` for local supervision
+- `erly-pg-host-tokio` and/or `erly-global-host-tokio` for
   cluster registries
-- `rizer-genserver-tokio` for callback-style local processes
-- `rizer-erpc-host-tokio` to handle incoming erpc spawn requests
-- `rizer-io-host-tokio` to handle peer-side io_protocol traffic
-- `rizer-code-host-tokio` to respond to peer code queries
+- `erly-genserver-tokio` for callback-style local processes
+- `erly-erpc-host-tokio` to handle incoming erpc spawn requests
+- `erly-io-host-tokio` to handle peer-side io_protocol traffic
+- `erly-code-host-tokio` to respond to peer code queries
 
-**Concurrency**: tokio (if `rizer-node-tokio`) or single-threaded
-drive loop with worker thread pool (`rizer-node-blocking`).
+**Concurrency**: tokio (if `erly-node-tokio`) or single-threaded
+drive loop with worker thread pool (`erly-node-blocking`).
 
 **Sketch**: see `docs/design/08-cluster-member-walkthrough.md`
 for the end-to-end worked example (feature-flag service).
@@ -366,9 +366,9 @@ for the end-to-end worked example (feature-flag service).
 Quick shape:
 
 ```rust
-use rizer_node_tokio::{Node, NodeConfig};
-use rizer_genserver_tokio::{GenServer, CallReply, spawn_genserver};
-use rizer_supervisor_host_tokio::{SupervisorHost, RestartStrategy, ChildSpec};
+use erly_node_tokio::{Node, NodeConfig};
+use erly_genserver_tokio::{GenServer, CallReply, spawn_genserver};
+use erly_supervisor_host_tokio::{SupervisorHost, RestartStrategy, ChildSpec};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -435,7 +435,7 @@ choice. A 3-peer CLI tool doesn't need async OR a pool. A
 - **`async-std`-first first-class support**: ecosystem
   momentum has consolidated around tokio. A consumer using
   `async-std` can use pattern D (sans-io codec + their own
-  adapter). We do not maintain `rizer-erldist-async-std`.
+  adapter). We do not maintain `erly-erldist-async-std`.
 
 - **Embedded / `no_std`**: not on the roadmap. The codec might
   be made `no_std`-compatible in the future, but BEAM

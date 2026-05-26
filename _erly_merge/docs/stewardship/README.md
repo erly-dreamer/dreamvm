@@ -1,6 +1,6 @@
 # Stewardship
 
-Working notes on rizer's direction, trust model, goals, and
+Working notes on erly's direction, trust model, goals, and
 deliberate non-goals. The intent is to make the project's
 posture explicit so that any proposed work -- a feature, a
 refactor, a library upgrade, an API change, a breaking-change
@@ -20,14 +20,14 @@ below are the authority on each axis when an axis is in play.
 
 ## Layout
 
-- `posture.md` -- what rizer is, who it is for (tool builders
+- `posture.md` -- what erly is, who it is for (tool builders
   and long-running Rust-side cluster-peer services), the
   Erlang / Elixir / Gleam asymmetry, the project's stage, and
   the recurring disciplines that hold it together.
 - `goals-and-non-goals.md` -- testable shipping criteria the
   project optimizes for, and the explicit non-objectives it
   declines work against.
-- `scope-and-completeness.md` -- the rizer-specific axis that
+- `scope-and-completeness.md` -- the erly-specific axis that
   resolves the tension between "no speculative work" and
   "toolbox-grade completeness." Distinguishes out-of-domain
   scope cuts (permanent, principled) from deferred entries
@@ -37,14 +37,14 @@ below are the authority on each axis when an axis is in play.
 - `trust-model.md` -- per-tier trust posture: format crates,
   protocol crates, adapter crates, analysis crates, application
   crates. What we protect, what we do not.
-- `resilience.md` -- how rizer's crates behave when things go
+- `resilience.md` -- how erly's crates behave when things go
   wrong (errors as values, state machines staying in defined
   states, hard caps as correctness bounds), and where fail-fast
   is the right answer instead of graceful degradation.
 - `performance-bar.md` -- per-crate budget shape, the
   not-doing-unnecessary-work principle, the readability bound,
   the hot-path versus cold-path split.
-- `simplicity.md` -- the clarity bar code in rizer has to clear,
+- `simplicity.md` -- the clarity bar code in erly has to clear,
   when an abstraction earns its place, the layer-cuts-are-
   load-bearing rule, and the codebase's functional flavor.
 - `test-discipline.md` -- the real-fixture spine, differential
@@ -58,7 +58,7 @@ below are the authority on each axis when an axis is in play.
   the `--otp <vsn>` xtask interface and `mise exec` plumbing,
   the CI lane shape.
 - `peer-otp-range.md` -- the supported peer-OTP range a
-  consumer can target with a rizer-built tool, distinct from
+  consumer can target with a erly-built tool, distinct from
   the canonical reference pinned in `mise.toml`. Per-crate-tier
   policy, lower-bound default (most recent maintained LTS),
   and the `Peer-OTP:` scope-doc declaration.

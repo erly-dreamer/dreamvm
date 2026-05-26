@@ -57,7 +57,7 @@ source = "'\\101'"
 # Reserved keywords: must be parsed as atoms when single-quoted, and
 # must round-trip through our printer back into the quoted form.
 # Locks the bug-fix from the atom-quoting consolidation (commit 43d653c)
-# at the differential-against-OTP level. Pre-consolidation rizer-erl-term
+# at the differential-against-OTP level. Pre-consolidation erly-erl-term
 # would have emitted these bare and produced un-reparseable output.
 
 [[input]]

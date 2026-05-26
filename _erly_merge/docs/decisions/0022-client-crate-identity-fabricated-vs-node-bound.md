@@ -6,7 +6,7 @@ Date: 2026-05-16
 ## Context
 
 Client-style crates that initiate dist traffic on behalf of a
-Rust caller -- `rizer-rpc` today; future phase-9.5 wrappers
+Rust caller -- `erly-rpc` today; future phase-9.5 wrappers
 that own their own initiator-side state machines -- need a
 "caller identity" to stamp on outbound messages: a `Pid` for
 the `from` slot of `RegSend` / `Send`, a `LocalCaller { node,
@@ -23,7 +23,7 @@ There are two consumer profiles:
   opens a dist connection, fires RPC calls, reads typed
   replies, never accepts inbound dist connections. It has no
   real local process to be the "caller" -- it is the caller.
-  Today this is the only shape rizer-rpc supports. `Rpc::new`
+  Today this is the only shape erly-rpc supports. `Rpc::new`
   fabricates a `self_pid` once at construction time. The pid
   never receives mail; rex's reply path is send-not-monitor, so
   the lie is safe (`docs/by-design.md` covers the related
@@ -34,7 +34,7 @@ There are two consumer profiles:
   BEAM participant -- it has run `Node::start`, owns a
   `ProcessRegistry`, hosts real local pids with real
   `Mailbox`es, accepts inbound dist connections. The
-  `rizer-node-blocking` scope doc already covers this design end-to-end.
+  `erly-node-blocking` scope doc already covers this design end-to-end.
   When a Node is running, the fabricated-identity path becomes
   wasteful and dishonest:
 
@@ -59,7 +59,7 @@ There are two consumer profiles:
 The two profiles are not "feature flag vs not" -- they are
 distinct runtime shapes. Mode-A consumers do not pay for
 ProcessRegistry; Mode-B/C consumers should not have to wrap
-rizer-rpc in glue every time they want their RPC traffic to
+erly-rpc in glue every time they want their RPC traffic to
 look honest from the peer's POV.
 
 ## Decision
@@ -72,13 +72,13 @@ exposes **two constructors**:
    synthesises a pid against it and uses that pid for all
    outbound traffic.
 
-   For `rizer-rpc` this is `Rpc::new(local: LocalCaller,
+   For `erly-rpc` this is `Rpc::new(local: LocalCaller,
    spawn_negotiated: bool) -> Rpc` (infallible; non-zero
    creation is enforced by `LocalCaller::creation: NonZeroU32`).
 
    This constructor stays the simplest path; it is the right
    shape for Mode-A initiator-only consumers, and it is the
-   *only* shape for environments that have no `rizer-node-blocking`
+   *only* shape for environments that have no `erly-node-blocking`
    running (a tool linked against the foundation crates without
    pulling layer 7).
 
@@ -90,7 +90,7 @@ exposes **two constructors**:
    tuple yields both the configured client state machine and
    the `Pid` the consumer should `recv` on to read replies.
 
-   For `rizer-rpc` this is
+   For `erly-rpc` this is
    `Rpc::with_node(node: &Node, spawn_negotiated: bool) ->
    (Rpc, Pid)` (infallible for the same reason as `Rpc::new`).
 
@@ -136,25 +136,25 @@ branch on which constructor was used.
 ### Pattern generalises to phase-9.5 wrappers
 
 Every phase-9.5 `-live` client wrapper that today takes a
-`Connection` (or wraps `rizer-rpc::Rpc` internally) gains the
+`Connection` (or wraps `erly-rpc::Rpc` internally) gains the
 same two-constructor split:
 
 - `XLive::connect(conn: Connection) -> XLive` (or current
-  shape) -- standalone, fabricates identity through rizer-rpc.
+  shape) -- standalone, fabricates identity through erly-rpc.
 - `XLive::with_node(node: &Node) -> Result<XLive, ...>` --
   Node-bound, threads through to `Rpc::with_node` internally.
 
 The wrappers do not need their own `LocalCaller` -- they
-inherit it transitively from rizer-rpc.
+inherit it transitively from erly-rpc.
 
 ## Consequences
 
-- **rizer-rpc** ships both constructors at the next refactor
+- **erly-rpc** ships both constructors at the next refactor
   pass. The Mode-A consumers' API is unchanged. The Mode-B/C
   path becomes available without forcing all consumers
   through it.
 
-- **rizer-node-blocking** exposes `ProcessRegistry::allocate_client_pid()`
+- **erly-node-blocking** exposes `ProcessRegistry::allocate_client_pid()`
   (or equivalent name) as the primitive that `with_node`
   constructors call. This is a `pub(crate)` or `pub` API
   depending on whether external crates need to plug in.
@@ -163,7 +163,7 @@ inherit it transitively from rizer-rpc.
   synthesises identity must declare both constructors in its
   scope doc's *Entry points* section, even if only the
   standalone one is implemented at v0.1. The Node-bound one is
-  marked `// requires rizer-node-blocking; lands when first Node-hosted
+  marked `// requires erly-node-blocking; lands when first Node-hosted
   consumer materialises` if not yet built. This keeps the
   pattern visible and prevents future crates from
   re-inventing the synthesis-only shape and then needing a
@@ -177,10 +177,10 @@ inherit it transitively from rizer-rpc.
   from OTP wire shape get the same treatment.
 
 - **Mode-A consumers pay nothing.** Standalone constructors
-  do not pull in `rizer-node-blocking` (which sits at layer 7). The
+  do not pull in `erly-node-blocking` (which sits at layer 7). The
   Node-bound constructor lives in a feature-gated module or
-  in `rizer-rpc-node` (a sibling adapter crate) if pulling
-  `rizer-node-blocking` transitively becomes a layer-rule issue --
+  in `erly-rpc-node` (a sibling adapter crate) if pulling
+  `erly-node-blocking` transitively becomes a layer-rule issue --
   the layer check decides the shape at implementation time.
 
 - **Trade-off accepted**: every consumer-facing API surface
@@ -207,18 +207,18 @@ inherit it transitively from rizer-rpc.
 - **Mode-B/C as the only shape, with synthesis hidden inside
   a stub Node.** A "headless Node" mode that satisfies the
   Node-bound API without actually running a listener. Adds
-  complexity to rizer-node-blocking for the standalone case;
+  complexity to erly-node-blocking for the standalone case;
   rejected. The standalone case is the simpler one and
   should stay simple.
 
 ## References
 
-- `docs/crates/rizer-node-blocking.md` -- ProcessRegistry, NodeConfig,
+- `docs/crates/erly-node-blocking.md` -- ProcessRegistry, NodeConfig,
   Mode B/C semantics.
-- `docs/crates/rizer-rpc.md` -- to gain the
+- `docs/crates/erly-rpc.md` -- to gain the
   Node-bound constructor at next refactor pass.
 - `docs/by-design.md` -- `block_call` Gleader divergence
-  entry; resolved once Node-bound rizer-rpc lands.
+  entry; resolved once Node-bound erly-rpc lands.
 - ADR 0017 -- the sans-io / -live split. Node-bound
   constructors live on the -live side; the sans-io codec
   side stays identity-free.

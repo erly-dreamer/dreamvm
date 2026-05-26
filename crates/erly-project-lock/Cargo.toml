@@ -1,0 +1,21 @@
+[package]
+name = "erly-project-lock"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Typed view over rebar.lock and mix.lock project lock files."
+
+# Layer 4: project-lock view (see crates/xtask/src/main.rs::layer_map).
+# Sans-io per ADR 0002. Depends on erly-etf (Term + TermDescription),
+# erly-erl-term (rebar.lock parser), erly-source (tree-sitter-elixir for
+# mix.lock). Package names are plain Strings rather than interned Atoms;
+# the design rationale is documented on `LockedPackage::name`.
+# Public surface declared in docs/crates/erly-project-lock.md.
+
+[dependencies]
+erly-etf = { path = "../erly-etf" }
+erly-erl-term = { path = "../erly-erl-term" }
+erly-source = { path = "../erly-source" }
+tree-sitter = { workspace = true }
+thiserror = { workspace = true }

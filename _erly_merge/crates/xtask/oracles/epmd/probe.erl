@@ -1,6 +1,6 @@
 #!/usr/bin/env escript
 %%! -noshell
-%% epmd_probe.erl -- Erlang side of the rizer-epmd differential oracle.
+%% epmd_probe.erl -- Erlang side of the erly-epmd differential oracle.
 %%
 %% Reads scenario lines from stdin. Each line is a TSV record:
 %%
@@ -23,7 +23,7 @@
 %%   8. Closes all open sockets, kills the epmd subprocess.
 %%
 %% The req_hex includes the 2-byte length prefix (the complete frame as
-%% written to the wire), consistent with the rizer-epmd encoder output.
+%% written to the wire), consistent with the erly-epmd encoder output.
 %%
 %% See ADR 0008 for the oracle discipline.
 

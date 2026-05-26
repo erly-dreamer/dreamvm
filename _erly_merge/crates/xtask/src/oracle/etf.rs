@@ -1,4 +1,4 @@
-//! ETF oracle (rizer-etf vs OTP term_to_binary/1)
+//! ETF oracle (erly-etf vs OTP term_to_binary/1)
 
 use std::process::Command;
 
@@ -10,7 +10,7 @@ use super::shared::{
 
 const ETF_PROBE_REL: &str = "oracles/etf/probe.erl";
 const ETF_INPUTS_REL: &str = "oracles/etf/inputs.toml";
-const ETF_ORACLE_REL: &str = "../rizer-etf/tests/fixtures/etf_oracle.toml";
+const ETF_ORACLE_REL: &str = "../erly-etf/tests/fixtures/etf_oracle.toml";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,7 +72,7 @@ pub fn gen_etf_oracle() -> Result<(), String> {
     // line up with the curated input progression in inputs.toml.
 
     let header = format!(
-        "# etf_oracle.toml -- committed differential oracle for rizer-etf\n\
+        "# etf_oracle.toml -- committed differential oracle for erly-etf\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-etf-oracle\n\

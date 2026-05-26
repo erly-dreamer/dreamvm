@@ -1,0 +1,28 @@
+[package]
+name = "erly-anchor"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Peer-side cleanup-on-disconnect primitive for the erly toolbox."
+
+# Layer 6 per crates/xtask/src/main.rs::layer_map. Lifecycle-oriented
+# single crate (ADR 0017 sans-io / -live split does NOT apply; the
+# value-add is the lifecycle contract with the peer-side anchor process,
+# not BIF wrapping). Matches erly-trace-blocking and erly-msacc-blocking.
+# See docs/crates/erly-anchor.md for scope, behavioural guarantees,
+# install failure semantics, and design notes.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+erly-rpc = { path = "../erly-rpc" }
+erly-rpc-blocking = { path = "../erly-rpc-blocking" }
+erly-erldist = { path = "../erly-erldist" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking" }
+erly-companion-beams = { path = "../erly-companion-beams" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
+erly-epmd-blocking = { path = "../erly-epmd-blocking" }

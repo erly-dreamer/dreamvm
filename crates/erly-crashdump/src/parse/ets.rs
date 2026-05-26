@@ -1,0 +1,121 @@
+//! Parser for `=ets:Pid` sections.
+
+use std::str::FromStr;
+
+use erly_symbols::Atom;
+
+use super::pid_port::parse_pid;
+use crate::types::{EtsTableEntry, EtsTableSummary, ParseWarning};
+
+/// Build an `EtsTableSummary` from the section list.
+///
+/// Per-field malformed values inside an `=ets:Pid` body fall back to
+/// defaults. The `warnings` slot is kept on the signature so per-line
+/// degradations gain a home as the body grows.
+pub fn parse_ets_tables<'a>(
+    sections: &[crate::index::SectionRef],
+    source: &'a [u8],
+    local_node: &Atom,
+    _warnings: &mut Vec<ParseWarning>,
+) -> EtsTableSummary<'a> {
+    let mut tables: Vec<EtsTableEntry<'a>> = Vec::new();
+
+    for section in sections.iter().filter(|s| s.tag == "ets") {
+        let owner_pid = section.id.and_then(|s| parse_pid(s, local_node));
+
+        let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
+        let body = std::str::from_utf8(body_bytes).unwrap_or("");
+
+        tables.push(parse_ets_body(owner_pid, body, local_node));
+    }
+
+    EtsTableSummary { tables }
+}
+
+fn parse_ets_body<'a>(
+    owner: Option<erly_symbols::Pid>,
+    body: &'a str,
+    _local_node: &Atom,
+) -> EtsTableEntry<'a> {
+    let mut registered_name: Option<Atom> = None;
+    let mut table_type: &'a str = "";
+    let mut size: u64 = 0;
+    let mut memory_bytes: u64 = 0;
+    let mut protection: &'a str = "";
+    let mut table_id: Option<String> = None;
+    let mut buckets: Option<u64> = None;
+    let mut chain_length_avg: Option<f64> = None;
+    let mut chain_length_max: Option<u64> = None;
+    let mut chain_length_min: Option<u64> = None;
+    let mut chain_length_std_dev: Option<f64> = None;
+    let mut chain_length_expected_std_dev: Option<f64> = None;
+    let mut fixed: Option<bool> = None;
+    let mut compressed: Option<bool> = None;
+    let mut write_concurrency: Option<String> = None;
+    let mut read_concurrency: Option<bool> = None;
+
+    // Walk raw lines to keep borrowed slices tied to `body`'s lifetime.
+    let mut remaining = body;
+    while !remaining.is_empty() {
+        let (line, rest) = match remaining.find('\n') {
+            Some(pos) => (&remaining[..pos], &remaining[pos + 1..]),
+            None => (remaining, ""),
+        };
+        remaining = rest;
+
+        let line = line.trim_end_matches('\r');
+        if line.starts_with('=') {
+            break;
+        }
+        let Some(colon_pos) = line.find(": ") else {
+            continue;
+        };
+        let key = &line[..colon_pos];
+        let val = &line[colon_pos + 2..];
+
+        match key {
+            "Name" => registered_name = Atom::from_str(val.trim_end()).ok(),
+            "Type" => table_type = val.trim_end(),
+            "Objects" => size = val.trim_end().parse().unwrap_or(0),
+            "Words" => {
+                let words: u64 = val.trim_end().parse().unwrap_or(0);
+                memory_bytes = words * 8;
+            }
+            "Protection" => protection = val.trim_end(),
+            "Table" => table_id = Some(val.trim_end().to_string()),
+            "Buckets" => buckets = val.trim_end().parse().ok(),
+            "Chain Length Avg" => chain_length_avg = val.trim_end().parse().ok(),
+            "Chain Length Max" => chain_length_max = val.trim_end().parse().ok(),
+            "Chain Length Min" => chain_length_min = val.trim_end().parse().ok(),
+            "Chain Length Std Dev" => chain_length_std_dev = val.trim_end().parse().ok(),
+            "Chain Length Expected Std Dev" => {
+                chain_length_expected_std_dev = val.trim_end().parse().ok();
+            }
+            "Fixed" => fixed = Some(val.trim_end() == "true"),
+            "Compressed" => compressed = Some(val.trim_end() == "true"),
+            "Write Concurrency" => write_concurrency = Some(val.trim_end().to_string()),
+            "Read Concurrency" => read_concurrency = Some(val.trim_end() == "true"),
+            _ => {}
+        }
+    }
+
+    EtsTableEntry {
+        owner,
+        registered_name,
+        table_type,
+        size,
+        memory_bytes,
+        protection,
+        table_id,
+        buckets,
+        chain_length_avg,
+        chain_length_max,
+        chain_length_min,
+        chain_length_std_dev,
+        chain_length_expected_std_dev,
+        fixed,
+        compressed,
+        write_concurrency,
+        read_concurrency,
+    }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env escript
-%% erl_rewrite_probe.erl -- Erlang side of the rizer-erl-rewrite differential test.
+%% erl_rewrite_probe.erl -- Erlang side of the erly-erl-rewrite differential test.
 %%
 %% Reads blocks from stdin. Each block:
 %%
@@ -24,7 +24,7 @@
 %%        <description>\terror:<reason>
 %%
 %% The probe runs with -mode(compile) for performance.
-%% Used by rizer-erl-rewrite's realfixture tests.
+%% Used by erly-erl-rewrite's realfixture tests.
 
 -mode(compile).
 
@@ -168,7 +168,7 @@ format_errors([{_File, ErrList} | _]) ->
 
 make_temp_dir() ->
     TmpRoot = os:getenv("TMPDIR", "/tmp"),
-    Base = filename:join(TmpRoot, "rizer-erl-rewrite-probe-" ++ os:getpid()),
+    Base = filename:join(TmpRoot, "erly-erl-rewrite-probe-" ++ os:getpid()),
     file:del_dir_r(Base),
     ok = file:make_dir(Base),
     Base.

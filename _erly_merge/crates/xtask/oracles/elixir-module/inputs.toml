@@ -2,7 +2,7 @@
 #
 # Each entry feeds `probe.exs` (which calls Module.concat/1 + Atom.to_string/1)
 # and the resulting behaviour is captured in the committed oracle at
-# crates/rizer-symbols/tests/fixtures/elixir_module_oracle.toml.
+# crates/erly-symbols/tests/fixtures/elixir_module_oracle.toml.
 #
 # Each entry is a dotted Elixir source-form module name -- how a developer
 # would write the module in source code. Both bare-alias form (Foo.Bar) and

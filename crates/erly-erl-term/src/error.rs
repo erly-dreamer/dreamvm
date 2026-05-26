@@ -1,0 +1,114 @@
+//! Parse error types for `erly-erl-term`.
+//!
+//! Every public error carries a source position (`line`, `col`, both 1-indexed)
+//! and a typed [`ParseErrorKind`] so consumers can branch on the failure mode
+//! without string-matching.
+
+use thiserror::Error;
+
+/// A parse failure with source position.
+///
+/// `line` and `col` are 1-indexed byte offsets from the start of the input.
+/// They point to the offending token or character.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    /// 1-indexed line number.
+    pub line: u32,
+    /// 1-indexed column (byte offset within the line).
+    pub col: u32,
+    /// The specific failure mode.
+    pub kind: ParseErrorKind,
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "parse error at {}:{}: {}",
+            self.line, self.col, self.kind
+        )
+    }
+}
+
+impl std::error::Error for ParseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        None
+    }
+}
+
+/// The failure mode, with any relevant detail.
+#[allow(missing_docs)] // variant fields are described by #[error] messages
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ParseErrorKind {
+    /// The input was empty (no term found before EOF).
+    #[error("empty input")]
+    EmptyInput,
+
+    /// Unexpected end of input while expecting more tokens.
+    #[error("unexpected end of input, expected {expected}")]
+    UnexpectedEndOfInput { expected: &'static str },
+
+    /// A token was found where a different one was expected.
+    #[error("unexpected token: expected {expected}, found {found}")]
+    UnexpectedToken {
+        expected: &'static str,
+        found: String,
+    },
+
+    /// A double-quoted string was opened but not closed.
+    #[error("unterminated string literal")]
+    UnterminatedString,
+
+    /// A single-quoted atom was opened but not closed.
+    #[error("unterminated atom literal")]
+    UnterminatedAtom,
+
+    /// A binary `<<...>>` was opened but not closed.
+    #[error("unterminated binary literal")]
+    UnterminatedBinary,
+
+    /// A bad character escape sequence inside a char literal (`$...`).
+    #[error("bad char escape: {detail}")]
+    BadCharEscape { detail: String },
+
+    /// A bad escape sequence inside a double-quoted string.
+    #[error("bad string escape: {detail}")]
+    BadStringEscape { detail: String },
+
+    /// A bad escape sequence inside a single-quoted atom.
+    #[error("bad atom escape: {detail}")]
+    BadAtomEscape { detail: String },
+
+    /// An integer literal that cannot be parsed (bad base prefix, overflow, etc.).
+    #[error("bad integer: {detail}")]
+    BadInteger { detail: String },
+
+    /// A float literal that cannot be parsed (non-finite, bad syntax).
+    #[error("bad float: {detail}")]
+    BadFloat { detail: String },
+
+    /// A binary segment with an unsupported or invalid specifier.
+    #[error("bad binary segment: {detail}")]
+    BadBinarySegment { detail: String },
+
+    /// A map literal with duplicate keys (strict mode for v0.1).
+    #[error("duplicate map key: {detail}")]
+    BadMapKeyDuplicate { detail: String },
+
+    /// Syntax that is valid Erlang but outside the `file:consult/1` surface
+    /// (records, variables, expressions, function calls).
+    #[error("unsupported syntax: {shape}")]
+    UnsupportedSyntax { shape: &'static str },
+
+    /// `parse_term` only: content was found after the period terminator.
+    #[error("trailing content after period")]
+    TrailingContent,
+
+    /// The input bytes are not valid UTF-8.
+    #[error("invalid UTF-8: {detail}")]
+    InvalidUtf8 { detail: String },
+
+    /// An atom name exceeds OTP's 255-byte limit.
+    #[error("atom too long: {detail}")]
+    AtomTooLong { detail: String },
+}

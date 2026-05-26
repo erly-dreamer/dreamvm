@@ -1,7 +1,7 @@
-//! Project-lock fixtures (rizer-project-lock source corpus)
+//! Project-lock fixtures (erly-project-lock source corpus)
 //!
 //! Copies five lock files from external repos in `~/github/` into
-//! `crates/rizer-project-lock/tests/fixtures/`. No toolchain invocation
+//! `crates/erly-project-lock/tests/fixtures/`. No toolchain invocation
 //! required -- the command copies text files directly.
 //!
 //! Sources:
@@ -45,7 +45,7 @@ const PROJECT_LOCK_FIXTURES: &[ProjectLockFixture] = &[
     },
 ];
 
-/// Copy external lock-file fixtures into the rizer-project-lock test fixtures
+/// Copy external lock-file fixtures into the erly-project-lock test fixtures
 /// directory.
 pub fn gen_project_lock_fixtures() -> Result<(), String> {
     let xtask_dir = xtask_dir();
@@ -57,7 +57,7 @@ pub fn gen_project_lock_fixtures() -> Result<(), String> {
         })?
         .to_path_buf();
 
-    let fixtures_dest = workspace_root.join("crates/rizer-project-lock/tests/fixtures");
+    let fixtures_dest = workspace_root.join("crates/erly-project-lock/tests/fixtures");
 
     let home =
         std::env::var("HOME").map_err(|_| "HOME environment variable not set".to_string())?;

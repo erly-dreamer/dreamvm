@@ -1,0 +1,28 @@
+[package]
+name = "erly-eprof-blocking"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Typed blocking wrapper over OTP eprof:start_profiling/1,2, stop_profiling/0, analyze/2, and log/1 (phase-9.5 lifecycle wrapper)."
+
+# Layer 5 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
+# erly-erldist-blocking (also layer 5) per ADR 0009. Sans-io rule: this
+# crate is I/O-allowed; std::net only, no tokio, no async-std.
+# See docs/crates/erly-eprof-blocking.md for scope, behavioural guarantees,
+# and open questions.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+erly-eprof = { path = "../erly-eprof" }
+erly-file = { path = "../erly-file" }
+erly-rpc = { path = "../erly-rpc" }
+erly-rpc-blocking = { path = "../erly-rpc-blocking" }
+erly-erldist = { path = "../erly-erldist" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }

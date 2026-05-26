@@ -4,13 +4,13 @@ Capability crates wrap one BEAM-side BIF / module / protocol
 in a typed Rust surface that consumers can use without
 hand-rolling RPC. Per ADR 0029 every capability ships as a
 **triplet**: sans-io codec, blocking client, tokio client.
-Per ADR 0032 these are named `rizer-X`, `rizer-X-blocking`,
-`rizer-X-tokio`.
+Per ADR 0032 these are named `erly-X`, `erly-X-blocking`,
+`erly-X-tokio`.
 
 Most capabilities also ship a **host crate** for local
-participation (`rizer-X-host-{blocking,tokio}`) when peer-side
+participation (`erly-X-host-{blocking,tokio}`) when peer-side
 code expects to be able to call us with `X`-protocol messages
-(see ADR 0031). The host crates compose with `rizer-node-blocking`.
+(see ADR 0031). The host crates compose with `erly-node-blocking`.
 
 ADR 0005 requires a scope doc per crate. Capability crates are
 repetitive enough that scope docs walking the same ground
@@ -22,9 +22,9 @@ trust call, and out-of-scope cuts.
 ## What every capability-family scope doc declares
 
 **Header.** Layer per `crates/xtask/src/main.rs::layer_map`:
-- Codec (`rizer-X`): layer 4.
-- Clients (`rizer-X-blocking`, `rizer-X-tokio`): layer 5.
-- Host (`rizer-X-host-{blocking,tokio}`): layer 8.
+- Codec (`erly-X`): layer 4.
+- Clients (`erly-X-blocking`, `erly-X-tokio`): layer 5.
+- Host (`erly-X-host-{blocking,tokio}`): layer 8.
 `Peer-OTP:` line per `peer-otp-range.md`.
 
 **What this crate is.** Three-paragraph shape:
@@ -35,25 +35,25 @@ trust call, and out-of-scope cuts.
    cluster-member controller) -- who reaches for this crate.
 
 **Wire-layer composition.** Every capability crate threads:
-`rizer-symbols` (identity), `rizer-etf` (term), and either the
+`erly-symbols` (identity), `erly-etf` (term), and either the
 sync or async RPC + adapter chain. The codec lives between
 the two clients, so the dep graph looks like:
 
 ```
-rizer-X (codec)
-  +-- rizer-symbols
-  +-- rizer-etf
-  +-- rizer-rpc
+erly-X (codec)
+  +-- erly-symbols
+  +-- erly-etf
+  +-- erly-rpc
 
-rizer-X-blocking
-  +-- rizer-X
-  +-- rizer-rpc-blocking
-  +-- rizer-erldist-blocking (or rizer-erldist-tls-blocking)
+erly-X-blocking
+  +-- erly-X
+  +-- erly-rpc-blocking
+  +-- erly-erldist-blocking (or erly-erldist-tls-blocking)
 
-rizer-X-tokio
-  +-- rizer-X
-  +-- rizer-rpc-tokio
-  +-- rizer-erldist-tokio (or rizer-erldist-tls-tokio)
+erly-X-tokio
+  +-- erly-X
+  +-- erly-rpc-tokio
+  +-- erly-erldist-tokio (or erly-erldist-tls-tokio)
 ```
 
 **Public API shape.** Two patterns hold across the family:
@@ -64,10 +64,10 @@ rizer-X-tokio
    - Blocking: `pub fn collect(&mut self, args) -> Result<Out, Err>`
    - Tokio: `pub async fn collect(&mut self, args) -> Result<Out, Err>`
    
-   Examples: `rizer-msacc`, `rizer-instrument`,
-   `rizer-process-info`, `rizer-system-info`, `rizer-pg`,
-   `rizer-global`, `rizer-net-kernel`, `rizer-supervisor`,
-   `rizer-app-runtime`, `rizer-persistent-term`, the one-shot
+   Examples: `erly-msacc`, `erly-instrument`,
+   `erly-process-info`, `erly-system-info`, `erly-pg`,
+   `erly-global`, `erly-net-kernel`, `erly-supervisor`,
+   `erly-app-runtime`, `erly-persistent-term`, the one-shot
    profilers.
 
 2. **Lifecycle-and-stream** (live tracing, live crash
@@ -76,7 +76,7 @@ rizer-X-tokio
    is `Iterator<Item = Result<Event, Error>>`; tokio session
    is `Stream<Item = Result<Event, Error>>`. `Drop` issues
    cleanup over the connection.
-   Examples: `rizer-trace`, `rizer-crashdump-trigger`.
+   Examples: `erly-trace`, `erly-crashdump-trigger`.
 
 A scope doc declares which pattern its crate follows in the
 *Crate-wide shape* section.
@@ -109,8 +109,8 @@ constructors per runtime variant:
 The Node-bound entry point lives on the Node, NOT on the
 capability client -- per ADR 0025's layer-rule reasoning (the
 client is at layer 5; Node is at layer 7; client cannot
-depend on Node upward). Both `rizer-node-blocking::Node` and
-`rizer-node-tokio::Node` host `start_X` for the capability
+depend on Node upward). Both `erly-node-blocking::Node` and
+`erly-node-tokio::Node` host `start_X` for the capability
 clients they support; the fan-out is structural.
 
 A scope doc's *Entry points* section names all three.
@@ -136,7 +136,7 @@ different pattern.
 **Group-leader handling at connect time.** Most capability
 crates need nothing here -- they target pure BIFs or pre-
 existing gen_servers whose `group_leader()` was already set
-when the peer node booted; rizer-rpc's `self_pid`-as-Gleader
+when the peer node booted; erly-rpc's `self_pid`-as-Gleader
 default never propagates to anything that does IO. Crates
 that DO need to bootstrap a real Gleader follow a single rule:
 
@@ -171,7 +171,7 @@ guarantee class:
 
 - Unit tests for argument encoding (golden ETF blobs per
   documented arg shape). Tests live in the codec crate
-  (`rizer-X`); both client crates inherit by importing the
+  (`erly-X`); both client crates inherit by importing the
   codec.
 - Integration test against the mise-pinned OTP toolchain via
   `OtpFixture`. The `-blocking` and `-tokio` clients should
@@ -199,15 +199,15 @@ each scope doc shorter:
 - **Logging.** Foundation rule -- capability clients return
   data + errors, not log lines. Pool tier and host tier may
   log via `tracing`.
-- **Multi-node fan-out.** Use `rizer-cluster` for membership
-  and `rizer-dist-pool-{blocking,tokio}` for fan-out; one
+- **Multi-node fan-out.** Use `erly-cluster` for membership
+  and `erly-dist-pool-{blocking,tokio}` for fan-out; one
   client instance per peer.
 - **Embedded TLS.** The client does not embed TLS machinery.
   TLS is supported by handing a `TlsDistConnection` (or its
   tokio equivalent) to `with_adapter` per ADR 0024.
 - **Cookie reading from disk.** Cookie value flows through
   `connect()`'s `cookie: &str` parameter; reading from disk
-  is the consumer's job (or `rizer-cookie`).
+  is the consumer's job (or `erly-cookie`).
 - **Reconnection / backoff.** Same posture as the adapter
   tier; managed by the pool or by the consumer.
 - **Active-mode TCP.** Passive reads + explicit polls
@@ -224,14 +224,14 @@ Box<Term> }` variant on its own client error enum. The
 codec's `BadRpc` is NOT passed through as
 `Codec(_::BadRpc { ... })`.
 
-**Canonical shape** (`rizer-supervisor-blocking` is the
+**Canonical shape** (`erly-supervisor-blocking` is the
 reference; same pattern applies to `-tokio`):
 
 ```rust
 #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
 BadRpc {
     call: &'static str,
-    reason: Box<rizer_etf::Term>,
+    reason: Box<erly_etf::Term>,
 }
 ```
 
@@ -259,7 +259,7 @@ a single match arm, not one per family.
 
 **Crates with lifted `BadRpc` top-level** (verify against
 the workspace at the time of this doc's apply):
-`rizer-supervisor-blocking` and `-tokio` (canonical
+`erly-supervisor-blocking` and `-tokio` (canonical
 reference), and every other capability client whose codec
 has `BadRpc` detection. Codecs without `BadRpc` (runtime-
 only queries that bypass `rpc:call/4`) have no `BadRpc` to

@@ -1,4 +1,4 @@
-//! Disk-log fixtures + oracle (rizer-disk-log differential oracle)
+//! Disk-log fixtures + oracle (erly-disk-log differential oracle)
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use serde::Serialize;
 use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtask_dir};
 
 // ===========================================================================
-// disk_log fixtures + oracle (rizer-disk-log differential oracle)
+// disk_log fixtures + oracle (erly-disk-log differential oracle)
 // ===========================================================================
 //
 // Two commands:
@@ -24,9 +24,9 @@ use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtas
 //
 // Probe output schemas vary by extension; see oracles/disk-log/probe.erl.
 
-const DISK_LOG_FIXTURE_DIR_REL: &str = "crates/rizer-disk-log/tests/fixtures";
+const DISK_LOG_FIXTURE_DIR_REL: &str = "crates/erly-disk-log/tests/fixtures";
 const DISK_LOG_PROBE_REL: &str = "oracles/disk-log/probe.erl";
-const DISK_LOG_ORACLE_REL: &str = "../rizer-disk-log/tests/fixtures/disk_log_oracle.toml";
+const DISK_LOG_ORACLE_REL: &str = "../erly-disk-log/tests/fixtures/disk_log_oracle.toml";
 
 /// Fixture filenames in deterministic order. The probe consumes
 /// the same list so each oracle entry's per-fixture index lines
@@ -126,7 +126,7 @@ enum DiskLogOracleEntry {
     },
 }
 
-/// Regenerate the rizer-disk-log differential oracle.
+/// Regenerate the erly-disk-log differential oracle.
 pub fn gen_disk_log_oracle() -> Result<(), String> {
     let xtask_dir = xtask_dir();
     let workspace_root = xtask_dir
@@ -184,7 +184,7 @@ pub fn gen_disk_log_oracle() -> Result<(), String> {
         .collect::<Result<_, String>>()?;
 
     let header = format!(
-        "# disk_log_oracle.toml -- committed differential oracle for rizer-disk-log\n\
+        "# disk_log_oracle.toml -- committed differential oracle for erly-disk-log\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-disk-log-fixtures\n\
@@ -192,7 +192,7 @@ pub fn gen_disk_log_oracle() -> Result<(), String> {
          #\n\
          # OTP release: {release}\n\
          # Probe:       crates/xtask/oracles/disk-log/probe.erl\n\
-         # Fixtures:    crates/rizer-disk-log/tests/fixtures/\n\
+         # Fixtures:    crates/erly-disk-log/tests/fixtures/\n\
          #\n\
          # Schema is per-entry-tagged via `kind`:\n\
          #   kind = \"log\"  -- segment file (halt or wrap segment); fields:\n\

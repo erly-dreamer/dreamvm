@@ -6,16 +6,16 @@ Date: 2026-05-11
 ## Context
 
 Two pain points surfaced from `rizer-tools` and from the design of
-streaming aggregation engines built on `rizer-fprof` and
-`rizer-trace-events`.
+streaming aggregation engines built on `erly-fprof` and
+`erly-trace-events`.
 
-**Memory ceiling.** `rizer-fprof::parse()` returns
+**Memory ceiling.** `erly-fprof::parse()` returns
 `Vec<FprofEvent>` -- all events in memory before the caller sees
 the first one. Production fprof recordings reach multi-GB. The
 aggregation engine that consumes them is already streaming-internal
 (bounded per-process stack state, never revisiting past events);
 the `Vec` is the only thing preventing a true streaming pipeline.
-`rizer-trace-events` exposes a `Frames` iterator at the framing
+`erly-trace-events` exposes a `Frames` iterator at the framing
 layer, but the event-layer `events()` convenience function also
 collects into an implicit iterator that halts on the first error.
 Neither crate exposes a streaming path that a memory-bounded engine
@@ -23,7 +23,7 @@ can consume directly.
 
 **Truncation causes total loss.** Production trace files are
 regularly truncated: `Ctrl-C`, full disk, killed process. The
-current `Frames` iterator (in `rizer-trace-events/src/frame.rs`)
+current `Frames` iterator (in `erly-trace-events/src/frame.rs`)
 sets `self.pos = self.bytes.len()` on the first framing error and
 returns `None` on all subsequent calls. Frames 1001 through N are
 silently discarded after frame 1000 is corrupt. An aggregation
@@ -99,8 +99,8 @@ treats differently (skip vs. gap-reset).
 
 The iterator type is named `EventStream<'a>` in both crates:
 
-- `rizer-trace-events`: yields `StreamItem<TraceEvent>`.
-- `rizer-fprof`: yields `StreamItem<FprofEvent>`.
+- `erly-trace-events`: yields `StreamItem<TraceEvent>`.
+- `erly-fprof`: yields `StreamItem<FprofEvent>`.
 
 ### Byte-level resync scanner
 
@@ -160,7 +160,7 @@ that count but does not misidentify an error as a success.
 
 ### Iterator API additions
 
-**`rizer-trace-events`** gains:
+**`erly-trace-events`** gains:
 
 ```rust
 pub fn event_stream(bytes: &[u8]) -> EventStream<'_>;
@@ -176,7 +176,7 @@ The existing `events()` and `frames()` functions are unchanged.
 `events()` is redefined to call `event_stream()` and collect,
 preserving the convenience API.
 
-**`rizer-fprof`** gains:
+**`erly-fprof`** gains:
 
 ```rust
 pub fn iter_events(bytes: &[u8]) -> EventStream<'_>;
@@ -192,19 +192,19 @@ impl<'a> Iterator for EventStream<'a> {
 `iter_events()` and collects into `Vec<FprofEvent>`, skipping
 `Corruption` and `Error` items for the convenience case -- or
 surfacing them as errors; the exact collection policy for the eager
-path is a scope-doc concern for `rizer-fprof`). `into_events()`
+path is a scope-doc concern for `erly-fprof`). `into_events()`
 is unchanged.
 
-The `StreamItem` type is defined once in `rizer-trace-events` and
-re-exported by `rizer-fprof`, since `rizer-fprof` already depends
-on `rizer-trace-events` for its framing layer. `rizer-fprof`'s
-`EventStream` wraps `rizer-trace-events::EventStream` and maps
+The `StreamItem` type is defined once in `erly-trace-events` and
+re-exported by `erly-fprof`, since `erly-fprof` already depends
+on `erly-trace-events` for its framing layer. `erly-fprof`'s
+`EventStream` wraps `erly-trace-events::EventStream` and maps
 `TraceEvent -> FprofEvent` at the item level.
 
 ### Scope: binary-framed crates only
 
-This ADR applies to `rizer-trace-events` and `rizer-fprof`. Text
-formats (`rizer-eprof`, `rizer-crashdump`) have different recovery
+This ADR applies to `erly-trace-events` and `erly-fprof`. Text
+formats (`erly-eprof`, `erly-crashdump`) have different recovery
 shapes: line-oriented or section-marker-based. Resync for text
 formats is a separate, per-format concern and is not addressed
 here.
@@ -302,7 +302,7 @@ no candidate was found.
 ```rust
 let bytes = std::fs::read("big.trc").unwrap();
 let mut gap_count = 0usize;
-for item in rizer_trace_events::event_stream(&bytes) {
+for item in erly_trace_events::event_stream(&bytes) {
     match item {
         StreamItem::Event(ev) => process(ev),
         StreamItem::Error(e) => {
@@ -323,11 +323,11 @@ eprintln!("{gap_count} gap(s) in recording");
 
 Each crate's scope doc gains an entry under the public API table:
 
-- `rizer-trace-events`: `event_stream(bytes: &[u8]) -> EventStream<'_>`,
+- `erly-trace-events`: `event_stream(bytes: &[u8]) -> EventStream<'_>`,
   `StreamItem<E>`, `FramingError`.
-- `rizer-fprof`: `iter_events(bytes: &[u8]) -> EventStream<'_>`;
+- `erly-fprof`: `iter_events(bytes: &[u8]) -> EventStream<'_>`;
   re-exports `StreamItem` and `FramingError` from
-  `rizer-trace-events`.
+  `erly-trace-events`.
 
 ### Oracle and fixture coverage
 

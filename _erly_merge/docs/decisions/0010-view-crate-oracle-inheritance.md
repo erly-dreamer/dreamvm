@@ -11,25 +11,25 @@ against OTP. Each format / protocol crate ships a committed
 oracle file under `crates/<name>/tests/fixtures/`, regenerated
 deliberately via `cargo xtask gen-<crate>-oracle`.
 
-Phase 6 introduced six crates -- `rizer-spec`, `rizer-beam-diff`,
-`rizer-spec-diff` (now in rizer-tools), `rizer-appup`, `rizer-relup`, `rizer-release`
+Phase 6 introduced six crates -- `erly-spec`, `erly-beam-diff`,
+`rizer-spec-diff` (now in rizer-tools), `erly-appup`, `erly-relup`, `erly-release`
 -- that do not fit the format/protocol-crate pattern cleanly.
 They are *view* crates: their inputs are already-decoded values
-from upstream format crates (`Vec<Form>` from `rizer-erl-ast`,
-`ParsedBeam` from `rizer-beam-format`, `&Term` from
-`rizer-etf`), and their job is to walk those values and produce
+from upstream format crates (`Vec<Form>` from `erly-erl-ast`,
+`ParsedBeam` from `erly-beam-format`, `&Term` from
+`erly-etf`), and their job is to walk those values and produce
 typed projections (a `SpecDb`, a `ModuleDiff`, a `SpecDiff`, an
 `Appup`, a `Relup`, a `Release`).
 
 Five of the six shipped without a dedicated oracle, citing
 "upstream coverage": the bias risk that ADR 0008 designed
-against has already been pinned by `rizer-etf`'s,
-`rizer-beam-format`'s, and `rizer-erl-ast`'s own oracles.
+against has already been pinned by `erly-etf`'s,
+`erly-beam-format`'s, and `erly-erl-ast`'s own oracles.
 Property tests (round-trip, reflexivity, inversion) plus
 real-fixture corpora cover the remaining surface that a
 dedicated oracle would.
 
-`rizer-spec` broke the pattern: it ships its own oracle. The
+`erly-spec` broke the pattern: it ships its own oracle. The
 asymmetry was real but the criterion was unwritten -- only
 plan.md's *Open questions* and the per-scope-doc reasoning
 named it. With five exemplars now stable, the pattern earns a
@@ -87,17 +87,17 @@ For the audit trail and to anchor future view-crate authors:
 
 | Crate              | Inherits or owns | Reason |
 | ------------------ | ---------------- | ------ |
-| `rizer-spec`       | Owns             | Materialises spec-form defaults; validates type-form arities; dispatches across `-spec` / `-type` / `-opaque` / `-nominal` / `-callback` / `-export_type` / `-optional_callbacks` form variants. |
-| `rizer-beam-diff`  | Inherits         | Walks `ParsedBeam` (oracle-backed) and `Vec<Form>` (oracle-backed). Computes set differences and per-axis comparisons. No interpretation. |
-| `rizer-spec-diff`  | Inherits         | Walks two `SpecDb` values from `rizer-spec`. Subtyping predicate is internal logic covered by property tests; no upstream-format-equivalent bias risk. (Crate moved to rizer-tools; row retained as audit trail.) |
-| `rizer-appup`      | Inherits         | Walks `&Term` from `rizer-etf` (oracle-backed). The `from_term` probe escript runs `file:consult/1` -- a real external oracle for the term shape -- so the round-trip property + real-fixture corpus covers the same ground. The seven-arity `update` dispatch is bias-risk-adjacent but each arity has dedicated unit tests against constructed inputs. |
-| `rizer-relup`      | Inherits         | Walks `&Term`. The strict-subset `LowLevelInstruction` enum reuses `rizer-appup`'s per-variant struct types; no new interpretation. Test pattern mirrors `rizer-appup`. |
-| `rizer-release`    | Inherits         | Walks tarball bytes via `tar` + `flate2` (both pure-data crates with their own upstream coverage); the `.rel` term parsing reuses `rizer_etf::decode_term` (oracle-backed). Per-application BEAM bytes are surfaced as borrowed slices for downstream `rizer-beam-format` consumption -- no decode in this crate. |
+| `erly-spec`       | Owns             | Materialises spec-form defaults; validates type-form arities; dispatches across `-spec` / `-type` / `-opaque` / `-nominal` / `-callback` / `-export_type` / `-optional_callbacks` form variants. |
+| `erly-beam-diff`  | Inherits         | Walks `ParsedBeam` (oracle-backed) and `Vec<Form>` (oracle-backed). Computes set differences and per-axis comparisons. No interpretation. |
+| `rizer-spec-diff`  | Inherits         | Walks two `SpecDb` values from `erly-spec`. Subtyping predicate is internal logic covered by property tests; no upstream-format-equivalent bias risk. (Crate moved to rizer-tools; row retained as audit trail.) |
+| `erly-appup`      | Inherits         | Walks `&Term` from `erly-etf` (oracle-backed). The `from_term` probe escript runs `file:consult/1` -- a real external oracle for the term shape -- so the round-trip property + real-fixture corpus covers the same ground. The seven-arity `update` dispatch is bias-risk-adjacent but each arity has dedicated unit tests against constructed inputs. |
+| `erly-relup`      | Inherits         | Walks `&Term`. The strict-subset `LowLevelInstruction` enum reuses `erly-appup`'s per-variant struct types; no new interpretation. Test pattern mirrors `erly-appup`. |
+| `erly-release`    | Inherits         | Walks tarball bytes via `tar` + `flate2` (both pure-data crates with their own upstream coverage); the `.rel` term parsing reuses `erly_etf::decode_term` (oracle-backed). Per-application BEAM bytes are surfaced as borrowed slices for downstream `erly-beam-format` consumption -- no decode in this crate. |
 
-The "owns" entry (`rizer-spec`) and the "inherits" entries are
+The "owns" entry (`erly-spec`) and the "inherits" entries are
 not interchangeable: a future maintainer cannot simply remove
-`rizer-spec`'s oracle on the grounds that "the others don't
-have one." `rizer-spec`'s decode logic is bias-risk-bearing per
+`erly-spec`'s oracle on the grounds that "the others don't
+have one." `erly-spec`'s decode logic is bias-risk-bearing per
 the criterion above; the oracle is load-bearing.
 
 ## Consequences
@@ -141,7 +141,7 @@ gap regardless of inheritance status.
 
 It does not generalise to *protocol* view crates. Phase 6
 produced format-side view crates only; a hypothetical view
-over `rizer-erldist`'s message stream would re-evaluate against
+over `erly-erldist`'s message stream would re-evaluate against
 this criterion (the bias risk of "did we route the right
 message tag to the right typed variant?" is real, and the
 answer is probably "owns" rather than "inherits"). The criterion

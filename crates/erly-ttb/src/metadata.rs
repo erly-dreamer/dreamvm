@@ -1,0 +1,239 @@
+//! `.ti` metadata-file parser.
+//!
+//! TTB writes self-framed terms via `observer_backend:ttb_make_binary/1`
+//! (`observer_backend.erl:925-935`):
+//!
+//! - Short form (term ETF <= 255 bytes):
+//!   `<<Size:8, ETF/binary>>`
+//! - Long form (term ETF > 255 bytes):
+//!   `<<SzFieldSize:8, ETF({'$size', N}), ETF(Term)>>` -- the 1-byte
+//!   `SzFieldSize` is the length of a `term_to_binary({'$size', N})`
+//!   blob; decoding that blob yields the actual size `N` of the term
+//!   that follows.
+//!
+//! `ttb.erl:1874-1884` (`get_term/1`) is the canonical reader.
+
+use erly_etf::Term;
+use erly_symbols::{Atom, Pid};
+
+use crate::error::TtbError;
+
+/// Parsed `.ti` content.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TtbMetadata {
+    /// Session config keys (open shape).
+    pub config: Vec<(Atom, Term)>,
+    /// Pid -> process info, accumulated across `{pid, PI}`
+    /// records.
+    pub pid_info: Vec<(Pid, PidInfo)>,
+}
+
+/// One pid-info record from a `.ti` file.
+///
+/// Note: spawn-return interception writes `{M, F, Arity}` (an
+/// integer arity, not the original argument list) per
+/// `observer_backend.erl:768-791`. There is no separate
+/// `SpawnedAs` variant because OTP never emits `{M, F, ArgList}`
+/// in this position; spawned processes flow through the `Mfa`
+/// arm with their args already reduced to an arity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PidInfo {
+    /// `{Pid, RegisteredName}` (atom).
+    Registered(Atom),
+    /// `{Pid, {global, GlobalName}}`.
+    Global(Term),
+    /// `{Pid, {Module, Function, Arity}}` -- initial-call MFA
+    /// for anonymous processes and spawn-return interception.
+    Mfa {
+        module: Atom,
+        function: Atom,
+        arity: u32,
+    },
+    /// Anything else; preserved verbatim.
+    Other(Term),
+}
+
+/// Parse a TTB metadata (`.ti`) byte slice.
+pub fn parse_metadata(bytes: &[u8]) -> Result<TtbMetadata, TtbError> {
+    let mut out = TtbMetadata::default();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let frame_offset = cursor;
+        let term = read_frame(bytes, &mut cursor)?;
+        classify_frame(&term, frame_offset, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Read one self-framed term, advancing `cursor`. Mirrors
+/// `ttb:get_term/1`.
+fn read_frame(bytes: &[u8], cursor: &mut usize) -> Result<Term, TtbError> {
+    let frame_offset = *cursor;
+    let size_byte = *bytes.get(*cursor).ok_or(TtbError::MetadataTruncated {
+        offset: frame_offset,
+        declared: 1,
+        remaining: 0,
+    })? as usize;
+    *cursor += 1;
+
+    let body_end = cursor
+        .checked_add(size_byte)
+        .ok_or_else(|| TtbError::MetadataFrameShape {
+            offset: frame_offset,
+            detail: "size byte wraps usize".into(),
+        })?;
+    if body_end > bytes.len() {
+        return Err(TtbError::MetadataTruncated {
+            offset: frame_offset,
+            declared: size_byte,
+            remaining: bytes.len() - *cursor,
+        });
+    }
+    let body = &bytes[*cursor..body_end];
+    *cursor = body_end;
+
+    let first_term =
+        erly_etf::decode_with_prefix(body).map_err(|source| TtbError::MetadataEtf {
+            offset: frame_offset,
+            source,
+        })?;
+
+    // Check for the long-form `'$size'` escape.
+    if let Term::Tuple(fields) = &first_term
+        && fields.len() == 2
+        && let (Term::Atom(tag), size_term) = (&fields[0], &fields[1])
+        && tag.as_str() == "$size"
+    {
+        let actual_size = decode_size(size_term).map_err(|d| TtbError::MetadataFrameShape {
+            offset: frame_offset,
+            detail: d,
+        })?;
+        let actual_end =
+            cursor
+                .checked_add(actual_size)
+                .ok_or_else(|| TtbError::MetadataFrameShape {
+                    offset: frame_offset,
+                    detail: "$size wraps usize".into(),
+                })?;
+        if actual_end > bytes.len() {
+            return Err(TtbError::MetadataTruncated {
+                offset: frame_offset,
+                declared: actual_size,
+                remaining: bytes.len() - *cursor,
+            });
+        }
+        let real_body = &bytes[*cursor..actual_end];
+        *cursor = actual_end;
+        let real_term =
+            erly_etf::decode_with_prefix(real_body).map_err(|source| TtbError::MetadataEtf {
+                offset: frame_offset,
+                source,
+            })?;
+        return Ok(real_term);
+    }
+    Ok(first_term)
+}
+
+fn decode_size(term: &Term) -> Result<usize, String> {
+    match term {
+        Term::SmallInteger(n) => Ok(*n as usize),
+        Term::Integer(n) if *n >= 0 => Ok(*n as usize),
+        Term::BigInt(b) => {
+            // Accept up to 8 bytes -- realistic .ti sizes do not
+            // exceed u64.
+            if !matches!(b.sign, erly_etf::Sign::Positive) || b.digits.len() > 8 {
+                return Err(format!("$size value out of range: {term:?}"));
+            }
+            let mut v: u64 = 0;
+            for (i, byte) in b.digits.iter().enumerate() {
+                v |= (*byte as u64) << (i * 8);
+            }
+            Ok(v as usize)
+        }
+        other => Err(format!("$size value is not an integer: {other:?}")),
+    }
+}
+
+fn classify_frame(term: &Term, offset: usize, out: &mut TtbMetadata) -> Result<(), TtbError> {
+    let fields = match term {
+        Term::Tuple(fields) if fields.len() == 2 => fields,
+        _ => {
+            return Err(TtbError::MetadataFrameShape {
+                offset,
+                detail: "frame term is not a 2-tuple".into(),
+            });
+        }
+    };
+    let tag = match &fields[0] {
+        Term::Atom(a) => a.clone(),
+        _ => {
+            return Err(TtbError::MetadataFrameShape {
+                offset,
+                detail: "frame tag is not an atom".into(),
+            });
+        }
+    };
+
+    if tag.as_str() == "pid" {
+        let info_pair = match &fields[1] {
+            Term::Tuple(p) if p.len() == 2 => p,
+            _ => {
+                return Err(TtbError::MetadataFrameShape {
+                    offset,
+                    detail: "pid info is not a {Pid, _} 2-tuple".into(),
+                });
+            }
+        };
+        let pid = match &info_pair[0] {
+            Term::Pid(p) => p.clone(),
+            _ => {
+                return Err(TtbError::MetadataFrameShape {
+                    offset,
+                    detail: "pid info Pid slot is not a pid".into(),
+                });
+            }
+        };
+        let info = decode_pid_info(&info_pair[1]);
+        out.pid_info.push((pid, info));
+    } else {
+        out.config.push((tag, fields[1].clone()));
+    }
+    Ok(())
+}
+
+fn decode_pid_info(term: &Term) -> PidInfo {
+    match term {
+        Term::Atom(a) => PidInfo::Registered(a.clone()),
+        Term::Tuple(fields) if fields.len() == 2 => {
+            if let Term::Atom(a) = &fields[0]
+                && a.as_str() == "global"
+            {
+                return PidInfo::Global(fields[1].clone());
+            }
+            PidInfo::Other(term.clone())
+        }
+        Term::Tuple(fields) if fields.len() == 3 => {
+            if let (Term::Atom(m), Term::Atom(f)) = (&fields[0], &fields[1]) {
+                match &fields[2] {
+                    Term::SmallInteger(arity) => {
+                        return PidInfo::Mfa {
+                            module: m.clone(),
+                            function: f.clone(),
+                            arity: *arity as u32,
+                        };
+                    }
+                    Term::Integer(arity) if *arity >= 0 => {
+                        return PidInfo::Mfa {
+                            module: m.clone(),
+                            function: f.clone(),
+                            arity: *arity as u32,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            PidInfo::Other(term.clone())
+        }
+        _ => PidInfo::Other(term.clone()),
+    }
+}

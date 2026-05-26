@@ -1,6 +1,6 @@
 #!/usr/bin/env escript
 %%! -noshell
-%% coverage_probe.erl -- completeness discriminator for rizer-types-stdlib.
+%% coverage_probe.erl -- completeness discriminator for erly-types-stdlib.
 %%
 %% The corpus claims to cover every *documented* function in its module
 %% set: each such function carries a `-spec` in its `.beam`, which the

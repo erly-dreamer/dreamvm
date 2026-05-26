@@ -1,6 +1,6 @@
 #!/usr/bin/env escript
 %% cprof/probe.erl -- canonical-implementation probe for the
-%% rizer-cprof differential oracle.
+%% erly-cprof differential oracle.
 %%
 %% Reads one path to a `cprof.etf` file per line on stdin. Each
 %% `cprof.etf` file was written by the fixture generator as

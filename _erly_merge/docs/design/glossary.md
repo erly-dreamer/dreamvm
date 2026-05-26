@@ -1,7 +1,7 @@
 # Glossary
 
 Terms used across the concurrency-direction docs. Definitions
-target a reader who is new to the rizer-specific framing.
+target a reader who is new to the erly-specific framing.
 Project-wide terms (sans-io, atom-cache, etc.) live in the
 broader project docs; this glossary is concurrency-specific.
 
@@ -9,57 +9,57 @@ broader project docs; this glossary is concurrency-specific.
 
 **Foundation tier**
 The sans-io bottom layer: identity types, formats, encodings.
-Examples: `rizer-symbols`, `rizer-etf`, `rizer-iff`. No runtime,
+Examples: `erly-symbols`, `erly-etf`, `erly-iff`. No runtime,
 no I/O.
 
 **Protocol tier**
 Sans-io state machines and codecs for the dist protocol family.
-Examples: `rizer-erldist`, `rizer-epmd`, `rizer-rpc`. No
+Examples: `erly-erldist`, `erly-epmd`, `erly-rpc`. No
 runtime. Both the sync `Adapter` and async `AsyncAdapter` trait
 definitions live here, but neither pulls in tokio -- the trait
 machinery via `trait-variant` is type-only.
 
 **I/O adapter tier**
 Concrete `Adapter` / `AsyncAdapter` implementations over real
-sockets. Runtime-specific. Examples: `rizer-erldist-blocking`
-(blocking `std::net`), `rizer-erldist-tokio` (tokio `net`),
-`rizer-erldist-tls-{blocking,tokio}` (TLS variants).
+sockets. Runtime-specific. Examples: `erly-erldist-blocking`
+(blocking `std::net`), `erly-erldist-tokio` (tokio `net`),
+`erly-erldist-tls-{blocking,tokio}` (TLS variants).
 
 **Capability codec tier**
 Sans-io wire shapes for one OTP module (encoders + decoders +
-typed shapes + codec error). Examples: `rizer-supervisor`,
-`rizer-pg`, `rizer-cluster`. Pure functions over
-`rizer_etf::Term`.
+typed shapes + codec error). Examples: `erly-supervisor`,
+`erly-pg`, `erly-cluster`. Pure functions over
+`erly_etf::Term`.
 
 **Capability client tier**
 Thin wrappers around a capability codec + RPC driver. Per
 ADR 0029 ships in two variants (`-blocking`, `-tokio`).
-Examples: `rizer-supervisor-blocking`, `rizer-supervisor-tokio`.
+Examples: `erly-supervisor-blocking`, `erly-supervisor-tokio`.
 
 **Pool tier**
 Multi-peer connection management. Two pools per ADR 0028:
-`rizer-dist-pool-blocking` (thread-per-peer with adapter
-waker), `rizer-dist-pool-tokio` (task-per-peer).
+`erly-dist-pool-blocking` (thread-per-peer with adapter
+waker), `erly-dist-pool-tokio` (task-per-peer).
 
 **Node tier**
 The visible-real-node substrate: listener, accept loop,
 mailboxes, registered names, links, monitors. Two crates:
-`rizer-node-blocking` (the current `rizer-node` after rename),
-`rizer-node-tokio` (a rewrite, not a port -- see "rewrite vs
+`erly-node-blocking` (the current `erly-node` after rename),
+`erly-node-tokio` (a rewrite, not a port -- see "rewrite vs
 port" below).
 
 **Host tier**
 Local protocol participation. Peers call us; we respond.
-Examples: `rizer-pg-host-{blocking,tokio}`,
-`rizer-supervisor-host-{blocking,tokio}`,
-`rizer-genserver-{blocking,tokio}`. Layer 8+, above Node.
+Examples: `erly-pg-host-{blocking,tokio}`,
+`erly-supervisor-host-{blocking,tokio}`,
+`erly-genserver-{blocking,tokio}`. Layer 8+, above Node.
 
 ## Design concepts
 
 **Capability triplet**
 The three-crate shape for one OTP capability per ADR 0029:
-`rizer-X` (sans-io codec), `rizer-X-blocking` (sync client),
-`rizer-X-tokio` (async client). The codec is the shared wire
+`erly-X` (sans-io codec), `erly-X-blocking` (sync client),
+`erly-X-tokio` (async client). The codec is the shared wire
 shape; the two clients differ only in their I/O driver.
 
 **Function-color barrier**
@@ -72,7 +72,7 @@ idiomatically. Drives ADR 0029's "codec + thin clients" shape
 **BYO scheduler**
 "Bring your own scheduler." A consumer who has their own
 runtime (custom BEAM-equivalent implementation, glommio, smol,
-non-tokio async runtime) and consumes rizer's sans-io codecs +
+non-tokio async runtime) and consumes erly's sans-io codecs +
 state machines without inheriting a runtime. Pattern F in the
 patterns doc.
 
@@ -80,7 +80,7 @@ patterns doc.
 A capability client can be constructed two ways. Per ADR 0024
 and 0025: **standalone** means the client opens its own dist
 connection (`XClient::connect(...)`); **Node-bound** means the
-client uses a `NodePeerHandle` from a running `rizer-node-blocking`
+client uses a `NodePeerHandle` from a running `erly-node-blocking`
 instance (`Node::start_X(...)`). Same client crate, two
 constructors, different identity / lifecycle.
 
@@ -98,7 +98,7 @@ client ships three constructors:
    layer 5 cannot depend upward on the Node at layer 7;
    the Node owns the construction.
 
-Host crates (`rizer-X-host-{blocking,tokio}`) use a
+Host crates (`erly-X-host-{blocking,tokio}`) use a
 DIFFERENT pattern: `XHost::with_node(&Node, ...)` is a free
 function on the host crate. Hosts live at layer 8 above the
 Node and CAN depend on it directly; the host registers
@@ -106,9 +106,9 @@ itself INTO the Node rather than asking the Node to
 construct it. See ADR 0031 for the asymmetry.
 
 **Capability vs host**
-- **Capability** (`rizer-X-{blocking,tokio}`): we call out to a
+- **Capability** (`erly-X-{blocking,tokio}`): we call out to a
   peer's X protocol (peer hosts the service; we're the client).
-- **Host** (`rizer-X-host-{blocking,tokio}`): peers call out to
+- **Host** (`erly-X-host-{blocking,tokio}`): peers call out to
   our X protocol (we host the service; peer is the client).
 
 Each capability can have both -- the codec sits between them
@@ -138,8 +138,8 @@ Implemented via self-pipe (`socketpair(2)` POSIX) or
 `eventfd(2)` (Linux fast path). NOT present on the async
 trait (futures are interruptible by drop / abort / select).
 
-**Rewrite vs port (for `rizer-node-tokio`)**
-The blocking `rizer-node-blocking` holds state in
+**Rewrite vs port (for `erly-node-tokio`)**
+The blocking `erly-node-blocking` holds state in
 `Rc<RefCell<NodeCore>>` which makes it `!Send`. The tokio
 sibling cannot be a mechanical translation; the ownership
 model has to change to either `Arc<Mutex<NodeCore>>` or the
@@ -198,7 +198,7 @@ semantically rather than by ID.
 ## Wire-protocol terms
 
 **`RpcEnvelope`**
-The `rizer-rpc::RpcEnvelope` type: a typed envelope that wraps
+The `erly-rpc::RpcEnvelope` type: a typed envelope that wraps
 a `DistMessage` plus the `PendingId` for correlation. Codecs
 produce envelopes via `encode_*_call` functions; the rpc
 driver dispatches them.
@@ -221,7 +221,7 @@ disconnected state.
 
 **`TermDescription`**
 The canonical diagnostic type for "decoder saw an unexpected
-term shape." Lives in `rizer-etf`. Codecs return
+term shape." Lives in `erly-etf`. Codecs return
 `Result<T, TermDescription>` from `expect_*` / `decode_*`
 helpers; client crates map these into their typed errors.
 
@@ -233,7 +233,7 @@ helpers; client crates map these into their typed errors.
 - **RPITIT**: Return Position Impl Trait In Trait. Rust 1.75+
   feature underlying `async fn` in traits.
 - **ETF**: External Term Format -- Erlang's wire encoding for
-  terms. `rizer-etf` handles encoding/decoding.
+  terms. `erly-etf` handles encoding/decoding.
 - **BIF**: Built-In Function -- Erlang's primitive operations
   exposed as `erlang:X/N` (a subset gets the phase-9.5
   capability-codec treatment).

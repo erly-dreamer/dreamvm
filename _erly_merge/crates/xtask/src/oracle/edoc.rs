@@ -1,7 +1,7 @@
-//! EDoc fixtures (rizer-edoc source corpus)
+//! EDoc fixtures (erly-edoc source corpus)
 //!
-//! All rizer-edoc fixtures are hand-rolled and committed directly under
-//! `crates/rizer-edoc/tests/fixtures/`:
+//! All erly-edoc fixtures are hand-rolled and committed directly under
+//! `crates/erly-edoc/tests/fixtures/`:
 //!
 //!   - `simple_edoc.erl`: covers the full tag vocabulary; maintain manually.
 //!   - `comprehensive_edoc.erl`: broad tag coverage across ~38 sections;
@@ -18,18 +18,18 @@
 //! OTP 27+ migrated those files to `-doc` attributes, so the scanner returns
 //! 0 sections for them -- no tag content to assert against.
 
-/// Copy third-party `.erl` fixtures into the rizer-edoc test fixtures
+/// Copy third-party `.erl` fixtures into the erly-edoc test fixtures
 /// directory.
 ///
-/// All rizer-edoc fixtures are now hand-rolled and committed; there is nothing
+/// All erly-edoc fixtures are now hand-rolled and committed; there is nothing
 /// to auto-regenerate. This command is kept for symmetry with other `gen-*`
 /// xtask commands.
 pub fn gen_edoc_fixtures() -> Result<(), String> {
-    eprintln!("rizer-edoc: no auto-regenerated fixtures.");
+    eprintln!("erly-edoc: no auto-regenerated fixtures.");
     eprintln!(
-        "All rizer-edoc fixtures are hand-rolled and committed: \
+        "All erly-edoc fixtures are hand-rolled and committed: \
          simple_edoc.erl, comprehensive_edoc.erl."
     );
-    eprintln!("Edit them directly under crates/rizer-edoc/tests/fixtures/.");
+    eprintln!("Edit them directly under crates/erly-edoc/tests/fixtures/.");
     Ok(())
 }

@@ -11,11 +11,11 @@ from the event, but to learn *why* (missed tick vs peer EOF vs
 transport error vs post-handshake decode failure) it had to call
 `Adapter::poll` again and inspect the typed `Err(...)` that
 followed. That second-poll round trip was awkward, and several
-consumers could not take it: `rizer-dist-pool-blocking`'s `poll_up_peer`
+consumers could not take it: `erly-dist-pool-blocking`'s `poll_up_peer`
 acts on the `Closed` event directly, so it always reported
 `PeerDownReason::Closed` -- even for a net-tick-timeout death,
 which is semantically "peer not responding," not a clean close.
-`rizer-anchor`'s `drive_install_pending` discards the adapter
+`erly-anchor`'s `drive_install_pending` discards the adapter
 `Err` into `OrphanedInstall` because there is no slot to carry
 it. The reason was being computed (the `DriverError` that
 triggered closure names it) and then thrown away at the event
@@ -24,15 +24,15 @@ boundary.
 OTP already has the vocabulary for this. `net_kernel`'s
 `monitor_nodes(true, #{nodedown_reason => true})` reports a
 `nodedown_reason`, and the post-handshake link-level values that
-rizer can produce are `connection_closed`, `net_tick_timeout`,
+erly can produce are `connection_closed`, `net_tick_timeout`,
 and `send_net_tick_failed`. The others are excluded for concrete
 reasons: `connection_setup_failed` is handshake-phase;
 `no_network` / `net_kernel_terminated` are whole-node; `shutdown`
-/ `disconnect` are local-initiated teardown (which rizer surfaces
+/ `disconnect` are local-initiated teardown (which erly surfaces
 by the consumer calling `close`, not as an inbound `Closed`
 event); and `get_status_failed`, though post-handshake, fires
 only when `net_kernel` cannot get a status reply from the
-*Erlang* `dist_util` `con_loop` -- rizer is a Rust-side dist
+*Erlang* `dist_util` `con_loop` -- erly is a Rust-side dist
 controller that does not run that loop or answer `get_status`, so
 the reason is unreachable here. `dist_util.erl` fires the three
 we keep via `?shutdown2(Data, net_tick_timeout)` (line 659) and
@@ -41,21 +41,21 @@ note the OTP term is a 2-tuple, not a bare atom), and a clean TCP
 close exits the dist port `normal`, which the emulator maps to
 `connection_closed` (`dist.c`). Matching
 that vocabulary means a tool builder who knows OTP recognises
-rizer's reasons immediately, and rizer does not invent a parallel
+erly's reasons immediately, and erly does not invent a parallel
 taxonomy -- the project's standing "model OTP faithfully" bar.
 
 ## Decision
 
 `DistEvent::Closed` becomes `Closed { reason: NodeDownReason }`.
-`NodeDownReason` (new, in `rizer-erldist` next to `DistEvent`) is
+`NodeDownReason` (new, in `erly-erldist` next to `DistEvent`) is
 a plain `Copy` enum whose variants mirror OTP's post-handshake
 `nodedown_reason` set:
 
 - `ConnectionClosed` -- peer EOF, transport reset, a
   write-buffer-flush failure, or a post-handshake decode failure
-  requiring socket teardown. rizer maps all of these to the one
+  requiring socket teardown. erly maps all of these to the one
   coarse reason OTP surfaces for "the connection died" on a clean
-  close (`connection_closed`); rizer is a process-based dist
+  close (`connection_closed`); erly is a process-based dist
   controller, so it does not reproduce OTP's exact port-exit
   mapping (where a reset can show as `tcp_closed`) -- it aligns
   conceptually on `connection_closed`. The precise typed cause
@@ -67,7 +67,7 @@ a plain `Copy` enum whose variants mirror OTP's post-handshake
 - `SendNetTickFailed` -- a keepalive-tick write failed.
 
 The reason is set at the single closure chokepoint
-(`rizer-erldist-blocking`'s `driver::signal_closed_or_err`), which
+(`erly-erldist-blocking`'s `driver::signal_closed_or_err`), which
 takes the `NodeDownReason` explicitly because the closure-detection
 sites in `poll` know it but it cannot be derived from the
 `DriverError` alone: a `DriverError::Write` arises both from a
@@ -80,7 +80,7 @@ and post-handshake decode failure -> `ConnectionClosed` (OTP folds
 reset / EOF / bad-frame into `connection_closed`; the typed cause
 survives on the follow-up `Err`).
 
-`rizer-dist-pool-blocking` maps `NodeDownReason` onto its consumer-facing
+`erly-dist-pool-blocking` maps `NodeDownReason` onto its consumer-facing
 `PeerDownReason`: `NetTickTimeout -> PeerNotResponding`,
 `ConnectionClosed -> Closed`, `SendNetTickFailed ->
 AdapterError`. This corrects the prior always-`Closed` behaviour.
@@ -114,8 +114,8 @@ Deliberately **not** done (scope control):
   non-closure uses. The earlier plan note floated this; on
   inspection it trades real typed-error fidelity for cosmetic
   variant-count reduction. Declined.
-- **Not threading the reason through `rizer-rpc` ->
-  `rizer-rpc-blocking::DriveError::NodeDown` -> the `-live`
+- **Not threading the reason through `erly-rpc` ->
+  `erly-rpc-blocking::DriveError::NodeDown` -> the `-live`
   wrappers' `NodeDown`.** That is a deep ripple (Status, DriveError,
   every `-live` error enum) for marginal value: a wrapper's
   `NodeDown` already means "the node went down," and a consumer

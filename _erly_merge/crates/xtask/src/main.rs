@@ -1,4 +1,4 @@
-//! xtask: repository maintenance commands for the rizer workspace.
+//! xtask: repository maintenance commands for the erly workspace.
 //!
 //! Usage: cargo xtask <subcommand>
 //!
@@ -18,8 +18,8 @@
 //!                              body counts; (2) named-type existence for Rust paths
 //!                              in backticks (CamelCase::CamelCase); (3) test-count
 //!                              claims ("N tests" near a tests/*.rs reference);
-//!                              (4) dead workspace-crate deps (path = "../rizer-X"
-//!                              with no rizer_X usage in src/). Part of `preflight`.
+//!                              (4) dead workspace-crate deps (path = "../erly-X"
+//!                              with no erly_X usage in src/). Part of `preflight`.
 //!
 //!                              recognisable engineering-reason marker (`*Engineering
 //!                              reason:*` or `Engineering reason:`), and does not
@@ -29,110 +29,110 @@
 //!                              Escape hatch: append `<!-- allowed-no-consumer -->`
 //!                              to an entry that is genuinely speculative-ergonomics
 //!                              and legitimately has no consumer yet.
-//!   gen-atom-oracle            Regenerate the rizer-symbols atom oracle by driving
+//!   gen-atom-oracle            Regenerate the erly-symbols atom oracle by driving
 //!                              `oracles/atom/probe.erl` against the curated input set
 //!                              in `oracles/atom/inputs.toml`. Requires OTP on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
-//!   gen-elixir-module-oracle   Regenerate the rizer-symbols Elixir-module oracle by
+//!   gen-elixir-module-oracle   Regenerate the erly-symbols Elixir-module oracle by
 //!                              driving `oracles/elixir-module/probe.exs` against the
 //!                              curated input set in `oracles/elixir-module/inputs.toml`.
 //!                              Requires Elixir on PATH (pinned via `mise.toml`). See
 //!                              ADR 0008.
-//!   gen-elixir-dbgi-oracle     Regenerate the rizer-elixir-dbgi differential oracle by
+//!   gen-elixir-dbgi-oracle     Regenerate the erly-elixir-dbgi differential oracle by
 //!                              driving `oracles/elixir-dbgi/probe.exs` over the curated
 //!                              .ex fixtures in `oracles/elixir-dbgi/inputs.toml`. The
 //!                              probe compiles each .ex file with the pinned Elixir and
 //!                              extracts the Dbgi chunk structural fingerprint. Requires
 //!                              Elixir on PATH (pinned via `mise.toml`). See ADR 0008.
-//!   gen-etf-oracle             Regenerate the rizer-etf differential oracle by driving
+//!   gen-etf-oracle             Regenerate the erly-etf differential oracle by driving
 //!                              `oracles/etf/probe.erl` against the curated Erlang term
 //!                              sources in `oracles/etf/inputs.toml`. Requires OTP on
 //!                              PATH (pinned via `mise.toml`). See ADR 0008.
-//!   gen-beam-format-oracle     Regenerate the rizer-beam-format structural oracle by
+//!   gen-beam-format-oracle     Regenerate the erly-beam-format structural oracle by
 //!                              driving `oracles/beam-format/probe.erl` against the
 //!                              curated BEAM fixtures in
 //!                              `oracles/beam-format/inputs.toml`. Requires OTP on
 //!                              PATH (pinned via `mise.toml`). See ADR 0008.
-//!   gen-beam-disasm-oracle     Regenerate the rizer-beam-disasm differential oracle by
+//!   gen-beam-disasm-oracle     Regenerate the erly-beam-disasm differential oracle by
 //!                              driving `oracles/beam-disasm/probe.erl`
 //!                              (beam_disasm:file/1) against the curated BEAM fixtures in
 //!                              `oracles/beam-disasm/inputs.toml`. Requires OTP on
 //!                              PATH (pinned via `mise.toml`). See ADR 0008.
-//!   gen-cookie-oracle          Regenerate the rizer-cookie validation oracle by
+//!   gen-cookie-oracle          Regenerate the erly-cookie validation oracle by
 //!                              driving `oracles/cookie/probe.erl` (verbatim copy of
 //!                              OTP auth.erl's check_cookie / check_attributes
 //!                              functions) against curated content+mode inputs in
 //!                              `oracles/cookie/inputs.toml`. Requires OTP on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
-//!   gen-companion-beams        Compile `rizer_companion.erl` against every OTP major
+//!   gen-companion-beams        Compile `erly_companion.erl` against every OTP major
 //!                              in the supported matrix and write the resulting .beam
-//!                              blobs to `crates/rizer-companion-beams/beams/`.
+//!                              blobs to `crates/erly-companion-beams/beams/`.
 //!                              Requires mise + OTP 26/27/28 (pinned via `mise.toml`).
 //!   check-companion-beams      Re-compile every matrix row into a tempdir and
 //!                              byte-compare against the committed .beam blobs.
 //!                              Fails on drift; part of `preflight`.
-//!   gen-erl-ast-oracle         Regenerate the rizer-erl-ast structural oracle by
+//!   gen-erl-ast-oracle         Regenerate the erly-erl-ast structural oracle by
 //!                              driving `oracles/erl-ast/probe.erl` over the curated
 //!                              Erlang source modules in `oracles/erl-ast/inputs.toml`.
 //!                              The probe compiles each module with debug_info and
 //!                              extracts the absform list. Requires OTP on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
-//!   gen-epmd-oracle            Regenerate the rizer-epmd differential oracle by
+//!   gen-epmd-oracle            Regenerate the erly-epmd differential oracle by
 //!                              driving `oracles/epmd/probe.erl` against a real EPMD
 //!                              daemon on port 14369. The probe exercises each curated
 //!                              scenario (register, port_please, names, kill) and
 //!                              captures the exact wire bytes exchanged. Requires OTP
 //!                              (`escript`, `epmd`) on PATH (pinned via `mise.toml`).
 //!                              See ADR 0008.
-//!   gen-erldist-oracle         Regenerate the rizer-erldist differential oracle by
+//!   gen-erldist-oracle         Regenerate the erly-erldist differential oracle by
 //!                              driving `oracles/erldist/probe.erl` against real OTP
 //!                              `erl` subprocesses. The probe acts as a TCP acceptor,
 //!                              completes or rejects the distribution handshake, and
 //!                              captures the raw byte streams in both directions.
 //!                              Requires OTP (`escript`, `erl`, `epmd`) on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
-//!   gen-spec-oracle            Regenerate the rizer-spec structural oracle by
+//!   gen-spec-oracle            Regenerate the erly-spec structural oracle by
 //!                              driving `oracles/spec/probe.erl` over the curated
 //!                              Erlang source modules in `oracles/spec/inputs.toml`.
 //!                              The probe compiles each module with debug_info and
 //!                              extracts the absform list, then computes a
 //!                              spec-focused fingerprint. Requires OTP on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
-//!   gen-types-stdlib           Generate the rizer-types-stdlib signature corpus:
+//!   gen-types-stdlib           Generate the erly-types-stdlib signature corpus:
 //!                              drive the spec-lowering pipeline over the pinned
 //!                              OTP stdlib/kernel/erlang module set and emit
 //!                              committed builder source under src/generated/.
 //!                              Requires the mise-pinned OTP + rustfmt on PATH.
-//!   check-types-stdlib         Re-render the rizer-types-stdlib corpus and
+//!   check-types-stdlib         Re-render the erly-types-stdlib corpus and
 //!                              byte-compare against the committed source (drift
 //!                              gate; the corpus's check-companion-beams).
 //!   check-types-stdlib-coverage
 //!                              Assert every documented function in the corpus
 //!                              module set carries a -spec (completeness gate;
 //!                              guards against silent drift on OTP bumps).
-//!   gen-elixir-spec-oracle     Compile the rizer-elixir-spec cross-language
+//!   gen-elixir-spec-oracle     Compile the erly-elixir-spec cross-language
 //!                              differential oracle fixtures: elixir_spec_sample.ex
-//!                              (Elixir) and rizer_elixir_spec_sample.erl (Erlang)
+//!                              (Elixir) and erly_elixir_spec_sample.erl (Erlang)
 //!                              -> tests/fixtures/. The Rust oracle test then
 //!                              compares FunctionType / TypeExpr bodies from both
 //!                              parse paths after anno erasure. Requires Elixir and
 //!                              OTP on PATH (pinned via `mise.toml`). See ADR 0008.
-//!   gen-appup-fixtures         Regenerate the rizer-appup fixture ETF files by
+//!   gen-appup-fixtures         Regenerate the erly-appup fixture ETF files by
 //!                              driving `oracles/appup/probe.erl` against the
 //!                              curated `.appup` source files in
 //!                              `oracles/appup/inputs.toml`. Requires OTP on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
-//!   gen-relup-fixtures         Regenerate the rizer-relup fixture ETF files by
+//!   gen-relup-fixtures         Regenerate the erly-relup fixture ETF files by
 //!                              driving `oracles/relup/probe.erl` against the
 //!                              curated `.relup` source files in
 //!                              `oracles/relup/inputs.toml`. Requires OTP on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
-//!   gen-release-fixtures       Regenerate the rizer-release test fixture tarballs.
+//!   gen-release-fixtures       Regenerate the erly-release test fixture tarballs.
 //!                              Deletes the existing fixture tarballs and runs
-//!                              `cargo build -p rizer-release` so that `build.rs`
+//!                              `cargo build -p erly-release` so that `build.rs`
 //!                              regenerates them. No OTP required.
-//!                              See `crates/rizer-release/tests/fixtures/README.md`.
-//!   gen-rpc-oracle             Regenerate the rizer-rpc differential oracle by
+//!                              See `crates/erly-release/tests/fixtures/README.md`.
+//!   gen-rpc-oracle             Regenerate the erly-rpc differential oracle by
 //!                              driving `oracles/rpc/probe.erl` against real OTP
 //!                              `erl` subprocesses. The probe reuses the erldist
 //!                              handshake machinery and captures the post-handshake
@@ -140,7 +140,7 @@
 //!                              envelope for each curated rpc:call / rpc:cast
 //!                              scenario. Requires OTP (`escript`, `erl`, `epmd`)
 //!                              on PATH (pinned via `mise.toml`). See ADR 0008.
-//!   gen-erl-term-oracle        Regenerate the rizer-erl-term differential oracle by
+//!   gen-erl-term-oracle        Regenerate the erly-erl-term differential oracle by
 //!                              driving `oracles/erl-term/probe.erl` over the curated
 //!                              Erlang source snippets in `oracles/erl-term/inputs.toml`.
 //!                              The probe calls erl_parse:parse_term/1 on each snippet
@@ -154,13 +154,13 @@
 //!                              automatically, so you only need this command when you want
 //!                              to explicitly refresh the cached clone.
 //!   gen-boot-script-fixtures   Copy the OTP bootstrap `.boot` files into
-//!                              `crates/rizer-boot-script/tests/fixtures/`. Source
+//!                              `crates/erly-boot-script/tests/fixtures/`. Source
 //!                              paths come from the project-local OTP source cache
 //!                              (`target/fixture-cache/otp/`); the cache is populated
 //!                              on first use via `ensure_otp_cache`. No OTP toolchain
 //!                              required -- the command copies binary files directly.
 //!   gen-behaviours-fixtures    Copy OTP stdlib `gen_server.beam` and `supervisor.beam`
-//!                              into `crates/rizer-behaviours/tests/fixtures/`, then
+//!                              into `crates/erly-behaviours/tests/fixtures/`, then
 //!                              compile the hand-written Erlang source fixtures
 //!                              (`gen_server_callbacks.erl`, `minimal_gen_server.erl`,
 //!                              `incomplete_gen_server.erl`) from
@@ -168,24 +168,24 @@
 //!                              Requires OTP (`erl`, `erlc`) on PATH (pinned via
 //!                              `mise.toml`).
 //!   gen-app-resource-fixtures  Copy the curated OTP `.app.src` files into
-//!                              `crates/rizer-app-resource/tests/fixtures/`. Source
+//!                              `crates/erly-app-resource/tests/fixtures/`. Source
 //!                              paths come from the project-local OTP source cache
 //!                              (`target/fixture-cache/otp/`); the cache is populated
 //!                              on first use via `ensure_otp_cache`. No OTP toolchain
 //!                              required -- the command copies text files.
-//!   gen-crashdump-fixtures     Generate the rizer-crashdump test fixture crash dumps.
+//!   gen-crashdump-fixtures     Generate the erly-crashdump test fixture crash dumps.
 //!                              Spins up ephemeral OTP nodes with `-noshell`, triggers
 //!                              `erlang:halt/1`, and copies the resulting erl_crash.dump
-//!                              files into `crates/rizer-crashdump/tests/fixtures/`.
+//!                              files into `crates/erly-crashdump/tests/fixtures/`.
 //!                              Requires OTP (`erl`) on PATH (pinned via `mise.toml`).
-//!   gen-gleam-cache-fixtures   Regenerate the rizer-gleam-cache real-fixture corpus.
+//!   gen-gleam-cache-fixtures   Regenerate the erly-gleam-cache real-fixture corpus.
 //!                              Builds five fixture projects from the committed
 //!                              `.gleam` source files under `tests/fixtures/`
 //!                              via `gleam build` in /tmp and copies the resulting
 //!                              .cache files into
-//!                              `crates/rizer-gleam-cache/tests/fixtures/`.
+//!                              `crates/erly-gleam-cache/tests/fixtures/`.
 //!                              Requires Gleam 1.15.x on PATH (mise-pinned).
-//!   gen-core-erlang-oracle     Regenerate the rizer-core-erlang differential oracle by
+//!   gen-core-erlang-oracle     Regenerate the erly-core-erlang differential oracle by
 //!                              driving `oracles/core-erlang/probe.erl` against every
 //!                              `.erl` input in `oracles/core-erlang/inputs/`
 //!                              (the command scans the directory; the corpus
@@ -197,174 +197,174 @@
 //!                              `oracles/core-erlang/outputs/`. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
 //!                              See ADR 0008.
-//!   gen-trace-events-fixtures  Generate the rizer-trace-events test fixture binary trace
+//!   gen-trace-events-fixtures  Generate the erly-trace-events test fixture binary trace
 //!                              files. Spins up ephemeral OTP nodes with `-noshell
 //!                              -no_epmd`, runs four known trace scenarios through
 //!                              `dbg:tracer(port, dbg:trace_port(file, _))`, and copies
 //!                              the results into
-//!                              `crates/rizer-trace-events/tests/fixtures/`. Requires OTP
+//!                              `crates/erly-trace-events/tests/fixtures/`. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
-//!   gen-trace-events-oracle    Regenerate the rizer-trace-events differential oracle by
+//!   gen-trace-events-oracle    Regenerate the erly-trace-events differential oracle by
 //!                              driving `oracles/trace-events/probe.erl` against each
-//!                              fixture in `crates/rizer-trace-events/tests/fixtures/`.
+//!                              fixture in `crates/erly-trace-events/tests/fixtures/`.
 //!                              Emits a per-fixture TOML digest covering frame count,
 //!                              drop count, tag set, and timestamp presence. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
 //!                              See ADR 0008.
-//!   gen-crashdump-oracle       Regenerate the rizer-crashdump differential oracle by
+//!   gen-crashdump-oracle       Regenerate the erly-crashdump differential oracle by
 //!                              driving `oracles/crashdump/probe.erl` against each
-//!                              fixture in `crates/rizer-crashdump/tests/fixtures/`.
+//!                              fixture in `crates/erly-crashdump/tests/fixtures/`.
 //!                              Emits a TOML digest of per-fixture header, process,
 //!                              port, ETS, distribution, and memory fields. Requires
 //!                              OTP (`escript`) on PATH (pinned via `mise.toml`).
 //!                              See ADR 0008.
 //!   gen-dets-fixtures          Regenerate the committed DETS binary fixtures
 //!                              (set / bag / duplicate_bag) under
-//!                              `crates/rizer-dets/tests/fixtures/`. Drives `erl`
+//!                              `crates/erly-dets/tests/fixtures/`. Drives `erl`
 //!                              with a deterministic insert script; the resulting
 //!                              .dets bytes are committed alongside the oracle.
 //!   gen-disk-log-fixtures      Regenerate disk_log fixtures (halt-log,
 //!                              mnesia .DCL, wrap-log + .idx + .siz)
-//!                              under crates/rizer-disk-log/tests/fixtures/.
-//!   gen-disk-log-oracle        Regenerate the rizer-disk-log differential
+//!                              under crates/erly-disk-log/tests/fixtures/.
+//!   gen-disk-log-oracle        Regenerate the erly-disk-log differential
 //!                              oracle by driving oracles/disk-log/probe.erl
 //!                              over each fixture. See ADR 0008.
-//!   gen-dets-oracle            Regenerate the rizer-dets differential oracle by
+//!   gen-dets-oracle            Regenerate the erly-dets differential oracle by
 //!                              driving `oracles/dets/probe.erl` against each
 //!                              fixture. Emits a per-fixture TOML digest of
 //!                              (table_type, keypos, no_objects, no_keys,
 //!                              sorted-hex-encoded objects). Requires OTP
 //!                              (`escript`) on PATH. See ADR 0008.
 //!   gen-mnesia-fixtures        Regenerate mnesia data-directory fixtures
-//!                              under crates/rizer-mnesia/tests/fixtures/
+//!                              under crates/erly-mnesia/tests/fixtures/
 //!                              by driving real mnesia through curated
 //!                              workflows (schema-only, disc_copies typical,
 //!                              disc_only_copies typical, bag_typical).
-//!   gen-mnesia-oracle          Regenerate the rizer-mnesia differential
+//!   gen-mnesia-oracle          Regenerate the erly-mnesia differential
 //!                              oracle by driving oracles/mnesia/probe.erl
 //!                              against each fixture directory. Emits a
 //!                              per-table TOML digest plus a directory
 //!                              summary. See ADR 0008 / 0010.
-//!   gen-ttb-fixtures           Regenerate the rizer-ttb test fixture binary
+//!   gen-ttb-fixtures           Regenerate the erly-ttb test fixture binary
 //!                              trace files by driving ttb against the curated
 //!                              scenarios and copying the resulting binary trace
-//!                              outputs into `crates/rizer-ttb/tests/fixtures/`.
+//!                              outputs into `crates/erly-ttb/tests/fixtures/`.
 //!                              Requires OTP (`escript`) on PATH (pinned via
 //!                              `mise.toml`).
-//!   gen-ttb-oracle             Regenerate the rizer-ttb differential oracle by
+//!   gen-ttb-oracle             Regenerate the erly-ttb differential oracle by
 //!                              driving `oracles/ttb/probe.erl` against each
 //!                              fixture and emitting a per-fixture TOML digest.
 //!                              Requires OTP (`escript`) on PATH (pinned via
 //!                              `mise.toml`). See ADR 0008.
-//!   gen-eprof-fixtures         Regenerate the rizer-eprof test fixture analysis text
+//!   gen-eprof-fixtures         Regenerate the erly-eprof test fixture analysis text
 //!                              files. Drives eprof against five curated workloads
 //!                              (procs-typical, total-typical, multi-process, empty,
 //!                              filtered-empty) and writes `eprof.log` + `oracle.term`
-//!                              into `crates/rizer-eprof/tests/fixtures/`. Requires
+//!                              into `crates/erly-eprof/tests/fixtures/`. Requires
 //!                              OTP (`escript`) on PATH (pinned via `mise.toml`).
-//!   gen-eprof-oracle           Regenerate the rizer-eprof differential oracle by
+//!   gen-eprof-oracle           Regenerate the erly-eprof differential oracle by
 //!                              driving `oracles/eprof/probe.erl` against the
 //!                              `oracle.term` files in each fixture directory.
 //!                              Writes `eprof_oracle.toml` under
-//!                              `crates/rizer-eprof/tests/fixtures/`. Requires OTP
+//!                              `crates/erly-eprof/tests/fixtures/`. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
 //!                              See ADR 0008.
-//!   gen-cprof-fixtures         Regenerate the rizer-cprof test fixture ETF files.
+//!   gen-cprof-fixtures         Regenerate the erly-cprof test fixture ETF files.
 //!                              Drives cprof against three curated workloads
 //!                              (typical-analyse-1, single-module, empty) and writes
-//!                              `cprof.etf` into `crates/rizer-cprof/tests/fixtures/`.
+//!                              `cprof.etf` into `crates/erly-cprof/tests/fixtures/`.
 //!                              Requires OTP (`escript`) on PATH (pinned via `mise.toml`).
-//!   gen-cprof-oracle           Regenerate the rizer-cprof differential oracle by
+//!   gen-cprof-oracle           Regenerate the erly-cprof differential oracle by
 //!                              driving `oracles/cprof/probe.erl` against the
 //!                              `cprof.etf` files in each fixture directory.
 //!                              Writes `cprof_oracle.toml` under
-//!                              `crates/rizer-cprof/tests/fixtures/`. Requires OTP
+//!                              `crates/erly-cprof/tests/fixtures/`. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
 //!                              See ADR 0008.
 //!   gen-project-lock-fixtures  Copy the four lock-file fixtures (rebar.lock and
 //!                              mix.lock from external repos in ~/github/) into
-//!                              `crates/rizer-project-lock/tests/fixtures/`. No
+//!                              `crates/erly-project-lock/tests/fixtures/`. No
 //!                              toolchain required -- text files are copied directly.
-//!   gen-project-probe-oracle   Regenerate the rizer-project-probe differential
+//!   gen-project-probe-oracle   Regenerate the erly-project-probe differential
 //!                              oracle by running `mix deps.tree --format=plain`,
 //!                              `rebar3 tree`, `gleam deps tree`, and
 //!                              `gleam deps list` against each fixture project
-//!                              under `crates/rizer-project-probe/tests/fixtures/projects/`.
+//!                              under `crates/erly-project-probe/tests/fixtures/projects/`.
 //!                              Writes verbatim stdout to the corresponding oracle
-//!                              file under `crates/rizer-project-probe/tests/fixtures/oracle/`.
+//!                              file under `crates/erly-project-probe/tests/fixtures/oracle/`.
 //!                              Requires mix, rebar3, and gleam on PATH (mise-pinned).
 //!                              See ADR 0008.
-//!   gen-ets-snapshot-fixtures  Regenerate the rizer-ets-snapshot test fixture binary
+//!   gen-ets-snapshot-fixtures  Regenerate the erly-ets-snapshot test fixture binary
 //!                              files. Drives ets:new + ets:insert + ets:tab2file for
 //!                              five curated scenarios (set-typical, ordered-set-typical,
 //!                              bag-typical, empty-set, named-table) and writes
 //!                              snapshot.ets into each fixture directory under
-//!                              `crates/rizer-ets-snapshot/tests/fixtures/`. Requires
+//!                              `crates/erly-ets-snapshot/tests/fixtures/`. Requires
 //!                              OTP (`escript`) on PATH (pinned via `mise.toml`).
-//!   gen-ets-snapshot-oracle    Regenerate the rizer-ets-snapshot differential oracle by
+//!   gen-ets-snapshot-oracle    Regenerate the erly-ets-snapshot differential oracle by
 //!                              driving `oracles/ets-snapshot/probe.erl` against each
 //!                              fixture. The probe calls `ets:tabfile_info/1` and reads
 //!                              the trailer via disk_log. Writes `ets_oracle.toml` under
-//!                              `crates/rizer-ets-snapshot/tests/fixtures/`. Requires OTP
+//!                              `crates/erly-ets-snapshot/tests/fixtures/`. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
 //!                              See ADR 0008.
-//!   gen-cover-fixtures         Regenerate the rizer-cover .coverdata fixtures. Drives
+//!   gen-cover-fixtures         Regenerate the erly-cover .coverdata fixtures. Drives
 //!                              `cover:start` + `cover:compile` on hand-built worker
 //!                              modules with deterministic workloads, then `cover:export/1`.
 //!                              Three scenarios: empty (no compiled modules; expected
 //!                              0-byte file), single-module (one worker, deterministic
 //!                              recursion), multi-module (two workers). Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
-//!   gen-cover-oracle           Regenerate the rizer-cover differential oracle by driving
+//!   gen-cover-oracle           Regenerate the erly-cover differential oracle by driving
 //!                              `oracles/cover/probe.erl` against each .coverdata fixture.
 //!                              The probe is a faithful reimplementation of
 //!                              `cover.erl::get_term/1` (1-byte prefix + optional `$size`
 //!                              indirection + `binary_to_term/1`); it emits per-fixture
 //!                              bump rows lex-sorted by (module, function, arity, clause,
 //!                              line). Writes `cover_oracle.toml` under
-//!                              `crates/rizer-cover/tests/fixtures/`. Requires OTP
+//!                              `crates/erly-cover/tests/fixtures/`. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`). See ADR 0008.
-//!   gen-msacc-fixtures         Regenerate the rizer-msacc fixture ETF files. Drives
+//!   gen-msacc-fixtures         Regenerate the erly-msacc fixture ETF files. Drives
 //!                              `erlang:system_flag(microstate_accounting, _)` plus a
 //!                              deterministic 16-process workload, then captures
 //!                              `term_to_binary` of either
 //!                              `erlang:statistics(microstate_accounting)` (typical-data)
 //!                              or `msacc:stats(realtime, msacc:stats())` (typical-stats).
 //!                              Requires OTP (`escript`) on PATH.
-//!   gen-msacc-oracle           Regenerate the rizer-msacc differential oracle by driving
+//!   gen-msacc-oracle           Regenerate the erly-msacc differential oracle by driving
 //!                              `oracles/msacc/probe.erl` against each fixture. The probe
 //!                              decodes via `binary_to_term/1` and emits structural shape
 //!                              (kind, thread_count, type_histogram, state_keys) -- counter
 //!                              VALUES drift run-to-run and are not compared. Writes
-//!                              `msacc_oracle.toml` under `crates/rizer-msacc/tests/fixtures/`.
+//!                              `msacc_oracle.toml` under `crates/erly-msacc/tests/fixtures/`.
 //!                              Requires OTP (`escript`) on PATH. See ADR 0008.
-//!   gen-instrument-fixtures    Regenerate the rizer-instrument fixture ETF files. Drives an
+//!   gen-instrument-fixtures    Regenerate the erly-instrument fixture ETF files. Drives an
 //!                              `erl +Muatags true` runtime to enable allocator-block tagging,
 //!                              then captures `term_to_binary` of
 //!                              `instrument:allocations(#{...})` (allocations-default,
 //!                              allocations-narrow) or `instrument:carriers(#{...})`
 //!                              (carriers-default). Requires OTP (`escript`) on PATH.
-//!   gen-instrument-oracle      Regenerate the rizer-instrument differential oracle by driving
+//!   gen-instrument-oracle      Regenerate the erly-instrument differential oracle by driving
 //!                              `oracles/instrument/probe.erl` against each fixture. Emits
 //!                              structural shape (histogram dimensions, atom sets, counts);
 //!                              counter / size VALUES are not compared. Writes
 //!                              `instrument_oracle.toml` under
-//!                              `crates/rizer-instrument/tests/fixtures/`. Requires OTP
+//!                              `crates/erly-instrument/tests/fixtures/`. Requires OTP
 //!                              (`escript`) on PATH. See ADR 0008.
 //!   gen-edoc-fixtures          Copy OTP stdlib `lists.erl` and `gen_server.erl` from
 //!                              `~/github/erlang/otp/lib/stdlib/src/` into
-//!                              `crates/rizer-edoc/tests/fixtures/`. No OTP toolchain
+//!                              `crates/erly-edoc/tests/fixtures/`. No OTP toolchain
 //!                              required -- text files are copied directly. The hand-crafted
 //!                              `simple_edoc.erl` fixture is not overwritten.
-//!   gen-exdoc-fixtures         Both rizer-exdoc fixtures (`simple_exdoc.ex`,
+//!   gen-exdoc-fixtures         Both erly-exdoc fixtures (`simple_exdoc.ex`,
 //!                              `comprehensive_exdoc.ex`) are hand-rolled and committed
-//!                              under `crates/rizer-exdoc/tests/fixtures/`. This command
+//!                              under `crates/erly-exdoc/tests/fixtures/`. This command
 //!                              reports that and exits cleanly. No Elixir toolchain
 //!                              required.
 //!   check-fixtures-compile     Compile every hand-rolled source fixture under
 //!                              `crates/*/tests/fixtures/` against the mise.toml-pinned
 //!                              toolchain. Catches drift where a fixture is syntactically
-//!                              valid text but compiler-rejected (the rizer-exdoc charlist
+//!                              valid text but compiler-rejected (the erly-exdoc charlist
 //!                              regression was exactly this shape).
 //!
 //!                              `.erl` -> `erlc -o <tmpdir> <files...>` (grouped by
@@ -374,7 +374,7 @@
 //!                              `.gleam` -> `gleam check` in the nearest ancestor
 //!                              directory containing `gleam.toml`; skipped when no
 //!                              project root is found (standalone .gleam files such as
-//!                              rizer-gleam-cache fixtures and rizer-source fixtures
+//!                              erly-gleam-cache fixtures and erly-source fixtures
 //!                              cannot be compiled without a project context).
 //!                              Build-system artefacts under `build/`, `_build/`, and
 //!                              `deps/` are skipped silently -- they carry inter-module
@@ -774,7 +774,7 @@ fn compile_ex_fixtures(files: &[PathBuf], tmpdir: &Path) -> Result<usize, String
 /// True if a Gleam project root is eligible for `gleam check`.
 ///
 /// Projects with many external packages committed under `build/packages/`
-/// are fixture snapshots testing project-tree detection (e.g. rizer-project-probe
+/// are fixture snapshots testing project-tree detection (e.g. erly-project-probe
 /// gleam_demo). Their downloaded third-party packages can drift independently
 /// of our toolchain pin and we do not control them. A project is eligible
 /// when its `build/packages/` directory has at most one entry (gleam_stdlib,
@@ -798,13 +798,13 @@ fn gleam_project_is_eligible(root: &Path) -> bool {
 /// large third-party package tree committed under `build/packages/`).
 ///
 /// Files without a project root are skipped -- standalone `.gleam` files
-/// (rizer-gleam-cache and rizer-source fixtures) are snapshot source used
+/// (erly-gleam-cache and erly-source fixtures) are snapshot source used
 /// only for cache parsing tests; `gleam check` requires a project context
 /// and cannot operate on individual files.
 ///
 /// Projects with multiple committed packages in `build/packages/` are
 /// skipped: those are fixture snapshots of real-world project layouts
-/// (rizer-project-probe); their third-party packages may drift
+/// (erly-project-probe); their third-party packages may drift
 /// independently of our toolchain pin.
 fn compile_gleam_fixtures(files: &[PathBuf]) -> Result<(usize, usize), String> {
     // Find unique project roots for the collected files.
@@ -927,7 +927,7 @@ fn cmd_check_fixtures_compile() -> Result<(), String> {
 // check-scope-docs
 // ---------------------------------------------------------------------------
 
-/// Mechanically verify scope-doc-vs-code coherence across `docs/crates/rizer-*.md`.
+/// Mechanically verify scope-doc-vs-code coherence across `docs/crates/erly-*.md`.
 ///
 /// Four checks:
 ///
@@ -945,8 +945,8 @@ fn cmd_check_fixtures_compile() -> Result<(), String> {
 ///    and a `(N tests)` parenthetical are parsed; the actual `#[test]`
 ///    count in the referenced file is compared.
 ///
-/// 4. **Dead workspace deps.** Every `path = "../rizer-X"` dep in `Cargo.toml`
-///    is checked for at least one `rizer_X` usage in the crate's `src/`.
+/// 4. **Dead workspace deps.** Every `path = "../erly-X"` dep in `Cargo.toml`
+///    is checked for at least one `erly_X` usage in the crate's `src/`.
 ///    Dev-dependencies are excluded from this check (they are only compiled
 ///    when tests run and may be unused in a test suite that delegates to a
 ///    child crate).
@@ -986,7 +986,7 @@ fn cmd_check_scope_docs() -> Result<(), String> {
             e.path()
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("rizer-"))
+                .map(|n| n.starts_with("erly-"))
                 .unwrap_or(false)
         })
         .collect();
@@ -1452,10 +1452,10 @@ const EXTERNAL_LEADING_SEGMENTS: &[&str] = &[
     "bytes",
     "tracing",
     "anyhow",
-    // rizer-etf Term variants that appear everywhere in docs.
-    // These live in rizer-etf, not in each crate's src.
+    // erly-etf Term variants that appear everywhere in docs.
+    // These live in erly-etf, not in each crate's src.
     "Term",
-    // rizer-erldist types referenced from many scope docs.
+    // erly-erldist types referenced from many scope docs.
     "DistMessage",
     "DistEvent",
     "Adapter",
@@ -1626,7 +1626,7 @@ fn check_test_counts(
     src_dir: &Path,
     findings: &mut Vec<String>,
 ) {
-    // src_dir is crates/rizer-X/src; the test file lives at crates/rizer-X/tests/.
+    // src_dir is crates/erly-X/src; the test file lives at crates/erly-X/tests/.
     let crate_dir = src_dir.parent().unwrap_or(src_dir);
 
     for (line_no, line) in content.lines().enumerate() {
@@ -1709,8 +1709,8 @@ fn extract_test_path(line: &str) -> Option<String> {
 // Check 4: dead workspace deps
 // ---------------------------------------------------------------------------
 
-/// Parse `Cargo.toml` for `path = "../rizer-X"` entries in `[dependencies]`
-/// (not `[dev-dependencies]`). For each, verify that `rizer_X` (hyphen
+/// Parse `Cargo.toml` for `path = "../erly-X"` entries in `[dependencies]`
+/// (not `[dev-dependencies]`). For each, verify that `erly_X` (hyphen
 /// converted to underscore) appears in at least one `.rs` file under `src/`.
 fn check_dead_deps(cargo_toml: &Path, src_dir: &Path, findings: &mut Vec<String>) {
     let Ok(content) = std::fs::read_to_string(cargo_toml) else {
@@ -1733,9 +1733,9 @@ fn check_dead_deps(cargo_toml: &Path, src_dir: &Path, findings: &mut Vec<String>
         .join("\n");
 
     for dep_name in &dep_names {
-        // Convert crate name (rizer-foo) to crate identifier (rizer_foo).
+        // Convert crate name (erly-foo) to crate identifier (erly_foo).
         let use_name = dep_name.replace('-', "_");
-        // Look for `rizer_foo` or `use rizer_foo` or `extern crate rizer_foo`.
+        // Look for `erly_foo` or `use erly_foo` or `extern crate erly_foo`.
         // A simple substring check is sufficient for the CamelCase-free use_name.
         if !all_src.contains(&use_name) {
             findings.push(format!(
@@ -1748,8 +1748,8 @@ fn check_dead_deps(cargo_toml: &Path, src_dir: &Path, findings: &mut Vec<String>
 
 /// Parse `[dependencies]` path deps from Cargo.toml text.
 ///
-/// Returns the crate names (e.g. `rizer-etf`) for entries of the form:
-///   `rizer-etf = { path = "../rizer-etf" }`
+/// Returns the crate names (e.g. `erly-etf`) for entries of the form:
+///   `erly-etf = { path = "../erly-etf" }`
 ///
 /// Stops at `[dev-dependencies]` or `[build-dependencies]`.
 fn parse_path_deps_from_toml(content: &str) -> Vec<String> {
@@ -1770,16 +1770,16 @@ fn parse_path_deps_from_toml(content: &str) -> Vec<String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        // Parse `rizer-X = { path = "../rizer-X" }` or
-        //        `rizer-X = { path = "../rizer-X", ... }`.
+        // Parse `erly-X = { path = "../erly-X" }` or
+        //        `erly-X = { path = "../erly-X", ... }`.
         if !trimmed.contains("path") || !trimmed.contains("..") {
             continue;
         }
         // Extract the crate name (left side of `=`).
         if let Some((name, rest)) = trimmed.split_once('=') {
             let name = name.trim();
-            // Only track rizer-* workspace crates.
-            if name.starts_with("rizer-") && rest.contains("path") {
+            // Only track erly-* workspace crates.
+            if name.starts_with("erly-") && rest.contains("path") {
                 names.push(name.to_string());
             }
         }
@@ -1799,9 +1799,9 @@ fn parse_path_deps_from_toml(content: &str) -> Vec<String> {
 /// `cmd_check_layers`.
 ///
 /// Layer convention (planned; see docs/design/01-architecture.md):
-///   Layer 1: identity foundation (`rizer-symbols`).
-///   Layer 2: format readers (`rizer-etf`, `rizer-beam-format`,
-///            `rizer-erl-ast`, `rizer-cookie`, `rizer-source`)
+///   Layer 1: identity foundation (`erly-symbols`).
+///   Layer 2: format readers (`erly-etf`, `erly-beam-format`,
+///            `erly-erl-ast`, `erly-cookie`, `erly-source`)
 ///            Same-layer DAGs are allowed per ADR 0009.
 ///   Layer 3: project introspection, EPMD client.
 ///   Layer 4: distribution state machine, RPC, runtime adapters.
@@ -1815,166 +1815,166 @@ fn parse_path_deps_from_toml(content: &str) -> Vec<String> {
 fn layer_map() -> HashMap<&'static str, u32> {
     let entries: &[(&str, u32)] = &[
         // Layer 1: identity foundation.
-        ("rizer-symbols", 1),
+        ("erly-symbols", 1),
         // Layer 2: format / auth readers and shared data models
         // (same-layer DAGs allowed per ADR 0009;
-        // rizer-beam-format consumes rizer-etf).
-        ("rizer-beam-format", 2),
-        ("rizer-boot-script", 2),
-        ("rizer-companion-beams", 2),
-        ("rizer-cookie", 2),
-        ("rizer-dets", 2),
-        ("rizer-disk-log", 2),
-        ("rizer-erl-ast", 2),
-        ("rizer-elixir-dbgi", 2),
-        ("rizer-erl-term", 2),
-        ("rizer-etf", 2),
-        ("rizer-gleam-cache", 2),
-        ("rizer-source", 2),
-        ("rizer-types", 2),
+        // erly-beam-format consumes erly-etf).
+        ("erly-beam-format", 2),
+        ("erly-boot-script", 2),
+        ("erly-companion-beams", 2),
+        ("erly-cookie", 2),
+        ("erly-dets", 2),
+        ("erly-disk-log", 2),
+        ("erly-erl-ast", 2),
+        ("erly-elixir-dbgi", 2),
+        ("erly-erl-term", 2),
+        ("erly-etf", 2),
+        ("erly-gleam-cache", 2),
+        ("erly-source", 2),
+        ("erly-types", 2),
         // Layer 3: project introspection, EPMD client, spec view,
         // structural BEAM-module diff, appup view, release walker,
         // AST rewriter.
-        ("rizer-appup", 3),
-        ("rizer-erl-rewrite", 3),
-        ("rizer-dialect", 3),
-        ("rizer-relup", 3),
-        ("rizer-release", 3),
-        ("rizer-beam-diff", 3),
-        ("rizer-beam-disasm", 3),
-        ("rizer-epmd", 3),
-        ("rizer-project", 3),
-        ("rizer-spec", 3),
-        ("rizer-app-resource", 3),
-        ("rizer-config", 3),
-        ("rizer-edoc", 3),
-        ("rizer-exdoc", 3),
-        ("rizer-elixir-quoted", 3),
-        ("rizer-elixir-spec", 3),
-        ("rizer-core-erlang", 3),
-        ("rizer-crashdump", 3),
-        ("rizer-trace-events", 3),
-        ("rizer-types-stdlib", 3),
-        ("rizer-mnesia", 3),
-        ("rizer-fprof", 3),
-        ("rizer-eprof", 3),
-        ("rizer-cprof", 3),
-        ("rizer-ets-snapshot", 3),
-        ("rizer-cover", 3),
-        ("rizer-cover-types", 4),
-        ("rizer-msacc", 3),
-        ("rizer-instrument", 3),
+        ("erly-appup", 3),
+        ("erly-erl-rewrite", 3),
+        ("erly-dialect", 3),
+        ("erly-relup", 3),
+        ("erly-release", 3),
+        ("erly-beam-diff", 3),
+        ("erly-beam-disasm", 3),
+        ("erly-epmd", 3),
+        ("erly-project", 3),
+        ("erly-spec", 3),
+        ("erly-app-resource", 3),
+        ("erly-config", 3),
+        ("erly-edoc", 3),
+        ("erly-exdoc", 3),
+        ("erly-elixir-quoted", 3),
+        ("erly-elixir-spec", 3),
+        ("erly-core-erlang", 3),
+        ("erly-crashdump", 3),
+        ("erly-trace-events", 3),
+        ("erly-types-stdlib", 3),
+        ("erly-mnesia", 3),
+        ("erly-fprof", 3),
+        ("erly-eprof", 3),
+        ("erly-cprof", 3),
+        ("erly-ets-snapshot", 3),
+        ("erly-cover", 3),
+        ("erly-cover-types", 4),
+        ("erly-msacc", 3),
+        ("erly-instrument", 3),
         // Layer 4: distribution state machine and application-protocol crates.
-        // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
-        ("rizer-behaviours", 4),
-        ("rizer-project-lock", 4),
+        // erly-rpc is a same-layer DAG above erly-erldist per ADR 0009.
+        ("erly-behaviours", 4),
+        ("erly-project-lock", 4),
         // Shared sans-io types for the dist-pool tier; blocking and tokio pool
         // crates are siblings of each other through this layer-4 dep.
-        ("rizer-dist-pool-types", 4),
-        ("rizer-erldist", 4),
-        ("rizer-project-probe", 4),
-        ("rizer-rpc", 4),
-        ("rizer-spec-lower", 4),
-        ("rizer-tracer-client", 4),
-        ("rizer-ttb", 4),
+        ("erly-dist-pool-types", 4),
+        ("erly-erldist", 4),
+        ("erly-project-probe", 4),
+        ("erly-rpc", 4),
+        ("erly-spec-lower", 4),
+        ("erly-tracer-client", 4),
+        ("erly-ttb", 4),
         // Layer 5: blocking adapter crates and analysis-tier model crates.
-        // rizer-trace-blocking is a same-layer sibling of rizer-erldist-blocking
+        // erly-trace-blocking is a same-layer sibling of erly-erldist-blocking
         // per ADR 0009: it owns a DistConnection directly and drives the
         // trace lifecycle in lockstep with the dist control plane.
-        ("rizer-epmd-blocking", 5),
-        ("rizer-epmd-tokio", 5),
-        ("rizer-erldist-tokio", 5),
-        ("rizer-erldist-tls-tokio", 5),
-        ("rizer-erldist-blocking", 5),
-        ("rizer-erldist-tls-blocking", 5),
+        ("erly-epmd-blocking", 5),
+        ("erly-epmd-tokio", 5),
+        ("erly-erldist-tokio", 5),
+        ("erly-erldist-tls-tokio", 5),
+        ("erly-erldist-blocking", 5),
+        ("erly-erldist-tls-blocking", 5),
         // Blocking RPC drive loop + shared BlockingClient<A, E> base over
-        // rizer-rpc (4) + rizer-erldist (4) + rizer-erldist-blocking (5).
+        // erly-rpc (4) + erly-erldist (4) + erly-erldist-blocking (5).
         // Same-layer DAG with the -blocking client crates (also layer 5) per
-        // ADR 0009; absorbed rizer-rpc-live per ADR 0032.
-        ("rizer-rpc-blocking", 5),
-        // Async RPC driver over rizer-rpc (4) + rizer-erldist (4) AsyncAdapter.
-        // Same-layer DAG sibling of rizer-rpc-blocking (also layer 5) per ADR 0009.
-        ("rizer-rpc-tokio", 5),
-        ("rizer-code-server-model", 5),
-        ("rizer-childspec", 5),
-        ("rizer-trace-blocking", 5),
-        ("rizer-instrument-blocking", 5),
-        ("rizer-msacc-blocking", 5),
-        ("rizer-msacc-tokio", 5),
-        ("rizer-cprof-blocking", 5),
-        ("rizer-cprof-tokio", 5),
-        ("rizer-eprof-blocking", 5),
-        ("rizer-fprof-blocking", 5),
-        ("rizer-fprof-tokio", 5),
-        ("rizer-instrument-tokio", 5),
-        ("rizer-trace-tokio", 5),
+        // ADR 0009; absorbed erly-rpc-live per ADR 0032.
+        ("erly-rpc-blocking", 5),
+        // Async RPC driver over erly-rpc (4) + erly-erldist (4) AsyncAdapter.
+        // Same-layer DAG sibling of erly-rpc-blocking (also layer 5) per ADR 0009.
+        ("erly-rpc-tokio", 5),
+        ("erly-code-server-model", 5),
+        ("erly-childspec", 5),
+        ("erly-trace-blocking", 5),
+        ("erly-instrument-blocking", 5),
+        ("erly-msacc-blocking", 5),
+        ("erly-msacc-tokio", 5),
+        ("erly-cprof-blocking", 5),
+        ("erly-cprof-tokio", 5),
+        ("erly-eprof-blocking", 5),
+        ("erly-fprof-blocking", 5),
+        ("erly-fprof-tokio", 5),
+        ("erly-instrument-tokio", 5),
+        ("erly-trace-tokio", 5),
         // ADR 0017: phase-9.5 BIF-query wrappers ship as sans-io codec
-        // (layer 4) + -live client (layer 5). rizer-app-runtime has
-        // been split; rizer-process-info / rizer-system-info splits
+        // (layer 4) + -live client (layer 5). erly-app-runtime has
+        // been split; erly-process-info / erly-system-info splits
         // follow in subsequent commits.
-        ("rizer-app-runtime", 4),
-        ("rizer-app-runtime-blocking", 5),
-        ("rizer-app-runtime-tokio", 5),
-        ("rizer-pg", 4),
-        ("rizer-pg-blocking", 5),
-        ("rizer-pg-tokio", 5),
-        ("rizer-global", 4),
-        ("rizer-global-blocking", 5),
-        ("rizer-global-tokio", 5),
-        ("rizer-supervisor", 4),
-        ("rizer-supervisor-blocking", 5),
-        ("rizer-supervisor-tokio", 5),
-        ("rizer-sys", 4),
-        ("rizer-sys-blocking", 5),
-        ("rizer-net-kernel", 4),
-        ("rizer-net-kernel-blocking", 5),
-        ("rizer-net-kernel-tokio", 5),
-        ("rizer-persistent-term", 4),
-        ("rizer-persistent-term-blocking", 5),
-        ("rizer-persistent-term-tokio", 5),
-        ("rizer-code", 4),
-        ("rizer-code-blocking", 5),
-        ("rizer-code-tokio", 5),
-        ("rizer-port-info", 4),
-        ("rizer-port-info-blocking", 5),
-        ("rizer-file", 4),
-        ("rizer-file-blocking", 5),
-        ("rizer-process-info", 4),
-        ("rizer-process-info-blocking", 5),
-        ("rizer-process-info-tokio", 5),
-        ("rizer-system-info", 4),
-        ("rizer-system-info-blocking", 5),
-        ("rizer-system-info-tokio", 5),
+        ("erly-app-runtime", 4),
+        ("erly-app-runtime-blocking", 5),
+        ("erly-app-runtime-tokio", 5),
+        ("erly-pg", 4),
+        ("erly-pg-blocking", 5),
+        ("erly-pg-tokio", 5),
+        ("erly-global", 4),
+        ("erly-global-blocking", 5),
+        ("erly-global-tokio", 5),
+        ("erly-supervisor", 4),
+        ("erly-supervisor-blocking", 5),
+        ("erly-supervisor-tokio", 5),
+        ("erly-sys", 4),
+        ("erly-sys-blocking", 5),
+        ("erly-net-kernel", 4),
+        ("erly-net-kernel-blocking", 5),
+        ("erly-net-kernel-tokio", 5),
+        ("erly-persistent-term", 4),
+        ("erly-persistent-term-blocking", 5),
+        ("erly-persistent-term-tokio", 5),
+        ("erly-code", 4),
+        ("erly-code-blocking", 5),
+        ("erly-code-tokio", 5),
+        ("erly-port-info", 4),
+        ("erly-port-info-blocking", 5),
+        ("erly-file", 4),
+        ("erly-file-blocking", 5),
+        ("erly-process-info", 4),
+        ("erly-process-info-blocking", 5),
+        ("erly-process-info-tokio", 5),
+        ("erly-system-info", 4),
+        ("erly-system-info-blocking", 5),
+        ("erly-system-info-tokio", 5),
         // Layer 6: cluster introspection toolkit + anchor primitive.
-        ("rizer-anchor", 6),
-        ("rizer-dist-pool-blocking", 6),
-        ("rizer-dist-pool-tokio", 6),
-        ("rizer-cluster", 6),
-        ("rizer-cluster-strategy", 6),
+        ("erly-anchor", 6),
+        ("erly-dist-pool-blocking", 6),
+        ("erly-dist-pool-tokio", 6),
+        ("erly-cluster", 6),
+        ("erly-cluster-strategy", 6),
         // Layer 7: cluster fan-out + node + cover-live + cluster-blocking + cluster-tokio.
-        ("rizer-cluster-fanout", 7),
-        ("rizer-cluster-blocking", 7),
-        ("rizer-cluster-tokio", 7),
-        ("rizer-cover-blocking", 7),
-        ("rizer-node-blocking", 7),
-        ("rizer-node-tokio", 7),
+        ("erly-cluster-fanout", 7),
+        ("erly-cluster-blocking", 7),
+        ("erly-cluster-tokio", 7),
+        ("erly-cover-blocking", 7),
+        ("erly-node-blocking", 7),
+        ("erly-node-tokio", 7),
         // Layer 8: host crates (genserver, supervisor-host, pg-host, erpc-host, code-host).
-        ("rizer-genserver-blocking", 8),
-        ("rizer-supervisor-host-blocking", 8),
-        ("rizer-genserver-tokio", 8),
-        ("rizer-supervisor-host-tokio", 8),
-        ("rizer-pg-host-blocking", 8),
-        ("rizer-pg-host-tokio", 8),
-        ("rizer-erpc-host-blocking", 8),
-        ("rizer-erpc-host-tokio", 8),
-        ("rizer-code-host-blocking", 8),
-        ("rizer-code-host-tokio", 8),
-        ("rizer-global-host-blocking", 8),
-        ("rizer-global-host-tokio", 8),
-        ("rizer-io-host-blocking", 8),
-        ("rizer-io-host-tokio", 8),
-        ("rizer-net-kernel-host-blocking", 8),
-        ("rizer-net-kernel-host-tokio", 8),
+        ("erly-genserver-blocking", 8),
+        ("erly-supervisor-host-blocking", 8),
+        ("erly-genserver-tokio", 8),
+        ("erly-supervisor-host-tokio", 8),
+        ("erly-pg-host-blocking", 8),
+        ("erly-pg-host-tokio", 8),
+        ("erly-erpc-host-blocking", 8),
+        ("erly-erpc-host-tokio", 8),
+        ("erly-code-host-blocking", 8),
+        ("erly-code-host-tokio", 8),
+        ("erly-global-host-blocking", 8),
+        ("erly-global-host-tokio", 8),
+        ("erly-io-host-blocking", 8),
+        ("erly-io-host-tokio", 8),
+        ("erly-net-kernel-host-blocking", 8),
+        ("erly-net-kernel-host-tokio", 8),
         // Layer 9: applications.
     ];
     entries.iter().copied().collect()
@@ -1988,10 +1988,10 @@ fn cmd_check_layers() -> Result<(), String> {
     let layers = layer_map();
 
     // Build-time crates and test-only crates are exempt from layer
-    // enforcement. `xtask` is the build-time runner; `rizer-otp-harness`
+    // enforcement. `xtask` is the build-time runner; `erly-otp-harness`
     // is a test-only support crate consumed exclusively as a
     // `[dev-dependencies]` entry of phase-9.5 realotp suites.
-    let excluded: HashSet<&str> = ["xtask", "rizer-otp-harness"].iter().copied().collect();
+    let excluded: HashSet<&str> = ["xtask", "erly-otp-harness"].iter().copied().collect();
 
     let workspace_names: HashSet<String> = metadata
         .workspace_packages()
@@ -2077,11 +2077,11 @@ fn cmd_check_layers() -> Result<(), String> {
 /// - `Status: ready (post-ADR-0017 split; sans-io codec)` + release
 ///   -> `ready (v0.1, ADR 0017 pair)`
 ///
-/// Pair rows in the roadmap (`rizer-X + -live`) cover two crates. Each
+/// Pair rows in the roadmap (`erly-X + -live`) cover two crates. Each
 /// sibling is normalised to the pair-row status and compared individually.
 ///
 /// Scope docs with no corresponding roadmap row are skipped (test-only
-/// crates like `rizer-otp-harness` have scope docs but no roadmap entry).
+/// crates like `erly-otp-harness` have scope docs but no roadmap entry).
 /// Roadmap rows with no scope doc are skipped symmetrically.
 fn cmd_check_roadmap_status() -> Result<(), String> {
     // Locate workspace root via cargo metadata.
@@ -2176,14 +2176,14 @@ fn cmd_check_roadmap_status() -> Result<(), String> {
         if crate_col == "Crate" || crate_col.starts_with('-') || status_col.is_empty() {
             continue;
         }
-        // Skip wildcard rows like "rizer-typesig ..."
+        // Skip wildcard rows like "erly-typesig ..."
         if crate_col.contains("...") {
             continue;
         }
 
         let row_status = status_col.trim().to_string();
 
-        // Pair rows contain " + ": e.g. "`rizer-process-info` + `-live`"
+        // Pair rows contain " + ": e.g. "`erly-process-info` + `-live`"
         if let Some((base, suffix)) = crate_col.split_once(" + ") {
             let base_name = base.trim_matches('`').to_string();
             let live_name = if suffix.trim_matches('`') == "-live" {
@@ -2273,7 +2273,7 @@ fn pending_must_build_bullets(content: &str, raw_status: &str) -> Vec<String> {
     // ready` H3 heading OR by a labeled bold subsection whose label carries the
     // marker phrase ("must build before ready" / "must land before ready",
     // e.g. "**In-domain, not yet implemented (must land before ready):**").
-    // Keying on the H3 heading alone let rizer-erldist evade this gate by
+    // Keying on the H3 heading alone let erly-erldist evade this gate by
     // parking pending items under a bold subsection -- see
     // docs/process/periodic-audit.md and the enforcement-gate blind-spot note.
     let is_section_header = |t: &str| -> bool {
@@ -2372,7 +2372,7 @@ fn normalise_scope_status(status: &str, release: Option<&str>, is_pair: bool) ->
 /// legitimately carries "no consumer yet" without a concrete blocker.
 ///
 /// Anti-pattern phrases (from scope-and-completeness.md § deferred bar):
-/// - "no internal rizer crate consumes" / "no rizer consumer"
+/// - "no internal erly crate consumes" / "no erly consumer"
 /// - "we will get to it" / "get to it later" / "later phase"
 /// - "api shape is uncertain" / "we need a consumer to anchor"
 /// - "niche; v0" / "niche, v0" (bare niche without real reason)
@@ -2458,7 +2458,7 @@ fn cmd_check_deferrals() -> Result<(), String> {
 // check-badrpc-discipline
 // ---------------------------------------------------------------------------
 //
-// Three passes over every workspace crate that depends on `rizer-rpc`:
+// Three passes over every workspace crate that depends on `erly-rpc`:
 //
 // Pass 1 (decoding.rs public decoders):
 //   Walks every `src/decoding.rs` and checks every `pub fn` whose name
@@ -2479,7 +2479,7 @@ fn cmd_check_deferrals() -> Result<(), String> {
 // Pass 3 = Pass 1 with broadened name patterns (already captured above).
 //
 // Exemption annotation:
-//   A function immediately preceded by a `// rizer-no-badrpc-check: <reason>`
+//   A function immediately preceded by a `// erly-no-badrpc-check: <reason>`
 //   comment line is excluded from both passes.  The reason text is free-form;
 //   the gate only requires its presence.  This lets genuine legitimate
 //   exemptions (e.g. a helper called only from an already-checked site) stay
@@ -2622,7 +2622,7 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
     for entry in entries {
         let crate_dir = entry.path();
         let crate_name = match crate_dir.file_name().and_then(|n| n.to_str()) {
-            Some(n) if n.starts_with("rizer-") => n.to_string(),
+            Some(n) if n.starts_with("erly-") => n.to_string(),
             _ => continue,
         };
         let cargo_toml_path = crate_dir.join("Cargo.toml");
@@ -2644,7 +2644,7 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
                 .map_err(|e| format!("cannot read {}: {e}", decoding_path.display()))?;
             checked_decoding_files += 1;
             // Build a map of ALL fn bodies in the file (pub and private) so a
-            // public decoder that delegates to a helper -- the rizer-sys
+            // public decoder that delegates to a helper -- the erly-sys
             // `parse_suspend_reply -> parse_bare_ok_reply` shape -- counts as
             // compliant when the helper carries the badrpc check.
             let all_bodies = all_fn_bodies(&decoding_src);
@@ -2733,9 +2733,9 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
     }
 }
 
-/// Crude `Cargo.toml` scan for a `rizer-rpc` dependency (any path or
+/// Crude `Cargo.toml` scan for a `erly-rpc` dependency (any path or
 /// version form). Strict enough for the workspace's actual conventions
-/// (`rizer-rpc = { path = "../rizer-rpc" }`); intentionally not a TOML
+/// (`erly-rpc = { path = "../erly-rpc" }`); intentionally not a TOML
 /// parser, because pulling in `toml` for one boolean check is excess
 /// machinery for a check that itself is one line of grep semantics.
 fn cargo_toml_declares_rizer_rpc(content: &str) -> bool {
@@ -2745,8 +2745,8 @@ fn cargo_toml_declares_rizer_rpc(content: &str) -> bool {
         if trimmed.starts_with('#') {
             continue;
         }
-        // Match `rizer-rpc = ...` (with or without surrounding whitespace).
-        if trimmed.starts_with("rizer-rpc ") || trimmed.starts_with("rizer-rpc=") {
+        // Match `erly-rpc = ...` (with or without surrounding whitespace).
+        if trimmed.starts_with("erly-rpc ") || trimmed.starts_with("erly-rpc=") {
             return true;
         }
     }
@@ -2781,7 +2781,7 @@ fn is_decoder_name(fn_name: &str) -> bool {
 /// without any badrpc call at all -- does not depend on exact body
 /// extraction.
 ///
-/// Functions annotated with `// rizer-no-badrpc-check:` on the immediately
+/// Functions annotated with `// erly-no-badrpc-check:` on the immediately
 /// preceding non-blank line are excluded from the output.
 fn public_decoder_bodies(src: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
@@ -2849,7 +2849,7 @@ fn public_decoder_bodies(src: &str) -> Vec<(String, String)> {
 /// Used by Pass 2 to scan `client.rs` / `session.rs` for inline RPC
 /// matchers that must carry a badrpc guard.
 ///
-/// Functions annotated with `// rizer-no-badrpc-check:` on the immediately
+/// Functions annotated with `// erly-no-badrpc-check:` on the immediately
 /// preceding non-blank line are excluded from the output.
 fn rpc_issuer_bodies(src: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
@@ -2964,7 +2964,7 @@ fn extract_fn_body(src: &str, bytes: &[u8], body_open: usize) -> Option<(String,
 }
 
 /// Return `true` when the contiguous comment block immediately preceding the
-/// line at `line_start` contains a `// rizer-no-badrpc-check:` annotation.
+/// line at `line_start` contains a `// erly-no-badrpc-check:` annotation.
 ///
 /// "Contiguous comment block" = the unbroken run of `//`-comment lines
 /// (with blank lines allowed between them) that precedes the function
@@ -2973,7 +2973,7 @@ fn extract_fn_body(src: &str, bytes: &[u8], body_open: usize) -> Option<(String,
 /// prose, not to this function.
 ///
 /// This means a multi-line annotation comment is accepted regardless of
-/// which line in the block carries the `rizer-no-badrpc-check:` marker,
+/// which line in the block carries the `erly-no-badrpc-check:` marker,
 /// as long as no non-comment, non-blank line intervenes between the marker
 /// and the `fn`.
 fn preceding_line_exempts(src: &str, line_start: usize) -> bool {
@@ -2990,7 +2990,7 @@ fn preceding_line_exempts(src: &str, line_start: usize) -> bool {
         if !trimmed.starts_with("//") {
             return false;
         }
-        if trimmed.contains("rizer-no-badrpc-check:") {
+        if trimmed.contains("erly-no-badrpc-check:") {
             return true;
         }
     }
@@ -3154,29 +3154,29 @@ mod badrpc_discipline_tests {
     fn cargo_toml_detects_path_dep() {
         let toml = r#"
 [package]
-name = "rizer-foo"
+name = "erly-foo"
 
 [dependencies]
-rizer-rpc = { path = "../rizer-rpc" }
+erly-rpc = { path = "../erly-rpc" }
 "#;
         assert!(cargo_toml_declares_rizer_rpc(toml));
     }
 
     #[test]
     fn cargo_toml_detects_version_dep() {
-        let toml = "rizer-rpc = \"0.0.1\"";
+        let toml = "erly-rpc = \"0.0.1\"";
         assert!(cargo_toml_declares_rizer_rpc(toml));
     }
 
     #[test]
     fn cargo_toml_ignores_commented_dep() {
-        let toml = "# rizer-rpc = { path = \"../rizer-rpc\" }";
+        let toml = "# erly-rpc = { path = \"../erly-rpc\" }";
         assert!(!cargo_toml_declares_rizer_rpc(toml));
     }
 
     #[test]
     fn cargo_toml_misses_when_no_dep() {
-        let toml = "[dependencies]\nrizer-etf = { path = \"../rizer-etf\" }";
+        let toml = "[dependencies]\nrizer-etf = { path = \"../erly-etf\" }";
         assert!(!cargo_toml_declares_rizer_rpc(toml));
     }
 
@@ -3247,7 +3247,7 @@ pub fn decode_x(t: Term) -> Result<(), E> {
 
     #[test]
     fn transitive_check_accepts_delegation_via_helper() {
-        // rizer-sys shape: parse_suspend_reply delegates to parse_bare_ok_reply
+        // erly-sys shape: parse_suspend_reply delegates to parse_bare_ok_reply
         // which has the actual is_badrpc check.
         let src = r#"
 pub fn parse_suspend_reply(t: Term, call: &'static str) -> Result<(), E> {
@@ -3371,7 +3371,7 @@ pub fn expect_atom(t: &Term) -> Result<Atom, TermDescription> {
     #[test]
     fn annotation_skips_annotated_decoder() {
         let src = r#"
-// rizer-no-badrpc-check: called only from already-checked entry points
+// erly-no-badrpc-check: called only from already-checked entry points
 pub fn parse_inner(t: Term) -> Result<(), E> {
     match t { _ => Ok(()) }
 }
@@ -3394,7 +3394,7 @@ pub fn parse_inner(t: Term) -> Result<(), E> {
 
     #[test]
     fn preceding_line_exempts_detects_annotation() {
-        let src = "// rizer-no-badrpc-check: reason text\npub fn foo() {}\n";
+        let src = "// erly-no-badrpc-check: reason text\npub fn foo() {}\n";
         // line_start for `pub fn foo()` is at byte 39 (after the first line).
         let line_start = src.find("pub fn").unwrap();
         assert!(preceding_line_exempts(src, line_start));
@@ -3402,7 +3402,7 @@ pub fn parse_inner(t: Term) -> Result<(), E> {
 
     #[test]
     fn preceding_line_exempts_ignores_blank_lines() {
-        let src = "// rizer-no-badrpc-check: reason\n\npub fn foo() {}\n";
+        let src = "// erly-no-badrpc-check: reason\n\npub fn foo() {}\n";
         let line_start = src.find("pub fn").unwrap();
         assert!(preceding_line_exempts(src, line_start));
     }
@@ -3419,7 +3419,7 @@ pub fn parse_inner(t: Term) -> Result<(), E> {
         // The annotation can appear on any line in the contiguous comment
         // block immediately before the fn, not just the last one.
         let src = concat!(
-            "// rizer-no-badrpc-check: match is on Result, not Term\n",
+            "// erly-no-badrpc-check: match is on Result, not Term\n",
             "// Additional explanation on the next line.\n",
             "fn foo() {}\n"
         );
@@ -3432,7 +3432,7 @@ pub fn parse_inner(t: Term) -> Result<(), E> {
         // A non-comment line before the comment block breaks the scan.
         let src = concat!(
             "let x = 1;\n",
-            "// rizer-no-badrpc-check: reason\n",
+            "// erly-no-badrpc-check: reason\n",
             "fn foo() {}\n"
         );
         let line_start = src.find("fn foo").unwrap();
@@ -3442,7 +3442,7 @@ pub fn parse_inner(t: Term) -> Result<(), E> {
         // But if there is a non-comment, non-blank line BETWEEN the
         // annotation and the fn, the block is broken.
         let src2 = concat!(
-            "// rizer-no-badrpc-check: reason\n",
+            "// erly-no-badrpc-check: reason\n",
             "let x = 1;\n",
             "// another comment\n",
             "fn bar() {}\n"
@@ -3502,7 +3502,7 @@ fn helper(t: Term) -> bool {
     #[test]
     fn rpc_issuer_bodies_skips_annotated_fn() {
         let src = r#"
-// rizer-no-badrpc-check: called from already-checked site
+// erly-no-badrpc-check: called from already-checked site
 fn setup(rpc: &mut Rpc) -> Result<(), E> {
     let reply = self.run_rpc(encode())?;
     match reply { _ => Ok(()) }
@@ -3793,12 +3793,12 @@ fn extract_deferred_entries(content: &str) -> Vec<String> {
 /// is allowed for speculative ergonomics -- see `deferral_violation`.
 static HARD_ANTIPATTERNS: &[(&str, &str)] = &[
     (
-        "no internal rizer crate consumes",
-        "polls wrong audience (scope-and-completeness.md: 'no internal rizer crate consumes this yet' is not a valid deferral reason)",
+        "no internal erly crate consumes",
+        "polls wrong audience (scope-and-completeness.md: 'no internal erly crate consumes this yet' is not a valid deferral reason)",
     ),
     (
-        "no rizer consumer",
-        "polls wrong audience (scope-and-completeness.md: 'no rizer consumer' is not a valid deferral reason)",
+        "no erly consumer",
+        "polls wrong audience (scope-and-completeness.md: 'no erly consumer' is not a valid deferral reason)",
     ),
     (
         "we will get to it",
@@ -3979,7 +3979,7 @@ mod tests {
 
     #[test]
     fn detects_bold_marker_subsection() {
-        // The form rizer-erldist used to evade the H3-keyed gate: a labeled
+        // The form erly-erldist used to evade the H3-keyed gate: a labeled
         // bold subsection carrying the marker phrase.
         let doc = "Status: ready\n\n\
                    **In-domain, not yet implemented (must land before ready):**\n\n\
@@ -4169,7 +4169,7 @@ mod tests {
 
     #[test]
     fn deferral_hard_antipattern_no_internal_consumer() {
-        let entry = "**Feature X.** No internal rizer crate consumes this yet. \
+        let entry = "**Feature X.** No internal erly crate consumes this yet. \
                      *Engineering reason:* this phrase is itself an anti-pattern; \
                      the reason marker doesn't excuse the hard phrase.";
         let v = deferral_violation(entry);

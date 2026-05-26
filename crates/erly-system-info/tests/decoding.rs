@@ -1,0 +1,1948 @@
+//! Per-key decoder tests: happy path and malformed-shape coverage.
+//!
+//! Each key family has at least one happy-path test and at least one
+//! malformed-input test that surfaces `DecodeKey`. Tests call the codec's
+//! `parse_*_reply` functions directly with hand-built `Term` values.
+//!
+//! Per ADR 0017's test-allocation discipline, decoder edge-case tests live
+//! in the codec crate. Lifecycle, reply-envelope unwrapping, and real-OTP
+//! integration tests live in `erly-system-info-blocking`.
+
+use erly_etf::Term;
+use erly_otp_harness::mock::atom_term;
+
+use erly_system_info::{
+    BuildKind, CpuTopologyVariant, DynamicTrace, EmuFlavor, MemoryType, MultiSchedulingStatus,
+    NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfo, SystemInfoError,
+    SystemInfoKey, SystemInfoValue, TimeOffset, TimeWarpMode, apply_system_info_value,
+    parse_memory_one_reply, parse_memory_reply, parse_nodes_reply, parse_nodes_with_info_reply,
+    parse_statistics_reply, parse_system_flag_reply, parse_system_info_reply,
+};
+
+const SYSTEM_INFO: &str = "erlang:system_info";
+const STATISTICS: &str = "erlang:statistics";
+const MEMORY: &str = "erlang:memory";
+const NODES: &str = "erlang:nodes";
+const SYSTEM_FLAG: &str = "erlang:system_flag";
+
+fn uint(n: u64) -> Term {
+    // Test values are always small enough to fit in i32.
+    Term::Integer(n as i32)
+}
+
+// ---------------------------------------------------------------------------
+// system_info: string keys
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_otp_release_string_binary() {
+    let reply = Term::Binary(b"28".to_vec());
+    let val = parse_system_info_reply(reply, SystemInfoKey::OtpRelease, SYSTEM_INFO).unwrap();
+    assert!(matches!(val, erly_system_info::SystemInfoValue::String(s) if s == "28"));
+}
+
+#[test]
+fn system_info_otp_release_malformed() {
+    let reply = atom_term("not_a_string");
+    let err = parse_system_info_reply(reply, SystemInfoKey::OtpRelease, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+}
+
+// ---------------------------------------------------------------------------
+// system_info: unsigned integer keys
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_process_count_integer() {
+    let reply = uint(42);
+    let val = parse_system_info_reply(reply, SystemInfoKey::ProcessCount, SYSTEM_INFO).unwrap();
+    assert!(matches!(
+        val,
+        erly_system_info::SystemInfoValue::UnsignedInteger(42)
+    ));
+}
+
+#[test]
+fn system_info_process_count_malformed() {
+    let reply = atom_term("nope");
+    let err = parse_system_info_reply(reply, SystemInfoKey::ProcessCount, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// system_info: boolean keys
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_smp_support_true() {
+    let val =
+        parse_system_info_reply(atom_term("true"), SystemInfoKey::SmpSupport, SYSTEM_INFO).unwrap();
+    assert!(matches!(
+        val,
+        erly_system_info::SystemInfoValue::Boolean(true)
+    ));
+}
+
+#[test]
+fn system_info_smp_support_false() {
+    let val = parse_system_info_reply(atom_term("false"), SystemInfoKey::SmpSupport, SYSTEM_INFO)
+        .unwrap();
+    assert!(matches!(
+        val,
+        erly_system_info::SystemInfoValue::Boolean(false)
+    ));
+}
+
+#[test]
+fn system_info_bool_malformed() {
+    let err = parse_system_info_reply(uint(1), SystemInfoKey::SmpSupport, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// system_info: emu_flavor
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_emu_flavor_jit() {
+    let val =
+        parse_system_info_reply(atom_term("jit"), SystemInfoKey::EmuFlavor, SYSTEM_INFO).unwrap();
+    assert!(matches!(
+        val,
+        erly_system_info::SystemInfoValue::EmuFlavor(EmuFlavor::Jit)
+    ));
+}
+
+#[test]
+fn system_info_emu_flavor_emu() {
+    let val =
+        parse_system_info_reply(atom_term("emu"), SystemInfoKey::EmuFlavor, SYSTEM_INFO).unwrap();
+    assert!(matches!(
+        val,
+        erly_system_info::SystemInfoValue::EmuFlavor(EmuFlavor::Emu)
+    ));
+}
+
+#[test]
+fn system_info_emu_flavor_unknown_atom() {
+    let err = parse_system_info_reply(
+        atom_term("warp_core"),
+        SystemInfoKey::EmuFlavor,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// system_info: build_type / emu_type
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_build_type_opt() {
+    let val =
+        parse_system_info_reply(atom_term("opt"), SystemInfoKey::BuildType, SYSTEM_INFO).unwrap();
+    assert!(matches!(
+        val,
+        erly_system_info::SystemInfoValue::BuildKind(BuildKind::Opt)
+    ));
+}
+
+#[test]
+fn system_info_emu_type_debug() {
+    let val =
+        parse_system_info_reply(atom_term("debug"), SystemInfoKey::EmuType, SYSTEM_INFO).unwrap();
+    assert!(matches!(
+        val,
+        erly_system_info::SystemInfoValue::BuildKind(BuildKind::Debug)
+    ));
+}
+
+#[test]
+fn system_info_build_type_malformed() {
+    let err = parse_system_info_reply(
+        atom_term("warp_drive"),
+        SystemInfoKey::BuildType,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// system_info: logical_processors (unknown | integer)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_logical_processors_known() {
+    let val =
+        parse_system_info_reply(uint(8), SystemInfoKey::LogicalProcessors, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::LogicalProcessors(Some(8))
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_logical_processors_unknown() {
+    let val = parse_system_info_reply(
+        atom_term("unknown"),
+        SystemInfoKey::LogicalProcessors,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::LogicalProcessors(None)
+        ),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: time_offset
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_time_offset_preliminary() {
+    let val = parse_system_info_reply(
+        atom_term("preliminary"),
+        SystemInfoKey::TimeOffset,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(matches!(
+        val,
+        erly_system_info::SystemInfoValue::TimeOffset(TimeOffset::Preliminary)
+    ));
+}
+
+#[test]
+fn system_info_time_offset_final() {
+    let val = parse_system_info_reply(atom_term("final"), SystemInfoKey::TimeOffset, SYSTEM_INFO)
+        .unwrap();
+    assert!(matches!(
+        val,
+        erly_system_info::SystemInfoValue::TimeOffset(TimeOffset::Final)
+    ));
+}
+
+#[test]
+fn system_info_time_offset_volatile() {
+    let val = parse_system_info_reply(
+        atom_term("volatile"),
+        SystemInfoKey::TimeOffset,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(matches!(
+        val,
+        erly_system_info::SystemInfoValue::TimeOffset(TimeOffset::Volatile)
+    ));
+}
+
+#[test]
+fn system_info_time_offset_malformed() {
+    let err = parse_system_info_reply(
+        atom_term("sporadic"),
+        SystemInfoKey::TimeOffset,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// system_info: time_warp_mode
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_time_warp_mode_no_time_warp() {
+    let val = parse_system_info_reply(
+        atom_term("no_time_warp"),
+        SystemInfoKey::TimeWarpMode,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(matches!(
+        val,
+        erly_system_info::SystemInfoValue::TimeWarpMode(TimeWarpMode::NoTimeWarp)
+    ));
+}
+
+#[test]
+fn system_info_time_warp_mode_single() {
+    let val = parse_system_info_reply(
+        atom_term("single_time_warp"),
+        SystemInfoKey::TimeWarpMode,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(matches!(
+        val,
+        erly_system_info::SystemInfoValue::TimeWarpMode(TimeWarpMode::SingleTimeWarp)
+    ));
+}
+
+#[test]
+fn system_info_time_warp_mode_multi() {
+    let val = parse_system_info_reply(
+        atom_term("multi_time_warp"),
+        SystemInfoKey::TimeWarpMode,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(matches!(
+        val,
+        erly_system_info::SystemInfoValue::TimeWarpMode(TimeWarpMode::MultiTimeWarp)
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// system_info: heap_sizes list
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_heap_sizes_list() {
+    let reply = Term::List {
+        elements: vec![uint(233), uint(610), uint(1597)],
+        tail: Box::new(Term::Nil),
+    };
+    let val = parse_system_info_reply(reply, SystemInfoKey::HeapSizes, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(&val, erly_system_info::SystemInfoValue::HeapSizes(v) if v == &vec![233, 610, 1597]),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// statistics: integer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn statistics_run_queue_integer() {
+    let val = parse_statistics_reply(uint(3), StatisticsKey::RunQueue, STATISTICS).unwrap();
+    assert!(matches!(val, erly_system_info::StatisticsValue::Integer(3)));
+}
+
+#[test]
+fn statistics_run_queue_malformed() {
+    let err =
+        parse_statistics_reply(atom_term("nope"), StatisticsKey::RunQueue, STATISTICS).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// statistics: pair
+// ---------------------------------------------------------------------------
+
+#[test]
+fn statistics_runtime_pair() {
+    let reply = Term::Tuple(vec![uint(1000), uint(500)]);
+    let val = parse_statistics_reply(reply, StatisticsKey::Runtime, STATISTICS).unwrap();
+    assert!(matches!(
+        val,
+        erly_system_info::StatisticsValue::Pair(1000, 500)
+    ));
+}
+
+#[test]
+fn statistics_pair_malformed() {
+    let reply = uint(42); // not a tuple
+    let err = parse_statistics_reply(reply, StatisticsKey::Runtime, STATISTICS).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// statistics: garbage_collection 3-tuple
+// ---------------------------------------------------------------------------
+
+#[test]
+fn statistics_gc_triple() {
+    let reply = Term::Tuple(vec![uint(50), uint(1_000_000), uint(0)]);
+    let val = parse_statistics_reply(reply, StatisticsKey::GarbageCollection, STATISTICS).unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::StatisticsValue::GarbageCollection {
+                number_gcs: 50,
+                words_reclaimed: 1_000_000,
+            }
+        ),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// statistics: io nested tuple
+// ---------------------------------------------------------------------------
+
+#[test]
+fn statistics_io_nested() {
+    let input_tup = Term::Tuple(vec![atom_term("input"), uint(8192)]);
+    let output_tup = Term::Tuple(vec![atom_term("output"), uint(4096)]);
+    let reply = Term::Tuple(vec![input_tup, output_tup]);
+    let val = parse_statistics_reply(reply, StatisticsKey::Io, STATISTICS).unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::StatisticsValue::Io {
+                input: 8192,
+                output: 4096,
+            }
+        ),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// statistics: integer list
+// ---------------------------------------------------------------------------
+
+#[test]
+fn statistics_run_queue_lengths_list() {
+    let reply = Term::List {
+        elements: vec![uint(1), uint(2), uint(3)],
+        tail: Box::new(Term::Nil),
+    };
+    let val = parse_statistics_reply(reply, StatisticsKey::RunQueueLengths, STATISTICS).unwrap();
+    assert!(
+        matches!(&val, erly_system_info::StatisticsValue::IntegerList(v) if *v == vec![1u64, 2, 3]),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// statistics: scheduler_wall_time list or undefined
+// ---------------------------------------------------------------------------
+
+#[test]
+fn statistics_scheduler_wall_time_undefined() {
+    let val = parse_statistics_reply(
+        atom_term("undefined"),
+        StatisticsKey::SchedulerWallTime,
+        STATISTICS,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::StatisticsValue::SchedulerWallTime(None)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn statistics_scheduler_wall_time_list() {
+    let entry = Term::Tuple(vec![uint(1), uint(500), uint(1000)]);
+    let reply = Term::List {
+        elements: vec![entry],
+        tail: Box::new(Term::Nil),
+    };
+    let val = parse_statistics_reply(reply, StatisticsKey::SchedulerWallTime, STATISTICS).unwrap();
+    match val {
+        erly_system_info::StatisticsValue::SchedulerWallTime(Some(v)) => {
+            assert_eq!(v.len(), 1);
+            assert_eq!(v[0].scheduler_id, 1);
+            assert_eq!(v[0].active_time, 500);
+            assert_eq!(v[0].total_time, 1000);
+        }
+        other => panic!("expected Some scheduler wall time, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// statistics: wall_clock pair
+// ---------------------------------------------------------------------------
+
+#[test]
+fn statistics_wall_clock_pair() {
+    // `erlang:statistics(wall_clock)` returns `{TotalWallclockTime, WallclockTimeSinceLastCall}`
+    // -- the same 2-tuple Pair shape as `runtime` and `context_switches`.
+    // WallClock had no decode test; Runtime used the same code path but the
+    // coverage did not extend to this key.
+    let reply = Term::Tuple(vec![uint(5_000), uint(1_200)]);
+    let val = parse_statistics_reply(reply, StatisticsKey::WallClock, STATISTICS).unwrap();
+    assert!(
+        matches!(val, erly_system_info::StatisticsValue::Pair(5_000, 1_200)),
+        "expected Pair(5000, 1200), got {val:?}"
+    );
+}
+
+#[test]
+fn statistics_wall_clock_malformed() {
+    // Not a 2-tuple: decode must fail with DecodeKey.
+    let reply = uint(42);
+    let err = parse_statistics_reply(reply, StatisticsKey::WallClock, STATISTICS).unwrap_err();
+    assert!(
+        matches!(err, SystemInfoError::DecodeKey { .. }),
+        "expected DecodeKey on malformed WallClock reply, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// memory: proplist parsing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn memory_proplist_populates_all_known_fields() {
+    let entries = vec![
+        ("total", 100u64),
+        ("processes", 50),
+        ("processes_used", 45),
+        ("system", 50),
+        ("atom", 5),
+        ("atom_used", 4),
+        ("binary", 10),
+        ("code", 20),
+        ("ets", 15),
+    ];
+    let elements: Vec<Term> = entries
+        .iter()
+        .map(|(k, v)| Term::Tuple(vec![atom_term(k), uint(*v)]))
+        .collect();
+    let reply = Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    };
+    let snap = parse_memory_reply(reply, MEMORY).unwrap();
+    assert_eq!(snap.total, Some(100));
+    assert_eq!(snap.processes, Some(50));
+    assert_eq!(snap.processes_used, Some(45));
+    assert_eq!(snap.system, Some(50));
+    assert_eq!(snap.atom, Some(5));
+    assert_eq!(snap.atom_used, Some(4));
+    assert_eq!(snap.binary, Some(10));
+    assert_eq!(snap.code, Some(20));
+    assert_eq!(snap.ets, Some(15));
+}
+
+#[test]
+fn memory_proplist_ignores_unknown_keys() {
+    // Future OTP may add keys we don't know about -- they should be silently ignored.
+    let reply = Term::List {
+        elements: vec![
+            Term::Tuple(vec![atom_term("total"), uint(42)]),
+            Term::Tuple(vec![atom_term("super_secret_future_key"), uint(999)]),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let snap = parse_memory_reply(reply, MEMORY).unwrap();
+    assert_eq!(snap.total, Some(42));
+}
+
+#[test]
+fn memory_proplist_bad_key_unexpected_reply_carries_full_entry() {
+    // Regression: when a proplist entry's key position is not an atom,
+    // UnexpectedReply.term should carry the full {Key, Value} entry, not
+    // just the bad key term. Otherwise the diagnostic loses context.
+    let bad_key = uint(42); // integer where an atom was expected
+    let bad_entry = Term::Tuple(vec![bad_key.clone(), uint(123)]);
+    let reply = Term::List {
+        elements: vec![bad_entry.clone()],
+        tail: Box::new(Term::Nil),
+    };
+    let err = parse_memory_reply(reply, MEMORY).unwrap_err();
+    match err {
+        SystemInfoError::UnexpectedReply { term, .. } => {
+            assert_eq!(*term, bad_entry, "should carry full entry, not just key");
+        }
+        other => panic!("expected UnexpectedReply, got {other:?}"),
+    }
+}
+
+#[test]
+fn memory_non_list_is_unexpected() {
+    // A bare-atom reply for `erlang:memory/0` is not a proplist; the decoder
+    // surfaces `UnexpectedReply` rather than recursing into per-key decoding.
+    let err = parse_memory_reply(atom_term("garbage"), MEMORY).unwrap_err();
+    assert!(
+        matches!(err, SystemInfoError::UnexpectedReply { .. }),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn memory_one_returns_u64() {
+    let val = parse_memory_one_reply(uint(12345), MemoryType::Total, MEMORY).unwrap();
+    assert_eq!(val, 12345);
+}
+
+#[test]
+fn memory_one_malformed() {
+    let err = parse_memory_one_reply(atom_term("nope"), MemoryType::Total, MEMORY).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// nodes: list parsing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nodes_empty_list() {
+    let names = parse_nodes_reply(Term::Nil, NODES).unwrap();
+    assert!(names.is_empty());
+}
+
+#[test]
+fn nodes_non_list_is_unexpected() {
+    let err = parse_nodes_reply(atom_term("garbage"), NODES).unwrap_err();
+    assert!(matches!(err, SystemInfoError::UnexpectedReply { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// nodes_with_info: map-pair decoding per opts
+// ---------------------------------------------------------------------------
+
+/// Build a `[{NodeName, #{...}}]` reply for `nodes/2`.
+fn nodes_with_info_reply(entries: Vec<(&str, Vec<(&str, Term)>)>) -> Term {
+    let elements = entries
+        .into_iter()
+        .map(|(name, map_pairs)| {
+            let pairs = map_pairs
+                .into_iter()
+                .map(|(k, v)| (atom_term(k), v))
+                .collect();
+            Term::Tuple(vec![atom_term(name), Term::Map(pairs)])
+        })
+        .collect();
+    Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+#[test]
+fn nodes_with_info_connection_id_present_integer() {
+    let reply = nodes_with_info_reply(vec![(
+        "peer@127.0.0.1",
+        vec![("connection_id", Term::Integer(13_892_108))],
+    )]);
+    let infos = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: true,
+            node_type: false,
+        },
+        NODES,
+    )
+    .unwrap();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].connection_id, Some(Some(13_892_108)));
+    assert_eq!(infos[0].node_type, None);
+}
+
+#[test]
+fn nodes_with_info_connection_id_undefined() {
+    let reply = nodes_with_info_reply(vec![(
+        "self@127.0.0.1",
+        vec![("connection_id", atom_term("undefined"))],
+    )]);
+    let infos = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::This,
+        &NodesInfoOptions {
+            connection_id: true,
+            node_type: false,
+        },
+        NODES,
+    )
+    .unwrap();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].connection_id, Some(None));
+}
+
+#[test]
+fn nodes_with_info_connection_id_bigint_within_i64() {
+    // ERTS uses Uint32 for connection_id (per erl_node_tables.h:141).
+    // Values above i32::MAX (2_147_483_648..=4_294_967_295) encode as
+    // BigInt on the wire. The decoder must still accept them.
+    let big = erly_etf::BigInt {
+        sign: erly_etf::Sign::Positive,
+        digits: vec![0x00, 0x00, 0x00, 0x80], // 0x80000000 = 2_147_483_648
+    };
+    let reply = nodes_with_info_reply(vec![(
+        "peer@127.0.0.1",
+        vec![("connection_id", Term::BigInt(big))],
+    )]);
+    let infos = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: true,
+            node_type: false,
+        },
+        NODES,
+    )
+    .unwrap();
+    assert_eq!(infos[0].connection_id, Some(Some(2_147_483_648_i64)));
+}
+
+#[test]
+fn nodes_with_info_connection_id_key_absent() {
+    // opts.connection_id requested but the BIF omitted the key from
+    // the map (e.g. the node entry has no info for it).
+    let reply = nodes_with_info_reply(vec![("peer@127.0.0.1", vec![])]);
+    let infos = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: true,
+            node_type: false,
+        },
+        NODES,
+    )
+    .unwrap();
+    // Key absent collapses to Some(None) per the current shape.
+    assert_eq!(infos[0].connection_id, Some(None));
+}
+
+#[test]
+fn nodes_with_info_node_type_visible() {
+    let reply = nodes_with_info_reply(vec![(
+        "peer@127.0.0.1",
+        vec![("node_type", atom_term("visible"))],
+    )]);
+    let infos = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: false,
+            node_type: true,
+        },
+        NODES,
+    )
+    .unwrap();
+    assert_eq!(
+        infos[0].node_type,
+        Some(erly_system_info::NodeTypeInfo::Visible)
+    );
+}
+
+#[test]
+fn nodes_with_info_node_type_each_variant() {
+    use erly_system_info::NodeTypeInfo;
+    for (atom_name, expected) in [
+        ("visible", NodeTypeInfo::Visible),
+        ("hidden", NodeTypeInfo::Hidden),
+        ("this", NodeTypeInfo::This),
+        ("known", NodeTypeInfo::Known),
+    ] {
+        let reply = nodes_with_info_reply(vec![(
+            "peer@127.0.0.1",
+            vec![("node_type", atom_term(atom_name))],
+        )]);
+        let infos = parse_nodes_with_info_reply(
+            reply,
+            &NodeFilter::Connected,
+            &NodesInfoOptions {
+                connection_id: false,
+                node_type: true,
+            },
+            NODES,
+        )
+        .unwrap();
+        assert_eq!(infos[0].node_type, Some(expected), "atom: {atom_name}");
+    }
+}
+
+#[test]
+fn nodes_with_info_node_type_unknown_atom_decodes_as_error() {
+    let reply = nodes_with_info_reply(vec![(
+        "peer@127.0.0.1",
+        vec![("node_type", atom_term("not_a_known_variant"))],
+    )]);
+    let err = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: false,
+            node_type: true,
+        },
+        NODES,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn nodes_with_info_both_keys_populated() {
+    let reply = nodes_with_info_reply(vec![(
+        "peer@127.0.0.1",
+        vec![
+            ("connection_id", Term::Integer(42)),
+            ("node_type", atom_term("hidden")),
+        ],
+    )]);
+    let infos = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: true,
+            node_type: true,
+        },
+        NODES,
+    )
+    .unwrap();
+    assert_eq!(infos[0].connection_id, Some(Some(42)));
+    assert_eq!(
+        infos[0].node_type,
+        Some(erly_system_info::NodeTypeInfo::Hidden)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_flag: previous value decoding
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_flag_previous_unsigned_integer() {
+    let flag = SystemFlag::BacktraceDepth(20);
+    let prev = parse_system_flag_reply(uint(10), &flag, SYSTEM_FLAG).unwrap();
+    assert!(
+        matches!(
+            prev,
+            erly_system_info::SystemFlagPrevious::UnsignedInteger(10)
+        ),
+        "{prev:?}"
+    );
+}
+
+#[test]
+fn system_flag_previous_boolean() {
+    let flag = SystemFlag::SchedulerWallTime(true);
+    let prev = parse_system_flag_reply(atom_term("false"), &flag, SYSTEM_FLAG).unwrap();
+    assert!(
+        matches!(prev, erly_system_info::SystemFlagPrevious::Boolean(false)),
+        "{prev:?}"
+    );
+}
+
+#[test]
+fn system_flag_previous_multi_scheduling_enabled() {
+    let flag = SystemFlag::MultiScheduling(erly_system_info::MultiSchedulingBlockState::Block);
+    let prev = parse_system_flag_reply(atom_term("enabled"), &flag, SYSTEM_FLAG).unwrap();
+    assert!(
+        matches!(
+            prev,
+            erly_system_info::SystemFlagPrevious::MultiSchedulingState(
+                erly_system_info::MultiSchedulingState::Enabled
+            )
+        ),
+        "{prev:?}"
+    );
+}
+
+#[test]
+fn system_flag_previous_multi_scheduling_blocked_normal() {
+    // OTP's bif.c returns `am_blocked_normal` when normal scheduling is
+    // already blocked on entry to system_flag(multi_scheduling, block_normal).
+    // The spec at erlang.erl:9944 is narrower than the C runtime; the wire
+    // bytes from bif.c:4980-4986 and :5431 are authoritative.
+    let flag =
+        SystemFlag::MultiScheduling(erly_system_info::MultiSchedulingBlockState::BlockNormal);
+    let prev = parse_system_flag_reply(atom_term("blocked_normal"), &flag, SYSTEM_FLAG).unwrap();
+    assert!(
+        matches!(
+            prev,
+            erly_system_info::SystemFlagPrevious::MultiSchedulingState(
+                erly_system_info::MultiSchedulingState::BlockedNormal
+            )
+        ),
+        "{prev:?}"
+    );
+}
+
+#[test]
+fn system_flag_previous_malformed() {
+    let flag = SystemFlag::BacktraceDepth(20);
+    let err = parse_system_flag_reply(atom_term("not_an_int"), &flag, SYSTEM_FLAG).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- OpaqueTerm pass-through
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_allocated_areas_opaque() {
+    let reply = Term::List {
+        elements: vec![Term::Tuple(vec![atom_term("sys_misc"), uint(1024)])],
+        tail: Box::new(Term::Nil),
+    };
+    let val =
+        parse_system_info_reply(reply.clone(), SystemInfoKey::AllocatedAreas, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(&val, erly_system_info::SystemInfoValue::OpaqueTerm(t) if *t == reply),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_cpu_topology_opaque() {
+    // cpu_topology returns a complex nested term; verify it passes through as OpaqueTerm.
+    let reply = atom_term("undefined");
+    let val =
+        parse_system_info_reply(reply.clone(), SystemInfoKey::CpuTopology, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(&val, erly_system_info::SystemInfoValue::OpaqueTerm(t) if *t == reply),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_dist_opaque() {
+    let reply = Term::Binary(b"dist_state".to_vec());
+    let val = parse_system_info_reply(reply.clone(), SystemInfoKey::Dist, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(&val, erly_system_info::SystemInfoValue::OpaqueTerm(t) if *t == reply),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- cpu_quota (pos_integer() | unknown)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_cpu_quota_known() {
+    let val = parse_system_info_reply(uint(4), SystemInfoKey::CpuQuota, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(val, erly_system_info::SystemInfoValue::CpuQuota(Some(4))),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_cpu_quota_unknown() {
+    let val = parse_system_info_reply(atom_term("unknown"), SystemInfoKey::CpuQuota, SYSTEM_INFO)
+        .unwrap();
+    assert!(
+        matches!(val, erly_system_info::SystemInfoValue::CpuQuota(None)),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- delayed_node_table_gc (infinity | non_neg_integer())
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_delayed_node_table_gc_integer() {
+    let val =
+        parse_system_info_reply(uint(10), SystemInfoKey::DelayedNodeTableGc, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::DelayedNodeTableGc(Some(10))
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_delayed_node_table_gc_infinity() {
+    let val = parse_system_info_reply(
+        atom_term("infinity"),
+        SystemInfoKey::DelayedNodeTableGc,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::DelayedNodeTableGc(None)
+        ),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- dist_buf_busy_limit (non_neg_integer())
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_dist_buf_busy_limit() {
+    let val =
+        parse_system_info_reply(uint(1024), SystemInfoKey::DistBufBusyLimit, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::UnsignedInteger(1024)
+        ),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- dynamic_trace (none | dtrace | systemtap)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_dynamic_trace_none() {
+    let val = parse_system_info_reply(atom_term("none"), SystemInfoKey::DynamicTrace, SYSTEM_INFO)
+        .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::DynamicTrace(DynamicTrace::None)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_dynamic_trace_dtrace() {
+    let val = parse_system_info_reply(
+        atom_term("dtrace"),
+        SystemInfoKey::DynamicTrace,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::DynamicTrace(DynamicTrace::DTrace)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_dynamic_trace_systemtap() {
+    let val = parse_system_info_reply(
+        atom_term("systemtap"),
+        SystemInfoKey::DynamicTrace,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::DynamicTrace(DynamicTrace::SystemTap)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_dynamic_trace_malformed() {
+    let err = parse_system_info_reply(
+        atom_term("bpftrace"),
+        SystemInfoKey::DynamicTrace,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- simple booleans
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_dynamic_trace_probes_true() {
+    let val = parse_system_info_reply(
+        atom_term("true"),
+        SystemInfoKey::DynamicTraceProbes,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(val, erly_system_info::SystemInfoValue::Boolean(true)),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_eager_check_io_false() {
+    let val = parse_system_info_reply(atom_term("false"), SystemInfoKey::EagerCheckIo, SYSTEM_INFO)
+        .unwrap();
+    assert!(
+        matches!(val, erly_system_info::SystemInfoValue::Boolean(false)),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_port_parallelism_true() {
+    let val = parse_system_info_reply(
+        atom_term("true"),
+        SystemInfoKey::PortParallelism,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(val, erly_system_info::SystemInfoValue::Boolean(true)),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_threads_true() {
+    let val =
+        parse_system_info_reply(atom_term("true"), SystemInfoKey::Threads, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(val, erly_system_info::SystemInfoValue::Boolean(true)),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- halt_flush_timeout (non_neg_integer() | infinity)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_halt_flush_timeout_integer() {
+    let val =
+        parse_system_info_reply(uint(5000), SystemInfoKey::HaltFlushTimeout, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::HaltFlushTimeout(Some(5000))
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_halt_flush_timeout_infinity() {
+    let val = parse_system_info_reply(
+        atom_term("infinity"),
+        SystemInfoKey::HaltFlushTimeout,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::HaltFlushTimeout(None)
+        ),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- multi_scheduling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_multi_scheduling_enabled() {
+    let val = parse_system_info_reply(
+        atom_term("enabled"),
+        SystemInfoKey::MultiScheduling,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::MultiScheduling(MultiSchedulingStatus::Enabled)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_multi_scheduling_blocked() {
+    let val = parse_system_info_reply(
+        atom_term("blocked"),
+        SystemInfoKey::MultiScheduling,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::MultiScheduling(MultiSchedulingStatus::Blocked)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_multi_scheduling_blocked_normal() {
+    let val = parse_system_info_reply(
+        atom_term("blocked_normal"),
+        SystemInfoKey::MultiScheduling,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::MultiScheduling(
+                MultiSchedulingStatus::BlockedNormal
+            )
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_multi_scheduling_disabled() {
+    let val = parse_system_info_reply(
+        atom_term("disabled"),
+        SystemInfoKey::MultiScheduling,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::MultiScheduling(MultiSchedulingStatus::Disabled)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_multi_scheduling_malformed() {
+    let err = parse_system_info_reply(
+        atom_term("supercharged"),
+        SystemInfoKey::MultiScheduling,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- outstanding_system_requests_limit / scheduler_id / trace_control_word
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_outstanding_system_requests_limit_integer() {
+    let val = parse_system_info_reply(
+        uint(65536),
+        SystemInfoKey::OutstandingSystemRequestsLimit,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::UnsignedInteger(65536)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_scheduler_id_integer() {
+    let val = parse_system_info_reply(uint(3), SystemInfoKey::SchedulerId, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(val, erly_system_info::SystemInfoValue::UnsignedInteger(3)),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_trace_control_word_integer() {
+    let val =
+        parse_system_info_reply(uint(0), SystemInfoKey::TraceControlWord, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(val, erly_system_info::SystemInfoValue::UnsignedInteger(0)),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- system_logger
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_system_logger_logger_atom() {
+    let val = parse_system_info_reply(
+        atom_term("logger"),
+        SystemInfoKey::SystemLogger,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::SystemLogger(erly_system_info::SystemLogger::Logger)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_system_logger_undefined() {
+    let val = parse_system_info_reply(
+        atom_term("undefined"),
+        SystemInfoKey::SystemLogger,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::SystemLogger(
+                erly_system_info::SystemLogger::Undefined
+            )
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_system_logger_malformed() {
+    let err =
+        parse_system_info_reply(uint(42), SystemInfoKey::SystemLogger, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- tolerant_timeofday / update_cpu_info
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_tolerant_timeofday_enabled() {
+    let val = parse_system_info_reply(
+        atom_term("enabled"),
+        SystemInfoKey::TolerantTimeofday,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::TolerantTimeofday(true)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_tolerant_timeofday_disabled() {
+    let val = parse_system_info_reply(
+        atom_term("disabled"),
+        SystemInfoKey::TolerantTimeofday,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::SystemInfoValue::TolerantTimeofday(false)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_tolerant_timeofday_malformed() {
+    let err = parse_system_info_reply(
+        atom_term("maybe"),
+        SystemInfoKey::TolerantTimeofday,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// apply_system_info_value: accumulator tests
+//
+// These verify the primary consumer-facing API for the multi-call
+// system_info_many pattern. Without these tests, a mis-keyed variant in the
+// match would silently discard decoded values and the caller's SystemInfo
+// struct would remain unpopulated.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn apply_system_info_value_string_otp_release() {
+    let mut info = SystemInfo::default();
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::OtpRelease,
+        SystemInfoValue::String("28".to_owned()),
+    );
+    assert_eq!(info.otp_release.as_deref(), Some("28"));
+}
+
+#[test]
+fn apply_system_info_value_unsigned_integer_schedulers() {
+    let mut info = SystemInfo::default();
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::Schedulers,
+        SystemInfoValue::UnsignedInteger(8),
+    );
+    assert_eq!(info.schedulers, Some(8));
+}
+
+#[test]
+fn apply_system_info_value_boolean_smp_support() {
+    let mut info = SystemInfo::default();
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::SmpSupport,
+        SystemInfoValue::Boolean(true),
+    );
+    assert_eq!(info.smp_support, Some(true));
+}
+
+#[test]
+fn apply_system_info_value_logical_processors() {
+    let mut info = SystemInfo::default();
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::LogicalProcessors,
+        SystemInfoValue::LogicalProcessors(Some(4)),
+    );
+    assert_eq!(info.logical_processors, Some(Some(4)));
+}
+
+#[test]
+fn apply_system_info_value_wrong_variant_is_noop() {
+    // Passing a value whose variant does not match the key leaves the field unset.
+    // This documents the opt-in accumulation contract: mismatched variant = no update.
+    let mut info = SystemInfo::default();
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::Schedulers,
+        SystemInfoValue::Boolean(true),
+    );
+    assert_eq!(info.schedulers, None);
+}
+
+// ---------------------------------------------------------------------------
+// Decoder u64->u32 overflow guard
+//
+// OTP returns non_neg_integer() for logical_processors, which can in theory
+// be > u32::MAX. Without the bounds check the decoder would silently truncate,
+// producing a wildly wrong value. The guard must surface DecodeKey.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn logical_processors_u64_overflow_is_rejected() {
+    // u32::MAX + 1 cannot fit in u32 and must not silently wrap.
+    let overflow = u32::MAX as u64 + 1;
+    // The value cannot fit in i32; build a BigInt instead.
+    use erly_etf::{BigInt, Sign};
+    let reply = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: {
+            let mut v = Vec::new();
+            let mut r = overflow;
+            while r > 0 {
+                v.push((r & 0xff) as u8);
+                r >>= 8;
+            }
+            v
+        },
+    });
+    let err =
+        parse_system_info_reply(reply, SystemInfoKey::LogicalProcessors, SYSTEM_INFO).unwrap_err();
+    assert!(
+        matches!(err, SystemInfoError::DecodeKey { .. }),
+        "expected DecodeKey for overflowing value, got {err:?}"
+    );
+}
+
+#[test]
+fn cpu_quota_u64_overflow_is_rejected() {
+    use erly_etf::{BigInt, Sign};
+    let overflow = u32::MAX as u64 + 1;
+    let reply = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: {
+            let mut v = Vec::new();
+            let mut r = overflow;
+            while r > 0 {
+                v.push((r & 0xff) as u8);
+                r >>= 8;
+            }
+            v
+        },
+    });
+    let err = parse_system_info_reply(reply, SystemInfoKey::CpuQuota, SYSTEM_INFO).unwrap_err();
+    assert!(
+        matches!(err, SystemInfoError::DecodeKey { .. }),
+        "expected DecodeKey for overflowing cpu_quota value, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// decode_string: non-integer charlist element surfaces as DecodeKey
+//
+// The silent `_ => {}` drop allowed malformed charlists to produce truncated
+// strings. A charlist element that is neither SmallInteger nor Integer
+// indicates an OTP version mismatch and must surface as an error.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_string_charlist_atom_element_is_rejected() {
+    // A charlist like [$a, bad_atom, $c] -- the atom element must error, not be dropped.
+    let reply = Term::List {
+        elements: vec![
+            Term::SmallInteger(b'a'),
+            atom_term("bad_atom"),
+            Term::SmallInteger(b'c'),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let err = parse_system_info_reply(reply, SystemInfoKey::OtpRelease, SYSTEM_INFO).unwrap_err();
+    assert!(
+        matches!(err, SystemInfoError::DecodeKey { .. }),
+        "expected DecodeKey for non-integer charlist element, got {err:?}"
+    );
+}
+
+#[test]
+fn decode_string_charlist_binary_element_is_rejected() {
+    // A binary inside a charlist is also an invalid shape.
+    let reply = Term::List {
+        elements: vec![Term::Binary(b"28".to_vec())],
+        tail: Box::new(Term::Nil),
+    };
+    let err = parse_system_info_reply(reply, SystemInfoKey::OtpRelease, SYSTEM_INFO).unwrap_err();
+    assert!(
+        matches!(err, SystemInfoError::DecodeKey { .. }),
+        "expected DecodeKey for binary charlist element, got {err:?}"
+    );
+}
+
+#[test]
+fn decode_string_valid_charlist_succeeds() {
+    // Sanity: a charlist of valid codepoints still decodes correctly after the fix.
+    let reply = Term::List {
+        elements: vec![Term::SmallInteger(b'h'), Term::SmallInteger(b'i')],
+        tail: Box::new(Term::Nil),
+    };
+    let val = parse_system_info_reply(reply, SystemInfoKey::OtpRelease, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(&val, SystemInfoValue::String(s) if s == "hi"),
+        "expected String(\"hi\"), got {val:?}"
+    );
+}
+
+#[test]
+fn system_info_update_cpu_info_changed() {
+    let val = parse_system_info_reply(
+        atom_term("changed"),
+        SystemInfoKey::UpdateCpuInfo,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(val, erly_system_info::SystemInfoValue::UpdateCpuInfo(true)),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_update_cpu_info_unchanged() {
+    let val = parse_system_info_reply(
+        atom_term("unchanged"),
+        SystemInfoKey::UpdateCpuInfo,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(val, erly_system_info::SystemInfoValue::UpdateCpuInfo(false)),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: parameterized tuple-form keys (F-0003)
+//
+// WordsizeInternal and WordsizeExternal return 4|8 (typed integer).
+// AllocatorInfo / AllocatorSizes / CpuTopologyVariant return OpaqueTerm
+// (typed reply decoder deferred; the allocator sub-shape is rich).
+//
+// Reference: erlang.erl:10419-10510; erl_bif_info.c:2508-2545.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_wordsize_internal_decodes_as_integer() {
+    // system_info({wordsize, internal}) returns 4 or 8 (internal word size).
+    // Decoder returns UnsignedInteger matching the atom-only Wordsize key.
+    let val =
+        parse_system_info_reply(uint(8), SystemInfoKey::WordsizeInternal, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(val, erly_system_info::SystemInfoValue::UnsignedInteger(8)),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_wordsize_external_decodes_as_integer() {
+    // system_info({wordsize, external}) returns 4 or 8 (external word size).
+    let val =
+        parse_system_info_reply(uint(4), SystemInfoKey::WordsizeExternal, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(val, erly_system_info::SystemInfoValue::UnsignedInteger(4)),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_wordsize_internal_malformed() {
+    let err = parse_system_info_reply(
+        atom_term("big"),
+        SystemInfoKey::WordsizeInternal,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+}
+
+#[test]
+fn system_info_wordsize_external_malformed() {
+    let err = parse_system_info_reply(
+        atom_term("huge"),
+        SystemInfoKey::WordsizeExternal,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+}
+
+#[test]
+fn system_info_allocator_info_passthrough_as_opaque() {
+    // {allocator, binary_alloc} reply is a complex nested term; decoder
+    // returns OpaqueTerm (typed reply decoder deferred -- allocator sub-shape
+    // is rich and consumer-specific). This is the same deferral pattern as
+    // the atom-only Allocator key.
+    let reply = Term::List {
+        elements: vec![Term::Tuple(vec![
+            atom_term("vsn"),
+            Term::List {
+                elements: vec![uint(1), uint(2), uint(3)],
+                tail: Box::new(Term::Nil),
+            },
+        ])],
+        tail: Box::new(Term::Nil),
+    };
+    let val = parse_system_info_reply(
+        reply.clone(),
+        SystemInfoKey::AllocatorInfo(erly_symbols::Atom::from_utf8(b"binary_alloc").unwrap()),
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(&val, erly_system_info::SystemInfoValue::OpaqueTerm(t) if *t == reply),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_allocator_sizes_passthrough_as_opaque() {
+    // {allocator_sizes, binary_alloc} -- no atom-only equivalent exists.
+    // Decoder returns OpaqueTerm (typed reply decoder deferred).
+    let reply = Term::List {
+        elements: vec![Term::Tuple(vec![atom_term("mbcs"), uint(1024)])],
+        tail: Box::new(Term::Nil),
+    };
+    let val = parse_system_info_reply(
+        reply.clone(),
+        SystemInfoKey::AllocatorSizes(erly_symbols::Atom::from_utf8(b"binary_alloc").unwrap()),
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(&val, erly_system_info::SystemInfoValue::OpaqueTerm(t) if *t == reply),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_cpu_topology_variant_passthrough_as_opaque() {
+    // {cpu_topology, defined|detected|used} returns a complex topology term.
+    // Decoder returns OpaqueTerm for all three variants.
+    for variant in [
+        CpuTopologyVariant::Defined,
+        CpuTopologyVariant::Detected,
+        CpuTopologyVariant::Used,
+    ] {
+        let reply = atom_term("undefined");
+        let val = parse_system_info_reply(
+            reply.clone(),
+            SystemInfoKey::CpuTopologyVariant(variant),
+            SYSTEM_INFO,
+        )
+        .unwrap();
+        assert!(
+            matches!(&val, erly_system_info::SystemInfoValue::OpaqueTerm(t) if *t == reply),
+            "variant {variant:?}: {val:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// statistics: microstate_accounting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn statistics_microstate_accounting_undefined() {
+    let val = parse_statistics_reply(
+        atom_term("undefined"),
+        StatisticsKey::MicrostateAccounting,
+        STATISTICS,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            erly_system_info::StatisticsValue::MicrostateAccounting(None)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn statistics_microstate_accounting_list_of_maps_passthrough() {
+    // Build a minimal `[#{type => scheduler, id => 1, counters => #{}}]`.
+    let counters_map = Term::Map(vec![]);
+    let thread_map = Term::Map(vec![
+        (atom_term("type"), atom_term("scheduler")),
+        (atom_term("id"), uint(1)),
+        (atom_term("counters"), counters_map),
+    ]);
+    let reply = Term::List {
+        elements: vec![thread_map.clone()],
+        tail: Box::new(Term::Nil),
+    };
+    let val = parse_statistics_reply(
+        reply.clone(),
+        StatisticsKey::MicrostateAccounting,
+        STATISTICS,
+    )
+    .unwrap();
+    match val {
+        erly_system_info::StatisticsValue::MicrostateAccounting(Some(inner)) => {
+            assert_eq!(inner, reply);
+        }
+        other => panic!("expected MicrostateAccounting(Some(_)), got {other:?}"),
+    }
+}
+
+// ===========================================================================
+// badrpc detection across all parse_*_reply entry points
+// ===========================================================================
+
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+fn exit_tuple(reason: &str) -> Term {
+    Term::Tuple(vec![atom_term("EXIT"), atom_term(reason)])
+}
+
+#[test]
+fn system_info_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_system_info_reply(
+        badrpc(atom_term("nodedown")),
+        SystemInfoKey::OtpRelease,
+        SYSTEM_INFO,
+    )
+    .expect_err("badrpc should fail");
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::BadRpc {
+                call: "erlang:system_info",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn system_info_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("system_limit");
+    let err = parse_system_info_reply(
+        badrpc(reason.clone()),
+        SystemInfoKey::ProcessCount,
+        SYSTEM_INFO,
+    )
+    .expect_err("badrpc");
+    let SystemInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn statistics_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_statistics_reply(
+        badrpc(atom_term("nodedown")),
+        StatisticsKey::RunQueue,
+        STATISTICS,
+    )
+    .expect_err("badrpc should fail");
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::BadRpc {
+                call: "erlang:statistics",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn statistics_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("badarg");
+    let err = parse_statistics_reply(
+        badrpc(reason.clone()),
+        StatisticsKey::Reductions,
+        STATISTICS,
+    )
+    .expect_err("badrpc");
+    let SystemInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn memory_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_memory_reply(badrpc(atom_term("nodedown")), MEMORY).expect_err("badrpc");
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::BadRpc {
+                call: "erlang:memory",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn memory_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("system_limit");
+    let err = parse_memory_reply(badrpc(reason.clone()), MEMORY).expect_err("badrpc");
+    let SystemInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn memory_one_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_memory_one_reply(badrpc(atom_term("nodedown")), MemoryType::Total, MEMORY)
+        .expect_err("badrpc");
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::BadRpc {
+                call: "erlang:memory",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn memory_one_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("undef");
+    let err = parse_memory_one_reply(badrpc(reason.clone()), MemoryType::Processes, MEMORY)
+        .expect_err("badrpc");
+    let SystemInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn nodes_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_nodes_reply(badrpc(atom_term("nodedown")), NODES).expect_err("badrpc");
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::BadRpc {
+                call: "erlang:nodes",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn nodes_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("badarg");
+    let err = parse_nodes_reply(badrpc(reason.clone()), NODES).expect_err("badrpc");
+    let SystemInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn nodes_with_info_badrpc_nodedown_returns_bad_rpc() {
+    let filter = NodeFilter::Visible;
+    let opts = NodesInfoOptions::default();
+    let err = parse_nodes_with_info_reply(badrpc(atom_term("nodedown")), &filter, &opts, NODES)
+        .expect_err("badrpc");
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::BadRpc {
+                call: "erlang:nodes",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn nodes_with_info_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("undef");
+    let filter = NodeFilter::Visible;
+    let opts = NodesInfoOptions::default();
+    let err = parse_nodes_with_info_reply(badrpc(reason.clone()), &filter, &opts, NODES)
+        .expect_err("badrpc");
+    let SystemInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn system_flag_badrpc_nodedown_returns_bad_rpc() {
+    let flag = SystemFlag::BacktraceDepth(8);
+    let err = parse_system_flag_reply(badrpc(atom_term("nodedown")), &flag, "erlang:system_flag")
+        .expect_err("badrpc");
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::BadRpc {
+                call: "erlang:system_flag",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn system_flag_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("system_limit");
+    let flag = SystemFlag::SchedulersOnline(4);
+    let err = parse_system_flag_reply(badrpc(reason.clone()), &flag, "erlang:system_flag")
+        .expect_err("badrpc");
+    let SystemInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}

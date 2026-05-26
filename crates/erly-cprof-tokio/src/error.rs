@@ -1,0 +1,250 @@
+//! Error type for the async cprof tokio wrapper.
+//!
+//! Mirrors `erly-cprof-blocking::CprofClientError`, replacing
+//! `DistBlockingError` with `DistTokioError` and the `BlockingError` impl
+//! with `From<DriveError<A::Error>>` required by `AsyncClient`.
+
+use std::error::Error as StdError;
+
+use erly_cprof::CprofError;
+use erly_etf::Term;
+use erly_rpc::SpawnNotNegotiated;
+use erly_rpc_tokio::DriveError;
+
+// ---------------------------------------------------------------------------
+// CprofTokioClientError
+// ---------------------------------------------------------------------------
+
+/// Errors returned by [`CprofTokioClient`](crate::CprofTokioClient).
+#[derive(Debug, thiserror::Error)]
+pub enum CprofTokioClientError {
+    /// Connect / dist-handshake failure during
+    /// [`CprofTokioClient::connect`](crate::CprofTokioClient::connect).
+    #[error("dist connect failed: {0}")]
+    Connect(#[source] erly_erldist_tokio::DistTokioError),
+
+    /// Mid-call control-plane error from the underlying [`AsyncAdapter`].
+    ///
+    /// [`AsyncAdapter`]: erly_erldist::AsyncAdapter
+    #[error("control-plane adapter failed: {0}")]
+    Adapter(#[source] Box<dyn StdError + Send + Sync>),
+
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes, nodedown, and timeout
+    /// failures in this shape (`rpc.erl:306-323`, `rpc.erl:540-563`).
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed to keep size even.
+        reason: Box<Term>,
+    },
+
+    /// RPC reply was an unexpected shape.
+    ///
+    /// Fired when a call that is expected to return a count integer
+    /// (`start`, `stop`, `restart`) or the typed `analyse` shape
+    /// returns something else.
+    #[error("unexpected reply to {call}: {term:?}")]
+    UnexpectedReply {
+        /// The remote function whose reply was malformed.
+        call: &'static str,
+        /// The reply term as received. Boxed so error variants stay small.
+        term: Box<Term>,
+    },
+
+    /// `cprof:analyse/*` reply could not be decoded by `erly-cprof`.
+    ///
+    /// The reply was a term (list or tuple) but did not match the
+    /// `{AllCallCount, ModList}` or `{Mod, ModCallCount, FuncList}`
+    /// shape.
+    #[error("decode failed for {call}: {source}")]
+    Decode {
+        /// The remote function whose reply could not be decoded.
+        call: &'static str,
+        /// The upstream decode error from `erly-cprof`.
+        #[source]
+        source: CprofError,
+    },
+
+    /// Caller passed a `duration` of zero to `sample`; the BIF would
+    /// accept it but the profiling window would capture nothing useful.
+    /// Validated client-side to save a round-trip.
+    #[error("invalid window for sample: {0}")]
+    InvalidWindow(&'static str),
+
+    /// Spawn was not negotiated for this connection but an erpc call
+    /// was attempted (ADR 0012).
+    #[error("rpc encode failed: {0}")]
+    SpawnNotNegotiated(#[source] SpawnNotNegotiated),
+
+    /// Wire-layer encoding failure. Surfaced when an argument cannot
+    /// be expressed in the BIF's typed wire shape (e.g. `cprof:start/3`
+    /// arity > 255).
+    #[error("wire encode failed: {0}")]
+    WireEncode(#[source] erly_cprof_blocking::WireEncodeError),
+
+    /// Round-trip exceeded the per-call timeout (window-aware for `sample`).
+    #[error("rpc round-trip timed out for {call}")]
+    RpcTimeout {
+        /// The remote function whose reply we were waiting for.
+        call: &'static str,
+    },
+
+    /// Dist channel closed before the reply arrived.
+    ///
+    /// Note: in the async tier, adapter send errors drain all pending wakers
+    /// with `Status::Unknown` before the driver exits, so transport-level
+    /// errors surface as `NodeDown` rather than `Adapter` (unlike the blocking
+    /// sibling, which surfaces them as `Adapter`).
+    #[error("dist channel went down before {call} completed")]
+    NodeDown {
+        /// The remote function whose reply we were waiting for.
+        call: &'static str,
+    },
+
+    /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
+    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    ///
+    /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
+    #[error("handshake identity has zero creation: {0}")]
+    ZeroCreation(erly_rpc::ZeroCreation),
+
+    /// The async driver task exited unexpectedly while the call was in flight.
+    #[error("async driver task ended unexpectedly during {call}")]
+    DriverGone {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// From<DriveError<E>> -- required by AsyncClient<A, CprofTokioClientError>
+// ---------------------------------------------------------------------------
+
+impl<E> From<DriveError<E>> for CprofTokioClientError
+where
+    E: StdError + Send + Sync + 'static,
+{
+    fn from(e: DriveError<E>) -> Self {
+        match e {
+            DriveError::Timeout(_) => Self::RpcTimeout { call: "<unknown>" },
+            DriveError::NodeDown(_) => Self::NodeDown { call: "<unknown>" },
+            DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
+            DriveError::DriverGone => Self::DriverGone { call: "<unknown>" },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_etf::Term;
+    use erly_symbols::Atom;
+
+    fn known_atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn unexpected_reply_displays_call_name() {
+        let err = CprofTokioClientError::UnexpectedReply {
+            call: "cprof:start/0",
+            term: Box::new(Term::Atom(known_atom("nope"))),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("cprof:start/0"), "{msg}");
+    }
+
+    #[test]
+    fn decode_wraps_upstream_source() {
+        let source = CprofError::InvalidShape {
+            detail: "test".to_string(),
+        };
+        let err = CprofTokioClientError::Decode {
+            call: "cprof:analyse/0",
+            source,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("cprof:analyse/0"), "{msg}");
+    }
+
+    #[test]
+    fn invalid_window_displays_message() {
+        let err = CprofTokioClientError::InvalidWindow("sample requires a non-zero window");
+        let msg = err.to_string();
+        assert!(msg.contains("non-zero"), "{msg}");
+    }
+
+    #[test]
+    fn rpc_timeout_displays_call_name() {
+        let err = CprofTokioClientError::RpcTimeout {
+            call: "cprof:analyse/0",
+        };
+        assert!(err.to_string().contains("cprof:analyse/0"));
+    }
+
+    #[test]
+    fn node_down_displays_call_name() {
+        let err = CprofTokioClientError::NodeDown {
+            call: "cprof:stop/0",
+        };
+        assert!(err.to_string().contains("cprof:stop/0"));
+    }
+
+    #[test]
+    fn adapter_error_wraps_box() {
+        #[derive(Debug)]
+        struct MockErr;
+        impl std::fmt::Display for MockErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "mock adapter err")
+            }
+        }
+        impl std::error::Error for MockErr {}
+
+        let err = CprofTokioClientError::Adapter(Box::new(MockErr));
+        assert!(err.to_string().contains("mock adapter err"));
+    }
+
+    #[test]
+    fn connect_error_displays_source_message() {
+        use erly_erldist_tokio::DistTokioError;
+        let err = CprofTokioClientError::Connect(DistTokioError::Closed);
+        let msg = err.to_string();
+        assert!(msg.contains("dist connect failed"), "{msg}");
+    }
+
+    #[test]
+    fn from_drive_error_timeout_maps_to_rpc_timeout() {
+        use std::time::Duration;
+        let err: CprofTokioClientError =
+            DriveError::<erly_otp_harness::mock_async::MockAsyncError>::Timeout(
+                Duration::from_secs(1),
+            )
+            .into();
+        assert!(
+            matches!(err, CprofTokioClientError::RpcTimeout { .. }),
+            "expected RpcTimeout, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn from_drive_error_node_down_maps_to_node_down() {
+        use erly_rpc_tokio::ClosedReason;
+        let err: CprofTokioClientError =
+            DriveError::<erly_otp_harness::mock_async::MockAsyncError>::NodeDown(
+                ClosedReason::ConnectionClosed,
+            )
+            .into();
+        assert!(
+            matches!(err, CprofTokioClientError::NodeDown { .. }),
+            "expected NodeDown, got {err:?}"
+        );
+    }
+}

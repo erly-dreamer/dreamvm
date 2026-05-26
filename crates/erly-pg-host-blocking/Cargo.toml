@@ -1,0 +1,23 @@
+[package]
+name = "erly-pg-host-blocking"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Local pg scope participant hosted by erly-node-blocking: join/leave/members with local-node state. Peer-broadcast path deferred."
+
+# Layer 8: depends on erly-node-blocking (layer 7). Provides PgHost with
+# local-node join/leave/members/which_groups surface per OTP pg semantics.
+# Peer-broadcast (CRDT-style sync with remote pg scope processes) is deferred;
+# see docs/crates/erly-pg-host-blocking.md Out-of-scope section.
+# Surface declared in `docs/crates/erly-pg-host-blocking.md`.
+
+[dependencies]
+erly-node-blocking = { path = "../erly-node-blocking" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+thiserror.workspace = true
+
+[dev-dependencies]
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
+erly-epmd-blocking = { path = "../erly-epmd-blocking" }

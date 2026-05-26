@@ -570,6 +570,1729 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-anchor"
+version = "0.0.0"
+dependencies = [
+ "erly-companion-beams",
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-app-resource"
+version = "0.0.0"
+dependencies = [
+ "erly-erl-term",
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-app-runtime"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-app-runtime-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-app-runtime",
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-app-runtime-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-app-runtime",
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-appup"
+version = "0.0.0"
+dependencies = [
+ "erly-erl-term",
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-beam-diff"
+version = "0.0.0"
+dependencies = [
+ "erly-beam-format",
+ "erly-erl-ast",
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+]
+
+[[package]]
+name = "erly-beam-disasm"
+version = "0.0.0"
+dependencies = [
+ "erly-beam-format",
+ "erly-etf",
+ "erly-symbols",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-beam-format"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "flate2",
+ "md-5",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-behaviours"
+version = "0.0.0"
+dependencies = [
+ "erly-beam-format",
+ "erly-erl-ast",
+ "erly-etf",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-boot-script"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-childspec"
+version = "0.0.0"
+dependencies = [
+ "erly-core-erlang",
+ "erly-etf",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-cluster"
+version = "0.0.0"
+dependencies = [
+ "erly-app-runtime",
+ "erly-code",
+ "erly-companion-beams",
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-global",
+ "erly-net-kernel",
+ "erly-otp-harness",
+ "erly-process-info",
+ "erly-rpc",
+ "erly-symbols",
+ "erly-system-info",
+]
+
+[[package]]
+name = "erly-cluster-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-cluster",
+ "erly-companion-beams",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-net-kernel",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-cluster-fanout"
+version = "0.0.0"
+dependencies = [
+ "erly-cluster",
+ "erly-dist-pool-blocking",
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-cluster-strategy"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd",
+ "erly-epmd-blocking",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-cluster-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-cluster",
+ "erly-companion-beams",
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-global",
+ "erly-net-kernel",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-code"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-code-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-code",
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-code-host-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-etf",
+ "erly-node-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-code-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-code-server-model"
+version = "0.0.0"
+dependencies = [
+ "erly-symbols",
+ "proptest",
+]
+
+[[package]]
+name = "erly-code-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-code",
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-companion-beams"
+version = "0.0.0"
+dependencies = [
+ "erly-beam-format",
+ "erly-etf",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-config"
+version = "0.0.0"
+dependencies = [
+ "erly-erl-term",
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-cookie"
+version = "0.0.0"
+dependencies = [
+ "erly-symbols",
+ "rand 0.9.4",
+ "serde",
+ "tempfile",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-core-erlang"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-cover"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-cover-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-anchor",
+ "erly-beam-format",
+ "erly-cluster-fanout",
+ "erly-companion-beams",
+ "erly-cover-types",
+ "erly-dist-pool-blocking",
+ "erly-erl-ast",
+ "erly-erl-rewrite",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-cover-types"
+version = "0.0.0"
+dependencies = [
+ "erly-erl-rewrite",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-cprof"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-cprof-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-cprof",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-cprof-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-cprof",
+ "erly-cprof-blocking",
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-crashdump"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "criterion 0.8.2",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-dets"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "md-5",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-dialect"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "erly-disk-log"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "md-5",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-dist-pool-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-dist-pool-types",
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-otp-harness",
+ "erly-symbols",
+ "rand 0.9.4",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-dist-pool-tokio"
+version = "0.0.0"
+dependencies = [
+ "console-subscriber",
+ "erly-dist-pool-types",
+ "erly-erldist",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "futures-util",
+ "rand 0.9.4",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-dist-pool-types"
+version = "0.0.0"
+dependencies = [
+ "erly-symbols",
+ "rand 0.9.4",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-edoc"
+version = "0.0.0"
+
+[[package]]
+name = "erly-elixir-dbgi"
+version = "0.0.0"
+dependencies = [
+ "erly-beam-format",
+ "erly-etf",
+ "erly-symbols",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-elixir-quoted"
+version = "0.0.0"
+dependencies = [
+ "erly-source",
+ "tree-sitter",
+]
+
+[[package]]
+name = "erly-elixir-spec"
+version = "0.0.0"
+dependencies = [
+ "erly-beam-format",
+ "erly-elixir-dbgi",
+ "erly-erl-ast",
+ "erly-etf",
+ "erly-spec",
+ "erly-symbols",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-epmd"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-epmd-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd",
+]
+
+[[package]]
+name = "erly-epmd-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-eprof"
+version = "0.0.0"
+dependencies = [
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-eprof-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-eprof",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-file",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-erl-ast"
+version = "0.0.0"
+dependencies = [
+ "erly-beam-format",
+ "erly-etf",
+ "erly-symbols",
+ "num-bigint",
+ "proptest",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-erl-rewrite"
+version = "0.0.0"
+dependencies = [
+ "erly-beam-format",
+ "erly-erl-ast",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-erl-term"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-erldist"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "md-5",
+ "proptest",
+ "rand 0.9.4",
+ "serde",
+ "toml 0.8.23",
+ "trait-variant",
+]
+
+[[package]]
+name = "erly-erldist-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-etf",
+ "erly-rpc",
+ "erly-symbols",
+ "if-addrs",
+ "md-5",
+ "nix",
+]
+
+[[package]]
+name = "erly-erldist-tls-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-rpc",
+ "erly-symbols",
+ "md-5",
+ "nix",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "erly-erldist-tls-tokio"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "erly-epmd-tokio",
+ "erly-erldist",
+ "erly-erldist-tls-blocking",
+ "erly-erldist-tokio",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "erly-erldist-tokio"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "erly-epmd-tokio",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-erpc-host-blocking"
+version = "0.0.0"
+dependencies = [
+ "crossbeam-channel",
+ "erly-epmd-blocking",
+ "erly-etf",
+ "erly-node-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-erpc-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-etf"
+version = "0.0.0"
+dependencies = [
+ "criterion 0.5.1",
+ "erly-symbols",
+ "flate2",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-ets-snapshot"
+version = "0.0.0"
+dependencies = [
+ "erly-disk-log",
+ "erly-etf",
+ "erly-symbols",
+ "md-5",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-exdoc"
+version = "0.0.0"
+dependencies = [
+ "erly-source",
+ "tree-sitter",
+]
+
+[[package]]
+name = "erly-file"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-file-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-file",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-fprof"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "erly-trace-events",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-fprof-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-fprof",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-fprof-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-fprof",
+ "erly-fprof-blocking",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-genserver-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-blocking",
+ "erly-otp-harness",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-genserver-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-gleam-cache"
+version = "0.0.0"
+dependencies = [
+ "capnp",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-global"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-global-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-global",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-global-host-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-etf",
+ "erly-node-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-global-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-global-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-global",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-instrument"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-instrument-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-instrument",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-instrument-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-instrument",
+ "erly-instrument-blocking",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-io-host-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-etf",
+ "erly-node-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-io-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-mnesia"
+version = "0.0.0"
+dependencies = [
+ "erly-dets",
+ "erly-disk-log",
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-msacc"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-msacc-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-msacc",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-msacc-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-msacc",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-net-kernel"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-net-kernel-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-net-kernel",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-net-kernel-host-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-etf",
+ "erly-node-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-net-kernel-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-node-tokio",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-net-kernel-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-net-kernel",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-node-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-erldist-tls-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-process-info-blocking",
+ "erly-rpc",
+ "erly-symbols",
+ "rcgen",
+ "rustls",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-node-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-otp-harness"
+version = "0.0.0"
+dependencies = [
+ "erly-app-runtime-blocking",
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "tokio",
+]
+
+[[package]]
+name = "erly-persistent-term"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-persistent-term-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-persistent-term",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-persistent-term-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-persistent-term",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-pg"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-pg-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-pg",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-pg-host-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-etf",
+ "erly-node-blocking",
+ "erly-otp-harness",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-pg-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-pg-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-pg",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-port-info"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-port-info-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-port-info",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-process-info"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-process-info-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-process-info",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-process-info-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-process-info",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-project"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-project-lock"
+version = "0.0.0"
+dependencies = [
+ "erly-erl-term",
+ "erly-etf",
+ "erly-source",
+ "thiserror",
+ "tree-sitter",
+]
+
+[[package]]
+name = "erly-project-probe"
+version = "0.0.0"
+dependencies = [
+ "erly-project",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-release"
+version = "0.0.0"
+dependencies = [
+ "erly-appup",
+ "erly-beam-format",
+ "erly-erl-term",
+ "erly-etf",
+ "erly-symbols",
+ "flate2",
+ "proptest",
+ "serde",
+ "tar",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-relup"
+version = "0.0.0"
+dependencies = [
+ "erly-appup",
+ "erly-erl-term",
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-rpc"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-rpc-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-rpc-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-source"
+version = "0.0.0"
+dependencies = [
+ "rowan",
+ "tree-sitter",
+ "tree-sitter-elixir",
+ "tree-sitter-erlang",
+ "tree-sitter-gleam",
+]
+
+[[package]]
+name = "erly-spec"
+version = "0.0.0"
+dependencies = [
+ "erly-erl-ast",
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-spec-lower"
+version = "0.0.0"
+dependencies = [
+ "erly-beam-format",
+ "erly-erl-ast",
+ "erly-etf",
+ "erly-spec",
+ "erly-symbols",
+ "erly-types",
+]
+
+[[package]]
+name = "erly-supervisor"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-supervisor-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-supervisor",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-supervisor-host-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-etf",
+ "erly-node-blocking",
+ "erly-otp-harness",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-supervisor-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-supervisor-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-supervisor",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-symbols"
+version = "0.0.0"
+dependencies = [
+ "criterion 0.8.2",
+ "proptest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "erly-sys"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-sys-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "erly-sys",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-system-info"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-system-info-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "erly-system-info",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-system-info-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "erly-system-info",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-trace-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "erly-trace-events",
+ "erly-tracer-client",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-trace-events"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-trace-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "erly-trace-blocking",
+ "erly-trace-events",
+ "erly-tracer-client",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-tracer-client"
+version = "0.0.0"
+dependencies = [
+ "erly-trace-events",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-ttb"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "erly-trace-events",
+ "proptest",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-types"
+version = "0.0.0"
+dependencies = [
+ "criterion 0.5.1",
+ "erly-symbols",
+ "proptest",
+]
+
+[[package]]
+name = "erly-types-stdlib"
+version = "0.0.0"
+dependencies = [
+ "erly-symbols",
+ "erly-types",
+]
+
+[[package]]
 name = "errno"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1623,1729 +3346,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rizer-anchor"
-version = "0.0.0"
-dependencies = [
- "rizer-companion-beams",
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-app-resource"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-erl-term",
- "rizer-etf",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-app-runtime"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-app-runtime-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-app-runtime",
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-app-runtime-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-app-runtime",
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-appup"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-erl-term",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-beam-diff"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-beam-format",
- "rizer-erl-ast",
- "rizer-etf",
- "rizer-symbols",
-]
-
-[[package]]
-name = "rizer-beam-disasm"
-version = "0.0.0"
-dependencies = [
- "rizer-beam-format",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-beam-format"
-version = "0.0.0"
-dependencies = [
- "flate2",
- "md-5",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-behaviours"
-version = "0.0.0"
-dependencies = [
- "rizer-beam-format",
- "rizer-erl-ast",
- "rizer-etf",
- "rizer-symbols",
-]
-
-[[package]]
-name = "rizer-boot-script"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-etf",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-childspec"
-version = "0.0.0"
-dependencies = [
- "rizer-core-erlang",
- "rizer-etf",
- "rizer-symbols",
-]
-
-[[package]]
-name = "rizer-cluster"
-version = "0.0.0"
-dependencies = [
- "rizer-app-runtime",
- "rizer-code",
- "rizer-companion-beams",
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-global",
- "rizer-net-kernel",
- "rizer-otp-harness",
- "rizer-process-info",
- "rizer-rpc",
- "rizer-symbols",
- "rizer-system-info",
-]
-
-[[package]]
-name = "rizer-cluster-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-cluster",
- "rizer-companion-beams",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-net-kernel",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-cluster-fanout"
-version = "0.0.0"
-dependencies = [
- "rizer-cluster",
- "rizer-dist-pool-blocking",
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
-]
-
-[[package]]
-name = "rizer-cluster-strategy"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd",
- "rizer-epmd-blocking",
- "rizer-symbols",
-]
-
-[[package]]
-name = "rizer-cluster-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-cluster",
- "rizer-companion-beams",
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-global",
- "rizer-net-kernel",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-code"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-code-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-code",
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-code-host-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-etf",
- "rizer-node-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-code-host-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-node-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-code-server-model"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-symbols",
-]
-
-[[package]]
-name = "rizer-code-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-code",
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-companion-beams"
-version = "0.0.0"
-dependencies = [
- "rizer-beam-format",
- "rizer-etf",
- "rizer-symbols",
-]
-
-[[package]]
-name = "rizer-config"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-erl-term",
- "rizer-etf",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-cookie"
-version = "0.0.0"
-dependencies = [
- "rand 0.9.4",
- "rizer-symbols",
- "serde",
- "tempfile",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-core-erlang"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-cover"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "serde_json",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-cover-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-anchor",
- "rizer-beam-format",
- "rizer-cluster-fanout",
- "rizer-companion-beams",
- "rizer-cover-types",
- "rizer-dist-pool-blocking",
- "rizer-erl-ast",
- "rizer-erl-rewrite",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-cover-types"
-version = "0.0.0"
-dependencies = [
- "rizer-erl-rewrite",
- "rizer-symbols",
-]
-
-[[package]]
-name = "rizer-cprof"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-cprof-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-cprof",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-cprof-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-cprof",
- "rizer-cprof-blocking",
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-crashdump"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "criterion 0.8.2",
- "proptest",
- "rizer-symbols",
- "serde",
- "serde_json",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-dets"
-version = "0.0.0"
-dependencies = [
- "md-5",
- "proptest",
- "rizer-etf",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-dialect"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "rizer-disk-log"
-version = "0.0.0"
-dependencies = [
- "md-5",
- "proptest",
- "rizer-etf",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-dist-pool-blocking"
-version = "0.0.0"
-dependencies = [
- "rand 0.9.4",
- "rizer-dist-pool-types",
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-otp-harness",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-dist-pool-tokio"
-version = "0.0.0"
-dependencies = [
- "console-subscriber",
- "futures-util",
- "rand 0.9.4",
- "rizer-dist-pool-types",
- "rizer-erldist",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-dist-pool-types"
-version = "0.0.0"
-dependencies = [
- "rand 0.9.4",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-edoc"
-version = "0.0.0"
-
-[[package]]
-name = "rizer-elixir-dbgi"
-version = "0.0.0"
-dependencies = [
- "rizer-beam-format",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-elixir-quoted"
-version = "0.0.0"
-dependencies = [
- "rizer-source",
- "tree-sitter",
-]
-
-[[package]]
-name = "rizer-elixir-spec"
-version = "0.0.0"
-dependencies = [
- "rizer-beam-format",
- "rizer-elixir-dbgi",
- "rizer-erl-ast",
- "rizer-etf",
- "rizer-spec",
- "rizer-symbols",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-epmd"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-epmd-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd",
-]
-
-[[package]]
-name = "rizer-epmd-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-eprof"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-symbols",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-eprof-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-eprof",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-file",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-erl-ast"
-version = "0.0.0"
-dependencies = [
- "num-bigint",
- "proptest",
- "rizer-beam-format",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-erl-rewrite"
-version = "0.0.0"
-dependencies = [
- "rizer-beam-format",
- "rizer-erl-ast",
- "rizer-symbols",
-]
-
-[[package]]
-name = "rizer-erl-term"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-erldist"
-version = "0.0.0"
-dependencies = [
- "md-5",
- "proptest",
- "rand 0.9.4",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "toml 0.8.23",
- "trait-variant",
-]
-
-[[package]]
-name = "rizer-erldist-blocking"
-version = "0.0.0"
-dependencies = [
- "if-addrs",
- "md-5",
- "nix",
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-etf",
- "rizer-rpc",
- "rizer-symbols",
-]
-
-[[package]]
-name = "rizer-erldist-tls-blocking"
-version = "0.0.0"
-dependencies = [
- "md-5",
- "nix",
- "rcgen",
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-rpc",
- "rizer-symbols",
- "rustls",
- "rustls-pki-types",
-]
-
-[[package]]
-name = "rizer-erldist-tls-tokio"
-version = "0.0.0"
-dependencies = [
- "bytes",
- "rcgen",
- "rizer-epmd-tokio",
- "rizer-erldist",
- "rizer-erldist-tls-blocking",
- "rizer-erldist-tokio",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "rustls",
- "rustls-pki-types",
- "thiserror",
- "tokio",
- "tokio-rustls",
-]
-
-[[package]]
-name = "rizer-erldist-tokio"
-version = "0.0.0"
-dependencies = [
- "bytes",
- "rizer-epmd-tokio",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-erpc-host-blocking"
-version = "0.0.0"
-dependencies = [
- "crossbeam-channel",
- "rizer-epmd-blocking",
- "rizer-etf",
- "rizer-node-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-erpc-host-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-node-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-etf"
-version = "0.0.0"
-dependencies = [
- "criterion 0.5.1",
- "flate2",
- "proptest",
- "rizer-symbols",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-ets-snapshot"
-version = "0.0.0"
-dependencies = [
- "md-5",
- "proptest",
- "rizer-disk-log",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-exdoc"
-version = "0.0.0"
-dependencies = [
- "rizer-source",
- "tree-sitter",
-]
-
-[[package]]
-name = "rizer-file"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-file-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-file",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-fprof"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-etf",
- "rizer-symbols",
- "rizer-trace-events",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-fprof-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-fprof",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-fprof-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-fprof",
- "rizer-fprof-blocking",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-genserver-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-node-blocking",
- "rizer-otp-harness",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-genserver-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-node-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-gleam-cache"
-version = "0.0.0"
-dependencies = [
- "capnp",
- "proptest",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-global"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-global-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-global",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-global-host-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-etf",
- "rizer-node-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-global-host-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-node-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-global-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-global",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-instrument"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-instrument-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-instrument",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-instrument-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-instrument",
- "rizer-instrument-blocking",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-io-host-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-etf",
- "rizer-node-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-io-host-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-node-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-mnesia"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-dets",
- "rizer-disk-log",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "tempfile",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-msacc"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-msacc-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-msacc",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-msacc-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-msacc",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-net-kernel"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-net-kernel-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-net-kernel",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-net-kernel-host-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-etf",
- "rizer-node-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-net-kernel-host-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-node-tokio",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-net-kernel-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-net-kernel",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-node-blocking"
-version = "0.0.0"
-dependencies = [
- "rcgen",
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-erldist-tls-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-process-info-blocking",
- "rizer-rpc",
- "rizer-symbols",
- "rustls",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-node-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-otp-harness"
-version = "0.0.0"
-dependencies = [
- "rizer-app-runtime-blocking",
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "tokio",
-]
-
-[[package]]
-name = "rizer-persistent-term"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-persistent-term-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-persistent-term",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-persistent-term-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-persistent-term",
- "rizer-rpc",
- "rizer-rpc-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-pg"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-pg-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-pg",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-pg-host-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-etf",
- "rizer-node-blocking",
- "rizer-otp-harness",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-pg-host-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-node-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-pg-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-pg",
- "rizer-rpc",
- "rizer-rpc-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-port-info"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-port-info-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-port-info",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-process-info"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-process-info-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-process-info",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-process-info-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-process-info",
- "rizer-rpc",
- "rizer-rpc-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-project"
-version = "0.0.0"
-dependencies = [
- "tempfile",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-project-lock"
-version = "0.0.0"
-dependencies = [
- "rizer-erl-term",
- "rizer-etf",
- "rizer-source",
- "thiserror",
- "tree-sitter",
-]
-
-[[package]]
-name = "rizer-project-probe"
-version = "0.0.0"
-dependencies = [
- "rizer-project",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-release"
-version = "0.0.0"
-dependencies = [
- "flate2",
- "proptest",
- "rizer-appup",
- "rizer-beam-format",
- "rizer-erl-term",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "tar",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-relup"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-appup",
- "rizer-erl-term",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-rpc"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-erldist",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-rpc-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-rpc-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-source"
-version = "0.0.0"
-dependencies = [
- "rowan",
- "tree-sitter",
- "tree-sitter-elixir",
- "tree-sitter-erlang",
- "tree-sitter-gleam",
-]
-
-[[package]]
-name = "rizer-spec"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-erl-ast",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-spec-lower"
-version = "0.0.0"
-dependencies = [
- "rizer-beam-format",
- "rizer-erl-ast",
- "rizer-etf",
- "rizer-spec",
- "rizer-symbols",
- "rizer-types",
-]
-
-[[package]]
-name = "rizer-supervisor"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-supervisor-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-supervisor",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-supervisor-host-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-etf",
- "rizer-node-blocking",
- "rizer-otp-harness",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-supervisor-host-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-node-tokio",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-supervisor-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-tokio",
- "rizer-supervisor",
- "rizer-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-symbols"
-version = "0.0.0"
-dependencies = [
- "criterion 0.8.2",
- "proptest",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "rizer-sys"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-sys-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "rizer-sys",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-system-info"
-version = "0.0.0"
-dependencies = [
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-system-info-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "rizer-system-info",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-system-info-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-tokio",
- "rizer-symbols",
- "rizer-system-info",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-trace-blocking"
-version = "0.0.0"
-dependencies = [
- "rizer-epmd-blocking",
- "rizer-erldist",
- "rizer-erldist-blocking",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-blocking",
- "rizer-symbols",
- "rizer-trace-events",
- "rizer-tracer-client",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-trace-events"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-trace-tokio"
-version = "0.0.0"
-dependencies = [
- "rizer-erldist",
- "rizer-erldist-tokio",
- "rizer-etf",
- "rizer-otp-harness",
- "rizer-rpc",
- "rizer-rpc-tokio",
- "rizer-symbols",
- "rizer-trace-blocking",
- "rizer-trace-events",
- "rizer-tracer-client",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rizer-tracer-client"
-version = "0.0.0"
-dependencies = [
- "rizer-trace-events",
- "thiserror",
-]
-
-[[package]]
-name = "rizer-ttb"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-etf",
- "rizer-symbols",
- "rizer-trace-events",
- "serde",
- "tempfile",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-types"
-version = "0.0.0"
-dependencies = [
- "criterion 0.5.1",
- "proptest",
- "rizer-symbols",
-]
-
-[[package]]
-name = "rizer-types-stdlib"
-version = "0.0.0"
-dependencies = [
- "rizer-symbols",
- "rizer-types",
 ]
 
 [[package]]
@@ -4518,13 +4518,13 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "cargo_metadata",
+ "erly-beam-format",
+ "erly-erl-ast",
+ "erly-spec",
+ "erly-spec-lower",
+ "erly-symbols",
+ "erly-types",
  "md-5",
- "rizer-beam-format",
- "rizer-erl-ast",
- "rizer-spec",
- "rizer-spec-lower",
- "rizer-symbols",
- "rizer-types",
  "serde",
  "tempfile",
  "toml 0.9.12+spec-1.1.0",

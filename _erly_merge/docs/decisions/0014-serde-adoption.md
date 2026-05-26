@@ -5,9 +5,9 @@ Date: 2026-05-10
 
 ## Context
 
-`rizer-crashdump-inspector` (a tool in the rizer-tools project)
-is the first non-test consumer of the rizer toolbox to want
-`serde::Serialize` / `serde::Deserialize` on rizer's public types.
+`erly-crashdump-inspector` (a tool in the rizer-tools project)
+is the first non-test consumer of the erly toolbox to want
+`serde::Serialize` / `serde::Deserialize` on erly's public types.
 Its needs:
 
 - JSON output of a `CrashDump` (engine -> CLI / TUI)
@@ -22,14 +22,14 @@ Two non-obvious questions follow:
      applies `#[cfg_attr(feature = "serde", derive(...))]` to its
      public types. Off by default.
    - **Adapter crate per origin crate** (e.g.
-     `rizer-symbols-serde`). The same shape ADR 0003 takes for
+     `erly-symbols-serde`). The same shape ADR 0003 takes for
      salsa: keep the foundation crate dep-light; bolt on the
      opinionated layer in a sibling crate.
-   - **Workspace-wide `rizer-serde` adapter.** One crate
+   - **Workspace-wide `erly-serde` adapter.** One crate
      re-exports newtype wrappers around foundation types, all
      deriving serde.
 2. **What about types with construction invariants?** Identity
-   types in `rizer-symbols` validate at construction:
+   types in `erly-symbols` validate at construction:
    `NodeName::from_str` enforces `name@host`; `Atom::from_str`
    enforces non-empty. Direct `derive(Deserialize)` skips those
    invariants -- you can deserialize a `NodeName` from a string
@@ -80,20 +80,20 @@ The selection rule for which crates carry a `serde` feature:
   surfaces the need.
 - Protocol crates: yes when the protocol wire form has a useful
   diagnostic / persisted-trace projection consumers want
-  (`rizer-trace-events`'s shape).
+  (`erly-trace-events`'s shape).
 - Application crates: their call.
 
 Adoption order: as `serde`-wanting consumers surface, each crate
 adds its feature. No retroactive sweep. The first crates carrying
-the feature under this ADR are `rizer-symbols` and
-`rizer-crashdump`, driven by `rizer-crashdump-inspector`'s JSON
+the feature under this ADR are `erly-symbols` and
+`erly-crashdump`, driven by `erly-crashdump-inspector`'s JSON
 output and owned-conversion needs.
 
 ## Consequences
 
 **Gains.** Consumers serializing a `CrashDump` to JSON do not have
 to reimplement a parallel owned-and-serializable shape (which
-`rizer-crashdump-inspector`'s `convert.rs` previously was). The
+`erly-crashdump-inspector`'s `convert.rs` previously was). The
 feature is opt-in, so consumers that do not want the dep do not
 pay for it. Validation invariants on identity types survive a
 deserialize round-trip, eliminating a class of "the type guarantees
@@ -112,7 +112,7 @@ expresses what is constructible.
 **Forecloses.** A future consumer that wants Serialize/Deserialize
 in a foundation crate without paying the optional-feature cost
 will need to argue against this ADR. The ADR is the precedent
-that says no: features are how rizer keeps foundation crates
+that says no: features are how erly keeps foundation crates
 dep-light by default. Adapter crates remain available for
 runtime-opinionated layers (salsa, async runtimes) and not for
 serializer choices.
@@ -126,7 +126,7 @@ constructors honoured. The pattern is reusable.
 
 The borrowed `CrashDump<'a>` shape stays as it is. A consumer
 wanting an owned form holds the parsed bytes alive (the mmap
-pattern `rizer-crashdump-inspector` uses) or runs
+pattern `erly-crashdump-inspector` uses) or runs
 `#[derive(Serialize, Deserialize)]` on a separate owned shape
 of its own. The format crate is not the right place to define
 that owned shape; it varies per consumer (which fields they

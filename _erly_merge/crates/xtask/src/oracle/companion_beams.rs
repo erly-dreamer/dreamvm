@@ -1,9 +1,9 @@
 //! Companion-beams matrix builder.
 //!
-//! Compiles `crates/rizer-companion-beams/companion/rizer_companion.erl`
+//! Compiles `crates/erly-companion-beams/companion/erly_companion.erl`
 //! against each supported peer-OTP major via the mise-registered `erlc`,
 //! writing per-major `.beam` blobs to
-//! `crates/rizer-companion-beams/beams/rizer_companion_otp<N>.beam`.
+//! `crates/erly-companion-beams/beams/erly_companion_otp<N>.beam`.
 //!
 //! `gen` is the rebuild; `check` re-runs `gen` into a temp dir and
 //! asserts byte-equality against the committed blobs (drift gate).
@@ -16,14 +16,14 @@ use md5::{Digest, Md5};
 
 use super::shared::xtask_dir;
 
-const COMPANION_SRC_REL: &str = "../rizer-companion-beams/companion/rizer_companion.erl";
-const BEAMS_DIR_REL: &str = "../rizer-companion-beams/beams";
+const COMPANION_SRC_REL: &str = "../erly-companion-beams/companion/erly_companion.erl";
+const BEAMS_DIR_REL: &str = "../erly-companion-beams/beams";
 const MISE_TOML_REL: &str = "../../mise.toml";
 const CACHE_FILE_REL: &str = "../../target/xtask-cache/check-companion-beams.digest";
 
 /// Expected wire-protocol version of the companion. Must equal
-/// `rizer_companion_beams::COMPANION_PROTOCOL_VSN` and the
-/// `-vsn(N)` attribute inside `rizer_companion.erl`. Bumping any of
+/// `erly_companion_beams::COMPANION_PROTOCOL_VSN` and the
+/// `-vsn(N)` attribute inside `erly_companion.erl`. Bumping any of
 /// the three is a coordinated change.
 const EXPECTED_VSN: u32 = 5;
 
@@ -34,7 +34,7 @@ const EXPECTED_VSN: u32 = 5;
 /// the file name.
 const MATRIX: &[(u32, &str)] = &[(26, "erlang@26"), (27, "erlang@27"), (28, "erlang@28.3")];
 
-/// Compile `rizer_companion.erl` against every OTP major in the matrix
+/// Compile `erly_companion.erl` against every OTP major in the matrix
 /// and write the resulting `.beam` files to the committed `beams/`
 /// directory.  Idempotent on a clean tree.
 pub fn gen_companion_beams() -> Result<(), String> {
@@ -50,7 +50,7 @@ pub fn gen_companion_beams() -> Result<(), String> {
         .map_err(|e| format!("creating beams dir {}: {e}", beams_dir.display()))?;
 
     for &(major, alias) in MATRIX {
-        let outfile = beams_dir.join(format!("rizer_companion_otp{major}.beam"));
+        let outfile = beams_dir.join(format!("erly_companion_otp{major}.beam"));
 
         let tmpdir =
             tempfile::tempdir().map_err(|e| format!("OTP {major}: creating temp dir: {e}"))?;
@@ -79,10 +79,10 @@ pub fn gen_companion_beams() -> Result<(), String> {
             ));
         }
 
-        let beam_tmp = tmpdir.path().join("rizer_companion.beam");
+        let beam_tmp = tmpdir.path().join("erly_companion.beam");
         if !beam_tmp.exists() {
             return Err(format!(
-                "OTP {major}: erlc did not produce rizer_companion.beam in {}",
+                "OTP {major}: erlc did not produce erly_companion.beam in {}",
                 tmpdir.path().display()
             ));
         }
@@ -140,7 +140,7 @@ pub fn check_companion_beams() -> Result<(), String> {
     }
 
     for &(major, alias) in MATRIX {
-        let committed = beams_dir.join(format!("rizer_companion_otp{major}.beam"));
+        let committed = beams_dir.join(format!("erly_companion_otp{major}.beam"));
 
         if !committed.exists() {
             return Err(format!(
@@ -175,10 +175,10 @@ pub fn check_companion_beams() -> Result<(), String> {
             ));
         }
 
-        let beam_tmp = tmpdir.path().join("rizer_companion.beam");
+        let beam_tmp = tmpdir.path().join("erly_companion.beam");
         if !beam_tmp.exists() {
             return Err(format!(
-                "OTP {major}: erlc did not produce rizer_companion.beam in {}",
+                "OTP {major}: erlc did not produce erly_companion.beam in {}",
                 tmpdir.path().display()
             ));
         }
@@ -218,7 +218,7 @@ fn compute_inputs_digest(xtask_dir: &Path, src: &Path, beams_dir: &Path) -> Resu
     hasher.update(&src_bytes);
 
     for &(major, _alias) in MATRIX {
-        let beam_path = beams_dir.join(format!("rizer_companion_otp{major}.beam"));
+        let beam_path = beams_dir.join(format!("erly_companion_otp{major}.beam"));
         let bytes = fs::read(&beam_path)
             .map_err(|e| format!("hashing committed .beam {}: {e}", beam_path.display()))?;
         hasher.update(format!("beam{major}:").as_bytes());
@@ -295,7 +295,7 @@ fn assert_vsn(beam_path: &std::path::Path, major: u32, alias: &str) -> Result<()
         return Err(format!(
             "OTP {major}: expected vsn={expected} in {}, got {trimmed:?}; \
              protocol version mismatch -- update EXPECTED_VSN, \
-             rizer_companion_beams::COMPANION_PROTOCOL_VSN, \
+             erly_companion_beams::COMPANION_PROTOCOL_VSN, \
              and the .erl source together",
             beam_path.display()
         ));
@@ -312,7 +312,7 @@ pub(crate) fn beams_dir() -> PathBuf {
     xtask_dir().join(BEAMS_DIR_REL)
 }
 
-const COMPANION_TEST_DIR_REL: &str = "../rizer-companion-beams/companion/test";
+const COMPANION_TEST_DIR_REL: &str = "../erly-companion-beams/companion/test";
 
 /// Default OTP major to run the companion EUnit suite against. We pick
 /// one (the newest in the matrix) for the EUnit lane rather than every
@@ -366,7 +366,7 @@ pub fn test_companion_beams() -> Result<(), String> {
         .map_err(|e| format!("spawning mise for erlc (companion): {e}"))?;
     if !status.success() {
         return Err(format!(
-            "erlc on rizer_companion.erl ({TEST_OTP_ALIAS}) failed (exit {})",
+            "erlc on erly_companion.erl ({TEST_OTP_ALIAS}) failed (exit {})",
             status.code().unwrap_or(-1)
         ));
     }
@@ -431,7 +431,7 @@ pub fn test_companion_beams() -> Result<(), String> {
     // non-zero exit on EUnit failure so the xtask surfaces a clean error.
     let module_list = test_modules.join(",");
     // Tests need to register themselves as the local node (the race tests
-    // call `node()` and inject `{nodedown, node()}`). Pass `-sname rizer_eunit`
+    // call `node()` and inject `{nodedown, node()}`). Pass `-sname erly_eunit`
     // so net_kernel starts; the node name itself is irrelevant.
     let eval = format!(
         "Result = eunit:test([{module_list}], [verbose]), \
@@ -445,7 +445,7 @@ pub fn test_companion_beams() -> Result<(), String> {
             "erl",
             "-noshell",
             "-sname",
-            "rizer_eunit",
+            "erly_eunit",
             "-pa",
             tmp.to_str().ok_or("non-UTF-8 tmpdir path")?,
             "-eval",

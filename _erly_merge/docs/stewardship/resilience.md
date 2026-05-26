@@ -1,6 +1,6 @@
 # Resilience
 
-How rizer's crates behave when things go wrong: a malformed
+How erly's crates behave when things go wrong: a malformed
 BEAM, a missing chunk, a partial dist message, a peer that
 disconnects mid-handshake, a corrupt fixture. Resilience here
 is about graceful behaviour under those conditions, not about
@@ -124,13 +124,13 @@ Worth holding the line on as the project evolves:
   type (`BeamParseError`, `EtfDecodeError`, `DistError`,
   `EpmdError`, `SpawnNotNegotiated`, `ZeroCreation`). Variants
   describe the failure shape; downstreams pattern-match.
-- **Closed adapter vs open extension trait.** Most rizer
+- **Closed adapter vs open extension trait.** Most erly
   crates are closed adapters that wrap a specific pipeline
   (one decode path, one protocol, one backend); their error
   type carries concrete typed source fields per variant
   (`source: EtfDecodeError`, `source: io::Error`). A few
   crates expose an extension trait designed for third-party
-  implementations (`rizer-cluster-strategy`'s
+  implementations (`erly-cluster-strategy`'s
   `DiscoveryStrategy` is the current example). Their error
   type takes a `Box<dyn std::error::Error + Send + Sync +
   'static>` for the source slot so a third-party impl can

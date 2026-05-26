@@ -1,0 +1,284 @@
+//! Error types for `erly-anchor`.
+//!
+//! The canonical [`TermDescription`] type is re-exported from `erly-etf`
+//! per AGENTS.md's pitfall note -- no local redefinition.
+
+use erly_etf::Term;
+use erly_rpc::SpawnNotNegotiated;
+
+// ---------------------------------------------------------------------------
+// ActionFailure
+// ---------------------------------------------------------------------------
+
+/// One action that failed during a synchronous `cleanup_now` call.
+///
+/// The anchor process runs all actions regardless of individual failures
+/// ("skip on failure, no short-circuit"). Each action that raises an
+/// exception or times out produces one `ActionFailure` entry in
+/// [`CompanionError::CleanupFailed`].
+#[derive(Debug, Clone)]
+pub struct ActionFailure {
+    /// The action term as returned by the peer. The peer echoes the
+    /// original action term so the caller can correlate with the
+    /// registered action list.
+    pub action: Term,
+    /// The error reason the peer reported for this action.
+    pub reason: Term,
+}
+
+pub use erly_etf::TermDescription;
+
+// ---------------------------------------------------------------------------
+// ActionCountOverflow
+// ---------------------------------------------------------------------------
+
+/// The registered action count overflows `i32`, which is the wire
+/// width the companion expects for the second arg of
+/// `cleanup_anchor/2`. The companion guards
+/// `is_integer(ActionCount), ActionCount >= 0`; a silent truncation
+/// here would either underflow or wrap to a tiny value, collapsing
+/// the scaled reply timeout for what would actually be a huge
+/// cleanup list.
+///
+/// In practice this is unreachable -- registered action counts are
+/// small -- but the guard is the documentation: the wire type is
+/// `i32`, not `usize`. Returned by [`crate::args_cleanup_anchor`]
+/// when its `action_count` does not fit `i32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("action_count {action_count} exceeds i32::MAX")]
+pub struct ActionCountOverflow {
+    /// The `usize` value that did not fit in `i32`.
+    pub action_count: usize,
+}
+
+// ---------------------------------------------------------------------------
+// AnchorError
+// ---------------------------------------------------------------------------
+
+/// Errors returned by [`Anchor`](crate::Anchor) methods.
+///
+/// Generic over the adapter's error type `E` so the error chain is
+/// typed end-to-end and consumers can downcast to `E` when needed.
+#[derive(Debug, thiserror::Error)]
+pub enum AnchorError<E: std::error::Error + 'static> {
+    /// Companion library is missing, mismatched, or returned its own
+    /// error.
+    #[error("companion error: {0}")]
+    Companion(#[source] CompanionError),
+
+    /// The remote `rex` process returned `{badrpc, Reason}` --
+    /// `nodedown`, `undef` (companion not loaded), `system_limit`
+    /// on spawn, or a caught exception. Carries the call label and
+    /// the raw reason term verbatim so consumers can downcast for
+    /// programmatic recovery.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in
+    /// this shape (`rpc.erl::execute_call/3` lines 306-323 and
+    /// `rpcify_exception/1` lines 550-563). Detected ahead of any
+    /// success-shape matching by every `decode_*` reply function so that
+    /// a `{badrpc, _}` envelope surfaces as `BadRpc` rather than being
+    /// fabricated into a success or swallowed as `UnexpectedReply`.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope (e.g.
+        /// `erly_companion:install_anchor`).
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed so this
+        /// variant stays the same size as the others.
+        reason: Box<Term>,
+    },
+
+    /// `erly-rpc` did not complete cleanly (badrpc, timeout,
+    /// node-not-connected). Carries the final [`erly_rpc::Status`]
+    /// at the point the RPC was abandoned.
+    #[error("rpc did not complete: {0:?}")]
+    Rpc(erly_rpc::Status),
+
+    /// Adapter-level transport failure surfaced verbatim.
+    #[error("adapter transport failed: {0}")]
+    Adapter(#[source] E),
+
+    /// Spawn was not negotiated for this connection but an erpc call
+    /// was attempted when building the install / update / ping /
+    /// cleanup RPC. The wire layer never triggers this for standard
+    /// RPC calls (ADR 0012).
+    #[error("rpc encode failed: {0}")]
+    SpawnNotNegotiated(#[source] SpawnNotNegotiated),
+
+    /// Reply term did not match any expected shape. Carries the
+    /// companion function whose reply was malformed and a description
+    /// of the term that arrived.
+    #[error("unexpected reply to {context}: {term:?}")]
+    UnexpectedReply {
+        /// The companion function whose reply was malformed (e.g.
+        /// `erly_companion:install_anchor`).
+        context: &'static str,
+        /// Description of the reply term as received. Uses
+        /// [`TermDescription`] from `erly-etf` so the type is
+        /// canonical -- no local redefinition.
+        term: TermDescription,
+    },
+
+    /// The companion accepted `install_anchor` and spawned the
+    /// peer-side process, but the reply path failed before the Rust
+    /// side observed `{ok, AnchorPid}`. The peer-side anchor is alive
+    /// (or has already run its cleanup on disconnect) and is untracked
+    /// from the Rust side. See *Install failure semantics* in the scope
+    /// doc.
+    #[error("install completed on peer but reply was lost; orphan state: {last_known_state:?}")]
+    OrphanedInstall {
+        /// What the Rust side knows about the peer-side process state.
+        last_known_state: OrphanState,
+    },
+
+    /// The registered action count overflows `i32`, which is the wire
+    /// width the companion expects for the second arg of
+    /// `cleanup_anchor/2`. See [`ActionCountOverflow`].
+    #[error(transparent)]
+    ActionCountOverflow(#[from] ActionCountOverflow),
+
+    /// `cleanup_now` was called with a timeout shorter than the
+    /// companion's reply window for the registered action count.
+    ///
+    /// The companion's `reply_timeout_for(ActionCount)` is
+    /// `ActionCount * 5_000 ms + 1_000 ms` (per-action cap +
+    /// dispatch margin); a caller-side timeout shorter than this
+    /// guarantees the caller times out before the companion can
+    /// surface [`CompanionError::CleanupTimeoutStillRunning`].
+    ///
+    /// Use [`crate::min_cleanup_timeout`] to compute the minimum
+    /// sensible timeout for a given action count.
+    #[error(
+        "cleanup_now timeout {provided:?} is shorter than the minimum {minimum:?} for \
+         {action_count} actions"
+    )]
+    CleanupTimeoutTooShort {
+        /// Number of cleanup actions registered at the time of the call.
+        action_count: usize,
+        /// Timeout the caller supplied.
+        provided: std::time::Duration,
+        /// Minimum timeout the caller should have supplied
+        /// (`min_cleanup_timeout(action_count)`).
+        minimum: std::time::Duration,
+    },
+}
+
+impl<E: std::error::Error + 'static> From<SpawnNotNegotiated> for AnchorError<E> {
+    fn from(e: SpawnNotNegotiated) -> Self {
+        AnchorError::SpawnNotNegotiated(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OrphanState
+// ---------------------------------------------------------------------------
+
+/// What the Rust side last knew about the orphaned peer-side anchor
+/// process when `install` failed mid-flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrphanState {
+    /// The underlying connection was observed to drop before the reply
+    /// timeout fired. The peer-side anchor's `{nodedown, _}` has fired
+    /// (or is about to); the registered actions have run (or are
+    /// running).
+    DisconnectFired,
+
+    /// The reply receive timed out with no signal from the connection.
+    /// The peer-side anchor may still be alive and monitoring
+    /// `LocalNode`; it will run cleanup whenever the connection
+    /// eventually drops.
+    Unknown,
+}
+
+// ---------------------------------------------------------------------------
+// CompanionError
+// ---------------------------------------------------------------------------
+
+/// Errors originating from the peer-side companion library or from
+/// the companion-loading sequence.
+#[derive(Debug, thiserror::Error)]
+pub enum CompanionError {
+    /// The peer's OTP major version falls outside the bundled
+    /// `erly-companion-beams` matrix.
+    #[error(
+        "peer OTP major {saw} is outside the bundled companion range \
+         ({} - {})",
+        range.0,
+        range.1
+    )]
+    PeerOtpUnsupported {
+        /// The OTP major version the peer reported.
+        saw: u32,
+        /// Inclusive range of OTP major versions the bundled matrix
+        /// covers `(min, max)`.
+        range: (u32, u32),
+    },
+
+    /// `code:load_binary(erly_companion, _, <bytes>)` over rpc returned
+    /// an error. Carries the peer's error term.
+    #[error("companion load failed: {reason:?}")]
+    CompanionLoadFailed {
+        /// The error reason the peer returned from `code:load_binary/3`.
+        reason: Term,
+    },
+
+    /// The peer already had a `erly_companion` loaded with a different
+    /// `vsn` than this build ships, and the peer refused to overwrite it.
+    #[error("companion version mismatch: peer has vsn {peer_vsn}, we need {our_vsn}")]
+    CompanionVsnMismatch {
+        /// The version number reported by the already-loaded companion.
+        peer_vsn: u32,
+        /// The version this build expects (`COMPANION_PROTOCOL_VSN`).
+        our_vsn: u32,
+    },
+
+    /// A `CleanupAction` shape passed the Rust-side type check but
+    /// failed the companion's validation (`{error, {bad_action, _}}`).
+    #[error("companion rejected action: {reason}")]
+    InvalidAction {
+        /// Human-readable description of why the action was rejected.
+        reason: &'static str,
+    },
+
+    /// Companion returned `{error, Reason}` with a reason term we
+    /// forward verbatim. Covers `noproc`, `badarg`, and any
+    /// other peer-side error not modelled by a more specific variant.
+    #[error("peer-side companion error: {reason:?}")]
+    PeerError {
+        /// The `Reason` term from the `{error, Reason}` reply.
+        reason: Term,
+    },
+
+    /// The peer's cleanup reply did not arrive within the budgeted window,
+    /// but the cleanup may still be running on the peer.
+    ///
+    /// The companion's `request_reply_cleanup` timeout fired before the
+    /// anchor process sent its reply. The anchor process continues executing
+    /// actions after the timeout fires; it will complete and exit normally
+    /// once all actions have run or hit their per-action cap.
+    ///
+    /// **Recovery**: poll / retry after a delay rather than treating this
+    /// as a permanent failure. The peer-side state is not corrupted; the
+    /// cleanup is in progress.
+    #[error("cleanup reply timeout: peer may still be running actions (elapsed: {elapsed:?})")]
+    CleanupTimeoutStillRunning {
+        /// Approximate elapsed time at the point the timeout fired.
+        elapsed: std::time::Duration,
+    },
+
+    /// The peer's cleanup reply arrived and reported that one or more
+    /// actions failed.
+    ///
+    /// All registered actions were attempted ("skip on failure, no
+    /// short-circuit"); each failure is reported as an [`ActionFailure`]
+    /// pair. The anchor process has exited.
+    ///
+    /// **Recovery**: escalate. The cleanup will not succeed on a retry
+    /// without intervention (e.g. the resource does not exist or the
+    /// action target is misconfigured).
+    #[error("cleanup completed with {count} action failure(s)", count = failures.len())]
+    CleanupFailed {
+        /// Each action that raised an exception or timed out on the peer.
+        failures: Vec<ActionFailure>,
+    },
+}

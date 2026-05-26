@@ -1,7 +1,7 @@
 %% Curated oracle input: sup_partial.erl
 %% Exercises partial completeness: one branch with a literal child spec,
 %% one branch with a helper-function-built spec (non-literal, Unknown/Partial).
-%% Used by rizer-childspec tests (ADR 0010 oracle inheritance).
+%% Used by erly-childspec tests (ADR 0010 oracle inheritance).
 -module(sup_partial).
 -behaviour(supervisor).
 -export([init/1]).

@@ -1,6 +1,6 @@
 #!/usr/bin/env escript
 %% mnesia/probe.erl -- canonical-implementation probe for the
-%% rizer-mnesia differential oracle.
+%% erly-mnesia differential oracle.
 %%
 %% Reads one mnesia data directory path per line on stdin.
 %% For each directory: starts mnesia against it, enumerates the
@@ -55,7 +55,7 @@ probe_directory(SrcPath, Basename) ->
     %% first; mnesia is free to mutate the copy.
     {A, B, C} = os:timestamp(),
     TmpRoot = filename:join("/tmp",
-        io_lib:format("rizer-mnesia-probe-~b-~b-~b", [A, B, C])),
+        io_lib:format("erly-mnesia-probe-~b-~b-~b", [A, B, C])),
     ok = filelib:ensure_dir(filename:join(TmpRoot, "x")),
     Path = filename:join(TmpRoot, Basename),
     ok = filelib:ensure_dir(filename:join(Path, "x")),

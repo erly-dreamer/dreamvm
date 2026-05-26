@@ -15,9 +15,9 @@ Question someone might ask.
 references where applicable.
 ```
 
-## `rizer-erl-ast` does not see the `raw_abstract_v1` wrapper
+## `erly-erl-ast` does not see the `raw_abstract_v1` wrapper
 
-Why does `parse_forms` in `rizer-erl-ast` accept a bare form list
+Why does `parse_forms` in `erly-erl-ast` accept a bare form list
 when OTP's `beam_lib:chunks(File, [abstract_code])` returns
 `{abstract_code, {raw_abstract_v1, Forms}}`?
 
@@ -31,7 +31,7 @@ where `AbstrCode` is a bare form list. `beam_lib` re-adds the
 even when the data was extracted from `Dbgi`. This is back-compat,
 not a storage convention.
 
-`rizer-beam-format::DebugInfo::Erlang.abstract_code` produces the
+`erly-beam-format::DebugInfo::Erlang.abstract_code` produces the
 bare form list directly, matching what `Dbgi` stores. Consumers
 that have a `{raw_abstract_v1, Forms}` term from `beam_lib` unwrap
 it themselves before calling our parser.
@@ -51,7 +51,7 @@ representation wraps them as such. `user_type` is always a
 local-type-alias call by name and never participates in
 expression-position resolution, so the name is stored bare.
 
-Practical impact for `rizer-erl-ast`: the parser uses
+Practical impact for `erly-erl-ast`: the parser uses
 `parse_atom_name_term` (which strips the `{atom, _, _}` wrapper)
 for `remote_type`'s `M` and `N`, and `expect_atom` for
 `user_type`'s `Name`. Confusing the two is the kind of bug an
@@ -98,57 +98,57 @@ Why does every phase-2 crate land in the same five-shaped
 sequence (scope doc -> skeleton -> body slices -> ADR 0008
 oracle -> ready)?
 
-**Answer.** It emerged. `rizer-etf` went through items 1, 2, 3,
-4 (scope, skeleton, decode, encode + oracle); `rizer-beam-format`
+**Answer.** It emerged. `erly-etf` went through items 1, 2, 3,
+4 (scope, skeleton, decode, encode + oracle); `erly-beam-format`
 through items 5, 6, 7, 8a-d, 9, 10 (scope, skeleton, IFF parser,
-chunk decoders, encoder + oracle, close); `rizer-cookie` through
-items 11-15; `rizer-erl-ast` through 16-20. The discipline is:
+chunk decoders, encoder + oracle, close); `erly-cookie` through
+items 11-15; `erly-erl-ast` through 16-20. The discipline is:
 scope doc declares finite "done", the skeleton lands at the
 agreed layer, the body lands in review-sized slices, the oracle
 pins behaviour against OTP, and the release-readiness walk runs
 the ADR 0005 checklist. This is the de-facto unit of work for a
-foundation crate. Phase 3's protocol crates (`rizer-epmd`, `rizer-erldist`,
-`rizer-rpc`) inherit it; the variant for protocol crates is that
+foundation crate. Phase 3's protocol crates (`erly-epmd`, `erly-erldist`,
+`erly-rpc`) inherit it; the variant for protocol crates is that
 "body slices" land against captured byte streams rather than
 compiled artefacts, and the oracle pins handshake / message
 shapes rather than encode/decode round-trips.
 
-## Why does `rizer-spec` ship its own oracle while five sibling view crates inherit?
+## Why does `erly-spec` ship its own oracle while five sibling view crates inherit?
 
-`rizer-beam-diff`, `rizer-appup`, `rizer-relup`,
-and `rizer-release` all ship without a dedicated differential
-oracle. `rizer-spec` ships one. What's the principle?
+`erly-beam-diff`, `erly-appup`, `erly-relup`,
+and `erly-release` all ship without a dedicated differential
+oracle. `erly-spec` ships one. What's the principle?
 
 **Answer.** A view crate inherits its oracle when its logic is
 **structural selection** over already-decoded, already-validated
 inputs (walking a `Vec<Form>`, comparing two `SpecDb`s,
 classifying tarball entries by path). The bias risk has already
-been pinned upstream by `rizer-erl-ast`, `rizer-beam-format`, or
-`rizer-etf`; this crate's correctness reduces to "did we route
+been pinned upstream by `erly-erl-ast`, `erly-beam-format`, or
+`erly-etf`; this crate's correctness reduces to "did we route
 the right structures to the right output positions?", which
 property tests + real-fixture corpora cover faithfully.
 
 A view crate **owns** an oracle when it performs **domain-specific
 interpretation** -- field extraction with defaults, arity
 validation, multi-form-shape dispatch -- that has the same bias
-risk as a format decoder. `rizer-spec` does this: it materialises
+risk as a format decoder. `erly-spec` does this: it materialises
 defaulted fields on `-spec` parsing, validates type-form arities,
 and dispatches across `Type`/`Opaque`/`Nominal`/`Callback`/etc.
 forms. Two implementations of that logic could plausibly disagree;
 the oracle pins the canonical one.
 
 The criterion is in ADR 0008 (amendment); this entry is the
-reader's-perspective answer to "why this asymmetry?". `rizer-
+reader's-perspective answer to "why this asymmetry?". `erly-
 appup`'s parser does similar dispatch (seven `update` arities!),
 but its inputs come from the file:consult/1 probe -- a real
 external oracle for the term shape -- so the round-trip property
 plus real-fixture corpus covers the same ground a dedicated
 oracle would.
 
-## Why does `rizer-relup` define its own `LowLevelInstruction` instead of re-using `rizer-appup`'s?
+## Why does `erly-relup` define its own `LowLevelInstruction` instead of re-using `erly-appup`'s?
 
-`rizer-appup::Instruction` already has all 14 low-level variants
-plus 6 high-level ones. Why does `rizer-relup` define a parallel
+`erly-appup::Instruction` already has all 14 low-level variants
+plus 6 high-level ones. Why does `erly-relup` define a parallel
 14-variant enum?
 
 **Answer.** Type-system enforcement of the relup invariant.
@@ -162,18 +162,18 @@ runtime check after parsing.
 Per-variant struct types (`LoadLowInstruction`,
 `RemoveLowInstruction`, `SuspendTarget`, etc.) and helper enums
 (`PurgeKind`, `SuspendTimeout`, `CodeChangeMode`) are re-used
-via `pub use rizer_appup::...` -- no duplication of the
+via `pub use erly_appup::...` -- no duplication of the
 underlying field shapes, just a strict-subset enum on top.
 
-Future consolidation (splitting `rizer-appup::Instruction` into
+Future consolidation (splitting `erly-appup::Instruction` into
 `HighLevel` + `LowLevel` + a sum type) is tracked in plan.md
 *Open questions*; it earns its place when a downstream consumer
 (e.g. rizer-hcr-safety in rizer-tools) confirms which
 representation consumers prefer.
 
-## Why is `rizer-release` sans-io despite `flate2` and `tar` deps?
+## Why is `erly-release` sans-io despite `flate2` and `tar` deps?
 
-`rizer-release` depends on `flate2` (gzip) and `tar` (tar
+`erly-release` depends on `flate2` (gzip) and `tar` (tar
 archive walking). ADR 0002 says foundation+protocol crates are
 sans-io. Doesn't this break the rule?
 
@@ -187,7 +187,7 @@ shape), not about transitively depending on parsing libraries.
 out; `tar::Archive::new(reader)` accepts any `Read` implementer,
 including `&[u8]`.
 
-The same justification applies to `rizer-beam-format`'s
+The same justification applies to `erly-beam-format`'s
 dependency on `flate2` (used to decompress `LitT` chunks from
 OTP <= 27): the foundation crate stays sans-io because the
 decompressor is pure data, not I/O.
@@ -222,20 +222,20 @@ variants. `AppupError`, `RelupError`, `ReleaseError` carry no
 
 **Answer.** Errors carry `Anno` (source position) iff the
 crate's input path includes an Erlang abstract-format parse.
-`rizer-spec` consumes `Vec<Form>` from `rizer-erl-ast` (forms
-carry `Anno`); `rizer-beam-diff` carries `Anno` on its error
+`erly-spec` consumes `Vec<Form>` from `erly-erl-ast` (forms
+carry `Anno`); `erly-beam-diff` carries `Anno` on its error
 variants because its later input-path steps parse the `Dbgi`
 chunk's absform. `MissingModuleAtom` itself fires earlier than
 that, during the initial atom-table lookup in `build.rs`, and
 uses `Anno::default()` because no source position is yet
 available -- the crate's error type still carries `Anno` to
 serve the absform-parsing variants that fire later. The other
-three crates consume `rizer_etf::Term` directly, and ETF terms
+three crates consume `erly_etf::Term` directly, and ETF terms
 have no source positions to propagate -- the `.appup` /
 `.relup` / `.rel` text was consumed by `file:consult/1` before
 reaching us.
 
-When `rizer-erl-term` lands and the three crates gain
+When `erly-erl-term` lands and the three crates gain
 `from_source_bytes`, they will gain optional source-position
 tracking via that crate; until then, no-`Anno` is honest about
 what the input shape can carry.
@@ -246,9 +246,9 @@ Why is layer 2 (format readers) a four-crate same-layer DAG
 rather than a strict cascade across layers 2, 3, 4, ...?
 
 **Answer.** Format readers compose other format readers. BEAM
-chunks contain ETF blobs (`rizer-beam-format` -> `rizer-etf`);
-the abstract format AST consumes ETF terms (`rizer-erl-ast` ->
-`rizer-etf`); `rizer-cookie` is independent. The "strict
+chunks contain ETF blobs (`erly-beam-format` -> `erly-etf`);
+the abstract format AST consumes ETF terms (`erly-erl-ast` ->
+`erly-etf`); `erly-cookie` is independent. The "strict
 cascade" alternative -- one crate per layer -- inflates layer
 count without architectural benefit: there is no shared *type*
 that wants to live in a hypothetical layer 1.5 crate; there is
@@ -285,7 +285,7 @@ status flips to `ready`, rather than being completed as a follow-on?
 scope-doc status of `ready` means "complete and fit for production use within
 its declared domain." Without the oracle, the parser could carry fabricated or
 biased field values that happen to pass our own property tests -- tests that can
-only catch errors our model anticipated. `rizer-crashdump` v0.1 is the case
+only catch errors our model anticipated. `erly-crashdump` v0.1 is the case
 study: fabricated memory-field values slipped in during development; they were
 caught only because the oracle was eventually wired up. If the oracle had
 remained skipping-on-absent-TOML, the fabricated fields would have shipped.
@@ -309,7 +309,7 @@ Worse, it creates the illusion of coverage: a reader sees a field named
 not notice that `#[allow(dead_code)]` is the only thing suppressing a warning
 rather than an assertion.
 
-`rizer-crashdump` v0.1 shipped with five of seven memory fields tagged
+`erly-crashdump` v0.1 shipped with five of seven memory fields tagged
 `#[allow(dead_code)]` in the oracle test struct. The fields had real OTP-
 extracted values in the TOML; the oracle was never comparing them against the
 parser's output. The fix is straightforward: either assert the field (using the
@@ -323,16 +323,16 @@ accompanied by a comment stating why it cannot be grounded. `#[allow(dead_code)]
 on an oracle field is always a smell; it means the test has future-intent that
 never materialised.
 
-## `rizer-gleam-cache` has no traditional differential oracle
+## `erly-gleam-cache` has no traditional differential oracle
 
 ADR 0008 mandates a differential oracle for format crates. Why
-does `rizer-gleam-cache` not have one?
+does `erly-gleam-cache` not have one?
 
 **Answer.** The only other implementation of the `.cache` reader
 is the Gleam compiler itself, and the Gleam compiler is a *writer*,
 not a reader in the differential sense. ADR 0008's oracle pattern
 works when there is a canonical implementation that produces a
-reference output we can diff against. For `rizer-gleam-cache`,
+reference output we can diff against. For `erly-gleam-cache`,
 the Gleam compiler writes the caches; it does not expose a
 read-and-dump facility that we could compare our output against.
 
@@ -357,13 +357,13 @@ The `gen-gleam-cache-fixtures` xtask regenerates the fixture corpus
 when the pinned Gleam version bumps. This is the analog of
 `gen-<crate>-oracle` for this crate.
 
-## `rizer-dets` rejects unclosed files; `rizer-disk-log` accepts them
+## `erly-dets` rejects unclosed files; `erly-disk-log` accepts them
 
 Both crates are sans-io readers for OTP storage formats and both
 detect a "this log was not cleanly closed" condition. Why does
-`rizer-dets` split into `parse` (strict, rejects
+`erly-dets` split into `parse` (strict, rejects
 `NotProperlyClosed`) plus `parse_permissive`, while
-`rizer-disk-log` exposes only `parse_segment` and surfaces
+`erly-disk-log` exposes only `parse_segment` and surfaces
 `SegmentStatus::Opened` as a header field for the consumer to
 branch on?
 
@@ -387,7 +387,7 @@ permissive-on-dets-by-default reaches for `parse_permissive`.
 
 ## Format crates expose `bytes()` accessors at the original borrow lifetime
 
-Why do `rizer-dets::DetsFile` and `rizer-disk-log::DiskLogSegment`
+Why do `erly-dets::DetsFile` and `erly-disk-log::DiskLogSegment`
 both expose `pub fn bytes(&self) -> &'a [u8]`?
 
 **Answer.** Sans-io format crates take a byte slice at parse and
@@ -401,11 +401,11 @@ not `&self`-derived) preserves the consumer's ability to hold
 the byte view independently of the parsed value.
 
 This is the canonical shape across format crates that take a
-slice at parse: `rizer-dets`, `rizer-disk-log`. Future format
+slice at parse: `erly-dets`, `erly-disk-log`. Future format
 crates with the same shape (single-shot parse over a complete
 slice) inherit the convention.
 
-## Why does `rizer-source` emit `"$gap"` entries in `kind_strings`?
+## Why does `erly-source` emit `"$gap"` entries in `kind_strings`?
 
 A consumer walking `kind_strings` from a `ParsedSource` encounters
 `"$gap"` entries alongside grammar-node kind strings (`module_attribute`,
@@ -417,7 +417,7 @@ grammar may or may not attach to surrounding nodes; the bytes that
 remain unassigned have no slot in the rowan green tree unless we
 explicitly fill them. A tree with holes would violate the
 lossless round-trip invariant `SyntaxNode::text() == source`,
-which is the contract `rizer-source` guarantees.
+which is the contract `erly-source` guarantees.
 
 The fix is to emit a synthetic rowan token for each contiguous run
 of uncovered bytes. The kind string `"$gap"` names these tokens so
@@ -428,9 +428,9 @@ walking `kind_strings` for grammar-level dispatch should filter
 The `$` prefix is intentional: no tree-sitter grammar node uses
 `$`-prefixed names, so there is no collision risk with any
 current or future grammar variant. Documented in the field doc on
-`ParsedSource::kind_strings` and in `docs/crates/rizer-source.md`.
+`ParsedSource::kind_strings` and in `docs/crates/erly-source.md`.
 
-## Why does rizer-ttb have both strict `open` and `open_best_effort`?
+## Why does erly-ttb have both strict `open` and `open_best_effort`?
 
 Forensic inspectors are a primary consumer profile. They need to
 load whatever is loadable from a damaged or partial TTB recording
@@ -444,13 +444,13 @@ strict path converts the first per-node issue to a typed
 `TtbError`. ADR 0018 anticipated this directory-aware probe
 follow-up and left the shape open for the consumer to drive.
 
-## Why does the rizer-ttb / rizer-fprof fixture generator not start net_kernel anymore?
+## Why does the erly-ttb / erly-fprof fixture generator not start net_kernel anymore?
 
 Earlier versions of `cargo xtask gen-ttb-fixtures` and
 `cargo xtask gen-fprof-fixtures` called
 `net_kernel:start([..., shortnames])` before recording, so
 that pids in the produced fixtures carried non-zero creation.
-This worked around `rizer-symbols::Pid::new` rejecting
+This worked around `erly-symbols::Pid::new` rejecting
 `creation == 0` as reserved. ADR 0012 relaxed that invariant:
 `Pid::new` and `Port::new` now accept any creation value and
 return `Self` directly. The workaround is no longer needed.
@@ -465,13 +465,13 @@ surfaces a constraint that breaks the literal DoD, deliver
 the spirit and document the divergence in the crate scope
 doc's deferred-with-engineering-reason section.
 
-Case study: `rizer-fprof` v0.1's plan.md DoD said "differential
+Case study: `erly-fprof` v0.1's plan.md DoD said "differential
 oracle against `fprof:analyse/1` output on a recorded profile
 fixture." The actual delivery was a differential oracle against
 `dbg:trace_client/2` (the trace reader) because
 `fprof:analyse/1` outputs Erlang source text -- a non-trivial
 separate parsing lift. That lift is deferred to v0.2 with an
-engineering reason in `docs/crates/rizer-fprof.md`. The spirit
+engineering reason in `docs/crates/erly-fprof.md`. The spirit
 (differential correctness against OTP behaviour) was met; the
 literal target changed because the format reality demanded it.
 
@@ -481,12 +481,12 @@ literal target changed because the format reality demanded it.
 suppresses `mix deps.tree`'s actual tree output as well. We
 discovered this when `cargo xtask gen-project-probe-oracle`
 captured an empty body. The wrapper in
-`crates/rizer-project-probe/src/mix.rs` therefore omits the env
+`crates/erly-project-probe/src/mix.rs` therefore omits the env
 var and relies on `--format=plain` (locale-independent ASCII)
 plus stderr separation (Mix routes locale warnings and Hex
 resolution chatter to stderr).
 
-## Why does `rizer-ets-snapshot` keep `id` and `owner` in `extras` rather than typing them?
+## Why does `erly-ets-snapshot` keep `id` and `owner` in `extras` rather than typing them?
 
 ETS snapshots written by `ets:tab2file/2` carry the full
 `ets:info/1` proplist as the file header. That proplist
@@ -503,7 +503,7 @@ includes runtime-coupled fields:
 slots (`name`, `kind`, `protection`, `named_table`, `keypos`,
 `size`, `major_version`, `minor_version`, `extended_info`)
 and collects everything else into `extras: Vec<(Atom,
-rizer_etf::Term)>`. The runtime-coupled fields land in
+erly_etf::Term)>`. The runtime-coupled fields land in
 `extras` because:
 
 1. Promoting them to typed fields would imply meaning they
@@ -528,7 +528,7 @@ meaningful identity.
 
 ## Why do BEAM fixture generators build a stable worker module via `compile:forms`?
 
-`rizer-fprof`, `rizer-eprof`, and `rizer-cprof` all generate
+`erly-fprof`, `erly-eprof`, and `erly-cprof` all generate
 their fixtures by driving an Erlang escript that runs a small
 workload through the corresponding profiler. The workload
 needs to be a real BEAM function so the profiler can attribute
@@ -567,9 +567,9 @@ worker module is the answer. See
 ## Why are `CrashDump`'s term-section fields empty by default?
 
 A reader looking at `dump.proc_heaps` after a successful
-`rizer_crashdump::from_bytes` and seeing an empty `Vec` will
+`erly_crashdump::from_bytes` and seeing an empty `Vec` will
 reasonably suspect the parse silently dropped the
-`=proc_heap:Pid` sections. It did not. Per `rizer-crashdump`'s
+`=proc_heap:Pid` sections. It did not. Per `erly-crashdump`'s
 *Notes on design choices* item 4 (lazy term-section decode),
 `from_bytes` does the cheap parse pass (header, atoms,
 processes, ports, ETS, schedulers, allocators, timers,
@@ -597,7 +597,7 @@ To populate, consumers call the matching method:
 
 The shape -- field-typed but empty-by-default -- chose
 field-on-struct over a separate `LoadedTerms` companion type
-because the engine in `rizer-crashdump-inspector` already
+because the engine in `erly-crashdump-inspector` already
 constructs `CrashDump` literals with empty term fields and
 passes them through its conversion pipeline. Keeping the
 fields lets that consumer's pattern stay direct; the `parse_*`
@@ -642,12 +642,12 @@ Three concrete reasons at v0.1:
 
 **Updated.** The runtime split (ADR 0028) changed the
 trade-off. The `BlockingClient<A, E>` base now lives in
-`rizer-rpc-blocking` (absorbed from `rizer-rpc-live` per ADR
+`erly-rpc-blocking` (absorbed from `erly-rpc-live` per ADR
 0032; `LiveClient<A, E>` renamed to `BlockingClient<A, E>`);
-`rizer-rpc-tokio` ships a parallel async base. Capability
+`erly-rpc-tokio` ships a parallel async base. Capability
 clients opt into either base if their error type and lifecycle
 fit. Crates with distinct enough shapes
-(`rizer-cluster-blocking`'s `ClusterClient`, the lifecycle-
+(`erly-cluster-blocking`'s `ClusterClient`, the lifecycle-
 shaped trace / fprof / eprof clients) keep rolling their own
 client struct against the codec directly. Generic over both
 runtime AND error type was the wrong abstraction at v0.1;
@@ -691,14 +691,14 @@ against that node may observe stale instrumentation. Consumers
 that care call the fine-grained API. The harder failure mode --
 the consumer process dying mid-window without running `stop` at
 all (kill -9, panic, hard exit) -- is a separate concern,
-addressed by pairing the `start` with `rizer-anchor` so a
+addressed by pairing the `start` with `erly-anchor` so a
 remote anchor process trapping EXIT runs the teardown when the
 dist channel drops. See the "Cleanup on disconnect" entry in
 each `-blocking` crate's Cross-references section, and the
 behavioural-guarantees discussion in
-`docs/crates/rizer-cprof-blocking.md` for the canonical articulation.
+`docs/crates/erly-cprof-blocking.md` for the canonical articulation.
 
-## Why does `rizer-elixir-dbgi` reject diarizer's silent-Nil substitution pattern?
+## Why does `erly-elixir-dbgi` reject diarizer's silent-Nil substitution pattern?
 
 Why does the Elixir-Dbgi scope doc explicitly call out and reject
 the warn-and-substitute-`Nil` pattern that diarizer's
@@ -706,7 +706,7 @@ the warn-and-substitute-`Nil` pattern that diarizer's
 Elixir AST shapes? Diarizer is a working analyser; if the pattern
 works there, why not borrow it?
 
-**Answer.** Diarizer is an analyser; rizer is a toolbox. The two
+**Answer.** Diarizer is an analyser; erly is a toolbox. The two
 projects have different downstream costs for the same recovery
 posture.
 
@@ -744,7 +744,7 @@ diarizer's lifter code might be tempted to mirror it without
 seeing the trust-model and resilience-tier distinctions that
 make it work there and not work here.
 
-A future `rizer-elixir-expr` (or similar) sibling crate could
+A future `erly-elixir-expr` (or similar) sibling crate could
 choose to offer a richer recovery posture on top of the format-
 crate-tier surface -- analyser-flavored consumers could wrap
 the typed error with a "best-effort node, plus warning"
@@ -752,9 +752,9 @@ projection. That would be a deliberate adapter-tier decision,
 not a format-tier decision. Earned-when: a concrete consumer
 asks for that recovery posture.
 
-## Why is `rizer-cover-blocking`'s default `AnchorPolicy::RequireAnchor`?
+## Why is `erly-cover-blocking`'s default `AnchorPolicy::RequireAnchor`?
 
-Why does `rizer-cover-blocking` auto-clean its cover instrumentation
+Why does `erly-cover-blocking` auto-clean its cover instrumentation
 when the consumer's anchor disconnects, when OTP's `cover` leaves
 instrumentation in place across test-runner death?
 
@@ -767,14 +767,14 @@ is a Rust-side service driving a live BEAM whose process model
 makes "did the controller actually die?" non-obvious from the
 peer; `RequireAnchor` ties instrumentation lifetime to the
 anchor, so a crashed controller cannot leave a peer permanently
-instrumented. Documented in `docs/crates/rizer-cover-blocking.md`
+instrumented. Documented in `docs/crates/erly-cover-blocking.md`
 Notes on design choices.
 
-## Why does `rizer-dist-pool-blocking` auto-reconnect when OTP's `net_kernel` does not?
+## Why does `erly-dist-pool-blocking` auto-reconnect when OTP's `net_kernel` does not?
 
 OTP's `net_kernel` is passive on connection drops -- the peer
 that wants the connection back must re-establish. Why does
-`rizer-dist-pool-blocking` auto-reconnect with a configurable policy?
+`erly-dist-pool-blocking` auto-reconnect with a configurable policy?
 
 **Answer.** Production Rust services consuming the pool sit
 behind a libcluster-style robustness expectation: nodes come
@@ -788,9 +788,9 @@ hardcoding a single retry shape. The redesigned pool uses per-
 peer worker threads (ADR 0030); auto-reconnect still applies
 but runs on the per-peer worker rather than on a coordinator
 tick. Documented in
-`docs/crates/rizer-dist-pool-blocking.md` Notes on design choices.
+`docs/crates/erly-dist-pool-blocking.md` Notes on design choices.
 
-## Why are there TWO pools (`rizer-dist-pool-blocking` and `rizer-dist-pool-tokio`) instead of one?
+## Why are there TWO pools (`erly-dist-pool-blocking` and `erly-dist-pool-tokio`) instead of one?
 
 Consumers fall into two roughly equal camps. Some don't want
 tokio (analyser CLIs, short-lived tools, single-peer queries);
@@ -806,7 +806,7 @@ they differ only in their I/O driver. Most code lives once.
 
 Detail in ADR 0028.
 
-## Why is `rizer-cluster-fanout::partition_view` snapshot-based, not subscription-based?
+## Why is `erly-cluster-fanout::partition_view` snapshot-based, not subscription-based?
 
 OTP exposes `net_kernel:monitor_nodes/1` for live partition
 notifications. Why does `partition_view` sample each node's
@@ -820,10 +820,10 @@ primitive available to a Rust-side observer is a periodic
 `nodes()` poll. Snapshot consensus is therefore the right
 primitive for our position -- not a degraded approximation of
 subscription, but the honest shape of the question we can ask.
-Documented in `docs/crates/rizer-cluster-fanout.md` Notes on
+Documented in `docs/crates/erly-cluster-fanout.md` Notes on
 design choices.
 
-## Why does `rizer-anchor` use `monitor_node`, not link-to-controller?
+## Why does `erly-anchor` use `monitor_node`, not link-to-controller?
 
 A natural way to bind a companion-side anchor to its Rust-side
 controller's lifetime is to link to the dist controller pid.
@@ -840,9 +840,9 @@ the local node (its own node, named from the dist handshake)
 going down -- which happens exactly when the Rust-side
 controller drops the connection. Public BIF, stable semantics,
 no internals coupling. Documented in
-`docs/crates/rizer-anchor.md` Notes on design choices.
+`docs/crates/erly-anchor.md` Notes on design choices.
 
-## Why is `rizer-node-blocking`'s mailbox default `Unbounded`?
+## Why is `erly-node-blocking`'s mailbox default `Unbounded`?
 
 A subscriber buffer that grows without bound looks dangerous.
 Why not default to drop-oldest, drop-newest, or a hard cap with
@@ -861,13 +861,13 @@ error at the consumer is honest but does not match what OTP
 nodes negotiate over dist. The unbounded default keeps the
 contract; consumers who want a cap reach for a wrapped
 subscriber and accept the asymmetry consciously. Documented in
-`docs/crates/rizer-node-blocking.md` mailbox pressure section.
+`docs/crates/erly-node-blocking.md` mailbox pressure section.
 
-## Why is `rizer-node-blocking`'s `GlobalStrategy::HonestStub` the default?
+## Why is `erly-node-blocking`'s `GlobalStrategy::HonestStub` the default?
 
 `global` is OTP's distributed name registry. A Rust-side node
 could plausibly ignore the global protocol entirely. Why does
-`rizer-node-blocking` ship a stub that responds to `init_connect` at all?
+`erly-node-blocking` ship a stub that responds to `init_connect` at all?
 
 **Answer.** Ignoring the global protocol crashes the peer's
 `global_name_server`: the peer waits for our `init_connect`
@@ -881,9 +881,9 @@ not implement it; saying so honestly via the protocol's own
 shape is the cooperative posture. Full global participation
 would require implementing the lock-and-resolve consensus
 protocol, which is out of scope. Documented in
-`docs/crates/rizer-node-blocking.md` Notes on design choices.
+`docs/crates/erly-node-blocking.md` Notes on design choices.
 
-## Why does `rizer-node-blocking`'s default `SpawnHandler` refuse with `system_limit`?
+## Why does `erly-node-blocking`'s default `SpawnHandler` refuse with `system_limit`?
 
 When the default `SpawnHandler` refuses a SPAWN_REQUEST, why
 does it return `system_limit` and not the more familiar
@@ -900,9 +900,9 @@ the closest match for "the receiver hit a self-imposed limit
 and is refusing" -- it is the atom an OTP node uses when its
 process table is full. Defaulting to `system_limit` keeps the
 refuse path on OTP's tested error path. Documented in
-`docs/crates/rizer-node-blocking.md` SPAWN_REPLY refuse semantics.
+`docs/crates/erly-node-blocking.md` SPAWN_REPLY refuse semantics.
 
-## Why does `rizer-erldist-blocking` ship both `send` and `send_blocking`?
+## Why does `erly-erldist-blocking` ship both `send` and `send_blocking`?
 
 Two send variants is more API surface than the apparent
 benefit. Why not pick one shape?
@@ -919,17 +919,17 @@ written, mirroring what an Erlang process sees when its dist
 port goes busy. Collapsing to one shape loses the other; the
 two are call-site-readable (the name distinguishes them), and
 the cost of dual API is small -- a few extra lines of method
-plumbing. Documented in `docs/crates/rizer-erldist-blocking.md`
+plumbing. Documented in `docs/crates/erly-erldist-blocking.md`
 Send semantics section.
 
-## Why does `rizer-rpc` expose explicit `cancel` when OTP uses implicit-via-expiry?
+## Why does `erly-rpc` expose explicit `cancel` when OTP uses implicit-via-expiry?
 
 OTP's `erpc:send_request` / `wait_response` model lets an
-abandoned request expire by reference. Why does `rizer-rpc`
+abandoned request expire by reference. Why does `erly-rpc`
 ship an explicit `cancel` method?
 
 **Answer.** Sans-io discipline. The state machine in
-`rizer-rpc` has no clock -- it cannot age out a pending request
+`erly-rpc` has no clock -- it cannot age out a pending request
 on its own because it does not own the passage of time. An
 explicit `cancel` is the correct primitive for a sans-io
 shape: it marks the pending entry as cancelled and ignores any
@@ -937,20 +937,20 @@ subsequent reply, leaving lifecycle decisions to the consumer
 or its adapter. The OTP shape leans on the BEAM's monotonic
 clock and reference-timeout machinery, which we do not have
 access to from a sans-io tier. Explicit `cancel` also composes
-cleanly with any adapter -- `rizer-rpc-blocking` and
-`rizer-rpc-tokio` each synthesise the OTP shape by tying
+cleanly with any adapter -- `erly-rpc-blocking` and
+`erly-rpc-tokio` each synthesise the OTP shape by tying
 `cancel` to a timeout in their own runtime, but the
 underlying primitive stays clock-free. Documented in
-`docs/crates/rizer-rpc.md` Notes on design choices.
+`docs/crates/erly-rpc.md` Notes on design choices.
 
-## Why is `rizer-cluster` read-only at v0.1?
+## Why is `erly-cluster` read-only at v0.1?
 
 Cluster operations like joining a peer, kicking a node, or
 forcing a connection are first-class in the BEAM operator's
 vocabulary (`net_kernel:connect_node/1`,
-`erlang:disconnect_node/1`). Why does `rizer-cluster` stop at
+`erlang:disconnect_node/1`). Why does `erly-cluster` stop at
 read-only inspection and route mutation to a sibling
-`rizer-cluster-mutate` crate?
+`erly-cluster-mutate` crate?
 
 **Answer.** Deliberate separation of concerns, not a tooling-
 only choice. Long-running Rust-side services that mutate
@@ -964,21 +964,21 @@ crate that mixes read and write surfaces. Keeping the read-
 only toolkit focused keeps its scope honest for inspector
 profiles too; the mutation sibling earns its own scope doc and
 its own discipline when it lands. Documented in
-`docs/crates/rizer-cluster.md` Out of domain section.
+`docs/crates/erly-cluster.md` Out of domain section.
 
-## Why does `rizer-rpc` `block_call` default to `self_pid` in the Gleader slot when OTP uses the caller's `group_leader()`?
+## Why does `erly-rpc` `block_call` default to `self_pid` in the Gleader slot when OTP uses the caller's `group_leader()`?
 
 OTP's `rpc:block_call/4` at `rpc.erl:535` passes the caller's
 `group_leader()` as the `Gleader` element of the request tuple
 (`{block_call, M, F, A, Gleader}`), so any `io:format` output the
 remote function emits streams back to the calling shell's IO
-server. `rizer-rpc::Rpc::block_call` defaults to `self_pid`
+server. `erly-rpc::Rpc::block_call` defaults to `self_pid`
 instead. Why the divergence?
 
 **Answer.** Deliberate, follows from the synthesised-local-pid
 posture in the **standalone** constructor (`Rpc::new`). The state
 machine has no real local process to serve as a group leader; it
-fabricates a `Pid` once at construction time (see `rizer-rpc.md`
+fabricates a `Pid` once at construction time (see `erly-rpc.md`
 Identity sources / Notes on design choices). That pid never
 receives mail. Setting it as the Gleader is the honest no-op
 shape: remote `io:format` output is sent to a pid that nobody is
@@ -991,11 +991,11 @@ node, or a pid synthesised against a fake local server they have
 arranged to consume IO. The `call` / `call_with_gleader` and
 `block_call` / `block_call_with_gleader` splits exist exactly to
 keep the default honest while letting the rare IO-routing case
-opt in. Documented in `docs/crates/rizer-rpc.md` Scope (under
+opt in. Documented in `docs/crates/erly-rpc.md` Scope (under
 `block_call`).
 
 **The Node-bound path resolves the divergence honestly.** Per
-ADR 0022, consumers running a `rizer_node_blocking::Node` use the
+ADR 0022, consumers running a `erly_node_blocking::Node` use the
 `Rpc::with_node` constructor instead of `Rpc::new`; the rpc state
 machine then borrows a real local pid from the Node's
 `ProcessRegistry`, and the consumer gets that pid back as a
@@ -1007,7 +1007,7 @@ messages the consumer can process. The no-op fallback documented
 above applies only to the standalone shape; the Node-bound shape
 is OTP-honest by construction.
 
-## Why does `rizer-dialect` render a single-segment Gleam module as Erlang form?
+## Why does `erly-dialect` render a single-segment Gleam module as Erlang form?
 
 When `FunctionRef::gleam(&["mod"])` renders, the output is
 `mod.fn/0` (Gleam dot-notation). When the same module appears as
@@ -1033,10 +1033,10 @@ site, not inferred from the atom shape.
 For tools that need Gleam-form rendering of single-segment
 modules: construct via `FunctionRef::gleam(&["mod"])` directly
 rather than routing through `Mfa`. The byte-equality parity
-tests in `crates/rizer-dialect/tests/` deliberately use
+tests in `crates/erly-dialect/tests/` deliberately use
 multi-segment module names to avoid this asymmetry.
 
-## `rizer-erldist-tls-blocking`'s `MutualAuth` is asymmetric across initiator and acceptor
+## `erly-erldist-tls-blocking`'s `MutualAuth` is asymmetric across initiator and acceptor
 
 Why is `TlsClientMode::MutualAuth.additional_verifier` an `Option`
 while `TlsServerMode::MutualAuth.client_cert_verifier` is a
@@ -1069,21 +1069,21 @@ asymmetric: the outbound path relies on the operator's `verify_fun`
 plus chain validation, and the inbound path wires its own
 `verify_client/3` callback against the kernel's
 `net_kernel:allowed/0` set. See
-`docs/crates/rizer-erldist-tls-blocking.md` (`TlsListener::bind`
+`docs/crates/erly-erldist-tls-blocking.md` (`TlsListener::bind`
 contract) and `~/github/erlang/otp/lib/ssl/src/inet_tls_dist.erl`
 (`accept_one/3`, `do_setup/7`).
 
-## Why does `rizer-node-blocking` ship as multiple chunks when the single-commit buildout is the project norm?
+## Why does `erly-node-blocking` ship as multiple chunks when the single-commit buildout is the project norm?
 
 **Question.** Memory + scope-doc language both say crate buildouts
 ship as single `feat()` commits ("skeleton + parser + tests +
 fixtures + oracle" in one go). Recent wave-3 buildouts
-(`rizer-cluster-fanout`, `rizer-anchor`) each landed as one ~2k
-LoC commit. `rizer-node-blocking`'s buildout is split into five chunks
+(`erly-cluster-fanout`, `erly-anchor`) each landed as one ~2k
+LoC commit. `erly-node-blocking`'s buildout is split into five chunks
 (scaffold + lifecycle + mailbox + responders + realotp). What
 broke the norm?
 
-**Answer.** The `rizer-node-blocking` DoD is qualitatively larger than the
+**Answer.** The `erly-node-blocking` DoD is qualitatively larger than the
 wave-3 crates. Seven internal subsystems, a multi-trait handler
 surface, two modes (B + C) with different protocol surfaces, link
 / monitor / exit semantics, both inbound and outbound peer
@@ -1112,12 +1112,12 @@ buildouts -- the norm there stands. The trigger for chunking is
 "the cohesive buildout exceeds either the sonnet context budget
 or the reviewer reader-cost budget." Future buildouts of similar
 size inherit the same exception; the two currently anticipated
-are `rizer-cover-blocking` (Wave 5; composes `rizer-cover` codec +
-`rizer-rpc` + `rizer-erl-rewrite` + `rizer-anchor` +
-`rizer-dist-pool-blocking` + `rizer-cluster-fanout` + widened
-`rizer-cluster` into one consumer-facing handle) and the planned
-post-Wave-5 `rizer-cluster-mutate` (mutating sibling of
-`rizer-cluster` across the same BIF surface).
+are `erly-cover-blocking` (Wave 5; composes `erly-cover` codec +
+`erly-rpc` + `erly-erl-rewrite` + `erly-anchor` +
+`erly-dist-pool-blocking` + `erly-cluster-fanout` + widened
+`erly-cluster` into one consumer-facing handle) and the planned
+post-Wave-5 `erly-cluster-mutate` (mutating sibling of
+`erly-cluster` across the same BIF surface).
 
 The earlier "fragment buildouts into per-slice commits to give
 Q9 more transitions" guidance (now removed from `loop.md`) was
@@ -1125,9 +1125,9 @@ the wrong reaction to a related concern; it produced fragments
 without functional cohesion. The current shape is functional
 slices, not arbitrary slices.
 
-## rizer models OTP's *observable* behavior, not its internal process topology
+## erly models OTP's *observable* behavior, not its internal process topology
 
-**Question.** rizer doesn't reproduce some things a real BEAM node
+**Question.** erly doesn't reproduce some things a real BEAM node
 does internally -- it doesn't answer `net_kernel`'s `get_status`
 request to a dist controller, and it doesn't carry the exact
 `net_kernel`/`dist_util`/port process split. Isn't "behave like a
@@ -1135,7 +1135,7 @@ real Erlang node" violated?
 
 **Answer.** No -- the fidelity target is what a *peer on the wire*
 or a *consumer of the crate's API* can observe, not OTP's internal
-process architecture. rizer speaks the distribution protocol; it
+process architecture. erly speaks the distribution protocol; it
 does not reimplement BEAM's `net_kernel` / `dist_util` con_loop /
 port topology, and it should not. Two concrete consequences:
 
@@ -1144,7 +1144,7 @@ port topology, and it should not. Two concrete consequences:
   (`dist_util.erl` con_loop) and reports `get_status_failed` if no
   reply comes. That exchange is intra-node and never crosses the
   wire -- a peer cannot observe whether the thing it is connected
-  to answers its own `get_status`. rizer collapses
+  to answers its own `get_status`. erly collapses
   net_kernel+controller into one Rust implementation, so there is
   no separate process to query and nothing observable to be
   unfaithful to. Reproducing the split would copy OTP's internal
@@ -1157,7 +1157,7 @@ port topology, and it should not. Two concrete consequences:
   *exit reason* through to `monitor_nodes`'s `nodedown_reason`
   verbatim (`connection_closed` is never assigned in
   `net_kernel.erl`; it is the controller's exit reason on a clean
-  close). rizer *is* the controller, so it can emit any reason
+  close). erly *is* the controller, so it can emit any reason
   vocabulary it likes. It folds peer-EOF, transport reset, and
   post-handshake decode failure into `ConnectionClosed` -- matching
   OTP's documented consumer vocabulary (the nine `nodedown_reason`
@@ -1166,17 +1166,17 @@ port topology, and it should not. Two concrete consequences:
   FIN) is a free knob to turn if a consumer needs it, not a missing
   feature. See ADR 0026.
 
-The general rule for "is this an OTP-fidelity gap?": rizer must
+The general rule for "is this an OTP-fidelity gap?": erly must
 **behave like a regular OTP node from the rest of the cluster's
 point of view** -- a good citizen. Anything another node, a peer's
 `net_kernel`, or the wire protocol can observe, and any side
-effect rizer produces or consumes in the cluster, must match what
+effect erly produces or consumes in the cluster, must match what
 a real OTP node does. Diverge there and it is a gap.
 
-The exception is **introspection of the rizer node itself**:
-`process_info` on a rizer process, a process list, scheduler or
+The exception is **introspection of the erly node itself**:
+`process_info` on a erly process, a process list, scheduler or
 memory internals, the dist-controller process identity -- these
-can legitimately differ, because rizer is not a BEAM VM inside.
+can legitimately differ, because erly is not a BEAM VM inside.
 Those differences are by design, not findings. The line is
 outward citizen behavior (must match) vs inward node internals
 (may differ). Internal process topology and intra-node protocols
@@ -1184,17 +1184,17 @@ outward citizen behavior (must match) vs inward node internals
 "may differ" side unless they leak into observable citizen
 behavior.
 
-## Why is `rizer-node-tokio` a rewrite of `rizer-node-blocking` instead of a port?
+## Why is `erly-node-tokio` a rewrite of `erly-node-blocking` instead of a port?
 
-`rizer-node-blocking` (the renamed `rizer-node-blocking`) holds its
+`erly-node-blocking` (the renamed `erly-node-blocking`) holds its
 core state in `Rc<RefCell<NodeCore>>` (see
-`crates/rizer-node-blocking/src/node.rs`). This makes `Node`
+`crates/erly-node-blocking/src/node.rs`). This makes `Node`
 `!Send` by design -- the scope doc explicitly notes
 "cross-thread use is the actor pattern via `NodeReplyHandle`."
 
 A tokio sibling cannot mechanically translate this. Tokio's
 work-stealing pool requires task state to be `Send`. So
-`rizer-node-tokio` needs either:
+`erly-node-tokio` needs either:
 
 - `Arc<Mutex<NodeCore>>` -- straight ownership translation,
   every borrow_mut becomes a lock acquire. Contention on the
@@ -1209,11 +1209,11 @@ blocking first.
 
 Detail in ADR 0028.
 
-## Why do we say `rizer-erpc-host` and not `rizer-erpc-server`?
+## Why do we say `erly-erpc-host` and not `erly-erpc-server`?
 
 OTP's internal module name is `erpc_server` (similarly
 `io_server`, `code_server`). The natural name would be
-`rizer-erpc-server`. We chose `rizer-erpc-host` instead.
+`erly-erpc-server`. We chose `erly-erpc-host` instead.
 
 The reasoning is uniformity. The naming convention (ADR 0032)
 uses `-host` for every locally-hosted protocol; carving out
@@ -1245,7 +1245,7 @@ shapes consistently, so identity / hashing / subtype queries work
 without per-sugar-variant code.
 
 **The implication for boundary consumers (e.g. diarizer-types).** Code
-that projects a `rizer_types::Type` back to a flat representation
+that projects a `erly_types::Type` back to a flat representation
 like `PrimedType` must recognise these two specific structural shapes
 and map them back to their named sugar form (e.g.
 `PrimedType::Boolean`, `PrimedType::NonemptyList(T)`) -- otherwise
@@ -1260,7 +1260,7 @@ the lattice produces today. Any future change to `ctx.boolean()` /
 `ctx.nonempty_list()` must announce the canonicalisation change
 explicitly and audit downstream recognisers. The periodic-audit
 checklist (`docs/process/periodic-audit.md`, when present) should
-include "bridge recognisers still fire after rizer-types ctx-method
+include "bridge recognisers still fire after erly-types ctx-method
 changes" as a sweep item.
 
 ## `mk_branch` collapses `(Union & Leaf)` intersections to the leaf
@@ -1315,7 +1315,7 @@ same coverage shape.
 
 OTP's `net_kernel` defines four `nodedown_reason` values:
 `connection_setup_failed`, `connection_closed`, `net_tick_timeout`,
-`send_net_tick_failed`. rizer's `NodeDownReason` (`rizer-erldist::
+`send_net_tick_failed`. erly's `NodeDownReason` (`erly-erldist::
 connection::NodeDownReason`) carries only the last three -- the
 absence of `connection_setup_failed` is deliberate, not an oversight.
 
@@ -1326,38 +1326,38 @@ the dist controller never went live." Listeners distinguish it from
 `connection_closed` to decide retry semantics: a setup-phase failure
 might recover differently from a steady-state failure.
 
-rizer's API draws the line at a different point. The
-`HandshakeEvent::HandshakeComplete` emission *is* rizer's "nodeup"
+erly's API draws the line at a different point. The
+`HandshakeEvent::HandshakeComplete` emission *is* erly's "nodeup"
 equivalent: it is the unambiguous "this connection is now ready" signal
 the consumer waits on. Before `HandshakeComplete`, every failure
 surfaces as a typed handshake event (`Closed { reason: CloseReason::
 ProtocolError(_) | AuthFailed | UnsupportedVersion | ...}`) carrying
 the precise stage and cause -- richer information than OTP's coarse
 `connection_setup_failed` atom. After `HandshakeComplete`, failures
-route through `NodeDownReason`. There is no rizer-side window
-analogous to OTP's "nodeup-but-not-yet-setnode" gap, because rizer
+route through `NodeDownReason`. There is no erly-side window
+analogous to OTP's "nodeup-but-not-yet-setnode" gap, because erly
 does not pre-announce: the consumer's first signal that a connection
 exists *is* the readiness signal.
 
 The new `WaitPending` event + `resolve_pending` method (the
 up_pending acceptor's late-handshake coordination hook) further
 sharpens this: the late-handshake phase OTP's `connection_setup_failed`
-covers is exposed in rizer at the handshake-event layer, where the
+covers is exposed in erly at the handshake-event layer, where the
 consumer can act on it with full typed context.
 
 The asymmetry is structural, not a gap. A consumer building over
-rizer-erldist that wants OTP-faithful `nodedown_reason` semantics
+erly-erldist that wants OTP-faithful `nodedown_reason` semantics
 distinguishes "handshake failed" from "established connection
 went down" by event source (handshake events vs `DistEvent::Closed`)
 rather than by a discriminator atom on a single shared event type.
 
 Reference: OTP `net_kernel.erl` `nodedown_reason` definition;
-audit decline in `~/audits/rizer/false-positives.md` "rizer-erldist:
+audit decline in `~/audits/erly/false-positives.md` "erly-erldist:
 NodeDownReason missing ConnectionSetupFailed variant" (2026-05-24).
 
 ## Why does `(int -> int)` NOT count as a subtype of `fun((...) -> int)`?
 
-`rizer-types`'s function lattice (`AtomKind::Function`, `FunctionAny`,
+`erly-types`'s function lattice (`AtomKind::Function`, `FunctionAny`,
 `FunctionAnyArity`) follows Castagna's set-theoretic semantic
 subtyping, matching dialyzer's encoding
 `erl_types.erl::t_fun(Range) -> ?function(?any, Range)`. The Erlang
@@ -1378,7 +1378,7 @@ so:
 - `FunctionAnyArity(R1) <: FunctionAnyArity(R2)` iff `R1 <: R2`.
 
 The audit that triggered the lattice variant
-(`false-positives.md`: rizer-spec-lower F-0002) implicitly wanted a
+(`false-positives.md`: erly-spec-lower F-0002) implicitly wanted a
 looser "OTP-spec-author intent" semantic: any concrete-arity function
 whose return type matches `R` should fit `fun((...) -> R)`. That is
 NOT the rule the lattice implements, because Castagna semantics are
@@ -1408,9 +1408,9 @@ fn fits_any_arity_spec(ctx: &TypeCtx, concrete: Type, spec: Type) -> bool {
 ```
 
 The seven `function_any_arity_*` tests in
-`crates/rizer-types/tests/algebra.rs` pin the Castagna semantics with
+`crates/erly-types/tests/algebra.rs` pin the Castagna semantics with
 doc comments explaining the rule. The audit decline stanza in
-`~/audits/rizer/false-positives.md` is preserved per append-only;
+`~/audits/erly/false-positives.md` is preserved per append-only;
 the unlock condition (lattice variant exists) is met.
 
 ## Why is `#[serde(deny_unknown_fields)]` applied to xtask oracle inputs but not workspace-wide?
@@ -1426,9 +1426,9 @@ containing a successful-handshake capture). The deny gate makes typos
 loud and is the right call for any user-supplied config.
 
 The same attribute is NOT applied to the `#[cfg_attr(feature =
-"serde", derive(...))]` data-model derives across `rizer-symbols`,
-`rizer-etf`, `rizer-crashdump`, `rizer-trace-events`, `rizer-eprof`,
-`rizer-cprof`, `rizer-cover`, `rizer-msacc`,
+"serde", derive(...))]` data-model derives across `erly-symbols`,
+`erly-etf`, `erly-crashdump`, `erly-trace-events`, `erly-eprof`,
+`erly-cprof`, `erly-cover`, `erly-msacc`,
 `rizer-crashdump-diff` (in rizer-tools),
 `rizer-crashdump-resolver` (in rizer-tools), and others, for two reasons:
 
@@ -1442,7 +1442,7 @@ The same attribute is NOT applied to the `#[cfg_attr(feature =
 
 2. **Forward-compat over strict-deser for inspection round-trips.**
    When the consumers DO arrive, they will most plausibly be tools
-   that dump rizer data to JSON for inspection and read it back. In
+   that dump erly data to JSON for inspection and read it back. In
    that flow, `deny_unknown_fields` would convert a tool-added
    sidecar field (e.g. a tool-internal `_seen_at` annotation) into a
    hard deserialization failure on the other side. Inspection-style
@@ -1451,6 +1451,6 @@ The same attribute is NOT applied to the `#[cfg_attr(feature =
 
 The trigger to revisit: a consumer surfaces that takes user-supplied
 config in the same shape as the oracle inputs.toml (typed against a
-rizer data-model type) and a typo'd field would silently change
+erly data-model type) and a typo'd field would silently change
 behaviour. Then add the gate, either workspace-wide on that family or
 at the consumer's adapter layer.

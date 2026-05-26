@@ -5,7 +5,7 @@ Date: 2026-05-24
 
 ## Context
 
-`rizer-node-blocking` (formerly `rizer-node`, renamed per
+`erly-node-blocking` (formerly `erly-node`, renamed per
 ADR 0032; v0.1) implements the visible-real-node topology: a Rust process that binds a listener, registers with
 EPMD, accepts inbound dist connections, owns local pids and
 mailboxes, registers names, and participates in link/monitor
@@ -13,21 +13,21 @@ semantics. It is the substrate for cluster-member orchestration
 controllers, Rust-side OTP-equivalent applications, and any
 other long-running consumer that needs to BE a BEAM node.
 
-ADR 0028 introduces `rizer-node-tokio` as an async sibling.
+ADR 0028 introduces `erly-node-tokio` as an async sibling.
 With both nodes in place, a remaining question is: how do
 local participants in cluster-wide protocols (`pg`, `global`,
 `supervisor`, code-server, erpc server, io_server) get built?
 
 These are server-side counterparts to the existing client-side
-capability crates. `rizer-supervisor` (codec) and
-`rizer-supervisor-blocking` (client) cover "query a remote
+capability crates. `erly-supervisor` (codec) and
+`erly-supervisor-blocking` (client) cover "query a remote
 supervisor"; the gap is "BE a supervisor that remote consumers
 can query." Similarly for `pg`, `global`, etc.
 
 These hosting concerns share a common shape:
 
-- They compose on top of a Node (one of `rizer-node-blocking`,
-  `rizer-node-tokio`).
+- They compose on top of a Node (one of `erly-node-blocking`,
+  `erly-node-tokio`).
 - They register handlers for incoming peer messages targeting
   specific name, pid, or alias destinations.
 - They reply to peer queries via the Node's `reply_gen_call` or
@@ -42,29 +42,29 @@ crates distinguishable.
 
 ## Decision
 
-### Naming: `rizer-<capability>-host` everywhere, no exceptions
+### Naming: `erly-<capability>-host` everywhere, no exceptions
 
-A host crate is named `rizer-<capability>-host`. The hyphen-
+A host crate is named `erly-<capability>-host`. The hyphen-
 suffix distinguishes it from:
 
-- `rizer-<capability>` -- the sans-io codec (used by both
+- `erly-<capability>` -- the sans-io codec (used by both
   client and host for wire shape).
-- `rizer-<capability>-blocking` -- the blocking client (we call
+- `erly-<capability>-blocking` -- the blocking client (we call
   out to a remote `<capability>` server).
-- `rizer-<capability>-tokio` -- the tokio client (same, async).
-- `rizer-<capability>-host-{blocking,tokio}` -- the local
+- `erly-<capability>-tokio` -- the tokio client (same, async).
+- `erly-<capability>-host-{blocking,tokio}` -- the local
   participation (peers call us for `<capability>` services).
 
 Examples:
 
-- `rizer-pg-host-{blocking,tokio}` -- local pg scope participant.
-- `rizer-global-host-{blocking,tokio}` -- local global registry.
-- `rizer-supervisor-host-{blocking,tokio}` -- local supervisor tree.
-- `rizer-code-host-{blocking,tokio}` -- respond to peer code: queries.
-- `rizer-erpc-host-{blocking,tokio}` -- handle incoming erpc spawn requests.
-- `rizer-io-host-{blocking,tokio}` -- handle io_protocol on our group leader.
-- `rizer-net-kernel-host-{blocking,tokio}` -- respond to peer net_kernel queries.
-- `rizer-genserver-{blocking,tokio}` -- gen_server callback model
+- `erly-pg-host-{blocking,tokio}` -- local pg scope participant.
+- `erly-global-host-{blocking,tokio}` -- local global registry.
+- `erly-supervisor-host-{blocking,tokio}` -- local supervisor tree.
+- `erly-code-host-{blocking,tokio}` -- respond to peer code: queries.
+- `erly-erpc-host-{blocking,tokio}` -- handle incoming erpc spawn requests.
+- `erly-io-host-{blocking,tokio}` -- handle io_protocol on our group leader.
+- `erly-net-kernel-host-{blocking,tokio}` -- respond to peer net_kernel queries.
+- `erly-genserver-{blocking,tokio}` -- gen_server callback model
   (not really a "host crate" in the cluster-participation sense;
   classified here because it composes the same way and lives at
   the same layer).
@@ -81,36 +81,36 @@ A host crate inherits the runtime of the Node it composes
 with. Practically, host crates ship as two variants:
 
 ```
-rizer-<capability>-host-blocking   composes with rizer-node-blocking
-rizer-<capability>-host-tokio      composes with rizer-node-tokio
+erly-<capability>-host-blocking   composes with erly-node-blocking
+erly-<capability>-host-tokio      composes with erly-node-tokio
 ```
 
 This mirrors the client triplet (ADR 0029). Three blocking-side
 crates plus three tokio-side crates per fully-built capability:
 
 ```
-rizer-pg            sans-io codec
-rizer-pg-blocking   client (we call out, blocking)
-rizer-pg-tokio      client (we call out, async)
-rizer-pg-host-blocking   host (peers call us, our Node is blocking)
-rizer-pg-host-tokio       host (peers call us, our Node is async)
+erly-pg            sans-io codec
+erly-pg-blocking   client (we call out, blocking)
+erly-pg-tokio      client (we call out, async)
+erly-pg-host-blocking   host (peers call us, our Node is blocking)
+erly-pg-host-tokio       host (peers call us, our Node is async)
 ```
 
 For capabilities where the host has substantial complexity
 (`global`, `supervisor`), the host crate may carry sans-io
 helpers that both runtimes use. The blocking and tokio host
-crates share a `rizer-<capability>-host-core` if the seam is
+crates share a `erly-<capability>-host-core` if the seam is
 load-bearing. This is the "split when the seam is load-bearing"
 principle from ADR 0017's intent.
 
 ### Layer position
 
 Host crates live at **layer 8 minimum** in `cargo xtask
-check-layers`. `rizer-node-{blocking,tokio}` is at layer 7
-(`rizer-node-blocking` and `rizer-node-tokio` both at layer 7);
+check-layers`. `erly-node-{blocking,tokio}` is at layer 7
+(`erly-node-blocking` and `erly-node-tokio` both at layer 7);
 host crates depend on Node,
 so they sit above. Some hosts may need to query *other peers*
-in the cluster (e.g. `rizer-pg-host` doing scope sync against
+in the cluster (e.g. `erly-pg-host` doing scope sync against
 other pg participants), which means they also depend on the
 matching capability client at layer 5. Same-layer DAGs apply
 within layer 8 if hosts depend on each other.
@@ -121,14 +121,14 @@ becomes the new top until application crates surface above it.
 
 ### Initial set (in priority order)
 
-**Tier 1 -- natural extensions of `rizer-node-{blocking,tokio}`**:
+**Tier 1 -- natural extensions of `erly-node-{blocking,tokio}`**:
 
-- `rizer-genserver-blocking` + `rizer-genserver-tokio` -- gen_server
+- `erly-genserver-blocking` + `erly-genserver-tokio` -- gen_server
   callback model. Trait with `init`, `handle_call`,
   `handle_cast`, `handle_info`, `terminate`. Routes incoming
   gen_call envelopes to `handle_call`, regular messages to
   `handle_info`, uses `reply_gen_call` for replies.
-- `rizer-supervisor-host-{blocking,tokio}` -- local supervisor
+- `erly-supervisor-host-{blocking,tokio}` -- local supervisor
   tree built atop Node's mailbox + spawn + link/monitor
   machinery. Restart strategies: `one_for_one`, `one_for_all`,
   `rest_for_one`, `simple_one_for_one`. Children are
@@ -137,35 +137,35 @@ becomes the new top until application crates surface above it.
 
 **Tier 2 -- local participation in cluster-wide protocols**:
 
-- `rizer-pg-host-{blocking,tokio}` -- local pg scope
+- `erly-pg-host-{blocking,tokio}` -- local pg scope
   participant. Multi-node lock-set protocol documented in OTP
   `kernel/src/pg.erl`. Non-trivial.
-- `rizer-erpc-host-{blocking,tokio}` -- ergonomic wrapper
+- `erly-erpc-host-{blocking,tokio}` -- ergonomic wrapper
   over `Node::SpawnDecision::Defer` with a worker pool.
   Blocking variant uses a thread pool; tokio variant spawns a
   task per request.
-- `rizer-code-host-{blocking,tokio}` -- respond to peer
+- `erly-code-host-{blocking,tokio}` -- respond to peer
   `code:which_module_is_loaded`, `code:load_module`, etc. Maps
   incoming queries onto a consumer-supplied module table.
 
 **Tier 3 -- less common, longer tail**:
 
-- `rizer-global-host-{blocking,tokio}` -- local global name
+- `erly-global-host-{blocking,tokio}` -- local global name
   registry participant with quorum locking. Heavier than pg
   (`new_nodes`, `lock_set`, `async_del_name`, ...). Many
   consumers will skip this and use pg.
-- `rizer-io-host-{blocking,tokio}` -- handle io_protocol
+- `erly-io-host-{blocking,tokio}` -- handle io_protocol
   messages targeting our group leader. Useful for "redirect
   peer-side IO to our logs" workflows.
-- `rizer-net-kernel-host-{blocking,tokio}` -- respond to peer
+- `erly-net-kernel-host-{blocking,tokio}` -- respond to peer
   `net_kernel:nodename`, `get_state`, etc.
 
 ### Required Node API extensions
 
 The host crates need primitives the Node crates do not fully
 expose today. The blocking-side extensions land in
-`rizer-node-blocking` *before* the host tier 1 crates start;
-`rizer-node-tokio` inherits them by design at rewrite time
+`erly-node-blocking` *before* the host tier 1 crates start;
+`erly-node-tokio` inherits them by design at rewrite time
 (see ADR 0028 sequencing).
 
 Specifically:
@@ -182,7 +182,7 @@ Specifically:
     reply_handle }` variant that the consumer handles.
   
   The mailbox-enriched shape composes more naturally with
-  `rizer-genserver`'s `handle_call` callback dispatch
+  `erly-genserver`'s `handle_call` callback dispatch
   (consumer-drives, same as today's mailbox-recv pattern).
   Probably the right choice; the API extension is small.
 
@@ -196,27 +196,27 @@ Specifically:
   on `Mailbox`. `format_status_callback`, `priority`, etc.
   surface as host-crate adds.
 
-These additions are sketched here; the actual `rizer-node-blocking`
+These additions are sketched here; the actual `erly-node-blocking`
 scope-doc edits that introduce them are separate work that
 must land before the host tier 1 crates start.
 
-### Sketch: gen_call envelope flow through `rizer-genserver-tokio`
+### Sketch: gen_call envelope flow through `erly-genserver-tokio`
 
 To make the host-crate composition concrete, here is the flow
 for a peer-side `gen_server:call({my_service, our_node}, Msg)`
-arriving at a `rizer-genserver-tokio` callback:
+arriving at a `erly-genserver-tokio` callback:
 
 ```
 1. Peer-side BEAM does `gen_server:call/2`, sending a
    `{'$gen_call', {From, MRef}, Msg}` to our local
    `my_service` registered pid.
 
-2. `rizer-node-tokio`'s drive loop receives a DistEvent
+2. `erly-node-tokio`'s drive loop receives a DistEvent
    targeting our pid. It parses the gen_call envelope shape
-   (see rizer_node::GenCallEnvelope) and routes to the
+   (see erly_node::GenCallEnvelope) and routes to the
    handler registered for that pid.
 
-3. The handler, registered by `rizer-genserver-tokio` at
+3. The handler, registered by `erly-genserver-tokio` at
    spawn time, receives the envelope. It calls the
    user's `handle_call(state, msg)` async fn.
 
@@ -235,13 +235,13 @@ arriving at a `rizer-genserver-tokio` callback:
 ```
 
 The reply path is intentionally symmetric with `Node::
-SpawnDecision::Defer` from `rizer-node-blocking`'s erpc spawn handling:
+SpawnDecision::Defer` from `erly-node-blocking`'s erpc spawn handling:
 both surfaces let a host crate hand work off to a worker pool
 (or another task) and reply asynchronously without holding the
 Node's drive loop. The `NodeReplyHandle` is `Send + Sync`
 which is what makes that possible.
 
-The blocking variant `rizer-genserver-blocking` uses the same
+The blocking variant `erly-genserver-blocking` uses the same
 shape, with the user-supplied `handle_call` being a normal
 `fn` driven on a consumer-owned worker thread.
 
@@ -251,13 +251,13 @@ ADR 0025 mandates that Node-bound capability clients are
 constructed via `Node::start_X` methods. The host-crate family
 adopts an **asymmetric pattern**:
 
-- **Capability clients (`rizer-X-{blocking,tokio}`)**: per
+- **Capability clients (`erly-X-{blocking,tokio}`)**: per
   ADR 0025, the Node-bound constructor lives on `Node`:
   `node.start_supervisor()`, `node.start_pg()`, etc. This
   preserves the layer rule (client at layer 5 cannot depend
   on Node at layer 7; the constructor on Node bridges).
 
-- **Host crates (`rizer-X-host-{blocking,tokio}`)**: at layer 8,
+- **Host crates (`erly-X-host-{blocking,tokio}`)**: at layer 8,
   ABOVE Node. They can depend on Node directly, so the
   constructor lives on the host crate:
   `SupervisorHost::with_node(&node, ...)`. The host registers
@@ -273,7 +273,7 @@ clients) and is preserved. Host crates use the layer-natural
 `with_node(&Node, ...)` pattern.
 
 The fan-out cost of ADR 0025 doubles with the runtime split:
-both `rizer-node-blocking` and `rizer-node-tokio` host their
+both `erly-node-blocking` and `erly-node-tokio` host their
 own `Node::start_X` methods for every supported client. This
 is structural and unavoidable while preserving ADR 0025's
 layer-rule reasoning.
@@ -283,10 +283,10 @@ layer-rule reasoning.
 A consumer building a cluster-member controller composes:
 
 ```rust
-use rizer_node_tokio::{Node, NodeConfig};
-use rizer_supervisor_host_tokio::{SupervisorHost, RestartStrategy};
-use rizer_pg_host_tokio::PgHost;
-use rizer_code_host_tokio::CodeHost;
+use erly_node_tokio::{Node, NodeConfig};
+use erly_supervisor_host_tokio::{SupervisorHost, RestartStrategy};
+use erly_pg_host_tokio::PgHost;
+use erly_code_host_tokio::CodeHost;
 
 let node = Node::start(config).await?;
 
@@ -330,14 +330,14 @@ needs supervision but not pg pulls in only `-supervisor-host`.
   across tiers. Each is small and focused.
 - The roadmap (`docs/design/02-roadmap.md`) gains the host-crate
   tier with explicit tier-1 / tier-2 / tier-3 sequencing.
-- `rizer-node-{blocking,tokio}` is the substrate. Its public
+- `erly-node-{blocking,tokio}` is the substrate. Its public
   surface needs to be hospitable to host crates (handler
   registration, callback routing, name-to-pid lookup); the
   existing surface already supports much of this, but the
   buildout will surface refinements.
 - The naming convention (`-host`, `-server` for OTP-faithful
   alternatives) is documented in ADR 0032.
-- The supervision / gen_server / mailbox tier means rizer
+- The supervision / gen_server / mailbox tier means erly
   edges toward being a full actor framework on the Rust side
   for consumers who want one. This is consistent with the
   toolbox framing: we are not building an actor framework as
@@ -346,11 +346,11 @@ needs supervision but not pg pulls in only `-supervisor-host`.
 
 ## Alternatives considered
 
-- **Roll host machinery into the Node crate**: rejected. `rizer-
+- **Roll host machinery into the Node crate**: rejected. `erly-
   node` is the substrate; hosts are layered on top. Combining
   them violates ADR 0005 (per-crate scope) and creates a
   monolith.
-- **One mega `rizer-host` crate covering all protocols**:
+- **One mega `erly-host` crate covering all protocols**:
   rejected. Each capability has its own complexity profile;
   bundling them forces consumers who want only supervision to
   pull in pg, global, code-server, etc. Goes against the
@@ -370,6 +370,6 @@ needs supervision but not pg pulls in only `-supervisor-host`.
   separate axis.
 - ADR 0032 (naming convention) -- the `-host` / `-server`
   suffix.
-- `docs/crates/rizer-node-blocking.md` (and future
-  `rizer-node-tokio.md`) -- the substrate scope docs.
+- `docs/crates/erly-node-blocking.md` (and future
+  `erly-node-tokio.md`) -- the substrate scope docs.
 - `docs/design/06-concurrency-direction.md` -- master strategy.

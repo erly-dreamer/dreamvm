@@ -13,7 +13,7 @@
 # To install everything pinned below: `mise install`.
 
 [tools]
-# Canonical BEAM reference. The version this rizer build is
+# Canonical BEAM reference. The version this erly build is
 # differentially tested against. See ADR 0008 (when it lands).
 erlang = "28.3"
 

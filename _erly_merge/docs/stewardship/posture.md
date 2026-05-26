@@ -1,9 +1,9 @@
 # Project posture
 
-What rizer is, who it is for, and the disciplines that keep it
+What erly is, who it is for, and the disciplines that keep it
 that way.
 
-## What rizer is
+## What erly is
 
 A composable toolbox of Rust crates for the BEAM and BEAM-based
 languages. Each crate is small, focused, and ready to be reached
@@ -14,9 +14,9 @@ their consumers, and the layer rule keeps dependency direction
 honest.
 
 The toolbox has tiers. Foundation crates handle the BEAM file
-formats (`rizer-beam-format`, `rizer-etf`) and identity types
-(`rizer-symbols`). Protocol crates handle wire shapes
-(`rizer-epmd`, `rizer-erldist`, `rizer-rpc`, `rizer-cookie`) as
+formats (`erly-beam-format`, `erly-etf`) and identity types
+(`erly-symbols`). Protocol crates handle wire shapes
+(`erly-epmd`, `erly-erldist`, `erly-rpc`, `erly-cookie`) as
 sans-io state machines. Source-tooling crates parse and analyse
 source-language artefacts. Adapter crates wire foundations into
 runtime concerns (sync, threaded, async, salsa). Application
@@ -27,7 +27,7 @@ in `../decisions/` before they land in code.
 
 ## Audience and identity
 
-Rizer is the **production-grade Rust toolbox for BEAM tool
+Erly is the **production-grade Rust toolbox for BEAM tool
 builders and service developers.** That sentence is the
 load-bearing identity, and it shapes who we serve and how we
 say no.
@@ -44,7 +44,7 @@ a short-lived analyser invocation and a long-running OTP-connected
 service; the toolbox does not assume one shape over the other.
 Both are first-class users; everything else follows from serving
 them well. See `docs/design/00-overview.md` for the `erly-` /
-`rizer-` split that this audience framing anticipates.
+`erly-` split that this audience framing anticipates.
 
 **Secondary audiences served via the tools and services others
 build:**
@@ -74,9 +74,9 @@ tool builders and service developers who do.
 - Not a Rust LSP for Erlang specifically. ELP from WhatsApp is
   that. We may produce LSP servers for our own analysers; we
   are not an LSP framework.
-- Not, as a project, a static analyser. The rizer toolbox does
-  not ship "the rizer analyser" as its identity. Analysers
-  built *on* rizer are first-class applications that may live
+- Not, as a project, a static analyser. The erly toolbox does
+  not ship "the erly analyser" as its identity. Analysers
+  built *on* erly are first-class applications that may live
   in this workspace, but they are consumers of the toolbox, not
   the toolbox itself. For working static analysers today, see
   `dialyzer`, `eqWAlizer`, and `diarizer`.
@@ -122,7 +122,7 @@ What this means in practice:
   module-atom encoding differs by language (Elixir prefixes
   with `Elixir.`; Gleam has its own canonical encoding for
   nested modules). The cross-language conversions live in
-  `rizer-symbols`.
+  `erly-symbols`.
 
 This asymmetry is **by design**, not a deficiency. Asking us to
 "treat Gleam as a first-class peer of Erlang in the type
@@ -173,9 +173,9 @@ Recurring decision rules. Not negotiable on a per-ticket basis.
 - **Salsa is opt-in.** Foundation crates are pure data +
   parsers. Salsa wiring lives in `<base>-salsa` adapter crates.
   ADR 0003.
-- **Identity types live in one place.** `rizer-symbols` owns
+- **Identity types live in one place.** `erly-symbols` owns
   atoms, module refs, term ids. If yours does not fit, update
-  `rizer-symbols`. ADR 0004.
+  `erly-symbols`. ADR 0004.
 - **Per-crate scope doc.** `docs/crates/<name>.md` declares what
   the crate covers, what it does not, what done v0.1 looks
   like, and the performance budget. Required before dependents.
@@ -192,7 +192,7 @@ Recurring decision rules. Not negotiable on a per-ticket basis.
   crates validate against canonical OTP implementations. ADR
   0008. Property tests against our own model cannot catch
   implementation bias.
-- **All crates use the `rizer-` prefix.** ADR 0006. Module
+- **All crates use the `erly-` prefix.** ADR 0006. Module
   paths inside a crate do not repeat the prefix.
 - **No fabrication.** If a fact is uncertain, say so. Verify
   against OTP source, RFCs, or the actual code rather than

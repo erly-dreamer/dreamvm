@@ -1,0 +1,817 @@
+# erly-crashdump
+
+Status: ready
+Release: v0.1
+Layer: 3 (see xtask layer map; depends on `erly-symbols`)
+
+## What this crate is
+
+A reader for the OTP `erl_crash.dump` text format, the file the
+BEAM emulator emits when it terminates abnormally. Input is the
+raw bytes of a crash dump (typically a few-MB to a few-GB UTF-8
+text file). Output is a typed `CrashDump` value with header
+metadata, an index of every tagged section, and typed
+projections of the high-value summary sections (atoms, loaded
+modules, process table, port table, ETS table, distribution,
+memory). The crate decides nothing about whether a dump
+indicates a *bug*, a *capacity problem*, or a *misconfiguration*;
+it surfaces the *shape* of the dump, normalised once so
+consumers do not redo the per-section sifting work.
+
+This is the second crate of phase 7.5 (focused-toolbox
+follow-on) and the first format-reader crate added since phase 6.
+The forcing function is the toolbox-grade test: anyone writing
+crash-triage tooling, post-mortem dashboards, or CI failure-log
+grepping over OTP nodes reaches for a typed crashdump reader as
+their first hour of work. The OTP `crashdump_viewer` is
+GUI-focused and has no programmatic-extract API; line-grepping
+crash dumps by hand is the current alternative. This crate
+replaces the line-grep with a typed value.
+
+Reference: `~/github/erlang/otp/erts/doc/guides/crash_dump.md`
+(canonical documentation of the format -- regenerable via
+`mise current`),
+`~/github/erlang/otp/lib/observer/src/crashdump_viewer.erl`
+(OTP's reference parser; load-bearing for the section-tag set
+and the per-section line-format), and
+`~/github/erlang/otp/lib/observer/test/crashdump_viewer_SUITE_data/`
+(real-world crash dump fixtures shipped in the OTP test suite).
+Where the doc and the source disagree, the source wins.
+
+This crate IS a format-reader crate; ADR 0008's
+differential-oracle discipline applies. The oracle compares our
+parsed output against fields extracted from
+`crashdump_viewer:start_link/1` for a corpus of real crash dumps
+generated with `mise.toml`-pinned OTP. Round-trip is *not* a
+property: this is a read-only crate (rendering crash dumps is
+out of domain).
+
+## Scope
+
+A single crate exposing a typed `CrashDump` value, an entry
+point `from_bytes` that accepts raw crash dump bytes, typed
+projections of the seven summary sections listed below, an
+index of all other sections (with raw bodies for consumer
+post-processing), and a typed `CrashDumpError` for malformed
+input.
+
+### Public API
+
+```text
+/// Cheap format probe per ADR 0018. Returns `true` when `bytes`
+/// starts with the mandatory `=erl_crash_dump:` sentinel. Never
+/// allocates; inspects only the first 16 bytes.
+pub fn probe(bytes: &[u8]) -> bool;
+
+pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError>;
+```
+
+Crash dumps are UTF-8 text. Bytes that are not valid UTF-8
+surface as `CrashDumpError::InvalidUtf8 { offset }`; the
+emulator emits ASCII (with non-printable bytes encoded as hex
+or base64 in the `=binary:` section bodies). The `=binary:`
+section's payload is base64-decoded into `BinaryData::data` so
+consumers see the original bytes; the `=literals` section is
+parsed into a `LiteralArea` of typed heap entries.
+
+The returned `CrashDump<'a>` borrows from `bytes` to keep the
+allocation profile flat; consumers wanting an owned value
+clone individual fields. This matches the `erly_beam_format::
+ParsedBeam<'a>` shape.
+
+### Output shape
+
+```text
+pub struct CrashDump<'a> {
+    pub header: CrashDumpHeader,
+    pub atoms: AtomTable,
+    pub loaded_modules: LoadedModulesSummary,
+    pub processes: ProcessSummary<'a>,
+    pub ports: PortSummary<'a>,
+    pub ets_tables: EtsTableSummary<'a>,
+    pub distribution: DistributionSummary,
+    pub memory: MemoryInfo,
+    pub schedulers: Vec<SchedulerInfo>,
+    pub dirty_schedulers: Vec<DirtySchedulerInfo>,
+    pub dirty_cpu_run_queue: Option<DirtyRunQueue>,
+    pub dirty_io_run_queue: Option<DirtyRunQueue>,
+    pub allocators: Vec<AllocatorInfo>,
+    pub timers: Vec<TimerEntry>,
+    pub stacks: Vec<ProcessStack>,
+    pub funs: Vec<FunEntry>,
+    // Term-decoded sections: empty after `from_bytes` (lazy by
+    // default). Populate per-section via methods or all at once via
+    // `load_all_terms`.
+    pub proc_heaps: Vec<ProcessHeap>,
+    pub proc_messages_list: Vec<ProcessMessages>,
+    pub proc_dictionaries: Vec<ProcessDictionary>,
+    pub persistent_terms: Vec<PersistentTermEntry>,
+    pub literals: Option<LiteralArea>,
+    pub binaries: Vec<BinaryData>,
+    pub sections: SectionIndex<'a>,
+}
+
+impl<'a> CrashDump<'a> {
+    pub fn is_truncated(&self) -> bool;
+    pub fn local_node(&self) -> &erly_symbols::Atom;
+
+    /// Non-fatal degradations recorded while parsing typed section
+    /// bodies. Per-line malformed values inside `=memory`, `=atoms`,
+    /// `=mod:Name`, `=visible_node` / `=hidden_node` / `=not_connected`,
+    /// `=proc:Pid`, and `=port:Id` sections skip-and-continue rather than
+    /// rejecting the dump; each skipped line is recorded here. Lazy term
+    /// decoders (`=proc_heap`, `=proc_messages`, `=proc_dictionary`) also
+    /// record warnings for unparseable lines -- see `parse_proc_heap` etc.
+    /// Empty for a clean dump.
+    pub fn parse_warnings(&self) -> &[ParseWarning];
+
+    /// Lazy term-section access. Each `parse_*` decodes one section
+    /// on demand and returns the decoded value plus any parse warnings
+    /// for that section. Each `iter_*` streams every matching section
+    /// via callback with `(T, Vec<ParseWarning>)`. `load_all_terms`
+    /// populates every term-section field and accumulates warnings into
+    /// `CrashDump::parse_warnings`.
+    pub fn parse_proc_heap(&self, pid_str: &str) -> Option<(ProcessHeap, Vec<ParseWarning>)>;
+    pub fn iter_proc_heaps<F: FnMut(ProcessHeap, Vec<ParseWarning>)>(&self, f: F);
+    pub fn parse_proc_messages(&self, pid_str: &str) -> Option<(ProcessMessages, Vec<ParseWarning>)>;
+    pub fn iter_proc_messages<F: FnMut(ProcessMessages, Vec<ParseWarning>)>(&self, f: F);
+    pub fn parse_proc_dictionary(&self, pid_str: &str) -> Option<(ProcessDictionary, Vec<ParseWarning>)>;
+    pub fn iter_proc_dictionaries<F: FnMut(ProcessDictionary, Vec<ParseWarning>)>(&self, f: F);
+    pub fn parse_persistent_terms(&self) -> Vec<PersistentTermEntry>;
+    pub fn parse_literals(&self) -> Option<LiteralArea>;
+    pub fn parse_binary(&self, addr_str: &str) -> Option<BinaryData>;
+    pub fn iter_binaries<F: FnMut(BinaryData)>(&self, f: F);
+    pub fn load_all_terms(&mut self);
+
+    /// O(1) tag lookup using the secondary index built during
+    /// `from_bytes`. Returns sections with the given tag in source
+    /// order. Empty slice when no sections carry the tag.
+    ///
+    /// Contrast with `sections.iter_sections(tag)` which is O(n)
+    /// per call but does not require the secondary index (e.g.
+    /// after serde deserialisation). Both surfaces are preserved:
+    /// the iterator form is fine for one-off scans.
+    pub fn sections_by_tag(&self, tag: &str) -> &[SectionRef<'_>];
+
+    /// Atom-search skip. Returns sections whose bloom filter says the
+    /// named atom may be present. False positives possible; false
+    /// negatives are not.
+    pub fn sections_containing_atom(
+        &self,
+        name: &str,
+    ) -> impl Iterator<Item = &SectionRef<'a>>;
+}
+
+pub struct CrashDumpHeader {
+    /// Creation time, as the literal string the emulator wrote
+    /// (e.g. "Thu Sep 25 14:23:11 2025"). Format varies across
+    /// OTP versions; the parser carries it verbatim.
+    pub created: String,
+    /// Slogan: the reason for the crash. Verbatim from the
+    /// emulator; may be operator-controlled (via
+    /// `erlang:halt/1`) or system-generated.
+    pub slogan: String,
+    /// System version string, e.g. "Erlang/OTP 28 [erts-15.0]".
+    pub system_version: String,
+    /// Atom count at crash time.
+    pub atom_count: u32,
+    /// Thread that triggered the dump, verbatim from the
+    /// emulator's `Calling Thread:` line (e.g. `"scheduler:1"`,
+    /// a named auxiliary thread like `"async_1"`, or a raw
+    /// thread pointer for unnamed threads). Source:
+    /// `erts/emulator/beam/break.c::erl_crash_dump_v`.
+    pub triggering_thread: String,
+    /// Verbatim contents of the `Taints:` line (NIFs and drivers
+    /// that have loaded native code). `None` when the line is
+    /// absent (older OTP, or a node that loaded no NIFs and no
+    /// native drivers); `Some("")` when the line is present but
+    /// empty. Operationally useful: a crash in a tainted node
+    /// points triage at the named NIF / driver as a suspect.
+    pub taints: Option<String>,
+}
+
+pub struct AtomTable {
+    /// Atoms in the order they were emitted by the emulator
+    /// (which is the order of the atom-table indices, not the
+    /// order of declaration).
+    pub atoms: Vec<erly_symbols::Atom>,
+}
+
+pub struct LoadedModulesSummary {
+    /// One entry per loaded module. Both `current` and `old`
+    /// version sizes are present when the module has both;
+    /// only `current` when it is the lone version.
+    pub modules: Vec<LoadedModuleEntry>,
+    /// Total bytes attributed to loaded code, as reported by
+    /// the emulator's summary line. Distinct from the sum of
+    /// per-module sizes (which may differ due to alignment).
+    pub total_bytes: u64,
+}
+
+pub struct LoadedModuleEntry {
+    pub module: erly_symbols::Atom,
+    pub current_code_size: u64,
+    pub old_code_size: Option<u64>,
+}
+
+pub struct ProcessSummary<'a> {
+    /// One entry per `=proc:Pid` section. Internal sections
+    /// (`=proc_heap`, `=proc_stack`, etc.) for each process
+    /// remain in the section index for consumer post-processing.
+    pub processes: Vec<ProcessEntry<'a>>,
+}
+
+/// OTP encodes links and monitors in the same `Link list` field.
+/// `{to,<pid>,#Ref<...>}` becomes `MonitorTarget::Pid`; `{to_atom,name,...}`
+/// becomes `MonitorTarget::Name` (pid unavailable without the live node's
+/// name table). `{from,...}` entries are the inverse direction and are
+/// not captured here.
+pub enum MonitorTarget {
+    Pid(erly_symbols::Pid),
+    Name(erly_symbols::Atom),
+}
+
+pub struct ProcessEntry<'a> {
+    pub pid: erly_symbols::Pid,
+    pub registered_name: Option<erly_symbols::Atom>,
+    pub state: ProcessState,
+    pub spawned_as: Option<MfaArgs<'a>>,
+    pub message_queue_length: u32,
+    /// Total heap words (stack + heap combined; OTP emits `Stack+heap`).
+    pub heap_total_words: u64,
+    pub old_heap_words: Option<u64>,
+    /// Pids this process is linked to.
+    pub links: Vec<erly_symbols::Pid>,
+    /// Targets this process monitors, extracted from the `Link list` field.
+    pub monitors: Vec<MonitorTarget>,
+    /// The process's reduction count at crash time.
+    pub reductions: u64,
+    /// Memory consumed by this process in bytes (the emulator's `Memory:`
+    /// line). `None` when the line is absent.
+    pub memory_bytes: Option<u64>,
+    /// Program counter, verbatim from the `Program counter:` line
+    /// (e.g. `"0x... (mod:fun/arity + offset)"`).
+    pub program_counter: Option<String>,
+    /// Continuation pointer, verbatim from the `CP:` line.
+    pub cp: Option<String>,
+    /// Pid of the process that spawned this one, verbatim from the
+    /// `Spawned by:` line. Carried as a string because OTP emits
+    /// non-pid sentinels here for system processes (e.g. `"<>"`).
+    pub spawned_by: Option<String>,
+    /// Internal state, verbatim from the `Internal State:` line.
+    pub internal_state: Option<String>,
+    /// Unused words on the young heap (from `Heap unused:`).
+    pub heap_unused: Option<u64>,
+    /// Unused words on the old heap (from `OldHeap unused:`).
+    pub old_heap_unused: Option<u64>,
+    /// Virtual heap size for off-heap binaries (from `BinVHeap:`).
+    pub bin_vheap: Option<u64>,
+    /// Old virtual heap size for off-heap binaries (from `OldBinVHeap:`).
+    pub old_bin_vheap: Option<u64>,
+}
+
+pub struct PortSummary<'a> {
+    pub ports: Vec<PortEntry<'a>>,
+}
+
+pub struct PortEntry<'a> {
+    pub port: erly_symbols::Port,
+    pub state: PortState,
+    pub connected_pid: Option<erly_symbols::Pid>,
+    /// Driver or "spawn_driver" string verbatim.
+    pub driver: &'a str,
+    pub links: Vec<erly_symbols::Pid>,
+}
+
+pub struct EtsTableSummary<'a> {
+    pub tables: Vec<EtsTableEntry<'a>>,
+}
+
+pub struct EtsTableEntry<'a> {
+    /// The pid that owns the table, when applicable.
+    pub owner: Option<erly_symbols::Pid>,
+    /// Named-table name if the table is registered, else None.
+    pub registered_name: Option<erly_symbols::Atom>,
+    /// Table type as the emulator emits it: "set", "ordered_set",
+    /// "bag", "duplicate_bag", or others surfaced verbatim.
+    pub table_type: &'a str,
+    /// Number of objects.
+    pub size: u64,
+    /// Bytes consumed (derived from the emulator's `Words:` line,
+    /// multiplied by the platform word size).
+    pub memory_bytes: u64,
+    /// Protection level: "public", "protected", or "private".
+    pub protection: &'a str,
+    /// Table identifier verbatim from the `Table:` line. Either a
+    /// named-table atom or a `#Ref<...>` reference; carried as a
+    /// string because the format mixes both shapes.
+    pub table_id: Option<String>,
+    /// Number of hash buckets (from `Buckets:`).
+    pub buckets: Option<u64>,
+    /// Average chain length across all buckets
+    /// (from `Chain Length Avg:`).
+    pub chain_length_avg: Option<f64>,
+    /// Maximum chain length (from `Chain Length Max:`).
+    pub chain_length_max: Option<u64>,
+    /// Minimum chain length (from `Chain Length Min:`).
+    pub chain_length_min: Option<u64>,
+    /// Standard deviation of chain lengths
+    /// (from `Chain Length Std Dev:`).
+    pub chain_length_std_dev: Option<f64>,
+    /// Expected standard deviation of chain lengths
+    /// (from `Chain Length Expected Std Dev:`).
+    pub chain_length_expected_std_dev: Option<f64>,
+    /// Whether the table is currently fixed (from `Fixed:`).
+    pub fixed: Option<bool>,
+    /// Whether object compression is enabled (from `Compressed:`).
+    pub compressed: Option<bool>,
+    /// Write-concurrency setting verbatim: `"true"`, `"false"`,
+    /// or `"auto"` (from `Write Concurrency:`).
+    pub write_concurrency: Option<String>,
+    /// Whether read concurrency is enabled
+    /// (from `Read Concurrency:`).
+    pub read_concurrency: Option<bool>,
+}
+
+pub struct DistributionSummary {
+    /// Local node name, when distribution was active.
+    pub local_node: Option<erly_symbols::NodeName>,
+    /// Visible peer nodes (`=visible_node:Name`).
+    pub visible_nodes: Vec<erly_symbols::NodeName>,
+    /// Hidden peer nodes (`=hidden_node:Name`).
+    pub hidden_nodes: Vec<erly_symbols::NodeName>,
+    /// Nodes reachable but not currently connected
+    /// (`=not_connected:Name`).
+    pub not_connected_nodes: Vec<erly_symbols::NodeName>,
+    /// Whether `=no_distribution` was emitted (i.e. the node
+    /// crashed without joining a cluster).
+    pub no_distribution: bool,
+}
+
+pub struct MemoryInfo {
+    /// The OTP standard buckets, in bytes. Each is `Some` when
+    /// present in the dump and `None` when absent (older OTP
+    /// versions omit some).
+    pub total: Option<u64>,
+    pub processes: Option<u64>,
+    pub system: Option<u64>,
+    pub atom: Option<u64>,
+    pub binary: Option<u64>,
+    pub code: Option<u64>,
+    pub ets: Option<u64>,
+    /// All other memory keys not pulled into a typed field.
+    /// Order is preserved.
+    pub other: Vec<(String, u64)>,
+}
+
+pub struct SectionIndex<'a> {
+    /// Every `=tag` section the parser encountered, in source
+    /// order, with byte offsets into the original input. Use
+    /// `body_at` to retrieve the raw section body for sections
+    /// the typed projections do not handle.
+    pub sections: Vec<SectionRef<'a>>,
+    pub source: &'a [u8],
+}
+
+#[derive(Copy, Clone)]
+pub struct SectionRef<'a> {
+    /// The literal tag name, e.g. "proc", "ets", "binary".
+    /// Borrowed from the source bytes; no heap allocation.
+    pub tag: &'a str,
+    /// The post-colon identifier, when the section's tag has
+    /// one (e.g. for `=proc:<0.42.0>`, the id is `<0.42.0>`).
+    /// Borrowed from the source bytes.
+    pub id: Option<&'a str>,
+    /// Byte range in the source for the section's body
+    /// (everything between this section's `=tag` line and the
+    /// next `=tag` line or end-of-file).
+    pub body_offset: usize,
+    pub body_len: usize,
+}
+
+impl<'a> SectionIndex<'a> {
+    pub fn body_at(&self, section: &SectionRef<'a>) -> &'a [u8];
+    pub fn iter_sections(&self, tag: &str) -> impl Iterator<Item = &SectionRef<'a>>;
+}
+
+pub enum ProcessState {
+    Running,
+    Runnable,
+    Waiting,
+    Suspended,
+    Garbing,
+    Exiting,
+    /// Verbatim string for shapes the parser does not classify.
+    Other(String),
+}
+
+pub enum PortState {
+    Connected,
+    Closing,
+    /// Verbatim string for shapes the parser does not classify.
+    Other(String),
+}
+
+pub struct MfaArgs<'a> {
+    pub module: erly_symbols::Atom,
+    pub function: erly_symbols::Atom,
+    /// Either a list of arguments rendered as Erlang source, or
+    /// a numeric arity when the emulator omits the args list.
+    pub args: MfaArgsKind<'a>,
+}
+
+pub enum MfaArgsKind<'a> {
+    /// The emulator emitted the spawn args in source form.
+    Source(&'a str),
+    /// The emulator emitted only the arity. Capped at the `u8`
+    /// range (0-255); arities outside that range parse as
+    /// `Source` carrying the raw arity digits as a borrowed
+    /// slice. Real OTP code does not produce arities above
+    /// 255 -- the cap is a structural narrowing, not a
+    /// truncation.
+    Arity(u8),
+}
+```
+
+### Error type
+
+```text
+pub enum CrashDumpError {
+    /// Bytes are not valid UTF-8.
+    InvalidUtf8 { offset: usize },
+
+    /// The first non-empty line is not the canonical
+    /// `=erl_crash_dump:0.5` (or similar) header tag.
+    MissingHeader,
+
+    /// A required header field (created, slogan, system_version,
+    /// or thread) was absent.
+    MissingHeaderField { field: &'static str },
+
+    /// The dump is structurally not a crash dump: header `Atoms`
+    /// field is not a u32, or the declared atom count exceeds the
+    /// 10M sanity cap. Per-line malformed values inside a section
+    /// body do **not** raise `SectionShape`; they record a
+    /// `ParseWarning` and skip the line.
+    SectionShape {
+        tag: &'static str,
+        line: u32,
+        detail: String,
+    },
+
+    /// The dump was truncated: the `=end` marker is missing AND
+    /// the final section's body looks incomplete (e.g. mid-line
+    /// at EOF). Truncation alone (no `=end`) is informational
+    /// and surfaces via [`CrashDump::is_truncated`]; this error
+    /// fires only when the truncation prevents typed extraction
+    /// of a header field.
+    TruncatedAtRequiredField { tag: &'static str },
+}
+```
+
+`CrashDumpError` implements `std::error::Error` and `Display`.
+
+### Parse warnings
+
+```text
+/// Non-fatal degradation recorded during typed-section parsing.
+pub struct ParseWarning {
+    /// Section tag the malformed line belonged to (e.g. `WarningTag::Memory`).
+    pub tag: WarningTag,
+    /// Line number within the section body (0 = first line).
+    pub line: u32,
+    /// Human-readable description of why the line was skipped.
+    pub detail: String,
+}
+```
+
+Surfaced via `CrashDump::parse_warnings()`. Crash dumps in the
+wild are unregenerable; rejecting the whole dump because one
+line's value will not parse is the wrong default. Each of the
+soft-failing per-section parsers pushes a `ParseWarning` and
+continues; consumers who care can inspect the slice.
+
+### Truncation handling
+
+```text
+impl<'a> CrashDump<'a> {
+    /// True when the dump lacks the canonical `=end` marker.
+    /// Most real-world dumps from disk-full or out-of-memory
+    /// failures lack it; consumers should not treat truncation
+    /// as a hard error unless they need a specific section that
+    /// did not finish writing.
+    pub fn is_truncated(&self) -> bool;
+}
+```
+
+A truncated dump is *parseable* up to the point of truncation;
+typed projections fall back to defaults when their feeding
+section is incomplete. The same skip-and-continue discipline
+applies to per-line malformed values inside a section body --
+a memory line whose value will not parse as a u64, an atom
+line that exceeds the OTP 255-byte cap, a `=mod:Name` section
+whose id is not a valid atom, and similar cases are recorded
+as [`ParseWarning`]s on the resulting `CrashDump` (surfaced
+via [`CrashDump::parse_warnings`]) and the line is skipped;
+hard errors stay for "this isn't a crash dump" shapes
+(missing header, atom-count cap exceeded, header Atoms field
+not a u32). This matches `crashdump_viewer`'s own behaviour:
+it shows what is readable and marks the dump as truncated in
+the header.
+
+## Out of scope
+
+### Out of domain
+
+- **Writing crash dumps.** This is a read-only crate. The
+  emulator emits dumps; we read them. Synthetic dump generation
+  for testing lives in the test fixtures, not the crate's
+  public surface.
+- **Live runtime introspection.** The crate parses files;
+  it does not connect to live nodes. Runtime introspection
+  is `erly-cluster`'s domain.
+- **Crashdump rendering.** No `Display` for `CrashDump` that
+  emits the original text format. Consumers wanting prose
+  render their own.
+- **Crashdump diff.** A `diff_dumps(left, right)` analogue to
+  `erly-beam-diff` is plausible but lives in a future separate
+  crate. Lands when a real diff-consumer surfaces the need.
+- **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
+
+### Deferred (with engineering reason)
+
+- **Hash-table / index-table internal counts.** `=hash_table:Name`
+  and `=index_table:Name` carry emulator-internal hash bucket
+  fill rates. v0.1 surfaces them via the section index; typed
+  projection is deferred. *Engineering reason:* the bucket-fill
+  semantics are emulator-internal implementation details with
+  no OTP-side accessor to differential-test against; modelling
+  the fields without a consumer to validate the shape risks
+  encoding the emulator's private invariants incorrectly.
+- **Per-term differential oracle.** The differential oracle
+  validates section counts (heap entries, message counts,
+  dictionary counts, etc.) but not the per-term decoded shape.
+  Term-tag correctness is validated via constructed-input unit
+  tests cited to `erl_process_dump.c`'s encoding rules. A
+  fuller per-value differential against `crashdump_viewer.erl`'s
+  `expand_proc_heap_dump` paths is engineering-bounded: it
+  needs a probe that emits stable resolved-value digests, which
+  is its own focused chunk. Lands when a consumer surfaces a
+  case the constructed-input tests miss.
+- **Older-than-OTP-26 dumps.** v0.1 targets OTP 26+ crash dump
+  format. Older OTP versions emit subtly different fields;
+  back-compat is deferred. *Engineering reason:* multi-toolchain
+  fixture infrastructure (the `cargo xtask gen-<crate>-fixtures
+  --otp <vsn>` pipeline) is not yet in the workspace; fixtures
+  against pre-26 OTP cannot be generated or committed until that
+  xtask chunk lands (same blocker as erly-trace-events and
+  erly-beam-format multi-version fixtures).
+- **Differential oracle for older OTP versions.** The oracle
+  runs against the `mise.toml`-pinned OTP. Cross-version
+  validation is deferred per the `erly-beam-diff` precedent
+  (multi-toolchain build pipeline question).
+
+## Definition of done for v0.1
+
+- `CrashDump`, `CrashDumpHeader`, `AtomTable`,
+  `LoadedModulesSummary`, `ProcessSummary`, `PortSummary`,
+  `EtsTableSummary`, `DistributionSummary`, `MemoryInfo`,
+  `SectionIndex`, and their nested types implemented.
+- `from_bytes` implemented; total over input shape; returns
+  `Result`; never panics on user input.
+- `CrashDumpError` with all five variants reachable via unit
+  tests.
+- Real-fixture corpus: at minimum three committed
+  crash dump fixtures under
+  `crates/erly-crashdump/tests/fixtures/`:
+  - `minimal.dump`: a small synthetic crash dump generated by
+    `erlang:halt("test crash")` on a fresh node. Exercises
+    every required header field and the basic section set.
+  - `with-distribution.dump`: a dump from a node that joined
+    a cluster, exercising `=visible_node`, `=hidden_node`,
+    `=not_connected`.
+  - `with-many-processes.dump`: a dump from a node that
+    spawned >1000 processes, exercising the process-table
+    parser at non-trivial scale.
+  Fixtures regenerate via `cargo xtask gen-crashdump-fixtures`
+  which spins up an ephemeral OTP node, triggers a dump, and
+  copies the result. Generation is hermetic: the node spawns
+  with `-noshell -no_epmd`, runs a known halt sequence, and
+  exits.
+- Differential oracle per ADR 0008: a probe escript drives
+  `crashdump_viewer:start_link/1` against each fixture and
+  emits the typed-extracted fields (atoms, modules, processes,
+  ports, ETS, distribution, memory) as a TOML
+  digest. Our parser's output is asserted to match the digest.
+  Probe lives at `crates/xtask/oracles/crashdump/probe.erl`;
+  digest at `crates/erly-crashdump/tests/fixtures/crashdump_oracle.toml`.
+- Section-index property tests: every section in the source
+  is indexed; the body offsets / lengths sum to the file size
+  minus the line-tag bytes; iter_sections by tag returns the
+  same entries that the full index has with that tag.
+- Per-section unit tests covering each typed projection's
+  "wrong shape" failure path.
+- Layer 3 entry in `crates/xtask/src/main.rs::layer_map`.
+  All five gates green.
+- Scope-doc Status set to `ready` (Release: v0.1) and the
+  per-crate at-a-glance row in `02-roadmap.md` updated.
+
+## Trust model
+
+Inputs are user-supplied crash dump bytes from the user's own
+emulator. Same-access caveat applies: a user analysing their
+own node's crash. The parser fails clean on malformed input
+(returns `Err`, never panics) but does not defend against
+adversarial input designed to exhaust resources -- per the
+trust model, that is out of scope.
+
+Truncation is *not* an error condition; it is a fact of
+real-world dumps (disk-full, container-killed) and is exposed
+via `is_truncated()`.
+
+## Performance budget
+
+- Workload: per-crash-dump-file. Sizes range from a few hundred
+  KB (small library application crash) to multiple GB (large
+  production node with millions of processes / large heaps).
+  The parser is single-pass over the bytes; allocation is
+  one `Vec` per typed projection plus a `SectionIndex` of
+  borrows.
+- Budget: linear in file size, under 2 seconds per GB on a
+  modern machine for the typed-projection pipeline. The
+  section-index build is the hot path; per-line parsing of
+  typed projections is post-index.
+- Benchmarks: a `criterion` bench against a synthetic 100MB
+  fixture earned at v0.1 because the multi-GB workload is
+  realistic and unbounded growth would surface only at scale.
+  The bench measures `from_bytes` end-to-end; the budget
+  asserts a 100MB dump parses in under 200ms on the CI host.
+
+## Test strategy
+
+- **Unit tests.** Per-error-variant tests with hand-constructed
+  invalid inputs (missing header, truncated mid-section, atom-
+  count cap exceeded). Per-typed-projection happy-path tests
+  with hand-crafted minimal dumps (a `MemoryInfo`-only fragment,
+  a single-process fragment, etc.). Skip-and-warn discipline is
+  covered per soft-failing tag (`memory`, `atoms`, `mod`,
+  `visible_node`, `proc`, `port`, `proc_heap`, `proc_messages`,
+  `proc_dictionary`): one malformed-line case per tag asserts the
+  section keeps loading the valid lines, the bad line is dropped,
+  and a matching `ParseWarning` is returned alongside the decoded
+  value (or accumulates via `load_all_terms`).
+- **Real fixtures.** Three committed crash dumps. Tests assert
+  per-fixture: header field values, process count, ETS table
+  count, distribution shape.
+- **Differential oracle.** Per ADR 0008. Probe drives
+  `crashdump_viewer` and emits a TOML digest; our parser's
+  output matches. Regenerate via
+  `cargo xtask gen-crashdump-oracle` against `mise.toml`-pinned
+  OTP.
+- **Property tests.** Section-index invariants
+  (offset/length-sum, tag-iteration consistency, no overlapping
+  bodies). `from_bytes` total: never panics on any byte
+  sequence (proptest-generated; clipped to a max length to keep
+  test time bounded).
+- **No fuzz target at v0.1.** The proptest covering "never
+  panics on any byte sequence" is the close-substitute. A
+  cargo-fuzz target lands when a proptest failure surfaces a
+  shape proptest cannot generate.
+
+## Runtime stance
+
+Sans-io per ADR 0002. Pure data + pure parser. The borrowed
+`CrashDump<'a>` shape is intentional: zero-copy where the
+input is already in memory, with the consumer choosing whether
+to materialise owned data. Std-only plus `erly-symbols` and
+`base64` (used by the term decoder for heap-binary and
+distributed-external term payloads). `erly-etf` is not a direct
+dep: the emulator's crash-dump term-text format differs from ETF.
+No `unsafe`, no panics on user input.
+
+Serde is opt-in via the `serde` feature per ADR 0014. The feature
+is off by default and pulls in the matching feature on
+`erly-symbols`. `SectionIndex::source` is skipped during
+serialization (the bytes are the input the consumer holds; including
+them would dominate the output). `CrashDumpError` is intentionally
+**not** serde-derived -- errors are produced during parsing and
+returned at the call site, not persisted.
+
+## Open questions
+
+1. **Pid / Port format compatibility.** The crash dump renders
+   pids as `<0.42.0>` and ports as `#Port<0.4>`. These are
+   not the canonical OTP-26 dist-protocol shapes
+   `erly-symbols::Pid` carries (which include a `creation`
+   field the textual format does not emit). v0.1 synthesises
+   `creation = 1` as a sentinel for crashdump-origin pids and
+   ports. ADR 0012 makes any `u32` value (including 0) valid;
+   the choice of 1 keeps crashdump-origin identifiers
+   distinguishable from live local-encoding identifiers
+   (which carry creation=0 per OTP's
+   `DFLAG_LOCAL_EXT`/`DFLAG_ETS_COMPRESSED` paths). The
+   distinction is internal to erly-crashdump consumers; the
+   API surface communicates the origin separately.
+2. **Atom-table cap.** A pathological dump could declare
+   `atom_count: u32::MAX`; v0.1 rejects allocations above a
+   sanity cap (e.g. 10M atoms) with `SectionShape`. The cap is
+   a correctness bound, not a security limit; it prevents
+   accidental OOM on a corrupted dump.
+3. **Section-tag tag namespace.** v0.1 enumerates the tags
+   from `crashdump_viewer.erl`'s `tag_to_atom/1`. New OTP
+   versions may add tags; the section index carries them as
+   `Other` (any unknown tag flows into `SectionRef.tag` as the
+   raw string). Typed projections do not yet handle them.
+4. **Synthetic-dump generator hermeticity.** The
+   `gen-crashdump-fixtures` xtask spawns an OTP node and
+   triggers a dump. Test-host instability (e.g. EPMD already
+   running, port collisions) could break regeneration. Mitigation:
+   the xtask uses `-no_epmd -name nonode@nohost`. If this
+   proves brittle, the fallback is to commit pre-built fixtures
+   without a regeneration recipe (a precedent erly has
+   declined elsewhere). v0.1 ships with regeneration; if
+   problems surface, revisit.
+5. **Cross-process heap resolution as a sibling crate.** The
+   erly-crashdump-inspector engine has a `HeapResolver` that
+   walks every process heap and the literal area to build a
+   global `addr -> HeapEntry` map, then resolves
+   `TermValue::HeapPointer(addr)` recursively. This is genuinely
+   a toolbox primitive -- any tool reading process state needs
+   it -- and is a candidate for a sibling crate. Sibling is
+   the leading shape: per ADR 0010 it's a view crate (structural
+   computation over already-validated heap data), inherits the
+   crashdump oracle, and keeps the format-reader's surface narrow.
+6. **Per-term differential oracle.** The current oracle digests
+   section counts but does not validate per-term decoded shape
+   against `crashdump_viewer:expand_proc_heap_dump/2` (or
+   equivalent). Tag-shape correctness is exercised by 32
+   constructed-input unit tests cited to `erl_process_dump.c`'s
+   encoding rules. A test-only round-trip property (encode a
+   `TermValue` / `HeapEntry`, decode, assert equality) lands as
+   a small follow-on; a fuller per-value differential against
+   `crashdump_viewer` is engineering-bounded and tracked in
+   *Out of scope, Deferred*.
+
+## Notes on design choices
+
+Five load-bearing decisions:
+
+- **Section index + typed projections, not "everything typed."**
+  The crashdump format has 25+ section tags, several of which
+  encode emulator-internal state in custom text formats. v0.1
+  ships typed projections for the seven highest-value summary
+  sections (header, atoms, loaded modules, processes, ports,
+  ETS tables, distribution, memory) and surfaces every other
+  section via the index for consumer post-processing.
+  Tool-builder test: the typed projections cover the questions
+  a triage-dashboard, a CI-failure-grepper, or a node-postmortem
+  tool asks first; the section index gives a programmatic
+  escape hatch for the rest. Shipping typed projections for
+  all 25 tags would multiply the v0.1 surface and oracle
+  burden without clear consumer benefit.
+- **Borrowed `CrashDump<'a>` for zero-copy reads.** Crash dumps
+  can be multi-GB; copying every borrowed string into owned
+  data would multiply memory usage. The borrow shape lets
+  consumers choose the materialisation cost. Owned forms (e.g.
+  `String` for `header.slogan`) are used where the raw bytes
+  pass through utf8-validation that the borrow couldn't avoid.
+- **`crashdump_viewer.erl` as the load-bearing reference.** The
+  format documentation is informal; the parser source is
+  authoritative. Where they disagree (and they do, especially
+  on field ordering within a section), source wins. The
+  oracle pins this: any divergence between our parser and
+  `crashdump_viewer`'s output surfaces as a failed differential
+  test.
+- **Lazy term-section decode.** `from_bytes` parses cheap
+  sections eagerly (header, atoms, processes, ports, ETS,
+  schedulers, allocators, timers, stacks, funs, memory,
+  distribution) but skips term-decoded sections (`=proc_heap`,
+  `=proc_messages`, `=proc_dictionary`, `=persistent_terms`,
+  `=literals`, `=binary`). The corresponding fields on
+  `CrashDump` start empty; consumers materialise on demand via
+  `parse_proc_heap` / `iter_proc_heaps` / friends, or populate
+  every field at once with `load_all_terms`. The split keeps the
+  upfront parse cost flat (sub-second on multi-GB dumps for the
+  cheap-section tier) without forcing two entry points; a TUI
+  can open a 2GB dump fast and decode heap data only when the
+  user clicks a process.
+- **Atom-search hint bloom filter.** During the index pass we
+  scan term-section bodies for `A<hex_len>:<name>` tokens and OR
+  each name's hash into a 256-bit per-section bloom filter
+  (`AtomHints`). `cd.sections_containing_atom(name)` consults
+  the filter to skip sections whose hint says the atom is
+  definitely absent. False positives are possible by design;
+  false negatives are not. Width and hash were chosen for
+  near-zero build cost (single byte-scan during index) at
+  acceptable per-section memory (32 bytes); a dump with 10k
+  term sections costs 320KB total, dominated by the dump's own
+  size. False-positive rate degrades as the number of distinct
+  atoms in a section approaches the filter's saturation point:
+  with a single hash into 256 bits, sections carrying more than
+  ~50 distinct atoms tend toward "always positive" (no skip
+  benefit) -- which is the right behaviour for atom-dense
+  sections like `=atoms` that any atom search would have to read
+  anyway. The filter pays off on the long tail of small term
+  sections (typical `=proc:Pid`, `=ets:Id` bodies carry under
+  20 distinct atoms) where most sections genuinely do not
+  mention the searched name.

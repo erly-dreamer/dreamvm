@@ -43,7 +43,7 @@ lives in our code (or "N/A: documented only").
     1. `rpc.erl:176` (rex's `handle_call({call, ...}, ...)`) sets the
        worker's group leader to the request's `Gleader` slot via
        `set_group_leader/1`.
-    2. When `rizer-rpc::Rpc::call` defaults that slot to the
+    2. When `erly-rpc::Rpc::call` defaults that slot to the
        synthesised `self_pid` (a pid with no real local process), the
        worker's GL becomes a dead pid.
     3. **eprof path:** the worker calls `eprof:start/0`, which spawns
@@ -76,13 +76,13 @@ lives in our code (or "N/A: documented only").
   and `io:format/2` returns promptly. Standard `rpc:call/4` works
   for the same reason on real BEAM callers: the caller's
   `group_leader()` is a real local io server.
-- **Mitigation (shipped):** `rizer-rpc` now supports an optional
+- **Mitigation (shipped):** `erly-rpc` now supports an optional
   default `Gleader` via `Rpc::set_default_gleader(Some(Pid))`. The
-  live wrappers (`rizer-eprof-blocking`, `rizer-fprof-blocking`) call
+  live wrappers (`erly-eprof-blocking`, `erly-fprof-blocking`) call
   `erlang:whereis(user)` once at `connect` time and feed the
   resulting pid into `set_default_gleader`, so every subsequent
   `Rpc::call` / `Rpc::block_call` carries the peer's real `user` pid
-  in its `Gleader` slot. This makes rizer-rpc behave like `erpc:call`
+  in its `Gleader` slot. This makes erly-rpc behave like `erpc:call`
   semantically. The previously-`#[ignore]`'d eprof and fprof realotp
   tests now run and pass; the workaround is verified against OTP
   28.3 in both single-node and two-node configurations.
@@ -95,15 +95,15 @@ lives in our code (or "N/A: documented only").
   (`set_group_leader` is the documented contract of `rpc:call`'s
   `Gleader` slot, and `spawn`-GL-inheritance is canonical Erlang
   semantics). The footgun is the synthesised-self_pid default in
-  rizer-rpc, not anything OTP could change.
+  erly-rpc, not anything OTP could change.
 
 ### The `rpc:call` `Gleader` slot accepts only a pid, `{send_stdout_to_caller,_}`, or `user` -- a wrong value crashes the worker but a `badrpc` reply still comes back
 
 - **Audit:** are you hand-building a `{call, M, F, A, Gleader}` envelope to
-  `rex` (rather than going through `rizer-rpc`)? Is the `Gleader` slot one of
+  `rex` (rather than going through `erly-rpc`)? Is the `Gleader` slot one of
   the three values `rpc.erl`'s `set_group_leader/1` actually matches?
 - **What bit us (verified against `lib/kernel/src/rpc.erl`, OTP 28.3):**
-  `rizer-erldist-blocking`'s `health_check` probe hand-built
+  `erly-erldist-blocking`'s `health_check` probe hand-built
   `{call, erlang, node, [], none}`. `rex`'s `handle_call({call, ...})` spawns
   a worker that first runs `set_group_leader(Gleader)`, and that function has
   exactly three clauses: `is_pid(GL)`, `{send_stdout_to_caller, _}`, and the
@@ -119,9 +119,9 @@ lives in our code (or "N/A: documented only").
   you want a clean call with no IO routed back -- it is OTP's documented
   "no IO wanted" choice (hidden C nodes use it) and falls back to
   `proxy_user/0` when `user` is unregistered. See
-  `crates/rizer-erldist-blocking/src/driver.rs::health_check`. If you DO want
+  `crates/erly-erldist-blocking/src/driver.rs::health_check`. If you DO want
   IO routed to a real process, pass that pid (and see the dead-pid footgun
-  above). `rizer-rpc` consumers are insulated: `Rpc` only ever puts a pid or
+  above). `erly-rpc` consumers are insulated: `Rpc` only ever puts a pid or
   the bootstrapped `user` pid in the slot, never a bare atom like `none`.
 - **Filed upstream?** No -- `set_group_leader/1`'s narrow contract is
   by-design. The genuinely surprising part worth recording is that a wrong
@@ -137,7 +137,7 @@ lives in our code (or "N/A: documented only").
   `rpc:call` envelope that could result in the peer sending it
   `io_request`, monitoring it, linking to it, or sending it a regular
   message expecting a reply?
-- **What bit us:** when `rizer_rpc::Rpc::call` lands on the peer's
+- **What bit us:** when `erly_rpc::Rpc::call` lands on the peer's
   `rex` gen_server, OTP sets the worker's `group_leader` to the
   `Gleader` slot (`rpc.erl:173-200`); we default that to our
   synthesised `self_pid` so the worker has *something* to point at.
@@ -167,7 +167,7 @@ lives in our code (or "N/A: documented only").
   blocks; the eprof/fprof entry above documents that hang. The fix
   (default `Gleader` = peer-side `user` pid) is orthogonal to this
   MONITOR_P auto-reply.
-- **Mitigation:** `rizer_rpc::Rpc::on_event` matches
+- **Mitigation:** `erly_rpc::Rpc::on_event` matches
   `DistMessage::MonitorP { to: MonitorTarget::Pid(target), .. }` when
   `target == self_pid` and enqueues a `MONITOR_P_EXIT { from:
   self_pid, to: monitorer, ref_: mref, reason: noproc }` onto an
@@ -176,8 +176,8 @@ lives in our code (or "N/A: documented only").
   `send`. Wire shape verified against `dist.c:2407
   erts_dsig_send_m_exit(&ctx, watcher, watched, ref, am_noproc)` and
   the `MonitorPExit` encoder at
-  `rizer-erldist::connection.rs:1228-1244`. Unit pin:
-  `rizer-rpc::monitor_p_targeting_self_pid_enqueues_monitor_p_exit_noproc`.
+  `erly-erldist::connection.rs:1228-1244`. Unit pin:
+  `erly-rpc::monitor_p_targeting_self_pid_enqueues_monitor_p_exit_noproc`.
 - **Filed upstream?** No -- the runtime behaviour is documented and
   correct. The footgun is on our side: assuming the peer's monitor
   has no consequence for a sans-io tier that exposes a pid identity
@@ -194,7 +194,7 @@ lives in our code (or "N/A: documented only").
   target term shape (`Pid` vs `Port`) discriminates direction.  A parser that calls
   `term_to_pid` unconditionally on the target will fail on a port-shaped value with
   a misleading decode error, not an `UnknownTraceTag`.
-- **Mitigation:** `rizer-trace-events` dispatches link/unlink/getting_linked/
+- **Mitigation:** `erly-trace-events` dispatches link/unlink/getting_linked/
   getting_unlinked on two axes: (1) tracee type (pid-context vs port-context)
   and (2) target term type (pid vs port) within the pid-context branch.  The four
   new variants `LinkPort`, `UnlinkPort`, `GettingLinkedPort`, `GettingUnlinkedPort`
@@ -208,16 +208,16 @@ lives in our code (or "N/A: documented only").
 ### Receive trace events fire for the after-N timeout-branch
 
 - **Audit:** when emitting / consuming `'receive'` trace events, are
-  you classifying via `rizer_trace_events::ReceiveMessage` (typed
+  you classifying via `erly_trace_events::ReceiveMessage` (typed
   enum) instead of pattern-matching on the raw `Term`?
 - **What bit us:** ERTS emits `{trace, Pid, 'receive', timeout}` for
   both real consumption of the literal `timeout` atom AND the
   `receive ... after N -> ... end` timeout-branch. Structurally
   identical at the wire layer. Long-standing OTP behavior since
   OTP 21.0.
-- **Mitigation:** `rizer-trace-events::ReceiveMessage` enum
+- **Mitigation:** `erly-trace-events::ReceiveMessage` enum
   (`Consumed` / `TimeoutBranch` / `UndiscriminatedTimeoutAtom`).
-  `rizer-trace-blocking` installs a bind-Node match spec
+  `erly-trace-blocking` installs a bind-Node match spec
   (`[{['$1','_','_'],[],[{message,'$1'}]}]`) at trace-flag-enable
   time so the decoder can classify on
   `Node == clock_service AND Msg == atom("timeout")`.
@@ -234,8 +234,8 @@ lives in our code (or "N/A: documented only").
   `Sender` to discriminate timeout-branch is wrong (`undefined` fires
   for ALL ERTS-internal-source messages, not just timeouts). Bind
   `Node` instead.
-- **Mitigation:** documented in the `rizer-trace-blocking` match-spec
-  recipe and in `crates/rizer-trace-blocking/src/recipe.rs`.
+- **Mitigation:** documented in the `erly-trace-blocking` match-spec
+  recipe and in `crates/erly-trace-blocking/src/recipe.rs`.
 
 ### `am_clock_service` has TWO source paths, not one
 
@@ -248,7 +248,7 @@ lives in our code (or "N/A: documented only").
   for `monitor(time_offset, clock_service)` notifications (msg =
   `{'CHANGE', Ref, time_offset, ..., NewOffset}`). The AND-Msg
   condition is required to discriminate.
-- **Mitigation:** `rizer-trace-events::parse.rs` decoder uses both
+- **Mitigation:** `erly-trace-events::parse.rs` decoder uses both
   conditions.
 
 ---
@@ -273,13 +273,13 @@ lives in our code (or "N/A: documented only").
   well-formed frame, and the daemon silently rejects it (no
   `PORT2_RESP`; the connection closes). The consumer sees an unexpected
   close rather than a typed encode-time error.
-- **Mitigation (shipped):** `rizer-epmd` uses separate validators:
+- **Mitigation (shipped):** `erly-epmd` uses separate validators:
   `validate_name_register` (char cap 255, for `ALIVE2_REQ`) and
   `validate_name_port_please` (char cap 254, for `PORT_PLEASE2_REQ`).
   `encode_port_please` now rejects 255-char names with
   `EpmdError::NameLengthExceeded { kind: Chars, len: 255, max: 254 }`
   before any bytes are written. See
-  `crates/rizer-epmd/src/encode.rs::validate_name_port_please`.
+  `crates/erly-epmd/src/encode.rs::validate_name_port_please`.
 - **Filed upstream?** Yes -- `docs/upstream-issues.md` (EPMD
   `verify_utf8` off-by-one in `PORT2_REQ` handler).
 
@@ -295,7 +295,7 @@ lives in our code (or "N/A: documented only").
   installs `start.boot` as a renamed copy of `start_clean.boot` --
   both come from the same `start_clean.rel.src`. Picking both as
   separate fixtures gives no additional shape coverage.
-- **Mitigation:** `crates/rizer-boot-script/tests/fixtures/` ships
+- **Mitigation:** `crates/erly-boot-script/tests/fixtures/` ships
   `start.boot` + `no_dot_erlang.boot` only (`start_clean.boot`
   dropped); xtask source-list explains the rationale.
 
@@ -306,7 +306,7 @@ lives in our code (or "N/A: documented only").
 - **What bit us:** rebar3's `write_lock_file/2` (line 143) writes the
   beta format when there are no hash attrs (git-only / path-only
   projects). The first impl rejected this with `NotLockfileTuple`.
-- **Mitigation:** `crates/rizer-project-lock/src/rebar.rs::parse_rebar_lock`
+- **Mitigation:** `crates/erly-project-lock/src/rebar.rs::parse_rebar_lock`
   accepts both shapes.
 
 ### rebar3 git-source format is `{git, Url, {ref, Sha}}` (nested 2-tuple)
@@ -317,7 +317,7 @@ lives in our code (or "N/A: documented only").
 - **What bit us:** Per `rebar_git_resource.erl:55`, rebar3 always
   resolves git deps to `{ref, Sha}` (via `git rev-parse HEAD`). Bare
   binaries are not the format. Fabricated test inputs hid this.
-- **Mitigation:** `crates/rizer-project-lock/src/rebar.rs::parse_git_ref`
+- **Mitigation:** `crates/erly-project-lock/src/rebar.rs::parse_git_ref`
   handles all three sub-forms (`ref` / `tag` / `branch`).
 
 ### mix.lock uses keyword-list `:` syntax, not `=>`
@@ -330,7 +330,7 @@ lives in our code (or "N/A: documented only").
   parses these as `map -> map_content -> keywords -> pair` with
   `quoted_keyword` keys. The first impl assumed `string` keys with
   `=>`, broke 8/12 tests.
-- **Mitigation:** `crates/rizer-project-lock/src/mix.rs` walks the
+- **Mitigation:** `crates/erly-project-lock/src/mix.rs` walks the
   correct tree-sitter shape.
 
 ### EDoc accepts bare `TODO:` at line start as `@TODO` shorthand
@@ -341,7 +341,7 @@ lives in our code (or "N/A: documented only").
   `scan_lines(("TODO:"++_)=Cs, Ss, L, As)` treats the bare `TODO:`
   prefix as equivalent to `@TODO`. The first impl missed this; it
   appears in real OTP modules.
-- **Mitigation:** `crates/rizer-edoc/src/scanner.rs` handles both.
+- **Mitigation:** `crates/erly-edoc/src/scanner.rs` handles both.
 
 ### EDoc tag body greedily strips ALL leading whitespace, not one separator
 
@@ -350,7 +350,7 @@ lives in our code (or "N/A: documented only").
 - **What bit us:** Per `edoc_tags.erl::scan_tag_lines/7` lines
   197-200, OTP greedily strips all leading whitespace. Stripping just
   one character produces bodies starting with stray spaces.
-- **Mitigation:** `crates/rizer-edoc/src/scanner.rs::parse_tag_marker`
+- **Mitigation:** `crates/erly-edoc/src/scanner.rs::parse_tag_marker`
   matches OTP behaviour.
 
 ### `Line` chunk file index 0 is the module source, not a "no file" sentinel
@@ -370,14 +370,14 @@ lives in our code (or "N/A: documented only").
   (`NumFnames0 - 1`) as "index 0 is a stripped sentinel, never
   referenced" -- the strip only drops index 0 from the *emitted* fname
   binary; the wire indices still address the full source-included space.
-  rizer's decoder originally rejected wire 0 outright and would have
+  erly's decoder originally rejected wire 0 outright and would have
   failed to decode the `Line` chunk of essentially any normal module;
   the bug hid because the existing fixtures happened to be the rarer
   shape whose source sits in the fname dict at wire index >= 1.
-- **Mitigation:** `crates/rizer-beam-format/src/chunk.rs` models the file
+- **Mitigation:** `crates/erly-beam-format/src/chunk.rs` models the file
   index as `LineFile::{Source, Named(0-based into files)}`; `files`
   excludes the source. Consumers name a `Source` entry via the `CInf`
-  `source` key (see `rizer-beam-disasm`'s `cinf_source`).
+  `source` key (see `erly-beam-disasm`'s `cinf_source`).
 
 ---
 
@@ -389,7 +389,7 @@ lives in our code (or "N/A: documented only").
   documentation attributes, do you produce charlist-bodied attributes
   (`@doc 'text'`)? If yes, does your fixture compile under the pinned
   `mise.toml` toolchain?
-- **What bit us:** a `rizer-exdoc` real-fixture `@typedoc 'A charlist alias.'`
+- **What bit us:** a `erly-exdoc` real-fixture `@typedoc 'A charlist alias.'`
   did not compile under Elixir 1.19.4 + OTP 28 --
   `Module.preprocess_doc_meta/4` has no function clause for charlists, and
   the compiler additionally emits a deprecation warning recommending the
@@ -398,7 +398,7 @@ lives in our code (or "N/A: documented only").
   compiler-rejected. The scanner correctly classifies them as
   `AttributeBody::String`; the shape is reachable in source but unreachable
   in real codebases.
-- **Mitigation:** `crates/rizer-exdoc/tests/fixtures/comprehensive_exdoc.ex`
+- **Mitigation:** `crates/erly-exdoc/tests/fixtures/comprehensive_exdoc.ex`
   uses only string-bodied doc attributes; charlist coverage stays in
   `tests/bodies.rs::string_body_from_charlist` (constructed-input test).
 
@@ -414,10 +414,10 @@ lives in our code (or "N/A: documented only").
 - **What bit us:** OTP 28 `lib/stdlib/src/gen_server.erl` constructs
   `fun Mod:handle_call/3` inside its internal `server_data` record
   where `Mod` is the callback-module variable.
-  `rizer-erl-ast::Expr::LocalFun` originally typed `module` as
+  `erly-erl-ast::Expr::LocalFun` originally typed `module` as
   `Option<Atom>`, which couldn't represent the variable case. Real
   OTP code reaches it.
-- **Mitigation:** `crates/rizer-erl-ast/src/expr.rs` widened to
+- **Mitigation:** `crates/erly-erl-ast/src/expr.rs` widened to
   `Option<Box<Expr>>` for all three positions.
 
 ### OTP 27+ migrated stdlib doc comments from `%% @doc` to `-doc(...)` attributes
@@ -427,7 +427,7 @@ lives in our code (or "N/A: documented only").
 - **What bit us:** `lists.erl` and `gen_server.erl` from OTP 27+
   contain ZERO legacy EDoc tags. Naming them as fixtures gives the
   scanner empty input.
-- **Mitigation:** `crates/rizer-edoc/tests/fixtures/comprehensive_edoc.erl`
+- **Mitigation:** `crates/erly-edoc/tests/fixtures/comprehensive_edoc.erl`
   is a hand-rolled fixture exercising the full vocabulary;
   OTP-stdlib sourcing is no longer used for this crate.
 
@@ -446,7 +446,7 @@ lives in our code (or "N/A: documented only").
 - **What bit us:** `apply(lists, reverse, [...])` with literal M/F and
   `fun lists:map/2` both survive as `c_call erlang:apply` /
   `c_call erlang:make_fun` nodes under `[to_core, binary, no_copt]`
-  (the flags the `rizer-core-erlang` oracle uses), but the default
+  (the flags the `erly-core-erlang` oracle uses), but the default
   `erlc +to_core` runs `sys_core_fold` and folds them into direct
   `call 'lists':'reverse'(...)` calls. A scope doc was written
   assuming the `apply` node always survives; grounding it against the
@@ -471,9 +471,9 @@ lives in our code (or "N/A: documented only").
   `{line,_},{label,_}` relative to wire order. The first function's
   leading run is in wire order. A naive per-instruction differential
   flags a spurious mismatch on the second+ function.
-- **Mitigation:** N/A: documented only. rizer's disassembler keeps
+- **Mitigation:** N/A: documented only. erly's disassembler keeps
   faithful wire order; the differential oracle
-  (`crates/rizer-beam-disasm/tests/disasm_oracle.rs`) compares the
+  (`crates/erly-beam-disasm/tests/disasm_oracle.rs`) compares the
   pre-`func_info` leading run order-insensitively (multiset) and the
   body in order. Candidate `docs/upstream-issues.md` entry (arguably a
   cosmetic bug in `beam_disasm` itself).
@@ -496,17 +496,17 @@ lives in our code (or "N/A: documented only").
   `:callback` kind, name prefixed `MACRO-`, arity bumped by one for
   `__CALLER__`. A decoder that only branches on the attribute kind silently
   loses the macro/non-macro distinction.
-- **Mitigation:** `rizer-elixir-dbgi` detects the macro distinction from the
+- **Mitigation:** `erly-elixir-dbgi` detects the macro distinction from the
   name (`MACRO-` is not valid Elixir identifier syntax, so the prefix is an
   unambiguous compiler signal) and sets `Callback.is_macro`. Name and arity
   are surfaced verbatim (no demangling at this tier). The differential oracle
   tags macro callbacks `name/arity:macro` to keep the comparison honest. See
-  `crates/rizer-elixir-dbgi/src/parse.rs::decode_callback`.
+  `crates/erly-elixir-dbgi/src/parse.rs::decode_callback`.
 
 ### Elixir silently drops unused `@typep` from debug-info -- `private_type/0` absent if never referenced
 
 - **Audit:** writing a fixture or test that exercises `@typep` round-trip
-  through `rizer-elixir-dbgi`? Is the `@typep` actually *used* (referenced
+  through `erly-elixir-dbgi`? Is the `@typep` actually *used* (referenced
   from another type, spec, or callback) in the fixture source? If not, it
   will not appear in the `:elixir_v1` `Dbgi` chunk regardless of what the
   Elixir source says.
@@ -514,16 +514,16 @@ lives in our code (or "N/A: documented only").
   `@typep private_type :: atom()` with no references to it. The compiler
   emitted `warning: type private_type/0 is unused` and omitted the type
   from the `:elixir_v1` `specs` section of the `Dbgi` chunk entirely.
-  `rizer-elixir-dbgi` correctly surfaced nothing; `rizer-elixir-spec`
+  `erly-elixir-dbgi` correctly surfaced nothing; `erly-elixir-spec`
   correctly produced nothing. The test assertion
   ("must be present") was wrong -- it expected a type the compiler had
   legitimately erased.
-- **Mitigation:** in the `rizer-elixir-spec` oracle fixture
-  (`crates/rizer-elixir-spec/tests/fixtures/elixir_spec_sample.ex`), a
+- **Mitigation:** in the `erly-elixir-spec` oracle fixture
+  (`crates/erly-elixir-spec/tests/fixtures/elixir_spec_sample.ex`), a
   private `@spec private_helper(private_type()) :: boolean()` / `defp`
   pair references `private_type`, keeping it in debug-info. Any fixture
   or test exercising `@typep` round-trip must include a reference chain
-  that keeps the type alive through compilation. N/A in production rizer
+  that keeps the type alive through compilation. N/A in production erly
   code (the parser consumes whatever is in the Dbgi; it cannot observe
   compiler-dropped types).
 - **Filed upstream?** No -- the behaviour is intentional; the compiler
@@ -540,10 +540,10 @@ lives in our code (or "N/A: documented only").
   `Term::List` of `SmallInteger(u8)` AND `Integer(i32)` codepoints
   (latter for non-ASCII).
 - **What bit us:** Per `Term::List` doc-comment in
-  `rizer-etf/src/term.rs`, `STRING_EXT` (107) decodes as a list of
+  `erly-etf/src/term.rs`, `STRING_EXT` (107) decodes as a list of
   `SmallInteger` for byte-for-byte parity with `binary_to_term/1`.
   Not a typed `String` variant.
-- **Mitigation:** `crates/rizer-boot-script/src/decoding.rs::extract_string`
+- **Mitigation:** `crates/erly-boot-script/src/decoding.rs::extract_string`
   handles both shapes; pattern is reusable for any string-extraction
   decoder.
 
@@ -569,7 +569,7 @@ lives in our code (or "N/A: documented only").
   line 1014-1016 confirms the wire reality:
   `flgsp[ERTS_DIST_HDR_ATOM_CACHE_FLAG_BYTE_IX(no_atoms)]` is the
   LongAtoms byte, where `BYTE_IX(N) = N >> 1`.
-- **Mitigation:** `crates/rizer-erldist/src/atom_cache.rs::encode_dist_header`
+- **Mitigation:** `crates/erly-erldist/src/atom_cache.rs::encode_dist_header`
   and `decode_dist_header` document the flag-nibble layout inline
   and place LongAtoms at the post-ref nibble position; PM-level
   source-reading at commit message time is the safety net that
@@ -592,7 +592,7 @@ lives in our code (or "N/A: documented only").
   fresh-eyes review caught the discrepancy against
   `erl_dist_protocol.md:941,949`. OTP-emitted frames would have
   been misread, and OTP would have rejected frames we emit.
-- **Mitigation:** `crates/rizer-erldist/src/connection.rs` Exit /
+- **Mitigation:** `crates/erly-erldist/src/connection.rs` Exit /
   Exit2 decode and encode arms carry inline comments noting the
   asymmetry; the matching unit tests construct the control tuple
   in spec-correct order. Cite `erl_dist_protocol.md` lines 941 and
@@ -608,7 +608,7 @@ lives in our code (or "N/A: documented only").
   `reply_tag` options on the wire to match what the source-level
   Erlang call passes? If yes, that DOES NOT match OTP -- which
   strips these options locally before transmission.
-- **What bit us:** The `rizer-rpc` scope doc and initial
+- **What bit us:** The `erly-rpc` scope doc and initial
   implementation claimed `erpc:call/4` emits wire options
   `[{reply, error_only}, monitor]` and `erpc:cast/4` emits
   `[{reply, no}]`, mirroring `erpc.erl:305` and `erpc.erl:1247-
@@ -622,7 +622,7 @@ lives in our code (or "N/A: documented only").
   list is what hits `dsig_send_spawn_request`. The peer ALWAYS
   emits a `SpawnReply` regardless of what the originator passed
   -- the originator filters at receive time using local flags.
-- **Mitigation:** `crates/rizer-rpc/src/state.rs::erpc_call_impl`
+- **Mitigation:** `crates/erly-rpc/src/state.rs::erpc_call_impl`
   emits `[monitor]` only; `erpc_cast` emits `[]`. Local-side
   filtering happens in `Rpc::on_event`'s SpawnReply arm: cast
   registers no pending so spawn_index lookup returns None and
@@ -651,7 +651,7 @@ lives in our code (or "N/A: documented only").
   silently truncating values > `i32::MAX`. OTP rejects 0 and
   negatives (per spec); silent truncation produced confusing
   `UnexpectedReply` errors.
-- **Mitigation:** `crates/rizer-sys/src/types.rs::LogFlag::OnLast`
+- **Mitigation:** `crates/erly-sys/src/types.rs::LogFlag::OnLast`
   carries `NonZeroU32`. Pattern adopted as project idiom.
 
 ---
@@ -690,7 +690,7 @@ lives in our code (or "N/A: documented only").
 - **Audit:** writing peer-side Erlang that does request/reply against a
   long-lived helper process? Are you `monitor`-ing before `!`, or
   guarding the send with `is_process_alive/1`?
-- **What bit us:** the original `rizer_companion:request_reply/2`
+- **What bit us:** the original `erly_companion:request_reply/2`
   guarded the send with `is_process_alive(AnchorPid)` then sent the
   message and waited on `receive ... after ?REPLY_TIMEOUT_MS`. The
   process can die between the check and the `!`; the message lands in
@@ -702,7 +702,7 @@ lives in our code (or "N/A: documented only").
   match-arm pitfall: control flow that *looks* careful but hides the
   fast-fail path.
 - **Mitigation:**
-  `crates/rizer-companion-beams/companion/rizer_companion.erl`
+  `crates/erly-companion-beams/companion/erly_companion.erl`
   `request_reply/2` monitors the anchor before sending and selects
   on `{anchor_reply, ok}` or `{'DOWN', MRef, process, Pid, _}`,
   demonitoring on both the success and timeout paths. The shape:
@@ -721,8 +721,8 @@ lives in our code (or "N/A: documented only").
   end.
   ```
   Every peer-side .erl that does request/reply against a long-lived
-  helper is a place this pattern can land (rizer-anchor, the widened
-  rizer-cluster helpers, any future companion-loaded process).
+  helper is a place this pattern can land (erly-anchor, the widened
+  erly-cluster helpers, any future companion-loaded process).
   Review any `is_process_alive` followed by `!` -- the pair is the
   signature.
 - **Filed upstream?** No -- `is_process_alive/1`'s docs are correct
@@ -749,16 +749,16 @@ lives in our code (or "N/A: documented only").
   name. A `gen_server` started from `my_app_worker` reports
   `module = gen_server`, not `my_app_worker`. The callback module
   shows up inside `Misc` after `format_status/2` runs, when the
-  callback exports it. `rizer-sys`'s `SysStatus.module` rustdoc and
+  callback exports it. `erly-sys`'s `SysStatus.module` rustdoc and
   scope doc both said "the callback module atom" for ages -- the
   constructed-input tests author-chose the value (e.g. `atom("mod")`),
   matching the decoder's expectation circularly; the realotp test
   loaded a real `gen_server` callback and immediately surfaced the
   divergence.
-- **Mitigation:** `crates/rizer-sys/src/types.rs` `SysStatus.module`
-  rustdoc and `docs/crates/rizer-sys.md` *Notes on design choices*
+- **Mitigation:** `crates/erly-sys/src/types.rs` `SysStatus.module`
+  rustdoc and `docs/crates/erly-sys.md` *Notes on design choices*
   now name the behaviour set explicitly with the spec cite. The
-  realotp test in `crates/rizer-sys-blocking/tests/realotp.rs`
+  realotp test in `crates/erly-sys-blocking/tests/realotp.rs`
   (`sys_blocking_suspend_resume_against_real_otp`) loads a real callback
   module and asserts on the actual `module` value -- locks the
   understanding in. Future codecs that wrap a behaviour-introspection
@@ -791,11 +791,11 @@ lives in our code (or "N/A: documented only").
   the parent alive after `start_link` returns. The
   `start_and_block` pattern -- parent blocks in `receive after
   infinity -> ok end` after `start_link` returns -- is the right
-  shape. See `crates/rizer-supervisor-blocking/tests/realotp.rs`
+  shape. See `crates/erly-supervisor-blocking/tests/realotp.rs`
   (`supervisor_blocking_destructive_verbs_against_real_otp`) for the
-  canonical example. Production rizer code that builds supervisors
+  canonical example. Production erly code that builds supervisors
   on the peer side (none yet, but the future
-  `rizer-cluster-mutate::application:start/1` family will) needs
+  `erly-cluster-mutate::application:start/1` family will) needs
   the same awareness.
 - **Filed upstream?** No -- the behaviour is documented; the
   asymmetry between gen_server (doesn't trap) and supervisor
@@ -817,9 +817,9 @@ lives in our code (or "N/A: documented only").
 - **Mitigation:** test fixtures use `proc_lib:spawn_link` + an
   explicit blocking receive as the worker, returning `{ok, Pid}`
   via the start function. See
-  `crates/rizer-supervisor-blocking/tests/realotp.rs`'s child-spec
+  `crates/erly-supervisor-blocking/tests/realotp.rs`'s child-spec
   construction. Future workspace code that builds child specs
-  programmatically (the `rizer-supervisor::start_child/2` work
+  programmatically (the `erly-supervisor::start_child/2` work
   blocked on typed `ChildSpec`) should validate the MFA's return
   shape contract at construction time, not at start_link time.
 - **Filed upstream?** No -- the contract is in the docs; reaching
@@ -849,7 +849,7 @@ lives in our code (or "N/A: documented only").
   need either (a) no retry, (b) an idempotency-key shape upstream,
   or (c) the caller observes the registry state before deciding
   whether to retry. Future client-side retry helpers in
-  `rizer-rpc` should classify the wrapped BIF and refuse retry on
+  `erly-rpc` should classify the wrapped BIF and refuse retry on
   registering verbs by default.
 - **Filed upstream?** No -- this is a general distributed-systems
   shape, not an OTP-specific bug.
@@ -861,7 +861,7 @@ lives in our code (or "N/A: documented only").
 - **Audit:** does any code that constructs / normalises / compares `Reference`
   values touch the `ids` slice length? Does it strip trailing zeros, pad to a
   fixed length, or otherwise change the count?
-- **What bit us:** `rizer-symbols::Ref::new` originally stripped trailing zero
+- **What bit us:** `erly-symbols::Ref::new` originally stripped trailing zero
   ids before storing, on the reasonable-looking premise that
   `Ref::new(n, c, &[1, 2])` and `Ref::new(n, c, &[1, 2, 0, 0, 0])` should
   compare equal. The premise is wrong for OTP refs. OTP uses the wire word
@@ -875,7 +875,7 @@ lives in our code (or "N/A: documented only").
   - **4 words on 32-bit** (same encoding, single-word pid).
   - Magic refs follow a similar pattern with a different marker bit in
     `refn[1]`.
-  When `rizer-node-blocking`'s `reply_gen_call` round-tripped an OTP-allocated
+  When `erly-node-blocking`'s `reply_gen_call` round-tripped an OTP-allocated
   alias-pid-ref with `refn[4] = 0`, the strip produced a 4-word ref on the
   outbound wire. OTP's `erts_pid_ref_lookup` (per
   `erts/emulator/beam/erl_bif_unique.h:259-277`) rejects refs whose `len !=
@@ -883,18 +883,18 @@ lives in our code (or "N/A: documented only").
   drops silently at `erl_proc_sig_queue.c:2329`. Result: every `gen_server:call`
   reply timed out without error. Took several focused debugging hours plus
   capturing actual wire bytes to localize.
-  Round-trip unit tests in `rizer-erldist` did NOT catch this because both
-  encode and decode used the same strip; rizer-side symmetry hid the
-  rizer/OTP asymmetry.
-- **Mitigation:** `rizer-symbols::Ref::new` preserves `ids.len()` exactly; no
+  Round-trip unit tests in `erly-erldist` did NOT catch this because both
+  encode and decode used the same strip; erly-side symmetry hid the
+  erly/OTP asymmetry.
+- **Mitigation:** `erly-symbols::Ref::new` preserves `ids.len()` exactly; no
   canonicalisation. Two refs constructed with `&[1, 2]` and `&[1, 2, 0, 0, 0]`
   are NOT equal (they round-trip to different wire bytes and OTP treats them
-  as different terms). The docstring at `crates/rizer-symbols/src/reference.rs`
+  as different terms). The docstring at `crates/erly-symbols/src/reference.rs`
   carries the warning.
 - **General principle:** wire-format types whose semantics OTP encodes via
   bit-pattern or length conventions MUST be round-tripped against real OTP,
   not just against our own encoder/decoder. The asymmetric-failure pattern
-  here (rizer round-trip works, OTP round-trip silently drops) is exactly
+  here (erly round-trip works, OTP round-trip silently drops) is exactly
   what differential testing is for.
 
 ## Native code coverage (`code:` BIFs, OTP 27+)
@@ -908,18 +908,18 @@ lives in our code (or "N/A: documented only").
   `{debug_info_v1, Backend, Data}`. For Erlang `Backend = erl_abstract_code`
   and `abstract_code` is the Erlang form list directly. For Elixir
   `Backend = elixir_erl` and `Data` is Elixir's own representation -- NOT
-  Erlang forms, so `rizer_erl_ast::parse_forms` cannot consume it. To get
+  Erlang forms, so `erly_erl_ast::parse_forms` cannot consume it. To get
   Erlang forms you must invoke the backend's documented callback:
   `Backend:debug_info(erlang_v1, Module, Data, [])` -> `{ok, Forms}`. That
   call requires the `elixir` application to be loaded -- it works on the
   target Elixir peer (where `elixir_erl` is on the code path) but NOT in a
   bare `erl`/escript. So the Elixir forms conversion is a peer-side RPC, not
-  a client-side rizer operation.
-- **Mitigation:** `rizer-cover-blocking`'s form-patch detects
+  a client-side erly operation.
+- **Mitigation:** `erly-cover-blocking`'s form-patch detects
   `DebugInfo::Elixir` and obtains Erlang forms via a peer-side RPC through
   the backend callback, then runs the same instrument -> print -> recompile
   flow. The converted forms recompile cleanly (verified). See
-  `crates/rizer-cover-blocking/src/form_patch.rs`.
+  `crates/erly-cover-blocking/src/form_patch.rs`.
 
 ### `+line_coverage` alone STRIPS `abstract_code` from `Dbgi` -- form-patch needs `+debug_info`
 
@@ -929,7 +929,7 @@ lives in our code (or "N/A: documented only").
   WITHOUT `+debug_info`?
 - **What bit us (verified OTP 28.3):** compiling with `+line_coverage` alone
   leaves the `Dbgi` `abstract_code` chunk as `no_abstract_code`. Form-patch
-  coverage (`rizer-cover-blocking`) reads abstract forms from `Dbgi`, so it cannot
+  coverage (`erly-cover-blocking`) reads abstract forms from `Dbgi`, so it cannot
   instrument such a module -- it surfaces `InstrumentationFailed { reason:
   "Dbgi chunk is empty" }`. The flags coexist if BOTH are passed
   (`+debug_info +line_coverage` -> abstract_code present), but `+line_coverage`
@@ -940,12 +940,12 @@ lives in our code (or "N/A: documented only").
   More broadly, the default `erlc` (no flags) also strips abstract_code, so
   production beams typically have none and form-patch cannot touch them -- this
   is a deployment reality, not just a test-fixture quirk.
-- **Mitigation:** `rizer-cover-blocking`'s form-patch surfaces the empty-Dbgi case
+- **Mitigation:** `erly-cover-blocking`'s form-patch surfaces the empty-Dbgi case
   as a typed `InstrumentationFailed` rather than fabricating coverage; its
   realotp fixtures compile the form-patch worker with `+debug_info`
   (`prepare_covworker_debug_info`), separate from the native fixtures'
   `+line_coverage` build. Consumers must point form-patch at debug_info-bearing
-  beams. See `crates/rizer-cover-blocking/src/form_patch.rs`.
+  beams. See `crates/erly-cover-blocking/src/form_patch.rs`.
 
 ### `code:get_coverage/2` takes a Level, not the coverage Mode -- and the module must be loaded AFTER `set_coverage_mode`
 
@@ -975,7 +975,7 @@ lives in our code (or "N/A: documented only").
   (`code:load_file(lists)` -> `{error, sticky_directory}`). So native
   coverage realistically covers modules the consumer loads after the session
   begins -- `ModuleFilter::All` over the pre-loaded set is largely empty.
-- **Mitigation:** `rizer-cover-blocking`'s native path maps mode -> level
+- **Mitigation:** `erly-cover-blocking`'s native path maps mode -> level
   (`function`/`line`) for `get_coverage`, decodes the bare list per-level, and
   treats per-module not-instrumented replies as `NotCovered` (skip in the
   best-effort survey, not a hard error). The not-instrumented shape depends on
@@ -988,7 +988,7 @@ lives in our code (or "N/A: documented only").
     appear. These are preserved for completeness.
   A `{badrpc, <other>}` (e.g. `{badrpc, nodedown}`) is NOT mapped to
   `NotCovered`; it surfaces as `UnexpectedReply` to avoid hiding genuine
-  surprises. See `crates/rizer-cover-blocking/src/native.rs::parse_get_coverage`
+  surprises. See `crates/erly-cover-blocking/src/native.rs::parse_get_coverage`
   and `is_exit_badarg`; the realotp suite loads a fresh module after `begin`
   rather than surveying boot-loaded stdlib.
 
@@ -1006,11 +1006,11 @@ lives in our code (or "N/A: documented only").
   Bit us in the chunk-1 `NodeError::HandshakeFailed` / `ConnectFailed`
   variants when the scope doc declared `source: String` -- the implementer
   worked around by renaming the field to `reason`, and the scope-doc
-  declarations had to follow. Same drift surfaced in `rizer-cover-blocking.md`'s
+  declarations had to follow. Same drift surfaced in `erly-cover-blocking.md`'s
   `InstrumentationFailed` variant during the post-Wave-4 sweep.
 - **Mitigation:** use `reason: String` (or similar) for descriptive-string
   slots; reserve `source` for typed `impl Error` types where the error-chain
-  semantic is what you want. See `crates/rizer-node-blocking/src/error.rs` for the
+  semantic is what you want. See `crates/erly-node-blocking/src/error.rs` for the
   pattern. Scope docs declaring `NodeError`-style variants should mirror
   this naming convention.
 

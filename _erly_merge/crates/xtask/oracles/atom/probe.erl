@@ -1,5 +1,5 @@
 #!/usr/bin/env escript
-%% atom_probe.erl -- Erlang side of the rizer-symbols atom oracle.
+%% atom_probe.erl -- Erlang side of the erly-symbols atom oracle.
 %%
 %% Reads atom oracle queries from stdin, one per line. Each line has
 %% two tab-separated fields:

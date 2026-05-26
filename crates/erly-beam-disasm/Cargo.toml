@@ -1,0 +1,23 @@
+[package]
+name = "erly-beam-disasm"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "BEAM generic-instruction (Code chunk) disassembler for the erly toolbox."
+
+# Layer 3: decodes the Code chunk that erly-beam-format (layer 2)
+# leaves opaque, resolving operands against the sibling chunk tables.
+# Sans-io per ADR 0002 (pure function over already-parsed bytes; no
+# tokio / async). No salsa per ADR 0003. Identity types come from
+# `erly-symbols` per ADR 0004. Surface declared in
+# `docs/crates/erly-beam-disasm.md`.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+erly-beam-format = { path = "../erly-beam-format" }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

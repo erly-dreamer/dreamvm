@@ -1,0 +1,34 @@
+# msacc_oracle.toml -- committed differential oracle for erly-msacc
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-msacc-fixtures
+#   cargo xtask gen-msacc-oracle
+#
+# OTP release: 28
+# Probe:       crates/xtask/oracles/msacc/probe.erl
+# Fixtures:    crates/erly-msacc/tests/fixtures/
+#
+# Schema:
+#   kind = "msacc" -- one per fixture; fields:
+#     fixture, msacc_kind (data|stats), thread_count,
+#     type_histogram: [(thread_type, count)] lex-sorted,
+#     state_keys: distinct state atoms across all threads,
+#                 lex-sorted.
+#   Counter VALUES are not compared (run-to-run drift); the
+#   oracle compares structural shape only.
+
+[[entry]]
+kind = "msacc"
+fixture = "typical-data"
+msacc_kind = "msacc_data"
+thread_count = 77
+type_histogram = [["async", 1], ["aux", 1], ["dirty_cpu_scheduler", 32], ["dirty_io_scheduler", 10], ["poll", 1], ["scheduler", 32]]
+state_keys = ["aux", "check_io", "emulator", "gc", "other", "port", "sleep"]
+
+[[entry]]
+kind = "msacc"
+fixture = "typical-stats"
+msacc_kind = "msacc_stats"
+thread_count = 77
+type_histogram = [["async", 1], ["aux", 1], ["dirty_cpu_scheduler", 32], ["dirty_io_scheduler", 10], ["poll", 1], ["scheduler", 32]]
+state_keys = ["aux", "check_io", "emulator", "gc", "other", "port", "sleep"]

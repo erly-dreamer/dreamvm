@@ -1,0 +1,382 @@
+//! Unit tests for `ReleaseError` variants triggered by malformed tarballs.
+//!
+//! Each test exercises exactly one error variant using a hand-constructed
+//! malformed tarball (built in-process via the `tar` crate's writer).
+//! Tests for path-traversal errors live in `unit_path_traversal.rs`.
+
+use erly_release::{ReleaseError, decompress_if_gzip, from_tarball_bytes};
+
+// ---------------------------------------------------------------------------
+// Tarball builder helpers
+// ---------------------------------------------------------------------------
+
+fn add_entry(builder: &mut tar::Builder<Vec<u8>>, path: &str, data: &[u8]) {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(data.len() as u64);
+    header.set_mode(0o644);
+    header.set_mtime(0);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, path, data)
+        .unwrap_or_else(|e| panic!("append {path}: {e}"));
+}
+
+fn build_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    for (path, data) in entries {
+        add_entry(&mut b, path, data);
+    }
+    b.into_inner().expect("tar build")
+}
+
+/// Minimal valid Erlang source-text bytes for a .rel file with kernel + stdlib.
+///
+/// OTP's systools:make_tar copies .rel files verbatim from disk -- they are
+/// Erlang source text in file:consult/1 format, not ETF.
+fn minimal_rel_source() -> Vec<u8> {
+    // {release, {"myapp", "1.0"}, {erts, "14.0"}, [{kernel, "9.0"}, {stdlib, "5.0"}]}.
+    b"{release, {\"myapp\", \"1.0\"}, {erts, \"14.0\"}, [{kernel, \"9.0\"}, {stdlib, \"5.0\"}]}.\n"
+        .to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// ReleaseError::Gzip
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_gzip_invalid_bytes() {
+    // Bytes that start with gzip magic but are not valid gzip.
+    let bogus = b"\x1f\x8b\x00\x00\x00\x00\x00\x00";
+    let err = decompress_if_gzip(bogus).unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::Gzip { .. }),
+        "expected Gzip, got {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ReleaseError::RelFileMissing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_rel_file_missing() {
+    // Tarball with a lib/ entry but no releases/<vsn>/*.rel.
+    let tar = build_tar(&[(
+        "lib/kernel-9.0/ebin/kernel.beam",
+        b"FOR1\x00\x00\x00\x08BEAM",
+    )]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::RelFileMissing),
+        "expected RelFileMissing, got {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ReleaseError::RelFileAmbiguous
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_rel_file_ambiguous() {
+    let rel_bytes = minimal_rel_source();
+    let tar = build_tar(&[
+        ("releases/1.0/first.rel", &rel_bytes),
+        ("releases/1.0/second.rel", &rel_bytes),
+    ]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::RelFileAmbiguous { .. }),
+        "expected RelFileAmbiguous, got {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ReleaseError::RelSourceDecode
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_rel_source_decode_failure() {
+    // .rel file bytes that are not valid Erlang source text.
+    let tar = build_tar(&[("releases/1.0/myapp.rel", b"%%%not erlang source at all")]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::RelSourceDecode { .. }),
+        "expected RelSourceDecode, got {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ReleaseError::RelMalformed
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_rel_malformed_not_a_tuple() {
+    // Erlang source for the atom `bad` -- not a 4-tuple.
+    let tar = build_tar(&[("releases/1.0/myapp.rel", b"bad.\n")]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::RelMalformed { .. }),
+        "expected RelMalformed, got {err}"
+    );
+}
+
+#[test]
+fn test_rel_malformed_wrong_tag() {
+    // Erlang source for `{wrong_tag, {"name", "1.0"}, {erts, "14.0"}, []}`.
+    let src = b"{wrong_tag, {\"name\", \"1.0\"}, {erts, \"14.0\"}, []}.\n";
+    let tar = build_tar(&[("releases/1.0/myapp.rel", src)]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::RelMalformed { .. }),
+        "expected RelMalformed, got {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ReleaseError::RelMissingCoreApp
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_rel_missing_kernel() {
+    // .rel with only stdlib (no kernel) -- Erlang source text.
+    let src = b"{release, {\"myapp\", \"1.0\"}, {erts, \"14.0\"}, [{stdlib, \"5.0\"}]}.\n";
+    let tar = build_tar(&[("releases/1.0/myapp.rel", src)]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    match &err {
+        ReleaseError::RelMissingCoreApp { app } => {
+            assert_eq!(app.as_str(), "kernel", "expected missing kernel, got {app}");
+        }
+        other => panic!("expected RelMissingCoreApp, got {other}"),
+    }
+}
+
+#[test]
+fn test_rel_missing_both_core_apps_reports_kernel_first() {
+    // Empty application list -- both kernel and stdlib absent. The walker
+    // checks kernel first per the loop order; the error names which app
+    // surfaced the violation. Documenting the deterministic choice here so
+    // a future reorder doesn't silently change the diagnostic.
+    let src = b"{release, {\"myapp\", \"1.0\"}, {erts, \"14.0\"}, []}.\n";
+    let tar = build_tar(&[("releases/1.0/myapp.rel", src)]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    match &err {
+        ReleaseError::RelMissingCoreApp { app } => {
+            assert_eq!(
+                app.as_str(),
+                "kernel",
+                "kernel must be reported first when both are absent"
+            );
+        }
+        other => panic!("expected RelMissingCoreApp, got {other}"),
+    }
+}
+
+#[test]
+fn test_bad_beam_path_empty_module_name() {
+    // A `.beam` filename whose stem is empty (e.g. `lib/myapp-1.0/ebin/.beam`)
+    // surfaces as BadBeamPath. The walker rejects the entry rather than
+    // silently dropping it.
+    let rel = minimal_rel_source();
+    let tar = build_tar(&[
+        ("releases/1.0/myapp.rel", &rel),
+        ("lib/myapp-1.0/ebin/.beam", b"FOR1\0\0\0\0BEAMxxxx"),
+    ]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    match &err {
+        ReleaseError::BadBeamPath { path, .. } => {
+            assert!(
+                path.contains(".beam"),
+                "expected path to mention .beam, got {path:?}"
+            );
+        }
+        other => panic!("expected BadBeamPath, got {other}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ReleaseError::AmbiguousReleaseVsn
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_ambiguous_release_vsn() {
+    let rel1 = minimal_rel_source();
+    let rel2 = minimal_rel_source();
+    // Two different release versions in the same tarball.
+    let tar = build_tar(&[
+        ("releases/1.0/myapp.rel", &rel1),
+        ("releases/2.0/myapp.rel", &rel2),
+    ]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::AmbiguousReleaseVsn { .. }),
+        "expected AmbiguousReleaseVsn, got {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ReleaseError::DuplicatePath (same role, two entries)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_duplicate_rel_file_different_role() {
+    let rel = minimal_rel_source();
+    // script_bytes: two .boot files
+    let tar = build_tar(&[
+        ("releases/1.0/myapp.rel", &rel),
+        ("releases/1.0/first.boot", b"boot1"),
+        ("releases/1.0/second.boot", b"boot2"),
+    ]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::DuplicatePath { role: "boot", .. }),
+        "expected DuplicatePath(boot), got {err}"
+    );
+}
+
+/// `DuplicatePath` must carry both the first and second path so consumers
+/// can report exactly which two entries collided.  A single-element `paths`
+/// vec is misleading given the field is typed `Vec<String>`.
+#[test]
+fn test_duplicate_boot_paths_carries_both() {
+    let rel = minimal_rel_source();
+    let tar = build_tar(&[
+        ("releases/1.0/myapp.rel", &rel),
+        ("releases/1.0/first.boot", b"boot1"),
+        ("releases/1.0/second.boot", b"boot2"),
+    ]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    if let ReleaseError::DuplicatePath {
+        role: "boot",
+        paths,
+    } = &err
+    {
+        assert_eq!(
+            paths.len(),
+            2,
+            "DuplicatePath(boot) must carry exactly two paths; got {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.contains("first.boot")),
+            "first path missing: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.contains("second.boot")),
+            "second path missing: {paths:?}"
+        );
+    } else {
+        panic!("expected DuplicatePath(boot), got {err}");
+    }
+}
+
+/// Same check for the `beam` role -- the module name that was seen first
+/// (from `beams.insert`) must appear alongside the duplicate.
+#[test]
+fn test_duplicate_beam_paths_carries_both() {
+    let rel = minimal_rel_source();
+    let tar = build_tar(&[
+        ("releases/1.0/myapp.rel", &rel),
+        ("lib/myapp-1.0/ebin/foo.beam", b"beam1"),
+        ("lib/myapp-1.0/ebin/foo.beam", b"beam2"), // same path, two entries
+    ]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    if let ReleaseError::DuplicatePath {
+        role: "beam",
+        paths,
+    } = &err
+    {
+        assert_eq!(
+            paths.len(),
+            2,
+            "DuplicatePath(beam) must carry exactly two paths; got {paths:?}"
+        );
+    } else {
+        panic!("expected DuplicatePath(beam), got {err}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ReleaseError::BadLibPath
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_bad_lib_path_no_vsn_separator() {
+    let rel = minimal_rel_source();
+    // lib/<something-without-hyphen-then-digit>/...
+    let tar = build_tar(&[
+        ("releases/1.0/myapp.rel", &rel),
+        ("lib/badnamenovsn/ebin/foo.beam", b"x"),
+    ]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::BadLibPath { .. }),
+        "expected BadLibPath, got {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Truncated tarball data
+// ---------------------------------------------------------------------------
+
+/// `slice_of` returns `ReleaseError::Tar` when the byte range recorded during
+/// the walk exceeds the actual byte slice length.
+///
+/// This exercises the `slice_of` bounds check in `assemble()`.  A tar entry
+/// header is written claiming a data size of 1 MB, but only the actual bytes
+/// are appended.  The walker records the oversized `size()` as `data_len`;
+/// `slice_of(bytes, offset, 1_000_000, ...)` then extends far beyond
+/// `bytes.len()` and the bounds check fires.
+#[test]
+fn test_oversized_header_triggers_slice_bounds_check() {
+    let rel_bytes = minimal_rel_source();
+
+    // Build a tar where the header claims 1 MB of data but only real bytes follow.
+    let mut header = tar::Header::new_gnu();
+    header.set_size(1_000_000); // lie: claim 1 MB
+    header.set_mode(0o644);
+    header.set_mtime(0);
+    header.set_cksum();
+
+    let mut b = tar::Builder::new(Vec::new());
+    // append_data writes the header then the actual data; the header size field
+    // is what the walker reads back via entry.size().
+    b.append_data(&mut header, "releases/1.0/myapp.rel", rel_bytes.as_slice())
+        .expect("append");
+    let tar_bytes = b.into_inner().expect("tar build");
+
+    let err = from_tarball_bytes(&tar_bytes).unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::Tar { .. }),
+        "expected Tar on oversized-header entry, got {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path smoke test: well-formed tarball parses OK
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_minimal_valid_tarball_parses_ok() {
+    let rel = minimal_rel_source();
+    let beam = b"FOR1\x00\x00\x00\x08BEAM";
+    let app = b"{application, kernel, [{vsn, \"9.0\"}, {modules, [kernel]}]}.\n";
+
+    let tar = build_tar(&[
+        ("lib/kernel-9.0/ebin/kernel.beam", beam),
+        ("lib/kernel-9.0/ebin/kernel.app", app),
+        ("lib/stdlib-5.0/ebin/stdlib.beam", beam),
+        (
+            "lib/stdlib-5.0/ebin/stdlib.app",
+            b"{application, stdlib, [{vsn, \"5.0\"}, {modules, [stdlib]}]}.\n",
+        ),
+        ("releases/1.0/myapp.rel", &rel),
+    ]);
+
+    let release = from_tarball_bytes(&tar).expect("should parse ok");
+    assert_eq!(release.name, "myapp");
+    assert_eq!(release.vsn, "1.0");
+    assert!(
+        release
+            .applications
+            .contains_key(&erly_symbols::Atom::from_utf8(b"kernel").unwrap())
+    );
+}

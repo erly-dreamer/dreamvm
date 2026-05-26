@@ -1,0 +1,25 @@
+[package]
+name = "erly-cluster-fanout"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Fleet-wide cluster query layer: fan a typed verb across every peer with per-target failure isolation."
+
+# Layer 7: composes erly-dist-pool-blocking (layer 6) and erly-cluster (layer 6)
+# to produce fleet-level queries with per-target failure isolation.
+# Surface declared in `docs/crates/erly-cluster-fanout.md`. Blocking,
+# sans-runtime, sequential at v0.1 per the scope doc.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+erly-rpc = { path = "../erly-rpc" }
+erly-erldist = { path = "../erly-erldist" }
+erly-cluster = { path = "../erly-cluster" }
+erly-dist-pool-blocking = { path = "../erly-dist-pool-blocking" }
+
+[dev-dependencies]
+erly-erldist-blocking = { path = "../erly-erldist-blocking" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }

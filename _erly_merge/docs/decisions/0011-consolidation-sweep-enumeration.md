@@ -6,9 +6,9 @@ Date: 2026-05-09
 ## Context
 
 ADR 0004 establishes that identity types and their associated
-predicates / helpers live once in `rizer-symbols`. The rule is
+predicates / helpers live once in `erly-symbols`. The rule is
 clean for greenfield work: a new crate that wants a "kind of
-atom" updates `rizer-symbols` rather than forking.
+atom" updates `erly-symbols` rather than forking.
 
 The case ADR 0004 does not speak to is the *migration* path:
 when a duplicated helper has accumulated across N crates and
@@ -18,16 +18,16 @@ how do we ensure all N copies are caught?
 Two recent failures expose the gap:
 
 1. The phase-6 cumulative review caught a `ModuleDiff` name
-   collision between `rizer-beam-diff` and `rizer-spec-diff`.
+   collision between `erly-beam-diff` and `rizer-spec-diff`.
    The collision was visible to a fresh reader; the per-crate
    reviewers did not see it because each was scoped to a single
    crate.
 
 2. The atom-quoting consolidation pulled `is_bare_atom_name`,
-   `is_reserved_word`, and `push_atom_name` into `rizer-symbols`. The pre-consolidation grep enumerated
-   four crates with local copies (`rizer-erl-ast`, `rizer-spec`,
-   `rizer-appup`, `rizer-erl-term`). The cumulative review caught
-   that `rizer-relup` was a fifth -- carrying the same drift
+   `is_reserved_word`, and `push_atom_name` into `erly-symbols`. The pre-consolidation grep enumerated
+   four crates with local copies (`erly-erl-ast`, `erly-spec`,
+   `erly-appup`, `erly-erl-term`). The cumulative review caught
+   that `erly-relup` was a fifth -- carrying the same drift
    bugs the consolidation was designed to fix (missing `xor` in
    the reserved-keyword list; missing the low-control-char
    escape arm). The four-crate scope was an enumeration miss,
@@ -59,7 +59,7 @@ Concretely, the discipline:
   search scope is `crates/*/src/`, not a hand-picked subset.
 - The commit message lists every crate touched by the sweep
   and -- briefly -- each crate's pre-consolidation drift state
-  (e.g. "rizer-relup was missing `xor` from its reserved
+  (e.g. "erly-relup was missing `xor` from its reserved
   list"). This makes the audit trail visible at PR time and
   forces the author to actually open each file.
 - If a search turns up a crate with a local copy that the
@@ -73,7 +73,7 @@ Concretely, the discipline:
   set that doesn't match the workspace's actual state. The
   pattern is established (phase-6 cross-trio review caught
   the `ModuleDiff` collision; phase-6.5 cumulative review
-  caught the `rizer-relup` miss).
+  caught the `erly-relup` miss).
 
 The discipline applies equally to:
 
@@ -127,15 +127,15 @@ extension or a custom xtask check) would be welcome but is
 not required by this ADR.
 
 It does not retroactively require auditing past consolidations.
-Both surfaced cases (`ModuleDiff` rename, `rizer-relup`
+Both surfaced cases (`ModuleDiff` rename, `erly-relup`
 atom-quoting) have been resolved. Future consolidations follow
 this rule going forward.
 
 ## Amendment: applies to all duplicated cross-crate types, not just atom-quoting helpers
 
 The phase-7.5 cumulative review surfaced `MonitorTarget` defined
-byte-for-byte identically in `rizer-erldist::message` and
-`rizer-crashdump::types`. The consolidation-sweep enumeration
+byte-for-byte identically in `erly-erldist::message` and
+`erly-crashdump::types`. The consolidation-sweep enumeration
 discipline in this ADR initially described the pattern in terms
 of atom-quoting helpers (the concrete case that earned it).
 
@@ -148,7 +148,7 @@ pre-consolidation state; partial sweeps (e.g. consolidating only
 the erldist copy and leaving crashdump's copy in place) are not
 allowed.
 
-`rizer-cluster`'s `MonitorInfo` was also reviewed during the
+`erly-cluster`'s `MonitorInfo` was also reviewed during the
 sweep. Its `Name { name, node }` extension is a legitimate
 divergence from the base shape: the live-introspection case
 resolves the registered name to a specific node, which is not
@@ -157,13 +157,13 @@ Reviewing extended shapes during a sweep and explicitly accepting
 or rejecting the divergence is part of the enumeration discipline.
 
 The pre-consolidation state for the phase-7.5 sweep:
-- `rizer-erldist::message::MonitorTarget` -- `{ Pid(Pid), Name(Atom) }`,
+- `erly-erldist::message::MonitorTarget` -- `{ Pid(Pid), Name(Atom) }`,
   derived `Debug + Clone + PartialEq` only (missing `Eq + Hash + Ord`).
-- `rizer-crashdump::types::MonitorTarget` -- identical shape,
+- `erly-crashdump::types::MonitorTarget` -- identical shape,
   derived `Debug + Clone + PartialEq + Eq` (missing `Hash + Ord`).
-- `rizer-cluster::process::MonitorInfo` -- extended shape
+- `erly-cluster::process::MonitorInfo` -- extended shape
   `{ Pid(Pid), Name { name: Atom, node: Atom } }`, legitimate
   divergence, left untouched.
-Both copies consolidated into `rizer-symbols::MonitorTarget`
+Both copies consolidated into `erly-symbols::MonitorTarget`
 (derives `Debug + Clone + PartialEq + Eq + Hash + PartialOrd + Ord`)
 and re-exported from each crate's public surface.
