@@ -1,7 +1,7 @@
 //! `EprofScope` and `EprofPattern` -- the rootset and trace-pattern
 //! arguments for `eprof:start_profiling/*` calls.
 
-use rizer_symbols::Atom;
+use rizer_symbols::{Atom, Pid};
 
 /// Rootset vocabulary for `eprof:start_profiling/*`.
 ///
@@ -14,6 +14,7 @@ use rizer_symbols::Atom;
 /// |------------------|-------------------------------------------------|
 /// | `Empty`          | `eprof:start_profiling([])` -- zero processes   |
 /// | `Named(names)`   | `eprof:start_profiling(names, pattern)`         |
+/// | `Pids(pids)`     | `eprof:start_profiling(pids, pattern)`          |
 /// | `AllProcesses`   | pre-RPC `erlang:processes/0` then `start_profiling(pids, pattern)` |
 ///
 /// **`Empty`** encodes a literal empty rootset (`start_profiling([])`),
@@ -24,6 +25,10 @@ use rizer_symbols::Atom;
 ///
 /// **`Named`** is the practical choice for profiling specific OTP
 /// applications, gen_servers, or registered processes.
+///
+/// **`Pids`** profiles an explicit pid list -- useful when callers already
+/// hold pids (e.g. from `erlang:processes/0` or a supervision-tree walk)
+/// and do not need the `AllProcesses` round-trip.
 ///
 /// **`AllProcesses`** expands the rootset peer-side: the encoder issues
 /// an `erlang:processes/0` RPC first, then passes the resulting pid list
@@ -49,6 +54,15 @@ pub enum EprofScope {
     /// target node. Names that are not registered at the time
     /// `start_profiling` is called are silently skipped by OTP.
     Named(Vec<Atom>),
+
+    /// Profile specific process identifiers:
+    /// `eprof:start_profiling(pids, pattern)`.
+    ///
+    /// Pids that are no longer alive at the time `start_profiling` is
+    /// called are silently skipped by OTP. Use this when the caller
+    /// already holds pids and does not need the `AllProcesses` round-trip
+    /// to `erlang:processes/0`.
+    Pids(Vec<Pid>),
 
     /// Profile every currently-running process.
     ///

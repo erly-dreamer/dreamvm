@@ -277,6 +277,7 @@ impl<A: Adapter> EprofClient<A> {
     /// The scope maps to the rootset:
     /// - `Empty`          -> `eprof:start_profiling([], Pattern)`: no processes.
     /// - `Named(names)`   -> `eprof:start_profiling([name1, ...], Pattern)`.
+    /// - `Pids(pids)`     -> `eprof:start_profiling([pid1, ...], Pattern)`.
     /// - `AllProcesses`   -> pre-calls `erlang:processes/0` then
     ///   `eprof:start_profiling(pids, Pattern)`.
     ///

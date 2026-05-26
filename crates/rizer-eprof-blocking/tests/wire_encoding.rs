@@ -14,7 +14,7 @@ use rizer_eprof_blocking::_internals::{
 };
 use rizer_eprof_blocking::{EprofPattern, EprofScope};
 use rizer_etf::Term;
-use rizer_symbols::Atom;
+use rizer_symbols::{Atom, Pid};
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).unwrap()
@@ -169,6 +169,41 @@ fn start_profiling_named_multiple_encodes_atom_list_with_pattern() {
                 "expected pattern tuple"
             );
         }
+        other => panic!("expected outer List, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// eprof:start_profiling/2 -- Pids scope, any pattern
+// ---------------------------------------------------------------------------
+
+#[test]
+fn start_profiling_pids_encodes_pid_list_with_pattern() {
+    let pid = Pid::new(atom("app@127.0.0.1"), 7, 0, 1);
+    let env = encode_start_profiling_call(&EprofScope::Pids(vec![pid.clone()]), &EprofPattern::ANY);
+    match &env.args {
+        Term::List { elements, .. } => match &elements[0] {
+            Term::List {
+                elements: inner,
+                tail: inner_tail,
+            } => {
+                assert!(matches!(inner_tail.as_ref(), Term::Nil));
+                assert_eq!(inner, &vec![Term::Pid(pid)]);
+            }
+            other => panic!("expected pid rootset list, got {other:?}"),
+        },
+        other => panic!("expected outer List, got {other:?}"),
+    }
+}
+
+#[test]
+fn start_profiling_empty_pids_encodes_nil_rootset() {
+    let env = encode_start_profiling_call(&EprofScope::Pids(vec![]), &EprofPattern::ANY);
+    match &env.args {
+        Term::List { elements, .. } => assert!(
+            matches!(&elements[0], Term::Nil),
+            "empty pid list -> Nil rootset"
+        ),
         other => panic!("expected outer List, got {other:?}"),
     }
 }
