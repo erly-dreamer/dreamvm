@@ -250,7 +250,17 @@ pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, String> {
         for g in guard_list {
             guards.push(compile_guard(&g).map_err(|e| format!("clause {i} guard: {e}"))?);
         }
-        let result = compile_expr(&elems[2]).map_err(|e| format!("clause {i} result: {e}"))?;
+        // OTP: match-spec body is `[Expr]` -- a list of expressions; the value
+        // of the LAST expression is returned.  Most real specs use a
+        // single-element list like `['$_']` or `['$2']`.
+        //
+        // Source: erl_db_util.c::compile_guard_expr -- iterates the body list,
+        // emits matchWaste for all but the last element, then emits matchReturn
+        // for the last.
+        //
+        // For backwards compatibility with callers that pass a bare Expr (not a
+        // list), we also keep the bare-Expr path working.
+        let result = compile_body(&elems[2]).map_err(|e| format!("clause {i} body: {e}"))?;
         clauses.push(MatchSpecClause {
             head,
             guards,
@@ -439,6 +449,47 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
             Ok(Expr::Tuple(sub?))
         }
         _ => Ok(Expr::Literal(t.clone())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Body compilation
+// ---------------------------------------------------------------------------
+
+/// Compile a match-spec body.
+///
+/// OTP: the body element of a clause is a `[Expr]` list.  The compiled
+/// program evaluates each expression in order; the value of the LAST
+/// expression is the match result (all earlier results are discarded --
+/// OTP emits `matchWaste` for them and `matchReturn` for the last).
+///
+/// For compatibility with internal callers (e.g. `build_dollar_dollar_spec`)
+/// that already produce bare atoms like `'$$'` or `'$_'`, a bare (non-list)
+/// term is also accepted and treated as a single-element body.
+///
+/// OTP source: `erl_db_util.c::compile_guard_expr` -- iterates the body
+/// list, emitting `matchWaste` for intermediate elements and `matchReturn`
+/// for the last.
+fn compile_body(t: &Term) -> Result<Expr, String> {
+    match &t.0 {
+        // List form: [Expr1, Expr2, ..., ExprN] -- return value of ExprN.
+        Repr::Cons(_) | Repr::Nil => {
+            let exprs_raw =
+                term_to_list(t).ok_or("match-spec body must be a proper list of expressions")?;
+            if exprs_raw.is_empty() {
+                return Err("match-spec body list is empty".to_string());
+            }
+            // We only need the last expression: earlier ones are discarded
+            // (OTP's matchWaste semantics).  The common case is a single-element
+            // list `['$_']`, which this handles correctly with no allocation overhead.
+            let last = exprs_raw
+                .into_iter()
+                .last()
+                .expect("non-empty checked above");
+            compile_expr(&last)
+        }
+        // Bare-Expr form: kept for internal callers that build specs directly.
+        _ => compile_expr(t),
     }
 }
 
@@ -941,6 +992,41 @@ mod tests {
         assert!(spec.run(&tuple(vec![atom("x")])).is_some());
         // float: neither int nor atom
         assert!(spec.run(&tuple(vec![Term(Repr::Float(1.0))])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Body: list form -- [Expr] -- OTP canonical body syntax
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn list_body_returns_value_of_last_expr() {
+        // OTP: match-spec body is [Expr]; most real specs use ['$_'] or ['$2'].
+        // Spec: [{{'$1','$2'}, [{'==','$1',1}], ['$2']}]
+        // Applied to {1, foo} -> foo.
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let guard = tuple(vec![atom("=="), atom("$1"), int(1)]);
+        let body = list(vec![atom("$2")]); // list body -- the OTP-canonical form
+        let clause = tuple(vec![head, list(vec![guard]), body]);
+        let spec_term = list(vec![clause]);
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let matching = tuple(vec![int(1), atom("foo")]);
+        assert_eq!(spec.run(&matching), Some(atom("foo")));
+
+        // Non-matching: guard fails ($1 != 1).
+        let non_matching = tuple(vec![int(2), atom("bar")]);
+        assert!(spec.run(&non_matching).is_none());
+    }
+
+    #[test]
+    fn list_body_dollar_underscore_returns_whole_object() {
+        // OTP: ['$_'] is the idiomatic way to return the matched object.
+        let head = tuple(vec![atom("$1"), atom("_")]);
+        let body = list(vec![atom("$_")]); // ['$_']
+        let spec_term = build_spec(head, vec![], body);
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = tuple(vec![int(42), int(99)]);
+        assert_eq!(spec.run(&obj), Some(obj.clone()));
     }
 
     // -----------------------------------------------------------------------

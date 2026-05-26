@@ -62,8 +62,14 @@ is deferred.
   scheduler drives the call site.
 - Heir/give_away protocol: `give_away/3` returns the ETS-TRANSFER 4-tuple for
   the scheduler to deliver; `{heir, Pid, Data}` option handled on owner exit.
-- Differential oracle entries in `tests/oracles/ets_oracle.toml` (23 entries)
-  and `tests/oracle.rs` (23 tests, all green).
+- **BIF dispatch note**: The registry surface (`pub fn` methods on `EtsRegistry`)
+  is the implementation layer. `#[bif]` shims bridging `ets:*/N` MFAs to
+  `EtsRegistry` methods land in a follow-up chunk per ADR 0003. ADR 0003 names
+  `#[bif]` the canonical BIF surface from v0.2 onward; the shims are not part
+  of this crate's scope but are required before the VM can call ETS from
+  interpreted Erlang code.
+- Differential oracle entries in `tests/oracles/ets_oracle.toml` (26 entries)
+  and `tests/oracle.rs` (26 tests, all green).
 
 ## Out of scope
 
@@ -110,8 +116,8 @@ is deferred.
 ## Definition of done
 
 - [x] Four table types functional with correct OTP access semantics.
-- [x] Core BIF set implemented and passing the differential oracle (20 BIFs;
-      23 oracle entries; all tests green).
+- [x] Core BIF set implemented and passing the differential oracle (21 BIFs;
+      26 oracle entries; all tests green).
 - [x] Match-spec compiler and evaluator for `ets:select/2` (wired, not a stub).
 - [x] Heir/give_away protocol and owner-exit signaling.
 - [x] Table-level RwLock.
@@ -135,11 +141,11 @@ is deferred.
 ## Test strategy
 
 - **Differential oracle**: BIF return values and error semantics against pinned OTP.
-  23 oracle entries in `tests/oracles/ets_oracle.toml`; 23 tests in `tests/oracle.rs`.
+  26 oracle entries in `tests/oracles/ets_oracle.toml`; 26 tests in `tests/oracle.rs`.
 - **Constructed-input tests**: access-control violations; missing-table errors;
   heir protocol state transitions; all four table types; match-spec guard forms.
-  Unit tests in `src/table.rs` (22 tests) + `src/registry.rs` (21 tests) +
-  `src/match_spec.rs` (17 tests) + `src/owner_exit.rs` (3 tests).
+  Unit tests in `src/table.rs` (21 tests) + `src/registry.rs` (29 tests) +
+  `src/match_spec.rs` (19 tests) + `src/owner_exit.rs` (3 tests) = 72 unit tests.
 - **Real fixtures**: OTP-behaviour and Phoenix.PubSub `.beam` files that use ETS
   (deferred to G1 acceptance chunk).
 

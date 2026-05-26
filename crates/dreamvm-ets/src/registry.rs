@@ -193,6 +193,33 @@ impl EtsRegistry {
         Ok(())
     }
 
+    /// Destroy a table, checking that the caller is allowed to do so.
+    ///
+    /// Per OTP semantics: `ets:delete/1` (table-destroy) is restricted to
+    /// the owner process regardless of the table's `protection` setting.
+    /// A non-owner attempting to destroy even a `public` table receives
+    /// `error:badarg` (OTP 28.3).
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_delete_1` --
+    /// `erts_db_process2tab` enforces owner check before `erts_db_table_free`.
+    pub fn delete(&mut self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
+        let arc = self.resolve(tid)?;
+        {
+            // Owner check: only the table owner may destroy it.
+            let t = arc.read().unwrap();
+            if &t.owner != caller {
+                return Err(EtsError::AccessDenied);
+            }
+        }
+        // Resolve the numeric id for delete_table.
+        let id = {
+            let t = arc.read().unwrap();
+            TableId(t.id)
+        };
+        self.delete_table(id)?;
+        Ok(bool_term("true"))
+    }
+
     // -----------------------------------------------------------------------
     // Owner-exit: destroy or transfer all tables owned by pid
     // -----------------------------------------------------------------------
@@ -583,6 +610,10 @@ fn end_of_table() -> Term {
     atom_term("$end_of_table")
 }
 
+fn bool_term(s: &'static str) -> Term {
+    atom_term(s)
+}
+
 fn atom_name_str(t: &Term) -> Option<String> {
     if let Repr::Atom(a) = &t.0 {
         Some(a.atom().as_str().to_owned())
@@ -818,6 +849,63 @@ mod tests {
         let mut reg = EtsRegistry::new();
         let result = reg.delete_table(TableId(999));
         assert_eq!(result, Err(EtsError::NoSuchTable));
+    }
+
+    // -----------------------------------------------------------------------
+    // delete/1 (BIF-level, caller-aware)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn delete_by_owner_destroys_table_and_returns_true() {
+        // OTP: ets:delete(T) returns true; table is gone after.
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let result = reg.delete(&tid, &owner).unwrap();
+        assert_eq!(result, atom("true"));
+        assert!(reg.get_by_id(id).is_none());
+    }
+
+    #[test]
+    fn delete_by_non_owner_returns_access_denied() {
+        // OTP: only the owner may destroy the table regardless of protection.
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let other = make_pid(2);
+        let mut opts = default_opts();
+        opts.access = AccessMode::Public;
+        let id = reg.new_table(atom("t"), opts, owner.clone()).unwrap();
+        let tid = id.to_term();
+        let result = reg.delete(&tid, &other);
+        assert_eq!(result, Err(EtsError::AccessDenied));
+        // Table must still exist.
+        assert!(reg.get_by_id(id).is_some());
+    }
+
+    #[test]
+    fn delete_no_such_table_returns_no_such_table() {
+        // OTP: ets:delete on a non-existent Tid raises badarg.
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let bad_tid = Term(Repr::Int(9999));
+        let result = reg.delete(&bad_tid, &owner);
+        assert_eq!(result, Err(EtsError::NoSuchTable));
+    }
+
+    #[test]
+    fn delete_removes_named_table_from_name_index() {
+        // Named tables must also be removed from the name index.
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let mut opts = default_opts();
+        opts.named_table = true;
+        let id = reg.new_table(atom("named_t"), opts, owner.clone()).unwrap();
+        let tid = id.to_term();
+        reg.delete(&tid, &owner).unwrap();
+        assert!(reg.get_by_name("named_t").is_none());
     }
 
     // -----------------------------------------------------------------------

@@ -378,6 +378,78 @@ expected_value = "[{dk,2}]"
 #   %% Heir receives {'ETS-TRANSFER', T, OrigOwner, gift_data}.
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# ets:delete/1 (table-destroy) -- caller-aware BIF entry
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, [set, public]),
+#   true = ets:delete(T),
+#   catch ets:member(T, 1).  %% raises badarg after delete
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "delete_table_by_owner_returns_true"
+bif = "delete_table"
+description = "delete/1 by the owner returns true and destroys the table"
+otp_verification = """
+T = ets:new(t, [set, public]),
+true = ets:delete(T).
+"""
+expected_value = "true"
+
+[[entries]]
+name = "delete_no_such_table_raises_badarg"
+bif = "delete_table_badarg"
+description = "delete/1 on a non-existent Tid raises badarg"
+otp_verification = """
+try ets:delete(9999999)
+catch error:badarg -> ok
+end.
+"""
+expected_exception = "error:badarg"
+
+# ---------------------------------------------------------------------------
+# Bag deduplication
+#
+# Verified against OTP 28.3:
+#   T = ets:new(b, [bag, public]),
+#   ets:insert(T, {1, a}),
+#   ets:insert(T, {1, a}),  %% duplicate -- bag deduplicates
+#   [{1, a}] = ets:lookup(T, 1).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "bag_deduplicates_identical_objects"
+bif = "bag_dedup"
+description = "bag table: inserting an identical object twice yields one entry"
+otp_verification = """
+T = ets:new(b, [bag, public]),
+ets:insert(T, {1, a}),
+ets:insert(T, {1, a}),
+[{1, a}] = ets:lookup(T, 1).
+"""
+expected_value = "[{1,a}]"
+
+# ---------------------------------------------------------------------------
+# insert/2 with non-tuple raises badarg
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, []),
+#   try ets:insert(T, oops) catch error:badarg -> ok end.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "insert_non_tuple_raises_badarg"
+bif = "insert_non_tuple"
+description = "insert/2 of a non-tuple raises badarg"
+otp_verification = """
+T = ets:new(t, [set, public]),
+try ets:insert(T, oops)
+catch error:badarg -> ok
+end.
+"""
+expected_exception = "error:badarg"
+
 [[entries]]
 name = "give_away_transfer_message_shape"
 bif = "give_away"

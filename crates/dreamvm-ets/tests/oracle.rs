@@ -17,7 +17,7 @@
 //! `erl -noshell -eval "<expression>, halt(0)"`.
 //! The oracle TOML records the OTP verification expression as documentation.
 
-use dreamvm_ets::{AccessMode, EtsRegistry, TableOptions, TableType};
+use dreamvm_ets::{AccessMode, EtsError, EtsRegistry, TableOptions, TableType};
 use dreamvm_ets::{term_to_list, vec_to_list};
 use dreamvm_term::{Repr, Term};
 use erly_symbols::Pid as ErlPid;
@@ -437,6 +437,71 @@ fn oracle_delete_object_removes_specific_object() {
     let objs = term_to_list_vec(&result);
     assert!(!objs.contains(&obj1));
     assert!(objs.contains(&obj2));
+}
+
+#[test]
+fn oracle_delete_table_by_owner_returns_true() {
+    // OTP: true = ets:delete(T) when called by the owner.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    let result = reg.delete(&tid, &owner).unwrap();
+    assert_eq!(result, atom_term("true"));
+    assert!(
+        reg.get_by_id(id).is_none(),
+        "table must be gone after delete"
+    );
+}
+
+#[test]
+fn oracle_delete_no_such_table_raises_badarg() {
+    // OTP: ets:delete(9999999) raises error:badarg.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let bad_tid = Term(Repr::Int(9_999_999));
+    let result = reg.delete(&bad_tid, &owner);
+    // NoSuchTable maps to error:badarg at the BIF shim layer.
+    assert_eq!(result, Err(EtsError::NoSuchTable));
+}
+
+#[test]
+fn oracle_bag_deduplicates_identical_objects() {
+    // OTP: [{1,a}] = ets:lookup(T,1) after inserting {1,a} twice into a bag.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        table_type: TableType::Bag,
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("b"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    let obj = tuple(vec![int(1), atom_term("a")]);
+    reg.insert(&tid, &owner, obj.clone()).unwrap();
+    reg.insert(&tid, &owner, obj.clone()).unwrap(); // duplicate
+    let result = reg.lookup(&tid, &owner, int(1)).unwrap();
+    let objs = term_to_list_vec(&result);
+    assert_eq!(objs.len(), 1, "bag must deduplicate identical objects");
+    assert_eq!(objs[0], obj);
+}
+
+#[test]
+fn oracle_insert_non_tuple_raises_badarg() {
+    // OTP: ets:insert(T, oops) raises error:badarg.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    let non_tuple = atom_term("oops");
+    let result = reg.insert(&tid, &owner, non_tuple);
+    // Registry receives an atom (neither a tuple nor a list): BadArg.
+    // At the BIF shim layer this maps to error:badarg.
+    assert!(result.is_err(), "inserting a non-tuple must fail");
 }
 
 #[test]
