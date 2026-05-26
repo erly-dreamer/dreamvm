@@ -1,6 +1,36 @@
-//! Erlang Port driver mechanism; OS-process + pipe wrapper with tokio async I/O.
+//! `dreamvm-port`: Erlang Port driver mechanism for DREAM.
 //!
-//! See `docs/crates/dreamvm-port.md` for the canonical scope doc.
+//! ## What this crate is
+//!
+//! Implements the Erlang Port mechanism: an OS-process or pipe wrapper exposed
+//! to Erlang code as a Pid-like identifier. Implements `open_port/2` for the
+//! `{spawn, Cmd}` and `{spawn_executable, Path}` port types, plus
+//! `port_command/2`, `port_close/1`, and `port_info/1-2`.
+//!
+//! ## OTP citations
+//!
+//! - `open_port/2`: `erts/preloaded/src/erlang.erl` ~line 2450.
+//! - Port message shapes `{Port, {data, Data}}`, `{Port, eof}`,
+//!   `{Port, closed}`, `{Port, {exit_status, N}}`:
+//!   `erts/emulator/beam/io.c` `deliver_read_message`.
+//! - `port_command/2`: `erlang:port_command/2`.
+//! - `port_close/1`: `erlang:port_close/1`.
+//! - `port_info/1-2`: `erlang:port_info/1-2`.
+//!
+//! ## Scope doc
+//!
+//! `docs/crates/dreamvm-port.md`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+
+mod dispatch;
+pub mod ops;
+mod port;
+mod port_id;
+mod table;
+
+pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+pub use port::{Port, PortConfig, PortMessage};
+pub use port_id::PortIdGenerator;
+pub use table::PortTable;

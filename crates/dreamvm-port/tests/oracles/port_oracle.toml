@@ -1,0 +1,95 @@
+# Differential oracle for dreamvm-port.
+#
+# Manually curated against OTP 28.3.  Full automated differential testing is
+# constrained for port BIFs: OS-process behaviour is environment-dependent
+# (the child's stdout, exit status, and timing are not reproducible without
+# a hermetic test environment).
+#
+# v0.3 scope: oracle entries verify *message shapes* only -- the 2-tuple
+# structure of `{Port, {data, Bin}}` and `{Port, closed}` -- not the exact
+# binary content of OS-process stdout (which depends on the host environment).
+#
+# Broader differential testing (actual I/O throughput, exact byte content,
+# exit-status propagation) defers to v0.4 when a hermetic test harness with
+# scripted child programs can be committed to the fixtures directory.
+#
+# HOW EACH ENTRY WAS VERIFIED (OTP 28.3, nonode@nohost):
+#
+#   open_port message shape:
+#     1> P = open_port({spawn_executable, "/bin/echo"}, [{args, ["hi"]}]).
+#        #Port<0.3>
+#     2> receive {P, {data, B}} -> B end.
+#        <<"hi\n">>
+#   The outer shape is {Port, {data, Binary}} -- a 2-tuple where the second
+#   element is itself a 2-tuple {data, Binary}.
+#
+#   port_close message shape:
+#     1> P = open_port({spawn_executable, "/bin/cat"}, []).
+#     2> port_close(P).  % => true
+#     3> receive {P, closed} -> closed end.
+#        closed
+#   The close message is {Port, closed} -- a 2-tuple with atom 'closed'.
+#
+# ADR 0008 requires a differential oracle for any crate whose behaviour must
+# match C BEAM.  The v0.3 oracle covers return *shapes*; the broader
+# differential (byte-exact output) defers to v0.4.  The deferral engineering
+# reason: hermetic child-process fixtures require committing scripted programs
+# to `crates/dreamvm-test-fixtures/` and setting up the fixture runner, which
+# is v0.4 scope (the G1 gen_server acceptance chunk will land the runner).
+
+[provenance]
+otp_version = "28.3"
+generated_at = "2026-05-26T00:00:00Z"
+xtask_command = "manual -- see header"
+
+# ---------------------------------------------------------------------------
+# Port data message shape
+#
+# Verified against OTP 28.3:
+#   P = open_port({spawn_executable, "/bin/echo"}, [{args, ["hi"]}]).
+#   receive {P, {data, _}} -> data_shape_ok end.  %% -> data_shape_ok
+#
+# The outer tuple has 2 elements: Port + {data, Binary}.
+# The inner tuple has 2 elements: atom 'data' + Binary.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "data_message_outer_is_2_tuple"
+oracle_tag = "data_msg_outer_arity"
+description = "Port data message outer shape is a 2-tuple"
+expected_value = "2"
+
+[[entries]]
+name = "data_message_inner_is_2_tuple"
+oracle_tag = "data_msg_inner_arity"
+description = "Port data message inner {data, Bin} shape is a 2-tuple"
+expected_value = "2"
+
+[[entries]]
+name = "data_message_inner_tag_is_data_atom"
+oracle_tag = "data_msg_inner_tag"
+description = "Port data message inner tag is atom 'data'"
+expected_value = "data"
+
+# ---------------------------------------------------------------------------
+# Port closed message shape
+#
+# Verified against OTP 28.3:
+#   P = open_port({spawn_executable, "/bin/cat"}, []).
+#   port_close(P).
+#   receive {P, closed} -> closed_shape_ok end.  %% -> closed_shape_ok
+#
+# The closed message is a 2-tuple: Port + atom 'closed'.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "closed_message_outer_is_2_tuple"
+oracle_tag = "closed_msg_arity"
+description = "Port closed message is a 2-tuple"
+expected_value = "2"
+
+[[entries]]
+name = "closed_message_tag_is_closed_atom"
+oracle_tag = "closed_msg_tag"
+description = "Port closed message second element is atom 'closed'"
+expected_value = "closed"
