@@ -1,7 +1,7 @@
 # dreamvm-bif-erlang
 
 Status: ready
-Milestone: v0.2 (B3c process BIFs landed)
+Milestone: v0.3 (F1: process BIF expansion landed)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -214,67 +214,97 @@ function-pointer-call cost; they are not measured budgets.
 Sans-io. Pure function calls; no I/O, no async, no `tokio`,
 no `socket2`, no `mio`. Per ADR 0002, foundation tier.
 
-## v0.2 B3c: process BIFs
+## v0.2 B3c: process BIFs (migrated at v0.3 F1)
 
-Landed `erlang:spawn/3`, `erlang:send/2`, `erlang:self/0` as
-hand-written process BIFs in `crates/dreamvm-bif-erlang/src/process.rs`.
-These use a separate `ProcessBifTable` with signature
-`fn(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<Term, Exception>`
-because the main `BifFn` type cannot carry `&mut ProcessTable`.
+`erlang:spawn/3`, `erlang:send/2`, and `erlang:self/0` were originally
+hand-written in `src/process.rs` using `ProcessBifTable` with signature
+`fn(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<Term, Exception>`.
+At v0.3 F1 these three BIFs were migrated to `#[bif(wants_process = true)]`
+(ADR 0003). The `ProcessBifTable` is preserved as a thin shim for backward
+compatibility with `dreamvm-interp`'s dispatch loop, which holds a reference
+to it via `ProcessBifCtx`. The v0.2 partial-ADR-0003 exception is now closed.
 
-The `dispatch_loop` in `dreamvm-interp` checks the `ProcessBifTable` as a
-fallback when the main `BifTable` has no MFA match. The `Scheduler` in
-`dreamvm-sched` wires the `ProcessBifCtx` on each execution slot.
+### v0.3 F1: process BIF expansion
 
-### v0.2 spawn/3 status (post-C1)
+F1 migrates the 3 v0.2 hand-rolls and adds the full v0.3 process BIF surface.
+All BIFs are implemented via `#[bif(wants_process = true)]`; shim functions
+in `ProcessBifTable` bridge the interp dispatch path.
 
-`erlang:spawn/3` is wired end-to-end at v0.2. The BIF validates M/F/A,
-allocates a fresh PID in the `ProcessTable` (Runnable), and records a
-`SpawnIntent { module, function, args }` on the spawned `Process`.
-`Scheduler::drain_spawn_intents` (in `dreamvm-sched`) walks the table
-after each slot, resolves the entry IP in the currently-loaded module,
-and creates a `Task<P>` on the pool. The spawned process executes when
-the scheduler dequeues it next.
+**Migrated (3):** `erlang:spawn/3`, `erlang:send/2`, `erlang:self/0`.
 
-**v0.2 limitation**: single-module. `M` must equal the currently-loaded
-module's name (cross-module spawn is v0.3 with `dreamvm-code-server`).
-The `drain_spawn_intents` path uses `Pool::any_module()` to resolve the
-entry, which only works while exactly one module is loaded.
+**Added (13):**
+- `erlang:spawn_link/3` -- atomic spawn + bidirectional link via
+  `ProcessTable::spawn_link`. OTP `bif.c` `spawn_link_3`.
+- `erlang:link/1` -- establishes bidirectional link; pushes `Signal::Link`
+  into target's signal queue. OTP `bif.c` `link_1` (~line 3165).
+  `erl_proc_sig_queue.h:181` -- `ERTS_SIG_Q_OP_LINK`.
+- `erlang:unlink/1` -- removes link; pushes `Signal::Unlink`.
+  OTP `bif.c` `unlink_1`. `erl_proc_sig_queue.h:182`.
+- `erlang:exit/2` -- pushes `Signal::Exit` into target's signal queue;
+  adds target to `signal_wakeups`. `kill` atom -> `ExitReason::Kill`.
+  OTP `bif.c` `exit_2`. `erl_proc_sig_queue.h:176` -- `ERTS_SIG_Q_OP_EXIT`.
+  `erl_proc_sig_queue.c:1762` -- EXIT message shape.
+- `erlang:monitor/2` -- generates fresh `Ref`; records monitor;
+  pushes `Signal::Monitor`. Dead target delivers immediate DOWN (`noproc`).
+  OTP `bif.c` `monitor_2`. `erl_proc_sig_queue.h:179`.
+- `erlang:monitor/3` -- 3-arg form per OTP 25+. Alias options raise
+  `badarg` (deferred); tag option silently accepted.
+- `erlang:demonitor/1` -- cancels monitor. OTP `bif.c` `demonitor_1`.
+  `erl_proc_sig_queue.h:180`.
+- `erlang:demonitor/2` -- with `[flush]` and/or `[info]` options.
+  OTP `bif.c` `demonitor_2`.
+- `erlang:process_flag/2` -- `trap_exit`, `priority`, `min_heap_size`
+  supported. Others raise `badarg`. OTP `bif.c` `process_flag_2`.
+  `erl_process.h:1643` -- `F_TRAP_EXIT`.
+- `erlang:send/3` -- with `[noconnect]`/`[nosuspend]` options (parsed,
+  no-op at v0.3 single-node). Returns `ok`. OTP `erl_message.c` `send_3`.
+- `erlang:process_info/2` -- keys `messages`, `links`, `monitors`,
+  `priority`, `trap_exit`. Returns `undefined` for dead PIDs.
+  OTP `erl_bif_info.c` `process_info_2`.
+- `erlang:function_exported/3` -- always returns `false` at v0.3 (no code
+  server). OTP `bif.c` `function_exported_3`.
+- `erlang:cancel_timer/2` -- returns `false` (no timer wheel at v0.3).
+  Options `{async, Bool}`, `{info, Bool}` parsed. OTP `bif.c` `cancel_timer_2`.
 
-### Deferred from B3c
+### Signal-queue integration points (F1)
 
-The following BIFs were assessed and deferred with engineering reasons:
+`exit/2`, `link/1`, `unlink/1` push typed `Signal` variants into the
+target's `signal_queue` via `Process::push_signal` (E2 API). The target
+PID is added to `signal_wakeups` in `ProcessBifCtx` where available so
+the scheduler wakes a `Waiting` process. `monitor/2` pushes `Signal::Monitor`
+into the target's queue.
 
-- **erlang:spawn_link/3** -- bidirectional link table mutation from BIF context
-  requires the same `ProcessTable`-access shape as `spawn/3`, plus signal routing
-  on exit. Bundled with the v0.3 macro extension (`#[bif(wants_process = true)]`)
-  that lifts the hand-written signature restriction; landing earlier forces a
-  second rewrite at v0.3.
-- **erlang:link/1, unlink/1** -- bidirectional link table mutation from BIF
-  context requires the same `ProcessTable`-access shape change as `spawn/3`.
-  Bundled with the v0.3 macro extension for the same reason as `spawn_link/3`.
-- **erlang:exit/2** -- the 1-arg form is in the main BIF table as an in-process
-  exit; the 2-arg form delivers an exit signal to another process. Signal-based
-  exit requires a signal queue (v0.3+); landing it at v0.2 would require an
-  incomplete signal-queue stub that is immediately replaced at v0.3.
-- **erlang:monitor/2, demonitor/1** -- monitor/demonitor require the same
-  `ProcessTable`-access shape change as `spawn_link/3`. Bundled with the v0.3
-  macro extension.
-- **erlang:process_flag/2** -- `trap_exit` mode requires signal queue routing
-  so that exit signals become `{'EXIT', Pid, Reason}` messages instead of
-  killing the process. Without the signal queue (v0.3+), `trap_exit` would be
-  silently inoperative, which is worse than absent.
-- **erlang:send/3** -- send with options (e.g., `[noconnect]`, `[nosuspend]`)
-  requires distribution-awareness; the `[noconnect]` option only makes sense
-  once `dreamvm-distribution` exists (v0.3+). Landing the 3-arg form without
-  distribution support would require fabricating semantics for options whose
-  meaning is undefined in a single-node context.
+### Deferrals (with engineering reasons, v0.3 F1)
+
+- **`monitor/3` alias option** -- alias table (`Process::alias_table`) does
+  not exist at v0.3. Landing it requires new BIFs `alias/1`, `unalias/1`
+  and a distribution-aware alias-to-Pid lookup. Phoenix-readiness concern;
+  deferred to v0.5+ (C2 distribution chunk).
+- **`function_exported/3` real lookup** -- depends on `dreamvm-code-server`
+  (B2), which is a separate v0.3 chunk. Returning `false` is BEAM-faithful.
+- **`cancel_timer/2` real cancellation** -- timer wheel is v0.4+.
+  Returning `false` is BEAM-faithful when no timers have been set.
+- **`process_info/2` `memory`/`heap_size`/`stack_size` keys** -- require
+  GC heap accounting API not exposed by `dreamvm-gc` at v0.3.
+- **`process_info/2` `current_function`/`current_stacktrace`** -- require
+  interpreter execution state (layer 7), not accessible from layer 6.
+- **`process_flag/2` flags beyond `trap_exit`/`priority`/`min_heap_size`**
+  -- require GC heap policy or distribution; deferred to v0.4+.
+
+### v0.2 spawn/3 single-module limitation (unchanged at F1)
+
+`erlang:spawn/3` records a `SpawnIntent` on the spawned `Process`.
+`Scheduler::drain_spawn_intents` resolves the entry IP in the single
+loaded module. Cross-module spawn is a v0.3 code-server concern (B2).
 
 ## Dependencies
 
+- `dreamvm-atom-table` (workspace dep, added F1). `AtomTable` used in
+  `OnceLock`-based atom index caches for flag/option name comparison.
 - `dreamvm-term` (workspace dep). `Term`, `Repr`, `BifRef`.
 - `dreamvm-error` (workspace dep). `Exception`, error class taxonomy.
-- `dreamvm-process` (workspace dep, added B3c). `ProcessTable`, `SpawnOpts`.
+- `dreamvm-process` (workspace dep, added B3c). `ProcessTable`, `SpawnOpts`,
+  `Signal`, `SignalDispatch`, `ExitReason`, `MonitorRef`.
 
 Does not depend on `dreamvm-interp`; the dependency flows the other
 way. Both `dreamvm-bif-erlang` and `dreamvm-process` are layer 6;

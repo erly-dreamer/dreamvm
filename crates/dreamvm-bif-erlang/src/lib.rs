@@ -48,6 +48,28 @@ mod type_tests;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 pub use process::{
-    PROCESS_BIF_REGISTRY, ProcessBifEntry, ProcessBifFn, ProcessBifTable, SELF_COST, SEND_COST,
+    CANCEL_TIMER_COST,
+    DEMONITOR1_COST,
+    DEMONITOR2_COST,
+    EXIT2_COST,
+    FUNCTION_EXPORTED_COST,
+    LINK_COST,
+    MONITOR2_COST,
+    MONITOR3_COST,
+    PROCESS_BIF_REGISTRY,
+    PROCESS_FLAG_COST,
+    PROCESS_INFO_COST,
+    ProcessBifEntry,
+    ProcessBifFn,
+    ProcessBifTable,
+    // Reduction costs for the migrated v0.2 BIFs (preserved for backward compat).
+    SELF_COST,
+    SEND_COST,
+    // v0.3 BIF costs.
+    SEND3_COST,
     SPAWN_COST,
+    SPAWN_LINK_COST,
+    UNLINK_COST,
+    // Public helper for exit/2 signal dispatch (used by the signal-queue integration).
+    do_exit_2,
 };

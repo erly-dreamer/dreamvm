@@ -284,6 +284,19 @@ impl Mailbox {
         }
     }
 
+    /// Return a snapshot of all messages in the mailbox (arrival order).
+    ///
+    /// Does NOT consume the messages or advance the save pointer. Intended
+    /// for `process_info(Pid, messages)` which must report the current queue
+    /// contents without disturbing the receive state.
+    ///
+    /// OTP citation: `erl_bif_info.c` `process_info_2` key `messages` --
+    /// returns the mailbox contents without affecting the process's receive
+    /// state.
+    pub fn peek_all(&self) -> Vec<Term> {
+        self.queue.iter().cloned().collect()
+    }
+
     /// Drain all messages from the mailbox, consuming it.
     ///
     /// Returns the messages in arrival order. The save pointer is discarded.

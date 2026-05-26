@@ -382,3 +382,135 @@ function = "spawn"
 args = ["erlang", "self", "[]"]
 expected_value = "Pid(0)"
 oracle_tag = "pid_result"
+
+# ---------------------------------------------------------------------------
+# v0.3 process BIF oracle entries
+#
+# All v0.3 process BIFs live in ProcessBifTable (not BifTable) and carry
+# oracle_tag = "process_bif" so the BifTable oracle test skips them.
+# They are documented here for coverage and will be exercised in the
+# full differential oracle pass (Z1 chunk).
+#
+# Verified against OTP 28.3 where noted.
+# ---------------------------------------------------------------------------
+
+# erlang:spawn_link/3 -- spawn + bidirectional link; returns fresh Pid
+#   1> spawn_link(erlang, self, []).
+#   <0.N.0>   (a Pid distinct from the caller; link established atomically)
+#
+# OTP source: bif.c `spawn_link_3`. Returns a Pid.
+
+[[entries]]
+name = "spawn_link_3_returns_pid"
+function = "spawn_link"
+args = ["erlang", "self", "[]"]
+expected_value = "Pid(0)"
+oracle_tag = "process_bif"
+
+# erlang:link/1 -- establish bidirectional link; returns true
+#   1> link(Pid). -> true
+#
+# OTP source: bif.c `link_1`. Always returns true.
+
+[[entries]]
+name = "link_1_returns_true"
+function = "link"
+args = ["Pid(0)"]
+expected_value = "true"
+oracle_tag = "process_bif"
+
+# erlang:unlink/1 -- remove bidirectional link; returns true
+#   1> unlink(Pid). -> true
+#
+# OTP source: bif.c `unlink_1`. Always returns true.
+
+[[entries]]
+name = "unlink_1_returns_true"
+function = "unlink"
+args = ["Pid(0)"]
+expected_value = "true"
+oracle_tag = "process_bif"
+
+# erlang:exit/2 -- send exit signal to another process; returns true
+#   1> exit(Pid, reason). -> true
+#
+# OTP source: bif.c `exit_2`. Always returns true (signal delivery is async).
+
+[[entries]]
+name = "exit_2_returns_true"
+function = "exit"
+args = ["Pid(0)", "normal"]
+expected_value = "true"
+oracle_tag = "process_bif"
+
+# erlang:monitor/2 -- place monitor; returns a Ref
+#   1> monitor(process, Pid). -> #Ref<...>
+#
+# OTP source: bif.c `monitor_2`. Returns a monitor ref.
+
+[[entries]]
+name = "monitor_2_returns_ref"
+function = "monitor"
+args = ["process", "Pid(0)"]
+expected_value = "Ref(0)"
+oracle_tag = "process_bif"
+
+# erlang:demonitor/1 -- cancel monitor; returns true
+#   1> demonitor(Ref). -> true
+#
+# OTP source: bif.c `demonitor_1`. Returns true.
+
+[[entries]]
+name = "demonitor_1_returns_true"
+function = "demonitor"
+args = ["Ref(0)"]
+expected_value = "true"
+oracle_tag = "process_bif"
+
+# erlang:process_flag/2 -- set trap_exit; returns previous value
+#   1> process_flag(trap_exit, true). -> false
+#
+# OTP: erl_process.h F_TRAP_EXIT. Returns previous flag value.
+
+[[entries]]
+name = "process_flag_trap_exit_returns_prev"
+function = "process_flag"
+args = ["trap_exit", "true"]
+expected_value = "false"
+oracle_tag = "process_bif"
+
+# erlang:function_exported/3 -- check if MFA is exported; at v0.3 always false
+#   1> function_exported(erlang, self, 0). -> false (no code server at v0.3)
+#
+# OTP source: bif.c `function_exported_3`. v0.3 deferral: no code server.
+
+[[entries]]
+name = "function_exported_3_returns_false_v3"
+function = "function_exported"
+args = ["erlang", "self", "0"]
+expected_value = "false"
+oracle_tag = "process_bif"
+
+# erlang:cancel_timer/2 -- cancel a timer; at v0.3 returns false (no timer wheel)
+#   1> cancel_timer(Ref, []). -> false (no timers set)
+#
+# OTP source: bif.c `cancel_timer_2`. v0.3 deferral: no timer wheel.
+
+[[entries]]
+name = "cancel_timer_2_returns_false_v3"
+function = "cancel_timer"
+args = ["Ref(0)", "[]"]
+expected_value = "false"
+oracle_tag = "process_bif"
+
+# erlang:send/3 -- send with options; returns ok
+#   1> erlang:send(Pid, hello, [noconnect]). -> ok
+#
+# OTP source: erl_message.c `send_3`. Returns ok at v0.3 (single node).
+
+[[entries]]
+name = "send_3_with_noconnect_returns_ok"
+function = "send"
+args = ["Pid(0)", "42", "[noconnect]"]
+expected_value = "ok"
+oracle_tag = "process_bif"
