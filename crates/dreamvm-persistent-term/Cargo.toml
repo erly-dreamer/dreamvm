@@ -5,3 +5,16 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 description = "Global persistent-term K-V store with heap-scan-on-write coordination"
+
+[dependencies]
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-term = { path = "../dreamvm-term" }
+erly-symbols = { workspace = true }
+
+[dev-dependencies]
+dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+erly-symbols = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
