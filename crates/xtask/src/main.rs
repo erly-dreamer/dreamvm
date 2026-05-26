@@ -123,9 +123,9 @@ fn cmd_preflight() -> Result<(), String> {
 ///
 /// Layer 4: foundation -- term layout and loader (consume only erly).
 /// Layer 5: subsystems that build on `dreamvm-term` (atom GC, exceptions).
-/// Layer 6: IR + BIF surface that consume layer-5 subsystems.
-/// Layer 7: interpreter + top-level VM facade.
-/// Layer 8: CLI binary.
+/// Layer 6: IR + BIF surface that consume layer-5 subsystems; v0.3 BIF crates.
+/// Layer 7: interpreter + top-level VM facade; v0.3 ETS, code-server, port.
+/// Layer 8: CLI binary; v0.3 distribution layer (dreamvm-distribution, dreamvm-node).
 fn layer_map() -> HashMap<&'static str, u32> {
     let entries: &[(&str, u32)] = &[
         // Layer 4: foundation crates above erly.
@@ -137,17 +137,27 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-error", 5),
         ("dreamvm-mailbox", 5),
         ("dreamvm-resources", 5),
-        // Layer 6: IR + BIF surface; v0.2 process model + GC.
+        // Layer 6: IR + BIF surface; v0.2 process model + GC; v0.3 BIF crates.
         ("dreamvm-ir", 6),
         ("dreamvm-bif-erlang", 6),
         ("dreamvm-gc", 6),
         ("dreamvm-process", 6),
-        // Layer 7: interpreter + top-level library facade; v0.2 scheduler.
+        ("dreamvm-bif-lists", 6),
+        ("dreamvm-bif-maps", 6),
+        ("dreamvm-persistent-term", 6),
+        ("dreamvm-bif-crypto", 6),
+        ("dreamvm-bif-jiffy", 6),
+        // Layer 7: interpreter + top-level library facade; v0.2 scheduler; v0.3 ETS + code-server + port.
         ("dreamvm-interp", 7),
         ("dreamvm", 7),
         ("dreamvm-sched", 7),
-        // Layer 8: CLI binary.
+        ("dreamvm-ets", 7),
+        ("dreamvm-code-server", 7),
+        ("dreamvm-port", 7),
+        // Layer 8: CLI binary; v0.3 distribution layer.
         ("dreamvm-cli", 8),
+        ("dreamvm-distribution", 8),
+        ("dreamvm-node", 8),
     ];
     entries.iter().copied().collect()
 }

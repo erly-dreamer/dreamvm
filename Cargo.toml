@@ -23,6 +23,16 @@ members = [
     "crates/dreamvm-gc",
     "crates/dreamvm-process",
     "crates/dreamvm-sched",
+    "crates/dreamvm-bif-lists",
+    "crates/dreamvm-bif-maps",
+    "crates/dreamvm-persistent-term",
+    "crates/dreamvm-ets",
+    "crates/dreamvm-code-server",
+    "crates/dreamvm-port",
+    "crates/dreamvm-bif-crypto",
+    "crates/dreamvm-bif-jiffy",
+    "crates/dreamvm-distribution",
+    "crates/dreamvm-node",
     # All crates -- runtime, binary, test infra, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time
@@ -63,3 +73,11 @@ proc-macro2 = "1"
 inventory = "0.3"
 trybuild = "1"
 criterion = { version = "0.8", features = ["html_reports"] }
+# v0.3 new crate dependencies.
+ring = "0.17"
+num-bigint = "0.4"
+serde_json = "1"
+erly-erldist-tokio = { path = "../erly/crates/erly-erldist-tokio" }
+erly-epmd-tokio = { path = "../erly/crates/erly-epmd-tokio" }
+erly-rpc-tokio = { path = "../erly/crates/erly-rpc-tokio" }
+erly-node-tokio = { path = "../erly/crates/erly-node-tokio" }

@@ -442,6 +442,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-bif-crypto"
+version = "0.2.0"
+
+[[package]]
 name = "dreamvm-bif-erlang"
 version = "0.2.0"
 dependencies = [
@@ -459,6 +463,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-bif-jiffy"
+version = "0.2.0"
+
+[[package]]
+name = "dreamvm-bif-lists"
+version = "0.2.0"
+
+[[package]]
 name = "dreamvm-bif-macro"
 version = "0.2.0"
 dependencies = [
@@ -467,6 +479,10 @@ dependencies = [
  "syn",
  "trybuild",
 ]
+
+[[package]]
+name = "dreamvm-bif-maps"
+version = "0.2.0"
 
 [[package]]
 name = "dreamvm-bif-traits"
@@ -495,12 +511,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-code-server"
+version = "0.2.0"
+
+[[package]]
+name = "dreamvm-distribution"
+version = "0.2.0"
+
+[[package]]
 name = "dreamvm-error"
 version = "0.2.0"
 dependencies = [
  "dreamvm-term",
  "erly-symbols",
 ]
+
+[[package]]
+name = "dreamvm-ets"
+version = "0.2.0"
 
 [[package]]
 name = "dreamvm-gc"
@@ -567,6 +595,18 @@ dependencies = [
  "serde",
  "toml 0.8.23",
 ]
+
+[[package]]
+name = "dreamvm-node"
+version = "0.2.0"
+
+[[package]]
+name = "dreamvm-persistent-term"
+version = "0.2.0"
+
+[[package]]
+name = "dreamvm-port"
+version = "0.2.0"
 
 [[package]]
 name = "dreamvm-process"

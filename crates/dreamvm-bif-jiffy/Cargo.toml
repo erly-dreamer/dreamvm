@@ -1,0 +1,7 @@
+[package]
+name = "dreamvm-bif-jiffy"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "jiffy NIF shim: nested term <-> JSON via serde_json"

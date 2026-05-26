@@ -1,0 +1,7 @@
+[package]
+name = "dreamvm-ets"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "ETS: four table types over Hash + AVL backends with table-level rwlock"
