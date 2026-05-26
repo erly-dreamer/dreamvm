@@ -44,6 +44,7 @@ erly-beam-disasm = { path = "../erly/crates/erly-beam-disasm" }
 cargo_metadata = "0.22"
 thiserror = "2.0"
 proptest = "1"
+serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 clap = { version = "4", features = ["derive"] }
 assert_cmd = "2"

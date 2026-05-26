@@ -404,6 +404,13 @@ name = "dreamvm-test-harness"
 version = "0.0.0"
 dependencies = [
  "dreamvm",
+ "dreamvm-error",
+ "dreamvm-interp",
+ "dreamvm-term",
+ "dreamvm-test-fixtures",
+ "serde",
+ "thiserror",
+ "toml",
 ]
 
 [[package]]
