@@ -40,18 +40,17 @@ pub fn make_map_sorted(pairs: Vec<(Term, Term)>) -> Term {
 /// the last (rightmost) value wins (matching OTP's `maps:from_list/1`
 /// semantics: `lib/stdlib/src/maps.erl:from_list/1` last-write-wins).
 pub fn make_map_from_unsorted(mut pairs: Vec<(Term, Term)>) -> Term {
-    // Sort stably by key; last-write-wins is achieved by stable sort + dedup
-    // keeping the last occurrence. We reverse, sort, dedup-keeping-first, then
-    // reverse back -- equivalent to last-write-wins on the original order.
-    // OTP source: erl_map.c `flatmap_from_validated_list` (line ~350):
+    // Last-write-wins for duplicate keys. Reverse the input so the
+    // rightmost (= "last") occurrence of each key becomes the leftmost.
+    // Stable sort by key preserves that relative ordering, so the first
+    // element of each consecutive same-key group is the last-in-original.
+    // `Vec::dedup_by` keeps the first element of each consecutive group,
+    // leaving the result sorted ascending by key with the correct value.
+    // OTP source: erl_map.c `flatmap_from_validated_list` (line ~350) --
     // duplicate keys: last value in list wins.
     pairs.reverse();
     pairs.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
     pairs.dedup_by(|(ka, _), (kb, _)| ka == kb);
-    pairs.reverse();
-    // After stable-sort + dedup the result is sorted ascending by key.
-    // Reverse back to get ascending order.
-    pairs.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
     Term(Repr::Map(pairs))
 }
 

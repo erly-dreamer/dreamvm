@@ -339,6 +339,17 @@ args = []
 expected_value = "1"
 oracle_tag = "map_from_list_dedup_size"
 
+# Verifies last-write-wins by VALUE, not just by size collapse: input
+# [{1,10},{1,99}] -> #{1 => 99}, get(1, _) -> 99.
+
+[[entries]]
+name = "from_list_duplicate_key_last_wins_value"
+function = "from_list"
+arity = 1
+args = []
+expected_value = "99"
+oracle_tag = "map_from_list_dedup_value"
+
 # ---------------------------------------------------------------------------
 # maps:from_keys/2 -- build from key list, uniform value
 #

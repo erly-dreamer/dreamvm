@@ -261,6 +261,11 @@ fn dispatch_by_tag(
             let result = bif_table.dispatch(bif_ref, &[list_dedup_pairs()]);
             return Some(result.map(|m| map_size(&m)));
         }
+        "map_from_list_dedup_value" => {
+            // from_list([{1,10}, {1,99}]) -> #{1 => 99}; get(1, _) -> 99
+            let result = bif_table.dispatch(bif_ref, &[list_dedup_pairs()]);
+            return Some(result.map(|m| map_get_key(&m, 1)));
+        }
 
         // --- from_keys/2 ---
         "map_from_keys_size" => {
