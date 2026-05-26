@@ -1,0 +1,11 @@
+[package]
+name = "dreamvm-bif-erlang"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "BIFs from the erlang: module -- v0.1 covers the subset needed for factorial; rewritten with the #[bif] macro at v0.2"
+
+[dependencies]
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-term = { path = "../dreamvm-term" }

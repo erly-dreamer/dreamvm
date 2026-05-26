@@ -1,0 +1,10 @@
+[package]
+name = "dreamvm-test-harness"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Test infrastructure: differential-test harness against C BEAM, fixture loaders, assertion helpers"
+
+[dependencies]
+dreamvm = { path = "../dreamvm" }

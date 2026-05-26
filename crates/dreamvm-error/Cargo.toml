@@ -1,0 +1,11 @@
+[package]
+name = "dreamvm-error"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Exception machinery -- three-class taxonomy (error / exit / throw), try/catch unwinding, stack-trace generation"
+
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
+erly-symbols = { workspace = true }

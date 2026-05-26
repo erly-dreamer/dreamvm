@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+Cargo.lock.bak
+.DS_Store
+erl_crash.dump
+
+# Override global gitignore: this project intentionally tracks CLAUDE.md
+# as project documentation for agents working in the repo.
+!CLAUDE.md

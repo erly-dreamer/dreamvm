@@ -1,0 +1,12 @@
+[package]
+name = "dreamvm-loader"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = ".beam file loader and in-memory module registry"
+
+[dependencies]
+erly-beam-format = { workspace = true }
+erly-beam-disasm = { workspace = true }
+erly-symbols = { workspace = true }

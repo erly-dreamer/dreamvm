@@ -1,0 +1,10 @@
+[package]
+name = "dreamvm-term"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The Term(Repr) newtype and in-VM identity wrappers (AtomIndex, Pid, Ref, Port, BifRef) -- DREAM's foundational data model"
+
+[dependencies]
+erly-symbols = { workspace = true }

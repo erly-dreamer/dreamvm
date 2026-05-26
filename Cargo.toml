@@ -1,0 +1,45 @@
+[workspace]
+# Layering authority lives in `crates/xtask/src/main.rs` (`layer_map`).
+# Run `cargo xtask check-layers` to enforce. New crates must declare
+# their layer there before any other crate can depend on them.
+resolver = "3"
+members = [
+    "crates/xtask",
+    "crates/dreamvm-term",
+    "crates/dreamvm-atom-table",
+    "crates/dreamvm-error",
+    "crates/dreamvm-loader",
+    "crates/dreamvm-ir",
+    "crates/dreamvm-interp",
+    "crates/dreamvm-bif-erlang",
+    "crates/dreamvm",
+    "crates/dreamvm-cli",
+    "crates/dreamvm-test-harness",
+    "crates/dreamvm-test-fixtures",
+    # All crates -- runtime, binary, test infra, and build-time tooling --
+    # live in `crates/` and are added here as they come online. Each
+    # runtime crate must also appear in the xtask layer map; build-time
+    # and test-only crates are exempt via the `excluded` set in xtask.
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+rust-version = "1.75"
+
+[workspace.dependencies]
+# erly foundation crates consumed via path dependency. DREAM v0.1
+# consumes the pre-concurrency foundation tier only; later milestones
+# add the runtime-tier crates per `~/projects/dreamvm-docs/erly-consumption-map/`.
+erly-symbols = { path = "../erly/crates/erly-symbols" }
+erly-etf = { path = "../erly/crates/erly-etf" }
+erly-beam-format = { path = "../erly/crates/erly-beam-format" }
+erly-beam-disasm = { path = "../erly/crates/erly-beam-disasm" }
+
+# Build-time and runtime workspace deps. New entries land here as
+# crates require them; pinning is policy and the rationale belongs in
+# an ADR or the consuming crate's scope doc.
+cargo_metadata = "0.22"
+thiserror = "2.0"

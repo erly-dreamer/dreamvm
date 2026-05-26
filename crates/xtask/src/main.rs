@@ -1,0 +1,195 @@
+//! DREAM workspace maintenance commands.
+//!
+//! Subcommands:
+//! - `preflight`     -- run the full local CI sweep.
+//! - `check-layers`  -- enforce the layered-architecture rule (ADR 0001).
+
+use std::collections::{HashMap, HashSet};
+use std::process::{self, Command};
+use std::time::Instant;
+
+use cargo_metadata::MetadataCommand;
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("preflight") => exit_on_err(cmd_preflight()),
+        Some("check-layers") => exit_on_err(cmd_check_layers()),
+        Some(unknown) => {
+            eprintln!("unknown subcommand: {unknown}");
+            usage();
+            process::exit(1);
+        }
+        None => {
+            usage();
+            process::exit(1);
+        }
+    }
+}
+
+fn exit_on_err(result: Result<(), String>) {
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        process::exit(1);
+    }
+}
+
+fn usage() {
+    eprintln!("usage: cargo xtask <subcommand>");
+    eprintln!();
+    eprintln!("subcommands:");
+    eprintln!("  preflight     run the full local CI sweep");
+    eprintln!("  check-layers  enforce the layered-architecture rule");
+}
+
+fn cmd_preflight() -> Result<(), String> {
+    let stages: &[(&str, &[&str])] = &[
+        ("fmt", &["fmt", "--check", "--all"]),
+        ("build", &["build", "--workspace"]),
+        (
+            "clippy",
+            &[
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        ),
+        ("test", &["test", "--workspace"]),
+        ("xtask check-layers", &["xtask", "check-layers"]),
+    ];
+
+    let total_start = Instant::now();
+    for (label, args) in stages {
+        let stage_start = Instant::now();
+        eprintln!("preflight: {label} ...");
+        let status = Command::new("cargo")
+            .args(*args)
+            .status()
+            .map_err(|e| format!("failed to spawn cargo for stage `{label}`: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "stage `{label}` failed (exit {})",
+                status.code().unwrap_or(-1)
+            ));
+        }
+        eprintln!(
+            "preflight: {label} ok ({:.1}s)",
+            stage_start.elapsed().as_secs_f32()
+        );
+    }
+    eprintln!(
+        "preflight: all required gates green ({:.1}s total)",
+        total_start.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+/// The DREAM layer map.
+///
+/// Layer numbers follow the v0.1 crate-map from
+/// `~/projects/dreamvm-docs/crate-map/discussion.md` and the dependency
+/// graph in `docs/design/01-architecture.md`. A crate at layer N may
+/// depend on workspace crates at layer <= N (same-layer DAGs allowed,
+/// no upward dependencies). See ADR 0001.
+///
+/// Layer 4: foundation -- term layout and loader (consume only erly).
+/// Layer 5: subsystems that build on `dreamvm-term` (atom GC, exceptions).
+/// Layer 6: IR + BIF surface that consume layer-5 subsystems.
+/// Layer 7: interpreter + top-level VM facade.
+/// Layer 8: CLI binary.
+fn layer_map() -> HashMap<&'static str, u32> {
+    let entries: &[(&str, u32)] = &[
+        // Layer 4: foundation crates above erly.
+        ("dreamvm-term", 4),
+        ("dreamvm-loader", 4),
+        // Layer 5: subsystems built on dreamvm-term.
+        ("dreamvm-atom-table", 5),
+        ("dreamvm-error", 5),
+        // Layer 6: IR + BIF surface.
+        ("dreamvm-ir", 6),
+        ("dreamvm-bif-erlang", 6),
+        // Layer 7: interpreter + top-level library facade.
+        ("dreamvm-interp", 7),
+        ("dreamvm", 7),
+        // Layer 8: CLI binary.
+        ("dreamvm-cli", 8),
+    ];
+    entries.iter().copied().collect()
+}
+
+fn cmd_check_layers() -> Result<(), String> {
+    let metadata = MetadataCommand::new()
+        .exec()
+        .map_err(|e| format!("cargo metadata failed: {e}"))?;
+
+    let layers = layer_map();
+
+    // Build-time and test-only crates are exempt from layer enforcement.
+    // `xtask` is the build-time runner; `dreamvm-test-harness` and
+    // `dreamvm-test-fixtures` are test infrastructure consumed only as
+    // [dev-dependencies] of the runtime crates.
+    let excluded: HashSet<&str> = ["xtask", "dreamvm-test-harness", "dreamvm-test-fixtures"]
+        .iter()
+        .copied()
+        .collect();
+
+    let workspace_names: HashSet<String> = metadata
+        .workspace_packages()
+        .iter()
+        .map(|p| p.name.to_string())
+        .collect();
+
+    let mut errors: Vec<String> = Vec::new();
+
+    for package in metadata.workspace_packages() {
+        let name = package.name.as_str();
+        if excluded.contains(name) {
+            continue;
+        }
+        let Some(&pkg_layer) = layers.get(name) else {
+            errors.push(format!(
+                "crate `{name}` is not in the layer map; add it to \
+                 `layer_map` in crates/xtask/src/main.rs",
+            ));
+            continue;
+        };
+
+        for dep in &package.dependencies {
+            let dep_name = dep.name.as_str();
+            // We only enforce against workspace crates. External deps
+            // are always allowed.
+            if !workspace_names.contains(dep_name) {
+                continue;
+            }
+            if excluded.contains(dep_name) {
+                continue;
+            }
+            let Some(&dep_layer) = layers.get(dep_name) else {
+                errors.push(format!(
+                    "crate `{name}` depends on `{dep_name}`, \
+                     which is not in the layer map"
+                ));
+                continue;
+            };
+            if dep_layer > pkg_layer {
+                errors.push(format!(
+                    "upward layer violation: `{name}` (layer {pkg_layer}) \
+                     depends on `{dep_name}` (layer {dep_layer})"
+                ));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        eprintln!("check-layers: ok");
+        Ok(())
+    } else {
+        for err in &errors {
+            eprintln!("{err}");
+        }
+        Err(format!("{} layer violation(s)", errors.len()))
+    }
+}
