@@ -6,13 +6,17 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
 
-The complete `lists:*` BIF set for DREAM, implemented on the `#[bif]` macro from
-`dreamvm-bif-macro`. Covers approximately 80 BIFs including `lists:map/2`,
-`lists:foldl/3`, `lists:foldr/3`, `lists:filter/2`, `lists:sort/1-2`,
-`lists:keysort/2`, `lists:member/2`, `lists:reverse/1-2`, `lists:flatten/1-2`,
-`lists:append/1-2`, `lists:nth/2`, `lists:last/1`, and the full OTP `lists` module
-surface required for the v0.3 OTP-behaviours target. Each BIF is implemented as a
-`#[bif]`-annotated function; the macro generates the dispatch table entries.
+The load-bearing subset of OTP's `lists:*` module for DREAM, implemented on
+the `#[bif]` macro from `dreamvm-bif-macro`. v0.3 ships 38 BIFs covering
+construction (`reverse`, `append`, `concat`, `flatten`, `last`, `nth`,
+`nthtail`, `prefix`, `suffix`, `subtract`, `delete`, `droplast`, `duplicate`),
+search / lookup (`member`, `keyfind`, `keysearch`, `keymember`, `keystore`,
+`keydelete`, `keyreplace`, `keytake`), sort / merge (`sort/1`, `sort/2`,
+`keysort`, `usort/1`, `usort/2`, `merge/2`, `umerge/2`), sequence + reductions
+(`seq/2`, `seq/3`, `min`, `max`, `sum`), and zip (`zip`, `unzip`, `zip3`,
+`unzip3`). Higher-order functions (`map`, `foldl`, `foldr`, `filter`, ...) are
+deferred to v0.4 -- see "Out of scope > Deferred". Each BIF is `#[bif]`-
+annotated; the macro generates the dispatch table entries.
 
 ## Scope
 

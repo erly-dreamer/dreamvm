@@ -4,8 +4,8 @@
 //!
 //! Native Rust implementations of the `lists:` module BIFs on the
 //! `#[bif]` macro (ADR 0003). Covers the load-bearing subset for OTP
-//! behaviours + Phoenix-readiness survey: ~50 pure, non-higher-order
-//! functions.
+//! behaviours + Phoenix-readiness survey: 38 pure, non-higher-order
+//! functions (count matches `dispatch::BIF_REGISTRY`).
 //!
 //! ## Higher-order functions (deferred)
 //!
