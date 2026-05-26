@@ -4,4 +4,18 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "jiffy NIF shim: nested term <-> JSON via serde_json"
+description = "jiffy:encode/1 and jiffy:decode/1 NIF reimplementation via serde_json for DREAM (v0.3)"
+
+[dependencies]
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-term = { path = "../dreamvm-term" }
+erly-symbols = { workspace = true }
+serde_json = "1"
+
+[dev-dependencies]
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+serde = { workspace = true }
+toml = { workspace = true }

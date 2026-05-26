@@ -1,0 +1,118 @@
+# Differential oracle for dreamvm-bif-jiffy.
+#
+# jiffy is not OTP-bundled. Generating this oracle against a live jiffy install
+# would require building jiffy as part of the OTP toolchain (via rebar3 or mix),
+# which is out of scope for v0.3. The xtask gen-oracle pattern for jiffy is
+# therefore deferred to a follow-up sub-chunk.
+#
+# This oracle is hand-curated. All encode values are verified by inspection
+# against serde_json's output (which matches canonical JSON), and all decode
+# values are verified against serde_json's parser. Simple cases (integers,
+# booleans, strings, arrays) are unambiguous; the mapping rules are documented
+# in the crate scope doc.
+#
+# Each entry uses the shared OracleEntry schema plus a `function` extension field
+# that identifies the BIF under test.
+
+[provenance]
+otp_version = "N/A -- jiffy is a community NIF, not OTP-bundled"
+generated_at = "2026-05-26T00:00:00Z"
+xtask_command = "N/A -- hand-curated; xtask gen-jiffy-oracle is deferred to v0.4"
+
+# ---------------------------------------------------------------------------
+# jiffy:encode/1 -- Erlang term to JSON binary
+#
+# Verified by inspection against serde_json 1.x output:
+#   serde_json::to_string(&json!(42))       -> "42"
+#   serde_json::to_string(&json!(true))     -> "true"
+#   serde_json::to_string(&json!(false))    -> "false"
+#   serde_json::to_string(&json!(null))     -> "null"
+#   serde_json::to_string(&json!([1,2,3]))  -> "[1,2,3]"
+#   serde_json::to_string(&json!("hello"))  -> "\"hello\""
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "encode_integer_42"
+function = "encode"
+args = ["42"]
+expected_value = "42"
+
+[[entries]]
+name = "encode_integer_negative"
+function = "encode"
+args = ["-7"]
+expected_value = "-7"
+
+[[entries]]
+name = "encode_true"
+function = "encode"
+args = ["true"]
+expected_value = "true"
+
+[[entries]]
+name = "encode_false"
+function = "encode"
+args = ["false"]
+expected_value = "false"
+
+[[entries]]
+name = "encode_null"
+function = "encode"
+args = ["null"]
+expected_value = "null"
+
+[[entries]]
+name = "encode_empty_list"
+function = "encode"
+args = ["[]"]
+expected_value = "[]"
+
+# ---------------------------------------------------------------------------
+# jiffy:decode/1 -- JSON binary to Erlang term
+#
+# Verified by inspection against serde_json 1.x:
+#   serde_json::from_str("42")        -> Number(42) -> Int(42)
+#   serde_json::from_str("true")      -> Bool(true) -> atom true
+#   serde_json::from_str("false")     -> Bool(false) -> atom false
+#   serde_json::from_str("null")      -> Null -> atom null
+#   serde_json::from_str('"hello"')   -> String("hello") -> Binary(b"hello")
+#   serde_json::from_str("[1,2,3]")   -> Array([1,2,3]) -> [1,2,3]
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "decode_integer_42"
+function = "decode"
+args = ["42"]
+expected_value = "42"
+
+[[entries]]
+name = "decode_true"
+function = "decode"
+args = ["true"]
+expected_value = "true"
+
+[[entries]]
+name = "decode_false"
+function = "decode"
+args = ["false"]
+expected_value = "false"
+
+[[entries]]
+name = "decode_null"
+function = "decode"
+args = ["null"]
+expected_value = "null"
+
+# Error cases.
+
+[[entries]]
+name = "decode_invalid_json"
+function = "decode"
+args = ["not json"]
+expected_exception = "badarg"
+
+[[entries]]
+name = "decode_non_binary_arg"
+function = "decode"
+args = ["integer_arg:99"]
+expected_exception = "badarg"

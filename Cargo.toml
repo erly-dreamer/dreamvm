@@ -12,6 +12,7 @@ members = [
     "crates/dreamvm-ir",
     "crates/dreamvm-interp",
     "crates/dreamvm-bif-erlang",
+    "crates/dreamvm-bif-jiffy",
     "crates/dreamvm",
     "crates/dreamvm-cli",
     "crates/dreamvm-test-harness",

@@ -465,6 +465,18 @@ dependencies = [
 [[package]]
 name = "dreamvm-bif-jiffy"
 version = "0.2.0"
+dependencies = [
+ "dreamvm-atom-table",
+ "dreamvm-bif-macro",
+ "dreamvm-bif-traits",
+ "dreamvm-error",
+ "dreamvm-term",
+ "dreamvm-test-harness",
+ "erly-symbols",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
 
 [[package]]
 name = "dreamvm-bif-lists"
