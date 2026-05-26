@@ -20,7 +20,8 @@
 //! };
 //! use rizer_symbols::{Atom, NodeName};
 //!
-//! # tokio_test::block_on(async {
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let local = HandshakeIdentity::new(
 //!     NodeName::parse("rizer@127.0.0.1").unwrap(),
 //!     1,
@@ -30,15 +31,16 @@
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
 //! let client = AppRuntimeClient::connect(
 //!     &local, &peer, "cookie", &ConnectOptions::default()
-//! ).await.unwrap();
+//! ).await?;
 //!
-//! let apps = client.which_applications().await.unwrap();
+//! let apps = client.which_applications().await?;
 //! for app in &apps {
 //!     println!("{}: {}", app.name.as_str(), app.version);
 //! }
 //!
 //! client.close().await;
-//! # });
+//! # Ok(())
+//! # }
 //! ```
 
 #![forbid(unsafe_code)]
