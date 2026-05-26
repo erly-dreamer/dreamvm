@@ -9,13 +9,13 @@
 //!
 //! ## OTP citations (per BIF)
 //!
-//! - `open_port/2`: `erts/preloaded/src/erlang.erl` ~line 2450;
+//! - `open_port/2`: `erts/preloaded/src/erlang.erl` line 7960;
 //!   `erts/emulator/beam/io.c` `open_driver`.
-//! - `port_command/2`: `erts/preloaded/src/erlang.erl` ~line 2534;
+//! - `port_command/2`: `erts/preloaded/src/erlang.erl` line 11944;
 //!   `erts/emulator/beam/erl_port.c` `erts_port_command`.
-//! - `port_close/1`: `erts/preloaded/src/erlang.erl` ~line 2529;
+//! - `port_close/1`: `erts/preloaded/src/erlang.erl` line 12105;
 //!   `erts/emulator/beam/erl_port.c` `close_port`.
-//! - `port_info/1-2`: `erts/preloaded/src/erlang.erl` ~line 2555;
+//! - `port_info/1-2`: `erts/preloaded/src/erlang.erl` line 12248;
 //!   `erts/emulator/beam/erl_bif_port.c` `port_info_1`.
 
 use std::sync::OnceLock;
@@ -97,7 +97,8 @@ pub fn port_exit_status_message(port_id: &ErlPort, status: i32) -> Term {
 /// Parse `open_port` arguments and open a port in the table.
 ///
 /// `port_name` must be `{spawn, Cmd}` or `{spawn_executable, Path}`.
-/// `opts` is a proper Erlang list of `{args, [...]}`, `{cd, Dir}`, `binary`.
+/// `opts` is a proper Erlang list of `{args, [...]}`, `{cd, Dir}`, `binary`,
+/// `eof`, `exit_status`. Unknown options raise `badarg`.
 ///
 /// Returns `Term(Repr::Port(...))` on success.
 ///
@@ -105,7 +106,7 @@ pub fn port_exit_status_message(port_id: &ErlPort, status: i32) -> Term {
 /// spawned.
 ///
 /// OTP: `erlang:open_port(PortName, PortSettings)` --
-/// `erts/preloaded/src/erlang.erl` ~line 2450.
+/// `erts/preloaded/src/erlang.erl` line 7960.
 pub fn open_port(
     port_name: Term,
     opts: Term,
@@ -155,9 +156,9 @@ fn parse_port_name(t: Term) -> Result<(String, Vec<String>), Exception> {
 
 /// Parse the `PortSettings` option list.
 ///
-/// Recognises `{args, [String]}`, `{cd, Dir}`, and `binary`.
-/// Unknown options are silently ignored (OTP ignores unknown options in some
-/// versions; at v0.3 badarg on unknown options would be stricter than OTP).
+/// Recognises `{args, [String]}`, `{cd, Dir}`, `binary`, `eof`, and
+/// `exit_status`.  Raises `badarg` on any unrecognised option, matching OTP
+/// semantics (`erts/preloaded/src/erlang.erl` line 7960).
 fn parse_port_opts(
     program: String,
     mut args: Vec<String>,
@@ -165,6 +166,8 @@ fn parse_port_opts(
 ) -> Result<PortConfig, Exception> {
     let mut cd: Option<String> = None;
     let mut binary_mode = false;
+    let mut eof = false;
+    let mut exit_status = false;
 
     // Walk the proper list.
     let mut cur = opts;
@@ -173,7 +176,14 @@ fn parse_port_opts(
             Repr::Nil => break,
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
-                parse_one_opt(&head, &mut args, &mut cd, &mut binary_mode)?;
+                parse_one_opt(
+                    &head,
+                    &mut args,
+                    &mut cd,
+                    &mut binary_mode,
+                    &mut eof,
+                    &mut exit_status,
+                )?;
                 cur = tail;
             }
             _ => return Err(badarg()), // improper list
@@ -185,6 +195,8 @@ fn parse_port_opts(
         args,
         cd,
         binary_mode,
+        eof,
+        exit_status,
     })
 }
 
@@ -193,17 +205,24 @@ fn parse_one_opt(
     args: &mut Vec<String>,
     cd: &mut Option<String>,
     binary_mode: &mut bool,
+    eof: &mut bool,
+    exit_status: &mut bool,
 ) -> Result<(), Exception> {
     match &opt.0 {
-        // `binary` atom.
-        Repr::Atom(idx) if idx.atom().as_str() == "binary" => {
-            *binary_mode = true;
-        }
-        // `{args, [String]}`.
+        // Recognised atom options.
+        Repr::Atom(idx) => match idx.atom().as_str() {
+            "binary" => *binary_mode = true,
+            "eof" => *eof = true,
+            "exit_status" => *exit_status = true,
+            // OTP raises badarg on unknown options
+            // (`erts/preloaded/src/erlang.erl` line 7960).
+            _ => return Err(badarg()),
+        },
+        // Recognised tuple options.
         Repr::Tuple(elems) if elems.len() == 2 => {
             let key_str = match &elems[0].0 {
                 Repr::Atom(k) => k.atom().as_str().to_string(),
-                _ => return Ok(()), // unknown tuple option; ignore
+                _ => return Err(badarg()),
             };
             match key_str.as_str() {
                 "args" => {
@@ -212,10 +231,12 @@ fn parse_one_opt(
                 "cd" => {
                     *cd = Some(term_to_string(&elems[1])?);
                 }
-                _ => {} // unknown option; ignore
+                // Unknown tuple option -- badarg per OTP.
+                _ => return Err(badarg()),
             }
         }
-        _ => {} // unknown option; ignore
+        // Any other shape is not a valid port option.
+        _ => return Err(badarg()),
     }
     Ok(())
 }
@@ -233,7 +254,7 @@ fn parse_one_opt(
 /// closed, or if the write fails.
 ///
 /// OTP: `erlang:port_command(Port, Data)` --
-/// `erts/preloaded/src/erlang.erl` ~line 2534;
+/// `erts/preloaded/src/erlang.erl` line 11944;
 /// `erts/emulator/beam/erl_port.c` `erts_port_command`.
 pub fn port_command(
     port_term: Term,
@@ -263,7 +284,7 @@ pub fn port_command(
 /// caller after this function returns, using the returned `(ErlPort, u64)`
 /// from `PortTable::close_port`.
 ///
-/// OTP: `erlang:port_close(Port)` -- `erts/preloaded/src/erlang.erl` ~line 2529.
+/// OTP: `erlang:port_close(Port)` -- `erts/preloaded/src/erlang.erl` line 12105.
 pub fn port_close(
     port_term: Term,
     table: &mut PortTable,
@@ -289,13 +310,15 @@ pub fn port_close(
 /// Return a list of `{Item, Value}` pairs for all info items.
 ///
 /// `port_info/1` returns a list of `{id, Id}`, `{name, Name}`,
-/// `{os_pid, OsPid | undefined}`, `{links, []}`, `{connected, Pid}`.
-/// At v0.3 links and connected are empty/undefined (not fully wired).
+/// `{os_pid, OsPid | undefined}`, `{links, []}`.
+/// At v0.3 `connected` is not emitted: the owner is tracked as a raw `u64`
+/// and cannot be reconstructed into a full `Pid` term without the scheduler
+/// context; wiring defers to G1 when the scheduler context is available.
 ///
 /// Returns `undefined` if the port is not found (OTP behaviour: returns
 /// `undefined` for closed ports).
 ///
-/// OTP: `erlang:port_info(Port)` -- `erts/preloaded/src/erlang.erl` ~line 2555.
+/// OTP: `erlang:port_info(Port)` -- `erts/preloaded/src/erlang.erl` line 12248.
 pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception> {
     let port_id = extract_port_id(&port_term)?;
     let Some(port) = table.get(port_id) else {
@@ -329,7 +352,7 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
 ///
 /// Returns `undefined` if the port is not found or if `Item` is unknown.
 ///
-/// OTP: `erlang:port_info(Port, Item)` -- `erts/preloaded/src/erlang.erl` ~line 2555.
+/// OTP: `erlang:port_info(Port, Item)` -- `erts/preloaded/src/erlang.erl` line 12248.
 pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Term, Exception> {
     let port_id = extract_port_id(&port_term)?;
     let item_str = match &item.0 {

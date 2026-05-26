@@ -186,6 +186,8 @@ fn integration_cat_echo() {
         args: vec![],
         cd: None,
         binary_mode: true,
+        eof: false,
+        exit_status: false,
     };
     let erl_port_id = table
         .open_port(&cat_config, 42, &handle)

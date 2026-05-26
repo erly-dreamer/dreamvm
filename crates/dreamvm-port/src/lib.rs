@@ -9,13 +9,13 @@
 //!
 //! ## OTP citations
 //!
-//! - `open_port/2`: `erts/preloaded/src/erlang.erl` ~line 2450.
+//! - `open_port/2`: `erts/preloaded/src/erlang.erl` line 7960.
 //! - Port message shapes `{Port, {data, Data}}`, `{Port, eof}`,
 //!   `{Port, closed}`, `{Port, {exit_status, N}}`:
-//!   `erts/emulator/beam/io.c` `deliver_read_message`.
-//! - `port_command/2`: `erlang:port_command/2`.
-//! - `port_close/1`: `erlang:port_close/1`.
-//! - `port_info/1-2`: `erlang:port_info/1-2`.
+//!   `erts/emulator/beam/io.c` `deliver_read_message` line 3353.
+//! - `port_command/2`: `erts/preloaded/src/erlang.erl` line 11944.
+//! - `port_close/1`: `erts/preloaded/src/erlang.erl` line 12105.
+//! - `port_info/1-2`: `erts/preloaded/src/erlang.erl` line 12248.
 //!
 //! ## Scope doc
 //!

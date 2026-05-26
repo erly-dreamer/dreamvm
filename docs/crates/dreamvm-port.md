@@ -35,9 +35,10 @@ process's mailbox.
 ### Owner-exit handling
 
 `PortTable::close_ports_for_owner(owner_id)` is the owner-EOL integration point.
-The scheduler (or `ProcessTable::exit_process`) calls this when a process exits.
-No modification to `dreamvm-process` is required -- the hook is entirely within
-`dreamvm-port`. Owner ID is a `u64` (the numeric field from `erly_symbols::Pid`).
+The API is present and callable; no production caller exists at v0.3.
+Scheduler wiring lands at G1 (OTP behaviour acceptance) when
+`application:boot/1` surfaces a real lifecycle test. Owner ID is a `u64`
+(the numeric field from `erly_symbols::Pid`).
 
 ### Async integration
 
@@ -51,7 +52,8 @@ scheduler; full async write path defers to v0.4 with multi-pool scheduling).
 ## Scope
 
 - `open_port/2` for `{spawn, Cmd}` and `{spawn_executable, Path}` port types.
-- Port option parsing: `{args, [String]}`, `{cd, Dir}`, `binary`.
+- Port option parsing: `{args, [String]}`, `{cd, Dir}`, `binary`, `eof`,
+  `exit_status`. Unknown options raise `badarg` per OTP.
 - `port_command/2`: write binary/iolist to stdin.
 - `port_close/1`: close the port; delivers `{Port, closed}` to owner.
 - `port_info/1`: returns `[{id,N},{name,Bin},{os_pid,N},{links,[]}]`.
@@ -98,7 +100,8 @@ scheduler; full async write path defers to v0.4 with multi-pool scheduling).
   end-to-end.
 - [x] stdin write (`port_command/2`), stdout read (tokio reader task).
 - [x] `port_command/2`, `port_close/1`, `port_info/1-2` implemented.
-- [x] Owner-exit closes the OS child process cleanly (`close_ports_for_owner`).
+- [x] Owner-exit API present (`close_ports_for_owner`); scheduler wiring
+  defers to G1 (see BEAM-compat deviations).
 - [x] Oracle entries committed (5 entries; message shapes against OTP 28.3).
 - [x] Scope doc at `Status: ready`.
 - [x] All workspace gates green.
@@ -152,6 +155,27 @@ pulled from a global). Per ADR 0002, async I/O lands at this layer and above.
   inherit is correct for debugging; v0.4 can add explicit stderr capture if a
   Phoenix workload requires it.
 
+## BEAM-compat deviations
+
+Known divergences from C BEAM semantics at v0.3. Each entry records the
+deviation, the engineering reason for deferral, and the milestone target.
+
+- **Port owner-exit doesn't auto-close ports.** OTP closes all ports owned by
+  an exiting process as part of `erts_exit_process`. `close_ports_for_owner`
+  implements the API but no scheduler calls it at v0.3 (no production lifecycle
+  consumer yet). Scheduler wiring lands at G1 when `application:boot/1` surfaces
+  a real process-exit + port-cleanup integration test.
+
+- **`{Port, eof}` only delivered when `eof` option is set.** Correct per OTP:
+  without the `eof` option, EOF sends a port-exit signal to the owner instead.
+  The exit-signal delivery path (scheduler wiring) defers to G1; at v0.3 the
+  reader task simply emits no message when neither `eof` nor `exit_status` is set.
+
+- **`port_info/1` omits `connected` key.** OTP's `port_info/1` includes
+  `{connected, Pid}`. At v0.3 the owner is stored as a raw `u64` and cannot
+  be reconstructed into a full `Pid` term without scheduler context. The key is
+  omitted rather than emitting a malformed value. Wiring defers to G1.
+
 ## Release-readiness checklist (ADR 0005 7-item walk)
 
 1. Scope doc present and current. [x]
@@ -161,5 +185,5 @@ pulled from a global). Per ADR 0002, async I/O lands at this layer and above.
 5. Differential oracle or explicit deferral documented. [x] (5 entries; broader
    deferral documented above.)
 6. All gates green: `just gate` + `just preflight`. [x]
-7. BEAM-compat deviations documented. [x] (see deferral notes; `#[bif]`
-   dispatch is out-of-band at v0.3, documented in scope doc and dispatch.rs.)
+7. BEAM-compat deviations documented. [x] (see BEAM-compat deviations section
+   above; `#[bif]` dispatch is out-of-band at v0.3, documented in dispatch.rs.)

@@ -48,11 +48,12 @@ use erly_symbols::Port as ErlPort;
 /// Configuration for a new port, built by `open_port/2`.
 ///
 /// At v0.3 only `{spawn, Cmd}` and `{spawn_executable, Path}` are supported.
-/// The `args`, `cd`, and line/binary mode options are the complete option set
-/// at v0.3; further options (`{packet, N}`, `{connect, Pid}`) defer to v0.4.
+/// The `args`, `cd`, `binary`, `eof`, and `exit_status` options are the
+/// complete option set at v0.3; further options (`{packet, N}`,
+/// `{connect, Pid}`) defer to v0.4.
 ///
 /// OTP: `erlang:open_port(PortName, PortSettings)` --
-/// `erts/preloaded/src/erlang.erl` ~line 2450.
+/// `erts/preloaded/src/erlang.erl` line 7960.
 #[derive(Debug, Clone)]
 pub struct PortConfig {
     /// Path to the executable (from `{spawn_executable, Path}` or the
@@ -71,6 +72,24 @@ pub struct PortConfig {
     /// At v0.3 all data is delivered as `Repr::Binary`; this flag is
     /// recorded for future line-mode deferral.
     pub binary_mode: bool,
+
+    /// `true` when the `eof` option was passed.
+    ///
+    /// OTP: when `eof` is set, the port is not closed at EOF and a
+    /// `{Port, eof}` message is sent to the owner instead of an exit signal
+    /// (`erts/preloaded/src/erlang.erl` line 7960, `eof` option docs).
+    /// When `false` (the default), EOF closes the port and sends an exit
+    /// signal to the owner (scheduler wiring for the exit-signal path defers
+    /// to G1; see BEAM-compat deviation note in the scope doc).
+    pub eof: bool,
+
+    /// `true` when the `exit_status` option was passed.
+    ///
+    /// OTP: when `exit_status` is set, a `{Port, {exit_status, N}}` message
+    /// is sent to the owner when the child process exits
+    /// (`erts/preloaded/src/erlang.erl` line 7960, `exit_status` option docs).
+    /// When `false` (the default), no exit-status message is delivered.
+    pub exit_status: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -148,6 +167,7 @@ impl Port {
     /// closes its stdout.
     ///
     /// OTP: `open_port({spawn_executable, Path}, Opts)` --
+    /// `erts/preloaded/src/erlang.erl` line 7960;
     /// `erts/emulator/beam/io.c` `open_driver`.
     pub fn spawn(
         config: &PortConfig,
@@ -162,7 +182,8 @@ impl Port {
         cmd.args(&config.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit()); // inherit stderr so port errors surface naturally
+            .stderr(Stdio::inherit()) // inherit stderr so port errors surface naturally
+            .kill_on_drop(true); // prevent child leak on Port drop or panic unwind
 
         if let Some(cd) = &config.cd {
             cmd.current_dir(cd);
@@ -179,33 +200,71 @@ impl Port {
         let (tx, rx) = mpsc::channel::<PortMessage>(64);
 
         // Spawn the stdout-reader task.
+        //
+        // The task:
+        // 1. Reads stdout into Data messages until EOF.
+        // 2. After EOF, awaits child.wait() and conditionally emits ExitStatus
+        //    (only when the `exit_status` open_port option was set).
+        // 3. Conditionally emits Eof (only when the `eof` open_port option was
+        //    set; otherwise the port-exit-signal path applies -- scheduler
+        //    wiring defers to G1, see scope doc BEAM-compat deviation).
+        //
+        // OTP: `erts/emulator/beam/io.c` `deliver_read_message` line 3353.
         if let Some(mut stdout) = stdout {
-            let id_clone = id.clone();
+            let want_eof = config.eof;
+            let want_exit_status = config.exit_status;
+            // child is taken from self.child for the reader task so it can
+            // await wait().  Port::close() handles the case where child is
+            // already None (taken by the reader task after natural exit).
+            // We move the child into the task; self.child is set to None here.
+            let mut child_for_task = child;
             handle.spawn(async move {
                 let mut buf = vec![0u8; 4096];
                 loop {
                     match stdout.read(&mut buf).await {
                         Ok(0) => {
-                            // EOF: child closed stdout.
-                            let _ = tx.send(PortMessage::Eof).await;
+                            // EOF: child closed its stdout write end.
                             break;
                         }
                         Ok(n) => {
                             let data = buf[..n].to_vec();
                             if tx.send(PortMessage::Data(data)).await.is_err() {
                                 // Receiver dropped (port closed).
-                                break;
+                                return;
                             }
                         }
                         Err(_) => {
                             // Read error -- treat as EOF.
-                            let _ = tx.send(PortMessage::Eof).await;
                             break;
                         }
                     }
                 }
-                // Try to capture exit status after stdout closes.
-                drop(id_clone); // suppress unused-variable warning
+                // Stdout is at EOF.  Reap the child to capture exit status and
+                // avoid zombies, regardless of options.
+                let exit_code = match child_for_task.wait().await {
+                    Ok(status) => status.code().unwrap_or(-1),
+                    Err(_) => -1,
+                };
+                if want_exit_status {
+                    let _ = tx.send(PortMessage::ExitStatus(exit_code)).await;
+                }
+                if want_eof {
+                    let _ = tx.send(PortMessage::Eof).await;
+                }
+                // If neither option is set: no message is emitted here.  The
+                // port-exit-signal to the owner is the correct OTP behaviour
+                // (scheduler wiring defers to G1; see scope doc).
+            });
+
+            return Ok(Self {
+                id,
+                owner_id,
+                name: config.program.clone(),
+                os_pid,
+                stdin,
+                messages: rx,
+                child: None, // child moved into reader task
+                closed: false,
             });
         }
 
@@ -304,6 +363,8 @@ mod tests {
             args: vec!["hello".to_string()],
             cd: None,
             binary_mode: true,
+            eof: false,
+            exit_status: false,
         };
         let id = make_port_id(1);
         let mut port = Port::spawn(&cfg, id, 0, &handle).expect("spawn /bin/echo must succeed");
@@ -345,6 +406,8 @@ mod tests {
             args: vec![],
             cd: None,
             binary_mode: true,
+            eof: false,
+            exit_status: false,
         };
         let id = make_port_id(2);
         let mut port = Port::spawn(&cfg, id, 0, &handle).expect("spawn /bin/cat must succeed");
@@ -380,11 +443,72 @@ mod tests {
             args: vec![],
             cd: None,
             binary_mode: true,
+            eof: false,
+            exit_status: false,
         };
         let id = make_port_id(3);
         let mut port = Port::spawn(&cfg, id, 0, &handle).expect("spawn /bin/cat must succeed");
         assert!(!port.closed);
         port.close(&handle);
         assert!(port.closed);
+    }
+
+    #[test]
+    fn exit_status_emitted_when_option_set() {
+        // /bin/true exits with status 0; /bin/false exits with status 1.
+        // Verify that ExitStatus(0) arrives when exit_status: true.
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/true".to_string(),
+            args: vec![],
+            cd: None,
+            binary_mode: true,
+            eof: false,
+            exit_status: true,
+        };
+        let id = make_port_id(4);
+        let mut port = Port::spawn(&cfg, id, 0, &handle).expect("spawn /bin/true must succeed");
+
+        // Give the reader task time to reap the child and emit ExitStatus.
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
+
+        let msgs = port.drain_messages();
+        let exit_msg = msgs.iter().find_map(|m| {
+            if let PortMessage::ExitStatus(code) = m {
+                Some(*code)
+            } else {
+                None
+            }
+        });
+        assert!(
+            exit_msg.is_some(),
+            "/bin/true with exit_status:true must deliver ExitStatus message"
+        );
+        assert_eq!(exit_msg.unwrap(), 0, "/bin/true must exit with status 0");
+    }
+
+    #[test]
+    fn no_exit_status_without_option() {
+        // Without exit_status: true, no ExitStatus message is emitted.
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/true".to_string(),
+            args: vec![],
+            cd: None,
+            binary_mode: true,
+            eof: false,
+            exit_status: false,
+        };
+        let id = make_port_id(5);
+        let mut port = Port::spawn(&cfg, id, 0, &handle).expect("spawn /bin/true must succeed");
+
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
+
+        let msgs = port.drain_messages();
+        let has_exit = msgs.iter().any(|m| matches!(m, PortMessage::ExitStatus(_)));
+        assert!(
+            !has_exit,
+            "without exit_status option, no ExitStatus message must be emitted"
+        );
     }
 }

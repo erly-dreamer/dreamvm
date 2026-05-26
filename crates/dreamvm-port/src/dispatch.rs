@@ -179,13 +179,12 @@ impl BifTable {
     /// stubs always return `error:badarg`.  Real dispatch is out-of-band via
     /// `PortTable` methods.
     pub fn dispatch(&self, bif: BifRef, args: &[Term]) -> Result<Term, Exception> {
-        let entry = BIF_REGISTRY.get(bif.index() as usize).unwrap_or_else(|| {
-            panic!(
-                "BifRef({}) out of range (port registry len {})",
-                bif.index(),
-                BIF_REGISTRY.len()
-            )
-        });
+        // Out-of-range BifRef is a caller bug at a protocol boundary; return
+        // badarg rather than panic (stewardship resilience principle:
+        // errors-as-values at boundaries).
+        let entry = BIF_REGISTRY
+            .get(bif.index() as usize)
+            .ok_or_else(Exception::badarg_no_interner)?;
         (entry.func)(args)
     }
 }
@@ -254,5 +253,18 @@ mod tests {
                 entry.arity
             );
         }
+    }
+
+    #[test]
+    fn dispatch_out_of_range_bif_ref_returns_badarg() {
+        // Out-of-range BifRef must return Err (badarg), not panic.
+        // Stewardship: errors-as-values at protocol boundaries.
+        let table = BifTable::new();
+        let out_of_range = BifRef::new(9999);
+        let result = table.dispatch(out_of_range, &[]);
+        assert!(
+            result.is_err(),
+            "dispatch with out-of-range BifRef must return Err, not panic"
+        );
     }
 }

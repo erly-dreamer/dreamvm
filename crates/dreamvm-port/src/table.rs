@@ -217,6 +217,8 @@ mod tests {
             args: vec!["hello".to_string()],
             cd: None,
             binary_mode: true,
+            eof: false,
+            exit_status: false,
         }
     }
 
@@ -226,6 +228,8 @@ mod tests {
             args: vec![],
             cd: None,
             binary_mode: true,
+            eof: false,
+            exit_status: false,
         }
     }
 
