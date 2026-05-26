@@ -2114,13 +2114,20 @@ fn disconnect_fires_monitor_down_for_remote_named_process() {
     );
 
     // The named monitor must have fired DOWN noconnection into the mailbox.
+    // Per OTP `erlang.erl:4546-4560`, the Object for a named monitor's DOWN
+    // is `{Name, Node}` -- a 2-tuple including the peer node.
     let got = mailbox.try_recv().expect("try_recv should not error");
     match &got {
         Some(MailboxEvent::MonitorDown { reason, target, .. }) => {
+            let expected_target = Term::Tuple(vec![
+                Term::Atom(target_name.clone()),
+                Term::Atom(
+                    Atom::from_utf8(peer_node.as_str().as_bytes()).expect("valid atom"),
+                ),
+            ]);
             assert_eq!(
-                target,
-                &Term::Atom(target_name),
-                "MonitorDown target must be the name atom; got {target:?}"
+                target, &expected_target,
+                "MonitorDown target must be `{{Name, Node}}`; got {target:?}"
             );
             assert_eq!(
                 reason,

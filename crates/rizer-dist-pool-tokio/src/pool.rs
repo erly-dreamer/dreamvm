@@ -173,6 +173,19 @@ struct Inner<A: AsyncAdapter + Send + 'static> {
     /// `JoinHandle` for the supervisor task spawned at `with_connector`.
     /// Taken (and awaited) by `shutdown()`.
     supervisor_join: Option<tokio::task::JoinHandle<()>>,
+    /// Live `JoinHandle`s for in-flight reconnect-timer tasks (each one is
+    /// a `tokio::time::sleep(delay) -> connect_peer_inner(...)`). Tracked
+    /// so a `Pool` drop without `shutdown()` can abort the sleeps instead
+    /// of waiting for the longest pending timer to expire (each timer
+    /// holds an `Arc<Mutex<Inner<A>>>` clone, which would otherwise keep
+    /// `Inner` alive). `Pool::shutdown` also drains and aborts these:
+    /// once peers are drained, the timers have nothing useful to do.
+    ///
+    /// Finished entries are pruned opportunistically before each push.
+    /// Timers are short-lived; a `Vec` with periodic GC is simpler than
+    /// a keyed set and the audit-time count is bounded by the registered
+    /// peer count.
+    reconnect_timers: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// Message sent from a peer-actor wrapper to the pool's supervisor on exit.
@@ -223,6 +236,14 @@ impl<A: AsyncAdapter + Send + 'static> Inner<A> {
             .filter_map(|n| self.peers.get(n).map(|e| e.snapshot(n.clone())))
             .collect()
     }
+
+    /// Track a freshly-spawned reconnect-timer task. Prunes any
+    /// already-finished entries before pushing so the vec does not grow
+    /// unbounded for long-running pools that churn reconnects.
+    fn track_reconnect_timer(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.reconnect_timers.retain(|h| !h.is_finished());
+        self.reconnect_timers.push(handle);
+    }
 }
 
 impl<A: AsyncAdapter + Send + 'static> Drop for Inner<A> {
@@ -230,13 +251,19 @@ impl<A: AsyncAdapter + Send + 'static> Drop for Inner<A> {
     ///
     /// The supported teardown path is `Pool::shutdown().await`, which takes
     /// `supervisor_join` in step 1 (so this `Option` is `None` here on the
-    /// graceful path). When a consumer instead drops the `Pool` without
-    /// calling `shutdown`, in-flight reconnect-timer tasks keep cloned
-    /// `Arc<Mutex<Inner<A>>>`s alive, delaying this `Drop` until the longest
-    /// pending timer expires; once it fires, this `abort()` cancels the
+    /// graceful path). On the `Pool`-dropped-without-shutdown path,
+    /// `Pool::drop` aborts the reconnect-timer tasks first; once those
+    /// tasks release their `Arc<Mutex<Inner<A>>>` clones the strong
+    /// refcount drops to zero and this `Drop` runs, aborting the
     /// otherwise-orphaned supervisor task without waiting for its `recv`
-    /// to close.
+    /// to close. `reconnect_timers` is empty on both paths by the time
+    /// this `Drop` is reached (`Pool::shutdown` drains it explicitly;
+    /// `Pool::drop` aborts and drains it on the implicit path) -- the
+    /// drain here is defensive.
     fn drop(&mut self) {
+        for h in self.reconnect_timers.drain(..) {
+            h.abort();
+        }
         if let Some(join) = self.supervisor_join.take() {
             join.abort();
         }
@@ -257,6 +284,12 @@ impl<A: AsyncAdapter + Send + 'static> Drop for Inner<A> {
 pub struct Pool<A: AsyncAdapter + Send + 'static> {
     inner: Arc<Mutex<Inner<A>>>,
     events_rx: Arc<Mutex<mpsc::Receiver<PoolEvent>>>,
+    /// Sentinel `Arc` cloned only on `Pool::clone` (never cloned by any
+    /// other code path). `Pool::drop` checks `Arc::strong_count` to know
+    /// whether it is the last `Pool` clone, which is the trigger to abort
+    /// in-flight reconnect-timer tasks before they keep `Inner` alive
+    /// past consumer expectations.
+    handle: Arc<()>,
 }
 
 impl<A: AsyncAdapter + Send + 'static> Clone for Pool<A>
@@ -267,6 +300,35 @@ where
         Self {
             inner: Arc::clone(&self.inner),
             events_rx: Arc::clone(&self.events_rx),
+            handle: Arc::clone(&self.handle),
+        }
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> Drop for Pool<A> {
+    /// When the last `Pool` clone is dropped (i.e. no consumer holds a
+    /// reference any longer), abort in-flight reconnect-timer tasks so
+    /// they release the `Arc<Mutex<Inner<A>>>` clones they hold. Without
+    /// this, the timers would keep `Inner` alive (and `Inner::drop`
+    /// unreachable) until the longest pending `sleep` expired.
+    ///
+    /// Detection: `Arc::strong_count(&self.handle) == 1` is exact, since
+    /// `handle` is only ever cloned by `Pool::clone`. The aborts are
+    /// fired under the inner lock and produce a deterministic teardown
+    /// independent of how many timers are scheduled.
+    ///
+    /// `Pool::shutdown` makes the same calls explicitly in steps 1-2.
+    /// On that path, this drop is a no-op (the timer vec is already
+    /// empty when the last clone vanishes after the consumer drops the
+    /// `Pool` returned by `shutdown`).
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.handle) > 1 {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            for h in inner.reconnect_timers.drain(..) {
+                h.abort();
+            }
         }
     }
 }
@@ -321,6 +383,7 @@ where
             next_epoch: 0,
             exit_tx: Some(exit_tx),
             supervisor_join: None,
+            reconnect_timers: Vec::new(),
         };
 
         let inner_arc = Arc::new(Mutex::new(inner));
@@ -337,6 +400,7 @@ where
         Self {
             inner: inner_arc,
             events_rx: Arc::new(Mutex::new(events_rx)),
+            handle: Arc::new(()),
         }
     }
 
@@ -392,6 +456,16 @@ where
 
     /// Remove a peer. Any running actor is signalled to shut down gracefully
     /// and awaited (semantics are identical across both layouts).
+    ///
+    /// Emits a [`PoolEvent::PeerDown`] with
+    /// [`PeerDownReason::Shutdown`](rizer_dist_pool_types::PeerDownReason::Shutdown)
+    /// if the peer was `Up` at removal time. Mirrors OTP `net_kernel`'s
+    /// `nodedown_reason => disconnect` behaviour: `monitor_nodes/2`
+    /// delivers a `nodedown` even when the local node initiates the
+    /// teardown. Eventually-consistent: the event is pushed by the
+    /// supervisor task after `remove_peer` returns, so a `poll_events`
+    /// call immediately after may need a short wait to observe it (as
+    /// with every other lifecycle event).
     pub async fn remove_peer(&self, node: &NodeName) {
         let host = {
             let mut inner = self.inner.lock().unwrap();
@@ -659,10 +733,22 @@ where
 
     /// Gracefully shut down the pool, awaiting all peer actors, all
     /// coordinator tasks (under `Multiplexed`), and the supervisor task.
+    ///
+    /// Emits a [`PoolEvent::PeerDown`] with
+    /// [`PeerDownReason::Shutdown`](rizer_dist_pool_types::PeerDownReason::Shutdown)
+    /// for every peer that was `Up` at shutdown time. This matches OTP
+    /// `net_kernel`'s `nodedown_reason => disconnect` semantic
+    /// (`monitor_nodes/2` delivers a `nodedown` even when the local node
+    /// initiated the teardown; the reason field distinguishes cause).
+    /// Consumers maintaining a mirror of peer state see the same lifecycle
+    /// shape for every peer departure regardless of who initiated it.
     pub async fn shutdown(self) {
         // Step 1: drain peer entries, signal Shutdown to every Up peer, and
         // collect their host handles + the coordinator handles + the
-        // supervisor join. Done under the lock.
+        // supervisor join. Drain and abort any in-flight reconnect timers
+        // (sleeping `tokio::time::sleep` tasks have nothing useful to do
+        // once peers are gone, and the abort releases the
+        // `Arc<Mutex<Inner<A>>>` clones they hold). Done under the lock.
         let (hosts, coordinators, supervisor_join) = {
             let mut inner = self.inner.lock().unwrap();
             let hosts: Vec<PeerHost> = inner
@@ -681,6 +767,13 @@ where
             // its loop after its `FuturesUnordered` drains.
             let coordinators: Vec<CoordinatorHandle> =
                 inner.coordinators.drain().map(|(_, h)| h).collect();
+            // Abort pending reconnect timers. The sleeping
+            // `tokio::time::sleep` futures have no peers to reconnect to
+            // once `peers` is empty; cancelling the timer also releases
+            // the `Arc<Mutex<Inner<A>>>` clone each one holds.
+            for h in inner.reconnect_timers.drain(..) {
+                h.abort();
+            }
             let supervisor_join = inner.supervisor_join.take();
             (hosts, coordinators, supervisor_join)
         };
@@ -1027,10 +1120,14 @@ fn on_connect_failure_inner<A>(
     if let Some(delay) = retry_after {
         let inner_clone = Arc::clone(inner);
         let node = node.clone();
-        tokio::spawn(async move {
+        let join = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             connect_peer_inner(&inner_clone, node).await;
         });
+        // Track the timer so `Pool::drop` / `Pool::shutdown` can abort it
+        // and release the `Arc<Mutex<Inner<A>>>` clone it holds. See
+        // `Inner::reconnect_timers` and `Pool::drop` for the rationale.
+        inner.lock().unwrap().track_reconnect_timer(join);
     }
 }
 
@@ -1130,10 +1227,14 @@ fn on_peer_exit_inner<A>(
 
     if let Some(delay) = retry_after {
         let inner_clone = Arc::clone(inner);
-        tokio::spawn(async move {
+        let join = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             connect_peer_inner(&inner_clone, node).await;
         });
+        // Track the timer so `Pool::drop` / `Pool::shutdown` can abort it
+        // and release the `Arc<Mutex<Inner<A>>>` clone it holds. See
+        // `Inner::reconnect_timers` and `Pool::drop` for the rationale.
+        inner.lock().unwrap().track_reconnect_timer(join);
     }
 }
 
@@ -1155,15 +1256,27 @@ async fn run_supervisor<A>(
         reason,
     }) = exit_rx.recv().await
     {
-        let Some(reason) = reason else {
-            // Clean shutdown (peer received `ActorRequest::Shutdown`). The
-            // `remove_peer` / pool-shutdown path has already removed the
-            // entry. No state transition or event needed.
-            continue;
-        };
         let Some(inner_arc) = inner_weak.upgrade() else {
             // Pool dropped; no state left to mutate. Exit.
             return;
+        };
+        let Some(reason) = reason else {
+            // Clean shutdown (peer received `ActorRequest::Shutdown`). The
+            // `remove_peer` / pool-shutdown path has already removed the
+            // entry, so no state transition is needed -- but we still emit
+            // a `PoolEvent::PeerDown { reason: Shutdown }` so consumers
+            // mirroring peer state see the same lifecycle shape for every
+            // peer departure regardless of who initiated it. Matches OTP
+            // `net_kernel:monitor_nodes`, which delivers `nodedown` with
+            // reason `disconnect` when the local node calls
+            // `net_kernel:disconnect/1`.
+            let now = Instant::now();
+            inner_arc.lock().unwrap().push_event(PoolEvent::PeerDown {
+                node,
+                reason: PeerDownReason::Shutdown,
+                at: now,
+            });
+            continue;
         };
         on_peer_exit_inner(&inner_arc, node, epoch, reason);
     }

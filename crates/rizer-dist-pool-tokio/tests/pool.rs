@@ -607,3 +607,173 @@ async fn connect_failure_emits_reconnect_events() {
         "expected ReconnectGaveUp after max_attempts=1; got: {event_kinds:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Pool drop releases promptly even with a pending reconnect timer in flight
+// ---------------------------------------------------------------------------
+
+/// Regression: a `Pool` dropped without `shutdown()` must release promptly
+/// even when a reconnect timer is sleeping. Before the fix the spawned
+/// timer task held an `Arc<Mutex<Inner<A>>>` clone, keeping `Inner` alive
+/// (and with it the broadcast channel and supervisor task) until the
+/// sleep expired. `Pool::drop` now aborts in-flight timers when the last
+/// clone goes away; `Inner::drop` runs shortly after, closing the
+/// broadcast channel. We use `EventStream` (over `broadcast::Receiver`)
+/// to observe channel closure as the prompt-release signal: with a
+/// 3600-second pending reconnect timer, the stream would never close
+/// pre-fix.
+#[tokio::test]
+async fn pool_drop_aborts_pending_reconnect_timer() {
+    use futures_util::StreamExt;
+
+    // Long-delay reconnect so the timer is still sleeping when we drop.
+    let pool = Pool::with_connector(
+        PoolConfig {
+            reconnect: ReconnectPolicy::FixedDelay {
+                delay: Duration::from_secs(3600),
+                max_attempts: Some(5),
+            },
+            ..Default::default()
+        },
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        |_node| {
+            futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
+                ConnectError::Underlying("force-failure".into()),
+            ))
+        },
+    );
+
+    let mut stream = pool.subscribe_events();
+
+    let node = test_node("longwait@localhost");
+    pool.add_peer(node.clone()).await;
+
+    // Wait for the initial connect to fail and the reconnect timer to be
+    // scheduled (observed via the ReconnectAttempt event).
+    let saw_attempt = tokio::time::timeout(Duration::from_millis(500), async {
+        while let Some(ev) = stream.next().await {
+            if matches!(ev, PoolEvent::ReconnectAttempt { .. }) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        saw_attempt,
+        "expected ReconnectAttempt before drop; timer should be scheduled"
+    );
+
+    // Drop without shutdown(). With the fix, `Pool::drop` aborts the
+    // sleeping timer; the timer task releases its `Arc<Mutex<Inner<A>>>`
+    // clone, `Inner::drop` runs, and the broadcast channel closes. The
+    // EventStream observes the close (`Poll::Ready(None)`) within the
+    // timeout. Pre-fix, the broadcast sender would live in `Inner` for
+    // the full 3600-second sleep and this assertion would time out.
+    drop(pool);
+
+    let closed = tokio::time::timeout(Duration::from_millis(500), async {
+        while let Some(_ev) = stream.next().await {
+            // Drain any in-flight events; we are waiting for None.
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "pool drop did not release Inner promptly; broadcast channel \
+         should close once the sleeping reconnect timer is aborted"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PeerDown { Shutdown } emitted on graceful peer removal
+// ---------------------------------------------------------------------------
+
+/// `Pool::remove_peer` on an `Up` peer emits a `PoolEvent::PeerDown` with
+/// `PeerDownReason::Shutdown`. Mirrors OTP `net_kernel:monitor_nodes`,
+/// which delivers `nodedown` with reason `disconnect` when the local
+/// node calls `net_kernel:disconnect/1`.
+#[tokio::test]
+async fn remove_peer_emits_shutdown_event() {
+    let pool = mock_pool();
+    let node = test_node("bye@localhost");
+    pool.add_peer(node.clone()).await;
+
+    // Wait for `Up`.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(pool.healthy_count(), 1);
+
+    // Drain the `PeerUp` event so the post-remove poll is unambiguous.
+    let _ = pool.poll_events(Duration::from_millis(20)).await;
+
+    pool.remove_peer(&node).await;
+
+    // Supervisor pushes the event after the wrapper sends its ExitNotice;
+    // remove_peer awaits the host's completion but not the supervisor's
+    // event push, so we drain with a short timeout.
+    let events = pool.poll_events(Duration::from_millis(100)).await;
+    let saw_shutdown = events.iter().any(|e| {
+        matches!(
+            e,
+            PoolEvent::PeerDown {
+                reason: PeerDownReason::Shutdown,
+                ..
+            }
+        )
+    });
+    assert!(
+        saw_shutdown,
+        "expected PeerDown with reason Shutdown after remove_peer; got: {events:?}"
+    );
+}
+
+/// `Pool::shutdown` emits a `PoolEvent::PeerDown { reason: Shutdown }`
+/// for every peer that was `Up` at shutdown time. Subscribed via the
+/// broadcast stream so events survive `Pool::shutdown(self)` consuming
+/// the `events_rx` half.
+#[tokio::test]
+async fn shutdown_emits_shutdown_event_for_each_up_peer() {
+    use futures_util::StreamExt;
+
+    let pool = mock_pool();
+    let n1 = test_node("a@localhost");
+    let n2 = test_node("b@localhost");
+
+    let mut events = pool.subscribe_events();
+
+    pool.add_peer(n1.clone()).await;
+    pool.add_peer(n2.clone()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(pool.healthy_count(), 2);
+
+    pool.shutdown().await;
+
+    // Collect events from the broadcast stream with a short bound.
+    let mut shutdown_events = Vec::new();
+    let collect = tokio::time::timeout(Duration::from_millis(200), async {
+        while let Some(ev) = events.next().await {
+            if matches!(
+                ev,
+                PoolEvent::PeerDown {
+                    reason: PeerDownReason::Shutdown,
+                    ..
+                }
+            ) {
+                shutdown_events.push(ev);
+                if shutdown_events.len() == 2 {
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    let _ = collect;
+
+    assert_eq!(
+        shutdown_events.len(),
+        2,
+        "expected 2 PeerDown(Shutdown) events from shutdown; got: {shutdown_events:?}"
+    );
+}

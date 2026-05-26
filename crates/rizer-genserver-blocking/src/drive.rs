@@ -253,12 +253,21 @@ fn dispatch_event<G: GenServer>(event: MailboxEvent, state: G::State) -> Outcome
             handle_info_to_outcome::<G>(state, msg)
         }
         MailboxEvent::MonitorDown {
-            ref_: _,
+            ref_,
             target,
             reason,
         } => {
+            // Surface as the canonical OTP shape
+            // `{'DOWN', MonitorRef, Type, Object, Reason}` per
+            // `erlang.erl:4546-4560`. `target` is already the `Object`
+            // term built at the node layer (`Pid` for pid monitors,
+            // `{Name, Node}` for named monitors). Type is always
+            // `process` at v0.1 (port / time_offset monitors are not
+            // yet wired through).
             let msg = Term::Tuple(vec![
                 Term::Atom(Atom::from_utf8(b"DOWN").expect("static")),
+                Term::Reference(ref_),
+                Term::Atom(Atom::from_utf8(b"process").expect("static")),
                 target,
                 reason,
             ]);

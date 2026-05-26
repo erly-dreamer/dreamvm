@@ -419,11 +419,29 @@ impl NodeCore {
 
         for ref_ in firing {
             if let Some(entry) = self.monitor_registry.remove(&ref_) {
+                // Local-pid monitors only (the filter at `firing` ensures
+                // `entry.target` is `MonitorTarget::Pid(_)`); the `Object`
+                // term in the `'DOWN'` 5-tuple is the pid itself.
+                let target_term = match entry.target {
+                    MonitorTarget::Pid(p) => Term::Pid(p),
+                    MonitorTarget::Name(name) => {
+                        // Unreachable per the filter above, but be defensive
+                        // so future Mode B/C wiring that fires named-target
+                        // DOWNs through this helper does not silently produce
+                        // the wrong term shape -- node tuple is required by
+                        // OTP `erlang.erl:4546-4560`.
+                        debug_assert!(
+                            false,
+                            "fire_monitor_down_for_pid invoked with Name target",
+                        );
+                        Term::Atom(name)
+                    }
+                };
                 self.mailbox_manager.enqueue(
                     &entry.from,
                     crate::mailbox::MailboxEvent::MonitorDown {
                         ref_,
-                        target: entry.target,
+                        target: target_term,
                         reason: reason.clone(),
                     },
                 );

@@ -229,6 +229,22 @@ pub enum PeerDownReason {
     /// supervisor transitions the entry through `compute_next_state` per
     /// the configured `ReconnectPolicy`, mirroring the connect-failure path.
     Panicked(String),
+    /// The local pool initiated the teardown for this peer (via
+    /// `Pool::remove_peer` or `Pool::shutdown`). The connection was not
+    /// lost on its own; the consumer asked for it to go away.
+    ///
+    /// Matches OTP `net_kernel`'s `nodedown_reason => disconnect`, which is
+    /// surfaced via `monitor_nodes/2` when the local node initiated the
+    /// disconnect (see `kernel/src/net_kernel.erl` `do_disconnect/3` and
+    /// the `nodedown_reasons` documentation block). Consumers maintaining
+    /// a mirror of peer state see the same lifecycle shape for every peer
+    /// departure (crash, transport failure, or local removal) and
+    /// distinguish causes via this `reason` rather than by tracking which
+    /// API call caused the change.
+    ///
+    /// No reconnect is scheduled when the reason is `Shutdown`; the entry
+    /// was removed by the originator before the event was emitted.
+    Shutdown,
 }
 
 impl fmt::Display for PeerDownReason {
@@ -239,6 +255,7 @@ impl fmt::Display for PeerDownReason {
             Self::LivenessProbeFailed(detail) => write!(f, "liveness probe failed: {detail}"),
             Self::AdapterError(detail) => write!(f, "adapter error: {detail}"),
             Self::Panicked(payload) => write!(f, "actor panicked: {payload}"),
+            Self::Shutdown => write!(f, "local pool initiated shutdown"),
         }
     }
 }

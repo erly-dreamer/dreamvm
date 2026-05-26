@@ -7,7 +7,7 @@ use rizer_node_tokio::{
     AsyncMailbox, GenCallEnvelope, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node,
     decode_gen_call,
 };
-use rizer_symbols::{Atom, MonitorTarget, Pid};
+use rizer_symbols::{Atom, Pid};
 
 use crate::callback::{CallReply, CastReply, InfoReply};
 use crate::error::GenServerError;
@@ -300,14 +300,17 @@ async fn dispatch_event<G: AsyncGenServer>(
             target,
             reason,
         } => {
-            // Surface as {'DOWN', Ref, Type, Target, Reason} to handle_info,
-            // matching OTP gen_server convention.
-            let target_term = monitor_target_to_term(target);
+            // Surface as the canonical OTP shape
+            // `{'DOWN', MonitorRef, Type, Object, Reason}` per
+            // `erlang.erl:4546-4560`. `target` is already the `Object`
+            // term built at the node layer (`Pid` for pid monitors,
+            // `{Name, Node}` for named monitors). Type is always
+            // `process` at v0.1.
             let msg = Term::Tuple(vec![
                 Term::Atom(Atom::from_utf8(b"DOWN").expect("static")),
                 Term::Reference(ref_),
                 Term::Atom(Atom::from_utf8(b"process").expect("static")),
-                target_term,
+                target,
                 reason,
             ]);
             handle_info_to_outcome::<G>(state, msg).await
@@ -322,13 +325,5 @@ async fn handle_info_to_outcome<G: AsyncGenServer>(
     match G::handle_info(state, msg).await {
         InfoReply::Continue { state } => Outcome::Continue(state),
         InfoReply::Stop { reason, state } => Outcome::Stop { reason, state },
-    }
-}
-
-/// Convert a `MonitorTarget` to an ETF term for the `'DOWN'` message.
-fn monitor_target_to_term(target: MonitorTarget) -> Term {
-    match target {
-        MonitorTarget::Pid(pid) => Term::Pid(pid),
-        MonitorTarget::Name(name) => Term::Atom(name),
     }
 }

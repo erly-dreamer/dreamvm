@@ -22,9 +22,7 @@
 use std::net::SocketAddr;
 
 use rizer_etf::Term;
-use rizer_node_tokio::{
-    MailboxEvent, MailboxOverflowPolicy, MonitorTarget, Node, NodeConfig, NodeMode,
-};
+use rizer_node_tokio::{MailboxEvent, MailboxOverflowPolicy, Node, NodeConfig, NodeMode};
 use rizer_pg_host_tokio::{PgHost, PgHostError};
 use rizer_symbols::{Atom, NodeName, Pid};
 
@@ -314,7 +312,7 @@ async fn stale_monitor_down_ref_is_silently_ignored() {
     let (dummy_pid, _mb) = node.spawn_local(member_opts()).await;
     let event = MailboxEvent::MonitorDown {
         ref_: stale,
-        target: MonitorTarget::Pid(dummy_pid),
+        target: Term::Pid(dummy_pid),
         reason: Term::Atom(atom("normal")),
     };
     pg.handle_mailbox_event(event, &node)

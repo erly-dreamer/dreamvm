@@ -8,7 +8,7 @@
 use tokio::sync::mpsc;
 
 use rizer_etf::Term;
-use rizer_symbols::{MonitorTarget, Pid};
+use rizer_symbols::Pid;
 
 // ---------------------------------------------------------------------------
 // MailboxOverflowPolicy
@@ -61,11 +61,26 @@ pub enum MailboxEvent {
     /// Delivered when a monitored local pid's mailbox subscription is removed
     /// (via `Node::exit`) or when a remote monitor fires. At v0.1 (Mode A)
     /// only local-pid monitors produce `MonitorDown` events.
+    ///
+    /// `target` is the `Object` term as it appears in the canonical OTP
+    /// `{'DOWN', Ref, Type, Object, Reason}` message per
+    /// `erlang.erl:4546-4560`:
+    ///
+    /// - `Term::Pid(...)` when monitoring a process by pid (the pid carries
+    ///   its node).
+    /// - `Term::Tuple([Atom(name), Atom(node)])` when monitoring a process
+    ///   by registered name (the node is the node where the registered
+    ///   name was looked up).
+    ///
+    /// Pre-built at the node layer so consumers can embed `target` directly
+    /// in their `'DOWN'` tuple without needing to know which kind of target
+    /// it was.
     MonitorDown {
         /// The monitor reference returned by `Node::monitor`.
         ref_: rizer_symbols::Ref,
-        /// The monitored target (pid or name) that went down.
-        target: MonitorTarget,
+        /// The monitored `Object` term, ready to drop into the `'DOWN'`
+        /// 5-tuple.
+        target: Term,
         /// The exit reason.
         reason: Term,
     },

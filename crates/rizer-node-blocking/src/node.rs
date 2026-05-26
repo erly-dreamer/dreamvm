@@ -1819,9 +1819,11 @@ impl NodeCore {
                 ref_,
                 reason,
             } => {
-                // A process we were monitoring has exited.
+                // A process we were monitoring has exited. For a named
+                // target, the Object in the DOWN message is `{Name, Node}`
+                // where Node is the peer that sent us this dist message.
                 if self.mailbox_manager.is_subscribed(&to) {
-                    let target_term = monitor_target_to_term(&from);
+                    let target_term = monitor_target_to_term(&from, Some(from_peer));
                     let event = MailboxEvent::MonitorDown {
                         ref_: ref_.clone(),
                         target: target_term,
@@ -1838,7 +1840,7 @@ impl NodeCore {
                 reason,
             } => {
                 if self.mailbox_manager.is_subscribed(&to) {
-                    let target_term = monitor_target_to_term(&from);
+                    let target_term = monitor_target_to_term(&from, Some(from_peer));
                     let event = MailboxEvent::MonitorDown {
                         ref_: ref_.clone(),
                         target: target_term,
@@ -2976,12 +2978,20 @@ impl NodeCore {
 
                 MonitorTarget::Name(name) => {
                     // Named-remote outbound: our local pid monitors a name on
-                    // the disconnected peer (recorded via monitor_named).
+                    // the disconnected peer (recorded via monitor_named). Per
+                    // OTP `erlang.erl:4546-4560`, the `Object` for a named
+                    // monitor's DOWN is `{Name, Node}`.
                     if let Some(target_node) = self.monitor_registry.named_target_node(&ref_)
                         && target_node == peer
                     {
                         let from = entry.from.clone();
-                        let to_term = Term::Atom(name.clone());
+                        let to_term = Term::Tuple(vec![
+                            Term::Atom(name.clone()),
+                            Term::Atom(
+                                Atom::from_utf8(target_node.as_str().as_bytes())
+                                    .expect("node name is valid UTF-8"),
+                            ),
+                        ]);
                         let _ = entry;
                         if self.monitor_registry.remove(&ref_).is_some()
                             && self.is_local_pid(&from)
@@ -3158,10 +3168,30 @@ fn map_bind_error(e: DistBlockingError) -> NodeError {
     }
 }
 
-fn monitor_target_to_term(target: &MonitorTarget) -> Term {
+/// Build the `Object` term carried in the `{'DOWN', Ref, Type, Object,
+/// Reason}` message per `erlang.erl:4546-4560`.
+///
+/// - For `MonitorTarget::Pid`, the pid itself is the Object (the pid's node
+///   is already encoded in the pid; `target_node` is ignored).
+/// - For `MonitorTarget::Name`, OTP delivers `{RegisteredName, Node}` -- a
+///   2-tuple. The node is the node where the registered name was looked up
+///   (the local node for inbound named monitors, the remote peer's node for
+///   outbound named monitors). If `target_node` is `None`, falls back to
+///   the bare atom; that branch should be unreachable for valid named
+///   monitors and exists only so callers without a known node still produce
+///   a syntactically valid term.
+fn monitor_target_to_term(target: &MonitorTarget, target_node: Option<&NodeName>) -> Term {
     match target {
         MonitorTarget::Pid(pid) => Term::Pid(pid.clone()),
-        MonitorTarget::Name(name) => Term::Atom(name.clone()),
+        MonitorTarget::Name(name) => match target_node {
+            Some(node) => Term::Tuple(vec![
+                Term::Atom(name.clone()),
+                Term::Atom(
+                    Atom::from_utf8(node.as_str().as_bytes()).expect("node name is valid UTF-8"),
+                ),
+            ]),
+            None => Term::Atom(name.clone()),
+        },
     }
 }
 
