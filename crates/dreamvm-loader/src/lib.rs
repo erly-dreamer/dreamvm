@@ -493,8 +493,12 @@ mod tests {
         let run2: Vec<String> = reg.iter().map(|(a, _)| a.as_str().to_owned()).collect();
         assert_eq!(run1, run2, "iter order must be deterministic across runs");
 
-        // All six modules must appear (v0.2 added ring.beam).
-        assert_eq!(run1.len(), 6, "iter must yield all six registered modules");
+        // All seven modules must appear (v0.2 added ring.beam; v0.3 added gc_stress.beam).
+        assert_eq!(
+            run1.len(),
+            7,
+            "iter must yield all seven registered modules"
+        );
     }
 
     #[test]

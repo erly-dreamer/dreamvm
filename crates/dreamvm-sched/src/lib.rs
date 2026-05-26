@@ -314,6 +314,62 @@ impl Scheduler {
             }
         }
 
+        // GC trigger: slot-boundary collection between wakeup drain and spawn drain.
+        //
+        // Collect the interpreter's live register contents as GC roots, push them
+        // into the process heap's young generation, then run `gc_minor`. The
+        // `ProcessHeap::gc_minor` implementation handles escalation to a full major
+        // sweep when the minor-GC counter saturates or the old generation is full,
+        // matching OTP's `garbage_collect` decision at `erl_gc.c:800`:
+        //
+        //   if (GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) & F_NEED_FULLSWEEP))
+        //       ... minor_collection ...
+        //   else
+        //       ... major_collection ...
+        //
+        // The `ResourceDropHook` parameter is `None` at v0.2: no `Term::Resource`
+        // variant exists yet (that lands at A6+). When `dreamvm-resources` is
+        // integrated, the scheduler will pass `Some(&process_resource_hook)` here.
+        //
+        // This wiring exercises the GC path under real workloads (e.g. the
+        // gc_stress.beam fixture) so correctness is validated by the differential
+        // oracle rather than only by constructed-input unit tests.
+        {
+            // Collect live register values as roots. x_regs and y_stack are the
+            // interpreter's register file and frame stack -- the same root set BEAM
+            // passes to `erts_garbage_collect` as the `objv` / `nobj` argument
+            // (`erl_gc.c:953-956`).
+            let roots: Vec<Term> = self
+                .pool
+                .get_task_mut(&erl_pid)
+                .map(|task| {
+                    task.interp
+                        .x_regs
+                        .iter()
+                        .chain(task.interp.y_stack.iter())
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if let Some(proc) = self.table.get_mut(&erl_pid) {
+                // Push live registers into young gen.  This is the v0.2 equivalent
+                // of BEAM's `test_heap` instruction pre-allocating space: BEAM stores
+                // its terms on the heap before executing; DREAM holds them in
+                // `ProcessImpl::x_regs` (Rust Vecs).  Explicitly copying them in here
+                // gives the GC meaningful young-gen content to evaluate.
+                for term in &roots {
+                    proc.heap.alloc(term.clone());
+                }
+                // Run GC if the young generation has any content.  `gc_minor`
+                // escalates automatically to `gc_major` when the escalation criteria
+                // are met (counter saturation or old-gen full).
+                if proc.heap.young_len() > 0 {
+                    proc.heap.gc_minor(&roots, None);
+                }
+            }
+        }
+
         // Drain spawn intents: create Tasks for all newly-spawned processes.
         self.drain_spawn_intents();
 

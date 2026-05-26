@@ -6,11 +6,13 @@
 //! See ADR 0008 for the oracle curation policy.
 
 mod bif;
+mod gc;
 mod interp;
 mod mailbox;
 mod process;
 
 pub use bif::gen_bif_oracle;
+pub use gc::gen_gc_oracle;
 pub use interp::gen_interp_oracle;
 pub use mailbox::gen_mailbox_oracle;
 pub use process::gen_process_oracle;

@@ -18,3 +18,6 @@ erly-symbols = { workspace = true }
 [dev-dependencies]
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+serde = { workspace = true }
+toml = { workspace = true }

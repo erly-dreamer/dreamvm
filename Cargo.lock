@@ -639,7 +639,10 @@ dependencies = [
  "dreamvm-process",
  "dreamvm-term",
  "dreamvm-test-fixtures",
+ "dreamvm-test-harness",
  "erly-symbols",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]

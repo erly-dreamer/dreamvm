@@ -6,6 +6,8 @@
 //! The five v0.1 fixtures cover: factorial recursion, basic arithmetic,
 //! comparison operators, type-test guards, and exception paths. The v0.2
 //! `ring.beam` fixture exercises multi-process spawn and message passing.
+//! The v0.3 `gc_stress.beam` fixture runs an integer-arithmetic loop over
+//! 500 iterations to exercise the scheduler's slot-boundary GC trigger.
 //! All `.beam` bytes are embedded at compile time via `include_bytes!`; no
 //! I/O at runtime.
 //!
@@ -25,6 +27,7 @@ static ARITH_BEAM: &[u8] = include_bytes!("../fixtures/arith.beam");
 static COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/compare.beam");
 static EXCEPTIONS_BEAM: &[u8] = include_bytes!("../fixtures/exceptions.beam");
 static FACTORIAL_BEAM: &[u8] = include_bytes!("../fixtures/factorial.beam");
+static GC_STRESS_BEAM: &[u8] = include_bytes!("../fixtures/gc_stress.beam");
 static GUARDS_BEAM: &[u8] = include_bytes!("../fixtures/guards.beam");
 static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
 
@@ -48,6 +51,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "compare" => COMPARE_BEAM,
         "exceptions" => EXCEPTIONS_BEAM,
         "factorial" => FACTORIAL_BEAM,
+        "gc_stress" => GC_STRESS_BEAM,
         "guards" => GUARDS_BEAM,
         "ring" => RING_BEAM,
         other => panic!(
@@ -88,6 +92,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "compare",
         "exceptions",
         "factorial",
+        "gc_stress",
         "guards",
         "ring",
     ]
@@ -102,9 +107,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn list_fixtures_returns_six_names_in_sorted_order() {
+    fn list_fixtures_returns_seven_names_in_sorted_order() {
         let names = list_fixtures();
-        assert_eq!(names.len(), 6);
+        assert_eq!(names.len(), 7);
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
@@ -117,6 +122,7 @@ mod tests {
                 "compare",
                 "exceptions",
                 "factorial",
+                "gc_stress",
                 "guards",
                 "ring"
             ]
