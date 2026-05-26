@@ -4,4 +4,25 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "crypto:* NIFs: binary I/O, bignum, streaming hash via Resource<HashState>"
+description = "crypto:hash/2 + crypto:strong_rand_bytes/1 BIFs via ring + tiny-keccak + md-5"
+
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+erly-symbols = { workspace = true }
+ring = { workspace = true }
+# SHA3 (sha3_256, sha3_512) -- ring 0.17 does not expose SHA-3; tiny-keccak is
+# the idiomatic pure-Rust alternative. Features "sha3" enables Sha3::v256/v512.
+# OTP source: lib/crypto/c_src/crypto.c uses OpenSSL's EVP_sha3_256/EVP_sha3_512.
+tiny-keccak = { version = "2.0", features = ["sha3"] }
+# MD5 -- ring 0.17 does not expose MD5 (dropped as too-weak-for-ring's threat model).
+# md-5 is the RustCrypto crate used by the wider ecosystem. Feature "oid" not needed.
+# OTP source: lib/crypto/c_src/crypto.c uses OpenSSL's EVP_md5.
+md-5 = "0.10"
+
+[dev-dependencies]
+dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+serde = { workspace = true }
+toml = { workspace = true }

@@ -7,6 +7,7 @@
 
 mod bif;
 mod code_server;
+mod crypto;
 mod ets;
 mod gc;
 mod interp;
@@ -18,6 +19,7 @@ mod process;
 
 pub use bif::gen_bif_oracle;
 pub use code_server::gen_code_server_oracle;
+pub use crypto::gen_crypto_oracle;
 pub use ets::gen_ets_oracle;
 pub use gc::gen_gc_oracle;
 pub use interp::gen_interp_oracle;
