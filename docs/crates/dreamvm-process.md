@@ -322,3 +322,24 @@ crates.
   `pid.inner()` (the underlying `erly_symbols::Pid`). Mildly confusing
   duplication. Pick one shape with rationale, or document the layered
   intent, before B2 adds more call sites.
+
+### v0.3 post-mortem follow-ups (v0.4 pickup)
+
+Items surfaced during the v0.3 buildout that don't block v0.3
+release but need v0.4 attention.
+
+- **Unbounded signal queue** (post-mortem D). `VecDeque<Signal>` --
+  malicious peer or buggy supervisor can flood -> OOM. OTP has
+  `max_heap_size` per-process to bound this. v0.4-5 hardening item
+  alongside the multi-tenant primary landing.
+- **`pending_signal_wakeups` name lies** (post-mortem #6 from
+  earlier list). C2 fix-pass reused it for message-arrival wakeups;
+  both routes are correct but the name doesn't reflect what it
+  carries. Rename to `pending_wakeups` is overdue (mechanical;
+  ProcessTable + scheduler + dist/router call sites).
+- **`erly_symbols::Pid` allocation atomicity under multi-scheduler
+  spawn pressure** (post-mortem H). Whether `Pid::new` uses
+  `AtomicU64::fetch_add` vs a Mutex is untested. ABA semantics on
+  creation-counter rollover also not exercised. Owned by the erly
+  project (`~/projects/erly/crates/erly-symbols/`); cross-ref here
+  because multi-scheduler spawn pressure is the forcing consumer.

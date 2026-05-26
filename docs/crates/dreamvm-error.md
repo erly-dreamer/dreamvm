@@ -306,3 +306,25 @@ foundation tier.
   opcodes do. Confirm at that point whether the conversion happens
   in `dreamvm-error` (exception-shape rule) or `dreamvm-interp`
   (loop mechanic).
+
+### v0.3 post-mortem follow-ups (v0.4 pickup)
+
+Items surfaced during the v0.3 buildout that don't block v0.3
+release but need v0.4 attention.
+
+- **No stacktrace machinery** (post-mortem I). `try/catch` works at
+  the value level but `erlang:get_stacktrace/0` returns `[]`.
+  gen_server crash reports print `{module, function, arity, []}` --
+  diagnostic information is missing. Required by OTP error_logger
+  / SASL once they actually run. v0.4 work: stack-frame format for
+  Rust frames (Open Question already above) + materialisation
+  contract with `dreamvm-interp` + integration test against OTP
+  error_logger.
+- **Exception class shape audit** (post-mortem J). `Exception::class`
+  covers error / exit / throw, but the `freason` bit layout match
+  against OTP's `EXC_PRIMARY_BITS` is unaudited. Differential
+  oracle tests cover BIF result values but not the class atom in
+  differential. v0.4 audit: walk OTP's `error.h`, confirm each
+  freason flag DREAM uses maps to the right semantics; add
+  differential entries for class+reason where they currently
+  silent-pass.

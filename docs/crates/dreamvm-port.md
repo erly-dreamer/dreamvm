@@ -155,6 +155,16 @@ pulled from a global). Per ADR 0002, async I/O lands at this layer and above.
   inherit is correct for debugging; v0.4 can add explicit stderr capture if a
   Phoenix workload requires it.
 
+### v0.3 post-mortem follow-ups (v0.4 pickup)
+
+Items surfaced during the v0.3 buildout that don't block v0.3
+release but need v0.4 attention.
+
+- **`RwLock` contention on `PortTable`** (post-mortem F, cross-
+  ref). Single global `RwLock<HashMap<u64, Port>>` per scheduler.
+  Acceptable at v0.3 single-pool; v0.4 multi-pool may surface
+  writer-starvation if port-spawn workloads compete.
+
 ## BEAM-compat deviations
 
 Known divergences from C BEAM semantics at v0.3. Each entry records the

@@ -242,3 +242,17 @@ compiled output.
   hundreds of files, the embedded approach becomes a compile-time
   cost. Track total embedded size; switch to filesystem loading if it
   crosses ~5 MB.
+
+### v0.3 post-mortem follow-ups (v0.4 pickup)
+
+Items surfaced during the v0.3 buildout that don't block v0.3
+release but need v0.4 attention.
+
+- **`.provenance.toml` lacks source-file hashes** (post-mortem T).
+  Only stores OTP version + generation timestamp. If a `.erl` is
+  edited but `gen-fixtures` not re-run, the committed `.beam` is
+  silently stale -- the workspace builds + tests pass but exercise
+  outdated bytecode. Fix: extend `gen-fixtures` xtask to compute
+  `sha256` of every `.erl` and write `[fixtures.<name>] source_hash
+  = "<sha>"` next to the `.beam`. Add a `check-fixture-freshness`
+  xtask that re-hashes sources and compares; wire into preflight.

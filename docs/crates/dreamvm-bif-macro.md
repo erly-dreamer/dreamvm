@@ -275,6 +275,18 @@ are deps of the *consumer crate*, not this crate.
   length for `Repr::Cons` chains and `Repr::Binary`, consistent with the cost
   model in `bif-integration/discussion.md`.
 
+### v0.3 post-mortem follow-ups (v0.4 pickup)
+
+Items surfaced during the v0.3 buildout that don't block v0.3
+release but need v0.4 attention.
+
+- **Generated `bif_X_inner` / shim functions are NOT
+  `#[doc(hidden)]`** (post-mortem N). They appear in `cargo doc`
+  as public API. Reader noise; nobody outside the macro should
+  reference them. Fix: extend `build_wrapper_fn` +
+  `build_process_wrapper_fn` to emit `#[doc(hidden)]` on the
+  inner / shim items. Trivial; do as v0.4 W0-style cleanup.
+
 - **Panic payload dropped** (v0.3 enrichment). The wrapper's `catch_unwind`
   recovery branch produces `error:rust_panic` and silently drops the panic
   payload. At v0.3, when the process has a heap allocator, the wrapper should

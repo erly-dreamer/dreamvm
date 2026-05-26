@@ -225,8 +225,10 @@ No DREAM-crate dependencies; this is the foundation.
 - **Binary representation choice for v0.2.** Heap-binary vs
   refc-binary threshold. Defer to v0.2 with the GC work.
 - **Should `Term` impl `Display`?** Useful for debugging; the
-  default `Debug` derive is verbose. v0.1 defers; impl when a
-  consumer (probably `dreamvm-cli`'s error reporter) needs it.
+  default `Debug` derive is verbose. v0.1 defers; v0.3 confirmed
+  the need (every downstream tool reinvents one --
+  `dreamvm-cli::format_term` is hand-rolled). Queued for v0.4
+  W0-style cleanup.
 - **ETF round-trip real-fixture tests** (`binary_to_term/1` on
   pinned OTP, decode via `erly-etf`, encode back, compare bytes).
   v0.1 has no `erly-etf` dependency in `dreamvm-term` (the conversion
@@ -234,3 +236,30 @@ No DREAM-crate dependencies; this is the foundation.
   Out-of-domain note above). Trigger: when a v0.2 consumer needs
   `Term <-> erly_etf::Term` conversion, wire it up and add the
   round-trip fixture under `dreamvm-test-fixtures`.
+
+### v0.3 post-mortem follow-ups (v0.4 pickup)
+
+Items surfaced during the v0.3 buildout that don't block v0.3
+release but need v0.4 attention.
+
+- **Per-process memory floor: 32KB/process for X-register file
+  alone** (post-mortem A). `Vec<Term>` length 1024 × ~32-byte Term.
+  At 10k procs that's 320MB just for register files. OTP packs
+  far tighter via NaN-boxing / tagged-pointer rep. Forcing
+  consumer: v0.5 LiveView cluster acceptance. Tied to the
+  term-representation revisit; lands at v0.4 JIT-pre-foundation.
+- **Binary cloning on send** (post-mortem B). `Repr::Binary(Vec<u8>)`
+  is owned; send-to-N = N copies. OTP uses refc-binaries (atomic
+  refcount, shared bytes) for binaries > 64 bytes. Phoenix HTML
+  broadcast = 10MB+ churn per send. v0.4-5 perf-hardening item.
+- **No bigint** (post-mortem C). `Repr::Int` is `i64`. `factorial(21)`
+  wraps. Erlang transparently promotes. Add `Repr::BigInt(num_bigint::
+  BigInt)` variant; arith BIFs auto-promote on overflow.
+  Forcing consumer: v0.4 `crypto:mod_pow/3` + any honest arithmetic
+  acceptance test. Cross-ref `dreamvm-bif-erlang` (arith BIFs).
+- **`Repr::Map` sorted-key invariant enforced by convention, not
+  type** (post-mortem item 1, original list). Every Map-construction
+  site must remember to sort. v0.3 G1 fix-pass plugged one site;
+  any other (BIF return, dist receive, hand-construction) could
+  violate. Fix: add `Term::map_sorted(pairs) -> Term` constructor
+  + deprecate raw `Repr::Map(unsorted_vec)` construction outside it.

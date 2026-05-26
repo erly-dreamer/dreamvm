@@ -1,0 +1,16 @@
+# Pinned Rust toolchain for DREAM.
+#
+# The workspace's MSRV (in root Cargo.toml's [workspace.package]) is the
+# lower bound; this file pins the exact toolchain version the project
+# was developed + tested against, so a fresh checkout uses the same
+# rustc + clippy as the developer who shipped the most recent commit.
+#
+# Bump deliberately: a newer rustc may surface new clippy lints that
+# the `-D warnings` gate (in `cargo xtask preflight`) will reject.
+# Bumping the toolchain pin is a one-line PR that should be reviewed
+# alongside the clippy fallout it surfaces.
+
+[toolchain]
+channel = "1.85.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

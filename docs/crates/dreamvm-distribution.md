@@ -164,3 +164,19 @@ Async (tokio); built on `erly-erldist-tokio`. Layer-8 crate -- depends on
 - Does `dreamvm-distribution` hold the tokio runtime, or does it receive a handle
   from `dreamvm-sched`? Coordinate with `dreamvm-sched` at B-chunk start; sharing
   the sched's tokio runtime is preferred over a separate executor.
+
+### v0.3 post-mortem follow-ups (v0.4 pickup)
+
+Items surfaced during the v0.3 buildout that don't block v0.3
+release but need v0.4 attention.
+
+- **Dist exit-reason validation missing** (post-mortem W).
+  `Signal::Down { reason }` is built from an ETF-decoded term;
+  `term_conv` doesn't validate the shape. A malformed peer could
+  ship junk that propagates through DOWN messages to the local
+  process. Security concern -- a peer is partially trusted (cookie-
+  authenticated) but not validated for term-shape correctness. v0.4
+  fix: when converting incoming EXIT / DOWN / EXIT2 reasons, validate
+  the shape against a small accept-list (atom; `{atom, [stacktrace
+  entries]}`; binary) and substitute `{error, malformed_reason}` on
+  divergence. Adds a `BEAM-compat deviations` entry below.

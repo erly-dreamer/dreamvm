@@ -207,3 +207,20 @@ Per ADR 0002, layer-5 crates are foundation tier.
   cost is visible in the ring.beam benchmark, consider a linked-list-based
   structure or an explicit removal-cursor approach. Hold until profiling data
   exists.
+
+### v0.3 post-mortem follow-ups (v0.4 pickup)
+
+Items surfaced during the v0.3 buildout that don't block v0.3
+release but need v0.4 attention.
+
+- **Unbounded mailbox** (post-mortem D). `VecDeque<Term>` -- no
+  bound. A flood of messages can OOM. OTP has
+  `{message_queue_data, off_heap}` + `max_heap_size` per-process.
+  v0.4-5 hardening item before the multi-tenant primary landing.
+- **Binary cloning on send** (post-mortem B). Every send of a
+  `Repr::Binary(Vec<u8>)` deep-clones the bytes. OTP uses refc-
+  binaries (atomic refcount, shared bytes) for binaries > 64 bytes.
+  Phoenix HTML broadcasts (100KB+ payload × N subscribers) = N×size
+  allocation per broadcast. Owned by `dreamvm-term` (binary repr);
+  cross-ref here because the mailbox is where the copying happens
+  on send.

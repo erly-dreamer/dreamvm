@@ -255,3 +255,22 @@ tier (layers 4-5).
   whether that surfaces as `badatom` at the interpreter level is a
   `dreamvm-error` question. Coordinate when `dreamvm-error`'s
   exception taxonomy is written.
+
+### v0.3 post-mortem follow-ups (v0.4 pickup)
+
+Items surfaced during the v0.3 buildout that don't block v0.3
+release but need v0.4 attention.
+
+- **AtomTable interior-mutability contention under multi-scheduler**
+  (post-mortem E). `Arc<AtomTable>` shared across scheduler +
+  process table; `intern(&self)` takes `&self`. If the impl is
+  `Mutex<HashMap>`, every atom intern is a contention point. Spawn-
+  intent records MFA atoms; spawn storms hammer it. Untested at
+  multi-scheduler. v0.4 multi-pool landing will surface this. Fix
+  options: sharded interior `Mutex<HashMap>`; `DashMap`; lock-free
+  string-intern table.
+- **Atom rate-limiter not present** (post-mortem K). A malicious
+  `.beam` with 100k unique atoms exhausts the table. Multi-tenant
+  doc (`~/projects/dreamvm-docs/multi-tenant-security/`) names per-
+  tenant atom creation budget; v0.7+ primary landing. Cross-ref
+  here because the table is where the rate-limit would live.

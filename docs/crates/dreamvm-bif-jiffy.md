@@ -144,4 +144,17 @@ same-layer DAGs are allowed (per ADR 0001).
 
 ## Open questions
 
-(none at v0.3 ship)
+### v0.3 post-mortem follow-ups (v0.4 pickup)
+
+Items surfaced during the v0.3 buildout that don't block v0.3
+release but need v0.4 attention.
+
+- **`serde_json` number-handling divergence from Erlang on edge
+  cases** (post-mortem U). `serde_json::Value::Number` doesn't
+  distinguish int-vs-float at parse-time the way Erlang does.
+  `jiffy:decode("1.0")` in DREAM could return `1` (Repr::Int)
+  where OTP returns `1.0` (Repr::Float). Untested at the edge.
+  v0.4 fix: add oracle entries exercising `1` vs `1.0`, `1.0e10`
+  vs `10000000000`, negative zero, and the i64-overflow path
+  (currently silently lossy to f64). If divergence is real, fork
+  the parse path to preserve Erlang's int-when-no-decimal rule.

@@ -176,4 +176,22 @@ interfaces with `dreamvm-process` via a hook trait. Layer-7 crate; may hold
 
 ## Open questions
 
-(none outstanding after B1 buildout)
+### v0.3 post-mortem follow-ups (v0.4 pickup)
+
+Items surfaced during the v0.3 buildout that don't block v0.3
+release but need v0.4 attention.
+
+- **`RwLock<HashMap>` contention under load** (post-mortem F,
+  cross-ref). Table-level rwlock works at v0.3 scale; v0.4 multi-
+  scheduler concurrent ETS access (especially `read_concurrency=
+  true` workloads) will surface writer-starves-readers behaviour.
+  Already documented as v0.4 in `dreamvm-persistent-term.md` for
+  the persistent-term store; ETS shares the pattern.
+- **`#[bif]` dispatch shims for `ets:*/N` MFAs** (cross-ref to the
+  scope-doc note above). The `EtsRegistry` API exists but no
+  `ets:*/N` MFA dispatch entries are registered in
+  `dreamvm-bif-erlang`'s BIF table -- interpreted bytecode that
+  calls `ets:new/2` would fail with `undef`. Z2 P2 (Phoenix-
+  readiness persona) flagged this as a critical gap for
+  Phoenix-readiness testing. v0.4 coordinated chunk: ship the
+  ets:* / persistent_term:* / code:* shim BIF set.
