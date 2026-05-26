@@ -4,20 +4,24 @@
 //! - `application:which_applications/0` (running applications)
 //! - `application:loaded_applications/0` (loaded applications)
 //! - `supervisor:which_children/1` (one level of a supervision tree)
+//! - `supervisor:count_children/1` (child counters for a supervisor)
 //! - `application_controller:get_master/1` (application master pid)
+//! - `application_master:get_child/1` (top-level supervisor pid)
 //!
 //! Reference: `lib/kernel/src/application.erl`,
 //! `lib/stdlib/src/supervisor.erl`,
-//! `lib/kernel/src/application_controller.erl`.
+//! `lib/kernel/src/application_controller.erl`,
+//! `lib/kernel/src/application_master.erl`.
 //!
-//! The recursive supervision-tree walk lives in [`crate::Session`]; the
-//! bare submodule API is one RPC at a time.
+//! The bare submodule API issues one RPC at a time; callers own any
+//! recursive traversal and set their own traversal budget.
 //!
 //! `which_applications` and `loaded_applications` delegate to
 //! `rizer-app-runtime`'s public encoders and decoders so the wire
 //! shape lives in one place (per ADR 0017, the sans-io codec is the
-//! canonical home). `supervision_tree` and `application_master` stay
-//! local: neither verb is in `rizer-app-runtime`'s scope.
+//! canonical home). `supervision_tree`, `count_children`,
+//! `application_master`, and `application_master_child` stay local:
+//! none of these verbs are in `rizer-app-runtime`'s scope.
 
 use rizer_app_runtime::{
     AppRuntimeError, encode_loaded_applications_call, encode_which_applications_call,
@@ -28,7 +32,7 @@ use rizer_rpc::{PendingId, Rpc};
 use rizer_symbols::{Atom, Pid};
 
 // ---------------------------------------------------------------------------
-// ChildPidState
+// ChildState
 // ---------------------------------------------------------------------------
 
 /// The `Child` field from `supervisor:which_children/1`. OTP returns either a
@@ -39,7 +43,7 @@ use rizer_symbols::{Atom, Pid};
 /// means no process started yet (a `simple_one_for_one` empty slot, or a
 /// child that won't restart).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChildPidState {
+pub enum ChildState {
     /// The child has a running pid.
     Running(Pid),
     /// OTP atom `restarting`: child crashed, restart in progress.
@@ -51,7 +55,7 @@ pub enum ChildPidState {
 use crate::{
     ReplyParser,
     error::{ClusterError, ReplyParseError},
-    parsers::{expect_atom, expect_list, expect_tuple},
+    parsers::{expect_atom, expect_list, expect_nonneg_integer, expect_tuple},
 };
 
 use rizer_erldist::DistMessage;
@@ -131,11 +135,11 @@ pub enum ChildKind {
 pub struct ChildSpec {
     /// Child specification identifier (any term).
     pub id: Term,
-    /// The child process state: `Running(Pid)` for a live child, `Restarting`
-    /// when the child crashed and a restart is in progress, or `Undefined`
-    /// when no process is started (a `simple_one_for_one` empty slot or a
-    /// child configured not to restart). See [`ChildPidState`].
-    pub pid: ChildPidState,
+    /// Current child process state: `Running(Pid)` for a live child,
+    /// `Restarting` when the child crashed and a restart is in progress, or
+    /// `Undefined` when no process is started (a `simple_one_for_one` empty
+    /// slot or a child configured not to restart). See [`ChildState`].
+    pub state: ChildState,
     /// Whether the child is a worker or a supervisor.
     pub kind: ChildKind,
     /// Either an explicit list of modules or the `dynamic` sentinel.
@@ -162,13 +166,30 @@ pub enum ChildModules {
 /// A one-level view of a supervision tree.
 ///
 /// The bare `supervision_tree` verb returns exactly one level.
-/// The [`crate::Session::supervision_tree`] method walks recursively.
+/// The [`crate::Session::supervision_tree`] method also returns one
+/// level; recursive walks are owned by callers that can set their own
+/// traversal budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisionTree {
     /// The supervisor whose children were queried.
     pub supervisor: SupervisorRef,
     /// The direct children of `supervisor`.
     pub children: Vec<ChildSpec>,
+}
+
+/// Counters returned by `supervisor:count_children/1`.
+///
+/// Reference: `lib/stdlib/src/supervisor.erl::count_children/1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildCounts {
+    /// Total child specs known to the supervisor.
+    pub specs: u64,
+    /// Children with an active process.
+    pub active: u64,
+    /// Children whose type is `supervisor`.
+    pub supervisors: u64,
+    /// Children whose type is `worker`.
+    pub workers: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -242,10 +263,10 @@ fn parse_which_children(
         let elems = expect_tuple(item, 4, "which_children entry")?;
         let id = elems[0].clone();
         // Child is pid | 'restarting' | 'undefined'.
-        let pid = match &elems[1] {
-            Term::Pid(p) => ChildPidState::Running(p.clone()),
-            Term::Atom(a) if a.as_str() == "restarting" => ChildPidState::Restarting,
-            Term::Atom(a) if a.as_str() == "undefined" => ChildPidState::Undefined,
+        let state = match &elems[1] {
+            Term::Pid(p) => ChildState::Running(p.clone()),
+            Term::Atom(a) if a.as_str() == "restarting" => ChildState::Restarting,
+            Term::Atom(a) if a.as_str() == "undefined" => ChildState::Undefined,
             other => {
                 return Err(ReplyParseError::UnexpectedShape {
                     context: "which_children child pid",
@@ -279,7 +300,7 @@ fn parse_which_children(
         };
         children.push(ChildSpec {
             id,
-            pid,
+            state,
             kind,
             modules,
         });
@@ -319,6 +340,111 @@ fn parse_master_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
         Term::Pid(p) => Ok(Some(p)),
         other => Err(ReplyParseError::UnexpectedShape {
             context: "application_master reply",
+            got: crate::error::describe_term(&other),
+        }),
+    }
+}
+
+/// Build a request for `supervisor:count_children/1`.
+///
+/// Reply is a proplist with `specs`, `active`, `supervisors`, and
+/// `workers` counters. Unknown proplist keys are ignored.
+/// Reference: `lib/stdlib/src/supervisor.erl::count_children/1`.
+pub fn count_children(
+    rpc: &mut Rpc,
+    root: SupervisorRef,
+) -> Result<(PendingId, DistMessage, ReplyParser<ChildCounts>), ClusterError> {
+    let supervisor = known_atom("supervisor");
+    let count_children_fn = known_atom("count_children");
+    let args = Term::List {
+        elements: vec![root.to_term()],
+        tail: Box::new(Term::Nil),
+    };
+    let (id, msg) = rpc.call(supervisor, count_children_fn, args);
+    let parser = ReplyParser::new(parse_count_children);
+    Ok((id, msg, parser))
+}
+
+fn parse_count_children(t: Term) -> Result<ChildCounts, ReplyParseError> {
+    let mut counts = ChildCounts {
+        specs: 0,
+        active: 0,
+        supervisors: 0,
+        workers: 0,
+    };
+    let mut seen_specs = false;
+    let mut seen_active = false;
+    let mut seen_supervisors = false;
+    let mut seen_workers = false;
+
+    for item in expect_list(&t, "count_children reply")? {
+        let elems = expect_tuple(item, 2, "count_children entry")?;
+        let key = expect_atom(&elems[0], "count_children key")?;
+        let value = expect_nonneg_integer(&elems[1], "count_children value")?;
+        match key.as_str() {
+            "specs" => {
+                counts.specs = value;
+                seen_specs = true;
+            }
+            "active" => {
+                counts.active = value;
+                seen_active = true;
+            }
+            "supervisors" => {
+                counts.supervisors = value;
+                seen_supervisors = true;
+            }
+            "workers" => {
+                counts.workers = value;
+                seen_workers = true;
+            }
+            _ => {}
+        }
+    }
+
+    if seen_specs && seen_active && seen_supervisors && seen_workers {
+        Ok(counts)
+    } else {
+        Err(ReplyParseError::UnexpectedShape {
+            context: "count_children reply",
+            got: crate::error::describe_term(&t),
+        })
+    }
+}
+
+/// Build a request for `application_master:get_child/1`.
+///
+/// Reply is `{RootSupervisorPid, AppCallbackModule}` or the atom `error`.
+/// Returns `Some(pid)` for the root supervisor pid, or `None` when the
+/// application master returns `error` (e.g. master not yet started).
+/// Reference: `lib/kernel/src/application_master.erl::get_child/1`.
+pub fn application_master_child(
+    rpc: &mut Rpc,
+    master: Pid,
+) -> Result<(PendingId, DistMessage, ReplyParser<Option<Pid>>), ClusterError> {
+    let application_master = known_atom("application_master");
+    let get_child = known_atom("get_child");
+    let args = Term::List {
+        elements: vec![Term::Pid(master)],
+        tail: Box::new(Term::Nil),
+    };
+    let (id, msg) = rpc.call(application_master, get_child, args);
+    let parser = ReplyParser::new(parse_master_child_reply);
+    Ok((id, msg, parser))
+}
+
+fn parse_master_child_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
+    match t {
+        Term::Atom(a) if a.as_str() == "error" => Ok(None),
+        Term::Tuple(elements) if elements.len() == 2 => match &elements[0] {
+            Term::Pid(pid) => Ok(Some(pid.clone())),
+            other => Err(ReplyParseError::UnexpectedShape {
+                context: "application_master get_child root",
+                got: crate::error::describe_term(other),
+            }),
+        },
+        other => Err(ReplyParseError::UnexpectedShape {
+            context: "application_master get_child reply",
             got: crate::error::describe_term(&other),
         }),
     }

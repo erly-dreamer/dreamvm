@@ -1864,6 +1864,7 @@ name = "rizer-cluster"
 version = "0.0.0"
 dependencies = [
  "rizer-app-runtime",
+ "rizer-code",
  "rizer-companion-beams",
  "rizer-epmd-blocking",
  "rizer-erldist",

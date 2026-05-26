@@ -55,7 +55,7 @@ pub use rizer_erldist_tokio::ConnectOptions;
 // Re-export typed reply shapes from rizer-cluster so consumers need only
 // one dep for the live client and its result types.
 pub use rizer_cluster::app::{
-    ApplicationEntry, ChildKind, ChildModules, ChildPidState, ChildSpec, SupervisionTree,
+    ApplicationEntry, ChildKind, ChildModules, ChildSpec, ChildState, SupervisionTree,
     SupervisorRef,
 };
 pub use rizer_cluster::ets::{

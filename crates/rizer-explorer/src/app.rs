@@ -6,7 +6,7 @@
 use std::io::Write;
 
 use rizer_cluster::app::{
-    ApplicationEntry, ChildKind, ChildModules, ChildPidState, ChildSpec, SupervisorRef,
+    ApplicationEntry, ChildKind, ChildModules, ChildSpec, ChildState, SupervisorRef,
 };
 
 use crate::args::{AppListArgs, AppMasterArgs, AppTreeArgs};
@@ -75,7 +75,7 @@ pub fn run_tree(args: &AppTreeArgs, stdout: &mut dyn Write, stderr: &mut dyn Wri
             table.push_row(vec![
                 format_term(&child.id),
                 format_child_kind(child.kind),
-                format_child_pid(&child.pid),
+                format_child_pid(&child.state),
                 format_modules(child),
             ]);
         }
@@ -100,11 +100,11 @@ fn resolve_supervisor_ref(
     }
 }
 
-fn format_child_pid(state: &ChildPidState) -> String {
+fn format_child_pid(state: &ChildState) -> String {
     match state {
-        ChildPidState::Running(pid) => format_pid(pid),
-        ChildPidState::Restarting => "restarting".to_owned(),
-        ChildPidState::Undefined => "-".to_owned(),
+        ChildState::Running(pid) => format_pid(pid),
+        ChildState::Restarting => "restarting".to_owned(),
+        ChildState::Undefined => "-".to_owned(),
     }
 }
 
@@ -161,7 +161,7 @@ pub fn run_master(args: &AppMasterArgs, stdout: &mut dyn Write, stderr: &mut dyn
 #[cfg(test)]
 mod tests {
     use super::format_child_pid;
-    use rizer_cluster::app::ChildPidState;
+    use rizer_cluster::app::ChildState;
     use rizer_symbols::{Atom, Pid};
 
     fn test_pid() -> Pid {
@@ -172,20 +172,20 @@ mod tests {
     #[test]
     fn format_child_pid_running_is_pid_string() {
         let pid = test_pid();
-        let s = format_child_pid(&ChildPidState::Running(pid));
+        let s = format_child_pid(&ChildState::Running(pid));
         // format_pid produces a string containing '<' and '>'.
         assert!(s.contains('<') && s.contains('>'), "pid string: {s}");
     }
 
     #[test]
     fn format_child_pid_restarting_renders_as_restarting() {
-        let s = format_child_pid(&ChildPidState::Restarting);
+        let s = format_child_pid(&ChildState::Restarting);
         assert_eq!(s, "restarting");
     }
 
     #[test]
     fn format_child_pid_undefined_renders_as_dash() {
-        let s = format_child_pid(&ChildPidState::Undefined);
+        let s = format_child_pid(&ChildState::Undefined);
         assert_eq!(s, "-");
     }
 }

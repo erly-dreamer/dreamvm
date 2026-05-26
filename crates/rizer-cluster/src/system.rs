@@ -2,14 +2,17 @@
 //!
 //! Wraps:
 //! - `erlang:system_info/1` (single-key-per-call shape)
+//! - `erlang:system_flag/2`
 //! - `erlang:memory/0`
 //! - `erlang:statistics/1`
 //! - `erlang:nodes/0`
+//! - `erlang:nodes/1` (filtered form)
 //!
-//! `system_info`, `memory`, and `statistics` delegate to
-//! `rizer-system-info` per ADR 0017. `nodes` stays cluster-local
-//! (the wider `nodes_with_info` form is in rizer-system-info but the
-//! bare `nodes()` shape is fine to keep here).
+//! `system_info`, `system_flag`, `memory`, `statistics`, and
+//! `nodes(Filter)` delegate to `rizer-system-info` per ADR 0017.
+//! `nodes/0` and `nodes(connected)` stay cluster-local (the wider
+//! `nodes_with_info` form is in rizer-system-info but the bare
+//! `nodes()` shape is fine to keep here).
 //!
 //! Reference: `~/github/erlang/otp/erts/preloaded/src/erlang.erl`.
 
@@ -17,8 +20,9 @@ use rizer_etf::Term;
 use rizer_rpc::{PendingId, Rpc};
 use rizer_symbols::{Atom, NodeName};
 use rizer_system_info::{
-    SystemInfoError, encode_memory_call, encode_statistics_call, encode_system_info_call,
-    parse_memory_reply, parse_statistics_reply, parse_system_info_reply,
+    SystemInfoError, encode_memory_call, encode_nodes_filtered_call, encode_statistics_call,
+    encode_system_flag_call, encode_system_info_call, parse_memory_reply, parse_nodes_reply,
+    parse_statistics_reply, parse_system_flag_reply, parse_system_info_reply,
 };
 
 use crate::{
@@ -54,8 +58,8 @@ pub use rizer_system_info::SystemInfoValue;
 pub use rizer_system_info::SystemInfo;
 
 pub use rizer_system_info::{
-    BuildKind, EmuFlavor, MemorySnapshot, NodeInfo, NodeTypeInfo, SchedulerWallTime, StatisticsKey,
-    StatisticsValue, TimeOffset, TimeWarpMode,
+    BuildKind, EmuFlavor, MemorySnapshot, NodeFilter, NodeInfo, NodeTypeInfo, SchedulerWallTime,
+    StatisticsKey, StatisticsValue, SystemFlag, SystemFlagPrevious, TimeOffset, TimeWarpMode,
 };
 
 // ---------------------------------------------------------------------------
@@ -101,6 +105,52 @@ pub fn statistics(
     let parser = ReplyParser::new(move |t| {
         parse_statistics_reply(t, key, label)
             .map_err(|e| reply_parse_error_from_system_info(e, label))
+    });
+    Ok((id, msg, parser))
+}
+
+/// Build a request for `erlang:system_flag(Flag, Value)`.
+///
+/// Returns the previous value of the flag, wrapped in a typed
+/// [`SystemFlagPrevious`] so callers can restore the original setting if
+/// needed. Encode errors (e.g. an out-of-range `SchedulerWallTime` value)
+/// surface as [`ClusterError::InvalidArgument`].
+///
+/// Reference: `~/github/erlang/otp/erts/preloaded/src/erlang.erl::system_flag/2`.
+pub fn system_flag(
+    rpc: &mut Rpc,
+    flag: SystemFlag,
+) -> Result<(PendingId, DistMessage, ReplyParser<SystemFlagPrevious>), ClusterError> {
+    let env = encode_system_flag_call(&flag).map_err(|_| ClusterError::InvalidArgument {
+        reason: "invalid system_flag argument",
+    })?;
+    let label = env.label;
+    let (id, msg) = rpc.call(env.module, env.function, env.args);
+    let flag_clone = flag.clone();
+    let parser = ReplyParser::new(move |t| {
+        parse_system_flag_reply(t, &flag_clone, label)
+            .map_err(|e| reply_parse_error_from_system_info(e, label))
+    });
+    Ok((id, msg, parser))
+}
+
+/// Build a request for `erlang:nodes(Filter)`.
+///
+/// Returns the subset of connected nodes matching `filter`. Delegates to
+/// `rizer-system-info` for both the encoding and the reply decoding.
+///
+/// Reference: `~/github/erlang/otp/erts/preloaded/src/erlang.erl::nodes/1`.
+pub fn nodes_filtered(
+    rpc: &mut Rpc,
+    filter: NodeFilter,
+) -> Result<(PendingId, DistMessage, ReplyParser<Vec<NodeName>>), ClusterError> {
+    let env = encode_nodes_filtered_call(&filter).map_err(|_| ClusterError::InvalidArgument {
+        reason: "invalid nodes_filtered argument",
+    })?;
+    let label = env.label;
+    let (id, msg) = rpc.call(env.module, env.function, env.args);
+    let parser = ReplyParser::new(move |t| {
+        parse_nodes_reply(t, label).map_err(|e| reply_parse_error_from_system_info(e, label))
     });
     Ok((id, msg, parser))
 }

@@ -1,0 +1,134 @@
+//! `code` submodule -- code-server introspection verbs.
+//!
+//! Wraps:
+//! - `code:all_loaded/0` (loaded modules and their source locations)
+//! - `code:module_status/0` (bulk module status)
+//!
+//! Delegates to `rizer-code` for envelope encoding and reply decoding so the
+//! code BIF wire shape lives in one place. Maps `CodeError` onto
+//! `ReplyParseError` via the same `TermDescription`-translating pattern used
+//! by `cluster::system` and `cluster::app`.
+
+use rizer_code::{
+    CodeError, encode_all_loaded_call, encode_module_status_all_call, parse_all_loaded_reply,
+    parse_module_status_all_reply,
+};
+use rizer_erldist::DistMessage;
+use rizer_rpc::{PendingId, Rpc};
+use rizer_symbols::Atom;
+
+use crate::{
+    ReplyParser,
+    error::{ClusterError, ReplyParseError},
+};
+
+/// One entry from `code:all_loaded/0`.
+///
+/// Re-exported from `rizer-code` so consumers of `rizer-cluster` need not
+/// depend on `rizer-code` directly.
+pub use rizer_code::ModuleEntry;
+
+/// Where a module's object code lives.
+///
+/// Re-exported from `rizer-code`.
+pub use rizer_code::ModuleSource;
+
+/// The status returned by `code:module_status/0`.
+///
+/// Re-exported from `rizer-code`.
+pub use rizer_code::ModuleStatus;
+
+/// Build a request for `code:all_loaded/0`.
+///
+/// Reply is a list of `{Module, Filename}` pairs where `Filename` is either a
+/// charlist path or the atom `preloaded`.
+/// Reference: `lib/stdlib/src/code.erl::all_loaded/0`.
+pub fn all_loaded(
+    rpc: &mut Rpc,
+) -> Result<(PendingId, DistMessage, ReplyParser<Vec<ModuleEntry>>), ClusterError> {
+    let env = encode_all_loaded_call();
+    let (id, msg) = rpc.call(env.module, env.function, env.args);
+    let parser =
+        ReplyParser::new(move |t| parse_all_loaded_reply(t).map_err(reply_parse_error_from_code));
+    Ok((id, msg, parser))
+}
+
+/// Build a request for `code:module_status/0`.
+///
+/// Reply is a list of `{Module, Status}` pairs where `Status` is one of
+/// `loaded`, `modified`, or `removed`.
+/// Reference: `lib/stdlib/src/code.erl::module_status/0`.
+#[allow(clippy::type_complexity)]
+pub fn module_status_all(
+    rpc: &mut Rpc,
+) -> Result<
+    (
+        PendingId,
+        DistMessage,
+        ReplyParser<Vec<(Atom, ModuleStatus)>>,
+    ),
+    ClusterError,
+> {
+    let env = encode_module_status_all_call();
+    let (id, msg) = rpc.call(env.module, env.function, env.args);
+    let parser = ReplyParser::new(move |t| {
+        parse_module_status_all_reply(t).map_err(reply_parse_error_from_code)
+    });
+    Ok((id, msg, parser))
+}
+
+/// Map `rizer-code`'s sans-io codec error onto cluster's `ReplyParseError`.
+///
+/// Preserves the typed `TermDescription` from the source error rather than
+/// collapsing everything to `TermDescription::Other`. Mirrors the pattern
+/// used by `reply_parse_error_from_system_info` in `cluster::system`.
+fn reply_parse_error_from_code(err: CodeError) -> ReplyParseError {
+    use crate::error::TermDescription as Cluster;
+    use rizer_code::TermDescription as SrcTd;
+
+    fn map_td(td: SrcTd) -> Cluster {
+        match td {
+            SrcTd::Atom(s) => Cluster::Atom(s),
+            SrcTd::Integer(_) => Cluster::Integer,
+            SrcTd::Tuple(n) => Cluster::Tuple { arity: n },
+            SrcTd::List { length } => Cluster::List { length },
+            SrcTd::Pid => Cluster::Pid,
+            SrcTd::Port => Cluster::Port,
+            SrcTd::Map { entries } => Cluster::Map { entries },
+            SrcTd::Binary { bytes } => Cluster::Binary { bytes },
+            SrcTd::AtomCacheRef { index } => Cluster::AtomCacheRef { index },
+            SrcTd::OtherShape => Cluster::Other,
+        }
+    }
+
+    match err {
+        CodeError::BadRpc { call, reason } => ReplyParseError::UnexpectedShape {
+            context: call,
+            got: crate::error::describe_term(&reason),
+        },
+        CodeError::UnexpectedReply { call, got } => ReplyParseError::UnexpectedShape {
+            context: call,
+            got: map_td(got),
+        },
+        CodeError::WrongElementType { call, got } => ReplyParseError::UnexpectedShape {
+            context: call,
+            got: map_td(got),
+        },
+        CodeError::WrongValueType { key: _, call, got } => ReplyParseError::UnexpectedShape {
+            context: call,
+            got: map_td(got),
+        },
+        CodeError::UnknownAtomValue {
+            what: _,
+            value,
+            call,
+        } => ReplyParseError::UnexpectedShape {
+            context: call,
+            got: Cluster::Atom(value),
+        },
+        CodeError::UnknownCodeMode { value, call } => ReplyParseError::UnexpectedShape {
+            context: call,
+            got: Cluster::Atom(value.as_str().to_owned()),
+        },
+    }
+}

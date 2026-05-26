@@ -14,10 +14,14 @@
 
 use rizer_cluster::{
     ClusterError, ReplyParseError, TermDescription,
-    app::{ChildKind, ChildPidState, SupervisorRef},
+    app::{ChildKind, ChildState, SupervisorRef},
+    code::{ModuleSource, ModuleStatus},
     ets::{EtsFixation, EtsInfoKey, EtsInfoKeys, EtsTableId},
     process::{Item, LinkTarget, MonitorTarget, ProcessInfoKeys, ProcessPriority, ProcessStatus},
-    system::{StatisticsKey, StatisticsValue, SystemInfoKey, SystemInfoValue},
+    system::{
+        NodeFilter, StatisticsKey, StatisticsValue, SystemFlag, SystemFlagPrevious, SystemInfoKey,
+        SystemInfoValue,
+    },
 };
 use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, Rpc};
@@ -92,6 +96,15 @@ fn tuple3(a: Term, b: Term, c: Term) -> Term {
 
 fn tuple4(a: Term, b: Term, c: Term, d: Term) -> Term {
     Term::Tuple(vec![a, b, c, d])
+}
+
+fn charlist(s: &str) -> Term {
+    make_list(
+        s.as_bytes()
+            .iter()
+            .map(|byte| Term::SmallInteger(*byte))
+            .collect(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -629,7 +642,7 @@ fn supervision_tree_parses_children() {
     let reply = make_list(vec![child]);
     let result = parser.parse(reply).expect("parse supervision_tree");
     assert_eq!(result.children.len(), 1);
-    assert_eq!(result.children[0].pid, ChildPidState::Running(pid));
+    assert_eq!(result.children[0].state, ChildState::Running(pid));
     assert_eq!(result.children[0].kind, ChildKind::Worker);
     match &result.children[0].modules {
         ChildModules::Static(mods) => assert_eq!(mods.len(), 1),
@@ -651,7 +664,7 @@ fn supervision_tree_child_restarting() {
     );
     let reply = make_list(vec![child]);
     let result = parser.parse(reply).expect("parse restarting child");
-    assert_eq!(result.children[0].pid, ChildPidState::Restarting);
+    assert_eq!(result.children[0].state, ChildState::Restarting);
     assert_eq!(
         result.children[0].modules,
         ChildModules::Dynamic,
@@ -690,7 +703,7 @@ fn supervision_tree_simple_one_for_one_dynamic_modules() {
 }
 
 /// All three `Child` field shapes from `supervisor:which_children/1` must
-/// decode to the correct `ChildPidState` variant. A single reply carrying
+/// decode to the correct `ChildState` variant. A single reply carrying
 /// one child per shape exercises the full tri-state: `Running(Pid)`,
 /// `Restarting`, and `Undefined` (supervisor.erl `child()` type line 343).
 #[test]
@@ -721,11 +734,11 @@ fn supervision_tree_child_pid_state_all_three_shapes() {
     let reply = make_list(vec![running_child, restarting_child, undefined_child]);
     let result = parser
         .parse(reply)
-        .expect("parse all three ChildPidState shapes");
+        .expect("parse all three ChildState shapes");
     assert_eq!(result.children.len(), 3);
-    assert_eq!(result.children[0].pid, ChildPidState::Running(pid));
-    assert_eq!(result.children[1].pid, ChildPidState::Restarting);
-    assert_eq!(result.children[2].pid, ChildPidState::Undefined);
+    assert_eq!(result.children[0].state, ChildState::Running(pid));
+    assert_eq!(result.children[1].state, ChildState::Restarting);
+    assert_eq!(result.children[2].state, ChildState::Undefined);
     assert_eq!(result.children[1].modules, ChildModules::Dynamic);
     assert_eq!(result.children[2].kind, ChildKind::Supervisor);
 }
@@ -753,6 +766,55 @@ fn supervision_tree_child_bad_type_returns_error() {
 }
 
 // ---------------------------------------------------------------------------
+// app::count_children
+// ---------------------------------------------------------------------------
+
+#[test]
+fn count_children_parses_counters() {
+    let mut rpc = test_rpc();
+    let root = SupervisorRef::Name(atom("kernel_sup"));
+    let (_, _, parser) =
+        rizer_cluster::app::count_children(&mut rpc, root).expect("count_children");
+    // Include an extra unknown key to confirm it is silently ignored.
+    let reply = make_list(vec![
+        tuple2(Term::Atom(atom("specs")), int(4)),
+        tuple2(Term::Atom(atom("active")), int(3)),
+        tuple2(Term::Atom(atom("supervisors")), int(1)),
+        tuple2(Term::Atom(atom("workers")), int(2)),
+        tuple2(Term::Atom(atom("ignored")), int(99)),
+    ]);
+    let counts = parser.parse(reply).expect("parse count_children");
+    assert_eq!(counts.specs, 4);
+    assert_eq!(counts.active, 3);
+    assert_eq!(counts.supervisors, 1);
+    assert_eq!(counts.workers, 2);
+}
+
+#[test]
+fn count_children_missing_counter_returns_error() {
+    let mut rpc = test_rpc();
+    let root = SupervisorRef::Name(atom("kernel_sup"));
+    let (_, _, parser) =
+        rizer_cluster::app::count_children(&mut rpc, root).expect("count_children");
+    // workers key is absent -- must fail.
+    let reply = make_list(vec![
+        tuple2(Term::Atom(atom("specs")), int(4)),
+        tuple2(Term::Atom(atom("active")), int(3)),
+        tuple2(Term::Atom(atom("supervisors")), int(1)),
+    ]);
+    let err = parser
+        .parse(reply)
+        .expect_err("missing workers counter should fail");
+    assert!(matches!(
+        err,
+        ReplyParseError::UnexpectedShape {
+            context: "count_children reply",
+            ..
+        }
+    ));
+}
+
+// ---------------------------------------------------------------------------
 // app::application_master
 // ---------------------------------------------------------------------------
 
@@ -774,6 +836,35 @@ fn application_master_parses_undefined() {
     let result = parser
         .parse(Term::Atom(atom("undefined")))
         .expect("parse undefined");
+    assert_eq!(result, None);
+}
+
+// ---------------------------------------------------------------------------
+// app::application_master_child
+// ---------------------------------------------------------------------------
+
+#[test]
+fn application_master_child_parses_root_pid() {
+    let mut rpc = test_rpc();
+    let master = test_pid();
+    let (_, _, parser) =
+        rizer_cluster::app::application_master_child(&mut rpc, master).expect("get_child");
+    let root = test_pid();
+    // Reply shape: {RootSupervisorPid, AppCallbackModule}
+    let reply = tuple2(Term::Pid(root.clone()), Term::Atom(atom("app_mod")));
+    let result = parser.parse(reply).expect("parse get_child root pid");
+    assert_eq!(result, Some(root));
+}
+
+#[test]
+fn application_master_child_parses_error() {
+    let mut rpc = test_rpc();
+    let master = test_pid();
+    let (_, _, parser) =
+        rizer_cluster::app::application_master_child(&mut rpc, master).expect("get_child");
+    let result = parser
+        .parse(Term::Atom(atom("error")))
+        .expect("parse get_child error atom");
     assert_eq!(result, None);
 }
 
@@ -1124,6 +1215,50 @@ fn ets_fixation_malformed_holder_errors() {
 }
 
 // ---------------------------------------------------------------------------
+// code::all_loaded / code::module_status_all
+// ---------------------------------------------------------------------------
+
+#[test]
+fn code_all_loaded_parses_modules() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::code::all_loaded(&mut rpc).expect("all_loaded");
+    // Mix of a file-backed module (charlist path) and a preloaded module.
+    let reply = make_list(vec![
+        tuple2(
+            Term::Atom(atom("kernel")),
+            charlist("/otp/lib/kernel/ebin/kernel.beam"),
+        ),
+        tuple2(Term::Atom(atom("erlang")), Term::Atom(atom("preloaded"))),
+    ]);
+    let result = parser.parse(reply).expect("parse all_loaded");
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].module.as_str(), "kernel");
+    assert_eq!(
+        result[0].source,
+        ModuleSource::File("/otp/lib/kernel/ebin/kernel.beam".into())
+    );
+    assert_eq!(result[1].module.as_str(), "erlang");
+    assert_eq!(result[1].source, ModuleSource::Preloaded);
+}
+
+#[test]
+fn code_module_status_all_parses_statuses() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::code::module_status_all(&mut rpc).expect("module_status_all");
+    let reply = make_list(vec![
+        tuple2(Term::Atom(atom("kernel")), Term::Atom(atom("loaded"))),
+        tuple2(Term::Atom(atom("my_app")), Term::Atom(atom("modified"))),
+        tuple2(Term::Atom(atom("old_app")), Term::Atom(atom("removed"))),
+    ]);
+    let result = parser.parse(reply).expect("parse module_status_all");
+    assert_eq!(result.len(), 3);
+    assert_eq!(result[0].1, ModuleStatus::Loaded);
+    assert_eq!(result[1].1, ModuleStatus::Modified);
+    assert_eq!(result[2].1, ModuleStatus::Removed);
+}
+
+// ---------------------------------------------------------------------------
 // system::system_info
 // ---------------------------------------------------------------------------
 
@@ -1240,6 +1375,23 @@ fn statistics_io_parses_nested_tuples() {
 }
 
 // ---------------------------------------------------------------------------
+// system::system_flag
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_flag_scheduler_wall_time_parses_previous_boolean() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::system::system_flag(&mut rpc, SystemFlag::SchedulerWallTime(true))
+            .expect("system_flag");
+    // OTP returns the previous boolean value as an atom.
+    let result = parser
+        .parse(Term::Atom(atom("false")))
+        .expect("parse system_flag previous");
+    assert_eq!(result, SystemFlagPrevious::Boolean(false));
+}
+
+// ---------------------------------------------------------------------------
 // system::schedulers_online
 // ---------------------------------------------------------------------------
 
@@ -1353,6 +1505,21 @@ fn nodes_rejects_invalid_node_name() {
             ..
         }
     ));
+}
+
+// ---------------------------------------------------------------------------
+// system::nodes_filtered
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nodes_filtered_visible_parses_node_list() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::system::nodes_filtered(&mut rpc, NodeFilter::Visible)
+        .expect("nodes_filtered");
+    let reply = make_list(vec![Term::Atom(atom("peer@127.0.0.1"))]);
+    let result = parser.parse(reply).expect("parse nodes_filtered");
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].as_str(), "peer@127.0.0.1");
 }
 
 // ---------------------------------------------------------------------------

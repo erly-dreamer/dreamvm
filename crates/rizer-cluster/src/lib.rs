@@ -34,6 +34,7 @@ mod error;
 mod parsers;
 
 pub mod app;
+pub mod code;
 pub mod ets;
 pub mod process;
 pub mod system;
@@ -324,6 +325,17 @@ impl<'a, A: Adapter> Session<'a, A> {
         self.drive(id, msg, parser, timeout)
     }
 
+    /// Call `supervisor:count_children/1` for `root`.
+    pub fn count_children(
+        &mut self,
+        root: app::SupervisorRef,
+        timeout: Duration,
+    ) -> Result<app::ChildCounts, SessionError<A::Error>> {
+        let (id, msg, parser) =
+            app::count_children(self.rpc, root).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
     /// Call `application_controller:get_master/1` for `app`.
     pub fn application_master(
         &mut self,
@@ -332,6 +344,20 @@ impl<'a, A: Adapter> Session<'a, A> {
     ) -> Result<Option<rizer_symbols::Pid>, SessionError<A::Error>> {
         let (id, msg, parser) =
             app::application_master(self.rpc, app_name).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `application_master:get_child/1` for an application master pid.
+    ///
+    /// Returns the root supervisor pid (`Some(pid)`) or `None` when the
+    /// master returns `error` (not yet started or application not running).
+    pub fn application_master_child(
+        &mut self,
+        master: rizer_symbols::Pid,
+        timeout: Duration,
+    ) -> Result<Option<rizer_symbols::Pid>, SessionError<A::Error>> {
+        let (id, msg, parser) =
+            app::application_master_child(self.rpc, master).map_err(SessionError::Cluster)?;
         self.drive(id, msg, parser, timeout)
     }
 
@@ -434,6 +460,31 @@ impl<'a, A: Adapter> Session<'a, A> {
         self.drive(id, msg, parser, timeout)
     }
 
+    /// Call `erlang:system_flag(Flag, Value)`.
+    ///
+    /// Returns the previous value of the flag wrapped in a typed
+    /// [`system::SystemFlagPrevious`].
+    pub fn system_flag(
+        &mut self,
+        flag: system::SystemFlag,
+        timeout: Duration,
+    ) -> Result<system::SystemFlagPrevious, SessionError<A::Error>> {
+        let (id, msg, parser) =
+            system::system_flag(self.rpc, flag).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `erlang:nodes(Filter)`.
+    pub fn nodes_filtered(
+        &mut self,
+        filter: system::NodeFilter,
+        timeout: Duration,
+    ) -> Result<Vec<rizer_symbols::NodeName>, SessionError<A::Error>> {
+        let (id, msg, parser) =
+            system::nodes_filtered(self.rpc, filter).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
     /// Call `erlang:system_info(schedulers_online)`.
     pub fn schedulers_online(&mut self, timeout: Duration) -> Result<u32, SessionError<A::Error>> {
         let (id, msg, parser) =
@@ -484,6 +535,34 @@ impl<'a, A: Adapter> Session<'a, A> {
         timeout: Duration,
     ) -> Result<rizer_symbols::Atom, SessionError<A::Error>> {
         let (id, msg, parser) = system::node(self.rpc).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    // -------------------------------------------------------------------
+    // code verbs
+    // -------------------------------------------------------------------
+
+    /// Call `code:all_loaded/0`.
+    ///
+    /// Returns a list of all loaded modules with their source locations.
+    pub fn code_all_loaded(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<code::ModuleEntry>, SessionError<A::Error>> {
+        let (id, msg, parser) = code::all_loaded(self.rpc).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `code:module_status/0`.
+    ///
+    /// Returns a list of `(module, status)` pairs indicating whether each
+    /// loaded module is `Loaded`, `Modified`, or `Removed` relative to what
+    /// is on disk.
+    pub fn code_module_status_all(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<(rizer_symbols::Atom, code::ModuleStatus)>, SessionError<A::Error>> {
+        let (id, msg, parser) = code::module_status_all(self.rpc).map_err(SessionError::Cluster)?;
         self.drive(id, msg, parser, timeout)
     }
 
