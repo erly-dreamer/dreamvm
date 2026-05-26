@@ -1,6 +1,6 @@
 # dreamvm-distribution
 
-Status: in progress (v0.3 C1 shipped; acceptor + REG_SEND name-table + RPC deferred)
+Status: C1 shipped (initiator client + dist handshake + control-msg routing); C2 wires scheduler-aware coordinator + REG_SEND name table; C3 ships RPC
 Milestone: v0.3
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -8,12 +8,12 @@ Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
 DREAM's Erlang distribution client: the layer that connects a DREAM node to remote
 BEAM (or DREAM) nodes using the Erlang Distribution Protocol. At v0.3 the mode is
-initiator-only: DREAM can connect to a remote node (dial out), register with EPMD,
-and exchange distribution handshake messages (the DIST_HDR + control messages).
+initiator-only: DREAM can connect to a remote node (dial out) and exchange
+distribution handshake messages (the DIST_HDR + control messages).
 DREAM does not yet accept inbound connections from remote nodes (that is the
 acceptor half, deferred to v0.4). Built on the erly distribution crates:
 `erly-erldist-tokio` for the distribution channel, `erly-epmd-tokio` for EPMD
-interaction, and `erly-rpc-tokio` for the RPC call/reply protocol.
+interaction, and `erly-rpc-tokio` for the RPC call/reply protocol (consumed at C3).
 
 ### Design background
 
@@ -32,8 +32,7 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 
 ## Scope
 
-- EPMD registration: register DREAM's node name and port with local EPMD via
-  `erly-epmd-tokio`.
+- EPMD client: resolve a remote node's distribution port via `erly-epmd-tokio`.
 - Outbound distribution connection: dial a named remote node, complete the
   authentication handshake.
 - Distribution handshake using the DREAM node cookie (BEAM-compatible shared secret).
@@ -41,7 +40,7 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   LINK, UNLINK (the subset required for v0.3 RPC and PubSub).
 - Outgoing control message encode: SEND, REG_SEND.
 - ETF-encoded term transport via `erly-etf` + `erly-erldist-tokio`.
-- RPC support: `rpc:call/4` encoding and reply decode via `erly-rpc-tokio`.
+- RPC support: `rpc:call/4` encoding and reply decode via `erly-rpc-tokio` (C3).
 
 ## Out of scope
 
@@ -64,14 +63,45 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   cross-node subscription routing, but the full I/O routing machinery defers to
   v0.4.
 
+## BEAM-compat deviations (known gaps)
+
+- **SEND/SEND_SENDER: no wakeup for Waiting processes (deferred to C2).**
+  The SEND and SEND_SENDER routing paths in `router.rs` deposit incoming messages
+  into the local mailbox via `ProcessTable::send`. However, `ProcessTable::send`
+  deliberately does not push wakeup signals (the scheduler is the sole authority
+  over process state transitions, per its own invariant). As a result, a remote
+  SEND to a process that is parked in Waiting state (blocked on a `receive`) will
+  deposit the message but leave the process parked; the scheduler will not
+  transition it to Runnable until wakeup propagation is wired. This is observably
+  broken in any test setup that exercises blocking receive with a remote sender.
+  Fix lands at C2 when `dreamvm-node` becomes the scheduler-aware coordinator and
+  can push the appropriate wakeup signal after `ProcessTable::send` returns `true`.
+
 ## Definition of done
 
-- [ ] EPMD registration working (DREAM node visible to `erl -name`).
-- [ ] Outbound distribution handshake completing against a live OTP node.
-- [ ] Incoming SEND and REG_SEND routed to process mailboxes.
-- [ ] RPC call/reply working (`rpc:call/4` from DREAM -> OTP node).
+### C1 ships (done)
+
+- [x] Outbound EPMD client: resolve remote node port via `erly-epmd-tokio`.
+- [x] Outbound distribution handshake completing against a live OTP node.
+- [x] Incoming SEND and SEND_SENDER routed to process mailboxes.
+- [x] Incoming EXIT / EXIT2 / PAYLOAD_EXIT routed as `Signal::Exit`.
+- [x] Incoming LINK routed as `Signal::Link`.
+- [x] Incoming MONITOR_P_EXIT / PAYLOAD_MONITOR_P_EXIT routed as `Signal::Down`.
+- [x] ETF <-> DREAM term conversion for the common term shapes.
+- [x] All workspace gates green.
+
+### C2 wires (not yet done)
+
+- [ ] EPMD registration: DREAM node visible to `erl -name` (visible-node mode).
+- [ ] REG_SEND name lookup via registered-name table (introduced by `dreamvm-node`).
+- [ ] Wakeup propagation for remote SEND to Waiting processes (scheduler-aware
+      coordinator). Deferred from C1; see BEAM-compat deviations above.
+- [ ] Live-node integration test: "DREAM connects to a C BEAM node" acceptance criterion.
+
+### C3 ships (not yet done)
+
+- [ ] RPC call/reply working (`rpc:call/4` from DREAM -> OTP node) via `erly-rpc-tokio`.
 - [ ] Scope doc at `Status: ready` with release-readiness checklist clean.
-- [ ] All workspace gates green.
 
 ## Performance budget
 
@@ -85,10 +115,11 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 
 - **Integration tests**: spin up an OTP node (`erl -name ...`), connect from DREAM,
   exchange messages, verify receipt. Requires a running OTP; gated by `mise` pinned
-  OTP.
+  OTP. The live-node integration test lands at C2 as the "DREAM connects to a C
+  BEAM node" acceptance criterion; no `tests/` directory exists yet at C1.
 - **Differential oracle**: control message encoding/decoding against pinned OTP
   (ADR 0008); ETF round-trip fidelity.
-- **Unit tests**: handshake state machine transitions with mock TCP streams.
+- **Unit tests**: 19 unit tests at C1 (10 router, 9 term_conv) + 1 doc-test.
 
 ## Runtime stance
 
@@ -110,6 +141,3 @@ Async (tokio); built on `erly-erldist-tokio`. Layer-8 crate -- depends on
 - Does `dreamvm-distribution` hold the tokio runtime, or does it receive a handle
   from `dreamvm-sched`? Coordinate with `dreamvm-sched` at B-chunk start; sharing
   the sched's tokio runtime is preferred over a separate executor.
-- Which distribution capability flags (`DFLAG_*`) does DREAM advertise in the
-  handshake? Start with a conservative set matching OTP 26; add flags as features
-  land.

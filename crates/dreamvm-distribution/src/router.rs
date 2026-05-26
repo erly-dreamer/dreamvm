@@ -13,14 +13,14 @@
 //!
 //! # OTP citations
 //!
-//! - `SEND` / `SEND_SENDER` routing: `erts/emulator/beam/dist.c:2530-2545`
-//!   (`erts_proc_lookup` + `erts_queue_message`).
-//! - `EXIT` / `EXIT2` routing: `dist.c:2580-2600`; signal pushed via
+//! - `SEND` / `SEND_SENDER` routing: `dist.c case DOP_SEND` (line 2519)
+//!   -- `erts_proc_lookup` + `erts_queue_message`.
+//! - `EXIT` / `EXIT2` routing: `dist.c case DOP_EXIT` (line 2747); signal pushed via
 //!   `erts_proc_sig_send_exit` which enqueues onto the signal queue
 //!   (`erl_proc_sig_queue.c`).
-//! - `LINK` routing: `dist.c:2461-2470`; `erts_proc_sig_send_link`.
-//! - `MONITOR_P` routing: `dist.c:2520-2528`; `erts_proc_sig_send_monitor`.
-//! - `MONITOR_P_EXIT` routing: `dist.c:2748-2772`; `erts_proc_sig_send_monitor_down`.
+//! - `LINK` routing: `dist.c case DOP_LINK` (line 2223); `erts_proc_sig_send_link`.
+//! - `MONITOR_P` routing: `dist.c case DOP_MONITOR_P` (line 2340); `erts_proc_sig_send_monitor`.
+//! - `MONITOR_P_EXIT` routing: `dist.c case DOP_MONITOR_P_EXIT` (line 2688); `erts_proc_sig_send_monitor_down`.
 //! - `DEMONITOR_P` routing: `dist.c:2502-2518`; remove the monitor entry.
 //! - `UNLINK_ID` / `UNLINK_ID_ACK`: `dist.c:2476-2499`; OTP-23 unlink protocol.
 //! - `REG_SEND`: `dist.c:2453-2460`; lookup the registered name, queue the message.
@@ -54,8 +54,8 @@ pub enum RouteOutcome {
     /// The target pid was not in the local process table (process already
     /// exited). The message is silently dropped per BEAM semantics.
     ///
-    /// OTP: `erts_proc_lookup` can return NULL in `dist.c:2532`; the
-    /// send is silently discarded.
+    /// OTP: `erts_proc_lookup` can return NULL in `dist.c case DOP_SEND` (line 2519);
+    /// the send is silently discarded.
     Dropped,
     /// The message was an unsupported opcode or a shape DREAM does not
     /// handle at v0.3; logged and skipped.
@@ -86,7 +86,7 @@ pub fn route_message(
         // -----------------------------------------------------------------------
         // SEND (op 2 / 12) -- deliver a message to a local pid by pid.
         //
-        // OTP: `dist.c:2530-2545` -- `erts_proc_lookup` + `erts_queue_message`.
+        // OTP: `dist.c case DOP_SEND` (line 2519) -- `erts_proc_lookup` + `erts_queue_message`.
         // -----------------------------------------------------------------------
         DistMessage::Send { to, message, .. } => {
             match etf_to_dream(&message, atom_table) {
@@ -108,7 +108,7 @@ pub fn route_message(
         // -----------------------------------------------------------------------
         // SEND_SENDER (op 22 / 23) -- same delivery, sender pid included.
         //
-        // OTP: `dist.c:2546-2570` -- same queue path as SEND; sender pid is
+        // OTP: `dist.c case DOP_SEND_SENDER` (line 2518) -- same queue path as SEND; sender pid is
         // used for tracing only and is not surfaced to the receiver.
         // -----------------------------------------------------------------------
         DistMessage::SendSender { to, message, .. } => match etf_to_dream(&message, atom_table) {
@@ -143,7 +143,7 @@ pub fn route_message(
         // -----------------------------------------------------------------------
         // EXIT (op 3 / 13) -- deliver an exit signal to a local process.
         //
-        // OTP: `dist.c:2580-2600` -- `erts_proc_sig_send_exit`.
+        // OTP: `dist.c case DOP_EXIT` (line 2747) -- `erts_proc_sig_send_exit`.
         // Signal model: `erl_proc_sig_queue.c` `ERTS_SIG_Q_OP_EXIT`.
         // -----------------------------------------------------------------------
         DistMessage::Exit {
@@ -156,7 +156,7 @@ pub fn route_message(
         // -----------------------------------------------------------------------
         // EXIT2 (op 8 / 18) -- same exit signal shape, different opcode.
         //
-        // OTP: `dist.c:2601-2620` -- same signal path as EXIT.
+        // OTP: `dist.c case DOP_EXIT2` (line 2808) -- same signal path as EXIT.
         // -----------------------------------------------------------------------
         DistMessage::Exit2 {
             from, to, reason, ..
@@ -191,7 +191,7 @@ pub fn route_message(
         // -----------------------------------------------------------------------
         // LINK (op 1) -- establish a link from a remote process to a local one.
         //
-        // OTP: `dist.c:2461-2470` -- `erts_proc_sig_send_link`.
+        // OTP: `dist.c case DOP_LINK` (line 2223) -- `erts_proc_sig_send_link`.
         // The link is recorded in the local process's signal queue as
         // `Signal::Link`; the signal-drain loop inserts `from` into `links`.
         // -----------------------------------------------------------------------
@@ -204,7 +204,7 @@ pub fn route_message(
         // -----------------------------------------------------------------------
         // MONITOR_P (op 19) -- a remote process establishes a monitor on a local one.
         //
-        // OTP: `dist.c:2520-2528` -- `erts_proc_sig_send_monitor`.
+        // OTP: `dist.c case DOP_MONITOR_P` (line 2340) -- `erts_proc_sig_send_monitor`.
         // -----------------------------------------------------------------------
         DistMessage::MonitorP {
             from: _, ref_: _, ..
@@ -233,7 +233,7 @@ pub fn route_message(
         // -----------------------------------------------------------------------
         // MONITOR_P_EXIT (op 21) -- a monitored remote process exited.
         //
-        // OTP: `dist.c:2748-2772` -- `erts_proc_sig_send_monitor_down`.
+        // OTP: `dist.c case DOP_MONITOR_P_EXIT` (line 2688) -- `erts_proc_sig_send_monitor_down`.
         // Delivers `Signal::Down` to the local monitoring process.
         // -----------------------------------------------------------------------
         DistMessage::MonitorPExit {
@@ -241,45 +241,65 @@ pub fn route_message(
             to,
             ref_,
             reason,
-        } => match etf_to_dream(&reason, atom_table) {
-            Ok(reason_term) => {
-                let from_pid = monitor_target_to_pid(&from);
-                let signal = Signal::Down {
-                    ref_id: ref_,
-                    pid: DreamPid::new(from_pid),
-                    reason: reason_term,
-                };
-                push_signal_to(table, &to, signal)
+        } => {
+            let from_pid = match from {
+                MonitorTarget::Pid(p) => p,
+                MonitorTarget::Name(_) => {
+                    return RouteOutcome::Skipped {
+                        reason: "MONITOR_P_EXIT with name target: unreachable at v0.3 \
+                                 (registered-name table deferred to C2)",
+                    };
+                }
+            };
+            match etf_to_dream(&reason, atom_table) {
+                Ok(reason_term) => {
+                    let signal = Signal::Down {
+                        ref_id: ref_,
+                        pid: DreamPid::new(from_pid),
+                        reason: reason_term,
+                    };
+                    push_signal_to(table, &to, signal)
+                }
+                Err(_) => RouteOutcome::Skipped {
+                    reason: "MONITOR_P_EXIT reason contains unsupported ETF shape at v0.3",
+                },
             }
-            Err(_) => RouteOutcome::Skipped {
-                reason: "MONITOR_P_EXIT reason contains unsupported ETF shape at v0.3",
-            },
-        },
+        }
 
         // -----------------------------------------------------------------------
         // PAYLOAD_MONITOR_P_EXIT (op 28) -- payload variant of MONITOR_P_EXIT.
         //
-        // OTP: `dist.c:2773-2790` -- same path as MONITOR_P_EXIT.
+        // OTP: `dist.c case DOP_PAYLOAD_MONITOR_P_EXIT` (line 2687) -- same path as MONITOR_P_EXIT.
         // -----------------------------------------------------------------------
         DistMessage::PayloadMonitorPExit {
             from,
             to,
             ref_,
             reason,
-        } => match etf_to_dream(&reason, atom_table) {
-            Ok(reason_term) => {
-                let from_pid = monitor_target_to_pid(&from);
-                let signal = Signal::Down {
-                    ref_id: ref_,
-                    pid: DreamPid::new(from_pid),
-                    reason: reason_term,
-                };
-                push_signal_to(table, &to, signal)
+        } => {
+            let from_pid = match from {
+                MonitorTarget::Pid(p) => p,
+                MonitorTarget::Name(_) => {
+                    return RouteOutcome::Skipped {
+                        reason: "PAYLOAD_MONITOR_P_EXIT with name target: unreachable at v0.3 \
+                                 (registered-name table deferred to C2)",
+                    };
+                }
+            };
+            match etf_to_dream(&reason, atom_table) {
+                Ok(reason_term) => {
+                    let signal = Signal::Down {
+                        ref_id: ref_,
+                        pid: DreamPid::new(from_pid),
+                        reason: reason_term,
+                    };
+                    push_signal_to(table, &to, signal)
+                }
+                Err(_) => RouteOutcome::Skipped {
+                    reason: "PAYLOAD_MONITOR_P_EXIT reason contains unsupported ETF shape at v0.3",
+                },
             }
-            Err(_) => RouteOutcome::Skipped {
-                reason: "PAYLOAD_MONITOR_P_EXIT reason contains unsupported ETF shape at v0.3",
-            },
-        },
+        }
 
         // -----------------------------------------------------------------------
         // UNLINK_ID (op 35) / UNLINK_ID_ACK (op 36) -- OTP-23 unlink protocol.
@@ -397,22 +417,6 @@ fn push_signal_to(table: &mut ProcessTable, to: &ErlPid, signal: Signal) -> Rout
         RouteOutcome::SignalPushed { to: to.clone() }
     } else {
         RouteOutcome::Dropped
-    }
-}
-
-/// Extract a `Pid` from a `MonitorTarget` for use in a Down signal's `pid` field.
-///
-/// When the monitor target is a registered name rather than a pid, we fabricate
-/// a synthetic pid using the empty atom as the node (the result is used only as
-/// a display identifier in the `{'DOWN', ...}` message shape).  At v0.3 with
-/// no registered-name table, this path is never reached via normal operation.
-fn monitor_target_to_pid(target: &MonitorTarget) -> ErlPid {
-    match target {
-        MonitorTarget::Pid(p) => p.clone(),
-        MonitorTarget::Name(a) => {
-            // Synthetic: use the registered name atom as the node and zero ids.
-            ErlPid::new(a.clone(), 0, 0, 0)
-        }
     }
 }
 

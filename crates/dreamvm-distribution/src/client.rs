@@ -99,6 +99,11 @@ pub struct DistClient {
     /// The shared cookie for authentication.
     cookie: String,
     /// Active connections, keyed by peer node name string.
+    ///
+    /// Keyed by the string form of the node name rather than `NodeName` because
+    /// the lookup in `send` and `poll_all` uses a `String` obtained from
+    /// `ErlPid::node().as_str()`. Switching to `NodeName` as the canonical key
+    /// is a clean-up deferred to C2 when the full connection pool lands.
     connections: HashMap<String, PeerConnection>,
     /// Shared atom table for ETF <-> DREAM term conversion.
     atom_table: Arc<AtomTable>,
@@ -293,7 +298,12 @@ impl DistClient {
                         DistEvent::Tick => {} // handled by the codec internally
                         DistEvent::UnsupportedOp { op, .. } => {
                             // Log and continue; the connection stays open.
-                            let _ = op; // for now, silently skip
+                            // tracing is not a workspace dep at v0.3; use eprintln!
+                            // so deviations are visible per ADR 0008.
+                            eprintln!(
+                                "[dreamvm-distribution] UnsupportedOp from peer {}: op={:?}",
+                                node, op
+                            );
                         }
                         DistEvent::BadFrame { .. } => {
                             closed_nodes.push(node.clone());

@@ -35,10 +35,11 @@
 //! # Differential oracle (ADR 0008)
 //!
 //! The OTP distribution protocol is the oracle by construction: conformance is
-//! tested via the actual round-trip against a pinned OTP node (see the
-//! `live_node` integration test in `tests/`).  There is no separate
-//! xtask-generated oracle file for this crate; the live round-trip is the
-//! authoritative test.
+//! tested via the actual round-trip against a pinned OTP node.  There is no
+//! separate xtask-generated oracle file for this crate; the live round-trip is
+//! the authoritative test.  The live-node integration test lands at C2 as the
+//! "DREAM connects to a C BEAM node" acceptance criterion; no `tests/` directory
+//! exists yet at C1.
 //!
 //! # Layer
 //!
