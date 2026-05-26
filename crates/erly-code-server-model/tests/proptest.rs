@@ -34,7 +34,7 @@ fn arb_atom() -> impl Strategy<Value = Atom> {
 }
 
 fn arb_version() -> impl Strategy<Value = ModuleVersion> {
-    (0u32..5u32).prop_map(|n| ModuleVersion(format!("{n}.0.0")))
+    (0u32..5u32).prop_map(|n| ModuleVersion(std::borrow::Cow::Owned(format!("{n}.0.0"))))
 }
 
 fn arb_pid() -> impl Strategy<Value = Pid> {

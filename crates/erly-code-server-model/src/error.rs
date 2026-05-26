@@ -61,7 +61,7 @@ mod tests {
     fn current_equals_old_display_no_stray_quotes() {
         let err = CodeServerModelError::CurrentEqualsOld {
             module: Atom::from_str("my_module").unwrap(),
-            version: ModuleVersion("1.2.3".to_string()),
+            version: ModuleVersion(std::borrow::Cow::Borrowed("1.2.3")),
         };
         let rendered = err.to_string();
         assert!(

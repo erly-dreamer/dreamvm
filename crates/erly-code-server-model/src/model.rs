@@ -1,5 +1,6 @@
 //! Core data types: Snapshot, ModuleState, ModuleVersion.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use erly_symbols::{Atom, Pid};
@@ -105,4 +106,4 @@ pub struct ModuleState {
 /// `rizer-hcr-safety` (in rizer-tools). This crate treats versions as opaque strings: equality
 /// means "the same version", inequality means "different versions".
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd)]
-pub struct ModuleVersion(pub String);
+pub struct ModuleVersion(pub Cow<'static, str>);

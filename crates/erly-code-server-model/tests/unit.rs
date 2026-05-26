@@ -25,7 +25,7 @@ fn atom(s: &str) -> Atom {
 }
 
 fn ver(s: &str) -> ModuleVersion {
-    ModuleVersion(s.to_owned())
+    ModuleVersion(std::borrow::Cow::Owned(s.to_owned()))
 }
 
 fn pid(node: &str, id: u32, serial: u32) -> Pid {
