@@ -1,0 +1,85 @@
+---
+# DREAM CI -- v0.1
+#
+# Runs `just preflight` (full local CI sweep: fmt-check, build, clippy,
+# test, check-layers) on every push and on PRs targeting main.
+#
+# BEAM toolchain (Erlang 28.3 / Elixir 1.19.4 / Gleam 1.15.0) is
+# installed via mise, matching the pins in mise.toml exactly.
+# Rust toolchain is installed via dtolnay/rust-toolchain; MSRV is 1.85
+# (Cargo.toml workspace.package.rust-version) -- we install stable
+# which satisfies that.
+#
+# erly path dep: DREAM's workspace depends on erly crates via local
+# path deps under ../erly/ (see Cargo.toml [workspace.dependencies]).
+# CI clones erly as a sibling checkout before building. The clone URL
+# is read from the repository variable ERLY_REPO_URL; set this in
+# Settings -> Variables -> Actions before the first CI run. If the
+# variable is absent the job fails loudly rather than silently producing
+# a broken build.
+#
+#   Settings -> Variables -> Actions:
+#     ERLY_REPO_URL = https://github.com/<org>/erly   (no trailing slash)
+#
+# just is pinned in mise.toml (1.51.0) and installed via mise; no
+# separate just-setup step is needed.
+
+name: CI
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  preflight:
+    name: preflight
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out dreamvm
+        uses: actions/checkout@v4
+
+      # erly is consumed via `path = "../erly/..."` in Cargo.toml.
+      # Clone it as a sibling of the workspace checkout. The URL comes
+      # from a repository-level Actions variable so it stays out of
+      # source control and can be updated without a code change.
+      - name: Check out erly as sibling path dep
+        run: |
+          if [ -z "${{ vars.ERLY_REPO_URL }}" ]; then
+            echo "ERROR: repository variable ERLY_REPO_URL is not set."
+            echo "Set it under Settings -> Variables -> Actions, e.g.:"
+            echo "  ERLY_REPO_URL = https://github.com/<org>/erly"
+            exit 1
+          fi
+          git clone --depth 1 \
+            "${{ vars.ERLY_REPO_URL }}" \
+            "${{ github.workspace }}/../erly"
+
+      # mise installs the pinned BEAM toolchain (Erlang 28.3,
+      # Elixir 1.19.4-otp-28, Gleam 1.15.0) and just (1.51.0)
+      # declared in mise.toml. The action runs `mise install`
+      # automatically (install: true is the default).
+      - name: Install mise and pinned toolchain
+        uses: jdx/mise-action@v2
+
+      # Rust stable satisfies MSRV 1.85 declared in
+      # [workspace.package].rust-version; pin to stable so the
+      # toolchain file check in Cargo is deterministic.
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      # Cargo build cache -- speeds up repeat runs significantly.
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "${{ github.workspace }} -> target"
+
+      # Full CI sweep: fmt-check, build, clippy -D warnings, test,
+      # check-layers. Delegates to cargo xtask preflight; see justfile.
+      - name: Run just preflight
+        run: mise exec -- just preflight
+        working-directory: ${{ github.workspace }}
