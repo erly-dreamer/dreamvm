@@ -69,8 +69,12 @@ fn sample_returns_ok() {
 
     let mut live = connect_to_fixture(&fixture);
 
-    // Use a unique filename to avoid collisions with other test runs.
-    let trace_file = "rizer_fprof_blocking_test.trace";
+    // Write to the Cargo-managed integration-test scratch dir so traces
+    // don't pollute the crate directory or get committed by accident.
+    let trace_file = concat!(
+        env!("CARGO_TARGET_TMPDIR"),
+        "/rizer_fprof_blocking_test.trace"
+    );
 
     let result = live.sample(trace_file, &FprofProcs::New, Duration::from_millis(50));
     eprintln!("sample result: {result:?}");
@@ -94,7 +98,10 @@ fn trace_start_stop_profile_against_real_otp() {
 
     let mut live = connect_to_fixture(&fixture);
 
-    let trace_file = "rizer_fprof_blocking_test2.trace";
+    let trace_file = concat!(
+        env!("CARGO_TARGET_TMPDIR"),
+        "/rizer_fprof_blocking_test2.trace"
+    );
 
     live.trace_start(trace_file, &FprofProcs::New)
         .expect("trace_start");
@@ -125,7 +132,7 @@ fn two_sample_cycles_both_succeed() {
     let mut live = connect_to_fixture(&fixture);
 
     let result1 = live.sample(
-        "rizer_cycle1.trace",
+        concat!(env!("CARGO_TARGET_TMPDIR"), "/rizer_cycle1.trace"),
         &FprofProcs::New,
         Duration::from_millis(30),
     );
@@ -133,7 +140,7 @@ fn two_sample_cycles_both_succeed() {
     assert!(result1.is_ok(), "cycle 1 failed: {result1:?}");
 
     let result2 = live.sample(
-        "rizer_cycle2.trace",
+        concat!(env!("CARGO_TARGET_TMPDIR"), "/rizer_cycle2.trace"),
         &FprofProcs::New,
         Duration::from_millis(30),
     );
