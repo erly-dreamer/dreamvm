@@ -42,7 +42,7 @@
 use std::collections::HashMap;
 
 use dreamvm_error::Exception;
-use dreamvm_process::{ProcessTable, SpawnOpts};
+use dreamvm_process::{ProcessTable, SpawnIntent, SpawnOpts};
 use dreamvm_term::{Pid, Repr, Term};
 use erly_symbols::Pid as ErlPid;
 
@@ -69,17 +69,20 @@ pub const SELF_COST: u32 = 1;
 // erlang:spawn/3
 // ---------------------------------------------------------------------------
 
-/// erlang:spawn/3 -- v0.2 placeholder.
+/// `erlang:spawn/3` -- spawn a new process with the given MFA.
 ///
-/// Validates the arguments (M and F must be atoms; Args must be a list)
-/// and registers a fresh Pid in `ProcessTable`. **The spawned process
-/// does NOT execute until C1 wires the spawn-intent handoff** between
-/// this BIF and the scheduler's Pool. The M/F/A is currently discarded;
-/// C1 will either extend `SpawnOpts` with an `entry: EntryPoint` field
-/// or thread a `Spawner` callback through `ProcessBifCtx`. The choice
-/// is C1's because it depends on how ring.beam exercises spawn.
+/// Validates the arguments (M and F must be atoms; Args must be a list),
+/// registers a fresh Pid in `ProcessTable`, records the MFA as a
+/// `SpawnIntent` on the new process, and returns the Pid.
 ///
-/// TODO(C1): wire MFA -> Task<P> -> Pool::enqueue.
+/// The scheduler picks up the `SpawnIntent` after the current slot and
+/// creates a `Task<P>` so the spawned process executes. This is the C1
+/// spawn-intent handoff (option A from the design doc): `SpawnIntent`
+/// lives on the `Process` struct; the scheduler polls after each slot.
+///
+/// v0.2 single-module limitation: the module atom is recorded but the
+/// scheduler dispatches by function atom only (single loaded module).
+/// Cross-module spawn is a v0.3 code-server concern.
 ///
 /// Raises `error:badarg` if:
 /// - `module` is not an atom
@@ -113,8 +116,38 @@ pub fn bif_spawn_3(
         return Err(Exception::badarg_no_interner());
     }
 
-    // TODO(C1): the M/F/A drop is a placeholder. C1 will land the spawn-intent handoff.
+    // Extract the module and function AtomIndex values.
+    // We validated above that both are Atom variants.
+    let module_idx = match &module_term.0 {
+        Repr::Atom(idx) => idx.clone(),
+        _ => unreachable!("validated above"),
+    };
+    let func_idx = match &func_term.0 {
+        Repr::Atom(idx) => idx.clone(),
+        _ => unreachable!("validated above"),
+    };
+
+    // Convert the args list Term to a Vec<Term>.
+    // v0.2: the Args list passed to spawn/3 is typically [] (empty) since
+    // ring.erl spawns workers with no initial arguments (they receive via
+    // the mailbox). Full list unpacking deferred to v0.3.
+    let spawn_args = collect_list(args_term);
+
+    // Register the process in the table.
     let erl_pid = table.spawn(SpawnOpts::default());
+
+    // Record the spawn intent so the scheduler can create a Task<P> for it.
+    //
+    // v0.2 single-module limitation: `module_idx` is recorded but not
+    // dispatched by name -- the scheduler finds the function by atom in the
+    // single loaded module. Cross-module spawn is a v0.3 code-server concern.
+    if let Some(proc) = table.get_mut(&erl_pid) {
+        proc.spawn_intent = Some(SpawnIntent {
+            module: module_idx,
+            function: func_idx,
+            args: spawn_args,
+        });
+    }
 
     // Wrap the canonical PID in a Term::Pid.
     let term_pid = Pid::new(erl_pid);
@@ -185,6 +218,27 @@ pub fn bif_self_0(
 /// full list walk would require allocation checks beyond v0.2 scope.
 fn is_list_or_nil(t: &Term) -> bool {
     matches!(&t.0, Repr::Nil | Repr::Cons(_))
+}
+
+/// Walk a proper list `Term` and collect its elements into a `Vec<Term>`.
+///
+/// Stops at nil (proper list tail). Improper lists are treated as ending at
+/// the non-nil tail (which is not collected); v0.2 spawn args are always
+/// proper lists or nil.
+fn collect_list(t: &Term) -> Vec<Term> {
+    let mut result = Vec::new();
+    let mut current = t;
+    loop {
+        match &current.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                result.push(cell.0.clone());
+                current = &cell.1;
+            }
+            _ => break, // improper list; stop
+        }
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------

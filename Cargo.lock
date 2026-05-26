@@ -423,6 +423,7 @@ dependencies = [
  "dreamvm-interp",
  "dreamvm-ir",
  "dreamvm-loader",
+ "dreamvm-sched",
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "erly-symbols",

@@ -59,7 +59,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
 use dreamvm_interp::{Dispatcher, InterpError, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
-use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable, SpawnOpts};
+use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
 use dreamvm_term::{AtomIndex, Term};
 use erly_symbols::Pid as ErlPid;
 
@@ -70,6 +70,10 @@ use erly_symbols::Pid as ErlPid;
 /// Re-export `LatencyPolicy` so callers don't need to import `dreamvm-interp`
 /// directly for the scheduler's concrete policy type.
 pub use dreamvm_interp::LatencyPolicy;
+
+/// Re-export `SpawnOpts` so callers can configure spawn options without a
+/// direct dependency on `dreamvm-process`.
+pub use dreamvm_process::SpawnOpts;
 
 // ---------------------------------------------------------------------------
 // EntryPoint
@@ -102,9 +106,18 @@ pub enum RunResult {
     /// again when `run_one()` or `run()` is called again.
     Yielded(ErlPid),
     /// The given process exited normally (its top-level function returned).
-    Exited(ErlPid, ExitReason),
+    ///
+    /// The third field is the process's return value (`X[0]` at the moment
+    /// of normal return). For the entry process this is the call result;
+    /// for worker processes spawned by `spawn/3` it is typically `ok` or
+    /// a sentinel, but callers should not rely on that.
+    Exited(ErlPid, ExitReason, Term),
     /// The given process raised an uncaught exception.
     Exception(ErlPid, InterpError),
+    /// The given process blocked on a `receive` with no matching message.
+    ///
+    /// The process is parked; it will be re-enqueued when a message arrives.
+    Waiting(ErlPid),
 }
 
 // ---------------------------------------------------------------------------
@@ -221,13 +234,26 @@ impl Scheduler {
     ///
     /// On normal return the process is marked exited and removed from the pool.
     /// On uncaught exception the process is marked exited and the error is
-    /// returned. On interpreter fault (a framework invariant violation) this
-    /// method panics -- per `docs/stewardship/resilience.md`, fail-fast is
-    /// the correct response to DREAM's own bugs.
+    /// returned. On `WaitingForMessage` the process is parked (left in the task
+    /// map but removed from the run queue) until a message wakes it. On
+    /// interpreter fault (a framework invariant violation) this method panics --
+    /// per `docs/stewardship/resilience.md`, fail-fast is the correct response
+    /// to DREAM's own bugs.
+    ///
+    /// After each slot, `run_one` drains spawn intents and wakeups:
+    /// - **Spawn intents**: processes freshly registered by `bif_spawn_3` that
+    ///   carry a `SpawnIntent`. A `Task<P>` is created for each and enqueued.
+    /// - **Wakeups**: PIDs of processes that received a message this slot. Each
+    ///   `Waiting` process is woken by re-enqueueing it on the run queue.
     pub fn run_one(&mut self) -> RunResult {
         let erl_pid = match self.pool.dequeue() {
             Some(pid) => pid,
-            None => return RunResult::Drained,
+            None => {
+                // No runnable processes. Check for spawn intents from
+                // prior slots that haven't been drained yet (defensive).
+                self.drain_spawn_intents();
+                return RunResult::Drained;
+            }
         };
 
         let task = match self.pool.get_task_mut(&erl_pid) {
@@ -251,26 +277,67 @@ impl Scheduler {
         // process table. The block scope ensures `proc_ctx` (and thus the
         // mutable borrow of `self.table`) is dropped before the subsequent
         // `self.table.exit_process(...)` calls below.
-        let result = {
+        let (result, wakeups) = {
             let mut proc_ctx = ProcessBifCtx {
                 table: &mut self.table,
                 process_bif_table: &self.process_bif_table,
+                spawn_requests: Vec::new(),
+                wakeups: Vec::new(),
             };
             let dispatcher = Dispatcher::<LatencyPolicy>::new();
-            dispatcher.run(
+            let outcome = dispatcher.run(
                 &mut task.interp,
                 &task.module,
                 &self.bif_table,
                 Some(&mut proc_ctx),
-            )
+            );
+            let wakeups = proc_ctx.wakeups;
+            (outcome, wakeups)
         };
 
+        // Process wakeups: re-enqueue any Waiting processes that received a message.
+        // ProcessTable::send does NOT change process status; the scheduler is the
+        // sole authority on when a process transitions Waiting -> Runnable and
+        // gets re-enqueued on the run queue.
+        for wake_pid in wakeups {
+            // Only wake if the process is actually Waiting (parked on receive).
+            if self
+                .table
+                .get(&wake_pid)
+                .map(|p| p.status == ProcessStatus::Waiting)
+                .unwrap_or(false)
+            {
+                if let Some(proc) = self.table.get_mut(&wake_pid) {
+                    proc.status = ProcessStatus::Runnable;
+                }
+                self.pool.wake(wake_pid);
+            }
+        }
+
+        // Drain spawn intents: create Tasks for all newly-spawned processes.
+        self.drain_spawn_intents();
+
         match result {
-            Ok(_return_value) => {
-                // Process returned normally.
+            Ok(return_value) => {
+                // Process returned normally. Capture X[0] before removing the
+                // task so callers (e.g. `Vm::run_scheduled`) can read the result.
                 self.pool.remove_task(&erl_pid);
                 self.table.exit_process(&erl_pid, ExitReason::Normal);
-                RunResult::Exited(erl_pid, ExitReason::Normal)
+                RunResult::Exited(erl_pid, ExitReason::Normal, return_value)
+            }
+            Err(InterpError::WaitingForMessage { resume_ip }) => {
+                // Process blocked on receive. Park it: leave it in the task map
+                // but do not re-enqueue it. The process will be woken when a
+                // message arrives (via a future send that generates a wakeup).
+                if let Some(proc) = self.table.get_mut(&erl_pid) {
+                    proc.status = ProcessStatus::Waiting;
+                }
+                // Store the resume IP so the process resumes at the correct point.
+                if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                    task.interp.ip = resume_ip;
+                }
+                self.pool.park(&erl_pid);
+                RunResult::Waiting(erl_pid)
             }
             Err(InterpError::Exception(exc)) => {
                 // Uncaught exception: extract the reason term and exit.
@@ -288,6 +355,95 @@ impl Scheduler {
                     erl_pid, other_err
                 );
             }
+        }
+    }
+
+    /// Drain spawn intents from the `ProcessTable` and create `Task<P>`s.
+    ///
+    /// Walks all processes in `Runnable` state that have a `spawn_intent`
+    /// field set. For each such process, creates a `Task<P>` with the
+    /// resolved entry IP and enqueues it at Normal priority.
+    ///
+    /// The single loaded `DreamModule` is the only module available at v0.2.
+    /// The scheduler cannot dispatch by module name; it finds the function by
+    /// atom index + arity in `module`. This is the v0.2 single-module limit.
+    ///
+    /// Called after each `run_one` slot and on `Drained` to ensure no orphaned
+    /// spawn intents remain.
+    fn drain_spawn_intents(&mut self) {
+        // Collect PIDs with pending spawn intents (avoid borrow conflict).
+        let pids_with_intents: Vec<ErlPid> = self
+            .table
+            .iter_pids()
+            .filter(|pid| {
+                self.table
+                    .get(pid)
+                    .map(|p| p.spawn_intent.is_some() && !self.pool.has_task(pid))
+                    .unwrap_or(false)
+            })
+            .collect();
+
+        for pid in pids_with_intents {
+            // Take the intent, clearing it from the process.
+            let intent = match self.table.get_mut(&pid) {
+                Some(proc) => proc.spawn_intent.take(),
+                None => continue,
+            };
+            let intent = match intent {
+                Some(i) => i,
+                None => continue,
+            };
+
+            // Get the module from the first existing task (all tasks share the
+            // same module at v0.2 single-module limitation).
+            let module = match self.pool.any_module() {
+                Some(m) => m.clone(),
+                None => continue, // No tasks yet; will retry next slot.
+            };
+
+            // Resolve the entry IP by function name + arity in the module.
+            let arity = intent.args.len() as u32;
+            let entry_ip = module
+                .functions
+                .iter()
+                .find(|f| f.name == intent.function && f.arity == arity)
+                .and_then(|f| module.label_offsets.get(&f.entry).copied());
+
+            let entry_ip = match entry_ip {
+                Some(ip) => ip,
+                None => {
+                    // Function not found in module: this is a caller error.
+                    // Fail the spawned process immediately (exit with noproc).
+                    self.table.exit_process(
+                        &pid,
+                        ExitReason::Abnormal(dreamvm_term::Term(dreamvm_term::Repr::Atom(
+                            self.atom_table
+                                .intern("noproc")
+                                .expect("atom table cap exceeded"),
+                        ))),
+                    );
+                    continue;
+                }
+            };
+
+            // Build the pid term from the process table.
+            let pid_term = match self.table.get(&pid) {
+                Some(p) => p.pid.clone(),
+                None => continue,
+            };
+
+            // Build the ProcessImpl for the spawned process.
+            let mut interp = ProcessImpl::<LatencyPolicy>::new(pid_term.clone());
+            interp.set_args(&intent.args);
+            interp.ip = entry_ip;
+
+            // Build the Task and enqueue at Normal priority.
+            let task = Task::new(pid_term, interp, module, intent.function, Priority::Normal);
+
+            if let Some(proc) = self.table.get_mut(&pid) {
+                proc.status = ProcessStatus::Runnable;
+            }
+            self.pool.enqueue(pid, task, Priority::Normal);
         }
     }
 
@@ -310,7 +466,60 @@ impl Scheduler {
                 RunResult::Yielded(_) => continue,
                 // Both terminal-for-this-process states: keep driving
                 // until the pool is fully drained.
-                RunResult::Exited(_, _) | RunResult::Exception(_, _) => continue,
+                RunResult::Exited(_, _, _) | RunResult::Exception(_, _) => continue,
+                // Process is parked on receive; keep driving the pool's
+                // other runnable processes until they finish too. The
+                // parked process is woken when its mailbox receives a
+                // matching message (via ProcessTable::send + Pool::wake).
+                RunResult::Waiting(_) => continue,
+            }
+        }
+    }
+
+    /// Drive all processes until the entry process exits, then return its result.
+    ///
+    /// Drives the scheduler (spawning workers, waking parked processes) until
+    /// `entry_pid` exits normally, then returns `X[0]` from that process as the
+    /// call result. Continues driving until the pool fully drains (workers may
+    /// outlive the entry process).
+    ///
+    /// Returns `Ok(result)` when `entry_pid` exits normally. Returns
+    /// `Err(InterpError)` if `entry_pid` raises an uncaught exception or if the
+    /// pool drains without `entry_pid` having exited (indicates a scheduler bug).
+    ///
+    /// Worker processes that exit abnormally do not abort the call; their
+    /// exception is silently consumed. This mirrors BEAM's default: a worker
+    /// that raises unlinks-and-dies silently unless linked to the entry process.
+    /// Full link propagation is a v0.3 concern.
+    pub fn run_entry(&mut self, entry_pid: &ErlPid) -> Result<Term, InterpError> {
+        let mut entry_result: Option<Term> = None;
+        loop {
+            match self.run_one() {
+                RunResult::Drained => {
+                    // Pool exhausted. Return the entry process's result if it exited.
+                    return entry_result.ok_or_else(|| {
+                        // This indicates a scheduler invariant violation: the pool
+                        // drained without the entry process having exited. Fail fast.
+                        InterpError::UnsupportedInstruction(
+                            "scheduler drained before entry process exited".to_string(),
+                        )
+                    });
+                }
+                RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry_pid => {
+                    // Entry process exited normally. Capture the result and keep
+                    // driving until the pool drains (workers may still be running).
+                    entry_result = Some(value);
+                    continue;
+                }
+                // Worker or entry with abnormal exit reason (normal is handled above).
+                RunResult::Exited(_, _, _) => continue,
+                RunResult::Exception(pid, err) if &pid == entry_pid => {
+                    return Err(err);
+                }
+                // Worker exception: silently consume and keep driving.
+                RunResult::Exception(_, _) => continue,
+                RunResult::Yielded(_) => continue,
+                RunResult::Waiting(_) => continue,
             }
         }
     }
@@ -560,9 +769,10 @@ mod tests {
         loop {
             match sched.run_one() {
                 RunResult::Drained => break,
-                RunResult::Exited(pid, _) => exited.push(pid),
+                RunResult::Exited(pid, _, _) => exited.push(pid),
                 RunResult::Yielded(_) => {}
                 RunResult::Exception(_, err) => panic!("unexpected exception: {:?}", err),
+                RunResult::Waiting(_) => {}
             }
         }
 
@@ -615,11 +825,11 @@ mod tests {
         let second = sched.run_one();
 
         let first_pid = match first {
-            RunResult::Exited(p, _) => p,
+            RunResult::Exited(p, _, _) => p,
             other => panic!("expected Exited, got {:?}", other),
         };
         let second_pid = match second {
-            RunResult::Exited(p, _) => p,
+            RunResult::Exited(p, _, _) => p,
             other => panic!("expected Exited, got {:?}", other),
         };
 
@@ -664,7 +874,7 @@ mod tests {
         // reductions, so fcalls will be positive after the slot.
         let result = sched.run_one();
         assert!(
-            matches!(result, RunResult::Exited(_, ExitReason::Normal)),
+            matches!(result, RunResult::Exited(_, ExitReason::Normal, _)),
             "trivial process must exit cleanly; got: {:?}",
             result
         );

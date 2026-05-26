@@ -237,6 +237,20 @@ pub enum Instruction {
         b: Operand,
     },
 
+    /// `is_lt {fail, a, b}` -- less-than guard.
+    ///
+    /// Branches to `fail` if `a >= b` (BEAM term order). Used by the compiler
+    /// to implement `when N > 0` as `is_lt(fail, 0, N)` (i.e., "fail if 0 is
+    /// not less than N", which fails when N <= 0).
+    IsLt {
+        /// Branch target on failure.
+        fail: Label,
+        /// Left operand.
+        a: Operand,
+        /// Right operand.
+        b: Operand,
+    },
+
     /// `is_integer {fail, src}` -- integer type-test guard.
     ///
     /// Branches to `fail` if `src` is not an integer.
@@ -321,6 +335,25 @@ pub enum Instruction {
         dst: Register,
     },
 
+    /// `bif0 {bif, dst}` -- 0-argument BIF call (no fail label; always succeeds).
+    ///
+    /// Used for 0-arity BIFs like `erlang:self/0` that never raise. The BEAM
+    /// file encodes this with 2 operands: the import-table index (resolved to
+    /// an `ExtFunc` MFA) and the destination register. There is no fail label;
+    /// the BIF is guaranteed not to fail.
+    ///
+    /// The interpreter dispatches against both `BifTable` (pure BIFs) and
+    /// `ProcessBifTable` (process-aware BIFs like `self/0`) using the same
+    /// fallback chain as `CallExt`. arity in `dest` is always 0.
+    ///
+    /// OTP source: `beam_opcodes` opcode 9 (`bif0`, arity 2).
+    Bif0 {
+        /// The BIF MFA (module, function, arity=0).
+        dest: ExtFunc,
+        /// Destination register for the result.
+        dst: Register,
+    },
+
     /// `select_val {src, fail, cases}` -- multi-way branch on `src`.
     ///
     /// Each `(Term, Label)` pair in `cases` provides one branch target.
@@ -332,6 +365,181 @@ pub enum Instruction {
         fail: Label,
         /// The case table: (value, label) pairs.
         cases: Vec<(Term, Label)>,
+    },
+
+    /// `put_list {head, tail, dst}` -- build a cons cell.
+    ///
+    /// Constructs `[head | tail]` and stores the result in `dst`.
+    PutList {
+        /// The head of the new cons cell.
+        head: Operand,
+        /// The tail of the new cons cell.
+        tail: Operand,
+        /// Destination register for the result.
+        dst: Register,
+    },
+
+    /// `put_tuple2 {dst, {list, [elem, ...]}}` -- build a tuple.
+    ///
+    /// Constructs a tuple from the given elements and stores the result in
+    /// `dst`. The element list is resolved at lowering time.
+    PutTuple {
+        /// Destination register for the new tuple.
+        dst: Register,
+        /// Tuple elements in order.
+        elements: Vec<Operand>,
+    },
+
+    /// `get_tuple_element {src, index, dst}` -- extract a tuple element.
+    ///
+    /// Copies `src[index]` (0-based) into `dst`. The interpreter does not
+    /// bounds-check at v0.2; out-of-bounds access panics (fail-fast per
+    /// resilience policy).
+    GetTupleElement {
+        /// Source tuple register.
+        src: Operand,
+        /// 0-based element index.
+        index: u32,
+        /// Destination register.
+        dst: Register,
+    },
+
+    /// `is_tagged_tuple {fail, src, arity, tag}` -- tagged-tuple type test.
+    ///
+    /// Branches to `fail` if `src` is not a tuple of `arity` elements whose
+    /// first element is the atom `tag`. Used as the receive-pattern guard for
+    /// `{token, K}` and `{done, Count}` tuples.
+    IsTaggedTuple {
+        /// Branch target on failure.
+        fail: Label,
+        /// Value to test.
+        src: Operand,
+        /// Expected tuple arity.
+        arity: u32,
+        /// Expected first-element atom tag.
+        tag: AtomIndex,
+    },
+
+    /// `is_pid {fail, src}` -- pid type-test guard.
+    ///
+    /// Branches to `fail` if `src` is not a Pid.
+    IsPid {
+        /// Branch target on failure.
+        fail: Label,
+        /// The value to test.
+        src: Operand,
+    },
+
+    /// `is_list {fail, src}` -- list type-test guard.
+    ///
+    /// Branches to `fail` if `src` is not a proper list or nil.
+    IsList {
+        /// Branch target on failure.
+        fail: Label,
+        /// The value to test.
+        src: Operand,
+    },
+
+    /// `is_nil {fail, src}` -- nil type-test guard.
+    ///
+    /// Branches to `fail` if `src` is not nil (the empty list).
+    IsNil {
+        /// Branch target on failure.
+        fail: Label,
+        /// The value to test.
+        src: Operand,
+    },
+
+    /// `swap {a, b}` -- swap the contents of two registers.
+    Swap {
+        /// First register.
+        a: Register,
+        /// Second register.
+        b: Register,
+    },
+
+    /// `test_heap {heap_need, live}` -- heap allocation hint; no-op at IR level.
+    ///
+    /// BEAM uses this to pre-allocate heap space before tuple/list construction.
+    /// At DREAM v0.2 the GC is stop-the-world; no pre-allocation is needed and
+    /// this instruction is a no-op in the interpreter.
+    TestHeap {
+        /// Words of heap required.
+        heap_need: u32,
+        /// Number of live X-registers.
+        live: u32,
+    },
+
+    /// `init_yregs {list, [Y(n), ...]}` -- zero a set of Y-registers.
+    ///
+    /// Clears the listed Y-register slots to `nil`. Used after allocation to
+    /// ensure GC roots are initialised.
+    InitYregs {
+        /// Y-register indices to zero.
+        regs: Vec<u16>,
+    },
+
+    /// `send` -- send the message in X[1] to the process in X[0].
+    ///
+    /// BEAM opcode form (not a `call_ext`). X[0] is the target Pid; X[1] is
+    /// the message. Returns the message in X[0] per BEAM semantics (same as
+    /// `erlang:send/2`). This is the instruction emitted for the `!` operator
+    /// in compiled Erlang code.
+    ///
+    /// Requires process-table access (via `ProcessBifCtx`); if `proc_ctx` is
+    /// `None` at dispatch time, the instruction is treated as an unresolvable
+    /// error.
+    Send,
+
+    /// `loop_rec {fail, dst}` -- receive-loop entry.
+    ///
+    /// If the mailbox has a message, copy it into `dst` (X[0] by BEAM
+    /// convention) and fall through. If no message is available, jump to
+    /// `fail` (which leads to a `Wait` instruction).
+    ///
+    /// OTP reference: `msg_instrs.tab` `loop_rec/2`.
+    LoopRec {
+        /// Jump target when no message is available.
+        fail: Label,
+        /// Destination register for the peeked message.
+        dst: Register,
+    },
+
+    /// `loop_rec_end {start}` -- advance mailbox save-pointer and retry.
+    ///
+    /// Called when the current message did not match any pattern. Advances the
+    /// save-pointer past the current message and jumps back to `start` (the
+    /// `LoopRec` instruction) to try the next message.
+    ///
+    /// OTP reference: `msg_instrs.tab` `loop_rec_end/1`.
+    LoopRecEnd {
+        /// Jump target (the preceding `LoopRec` instruction).
+        start: Label,
+    },
+
+    /// `remove_message` -- remove the current message from the mailbox.
+    ///
+    /// Dequeues the message that was peeked by the preceding `LoopRec`
+    /// instruction. The message is already in the destination register; this
+    /// just removes the mailbox entry and resets the save-pointer.
+    ///
+    /// OTP reference: `msg_instrs.tab` `remove_message/0`.
+    RemoveMessage,
+
+    /// `wait {start}` -- block the process until a message arrives.
+    ///
+    /// Suspends the current process. The scheduler parks the process; when a
+    /// message is delivered (via `ProcessTable::send`) the process is woken
+    /// and jumps to `start` (the top of the receive loop).
+    ///
+    /// At v0.2 `Wait` returns `InterpError::WaitingForMessage { resume: start }`
+    /// from the dispatch loop so the scheduler can park the process and resume
+    /// it at the correct instruction offset.
+    ///
+    /// OTP reference: `msg_instrs.tab` `wait/1`.
+    Wait {
+        /// Jump target when a message arrives (the `LoopRec` instruction).
+        start: Label,
     },
 }
 

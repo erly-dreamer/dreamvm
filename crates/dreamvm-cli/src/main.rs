@@ -377,7 +377,7 @@ fn cmd_run(beam_file: PathBuf, mfa: &str, raw_args: &[String]) -> ExitCode {
         return ExitCode::from(EXIT_LOAD_ERROR);
     }
 
-    // 5. Load and call.
+    // 5. Load and run.
     let mut vm = dreamvm::Vm::new();
 
     if let Err(e) = vm.load(&beam_file) {
@@ -385,10 +385,15 @@ fn cmd_run(beam_file: PathBuf, mfa: &str, raw_args: &[String]) -> ExitCode {
         return ExitCode::from(EXIT_LOAD_ERROR);
     }
 
-    match vm.call(&module, &function, &args) {
+    // Use the scheduled path for all calls: it handles both single-process
+    // functions (like factorial) and multi-process functions (like ring) that
+    // use spawn/send/receive. The v0.1 `Vm::call()` synchronous path is still
+    // available for embedding use but is not appropriate for the CLI's general
+    // run subcommand, which must support process-bearing modules.
+    match vm.run_scheduled(&module, &function, &args) {
         Ok(result) => {
             // Use a fresh atom table to resolve atom names in the result.
-            // For integer results (the primary v0.1 path) no resolution needed.
+            // For integer results (the primary path) no resolution needed.
             let display_table = dreamvm_atom_table::AtomTable::default();
             println!("{}", format_term(&result, &display_table));
             ExitCode::from(EXIT_SUCCESS)
@@ -424,6 +429,10 @@ fn cmd_run(beam_file: PathBuf, mfa: &str, raw_args: &[String]) -> ExitCode {
         }
         Err(dreamvm::VmError::IrError(e)) => {
             eprintln!("error: IR lowering error: {e}");
+            ExitCode::from(EXIT_INTERNAL)
+        }
+        Err(dreamvm::VmError::SchedulerError(msg)) => {
+            eprintln!("error: scheduler fault: {msg}");
             ExitCode::from(EXIT_INTERNAL)
         }
     }

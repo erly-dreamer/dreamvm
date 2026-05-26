@@ -13,6 +13,7 @@ dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }
+dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
 thiserror = { workspace = true }

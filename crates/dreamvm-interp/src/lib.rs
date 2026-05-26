@@ -24,6 +24,19 @@ use thiserror::Error;
 // ProcessBifCtx
 // ---------------------------------------------------------------------------
 
+/// A pending spawn request recorded by `bif_spawn_3`.
+///
+/// The scheduler drains this list after each slot and creates a `Task<P>` for
+/// each pending spawn. Carrying the spawn intent here avoids a layer violation
+/// (the `EntryPoint` type lives in `dreamvm-sched`, which is above this crate).
+///
+/// Fields: (child_pid, function_atom, args_vec).
+pub type SpawnRequest = (
+    dreamvm_term::Pid,
+    dreamvm_term::AtomIndex,
+    Vec<dreamvm_term::Term>,
+);
+
 /// Context required by process-aware BIFs (spawn/send/self).
 ///
 /// Carries a mutable reference to the `ProcessTable` and the calling
@@ -46,6 +59,19 @@ pub struct ProcessBifCtx<'a> {
     pub table: &'a mut ProcessTable,
     /// Table of process-aware BIF bodies.
     pub process_bif_table: &'a ProcessBifTable,
+    /// Pending spawn requests from `bif_spawn_3`.
+    ///
+    /// The scheduler drains this after each `run_one` slot, creating a
+    /// `Task<P>` for each entry so the spawned process actually executes.
+    pub spawn_requests: Vec<SpawnRequest>,
+    /// PIDs of processes that were sent a message this slot.
+    ///
+    /// The scheduler drains this after each `run_one` slot and calls
+    /// `pool.wake(pid)` for each entry whose process is in `Waiting` state
+    /// (i.e. was parked in a receive). This decouples send semantics (which
+    /// only touches `ProcessTable`) from pool scheduling (which lives in
+    /// `dreamvm-sched`).
+    pub wakeups: Vec<erly_symbols::Pid>,
 }
 
 // ---------------------------------------------------------------------------
@@ -282,6 +308,24 @@ pub enum InterpError {
         name: AtomIndex,
         /// The expected arity.
         arity: u32,
+    },
+
+    /// The process executed a `wait` instruction with an empty mailbox.
+    ///
+    /// This is not an error; it is the normal path for a process blocking on
+    /// a receive. The scheduler handles this by parking the process and
+    /// resuming it at `resume_ip` when a message arrives.
+    ///
+    /// The `resume_ip` is the instruction offset of the `LoopRec` instruction
+    /// that heads the receive loop (the instruction to jump to on wake-up).
+    #[error("process waiting for message (resume ip: {resume_ip})")]
+    WaitingForMessage {
+        /// Instruction pointer to resume at when a message arrives.
+        ///
+        /// This is the resolved offset of the `LoopRec` label, not the `Wait`
+        /// label itself. The scheduler stores this in the `Task` so the process
+        /// resumes from the correct point.
+        resume_ip: usize,
     },
 }
 
@@ -881,6 +925,21 @@ fn dispatch_loop<P: SchedulingPolicy>(
             }
 
             // ------------------------------------------------------------------
+            // is_lt {fail, a, b} -- branch to fail if a >= b.
+            // ------------------------------------------------------------------
+            Instruction::IsLt { fail, a, b } => {
+                let av = eval_operand(a, process)?;
+                let bv = eval_operand(b, process)?;
+                if av < bv {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // ------------------------------------------------------------------
             // is_integer {fail, src}
             // ------------------------------------------------------------------
             Instruction::IsInteger { fail, src } => {
@@ -1002,6 +1061,48 @@ fn dispatch_loop<P: SchedulingPolicy>(
             }
 
             // ------------------------------------------------------------------
+            // bif0 {dest, dst} -- inline 0-arity BIF (no fail label).
+            //
+            // Used for BIFs like erlang:self/0 that have no arguments and
+            // never fail. Dispatches against BifTable then ProcessBifTable
+            // (same fallback chain as CallExt). The result goes into `dst`;
+            // no call-stack manipulation because this is an inline BIF, not
+            // a function call.
+            // ------------------------------------------------------------------
+            Instruction::Bif0 { dest, dst } => {
+                let module_name = dest.module.atom().as_str();
+                let func_name = dest.function.atom().as_str();
+                // Try pure BIF table first.
+                if let Some(bif_ref) = bif_table.lookup(module_name, func_name, 0) {
+                    let result = bif_table
+                        .dispatch(bif_ref, &[])
+                        .map_err(InterpError::Exception)?;
+                    store_register(*dst, result, process)?;
+                    process.ip += 1;
+                } else if let Some(ctx) = proc_ctx.as_mut() {
+                    // Process-aware BIF fallback (e.g. erlang:self/0).
+                    if let Some(idx) = ctx.process_bif_table.lookup(module_name, func_name, 0) {
+                        let result = ctx
+                            .process_bif_table
+                            .dispatch(idx, &process.pid, &[], ctx.table)
+                            .map_err(InterpError::Exception)?;
+                        store_register(*dst, result, process)?;
+                        process.ip += 1;
+                    } else {
+                        return Err(InterpError::UnsupportedInstruction(format!(
+                            "bif0: unknown 0-arity BIF {}:{}/0",
+                            module_name, func_name
+                        )));
+                    }
+                } else {
+                    return Err(InterpError::UnsupportedInstruction(format!(
+                        "bif0: {}:{}/0 requires process context (proc_ctx is None)",
+                        module_name, func_name
+                    )));
+                }
+            }
+
+            // ------------------------------------------------------------------
             // select_val {src, fail, cases}
             // ------------------------------------------------------------------
             Instruction::SelectVal { src, fail, cases } => {
@@ -1013,8 +1114,296 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     .unwrap_or(*fail);
                 process.ip = resolve_label(module, target)?;
             }
+
+            // ------------------------------------------------------------------
+            // put_list {head, tail, dst} -- build [head | tail]
+            // ------------------------------------------------------------------
+            Instruction::PutList { head, tail, dst } => {
+                let h = eval_operand(head, process)?;
+                let t = eval_operand(tail, process)?;
+                let cons = dreamvm_term::Term(dreamvm_term::Repr::Cons(Box::new((h, t))));
+                store_register(*dst, cons, process)?;
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // put_tuple {dst, elements} -- build a tuple
+            // ------------------------------------------------------------------
+            Instruction::PutTuple { dst, elements } => {
+                let mut terms = Vec::with_capacity(elements.len());
+                for elem in elements {
+                    terms.push(eval_operand(elem, process)?);
+                }
+                let tuple = dreamvm_term::Term(dreamvm_term::Repr::Tuple(terms));
+                store_register(*dst, tuple, process)?;
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // get_tuple_element {src, index, dst}
+            // ------------------------------------------------------------------
+            Instruction::GetTupleElement { src, index, dst } => {
+                let tuple_term = eval_operand(src, process)?;
+                let elem = match &tuple_term.0 {
+                    Repr::Tuple(elems) => {
+                        let idx = *index as usize;
+                        elems.get(idx).cloned().ok_or_else(|| {
+                            InterpError::UnsupportedInstruction(format!(
+                                "get_tuple_element: index {idx} out of bounds (tuple len {})",
+                                elems.len()
+                            ))
+                        })?
+                    }
+                    other => {
+                        return Err(InterpError::UnsupportedInstruction(format!(
+                            "get_tuple_element: src is not a tuple: {:?}",
+                            std::mem::discriminant(other)
+                        )));
+                    }
+                };
+                store_register(*dst, elem, process)?;
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // is_tagged_tuple {fail, src, arity, tag}
+            // ------------------------------------------------------------------
+            Instruction::IsTaggedTuple {
+                fail,
+                src,
+                arity,
+                tag,
+            } => {
+                let v = eval_operand(src, process)?;
+                let matches = match &v.0 {
+                    Repr::Tuple(elems) => {
+                        elems.len() == *arity as usize
+                            && elems
+                                .first()
+                                .map(|t| matches!(&t.0, Repr::Atom(a) if a == tag))
+                                .unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                if matches {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // ------------------------------------------------------------------
+            // is_pid {fail, src}
+            // ------------------------------------------------------------------
+            Instruction::IsPid { fail, src } => {
+                let v = eval_operand(src, process)?;
+                if matches!(v.0, Repr::Pid(_)) {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // ------------------------------------------------------------------
+            // is_list {fail, src}
+            // ------------------------------------------------------------------
+            Instruction::IsList { fail, src } => {
+                let v = eval_operand(src, process)?;
+                if matches!(v.0, Repr::Nil | Repr::Cons(_)) {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // ------------------------------------------------------------------
+            // is_nil {fail, src}
+            // ------------------------------------------------------------------
+            Instruction::IsNil { fail, src } => {
+                let v = eval_operand(src, process)?;
+                if matches!(v.0, Repr::Nil) {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // ------------------------------------------------------------------
+            // swap {a, b} -- swap two registers
+            // ------------------------------------------------------------------
+            Instruction::Swap { a, b } => {
+                // Read both, write both.
+                let va = eval_register(*a, process)?;
+                let vb = eval_register(*b, process)?;
+                store_register(*a, vb, process)?;
+                store_register(*b, va, process)?;
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // test_heap {heap_need, live} -- no-op at v0.2
+            // ------------------------------------------------------------------
+            Instruction::TestHeap { .. } => {
+                // Stop-the-world GC; no pre-allocation needed.
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // init_yregs {regs} -- zero the listed Y-register slots
+            // ------------------------------------------------------------------
+            Instruction::InitYregs { regs } => {
+                let stack_len = process.y_stack.len();
+                for &idx in regs {
+                    let idx = idx as usize;
+                    if idx < stack_len {
+                        process.y_stack[stack_len - 1 - idx] = dreamvm_term::Term(Repr::Nil);
+                    }
+                    // Out-of-range: ignore; the slot was never allocated.
+                }
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // send -- send X[1] to X[0]; requires ProcessBifCtx.
+            //
+            // X[0] = target Pid, X[1] = message.
+            // Returns the message in X[0] per BEAM semantics.
+            // ------------------------------------------------------------------
+            Instruction::Send => {
+                let to_term = process.x_regs[0].clone();
+                let msg_term = process.x_regs[1].clone();
+
+                let erl_pid = match &to_term.0 {
+                    Repr::Pid(p) => p.inner().clone(),
+                    _ => {
+                        return Err(InterpError::Exception(
+                            dreamvm_error::Exception::badarg_no_interner(),
+                        ));
+                    }
+                };
+
+                if let Some(ctx) = proc_ctx.as_mut() {
+                    // Wake the target if it was waiting (ProcessTable::send
+                    // sets its status back to Runnable; the scheduler's wake
+                    // path re-enqueues it when it drains the wakeup list).
+                    ctx.table.send(&erl_pid, msg_term.clone());
+                    // Record any wakeup that needs to happen at scheduler level.
+                    ctx.wakeups.push(erl_pid);
+                }
+                // Return the message per BEAM send/! semantics.
+                process.x_regs[0] = msg_term;
+                // Non-tail: resume at caller.
+                match process.call_stack.pop() {
+                    Some(frame) => process.ip = frame.return_ip,
+                    None => return Ok(process.x_regs[0].clone()),
+                }
+            }
+
+            // ------------------------------------------------------------------
+            // loop_rec {fail, dst} -- peek at the mailbox head
+            //
+            // If the process has a message, put it in `dst` and fall through.
+            // If no message, jump to `fail` (which should reach a `wait`).
+            //
+            // Requires ProcessBifCtx to access the process's mailbox via the
+            // ProcessTable. If proc_ctx is None (single-process mode without a
+            // scheduler), jump to fail unconditionally (no mailbox available).
+            // ------------------------------------------------------------------
+            Instruction::LoopRec { fail, dst } => {
+                let has_msg = if let Some(ctx) = proc_ctx.as_mut() {
+                    let caller_erl_pid = process.pid.inner().clone();
+                    if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                        proc.mailbox.peek_current().is_some()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if has_msg {
+                    // Put the peeked message into dst. The message stays in the
+                    // mailbox until remove_message (or loop_rec_end advances past it).
+                    let msg = if let Some(ctx) = proc_ctx.as_mut() {
+                        let caller_erl_pid = process.pid.inner().clone();
+                        ctx.table
+                            .get_mut(&caller_erl_pid)
+                            .and_then(|p| p.mailbox.peek_current().cloned())
+                            .unwrap_or(dreamvm_term::Term(Repr::Nil))
+                    } else {
+                        dreamvm_term::Term(Repr::Nil)
+                    };
+                    store_register(*dst, msg, process)?;
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // ------------------------------------------------------------------
+            // loop_rec_end {start} -- advance mailbox past current; retry
+            // ------------------------------------------------------------------
+            Instruction::LoopRecEnd { start } => {
+                if let Some(ctx) = proc_ctx.as_mut() {
+                    let caller_erl_pid = process.pid.inner().clone();
+                    if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                        proc.mailbox.advance_save();
+                    }
+                }
+                process.ip = resolve_label(module, *start)?;
+            }
+
+            // ------------------------------------------------------------------
+            // remove_message -- remove the current message from the mailbox
+            // ------------------------------------------------------------------
+            Instruction::RemoveMessage => {
+                if let Some(ctx) = proc_ctx.as_mut() {
+                    let caller_erl_pid = process.pid.inner().clone();
+                    if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                        proc.mailbox.consume_current();
+                    }
+                }
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // wait {start} -- block until a message arrives
+            //
+            // Returns WaitingForMessage so the scheduler can park the process.
+            // The `start` label is the LoopRec instruction to resume at.
+            // ------------------------------------------------------------------
+            Instruction::Wait { start } => {
+                let resume_ip = resolve_label(module, *start)?;
+                return Err(InterpError::WaitingForMessage { resume_ip });
+            }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// eval_register -- read a Register (not Operand) by value
+// ---------------------------------------------------------------------------
+
+/// Read the value of a `Register` (not an `Operand`) from the process state.
+///
+/// Used by `Instruction::Swap` which takes two `Register` arguments rather
+/// than `Operand` arguments. The semantics are identical to `eval_operand` for
+/// the `Operand::Register` case.
+fn eval_register<P: SchedulingPolicy>(
+    reg: Register,
+    process: &ProcessImpl<P>,
+) -> Result<Term, InterpError> {
+    eval_operand(&dreamvm_ir::Operand::Register(reg), process)
 }
 
 // ---------------------------------------------------------------------------
@@ -2369,6 +2758,8 @@ mod tests {
         let mut ctx = ProcessBifCtx {
             table: &mut process_table,
             process_bif_table: &process_bif_table,
+            spawn_requests: Vec::new(),
+            wakeups: Vec::new(),
         };
 
         let result =

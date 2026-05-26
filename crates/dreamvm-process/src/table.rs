@@ -175,6 +175,15 @@ impl ProcessTable {
         self.processes.len()
     }
 
+    /// Iterate the PIDs currently registered in the table.
+    ///
+    /// Used by the scheduler's spawn-intent polling: after each slot the
+    /// scheduler walks the table for PIDs that carry a `spawn_intent` and
+    /// don't yet have a Task in the pool, and creates a Task for each.
+    pub fn iter_pids(&self) -> impl Iterator<Item = ErlPid> + '_ {
+        self.processes.keys().cloned()
+    }
+
     /// Returns `true` if the table is empty.
     pub fn is_empty(&self) -> bool {
         self.processes.is_empty()
@@ -189,13 +198,15 @@ impl ProcessTable {
     /// Returns `false` if the target PID is not in the table (process has
     /// already exited; the message is silently dropped per BEAM semantics --
     /// `!` on a dead pid is not an error).
+    ///
+    /// Does NOT change the process status. Wakeup (re-enqueueing into the
+    /// scheduler run queue) is the scheduler's responsibility: the scheduler
+    /// inspects `ctx.wakeups` after each slot and calls `pool.wake` for any
+    /// `Waiting` process that has a pending message. This keeps `ProcessTable`
+    /// free of scheduler coupling.
     pub fn send(&mut self, target: &ErlPid, msg: Term) -> bool {
         if let Some(proc) = self.processes.get_mut(target) {
             proc.mailbox.push(msg);
-            // Wake from `Waiting` state.
-            if proc.status == ProcessStatus::Waiting {
-                proc.status = ProcessStatus::Runnable;
-            }
             true
         } else {
             false

@@ -4,8 +4,10 @@
 //! Per ADR 0001, exempt from the layer rule.
 //!
 //! The five v0.1 fixtures cover: factorial recursion, basic arithmetic,
-//! comparison operators, type-test guards, and exception paths. All `.beam`
-//! bytes are embedded at compile time via `include_bytes!`; no I/O at runtime.
+//! comparison operators, type-test guards, and exception paths. The v0.2
+//! `ring.beam` fixture exercises multi-process spawn and message passing.
+//! All `.beam` bytes are embedded at compile time via `include_bytes!`; no
+//! I/O at runtime.
 //!
 //! Regenerate the committed `.beam` files (and update `fixtures/.provenance.toml`)
 //! with `cargo xtask gen-fixtures`.
@@ -24,6 +26,7 @@ static COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/compare.beam");
 static EXCEPTIONS_BEAM: &[u8] = include_bytes!("../fixtures/exceptions.beam");
 static FACTORIAL_BEAM: &[u8] = include_bytes!("../fixtures/factorial.beam");
 static GUARDS_BEAM: &[u8] = include_bytes!("../fixtures/guards.beam");
+static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -46,6 +49,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "exceptions" => EXCEPTIONS_BEAM,
         "factorial" => FACTORIAL_BEAM,
         "guards" => GUARDS_BEAM,
+        "ring" => RING_BEAM,
         other => panic!(
             "unknown fixture: {other:?}; known fixtures: {known:?}",
             known = list_fixtures()
@@ -79,7 +83,14 @@ pub fn fixture_path(name: &str) -> PathBuf {
 ///
 /// O(1): returns a reference to a `&'static` slice of string literals.
 pub fn list_fixtures() -> &'static [&'static str] {
-    &["arith", "compare", "exceptions", "factorial", "guards"]
+    &[
+        "arith",
+        "compare",
+        "exceptions",
+        "factorial",
+        "guards",
+        "ring",
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -91,9 +102,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn list_fixtures_returns_five_names_in_sorted_order() {
+    fn list_fixtures_returns_six_names_in_sorted_order() {
         let names = list_fixtures();
-        assert_eq!(names.len(), 5);
+        assert_eq!(names.len(), 6);
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
@@ -101,7 +112,14 @@ mod tests {
         // Verify exact contents.
         assert_eq!(
             names,
-            &["arith", "compare", "exceptions", "factorial", "guards"]
+            &[
+                "arith",
+                "compare",
+                "exceptions",
+                "factorial",
+                "guards",
+                "ring"
+            ]
         );
     }
 

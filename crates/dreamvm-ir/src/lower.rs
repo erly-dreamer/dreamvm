@@ -106,12 +106,20 @@ fn check_label_refs(
             Instruction::CallOnly { label, .. } => std::slice::from_ref(label),
             Instruction::IsEqExact { fail, .. }
             | Instruction::IsGe { fail, .. }
+            | Instruction::IsLt { fail, .. }
             | Instruction::IsInteger { fail, .. }
             | Instruction::IsAtom { fail, .. }
+            | Instruction::IsPid { fail, .. }
+            | Instruction::IsList { fail, .. }
+            | Instruction::IsNil { fail, .. }
+            | Instruction::IsTaggedTuple { fail, .. }
             | Instruction::GcBif2 { fail, .. }
             | Instruction::GcBif1 { fail, .. }
             | Instruction::Bif2 { fail, .. }
-            | Instruction::Bif1 { fail, .. } => std::slice::from_ref(fail),
+            | Instruction::Bif1 { fail, .. }
+            | Instruction::LoopRec { fail, .. }
+            | Instruction::Wait { start: fail }
+            | Instruction::LoopRecEnd { start: fail } => std::slice::from_ref(fail),
             Instruction::SelectVal { fail, cases, .. } => {
                 // Check fail and each case label.
                 if *fail != Label::NO_FAIL && !label_offsets.contains_key(fail) {
@@ -330,6 +338,18 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // is_lt/3 -- less-than guard; branches to fail if a >= b.
+        // OTP source: beam_opcodes opcode 39.
+        // ------------------------------------------------------------------
+        "is_lt" => {
+            expect_arg_count(op, args, 3)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let a = lower_operand(op, args, 1, "a", atom_table)?;
+            let b = lower_operand(op, args, 2, "b", atom_table)?;
+            out.push(Instruction::IsLt { fail, a, b });
+        }
+
+        // ------------------------------------------------------------------
         // is_integer/2
         // ------------------------------------------------------------------
         "is_integer" => {
@@ -421,6 +441,25 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // bif0/2 -- 0-arg BIF (no fail label; always succeeds).
+        //
+        // Operands: import_index (resolved to ExtFunc), dst_reg.
+        // Used for erlang:self/0 and other 0-arity non-failing BIFs.
+        // Dispatched at runtime via BifTable then ProcessBifTable (same
+        // fallback chain as CallExt). arity in the ExtFunc is always 0.
+        //
+        // OTP source: beam_opcodes opcode 9.
+        // ------------------------------------------------------------------
+        "bif0" => {
+            expect_arg_count(op, args, 2)?;
+            // arg 0 is the import-table reference (resolved to ExtFunc by
+            // erly-beam-disasm's resolve pass); arg 1 is the destination.
+            let dest = require_ext_func(op, args, 0, "dest", atom_table)?;
+            let dst = require_dst_reg(op, args, 1, "dst")?;
+            out.push(Instruction::Bif0 { dest, dst });
+        }
+
+        // ------------------------------------------------------------------
         // select_val/3
         // ------------------------------------------------------------------
         "select_val" => {
@@ -429,6 +468,243 @@ fn lower_instruction_into(
             let fail = require_label(op, args, 1, "fail")?;
             let cases = lower_select_list(op, args, 2, atom_table)?;
             out.push(Instruction::SelectVal { src, fail, cases });
+        }
+
+        // ------------------------------------------------------------------
+        // put_list/3 -- build a cons cell: [head | tail] -> dst
+        // ------------------------------------------------------------------
+        "put_list" => {
+            expect_arg_count(op, args, 3)?;
+            let head = lower_operand(op, args, 0, "head", atom_table)?;
+            let tail = lower_operand(op, args, 1, "tail", atom_table)?;
+            let dst = require_dst_reg(op, args, 2, "dst")?;
+            out.push(Instruction::PutList { head, tail, dst });
+        }
+
+        // ------------------------------------------------------------------
+        // put_tuple2/2 -- build a tuple from an inline element list.
+        //
+        // Operands: dst_reg, {list, [elem, ...]}
+        // ------------------------------------------------------------------
+        "put_tuple2" => {
+            expect_arg_count(op, args, 2)?;
+            let dst = require_dst_reg(op, args, 0, "dst")?;
+            // arg 1 is a List of element operands.
+            let raw = get_arg(op, args, 1, "elements")?;
+            let items = match raw {
+                DisasmOperand::List(items) => items,
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "elements",
+                        &format!(
+                            "expected List for put_tuple2 elements, got {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    ));
+                }
+            };
+            let mut elements = Vec::with_capacity(items.len());
+            for item in items {
+                elements.push(lower_operand_val(op, item, "element", atom_table)?);
+            }
+            out.push(Instruction::PutTuple { dst, elements });
+        }
+
+        // ------------------------------------------------------------------
+        // get_tuple_element/3 -- extract element at index from a tuple.
+        //
+        // Operands: src_reg, index, dst_reg
+        // ------------------------------------------------------------------
+        "get_tuple_element" => {
+            expect_arg_count(op, args, 3)?;
+            let src = lower_operand(op, args, 0, "src", atom_table)?;
+            let index = require_u(op, args, 1, "index")?;
+            let dst = require_dst_reg(op, args, 2, "dst")?;
+            out.push(Instruction::GetTupleElement { src, index, dst });
+        }
+
+        // ------------------------------------------------------------------
+        // is_tagged_tuple/4 -- test that src is a tagged tuple.
+        //
+        // In the BEAM assembly the test opcode wraps this:
+        //   {test, is_tagged_tuple, {f,L}, [Src, Arity, {atom, Tag}]}
+        // The disassembler emits it as opcode name "is_tagged_tuple" with
+        // args [fail_label, src, arity, tag_atom].
+        // ------------------------------------------------------------------
+        "is_tagged_tuple" => {
+            expect_arg_count(op, args, 4)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            let arity = require_u(op, args, 2, "arity")?;
+            let tag = require_atom(op, args, 3, "tag")?;
+            let tag_idx = atom_table.lower_atom(&tag);
+            out.push(Instruction::IsTaggedTuple {
+                fail,
+                src,
+                arity,
+                tag: tag_idx,
+            });
+        }
+
+        // ------------------------------------------------------------------
+        // is_pid/2 -- type test: fail if src is not a Pid
+        // ------------------------------------------------------------------
+        "is_pid" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsPid { fail, src });
+        }
+
+        // ------------------------------------------------------------------
+        // is_list/2 -- type test: fail if src is not a list (cons or nil)
+        // ------------------------------------------------------------------
+        "is_list" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsList { fail, src });
+        }
+
+        // ------------------------------------------------------------------
+        // is_nil/2 -- type test: fail if src is not nil
+        // ------------------------------------------------------------------
+        "is_nil" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsNil { fail, src });
+        }
+
+        // ------------------------------------------------------------------
+        // swap/2 -- swap two registers
+        //
+        // Operands: reg_a, reg_b (both must be X- or Y-registers)
+        // ------------------------------------------------------------------
+        "swap" => {
+            expect_arg_count(op, args, 2)?;
+            let a = require_dst_reg(op, args, 0, "a")?;
+            let b = require_dst_reg(op, args, 1, "b")?;
+            out.push(Instruction::Swap { a, b });
+        }
+
+        // ------------------------------------------------------------------
+        // test_heap/2 -- heap pre-allocation hint; no-op at IR level.
+        //
+        // Operands: heap_need, live
+        // ------------------------------------------------------------------
+        "test_heap" => {
+            expect_arg_count(op, args, 2)?;
+            let heap_need = require_u(op, args, 0, "heap_need")?;
+            let live = require_u(op, args, 1, "live")?;
+            out.push(Instruction::TestHeap { heap_need, live });
+        }
+
+        // ------------------------------------------------------------------
+        // init_yregs/1 -- zero a set of Y-registers.
+        //
+        // Operand: {list, [Y(n), ...]}
+        // ------------------------------------------------------------------
+        "init_yregs" => {
+            expect_arg_count(op, args, 1)?;
+            let raw = get_arg(op, args, 0, "regs")?;
+            let items = match raw {
+                DisasmOperand::List(items) => items,
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "regs",
+                        &format!(
+                            "expected List for init_yregs, got {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    ));
+                }
+            };
+            let mut regs = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    DisasmOperand::YReg(n) => {
+                        let idx = u16::try_from(*n)
+                            .map_err(|_| mismatch(op, "regs", "YReg index > u16"))?;
+                        regs.push(idx);
+                    }
+                    DisasmOperand::TypedReg { reg, .. } => {
+                        if let DisasmOperand::YReg(n) = reg.as_ref() {
+                            let idx = u16::try_from(*n)
+                                .map_err(|_| mismatch(op, "regs", "YReg index > u16"))?;
+                            regs.push(idx);
+                        } else {
+                            return Err(mismatch(op, "regs", "expected YReg in init_yregs list"));
+                        }
+                    }
+                    other => {
+                        return Err(mismatch(
+                            op,
+                            "regs",
+                            &format!(
+                                "expected YReg in init_yregs list, got {:?}",
+                                std::mem::discriminant(other)
+                            ),
+                        ));
+                    }
+                }
+            }
+            out.push(Instruction::InitYregs { regs });
+        }
+
+        // ------------------------------------------------------------------
+        // send/0 -- send X[1] to X[0]; return message in X[0].
+        //
+        // The BEAM `send` opcode takes no operands; the target is X[0] and
+        // the message is X[1] by convention.
+        // ------------------------------------------------------------------
+        "send" => {
+            expect_arg_count(op, args, 0)?;
+            out.push(Instruction::Send);
+        }
+
+        // ------------------------------------------------------------------
+        // loop_rec/2 -- receive-loop entry: peek at mailbox or jump to fail.
+        //
+        // Operands: fail_label, dst_register
+        // ------------------------------------------------------------------
+        "loop_rec" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let dst = require_dst_reg(op, args, 1, "dst")?;
+            out.push(Instruction::LoopRec { fail, dst });
+        }
+
+        // ------------------------------------------------------------------
+        // loop_rec_end/1 -- advance mailbox save-pointer and retry.
+        //
+        // Operands: start_label (the loop_rec instruction to jump to)
+        // ------------------------------------------------------------------
+        "loop_rec_end" => {
+            expect_arg_count(op, args, 1)?;
+            let start = require_label(op, args, 0, "start")?;
+            out.push(Instruction::LoopRecEnd { start });
+        }
+
+        // ------------------------------------------------------------------
+        // remove_message/0 -- remove the current message from the mailbox.
+        // ------------------------------------------------------------------
+        "remove_message" => {
+            expect_arg_count(op, args, 0)?;
+            out.push(Instruction::RemoveMessage);
+        }
+
+        // ------------------------------------------------------------------
+        // wait/1 -- block until a new message arrives.
+        //
+        // Operand: start_label (the loop_rec instruction to jump to on wake)
+        // ------------------------------------------------------------------
+        "wait" => {
+            expect_arg_count(op, args, 1)?;
+            let start = require_label(op, args, 0, "start")?;
+            out.push(Instruction::Wait { start });
         }
 
         // ------------------------------------------------------------------

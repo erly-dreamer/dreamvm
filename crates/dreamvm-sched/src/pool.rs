@@ -124,6 +124,26 @@ impl<P: SchedulingPolicy> Pool<P> {
         self.tasks.len()
     }
 
+    /// Whether a PID has a Task in this pool.
+    ///
+    /// Used by the spawn-intent polling in `Scheduler::run_one`: a PID
+    /// registered in `ProcessTable` with a `spawn_intent` but no Task here
+    /// is a pending spawn that needs a new Task created.
+    pub fn has_task(&self, pid: &ErlPid) -> bool {
+        self.tasks.contains_key(pid)
+    }
+
+    /// Get any module currently loaded into the pool's tasks.
+    ///
+    /// v0.2 single-module limitation: there is only one `DreamModule` in
+    /// scope at a time (cross-module spawn is v0.3 with the code server).
+    /// This returns the first task's module so the scheduler can build new
+    /// Tasks for spawn-intent pids without needing the caller to thread
+    /// the module reference through.
+    pub fn any_module(&self) -> Option<&dreamvm_ir::DreamModule> {
+        self.tasks.values().next().map(|t| &t.module)
+    }
+
     /// Whether the pool has no tasks at all.
     pub fn is_empty(&self) -> bool {
         self.tasks.is_empty()

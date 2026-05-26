@@ -60,6 +60,6 @@ mod signals;
 mod table;
 
 pub use pid_gen::PidGenerator;
-pub use process::{Process, ProcessFlags, ProcessPriority, ProcessStatus, SpawnOpts};
+pub use process::{Process, ProcessFlags, ProcessPriority, ProcessStatus, SpawnIntent, SpawnOpts};
 pub use signals::{ExitReason, MonitorRef, SignalDispatch};
 pub use table::ProcessTable;

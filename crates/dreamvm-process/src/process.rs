@@ -155,6 +155,27 @@ pub struct SpawnOpts {
     pub priority: Option<ProcessPriority>,
 }
 
+/// The entry intent recorded on a freshly-spawned process.
+///
+/// Set by `bif_spawn_3` (in `dreamvm-bif-erlang`) immediately after calling
+/// `ProcessTable::spawn`. The scheduler reads and clears this field after each
+/// `run_one` slot, creating a `Task<P>` so the spawned process executes.
+///
+/// v0.2 single-module limitation: the module atom is ignored (only one module
+/// is loaded). The scheduler looks up the function by `function` atom + arity
+/// (derived from `args.len()`) in the single loaded module.
+///
+/// At v0.3+ the code server replaces this with a proper MFA dispatch.
+#[derive(Debug, Clone)]
+pub struct SpawnIntent {
+    /// The module atom (recorded for correctness; ignored at v0.2 dispatch).
+    pub module: dreamvm_term::AtomIndex,
+    /// The function name atom within the module.
+    pub function: dreamvm_term::AtomIndex,
+    /// Arguments to pass to the function.
+    pub args: Vec<dreamvm_term::Term>,
+}
+
 // ---------------------------------------------------------------------------
 // Process
 // ---------------------------------------------------------------------------
@@ -233,6 +254,14 @@ pub struct Process {
 
     /// Current lifecycle status.
     pub status: ProcessStatus,
+
+    /// Entry intent set by `bif_spawn_3`.
+    ///
+    /// `Some(intent)` after `bif_spawn_3` records the MFA to execute.
+    /// Cleared by the scheduler after it creates the corresponding `Task<P>`.
+    /// `None` for the root process (which is spawned directly by the caller
+    /// rather than via `erlang:spawn/3`).
+    pub spawn_intent: Option<SpawnIntent>,
 }
 
 impl Process {
@@ -259,6 +288,7 @@ impl Process {
                 ..Default::default()
             },
             status: ProcessStatus::Created,
+            spawn_intent: None,
         }
     }
 

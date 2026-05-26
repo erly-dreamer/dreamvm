@@ -1,16 +1,17 @@
 //! `dreamvm`: top-level embeddable VM facade.
 //!
 //! Provides a unified, non-generic public API -- [`Vm::new()`], [`Vm::load()`],
-//! [`Vm::call()`] -- that wires together `dreamvm-loader`, `dreamvm-ir`,
-//! `dreamvm-interp`, `dreamvm-bif-erlang`, `dreamvm-atom-table`, and
-//! `dreamvm-term` into a single usable handle.
+//! [`Vm::call()`], [`Vm::run_scheduled()`] -- that wires together
+//! `dreamvm-loader`, `dreamvm-ir`, `dreamvm-interp`, `dreamvm-bif-erlang`,
+//! `dreamvm-sched`, `dreamvm-atom-table`, and `dreamvm-term` into a single
+//! usable handle.
 //!
-//! v0.1 is deliberately minimal: one process per call, synchronous execution
-//! on the calling thread, no scheduler. The non-generic surface is a
-//! forward-compat commitment: per-pool and per-policy machinery (v0.2+
-//! `Vm::spawn`, opaque `ProcessHandle`, multi-pool enum dispatch) lives
-//! entirely behind the `Vm` handle; v0.1 consumers are not exposed to it
-//! and will not need to change as those internals grow.
+//! v0.1 is `Vm::call()`: one process per call, synchronous execution on the
+//! calling thread, no scheduler. v0.2 adds `Vm::run_scheduled()`: spawns the
+//! entry function as a process, drives the full multi-process scheduler until
+//! all processes exit, and returns the entry process's result. The non-generic
+//! surface is a forward-compat commitment: per-pool and per-policy machinery
+//! lives entirely behind the `Vm` handle.
 //!
 //! # Example
 //!
@@ -19,8 +20,14 @@
 //!
 //! let mut vm = Vm::new();
 //! vm.load("factorial.beam").unwrap();
+//! // v0.1 synchronous path:
 //! let result = vm.call("factorial", "fact", &[Term::from(20i64)]).unwrap();
 //! // result == Term::from(2_432_902_008_176_640_000i64)
+//!
+//! // v0.2 scheduled path (supports spawn/send/receive):
+//! vm.load("ring.beam").unwrap();
+//! let result = vm.run_scheduled("ring", "run", &[Term::from(100i64), Term::from(1000i64)]).unwrap();
+//! // result == Term::from(10i64)
 //! ```
 //!
 //! See `docs/crates/dreamvm.md` for scope and design rationale.
@@ -108,6 +115,11 @@ pub enum VmError {
         /// The arity.
         arity: u32,
     },
+
+    /// Scheduler-level error from `run_scheduled` (e.g. the entry process
+    /// exited abnormally or the pool drained before it returned).
+    #[error("scheduler error: {0}")]
+    SchedulerError(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -243,6 +255,95 @@ impl Vm {
                 other => VmError::CallError(other),
             },
         )
+    }
+
+    /// Spawn an entry process and drive the multi-process scheduler to completion.
+    ///
+    /// Loads the named function as a process into the `dreamvm-sched` scheduler,
+    /// drives all spawned processes (spawn/send/receive) until the pool drains,
+    /// and returns the entry process's result (`X[0]` on normal return).
+    ///
+    /// Use this instead of [`Vm::call()`] when the function uses `spawn/3`,
+    /// `send` (`!`), or `receive`. `Vm::call()` runs a single process without
+    /// a scheduler and cannot service inter-process communication.
+    ///
+    /// v0.2 single-module limitation: all spawned processes must be in the same
+    /// loaded module. Cross-module spawn (`spawn(OtherMod, F, A)` where
+    /// `OtherMod != module`) is a v0.3 code-server concern.
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::UnknownModule`] -- no module with the given name loaded.
+    /// - [`VmError::UnknownFunction`] -- module exists but no matching export.
+    /// - [`VmError::CallError`] -- uncaught exception in the entry process.
+    /// - [`VmError::SchedulerError`] -- pool drained without the entry process
+    ///   returning (indicates a DREAM scheduler bug; fail-fast is correct here).
+    pub fn run_scheduled(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[Term],
+    ) -> Result<Term, VmError> {
+        let module_idx = self
+            .atom_table
+            .intern(module)
+            .expect("atom table cap exceeded interning module name");
+
+        let (_, dream_module) = self
+            .modules
+            .by_name
+            .get(&module_idx)
+            .ok_or_else(|| VmError::UnknownModule(module.to_string()))?;
+
+        let function_idx = self
+            .atom_table
+            .intern(function)
+            .expect("atom table cap exceeded interning function name");
+
+        let arity = args.len() as u32;
+
+        // Verify the function is exported before spawning.
+        let found = dream_module
+            .functions
+            .iter()
+            .any(|f| f.name == function_idx && f.arity == arity);
+        if !found {
+            return Err(VmError::UnknownFunction {
+                module: module.to_string(),
+                function: function.to_string(),
+                arity,
+            });
+        }
+
+        // Build a scheduler with a fresh atom table and BIF table.
+        // `AtomIndex` equality is defined on the canonical atom string (not the
+        // packed integer), so atom indices from `self.atom_table` (used in the
+        // loaded `DreamModule`) compare correctly against atoms interned into the
+        // scheduler's fresh table.
+        // `BifTable::new()` is cheap (static registry hash).
+        let mut sched = dreamvm_sched::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+
+        let entry_pid = sched.spawn(
+            dream_module.clone(),
+            dreamvm_sched::EntryPoint {
+                function: function_idx,
+                args: args.to_vec(),
+            },
+            dreamvm_sched::SpawnOpts::default(),
+        );
+
+        sched.run_entry(&entry_pid).map_err(|e| match e {
+            dreamvm_interp::InterpError::FunctionNotFound { .. } => VmError::UnknownFunction {
+                module: module.to_string(),
+                function: function.to_string(),
+                arity,
+            },
+            dreamvm_interp::InterpError::Exception(_) => VmError::CallError(e),
+            other => VmError::SchedulerError(other.to_string()),
+        })
     }
 }
 

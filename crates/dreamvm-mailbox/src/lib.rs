@@ -235,6 +235,55 @@ impl Mailbox {
         RecvResult::Suspend
     }
 
+    /// Peek at the message at the current save-pointer position.
+    ///
+    /// Returns `Some(&term)` if there is a message at the save pointer, or
+    /// `None` if the save pointer is at or past the end of the queue.
+    ///
+    /// Used by `loop_rec` to load the current candidate message into a
+    /// register without removing it from the mailbox.
+    ///
+    /// OTP reference: `msg_instrs.tab` `loop_rec/2` -- the message is
+    /// loaded into a register but not yet consumed.
+    pub fn peek_current(&self) -> Option<&Term> {
+        self.queue.get(self.save_ptr)
+    }
+
+    /// Advance the save pointer by one past the current message.
+    ///
+    /// Called by `loop_rec_end` when the current message did not match any
+    /// pattern clause. The save pointer advances so the next `loop_rec` call
+    /// sees the next message in the queue.
+    ///
+    /// Clamped at `queue.len()` so it never goes out of bounds.
+    ///
+    /// OTP reference: `msg_instrs.tab` `loop_rec_end/1` --
+    /// `erts_msgq_set_save_next`.
+    pub fn advance_save(&mut self) {
+        if self.save_ptr < self.queue.len() {
+            self.save_ptr += 1;
+        }
+    }
+
+    /// Remove the message at the current save-pointer position.
+    ///
+    /// Used by `remove_message` after a successful pattern match. Removes the
+    /// message that was peeked by the preceding `loop_rec`, then resets the
+    /// save pointer to 0 (BEAM semantics: restart from the head for the next
+    /// receive).
+    ///
+    /// No-op if the save pointer is out of range (defensive; should not occur
+    /// in correct Erlang bytecode).
+    ///
+    /// OTP reference: `msg_instrs.tab` `remove_message/0` --
+    /// `erts_msgq_unlink_msg` then `erts_msgq_set_save_first`.
+    pub fn consume_current(&mut self) {
+        if self.save_ptr < self.queue.len() {
+            self.queue.remove(self.save_ptr);
+            self.save_ptr = 0;
+        }
+    }
+
     /// Drain all messages from the mailbox, consuming it.
     ///
     /// Returns the messages in arrival order. The save pointer is discarded.

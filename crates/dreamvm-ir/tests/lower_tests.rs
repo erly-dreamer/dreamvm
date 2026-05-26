@@ -1376,6 +1376,9 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable) -> String {
                     cases_str.join(", ")
                 )
             }
+            // v0.2 process-model IR variants: stringify generically; the
+            // existing v0.1 lower-test corpus doesn't exercise them.
+            _ => format!("{:?}", instr),
         };
         let _ = writeln!(out, "  {i:>3}: {s}");
     }
