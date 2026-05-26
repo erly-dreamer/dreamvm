@@ -17,6 +17,8 @@
 //!   the pinned OTP. Verifies FIFO self-send ordering against OTP.
 //! - `gen-gc-oracle`      -- spot-check the committed GC-stress oracle against
 //!   the pinned OTP. Verifies gc_stress:run(500, 0) = 377250 against OTP.
+//! - `gen-lists-oracle`   -- spot-check the committed lists:* oracle against
+//!   the pinned OTP. Verifies reverse, sort, member spot-checks against OTP.
 
 #![forbid(unsafe_code)]
 
@@ -40,6 +42,7 @@ fn main() {
         Some("gen-process-oracle") => exit_on_err(oracle::gen_process_oracle()),
         Some("gen-mailbox-oracle") => exit_on_err(oracle::gen_mailbox_oracle()),
         Some("gen-gc-oracle") => exit_on_err(oracle::gen_gc_oracle()),
+        Some("gen-lists-oracle") => exit_on_err(oracle::gen_lists_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -71,6 +74,7 @@ fn usage() {
     eprintln!("  gen-process-oracle spot-check the process-lifecycle oracle against pinned OTP");
     eprintln!("  gen-mailbox-oracle spot-check the mailbox oracle against pinned OTP");
     eprintln!("  gen-gc-oracle      spot-check the GC-stress oracle against pinned OTP");
+    eprintln!("  gen-lists-oracle   spot-check the lists:* oracle against pinned OTP");
 }
 
 fn cmd_preflight() -> Result<(), String> {

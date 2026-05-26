@@ -469,6 +469,16 @@ version = "0.2.0"
 [[package]]
 name = "dreamvm-bif-lists"
 version = "0.2.0"
+dependencies = [
+ "dreamvm-bif-macro",
+ "dreamvm-bif-traits",
+ "dreamvm-error",
+ "dreamvm-term",
+ "dreamvm-test-harness",
+ "erly-symbols",
+ "serde",
+ "toml 0.8.23",
+]
 
 [[package]]
 name = "dreamvm-bif-macro"
