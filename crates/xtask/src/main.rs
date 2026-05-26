@@ -29,6 +29,10 @@
 //!   pinned OTP. Verifies new/insert/lookup/first/select/bag semantics.
 //! - `gen-crypto-oracle`  -- spot-check the committed crypto:hash oracle
 //!   against the pinned OTP.
+//! - `gen-all-oracles`    -- run every individual gen-X-oracle spot-check and
+//!   aggregate results into a single pass/fail report. All OTP-backed oracles
+//!   are attempted regardless of earlier failures. Useful for pre-tag
+//!   verification (Z4) and CI.
 
 #![forbid(unsafe_code)]
 
@@ -58,6 +62,7 @@ fn main() {
         Some("gen-code-server-oracle") => exit_on_err(oracle::gen_code_server_oracle()),
         Some("gen-ets-oracle") => exit_on_err(oracle::gen_ets_oracle()),
         Some("gen-crypto-oracle") => exit_on_err(oracle::gen_crypto_oracle()),
+        Some("gen-all-oracles") => exit_on_err(oracle::gen_all_oracles()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -97,6 +102,7 @@ fn usage() {
     eprintln!("  gen-code-server-oracle      spot-check the code-server oracle against pinned OTP");
     eprintln!("  gen-ets-oracle     spot-check the ETS oracle against pinned OTP");
     eprintln!("  gen-crypto-oracle  spot-check the crypto:hash oracle against pinned OTP");
+    eprintln!("  gen-all-oracles    run every gen-X-oracle and aggregate results");
 }
 
 fn cmd_preflight() -> Result<(), String> {

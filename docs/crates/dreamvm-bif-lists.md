@@ -81,8 +81,16 @@ annotated; the macro generates the dispatch table entries.
 
 ## Test strategy
 
-- **Differential oracle**: each BIF has an oracle entry generated from pinned OTP
-  (ADR 0008). Oracle generation follows the `gen-bif-oracle` subcommand pattern.
+- **Differential oracle**: 82 entries in `tests/oracles/lists_oracle.toml`
+  against OTP 28.3, verified green by `cargo xtask gen-lists-oracle` (spot-checks
+  `reverse`, `sort`, `member`). Coverage: 38 BIFs shipped; every BIF has at
+  least one happy-path entry and the error paths (badarg) for the common cases.
+- **Oracle gap (v0.3 scope boundary)**: higher-order BIFs (`foldl/3`, `foldr/3`,
+  `map/2`, `filter/2`, `filtermap/2`, `foreach/2`, `all/2`, `any/2`, `partition/2`,
+  `zipwith*/3-4`), `merge/3`, and `umerge/3` have no oracle entries because they
+  are not shipped at v0.3 (engineering reason: `Dispatcher::apply_fun` surface
+  needed at layer 7 is not present; deferred to v0.4). Oracle entries land
+  alongside the implementation.
 - **Constructed-input tests**: type-error paths (`badarg`) for each BIF.
 - **Real fixtures**: integration via `ring.beam` and OTP-behaviour `.beam` files
   (these exercise `lists` indirectly).

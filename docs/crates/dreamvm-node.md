@@ -97,11 +97,14 @@ synthesised signals (node-down fan-out, deferred to v0.4).
 
 ## Differential oracle (ADR 0008)
 
-Distribution coordination has no separate xtask-generated oracle file. The
-OTP distribution protocol is the oracle by construction: conformance is tested
-via actual round-trips against a pinned OTP node (the `live_node` integration
-test in `tests/`). This matches the policy established in
-`dreamvm-distribution` and is documented in the crate-level `lib.rs` doc.
+Distribution coordination has no separate xtask-generated oracle file (oracle
+count = 0 static TOML entries). The OTP distribution protocol is the oracle
+by construction: conformance is tested via actual round-trips against a pinned
+OTP node (the `live_node` integration test in `tests/`). This matches the
+policy established in `dreamvm-distribution` and is documented in the
+crate-level `lib.rs` doc. No oracle gap: the live-node round-trip test is the
+correct and sufficient coverage instrument for a transport-level crate whose
+observable protocol consists of non-reproducible nonces and port assignments.
 
 ## Definition of done
 

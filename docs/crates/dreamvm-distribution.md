@@ -116,12 +116,22 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 
 ## Test strategy
 
+- **Differential oracle**: no static TOML oracle file. The OTP distribution
+  protocol is the oracle by construction; conformance is tested via live-node
+  round-trips against the pinned OTP node. A static oracle file would capture
+  snapshot byte sequences from a single handshake session, but the EPMD port
+  assignment and challenge nonces are not reproducible, so the committed-TOML
+  pattern from ADR 0008 does not apply to the transport layer. The live-node
+  integration test ("DREAM connects to a C BEAM node") is the acceptance gate;
+  it is gated behind the `TEST_ERL_SNAME` environment variable and runs against
+  the pinned OTP. Oracle entries (26 oracle count = 0 static; full conformance
+  via round-trip).
+- **Oracle gap**: no static oracle gap to document; the protocol is the oracle.
+  The live-node integration test at C2 is the functional replacement.
 - **Integration tests**: spin up an OTP node (`erl -name ...`), connect from DREAM,
   exchange messages, verify receipt. Requires a running OTP; gated by `mise` pinned
   OTP. The live-node integration test lands at C2 as the "DREAM connects to a C
   BEAM node" acceptance criterion; no `tests/` directory exists yet at C1.
-- **Differential oracle**: control message encoding/decoding against pinned OTP
-  (ADR 0008); ETF round-trip fidelity.
 - **Unit tests**: 19 unit tests at C1 (10 router, 9 term_conv) + 1 doc-test.
 
 ## Runtime stance

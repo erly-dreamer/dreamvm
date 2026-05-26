@@ -140,8 +140,19 @@ is deferred.
 
 ## Test strategy
 
-- **Differential oracle**: BIF return values and error semantics against pinned OTP.
-  26 oracle entries in `tests/oracles/ets_oracle.toml`; 26 tests in `tests/oracle.rs`.
+- **Differential oracle**: 26 entries in `tests/oracles/ets_oracle.toml` against
+  OTP 28.3, verified green by `cargo xtask gen-ets-oracle` (5 spot-checks:
+  `member/2` on fresh table, `insert/lookup` roundtrip, `ordered_set first/1`,
+  bag multi-entry, `select/2` with guard filter). Coverage: all 20 shipped BIF
+  operations have at least one oracle entry; bag, ordered_set, set table types
+  covered; error shapes for `badarg` on non-tuple insert and delete of
+  non-existent table covered.
+- **Oracle gap (v0.3 scope boundary)**: `ets:update_element/3`,
+  `ets:update_counter/3-4`, `ets:lookup_element/4`, `ets:foldl/3`, and
+  `ets:foldr/3` have no oracle entries because they are not shipped at v0.3
+  (engineering reasons documented in the Deferred section; counter semantics,
+  option-tuple parse extension, and fun-invocation surface). Oracle entries land
+  with the implementations at v0.4.
 - **Constructed-input tests**: access-control violations; missing-table errors;
   heir protocol state transitions; all four table types; match-spec guard forms.
   Unit tests in `src/table.rs` (21 tests) + `src/registry.rs` (29 tests) +

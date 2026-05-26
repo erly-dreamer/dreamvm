@@ -128,8 +128,17 @@ as unchecked v0.3 DoD items.
 
 ## Test strategy
 
-- **Differential oracle**: each BIF's return value and error semantics verified
-  against pinned OTP (ADR 0008).
+- **Differential oracle**: 15 entries in
+  `tests/oracles/persistent_term_oracle.toml` against OTP 28.3, verified green
+  by `cargo xtask gen-persistent-term-oracle` (spot-checks `put/2`, `get/1`,
+  `erase/1`, `info/0`). Coverage: all 7 shipped BIFs have at least one
+  happy-path entry; the `badarg` error shape for `get/1` on a missing key and
+  the `get/2` default path are covered.
+- **Oracle gap (v0.3 scope boundary)**: `persistent_term:put_new/2` (OTP 26+)
+  has no oracle entry because it is not shipped at v0.3 (engineering reason: no
+  v0.3 consumer; deferred to v0.4 when a Phoenix-side caller surfaces). The
+  `erase/0` entry is a DREAM extension (not in OTP public API); its oracle entry
+  verifies DREAM's own defined behaviour, not an OTP observable.
 - **Constructed-input tests**: missing-key error variants; overwrite semantics;
   erase-then-get.
 - **Real fixtures**: integration via OTP-behaviour and Phoenix modules that call

@@ -1,0 +1,157 @@
+//! `gen-all-oracles` subcommand: run every individual gen-X-oracle spot-check
+//! and aggregate results into a single pass/fail report.
+//!
+//! # Purpose
+//!
+//! Useful for pre-tag verification (Z4) and CI: a single command that confirms
+//! every committed oracle is still consistent with the pinned OTP toolchain.
+//!
+//! # Policy
+//!
+//! Each oracle generator runs in sequence. A failure in one generator does NOT
+//! abort the remaining generators -- all oracles are checked and the full
+//! report is printed before returning an error. This surfaces all drift at once
+//! rather than stopping at the first failure.
+//!
+//! # Crate coverage
+//!
+//! Oracles with xtask spot-check generators (OTP-backed):
+//!   dreamvm-bif-erlang     -- gen-bif-oracle      (bif_oracle.toml)
+//!   dreamvm-interp         -- gen-interp-oracle   (interp_oracle.toml)
+//!   dreamvm-process        -- gen-process-oracle  (process_oracle.toml)
+//!   dreamvm-mailbox        -- gen-mailbox-oracle  (mailbox_oracle.toml)
+//!   dreamvm-sched          -- gen-gc-oracle       (gc_stress_oracle.toml)
+//!   dreamvm-bif-lists      -- gen-lists-oracle    (lists_oracle.toml)
+//!   dreamvm-bif-maps       -- gen-maps-oracle     (maps_oracle.toml)
+//!   dreamvm-persistent-term -- gen-persistent-term-oracle (persistent_term_oracle.toml)
+//!   dreamvm-code-server    -- gen-code-server-oracle (code_server_oracle.toml)
+//!   dreamvm-ets            -- gen-ets-oracle      (ets_oracle.toml)
+//!   dreamvm-bif-crypto     -- gen-crypto-oracle   (crypto_oracle.toml)
+//!
+//! Hand-curated oracles (no OTP spot-check generator; documented reason):
+//!   dreamvm-bif-jiffy      -- jiffy_oracle.toml   (jiffy is a community NIF,
+//!                             not OTP-bundled; live oracle generation requires
+//!                             building jiffy against OTP, deferred to v0.4)
+//!   dreamvm-distribution   -- no static oracle file; conformance tested via
+//!                             live-node round-trip integration tests (C2+)
+//!   dreamvm-node           -- no static oracle file; same rationale as above
+//!
+//! See ADR 0008 for the oracle curation policy.
+
+use super::{
+    gen_bif_oracle, gen_code_server_oracle, gen_crypto_oracle, gen_ets_oracle, gen_gc_oracle,
+    gen_interp_oracle, gen_lists_oracle, gen_mailbox_oracle, gen_maps_oracle,
+    gen_persistent_term_oracle, gen_process_oracle,
+};
+
+/// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
+type GeneratorRow = (&'static str, &'static str, fn() -> Result<(), String>);
+
+/// A single oracle entry in the aggregated run.
+struct OracleRun {
+    /// The xtask subcommand name (for display).
+    label: &'static str,
+    /// The crate whose oracle is being spot-checked.
+    crate_name: &'static str,
+    /// Outcome: Ok(()) = pass, Err(msg) = fail.
+    result: Result<(), String>,
+}
+
+/// Run every OTP-backed oracle generator in sequence, collect results, print
+/// a summary, and return an error if any generator failed.
+///
+/// All generators are attempted regardless of earlier failures so that the
+/// full report reflects the current drift surface.
+pub fn gen_all_oracles() -> Result<(), String> {
+    // Table of (subcommand-label, crate, generator-fn).
+    // Each entry is tried in order; failures accumulate but do not abort.
+    let generators: &[GeneratorRow] = &[
+        ("gen-bif-oracle", "dreamvm-bif-erlang", gen_bif_oracle),
+        ("gen-interp-oracle", "dreamvm-interp", gen_interp_oracle),
+        ("gen-process-oracle", "dreamvm-process", gen_process_oracle),
+        ("gen-mailbox-oracle", "dreamvm-mailbox", gen_mailbox_oracle),
+        ("gen-gc-oracle", "dreamvm-sched", gen_gc_oracle),
+        ("gen-lists-oracle", "dreamvm-bif-lists", gen_lists_oracle),
+        ("gen-maps-oracle", "dreamvm-bif-maps", gen_maps_oracle),
+        (
+            "gen-persistent-term-oracle",
+            "dreamvm-persistent-term",
+            gen_persistent_term_oracle,
+        ),
+        (
+            "gen-code-server-oracle",
+            "dreamvm-code-server",
+            gen_code_server_oracle,
+        ),
+        ("gen-ets-oracle", "dreamvm-ets", gen_ets_oracle),
+        ("gen-crypto-oracle", "dreamvm-bif-crypto", gen_crypto_oracle),
+    ];
+
+    let mut runs: Vec<OracleRun> = Vec::with_capacity(generators.len());
+
+    for (label, crate_name, generator) in generators {
+        eprintln!("gen-all-oracles: running {label} ({crate_name}) ...");
+        let result = generator();
+        let ok = result.is_ok();
+        runs.push(OracleRun {
+            label,
+            crate_name,
+            result,
+        });
+        if ok {
+            eprintln!("gen-all-oracles: {label} PASS");
+        } else {
+            eprintln!("gen-all-oracles: {label} FAIL");
+        }
+    }
+
+    // Print summary table.
+    eprintln!();
+    eprintln!("gen-all-oracles: === Summary ===");
+    eprintln!("{:<40} {:<30} Result", "Subcommand", "Crate");
+    eprintln!("{}", "-".repeat(80));
+    for run in &runs {
+        let status = if run.result.is_ok() { "PASS" } else { "FAIL" };
+        eprintln!("{:<40} {:<30} {}", run.label, run.crate_name, status);
+    }
+    eprintln!();
+
+    // Hand-curated / deferred oracles -- informational only.
+    eprintln!("Hand-curated oracles (no OTP spot-check; see ADR 0008):");
+    eprintln!(
+        "  dreamvm-bif-jiffy     -- jiffy_oracle.toml (22 entries; \
+         gen-jiffy-oracle deferred to v0.4: jiffy is not OTP-bundled)"
+    );
+    eprintln!(
+        "  dreamvm-distribution  -- no static oracle; \
+         conformance via live-node round-trip (C2+)"
+    );
+    eprintln!(
+        "  dreamvm-node          -- no static oracle; \
+         same rationale as dreamvm-distribution"
+    );
+    eprintln!();
+
+    let pass_count = runs.iter().filter(|r| r.result.is_ok()).count();
+    let fail_count = runs.len() - pass_count;
+
+    if fail_count == 0 {
+        eprintln!(
+            "gen-all-oracles: all {pass_count} OTP-backed oracles PASS; \
+             3 hand-curated oracles documented above"
+        );
+        Ok(())
+    } else {
+        // Collect failure messages for the final error string.
+        let failures: Vec<String> = runs
+            .into_iter()
+            .filter_map(|r| r.result.err().map(|msg| format!("  {}: {msg}", r.label)))
+            .collect();
+
+        Err(format!(
+            "{fail_count}/{} OTP-backed oracle(s) failed:\n{}",
+            pass_count + fail_count,
+            failures.join("\n")
+        ))
+    }
+}

@@ -102,14 +102,25 @@ stable. Engineering reason on record.
 
 ## Test strategy
 
-- **Differential oracle**: deterministic hash outputs verified against OTP 28.3
-  for known test vectors (`tests/oracles/crypto_oracle.toml`).
-- **Constructed-input tests**: wrong-algorithm atom (`notsup`); non-binary data
-  (`badarg`); blake2b deferred (`notsup`); `strong_rand_bytes` error cases.
-- **Exception class/reason verification**: v0.3 limitation -- the oracle test
-  confirms an exception is raised but cannot verify the class/reason atom
-  without an `AtomInterner`. Full class/reason check lands at v0.4 alongside
-  the harness atom support extension.
+- **Differential oracle**: 14 entries in `tests/oracles/crypto_oracle.toml`
+  against OTP 28.3, verified green by `cargo xtask gen-crypto-oracle`
+  (spot-checks `sha256("abc")`, `sha256("")`, `sha3_256("abc")`). Coverage:
+  `crypto:hash/2` with SHA-256, SHA-512, SHA-1, MD5, SHA3-256, SHA3-512
+  algorithms (2 test vectors each: known input + empty input); 2 error
+  entries for unsupported algorithms (`ripemd160`, `blake2b`) that raise
+  `error:notsup`; SHA-1 entries cover both `sha` (OTP canonical) and `sha1`
+  atom forms.
+- **Oracle gap (v0.3 scope boundary)**: HMAC BIFs (`crypto:mac/4`),
+  streaming hash BIFs (`hash_init/1`, `hash_update/2`, `hash_final/1`),
+  bignum (`mod_pow/3`), and other crypto surface are not shipped at v0.3
+  per the Definition of done. Oracle entries land with the implementations
+  at v0.4.
+- **Constructed-input tests**: wrong-algorithm atom (`notsup`); non-binary
+  data (`badarg`); `strong_rand_bytes` error cases.
+- **Exception class/reason verification**: v0.3 limitation -- the oracle
+  test confirms an exception is raised but cannot verify the class/reason
+  atom without an `AtomInterner`. Full class/reason check lands at v0.4
+  alongside the harness atom support extension.
 
 ## Runtime stance
 

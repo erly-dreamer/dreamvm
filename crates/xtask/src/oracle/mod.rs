@@ -5,6 +5,7 @@
 //!
 //! See ADR 0008 for the oracle curation policy.
 
+mod all;
 mod bif;
 mod code_server;
 mod crypto;
@@ -17,6 +18,7 @@ mod maps;
 mod persistent_term;
 mod process;
 
+pub use all::gen_all_oracles;
 pub use bif::gen_bif_oracle;
 pub use code_server::gen_code_server_oracle;
 pub use crypto::gen_crypto_oracle;

@@ -154,12 +154,21 @@ matching the pattern established in `dreamvm-bif-erlang`.
 
 ## Test strategy
 
-- **Oracle-driven unit tests** via `tests/oracle.rs`: 38 entries covering all
+- **Differential oracle**: 34 entries in `tests/oracles/maps_oracle.toml`
+  against OTP 28.3, verified green by `cargo xtask gen-maps-oracle` (spot-checks
+  `maps:new/0`, `maps:size/1`, `maps:get/2`). Coverage: all 18 shipped BIFs
+  have at least one happy-path entry; the 3 main error shapes (badmap, badkey,
+  badarg) are covered.
+- **Oracle gap (v0.3 scope boundary)**: higher-order BIFs (`fold/3`, `map/2`,
+  `filter/2`, `filtermap/2`, `merge_with/3`, `intersect_with/3`) and iterator
+  BIFs (`iterator/1-2`, `next/1`) have no oracle entries because they are not
+  shipped at v0.3 (engineering reason: `Dispatcher::apply_fun` surface at layer 7
+  not yet available; HAMT iterator state shape deferred to v0.4). Oracle entries
+  land alongside the implementation.
+- **Oracle-driven unit tests** via `tests/oracle.rs`: 34 entries covering all
   18 BIFs (happy paths + exception paths). Map arguments are constructed
   directly as `Term(Repr::Map(...))`; no `.beam` fixture needed for pure-BIF
   unit tests.
-- **Differential oracle**: `cargo xtask gen-maps-oracle` (3 OTP spot-checks)
-  validates the committed oracle against pinned OTP 28.3.
 - No `.beam` integration fixture at v0.3: the maps BIFs are consumed by
   gen_server and Phoenix, not by the factorial path. Integration-level tests
   land with the gen_server fixture at v0.4.

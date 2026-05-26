@@ -99,7 +99,18 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 
 ## Test strategy
 
-- **Differential oracle**: BIF return values and error semantics against pinned OTP.
+- **Differential oracle**: 16 entries in `tests/oracles/code_server_oracle.toml`
+  against OTP 28.3, verified green by `cargo xtask gen-code-server-oracle`
+  (4 spot-checks: `code:ensure_loaded/1`, `code:soft_purge/1` on absent module,
+  boot ETF round-trip, `code:is_loaded/1`). Coverage: two-version model (fresh
+  load, upgrade, not-purged), all boot-script instruction types (preLoaded,
+  primLoad, progress, kernelProcess, apply, path, kernel_load_completed, stop,
+  empty script), `on_load` attribute detection, soft purge, hard purge.
+- **Oracle gap (v0.3 scope boundary)**: `code:load_file/1`, `code:load_binary/3`,
+  `code:purge/1`, `code:which/1`, `code:module_info/1-2` have no oracle entries
+  because these BIFs are not yet wired to the interpreter (engineering reason:
+  BIF dispatch requires the interpreter's BifTable surface; deferred to G1 when
+  the OTP behaviour acceptance chunk drives the requirement).
 - **Constructed-input tests**: double-load, purge-before-load, on_load-failure.
 - **Real fixtures**: Phoenix module loading sequence via `.beam` files.
 

@@ -100,12 +100,19 @@ the `atom_keys` option, which is deferred with the option matrix).
   invalid JSON and un-encodable types (integer map key, improper list, non-UTF-8 binary,
   non-binary decode arg). Map-specific: empty map encode/decode, binary-key map, atom-key
   map, atom-key-becomes-binary round-trip.
-- **Differential oracle** (`tests/oracles/jiffy_oracle.toml`): 22 hand-curated entries
-  verified against `serde_json` behaviour. jiffy is not OTP-bundled; generating the
-  oracle against a real jiffy install would require building jiffy as part of the OTP
-  toolchain, which is out of scope for v0.3. The xtask gen-oracle pattern is documented
-  as deferred for this reason. All cases are curated by hand and verified in
-  `tests/oracle.rs`.
+- **Differential oracle**: 22 hand-curated entries in `tests/oracles/jiffy_oracle.toml`.
+  Coverage: all `encode/1` mapping rules (integer, negative integer, true, false, null,
+  empty list, float, atom-as-string, binary-as-string, list of integers, empty map,
+  map with binary key), and all `decode/1` mapping rules (integer, true, false, null,
+  float, string-to-binary, JSON object to map, empty object to empty map), plus 2 error
+  cases (invalid JSON, non-binary argument).
+- **Oracle gap**: `gen-jiffy-oracle` xtask spot-check is deferred to v0.4. jiffy is a
+  community NIF, not OTP-bundled; generating the oracle against a real jiffy install
+  requires building jiffy as part of the OTP toolchain (via rebar3 or mix), which is
+  out of scope for v0.3. The hand-curated oracle covers the full v0.3 BIF surface
+  (encode/1 and decode/1); the xtask live-oracle pattern would only add CI reproducibility
+  confirmation, not new functional coverage.
+- All oracle entries are verified in `tests/oracle.rs`.
 
 ## Runtime stance
 
