@@ -11,7 +11,7 @@ from the event, but to learn *why* (missed tick vs peer EOF vs
 transport error vs post-handshake decode failure) it had to call
 `Adapter::poll` again and inspect the typed `Err(...)` that
 followed. That second-poll round trip was awkward, and several
-consumers could not take it: `rizer-dist-pool`'s `poll_up_peer`
+consumers could not take it: `rizer-dist-pool-blocking`'s `poll_up_peer`
 acts on the `Closed` event directly, so it always reported
 `PeerDownReason::Closed` -- even for a net-tick-timeout death,
 which is semantically "peer not responding," not a clean close.
@@ -80,7 +80,7 @@ and post-handshake decode failure -> `ConnectionClosed` (OTP folds
 reset / EOF / bad-frame into `connection_closed`; the typed cause
 survives on the follow-up `Err`).
 
-`rizer-dist-pool` maps `NodeDownReason` onto its consumer-facing
+`rizer-dist-pool-blocking` maps `NodeDownReason` onto its consumer-facing
 `PeerDownReason`: `NetTickTimeout -> PeerNotResponding`,
 `ConnectionClosed -> Closed`, `SendNetTickFailed ->
 AdapterError`. This corrects the prior always-`Closed` behaviour.

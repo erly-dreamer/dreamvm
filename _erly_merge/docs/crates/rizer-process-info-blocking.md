@@ -183,7 +183,7 @@ Foundation primitives this live crate composes with:
   `ProcessInfoClient` is generic over the trait, so either
   transport works without code change at the call site.
 - **Multi-peer.** Drive multiple `ProcessInfoClient` instances
-  from a `rizer-dist-pool::Pool` for cluster-wide
+  from a `rizer-dist-pool-blocking::Pool` for cluster-wide
   process-inspection workloads ("snapshot the message_queue_len
   of `gen_event_X` across every peer").
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer

@@ -800,12 +800,12 @@ crate does not pick these up.
 - **Reconnection / retry policy.** A connection is a
   `Result`; the consumer decides whether to reconnect.
   Hardcoding policy here would force it on every consumer.
-  Pool-level reconnection lives in `rizer-dist-pool` -- see
+  Pool-level reconnection lives in `rizer-dist-pool-blocking` -- see
   its scope doc.
 - **Connection pooling.** Reusing a `DistConnection` across
   many RPCs is in-domain here (one connection, many `send`
   calls). Multiplexing many connections across many peers
-  with eviction / refresh / retry policy is `rizer-dist-pool`'s
+  with eviction / refresh / retry policy is `rizer-dist-pool-blocking`'s
   job; see that scope doc.
 - **Cluster membership / node monitoring fanout.**
   "Subscribe to nodes joining and leaving" is `rizer-cluster`

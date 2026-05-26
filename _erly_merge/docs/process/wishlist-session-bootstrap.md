@@ -8,7 +8,7 @@ re-deriving the reasoning. Not maintained -- treat as a snapshot.
 ## What this work is
 
 The `rizer-node` operator tool (lives in the rizer-tools project,
-**not** to be confused with the rizer-side `rizer-node` crate that
+**not** to be confused with the rizer-side `rizer-node-blocking` crate that
 is the current Wave 4 *Now*) keeps a wishlist of upstream gaps it
 hits in this project. Source of truth: the rizer-tools project's
 upstream-wishlist doc for that tool.
@@ -73,10 +73,10 @@ exist.
 
 ### The shared-adapter wish is ADR-only this sweep
 
-The `rizer-node` crate (Wave 4 *Now*) doesn't exist yet --
-`Status: anticipated` in `docs/crates/rizer-node.md`. Without
+The `rizer-node-blocking` crate (Wave 4 *Now*) doesn't exist yet --
+`Status: anticipated` in `docs/crates/rizer-node-blocking.md`. Without
 `Node::allocate_client_pid` and `Rpc::with_node`, the `with_node`
-constructors on `-live` crates have nothing to delegate to.
+constructors on `-blocking` crates have nothing to delegate to.
 
 So the shared-adapter wish ships as a paper artifact only:
 ADR-0024 ratifies the deferred-question text from ADR 0017 lines
@@ -113,7 +113,7 @@ that doesn't exist yet.
 | last_calls | Out of scope | Requires mutating peer (`save_calls` flag); tier-3 action, not v1. |
 | statistics(run_queue) | Already available | Via `Session::statistics`. Note in scope doc. |
 | code loading status (read) | Superseded | Folded into the code-live pair below. |
-| port_info | **New pair**: `rizer-port-info` + `rizer-port-info-live` | erlang:ports/0, port_info/1,2. |
+| port_info | **New pair**: `rizer-port-info` + `rizer-port-info-blocking` | erlang:ports/0, port_info/1,2. |
 | ETS key sampling | Already partial | `ets_first_keys` exists + companion module path documented. |
 | file-read via RPC | **New pair**: `rizer-file` + `rizer-file-blocking` | file:read_file/1, list_dir/1, read_file_info/1. **Verify rizer-eprof-blocking first** -- the eprof-retrieval wish notes it already has internal file-read; extract rather than rewrite. |
 | eprof retrieval | Already done | No-op; pattern documented. |
@@ -192,7 +192,7 @@ existing read-only sibling fresh).
 
 ## Per-crate quick design notes
 
-### rizer-port-info / rizer-port-info-live
+### rizer-port-info / rizer-port-info-blocking
 
 - `erlang:ports/0` -> `Vec<Port>` (rizer-symbols::Port).
 - `erlang:port_info/1` -> typed `PortInfo` struct; well-known keys:

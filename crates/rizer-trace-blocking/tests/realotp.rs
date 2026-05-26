@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-trace-live`.
+//! Real-OTP integration tests for `rizer-trace-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-trace-live --test realotp
+//!   cargo test -p rizer-trace-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test

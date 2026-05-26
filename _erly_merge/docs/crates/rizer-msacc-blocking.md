@@ -555,7 +555,7 @@ Foundation primitives this live crate composes with:
   anchor process trapping EXIT runs `msacc:stop()` when the
   dist channel drops.
 - **Multi-peer.** Drive multiple `MsaccClient` instances from a
-  `rizer-dist-pool::Pool` for cluster-wide microstate snapshots.
+  `rizer-dist-pool-blocking::Pool` for cluster-wide microstate snapshots.
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer
   discovery; `rizer-cluster-fanout` for "snapshot scheduler
   microstate on every cluster member during this window."

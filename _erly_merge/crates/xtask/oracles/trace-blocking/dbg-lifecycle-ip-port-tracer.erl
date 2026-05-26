@@ -6,7 +6,7 @@
 %%   B) dbg:tracer(process, _) (custom handler in a tracer process)
 %%   C) anchor pattern         (long-lived process on Target calls dbg:tracer/0)
 %%
-%% This experiment exercises the path rizer-trace-live actually plans to use:
+%% This experiment exercises the path rizer-trace-blocking actually plans to use:
 %%   D) dbg:tracer(port, dbg:trace_port(ip, 0))
 %%
 %% Question 1: does naive RPC + Drop-time dbg:stop_clear() give equivalent

@@ -356,8 +356,8 @@ call like `erlang:node/0`) so realotp tests have a clean sentinel
 candidate without needing to invent one from the crate's main surface.
 
 Tests that compose `OtpFixture` setup with mailbox or
-`DistConnection` observation -- the rizer-node-blocking and rizer-trace-live
-realotp shape, not the `-live` shape -- can flake under
+`DistConnection` observation -- the rizer-node-blocking and rizer-trace-blocking
+realotp shape, not the BIF-wrapper `-blocking` shape -- can flake under
 workspace-parallel load at any stage of the setup (sentinel
 registration, RPC, link, observation poll). When the failure
 signature is intermittent and non-localised -- different failure

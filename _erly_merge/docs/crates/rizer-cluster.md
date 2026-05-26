@@ -601,7 +601,7 @@ messages do not embed entire decoded terms.
   same cluster verb across N peers in parallel with per-target
   failure isolation lives in `rizer-cluster-fanout` (the
   dedicated multi-adapter composition crate). Peer-connection
-  pooling and reconnect lifecycle live in `rizer-dist-pool`.
+  pooling and reconnect lifecycle live in `rizer-dist-pool-blocking`.
   This crate stays single-adapter and single-peer; see the
   scope docs for the composition shape.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002;

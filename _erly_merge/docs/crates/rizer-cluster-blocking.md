@@ -179,7 +179,7 @@ even though `Session` already wraps adapter errors via
   is its sibling for the mutating side once `rizer-cluster-mutate` lands.
 - **Multi-node fan-out.** `rizer-cluster-fanout` handles N-peer composition.
   `ClusterClient` is single-peer; consumers wanting fan-out use
-  `rizer-dist-pool` + `rizer-cluster-fanout` over `ClusterClient`-shaped
+  `rizer-dist-pool-blocking` + `rizer-cluster-fanout` over `ClusterClient`-shaped
   composition.
 - **Trace streaming.** `rizer-trace-blocking` owns trace event subscription;
   not in scope here.

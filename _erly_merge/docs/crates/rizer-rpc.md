@@ -597,7 +597,7 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
   per peer). Consumers fanning a single logical call across N
   peers compose `Rpc::call` / `Rpc::erpc_call` from
   `rizer-rpc` with the pool's per-peer routing in
-  `rizer-dist-pool`; rizer-rpc itself stays per-connection.
+  `rizer-dist-pool-blocking`; rizer-rpc itself stays per-connection.
 
 ## Out of scope
 
@@ -609,7 +609,7 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
   aggregate the results. The rizer-rpc shape is
   per-connection: one `Rpc` per `Connection`. Multi-connection
   fan-out lives in `rizer-cluster-fanout`, which composes
-  multiple `rizer-erldist` connections via `rizer-dist-pool`
+  multiple `rizer-erldist` connections via `rizer-dist-pool-blocking`
   and drives a per-peer `rizer-rpc::Rpc` instance for each.
   rizer-rpc owns the per-connection wire shape; multi-
   connection fan-out is not its concern.
@@ -1171,7 +1171,7 @@ Five load-bearing decisions:
   `id`/`serial` and the third reference id-word. An earlier shape
   synthesised the same `<node.0.0>` pid and reset the reference
   counter for every `Rpc`; that collided across the per-peer
-  `Rpc`s a `rizer-dist-pool` fan-out creates (one `LocalCaller`
+  `Rpc`s a `rizer-dist-pool-blocking` fan-out creates (one `LocalCaller`
   cloned N ways), diverging from OTP's per-incarnation uniqueness.
   "rex replies by send-not-monitor so it does not matter" was a
   shortcut, not a guarantee -- production cluster sessions run

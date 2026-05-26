@@ -450,7 +450,7 @@ for what the harness owes those consumers.
    real peer. Shape: `MockAdapter::with_lifecycle_script
    (Vec<DistConnectionEvent>)`.
 6. **Multi-peer fan-out.** A `MultiMockAdapter` (or
-   per-peer `MockAdapter` factory) for `rizer-dist-pool`'s
+   per-peer `MockAdapter` factory) for `rizer-dist-pool-blocking`'s
    pool tests: N peers in one test, each scriptable
    independently, sharing a single recording buffer keyed
    by peer. Shape: `MockAdapter::pair(n_peers)` returning
@@ -496,7 +496,7 @@ for what the harness owes those consumers.
    `net_kernel:connect_node/1`. The single existing deferral
    above (`OtpClusterFixture`) is the same axis; the
    foundation buildout makes this load-bearing for
-   `rizer-cluster-fanout`, `rizer-dist-pool`, and
+   `rizer-cluster-fanout`, `rizer-dist-pool-blocking`, and
    `rizer-node-blocking`'s multi-peer tests rather than waiting on
    `rizer-net-kernel`.
 5. **Coverage mode pre-arming.**
@@ -554,7 +554,7 @@ each, with `cite` pointing at the implementation.
   boots N peers pre-connected; the test exercises
   cluster-wide verbs against the cluster shape. Lands with
   the multi-node fixture in Pending; the trigger is
-  `rizer-cluster-fanout` / `rizer-dist-pool` / `rizer-node-blocking`
+  `rizer-cluster-fanout` / `rizer-dist-pool-blocking` / `rizer-node-blocking`
   multi-peer tests.
 
 ## Out of scope

@@ -182,7 +182,7 @@ Foundation primitives this blocking crate composes with:
   `SystemInfoClient` is generic over the trait, so either
   transport works without code change at the call site.
 - **Multi-peer.** Drive multiple `SystemInfoClient` instances
-  from a `rizer-dist-pool::Pool` for cluster-wide system-info
+  from a `rizer-dist-pool-blocking::Pool` for cluster-wide system-info
   scans ("how many schedulers does each cluster member have?").
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer
   discovery; `rizer-cluster-fanout` for the "ask every peer

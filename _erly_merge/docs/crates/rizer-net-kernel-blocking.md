@@ -224,7 +224,7 @@ Foundation primitives this live crate composes with:
   is generic over the trait, so either transport works without code
   change at the call site.
 - **Multi-peer.** Drive multiple `NetKernelClient` instances from a
-  `rizer-dist-pool::Pool` for cluster-wide `nodename` / `get_state` /
+  `rizer-dist-pool-blocking::Pool` for cluster-wide `nodename` / `get_state` /
   `get_net_ticktime` queries. Each peer gets its own live wrapper
   sharing the pool's connection lifecycle.
 - **Discovery.** `rizer-cluster-strategy` + `rizer-cluster-fanout` for

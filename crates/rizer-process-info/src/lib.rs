@@ -5,7 +5,7 @@
 //! 41-variant `Item` enum that mirrors OTP's `pi_args[]` table, the
 //! typed reply shapes, and the codec error type. No I/O, no
 //! `Adapter`, no connection management. The blocking client lives in
-//! `rizer-process-info-live` (ADR 0017's sans-io / -live pair).
+//! `rizer-process-info-blocking` (ADR 0017's sans-io / blocking pair).
 //!
 //! See `docs/crates/rizer-process-info.md` for full scope,
 //! behavioural guarantees, performance budget, and test strategy.

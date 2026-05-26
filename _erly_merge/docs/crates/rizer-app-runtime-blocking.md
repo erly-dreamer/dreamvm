@@ -235,7 +235,7 @@ Foundation primitives this blocking crate composes with:
   `AppRuntimeClient` is generic over the trait, so either
   transport works without code change at the call site.
 - **Multi-peer.** Drive multiple `AppRuntimeClient` instances
-  from a `rizer-dist-pool::Pool` for cluster-wide application
+  from a `rizer-dist-pool-blocking::Pool` for cluster-wide application
   / runtime queries. Each peer gets its own blocking wrapper
   sharing the pool's connection lifecycle.
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer

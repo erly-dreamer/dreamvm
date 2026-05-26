@@ -78,7 +78,7 @@ one that links the old.
   flag. Mirrors the `rizer-erldist` / `rizer-erldist-blocking`
   split. In scope: BIF-query wrappers whose codec serves a
   sans-io consumer; out of scope: lifecycle-oriented `-live`
-  crates (`rizer-trace-live`, `rizer-msacc-live`, etc.).
+  crates (`rizer-trace-blocking`, `rizer-msacc-blocking`, etc.).
 - [0018](0018-probe-convention.md) -- Every file-reading crate
   exports `pub fn probe(bytes: &[u8]) -> bool`. Bounded byte
   inspection only; no full parse. Mutual exclusion within
@@ -109,16 +109,16 @@ one that links the old.
 - [0022](0022-client-crate-identity-fabricated-vs-node-bound.md) --
   Client-style crates that synthesise caller identity expose two
   constructors: standalone (fabricates pid; current shape) and
-  Node-bound (borrows a real pid from a hosting `rizer-node`'s
+  Node-bound (borrows a real pid from a hosting `rizer-node-blocking`'s
   `ProcessRegistry`). The split lets Mode-A initiator-only consumers
   stay cheap while Mode-B/C node-hosted consumers get honest reply
   routing and IO Gleader semantics.
 - [0023](0023-consumer-controlled-deferred-replies.md) --
-  `rizer-node`'s `SpawnHandler` returns `SpawnDecision::{ Reply,
+  `rizer-node-blocking`'s `SpawnHandler` returns `SpawnDecision::{ Reply,
   Defer }`. The Defer arm transfers reply responsibility to the
   consumer via a Send + Sync `SpawnRequestHandle`; the consumer
   calls `NodeReplyHandle::reply_spawn_request` from any thread.
-  rizer-node owns no executor; the pattern mirrors the existing
+  rizer-node-blocking owns no executor; the pattern mirrors the existing
   `reply_gen_call` shape. `SystemMessageHandler` / `GlobalHandler`
   stay synchronous (protocol-level reasons).
 - [0024](0024-with-node-as-multi-family-adapter-sharing.md) --
@@ -128,19 +128,19 @@ one that links the old.
   entry points map to three consumer profiles: `connect` for
   standalone Mode-A, `with_adapter` for non-default transports
   (TLS, bespoke), `with_node` for Node-hosted multi-family use.
-  Implementation rides Wave 4 once `rizer-node` materialises
+  Implementation rides Wave 4 once `rizer-node-blocking` materialises
   the Node-bound entry points and the Node-side adapter-borrow
   primitive; ADR 0025 closes the layer-rule placement question.
 - [0025](0025-node-owned-node-bound-constructors.md) --
   Amends ADR 0024's `with_node` placement. The Node-bound
   constructor for every client-style crate lives on
-  `rizer-node` as `Node::start_X` (one method per family),
+  `rizer-node-blocking` as `Node::start_X` (one method per family),
   not on the client crate as `XLive::with_node(&Node)`.
   Resolves the layer-rule conflict (client crates at layer
-  4-5 cannot import `rizer-node` at layer 7) by hosting the
+  4-5 cannot import `rizer-node-blocking` at layer 7) by hosting the
   Node-bound surface where its dependencies fit. Rejects
   feature-gated dep (Cargo cycle + layer rule) and sibling
-  `rizer-X-live-node` adapter crates (shapeless-new-crates
+  `rizer-X-blocking-node` adapter crates (shapeless-new-crates
   non-goal).
 - [0026](0026-closed-event-carries-nodedown-reason.md) --
   `DistEvent::Closed` carries an OTP-`nodedown_reason`-faithful

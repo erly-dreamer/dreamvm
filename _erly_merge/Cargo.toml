@@ -218,7 +218,7 @@ num-bigint = "0.4"
 serde = { version = "1", features = ["derive", "rc"] }
 # rand 0.9 is the workspace RNG policy. Used by rizer-cookie
 # (handshake challenge nonce), rizer-erldist (atom-cache id
-# allocation), and rizer-dist-pool (reconnect jitter). Three
+# allocation), and rizer-dist-pool-blocking (reconnect jitter). Three
 # consumers earn the workspace-dep promotion; pinning prevents
 # silent multi-copy resolution if a future consumer picks a
 # different minor.

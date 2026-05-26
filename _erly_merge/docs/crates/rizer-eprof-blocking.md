@@ -43,7 +43,7 @@ eprof differs from cprof in a fundamental way: `eprof:analyze/*`
 does not return a term -- it writes to stdout and to the file set by
 `eprof:log/1` and returns `ok` or `nothing_to_analyze`. To obtain
 typed output, this crate redirects output to a known temp file
-(`/tmp/rizer_eprof_live.log`), calls `analyze(total, [])` or
+(`/tmp/rizer_eprof_blocking_<peer>.log`), calls `analyze(total, [])` or
 `analyze(procs, [])`, retrieves the file via `file:read_file/1`, and
 parses locally with `rizer_eprof::parse`. The temp file is deleted
 after a successful parse (best-effort).
@@ -266,7 +266,7 @@ pub enum EprofClientError {
 8. **No Drop cleanup RPC.** `eprof:stop/0` is only called explicitly
    (by the consumer or by `sample`'s cleanup step). Drop closes the
    dist socket.
-9. **Temp file path is fixed.** `/tmp/rizer_eprof_live.log` is used
+9. **Temp file path is fixed.** `/tmp/rizer_eprof_blocking_<peer>.log` is used
    for `eprof:log/1` and `file:read_file/1`. Tool builders run one
    profiling pass at a time; concurrent sessions are not supported.
 
@@ -355,7 +355,7 @@ applies. `analyze/*` is read-only in terms of node state.
 available to any process on the BEAM. No `system_flag` poking
 beyond what eprof itself uses.
 
-The temp file at `/tmp/rizer_eprof_live.log` is written and read
+The temp file at `/tmp/rizer_eprof_blocking_<peer>.log` is written and read
 on the remote node. The path is predictable; in single-tenant
 deployments this is acceptable. Multi-tenant deployments are
 out-of-scope per the stewardship trust model.
@@ -504,7 +504,7 @@ Foundation primitives this live crate composes with:
   when the dist channel drops. `sample()` already wraps `stop` in its
   drop path for graceful exits; anchor closes the kill-9 gap.
 - **Multi-peer.** Drive multiple `EprofClient` instances from a
-  `rizer-dist-pool::Pool` for cluster-wide call-time profiling.
+  `rizer-dist-pool-blocking::Pool` for cluster-wide call-time profiling.
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer discovery;
   `rizer-cluster-fanout` for "sample every cluster member's call-time
   data during this window."

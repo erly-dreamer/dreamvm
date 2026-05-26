@@ -2,16 +2,16 @@
 
 Status: ready
 Release: v0.1
-Layer: 7 (depends on `rizer-cluster` and `rizer-dist-pool`,
+Layer: 7 (depends on `rizer-cluster` and `rizer-dist-pool-blocking`,
 both at layer 6)
 Dependencies: `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
-`rizer-erldist`, `rizer-cluster`, `rizer-dist-pool`
+`rizer-erldist`, `rizer-cluster`, `rizer-dist-pool-blocking`
 Peer-OTP: inherits from `rizer-cluster` /
 `rizer-erldist-blocking`
 
 ## What this crate is
 
-The cluster-wide query layer. Composes `rizer-dist-pool` (multi-
+The cluster-wide query layer. Composes `rizer-dist-pool-blocking` (multi-
 connection management) with `rizer-cluster` (per-node typed
 introspection verbs) to produce fleet-level queries: "give me a
 snapshot of every process across all 12 nodes," "where is this
@@ -48,7 +48,7 @@ reference to a `rizer_dist_pool::Pool` and maintains one
 state caches the pending-id machinery across calls). Parallel
 execution lands when benchmarks warrant; the v0.1 sequential
 shape is correctness-first and matches the
-`rizer-dist-pool::fan_out` precedent.
+`rizer-dist-pool-blocking::fan_out` precedent.
 
 ## Scope
 
@@ -289,7 +289,7 @@ named entries on the public surface:
   hold that subscription synchronously; the v0.1 surface is
   snapshot-based instead, polling every peer's `nodes()` on
   demand. Services or tools that want event-driven detection
-  subscribe to `rizer-dist-pool`'s `PoolEvent` stream and
+  subscribe to `rizer-dist-pool-blocking`'s `PoolEvent` stream and
   synthesise membership transitions from the
   `PeerUp` / `PeerDown` flow; `partition_view` is the
   point-in-time consensus computation layered on top.
@@ -337,7 +337,7 @@ crate does.
   pool is `rizer-cluster-strategy`'s job. `FleetSession`
   consumes whatever peers the pool currently has registered.
 - **Pool management.** Connection lifecycle, reconnect
-  policy, lifecycle events: all `rizer-dist-pool`. The fan-out
+  policy, lifecycle events: all `rizer-dist-pool-blocking`. The fan-out
   layer reads `PeerState::Up` from the pool and otherwise does
   not participate in the lifecycle.
 - **Single-adapter session work.** Per-node typed verbs are
@@ -350,7 +350,7 @@ crate does.
   obvious. Lives in a different crate if it ever lands.
 - **Async runtimes.** `tokio`, `async-std`, `mio` are banned
   here the same way they are in `rizer-cluster` and
-  `rizer-dist-pool`. A `rizer-cluster-fanout-tokio` (or
+  `rizer-dist-pool-blocking`. A `rizer-cluster-fanout-tokio` (or
   async-aware sibling sharing the types) is a focused crate
   the day its underlying pool / cluster siblings land.
 - **Salsa.** The fan-out shape is "ask every peer, fold the
@@ -366,7 +366,7 @@ crate does.
 - **Parallel fan-out execution.** Tool-builder test: a tool
   surveying hundreds of peers would expect per-peer calls to
   overlap rather than serialise. Engineering reason: the same
-  as `rizer-dist-pool::fan_out` -- parallel execution requires
+  as `rizer-dist-pool-blocking::fan_out` -- parallel execution requires
   either thread-per-call (with cancellation, joining, and
   panic-isolation complexity per call) or a multiplexing
   event-loop reshape of the pool's `tick` model. Neither is
@@ -448,7 +448,7 @@ crate does.
 - Real-OTP integration test at
   `crates/rizer-cluster-fanout/tests/realotp.rs`:
   self-skipping via `epmd_available()` / `erl_available()`
-  guards, mirroring `rizer-dist-pool/tests/realotp.rs`. Spins
+  guards, mirroring `rizer-dist-pool-blocking/tests/realotp.rs`. Spins
   up `epmd` + a three-node `OtpFixture` cluster, builds a
   pool connected to all three, exercises:
   - `process_count` returns a `FleetResult` with three
@@ -476,7 +476,7 @@ crate does.
   without real I/O.
 - Layer 7 entry in `crates/xtask/src/main.rs::layer_map`
   (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
-  `rizer-erldist`, `rizer-cluster`, `rizer-dist-pool`). All
+  `rizer-erldist`, `rizer-cluster`, `rizer-dist-pool-blocking`). All
   five gates green: `cargo fmt --check --all`, `cargo build
   --workspace`, `cargo clippy --workspace --all-targets --
   -D warnings`, `cargo test --workspace`, `cargo xtask
@@ -488,7 +488,7 @@ crate does.
 
 Inherited from the layers below:
 
-- Per-peer auth is `rizer-dist-pool`'s connector closure
+- Per-peer auth is `rizer-dist-pool-blocking`'s connector closure
   (cookie auth via `rizer-erldist-blocking`'s
   `HandshakeIdentity`, or whatever a future adapter
   provides). Fan-out does not see credentials.
@@ -520,7 +520,7 @@ peers) is out of scope.
   guards): per the Definition-of-done list above. Owns daemon
   and node lifecycles via RAII guards mirroring
   `rizer-erldist-blocking::tests::realotp` and
-  `rizer-dist-pool::tests::realotp`.
+  `rizer-dist-pool-blocking::tests::realotp`.
 - **No oracle file.** Per ADR 0016, composition / adapter
   crates inherit oracles from their dependencies. The
   wire-format truth lives in `rizer-erldist` and
@@ -560,7 +560,7 @@ event loop) needs neither.
 
 ## Open questions
 
-1. **Parallel fan-out.** Same trigger as `rizer-dist-pool`'s
+1. **Parallel fan-out.** Same trigger as `rizer-dist-pool-blocking`'s
    identical open question: a benchmark shows fan-out latency
    dominates a measurable workload. The reshape touches every
    verb on the public surface; not free.
@@ -659,7 +659,7 @@ are tempting:
   the cancellation-and-panic-isolation complexity that
   parallel execution brings. Parallel fan-out is benchmark-
   earned future work, not a v0.1 cut. The same posture lives
-  one layer down in `rizer-dist-pool::fan_out`.
+  one layer down in `rizer-dist-pool-blocking::fan_out`.
 
 ## Notes on shape
 

@@ -1,4 +1,4 @@
-# rizer-trace-live
+# rizer-trace-blocking
 
 Status: ready
 Release: v0.1
@@ -32,7 +32,7 @@ Today, gluing them together is the consumer's problem -- and
 the failure modes (forgotten cleanup leaving a node tracing
 indefinitely, runaway match specs drowning the tracer,
 unbounded buffer growth, broken-pipe leaks) are the reason
-ad-hoc dbg use is dangerous in production. `rizer-trace-live`
+ad-hoc dbg use is dangerous in production. `rizer-trace-blocking`
 is the layer that owns the lifecycle: start, stream, bound,
 stop, regardless of how the consumer exits.
 
@@ -100,7 +100,7 @@ impl TraceLive {
     ) -> Result<Self, TraceClientError>;
 
     /// Node-bound construction lives on the host crate per ADR 0025:
-    /// see `Node::start_trace_live` in `rizer-node-blocking`. It borrows a
+    /// see `Node::start_trace_blocking` in `rizer-node-blocking`. It borrows a
     /// real local pid from the Node's ProcessRegistry, wires this
     /// client to the Node-owned adapter, and returns
     /// `(TraceLive, Pid)`. The entry point cannot live on
@@ -171,7 +171,7 @@ for the **Node-bound** shape (a hosting `rizer-node-blocking`'s
   Mode-A initiator-only consumers with no `rizer-node-blocking` use this
   path. This is the only constructor shipping today.
 
-- **Node-bound** (`Node::start_trace_live`, anticipated; hosted
+- **Node-bound** (`Node::start_trace_blocking`, anticipated; hosted
   on `rizer-node-blocking` per ADR 0025). When a
   consumer is running a `rizer_node_blocking::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
@@ -189,9 +189,9 @@ for the **Node-bound** shape (a hosting `rizer-node-blocking`'s
   header, and mailbox-enqueue overhead that defeats the
   port-based design. A future consumer wanting pid-correlated
   trace data would reach for a separate verb (e.g.
-  `Node::start_trace_live_message_tracing`); that's a different
+  `Node::start_trace_blocking_message_tracing`); that's a different
   data-plane shape, not something to retrofit into
-  `Node::start_trace_live`. Lands when the first Node-hosted consumer
+  `Node::start_trace_blocking`. Lands when the first Node-hosted consumer
   materialises (likely Wave-4 alongside `rizer-node-blocking`'s
   buildout).
 
@@ -521,7 +521,7 @@ disambiguation).
 ### Deferred (with engineering reason)
 
 - **OTP 27+ session-based `trace:*/N` BIFs.** rizer's pinned
-  toolchain is OTP 28, but rizer-trace-live's *consumers*
+  toolchain is OTP 28, but rizer-trace-blocking's *consumers*
   are tool builders writing tools that connect to whichever
   BEAM their users run. The named consumer profile that
   forces legacy support is "ad-hoc tracer for live incident
@@ -580,7 +580,7 @@ disambiguation).
   match specs for common idioms. *Engineering reason:*
   earns its place when a recipe shape recurs across
   consumers. v0.1 leaves it to `PatternAction::Raw`.
-- **`rizer-trace-live-async`.** Async sibling adapter. ADR
+- **`rizer-trace-tokio`.** Async sibling adapter. ADR
   0002 deferral; lands when an async consumer demands.
 - **Active-mode follow / push-style consumer callback.**
   v0.1's iterator pull model is what `rizer-tracer-client`
@@ -648,7 +648,7 @@ disambiguation).
   `dbg:stop_clear()`). Second scenario: explicit `stop()`
   mid-session clears trace state within one RPC
   round-trip (graceful path). Reference experiments at
-  `crates/xtask/oracles/trace-live/dbg-lifecycle-*.erl`.
+  `crates/xtask/oracles/trace-blocking/dbg-lifecycle-*.erl`.
 - No separate oracle file. Per ADR 0016 (adapter-crate
   oracle carve-out), the wire-format oracle is owned by
   `rizer-trace-events` and `rizer-etf`. This crate's
@@ -731,7 +731,7 @@ opportunity, but per the trust model that is out of scope.
 - **No separate oracle file.** Per ADR 0016: the
   wire-format and event-shape oracles are owned by
   `rizer-trace-events` (which inherits `rizer-etf`'s
-  oracle); rizer-trace-live's value-add is recipe encoding
+  oracle); rizer-trace-blocking's value-add is recipe encoding
   and lifecycle ownership, neither of which carries the
   format-decoder bias risk that motivated ADR 0008. The
   golden-ETF unit tests exercise recipe encoding
@@ -833,7 +833,7 @@ session, by design).
   would tear down tracing as soon as the transient RPC
   worker exited. Two direct experiments against the
   mise-pinned OTP 28 (process tracer at
-  `crates/xtask/oracles/trace-live/dbg-lifecycle-process-tracer.erl`;
+  `crates/xtask/oracles/trace-blocking/dbg-lifecycle-process-tracer.erl`;
   ip-port tracer at
   `dbg-lifecycle-ip-port-tracer.erl`) showed the dbg
   server stays alive, the session stays in dbg's process
@@ -904,7 +904,7 @@ session, by design).
   the dist control plane, and surfaces dist-level errors
   to the consumer. Layer 6 (where `rizer-cluster` sits)
   is the analysis-and-toolkit tier that *consumes*
-  adapters; bumping `rizer-trace-live` there would
+  adapters; bumping `rizer-trace-blocking` there would
   require an indirection (a trait abstraction over the
   blocking and any future async dist adapter) without
   gaining any layering hygiene -- the trait shape
@@ -933,10 +933,10 @@ Foundation primitives this live crate composes with:
   exists, so the integration is no longer blocked on a
   foundation-side dependency.
 - **Multi-peer.** Drive multiple `TraceLive` instances from a
-  `rizer-dist-pool::Pool` for cluster-wide tracing. The
+  `rizer-dist-pool-blocking::Pool` for cluster-wide tracing. The
   "multi-node fan-out" item that *Out of scope - Out of
   domain* defers to `rizer-cluster` membership composes
-  naturally with `rizer-dist-pool` for the connection side.
+  naturally with `rizer-dist-pool-blocking` for the connection side.
 - **Discovery + fan-out.** `rizer-cluster-strategy` /
   `rizer-cluster-fanout` for "trace this MFA across every
   cluster member" once a consumer surfaces it.

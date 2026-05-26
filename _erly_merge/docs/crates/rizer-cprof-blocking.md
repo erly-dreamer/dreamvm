@@ -402,7 +402,7 @@ Foundation primitives this live crate composes with:
   `sample()` already wraps `stop` in its drop path for graceful exits;
   anchor closes the kill-9 gap.
 - **Multi-peer.** Drive multiple `CprofClient` instances from a
-  `rizer-dist-pool::Pool` for cluster-wide call-count profiling.
+  `rizer-dist-pool-blocking::Pool` for cluster-wide call-count profiling.
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer discovery;
   `rizer-cluster-fanout` for "sample every cluster member's call counts
   during this window."

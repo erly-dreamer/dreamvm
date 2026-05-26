@@ -6,7 +6,7 @@ Layer: 7 (see xtask layer map)
 Dependencies: `rizer-symbols`, `rizer-etf`, `rizer-erldist`,
 `rizer-erldist-blocking` (consumes the acceptor flow added by the
 foundation buildout amendment). v0.1 does not depend on
-`rizer-rpc`, `rizer-dist-pool`, `rizer-cookie`, or
+`rizer-rpc`, `rizer-dist-pool-blocking`, `rizer-cookie`, or
 `rizer-erldist-tls-blocking`; those land if and when the
 corresponding feature (outbound RPC convenience, pool-managed
 outbound peers, cookie validation surface, TLS listener) is
@@ -1403,7 +1403,7 @@ A single call sequences:
 
 1. Drain pending TCP accepts and drive their handshakes.
 2. Drive every `Up` outbound adapter's `poll` for a slice
-   (per `rizer-dist-pool::tick` semantics), translating
+   (per `rizer-dist-pool-blocking::tick` semantics), translating
    adapter events into node-level dispatch (inbound message
    delivery to mailboxes, net_kernel / global responder
    dispatch, SPAWN_REQUEST handler dispatch).
@@ -1419,7 +1419,7 @@ timeout elapses, whichever comes first, mirroring
 ### `connect`
 
 Establishes an outbound dist connection to the named peer
-through the internal `rizer-dist-pool`. The pool's connector
+through the internal `rizer-dist-pool-blocking`. The pool's connector
 closure is wired internally by `Node::start` against the node's
 own cookie / handshake identity / TLS config; consumers do not
 build it. On success the call returns a mutable borrow of the
@@ -1850,7 +1850,7 @@ crate does not pick these up.
   mailbox; we deliver them transparently. Acting as a
   *richer* tracer (with `trace_pattern`, match-spec
   evaluation, etc.) is out-of-domain because we are not
-  a BEAM trace consumer; `rizer-trace-live` is the home
+  a BEAM trace consumer; `rizer-trace-blocking` is the home
   for trace-event consumption.
 
 ### Must build before ready
@@ -2548,15 +2548,15 @@ are tempting:
   both modes (a fan-out tool that talks to some clusters as
   hidden and others as visible) to instantiate two different
   types. The configuration shape is the right cut here.
-- **Single-crate lifecycle pattern (no codec / -live split).**
+- **Single-crate lifecycle pattern (no codec / blocking split).**
   Per ADR 0017, the split applies to phase-9.5 BIF-query
   wrappers where the codec is the value-add. This crate's
   value-add is the lifecycle contract -- the listener, the
   acceptor, the peer registry, the dispatch loop. Splitting
-  into a `rizer-node-blocking` codec + `rizer-node-blocking-live` adapter would
+  into a `rizer-node` codec + `rizer-node-blocking` adapter would
   be ceremony: the codec would have nothing meaningful to do
   (the wire shapes are owned by `rizer-erldist` two layers
-  down). Matches the `rizer-anchor`, `rizer-trace-live`,
+  down). Matches the `rizer-anchor`, `rizer-trace-blocking`,
   `rizer-msacc-blocking` lifecycle-crate shape.
 - **`SpawnHandler` pluggable; default refuses with
   `system_limit`.** Foreign code execution is the consumer's
@@ -2822,7 +2822,7 @@ connections?":
   cluster's state composes the rest of the rizer stack
   without `rizer-node-blocking`. The typical shape:
   `rizer-erldist-blocking::connect(peer, ...)` for one-shot
-  client work, `rizer-dist-pool` for managed outbound peer
+  client work, `rizer-dist-pool-blocking` for managed outbound peer
   pools, `rizer-anchor` for cleanup-on-disconnect coordination,
   `rizer-rpc` for typed RPC envelopes, `rizer-cluster` and
   the phase-9.5 BIF wrappers (`rizer-process-info-blocking`,

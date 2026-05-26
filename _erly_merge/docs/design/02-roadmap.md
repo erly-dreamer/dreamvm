@@ -39,7 +39,7 @@ predecessor wave is solid.
   `erpc_call` + `server_call` + direct `gen_server_call` +
   cancellation. See the three scope docs for the full surface.
 - **Wave 2 -- anchor and pool primitives.** `rizer-anchor` (plus
-  the peer-side `rizer_companion` library), `rizer-dist-pool`,
+  the peer-side `rizer_companion` library), `rizer-dist-pool-blocking`,
   and `rizer-cluster-strategy` land together. The companion
   library also unblocks `rizer-cluster`'s `ets::first_keys`
   helper and the `Session` delegation to net-kernel / global
@@ -60,7 +60,7 @@ predecessor wave is solid.
   composes `rizer-cover` (sans-io codec), `rizer-rpc`
   (native-path BIF calls), `rizer-erl-rewrite` (form-patch
   Instrument pass), `rizer-anchor` (cleanup-on-disconnect),
-  `rizer-dist-pool` + `rizer-cluster-fanout` (fleet-wide
+  `rizer-dist-pool-blocking` + `rizer-cluster-fanout` (fleet-wide
   surveys), and the widened `rizer-cluster` into one
   consumer-facing handle. This is the "last mile" application
   that motivates the buildout; it sits on essentially
@@ -79,7 +79,7 @@ scope doc for the design contract.
 | `rizer-anchor`                 | 6    | 2    | ready (v0.1)                 | `docs/crates/rizer-anchor.md` |
 | `rizer-companion-beams`        | 2    | 2    | ready (v0.1)                 | `docs/crates/rizer-companion-beams.md` |
 | `rizer_companion` (Erlang lib) | --   | 2    | ready (v0.1)                 | (peer-side `.erl` source shipped via `rizer-companion-beams`) |
-| `rizer-dist-pool`              | 6    | 2    | ready (v0.1)                 | `docs/crates/rizer-dist-pool.md` |
+| `rizer-dist-pool-blocking`     | 6    | 2    | ready (v0.1)                 | `docs/crates/rizer-dist-pool-blocking.md` |
 | `rizer-cluster-strategy`       | 6    | 2    | ready (v0.1)                 | `docs/crates/rizer-cluster-strategy.md` |
 | `rizer-cluster` (widened)      | 6    | 2    | ready (v0.1)                 | `docs/crates/rizer-cluster.md` |
 | `rizer-cluster-blocking`       | 7    | 3    | ready (v0.1)                 | `docs/crates/rizer-cluster-blocking.md` |
@@ -323,13 +323,13 @@ automatic cleanup on consumer disconnect), and recipe-style
 APIs where the underlying BIFs are easy to misuse.
 
 Per ADR 0017, BIF-query wrappers in this group ship as a
-**sans-io codec crate + `-live` sibling pair**. The sans-io
+**sans-io codec crate + `-blocking` sibling pair**. The sans-io
 crate owns the wire encoders / decoders, typed reply shapes,
 and typed error enum; the `-live` sibling owns the
 connection-driving client. Pattern preserves the sans-io
 property of consumers like `rizer-cluster` by construction at
 the dep-graph level. Lifecycle-oriented `-live` crates
-(`rizer-trace-live`, `rizer-msacc-blocking`, `rizer-anchor`,
+(`rizer-trace-blocking`, `rizer-msacc-blocking`, `rizer-anchor`,
 `rizer-cover-blocking`) stay single-crate per ADR 0017's
 "split when the seam is load-bearing" rule.
 
@@ -440,7 +440,7 @@ phase, and its status.
 - **Phase 9.5 -- live runtime adapters.** Blocking profiler
   adapters: `rizer-cprof-blocking`, `rizer-eprof-blocking`,
   `rizer-fprof-blocking`, `rizer-msacc-blocking`,
-  `rizer-instrument-blocking`, `rizer-trace-live`. ADR-0017
+  `rizer-instrument-blocking`, `rizer-trace-blocking`. ADR-0017
   sans-io / -blocking pairs (shipped):
   `rizer-process-info`(+live), `rizer-system-info`(+live),
   `rizer-app-runtime`(+live), `rizer-pg`(+live),
@@ -495,7 +495,7 @@ when the crate actually lands. Scope docs at
 | `rizer-erldist-tls-blocking`   | 5    | 4     | ready (v0.1) |
 | `rizer-cluster`                | 6    | 5     | ready (v0.1) |
 | `rizer-cluster-strategy`       | 6    | 5     | ready (v0.1) |
-| `rizer-dist-pool`              | 6    | 5     | ready (v0.1) |
+| `rizer-dist-pool-blocking`     | 6    | 5     | ready (v0.1) |
 | `rizer-anchor`                 | 6    | 5     | ready (v0.1) |
 | `rizer_companion` (Erlang lib) | --   | 5     | anticipated |
 | `rizer-cluster-blocking`       | 7    | 5     | ready (v0.1) |
@@ -560,19 +560,19 @@ when the crate actually lands. Scope docs at
 | `rizer-fprof-blocking`         | 5    | 9.5   | ready (v0.1) |
 | `rizer-msacc-blocking`         | 5    | 9.5   | ready (v0.1) |
 | `rizer-instrument-blocking`    | 5    | 9.5   | ready (v0.1) |
-| `rizer-trace-live`             | 5    | 9.5   | ready (v0.1) |
-| `rizer-process-info` + `-live` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-system-info` + `-live`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-app-runtime` + `-live`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-pg` + `-live`           | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-global` + `-live`       | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `rizer-trace-blocking`         | 5    | 9.5   | ready (v0.1) |
+| `rizer-process-info` + `-blocking` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `rizer-system-info` + `-blocking`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `rizer-app-runtime` + `-blocking`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `rizer-pg` + `-blocking`           | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `rizer-global` + `-blocking`       | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `rizer-net-kernel` + `-blocking` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-supervisor` + `-live`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |
-| `rizer-persistent-term` + `-live` | 4+5 | 9.5  | ready (v0.1, ADR 0017 pair) |
-| `rizer-sys` + `-live`          | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |
-| `rizer-port-info` + `-live`    | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-code` + `-live`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-file` + `-live`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `rizer-supervisor` + `-blocking`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |
+| `rizer-persistent-term` + `-blocking` | 4+5 | 9.5  | ready (v0.1, ADR 0017 pair) |
+| `rizer-sys` + `-blocking`          | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |
+| `rizer-port-info` + `-blocking`    | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `rizer-code` + `-blocking`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `rizer-file` + `-blocking`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `rizer-diagnostics`            | 2    | 10    | ready (v0.1) |
 | `rizer-callgraph`              | 5    | 10    | ready (v0.1) |
 | `rizer-childspec`              | 5    | 10    | ready (v0.1) |
@@ -731,7 +731,7 @@ commitment when the relevant work begins.
 - ~~Cluster crate granularity.~~ Resolved by Wave 2 widening:
   `rizer-cluster` stays single crate with submodules;
   fan-out and pool concerns split into their own crates
-  (`rizer-cluster-fanout`, `rizer-dist-pool`).
+  (`rizer-cluster-fanout`, `rizer-dist-pool-blocking`).
 
 ## When to revisit this doc
 

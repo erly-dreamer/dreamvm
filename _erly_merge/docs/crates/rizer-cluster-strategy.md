@@ -29,7 +29,7 @@ Rust trait surface, the polling cadence, and the typed diff
 shape are this crate's own choices.
 
 This crate is the discovery half of the dynamic-cluster picture.
-The connection-pool half is `rizer-dist-pool`. The two compose:
+The connection-pool half is `rizer-dist-pool-blocking`. The two compose:
 a consumer wires a `DiscoveryStrategy` to a pool by polling on
 the strategy's recommended interval and applying each
 `DiscoveryUpdate` to the pool. Neither crate depends on the
@@ -420,7 +420,7 @@ Open questions.
   source.
 - **Membership tracking and node liveness.** "Is node X
   currently up?" is the connection pool's question
-  (`rizer-dist-pool`). Discovery says "node X should be in the
+  (`rizer-dist-pool-blocking`). Discovery says "node X should be in the
   cluster"; the pool says "node X is reachable and the dist
   handshake succeeded." Conflating the two would make this
   crate responsible for connection state it does not own.
@@ -517,7 +517,7 @@ Open questions.
 ## Trust model
 
 Discovery output is advisory. The consumer (typically
-`rizer-dist-pool`) decides whether to trust a discovered node by
+`rizer-dist-pool-blocking`) decides whether to trust a discovered node by
 attempting the dist handshake; an attacker-controlled DNS
 server returning bogus hostnames causes failed connections, not
 silent attacker traffic. Per stewardship trust model, dist-level

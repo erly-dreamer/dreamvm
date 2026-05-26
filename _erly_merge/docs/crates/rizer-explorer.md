@@ -26,7 +26,7 @@ local hacks here.
 
 With the foundation buildout, explorer is also the first
 consumer that exercises the full foundation stack end-to-end:
-`rizer-dist-pool` for multi-peer connections, `rizer-anchor` for
+`rizer-dist-pool-blocking` for multi-peer connections, `rizer-anchor` for
 peer-side cleanup on disconnect, `rizer-cluster-strategy` for
 node discovery, and `rizer-cluster-fanout` for cluster-wide
 queries. Explorer's primary role is still validating
@@ -489,7 +489,7 @@ single-connection shape so the validation forcing function for
 a tool builder following explorer's lead would scale beyond
 one node:
 
-- **`rizer-dist-pool`** -- when an explorer-shaped consumer needs
+- **`rizer-dist-pool-blocking`** -- when an explorer-shaped consumer needs
   to hold connections to several nodes at once, the pool owns
   per-peer lifecycle, reconnect policy, and the
   `tick(timeout) -> PoolEvent` event loop. A future
@@ -514,7 +514,7 @@ one node:
   first-class reference; the strategy trait shapes the surface
   for `Dns`, `Static`, and consumer-defined variants.
 - **`rizer-cluster-fanout`** -- the multi-node query surface
-  built on `rizer-dist-pool` + `rizer-cluster`. A future
+  built on `rizer-dist-pool-blocking` + `rizer-cluster`. A future
   `rizer-explorer process list --cluster` (cluster-wide
   enumeration with per-peer failure isolation) is the natural
   consumer; the single-node shape is what v0.1 ships.

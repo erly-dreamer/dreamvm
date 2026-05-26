@@ -29,7 +29,7 @@ consistent output dialect reinvents a `Dialect` trait locally:
   impls. `format_pid`, `format_port`, `format_atom`, `format_module`,
   `format_mfa`, plus internal helpers for map braces and term
   recursion.
-- `rizer-trace-live` (TRACE-SYM-080 in its brainstorming) needs the
+- `rizer-trace-blocking` (TRACE-SYM-080 in its brainstorming) needs the
   same. `rizer-fprof`, `rizer-eprof`, `rizer-cprof` each face the
   same need the moment they produce user-visible output.
 

@@ -74,7 +74,7 @@ this project has committed to -- is to recognise that ADR 0022
 has already laid the groundwork. ADR 0022 introduced
 **`with_node`** as the second constructor on each client-style
 crate: a Node-bound entry point that allocates a real local pid
-from `rizer-node`'s `ProcessRegistry` and binds the client to
+from `rizer-node-blocking`'s `ProcessRegistry` and binds the client to
 that pid for identity purposes. The pattern was framed as
 solving the *identity* problem -- the fabricated pid is honest
 only when no Node is running; with a Node, peer-side
@@ -146,14 +146,14 @@ applies uniformly to:
 
 - All existing `-blocking` crates: `rizer-process-info-blocking`,
   `rizer-system-info-blocking`, `rizer-app-runtime-blocking`,
-  `rizer-pg-live`, `rizer-global-live`,
-  `rizer-net-kernel-live`, `rizer-supervisor-live`,
-  `rizer-persistent-term-live`, `rizer-sys-live`,
-  `rizer-cprof-blocking`, `rizer-eprof-blocking`, `rizer-fprof-live`,
-  `rizer-msacc-live`, `rizer-instrument-live`,
-  `rizer-trace-live`.
+  `rizer-pg-blocking`, `rizer-global-blocking`,
+  `rizer-net-kernel-blocking`, `rizer-supervisor-blocking`,
+  `rizer-persistent-term-blocking`, `rizer-sys-blocking`,
+  `rizer-cprof-blocking`, `rizer-eprof-blocking`, `rizer-fprof-blocking`,
+  `rizer-msacc-blocking`, `rizer-instrument-blocking`,
+  `rizer-trace-blocking`.
 - New `-live` crates landing in the tool-builder wishlist
-  sweep: `rizer-port-info-live`, `rizer-code-blocking`,
+  sweep: `rizer-port-info-blocking`, `rizer-code-blocking`,
   `rizer-file-blocking`.
 - `rizer-cluster`'s `Session<'a, A>` already follows a
   borrow-based shape (`Session::new(&mut Rpc, &mut Adapter)`);
@@ -169,27 +169,27 @@ through the shared Node, not through a new umbrella crate.
 
 ### Implementation sequencing
 
-The implementation lands in two phases tied to the rizer-node
+The implementation lands in two phases tied to the rizer-node-blocking
 crate's status:
 
-1. **New `-live` crates ship with `connect` + `with_adapter`
+1. **New `-blocking` crates ship with `connect` + `with_adapter`
    immediately.** Their scope docs declare all three entry
    points in the *Entry points* section, marking `with_node`
-   per ADR 0022's convention (`// requires rizer-node; lands
+   per ADR 0022's convention (`// requires rizer-node-blocking; lands
    when first Node-hosted consumer materialises`). The
    tool-builder wishlist sweep does not pre-empt Wave 4 of the
    foundation buildout for this.
 
 2. **`with_node` constructors land in a sweep across all
-   `-live` crates** once Wave 4 ships `rizer-node` with
+   `-blocking` crates** once Wave 4 ships `rizer-node-blocking` with
    `Rpc::with_node` (per ADR 0022) and the Node-side
    adapter-borrow primitive. The exact shape of the borrow
    primitive (whether the Node exposes a `&mut Adapter`
    borrow, a `Rc`/`Arc` over an internal `RefCell`, or a
    typed handle that derefs to the adapter) is settled during
-   the rizer-node buildout, not pre-decided here.
+   the rizer-node-blocking buildout, not pre-decided here.
 
-   Existing `-live` crates pre-1.0; the constructor addition
+   Existing `-blocking` crates pre-1.0; the constructor addition
    is additive. No backcompat concerns; no version bumps.
 
 ## Consequences
@@ -218,9 +218,9 @@ crate's status:
 - **Standalone consumers pay nothing.** `connect` stays the
   simplest path. Mode-A tools that want one family from one
   peer continue to use `connect` and do not depend transitively
-  on `rizer-node` (layer 7). The layer rule decides at
+  on `rizer-node-blocking` (layer 7). The layer rule decides at
   implementation time whether `with_node` lives in a module
-  gated by a `node` feature, in a sibling `rizer-X-live-node`
+  gated by a `node` feature, in a sibling `rizer-X-blocking-node`
   crate, or behind a transitive dep that the layer-checker
   permits.
 
@@ -300,7 +300,7 @@ crate's status:
   every `-live` crate follows. Gains an *Entry points*
   reference and a `with_adapter`-for-TLS clarification in the
   capability-family-shape doc pass that lands alongside this ADR.
-- **`docs/crates/rizer-node.md`** -- the Node scope doc;
+- **`docs/crates/rizer-node-blocking.md`** -- the Node scope doc;
   carries the `ProcessRegistry::allocate_client_pid()` and
   adapter-borrow primitives this ADR builds on.
 - **The rizer-tools project's upstream wishlist** -- contains

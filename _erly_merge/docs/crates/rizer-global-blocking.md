@@ -224,7 +224,7 @@ Foundation primitives this blocking crate composes with:
   `GlobalClient` is generic over the trait, so either transport
   works without code change at the call site.
 - **Multi-peer.** Drive multiple `GlobalClient` instances from a
-  `rizer-dist-pool::Pool` for cluster-wide name lookups (a
+  `rizer-dist-pool-blocking::Pool` for cluster-wide name lookups (a
   cluster-explorer answering "where is `gen_event_X` running?"
   is the natural shape). Each peer gets its own blocking wrapper
   sharing the pool's connection lifecycle.

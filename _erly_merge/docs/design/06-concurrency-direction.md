@@ -612,7 +612,7 @@ the codec to its runtime's driver.
 ### Why three crates, not feature-gated
 
 Cargo features are additive. If consumer A depends on
-`rizer-supervisor-live` with `tokio` and consumer B depends on
+`rizer-supervisor` with `tokio` and consumer B depends on
 it with `blocking`, both flags become active in the workspace,
 producing either a compile error or undefined behaviour from
 cfg conflicts. Mutually-exclusive runtime selection via Cargo

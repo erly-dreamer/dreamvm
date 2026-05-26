@@ -14,9 +14,9 @@ point and named its anticipated signature uniformly as
 
 The signature as written cannot live in the client crate. The
 crates that own the standalone constructors are layer 4
-(`rizer-rpc`) or layer 5 (the `-live` wrappers); `rizer-node` is
+(`rizer-rpc`) or layer 5 (the `-live` wrappers); `rizer-node-blocking` is
 layer 7. `cargo xtask check-layers` forbids upward deps, and
-Cargo would refuse the cycle besides (`rizer-node` already
+Cargo would refuse the cycle besides (`rizer-node-blocking` already
 depends on `rizer-rpc` and -- once the Node-bound surface lands
 on each family -- will depend on every `-live` crate too).
 
@@ -28,7 +28,7 @@ deferred the resolution:
 > sibling `rizer-X-live-node` crate, or behind a transitive dep
 > that the layer-checker permits.
 
-Wave 4 has shipped `rizer-node` at `ready (v0.1)`. The first
+Wave 4 has shipped `rizer-node-blocking` at `ready (v0.1)`. The first
 Node-hosted consumer surface (the rizer-tools project's
 multi-family RPC wishlist entry) is the forcing
 function ADR 0022 named. The deferred question is now in the
@@ -41,7 +41,7 @@ The three options ADR 0024 enumerated:
 
 1. **Feature-gated dep.** `rizer-rpc` (and each `-live` crate)
    declares an optional `node` feature that pulls in
-   `rizer-node`, gating the `with_node` constructor behind it.
+   `rizer-node-blocking`, gating the `with_node` constructor behind it.
 
 2. **Sibling `rizer-X-live-node` adapter crate per family.** A
    new layer-7 crate per client family, each exposing a thin
@@ -49,14 +49,14 @@ The three options ADR 0024 enumerated:
    handle plus the family's existing `with_adapter` entry point.
 
 3. **Move the entry point onto `Node`.** `Node::start_rpc(...)`
-   and a `Node::start_X_live(...)` method per live family,
-   living in `rizer-node` and importing the relevant client
+   and a `Node::start_X_blocking(...)` method per live family,
+   living in `rizer-node-blocking` and importing the relevant client
    crate as a normal downward dep.
 
 ## Decision
 
 **Option 3.** The Node-bound entry point for every client-style
-crate lives on `rizer-node` as a `Node::start_X` method.
+crate lives on `rizer-node-blocking` as a `Node::start_X` method.
 
 The canonical signature for `rizer-rpc`:
 
@@ -82,11 +82,11 @@ impl Node {
 
 Each method allocates a fresh local pid from the Node's
 `ProcessRegistry` (the `allocate_client_pid` primitive named in
-`docs/crates/rizer-node.md`), wires the client state machine to
+`docs/crates/rizer-node-blocking.md`), wires the client state machine to
 the Node-owned adapter borrow (whose exact shape -- `&mut
 Adapter`, `Rc<RefCell<...>>`, typed handle -- is settled in the
-`rizer-node` buildout per ADR 0024 and is internal to
-`rizer-node`), and returns the configured client plus the
+`rizer-node-blocking` buildout per ADR 0024 and is internal to
+`rizer-node-blocking`), and returns the configured client plus the
 allocated pid so the consumer can `recv` on the mailbox.
 
 The existing `XLive::new` / `Rpc::new` (standalone) and
@@ -99,13 +99,13 @@ The three entry points each live where their dependencies fit:
 | `Rpc::new` / `XLive::new`        | client crate   | 4 / 5 | Mode-A standalone, no Node       |
 | `Rpc::with_adapter`              | client crate   | 4 / 5 | Caller-built adapter (TLS, test) |
 | `XLive::with_adapter`            | client crate   | 5     | Caller-built adapter (TLS, test) |
-| `Node::start_rpc`                | `rizer-node`   | 7     | Node-bound, shared adapter       |
-| `Node::start_X_live`             | `rizer-node`   | 7     | Node-bound, shared adapter       |
+| `Node::start_rpc`                | `rizer-node-blocking`   | 7     | Node-bound, shared adapter       |
+| `Node::start_X_blocking`             | `rizer-node-blocking`   | 7     | Node-bound, shared adapter       |
 
 The reader of `rizer-rpc`'s scope doc sees two constructors on
 `Rpc` (`new`, `with_adapter`) and an *Entry points* cross-
 reference noting that the Node-bound constructor lives in
-`rizer-node` as `Node::start_rpc`. The reader of `rizer-node`'s
+`rizer-node-blocking` as `Node::start_rpc`. The reader of `rizer-node-blocking`'s
 scope doc sees the full Node-bound construction surface
 (`start_rpc` plus one method per `-live` family) in one place.
 
@@ -116,9 +116,9 @@ cover:
 
 - `rizer-rpc` -- `Node::start_rpc`.
 - All 15 `-live` wrappers ADR 0024 enumerated -- one
-  `Node::start_X_live` method per crate.
+  `Node::start_X_blocking` method per crate.
 - New `-live` crates landing in subsequent waves
-  (`rizer-port-info-live`, `rizer-code-blocking`,
+  (`rizer-port-info-blocking`, `rizer-code-blocking`,
   `rizer-file-blocking`, `rizer-cover-blocking`) -- same pattern from
   day one, declared in their scope docs.
 
@@ -132,13 +132,13 @@ same `Node::start_session` pattern.
 ## Consequences
 
 - **One crate change for the full sweep.** Adding the
-  `start_X` surface lands as a sequence of `rizer-node`
+  `start_X` surface lands as a sequence of `rizer-node-blocking`
   patches (one per family, each adding a downward dep on the
   relevant client crate and a thin shim that calls the
   family's `with_adapter`). No new crates, no per-family
   feature flags, no cycle.
 
-- **`rizer-node` grows ~16 constructor methods.** Each is a
+- **`rizer-node-blocking` grows ~16 constructor methods.** Each is a
   short shim: allocate a pid, borrow the adapter, hand both to
   the family's `with_adapter`. The methods share a common shape
   (`-> (XLive, Pid)`); the file that hosts them is a manifest
@@ -167,19 +167,19 @@ same `Node::start_session` pattern.
   reference is the right cost to pay for keeping the layer
   rule strict.
 
-- **`Adapter` borrow primitive lives in `rizer-node`.** Since
+- **`Adapter` borrow primitive lives in `rizer-node-blocking`.** Since
   every Node-bound constructor is now a Node method, the
   adapter-borrow shape (whether `Node` exposes `&mut Adapter`,
   an `Rc<RefCell<...>>`, or a typed handle) is fully internal
-  to `rizer-node`. Each `start_X` method picks the shape that
+  to `rizer-node-blocking`. Each `start_X` method picks the shape that
   fits its call. The decision ADR 0024 deferred to "the
-  rizer-node buildout" lands inside the same crate that hosts
+  rizer-node-blocking buildout" lands inside the same crate that hosts
   the methods.
 
 - **No backcompat impact.** The `with_node` constructors named
   in scope docs across the project have not shipped on any
   crate. The scope-doc rewrite is documentation only; the
-  rizer-node implementation surface lands when the first
+  rizer-node-blocking implementation surface lands when the first
   consumer (the rizer-tools operator tool) asks for it.
 
 - **Shapeless-crate non-goal honoured.** The CLAUDE.md non-
@@ -189,16 +189,16 @@ same `Node::start_session` pattern.
   the kind of crate the non-goal names.
 
 - **Test discipline unaffected.** Unit tests for `start_X`
-  live in `rizer-node`'s test suite, exercising a real Node
+  live in `rizer-node-blocking`'s test suite, exercising a real Node
   end-to-end against `MockAdapter`. The client crate's own
   unit tests continue to cover the standalone and
-  `with_adapter` paths without depending on `rizer-node`.
+  `with_adapter` paths without depending on `rizer-node-blocking`.
 
 ## Alternatives considered and rejected
 
 - **Feature-gated dep (option 1).** Dead on arrival. A `node`
-  feature on `rizer-rpc` that pulls in `rizer-node` is a Cargo
-  cycle: `rizer-node` already depends on `rizer-rpc`. Even if
+  feature on `rizer-rpc` that pulls in `rizer-node-blocking` is a Cargo
+  cycle: `rizer-node-blocking` already depends on `rizer-rpc`. Even if
   the cycle were resolvable (e.g. by carving out
   `rizer-node-trait` for the borrowed primitives),
   `xtask check-layers` rejects the upward dep regardless of
@@ -218,7 +218,7 @@ same `Node::start_session` pattern.
   "shapeless new crates" non-goal names this exact pattern.
 
 - **Trait-based inversion** (a `NodeHost` trait in `rizer-rpc`
-  implemented by `rizer-node`). The client crate would own the
+  implemented by `rizer-node-blocking`). The client crate would own the
   trait and the constructor signature
   (`Rpc::with_node<N: NodeHost>(&N, ...)`). Single-implementer
   abstraction in a project whose simplicity stewardship calls
@@ -251,12 +251,12 @@ accompanies it:
   `Rpc::with_node(&Node, ...)` declaration with a cross-
   reference to `Node::start_rpc`. The *Node-bound* paragraph
   stays; only the constructor name and host crate change.
-- `docs/crates/rizer-node.md` -- add the `start_rpc` plus
+- `docs/crates/rizer-node-blocking.md` -- add the `start_rpc` plus
   `start_X_live` family to the *Hosting client-state machines*
   section as the canonical Node-bound construction surface.
 - The 15 existing `-live` crate scope docs -- each replaces
   its `XLive::with_node(&Node, ...)` declaration with the
-  `Node::start_X_live` cross-reference. The *Node-bound*
+  `Node::start_X_blocking` cross-reference. The *Node-bound*
   framing in the *Consumer profiles* section stays; only the
   constructor location changes.
 
@@ -274,13 +274,13 @@ wish depends on the `Node::start_X` surface, not on a per-crate
   layer-rule placement of the Node-bound half.
 - **ADR 0024** -- named `with_node` as the canonical multi-
   family adapter-sharing entry point and deferred the layer-
-  rule resolution to "the rizer-node buildout." This ADR
+  rule resolution to "the rizer-node-blocking buildout." This ADR
   closes that deferred question.
 - **ADR 0001 / ADR 0009** -- the layer rule (same-layer DAGs
   allowed, upward deps rejected) the resolution is bound by.
 - **CLAUDE.md "Non-goals"** -- the "shapeless new crates"
   entry that rules out option 2.
-- **`docs/crates/rizer-node.md`** -- the host crate that gains
+- **`docs/crates/rizer-node-blocking.md`** -- the host crate that gains
   the `start_X` surface.
 - **`docs/stewardship/capability-family-shape.md`** -- the shared
   shape every `-live` crate follows; gains the Node-bound
@@ -291,7 +291,7 @@ wish depends on the `Node::start_X` surface, not on a per-crate
 The original Decision framed each `start_X` as "a short shim:
 allocate a pid, borrow the Node-owned adapter, hand both to the
 family's `with_adapter`," and deferred the adapter-borrow shape to
-"the rizer-node buildout." Grounding the design against the code
+"the rizer-node-blocking buildout." Grounding the design against the code
 (`node.rs`, `rizer-rpc/src/state.rs`, the `-live` `client.rs`
 files, `rizer-rpc-blocking/src/drive.rs`) surfaced facts the
 "short shim, no code prerequisites" framing missed. The Option-3
@@ -311,7 +311,7 @@ signals, sends to the Node's registered pids) and drop it -- the
 Node would lose its own messages during every RPC.
 
 The adapter handed to `with_adapter` is a typed `NodePeerHandle`
-(internal to `rizer-node`) implementing `rizer_erldist::Adapter`:
+(internal to `rizer-node-blocking`) implementing `rizer_erldist::Adapter`:
 
 - `send` writes on the target peer's `PeerEntry.connection`.
 - `poll` reads that peer's socket once, then **split-routes**.
@@ -470,7 +470,7 @@ split-routing key (`self_pid`) coherent.
 it lives on `NodeCore`, not on `ProcessRegistry` alone (the
 registry cannot see the mailbox manager). `MailboxManager` gains an
 `unsubscribe` for the client-drop path (`impl Drop for
-NodePeerHandle` unregisters the pid). `docs/crates/rizer-node.md`'s
+NodePeerHandle` unregisters the pid). `docs/crates/rizer-node-blocking.md`'s
 "the registry exposes `allocate_client_pid()`" is corrected to
 name `NodeCore`.
 

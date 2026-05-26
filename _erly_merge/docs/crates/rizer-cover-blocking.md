@@ -4,7 +4,7 @@ Status: ready (v0.1)
 Layer: 7 (application-tier; depends on `rizer-symbols`,
 `rizer-erldist`, `rizer-erldist-blocking`, `rizer-rpc`,
 `rizer-cover`, `rizer-cluster`, `rizer-cluster-fanout`,
-`rizer-dist-pool`, `rizer-anchor`, `rizer-erl-rewrite`,
+`rizer-dist-pool-blocking`, `rizer-anchor`, `rizer-erl-rewrite`,
 `rizer-beam-format`, `rizer-erl-ast`)
 Peer-OTP: 26.0+ for the form-patch path; 27.0+ required for
 the native path. The Auto path falls back automatically when
@@ -648,7 +648,7 @@ Long-running service performing periodic cluster coverage surveys:
    when the survey period closes.
 ```
 
-See `rizer-dist-pool.md`'s composing-with-anchor section for
+See `rizer-dist-pool-blocking.md`'s composing-with-anchor section for
 the `PoolEvent` shape this recipe consumes, and
 `rizer-anchor.md`'s re-install recipe for the per-peer
 anchor-install pattern that `ClusterCoverSession::begin_cluster`

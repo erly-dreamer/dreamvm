@@ -544,7 +544,7 @@ When the underlying connection drops, the peer-side anchor process
 fires its cleanup actions and exits; the next connection to the
 same peer is a fresh dist context with no anchor state. Service
 consumers maintaining peer-side cleanup coverage across pool
-reconnections (see `docs/crates/rizer-dist-pool.md`) compose the
+reconnections (see `docs/crates/rizer-dist-pool-blocking.md`) compose the
 two crates with this loop:
 
 ```text
@@ -1024,7 +1024,7 @@ alternatives are tempting:
   registered against which peer, which contradicts the
   consumer-side anchor-management discipline (the pool
   surfaces lifecycle, the consumer composes; see
-  `docs/crates/rizer-dist-pool.md`'s *Anchor management*
+  `docs/crates/rizer-dist-pool-blocking.md`'s *Anchor management*
   out-of-domain entry). The cleanup-on-disconnect promise
   is the safety mechanism that bounds peer-side state to the
   connection's lifetime; session resumption is a different

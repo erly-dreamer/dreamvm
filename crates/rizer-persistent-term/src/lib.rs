@@ -16,7 +16,7 @@
 //!
 //! Consumers compose the codec with their own I/O strategy:
 //!
-//! - The live consumer: `rizer-persistent-term-live` calls the encoder,
+//! - The blocking consumer: `rizer-persistent-term-blocking` calls the encoder,
 //!   drives the round trip through a `rizer-erldist-blocking` adapter, and
 //!   feeds the reply back through the decoder.
 //!

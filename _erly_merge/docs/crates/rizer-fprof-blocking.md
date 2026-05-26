@@ -361,7 +361,7 @@ Foundation primitives this blocking crate composes with:
   wraps the stop in its drop path for graceful exits; anchor closes
   the kill-9 gap.
 - **Multi-peer.** Drive multiple `FprofClient` instances from a
-  `rizer-dist-pool::Pool` for cluster-wide fprof trace passes.
+  `rizer-dist-pool-blocking::Pool` for cluster-wide fprof trace passes.
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer discovery;
   `rizer-cluster-fanout` for "trace every cluster member during this
   window." File retrieval is still per-peer (out-of-domain) but the

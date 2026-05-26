@@ -393,7 +393,7 @@ runs.
   across phases 3, 6, and 7). Trigger: a consumer that wants
   the SemVer / Hyrum's Law contract ADR 0007 names. Revisit
   when one appears.
-- **Foundation-buildout open questions.** `rizer-dist-pool`
+- **Foundation-buildout open questions.** `rizer-dist-pool-blocking`
   parallel fan-out trigger (which workload makes the benchmark
   fair) remains the only load-bearing one. `rizer-node-blocking` Mode C
   concurrency is resolved per ADR 0023 (consumer-controlled

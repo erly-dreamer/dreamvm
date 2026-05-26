@@ -123,7 +123,7 @@ pub enum DriverEvent {
 /// Generic over the consumer's wrapping error type `E`. The
 /// per-capability client crates (`rizer-X-tokio`) define their
 /// own concrete error enum and pass it as `E`. There is no
-/// `LiveError` trait in `rizer-rpc-tokio`; the bound on `E` is
+/// `BlockingError`-equivalent trait in `rizer-rpc-tokio`; the bound on `E` is
 /// `std::error::Error + Send + Sync + 'static` plus a `From`
 /// impl from the relevant adapter / codec errors that the
 /// client crate provides.

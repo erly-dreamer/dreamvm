@@ -586,7 +586,7 @@ Foundation primitives this blocking crate composes with:
   as currently scoped; mentioned here only to spare future
   readers the search.
 - **Multi-peer.** Drive multiple `InstrumentClient` instances
-  from a `rizer-dist-pool::Pool` for cluster-wide
+  from a `rizer-dist-pool-blocking::Pool` for cluster-wide
   allocator-state snapshots ("how is binary fragmentation
   trending across the cluster?").
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer

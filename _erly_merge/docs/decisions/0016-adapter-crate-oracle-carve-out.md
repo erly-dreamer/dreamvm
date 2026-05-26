@@ -31,7 +31,7 @@ one layer down"), and four scope docs cite it as
 - `rizer-erldist-blocking` (TCP I/O over `rizer-erldist`)
 - `rizer-tracer-client` (generic `Read` over
   `rizer-trace-events` framing)
-- `rizer-trace-live` (live-tracing lifecycle composing
+- `rizer-trace-blocking` (live-tracing lifecycle composing
   `rizer-rpc` + `rizer-erldist-blocking` + `rizer-tracer-client`)
 
 The pattern is real and load-bearing, but it lives only in a
@@ -95,7 +95,7 @@ trace state, framing byte parity).
 | `rizer-epmd-blocking`    | Inherits         | Threads TCP bytes through `rizer-epmd`'s sans-io decoder. No own framing, no own behavioural choice. |
 | `rizer-erldist-blocking` | Inherits         | Threads TCP bytes through `rizer-erldist`'s sans-io state machine. Owns the timer wheel + write coalescing; both unit-tested. |
 | `rizer-tracer-client`    | Inherits         | Threads `Read` bytes through `rizer-trace-events` framing. Re-implements the small `dbg.erl:read_term/2` framing locally for `Read` (vs `&[u8]`); the framing is doc-pinned and tested via cursor-fed fixtures from the upstream oracle. |
-| `rizer-trace-live`       | Inherits         | Composes `rizer-rpc`, `rizer-erldist-blocking`, `rizer-tracer-client`, `rizer-trace-events`. Adds recipe encoding (golden-ETF unit tests cover) and lifecycle (integration test pair against OTP 28). No new wire format, no behavioural divergence. |
+| `rizer-trace-blocking`   | Inherits         | Composes `rizer-rpc`, `rizer-erldist-blocking`, `rizer-tracer-client`, `rizer-trace-events`. Adds recipe encoding (golden-ETF unit tests cover) and lifecycle (integration test pair against OTP 28). No new wire format, no behavioural divergence. |
 
 A future adapter that wraps `rizer-erldist` with `rustls` (a
 hypothetical `rizer-erldist-tls-blocking`) would also inherit:
