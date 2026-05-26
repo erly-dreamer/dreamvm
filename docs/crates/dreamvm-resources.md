@@ -1,0 +1,212 @@
+# dreamvm-resources
+
+Status: in progress
+Milestone: v0.2
+Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
+
+## What this crate is
+
+The resource-handle subsystem for DREAM. Owns `Resource<T>`, the
+typed wrapper that allows Rust values to be handed into the BEAM
+term universe as opaque handles, and the explicit-close BIF pattern
+that lets Erlang code release a resource before GC collects it.
+Provides the Drop coordination hook (`ResourceRef`) that `dreamvm-gc`
+calls when a resource-bearing term is collected.
+
+## Design background
+
+BEAM supports "resources" (OTP's `enif_make_resource`) as opaque
+handles that NIF / BIF code can allocate, pass as terms, and release.
+DREAM's v0.2 `Resource<T>` provides the same contract: a Rust value
+wrapped in a reference-counted handle, representable as a `ResourceRef`
+(type-erased for term storage), with an explicit-close path that drops
+the value immediately and a Drop path that runs when the last Arc
+reference is collected by the GC. The explicit-close pattern prevents
+resource leaks in long-lived processes that hold open handles (sockets,
+file descriptors, DB connections) without waiting for GC. v0.2 ships
+the core `Resource<T>` + `ResourceRef` shape and the Drop hook
+interface; per-resource-type BIFs (socket, file, etc.) land at v0.3+
+with the modules that use them.
+
+## Allocator choice
+
+**Option B (system allocator).** `Resource<T>` wraps
+`Arc<ResourceInner<T>>` where `ResourceInner<T>` lives on the system
+heap (not the process heap arena). GC does not trace into it; Drop
+runs when the Arc refcount reaches zero. This is the recommended
+default from the gc-strategy design. Option C (hybrid: small/owned
+state in process heap, large/Drop-having state in Arc'd resources) is
+the v0.4+ upgrade path if the per-process memory observability gap
+becomes a priority.
+
+## Scope
+
+- `Resource<T>`: reference-counted typed wrapper over an arbitrary
+  Rust `T: ResourceState` (`Send + Sync + 'static` marker trait).
+- `ResourceState`: marker trait (blanket impl for all `Send + Sync +
+  'static`). May gain associated types at v0.4+ for the `#[resource]`
+  macro surface.
+- `ResourceRef`: type-erased handle that `dreamvm-gc` stores in
+  `Term::Resource` (the Repr variant is added by `dreamvm-gc` at
+  chunk A6). Backed by `Arc<dyn ErasedResource>` (private trait).
+- Explicit-close operation: `Resource::close(self)` and
+  `ResourceRef::close(&self)` drop the wrapped value immediately
+  (idempotent; `Option`-take pattern so `T::Drop` runs at most once).
+  All surviving clones observe `is_closed() == true`.
+- `with_value<F, R>(&self, f: F) -> Result<R, ResourceError>`: borrows
+  the inner `T` through the `Mutex` guard; returns
+  `Err(ResourceError::AlreadyClosed)` after close.
+- `ResourceError`: `AlreadyClosed` and `TypeMismatch { expected, actual }`.
+- `strong_count()` on both `Resource<T>` and `ResourceRef` for
+  debugging / tracing.
+
+## Public API
+
+```rust
+// Marker trait -- blanket impl for T: Send + Sync + 'static.
+pub trait ResourceState: Send + Sync + 'static {}
+
+// Typed, ref-counted resource handle.
+pub struct Resource<T: ResourceState> { /* priv */ }
+
+impl<T: ResourceState> Resource<T> {
+    pub fn new(value: T) -> Self;
+    pub fn strong_count(&self) -> usize;
+    pub fn is_closed(&self) -> bool;
+    pub fn close(self);   // idempotent; runs T::drop immediately
+    pub fn with_value<F, R>(&self, f: F) -> Result<R, ResourceError>
+    where F: FnOnce(&T) -> R;
+    pub fn as_resource_ref(&self) -> ResourceRef;
+    pub fn type_name(&self) -> &'static str;
+}
+
+impl<T: ResourceState> Clone for Resource<T> { /* manual; no T: Clone bound */ }
+impl<T: ResourceState> Debug for Resource<T> { /* shows type/closed/count */ }
+
+// Type-erased handle for Term storage (used by dreamvm-gc).
+pub struct ResourceRef { /* priv */ }
+
+impl ResourceRef {
+    pub fn is_closed(&self) -> bool;
+    pub fn close(&self);  // idempotent
+    pub fn strong_count(&self) -> usize;
+    pub fn type_name(&self) -> &'static str;
+    pub fn type_mismatch_error(&self, expected: &'static str) -> ResourceError;
+}
+
+impl Clone for ResourceRef { /* via Arc clone */ }
+impl Debug for ResourceRef { /* shows type/closed/count */ }
+
+// Error type.
+pub enum ResourceError {
+    AlreadyClosed,
+    TypeMismatch { expected: &'static str, actual: &'static str },
+}
+
+impl Display + Error for ResourceError {}
+```
+
+## Dependencies
+
+None at v0.2. `Resource<T>` uses only `std::sync::{Arc, Mutex}`.
+`dreamvm-term` is NOT a dependency: the `Term::Resource(ResourceRef)`
+Repr variant is added by `dreamvm-gc` (chunk A6). `dreamvm-resources`
+owns the ref-count and drop logic; `dreamvm-gc` owns the Repr
+integration.
+
+## Out of scope
+
+### Out of domain
+
+- **GC heap layout.** Where `ResourceRef` lives on the process heap
+  is `dreamvm-gc`'s concern. `dreamvm-resources` owns the ref-count
+  and drop logic; GC owns the allocation and collection mechanics.
+- **Socket / file / DB handle implementations.** Per-resource-type
+  BIFs land in their respective BIF crates (v0.3+). `dreamvm-
+  resources` provides the generic `Resource<T>` substrate only.
+- **NIF ABI.** NIFs as an external C interface are a v0.4+ concern
+  per `docs/design/02-roadmap.md`. `dreamvm-resources` serves
+  internal Rust BIFs only at v0.2.
+
+### Deferred (with engineering reason)
+
+- **`#[resource]` proc-macro.** v0.4+. Engineering reason: no
+  internal consumer exercises the macro surface until
+  `dreamvm-rust-process` lands (v0.3+); a non-trivial proc-macro
+  without a real consumer is speculative infrastructure. The macro
+  would generate explicit-close BIF wiring and the `Closed` variant;
+  those are hand-wired at v0.2 in the handful of resource types that
+  land.
+- **Typed downcast from `ResourceRef`.**  v0.3+. Engineering reason:
+  the only v0.2 consumers of `Resource<T>` are internal BIFs that
+  hold `Resource<T>` directly (not through `ResourceRef`); no
+  term-level downcast is needed until per-resource-type BIFs land.
+- **Weak references / observer pattern.** v0.3+. Engineering reason:
+  the only v0.2 consumers hold strong refs; weak-ref semantics require
+  a use-case (e.g., process monitors over resource handles) that does
+  not exist until v0.3 distribution work.
+- **Per-resource-type type tags for Erlang introspection
+  (`erlang:resource_info/2`).** v0.3+. Engineering reason: the BIF
+  machinery to expose type metadata safely requires the `#[bif]`
+  macro surface (B3) to be stable first; the metadata shape is
+  spec'd there.
+- **Differential oracle.** v0.2 C3 chunk. Engineering reason: oracle
+  entries for resource lifecycle require atom/tuple term notation
+  (C2 chunk) to express the resource-closed error in oracle form.
+
+## Definition of done
+
+- [x] `Resource<T>` defined with `new`, `clone`, `close`, `is_closed`,
+  `with_value`, `as_resource_ref`, `strong_count`, `type_name`.
+- [x] `ResourceRef` defined with `is_closed`, `close`, `strong_count`,
+  `type_name`, `type_mismatch_error`.
+- [x] `ResourceState` marker trait with blanket impl.
+- [x] `ResourceError::AlreadyClosed` and `ResourceError::TypeMismatch`.
+- [x] Explicit-close idempotent (Option-take; T::drop runs at most once).
+- [x] Tombstone observable via `is_closed()` on all clones.
+- [x] Drop coordination hook: `ResourceRef` backed by
+  `Arc<dyn ErasedResource>` with `is_closed` / `force_close`; GC
+  can wire it in at A6 without further changes to this crate.
+- [x] 21 constructed-input unit tests: create / clone / drop / close /
+  use-after-close / ResourceRef lifecycle / error display.
+- [ ] ADR 0005 7-item release-readiness checklist (C6 walk).
+
+## Performance budget
+
+- `Resource<T>` creation: one Arc allocation; acceptable for BIF
+  call frequency.
+- Ref-count increment/decrement (clone, close, drop): atomic ops;
+  under 10ns on the hot path.
+- `with_value`: one Mutex lock/unlock; under 50ns uncontended.
+- Benchmarks: criterion harness (C4 chunk); resource-lifecycle
+  baselines included.
+
+## Test strategy
+
+- **Constructed-input tests (21)**: create / access / close sequence;
+  close is idempotent (T::drop runs exactly once); use-after-close
+  returns `AlreadyClosed`; `ResourceRef::close` runs drop immediately;
+  `strong_count` reflects all clone contributions; error Display.
+- **Real fixtures**: deferred to C3. Resource lifecycle is
+  transitively exercised by the B3 process BIF rewrite's end-to-end
+  tests.
+- **Differential tests against C BEAM**: C3 chunk; resource BIF
+  error semantics verified against OTP's `enif_*` equivalents.
+
+## Runtime stance
+
+Sans-io. `Resource<T>` uses `Arc` and `Mutex` from `std`. No async,
+no I/O. Per ADR 0002, layer-5 crates are foundation tier.
+
+## Open questions
+
+- **`strong_count` includes all Arc clones.** *(resolved in A5 fix
+  pass: doc note added to `Resource<T>::strong_count`.)*
+- **Mutex poisoning is treated as closed.** If a thread panics while
+  holding the `ResourceInner` lock, the Mutex becomes poisoned. The
+  current impl treats a poisoned lock as "closed" in `is_closed` and
+  silently skips `force_close`. This is conservative (no double-drop)
+  but may silently leak the resource if the panic didn't actually
+  drop the value. Real-world impact: zero for v0.2 (single-tenant,
+  no user-supplied BIF code). Revisit at v0.5 multi-tenant hardening.
+  Severity: low for v0.2, tracked here for v0.5.

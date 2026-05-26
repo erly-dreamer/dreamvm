@@ -1,0 +1,13 @@
+[package]
+name = "dreamvm-resources"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Resource<T> wrappers, explicit-close BIF pattern, and Drop coordination with GC"
+
+# No workspace dependencies at A5. Resource<T> uses only std (Arc, Mutex).
+# dreamvm-term is NOT a dependency: the Term::Resource(ResourceRef) variant is
+# added to dreamvm-term's Repr by dreamvm-gc (chunk A6). dreamvm-resources
+# owns the ref-count and drop logic; GC owns the Repr integration.
+[dependencies]
