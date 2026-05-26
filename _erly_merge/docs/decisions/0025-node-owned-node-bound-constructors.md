@@ -117,7 +117,7 @@ cover:
 - `rizer-rpc` -- `Node::start_rpc`.
 - All 15 `-live` wrappers ADR 0024 enumerated -- one
   `Node::start_X_blocking` method per crate.
-- New `-live` crates landing in subsequent waves
+- New `-blocking` crates landing in subsequent waves
   (`rizer-port-info-blocking`, `rizer-code-blocking`,
   `rizer-file-blocking`, `rizer-cover-blocking`) -- same pattern from
   day one, declared in their scope docs.

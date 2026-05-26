@@ -152,7 +152,7 @@ applies uniformly to:
   `rizer-cprof-blocking`, `rizer-eprof-blocking`, `rizer-fprof-blocking`,
   `rizer-msacc-blocking`, `rizer-instrument-blocking`,
   `rizer-trace-blocking`.
-- New `-live` crates landing in the tool-builder wishlist
+- New `-blocking` crates landing in the tool-builder wishlist
   sweep: `rizer-port-info-blocking`, `rizer-code-blocking`,
   `rizer-file-blocking`.
 - `rizer-cluster`'s `Session<'a, A>` already follows a
@@ -235,7 +235,7 @@ crate's status:
 - **Scope-doc obligation.** Every `-live` crate's scope doc
   carries an *Entry points* section that names all three
   constructors. The section makes the consumer-profile-to-
-  constructor mapping explicit. New `-live` crates in the
+  constructor mapping explicit. New `-blocking` crates in the
   wishlist sweep ship the section from day one. Existing
   `-live` crates add the section in the Wave 4 sweep that
   introduces `with_node`.
