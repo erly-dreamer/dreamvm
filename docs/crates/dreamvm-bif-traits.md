@@ -119,7 +119,7 @@ hooks; the impls are runtime crates that have their own I/O posture.
 
 ## Definition of done
 
-ADR 0005's 7-item checklist applies at C6 (release-readiness walk).
+ADR 0005's 7-item checklist: Z3 walk clean.
 v0.2 ship criteria:
 
 - Two traits defined with the shape above.

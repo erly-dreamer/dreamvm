@@ -188,8 +188,7 @@ deterministic release without waiting for GC.
   to major on counter saturation, hibernate collapses heap, hibernate
   fires drop hook for dead terms. ✓
 - Gates: fmt, build, clippy -D warnings, test, check-layers. ✓
-- The ADR 0005 7-item release-readiness checklist applies; details
-  deferred to the C6 walk.
+- [x] ADR 0005 7-item release-readiness checklist (Z3 walk: clean).
 
 ## Performance budget
 

@@ -1,6 +1,6 @@
 # dreamvm-distribution
 
-Status: C1 shipped (initiator client + dist handshake + control-msg routing); C2 wires scheduler-aware coordinator + REG_SEND name table; C3 ships RPC
+Status: ready (C1+C2 shipped; C3 RPC deferred to v0.4 with engineering reason)
 Milestone: v0.3
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -90,7 +90,10 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 ### C2 wires (fix-pass complete)
 
 - [ ] EPMD registration: DREAM node visible to `erl -name` (visible-node mode).
-      Deferred to v0.5 with the inbound acceptor (erly v0.1 acceptor bug open).
+      Deferred to v0.5. Engineering reason: EPMD registration requires the
+      inbound-connection acceptor half of the dist handshake; erly v0.1 has
+      an open bug in the acceptor path. Visible-node mode is a v0.5 concern
+      per the Phoenix LiveView clustered acceptance target.
 - [x] REG_SEND name lookup via registered-name table (introduced by `dreamvm-node`
       C2; `DreamNode::route_reg_send` resolves names and delivers to mailboxes).
 - [x] Wakeup propagation for remote SEND to Waiting processes: SEND, SEND_SENDER,
@@ -101,10 +104,17 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
       process, run the handshake, verify receipt).  The test structure lands at v0.4
       with G1 OTP-acceptance integration.  `dreamvm-node.md` matches this deferral.
 
-### C3 ships (not yet done)
+### C3 deferred to v0.4
 
 - [ ] RPC call/reply working (`rpc:call/4` from DREAM -> OTP node) via `erly-rpc-tokio`.
-- [ ] Scope doc at `Status: ready` with release-readiness checklist clean.
+  Engineering reason: `rpc:call/4` requires a registered-name receiver on the
+  remote node and a blocking wait for the reply term; implementing this safely
+  requires the full code-server BIF surface (G1) so the remote module is
+  locatable, plus a scheduler-level blocking-call primitive (v0.4 dirty-scheduler
+  or async-blocking path). Building it without those consumers produces dead code.
+  Deferred to v0.4 when G1 lands and `dreamvm-bif-ssl` drives a concrete RPC
+  consumer.
+- [x] Scope doc at `Status: ready` with release-readiness checklist clean (Z3 walk).
 
 ## Performance budget
 

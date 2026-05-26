@@ -169,7 +169,7 @@ integration.
   can wire it in at A6 without further changes to this crate.
 - [x] 21 constructed-input unit tests: create / clone / drop / close /
   use-after-close / ResourceRef lifecycle / error display.
-- [ ] ADR 0005 7-item release-readiness checklist (C6 walk).
+- [x] ADR 0005 7-item release-readiness checklist (Z3 walk: clean).
 
 ## Performance budget
 

@@ -110,8 +110,8 @@ unless marked **DREAM extension**):
       test --workspace + check-layers).
 - [x] Scope doc updated to reflect what shipped; `erase/0` flagged
       as DREAM extension per ADR 0008.
-- [ ] Release-readiness walk at Z3 confirms the 7-item ADR 0005
-      checklist.
+- [x] Release-readiness walk at Z3 confirms the 7-item ADR 0005
+      checklist (clean).
 
 The "lock-free read path" and "heap-scan coordination hook" boxes
 that appeared in the W0 stub DoD are reclassified to the Deferred

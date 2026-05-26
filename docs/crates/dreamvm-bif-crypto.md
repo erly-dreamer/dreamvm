@@ -1,6 +1,6 @@
 # dreamvm-bif-crypto
 
-Status: in progress (B4: hash/2 + strong_rand_bytes/1 shipped; streaming deferred)
+Status: ready
 Milestone: v0.3
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -91,8 +91,8 @@ stable. Engineering reason on record.
 - [x] `crypto:strong_rand_bytes/1` returning correct byte length.
 - [x] Oracle entries committed (`tests/oracles/crypto_oracle.toml`).
 - [x] Scope doc updated to v0.3 reality; deferred items documented with engineering reasons.
-- [ ] Scope doc at `Status: ready` with release-readiness checklist clean.
-- [ ] All workspace gates green.
+- [x] Scope doc at `Status: ready` with release-readiness checklist clean (Z3 walk).
+- [x] All workspace gates green.
 
 ## Performance budget
 

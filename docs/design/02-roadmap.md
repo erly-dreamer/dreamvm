@@ -38,16 +38,16 @@ microcontroller) are post-headline.
 | dreamvm-sched          | 7     | --     | ready  | grow   | grow   | grow   |
 | dreamvm-gc             | 6     | --     | ready  | grow   | grow   | grow   |
 | dreamvm-resources      | 5     | --     | ready  | stable | grow   | stable |
-| dreamvm-bif-lists      | 6     | --     | --     | new    | stable | stable |
-| dreamvm-bif-maps       | 6     | --     | --     | new    | stable | stable |
-| dreamvm-ets            | 9     | --     | --     | new    | grow   | stable |
-| dreamvm-persistent-term| 9     | --     | --     | new    | stable | stable |
-| dreamvm-code-server    | 9     | --     | --     | new    | grow   | grow   |
-| dreamvm-distribution   | 10    | --     | --     | new    | grow   | grow   |
-| dreamvm-node           | 10    | --     | --     | new    | grow   | grow   |
-| dreamvm-port           | 10    | --     | --     | new    | grow   | stable |
-| dreamvm-bif-crypto     | 10    | --     | --     | new    | grow   | stable |
-| dreamvm-bif-jiffy      | 10    | --     | --     | new    | stable | stable |
+| dreamvm-bif-lists      | 6     | --     | --     | ready  | stable | stable |
+| dreamvm-bif-maps       | 6     | --     | --     | ready  | stable | stable |
+| dreamvm-ets            | 9     | --     | --     | ready  | grow   | stable |
+| dreamvm-persistent-term| 9     | --     | --     | ready  | stable | stable |
+| dreamvm-code-server    | 9     | --     | --     | ready  | grow   | grow   |
+| dreamvm-distribution   | 10    | --     | --     | ready  | grow   | grow   |
+| dreamvm-node           | 10    | --     | --     | ready  | grow   | grow   |
+| dreamvm-port           | 10    | --     | --     | ready  | grow   | stable |
+| dreamvm-bif-crypto     | 10    | --     | --     | ready  | grow   | stable |
+| dreamvm-bif-jiffy      | 10    | --     | --     | ready  | stable | stable |
 | dreamvm-bif-ssl        | 10    | --     | --     | --     | new    | stable |
 | dreamvm-bif-asn1       | 10    | --     | --     | --     | new    | stable |
 | dreamvm-jit-cranelift  | 11    | --     | --     | --     | new    | grow   |

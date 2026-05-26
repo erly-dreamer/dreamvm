@@ -1,7 +1,7 @@
 # dreamvm-bif-lists
 
 Status: ready
-Milestone: v0.3 (A1 implementation landed; release-readiness walk at Z3)
+Milestone: v0.3
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -68,7 +68,7 @@ annotated; the macro generates the dispatch table entries.
       `tests/oracles/lists_oracle.toml`; verified against OTP 28.3).
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 - [x] No regressions in existing test suite.
-- [ ] Release-readiness walk at Z3 confirms the 7-item ADR 0005 checklist.
+- [x] Release-readiness walk at Z3 confirms the 7-item ADR 0005 checklist (clean).
 
 ## Performance budget
 

@@ -1,6 +1,6 @@
 # dreamvm-code-server
 
-Status: in progress
+Status: ready
 Milestone: v0.3
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -89,7 +89,7 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 - [ ] Core BIF set (code:load_file/1 etc.) wired to interpreter -- deferred to G1.
   Engineering reason: BIF dispatch requires the interpreter's BifTable surface;
   landing at G1 when the interpreter opcode expansion is done.
-- [ ] Scope doc at `Status: ready` with release-readiness checklist clean -- deferred to Z3.
+- [x] Scope doc at `Status: ready` with release-readiness checklist clean (Z3 walk).
 
 ## Performance budget
 

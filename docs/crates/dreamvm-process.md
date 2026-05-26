@@ -187,8 +187,7 @@ Exit signal semantics cited from OTP source:
   Status: 58/58 passing. (7 new tests added at E2)
 - Signal queue (E2): `Signal` enum, `SignalQueue`, `push_signal`,
   `next_signal`, `has_pending_signals`. Status: complete.
-- The ADR 0005 7-item release-readiness checklist applies; details
-  deferred to the C6 walk (v0.3 Z3).
+- [x] ADR 0005 7-item release-readiness checklist (Z3 walk: clean).
 
 ## Performance budget
 

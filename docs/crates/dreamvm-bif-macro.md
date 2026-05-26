@@ -153,7 +153,7 @@ generated code references types in the consumer crate's context.
 - 17 DSL unit tests + 8 compile-fail trybuild tests green.
 - `cargo xtask check-layers` green (crate in excluded set as proc-macro).
 - `just preflight` green (fmt + build + clippy + test + check-layers).
-- Scope doc written; status `in progress` until C6 release-readiness walk.
+- [x] Scope doc at `Status: ready`; ADR 0005 7-item release-readiness checklist (Z3 walk: clean).
 
 ## Definition of done (v0.3 E1 extension)
 

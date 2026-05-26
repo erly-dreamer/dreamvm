@@ -150,8 +150,7 @@ delivery and multi-producer safety live in `dreamvm-process` (B1).
   FIFO ordering, selective skip, save-pointer advance, save-pointer rescan,
   multi-receive sequences, preserve-queue-order after partial match. Done
   (14 unit tests + 2 doctests = 16 total).
-- The ADR 0005 7-item release-readiness checklist applies; details deferred
-  to the C6 walk.
+- [x] ADR 0005 7-item release-readiness checklist (Z3 walk: clean).
 
 ## Performance budget
 

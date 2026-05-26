@@ -425,7 +425,7 @@ process correctness fixture with C BEAM differential).
   `cargo clippy -p dreamvm-sched --all-targets -- -D warnings`,
   `cargo test -p dreamvm-sched`, `cargo test -p dreamvm-process`,
   `cargo xtask check-layers` -- all green.
-- ADR 0005 7-item release-readiness checklist deferred to C6 walk.
+- [x] ADR 0005 7-item release-readiness checklist (Z3 walk: clean).
 
 ## Performance budget
 

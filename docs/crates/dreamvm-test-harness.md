@@ -223,7 +223,7 @@ Completed. All items below shipped at v0.1.
   `then_returns` / `then_exception`) compile and read as spec prose.
 - `gen_oracle_input` helpers (`small_integers`, `boundary_integers`,
   `common_atoms`) public and consumed by xtask oracle subcommands.
-- `Status: ready` after the C6 release-readiness walk.
+- [x] `Status: ready`; ADR 0005 7-item release-readiness checklist (Z3 walk: clean).
 
 ## Definition of done (v0.2)
 
