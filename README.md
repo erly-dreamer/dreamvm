@@ -9,18 +9,30 @@ node in clusters.
 
 ## Status
 
-**v0.1 -- factorial ships.**
+**v0.2 -- process model + GC + `#[bif]` macro ships.**
 
 ```
 $ dreamvm-cli run factorial.beam factorial:fact/1 20
 2432902008176640000
 ```
 
-The v0.1 milestone proves the end-to-end loader → IR → interpreter →
-BIF path with a curated set of 11 crates (foundation, IR, BIFs,
-interpreter, top-level library, CLI, test infra). All 11 scope docs
-are at `Status: ready` per ADR 0005. See
-`docs/design/02-roadmap.md` for the v0.2-v0.5 arc.
+The v0.1 factorial headline continues to ship correctly via the new
+v0.2 scheduled execution path (`Vm::run_scheduled` -> `Scheduler` ->
+`Pool<LatencyPolicy>` -> `Dispatcher`), demonstrating that the v0.2
+process-model substrate runs end-to-end.
+
+v0.2 adds 7 new crates (`dreamvm-bif-macro`, `dreamvm-bif-traits`,
+`dreamvm-mailbox`, `dreamvm-resources`, `dreamvm-gc`, `dreamvm-process`,
+`dreamvm-sched`) and grows 9 v0.1 crates. All 18 v0.2-shipping scope
+docs are at `Status: ready` per ADR 0005. See `CHANGELOG.md` for the
+full v0.2.0 entry and `docs/design/02-roadmap.md` for the v0.3-v0.5
+arc.
+
+Two known issues are explicitly deferred to v0.3:
+- **D1**: `ring.beam` end-to-end correctness -- the substrate runs the
+  fixture but the function-exit return value path drops the result.
+- **D2**: scheduler-side GC trigger wire-up + `ResourceDropHook`
+  installation + GC-stress differential oracle.
 
 The v0.5 acceptance target is a 3-node DREAM cluster running Phoenix
 LiveView with Phoenix.PubSub + Phoenix.Presence across nodes, with
