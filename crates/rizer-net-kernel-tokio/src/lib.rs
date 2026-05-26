@@ -18,7 +18,8 @@
 //! use rizer_net_kernel_tokio::{NetKernelClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
 //! use rizer_symbols::NodeName;
 //!
-//! # tokio_test::block_on(async {
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let local = HandshakeIdentity::new(
 //!     NodeName::parse("rizer@127.0.0.1").unwrap(),
 //!     1,
@@ -26,15 +27,16 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let client = NetKernelClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).await.unwrap();
+//! let client = NetKernelClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).await?;
 //!
-//! let node = client.nodename().await.unwrap();
+//! let node = client.nodename().await?;
 //! if let rizer_net_kernel_tokio::NodeName::Named(a) = node {
 //!     eprintln!("remote node: {}", a.as_str());
 //! }
 //!
 //! client.close().await;
-//! # });
+//! # Ok(())
+//! # }
 //! ```
 
 #![forbid(unsafe_code)]
