@@ -1,7 +1,7 @@
 # dreamvm-bif-erlang
 
 Status: ready
-Milestone: v0.1
+Milestone: v0.2 (B3c process BIFs landed)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -214,13 +214,67 @@ function-pointer-call cost; they are not measured budgets.
 Sans-io. Pure function calls; no I/O, no async, no `tokio`,
 no `socket2`, no `mio`. Per ADR 0002, foundation tier.
 
+## v0.2 B3c: process BIFs
+
+Landed `erlang:spawn/3`, `erlang:send/2`, `erlang:self/0` as
+hand-written process BIFs in `crates/dreamvm-bif-erlang/src/process.rs`.
+These use a separate `ProcessBifTable` with signature
+`fn(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<Term, Exception>`
+because the main `BifFn` type cannot carry `&mut ProcessTable`.
+
+The `dispatch_loop` in `dreamvm-interp` checks the `ProcessBifTable` as a
+fallback when the main `BifTable` has no MFA match. The `Scheduler` in
+`dreamvm-sched` wires the `ProcessBifCtx` on each execution slot.
+
+### v0.2 spawn/3 limitation
+
+`erlang:spawn/3` is a v0.2 placeholder. The BIF surface exists so `.beam`
+files referencing it parse and dispatch; the spawned process does not execute
+until C1 wires the scheduler handoff. The BIF validates M/F/A, allocates a
+fresh PID in the `ProcessTable` (Runnable), and returns it. The M/F/A is
+discarded at v0.2. C1 will land the spawn-intent handoff design (either an
+`entry: EntryPoint` extension to `SpawnOpts` or a `Spawner` callback threaded
+through `ProcessBifCtx`) when ring.beam end-to-end is exercised. The design
+choice is C1's because it depends on how ring.beam exercises spawn.
+
+### Deferred from B3c
+
+The following BIFs were assessed and deferred with engineering reasons:
+
+- **erlang:spawn_link/3** -- bidirectional link table mutation from BIF context
+  requires the same `ProcessTable`-access shape as `spawn/3`, plus signal routing
+  on exit. Bundled with the v0.3 macro extension (`#[bif(wants_process = true)]`)
+  that lifts the hand-written signature restriction; landing earlier forces a
+  second rewrite at v0.3.
+- **erlang:link/1, unlink/1** -- bidirectional link table mutation from BIF
+  context requires the same `ProcessTable`-access shape change as `spawn/3`.
+  Bundled with the v0.3 macro extension for the same reason as `spawn_link/3`.
+- **erlang:exit/2** -- the 1-arg form is in the main BIF table as an in-process
+  exit; the 2-arg form delivers an exit signal to another process. Signal-based
+  exit requires a signal queue (v0.3+); landing it at v0.2 would require an
+  incomplete signal-queue stub that is immediately replaced at v0.3.
+- **erlang:monitor/2, demonitor/1** -- monitor/demonitor require the same
+  `ProcessTable`-access shape change as `spawn_link/3`. Bundled with the v0.3
+  macro extension.
+- **erlang:process_flag/2** -- `trap_exit` mode requires signal queue routing
+  so that exit signals become `{'EXIT', Pid, Reason}` messages instead of
+  killing the process. Without the signal queue (v0.3+), `trap_exit` would be
+  silently inoperative, which is worse than absent.
+- **erlang:send/3** -- send with options (e.g., `[noconnect]`, `[nosuspend]`)
+  requires distribution-awareness; the `[noconnect]` option only makes sense
+  once `dreamvm-distribution` exists (v0.3+). Landing the 3-arg form without
+  distribution support would require fabricating semantics for options whose
+  meaning is undefined in a single-node context.
+
 ## Dependencies
 
 - `dreamvm-term` (workspace dep). `Term`, `Repr`, `BifRef`.
 - `dreamvm-error` (workspace dep). `Exception`, error class taxonomy.
+- `dreamvm-process` (workspace dep, added B3c). `ProcessTable`, `SpawnOpts`.
 
 Does not depend on `dreamvm-interp`; the dependency flows the other
-way.
+way. Both `dreamvm-bif-erlang` and `dreamvm-process` are layer 6;
+same-layer DAGs are allowed (per ADR 0001).
 
 ## Open questions
 
@@ -246,3 +300,12 @@ maintainer):
   not differential-tested until v0.2 when `dreamvm-term` gains
   `Float`-vs-`Int` cross-tag tests and the term-notation parser
   expansion enables oracle entries for mixed-numeric inputs.
+- **`#[bif(wants_process = true)]` macro extension** (v0.3). At v0.2 the
+  three process BIFs (`spawn/3`, `send/2`, `self/0`) are hand-written and
+  registered in `ProcessBifTable` rather than `BIF_REGISTRY`. At v0.3+,
+  when the multi-threaded scheduler redesign settles the signature for BIFs
+  that need process-table access, the `#[bif]` macro should gain a
+  `wants_process = true` attribute that generates the extended signature and
+  registers the BIF in a unified registry. The hand-written form is the
+  documented v0.2 exception; it should be removed in the v0.3 macro
+  extension pass.

@@ -445,9 +445,11 @@ name = "dreamvm-bif-erlang"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "dreamvm-atom-table",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
+ "dreamvm-process",
  "dreamvm-term",
  "dreamvm-test-harness",
  "erly-symbols",
@@ -518,6 +520,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-ir",
  "dreamvm-loader",
+ "dreamvm-process",
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",

@@ -13,6 +13,7 @@ dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }
+dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
 thiserror = { workspace = true }

@@ -56,8 +56,8 @@ pub use task::Task;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::BifTable;
-use dreamvm_interp::{Dispatcher, InterpError, ProcessImpl, SchedulingPolicy};
+use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+use dreamvm_interp::{Dispatcher, InterpError, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable, SpawnOpts};
 use dreamvm_term::{AtomIndex, Term};
@@ -130,6 +130,13 @@ pub struct Scheduler {
     atom_table: Arc<AtomTable>,
     /// BIF dispatch table (shared; all processes on this scheduler use it).
     bif_table: BifTable,
+    /// Process-aware BIF dispatch table.
+    ///
+    /// Holds BIFs that need access to the `ProcessTable` at call time:
+    /// `erlang:spawn/3`, `erlang:send/2`, `erlang:self/0`. Separate from
+    /// `bif_table` because their function signature carries `&mut ProcessTable`
+    /// which the pure `BifFn` type cannot accommodate.
+    process_bif_table: ProcessBifTable,
 }
 
 impl Scheduler {
@@ -146,6 +153,7 @@ impl Scheduler {
             table: ProcessTable::new(Arc::clone(&atom_table)),
             atom_table,
             bif_table,
+            process_bif_table: ProcessBifTable::new(),
         }
     }
 
@@ -239,8 +247,23 @@ impl Scheduler {
         task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;
 
         // Drive the process for one slot via the dispatcher.
-        let dispatcher = Dispatcher::<LatencyPolicy>::new();
-        let result = dispatcher.run(&mut task.interp, &task.module, &self.bif_table);
+        // Wire the ProcessBifCtx so that spawn/send/self BIFs can reach the
+        // process table. The block scope ensures `proc_ctx` (and thus the
+        // mutable borrow of `self.table`) is dropped before the subsequent
+        // `self.table.exit_process(...)` calls below.
+        let result = {
+            let mut proc_ctx = ProcessBifCtx {
+                table: &mut self.table,
+                process_bif_table: &self.process_bif_table,
+            };
+            let dispatcher = Dispatcher::<LatencyPolicy>::new();
+            dispatcher.run(
+                &mut task.interp,
+                &task.module,
+                &self.bif_table,
+                Some(&mut proc_ctx),
+            )
+        };
 
         match result {
             Ok(_return_value) => {

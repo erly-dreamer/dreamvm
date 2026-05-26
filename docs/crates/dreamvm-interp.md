@@ -336,13 +336,30 @@ Synchronous by design. No `tokio`, no `async-std`, no async functions. BIF
 dispatch is synchronous; async BIFs are a v0.2+ concern handled by the
 trap-and-resume mechanism once the scheduler exists.
 
+### ProcessBifCtx (B3c addition)
+
+`pub struct ProcessBifCtx<'a>` -- context for process-aware BIFs. Carries:
+- `table: &'a mut ProcessTable` -- the process table.
+- `process_bif_table: &'a ProcessBifTable` -- the process BIF dispatch table.
+
+Passed as `Option<&mut ProcessBifCtx<'_>>` into `Dispatcher::run`,
+`run`, and `dispatch_loop`. The `CallExt` and `CallExtOnly` opcode arms
+check the `ProcessBifTable` as a fallback when the main `BifTable` has no
+match for an MFA. Callers that do not need process BIFs (unit tests,
+single-process paths) pass `None` and pay no overhead.
+
+The `Scheduler` in `dreamvm-sched` wires the ctx on each slot using its
+`self.table` (mutable borrow, scoped to the dispatcher call) and
+`self.process_bif_table` (immutable borrow).
+
 ## Dependencies
 
 - `dreamvm-atom-table` (workspace dep). Atom identity resolution.
 - `dreamvm-error` (workspace dep). `Exception` type and atom interner trait.
 - `dreamvm-ir` (workspace dep). `DreamModule`, `Instruction`, `Register`, `Label`.
+- `dreamvm-process` (workspace dep, added B3c). `ProcessTable` for `ProcessBifCtx`.
 - `dreamvm-term` (workspace dep). `Term`, `Repr`, `Pid`.
-- `dreamvm-bif-erlang` (workspace dep). Static BIF registry.
+- `dreamvm-bif-erlang` (workspace dep). Static BIF registry and `ProcessBifTable`.
 - `erly-symbols` (workspace dep). `Pid`, `Atom` identity types.
 - `thiserror` (workspace dep). `InterpError` derive.
 
@@ -357,6 +374,18 @@ trap-and-resume mechanism once the scheduler exists.
   `(module, function, arity)` into the call frame for stack-trace generation in
   `dreamvm-error`. The frame shape needs agreement with `dreamvm-error`'s scope
   before v0.2 starts.
+- **`ProcessBifCtx` / `#[bif(wants_process = true)]` macro extension** (v0.3
+  open question). At v0.2 process BIFs are hand-written in `dreamvm-bif-erlang`
+  and dispatched via `ProcessBifTable` rather than the main `BifTable`. The
+  `#[bif]` macro does not yet support a `wants_process = true` attribute that
+  would generate the extended signature. The hand-written form is the explicit
+  v0.2 shape; the macro extension and process-BIF unification into a single
+  registry land at v0.3 when the multi-scheduler redesign revisits the signature.
+  *Engineering reason for v0.2 hand-written form*: extending the `#[bif]` macro
+  for process access would require changing the `ProcessBifCtx` type,
+  `BifProcess` trait, and macro expansion in a coordinated way that overlaps with
+  the v0.3 multi-threaded scheduler redesign. The hand-written shims are a
+  containable, well-documented exception.
 - **`GcStrategy` trait methods.** Currently a marker-only trait; the hook
   methods (allocation trigger, minor/major collection entry points, root-walk
   callback) need to be settled with `dreamvm-gc` before v0.2 A6. The

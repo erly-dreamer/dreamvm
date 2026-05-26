@@ -74,6 +74,17 @@ trait surface it generates against lives in `dreamvm-term` (the
 - v0.1's hand-written BIFs are technical debt that gets paid down at
   v0.2. Recorded in the dreamvm-bif-erlang scope doc.
 
+## Amendments
+
+**v0.2 exception (added 2026-05-26):** the 3 v0.2 process BIFs
+(`erlang:spawn/3`, `erlang:send/2`, `erlang:self/0`) are hand-written.
+They require `&mut ProcessTable` access that the macro's current wrapper
+signature (`fn<P, Proc>(process: &mut Proc, args: &[Term])`) does not
+expose. The macro extension `#[bif(wants_process = true)]` will lift this
+restriction at v0.3 when the multi-threaded scheduler redesigns `ProcessTable`
+access (`Arc<Mutex<...>>` vs `RefCell` vs sharded). Locking the macro
+signature now would freeze a shape that has to change at v0.3 anyway.
+
 ## What this does not say
 
 - The macro does not own BIF semantics. It owns the **wiring**.

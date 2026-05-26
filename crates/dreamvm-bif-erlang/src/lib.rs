@@ -43,6 +43,11 @@ mod arith;
 mod cmp;
 mod dispatch;
 mod exc;
+pub mod process;
 mod type_tests;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+pub use process::{
+    PROCESS_BIF_REGISTRY, ProcessBifEntry, ProcessBifFn, ProcessBifTable, SELF_COST, SEND_COST,
+    SPAWN_COST,
+};

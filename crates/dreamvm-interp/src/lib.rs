@@ -13,10 +13,40 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_error::Exception;
 use dreamvm_ir::{DreamModule, Instruction, Label, Operand, Register};
+use dreamvm_process::ProcessTable;
 use dreamvm_term::{AtomIndex, Pid, Repr, Term};
 use thiserror::Error;
+
+// ---------------------------------------------------------------------------
+// ProcessBifCtx
+// ---------------------------------------------------------------------------
+
+/// Context required by process-aware BIFs (spawn/send/self).
+///
+/// Carries a mutable reference to the `ProcessTable` and the calling
+/// process's `Pid`. Passed into `dispatch_loop` as `Option<&mut ProcessBifCtx>`
+/// so callers that do not need process BIFs (e.g. unit tests, `call_function`)
+/// can pass `None` and pay no overhead.
+///
+/// ## v0.2 design note
+///
+/// At v0.2, process BIFs are hand-written (not `#[bif]`-decorated) because
+/// the `#[bif]` macro cannot yet thread process-table access through the BIF
+/// body. The `#[bif(wants_process = true)]` extension is documented as an
+/// open question for v0.3.
+///
+/// At v0.3+ the scheduler will use a single-threaded `RefCell<ProcessTable>`
+/// or an `Arc<Mutex<ProcessTable>>`; for v0.2 the `&mut ProcessTable`
+/// reference is held exclusively on the scheduler thread, so no lock is needed.
+pub struct ProcessBifCtx<'a> {
+    /// The `ProcessTable` for the current scheduler.
+    pub table: &'a mut ProcessTable,
+    /// Table of process-aware BIF bodies.
+    pub process_bif_table: &'a ProcessBifTable,
+}
 
 // ---------------------------------------------------------------------------
 // SchedulingPolicy trait family
@@ -441,13 +471,19 @@ impl<P: SchedulingPolicy> Dispatcher<P> {
     /// `ALLOW_PREEMPTION`, `CostModel::cost`, `YieldStrategy::should_yield`)
     /// is a compile-time constant or inline function; the compiler folds them
     /// into the generated machine code for each pool's monomorphized copy.
+    ///
+    /// `proc_ctx` carries the process table reference needed by
+    /// process-aware BIFs (`spawn/3`, `send/2`, `self/0`). Pass `None`
+    /// when process BIFs are not needed (unit tests, single-process
+    /// call paths).
     pub fn run(
         &self,
         process: &mut ProcessImpl<P>,
         module: &DreamModule,
         bif_table: &dreamvm_bif_erlang::BifTable,
+        proc_ctx: Option<&mut ProcessBifCtx<'_>>,
     ) -> Result<Term, InterpError> {
-        dispatch_loop::<P>(process, module, bif_table)
+        dispatch_loop::<P>(process, module, bif_table, proc_ctx)
     }
 }
 
@@ -468,12 +504,16 @@ impl<P: SchedulingPolicy> Default for Dispatcher<P> {
 ///
 /// Returns the value in `X[0]` at top-level `Return`, or an [`InterpError`]
 /// if an uncaught exception propagates or an interpreter fault occurs.
+///
+/// `proc_ctx` carries the process table for process-aware BIFs. Pass `None`
+/// when process BIFs are not needed.
 pub fn run(
     process: &mut Process,
     module: &DreamModule,
     bif_table: &dreamvm_bif_erlang::BifTable,
+    proc_ctx: Option<&mut ProcessBifCtx<'_>>,
 ) -> Result<Term, InterpError> {
-    dispatch_loop::<LatencyPolicy>(process, module, bif_table)
+    dispatch_loop::<LatencyPolicy>(process, module, bif_table, proc_ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -488,6 +528,10 @@ pub fn run(
 ///
 /// Returns the value in `X[0]` on normal return, or an [`InterpError`] on
 /// an uncaught exception or interpreter fault.
+///
+/// Process-aware BIFs are not available through this path (pass `None`
+/// for `proc_ctx`). Use [`Dispatcher::run`] with an explicit
+/// [`ProcessBifCtx`] when process BIFs are needed.
 pub fn call_function(
     module: &DreamModule,
     function: AtomIndex,
@@ -531,7 +575,7 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
     process.set_args(args);
     process.ip = entry_ip;
 
-    dispatch_loop::<P>(&mut process, module, bif_table)
+    dispatch_loop::<P>(&mut process, module, bif_table, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -546,6 +590,11 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
 /// instantiation and generates code equivalent to a hand-written single-policy
 /// loop.
 ///
+/// `proc_ctx` carries the process table and the process-aware BIF table.
+/// When `Some`, the loop checks the `ProcessBifTable` as a fallback when
+/// the main `BifTable` has no match for an MFA. When `None`, an unmatched
+/// external call returns `UnsupportedInstruction` (same as v0.1 behaviour).
+///
 /// v0.1 note: the yield path (`P::YieldStrategy::should_yield`) is present but
 /// there is no scheduler to yield into. When `ALLOW_PREEMPTION = true` and the
 /// budget hits zero, the counter saturates and execution continues; the
@@ -555,6 +604,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
     bif_table: &dreamvm_bif_erlang::BifTable,
+    mut proc_ctx: Option<&mut ProcessBifCtx<'_>>,
 ) -> Result<Term, InterpError> {
     loop {
         let instr = module
@@ -635,15 +685,17 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // call_ext {arity, dest} -- non-tail external call.
             //
             // At v0.1 the only supported external targets are registered BIFs.
+            // At v0.2, process-aware BIFs (spawn/send/self) are checked as a
+            // fallback when the main BIF table has no match.
             // Non-BIF external calls (e.g. inter-module calls to user code) are
             // unsupported and return UnsupportedInstruction.
             // ------------------------------------------------------------------
             Instruction::CallExt { arity, dest } => {
                 let module_name = dest.module.atom().as_str();
                 let func_name = dest.function.atom().as_str();
+                let arg_count = *arity as usize;
                 match bif_table.lookup(module_name, func_name, dest.arity) {
                     Some(bif_ref) => {
-                        let arg_count = *arity as usize;
                         let args: Vec<Term> =
                             (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
                         match bif_table.dispatch(bif_ref, &args) {
@@ -661,7 +713,43 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         }
                     }
                     None => {
-                        return Err(InterpError::UnsupportedInstruction(format!("{:?}", instr)));
+                        // Fallback: check the process-aware BIF table.
+                        if let Some(ctx) = proc_ctx.as_mut() {
+                            if let Some(idx) =
+                                ctx.process_bif_table
+                                    .lookup(module_name, func_name, dest.arity)
+                            {
+                                let args: Vec<Term> =
+                                    (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                                match ctx.process_bif_table.dispatch(
+                                    idx,
+                                    &process.pid,
+                                    &args,
+                                    ctx.table,
+                                ) {
+                                    Ok(result) => {
+                                        process.x_regs[0] = result;
+                                        match process.call_stack.pop() {
+                                            Some(frame) => process.ip = frame.return_ip,
+                                            None => return Ok(process.x_regs[0].clone()),
+                                        }
+                                    }
+                                    Err(exc) => {
+                                        return Err(InterpError::Exception(exc));
+                                    }
+                                }
+                            } else {
+                                return Err(InterpError::UnsupportedInstruction(format!(
+                                    "{:?}",
+                                    instr
+                                )));
+                            }
+                        } else {
+                            return Err(InterpError::UnsupportedInstruction(format!(
+                                "{:?}",
+                                instr
+                            )));
+                        }
                     }
                 }
             }
@@ -670,15 +758,15 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // call_ext_only {arity, dest} -- tail external call (+ call_ext_last).
             //
             // Same BIF dispatch as call_ext but without pushing a return frame
-            // (tail call). After the BIF returns, resume from the current top of
-            // the call stack (or exit if the stack is empty).
+            // (tail call). At v0.2, process-aware BIFs are checked as a fallback
+            // when the main BIF table has no match.
             // ------------------------------------------------------------------
             Instruction::CallExtOnly { arity, dest } => {
                 let module_name = dest.module.atom().as_str();
                 let func_name = dest.function.atom().as_str();
+                let arg_count = *arity as usize;
                 match bif_table.lookup(module_name, func_name, dest.arity) {
                     Some(bif_ref) => {
-                        let arg_count = *arity as usize;
                         let args: Vec<Term> =
                             (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
                         match bif_table.dispatch(bif_ref, &args) {
@@ -697,7 +785,44 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         }
                     }
                     None => {
-                        return Err(InterpError::UnsupportedInstruction(format!("{:?}", instr)));
+                        // Fallback: check the process-aware BIF table.
+                        if let Some(ctx) = proc_ctx.as_mut() {
+                            if let Some(idx) =
+                                ctx.process_bif_table
+                                    .lookup(module_name, func_name, dest.arity)
+                            {
+                                let args: Vec<Term> =
+                                    (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                                match ctx.process_bif_table.dispatch(
+                                    idx,
+                                    &process.pid,
+                                    &args,
+                                    ctx.table,
+                                ) {
+                                    Ok(result) => {
+                                        process.x_regs[0] = result;
+                                        // Tail: pop same as Return.
+                                        match process.call_stack.pop() {
+                                            Some(frame) => process.ip = frame.return_ip,
+                                            None => return Ok(process.x_regs[0].clone()),
+                                        }
+                                    }
+                                    Err(exc) => {
+                                        return Err(InterpError::Exception(exc));
+                                    }
+                                }
+                            } else {
+                                return Err(InterpError::UnsupportedInstruction(format!(
+                                    "{:?}",
+                                    instr
+                                )));
+                            }
+                        } else {
+                            return Err(InterpError::UnsupportedInstruction(format!(
+                                "{:?}",
+                                instr
+                            )));
+                        }
                     }
                 }
             }
@@ -1082,7 +1207,7 @@ mod tests {
         // X[0] must survive as the return value.
         process.x_regs[0] = Term::from(99i64);
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table).unwrap();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
         // Top-level return returns X[0]; we verify X[1] was written correctly.
         assert_eq!(process.x_regs[1], Term::from(42i64));
         assert_eq!(result, Term::from(99i64)); // X[0] unchanged
@@ -1108,7 +1233,7 @@ mod tests {
         process.x_regs[0] = Term::from(0i64);
         process.ip = 0;
         // Let it run; just check Y[0] was written.
-        let _ = run(&mut process, &module, &bif_table);
+        let _ = run(&mut process, &module, &bif_table, None);
         // After Allocate pushes 1 slot and Move writes Y(0), the top of stack
         // holds 7.
         assert!(
@@ -1141,7 +1266,7 @@ mod tests {
         let mut process = make_process();
         process.x_regs[0] = Term::from(1i64);
         process.ip = 0;
-        run(&mut process, &module, &bif_table).unwrap();
+        run(&mut process, &module, &bif_table, None).unwrap();
         assert!(process.y_stack.is_empty());
     }
 
@@ -1178,7 +1303,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table).unwrap();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
         assert_eq!(
             result,
             Term::from(42i64),
@@ -1218,7 +1343,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table).unwrap();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
         assert_eq!(
             result,
             Term::from(99i64),
@@ -1239,7 +1364,7 @@ mod tests {
         }]);
         let mut process = make_process();
         process.ip = 0;
-        let err = run(&mut process, &module, &bif_table).unwrap_err();
+        let err = run(&mut process, &module, &bif_table, None).unwrap_err();
         assert!(matches!(err, InterpError::GuardFailedNoBranch));
     }
 
@@ -1265,7 +1390,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table).unwrap();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
         assert_eq!(result, Term::from(7i64));
     }
 
@@ -1311,7 +1436,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table).unwrap();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
         assert_eq!(
             result,
             Term::from(-1i64),
@@ -1346,7 +1471,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let err = run(&mut process, &module, &bif_table).unwrap_err();
+        let err = run(&mut process, &module, &bif_table, None).unwrap_err();
         assert!(
             matches!(err, InterpError::Exception(_)),
             "expected InterpError::Exception, got: {err:?}"
@@ -1388,7 +1513,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table).unwrap();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
         assert_eq!(result, Term::from(20i64));
     }
 
@@ -1427,7 +1552,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table).unwrap();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
         assert_eq!(result, Term::from(-1i64));
     }
 
@@ -1462,7 +1587,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0; // start at Label(1)
-        let result = run(&mut process, &module, &bif_table).unwrap();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
         assert_eq!(result, Term::from(7i64));
     }
 
@@ -1491,7 +1616,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table).unwrap();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
         assert_eq!(result, Term::from(42i64));
         // Call stack should be empty after a tail call that terminates.
         assert!(process.call_stack.is_empty());
@@ -1522,7 +1647,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table).unwrap();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
         assert_eq!(result, Term::from(1i64));
     }
 
@@ -1555,7 +1680,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table).unwrap();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
         assert_eq!(result, Term::from(0i64));
     }
 
@@ -1588,7 +1713,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table).unwrap();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
         assert_eq!(result, Term::from(1i64));
     }
 
@@ -1617,7 +1742,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table).unwrap();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
         assert_eq!(result, Term::from(0i64));
     }
 
@@ -1890,7 +2015,7 @@ mod tests {
         process.ip = entry_ip;
 
         let initial_fcalls = process.fcalls;
-        let result = run(&mut process, &module, &bif_table).unwrap();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
 
         assert_eq!(result, Term::from(120i64), "fact(5) must return 120");
         assert!(
@@ -1953,7 +2078,9 @@ mod tests {
         process.ip = entry_ip;
 
         let dispatcher = Dispatcher::<LatencyPolicy>::new();
-        let result = dispatcher.run(&mut process, &module, &bif_table).unwrap();
+        let result = dispatcher
+            .run(&mut process, &module, &bif_table, None)
+            .unwrap();
         assert_eq!(
             result,
             Term::from(2_432_902_008_176_640_000i64),
@@ -1976,7 +2103,7 @@ mod tests {
         let module = minimal_module(vec![]);
         let mut process = make_process();
         process.ip = 0;
-        let err = run(&mut process, &module, &bif_table).unwrap_err();
+        let err = run(&mut process, &module, &bif_table, None).unwrap_err();
         assert!(
             matches!(err, InterpError::InstructionPointerOutOfRange { .. }),
             "expected InstructionPointerOutOfRange, got: {err:?}"
@@ -1995,7 +2122,7 @@ mod tests {
         }]);
         let mut process = make_process();
         process.ip = 0;
-        let err = run(&mut process, &module, &bif_table).unwrap_err();
+        let err = run(&mut process, &module, &bif_table, None).unwrap_err();
         assert!(
             matches!(err, InterpError::InvalidLabel(_)),
             "expected InvalidLabel, got: {err:?}"
@@ -2018,7 +2145,7 @@ mod tests {
         }]);
         let mut process = make_process();
         process.ip = 0;
-        let err = run(&mut process, &module, &bif_table).unwrap_err();
+        let err = run(&mut process, &module, &bif_table, None).unwrap_err();
         assert!(
             matches!(err, InterpError::RegisterOutOfBounds { .. }),
             "expected RegisterOutOfBounds, got: {err:?}"
@@ -2037,7 +2164,7 @@ mod tests {
         }]);
         let mut process = make_process();
         process.ip = 0;
-        let err = run(&mut process, &module, &bif_table).unwrap_err();
+        let err = run(&mut process, &module, &bif_table, None).unwrap_err();
         assert!(
             matches!(err, InterpError::RegisterOutOfBounds { .. }),
             "expected RegisterOutOfBounds, got: {err:?}"
@@ -2105,7 +2232,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table).unwrap();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
         let expected_idx = atom_table.intern("true").unwrap();
         assert_eq!(
             result,
@@ -2155,6 +2282,104 @@ mod tests {
             process.fcalls <= 0,
             "charge_reductions must saturate: fcalls={} after overcharge",
             process.fcalls
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // dispatch_loop -> ProcessBifTable fallback: erlang:self/0
+    //
+    // Validates the full fallback chain end-to-end:
+    //   CallExt(erlang:self/0)
+    //   -> BifTable miss
+    //   -> ProcessBifTable lookup
+    //   -> bif_self_0
+    //   -> returns caller Pid as Term
+    //
+    // self/0 is the ideal test case: no allocations, never raises, and the
+    // returned value (the caller Pid) can be compared exactly.
+    // -----------------------------------------------------------------------
+
+    /// Construct a minimal DreamModule that contains one function entry and a
+    /// single `CallExt` to `erlang:self/0`, then run it with a `ProcessBifCtx`
+    /// and assert the result equals the caller's Pid.
+    ///
+    /// Module layout:
+    ///   ip 0: Label(1)          -- function entry marker
+    ///   ip 1: CallExt(0, erlang:self/0)
+    ///   (CallExt on a BIF pops the call stack on hit; with an empty stack
+    ///    the dispatch loop returns Ok(X[0]) directly)
+    #[test]
+    fn dispatch_loop_process_bif_fallback_self_returns_caller_pid() {
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(AtomTable::default());
+
+        // Intern the atoms we need.
+        let mod_name = atom_table.intern("test_self").expect("intern");
+        let erlang_atom = atom_table.intern("erlang").expect("intern");
+        let self_atom = atom_table.intern("self").expect("intern");
+        let fn_name = atom_table.intern("do_self").expect("intern");
+
+        // Build the instruction stream:
+        //   ip 0: Label(1)
+        //   ip 1: CallExt { arity: 0, dest: erlang:self/0 }
+        let dest = ExtFunc {
+            module: erlang_atom,
+            function: self_atom,
+            arity: 0,
+        };
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::CallExt { arity: 0, dest },
+        ];
+
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize);
+
+        let module = DreamModule {
+            name: mod_name,
+            functions: vec![FunctionIr {
+                name: fn_name,
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions,
+            label_offsets,
+        };
+
+        // Wire up process table and spawn a caller Pid into it so ProcessBifCtx
+        // has a real table reference. The caller Pid is the Pid we attach to the
+        // Process; bif_self_0 returns it.
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+
+        // Build the Process with the caller's Pid and set IP to the entry label.
+        let mut process = ProcessImpl::<LatencyPolicy>::new(caller_pid.clone());
+        process.ip = 0; // Label(1) is at ip 0
+
+        let mut ctx = ProcessBifCtx {
+            table: &mut process_table,
+            process_bif_table: &process_bif_table,
+        };
+
+        let result =
+            dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx))
+                .expect("dispatch_loop must succeed");
+
+        // The result must be a Pid equal to the caller's Pid.
+        assert!(
+            matches!(&result.0, Repr::Pid(p) if p == &caller_pid),
+            "dispatch_loop ProcessBifTable fallback for erlang:self/0 must return the caller Pid; \
+             got: {result:?}"
         );
     }
 }
