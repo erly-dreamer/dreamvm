@@ -25,6 +25,8 @@
 //!   oracle against the pinned OTP. Verifies put/get/erase/info spot-checks.
 //! - `gen-code-server-oracle` -- spot-check the committed code-server oracle
 //!   against the pinned OTP. Verifies ensure_loaded, soft_purge, boot ETF.
+//! - `gen-ets-oracle`     -- spot-check the committed ETS oracle against the
+//!   pinned OTP. Verifies new/insert/lookup/first/select/bag semantics.
 
 #![forbid(unsafe_code)]
 
@@ -52,6 +54,7 @@ fn main() {
         Some("gen-maps-oracle") => exit_on_err(oracle::gen_maps_oracle()),
         Some("gen-persistent-term-oracle") => exit_on_err(oracle::gen_persistent_term_oracle()),
         Some("gen-code-server-oracle") => exit_on_err(oracle::gen_code_server_oracle()),
+        Some("gen-ets-oracle") => exit_on_err(oracle::gen_ets_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -89,6 +92,7 @@ fn usage() {
         "  gen-persistent-term-oracle  spot-check the persistent_term:* oracle against pinned OTP"
     );
     eprintln!("  gen-code-server-oracle      spot-check the code-server oracle against pinned OTP");
+    eprintln!("  gen-ets-oracle     spot-check the ETS oracle against pinned OTP");
 }
 
 fn cmd_preflight() -> Result<(), String> {

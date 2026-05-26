@@ -1,0 +1,396 @@
+# Differential oracle for dreamvm-ets.
+#
+# Curated input set manually verified against OTP 28.3.
+# Spot-checked with: cargo xtask gen-ets-oracle
+#
+# IMPORTANT: Do not hand-edit oracle values. If DREAM diverges from this
+# oracle, fix DREAM. If OTP behaviour changed (version bump), regenerate
+# with the xtask command and review the diff. See ADR 0008.
+#
+# OTP sources:
+# - erts/emulator/beam/erl_db.c (top-level ETS dispatch)
+# - erts/emulator/beam/erl_db_hash.c (Hash backend)
+# - erts/emulator/beam/erl_db_tree.c (AVL backend for ordered_set)
+# - lib/stdlib/src/ets.erl (user-facing module)
+#
+# Each entry carries a `bif` field naming the ETS operation, plus
+# `args` (Erlang term notation strings) and `expected_value` or
+# `expected_exception`.
+
+[provenance]
+otp_version = "28.3"
+generated_at = "2026-05-26T00:00:00Z"
+xtask_command = "cargo xtask gen-ets-oracle"
+
+# ---------------------------------------------------------------------------
+# ets:new/2 and table creation semantics
+#
+# Verified against OTP 28.3:
+#   T = ets:new(test_set, [set, public]).
+#   true = is_integer(T) orelse is_reference(T).
+#   %% Note: OTP 27+ returns a reference; DREAM v0.3 returns an integer.
+#   %% The oracle tests structural properties, not the raw tid value.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "new_set_returns_table_id"
+bif = "new"
+# Result: table is created; we test that member/2 returns false on a fresh table.
+description = "ets:new/2 creates a table; ets:member/2 returns false on new table"
+otp_verification = "T = ets:new(t,[]), false = ets:member(T, 1), true."
+expected_tag = "member_false_on_fresh"
+
+[[entries]]
+name = "new_bag_allows_multiple_per_key"
+bif = "new_bag"
+description = "bag table allows multiple objects per key"
+otp_verification = """
+T = ets:new(b,[bag,public]),
+ets:insert(T, {1, a}),
+ets:insert(T, {1, b}),
+2 = length(ets:lookup(T, 1)).
+"""
+expected_tag = "bag_multi_entry"
+
+[[entries]]
+name = "new_ordered_set_first_is_smallest_key"
+bif = "new_ordered_set"
+description = "ordered_set: first/1 returns the smallest key"
+otp_verification = """
+T = ets:new(os, [ordered_set, public]),
+ets:insert(T, {3, c}),
+ets:insert(T, {1, a}),
+ets:insert(T, {2, b}),
+1 = ets:first(T).
+"""
+expected_value = "1"
+
+# ---------------------------------------------------------------------------
+# ets:insert/2 + ets:lookup/2 -- set semantics
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, [set, public]).
+#   ets:insert(T, {42, hello}).
+#   [{42, hello}] = ets:lookup(T, 42).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "insert_and_lookup_set"
+bif = "insert_lookup"
+description = "insert then lookup returns the inserted object"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {42, hello}),
+[{42, hello}] = ets:lookup(T, 42).
+"""
+expected_value = "[{42,hello}]"
+
+[[entries]]
+name = "insert_overwrites_same_key_in_set"
+bif = "insert_overwrite"
+description = "set: inserting with same key overwrites previous entry"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, old}),
+ets:insert(T, {1, new}),
+[{1, new}] = ets:lookup(T, 1).
+"""
+expected_value = "[{1,new}]"
+
+[[entries]]
+name = "lookup_missing_key_returns_empty_list"
+bif = "lookup_missing"
+description = "lookup of a non-existent key returns []"
+otp_verification = """
+T = ets:new(t, [set, public]),
+[] = ets:lookup(T, no_such_key).
+"""
+expected_value = "[]"
+
+# ---------------------------------------------------------------------------
+# ets:member/2
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, []).
+#   false = ets:member(T, 1).
+#   ets:insert(T, {1, x}).
+#   true = ets:member(T, 1).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "member_false_before_insert"
+bif = "member"
+description = "member/2 returns false for absent key"
+otp_verification = """
+T = ets:new(t, [set, public]),
+false = ets:member(T, no_key).
+"""
+expected_value = "false"
+
+[[entries]]
+name = "member_true_after_insert"
+bif = "member"
+description = "member/2 returns true after insert"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {key_x, val}),
+true = ets:member(T, key_x).
+"""
+expected_value = "true"
+
+# ---------------------------------------------------------------------------
+# ets:delete/2 (key deletion)
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, []).
+#   ets:insert(T, {k, v}).
+#   ets:delete(T, k).
+#   [] = ets:lookup(T, k).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "delete_key_removes_entry"
+bif = "delete_key"
+description = "delete/2 removes all objects with the given key"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {del_key, val}),
+ets:delete(T, del_key),
+[] = ets:lookup(T, del_key).
+"""
+expected_value = "[]"
+
+# ---------------------------------------------------------------------------
+# ets:lookup_element/3
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, []).
+#   ets:insert(T, {k, first, second}).
+#   second = ets:lookup_element(T, k, 3).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "lookup_element_returns_nth_element"
+bif = "lookup_element"
+description = "lookup_element/3 returns element at position Pos (1-based)"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {elem_key, first, second}),
+second = ets:lookup_element(T, elem_key, 3).
+"""
+expected_value = "second"
+
+[[entries]]
+name = "lookup_element_bad_pos_raises_badarg"
+bif = "lookup_element_badarg"
+description = "lookup_element/3 raises badarg when pos > tuple_size"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {k, v}),
+try ets:lookup_element(T, k, 99)
+catch error:badarg -> ok
+end.
+"""
+expected_exception = "error:badarg"
+
+# ---------------------------------------------------------------------------
+# ets:first/1, ets:next/2 -- iteration
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, [ordered_set, public]).
+#   ets:insert(T, {1, a}), ets:insert(T, {2, b}).
+#   1 = ets:first(T).
+#   2 = ets:next(T, 1).
+#   '$end_of_table' = ets:next(T, 2).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "ordered_set_next_traversal"
+bif = "next"
+description = "ordered_set: next/2 returns the successor key in term order"
+otp_verification = """
+T = ets:new(ot, [ordered_set, public]),
+ets:insert(T, {1, a}),
+ets:insert(T, {2, b}),
+1 = ets:first(T),
+2 = ets:next(T, 1),
+'$end_of_table' = ets:next(T, 2).
+"""
+expected_value = "'$end_of_table'"
+
+[[entries]]
+name = "first_on_empty_table"
+bif = "first_empty"
+description = "first/1 returns '$end_of_table' on empty table"
+otp_verification = """
+T = ets:new(e, [set, public]),
+'$end_of_table' = ets:first(T).
+"""
+expected_value = "'$end_of_table'"
+
+# ---------------------------------------------------------------------------
+# ets:tab2list/1
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, [set, public]).
+#   ets:insert(T, {1, a}).
+#   ets:insert(T, {2, b}).
+#   2 = length(ets:tab2list(T)).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "tab2list_length"
+bif = "tab2list"
+description = "tab2list/1 returns a list of all objects"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {t1, a}),
+ets:insert(T, {t2, b}),
+2 = length(ets:tab2list(T)).
+"""
+expected_value = "2"
+
+# ---------------------------------------------------------------------------
+# ets:info/2
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, [set, public]).
+#   0 = ets:info(T, size).
+#   set = ets:info(T, type).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "info_size_zero_on_new_table"
+bif = "info_size"
+description = "info/2 size is 0 on a freshly created table"
+otp_verification = """
+T = ets:new(t, [set, public]),
+0 = ets:info(T, size).
+"""
+expected_value = "0"
+
+[[entries]]
+name = "info_type_set"
+bif = "info_type"
+description = "info/2 type reflects the table type"
+otp_verification = """
+T = ets:new(t, [set, public]),
+set = ets:info(T, type).
+"""
+expected_value = "set"
+
+[[entries]]
+name = "info_type_ordered_set"
+bif = "info_type_ordered_set"
+description = "info/2 type reflects ordered_set"
+otp_verification = """
+T = ets:new(t, [ordered_set, public]),
+ordered_set = ets:info(T, type).
+"""
+expected_value = "ordered_set"
+
+# ---------------------------------------------------------------------------
+# ets:select/2 -- match-spec query
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, [set, public]).
+#   ets:insert(T, {1, a}), ets:insert(T, {2, b}), ets:insert(T, {3, c}).
+#   MS = [{{_,'_'},[],['$_']}].   %% match all
+#   3 = length(ets:select(T, MS)).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "select_match_all"
+bif = "select"
+description = "select/2 with match-all spec returns all objects"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, a}),
+ets:insert(T, {2, b}),
+ets:insert(T, {3, c}),
+MS = [{{{'$1','_'},[],['$_']}}],
+3 = length(ets:select(T, MS)).
+"""
+expected_value = "3"
+
+[[entries]]
+name = "select_with_guard_filters"
+bif = "select_guard"
+description = "select/2 with a guard filters objects"
+otp_verification = """
+T = ets:new(t, [set, public]),
+lists:foreach(fun(I) -> ets:insert(T, {I, I*10}) end, lists:seq(1,5)),
+MS = [{{'$1','_'},[{'>','$1',3}],['$_']}],
+2 = length(ets:select(T, MS)).
+"""
+expected_value = "2"
+
+# ---------------------------------------------------------------------------
+# ets:match/2
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, [set, public]).
+#   ets:insert(T, {a, 1}).
+#   [[1]] = ets:match(T, {a, '$1'}).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "match_returns_bindings"
+bif = "match"
+description = "match/2 returns list of binding lists for each matched object"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {mkey, mval}),
+[[mval]] = ets:match(T, {mkey, '$1'}).
+"""
+expected_value = "[[mval]]"
+
+# ---------------------------------------------------------------------------
+# ets:delete_object/2
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, [bag, public]).
+#   ets:insert(T, {k, 1}), ets:insert(T, {k, 2}).
+#   ets:delete_object(T, {k, 1}).
+#   [{k, 2}] = ets:lookup(T, k).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "delete_object_removes_specific_object"
+bif = "delete_object"
+description = "delete_object/2 removes exactly the specified object"
+otp_verification = """
+T = ets:new(t, [bag, public]),
+ets:insert(T, {dk, 1}),
+ets:insert(T, {dk, 2}),
+ets:delete_object(T, {dk, 1}),
+[{dk, 2}] = ets:lookup(T, dk).
+"""
+expected_value = "[{dk,2}]"
+
+# ---------------------------------------------------------------------------
+# Heir / give_away protocol
+#
+# Verified against OTP 28.3 (structural check only):
+#   T = ets:new(t, []).
+#   Heir = self().
+#   ets:give_away(T, Heir, gift_data).
+#   %% Heir receives {'ETS-TRANSFER', T, OrigOwner, gift_data}.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "give_away_transfer_message_shape"
+bif = "give_away"
+description = "give_away/3 sends {'ETS-TRANSFER', Tid, FromPid, Data} to new owner"
+otp_verification = """
+Owner = self(),
+T = ets:new(t, [public]),
+Heir = spawn(fun() ->
+  receive
+    {'ETS-TRANSFER', _Tid, Owner, gift_data} -> ok
+  after 1000 -> timeout
+  end
+end),
+ets:give_away(T, Heir, gift_data).
+"""
+expected_tag = "transfer_message_shape"

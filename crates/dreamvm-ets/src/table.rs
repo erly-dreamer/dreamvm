@@ -1,0 +1,1043 @@
+//! ETS table type definitions, options, and storage backends.
+//!
+//! # Table types (OTP citation)
+//!
+//! OTP defines four table types in `lib/stdlib/src/ets.erl`:
+//!
+//! - `set` -- unique key; one entry per key. Backed by `HashMap<Term, Term>`.
+//! - `bag` -- multiple entries per key; identical objects deduplicated.
+//!   Backed by `HashMap<Term, Vec<Term>>`.
+//! - `duplicate_bag` -- multiple entries per key; no deduplication.
+//!   Backed by `HashMap<Term, Vec<Term>>`.
+//! - `ordered_set` -- like `set` but iteration order is key-ordered.
+//!   Backed by `BTreeMap<Term, Term>`.
+//!
+//! OTP source: `erts/emulator/beam/erl_db.c::erts_db_new_table` lines 1000-1050;
+//! `DbTableCommon.type` field; `DB_SET`, `DB_BAG`, `DB_DUPLICATE_BAG`,
+//! `DB_ORDERED_SET` constants in `erl_db.h`.
+//!
+//! # Access control (OTP citation)
+//!
+//! OTP access model from `erl_db.h::DbTableCommon.protection`:
+//! - `public`  -- any process can read/write.
+//! - `protected` -- owner can read/write; others can read.
+//! - `private` -- only the owner can read/write.
+//!
+//! OTP source: `erl_db.c::is_tab_prot_lock_allowed` and the protection
+//! constants `DB_PROTECTED`, `DB_PUBLIC`, `DB_PRIVATE`.
+//!
+//! # Backend
+//!
+//! v0.3 uses:
+//! - `HashMap<Term, Vec<Term>>` for `set` (Vec always has 0 or 1 entries),
+//!   `bag`, and `duplicate_bag`.
+//! - `BTreeMap<Term, Vec<Term>>` for `ordered_set` (Vec always has 0 or 1
+//!   entries; `BTreeMap` provides sorted-by-key iteration matching OTP's
+//!   `erl_db_tree.c` AVL backend without the implementation cost of a custom
+//!   AVL tree).
+//!
+//! The `Vec<Term>` for set/ordered_set is bounded to 1 element by the insert
+//! logic. Using the same `Vec<Term>` container across table types simplifies
+//! the storage enum at the cost of a length-1 check on reads.
+//!
+//! # Concurrency
+//!
+//! Each `Table` carries a `RwLock` guard. `read_concurrency` and
+//! `write_concurrency` options are accepted and stored as flags but have no
+//! structural effect at v0.3 (no shard split). Engineering reason: shard
+//! implementation requires per-key sharding + lock-free reads; deferred to
+//! v0.4 alongside the concurrent scheduler.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::RwLock;
+
+use dreamvm_term::{Pid, Repr, Term};
+use erly_symbols::Pid as ErlPid;
+
+use crate::error::EtsError;
+
+// ---------------------------------------------------------------------------
+// TableType
+// ---------------------------------------------------------------------------
+
+/// The logical type of an ETS table.
+///
+/// Controls uniqueness and deduplication semantics for objects stored in the
+/// table. The backend is selected by type: `set` and `bag`/`duplicate_bag`
+/// use `HashMap`; `ordered_set` uses `BTreeMap`.
+///
+/// OTP source: `erts/emulator/beam/erl_db.h` -- `DB_SET`, `DB_BAG`,
+/// `DB_DUPLICATE_BAG`, `DB_ORDERED_SET` constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableType {
+    /// Unique key; one entry per key. Unordered.
+    ///
+    /// OTP: `DB_SET (1)` in `erl_db.h`.
+    Set,
+    /// Multiple entries per key; identical objects (via `==`) deduplicated.
+    ///
+    /// OTP: `DB_BAG (2)` in `erl_db.h`.
+    Bag,
+    /// Multiple entries per key; no deduplication.
+    ///
+    /// OTP: `DB_DUPLICATE_BAG (4)` in `erl_db.h`.
+    DuplicateBag,
+    /// Unique key; one entry per key. Ordered by BEAM term ordering.
+    ///
+    /// OTP: `DB_ORDERED_SET (6)` in `erl_db.h`.
+    OrderedSet,
+}
+
+impl TableType {
+    /// Returns `true` if this table type allows multiple objects per key.
+    pub fn is_bag(self) -> bool {
+        matches!(self, Self::Bag | Self::DuplicateBag)
+    }
+
+    /// Returns `true` if this table type deduplicates identical objects.
+    pub fn deduplicates(self) -> bool {
+        matches!(self, Self::Bag)
+    }
+
+    /// Returns `true` if iteration order is guaranteed to be key-ordered.
+    pub fn is_ordered(self) -> bool {
+        matches!(self, Self::OrderedSet)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AccessMode
+// ---------------------------------------------------------------------------
+
+/// ETS table access mode.
+///
+/// Controls which processes may read from or write to the table.
+///
+/// OTP source: `erts/emulator/beam/erl_db.h` -- `DB_PROTECTED`, `DB_PUBLIC`,
+/// `DB_PRIVATE` constants; `is_tab_prot_lock_allowed` in `erl_db.c`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessMode {
+    /// Any process may read and write.
+    ///
+    /// OTP: `DB_PUBLIC (0)`.
+    Public,
+    /// Owner may read and write; all other processes may read.
+    ///
+    /// OTP: `DB_PROTECTED (1)` (the default in OTP 28.3).
+    Protected,
+    /// Only the owner may read or write.
+    ///
+    /// OTP: `DB_PRIVATE (2)`.
+    Private,
+}
+
+// ---------------------------------------------------------------------------
+// HeirConfig
+// ---------------------------------------------------------------------------
+
+/// The heir configuration for a table.
+///
+/// When a table owner exits, the table is either transferred to the heir
+/// (if configured) or destroyed.
+///
+/// OTP source: `erts/emulator/beam/erl_db.c::db_heir` and the `heir_data`
+/// / `heir_ref` fields of `DbTableCommon` (lines 250-260 in `erl_db.h`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum HeirConfig {
+    /// No heir. Table is destroyed on owner exit.
+    ///
+    /// OTP: `{heir, none}`.
+    None,
+    /// A specific process should receive the table on owner exit.
+    ///
+    /// OTP: `{heir, Pid, HeirData}`. The heir receives
+    /// `{'ETS-TRANSFER', TableId, FromPid, HeirData}`.
+    Pid {
+        /// The PID of the heir process.
+        pid: ErlPid,
+        /// The data term passed to the heir in the transfer message.
+        data: Term,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// TableOptions
+// ---------------------------------------------------------------------------
+
+/// Options supplied to `ets:new/2`.
+///
+/// # OTP option parsing
+///
+/// Options are parsed left-to-right; later options override earlier ones.
+/// Unknown options raise `error:badarg`.
+///
+/// OTP source: `erts/emulator/beam/erl_db.c::ets_new_2` lines 1100-1200.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableOptions {
+    /// The table type (default: `set`).
+    pub table_type: TableType,
+    /// The access mode (default: `protected`).
+    pub access: AccessMode,
+    /// Whether the table is registered under its name atom.
+    ///
+    /// When `true`, the table can be looked up by atom name instead of `Tid`.
+    /// OTP: `named_table` option.
+    pub named_table: bool,
+    /// The 1-based index of the key element in each stored tuple (default: 1).
+    ///
+    /// OTP: `{keypos, Pos}` option. `Pos` must be >= 1.
+    pub keypos: usize,
+    /// Whether to optimise for concurrent reads (accepted but not yet structurally
+    /// effective at v0.3; stored for `info/2` introspection).
+    ///
+    /// OTP: `{read_concurrency, boolean()}`.
+    /// Deferred: shard implementation requires v0.4 concurrent scheduler.
+    pub read_concurrency: bool,
+    /// Whether to optimise for concurrent writes (accepted but not yet structurally
+    /// effective at v0.3; stored for `info/2` introspection).
+    ///
+    /// OTP: `{write_concurrency, boolean() | auto}`.
+    /// Deferred: shard implementation requires v0.4 concurrent scheduler.
+    pub write_concurrency: bool,
+    /// Heir configuration.
+    ///
+    /// OTP: `{heir, none}` or `{heir, Pid, HeirData}`.
+    pub heir: HeirConfig,
+    /// Whether to use compressed storage.
+    ///
+    /// Accepted and stored but not structurally effective at v0.3.
+    /// OTP: `compressed` option.
+    pub compressed: bool,
+}
+
+impl Default for TableOptions {
+    fn default() -> Self {
+        Self {
+            table_type: TableType::Set,
+            access: AccessMode::Protected,
+            named_table: false,
+            keypos: 1,
+            read_concurrency: false,
+            write_concurrency: false,
+            heir: HeirConfig::None,
+            compressed: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TableBackend
+// ---------------------------------------------------------------------------
+
+/// The underlying storage for an ETS table.
+///
+/// The variant is chosen at table creation time based on `TableType` and
+/// does not change during the table's lifetime.
+///
+/// OTP source: `erl_db_hash.c` (Hash backend) and `erl_db_tree.c`
+/// (AVL/BTreeMap backend for `ordered_set`).
+///
+/// # v0.3 key type
+///
+/// Keys are `Term` values. `Term` implements `Ord` (BEAM term ordering),
+/// `Eq`, and `Hash`, so it can be used directly in both `HashMap` and
+/// `BTreeMap`.
+///
+/// # Storage shape
+///
+/// All variants store `Vec<Term>` as the value, even for `set` and
+/// `ordered_set` where the Vec always has exactly one element. This keeps
+/// the storage enum uniform and avoids a proliferation of enum variants.
+/// Insert logic enforces the single-element invariant.
+pub(crate) enum TableBackend {
+    /// `set` and `bag` / `duplicate_bag` backed by `HashMap`.
+    ///
+    /// OTP: `DbTableHash` in `erl_db_hash.h`.
+    Hash(HashMap<Term, Vec<Term>>),
+    /// `ordered_set` backed by `BTreeMap`.
+    ///
+    /// OTP: `DbTableTree` in `erl_db_tree.h` (AVL backend). At v0.3 DREAM
+    /// uses `BTreeMap` (Rust's B-tree) instead of a custom AVL tree because
+    /// the correctness semantics are identical (both provide O(log n) lookup
+    /// and sorted-key iteration). CATree (OTP's contention-adapting tree
+    /// extension) is a v0.4 optimisation.
+    BTree(BTreeMap<Term, Vec<Term>>),
+}
+
+// ---------------------------------------------------------------------------
+// Table
+// ---------------------------------------------------------------------------
+
+/// An ETS table.
+///
+/// All mutable state is wrapped in a `RwLock` (the `inner` field) so
+/// multiple readers can proceed concurrently. The `id`, `name`, `owner`,
+/// and `options` fields are set at creation time and never change.
+///
+/// # RwLock usage
+///
+/// - Read operations (`lookup`, `member`, `first`, `next`, `tab2list`,
+///   `info`, `select`, `match_object`) acquire a read lock.
+/// - Write operations (`insert`, `delete`, `delete_object`) acquire a
+///   write lock.
+/// - `give_away` acquires a write lock to update `owner`.
+///
+/// OTP source: `erl_db.c` -- per-table `DbTable.rwlock` field used by
+/// `db_lock_take` and `db_lock_release`.
+pub struct Table {
+    /// Opaque numeric table identifier.
+    ///
+    /// Assigned by `EtsRegistry` at creation; never reused within a VM
+    /// session (monotonically increasing). Not the same as the named-table
+    /// atom.
+    pub(crate) id: u64,
+
+    /// Optional atom name (only set when `named_table` option was given).
+    pub(crate) name: Option<Term>,
+
+    /// The owning process's canonical PID.
+    ///
+    /// Mutable: changes on `give_away`. Protected by the `RwLock`.
+    ///
+    /// OTP source: `DbTableCommon.owner` in `erl_db.h`.
+    pub(crate) owner: ErlPid,
+
+    /// Table creation options (immutable after creation).
+    pub(crate) options: TableOptions,
+
+    /// The actual storage, protected by a read-write lock.
+    ///
+    /// OTP source: per-table `rwlock` field in `DbTable`; acquired by
+    /// `db_lock_take(tb, LCK_READ)` or `db_lock_take(tb, LCK_WRITE)`.
+    pub(crate) inner: RwLock<TableBackend>,
+}
+
+impl Table {
+    /// Create a new table with the given id, owner, and options.
+    pub(crate) fn new(id: u64, name: Option<Term>, owner: ErlPid, opts: TableOptions) -> Self {
+        let backend = match opts.table_type {
+            TableType::Set | TableType::Bag | TableType::DuplicateBag => {
+                TableBackend::Hash(HashMap::new())
+            }
+            TableType::OrderedSet => TableBackend::BTree(BTreeMap::new()),
+        };
+        Self {
+            id,
+            name,
+            owner,
+            options: opts,
+            inner: RwLock::new(backend),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Access checks
+    // -----------------------------------------------------------------------
+
+    /// Return `Ok(())` if `pid` may read from this table.
+    ///
+    /// OTP: `is_tab_prot_lock_allowed` in `erl_db.c`. Public + Protected
+    /// allow reads from any process; Private restricts to the owner.
+    pub(crate) fn check_read(&self, pid: &ErlPid) -> Result<(), EtsError> {
+        match self.options.access {
+            AccessMode::Public | AccessMode::Protected => Ok(()),
+            AccessMode::Private => {
+                if pid == &self.owner {
+                    Ok(())
+                } else {
+                    Err(EtsError::AccessDenied)
+                }
+            }
+        }
+    }
+
+    /// Return `Ok(())` if `pid` may write to this table.
+    ///
+    /// OTP: `is_tab_prot_lock_allowed` in `erl_db.c`. Only Public tables
+    /// allow writes from non-owner processes; Protected and Private restrict
+    /// writes to the owner.
+    pub(crate) fn check_write(&self, pid: &ErlPid) -> Result<(), EtsError> {
+        match self.options.access {
+            AccessMode::Public => Ok(()),
+            AccessMode::Protected | AccessMode::Private => {
+                if pid == &self.owner {
+                    Ok(())
+                } else {
+                    Err(EtsError::AccessDenied)
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Key extraction
+    // -----------------------------------------------------------------------
+
+    /// Extract the key from a tuple object at `keypos`.
+    ///
+    /// Returns `Err(EtsError::NotATuple)` if `obj` is not a tuple, or
+    /// `Err(EtsError::BadKeyPos)` if the tuple is shorter than `keypos`.
+    ///
+    /// OTP source: `erl_db_util.c::db_getkey` which dereferences
+    /// `tuple->val[keypos - 1]` (1-based).
+    pub(crate) fn extract_key<'a>(&self, obj: &'a Term) -> Result<&'a Term, EtsError> {
+        let Repr::Tuple(elems) = &obj.0 else {
+            return Err(EtsError::NotATuple);
+        };
+        let pos = self.options.keypos; // 1-based
+        elems.get(pos.wrapping_sub(1)).ok_or(EtsError::BadKeyPos)
+    }
+
+    // -----------------------------------------------------------------------
+    // insert
+    // -----------------------------------------------------------------------
+
+    /// Insert one object into the table.
+    ///
+    /// For `set`/`ordered_set`: replaces any existing entry with the same key.
+    /// For `bag`: inserts if no identical object exists for the key.
+    /// For `duplicate_bag`: always inserts.
+    ///
+    /// Returns the number of new rows added (0 if a set-overwrite or bag-dedup
+    /// occurred, 1 otherwise).
+    ///
+    /// OTP source:
+    /// - `erl_db_hash.c::db_put_hash` (hash backend, lines 900-1000).
+    /// - `erl_db_tree.c::db_put_tree` (AVL backend, lines 700-800).
+    pub(crate) fn insert_one(&self, obj: Term) -> Result<i64, EtsError> {
+        let key = self.extract_key(&obj)?.clone();
+        let ttype = self.options.table_type;
+        let mut guard = self.inner.write().unwrap();
+        let delta = match &mut *guard {
+            TableBackend::Hash(map) => {
+                match ttype {
+                    TableType::Set => {
+                        let existed = map.contains_key(&key);
+                        map.insert(key, vec![obj]);
+                        if existed { 0 } else { 1 }
+                    }
+                    TableType::Bag => {
+                        let entry = map.entry(key).or_default();
+                        // Dedup: do not insert if identical object already present.
+                        if entry.iter().any(|e| e == &obj) {
+                            0
+                        } else {
+                            entry.push(obj);
+                            1
+                        }
+                    }
+                    TableType::DuplicateBag => {
+                        map.entry(key).or_default().push(obj);
+                        1
+                    }
+                    TableType::OrderedSet => unreachable!("BTreeMap backend"),
+                }
+            }
+            TableBackend::BTree(map) => {
+                // ordered_set semantics: unique key.
+                let existed = map.contains_key(&key);
+                map.insert(key, vec![obj]);
+                if existed { 0 } else { 1 }
+            }
+        };
+        Ok(delta)
+    }
+
+    // -----------------------------------------------------------------------
+    // lookup
+    // -----------------------------------------------------------------------
+
+    /// Look up all objects with the given key.
+    ///
+    /// Returns a (possibly empty) `Vec<Term>` of matching objects. The order
+    /// within the result is unspecified for `bag`/`duplicate_bag` (follows
+    /// insertion order in our `Vec<Term>` storage), and `ordered_set`/`set`
+    /// return at most one object.
+    ///
+    /// OTP source:
+    /// - `erl_db_hash.c::db_get_hash` (lines 800-850).
+    /// - `erl_db_tree.c::db_get_tree` (lines 600-650).
+    pub(crate) fn lookup(&self, key: &Term) -> Vec<Term> {
+        let guard = self.inner.read().unwrap();
+        match &*guard {
+            TableBackend::Hash(map) => map.get(key).cloned().unwrap_or_default(),
+            TableBackend::BTree(map) => map.get(key).cloned().unwrap_or_default(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // member
+    // -----------------------------------------------------------------------
+
+    /// Returns `true` if any object with the given key exists.
+    ///
+    /// OTP source: `erl_db.c::ets_member_2` delegates to `db_member_hash`
+    /// or `db_member_tree`.
+    pub(crate) fn member(&self, key: &Term) -> bool {
+        let guard = self.inner.read().unwrap();
+        match &*guard {
+            TableBackend::Hash(map) => map.contains_key(key),
+            TableBackend::BTree(map) => map.contains_key(key),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // delete_key
+    // -----------------------------------------------------------------------
+
+    /// Delete all objects with the given key.
+    ///
+    /// Returns the number of objects removed.
+    ///
+    /// OTP source:
+    /// - `erl_db_hash.c::db_erase_hash` (lines 1000-1050).
+    /// - `erl_db_tree.c::db_erase_tree` (lines 750-800).
+    pub(crate) fn delete_key(&self, key: &Term) -> i64 {
+        let mut guard = self.inner.write().unwrap();
+        match &mut *guard {
+            TableBackend::Hash(map) => map.remove(key).map(|v| v.len() as i64).unwrap_or(0),
+            TableBackend::BTree(map) => map.remove(key).map(|v| v.len() as i64).unwrap_or(0),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // delete_object
+    // -----------------------------------------------------------------------
+
+    /// Delete a specific object from the table.
+    ///
+    /// For `set`/`ordered_set`: removes the entry if the stored object equals
+    /// `obj`. For `bag`/`duplicate_bag`: removes the first matching object.
+    ///
+    /// OTP source: `erl_db_hash.c::db_erase_object_hash` (lines 1050-1100).
+    pub(crate) fn delete_object(&self, obj: &Term) -> Result<(), EtsError> {
+        let key = self.extract_key(obj)?.clone();
+        let mut guard = self.inner.write().unwrap();
+        match &mut *guard {
+            TableBackend::Hash(map) => {
+                if let Some(entries) = map.get_mut(&key) {
+                    entries.retain(|e| e != obj);
+                    if entries.is_empty() {
+                        map.remove(&key);
+                    }
+                }
+            }
+            TableBackend::BTree(map) => {
+                if let Some(entries) = map.get_mut(&key) {
+                    entries.retain(|e| e != obj);
+                    if entries.is_empty() {
+                        map.remove(&key);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // lookup_element
+    // -----------------------------------------------------------------------
+
+    /// Return the `pos`-th element (1-based) of the first object matching `key`.
+    ///
+    /// Returns `Err(EtsError::ElementNotFound)` if no object matches the key or
+    /// the tuple is shorter than `pos`.
+    ///
+    /// OTP source: `erl_db.c::ets_lookup_element_3`; raises `error:badarg`
+    /// when `Pos > tuple_size(Obj)` or no object matches.
+    pub(crate) fn lookup_element(&self, key: &Term, pos: usize) -> Result<Term, EtsError> {
+        if pos == 0 {
+            return Err(EtsError::ElementNotFound);
+        }
+        let objects = self.lookup(key);
+        let obj = objects
+            .into_iter()
+            .next()
+            .ok_or(EtsError::ElementNotFound)?;
+        let Repr::Tuple(elems) = &obj.0 else {
+            return Err(EtsError::ElementNotFound);
+        };
+        elems
+            .get(pos.wrapping_sub(1))
+            .cloned()
+            .ok_or(EtsError::ElementNotFound)
+    }
+
+    // -----------------------------------------------------------------------
+    // Iteration: first / last / next / prev
+    // -----------------------------------------------------------------------
+
+    /// Return the first key in the table, or `None` if empty.
+    ///
+    /// For `set`/`bag`/`duplicate_bag`: iteration order is unspecified
+    /// (HashMap order); OTP returns `'$end_of_table'` when empty.
+    /// For `ordered_set`: returns the smallest key per BEAM term ordering.
+    ///
+    /// OTP source: `erl_db_hash.c::db_first_hash` and `erl_db_tree.c::db_first_tree`.
+    pub(crate) fn first(&self) -> Option<Term> {
+        let guard = self.inner.read().unwrap();
+        match &*guard {
+            TableBackend::Hash(map) => map.keys().next().cloned(),
+            TableBackend::BTree(map) => map.keys().next().cloned(),
+        }
+    }
+
+    /// Return the last key in the table, or `None` if empty.
+    ///
+    /// For `ordered_set`: returns the largest key. For hash-backed tables:
+    /// implementation-defined (last insertion order is not tracked; we return
+    /// the last key in HashMap iteration order, which is arbitrary).
+    ///
+    /// OTP source: `erl_db_tree.c::db_last_tree` (meaningful only for ordered_set).
+    pub(crate) fn last(&self) -> Option<Term> {
+        let guard = self.inner.read().unwrap();
+        match &*guard {
+            TableBackend::Hash(map) => map.keys().last().cloned(),
+            TableBackend::BTree(map) => map.keys().next_back().cloned(),
+        }
+    }
+
+    /// Return the key after `key` in iteration order, or `None` if `key` is
+    /// the last key or not present.
+    ///
+    /// For `ordered_set`: next key in BEAM term ordering.
+    /// For hash-backed tables: an arbitrary successor (not meaningful for
+    /// unordered tables, but OTP still defines it).
+    ///
+    /// OTP source: `erl_db_hash.c::db_next_hash` and `erl_db_tree.c::db_next_tree`.
+    pub(crate) fn next(&self, key: &Term) -> Option<Term> {
+        let guard = self.inner.read().unwrap();
+        match &*guard {
+            TableBackend::Hash(map) => {
+                // For unordered tables, find the first key that comes after
+                // `key` in arbitrary iteration order. OTP's hash backend
+                // uses bucket-slot progression; we approximate with iteration.
+                let mut found = false;
+                for k in map.keys() {
+                    if found {
+                        return Some(k.clone());
+                    }
+                    if k == key {
+                        found = true;
+                    }
+                }
+                None
+            }
+            TableBackend::BTree(map) => {
+                // BTreeMap range: keys strictly greater than `key`.
+                use std::ops::Bound;
+                map.range((Bound::Excluded(key.clone()), Bound::Unbounded))
+                    .next()
+                    .map(|(k, _)| k.clone())
+            }
+        }
+    }
+
+    /// Return the key before `key` in iteration order, or `None` if `key` is
+    /// the first key or not present.
+    ///
+    /// OTP source: `erl_db_tree.c::db_prev_tree` (meaningful only for ordered_set).
+    pub(crate) fn prev(&self, key: &Term) -> Option<Term> {
+        let guard = self.inner.read().unwrap();
+        match &*guard {
+            TableBackend::Hash(map) => {
+                // For unordered tables, find the key just before `key` in
+                // arbitrary HashMap iteration order.
+                let mut prev_key: Option<Term> = None;
+                for k in map.keys() {
+                    if k == key {
+                        return prev_key;
+                    }
+                    prev_key = Some(k.clone());
+                }
+                None
+            }
+            TableBackend::BTree(map) => {
+                use std::ops::Bound;
+                map.range((Bound::Unbounded, Bound::Excluded(key.clone())))
+                    .next_back()
+                    .map(|(k, _)| k.clone())
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // tab2list
+    // -----------------------------------------------------------------------
+
+    /// Return all objects in the table as a flat `Vec<Term>`.
+    ///
+    /// Order is unspecified for hash-backed tables; sorted by key for
+    /// `ordered_set`.
+    ///
+    /// OTP source: `erl_db.c::ets_tab2list_1` delegates to per-backend
+    /// `db_select_chunk` with a match-all pattern.
+    pub(crate) fn tab2list(&self) -> Vec<Term> {
+        let guard = self.inner.read().unwrap();
+        match &*guard {
+            TableBackend::Hash(map) => map.values().flatten().cloned().collect(),
+            TableBackend::BTree(map) => map.values().flatten().cloned().collect(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // item_count
+    // -----------------------------------------------------------------------
+
+    /// Return the number of objects in the table.
+    pub(crate) fn item_count(&self) -> u64 {
+        let guard = self.inner.read().unwrap();
+        match &*guard {
+            TableBackend::Hash(map) => map.values().map(|v| v.len() as u64).sum(),
+            TableBackend::BTree(map) => map.values().map(|v| v.len() as u64).sum(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // info/2 -- table introspection
+    // -----------------------------------------------------------------------
+
+    /// Return a list of `{Key, Value}` pairs describing the table.
+    ///
+    /// Covers the subset of properties accessible via `ets:info/1`.
+    /// Returns them as a `Vec<(String, Term)>` so callers can format as
+    /// a BEAM term list.
+    ///
+    /// OTP source: `erl_db.c::ets_info_1` which calls `info_common` and
+    /// per-backend `db_info_hash` / `db_info_tree`.
+    pub(crate) fn info_items(&self) -> Vec<(&'static str, Term)> {
+        let nitems = self.item_count();
+        let type_atom = match self.options.table_type {
+            TableType::Set => "set",
+            TableType::Bag => "bag",
+            TableType::DuplicateBag => "duplicate_bag",
+            TableType::OrderedSet => "ordered_set",
+        };
+        let prot_atom = match self.options.access {
+            AccessMode::Public => "public",
+            AccessMode::Protected => "protected",
+            AccessMode::Private => "private",
+        };
+        vec![
+            ("size", Term(Repr::Int(nitems as i64))),
+            ("type", atom_term(type_atom)),
+            ("protection", atom_term(prot_atom)),
+            ("keypos", Term(Repr::Int(self.options.keypos as i64))),
+            (
+                "named_table",
+                atom_term(if self.options.named_table {
+                    "true"
+                } else {
+                    "false"
+                }),
+            ),
+            (
+                "read_concurrency",
+                atom_term(if self.options.read_concurrency {
+                    "true"
+                } else {
+                    "false"
+                }),
+            ),
+            (
+                "write_concurrency",
+                atom_term(if self.options.write_concurrency {
+                    "true"
+                } else {
+                    "false"
+                }),
+            ),
+            (
+                "compressed",
+                atom_term(if self.options.compressed {
+                    "true"
+                } else {
+                    "false"
+                }),
+            ),
+        ]
+    }
+
+    /// Return the value for a single `ets:info/2` key, or `None` if unknown.
+    ///
+    /// OTP source: `erl_db.c::ets_info_2`.
+    pub(crate) fn info_item(&self, key: &str) -> Option<Term> {
+        self.info_items()
+            .into_iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Build an atom Term from a static string using `Term::atom`.
+///
+/// Uses `erly_symbols::Atom::from_utf8` for name-based atom identity.
+pub(crate) fn atom_term(s: &'static str) -> Term {
+    // Table info is called infrequently; simple match on known atoms.
+    // Full atom table integration (with AtomIndex) is a v0.4 item when ETS
+    // info is called on the hot path.
+    let atom = erly_symbols::Atom::from_utf8(s.as_bytes()).expect("known ASCII atom");
+    Term::atom(atom)
+}
+
+// Helper to construct a Pid Term from an ErlPid.
+pub(crate) fn pid_term(p: ErlPid) -> Term {
+    Term(Repr::Pid(Pid::new(p)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_owner() -> ErlPid {
+        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
+        ErlPid::new(node, 1, 0, 0)
+    }
+
+    fn make_table(ttype: TableType) -> Table {
+        let opts = TableOptions {
+            table_type: ttype,
+            ..TableOptions::default()
+        };
+        Table::new(1, None, make_owner(), opts)
+    }
+
+    fn tuple_obj(key: i64, val: i64) -> Term {
+        Term(Repr::Tuple(vec![
+            Term(Repr::Int(key)),
+            Term(Repr::Int(val)),
+        ]))
+    }
+
+    fn key(n: i64) -> Term {
+        Term(Repr::Int(n))
+    }
+
+    // -----------------------------------------------------------------------
+    // Set semantics
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn set_insert_and_lookup() {
+        let t = make_table(TableType::Set);
+        t.insert_one(tuple_obj(1, 10)).unwrap();
+        let results = t.lookup(&key(1));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0], tuple_obj(1, 10));
+    }
+
+    #[test]
+    fn set_insert_overwrites_same_key() {
+        let t = make_table(TableType::Set);
+        t.insert_one(tuple_obj(1, 10)).unwrap();
+        t.insert_one(tuple_obj(1, 20)).unwrap();
+        let results = t.lookup(&key(1));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0], tuple_obj(1, 20));
+    }
+
+    #[test]
+    fn set_member_true_and_false() {
+        let t = make_table(TableType::Set);
+        assert!(!t.member(&key(1)));
+        t.insert_one(tuple_obj(1, 10)).unwrap();
+        assert!(t.member(&key(1)));
+    }
+
+    #[test]
+    fn set_delete_key() {
+        let t = make_table(TableType::Set);
+        t.insert_one(tuple_obj(1, 10)).unwrap();
+        t.delete_key(&key(1));
+        assert!(t.lookup(&key(1)).is_empty());
+    }
+
+    #[test]
+    fn set_delete_object() {
+        let t = make_table(TableType::Set);
+        let obj = tuple_obj(1, 10);
+        t.insert_one(obj.clone()).unwrap();
+        t.delete_object(&obj).unwrap();
+        assert!(t.lookup(&key(1)).is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Bag semantics
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn bag_allows_multiple_entries_per_key() {
+        let t = make_table(TableType::Bag);
+        t.insert_one(tuple_obj(1, 10)).unwrap();
+        t.insert_one(tuple_obj(1, 20)).unwrap();
+        let results = t.lookup(&key(1));
+        assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn bag_deduplicates_identical_objects() {
+        let t = make_table(TableType::Bag);
+        t.insert_one(tuple_obj(1, 10)).unwrap();
+        t.insert_one(tuple_obj(1, 10)).unwrap(); // duplicate -- should not insert
+        let results = t.lookup(&key(1));
+        assert_eq!(results.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_bag_allows_identical_objects() {
+        let t = make_table(TableType::DuplicateBag);
+        t.insert_one(tuple_obj(1, 10)).unwrap();
+        t.insert_one(tuple_obj(1, 10)).unwrap(); // duplicate_bag: no dedup
+        let results = t.lookup(&key(1));
+        assert_eq!(results.len(), 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // ordered_set semantics
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn ordered_set_iteration_is_sorted() {
+        let t = make_table(TableType::OrderedSet);
+        t.insert_one(tuple_obj(3, 0)).unwrap();
+        t.insert_one(tuple_obj(1, 0)).unwrap();
+        t.insert_one(tuple_obj(2, 0)).unwrap();
+        // first/next should traverse in key order.
+        let first = t.first().unwrap();
+        assert_eq!(first, key(1));
+        let second = t.next(&first).unwrap();
+        assert_eq!(second, key(2));
+        let third = t.next(&second).unwrap();
+        assert_eq!(third, key(3));
+        assert!(t.next(&third).is_none());
+    }
+
+    #[test]
+    fn ordered_set_last_and_prev() {
+        let t = make_table(TableType::OrderedSet);
+        t.insert_one(tuple_obj(1, 0)).unwrap();
+        t.insert_one(tuple_obj(2, 0)).unwrap();
+        t.insert_one(tuple_obj(3, 0)).unwrap();
+        assert_eq!(t.last().unwrap(), key(3));
+        assert_eq!(t.prev(&key(3)).unwrap(), key(2));
+    }
+
+    // -----------------------------------------------------------------------
+    // lookup_element
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn lookup_element_returns_correct_element() {
+        let t = make_table(TableType::Set);
+        t.insert_one(tuple_obj(42, 99)).unwrap();
+        let elem = t.lookup_element(&key(42), 2).unwrap();
+        assert_eq!(elem, Term(Repr::Int(99)));
+    }
+
+    #[test]
+    fn lookup_element_missing_key_returns_error() {
+        let t = make_table(TableType::Set);
+        let result = t.lookup_element(&key(99), 1);
+        assert_eq!(result, Err(EtsError::ElementNotFound));
+    }
+
+    #[test]
+    fn lookup_element_out_of_bounds_returns_error() {
+        let t = make_table(TableType::Set);
+        t.insert_one(tuple_obj(1, 10)).unwrap();
+        let result = t.lookup_element(&key(1), 5);
+        assert_eq!(result, Err(EtsError::ElementNotFound));
+    }
+
+    // -----------------------------------------------------------------------
+    // Access control
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn protected_allows_read_from_non_owner() {
+        let opts = TableOptions {
+            access: AccessMode::Protected,
+            ..TableOptions::default()
+        };
+        let t = Table::new(1, None, make_owner(), opts);
+        let other = ErlPid::new("nonode@nohost".parse().unwrap(), 99, 0, 0);
+        assert!(t.check_read(&other).is_ok());
+        assert!(t.check_write(&other).is_err());
+    }
+
+    #[test]
+    fn private_denies_read_from_non_owner() {
+        let opts = TableOptions {
+            access: AccessMode::Private,
+            ..TableOptions::default()
+        };
+        let t = Table::new(1, None, make_owner(), opts);
+        let other = ErlPid::new("nonode@nohost".parse().unwrap(), 99, 0, 0);
+        assert!(t.check_read(&other).is_err());
+    }
+
+    #[test]
+    fn public_allows_write_from_non_owner() {
+        let opts = TableOptions {
+            access: AccessMode::Public,
+            ..TableOptions::default()
+        };
+        let t = Table::new(1, None, make_owner(), opts);
+        let other = ErlPid::new("nonode@nohost".parse().unwrap(), 99, 0, 0);
+        assert!(t.check_write(&other).is_ok());
+    }
+
+    // -----------------------------------------------------------------------
+    // tab2list
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn tab2list_returns_all_objects() {
+        let t = make_table(TableType::Set);
+        t.insert_one(tuple_obj(1, 10)).unwrap();
+        t.insert_one(tuple_obj(2, 20)).unwrap();
+        let all = t.tab2list();
+        assert_eq!(all.len(), 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // info_item
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn info_item_size_reflects_insertions() {
+        let t = make_table(TableType::Set);
+        assert_eq!(t.info_item("size"), Some(Term(Repr::Int(0))));
+        t.insert_one(tuple_obj(1, 10)).unwrap();
+        assert_eq!(t.info_item("size"), Some(Term(Repr::Int(1))));
+    }
+
+    #[test]
+    fn info_item_type_reflects_table_type() {
+        let t = make_table(TableType::Bag);
+        let v = t.info_item("type").unwrap();
+        assert!(matches!(v.0, Repr::Atom(_)));
+    }
+
+    #[test]
+    fn info_item_unknown_returns_none() {
+        let t = make_table(TableType::Set);
+        assert!(t.info_item("nonexistent_key").is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // insert non-tuple raises error
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn insert_non_tuple_returns_error() {
+        let t = make_table(TableType::Set);
+        let non_tuple = Term(Repr::Int(42));
+        let result = t.insert_one(non_tuple);
+        assert_eq!(result, Err(EtsError::NotATuple));
+    }
+}

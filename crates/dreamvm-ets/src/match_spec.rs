@@ -1,0 +1,961 @@
+//! Match-spec compiler and interpreter for ETS.
+//!
+//! # What this module is
+//!
+//! Implements the match-spec format used by `ets:select/2`, `ets:match/2`,
+//! and `ets:match_object/2`. A match spec is a list of clauses:
+//!
+//! ```erlang
+//! [{MatchHead, [Guard...], [ResultExpr]}]
+//! ```
+//!
+//! This module compiles match specs into a Rust IR (`MatchSpec`) and
+//! interprets them against candidate objects.
+//!
+//! # OTP citation
+//!
+//! Match specs are defined in `erts/emulator/beam/erl_db_util.c`:
+//! - `db_match_compile` (line 1000+): compiles a list of match-spec clauses.
+//! - `db_prog_match` (line 1300+): runs a compiled match-spec program.
+//! - Guard language: `erts/emulator/beam/erl_db_util.h`, `DMC_*` opcodes.
+//!
+//! # v0.3 supported guard language
+//!
+//! The v0.3 interpreter covers the subset used by gen_server / supervisor /
+//! Phoenix.PubSub:
+//!
+//! ## Match head patterns
+//! - Atom `'_'` (wildcard): matches any term, no binding.
+//! - Atoms `'$1'` .. `'$255'`: bind the matching element to variable N.
+//! - Literal `Term` (integer, float, atom != `'_'` and not `'$N'`): exact match.
+//! - Tuple pattern `{P1, P2, ...}`: matches a tuple element-wise.
+//!
+//! ## Guards (the common subset used by Phoenix.PubSub and gen_server)
+//! - `{'==', Expr, Expr}` -- structural equality (BEAM `=:=`).
+//! - `{'/=', Expr, Expr}` -- structural inequality.
+//! - `{'=:=', Expr, Expr}` -- exact equality.
+//! - `{'=/=', Expr, Expr}` -- exact inequality.
+//! - `{'<', Expr, Expr}`, `{'>', Expr, Expr}`, `{'=<', Expr, Expr}`, `{'>=', Expr, Expr}`.
+//! - `{'is_integer', Expr}`, `{'is_atom', Expr}`, `{'is_float', Expr}`,
+//!   `{'is_list', Expr}`, `{'is_tuple', Expr}`, `{'is_binary', Expr}`,
+//!   `{'is_pid', Expr}`, `{'is_number', Expr}`.
+//! - `{'not', Guard}`, `{'and', Guard, Guard}`, `{'or', Guard, Guard}`.
+//!
+//! ## Result expressions
+//! - `'$_'` -- return the entire matched object.
+//! - `'$$'` -- return `[$1, $2, ...]` (the bound variables as a list).
+//! - `'$N'` (N >= 1) -- return the value of variable N.
+//! - Literal term -- return the literal.
+//! - `{Expr, Expr, ...}` -- construct a tuple from expressions.
+//!
+//! ## Deferred guard forms (v0.4)
+//!
+//! - `'orelse'`, `'andalso'` with side effects.
+//! - Arithmetic guard calls (`'+/2'` etc.).
+//! - BIF guard calls (`element/2`, `size/1`, etc. inside guards).
+//!
+//! Engineering reason: these require re-entering the BEAM interpreter or
+//! implementing a mini-evaluator; the common subset above covers the
+//! gen_server / Phoenix.PubSub acceptance test load.
+
+use dreamvm_term::{Repr, Term};
+
+// ---------------------------------------------------------------------------
+// Pattern IR
+// ---------------------------------------------------------------------------
+
+/// A compiled match-head pattern element.
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    /// Wildcard: matches any term, no binding.
+    ///
+    /// OTP: atom `'_'` in match head.
+    Wildcard,
+    /// Variable binding: matches any term and binds to slot N (1-based).
+    ///
+    /// OTP: atoms `'$1'` .. `'$255'` in match head.
+    Variable(u32),
+    /// Literal: exact structural match.
+    ///
+    /// OTP: any term that is not `'_'` or `'$N'`.
+    Literal(Term),
+    /// Tuple pattern: matches a tuple element-wise.
+    ///
+    /// OTP: `{P1, P2, ...}` in match head.
+    Tuple(Vec<Pattern>),
+}
+
+// ---------------------------------------------------------------------------
+// Guard IR
+// ---------------------------------------------------------------------------
+
+/// A guard expression in the compiled match-spec.
+#[derive(Debug, Clone)]
+pub enum Guard {
+    /// `{'==', A, B}` -- structural equality (BEAM `=:=`).
+    Eq(Expr, Expr),
+    /// `{'/=', A, B}` -- structural inequality.
+    Ne(Expr, Expr),
+    /// `{'=:=', A, B}` -- exact equality (same as `==` in our `Term::Eq` impl).
+    ExactEq(Expr, Expr),
+    /// `{'=/=', A, B}` -- exact inequality.
+    ExactNe(Expr, Expr),
+    /// `{'<', A, B}`.
+    Lt(Expr, Expr),
+    /// `{'>', A, B}`.
+    Gt(Expr, Expr),
+    /// `{'=<', A, B}`.
+    Le(Expr, Expr),
+    /// `{'>=', A, B}`.
+    Ge(Expr, Expr),
+    /// `{'is_integer', E}`.
+    IsInteger(Expr),
+    /// `{'is_atom', E}`.
+    IsAtom(Expr),
+    /// `{'is_float', E}`.
+    IsFloat(Expr),
+    /// `{'is_list', E}`.
+    IsList(Expr),
+    /// `{'is_tuple', E}`.
+    IsTuple(Expr),
+    /// `{'is_binary', E}`.
+    IsBinary(Expr),
+    /// `{'is_pid', E}`.
+    IsPid(Expr),
+    /// `{'is_number', E}`.
+    IsNumber(Expr),
+    /// `{'not', G}`.
+    Not(Box<Guard>),
+    /// `{'and', G1, G2}`.
+    And(Box<Guard>, Box<Guard>),
+    /// `{'or', G1, G2}`.
+    Or(Box<Guard>, Box<Guard>),
+}
+
+// ---------------------------------------------------------------------------
+// Result expression IR
+// ---------------------------------------------------------------------------
+
+/// A result expression in the compiled match-spec.
+#[derive(Debug, Clone)]
+pub enum Expr {
+    /// `'$_'` -- the entire matched object.
+    MatchedObject,
+    /// `'$$'` -- list of all bound variables `[$1, $2, ...]`.
+    AllVars,
+    /// `'$N'` -- value of variable N.
+    Var(u32),
+    /// Literal term.
+    Literal(Term),
+    /// Tuple constructor: `{E1, E2, ...}`.
+    Tuple(Vec<Expr>),
+    /// `{element, N, E}` -- extract element N from tuple produced by E.
+    ///
+    /// Deferred in guards at v0.3; available in result exprs.
+    Element(usize, Box<Expr>),
+}
+
+// ---------------------------------------------------------------------------
+// MatchSpecClause
+// ---------------------------------------------------------------------------
+
+/// A single compiled match-spec clause: `{MatchHead, [Guards], ResultExpr}`.
+///
+/// OTP: `MatchProg` struct in `erl_db_util.h`.
+#[derive(Debug, Clone)]
+pub struct MatchSpecClause {
+    /// Compiled match-head pattern.
+    pub head: Pattern,
+    /// Compiled guard conjunction.
+    pub guards: Vec<Guard>,
+    /// Compiled result expression.
+    pub result: Expr,
+}
+
+// ---------------------------------------------------------------------------
+// MatchSpec
+// ---------------------------------------------------------------------------
+
+/// A compiled match specification.
+///
+/// The result of `compile_match_spec`. Applied to objects via [`MatchSpec::run`].
+#[derive(Debug, Clone)]
+pub struct MatchSpec {
+    /// Ordered list of clauses. Applied left-to-right; first match wins.
+    pub clauses: Vec<MatchSpecClause>,
+}
+
+impl MatchSpec {
+    /// Run this match spec against a candidate object.
+    ///
+    /// Returns `Some(result_term)` if any clause matches; `None` if no clause
+    /// matches (the object is excluded from the `select` result).
+    ///
+    /// OTP source: `erl_db_util.c::db_prog_match` (line 1300+). The DREAM
+    /// interpreter mirrors the BEAM DMC opcode semantics for the v0.3 guard
+    /// subset.
+    pub fn run(&self, obj: &Term) -> Option<Term> {
+        for clause in &self.clauses {
+            // Try to bind variables from the match head.
+            let max_var = max_var_in_pattern(&clause.head);
+            let mut bindings: Vec<Option<Term>> = vec![None; (max_var as usize).saturating_add(1)];
+
+            if match_pattern(&clause.head, obj, &mut bindings) {
+                // Check guards.
+                let all_guards_pass = clause
+                    .guards
+                    .iter()
+                    .all(|g| eval_guard(g, obj, &bindings).unwrap_or(false));
+                if all_guards_pass {
+                    let result = eval_expr(&clause.result, obj, &bindings);
+                    return Some(result);
+                }
+            }
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// compile_match_spec
+// ---------------------------------------------------------------------------
+
+/// Compile a match specification from the BEAM term representation.
+///
+/// The input `spec` is a BEAM list of clauses: `[{Head, Guards, Body}]`.
+///
+/// Returns `Err(String)` with a human-readable description if the match spec
+/// is malformed.
+///
+/// OTP source: `erl_db_util.c::db_match_compile` (line 1000+).
+pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, String> {
+    let clauses_raw = term_to_list(spec).ok_or("match spec must be a list")?;
+    let mut clauses = Vec::with_capacity(clauses_raw.len());
+    for (i, clause) in clauses_raw.into_iter().enumerate() {
+        let Repr::Tuple(elems) = &clause.0 else {
+            return Err(format!(
+                "clause {i}: must be a 3-tuple {{Head, Guards, Body}}"
+            ));
+        };
+        if elems.len() != 3 {
+            return Err(format!(
+                "clause {i}: match-spec clause must be a 3-tuple, got arity {}",
+                elems.len()
+            ));
+        }
+        let head = compile_pattern(&elems[0]).map_err(|e| format!("clause {i} head: {e}"))?;
+        let guard_list =
+            term_to_list(&elems[1]).ok_or_else(|| format!("clause {i}: guards must be a list"))?;
+        let mut guards = Vec::with_capacity(guard_list.len());
+        for g in guard_list {
+            guards.push(compile_guard(&g).map_err(|e| format!("clause {i} guard: {e}"))?);
+        }
+        let result = compile_expr(&elems[2]).map_err(|e| format!("clause {i} result: {e}"))?;
+        clauses.push(MatchSpecClause {
+            head,
+            guards,
+            result,
+        });
+    }
+    Ok(MatchSpec { clauses })
+}
+
+// ---------------------------------------------------------------------------
+// Pattern compilation
+// ---------------------------------------------------------------------------
+
+fn compile_pattern(t: &Term) -> Result<Pattern, String> {
+    match &t.0 {
+        Repr::Atom(a) => {
+            let name = a.atom().as_str().to_owned();
+            if name == "_" {
+                Ok(Pattern::Wildcard)
+            } else if let Some(n) = parse_dollar_var(&name) {
+                Ok(Pattern::Variable(n))
+            } else {
+                Ok(Pattern::Literal(t.clone()))
+            }
+        }
+        Repr::Tuple(elems) => {
+            let pats: Result<Vec<_>, _> = elems.iter().map(compile_pattern).collect();
+            Ok(Pattern::Tuple(pats?))
+        }
+        _ => Ok(Pattern::Literal(t.clone())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guard compilation
+// ---------------------------------------------------------------------------
+
+fn compile_guard(t: &Term) -> Result<Guard, String> {
+    let Repr::Tuple(elems) = &t.0 else {
+        return Err(format!("guard must be a tuple, got {:?}", t));
+    };
+    if elems.is_empty() {
+        return Err("guard tuple is empty".to_string());
+    }
+    let op = atom_name(&elems[0]).ok_or_else(|| "guard operator must be an atom".to_string())?;
+    match op.as_str() {
+        "==" | "=:=" => {
+            check_arity(elems, 3, &op)?;
+            let a = compile_expr(&elems[1])?;
+            let b = compile_expr(&elems[2])?;
+            if op == "==" {
+                Ok(Guard::Eq(a, b))
+            } else {
+                Ok(Guard::ExactEq(a, b))
+            }
+        }
+        "/=" | "=/=" => {
+            check_arity(elems, 3, &op)?;
+            let a = compile_expr(&elems[1])?;
+            let b = compile_expr(&elems[2])?;
+            if op == "/=" {
+                Ok(Guard::Ne(a, b))
+            } else {
+                Ok(Guard::ExactNe(a, b))
+            }
+        }
+        "<" => {
+            check_arity(elems, 3, &op)?;
+            Ok(Guard::Lt(
+                compile_expr(&elems[1])?,
+                compile_expr(&elems[2])?,
+            ))
+        }
+        ">" => {
+            check_arity(elems, 3, &op)?;
+            Ok(Guard::Gt(
+                compile_expr(&elems[1])?,
+                compile_expr(&elems[2])?,
+            ))
+        }
+        "=<" => {
+            check_arity(elems, 3, &op)?;
+            Ok(Guard::Le(
+                compile_expr(&elems[1])?,
+                compile_expr(&elems[2])?,
+            ))
+        }
+        ">=" => {
+            check_arity(elems, 3, &op)?;
+            Ok(Guard::Ge(
+                compile_expr(&elems[1])?,
+                compile_expr(&elems[2])?,
+            ))
+        }
+        "is_integer" => {
+            check_arity(elems, 2, &op)?;
+            Ok(Guard::IsInteger(compile_expr(&elems[1])?))
+        }
+        "is_atom" => {
+            check_arity(elems, 2, &op)?;
+            Ok(Guard::IsAtom(compile_expr(&elems[1])?))
+        }
+        "is_float" => {
+            check_arity(elems, 2, &op)?;
+            Ok(Guard::IsFloat(compile_expr(&elems[1])?))
+        }
+        "is_list" => {
+            check_arity(elems, 2, &op)?;
+            Ok(Guard::IsList(compile_expr(&elems[1])?))
+        }
+        "is_tuple" => {
+            check_arity(elems, 2, &op)?;
+            Ok(Guard::IsTuple(compile_expr(&elems[1])?))
+        }
+        "is_binary" => {
+            check_arity(elems, 2, &op)?;
+            Ok(Guard::IsBinary(compile_expr(&elems[1])?))
+        }
+        "is_pid" => {
+            check_arity(elems, 2, &op)?;
+            Ok(Guard::IsPid(compile_expr(&elems[1])?))
+        }
+        "is_number" => {
+            check_arity(elems, 2, &op)?;
+            Ok(Guard::IsNumber(compile_expr(&elems[1])?))
+        }
+        "not" => {
+            check_arity(elems, 2, &op)?;
+            Ok(Guard::Not(Box::new(compile_guard(&elems[1])?)))
+        }
+        "and" => {
+            check_arity(elems, 3, &op)?;
+            Ok(Guard::And(
+                Box::new(compile_guard(&elems[1])?),
+                Box::new(compile_guard(&elems[2])?),
+            ))
+        }
+        "or" => {
+            check_arity(elems, 3, &op)?;
+            Ok(Guard::Or(
+                Box::new(compile_guard(&elems[1])?),
+                Box::new(compile_guard(&elems[2])?),
+            ))
+        }
+        other => Err(format!(
+            "unsupported guard operator '{other}'; v0.3 supports: \
+             ==, /=, =:=, =/=, <, >, =<, >=, is_integer, is_atom, \
+             is_float, is_list, is_tuple, is_binary, is_pid, is_number, \
+             not, and, or. Complex guard forms (orelse, andalso with side \
+             effects, BIF calls) deferred to v0.4 alongside the full \
+             DMC opcode set."
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Result expression compilation
+// ---------------------------------------------------------------------------
+
+fn compile_expr(t: &Term) -> Result<Expr, String> {
+    match &t.0 {
+        Repr::Atom(a) => {
+            let name = a.atom().as_str().to_owned();
+            if name == "$_" {
+                Ok(Expr::MatchedObject)
+            } else if name == "$$" {
+                Ok(Expr::AllVars)
+            } else if let Some(n) = parse_dollar_var(&name) {
+                Ok(Expr::Var(n))
+            } else {
+                Ok(Expr::Literal(t.clone()))
+            }
+        }
+        Repr::Tuple(elems) => {
+            // Check for special `{element, N, E}` form.
+            if elems.len() == 3
+                && let Some(op) = atom_name(&elems[0])
+                && op == "element"
+                && let Repr::Int(n) = &elems[1].0
+            {
+                let n = *n as usize;
+                let inner = compile_expr(&elems[2])?;
+                return Ok(Expr::Element(n, Box::new(inner)));
+            }
+            let sub: Result<Vec<_>, _> = elems.iter().map(compile_expr).collect();
+            Ok(Expr::Tuple(sub?))
+        }
+        _ => Ok(Expr::Literal(t.clone())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pattern matching
+// ---------------------------------------------------------------------------
+
+fn match_pattern(pat: &Pattern, term: &Term, bindings: &mut Vec<Option<Term>>) -> bool {
+    match pat {
+        Pattern::Wildcard => true,
+        Pattern::Variable(n) => {
+            let idx = *n as usize;
+            if idx >= bindings.len() {
+                bindings.resize(idx + 1, None);
+            }
+            match &bindings[idx] {
+                None => {
+                    bindings[idx] = Some(term.clone());
+                    true
+                }
+                Some(existing) => existing == term,
+            }
+        }
+        Pattern::Literal(lit) => lit == term,
+        Pattern::Tuple(pats) => {
+            let Repr::Tuple(elems) = &term.0 else {
+                return false;
+            };
+            if pats.len() != elems.len() {
+                return false;
+            }
+            pats.iter()
+                .zip(elems.iter())
+                .all(|(p, e)| match_pattern(p, e, bindings))
+        }
+    }
+}
+
+fn max_var_in_pattern(pat: &Pattern) -> u32 {
+    match pat {
+        Pattern::Wildcard | Pattern::Literal(_) => 0,
+        Pattern::Variable(n) => *n,
+        Pattern::Tuple(pats) => pats.iter().map(max_var_in_pattern).max().unwrap_or(0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guard evaluation
+// ---------------------------------------------------------------------------
+
+fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> {
+    match g {
+        Guard::Eq(a, b) => {
+            let av = eval_expr(a, obj, bindings);
+            let bv = eval_expr(b, obj, bindings);
+            Some(av == bv)
+        }
+        Guard::Ne(a, b) => {
+            let av = eval_expr(a, obj, bindings);
+            let bv = eval_expr(b, obj, bindings);
+            Some(av != bv)
+        }
+        Guard::ExactEq(a, b) => {
+            let av = eval_expr(a, obj, bindings);
+            let bv = eval_expr(b, obj, bindings);
+            Some(av == bv)
+        }
+        Guard::ExactNe(a, b) => {
+            let av = eval_expr(a, obj, bindings);
+            let bv = eval_expr(b, obj, bindings);
+            Some(av != bv)
+        }
+        Guard::Lt(a, b) => Some(eval_expr(a, obj, bindings) < eval_expr(b, obj, bindings)),
+        Guard::Gt(a, b) => Some(eval_expr(a, obj, bindings) > eval_expr(b, obj, bindings)),
+        Guard::Le(a, b) => Some(eval_expr(a, obj, bindings) <= eval_expr(b, obj, bindings)),
+        Guard::Ge(a, b) => Some(eval_expr(a, obj, bindings) >= eval_expr(b, obj, bindings)),
+        Guard::IsInteger(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Int(_))),
+        Guard::IsAtom(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Atom(_))),
+        Guard::IsFloat(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Float(_))),
+        Guard::IsList(e) => {
+            let v = eval_expr(e, obj, bindings);
+            Some(matches!(v.0, Repr::Nil | Repr::Cons(_)))
+        }
+        Guard::IsTuple(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Tuple(_))),
+        Guard::IsBinary(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Binary(_))),
+        Guard::IsPid(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Pid(_))),
+        Guard::IsNumber(e) => {
+            let v = eval_expr(e, obj, bindings);
+            Some(matches!(v.0, Repr::Int(_) | Repr::Float(_)))
+        }
+        Guard::Not(inner) => eval_guard(inner, obj, bindings).map(|b| !b),
+        Guard::And(a, b) => {
+            let av = eval_guard(a, obj, bindings)?;
+            if !av {
+                Some(false)
+            } else {
+                eval_guard(b, obj, bindings)
+            }
+        }
+        Guard::Or(a, b) => {
+            let av = eval_guard(a, obj, bindings)?;
+            if av {
+                Some(true)
+            } else {
+                eval_guard(b, obj, bindings)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expr evaluation
+// ---------------------------------------------------------------------------
+
+fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Term {
+    match e {
+        Expr::MatchedObject => obj.clone(),
+        Expr::AllVars => {
+            // Collect all bound variables as a list [$1, $2, ...].
+            let mut list = Term(Repr::Nil);
+            // Iterate bound slots in reverse to build a proper list.
+            for t in bindings.iter().rev().flatten() {
+                list = Term(Repr::Cons(Box::new((t.clone(), list))));
+            }
+            list
+        }
+        Expr::Var(n) => bindings
+            .get(*n as usize)
+            .and_then(|s| s.clone())
+            .unwrap_or(Term(Repr::Nil)),
+        Expr::Literal(t) => t.clone(),
+        Expr::Tuple(exprs) => {
+            let elems: Vec<Term> = exprs
+                .iter()
+                .map(|ex| eval_expr(ex, obj, bindings))
+                .collect();
+            Term(Repr::Tuple(elems))
+        }
+        Expr::Element(n, inner) => {
+            let v = eval_expr(inner, obj, bindings);
+            if let Repr::Tuple(elems) = &v.0 {
+                elems
+                    .get(n.wrapping_sub(1))
+                    .cloned()
+                    .unwrap_or(Term(Repr::Nil))
+            } else {
+                Term(Repr::Nil)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Parse `'$N'` variable syntax. Returns `Some(N)` or `None`.
+fn parse_dollar_var(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix('$')?;
+    rest.parse::<u32>().ok()
+}
+
+/// Extract the atom name from a `Term::Atom`, or `None`.
+fn atom_name(t: &Term) -> Option<String> {
+    if let Repr::Atom(a) = &t.0 {
+        Some(a.atom().as_str().to_owned())
+    } else {
+        None
+    }
+}
+
+fn check_arity(elems: &[Term], expected: usize, op: &str) -> Result<(), String> {
+    if elems.len() != expected {
+        Err(format!(
+            "'{op}' requires {expected} elements but got {}",
+            elems.len()
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Convert a BEAM list `Term` to a `Vec<Term>`.
+///
+/// Returns `None` if `t` is not a proper list.
+pub fn term_to_list(t: &Term) -> Option<Vec<Term>> {
+    let mut result = Vec::new();
+    let mut current = t;
+    loop {
+        match &current.0 {
+            Repr::Nil => return Some(result),
+            Repr::Cons(cell) => {
+                result.push(cell.0.clone());
+                current = &cell.1;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Convert a `Vec<Term>` to a BEAM proper list.
+pub fn vec_to_list(v: Vec<Term>) -> Term {
+    let mut list = Term(Repr::Nil);
+    for t in v.into_iter().rev() {
+        list = Term(Repr::Cons(Box::new((t, list))));
+    }
+    list
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_term::Repr;
+
+    fn int(n: i64) -> Term {
+        Term(Repr::Int(n))
+    }
+
+    fn atom(s: &str) -> Term {
+        Term(Repr::Atom(dreamvm_term::AtomIndex::pack(
+            s.parse::<erly_symbols::Atom>().unwrap(),
+            0,
+            0,
+        )))
+    }
+
+    fn tuple(elems: Vec<Term>) -> Term {
+        Term(Repr::Tuple(elems))
+    }
+
+    fn nil() -> Term {
+        Term(Repr::Nil)
+    }
+
+    fn list(v: Vec<Term>) -> Term {
+        vec_to_list(v)
+    }
+
+    // Build a match spec term: [{Head, Guards, Body}]
+    fn build_spec(head: Term, guards: Vec<Term>, body: Term) -> Term {
+        let guards_list = list(guards);
+        let clause = tuple(vec![head, guards_list, body]);
+        list(vec![clause])
+    }
+
+    // -----------------------------------------------------------------------
+    // Wildcard match
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn wildcard_matches_any_object_returns_matched_object() {
+        // [{_, [], '$_'}] -- match anything, return the object itself.
+        let spec_term = build_spec(atom("_"), vec![], atom("$_"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = tuple(vec![int(1), int(2)]);
+        let result = spec.run(&obj);
+        assert_eq!(result, Some(obj));
+    }
+
+    // -----------------------------------------------------------------------
+    // Variable binding and result
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn variable_binding_returns_variable() {
+        // [{{'$1', '_'}, [], '$1'}] -- bind first element, return it.
+        let head = tuple(vec![atom("$1"), atom("_")]);
+        let spec_term = build_spec(head, vec![], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = tuple(vec![int(42), int(0)]);
+        let result = spec.run(&obj);
+        assert_eq!(result, Some(int(42)));
+    }
+
+    // -----------------------------------------------------------------------
+    // Literal match
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn literal_match_succeeds_on_equal_value() {
+        let head = tuple(vec![int(5), atom("_")]);
+        let spec_term = build_spec(head, vec![], atom("$_"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let matching = tuple(vec![int(5), int(99)]);
+        assert!(spec.run(&matching).is_some());
+
+        let non_matching = tuple(vec![int(6), int(99)]);
+        assert!(spec.run(&non_matching).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Guard: ==
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn guard_eq_passes_when_variable_equals_literal() {
+        // [{{'$1', '_'}, [{'==', '$1', 42}], '$1'}]
+        let head = tuple(vec![atom("$1"), atom("_")]);
+        let guard = tuple(vec![atom("=="), atom("$1"), int(42)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let matching = tuple(vec![int(42), int(0)]);
+        assert_eq!(spec.run(&matching), Some(int(42)));
+
+        let non_matching = tuple(vec![int(1), int(0)]);
+        assert!(spec.run(&non_matching).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Guard: is_integer
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn guard_is_integer_passes_for_int() {
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_integer"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let matching = tuple(vec![int(99)]);
+        assert!(spec.run(&matching).is_some());
+
+        let non_matching = tuple(vec![atom("foo")]);
+        assert!(spec.run(&non_matching).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Guard: is_atom
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn guard_is_atom_passes_for_atom() {
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_atom"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![atom("hello")])).is_some());
+        assert!(spec.run(&tuple(vec![int(1)])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Guard: <
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn guard_lt_filters_correctly() {
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("<"), atom("$1"), int(10)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(5)])).is_some());
+        assert!(spec.run(&tuple(vec![int(10)])).is_none());
+        assert!(spec.run(&tuple(vec![int(15)])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Guard: not
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn guard_not_inverts_result() {
+        let head = tuple(vec![atom("$1")]);
+        let inner = tuple(vec![atom("is_integer"), atom("$1")]);
+        let guard = tuple(vec![atom("not"), inner]);
+        let spec_term = build_spec(head, vec![guard], atom("$_"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        // non-integer should pass (not(is_integer) = true)
+        assert!(spec.run(&tuple(vec![atom("x")])).is_some());
+        // integer should fail
+        assert!(spec.run(&tuple(vec![int(1)])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Guard: and
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn guard_and_requires_both() {
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let g1 = tuple(vec![atom("is_integer"), atom("$1")]);
+        let g2 = tuple(vec![atom("is_atom"), atom("$2")]);
+        let guard = tuple(vec![atom("and"), g1, g2]);
+        let spec_term = build_spec(head, vec![guard], atom("$$"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(1), atom("ok")])).is_some());
+        assert!(spec.run(&tuple(vec![atom("x"), atom("ok")])).is_none());
+        assert!(spec.run(&tuple(vec![int(1), int(2)])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Result: $$ (all vars)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn result_all_vars_returns_list_of_bindings() {
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let spec_term = build_spec(head, vec![], atom("$$"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let obj = tuple(vec![int(10), int(20)]);
+        let result = spec.run(&obj);
+        // Result should be a list containing the bound variables.
+        assert!(result.is_some());
+        let r = result.unwrap();
+        // The list should contain int(10) and int(20) in some order.
+        let elems = term_to_list(&r).unwrap();
+        assert!(elems.contains(&int(10)));
+        assert!(elems.contains(&int(20)));
+    }
+
+    // -----------------------------------------------------------------------
+    // Multiple clauses: first match wins
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn first_matching_clause_wins() {
+        let head1 = tuple(vec![int(1)]);
+        let clause1 = tuple(vec![head1, nil(), int(100)]);
+        let head2 = tuple(vec![atom("_")]);
+        let clause2 = tuple(vec![head2, nil(), int(999)]);
+        let spec_term = list(vec![clause1, clause2]);
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        // First clause matches int(1): returns 100.
+        let obj1 = tuple(vec![int(1)]);
+        assert_eq!(spec.run(&obj1), Some(int(100)));
+
+        // First clause doesn't match int(2); second clause (wildcard) matches.
+        let obj2 = tuple(vec![int(2)]);
+        assert_eq!(spec.run(&obj2), Some(int(999)));
+    }
+
+    // -----------------------------------------------------------------------
+    // Compile errors
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn compile_error_on_non_list_spec() {
+        let result = compile_match_spec(&int(42));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn compile_error_on_non_3tuple_clause() {
+        let bad_clause = tuple(vec![atom("_"), nil()]); // only 2 elements
+        let spec_term = list(vec![bad_clause]);
+        let result = compile_match_spec(&spec_term);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn compile_error_on_unknown_guard_op() {
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("orelse"), atom("$1"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$_"));
+        let result = compile_match_spec(&spec_term);
+        assert!(result.is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Tuple result expression
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn result_tuple_constructs_result() {
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let body = tuple(vec![atom("$2"), atom("$1")]); // swap
+        let spec_term = build_spec(head, vec![], body);
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let obj = tuple(vec![int(1), int(2)]);
+        let result = spec.run(&obj).unwrap();
+        assert_eq!(result, tuple(vec![int(2), int(1)]));
+    }
+
+    // -----------------------------------------------------------------------
+    // Guard: or
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn guard_or_passes_when_either_succeeds() {
+        let head = tuple(vec![atom("$1")]);
+        let g1 = tuple(vec![atom("is_integer"), atom("$1")]);
+        let g2 = tuple(vec![atom("is_atom"), atom("$1")]);
+        let guard = tuple(vec![atom("or"), g1, g2]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(1)])).is_some());
+        assert!(spec.run(&tuple(vec![atom("x")])).is_some());
+        // float: neither int nor atom
+        assert!(spec.run(&tuple(vec![Term(Repr::Float(1.0))])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Guard: >=
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn guard_ge_passes_on_equal_and_greater() {
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom(">="), atom("$1"), int(5)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(5)])).is_some());
+        assert!(spec.run(&tuple(vec![int(10)])).is_some());
+        assert!(spec.run(&tuple(vec![int(4)])).is_none());
+    }
+}

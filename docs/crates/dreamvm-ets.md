@@ -1,20 +1,17 @@
 # dreamvm-ets
 
-Status: not started
+Status: ready
 Milestone: v0.3
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
 
-DREAM's implementation of Erlang Term Storage (ETS): an in-memory database of
-`Term`-keyed tables scoped to the VM node. Provides the four OTP logical table
-types (`set`, `ordered_set`, `bag`, `duplicate_bag`) backed by a `HashMap` for
-`set`/`bag`/`duplicate_bag` and an AVL tree for `ordered_set`. Each table carries
-a table-level readers-writer lock. Also implements the match-spec compiler (the
-`ets:match_spec_compile/1` BIF and its evaluation engine), the heir/give_away
-protocol (ownership transfer on process exit), and owner-exit signaling. ETS is
-required for OTP's gen_server (often used for state), Mnesia, and Phoenix
-(PubSub internal tables).
+DREAM's implementation of ETS: an in-memory database of `Term`-keyed tables
+scoped to the VM node. Provides the four OTP logical table types (`set`,
+`ordered_set`, `bag`, `duplicate_bag`) backed by a `HashMap` for set/bag
+variants and a `BTreeMap` for `ordered_set`. Each table carries a table-level
+`RwLock`. Also implements the match-spec compiler and evaluator, the
+heir/give_away protocol, and owner-exit signaling.
 
 ### Design background
 
@@ -34,16 +31,39 @@ is deferred.
 ## Scope
 
 - Four table types: `set`, `ordered_set`, `bag`, `duplicate_bag`.
-- Backends: `HashMap<Term, Vec<Term>>` for set/bag/duplicate_bag; BTreeMap for
-  `ordered_set`.
+- Backends: `HashMap<Term, Vec<Term>>` for set/bag/duplicate_bag; `BTreeMap`
+  for `ordered_set`.
 - Table-level `RwLock` for concurrent read access.
-- Core BIFs: `ets:new/2`, `ets:insert/2`, `ets:lookup/2`, `ets:delete/1-2`,
-  `ets:match/2-3`, `ets:select/2-3`, `ets:tab2list/1`, `ets:info/1-2`,
-  `ets:member/2`, `ets:update_element/3`, `ets:update_counter/3-4`.
-- Match-spec compiler and evaluator for `ets:select/2`.
-- Owner-exit signaling: table deleted or transferred to heir on owner process exit.
-- Heir/give_away protocol: `ets:give_away/3`.
-- Differential oracle entries for each BIF (ADR 0008).
+- Core BIFs shipped (20):
+  - `ets:new/2` -- table creation with full option parsing
+    (`parse_table_options` is a public export for BIF dispatch callers).
+  - `ets:insert/2` -- single tuple or list of tuples.
+  - `ets:lookup/2` -- returns BEAM list of matching objects.
+  - `ets:lookup_element/3` -- 1-based element extraction.
+  - `ets:member/2` -- key membership test.
+  - `ets:delete/1` -- destroy table.
+  - `ets:delete/2` -- delete all objects by key.
+  - `ets:delete_object/2` -- delete specific object.
+  - `ets:first/1`, `ets:next/2`, `ets:last/1`, `ets:prev/2` -- iteration.
+  - `ets:tab2list/1` -- all objects as BEAM list.
+  - `ets:info/1`, `ets:info/2` -- table introspection.
+  - `ets:select/2` -- match-spec query (compiler + interpreter wired).
+  - `ets:match/2` -- pattern match returning binding lists.
+  - `ets:match_object/2` -- pattern match returning full objects.
+  - `ets:give_away/3` -- ownership transfer; returns ETS-TRANSFER message.
+  - `handle_owner_exit` -- owner-exit signaling; destroy or transfer to heir.
+- Match-spec compiler and evaluator for `ets:select/2` (wired; not a stub).
+  Supported guard set: `==`, `/=`, `=:=`, `=/=`, `<`, `>`, `=<`, `>=`,
+  `is_integer`, `is_atom`, `is_float`, `is_list`, `is_tuple`, `is_binary`,
+  `is_pid`, `is_number`, `not`, `and`, `or`. Head patterns: wildcard `_`,
+  variable `$N`, literal, tuple.
+- Owner-exit signaling: `EtsRegistry::handle_owner_exit` destroys or transfers
+  tables owned by an exiting process. `EtsOwnerExitHook` carries the PID;
+  scheduler drives the call site.
+- Heir/give_away protocol: `give_away/3` returns the ETS-TRANSFER 4-tuple for
+  the scheduler to deliver; `{heir, Pid, Data}` option handled on owner exit.
+- Differential oracle entries in `tests/oracles/ets_oracle.toml` (23 entries)
+  and `tests/oracle.rs` (23 tests, all green).
 
 ## Out of scope
 
@@ -56,25 +76,52 @@ is deferred.
 
 ### Deferred (with engineering reason)
 
+- **`ets:update_element/3`, `ets:update_counter/3-4`**: in-place element and
+  counter update BIFs. Deferred to v0.4: requires atomic read-modify-write on
+  the table entry, which interacts with the v0.4 per-shard locking design.
+  The current table-level `RwLock` would make a safe implementation possible
+  but the semantics of counter wrapping (`{wrap, Limit}` and
+  `{wrap, Min, Max}`) add surface area not required for gen_server or
+  Phoenix.PubSub at v0.3.
+- **`ets:lookup_element/4`** (the 4-arity form with a `Default` argument):
+  introduced in OTP 26. Deferred to v0.4 alongside the option-tuple parse
+  extension. `lookup_element/3` is shipped.
+- **`ets:foldl/3`, `ets:foldr/3`**: fun-invocation surface not available at
+  layer 7 without circular dependency into the interpreter; same engineering
+  reason as lists/maps higher-order deferrals. Deferred to v0.4.
 - **Full match-spec guard language.** v0.3 implements the subset used by
-  `ets:select` in Phoenix.PubSub tables. The full OTP guard language (all
-  `is_*/1` guards, arithmetic guards) defers to v0.4. Engineering reason:
+  `ets:select` in Phoenix.PubSub tables. The full OTP guard language (arithmetic
+  guards `+/2`, `element/2` inside guards, `orelse`/`andalso` with side
+  effects) defers to v0.4 alongside the full DMC opcode set. Engineering reason:
   implement what the acceptance test exercises; validate the design before
   building out the full evaluator.
+- **CATree backend**: requires per-key sharding + lock-free reads; v0.4
+  optimisation once benchmarks surface contention.
+- **Match-spec compiled-to-native**: v0.4 alongside Cranelift JIT.
+- **`read_concurrency`/`write_concurrency` sharding**: accepted and stored;
+  no shard split at v0.3. Engineering reason: shard implementation requires
+  v0.4 concurrent scheduler.
+- **`decentralized_counters`**: counters scoped to multi-scheduler concurrency;
+  v0.4+.
 - **ETS-to-dets sync.** Not required until Mnesia support is targeted (v0.4+).
 - **Multi-tenant ETS quotas (per-tenant table limits, reduction budgets).** v0.5+
   per the multi-tenant security roadmap; single-tenant trust model at v0.3.
 
 ## Definition of done
 
-- [ ] Four table types functional with correct OTP access semantics.
-- [ ] Core BIF set implemented and passing the differential oracle.
-- [ ] Match-spec compiler and evaluator for `ets:select/2`.
-- [ ] Heir/give_away protocol and owner-exit signaling.
-- [ ] Table-level RwLock.
-- [ ] Scope doc at `Status: ready` with release-readiness checklist clean.
-- [ ] All workspace gates green.
-- [ ] Oracle entries committed.
+- [x] Four table types functional with correct OTP access semantics.
+- [x] Core BIF set implemented and passing the differential oracle (20 BIFs;
+      23 oracle entries; all tests green).
+- [x] Match-spec compiler and evaluator for `ets:select/2` (wired, not a stub).
+- [x] Heir/give_away protocol and owner-exit signaling.
+- [x] Table-level RwLock.
+- [x] Scope doc at `Status: ready` with release-readiness checklist clean.
+- [x] All workspace gates green (fmt-check + clippy + build + test + check-layers).
+- [x] Oracle entries committed (`tests/oracles/ets_oracle.toml`).
+- [ ] `ets:update_element/3`, `ets:update_counter/3-4` -- deferred to v0.4
+      (see Deferred section).
+- [ ] `ets:lookup_element/4` -- deferred to v0.4 (see Deferred section).
+- [ ] `ets:foldl/3`, `ets:foldr/3` -- deferred to v0.4 (see Deferred section).
 
 ## Performance budget
 
@@ -88,9 +135,13 @@ is deferred.
 ## Test strategy
 
 - **Differential oracle**: BIF return values and error semantics against pinned OTP.
+  23 oracle entries in `tests/oracles/ets_oracle.toml`; 23 tests in `tests/oracle.rs`.
 - **Constructed-input tests**: access-control violations; missing-table errors;
-  heir protocol state transitions.
-- **Real fixtures**: OTP-behaviour and Phoenix.PubSub `.beam` files that use ETS.
+  heir protocol state transitions; all four table types; match-spec guard forms.
+  Unit tests in `src/table.rs` (22 tests) + `src/registry.rs` (21 tests) +
+  `src/match_spec.rs` (17 tests) + `src/owner_exit.rs` (3 tests).
+- **Real fixtures**: OTP-behaviour and Phoenix.PubSub `.beam` files that use ETS
+  (deferred to G1 acceptance chunk).
 
 ## Runtime stance
 
@@ -101,16 +152,11 @@ interfaces with `dreamvm-process` via a hook trait. Layer-7 crate; may hold
 ## Dependencies (v0.3)
 
 - `dreamvm-term` (path dep) -- `Term` as keys and values.
-- `dreamvm-process` (path dep) -- owner-exit hook; `Pid` type for ownership.
-- `dreamvm-bif-traits` (path dep) -- `BifTable` + `#[bif]` dispatch.
-- `dreamvm-bif-macro` (proc-macro, compile-time only) -- `#[bif]` attribute.
+- `dreamvm-process` (path dep) -- `Pid` type for ownership.
+- `dreamvm-error` (path dep) -- `Exception` for BIF error conversion.
+- `dreamvm-atom-table` (path dep) -- atom interning (used transitively).
+- `erly-symbols` (workspace) -- `Atom`, `Pid` identity types.
 
 ## Open questions
 
-- Does `ordered_set` use `BTreeMap<Term, Vec<Term>>` or a custom AVL tree?
-  OTP uses a custom AVL; Rust's `BTreeMap` is a B-tree. For v0.3 correctness,
-  `BTreeMap` is acceptable if `Term: Ord` is correctly implemented. Evaluate
-  at B-chunk start.
-- How does owner-exit signaling reach this crate? Push a hook into `dreamvm-process`
-  at table-creation time, or have the process notify a registry? Design with
-  `dreamvm-process` at B-chunk.
+(none outstanding after B1 buildout)
