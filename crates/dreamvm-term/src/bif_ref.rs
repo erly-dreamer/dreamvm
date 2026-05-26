@@ -1,4 +1,4 @@
-//! BIF reference type used in IR operands.
+//! BIF reference type and resolver trait used in IR operands.
 
 /// A reference to a Built-In Function (BIF) by index into the BIF
 /// registry built at VM startup.
@@ -34,4 +34,26 @@ impl BifRef {
     pub fn index(self) -> u32 {
         self.0
     }
+}
+
+/// Resolves a BIF MFA triple to a [`BifRef`] index at IR-lowering time.
+///
+/// Defined here (layer 4) so that both `dreamvm-ir` (layer 6) and
+/// `dreamvm-bif-erlang` (layer 6) can use it without either crate
+/// depending on the other.
+///
+/// The canonical implementor is `dreamvm_bif_erlang::BifTable`. A test
+/// implementation may hard-code a fixed set of MFAs.
+pub trait BifResolver {
+    /// Look up a BIF by `(module, function, arity)`.
+    ///
+    /// Returns `Some(BifRef)` if the MFA is registered, `None` if it is
+    /// not a known BIF (in which case the caller should treat it as an
+    /// external call or emit an error).
+    fn resolve_bif(
+        &self,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+    ) -> Option<BifRef>;
 }

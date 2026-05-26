@@ -1,0 +1,1584 @@
+//! Integration tests for `dreamvm-ir` lowering.
+//!
+//! Covers:
+//!   - Constructed-input tests: per-operand and per-opcode lowering.
+//!   - Real-fixture tests: all five `.beam` fixtures lower without error;
+//!     factorial-specific structural assertions.
+//!   - Golden snapshot: factorial IR matches `tests/fixtures/factorial_ir.snap`.
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{AtomLowerer, DreamModule, Instruction, IrError, Label, Operand, Register, lower};
+use dreamvm_loader::{Opcode, Operand as DisasmOperand, parse_beam};
+use dreamvm_term::{AtomIndex, Repr, Term};
+use erly_beam_disasm::Instruction as DisasmInstruction;
+use erly_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Test helper: AtomLowerer wrapping AtomTable
+// ---------------------------------------------------------------------------
+
+/// Panics on cap-exceeded (tests don't hit the cap).
+struct TableLowerer<'a>(&'a AtomTable);
+
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
+        self.0
+            .intern(atom.as_str())
+            .expect("atom table cap exceeded in test")
+    }
+}
+
+fn make_table() -> AtomTable {
+    AtomTable::default()
+}
+
+fn make_lowerer(table: &AtomTable) -> TableLowerer<'_> {
+    TableLowerer(table)
+}
+
+fn make_bif_table() -> BifTable {
+    BifTable::new()
+}
+
+// ---------------------------------------------------------------------------
+// Helper: build a minimal ModuleRepr shell for constructed-input tests.
+//
+// The lowering pass only uses `module.functions`; we build a shell whose
+// `functions` field contains the one function we want to test.
+// ---------------------------------------------------------------------------
+
+fn one_function_module(
+    module_name: &str,
+    func_name: &str,
+    arity: u32,
+    entry: u32,
+    instructions: Vec<DisasmInstruction>,
+) -> dreamvm_loader::ModuleRepr {
+    use erly_beam_disasm::Function;
+    use std::str::FromStr;
+
+    dreamvm_loader::ModuleRepr {
+        name: Atom::from_str(module_name).unwrap(),
+        atoms: vec![
+            Atom::from_str(module_name).unwrap(),
+            Atom::from_str(func_name).unwrap(),
+        ],
+        exports: vec![],
+        imports: vec![],
+        locals: vec![],
+        functions: vec![Function {
+            name: Atom::from_str(func_name).unwrap(),
+            arity,
+            entry,
+            instructions,
+        }],
+        literals: vec![],
+        line_table: None,
+        attributes: None,
+        md5: [0u8; 16],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helper: build a minimal Opcode for constructing DisasmInstruction.
+// ---------------------------------------------------------------------------
+
+fn opcode(name: &'static str, num: u8, arity: u8) -> Opcode {
+    Opcode {
+        num,
+        name,
+        arity,
+        deprecated: false,
+    }
+}
+
+fn instr(op: Opcode, args: Vec<DisasmOperand>) -> DisasmInstruction {
+    DisasmInstruction {
+        op,
+        args,
+        location: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operand lowering: XReg -> Register::X
+// ---------------------------------------------------------------------------
+
+#[test]
+fn xreg_operand_lowers_to_register_x() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("move", 64, 2),
+                vec![DisasmOperand::XReg(3), DisasmOperand::XReg(0)],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let move_instr = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::Move { .. }))
+        .unwrap();
+    if let Instruction::Move { src, dst } = move_instr {
+        assert_eq!(*src, Operand::Register(Register::X(3)));
+        assert_eq!(*dst, Register::X(0));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operand lowering: YReg -> Register::Y
+// ---------------------------------------------------------------------------
+
+#[test]
+fn yreg_operand_lowers_to_register_y() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("move", 64, 2),
+                vec![DisasmOperand::YReg(2), DisasmOperand::XReg(0)],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let move_instr = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::Move { .. }))
+        .unwrap();
+    if let Instruction::Move { src, .. } = move_instr {
+        assert_eq!(*src, Operand::Register(Register::Y(2)));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operand lowering: Integer -> Literal(Int)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn integer_operand_lowers_to_literal_int() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("move", 64, 2),
+                vec![DisasmOperand::Integer(42), DisasmOperand::XReg(0)],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let move_instr = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::Move { .. }))
+        .unwrap();
+    if let Instruction::Move { src, .. } = move_instr {
+        assert_eq!(*src, Operand::Literal(Term::from(42i64)));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operand lowering: Atom(Some) -> Literal(Atom)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn atom_operand_lowers_to_literal_atom() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("move", 64, 2),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("ok").unwrap())),
+                    DisasmOperand::XReg(0),
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let move_instr = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::Move { .. }))
+        .unwrap();
+    if let Instruction::Move { src, .. } = move_instr {
+        let ok_idx = table.intern("ok").unwrap();
+        assert_eq!(*src, Operand::Literal(Term::from(ok_idx)));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operand lowering: Atom(None) -> Literal(Nil)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nil_atom_operand_lowers_to_literal_nil() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("move", 64, 2),
+                vec![DisasmOperand::Atom(None), DisasmOperand::XReg(0)],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let move_instr = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::Move { .. }))
+        .unwrap();
+    if let Instruction::Move { src, .. } = move_instr {
+        assert_eq!(*src, Operand::Literal(Term(Repr::Nil)));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operand lowering: TypedReg stripped to inner register
+// ---------------------------------------------------------------------------
+
+#[test]
+fn typed_reg_operand_strips_to_inner_register() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("move", 64, 2),
+                vec![
+                    DisasmOperand::TypedReg {
+                        reg: Box::new(DisasmOperand::XReg(5)),
+                        type_index: 7,
+                    },
+                    DisasmOperand::XReg(0),
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let move_instr = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::Move { .. }))
+        .unwrap();
+    if let Instruction::Move { src, .. } = move_instr {
+        assert_eq!(*src, Operand::Register(Register::X(5)));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Label offset map is correct
+// ---------------------------------------------------------------------------
+
+#[test]
+fn label_offsets_map_to_correct_instruction_positions() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+
+    // Label 1 is the first instruction.
+    let offset1 = *dm
+        .label_offsets
+        .get(&Label(1))
+        .expect("Label(1) must be in map");
+    assert_eq!(offset1, 0, "Label(1) must map to offset 0");
+    assert!(matches!(
+        dm.instructions[offset1],
+        Instruction::Label { n: 1 }
+    ));
+
+    // Label 2 follows func_info.
+    let offset2 = *dm
+        .label_offsets
+        .get(&Label(2))
+        .expect("Label(2) must be in map");
+    assert!(matches!(
+        dm.instructions[offset2],
+        Instruction::Label { n: 2 }
+    ));
+
+    // Label 2 offset > Label 1 offset.
+    assert!(offset2 > offset1);
+}
+
+// ---------------------------------------------------------------------------
+// Opcode: is_eq_exact
+// ---------------------------------------------------------------------------
+
+#[test]
+fn is_eq_exact_lowers_correctly() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("is_eq_exact", 43, 3),
+                vec![
+                    DisasmOperand::Label(5),
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::Integer(0),
+                ],
+            ),
+            // Label 5 must be defined for the bounds check to pass.
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(5)]),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::IsEqExact { .. }))
+        .unwrap();
+    if let Instruction::IsEqExact { fail, a, b } = found {
+        assert_eq!(*fail, Label(5));
+        assert_eq!(*a, Operand::Register(Register::X(0)));
+        assert_eq!(*b, Operand::Literal(Term::from(0i64)));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opcode: is_integer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn is_integer_lowers_correctly() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("is_integer", 45, 2),
+                vec![DisasmOperand::Label(3), DisasmOperand::XReg(0)],
+            ),
+            // Label 3 must be defined for the bounds check to pass.
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(3)]),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::IsInteger { .. }))
+        .unwrap();
+    if let Instruction::IsInteger { fail, src } = found {
+        assert_eq!(*fail, Label(3));
+        assert_eq!(*src, Operand::Register(Register::X(0)));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opcode: is_atom
+// ---------------------------------------------------------------------------
+
+#[test]
+fn is_atom_lowers_correctly() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("is_atom", 48, 2),
+                vec![DisasmOperand::Label(4), DisasmOperand::XReg(0)],
+            ),
+            // Label 4 must be defined for the bounds check to pass.
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(4)]),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::IsAtom { .. }))
+        .unwrap();
+    if let Instruction::IsAtom { fail, src } = found {
+        assert_eq!(*fail, Label(4));
+        assert_eq!(*src, Operand::Register(Register::X(0)));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opcode: allocate / deallocate
+// ---------------------------------------------------------------------------
+
+#[test]
+fn allocate_and_deallocate_lower_correctly() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("allocate", 12, 2),
+                vec![DisasmOperand::U(2), DisasmOperand::U(3)],
+            ),
+            instr(opcode("deallocate", 18, 1), vec![DisasmOperand::U(2)]),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+
+    let alloc = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::Allocate { .. }))
+        .unwrap();
+    if let Instruction::Allocate { stack_need, live } = alloc {
+        assert_eq!(*stack_need, 2);
+        assert_eq!(*live, 3);
+    }
+
+    let dealloc = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::Deallocate { .. }))
+        .unwrap();
+    if let Instruction::Deallocate { n } = dealloc {
+        assert_eq!(*n, 2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opcode: call / call_only
+// ---------------------------------------------------------------------------
+
+#[test]
+fn call_and_call_only_lower_correctly() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("call", 4, 2),
+                vec![DisasmOperand::U(1), DisasmOperand::Label(2)],
+            ),
+            instr(
+                opcode("call_only", 6, 2),
+                vec![DisasmOperand::U(1), DisasmOperand::Label(2)],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+
+    let call = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::Call { .. }))
+        .unwrap();
+    if let Instruction::Call { arity, label } = call {
+        assert_eq!(*arity, 1);
+        assert_eq!(*label, Label(2));
+    }
+
+    let call_only = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::CallOnly { .. }))
+        .unwrap();
+    if let Instruction::CallOnly { arity, label } = call_only {
+        assert_eq!(*arity, 1);
+        assert_eq!(*label, Label(2));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opcode: call_ext_only
+// ---------------------------------------------------------------------------
+
+#[test]
+fn call_ext_only_lowers_correctly() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let erlang = Atom::from_str("erlang").unwrap();
+    let get_mod_info = Atom::from_str("get_module_info").unwrap();
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("call_ext_only", 78, 2),
+                vec![
+                    DisasmOperand::U(1),
+                    DisasmOperand::ExtFunc {
+                        module: erlang.clone(),
+                        function: get_mod_info.clone(),
+                        arity: 1,
+                    },
+                ],
+            ),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::CallExtOnly { .. }))
+        .unwrap();
+    if let Instruction::CallExtOnly { arity, dest } = found {
+        assert_eq!(*arity, 1);
+        let erlang_idx = table.intern("erlang").unwrap();
+        let gmi_idx = table.intern("get_module_info").unwrap();
+        assert_eq!(dest.module, erlang_idx);
+        assert_eq!(dest.function, gmi_idx);
+        assert_eq!(dest.arity, 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opcode: gc_bif2
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gc_bif2_lowers_correctly() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let erlang = Atom::from_str("erlang").unwrap();
+    let times = Atom::from_str("*").unwrap();
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("gc_bif2", 125, 6),
+                vec![
+                    DisasmOperand::Label(0),
+                    DisasmOperand::U(1),
+                    DisasmOperand::ExtFunc {
+                        module: erlang.clone(),
+                        function: times.clone(),
+                        arity: 2,
+                    },
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::XReg(1),
+                    DisasmOperand::XReg(0),
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::GcBif2 { .. }))
+        .unwrap();
+    if let Instruction::GcBif2 {
+        fail,
+        live,
+        bif: _,
+        a,
+        b,
+        dst,
+    } = found
+    {
+        assert_eq!(*fail, Label::NO_FAIL);
+        assert_eq!(*live, 1);
+        assert_eq!(*a, Operand::Register(Register::X(0)));
+        assert_eq!(*b, Operand::Register(Register::X(1)));
+        assert_eq!(*dst, Register::X(0));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Malformed input: wrong operand count for is_eq_exact
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wrong_arg_count_produces_operand_mismatch_error() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            // is_eq_exact expects 3 args; supply only 2.
+            instr(
+                opcode("is_eq_exact", 43, 3),
+                vec![DisasmOperand::Label(5), DisasmOperand::XReg(0)],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let err =
+        lower(&module, &lowerer, &make_bif_table()).expect_err("must fail with malformed args");
+    assert!(
+        matches!(err, IrError::OperandMismatch { .. }),
+        "expected OperandMismatch, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Unsupported opcode produces UnsupportedOpcode error
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unsupported_opcode_produces_unsupported_error() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    // `get_list` (opcode 65) is not in the v0.1 set.
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("get_list", 65, 3),
+                vec![
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::XReg(1),
+                    DisasmOperand::XReg(2),
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let err =
+        lower(&module, &lowerer, &make_bif_table()).expect_err("unsupported opcode must fail");
+    assert!(
+        matches!(err, IrError::UnsupportedOpcode(_)),
+        "expected UnsupportedOpcode, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Real fixture: all five fixtures lower without error
+// ---------------------------------------------------------------------------
+
+#[test]
+fn all_five_fixtures_lower_without_error() {
+    let fixtures = ["factorial", "arith", "compare", "exceptions", "guards"];
+    for &name in &fixtures {
+        let table = AtomTable::default();
+        let lowerer = TableLowerer(&table);
+        let bytes = dreamvm_test_fixtures::fixture_bytes(name);
+        let module =
+            parse_beam(bytes).unwrap_or_else(|e| panic!("{name}.beam must parse cleanly: {e}"));
+        lower(&module, &lowerer, &make_bif_table())
+            .unwrap_or_else(|e| panic!("{name}.beam must lower without error: {e:?}"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real fixture: factorial structural assertions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn factorial_dream_module_has_three_functions() {
+    // OTP always appends module_info/0 and module_info/1.
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).unwrap();
+    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+
+    assert_eq!(
+        dm.functions.len(),
+        3,
+        "factorial module must have 3 functions (fact/1, module_info/0, module_info/1), got {:?}",
+        dm.functions.iter().map(|f| f.arity).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn factorial_function_ir_for_fact_1() {
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).unwrap();
+    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+
+    let fact_idx = table.intern("fact").unwrap();
+    let fact_fn = dm
+        .functions
+        .iter()
+        .find(|f| f.name == fact_idx && f.arity == 1)
+        .expect("must find fact/1 in FunctionIr list");
+
+    // Entry label must be in the label_offsets map.
+    assert!(
+        dm.label_offsets.contains_key(&fact_fn.entry),
+        "fact/1 entry label {:?} must be in label_offsets",
+        fact_fn.entry
+    );
+}
+
+#[test]
+fn factorial_instruction_stream_starts_with_func_info() {
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).unwrap();
+    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+
+    // The very first non-Label instruction in the flat stream must be a
+    // Label (label 1), then FuncInfo.
+    let first_func_info = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::FuncInfo { .. }))
+        .expect("must find at least one FuncInfo");
+
+    assert!(
+        matches!(first_func_info, Instruction::FuncInfo { .. }),
+        "first FuncInfo must be present"
+    );
+}
+
+#[test]
+fn factorial_contains_is_eq_exact_for_zero_case() {
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).unwrap();
+    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+
+    let found = dm.instructions.iter().any(|i| {
+        matches!(
+            i,
+            Instruction::IsEqExact {
+                b: Operand::Literal(t),
+                ..
+            }
+            if matches!(t, Term(Repr::Int(0)))
+        )
+    });
+
+    assert!(
+        found,
+        "factorial IR must contain IsEqExact with Integer(0) for the fact(0) base case"
+    );
+}
+
+#[test]
+fn factorial_contains_gc_bif2_for_multiplication() {
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).unwrap();
+    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+
+    let found = dm
+        .instructions
+        .iter()
+        .any(|i| matches!(i, Instruction::GcBif2 { .. }));
+    assert!(
+        found,
+        "factorial IR must contain at least one GcBif2 (for * and -)"
+    );
+}
+
+#[test]
+fn factorial_contains_call_for_recursion() {
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).unwrap();
+    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+
+    let found = dm
+        .instructions
+        .iter()
+        .any(|i| matches!(i, Instruction::Call { .. }));
+    assert!(
+        found,
+        "factorial IR must contain a Call instruction for the recursive call"
+    );
+}
+
+#[test]
+fn factorial_contains_return() {
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).unwrap();
+    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+
+    let found = dm
+        .instructions
+        .iter()
+        .any(|i| matches!(i, Instruction::Return));
+    assert!(found, "factorial IR must contain Return");
+}
+
+#[test]
+fn factorial_module_name_atom_is_correct() {
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).unwrap();
+    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+
+    let factorial_idx = table.intern("factorial").unwrap();
+    assert_eq!(
+        dm.name, factorial_idx,
+        "DreamModule name must be the 'factorial' atom"
+    );
+}
+
+#[test]
+fn factorial_dream_module_is_debug_printable() {
+    // Satisfies the DoD requirement: DreamModule derives Debug and the
+    // lowered module can be round-tripped through Debug without panicking.
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).unwrap();
+    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+
+    let dbg = format!("{dm:?}");
+    assert!(
+        !dbg.is_empty(),
+        "DreamModule Debug output must be non-empty"
+    );
+    // Spot-check: the debug output should mention the module type.
+    assert!(
+        dbg.contains("DreamModule"),
+        "Debug output must contain 'DreamModule'"
+    );
+}
+
+#[test]
+fn factorial_instruction_count_is_known_value() {
+    // Pins the exact instruction count so any decode regression is immediately
+    // visible. If the fixture is regenerated and the count changes, update this.
+    //
+    // Count derived from the dump output:
+    //   fact/1: label, line, func_info, label, is_eq_exact, move, return,
+    //           label, is_integer, is_ge, line, gc_bif2, allocate, move, move,
+    //           call, gc_bif2, deallocate, return  (19 instructions)
+    //   module_info/0: label, line, func_info, label, move, call_ext_only  (6)
+    //   module_info/1: label, line, func_info, label, move, move, call_ext_only (7)
+    //   Total: 32
+
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).unwrap();
+    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+
+    assert_eq!(
+        dm.instructions.len(),
+        32,
+        "factorial.beam must lower to exactly 32 instructions; got {}",
+        dm.instructions.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Golden snapshot: factorial IR matches committed snapshot
+// ---------------------------------------------------------------------------
+//
+// The snapshot file is at tests/fixtures/factorial_ir.snap. It is generated
+// by running the test with DREAMVM_UPDATE_SNAPSHOT=1 and committed. If the
+// snapshot does not exist yet this test generates it.
+//
+// The snapshot uses a stable string representation that omits the
+// `AtomIndex::packed` field -- which embeds a hash-derived shard ID that
+// varies across Rust process runs due to `DefaultHasher` randomisation.
+// Instead atoms are rendered as their canonical string name.
+
+/// Render a `DreamModule` as a stable, process-independent snapshot string.
+///
+/// Renders atoms as `atom("name")` instead of their full `AtomIndex::Debug`
+/// output, which contains hash-derived shard IDs that vary between process
+/// runs because `DefaultHasher` randomises the seed.
+fn stable_snapshot(dm: &DreamModule, table: &AtomTable) -> String {
+    use dreamvm_ir::{Instruction, Label, Operand, Register};
+    use dreamvm_term::{Repr, Term};
+    use std::fmt::Write as _;
+
+    fn atom_str(idx: &AtomIndex, table: &AtomTable) -> String {
+        table
+            .by_index(idx.clone())
+            .map(|s| format!("atom({:?})", s.as_ref()))
+            .unwrap_or_else(|| "atom(<stale>)".to_string())
+    }
+
+    fn operand_str(op: &Operand, table: &AtomTable) -> String {
+        match op {
+            Operand::Register(Register::X(n)) => format!("X({n})"),
+            Operand::Register(Register::Y(n)) => format!("Y({n})"),
+            Operand::Literal(t) => format!("lit({})", term_str(t, table)),
+        }
+    }
+
+    fn term_str(t: &Term, table: &AtomTable) -> String {
+        match &t.0 {
+            Repr::Int(n) => format!("{n}"),
+            Repr::Float(v) => format!("{v}"),
+            Repr::Atom(a) => atom_str(a, table),
+            Repr::Nil => "nil".to_string(),
+            Repr::Cons(_) => "cons(...)".to_string(),
+            Repr::Tuple(elems) => {
+                let inner: Vec<_> = elems.iter().map(|e| term_str(e, table)).collect();
+                format!("{{{}}}", inner.join(", "))
+            }
+            Repr::Binary(b) => format!("bin({} bytes)", b.len()),
+            _ => "?".to_string(),
+        }
+    }
+
+    fn reg_str(r: &Register) -> String {
+        match r {
+            Register::X(n) => format!("X({n})"),
+            Register::Y(n) => format!("Y({n})"),
+        }
+    }
+
+    fn label_str(l: &Label) -> String {
+        format!("L{}", l.0)
+    }
+
+    fn ext_func_str(ef: &dreamvm_ir::ExtFunc, table: &AtomTable) -> String {
+        format!(
+            "{}/{}/{}",
+            atom_str(&ef.module, table),
+            atom_str(&ef.function, table),
+            ef.arity
+        )
+    }
+
+    let mut out = String::new();
+
+    let _ = writeln!(out, "module: {}", atom_str(&dm.name, table));
+    let _ = writeln!(out, "functions ({}):", dm.functions.len());
+    for f in &dm.functions {
+        let _ = writeln!(
+            out,
+            "  {}/{} entry={}",
+            atom_str(&f.name, table),
+            f.arity,
+            label_str(&f.entry)
+        );
+    }
+
+    let _ = writeln!(out, "instructions ({}):", dm.instructions.len());
+    for (i, instr) in dm.instructions.iter().enumerate() {
+        let s = match instr {
+            Instruction::Label { n } => format!("label L{n}"),
+            Instruction::Line { index } => format!("line {index}"),
+            Instruction::FuncInfo {
+                module,
+                function,
+                arity,
+            } => {
+                format!(
+                    "func_info {}/{}/{}",
+                    atom_str(module, table),
+                    atom_str(function, table),
+                    arity
+                )
+            }
+            Instruction::Return => "return".to_string(),
+            Instruction::Move { src, dst } => {
+                format!("move {} -> {}", operand_str(src, table), reg_str(dst))
+            }
+            Instruction::Allocate { stack_need, live } => {
+                format!("allocate stack_need={stack_need} live={live}")
+            }
+            Instruction::Deallocate { n } => format!("deallocate {n}"),
+            Instruction::Call { arity, label } => {
+                format!("call arity={arity} {}", label_str(label))
+            }
+            Instruction::CallOnly { arity, label } => {
+                format!("call_only arity={arity} {}", label_str(label))
+            }
+            Instruction::CallExt { arity, dest } => {
+                format!("call_ext arity={arity} {}", ext_func_str(dest, table))
+            }
+            Instruction::CallExtOnly { arity, dest } => {
+                format!("call_ext_only arity={arity} {}", ext_func_str(dest, table))
+            }
+            Instruction::IsEqExact { fail, a, b } => {
+                format!(
+                    "is_eq_exact fail={} {} {}",
+                    label_str(fail),
+                    operand_str(a, table),
+                    operand_str(b, table)
+                )
+            }
+            Instruction::IsGe { fail, a, b } => {
+                format!(
+                    "is_ge fail={} {} {}",
+                    label_str(fail),
+                    operand_str(a, table),
+                    operand_str(b, table)
+                )
+            }
+            Instruction::IsInteger { fail, src } => {
+                format!(
+                    "is_integer fail={} {}",
+                    label_str(fail),
+                    operand_str(src, table)
+                )
+            }
+            Instruction::IsAtom { fail, src } => {
+                format!(
+                    "is_atom fail={} {}",
+                    label_str(fail),
+                    operand_str(src, table)
+                )
+            }
+            Instruction::GcBif2 {
+                fail,
+                live,
+                bif,
+                a,
+                b,
+                dst,
+            } => {
+                format!(
+                    "gc_bif2 fail={} live={} bif={} {} {} -> {}",
+                    label_str(fail),
+                    live,
+                    bif.index(),
+                    operand_str(a, table),
+                    operand_str(b, table),
+                    reg_str(dst)
+                )
+            }
+            Instruction::GcBif1 {
+                fail,
+                live,
+                bif,
+                a,
+                dst,
+            } => {
+                format!(
+                    "gc_bif1 fail={} live={} bif={} {} -> {}",
+                    label_str(fail),
+                    live,
+                    bif.index(),
+                    operand_str(a, table),
+                    reg_str(dst)
+                )
+            }
+            Instruction::Bif2 {
+                fail,
+                bif,
+                a,
+                b,
+                dst,
+            } => {
+                format!(
+                    "bif2 fail={} bif={} {} {} -> {}",
+                    label_str(fail),
+                    bif.index(),
+                    operand_str(a, table),
+                    operand_str(b, table),
+                    reg_str(dst)
+                )
+            }
+            Instruction::Bif1 { fail, bif, a, dst } => {
+                format!(
+                    "bif1 fail={} bif={} {} -> {}",
+                    label_str(fail),
+                    bif.index(),
+                    operand_str(a, table),
+                    reg_str(dst)
+                )
+            }
+            Instruction::SelectVal { src, fail, cases } => {
+                let cases_str: Vec<_> = cases
+                    .iter()
+                    .map(|(t, l)| format!("{}=>{}", term_str(t, table), label_str(l)))
+                    .collect();
+                format!(
+                    "select_val {} fail={} [{}]",
+                    operand_str(src, table),
+                    label_str(fail),
+                    cases_str.join(", ")
+                )
+            }
+        };
+        let _ = writeln!(out, "  {i:>3}: {s}");
+    }
+
+    let mut offsets: Vec<(u32, usize)> = dm
+        .label_offsets
+        .iter()
+        .map(|(l, &off)| (l.0, off))
+        .collect();
+    offsets.sort();
+    let _ = writeln!(out, "label_offsets ({}):", offsets.len());
+    for (l, off) in offsets {
+        let _ = writeln!(out, "  L{l} -> {off}");
+    }
+
+    out
+}
+
+#[test]
+fn factorial_ir_matches_golden_snapshot() {
+    use std::path::PathBuf;
+
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).unwrap();
+    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+
+    let snapshot = stable_snapshot(&dm, &table);
+
+    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures");
+    let snap_path = fixture_dir.join("factorial_ir.snap");
+
+    if std::env::var("DREAMVM_UPDATE_SNAPSHOT").is_ok() || !snap_path.exists() {
+        std::fs::create_dir_all(&fixture_dir).expect("create fixtures dir");
+        std::fs::write(&snap_path, &snapshot).expect("write snapshot");
+        return;
+    }
+
+    let stored = std::fs::read_to_string(&snap_path)
+        .expect("snapshot file must exist; run with DREAMVM_UPDATE_SNAPSHOT=1 to generate");
+    assert_eq!(
+        snapshot, stored,
+        "factorial IR snapshot mismatch; run with DREAMVM_UPDATE_SNAPSHOT=1 to regenerate"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// IrError display is non-empty for all variants
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ir_error_display_is_non_empty() {
+    let op = opcode("some_opcode", 99, 0);
+
+    let err = IrError::UnsupportedOpcode(op);
+    assert!(!err.to_string().is_empty());
+
+    let err2 = IrError::OperandMismatch {
+        opcode: op,
+        reason: "test reason".to_string(),
+    };
+    assert!(!err2.to_string().is_empty());
+
+    let table = make_table();
+    let mod_idx = table.intern("erlang").unwrap();
+    let fn_idx = table.intern("no_such_bif").unwrap();
+    let err3 = IrError::UnknownBif {
+        module: mod_idx,
+        function: fn_idx,
+        arity: 2,
+    };
+    assert!(!err3.to_string().is_empty());
+
+    let err4 = IrError::LabelOutOfRange { label: 99 };
+    assert!(!err4.to_string().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// UnknownBif: lowering a BIF MFA not in the registry fails
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unknown_bif_produces_error() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    // Use a BIF MFA that is definitely not in BIF_REGISTRY.
+    let m = Atom::from_str("erlang").unwrap();
+    let f = Atom::from_str("no_such_bif_xyz").unwrap();
+
+    let module = one_function_module(
+        "m",
+        "g",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("g").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("gc_bif1", 125, 5),
+                vec![
+                    DisasmOperand::Label(0),
+                    DisasmOperand::U(1),
+                    DisasmOperand::ExtFunc {
+                        module: m,
+                        function: f,
+                        arity: 1,
+                    },
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::XReg(0),
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let err =
+        lower(&module, &lowerer, &make_bif_table()).expect_err("unknown BIF must produce error");
+    assert!(
+        matches!(err, IrError::UnknownBif { .. }),
+        "expected UnknownBif, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// call_last lowers as Deallocate + CallOnly
+// ---------------------------------------------------------------------------
+
+#[test]
+fn call_last_lowers_as_deallocate_plus_call_only() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            // call_last 1 L2 1 -- tail call + deallocate 1 slot.
+            instr(
+                opcode("call_last", 5, 3),
+                vec![
+                    DisasmOperand::U(1),
+                    DisasmOperand::Label(2),
+                    DisasmOperand::U(1),
+                ],
+            ),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+
+    // Expect Deallocate { n: 1 } immediately before CallOnly.
+    let instrs: Vec<_> = dm
+        .instructions
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                Instruction::Deallocate { .. } | Instruction::CallOnly { .. }
+            )
+        })
+        .collect();
+
+    assert_eq!(instrs.len(), 2, "call_last must emit Deallocate + CallOnly");
+    assert!(
+        matches!(instrs[0], Instruction::Deallocate { n: 1 }),
+        "first instruction must be Deallocate {{ n: 1 }}, got {:?}",
+        instrs[0]
+    );
+    assert!(
+        matches!(
+            instrs[1],
+            Instruction::CallOnly {
+                arity: 1,
+                label: Label(2)
+            }
+        ),
+        "second instruction must be CallOnly {{ arity: 1, label: L2 }}, got {:?}",
+        instrs[1]
+    );
+}

@@ -53,6 +53,6 @@ mod identity;
 mod term;
 
 pub use atom_index::AtomIndex;
-pub use bif_ref::BifRef;
+pub use bif_ref::{BifRef, BifResolver};
 pub use identity::{NodeName, Pid, Port, Ref};
 pub use term::{Repr, Term};

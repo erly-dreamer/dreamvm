@@ -9,3 +9,6 @@ description = "BIFs from the erlang: module -- v0.1 covers the subset needed for
 [dependencies]
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-term = { path = "../dreamvm-term" }
+erly-symbols = { workspace = true }
+
+[dev-dependencies]

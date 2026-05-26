@@ -1,0 +1,870 @@
+//! IR lowering pass: `ModuleRepr` -> `DreamModule`.
+//!
+//! Walks the decoded `erly_beam_disasm::Function` list from a `ModuleRepr`,
+//! maps each opcode to its `Instruction` variant, validates operand shapes,
+//! and builds the flat instruction vector plus the `Label -> offset` table.
+
+use std::collections::HashMap;
+
+use dreamvm_loader::ModuleRepr;
+use dreamvm_term::{AtomIndex, BifRef, BifResolver, Repr, Term};
+use erly_beam_disasm::{Opcode, Operand as DisasmOperand};
+use erly_symbols::Atom;
+
+use crate::{
+    AtomLowerer, DreamModule, ExtFunc, FunctionIr, Instruction, IrError, Label, Operand, Register,
+    term_nil,
+};
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+/// Lower a loaded [`ModuleRepr`] into a [`DreamModule`].
+///
+/// Walks the already-decoded instruction list in `module.functions`, maps
+/// each `erly_beam_disasm::Instruction` to a DREAM `Instruction` variant,
+/// validates operand shapes, and assembles the flat instruction vector with
+/// a `Label -> offset` index.
+///
+/// `bif_resolver` is called for every BIF MFA encountered in the bytecode
+/// (gc_bif1/2, bif1/2). An unrecognised MFA returns
+/// [`IrError::UnknownBif`]. The canonical implementor is
+/// `dreamvm_bif_erlang::BifTable`.
+///
+/// Returns [`IrError::UnsupportedOpcode`] for any opcode outside the v0.1
+/// set. Returns [`IrError::OperandMismatch`] when an opcode's operand list
+/// has the wrong shape (wrong count, wrong tag, out-of-range value).
+/// Returns [`IrError::LabelOutOfRange`] if any instruction refers to a
+/// label that was not defined in the module.
+pub fn lower(
+    module: &ModuleRepr,
+    atom_table: &impl AtomLowerer,
+    bif_resolver: &impl BifResolver,
+) -> Result<DreamModule, IrError> {
+    let name: AtomIndex = atom_table.lower_atom(&module.name);
+
+    let mut instructions: Vec<Instruction> = Vec::new();
+    let mut label_offsets: HashMap<Label, usize> = HashMap::new();
+    let mut functions: Vec<FunctionIr> = Vec::new();
+
+    for func in &module.functions {
+        // Record per-function metadata. The entry label matches the
+        // `erly_beam_disasm::Function::entry` field (the label immediately
+        // following `func_info`).
+        let entry = Label(func.entry);
+
+        // We need the function's name as an AtomIndex. The name comes from
+        // `func_info`'s second operand; we use `func.name` directly here
+        // since `erly-beam-disasm` already resolved it.
+        let func_name_idx = atom_table.lower_atom(&func.name);
+
+        functions.push(FunctionIr {
+            name: func_name_idx,
+            arity: func.arity,
+            entry,
+        });
+
+        // Lower each instruction in this function body.
+        // `lower_instruction` may emit 0, 1, or 2 IR instructions for a
+        // single bytecode instruction (e.g. call_last emits Deallocate +
+        // CallOnly; int_code_end emits nothing).
+        for instr in &func.instructions {
+            let before = instructions.len();
+            lower_instruction_into(instr, atom_table, bif_resolver, &mut instructions)?;
+            // Record label_offsets for any Label instructions emitted.
+            // In practice a single bytecode instruction never emits more than
+            // one Label, but we walk the range defensively.
+            for (i, ir) in instructions.iter().enumerate().skip(before) {
+                if let Instruction::Label { n } = ir {
+                    label_offsets.insert(Label(*n), i);
+                }
+            }
+        }
+    }
+
+    // Post-pass: verify every label reference resolves.
+    check_label_refs(&instructions, &label_offsets)?;
+
+    Ok(DreamModule {
+        name,
+        functions,
+        instructions,
+        label_offsets,
+    })
+}
+
+/// Walk all label references in the lowered instruction stream and verify
+/// each one exists in `label_offsets`. Label::NO_FAIL (0) is always valid.
+fn check_label_refs(
+    instructions: &[Instruction],
+    label_offsets: &HashMap<Label, usize>,
+) -> Result<(), IrError> {
+    for instr in instructions {
+        let labels: &[Label] = match instr {
+            Instruction::Call { label, .. } => std::slice::from_ref(label),
+            Instruction::CallOnly { label, .. } => std::slice::from_ref(label),
+            Instruction::IsEqExact { fail, .. }
+            | Instruction::IsGe { fail, .. }
+            | Instruction::IsInteger { fail, .. }
+            | Instruction::IsAtom { fail, .. }
+            | Instruction::GcBif2 { fail, .. }
+            | Instruction::GcBif1 { fail, .. }
+            | Instruction::Bif2 { fail, .. }
+            | Instruction::Bif1 { fail, .. } => std::slice::from_ref(fail),
+            Instruction::SelectVal { fail, cases, .. } => {
+                // Check fail and each case label.
+                if *fail != Label::NO_FAIL && !label_offsets.contains_key(fail) {
+                    return Err(IrError::LabelOutOfRange { label: fail.0 });
+                }
+                for (_, lbl) in cases {
+                    if *lbl != Label::NO_FAIL && !label_offsets.contains_key(lbl) {
+                        return Err(IrError::LabelOutOfRange { label: lbl.0 });
+                    }
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        for lbl in labels {
+            if *lbl != Label::NO_FAIL && !label_offsets.contains_key(lbl) {
+                return Err(IrError::LabelOutOfRange { label: lbl.0 });
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Per-instruction lowering
+// ---------------------------------------------------------------------------
+
+/// Lower one `erly_beam_disasm::Instruction`, appending 0, 1, or 2 DREAM
+/// `Instruction`s into `out`.
+///
+/// Most opcodes emit exactly one instruction. `call_last` and
+/// `call_ext_last` emit `Deallocate` followed by `CallOnly`/`CallExtOnly`.
+/// `int_code_end` emits nothing.
+fn lower_instruction_into(
+    instr: &erly_beam_disasm::Instruction,
+    atom_table: &impl AtomLowerer,
+    bif_resolver: &impl BifResolver,
+    out: &mut Vec<Instruction>,
+) -> Result<(), IrError> {
+    let op = instr.op;
+    let args = &instr.args;
+
+    match op.name {
+        // ------------------------------------------------------------------
+        // label/1
+        // ------------------------------------------------------------------
+        "label" => {
+            let n = require_u(op, args, 0, "label index")?;
+            out.push(Instruction::Label { n });
+        }
+
+        // ------------------------------------------------------------------
+        // line/1  -- source location hint; carried raw.
+        // ------------------------------------------------------------------
+        "line" => {
+            let index = require_u(op, args, 0, "line index")?;
+            out.push(Instruction::Line { index });
+        }
+
+        // ------------------------------------------------------------------
+        // func_info/3
+        // ------------------------------------------------------------------
+        "func_info" => {
+            expect_arg_count(op, args, 3)?;
+            let module_atom = require_atom(op, args, 0, "module atom")?;
+            let func_atom = require_atom(op, args, 1, "function atom")?;
+            let arity = require_u(op, args, 2, "arity")?;
+            let module_idx = atom_table.lower_atom(&module_atom);
+            let func_idx = atom_table.lower_atom(&func_atom);
+            out.push(Instruction::FuncInfo {
+                module: module_idx,
+                function: func_idx,
+                arity,
+            });
+        }
+
+        // ------------------------------------------------------------------
+        // return/0
+        // ------------------------------------------------------------------
+        "return" => {
+            expect_arg_count(op, args, 0)?;
+            out.push(Instruction::Return);
+        }
+
+        // ------------------------------------------------------------------
+        // move/2
+        // ------------------------------------------------------------------
+        "move" => {
+            expect_arg_count(op, args, 2)?;
+            let src = lower_operand(op, args, 0, "src", atom_table)?;
+            let dst = require_dst_reg(op, args, 1, "dst")?;
+            out.push(Instruction::Move { src, dst });
+        }
+
+        // ------------------------------------------------------------------
+        // allocate/2  (also handles allocate_zero/2)
+        // ------------------------------------------------------------------
+        "allocate" | "allocate_zero" => {
+            expect_arg_count(op, args, 2)?;
+            let stack_need = require_u_as_u16(op, args, 0, "stack_need")?;
+            let live = require_u_as_u16(op, args, 1, "live")?;
+            out.push(Instruction::Allocate { stack_need, live });
+        }
+
+        // ------------------------------------------------------------------
+        // allocate_heap/3 -- treat as Allocate; ignore heap_need (arg 1)
+        // ------------------------------------------------------------------
+        "allocate_heap" => {
+            expect_arg_count(op, args, 3)?;
+            let stack_need = require_u_as_u16(op, args, 0, "stack_need")?;
+            // arg 1 is heap_need; irrelevant at IR level (GC handles it).
+            let live = require_u_as_u16(op, args, 2, "live")?;
+            out.push(Instruction::Allocate { stack_need, live });
+        }
+
+        // ------------------------------------------------------------------
+        // deallocate/1
+        // ------------------------------------------------------------------
+        "deallocate" => {
+            expect_arg_count(op, args, 1)?;
+            let n = require_u_as_u16(op, args, 0, "n")?;
+            out.push(Instruction::Deallocate { n });
+        }
+
+        // ------------------------------------------------------------------
+        // call/2
+        // ------------------------------------------------------------------
+        "call" => {
+            expect_arg_count(op, args, 2)?;
+            let arity = require_u(op, args, 0, "arity")?;
+            let label = require_label(op, args, 1, "label")?;
+            out.push(Instruction::Call { arity, label });
+        }
+
+        // ------------------------------------------------------------------
+        // call_only/2
+        // ------------------------------------------------------------------
+        "call_only" => {
+            expect_arg_count(op, args, 2)?;
+            let arity = require_u(op, args, 0, "arity")?;
+            let label = require_label(op, args, 1, "label")?;
+            out.push(Instruction::CallOnly { arity, label });
+        }
+
+        // ------------------------------------------------------------------
+        // call_last/3 -- tail call + deallocate
+        //
+        // Operands: arity, label, deallocate_n.
+        // Lowered as Deallocate { n } followed by CallOnly { arity, label }.
+        // This makes the frame cleanup explicit in the IR; the interpreter
+        // sees the standard two-instruction sequence.
+        // ------------------------------------------------------------------
+        "call_last" => {
+            expect_arg_count(op, args, 3)?;
+            let arity = require_u(op, args, 0, "arity")?;
+            let label = require_label(op, args, 1, "label")?;
+            let dealloc_n = require_u_as_u16(op, args, 2, "deallocate_n")?;
+            out.push(Instruction::Deallocate { n: dealloc_n });
+            out.push(Instruction::CallOnly { arity, label });
+        }
+
+        // ------------------------------------------------------------------
+        // call_ext/2
+        // ------------------------------------------------------------------
+        "call_ext" => {
+            expect_arg_count(op, args, 2)?;
+            let arity = require_u(op, args, 0, "arity")?;
+            let dest = require_ext_func(op, args, 1, "dest", atom_table)?;
+            out.push(Instruction::CallExt { arity, dest });
+        }
+
+        // ------------------------------------------------------------------
+        // call_ext_only/2
+        // ------------------------------------------------------------------
+        "call_ext_only" => {
+            expect_arg_count(op, args, 2)?;
+            let arity = require_u(op, args, 0, "arity")?;
+            let dest = require_ext_func(op, args, 1, "dest", atom_table)?;
+            out.push(Instruction::CallExtOnly { arity, dest });
+        }
+
+        // ------------------------------------------------------------------
+        // call_ext_last/3 -- tail external call + deallocate
+        //
+        // Lowered as Deallocate { n } followed by CallExtOnly { arity, dest }.
+        // ------------------------------------------------------------------
+        "call_ext_last" => {
+            expect_arg_count(op, args, 3)?;
+            let arity = require_u(op, args, 0, "arity")?;
+            let dest = require_ext_func(op, args, 1, "dest", atom_table)?;
+            let dealloc_n = require_u_as_u16(op, args, 2, "deallocate_n")?;
+            out.push(Instruction::Deallocate { n: dealloc_n });
+            out.push(Instruction::CallExtOnly { arity, dest });
+        }
+
+        // ------------------------------------------------------------------
+        // is_eq_exact/3
+        // ------------------------------------------------------------------
+        "is_eq_exact" => {
+            expect_arg_count(op, args, 3)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let a = lower_operand(op, args, 1, "a", atom_table)?;
+            let b = lower_operand(op, args, 2, "b", atom_table)?;
+            out.push(Instruction::IsEqExact { fail, a, b });
+        }
+
+        // ------------------------------------------------------------------
+        // is_ge/3
+        // ------------------------------------------------------------------
+        "is_ge" => {
+            expect_arg_count(op, args, 3)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let a = lower_operand(op, args, 1, "a", atom_table)?;
+            let b = lower_operand(op, args, 2, "b", atom_table)?;
+            out.push(Instruction::IsGe { fail, a, b });
+        }
+
+        // ------------------------------------------------------------------
+        // is_integer/2
+        // ------------------------------------------------------------------
+        "is_integer" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsInteger { fail, src });
+        }
+
+        // ------------------------------------------------------------------
+        // is_atom/2
+        // ------------------------------------------------------------------
+        "is_atom" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsAtom { fail, src });
+        }
+
+        // ------------------------------------------------------------------
+        // gc_bif2/6
+        // ------------------------------------------------------------------
+        "gc_bif2" => {
+            expect_arg_count(op, args, 6)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let live = require_u(op, args, 1, "live")?;
+            let bif = require_bif(op, args, 2, "bif", atom_table, bif_resolver)?;
+            let a = lower_operand(op, args, 3, "a", atom_table)?;
+            let b = lower_operand(op, args, 4, "b", atom_table)?;
+            let dst = require_dst_reg(op, args, 5, "dst")?;
+            out.push(Instruction::GcBif2 {
+                fail,
+                live,
+                bif,
+                a,
+                b,
+                dst,
+            });
+        }
+
+        // ------------------------------------------------------------------
+        // gc_bif1/5
+        // ------------------------------------------------------------------
+        "gc_bif1" => {
+            expect_arg_count(op, args, 5)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let live = require_u(op, args, 1, "live")?;
+            let bif = require_bif(op, args, 2, "bif", atom_table, bif_resolver)?;
+            let a = lower_operand(op, args, 3, "a", atom_table)?;
+            let dst = require_dst_reg(op, args, 4, "dst")?;
+            out.push(Instruction::GcBif1 {
+                fail,
+                live,
+                bif,
+                a,
+                dst,
+            });
+        }
+
+        // ------------------------------------------------------------------
+        // bif2/5 (non-GC 2-arg BIF; older form seen in compare.beam)
+        // ------------------------------------------------------------------
+        "bif2" => {
+            expect_arg_count(op, args, 5)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let bif = require_bif(op, args, 1, "bif", atom_table, bif_resolver)?;
+            let a = lower_operand(op, args, 2, "a", atom_table)?;
+            let b = lower_operand(op, args, 3, "b", atom_table)?;
+            let dst = require_dst_reg(op, args, 4, "dst")?;
+            out.push(Instruction::Bif2 {
+                fail,
+                bif,
+                a,
+                b,
+                dst,
+            });
+        }
+
+        // ------------------------------------------------------------------
+        // bif1/4 (non-GC 1-arg BIF; seen in guards.beam)
+        // ------------------------------------------------------------------
+        "bif1" => {
+            expect_arg_count(op, args, 4)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let bif = require_bif(op, args, 1, "bif", atom_table, bif_resolver)?;
+            let a = lower_operand(op, args, 2, "a", atom_table)?;
+            let dst = require_dst_reg(op, args, 3, "dst")?;
+            out.push(Instruction::Bif1 { fail, bif, a, dst });
+        }
+
+        // ------------------------------------------------------------------
+        // select_val/3
+        // ------------------------------------------------------------------
+        "select_val" => {
+            expect_arg_count(op, args, 3)?;
+            let src = lower_operand(op, args, 0, "src", atom_table)?;
+            let fail = require_label(op, args, 1, "fail")?;
+            let cases = lower_select_list(op, args, 2, atom_table)?;
+            out.push(Instruction::SelectVal { src, fail, cases });
+        }
+
+        // ------------------------------------------------------------------
+        // int_code_end/0 -- module-level terminator; skip entirely.
+        //
+        // The disassembler already strips this from function bodies in most
+        // cases, but we handle it defensively here. Emitting a fake Line
+        // instruction would silently inflate the instruction count and
+        // interfere with snapshot tests.
+        // ------------------------------------------------------------------
+        "int_code_end" => {
+            // Emit nothing.
+        }
+
+        // ------------------------------------------------------------------
+        // All other opcodes: unsupported in v0.1.
+        // ------------------------------------------------------------------
+        _ => return Err(IrError::UnsupportedOpcode(op)),
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Operand lowering helpers
+// ---------------------------------------------------------------------------
+
+/// Lower one disasm operand at position `pos` into a DREAM `Operand`.
+///
+/// Handles `XReg`, `YReg`, `Atom`, `Integer`, `Literal`, `Nil`, `Char`,
+/// and `TypedReg` (stripped to the inner register). Everything else is
+/// an `OperandMismatch`.
+fn lower_operand(
+    op: Opcode,
+    args: &[DisasmOperand],
+    pos: usize,
+    name: &'static str,
+    atom_table: &impl AtomLowerer,
+) -> Result<Operand, IrError> {
+    let raw = get_arg(op, args, pos, name)?;
+    lower_operand_val(op, raw, name, atom_table)
+}
+
+/// Convert a single `DisasmOperand` reference to a DREAM `Operand`.
+fn lower_operand_val(
+    op: Opcode,
+    raw: &DisasmOperand,
+    name: &'static str,
+    atom_table: &impl AtomLowerer,
+) -> Result<Operand, IrError> {
+    match raw {
+        DisasmOperand::XReg(n) => {
+            let idx = u16::try_from(*n).map_err(|_| mismatch(op, name, "XReg index > u16"))?;
+            Ok(Operand::Register(Register::X(idx)))
+        }
+        DisasmOperand::YReg(n) => {
+            let idx = u16::try_from(*n).map_err(|_| mismatch(op, name, "YReg index > u16"))?;
+            Ok(Operand::Register(Register::Y(idx)))
+        }
+        DisasmOperand::Atom(Some(atom)) => {
+            let atom_idx = atom_table.lower_atom(atom);
+            Ok(Operand::Literal(Term(Repr::Atom(atom_idx))))
+        }
+        DisasmOperand::Atom(None) => {
+            // Nil atom -- maps to Term::Nil (the empty list, per BEAM convention).
+            Ok(Operand::Literal(term_nil()))
+        }
+        DisasmOperand::Integer(n) => Ok(Operand::Literal(Term::from(*n))),
+        DisasmOperand::U(n) => {
+            // Bare unsigned integer in operand position: treat as integer literal.
+            // (Rare in real code but valid for some opcodes like `line`.)
+            let signed =
+                i64::try_from(*n).map_err(|_| mismatch(op, name, "U value overflows i64"))?;
+            Ok(Operand::Literal(Term::from(signed)))
+        }
+        DisasmOperand::Literal(term) => {
+            let dream_term = erly_etf_term_to_dream_term(op, term, name, atom_table)?;
+            Ok(Operand::Literal(dream_term))
+        }
+        DisasmOperand::TypedReg { reg, .. } => {
+            // Strip the type annotation; the underlying register is what matters.
+            lower_operand_val(op, reg, name, atom_table)
+        }
+        DisasmOperand::Char(cp) => {
+            // Character codepoint: represent as integer (BEAM uses small-int).
+            let n = i64::from(*cp);
+            Ok(Operand::Literal(Term::from(n)))
+        }
+        other => Err(mismatch(
+            op,
+            name,
+            &format!("unexpected operand tag {:?}", std::mem::discriminant(other)),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operand accessors for specific shapes
+// ---------------------------------------------------------------------------
+
+/// Require a `Label(n)` operand at `pos`.
+fn require_label(
+    op: Opcode,
+    args: &[DisasmOperand],
+    pos: usize,
+    name: &'static str,
+) -> Result<Label, IrError> {
+    match get_arg(op, args, pos, name)? {
+        DisasmOperand::Label(n) => Ok(Label(*n)),
+        other => Err(mismatch(
+            op,
+            name,
+            &format!("expected Label, got {:?}", std::mem::discriminant(other)),
+        )),
+    }
+}
+
+/// Require a `U(n)` operand at `pos` and convert to `u32`.
+fn require_u(
+    op: Opcode,
+    args: &[DisasmOperand],
+    pos: usize,
+    name: &'static str,
+) -> Result<u32, IrError> {
+    match get_arg(op, args, pos, name)? {
+        DisasmOperand::U(n) => {
+            u32::try_from(*n).map_err(|_| mismatch(op, name, "U value exceeds u32"))
+        }
+        other => Err(mismatch(
+            op,
+            name,
+            &format!("expected U, got {:?}", std::mem::discriminant(other)),
+        )),
+    }
+}
+
+/// Require a `U(n)` operand at `pos` and convert to `u16`.
+fn require_u_as_u16(
+    op: Opcode,
+    args: &[DisasmOperand],
+    pos: usize,
+    name: &'static str,
+) -> Result<u16, IrError> {
+    let n = require_u(op, args, pos, name)?;
+    u16::try_from(n).map_err(|_| mismatch(op, name, "U value exceeds u16"))
+}
+
+/// Require an `Atom(Some(_))` operand at `pos` and return the `Atom`.
+fn require_atom(
+    op: Opcode,
+    args: &[DisasmOperand],
+    pos: usize,
+    name: &'static str,
+) -> Result<Atom, IrError> {
+    match get_arg(op, args, pos, name)? {
+        DisasmOperand::Atom(Some(atom)) => Ok(atom.clone()),
+        DisasmOperand::Atom(None) => Err(mismatch(op, name, "nil atom where named atom required")),
+        other => Err(mismatch(
+            op,
+            name,
+            &format!("expected Atom, got {:?}", std::mem::discriminant(other)),
+        )),
+    }
+}
+
+/// Require a destination register (XReg or YReg, or TypedReg wrapping one).
+fn require_dst_reg(
+    op: Opcode,
+    args: &[DisasmOperand],
+    pos: usize,
+    name: &'static str,
+) -> Result<Register, IrError> {
+    let raw = get_arg(op, args, pos, name)?;
+    operand_to_register(op, raw, name)
+}
+
+/// Extract a `Register` from a raw operand (handles TypedReg stripping).
+fn operand_to_register(
+    op: Opcode,
+    raw: &DisasmOperand,
+    name: &'static str,
+) -> Result<Register, IrError> {
+    match raw {
+        DisasmOperand::XReg(n) => {
+            let idx = u16::try_from(*n).map_err(|_| mismatch(op, name, "XReg index > u16"))?;
+            Ok(Register::X(idx))
+        }
+        DisasmOperand::YReg(n) => {
+            let idx = u16::try_from(*n).map_err(|_| mismatch(op, name, "YReg index > u16"))?;
+            Ok(Register::Y(idx))
+        }
+        DisasmOperand::TypedReg { reg, .. } => operand_to_register(op, reg, name),
+        other => Err(mismatch(
+            op,
+            name,
+            &format!(
+                "expected XReg/YReg, got {:?}",
+                std::mem::discriminant(other)
+            ),
+        )),
+    }
+}
+
+/// Require an `ExtFunc` operand at `pos` and lower to `ExtFunc`.
+fn require_ext_func(
+    op: Opcode,
+    args: &[DisasmOperand],
+    pos: usize,
+    name: &'static str,
+    atom_table: &impl AtomLowerer,
+) -> Result<ExtFunc, IrError> {
+    match get_arg(op, args, pos, name)? {
+        DisasmOperand::ExtFunc {
+            module,
+            function,
+            arity,
+        } => Ok(ExtFunc {
+            module: atom_table.lower_atom(module),
+            function: atom_table.lower_atom(function),
+            arity: *arity,
+        }),
+        other => Err(mismatch(
+            op,
+            name,
+            &format!("expected ExtFunc, got {:?}", std::mem::discriminant(other)),
+        )),
+    }
+}
+
+/// Require a BIF reference at `pos`, resolving via `ExtFunc` MFA to a
+/// `BifRef` index using the provided resolver.
+///
+/// `bif_resolver` maps the MFA to the sequential array index used by
+/// `dreamvm-bif-erlang::BifTable`. If the MFA is not registered,
+/// `IrError::UnknownBif` is returned.
+fn require_bif(
+    op: Opcode,
+    args: &[DisasmOperand],
+    pos: usize,
+    name: &'static str,
+    atom_table: &impl AtomLowerer,
+    bif_resolver: &impl BifResolver,
+) -> Result<BifRef, IrError> {
+    match get_arg(op, args, pos, name)? {
+        DisasmOperand::ExtFunc {
+            module,
+            function,
+            arity,
+        } => bif_resolver
+            .resolve_bif(module, function, *arity)
+            .ok_or_else(|| IrError::UnknownBif {
+                module: atom_table.lower_atom(module),
+                function: atom_table.lower_atom(function),
+                arity: *arity,
+            }),
+        other => Err(mismatch(
+            op,
+            name,
+            &format!(
+                "expected ExtFunc (BIF MFA), got {:?}",
+                std::mem::discriminant(other)
+            ),
+        )),
+    }
+}
+
+/// Lower the case list for `select_val`.
+///
+/// The third operand of `select_val` is a `List` containing alternating
+/// value / label pairs: `[v1, l1, v2, l2, ...]`.
+fn lower_select_list(
+    op: Opcode,
+    args: &[DisasmOperand],
+    pos: usize,
+    atom_table: &impl AtomLowerer,
+) -> Result<Vec<(Term, Label)>, IrError> {
+    let raw = get_arg(op, args, pos, "cases")?;
+    let items = match raw {
+        DisasmOperand::List(items) => items,
+        other => {
+            return Err(mismatch(
+                op,
+                "cases",
+                &format!(
+                    "expected List for select_val cases, got {:?}",
+                    std::mem::discriminant(other)
+                ),
+            ));
+        }
+    };
+
+    if items.len() % 2 != 0 {
+        return Err(mismatch(
+            op,
+            "cases",
+            "select_val case list must have an even number of elements",
+        ));
+    }
+
+    let mut cases = Vec::with_capacity(items.len() / 2);
+    for pair in items.chunks_exact(2) {
+        let val_op = &pair[0];
+        let lbl_op = &pair[1];
+        let term = lower_to_term(op, val_op, "case value", atom_table)?;
+        let label = match lbl_op {
+            DisasmOperand::Label(n) => Label(*n),
+            other => {
+                return Err(mismatch(
+                    op,
+                    "case label",
+                    &format!(
+                        "expected Label in select_val list, got {:?}",
+                        std::mem::discriminant(other)
+                    ),
+                ));
+            }
+        };
+        cases.push((term, label));
+    }
+    Ok(cases)
+}
+
+/// Convert a `DisasmOperand` to a raw `Term` (for literal positions like
+/// `select_val` case values).
+fn lower_to_term(
+    op: Opcode,
+    raw: &DisasmOperand,
+    name: &'static str,
+    atom_table: &impl AtomLowerer,
+) -> Result<Term, IrError> {
+    match raw {
+        DisasmOperand::Integer(n) => Ok(Term::from(*n)),
+        DisasmOperand::U(n) => {
+            let signed =
+                i64::try_from(*n).map_err(|_| mismatch(op, name, "U value overflows i64"))?;
+            Ok(Term::from(signed))
+        }
+        DisasmOperand::Atom(Some(atom)) => {
+            let atom_idx = atom_table.lower_atom(atom);
+            Ok(Term(Repr::Atom(atom_idx)))
+        }
+        DisasmOperand::Atom(None) => Ok(term_nil()),
+        DisasmOperand::Literal(t) => erly_etf_term_to_dream_term(op, t, name, atom_table),
+        DisasmOperand::Char(cp) => Ok(Term::from(i64::from(*cp))),
+        other => Err(mismatch(
+            op,
+            name,
+            &format!(
+                "expected value operand, got {:?}",
+                std::mem::discriminant(other)
+            ),
+        )),
+    }
+}
+
+/// Convert an `erly_etf::Term` to a DREAM `Term`.
+///
+/// Only the subset of ETF term shapes that can appear as BEAM literal-table
+/// entries in v0.1 programs is handled. Unsupported shapes produce
+/// `OperandMismatch`.
+fn erly_etf_term_to_dream_term(
+    op: Opcode,
+    etf: &erly_etf::Term,
+    name: &'static str,
+    atom_table: &impl AtomLowerer,
+) -> Result<Term, IrError> {
+    use erly_etf::Term as E;
+    match etf {
+        E::SmallInteger(n) => Ok(Term::from(i64::from(*n))),
+        E::Integer(n) => Ok(Term::from(*n)),
+        E::Float(v) => Ok(Term::from(v.value())),
+        E::Atom(a) => {
+            let atom_idx = atom_table.lower_atom(a);
+            Ok(Term(Repr::Atom(atom_idx)))
+        }
+        E::Nil => Ok(term_nil()),
+        E::Binary(bytes) => Ok(Term(Repr::Binary(bytes.clone()))),
+        E::Tuple(elems) => {
+            let dream_elems: Result<Vec<Term>, IrError> = elems
+                .iter()
+                .map(|e| erly_etf_term_to_dream_term(op, e, name, atom_table))
+                .collect();
+            Ok(Term(Repr::Tuple(dream_elems?)))
+        }
+        E::List { elements, tail } => {
+            // Build a cons-chain from the list elements.
+            let tail_term = erly_etf_term_to_dream_term(op, tail, name, atom_table)?;
+            let result = elements.iter().rev().try_fold(tail_term, |acc, elem| {
+                let head = erly_etf_term_to_dream_term(op, elem, name, atom_table)?;
+                Ok::<Term, IrError>(Term(Repr::Cons(Box::new((head, acc)))))
+            })?;
+            Ok(result)
+        }
+        other => Err(mismatch(
+            op,
+            name,
+            &format!(
+                "unsupported literal term shape: {:?}",
+                std::mem::discriminant(other)
+            ),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation helpers
+// ---------------------------------------------------------------------------
+
+/// Check that `args` has exactly `expected` elements.
+fn expect_arg_count(op: Opcode, args: &[DisasmOperand], expected: usize) -> Result<(), IrError> {
+    if args.len() != expected {
+        return Err(IrError::OperandMismatch {
+            opcode: op,
+            reason: format!("expected {} operands, got {}", expected, args.len()),
+        });
+    }
+    Ok(())
+}
+
+/// Get argument at `pos`, returning `OperandMismatch` if out of range.
+fn get_arg<'a>(
+    op: Opcode,
+    args: &'a [DisasmOperand],
+    pos: usize,
+    name: &'static str,
+) -> Result<&'a DisasmOperand, IrError> {
+    args.get(pos).ok_or_else(|| IrError::OperandMismatch {
+        opcode: op,
+        reason: format!("missing operand {pos} ({name})"),
+    })
+}
+
+/// Construct an `OperandMismatch` error.
+fn mismatch(op: Opcode, name: &'static str, reason: &str) -> IrError {
+    IrError::OperandMismatch {
+        opcode: op,
+        reason: format!("operand {name}: {reason}"),
+    }
+}

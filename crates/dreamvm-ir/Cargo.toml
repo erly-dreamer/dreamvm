@@ -10,3 +10,11 @@ description = "Internal representation derived from BEAM bytecode -- fixed-size 
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-beam-disasm = { workspace = true }
+erly-etf = { workspace = true }
+erly-symbols = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
