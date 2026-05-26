@@ -226,16 +226,20 @@ The `dispatch_loop` in `dreamvm-interp` checks the `ProcessBifTable` as a
 fallback when the main `BifTable` has no MFA match. The `Scheduler` in
 `dreamvm-sched` wires the `ProcessBifCtx` on each execution slot.
 
-### v0.2 spawn/3 limitation
+### v0.2 spawn/3 status (post-C1)
 
-`erlang:spawn/3` is a v0.2 placeholder. The BIF surface exists so `.beam`
-files referencing it parse and dispatch; the spawned process does not execute
-until C1 wires the scheduler handoff. The BIF validates M/F/A, allocates a
-fresh PID in the `ProcessTable` (Runnable), and returns it. The M/F/A is
-discarded at v0.2. C1 will land the spawn-intent handoff design (either an
-`entry: EntryPoint` extension to `SpawnOpts` or a `Spawner` callback threaded
-through `ProcessBifCtx`) when ring.beam end-to-end is exercised. The design
-choice is C1's because it depends on how ring.beam exercises spawn.
+`erlang:spawn/3` is wired end-to-end at v0.2. The BIF validates M/F/A,
+allocates a fresh PID in the `ProcessTable` (Runnable), and records a
+`SpawnIntent { module, function, args }` on the spawned `Process`.
+`Scheduler::drain_spawn_intents` (in `dreamvm-sched`) walks the table
+after each slot, resolves the entry IP in the currently-loaded module,
+and creates a `Task<P>` on the pool. The spawned process executes when
+the scheduler dequeues it next.
+
+**v0.2 limitation**: single-module. `M` must equal the currently-loaded
+module's name (cross-module spawn is v0.3 with `dreamvm-code-server`).
+The `drain_spawn_intents` path uses `Pool::any_module()` to resolve the
+entry, which only works while exactly one module is loaded.
 
 ### Deferred from B3c
 

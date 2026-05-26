@@ -199,6 +199,25 @@ deterministic release without waiting for GC.
 - Benchmarks: criterion harness (C4 chunk); GC pause distribution
   histograms included.
 
+### v0.2 ship status (post-C5 smoke test)
+
+The GC implementation is correct *in isolation* against its 17 unit
+tests + 1 doctest. **No v0.2 runtime path actually calls
+`gc_minor`/`gc_major`.** The `dreamvm-sched` scheduler does not yet
+trigger heap collection between slots; the `ResourceDropHook`
+connection from `dreamvm-resources::Resource<T>` into `ProcessHeap`
+is also not wired by the scheduler. This means: a long-running v0.2
+process accumulates allocations in its young gen until it exits;
+GC correctness has been validated only against constructed-input
+roots, never against a real `.beam` workload's register / stack /
+mailbox liveness set.
+
+This is a v0.3 wire-up chunk (tentatively "v0.3 D2"): the scheduler
+calls `process.heap.gc_minor(roots, hook)` at heap-pressure
+boundaries, threads the `ResourceDropHook` from `dreamvm-resources`,
+and lands a GC-stress `.beam` fixture under `dreamvm-test-fixtures`
+plus a differential oracle against C BEAM on the stress workload.
+
 ## Test strategy
 
 - **Constructed-input tests (v0.2)**: allocation fills young gen; minor

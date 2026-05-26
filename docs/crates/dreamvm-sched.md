@@ -330,15 +330,25 @@ process correctness fixture with C BEAM differential).
    the wiring to B3. For shared `AtomTable` access, B3 can call
    `Scheduler::arc_atom_table()` to obtain an `Arc<AtomTable>` clone.
 
-2. **`F_NEED_FULLSWEEP` parity gap in GC trigger.** The scope doc notes
-   (inherited from `dreamvm-gc` open questions) that BEAM forces full
-   GC sweeps when allocation pressure exceeds a threshold (`need` arg
-   in `gc_minor`). The scheduler's GC trigger at v0.2 is a simple heap-
-   size check (`Process.heap.young_len() > threshold`); the
-   `gc_with_need(roots, hook, need: usize)` API gap is deferred until
-   the GC team adds it. B2 does not implement the GC trigger beyond
-   status-update between slots; the full trigger lands in a GC follow-
-   on patch.
+2. **GC trigger is not wired at v0.2.** Per the C5 smoke-test:
+   `dreamvm-sched` does NOT call `process.heap.gc_minor(...)` or
+   `gc_major(...)` between slots, and the `ResourceDropHook` from
+   `dreamvm-resources::Resource<T>` is NOT installed into
+   `ProcessHeap` by the scheduler. `dreamvm-gc` ships correct
+   collection semantics tested against constructed-input roots
+   (17 unit tests pass) but no real `.beam` workload exercises the
+   trigger path. A long-running v0.2 process accumulates
+   allocations in its young gen until exit; this works at v0.2
+   workload scales but isn't BEAM-faithful under sustained load.
+
+   v0.3 follow-on (tentatively "D2"): scheduler calls
+   `process.heap.gc_minor(roots, hook)` at heap-pressure
+   boundaries; threads the `ResourceDropHook` from
+   `dreamvm-resources`; lands a GC-stress `.beam` fixture under
+   `dreamvm-test-fixtures` with a differential oracle against
+   C BEAM. Per `dreamvm-gc.md` Open Q #4, the `gc_with_need(roots,
+   hook, need: usize)` API extension lands at the same time to
+   match BEAM's `F_NEED_FULLSWEEP` allocation-pressure trigger.
 
 3. **Task::process copy -- RESOLVED.** The `Task<P>` struct no longer
    carries a `dreamvm_process::Process` field. Lifecycle state is the
