@@ -330,25 +330,17 @@ process correctness fixture with C BEAM differential).
    the wiring to B3. For shared `AtomTable` access, B3 can call
    `Scheduler::arc_atom_table()` to obtain an `Arc<AtomTable>` clone.
 
-2. **GC trigger is not wired at v0.2.** Per the C5 smoke-test:
-   `dreamvm-sched` does NOT call `process.heap.gc_minor(...)` or
-   `gc_major(...)` between slots, and the `ResourceDropHook` from
-   `dreamvm-resources::Resource<T>` is NOT installed into
-   `ProcessHeap` by the scheduler. `dreamvm-gc` ships correct
-   collection semantics tested against constructed-input roots
-   (17 unit tests pass) but no real `.beam` workload exercises the
-   trigger path. A long-running v0.2 process accumulates
-   allocations in its young gen until exit; this works at v0.2
-   workload scales but isn't BEAM-faithful under sustained load.
-
-   v0.3 follow-on (tentatively "D2"): scheduler calls
-   `process.heap.gc_minor(roots, hook)` at heap-pressure
-   boundaries; threads the `ResourceDropHook` from
-   `dreamvm-resources`; lands a GC-stress `.beam` fixture under
-   `dreamvm-test-fixtures` with a differential oracle against
-   C BEAM. Per `dreamvm-gc.md` Open Q #4, the `gc_with_need(roots,
-   hook, need: usize)` API extension lands at the same time to
-   match BEAM's `F_NEED_FULLSWEEP` allocation-pressure trigger.
+2. **GC trigger -- RESOLVED at v0.3 D2.** `Scheduler::run_one`
+   calls `process.heap.gc_minor(roots, None)` at every slot boundary
+   (after the wakeup drain, before the spawn-intent drain). The
+   `gc_minor` impl auto-escalates to `gc_major` per the same logic
+   as `~/github/erlang/otp/erts/emulator/beam/erl_gc.c:800` --
+   `if (GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) & F_NEED_FULLSWEEP))`.
+   The `ResourceDropHook` parameter slot is in place (`Option<&dyn
+   ResourceDropHook>` on `gc_minor`'s signature) and passed as `None`
+   pending the `Term::Resource` variant addition at A6+. The
+   GC-stress differential oracle ships at `crates/dreamvm-sched/
+   tests/oracle_gc.rs` with 4 entries from `gc_stress.beam`.
 
 3. **Task::process copy -- RESOLVED.** The `Task<P>` struct no longer
    carries a `dreamvm_process::Process` field. Lifecycle state is the
@@ -370,13 +362,43 @@ process correctness fixture with C BEAM differential).
   Wave-2 multi-scheduler work, which needs a schedule_count counter
   per process anyway.
 
+- **GC trigger fires every slot regardless of heap pressure** (D2
+  v0.3 interim shape). C BEAM triggers GC from allocation-pressure
+  sites (`test_heap`, list cons, map alloc, etc. via
+  `HeapWordsLeft(p) < sz` checks at the call-sites named in
+  `~/github/erlang/otp/erts/emulator/beam/beam_common.c` around
+  lines 1325, 1386, 1654; the entry point is `erts_garbage_collect`
+  at `erl_gc.c:953`), plus `erlang:garbage_collect/0,1` and
+  hibernate. D2 ships an interim slot-boundary trigger so the GC
+  path is actually exercised; the need-driven trigger lands when
+  `dreamvm-gc.md` Open Q #4 (`gc_with_need(roots, hook, need: usize)`
+  API) resolves and dispatch threads through allocation sites.
+  Observable: more GC work than BEAM on a comparable workload, plus
+  `process_info(P, garbage_collection)` minor-GC counters that will
+  not match BEAM until the migration. v0.3 single-process oracles
+  (factorial, ring, gc_stress) return integer values that are
+  unaffected.
+
+- **Root set passes the full `x_regs` array** (D2 v0.3 interim
+  shape). The trigger collects all 1024 X-register slots into the
+  GC root set, plus the full Y-stack. C BEAM passes only the
+  `live`-tagged subset (the `live` operand from the next bytecode
+  op; `objv = reg, nobj = live` at the call sites cited above).
+  Observable: more clones + more old-gen survival pressure than
+  BEAM. v0.3 oracles return integer values that are unaffected;
+  the root set narrows to the live-tagged subset when
+  `dreamvm-interp` threads the `live` operand through (a v0.3+
+  interp grow item; see TODO at `crates/dreamvm-sched/src/lib.rs`
+  in the GC trigger block).
+
 ## Definition of done
 
 - `Pool<LatencyPolicy>` and `Scheduler` types defined and building.
 - Run queue: enqueue, dequeue, reenqueue, park, wake.
 - Reduction-budget reset: `fcalls` set to `SLOT_BUDGET` at slot start.
-- Status updated in `ProcessTable` after each slot; GC trigger deferred
-  (open question 2).
+- Status updated in `ProcessTable` after each slot; GC trigger wired at
+  v0.3 D2 (per Open Q #2 above: slot-boundary call to
+  `proc.heap.gc_minor(&roots, None)` with auto-escalation to major).
 - `AtomTable` shared via `Arc<AtomTable>` between `Scheduler` and
   `ProcessTable` -- no disjoint-table bug.
 - `Task<P>` holds execution-side state only; lifecycle state is the

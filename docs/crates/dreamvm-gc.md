@@ -199,24 +199,33 @@ deterministic release without waiting for GC.
 - Benchmarks: criterion harness (C4 chunk); GC pause distribution
   histograms included.
 
-### v0.2 ship status (post-C5 smoke test)
+### Wire-up status
 
-The GC implementation is correct *in isolation* against its 17 unit
-tests + 1 doctest. **No v0.2 runtime path actually calls
-`gc_minor`/`gc_major`.** The `dreamvm-sched` scheduler does not yet
-trigger heap collection between slots; the `ResourceDropHook`
-connection from `dreamvm-resources::Resource<T>` into `ProcessHeap`
-is also not wired by the scheduler. This means: a long-running v0.2
-process accumulates allocations in its young gen until it exits;
-GC correctness has been validated only against constructed-input
-roots, never against a real `.beam` workload's register / stack /
-mailbox liveness set.
+The GC implementation is correct in isolation against its 17 unit
+tests + 1 doctest. **v0.3 D2 wired the runtime trigger**:
+`Scheduler::run_one` calls `proc.heap.gc_minor(&roots, None)` at
+every slot boundary; `gc_minor` auto-escalates to `gc_major` on
+counter saturation or old-gen-full. The GC-stress oracle at
+`crates/dreamvm-sched/tests/oracle_gc.rs` plus the `gc_stress.beam`
+fixture validate the minor path against OTP 28.3 (4 entries:
+N=0,1,10,500). Major-GC escalation continues to be validated at
+unit level in `dreamvm-gc::heap::tests::minor_gc_escalates_to_major_when_counter_saturates`
+since the slot-boundary trigger with the default `MAX_MINOR_GCS =
+u16::MAX` does not naturally saturate on integer-accumulator
+workloads. A force-escalation oracle entry lands when `SpawnOpts`
+gains a `max_minor_gcs` knob (deferred to v0.3+ interp grow).
 
-This is a v0.3 wire-up chunk (tentatively "v0.3 D2"): the scheduler
-calls `process.heap.gc_minor(roots, hook)` at heap-pressure
-boundaries, threads the `ResourceDropHook` from `dreamvm-resources`,
-and lands a GC-stress `.beam` fixture under `dreamvm-test-fixtures`
-plus a differential oracle against C BEAM on the stress workload.
+The `ResourceDropHook` parameter slot is in place on `gc_minor`'s
+signature but passed as `None` at the scheduler call site, pending
+the `Term::Resource` variant addition (A6+ work in `dreamvm-term`).
+The gating is the term variant, not `dreamvm-resources` itself --
+that crate is already at `Status: ready`.
+
+See `crates/dreamvm-sched.md` "BEAM-compat deviations" for the
+two interim shapes this wire-up ships: trigger-on-every-slot
+(vs C BEAM's need-driven allocation-pressure trigger) and
+full-x_regs root set (vs C BEAM's `live`-tagged subset). Both
+narrow at v0.3+ when the relevant interp grow items land.
 
 ## Test strategy
 

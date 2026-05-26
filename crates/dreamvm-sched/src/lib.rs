@@ -336,9 +336,16 @@ impl Scheduler {
         // oracle rather than only by constructed-input unit tests.
         {
             // Collect live register values as roots. x_regs and y_stack are the
-            // interpreter's register file and frame stack -- the same root set BEAM
-            // passes to `erts_garbage_collect` as the `objv` / `nobj` argument
-            // (`erl_gc.c:953-956`).
+            // interpreter's register file and frame stack. C BEAM passes only the
+            // `live`-tagged subset (the `live` operand from the next bytecode op;
+            // `objv = reg, nobj = live` at `beam_common.c:1325`, `:1386`, `:1654`).
+            // DREAM's v0.3 D2 ships the full 1024-slot x_regs array because
+            // `dreamvm-interp` does not yet thread the `live` operand through the
+            // dispatch loop. See `docs/crates/dreamvm-sched.md` "BEAM-compat
+            // deviations" for the narrow-path migration plan.
+            //
+            // TODO(v0.3+): once `dreamvm-interp` threads `live` through dispatch,
+            // narrow this root set to `task.interp.x_regs[..live]` to match BEAM.
             let roots: Vec<Term> = self
                 .pool
                 .get_task_mut(&erl_pid)
