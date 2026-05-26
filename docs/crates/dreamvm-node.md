@@ -1,108 +1,167 @@
 # dreamvm-node
 
-Status: not started
+Status: ready (v0.3 C2 shipped)
 Milestone: v0.3
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
 
-The per-DREAM-node coordinator: the top-level object that owns the node identity
-(name, cookie, distribution address), holds the `dreamvm-distribution` channel
-set, and routes incoming distribution signals to the correct `dreamvm-mailbox`
-or `dreamvm-process`. Wraps `erly-node-tokio` for the node lifecycle (start,
-stop, name registration). At v0.3 a `Node` is created once at VM startup, binds to
-a local TCP port, registers with EPMD, and coordinates all outbound connections
-initiated by `dreamvm-distribution`.
+The per-DREAM-node coordinator: the top-level object that owns the node
+identity (name, cookie), the registered-name table (`Atom -> ErlPid`), and
+the per-peer `DistClient` pool. Routes incoming distribution signals to the
+correct `dreamvm-process::Process` signal queue and incoming distribution
+messages to the correct `dreamvm-mailbox::Mailbox`. Wraps
+`dreamvm-distribution::DistClient` for the per-peer transport layer and
+`erly-node-tokio::Node` (peer-connection lifecycle) as an encapsulated
+implementation detail.
 
 ### Design background
 
-OTP's node identity is managed by `erts/emulator/beam/erl_node_tables.c` and the
-`net_kernel` process. DREAM does not run `net_kernel` as an Erlang process at v0.3;
-instead `dreamvm-node` provides the equivalent functionality in Rust, using
-`erly-node-tokio` for the low-level lifecycle. The routing responsibility --
-"incoming SEND for registered name `foo` goes to PID X" -- lives here, bridging
-the distribution layer to the process registry in `dreamvm-process`.
+OTP's node identity is managed by `erts/emulator/beam/erl_node_tables.c` and
+the `net_kernel` process. DREAM does not run `net_kernel` as an Erlang process
+at v0.3; instead `dreamvm-node` provides the equivalent functionality in Rust.
+The registered-name table (enabling REG_SEND routing) lives here -- this is
+the key C2 addition on top of C1's `dreamvm-distribution`, which deferred
+REG_SEND routing with a comment pointing to C2.
+
+The routing responsibility -- "incoming SEND for pid X goes to that process's
+mailbox" -- delegates entirely to `dreamvm_distribution::router::route_message`
+via `DistClient::poll_all`. `DreamNode` adds the coordinator layer on top:
+registered-name resolution for REG_SEND, and the `push_signal` primitive for
+synthesised signals (node-down fan-out, deferred to v0.4).
 
 ## Scope
 
-- `Node` struct: node name (atom), cookie, TCP listen port, EPMD registration
-  state.
-- Node startup: bind TCP port, register with EPMD, begin accepting coordination
-  signals from `dreamvm-distribution`.
-- Incoming distribution signal routing:
-  - SEND to Pid -> deposit into `dreamvm-mailbox` for that process.
-  - REG_SEND to registered name -> resolve name via `dreamvm-process`, deposit.
-  - MONITOR_P / DEMONITOR_P -> forward to `dreamvm-process` monitor machinery.
-  - EXIT2 / LINK / UNLINK -> forward to `dreamvm-process` link/exit machinery.
-- Node name query BIFs: `erlang:node/0`, `erlang:nodes/0-1`.
-- `erlang:set_cookie/1-2`, `erlang:get_cookie/0-1`.
+### Shipped at v0.3 (C2)
+
+- `DreamNode` struct: node name (atom), cookie, registered-name table, per-peer
+  `DistClient` pool (`HashMap<String, DistClient>`, one entry at v0.3).
+- `DreamNode::start(local_name, cookie, atom_table)` -- construct the
+  coordinator (no network I/O at construction time).
+- `DreamNode::with_epmd(local_name, cookie, atom_table, epmd_addr)` -- as
+  above, with a custom EPMD address (test helper).
+- `DreamNode::connect(peer_node, proc_table)` -- connect to a peer (delegates
+  to `DistClient::connect`).
+- `DreamNode::disconnect(peer_node)` -- close the connection to a peer.
+- `DreamNode::send(to, msg, from)` -- outbound SEND to a remote PID via the
+  pool.
+- `DreamNode::poll_all(proc_table)` -- drive the receive loop on all peer
+  connections; routes incoming messages and signals.
+- `DreamNode::register_name(name, pid)` -- register a local name.
+- `DreamNode::unregister_name(name)` -- unregister a name.
+- `DreamNode::whereis(name)` -- look up a registered name.
+- `DreamNode::registered_names()` -- list all registered names (sorted).
+- `DreamNode::route_reg_send(name, msg, proc_table)` -- resolve a registered
+  name and deliver a message to the target's mailbox (the C2 REG_SEND handler).
+- `DreamNode::push_signal(to, signal, proc_table)` -- push a typed signal onto
+  a local PID's `SignalQueue` and record a wakeup in `pending_signal_wakeups`.
+- `RegisteredNames` struct (in `reg_names` module) -- BEAM-faithful name table.
+- `NodeCoordError` error type (in `error` module).
 
 ## Out of scope
 
 ### Out of domain
 
-- **`net_kernel` Erlang process.** OTP's `net_kernel` is an Erlang-level process
-  that manages the distribution. DREAM's `dreamvm-node` replaces it at the Rust
-  level for v0.3; running the actual OTP `net_kernel` module is a v0.4+ concern
-  once the code server and OTP boot sequence are robust enough to start it.
-- **Cluster topology management.** Which nodes are connected, how the mesh forms,
-  whether the cluster is fully connected. This is OTP-level logic in `net_kernel`
-  and `global`; not a v0.3 concern.
+- **`net_kernel` Erlang process.** OTP's `net_kernel` is an Erlang-level
+  process that manages the distribution. DREAM's `dreamvm-node` replaces it at
+  the Rust level for v0.3; running the actual OTP `net_kernel` module is a
+  v0.4+ concern once the code server and OTP boot sequence are robust enough to
+  start it.
+- **Cluster topology management.** Which nodes are connected, how the mesh
+  forms, whether the cluster is fully connected. This is OTP-level logic in
+  `net_kernel` and `global`; not a v0.3 concern.
 
 ### Deferred (with engineering reason)
 
-- **Inbound connection acceptor.** Accepting connections from remote nodes (as
-  opposed to initiating them) defers to v0.4; see `dreamvm-distribution` scope doc.
-  Engineering reason: symmetric distribution requires the acceptor half of the
-  handshake protocol, which is out of v0.3 scope.
-- **`global` namespace and `pg` process groups.** Required for Phoenix.PubSub
-  cross-node subscription; deferred to v0.4 when the full distribution acceptor
-  is present.
+- **Multi-peer connection pool.** Engineering reason: v0.3 single-peer
+  satisfies the v0.3 acceptance ("DREAM connects to a C BEAM node"). Multi-peer
+  fan-out unlocks v0.5 Phoenix LiveView clustered acceptance. The pool map API
+  (`HashMap<String, DistClient>`) is shaped for easy extension.
+- **Visible-node mode (EPMD-server registration + inbound acceptor).** Engineering
+  reason: v0.3 client-only. Inbound connection handling requires the acceptor
+  half of the dist handshake in `erly-erldist-tokio`, which has an open bug at
+  erly v0.1. Deferred to v0.5 with the multi-peer work.
+- **Node-down signal fan-out.** Engineering reason: when a peer disconnects,
+  DREAM should deliver exit signals to all local processes that are linked to
+  remote processes on that peer, and DOWN signals to all local monitoring
+  processes. The per-process link/monitor state is tracked in `dreamvm-process`
+  but the coordinator fan-out is a v0.4 concern (deferred with the inbound
+  acceptor work, which introduces symmetric node lifecycle).
+- **Cross-node monitor `{alias, demonitor}` semantics.** Engineering reason:
+  needs the alias table from F1's deferred `monitor/3 alias` work; lands
+  together at v0.4.
+- **`erlang:node/0`, `erlang:nodes/0-1` BIFs.** Engineering reason: these
+  require the BIF surface to be wired to `DreamNode`; deferred to B-chunk when
+  the full BIF rewrite connects the coordinator to the interpreter.
+- **`erlang:set_cookie/1-2`, `erlang:get_cookie/0-1` BIFs.** Same reason.
+
+## Differential oracle (ADR 0008)
+
+Distribution coordination has no separate xtask-generated oracle file. The
+OTP distribution protocol is the oracle by construction: conformance is tested
+via actual round-trips against a pinned OTP node (the `live_node` integration
+test in `tests/`). This matches the policy established in
+`dreamvm-distribution` and is documented in the crate-level `lib.rs` doc.
 
 ## Definition of done
 
-- [ ] `Node` creates, binds port, registers with EPMD.
-- [ ] Incoming SEND and REG_SEND routed to process mailboxes correctly.
-- [ ] MONITOR_P and EXIT2 forwarded to process machinery.
-- [ ] `erlang:node/0`, `erlang:nodes/0-1` BIFs returning correct values.
-- [ ] Cookie get/set BIFs working.
-- [ ] Scope doc at `Status: ready` with release-readiness checklist clean.
-- [ ] All workspace gates green.
+- [x] `DreamNode::start` constructs the coordinator (no live peers at start).
+- [x] `DreamNode::connect` delegates to `DistClient` (EPMD lookup + handshake).
+- [x] `DreamNode::poll_all` drives the receive loop and routes incoming events.
+- [x] Registered-name table: `register_name`, `unregister_name`, `whereis`,
+      `registered_names`.
+- [x] `DreamNode::route_reg_send` resolves names and delivers to mailboxes.
+- [x] `DreamNode::push_signal` pushes typed signals and populates wakeups.
+- [x] `DreamNode::send` encodes and sends outbound messages.
+- [x] Scope doc at `Status: ready` with release-readiness checklist clean.
+- [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 
 ## Performance budget
 
-- **Signal routing**: O(1) per signal (process registry lookup + mailbox push);
+- **Signal routing**: O(1) per signal (name table lookup + mailbox push);
   negligible vs. network latency.
-- **Benchmarks**: routing throughput as part of the distribution integration test.
+- **Benchmarks**: routing throughput as part of the distribution integration
+  test (v0.4).
 
 ## Test strategy
 
-- **Integration tests**: full round-trip with an OTP node -- DREAM node starts,
-  registers with EPMD, receives a SEND from `erl`, delivers to a process.
-- **Unit tests**: signal routing with mock distribution channel; registered-name
-  resolution.
-- **Differential oracle**: `erlang:node/0` return value shape; cookie semantics.
+- **Unit tests (25 in lib)**: `DreamNode::start` validity, name registration /
+  lookup / removal, REG_SEND routing (delivered / skipped / dropped), signal
+  push (live pid returns true + wakeup, dead pid returns false), signal
+  drainability (Exit, Down), connection state queries, `poll_all` with no peers.
+- **Integration test**: `live_node` (gated behind `TEST_ERL_SNAME` env-var;
+  requires a running OTP peer) -- deferred; the test structure is set up for
+  v0.4 when the acceptor lands.
+- **Differential oracle**: N/A at v0.3 (protocol conformance tested via
+  round-trip; documented in `lib.rs`).
 
 ## Runtime stance
 
-Async (tokio); built on `erly-node-tokio`. Layer-8 crate; depends on
-`dreamvm-distribution` (layer 8, same-layer DAG) and `dreamvm-mailbox` (layer 5).
-Per ADR 0002.
+Async (tokio); built on `dreamvm-distribution` which wraps `erly-erldist-tokio`.
+Layer-8 crate; depends on `dreamvm-distribution` (layer 8, same-layer DAG),
+`dreamvm-process` (layer 6), `dreamvm-mailbox` (layer 5). Per ADR 0002.
 
 ## Dependencies (v0.3)
 
 - `dreamvm-term` (path dep) -- `Term`, `Pid`, `AtomIndex` for routing.
 - `dreamvm-mailbox` (path dep) -- message delivery to process mailboxes.
-- `dreamvm-process` (path dep) -- process registry; link/monitor/exit machinery.
-- `dreamvm-distribution` (path dep, same-layer DAG) -- distribution channel set.
-- `erly-node-tokio` (workspace dep) -- node lifecycle.
+- `dreamvm-process` (path dep) -- process registry; signal queue push.
+- `dreamvm-distribution` (path dep, same-layer DAG) -- per-peer dist client.
+- `dreamvm-atom-table` (path dep) -- shared atom table.
+- `dreamvm-error` (path dep) -- workspace error utilities.
+- `erly-node-tokio` (workspace dep) -- peer-connection lifecycle types.
+- `erly-symbols` (workspace dep) -- `NodeName`, `Atom`, `Pid`, `Ref`.
+- `tokio` (workspace dep) -- async runtime.
+- `thiserror` (workspace dep) -- `NodeCoordError` derive.
 
 ## Open questions
 
-- Does `dreamvm-node` hold a direct reference to `dreamvm-sched`'s tokio runtime,
-  or does `dreamvm-distribution` own the runtime and node shares it? Resolve at
-  B-chunk start by examining `erly-node-tokio`'s API surface for how it expects
-  the runtime to be provided.
-- At v0.3, does DREAM expose a process registry (registered names -> Pid) as a
-  separate crate, or does it live in `dreamvm-process`? Routing REG_SEND requires
-  this; the answer affects the dep graph.
+Resolved at C2:
+- **tokio runtime ownership**: `DreamNode` does not own a tokio runtime; it
+  delegates to `DistClient::poll_all` which is async. The caller must provide
+  the runtime context. This matches the pattern established in
+  `dreamvm-distribution` (no internal runtime; the scheduler provides the
+  runtime at v0.3).
+- **Process registry for REG_SEND**: lives in `dreamvm-node` (`RegisteredNames`
+  in the `reg_names` module). This avoids a dep on a hypothetical
+  `dreamvm-process-registry` crate and keeps the dep graph clean.

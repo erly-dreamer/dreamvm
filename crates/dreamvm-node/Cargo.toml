@@ -5,3 +5,15 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 description = "Per-node coordinator wrapping erly-node-tokio; routes incoming dist signals to dreamvm-mailbox"
+
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-distribution = { path = "../dreamvm-distribution" }
+dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-mailbox = { path = "../dreamvm-mailbox" }
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+erly-node-tokio = { workspace = true }
+erly-symbols = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }

@@ -693,6 +693,18 @@ dependencies = [
 [[package]]
 name = "dreamvm-node"
 version = "0.2.0"
+dependencies = [
+ "dreamvm-atom-table",
+ "dreamvm-distribution",
+ "dreamvm-error",
+ "dreamvm-mailbox",
+ "dreamvm-process",
+ "dreamvm-term",
+ "erly-node-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "dreamvm-persistent-term"
@@ -873,6 +885,18 @@ dependencies = [
  "erly-symbols",
  "flate2",
  "thiserror",
+]
+
+[[package]]
+name = "erly-node-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
