@@ -193,13 +193,31 @@ For the v0.1 opcode set (cross-reference `docs/crates/dreamvm-ir.md`):
 - `SelectVal { src, fail, cases }` -- linear case dispatch.
 - `Call { arity, label }` -- push return frame, jump.
 - `CallOnly { arity, label }` -- tail call: reuse frame, jump.
-- `CallExt { arity, dest }` -- non-tail external BIF call.
-- `CallExtOnly { arity, dest }` -- tail external BIF call.
-- `Return` -- pop call stack or exit loop.
+- `CallExt { arity, dest }` -- non-tail external BIF call. BIF dispatch is
+  synchronous (no return frame is pushed); the result lands in `X[0]` and
+  the IP advances to the next instruction. Only `Return` and `CallExtOnly`
+  pop the call stack.
+- `CallExtOnly { arity, dest }` -- tail external BIF call. After dispatch
+  the result lands in `X[0]` and the call stack is popped (or, with an empty
+  stack, the dispatch loop returns `X[0]` as the process's exit value).
+- `Return` -- pop call stack or, with an empty stack, exit the loop with
+  `X[0]` as the process's exit value.
 - `Allocate { stack_need, live }` -- grow Y-register frame.
 - `Deallocate { n }` -- release Y-register frame.
 - `FuncInfo { module, function, arity }` -- no-op at v0.1.
 - `Label { .. }` / `Line { .. }` -- metadata; advance IP.
+
+The v0.2 process-model substrate added (per `dreamvm-ir` opcode growth):
+`PutList`, `PutTuple`, `GetTupleElement`, `IsTaggedTuple`, `IsPid`, `Swap`,
+`TestHeap`, `InitYregs`, `LoopRec`, `LoopRecEnd`, `RemoveMessage`, `Wait`,
+and `Send`. All are plain expression-yielding opcodes: they read operands,
+update state, and advance the IP. Only `Return` and `CallExtOnly` pop the
+call stack; `Wait` parks the process via `InterpError::WaitingForMessage`
+(the scheduler resumes it when a message arrives). This split is
+load-bearing: pre-D1 the `Send` and `CallExt` arms incorrectly popped the
+call stack on entry to the BIF dispatcher, which terminated entry processes
+on their first send or BIF call -- see the `run_ring_*` integration tests
+in `dreamvm-cli/tests/integration.rs` for the canonical regression.
 
 ### InterpError
 

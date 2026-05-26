@@ -143,6 +143,68 @@ fn run_runtime_exception_exits_1() {
 }
 
 // ---------------------------------------------------------------------------
+// `run` subcommand: ring.beam end-to-end (v0.3 D1)
+//
+// Exercises the multi-process path: spawn-intent handoff, Scheduler::run_entry,
+// CallExt-to-BIF inline advancement, Send opcode advancement, receive-block
+// dispatch with cross-process wakeup. The v0.2-shipped substrate returned the
+// spawned worker's Pid instead of the hop count because CallExt and Send
+// incorrectly popped the call stack on entry to the BIF dispatcher; the fix is
+// to advance IP inline (BIF dispatch is synchronous; no frame was pushed).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn run_ring_single_worker_zero_tokens_returns_0() {
+    // run(1, 0): spawns one worker, sends `{next, First}`, takes the `0 ->`
+    // arm of the `case` and returns 0 without entering the receive block.
+    dreamvm_cli()
+        .args([
+            "run",
+            fixture_path("ring").to_str().unwrap(),
+            "ring:run/2",
+            "1",
+            "0",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::diff("0\n"));
+}
+
+#[test]
+fn run_ring_single_worker_five_tokens_returns_5() {
+    // run(1, 5): one worker; token loops back to itself 5 times before the
+    // {token, 0} terminator. Count = 5.
+    dreamvm_cli()
+        .args([
+            "run",
+            fixture_path("ring").to_str().unwrap(),
+            "ring:run/2",
+            "1",
+            "5",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::diff("5\n"));
+}
+
+#[test]
+fn run_ring_three_workers_three_hundred_tokens_returns_100() {
+    // run(3, 300): three workers in a ring; 300 hops divided evenly => the
+    // worker that receives {token, 0} has Count = 100.
+    dreamvm_cli()
+        .args([
+            "run",
+            fixture_path("ring").to_str().unwrap(),
+            "ring:run/2",
+            "3",
+            "300",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::diff("100\n"));
+}
+
+// ---------------------------------------------------------------------------
 // `inspect chunks` subcommand
 // ---------------------------------------------------------------------------
 

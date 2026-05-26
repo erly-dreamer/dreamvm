@@ -745,11 +745,10 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         match bif_table.dispatch(bif_ref, &args) {
                             Ok(result) => {
                                 process.x_regs[0] = result;
-                                // Non-tail: resume at caller.
-                                match process.call_stack.pop() {
-                                    Some(frame) => process.ip = frame.return_ip,
-                                    None => return Ok(process.x_regs[0].clone()),
-                                }
+                                // BIF dispatch is synchronous: no call frame was
+                                // pushed, so advance past the call_ext like any
+                                // other expression-yielding opcode.
+                                process.ip += 1;
                             }
                             Err(exc) => {
                                 return Err(InterpError::Exception(exc));
@@ -773,10 +772,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 ) {
                                     Ok(result) => {
                                         process.x_regs[0] = result;
-                                        match process.call_stack.pop() {
-                                            Some(frame) => process.ip = frame.return_ip,
-                                            None => return Ok(process.x_regs[0].clone()),
-                                        }
+                                        process.ip += 1;
                                     }
                                     Err(exc) => {
                                         return Err(InterpError::Exception(exc));
@@ -1300,11 +1296,9 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 }
                 // Return the message per BEAM send/! semantics.
                 process.x_regs[0] = msg_term;
-                // Non-tail: resume at caller.
-                match process.call_stack.pop() {
-                    Some(frame) => process.ip = frame.return_ip,
-                    None => return Ok(process.x_regs[0].clone()),
-                }
+                // `send` is a plain expression-yielding opcode (the result of
+                // `Dest ! Msg` is `Msg`); no call frame was pushed.
+                process.ip += 1;
             }
 
             // ------------------------------------------------------------------
@@ -2694,9 +2688,8 @@ mod tests {
     ///
     /// Module layout:
     ///   ip 0: Label(1)          -- function entry marker
-    ///   ip 1: CallExt(0, erlang:self/0)
-    ///   (CallExt on a BIF pops the call stack on hit; with an empty stack
-    ///    the dispatch loop returns Ok(X[0]) directly)
+    ///   ip 1: CallExt(0, erlang:self/0)  -- X[0] = caller Pid; advance to ip 2
+    ///   ip 2: Return                     -- pop empty stack; return X[0]
     #[test]
     fn dispatch_loop_process_bif_fallback_self_returns_caller_pid() {
         use dreamvm_atom_table::AtomTable;
@@ -2717,6 +2710,7 @@ mod tests {
         // Build the instruction stream:
         //   ip 0: Label(1)
         //   ip 1: CallExt { arity: 0, dest: erlang:self/0 }
+        //   ip 2: Return
         let dest = ExtFunc {
             module: erlang_atom,
             function: self_atom,
@@ -2725,6 +2719,7 @@ mod tests {
         let instructions = vec![
             Instruction::Label { n: 1 },
             Instruction::CallExt { arity: 0, dest },
+            Instruction::Return,
         ];
 
         let mut label_offsets = HashMap::new();
