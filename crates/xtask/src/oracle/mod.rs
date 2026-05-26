@@ -10,6 +10,7 @@ mod gc;
 mod interp;
 mod lists;
 mod mailbox;
+mod maps;
 mod process;
 
 pub use bif::gen_bif_oracle;
@@ -17,6 +18,7 @@ pub use gc::gen_gc_oracle;
 pub use interp::gen_interp_oracle;
 pub use lists::gen_lists_oracle;
 pub use mailbox::gen_mailbox_oracle;
+pub use maps::gen_maps_oracle;
 pub use process::gen_process_oracle;
 
 use std::path::{Path, PathBuf};

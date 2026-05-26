@@ -19,6 +19,8 @@
 //!   the pinned OTP. Verifies gc_stress:run(500, 0) = 377250 against OTP.
 //! - `gen-lists-oracle`   -- spot-check the committed lists:* oracle against
 //!   the pinned OTP. Verifies reverse, sort, member spot-checks against OTP.
+//! - `gen-maps-oracle`    -- spot-check the committed maps:* oracle against
+//!   the pinned OTP.
 
 #![forbid(unsafe_code)]
 
@@ -43,6 +45,7 @@ fn main() {
         Some("gen-mailbox-oracle") => exit_on_err(oracle::gen_mailbox_oracle()),
         Some("gen-gc-oracle") => exit_on_err(oracle::gen_gc_oracle()),
         Some("gen-lists-oracle") => exit_on_err(oracle::gen_lists_oracle()),
+        Some("gen-maps-oracle") => exit_on_err(oracle::gen_maps_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -75,6 +78,7 @@ fn usage() {
     eprintln!("  gen-mailbox-oracle spot-check the mailbox oracle against pinned OTP");
     eprintln!("  gen-gc-oracle      spot-check the GC-stress oracle against pinned OTP");
     eprintln!("  gen-lists-oracle   spot-check the lists:* oracle against pinned OTP");
+    eprintln!("  gen-maps-oracle    spot-check the maps:* oracle against pinned OTP");
 }
 
 fn cmd_preflight() -> Result<(), String> {

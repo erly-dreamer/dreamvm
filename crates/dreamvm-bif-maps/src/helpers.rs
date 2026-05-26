@@ -1,0 +1,240 @@
+//! Shared helpers for maps BIF bodies.
+//!
+//! Centralises map-type checking, `{badmap, M}` / `{badkey, K}` exception
+//! construction, and the sorted-Vec map representation utilities.
+
+use std::cmp::Ordering;
+use std::sync::OnceLock;
+
+use dreamvm_error::Exception;
+use dreamvm_term::{Repr, Term};
+
+// ---------------------------------------------------------------------------
+// Map representation helpers
+// ---------------------------------------------------------------------------
+
+/// Extract the `Vec<(Term, Term)>` from a `Repr::Map`, or return `None`.
+///
+/// The Vec is sorted by BEAM term order (key). All map constructors in this
+/// crate maintain this invariant.
+#[inline]
+pub fn as_map(t: &Term) -> Option<&Vec<(Term, Term)>> {
+    match &t.0 {
+        Repr::Map(pairs) => Some(pairs),
+        _ => None,
+    }
+}
+
+/// Construct a `Term::Map` from a sorted key-value vec.
+///
+/// **Invariant**: the caller must ensure `pairs` is sorted by key in BEAM
+/// term order. Use `make_map_from_unsorted` if the order is unknown.
+#[inline]
+pub fn make_map_sorted(pairs: Vec<(Term, Term)>) -> Term {
+    Term(Repr::Map(pairs))
+}
+
+/// Construct a `Term::Map` from an unsorted key-value vec.
+///
+/// Sorts by key in BEAM term order. If a key appears more than once,
+/// the last (rightmost) value wins (matching OTP's `maps:from_list/1`
+/// semantics: `lib/stdlib/src/maps.erl:from_list/1` last-write-wins).
+pub fn make_map_from_unsorted(mut pairs: Vec<(Term, Term)>) -> Term {
+    // Sort stably by key; last-write-wins is achieved by stable sort + dedup
+    // keeping the last occurrence. We reverse, sort, dedup-keeping-first, then
+    // reverse back -- equivalent to last-write-wins on the original order.
+    // OTP source: erl_map.c `flatmap_from_validated_list` (line ~350):
+    // duplicate keys: last value in list wins.
+    pairs.reverse();
+    pairs.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+    pairs.dedup_by(|(ka, _), (kb, _)| ka == kb);
+    pairs.reverse();
+    // After stable-sort + dedup the result is sorted ascending by key.
+    // Reverse back to get ascending order.
+    pairs.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+    Term(Repr::Map(pairs))
+}
+
+/// Look up a key in a sorted map Vec.
+///
+/// Binary search on BEAM term order. Returns `Some(&value)` if found.
+///
+/// OTP source: `erl_map.c` `erts_maps_get` (line 185): linear scan for
+/// flatmap (sorted by key); binary search is an optimisation DREAM makes.
+pub fn map_get<'a>(pairs: &'a [(Term, Term)], key: &Term) -> Option<&'a Term> {
+    match pairs.binary_search_by(|(k, _)| k.cmp(key)) {
+        Ok(idx) => Some(&pairs[idx].1),
+        Err(_) => None,
+    }
+}
+
+/// Returns `true` if `key` exists in the sorted map Vec.
+#[inline]
+pub fn map_contains_key(pairs: &[(Term, Term)], key: &Term) -> bool {
+    pairs.binary_search_by(|(k, _)| k.cmp(key)).is_ok()
+}
+
+/// Insert or replace a key in a sorted map Vec, returning the new Vec.
+///
+/// Maintains sorted-key order.
+/// OTP source: `erl_map.c` `maps_put_3` (line 1898): put always succeeds
+/// (no badkey); replaces if present, inserts if absent.
+pub fn map_put(mut pairs: Vec<(Term, Term)>, key: Term, value: Term) -> Vec<(Term, Term)> {
+    match pairs.binary_search_by(|(k, _)| k.cmp(&key)) {
+        Ok(idx) => {
+            pairs[idx].1 = value;
+        }
+        Err(idx) => {
+            pairs.insert(idx, (key, value));
+        }
+    }
+    pairs
+}
+
+/// Remove a key from a sorted map Vec, returning the new Vec.
+///
+/// If the key is absent, returns the original Vec unchanged.
+/// OTP source: `erl_map.c` `maps_remove_2` (line ~1920): remove is
+/// idempotent; removing a missing key returns the map unchanged.
+pub fn map_remove(mut pairs: Vec<(Term, Term)>, key: &Term) -> Vec<(Term, Term)> {
+    if let Ok(idx) = pairs.binary_search_by(|(k, _)| k.cmp(key)) {
+        pairs.remove(idx);
+    }
+    pairs
+}
+
+/// Update an existing key in a sorted map Vec, returning the new Vec.
+///
+/// Returns `None` if the key is absent.
+/// OTP source: `erl_map.c` `maps_update_3` (line ~1900): raises
+/// `{badkey, Key}` if Key is not present.
+pub fn map_update(
+    mut pairs: Vec<(Term, Term)>,
+    key: &Term,
+    value: Term,
+) -> Option<Vec<(Term, Term)>> {
+    match pairs.binary_search_by(|(k, _)| k.cmp(key)) {
+        Ok(idx) => {
+            pairs[idx].1 = value;
+            Some(pairs)
+        }
+        Err(_) => None,
+    }
+}
+
+/// Merge two sorted map Vecs.
+///
+/// For duplicate keys, the value from `right` (Map2) wins.
+/// OTP source: `erl_map.c` `maps_merge_2` (line ~1930): right-wins on
+/// duplicate keys; `lib/stdlib/src/maps.erl` spec: "values from `Map2`
+/// override those from `Map1` for duplicate keys."
+pub fn map_merge(left: &[(Term, Term)], right: &[(Term, Term)]) -> Vec<(Term, Term)> {
+    // Classic sorted-merge with right-wins on duplicates.
+    let mut result = Vec::with_capacity(left.len() + right.len());
+    let mut li = 0;
+    let mut ri = 0;
+    while li < left.len() && ri < right.len() {
+        match left[li].0.cmp(&right[ri].0) {
+            Ordering::Less => {
+                result.push(left[li].clone());
+                li += 1;
+            }
+            Ordering::Equal => {
+                // Right wins: take the right value.
+                result.push(right[ri].clone());
+                li += 1;
+                ri += 1;
+            }
+            Ordering::Greater => {
+                result.push(right[ri].clone());
+                ri += 1;
+            }
+        }
+    }
+    result.extend_from_slice(&left[li..]);
+    result.extend_from_slice(&right[ri..]);
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Exception constructors
+// ---------------------------------------------------------------------------
+
+/// Build a cached `erly_symbols::Atom` for a static ASCII name.
+///
+/// Used by the interner-free exception constructors below.
+fn cached_atom(
+    name: &'static str,
+    cell: &'static OnceLock<erly_symbols::Atom>,
+) -> erly_symbols::Atom {
+    cell.get_or_init(|| {
+        erly_symbols::Atom::from_utf8(name.as_bytes()).expect("ASCII atom is valid")
+    })
+    .clone()
+}
+
+/// `error:{badmap, M}` -- argument is not a map.
+///
+/// OTP source: `error.h` line 166: `EXC_BADMAP` (index 18). Expanded by
+/// `expand_error_value` in `beam_common.c:756` as `{atom, value}` tuple
+/// where atom is `error_atom[18] = am_badmap` and value is the non-map term.
+///
+/// This is the interner-free variant for `#[bif]`-generated wrappers.
+pub fn badmap(m: Term) -> Exception {
+    static BADMAP: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    let tag = Term::atom(cached_atom("badmap", &BADMAP));
+    let value = Term(Repr::Tuple(vec![tag, m]));
+    Exception::error(value)
+}
+
+/// `error:{badkey, K}` -- key not present in map.
+///
+/// OTP source: `error.h` line 168: `EXC_BADKEY` (index 19). Expanded by
+/// `expand_error_value` in `beam_common.c:757` as `{atom, value}` tuple
+/// where atom is `error_atom[19] = am_badkey` and value is the missing key.
+///
+/// This is the interner-free variant for `#[bif]`-generated wrappers.
+pub fn badkey(k: Term) -> Exception {
+    static BADKEY: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    let tag = Term::atom(cached_atom("badkey", &BADKEY));
+    let value = Term(Repr::Tuple(vec![tag, k]));
+    Exception::error(value)
+}
+
+/// `error:badarg` -- generic bad argument (for non-list Ks args, etc.).
+///
+/// Delegates to `Exception::badarg_no_interner`.
+#[inline]
+pub fn badarg() -> Exception {
+    Exception::badarg_no_interner()
+}
+
+/// Build a proper list (Cons chain) from a Vec of Terms.
+///
+/// `[a, b, c]` becomes `Cons(a, Cons(b, Cons(c, Nil)))`.
+pub fn vec_to_list(items: Vec<Term>) -> Term {
+    let mut list = Term(Repr::Nil);
+    for item in items.into_iter().rev() {
+        list = Term(Repr::Cons(Box::new((item, list))));
+    }
+    list
+}
+
+/// Collect a proper list Term into a Vec of Terms.
+///
+/// Returns `None` if the argument is not a proper list (i.e., the tail is
+/// not Nil).
+pub fn list_to_vec(t: &Term) -> Option<Vec<Term>> {
+    let mut out = Vec::new();
+    let mut cur = t;
+    loop {
+        match &cur.0 {
+            Repr::Nil => return Some(out),
+            Repr::Cons(cell) => {
+                out.push(cell.0.clone());
+                cur = &cell.1;
+            }
+            _ => return None,
+        }
+    }
+}

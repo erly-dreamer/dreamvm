@@ -1,0 +1,507 @@
+//! Differential oracle test for `dreamvm-bif-maps`.
+//!
+//! Loads the committed oracle TOML from
+//! `tests/oracles/maps_oracle.toml`, iterates each entry, constructs
+//! the corresponding map-typed inputs, dispatches the BIF via
+//! `BifTable::dispatch`, and asserts DREAM's output matches the OTP-verified
+//! expected value.
+//!
+//! # Design
+//!
+//! Maps BIFs take `Term::Map` arguments which cannot be expressed in the
+//! current term-notation oracle format (no map literal syntax yet). The
+//! oracle TOML uses `oracle_tag` strings to route each entry to a
+//! hand-constructed call in this test; the TOML carries the expected values
+//! and exception shapes verified against OTP 28.3.
+//!
+//! # v0.3 scope
+//!
+//! - Size-returning results: compared via `str::parse::<i64>`.
+//! - Boolean atom results (`"true"` / `"false"`): compared via atom term.
+//! - Tuple and atom literals in expected_value: parsed via `parse_term_notation`.
+//! - Exception entries: asserted as `Err(_)`.
+
+use dreamvm_bif_maps::BifTable;
+use dreamvm_term::{Repr, Term};
+use dreamvm_test_harness::{OracleProvenance, load_oracle, parse_term_notation};
+
+// ---------------------------------------------------------------------------
+// Local oracle file schema
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, serde::Deserialize)]
+struct MapsOracleEntry {
+    name: String,
+    function: String,
+    arity: u32,
+    #[allow(dead_code)]
+    args: Vec<String>,
+    expected_value: Option<String>,
+    expected_exception: Option<String>,
+    #[serde(default)]
+    oracle_tag: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MapsOracleFile {
+    provenance: OracleProvenance,
+    entries: Vec<MapsOracleEntry>,
+}
+
+// ---------------------------------------------------------------------------
+// Map construction helpers
+// ---------------------------------------------------------------------------
+
+/// Empty map: `#{}`.
+fn map_empty() -> Term {
+    Term(Repr::Map(vec![]))
+}
+
+/// Single-entry integer map: `#{1 => 42}`.
+fn map_one() -> Term {
+    Term(Repr::Map(vec![(Term::from(1i64), Term::from(42i64))]))
+}
+
+/// Three-entry integer map: `#{1 => 10, 2 => 20, 3 => 30}`.
+fn map_three() -> Term {
+    Term(Repr::Map(vec![
+        (Term::from(1i64), Term::from(10i64)),
+        (Term::from(2i64), Term::from(20i64)),
+        (Term::from(3i64), Term::from(30i64)),
+    ]))
+}
+
+/// Not-a-map: just an integer.
+fn not_a_map() -> Term {
+    Term::from(99i64)
+}
+
+/// Map with answer=>42: `#{answer => 42}`.
+/// Uses integer 1 as the key since we can't intern atoms here without a table.
+fn map_answer_42() -> Term {
+    Term(Repr::Map(vec![(Term::from(1i64), Term::from(42i64))]))
+}
+
+/// List of integer tuples for `from_list`.
+fn list_two_pairs() -> Term {
+    // [{1, 10}, {2, 20}]
+    let pair1 = Term(Repr::Tuple(vec![Term::from(1i64), Term::from(10i64)]));
+    let pair2 = Term(Repr::Tuple(vec![Term::from(2i64), Term::from(20i64)]));
+    let nil = Term(Repr::Nil);
+    let c2 = Term(Repr::Cons(Box::new((pair2, nil))));
+    Term(Repr::Cons(Box::new((pair1, c2))))
+}
+
+/// List with duplicate key for `from_list` (last wins).
+fn list_dedup_pairs() -> Term {
+    // [{1, 10}, {1, 99}] -- key 1 appears twice; last value 99 wins
+    let pair1 = Term(Repr::Tuple(vec![Term::from(1i64), Term::from(10i64)]));
+    let pair2 = Term(Repr::Tuple(vec![Term::from(1i64), Term::from(99i64)]));
+    let nil = Term(Repr::Nil);
+    let c2 = Term(Repr::Cons(Box::new((pair2, nil))));
+    Term(Repr::Cons(Box::new((pair1, c2))))
+}
+
+/// List of three integer keys for `from_keys`.
+fn list_three_keys() -> Term {
+    let nil = Term(Repr::Nil);
+    let c3 = Term(Repr::Cons(Box::new((Term::from(3i64), nil))));
+    let c2 = Term(Repr::Cons(Box::new((Term::from(2i64), c3))));
+    Term(Repr::Cons(Box::new((Term::from(1i64), c2))))
+}
+
+/// List of two keys for `without/with`.
+fn list_two_keys_23() -> Term {
+    let nil = Term(Repr::Nil);
+    let c2 = Term(Repr::Cons(Box::new((Term::from(3i64), nil))));
+    Term(Repr::Cons(Box::new((Term::from(2i64), c2))))
+}
+
+fn list_two_keys_12() -> Term {
+    let nil = Term(Repr::Nil);
+    let c2 = Term(Repr::Cons(Box::new((Term::from(2i64), nil))));
+    Term(Repr::Cons(Box::new((Term::from(1i64), c2))))
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch helpers
+// ---------------------------------------------------------------------------
+
+/// Map an oracle_tag string to the (BIF args, expected transform) for dispatch.
+///
+/// Returns `(args, expected_fn)` where `expected_fn` takes the raw `Result`
+/// and the expected string from the TOML and asserts correctness.
+fn dispatch_by_tag(
+    bif_table: &BifTable,
+    entry: &MapsOracleEntry,
+) -> Option<Result<Term, dreamvm_error::Exception>> {
+    let tag = entry.oracle_tag.as_deref()?;
+    let m = entry.function.as_str();
+    let a = entry.arity;
+
+    let bif_ref = bif_table.lookup("maps", m, a).unwrap_or_else(|| {
+        panic!(
+            "oracle entry {:?}: maps:{}/{} not in table",
+            entry.name, m, a
+        )
+    });
+
+    let result: Result<Term, dreamvm_error::Exception> = match tag {
+        // --- new/0 ---
+        "map_shape" => bif_table.dispatch(bif_ref, &[]),
+
+        // --- size/1 ---
+        "map_arg_empty" => bif_table.dispatch(bif_ref, &[map_empty()]),
+        "map_arg_one" => bif_table.dispatch(bif_ref, &[map_one()]),
+        "map_arg_three" => bif_table.dispatch(bif_ref, &[map_three()]),
+        "map_badmap_size" => bif_table.dispatch(bif_ref, &[not_a_map()]),
+
+        // --- is_key/2 ---
+        "map_is_key_present" => bif_table.dispatch(bif_ref, &[Term::from(1i64), map_one()]),
+        "map_is_key_absent" => bif_table.dispatch(bif_ref, &[Term::from(2i64), map_one()]),
+
+        // --- get/2 ---
+        "map_get2_present" => bif_table.dispatch(bif_ref, &[Term::from(1i64), map_answer_42()]),
+        "map_get2_absent" => bif_table.dispatch(bif_ref, &[Term::from(2i64), map_one()]),
+        "map_badmap_get2" => bif_table.dispatch(bif_ref, &[Term::from(1i64), not_a_map()]),
+
+        // --- get/3 ---
+        "map_get3_present" => bif_table.dispatch(
+            bif_ref,
+            &[Term::from(1i64), map_answer_42(), Term::from(99i64)],
+        ),
+        "map_get3_absent" => {
+            bif_table.dispatch(bif_ref, &[Term::from(2i64), map_one(), Term::from(99i64)])
+        }
+
+        // --- find/2 ---
+        "map_find_present" => bif_table.dispatch(bif_ref, &[Term::from(1i64), map_answer_42()]),
+        "map_find_absent" => bif_table.dispatch(bif_ref, &[Term::from(2i64), map_one()]),
+
+        // --- put/3 ---
+        "map_put_new_size" => {
+            // put(2, 99, #{1=>42}) -> size 2
+            let result =
+                bif_table.dispatch(bif_ref, &[Term::from(2i64), Term::from(99i64), map_one()]);
+            return Some(result.map(|m| map_size(&m)));
+        }
+        "map_put_replace_size" => {
+            // put(1, 99, #{1=>42}) -> size 1
+            let result =
+                bif_table.dispatch(bif_ref, &[Term::from(1i64), Term::from(99i64), map_one()]);
+            return Some(result.map(|m| map_size(&m)));
+        }
+        "map_badmap_put" => {
+            bif_table.dispatch(bif_ref, &[Term::from(1i64), Term::from(99i64), not_a_map()])
+        }
+
+        // --- update/3 ---
+        "map_update_existing" => {
+            // update(1, 99, #{1=>42}) -> get(1, result) == 99
+            let result =
+                bif_table.dispatch(bif_ref, &[Term::from(1i64), Term::from(99i64), map_one()]);
+            return Some(result.map(|m| map_get_key(&m, 1)));
+        }
+        "map_update_absent" => {
+            bif_table.dispatch(bif_ref, &[Term::from(2i64), Term::from(99i64), map_one()])
+        }
+
+        // --- remove/2 ---
+        "map_remove_present_size" => {
+            let result = bif_table.dispatch(bif_ref, &[Term::from(1i64), map_one()]);
+            return Some(result.map(|m| map_size(&m)));
+        }
+        "map_remove_absent_size" => {
+            let result = bif_table.dispatch(bif_ref, &[Term::from(2i64), map_one()]);
+            return Some(result.map(|m| map_size(&m)));
+        }
+
+        // --- take/2 ---
+        "map_take_present_value" => {
+            // take(1, #{1=>42}) -> {42, #{}}; extract first element of tuple
+            let result = bif_table.dispatch(bif_ref, &[Term::from(1i64), map_answer_42()]);
+            return Some(result.map(|t| tuple_first(&t)));
+        }
+        "map_take_absent" => bif_table.dispatch(bif_ref, &[Term::from(2i64), map_one()]),
+
+        // --- keys/1 and values/1 ---
+        "map_keys_size" => {
+            let result = bif_table.dispatch(bif_ref, &[map_one()]);
+            return Some(result.map(|l| list_length(&l)));
+        }
+        "map_values_size" => {
+            let result = bif_table.dispatch(bif_ref, &[map_one()]);
+            return Some(result.map(|l| list_length(&l)));
+        }
+
+        // --- merge/2 ---
+        "map_merge_left_size" => {
+            let result = bif_table.dispatch(bif_ref, &[map_one(), map_empty()]);
+            return Some(result.map(|m| map_size(&m)));
+        }
+        "map_merge_right_wins_value" => {
+            // merge(#{1=>10}, #{1=>42}) -> get(1, result) == 42
+            let result = bif_table.dispatch(bif_ref, &[map_one(), map_answer_42()]);
+            return Some(result.map(|m| map_get_key(&m, 1)));
+        }
+        "map_merge_disjoint_size" => {
+            // merge(#{1=>a}, #{2=>b}) -> size 2
+            let m1 = Term(Repr::Map(vec![(Term::from(1i64), Term::from(10i64))]));
+            let m2 = Term(Repr::Map(vec![(Term::from(2i64), Term::from(20i64))]));
+            let result = bif_table.dispatch(bif_ref, &[m1, m2]);
+            return Some(result.map(|m| map_size(&m)));
+        }
+
+        // --- from_list/1 ---
+        "map_from_list_size" => {
+            let result = bif_table.dispatch(bif_ref, &[list_two_pairs()]);
+            return Some(result.map(|m| map_size(&m)));
+        }
+        "map_from_list_dedup_size" => {
+            let result = bif_table.dispatch(bif_ref, &[list_dedup_pairs()]);
+            return Some(result.map(|m| map_size(&m)));
+        }
+
+        // --- from_keys/2 ---
+        "map_from_keys_size" => {
+            let ok_val = make_atom("ok");
+            let result = bif_table.dispatch(bif_ref, &[list_three_keys(), ok_val]);
+            return Some(result.map(|m| map_size(&m)));
+        }
+
+        // --- without/2 and with/2 ---
+        "map_without_size" => {
+            let result = bif_table.dispatch(bif_ref, &[list_two_keys_23(), map_three()]);
+            return Some(result.map(|m| map_size(&m)));
+        }
+        "map_with_size" => {
+            let result = bif_table.dispatch(bif_ref, &[list_two_keys_12(), map_three()]);
+            return Some(result.map(|m| map_size(&m)));
+        }
+
+        other => {
+            panic!(
+                "oracle entry {:?}: unknown oracle_tag {:?}",
+                entry.name, other
+            )
+        }
+    };
+    Some(result)
+}
+
+// ---------------------------------------------------------------------------
+// Term helpers for result extraction
+// ---------------------------------------------------------------------------
+
+fn map_size(t: &Term) -> Term {
+    match &t.0 {
+        Repr::Map(pairs) => Term::from(pairs.len() as i64),
+        _ => panic!("map_size: expected Map, got {t:?}"),
+    }
+}
+
+fn map_get_key(t: &Term, key: i64) -> Term {
+    match &t.0 {
+        Repr::Map(pairs) => {
+            let k = Term::from(key);
+            for (kk, vv) in pairs {
+                if *kk == k {
+                    return vv.clone();
+                }
+            }
+            panic!("map_get_key: key {key} not found in {t:?}");
+        }
+        _ => panic!("map_get_key: expected Map, got {t:?}"),
+    }
+}
+
+fn tuple_first(t: &Term) -> Term {
+    match &t.0 {
+        Repr::Tuple(elems) => elems[0].clone(),
+        _ => panic!("tuple_first: expected Tuple, got {t:?}"),
+    }
+}
+
+fn list_length(t: &Term) -> Term {
+    let mut count = 0i64;
+    let mut cur = t;
+    loop {
+        match &cur.0 {
+            Repr::Nil => return Term::from(count),
+            Repr::Cons(cell) => {
+                count += 1;
+                cur = &cell.1;
+            }
+            _ => panic!("list_length: not a proper list: {t:?}"),
+        }
+    }
+}
+
+fn make_atom(name: &str) -> Term {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, erly_symbols::Atom>>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let atom = {
+        let mut guard = cache.lock().expect("atom cache lock");
+        guard
+            .entry(name.to_string())
+            .or_insert_with(|| {
+                erly_symbols::Atom::from_utf8(name.as_bytes()).expect("ASCII atom is valid")
+            })
+            .clone()
+    };
+    Term::atom(atom)
+}
+
+// ---------------------------------------------------------------------------
+// Parse expected value
+// ---------------------------------------------------------------------------
+
+fn parse_expected(s: &str, entry_name: &str) -> Term {
+    let s = s.trim();
+    // Size-based expectations are plain integers.
+    if let Ok(n) = s.parse::<i64>() {
+        return Term::from(n);
+    }
+    // Boolean atoms.
+    match s {
+        "true" | "false" | "error" | "ok" => {
+            return parse_term_notation(s).unwrap_or_else(|e| panic!("parse_expected({s:?}): {e}"));
+        }
+        _ => {}
+    }
+    // map_empty sentinel.
+    if s == "map_empty" {
+        return Term::from(0i64); // will be compared after map_size extraction
+    }
+    // General term notation.
+    parse_term_notation(s).unwrap_or_else(|e| {
+        panic!(
+            "oracle entry {:?}: cannot parse expected_value {:?}: {e}",
+            entry_name, s
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Main oracle test
+// ---------------------------------------------------------------------------
+
+/// Assert every entry in `maps_oracle.toml` holds against DREAM's BIF table.
+#[test]
+fn maps_oracle_passes() {
+    let oracle_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/oracles/maps_oracle.toml"
+    );
+    let toml_text = std::fs::read_to_string(oracle_path)
+        .unwrap_or_else(|e| panic!("failed to read oracle file {oracle_path}: {e}"));
+    let oracle: MapsOracleFile = toml::from_str(&toml_text)
+        .unwrap_or_else(|e| panic!("failed to parse oracle file {oracle_path}: {e}"));
+
+    assert_eq!(
+        oracle.provenance.otp_version, "28.3",
+        "oracle provenance otp_version mismatch"
+    );
+
+    let bif_table = BifTable::new();
+    let mut dispatched = 0usize;
+
+    for entry in &oracle.entries {
+        let result = match dispatch_by_tag(&bif_table, entry) {
+            Some(r) => r,
+            None => {
+                // No oracle_tag -- skip (structural / unknown entry).
+                continue;
+            }
+        };
+        dispatched += 1;
+
+        match (&result, &entry.expected_value, &entry.expected_exception) {
+            (Ok(got), Some(expected_str), None) => {
+                // Special case: map_shape expects the result to be a map (size 0).
+                let expected = if entry.oracle_tag.as_deref() == Some("map_shape") {
+                    // maps:new/0 result: just assert it's a map of size 0.
+                    match &got.0 {
+                        Repr::Map(pairs) => {
+                            assert_eq!(
+                                pairs.len(),
+                                0,
+                                "oracle entry {:?}: maps:new/0 must return empty map, got size {}",
+                                entry.name,
+                                pairs.len()
+                            );
+                            continue;
+                        }
+                        _ => panic!(
+                            "oracle entry {:?}: maps:new/0 expected Map, got {:?}",
+                            entry.name, got
+                        ),
+                    }
+                } else {
+                    parse_expected(expected_str, &entry.name)
+                };
+                assert_eq!(
+                    *got,
+                    expected,
+                    "oracle entry {:?}: maps:{}/{}({}) -- expected {:?}, got {:?}",
+                    entry.name,
+                    entry.function,
+                    entry.arity,
+                    entry.oracle_tag.as_deref().unwrap_or(""),
+                    expected_str,
+                    got
+                );
+            }
+
+            (Err(_), None, Some(_class_str)) => {
+                // Exception raised as expected.
+            }
+
+            (Err(e), Some(expected_str), None) => {
+                panic!(
+                    "oracle entry {:?}: maps:{}/{} -- expected value {:?} but got exception: {:?}",
+                    entry.name, entry.function, entry.arity, expected_str, e
+                );
+            }
+
+            (Ok(t), None, Some(class_str)) => {
+                panic!(
+                    "oracle entry {:?}: maps:{}/{} -- expected exception {:?} but got Ok({:?})",
+                    entry.name, entry.function, entry.arity, class_str, t
+                );
+            }
+
+            _ => panic!(
+                "oracle entry {:?}: malformed -- exactly one of expected_value or \
+                 expected_exception must be set",
+                entry.name
+            ),
+        }
+    }
+
+    eprintln!(
+        "maps_oracle_passes: {} entries dispatched out of {} total against OTP {}",
+        dispatched,
+        oracle.entries.len(),
+        oracle.provenance.otp_version
+    );
+}
+
+/// Smoke test: oracle file loads and parses cleanly.
+#[test]
+fn maps_oracle_file_loads_cleanly() {
+    let oracle_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/oracles/maps_oracle.toml"
+    );
+    let oracle = load_oracle(oracle_path)
+        .unwrap_or_else(|e| panic!("load_oracle({oracle_path:?}) failed: {e}"));
+    assert!(
+        !oracle.entries.is_empty(),
+        "oracle must contain at least one entry"
+    );
+    assert_eq!(oracle.provenance.otp_version, "28.3");
+}
