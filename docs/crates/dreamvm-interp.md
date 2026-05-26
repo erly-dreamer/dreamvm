@@ -406,6 +406,55 @@ processed before the `loop_rec` message scan resumes in the C BEAM.
 - `erly-symbols` (workspace dep). `Pid`, `Atom` identity types.
 - `thiserror` (workspace dep). `InterpError` derive.
 
+## v0.4 opcode coverage (gen_server / supervisor blocker set)
+
+The following opcodes appear in `gen_server.beam`, `supervisor.beam`,
+`proc_lib.beam`, and `gen.beam` (OTP 28.3, stdlib-7.2) but are not yet
+handled by `dreamvm-interp` or `dreamvm-ir`.  They are the concrete
+reason C1 (gen_server start/call/terminate), C2 (supervisor restart), and
+C6 (application boot) are deferred to v0.4.
+
+Each opcode needs: an `Instruction` variant in `dreamvm-ir`, a lowering arm
+in `dreamvm-ir::lower`, and a dispatch arm in the `dispatch_loop`.
+
+| Opcode                | What it does                                                   | OTP module that needs it           |
+| --------------------- | -------------------------------------------------------------- | ---------------------------------- |
+| `apply`               | Dynamic apply: call `X[0]:X[1]/arity` with args on stack       | gen, proc_lib, gen_server          |
+| `apply_last`          | Tail-call variant of `apply`; deallocates before dispatch      | gen, proc_lib                      |
+| `call_fun`            | Call a fun value (closure) with arity args from registers      | gen_server, proc_lib               |
+| `call_fun2`           | Extended call_fun with type tag (OTP 25+)                      | gen_server (OTP 28)                |
+| `case_end`            | Raise `{case_clause, V}` when no case arm matches             | gen_server, supervisor             |
+| `catch`               | Push catch frame; on exception, resume at catch label          | gen_server, proc_lib               |
+| `catch_end`           | Pop catch frame; if exception, re-raise or continue            | gen_server, proc_lib               |
+| `get_hd`              | Destructure cons: extract head into dst                        | gen_server, supervisor             |
+| `get_list`            | Destructure cons: extract head and tail into two dsts          | gen_server, proc_lib, supervisor   |
+| `get_map_elements`    | Destructure a map: extract named keys into registers           | gen_server (map-based state)       |
+| `get_tl`              | Destructure cons: extract tail into dst                        | gen_server, supervisor             |
+| `jump`                | Unconditional branch to label                                  | gen_server, supervisor, gen_statem |
+| `make_fun3`           | Construct a closure (fun term) from a function + environment   | gen_server, proc_lib, supervisor   |
+| `put_map_assoc`       | Build new map by associating keys into an existing map         | gen_server (state update)          |
+| `put_map_exact`       | Like put_map_assoc but fails if key is absent                  | gen_server                         |
+| `recv_marker_bind`    | Bind the receive marker to a reference (selective receive opt) | gen_server                         |
+| `recv_marker_clear`   | Clear the receive marker                                       | gen_server                         |
+| `recv_marker_reserve` | Reserve a receive marker slot                                  | gen_server                         |
+| `recv_marker_use`     | Activate the reserved marker                                   | gen_server                         |
+| `select_tuple_arity`  | Branch on tuple arity; used for multi-clause pattern dispatch  | gen_server, supervisor             |
+| `trim`                | Shrink the Y-register frame by N slots                         | gen_server, proc_lib               |
+| `try`                 | Push try frame; on exception, resume at handler label          | gen_server, supervisor             |
+| `try_case`            | Enter the try exception handler; places class/reason in regs   | gen_server, supervisor             |
+| `try_end`             | Pop try frame when no exception was raised                     | gen_server, supervisor             |
+| `update_record`       | Construct a new tuple with selected fields updated (OTP 26+)   | gen_server (OTP 28)                |
+| `wait_timeout`        | Block until message or timeout; branches on timeout            | gen_server (receive with timeout)  |
+| `bs_get_tail`         | Binary-syntax: get remaining tail of a binary match context    | proc_lib                           |
+| `bs_match`            | Binary pattern match (OTP 25+ combined opcode)                 | proc_lib, logger                   |
+| `bs_start_match4`     | Start a binary pattern match context                           | proc_lib                           |
+| `is_map`              | Type test: fail if src is not a map                            | gen_server (map guard)             |
+| `is_tuple`            | Type test: fail if src is not a tuple                          | gen_server, supervisor             |
+
+Total: 31 opcodes.  Landing all 31 unblocks C1, C2, and C6 end-to-end.
+Each opcode should arrive with a real `.beam` fixture entry and a
+differential oracle entry.
+
 ## Open questions
 
 - **Call stack representation.** v0.1 uses `Vec<ReturnFrame>` where `ReturnFrame`

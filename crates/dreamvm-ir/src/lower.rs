@@ -1105,11 +1105,16 @@ fn erly_etf_term_to_dream_term(
             // the map syntax directly in pattern position or as a literal
             // value (e.g. supervisor SupFlags = #{strategy => one_for_one}).
             //
-            // OTP: beam_lib.erl literal_table/1 encodes all map literals
-            // via ETF MAP_EXT (tag 116). erly-etf decodes these as
-            // `Term::Map(pairs)` in sorted key order (MAP_EXT mandates
-            // sorted keys per erl_ext_dist.md 5.3.6). DREAM preserves the
-            // key order verbatim; the sort order is BEAM-canonical.
+            // `Repr::Map` invariant (per docs/crates/dreamvm-bif-maps.md):
+            // keys must be sorted by BEAM term order (`Term::cmp`) so that
+            // binary search, sorted-merge, and equality all work correctly.
+            //
+            // ETF MAP_EXT (erly-etf::Term::Map) does NOT guarantee sorted
+            // order -- the wire format is insertion-ordered per erly-etf's
+            // decoder.  We sort here so every `Repr::Map` that enters the VM
+            // from the literal table satisfies the invariant.  This is the
+            // canonical sort point for literal maps; maps constructed at
+            // runtime (e.g. put_map_assoc) sort at the instruction handler.
             let dream_pairs: Result<Vec<(Term, Term)>, IrError> = pairs
                 .iter()
                 .map(|(k, v)| {
@@ -1118,7 +1123,9 @@ fn erly_etf_term_to_dream_term(
                     Ok((dk, dv))
                 })
                 .collect();
-            Ok(Term(Repr::Map(dream_pairs?)))
+            let mut sorted = dream_pairs?;
+            sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
+            Ok(Term(Repr::Map(sorted)))
         }
         other => Err(mismatch(
             op,

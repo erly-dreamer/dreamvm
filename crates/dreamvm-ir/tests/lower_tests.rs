@@ -1585,3 +1585,93 @@ fn call_last_lowers_as_deallocate_plus_call_only() {
         instrs[1]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Map literal lowering: out-of-order keys are sorted by BEAM term order.
+//
+// `Repr::Map` invariant (docs/crates/dreamvm-bif-maps.md): keys must be
+// sorted by `Term::cmp` (BEAM term order) so that binary search and sorted
+// merge work correctly.  ETF MAP_EXT is insertion-ordered, so literal maps
+// from .beam files arrive in wire order.  The lowering pass must sort them.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn map_literal_out_of_order_keys_are_sorted_after_lowering() {
+    use std::str::FromStr;
+
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    // Build a map literal with keys in reverse alphabetical order:
+    //   #{zebra => 1, aardvark => 2}
+    // After lowering and sorting by BEAM term order the key vector must be
+    // [aardvark, zebra] (atom sort order is lexicographic in BEAM term_order).
+    let aardvark = erly_symbols::Atom::from_str("aardvark").unwrap();
+    let zebra = erly_symbols::Atom::from_str("zebra").unwrap();
+
+    let etf_map = erly_etf::Term::Map(vec![
+        (
+            erly_etf::Term::Atom(zebra.clone()),
+            erly_etf::Term::SmallInteger(1),
+        ),
+        (
+            erly_etf::Term::Atom(aardvark.clone()),
+            erly_etf::Term::SmallInteger(2),
+        ),
+    ]);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("move", 64, 2),
+                vec![DisasmOperand::Literal(etf_map), DisasmOperand::XReg(0)],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+
+    let move_instr = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::Move { .. }))
+        .expect("must have a Move instruction");
+
+    if let Instruction::Move { src, .. } = move_instr {
+        if let Operand::Literal(Term(Repr::Map(pairs))) = src {
+            assert_eq!(pairs.len(), 2, "map must have 2 entries");
+            // First key must be `aardvark` (lower lexicographic order).
+            let aardvark_idx = table.intern("aardvark").unwrap();
+            let zebra_idx = table.intern("zebra").unwrap();
+            assert_eq!(
+                pairs[0].0,
+                Term(Repr::Atom(aardvark_idx)),
+                "first key after sort must be `aardvark`, got {:?}",
+                pairs[0].0
+            );
+            assert_eq!(
+                pairs[1].0,
+                Term(Repr::Atom(zebra_idx)),
+                "second key after sort must be `zebra`, got {:?}",
+                pairs[1].0
+            );
+        } else {
+            panic!("Move src must be a Map literal, got {:?}", src);
+        }
+    }
+}

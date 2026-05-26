@@ -600,42 +600,29 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // G1: OTP behaviour acceptance tests
+    // G1: OTP behaviour acceptance tests (v0.3 milestone criteria)
     //
-    // These tests are the v0.3 milestone acceptance criteria. Each test is
-    // labelled with its criterion number (C1-C6) and its status.
-    //
-    // Status summary for G1 (v0.3):
-    //
-    // C1 (gen_server): DEFERRED to v0.4.
-    //   Running g1_counter through gen_server.beam requires 30+ opcodes that
-    //   dreamvm-interp does not yet implement (apply, call_fun, catch/try,
-    //   get_hd/get_tl, jump, make_fun3, put_map_assoc, recv_marker_*,
-    //   select_tuple_arity, trim, try/catch/try_case/try_end, update_record,
-    //   wait_timeout, and more). The per-acceptance-test opcode count
-    //   exceeds the G1 cap of 5 per the plan's "cap your effort" clause.
-    //   What ships: g1_counter.beam loads and IRs correctly; callback
-    //   function logic is verified directly (init/1, handle_call/3, etc.)
-    //   bypassing the gen_server wrapper.
+    // C1 (gen_server): DEFERRED to v0.4.  gen_server.beam needs 31 opcodes
+    //   not yet in dreamvm-interp (full list in docs/crates/dreamvm-interp.md
+    //   "v0.4 opcode coverage" section).  What ships: g1_counter callback
+    //   bodies verified directly (init/1, handle_call/3, etc.) -- callback-
+    //   body verification, not the gen_server behaviour loop.
     //
     // C2 (supervisor restart): DEFERRED to v0.4 (same opcode gap as C1).
-    //   supervisor.beam uses apply, call_fun, catch/try and many others.
-    //   What ships: g1_crasher.beam and g1_supervisor.beam load and IR
-    //   correctly.
+    //   What ships: g1_crasher and g1_supervisor load and lower to IR;
+    //   callback bodies verified directly.
     //
-    // C3 (distribution): DEFERRED to v0.4 (C1 + C2 chunks are prerequisites).
-    //   dreamvm-distribution and dreamvm-node are not yet implemented.
+    // C3 (distribution): DEFERRED to v0.4.  dreamvm-distribution +
+    //   dreamvm-node ship the initiator client, dist handshake, and SEND-
+    //   wakeup wiring.  Missing: a sibling-`erl`-spawn integration test
+    //   that verifies round-trip message delivery end-to-end.
     //
-    // C4 (crypto): PASS-via-unit (B4 shipped; oracle coverage in dreamvm-bif-crypto).
-    //   crypto:hash(:sha256, Bin) via #[bif] -- see B4 tests.
+    // C4 (crypto): PASS (B4 shipped; oracle in dreamvm-bif-crypto).
     //
-    // C5 (jiffy): PASS-via-unit (B5 shipped; oracle coverage in dreamvm-bif-jiffy).
-    //   jiffy:encode/1 + jiffy:decode/1 round-trip -- see B5 tests.
+    // C5 (jiffy): PASS (B5 shipped; oracle in dreamvm-bif-jiffy).
     //
-    // C6 (application): DEFERRED to v0.4 (same opcode gap as C1/C2).
-    //   application.beam + application_controller.beam both require
-    //   apply, call_fun, make_fun3, and the ETS BIF set (not yet wired).
-    //   What ships: g1_app.beam loads and IRs correctly.
+    // C6 (application): DEFERRED to v0.4 (same opcode gap + ETS BIF surface).
+    //   What ships: g1_app.beam loads and lowers to IR correctly.
     // -----------------------------------------------------------------------
 
     /// Build an atom term using the VM's own atom table.
