@@ -68,6 +68,23 @@ pub enum Pattern {
         /// exported (`tpl`).
         scope: PatternScope,
     },
+    /// `dbg:tp(M, F, '_', ...)`-style wildcard over function arities.
+    ///
+    /// Useful for tracing every clause / arity of a named function
+    /// without enumerating arities by hand. Fills the gap between
+    /// [`Pattern::Mfa`] (concrete arity) and [`Pattern::ModuleWildcard`]
+    /// (function and arity both `'_'`).
+    FunctionWildcard {
+        /// Module to match.
+        module: Atom,
+        /// Function to wildcard across arities.
+        function: Atom,
+        /// Action to run for every matching call.
+        action: PatternAction,
+        /// Whether wildcards over exported only (`tp`) or local +
+        /// exported (`tpl`).
+        scope: PatternScope,
+    },
 }
 
 /// Trace-pattern scope: whether wildcards target exported only
@@ -436,6 +453,32 @@ fn encode_pattern(dbg: Atom, pat: &Pattern) -> Result<RpcEnvelope, TraceClientEr
                 list_or_nil(vec![
                     Term::Atom(module.clone()),
                     atom_term("_"),
+                    atom_term("_"),
+                    action_term,
+                ]),
+                label,
+            )
+        }
+        Pattern::FunctionWildcard {
+            module,
+            function,
+            action,
+            scope,
+        } => {
+            let action_term = encode_action(action)?;
+            let func_atom = match scope {
+                PatternScope::Exported => atom("tp"),
+                PatternScope::Local => atom("tpl"),
+            };
+            let label: &'static str = match scope {
+                PatternScope::Exported => "dbg:tp",
+                PatternScope::Local => "dbg:tpl",
+            };
+            (
+                func_atom,
+                list_or_nil(vec![
+                    Term::Atom(module.clone()),
+                    Term::Atom(function.clone()),
                     atom_term("_"),
                     action_term,
                 ]),

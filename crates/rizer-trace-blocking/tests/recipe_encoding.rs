@@ -218,6 +218,57 @@ fn encodes_module_wildcard_pattern() {
 }
 
 #[test]
+fn encodes_function_wildcard_pattern() {
+    let recipe = Recipe {
+        patterns: vec![Pattern::FunctionWildcard {
+            module: atom("foo"),
+            function: atom("bar"),
+            action: PatternAction::ReturnTrace,
+            scope: PatternScope::Exported,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: None,
+        },
+    };
+    let envs = encode_recipe_envelopes(&recipe).unwrap();
+    // dbg:tp(foo, bar, '_', [{'_', [], [{return_trace}]}])
+    assert_eq!(
+        envs[0].args,
+        list(vec![
+            atom_term("foo"),
+            atom_term("bar"),
+            atom_term("_"),
+            match_spec_with_body(vec![Term::Tuple(vec![atom_term("return_trace")])]),
+        ])
+    );
+}
+
+#[test]
+fn function_wildcard_local_scope_uses_tpl() {
+    let recipe = Recipe {
+        patterns: vec![Pattern::FunctionWildcard {
+            module: atom("foo"),
+            function: atom("bar"),
+            action: PatternAction::Default,
+            scope: PatternScope::Local,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: None,
+        },
+    };
+    let envs = encode_recipe_envelopes(&recipe).unwrap();
+    assert_eq!(envs[0].function.as_str(), "tpl");
+}
+
+#[test]
 fn encodes_raw_action_verbatim() {
     let raw = list(vec![Term::Tuple(vec![
         atom_term("_"),
