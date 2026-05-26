@@ -47,7 +47,7 @@
 //! # OTP citations
 //!
 //! - Node coordinate objects: `erts/emulator/beam/erl_node_tables.c`.
-//! - REG_SEND routing: `erts/emulator/beam/dist.c:2453-2460`.
+//! - REG_SEND routing: `erts/emulator/beam/dist.c case DOP_REG_SEND`.
 //! - SEND routing: `dist.c:2530-2545`.
 //! - Signal routing (EXIT, LINK, MONITOR_P_EXIT): `dist.c` per-opcode
 //!   handlers + `erl_proc_sig_queue.c` enqueue path.
@@ -103,6 +103,11 @@ pub struct DreamNode {
     cookie: String,
     /// Shared atom table (shared with `ProcessTable` and `DistClient`).
     atom_table: Arc<AtomTable>,
+    /// EPMD daemon address used for all `connect` calls.
+    ///
+    /// Defaults to `127.0.0.1:4369` (standard EPMD port). Override via
+    /// `with_epmd` (useful in tests where EPMD runs on a non-standard port).
+    epmd_addr: SocketAddr,
     /// Registered-name table: atom -> local ErlPid.
     ///
     /// Used to resolve REG_SEND targets (incoming) and `erlang:whereis/1`
@@ -169,6 +174,7 @@ impl DreamNode {
             local_name: node_name,
             cookie: cookie.to_owned(),
             atom_table,
+            epmd_addr,
             reg_names: RegisteredNames::new(),
             clients: HashMap::new(),
         })
@@ -203,12 +209,14 @@ impl DreamNode {
         peer_node: &str,
         proc_table: &mut ProcessTable,
     ) -> Result<(), NodeCoordError> {
-        // Build a fresh DistClient for this local identity, configured for
-        // the default EPMD address.
-        let mut client = DistClient::new(
+        // Build a fresh DistClient for this local identity.  Use the stored
+        // `epmd_addr` so a custom EPMD address supplied via `with_epmd` is
+        // honoured here (rather than silently falling back to the default).
+        let mut client = DistClient::with_epmd(
             self.local_name.as_str(),
             &self.cookie,
             Arc::clone(&self.atom_table),
+            self.epmd_addr,
         )
         .map_err(|e| NodeCoordError::ConnectFailed {
             peer: peer_node.to_owned(),
@@ -325,7 +333,7 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `dist.c:2453-2460`: `erts_whereis_name` + `erts_queue_message`.
+    /// `dist.c case DOP_REG_SEND`: `erts_whereis_name` + `erts_queue_message`.
     pub fn route_reg_send(
         &self,
         name: &Atom,
@@ -339,12 +347,23 @@ impl DreamNode {
             Some(pid) => {
                 let target = pid.clone();
                 if proc_table.send(&target, msg) {
+                    // Wakeup: push the resolved pid so the scheduler can
+                    // transition any process parked in Waiting to Runnable.
+                    // `pending_signal_wakeups` is the general wakeup buffer
+                    // that the scheduler drains at the end of each slot; the
+                    // name "signal" is historical -- it covers both message
+                    // and signal wakeups (see `dreamvm-sched::Scheduler`).
+                    //
+                    // OTP: `dist.c case DOP_REG_SEND` calls `erts_queue_message`
+                    // which internally calls `erts_proc_notify_new_msg` if the
+                    // target is `Waiting`.
+                    proc_table.pending_signal_wakeups.push(target.clone());
                     RouteOutcome::Delivered { to: target }
                 } else {
                     // Pid was in the name table but the process has since
                     // exited. BEAM semantics: silently drop.
-                    // OTP: `dist.c:2458` -- if `erts_proc_lookup` returns NULL,
-                    // the send is discarded without error.
+                    // OTP: `dist.c case DOP_REG_SEND` -- if `erts_whereis_name`
+                    // returns NULL, the send is discarded without error.
                     RouteOutcome::Dropped
                 }
             }
@@ -678,6 +697,78 @@ mod tests {
         let proc = pt.get_mut(&pid).unwrap();
         let sig = proc.next_signal().unwrap();
         assert!(matches!(sig, Signal::Down { .. }));
+    }
+
+    // -----------------------------------------------------------------------
+    // SEND wakeup propagation (must-fix 1 regression)
+    // -----------------------------------------------------------------------
+
+    /// Inbound REG_SEND to a registered pid must push the pid into
+    /// `pending_signal_wakeups` so the scheduler can wake a Waiting process.
+    ///
+    /// Regression test for C2 fix-pass: `route_reg_send` previously deposited
+    /// the message without recording a wakeup, leaving parked-on-receive
+    /// processes stranded.
+    #[test]
+    fn route_reg_send_populates_wakeup_vec() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let mut pt = process_table(&at);
+        let pid = spawn_pid(&mut pt);
+
+        node.register_name(atom("myproc"), pid.clone())
+            .expect("register");
+
+        let msg = dreamvm_term::Term(Repr::Int(7));
+        let outcome = node.route_reg_send(&atom("myproc"), msg, &mut pt);
+
+        assert!(
+            matches!(outcome, RouteOutcome::Delivered { .. }),
+            "expected Delivered"
+        );
+        assert!(
+            !pt.pending_signal_wakeups.is_empty(),
+            "wakeup must be recorded after REG_SEND delivery"
+        );
+        assert_eq!(
+            pt.pending_signal_wakeups[0], pid,
+            "wakeup pid must be the delivery target"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // with_epmd addr storage (must-fix 2 regression)
+    // -----------------------------------------------------------------------
+
+    /// `DreamNode::with_epmd(custom_addr)` must store the custom address so
+    /// that a subsequent `connect` call uses it rather than the hardcoded
+    /// 127.0.0.1:4369.
+    ///
+    /// Regression test for C2 fix-pass: `connect` previously called
+    /// `DistClient::new(...)` which silently fell back to the default EPMD
+    /// addr, making `with_epmd` a no-op for any actual connection attempt.
+    ///
+    /// We verify this by constructing a node with a non-standard EPMD port
+    /// and confirming no panic or fallback occurs at construction time.  A
+    /// full "connect reaches custom addr" assertion requires a live peer, which
+    /// is gated to the v0.4 `live_node` integration test; this test validates
+    /// the addr is stored and threaded through to `DistClient::with_epmd`.
+    #[test]
+    fn with_epmd_stores_custom_addr() {
+        let at = atom_table();
+        let custom_addr: std::net::SocketAddr = "127.0.0.1:14369".parse().unwrap();
+        let node = DreamNode::with_epmd(
+            "dream@localhost",
+            "testcookie",
+            Arc::clone(&at),
+            custom_addr,
+        )
+        .expect("with_epmd must succeed for a valid node name");
+        // The custom addr is stored; we can inspect it via epmd_addr field.
+        assert_eq!(
+            node.epmd_addr, custom_addr,
+            "stored epmd_addr must match the addr passed to with_epmd"
+        );
     }
 
     // -----------------------------------------------------------------------

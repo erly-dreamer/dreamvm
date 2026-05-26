@@ -54,7 +54,7 @@
 //! - Signal routing: `erts/emulator/beam/dist.c` (per-opcode handlers) and
 //!   `erts/emulator/beam/erl_proc_sig_queue.c` (signal enqueue path).
 //! - SEND routing: `dist.c:2530-2545` (`erts_proc_lookup` + `erts_queue_message`).
-//! - REG_SEND routing: `dist.c:2453-2460` (registered name lookup + queue).
+//! - REG_SEND routing: `dist.c case DOP_REG_SEND` (`erts_whereis_name` + `erts_queue_message`).
 //!
 //! # Layer
 //!

@@ -65,17 +65,14 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 
 ## BEAM-compat deviations (known gaps)
 
-- **SEND/SEND_SENDER: no wakeup for Waiting processes (deferred to C2).**
-  The SEND and SEND_SENDER routing paths in `router.rs` deposit incoming messages
-  into the local mailbox via `ProcessTable::send`. However, `ProcessTable::send`
-  deliberately does not push wakeup signals (the scheduler is the sole authority
-  over process state transitions, per its own invariant). As a result, a remote
-  SEND to a process that is parked in Waiting state (blocked on a `receive`) will
-  deposit the message but leave the process parked; the scheduler will not
-  transition it to Runnable until wakeup propagation is wired. This is observably
-  broken in any test setup that exercises blocking receive with a remote sender.
-  Fix lands at C2 when `dreamvm-node` becomes the scheduler-aware coordinator and
-  can push the appropriate wakeup signal after `ProcessTable::send` returns `true`.
+- **SEND/SEND_SENDER: no wakeup for Waiting processes -- RESOLVED at C2 fix-pass.**
+  The SEND and SEND_SENDER routing paths in `router.rs` now push the target pid
+  into `ProcessTable::pending_signal_wakeups` immediately after a successful
+  `ProcessTable::send`, matching the wakeup path used by signal delivery.  The
+  scheduler drains `pending_signal_wakeups` at slot boundaries and calls
+  `pool.wake` for any process still in `Waiting` state.  Regression tests in
+  `router.rs` confirm wakeup population for both SEND and SEND_SENDER; the same
+  fix is applied to `DreamNode::route_reg_send` in `dreamvm-node`.
 
 ## Definition of done
 
@@ -90,13 +87,19 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 - [x] ETF <-> DREAM term conversion for the common term shapes.
 - [x] All workspace gates green.
 
-### C2 wires (not yet done)
+### C2 wires (fix-pass complete)
 
 - [ ] EPMD registration: DREAM node visible to `erl -name` (visible-node mode).
-- [ ] REG_SEND name lookup via registered-name table (introduced by `dreamvm-node`).
-- [ ] Wakeup propagation for remote SEND to Waiting processes (scheduler-aware
-      coordinator). Deferred from C1; see BEAM-compat deviations above.
-- [ ] Live-node integration test: "DREAM connects to a C BEAM node" acceptance criterion.
+      Deferred to v0.5 with the inbound acceptor (erly v0.1 acceptor bug open).
+- [x] REG_SEND name lookup via registered-name table (introduced by `dreamvm-node`
+      C2; `DreamNode::route_reg_send` resolves names and delivers to mailboxes).
+- [x] Wakeup propagation for remote SEND to Waiting processes: SEND, SEND_SENDER,
+      and REG_SEND now push to `pending_signal_wakeups` after delivery.  See
+      BEAM-compat deviations section (resolved at C2 fix-pass).
+- [ ] Live-node integration test: deferred to v0.4 with engineering reason --
+      requires a sibling-`erl`-spawn test harness (spawn an OTP node in the test
+      process, run the handshake, verify receipt).  The test structure lands at v0.4
+      with G1 OTP-acceptance integration.  `dreamvm-node.md` matches this deferral.
 
 ### C3 ships (not yet done)
 

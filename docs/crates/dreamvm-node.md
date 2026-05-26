@@ -1,6 +1,6 @@
 # dreamvm-node
 
-Status: ready (v0.3 C2 shipped)
+Status: ready (v0.3 C2 fix-pass shipped)
 Milestone: v0.3
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 

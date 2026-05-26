@@ -93,6 +93,16 @@ pub fn route_message(
                 Ok(dream_msg) => {
                     let target = to.clone();
                     if table.send(&target, dream_msg) {
+                        // Wakeup: a process parked on `receive` must be
+                        // rescheduled when a message arrives.  Push the target
+                        // pid into `pending_signal_wakeups`; the scheduler
+                        // drains this buffer after each slot and calls
+                        // `pool.wake` for any process that is still `Waiting`.
+                        //
+                        // OTP: `erts_proc_notify_new_msg` / `erts_queue_message`
+                        // sets the ERTS_PROC_LOCKS_NEED_WRITE bit which causes
+                        // the scheduler to re-examine the process.
+                        table.pending_signal_wakeups.push(target.clone());
                         RouteOutcome::Delivered { to: target }
                     } else {
                         // Dead pid: silently drop per BEAM semantics.
@@ -115,6 +125,8 @@ pub fn route_message(
             Ok(dream_msg) => {
                 let target = to.clone();
                 if table.send(&target, dream_msg) {
+                    // Same wakeup rationale as SEND above.
+                    table.pending_signal_wakeups.push(target.clone());
                     RouteOutcome::Delivered { to: target }
                 } else {
                     RouteOutcome::Dropped
@@ -129,15 +141,17 @@ pub fn route_message(
         // REG_SEND (op 6 / 16) -- deliver a message to a process registered
         // under a name.
         //
-        // OTP: `dist.c:2453-2460` -- looks up the registered name in the process
-        // registry; delivers to the found pid.
+        // OTP: `dist.c case DOP_REG_SEND` -- looks up the registered name via
+        // `erts_whereis_name`; delivers to the found pid via `erts_queue_message`.
         //
-        // v0.3: DREAM does not yet have a registered-name table (`dreamvm-node`
-        // introduces that at C2). We fall through with `Skipped`; the integration
-        // test uses direct pid-targeted SEND, not REG_SEND.
+        // v0.3: registered-name lookup lives in `dreamvm-node::DreamNode`
+        // (introduced at C2).  Inbound REG_SEND from a remote peer is handled by
+        // `DreamNode::route_reg_send`; REG_SEND arriving here (via the low-level
+        // `DistClient::poll_all` path without a node coordinator) falls through
+        // with `Skipped`.  The integration test uses direct pid-targeted SEND.
         // -----------------------------------------------------------------------
         DistMessage::RegSend { .. } => RouteOutcome::Skipped {
-            reason: "REG_SEND: registered-name lookup deferred to C2 (dreamvm-node)",
+            reason: "REG_SEND: registered-name lookup requires DreamNode coordinator (C2)",
         },
 
         // -----------------------------------------------------------------------
@@ -626,6 +640,67 @@ mod tests {
         let proc = table.get_mut(&pid).unwrap();
         let sig = proc.next_signal().unwrap();
         assert!(matches!(sig, Signal::Down { .. }));
+    }
+
+    // -----------------------------------------------------------------------
+    // SEND wakeup propagation (must-fix 1 regression)
+    // -----------------------------------------------------------------------
+
+    /// Inbound SEND to a live pid must push the pid into
+    /// `pending_signal_wakeups` so the scheduler can wake a parked process.
+    ///
+    /// Regression test for C2 fix-pass: SEND delivery previously deposited
+    /// the message without recording a wakeup, leaving Waiting processes
+    /// stranded.
+    #[test]
+    fn send_to_live_pid_populates_wakeup_vec() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let pid = spawn_pid(&mut table);
+
+        let msg = Box::new(DistMessage::Send {
+            to: pid.clone(),
+            message: EtfTerm::Integer(42),
+            trace_token: None,
+        });
+
+        route_message(msg, &mut table, &at);
+
+        assert!(
+            !table.pending_signal_wakeups.is_empty(),
+            "wakeup must be recorded after SEND delivery"
+        );
+        assert_eq!(
+            table.pending_signal_wakeups[0], pid,
+            "wakeup pid must be the delivery target"
+        );
+    }
+
+    /// Inbound SEND_SENDER to a live pid must also populate `pending_signal_wakeups`.
+    #[test]
+    fn send_sender_to_live_pid_populates_wakeup_vec() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let pid = spawn_pid(&mut table);
+        let from = make_erl_pid("sender@host");
+
+        let msg = Box::new(DistMessage::SendSender {
+            from,
+            to: pid.clone(),
+            message: EtfTerm::Integer(7),
+            trace_token: None,
+        });
+
+        route_message(msg, &mut table, &at);
+
+        assert!(
+            !table.pending_signal_wakeups.is_empty(),
+            "wakeup must be recorded after SEND_SENDER delivery"
+        );
+        assert_eq!(
+            table.pending_signal_wakeups[0], pid,
+            "wakeup pid must be the delivery target"
+        );
     }
 
     // -----------------------------------------------------------------------

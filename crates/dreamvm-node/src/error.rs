@@ -39,16 +39,6 @@ pub enum NodeCoordError {
         peer: String,
     },
 
-    /// The target registered name is not known to the local coordinator.
-    ///
-    /// OTP: `net_kernel` returns `{error, not_registered}` for REG_SEND to
-    /// unknown names (`lib/kernel/src/net_kernel.erl`).
-    #[error("registered name not found: {name}")]
-    NameNotFound {
-        /// The name that was looked up.
-        name: String,
-    },
-
     /// The registered name is already claimed by a live process.
     ///
     /// OTP: `net_kernel` rejects duplicate registration with `{error,
