@@ -8,17 +8,12 @@ and the crates that build on it.
 
 ## Where this came from
 
-erly's sister project `diarizer` is a working static analyzer for the
-BEAM languages (Erlang / Elixir / Gleam). Much of what a static analyzer
-contains is *not* analyzer-specific: a type lattice, a normalized
-program representation, a call graph, signature inference. These are
-generic building blocks any BEAM type-aware tool would want -- a
-refactoring engine, a documentation generator, an LSP, a metrics tool --
-and they fit erly's charter (production-grade building blocks for BEAM
-tool builders). Per CLAUDE.md the projects may borrow in either
-direction; diarizer is not an authority erly matches, and erly's design
-stands on its own. The substrate is being built in erly so that any tool
--- including a future analyzer -- composes it rather than reinventing it.
+Rust/BEAM analysers contain generic machinery that any BEAM type-aware tool
+wants: a type lattice, a normalized program representation, a call graph,
+signature inference. These building blocks fit erly's charter (production-grade
+building blocks for BEAM tool builders). They are being built in erly so that
+any tool -- including a future analyser -- composes them rather than
+reinventing them. Erly's design stands on its own.
 
 A survey of what such a tool needs found that erly already ships almost
 the entire foundation: the format readers (`erly-etf`,
@@ -49,8 +44,7 @@ side; policy is the analysis-specific side.
 ## No salsa in the substrate
 
 A static analyzer's incrementality (re-analyze only what an edit
-affects) is a real concern, and diarizer uses salsa for it today. Two
-findings move it out of erly's substrate:
+affects) is a real concern. Two findings move salsa out of erly's substrate:
 
 1. **It is a pipeline concern, not a lattice concern.** The type lattice
    is a pure value algebra; it has no inputs to invalidate. Incremental

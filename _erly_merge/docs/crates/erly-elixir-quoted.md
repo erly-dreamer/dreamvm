@@ -282,7 +282,7 @@ No public error type at v0.1.
 - **Expression-tree typing.** v0.1 surfaces function bodies
   only as byte ranges. A future `erly-elixir-expr` (sibling
   crate, layer 3) covers deep expression typing if a consumer
-  surfaces the need. Diarizer's experience suggests this is
+  surfaces the need. Prior-art experience suggests this is
   substantial work earning its own crate.
 - **Macro expansion.** Pre-expansion is what this crate sees.
   Post-expansion is erly-elixir-dbgi's domain.
@@ -305,8 +305,8 @@ No public error type at v0.1.
 
 - **Expression-tree typing.** *Engineering reason:* a
   dedicated `Expr` enum covering Elixir's full surface is
-  substantial design + implementation work (diarizer's lifter
-  is ~2.4k LOC). Earns its place in a sibling crate when a
+  substantial design + implementation work (~2.4k LOC in prior art).
+  Earns its place in a sibling crate when a
   concrete consumer surfaces the need.
 - **Macro-call argument decoding.** `use Foo, opts` carries
   an arbitrary `opts` keyword list. v0.1 surfaces only the

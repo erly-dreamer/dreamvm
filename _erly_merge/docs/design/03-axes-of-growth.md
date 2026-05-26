@@ -58,8 +58,7 @@ identifiers.
 
 Type theories applied to BEAM code.
 
-- **Started:** none in erly; set-theoretic lattice lives in
-  diarizer.
+- **Started:** `erly-types` (set-theoretic BDD lattice, ADR 0027).
 - **Anticipated:** set-theoretic types (port-when-forced),
   gradual types, Hindley-Milner subset for Gleam. Beyond that,
   plausibly: refinement types, effect types ("does this
@@ -83,7 +82,7 @@ Type theories applied to BEAM code.
 The variety of analyses performed on lifted IR.
 
 - **Started:** none in erly; callgraph / typesig / dataflow
-  live in diarizer.
+  are deferred until a concrete analyser consumer wires onto the substrate.
 - **Anticipated:** callgraph, typesig, dataflow as core. Beyond
   that: liveness, reaching definitions, escape analysis, effect
   analysis, mutation analysis, concurrency / race detection,
@@ -154,8 +153,8 @@ been profiled.
 Working with Erlang / Elixir / Gleam source text rather than
 compiled artefacts.
 
-- **Started:** none in erly; modeled on diarizer's
-  `diarizer-syntax`.
+- **Started:** none in erly; prior-art source-analysis crates
+  (tree-sitter per language, rowan trees, incremental parse) inform the shape.
 - **Anticipated:** tree-sitter wrappers, rowan trees per language,
   pretty-printers, formatters compatible with existing tools
   (erlfmt, mix format, gleam format), refactoring primitives

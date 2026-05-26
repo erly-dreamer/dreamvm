@@ -28,12 +28,10 @@ This crate reuses both: it parses `erly-elixir-dbgi`'s already-classified
 parser and assembles a `erly_spec::SpecDb`. No typespec grammar is
 reimplemented here.
 
-This is deliberately *unlike* diarizer, whose Elixir spec lifter
-(`diarizer-lift-elixir/src/spec.rs`, ~1000 LOC) is ~95% duplicated from
-its Erlang spec lifter -- diarizer built two parsers for one grammar.
-We build zero: the grammar parser is shared. (Diarizer is not an
-authority erly matches; this is a case where erly's layering does
-strictly better.)
+This is deliberately *unlike* prior-art Elixir spec lifters (~1000 LOC
+each) that are ~95% duplicated from their Erlang spec lifter -- two parsers
+for one grammar. We build zero: the grammar parser is shared. This is a case
+where erly's layering does strictly better than the prior art.
 
 It is the Elixir counterpart of how `erly-spec` consumes `erly-erl-ast`,
 and the real consumer that justifies `erly-elixir-dbgi`'s raw-`Term`
@@ -48,11 +46,11 @@ References:
   constructible).
 - `erly-elixir-dbgi::{ElixirDbgi, Spec, TypeDef, Callback}` -- the
   input (raw `Term` bodies, already classified by kind).
-- `~/projects/diarizer/crates/diarizer-lift-elixir/src/spec.rs` -- prior
-  art: the techniques to borrow (two-pass `bounded_fun` constraint
-  binding, type-parameter recording, the `remote_type` vs `user_type`
-  shape distinction -- a documented diarizer bug source) and the pattern
-  to reject (silent `any()`/`nil` substitution on unrecognised forms).
+- Prior-art Elixir spec lifter -- prior art: the techniques to borrow
+  (two-pass `bounded_fun` constraint binding, type-parameter recording,
+  the `remote_type` vs `user_type` shape distinction -- a documented
+  prior-art bug source) and the pattern to reject (silent `any()`/`nil`
+  substitution on unrecognised forms).
 
 ## Scope
 
@@ -90,8 +88,8 @@ For each `dbgi.specs` / `dbgi.types` / `dbgi.callbacks` entry:
 
 `ElixirSpecError` -- fail loud on shapes the reused parser rejects or
 on Elixir-specific decode failures. Never substitute a fabricated type
-(`any()` / `nil`) for an unrecognised form -- that is the diarizer
-brittleness the resilience discipline rejects. Variants (provisional;
+(`any()` / `nil`) for an unrecognised form -- that is the
+"infallible-by-design" brittleness the resilience discipline rejects. Variants (provisional;
 finalised during pickup):
 
 ```text
@@ -143,7 +141,7 @@ pub enum ElixirSpecError {
   type form Elixir emits that the Erlang parser does not handle as-is
   (candidates: struct types, `dynamic()` lowering), handle it here as a
   documented adapter delta with a test. None confirmed yet; the
-  expectation from the diarizer survey is that the grammar is fully
+  expectation from the prior-art survey is that the grammar is fully
   shared. The buildout probes real Elixir-compiled spec forms to
   confirm.
 
@@ -154,7 +152,7 @@ pub enum ElixirSpecError {
   `ElixirSpecError` with `TermDescription` diagnostics.
 - Unit tests: per-kind parse (spec / type / typep / opaque / callback /
   macrocallback), bounded-fun constraints, the `remote_type` vs
-  `user_type` shape distinction (pin it -- a documented diarizer bug),
+  `user_type` shape distinction (pin it -- a documented prior-art bug),
   and per-error-variant negative tests (fail loud, no fabrication).
 - Real-fixture tests against committed `.beam` from a hand-rolled `.ex`
   exercising every kind, regenerated via xtask against the
@@ -212,11 +210,11 @@ toolchain (the Dbgi chunk). Decode errors surface as typed
 
 - **Reuse, don't reimplement.** The whole crate exists because Elixir
   specs are Erlang absform; the grammar parser and the typed-view types
-  already exist. Building a parallel parser (diarizer's shape) would be
-  the duplication the project's simplicity discipline forbids.
-- **Fail loud.** Unlike diarizer's "infallible by design" lifter that
-  substitutes `any()`/`nil`, this crate surfaces typed errors so
-  consumers decide recovery -- the toolbox resilience posture.
+  already exist. Building a parallel parser would be the duplication
+  the project's simplicity discipline forbids.
+- **Fail loud.** Unlike "infallible by design" lifters that substitute
+  `any()`/`nil`, this crate surfaces typed errors so consumers decide
+  recovery -- the toolbox resilience posture.
 - **Cross-language differential is the right oracle.** It validates the
   reuse premise end-to-end rather than re-testing a grammar the lower
   crate already covers.

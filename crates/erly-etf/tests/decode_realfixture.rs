@@ -2,7 +2,7 @@
 //
 // Fixture provenance:
 //   tests/fixtures/test_simple.beam (via erly-symbols/tests/fixtures/)
-//     Source: diarizer/crates/diarizer-beam/tests/fixtures/test_simple.beam
+//     Source: test_simple.erl compiled against OTP 27 (fixture originally sourced from a sibling Rust/BEAM analyser)
 //     Compiled by OTP 9.0.4 (Erlang/OTP 27) from test_simple.erl
 //
 // This test reads the Dbgi chunk from the committed BEAM bytes, feeds the

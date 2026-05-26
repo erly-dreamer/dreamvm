@@ -437,7 +437,7 @@ fn map_function_snapshot(
         module: module_atom,
         // The form-patch state carries the printed (instrumented) source, not
         // the original .erl path. Surfacing it as `file` would be misleading.
-        // `rizer-cover-report::from_snapshot` synthesises `<module>.erl` when
+        // `rizer-cover-report` (in rizer-tools) synthesises `<module>.erl` when
         // `file` is `None`, which matches the common convention. A consumer
         // that needs the actual source path threads it in from outside the
         // cover-live session.
@@ -516,7 +516,7 @@ fn map_branch_snapshot(
         module: module_atom,
         // The form-patch state carries the printed (instrumented) source, not
         // the original .erl path. Surfacing it as `file` would be misleading.
-        // `rizer-cover-report::from_snapshot` synthesises `<module>.erl` when
+        // `rizer-cover-report` (in rizer-tools) synthesises `<module>.erl` when
         // `file` is `None`, which matches the common convention. A consumer
         // that needs the actual source path threads it in from outside the
         // cover-live session.
@@ -589,7 +589,7 @@ fn map_line_snapshot(
         module: module_atom,
         // The form-patch state carries the printed (instrumented) source, not
         // the original .erl path. Surfacing it as `file` would be misleading.
-        // `rizer-cover-report::from_snapshot` synthesises `<module>.erl` when
+        // `rizer-cover-report` (in rizer-tools) synthesises `<module>.erl` when
         // `file` is `None`, which matches the common convention. A consumer
         // that needs the actual source path threads it in from outside the
         // cover-live session.

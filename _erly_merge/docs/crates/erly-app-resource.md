@@ -406,7 +406,7 @@ Three load-bearing decisions:
   u8)>)`. It was removed: the property is absent from the OTP-29
   canonical property catalogue (`lib/kernel/doc/references/app.md`),
   absent from `lib/tools/src/` (including xref files) and
-  `lib/kernel/src/`, and absent from rebar3/relx/diarizer and
+  `lib/kernel/src/`, and absent from rebar3/relx and other tools and
   every repo under `~/github/`. The `xref_parser.erl` file cited
   in the original scope doc does not exist in OTP-29, indicating
   the property's typed shape was fabricated. Removed per the

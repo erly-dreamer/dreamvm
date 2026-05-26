@@ -15,9 +15,9 @@ If `erly-etf::Atom`, `erly-beam-format::Atom`, and
 that combines crates writes glue. The toolbox feel collapses into
 a glue-code feel.
 
-The sister project `diarizer` arrived at `CoreSymbol` and per-language
-atom types after some accretion. Identity types accreted in three
-places before being unified. We have the benefit of hindsight.
+Prior-art Rust/BEAM analysers arrived at unified identity types after some
+accretion -- identity types accreted in three places before being unified.
+We have the benefit of hindsight.
 
 ## Decision
 

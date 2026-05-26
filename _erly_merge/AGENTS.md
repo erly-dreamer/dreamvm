@@ -2,24 +2,24 @@
 
 ## What this project is
 
-`erly` is the **production-grade Rust toolbox for BEAM tool
-builders.** Primary audience: people writing static analysers,
-deployment systems, observability agents, language servers,
-forensic tools, custom RPC clients, and long-running Rust-side
-services that participate as BEAM cluster peers (distributed
-caches, orchestration controllers, Rust-side OTP-equivalent
-applications). Secondary audiences (operators, language
-implementers, embedders) are served via the tools and services
-the primary audience builds.
+`erly` is a **production-grade Rust toolbox of BEAM/OTP/Erlang/
+Elixir/Gleam primitives.** Format parsers (BEAM, ETF, crashdump,
+DETS, disk_log, ETS snapshot, cover, fprof, eprof), identity
+types (atoms, modules, terms, type lattice), protocol state
+machines (distribution, EPMD, cluster strategies, dist pools),
+node and cluster participation, OTP-equivalent libraries
+(genserver, supervisor, application runtime), BIF wrappers,
+profiler clients, and tracing primitives. Suitable for any
+BEAM-adjacent Rust tool or runtime.
 
 The intent is a toolbox: small, focused crates that compose
 cleanly, each ready to be reached for in production-like
 scenarios. The same foundation crates underpin a short-lived
-analyser invocation and a long-running Rust-side OTP-connected
-service; the toolbox does not assume one shape over the other.
-Identity types flow without conversion noise; foundations do not
-impose runtime or framework choices on consumers; layered
-architecture is enforced.
+batch tool and a long-running Rust-side OTP-connected service;
+the toolbox does not assume one shape over the other. Identity
+types flow without conversion noise; foundations do not impose
+runtime or framework choices on consumers; layered architecture
+is enforced.
 
 ## To make progress on erly right now
 
@@ -35,19 +35,17 @@ Crates target distinct concerns:
 
 - BEAM file formats: IFF containers, ETF (external term format),
   chunk readers (`Dbgi`, `AtU8`, `ExpT`, ...).
-- Cross-language identity: atoms, module references, terms.
+- Cross-language identity: atoms, module references, terms,
+  type lattice.
 - Project-layout introspection: Mix, rebar3, Gleam.
 - Source trees: tree-sitter + rowan per language.
 - Erlang distribution protocol and cluster introspection.
-- Static analysis: types, callgraphs, dataflow, rules.
-- Hot code reload safety analysis.
-
-Sister project: `diarizer` (`~/projects/diarizer`) is an existing
-static analyzer for the BEAM languages. Many of the disciplines
-this repo carries forward were forged there. The two repos are
-not coupled; code may be borrowed in either direction, with the
-understanding that they will diverge. Diarizer is not an
-authority erly matches; erly's design stands on its own.
+- OTP-equivalent libraries: genserver, supervisor, application
+  runtime, behaviours.
+- BIF wrappers and node-side primitives: rpc, code, pg, global,
+  sys, system_info, process_info, file, io.
+- Profiling and tracing clients: cprof, eprof, fprof, msacc,
+  trace, ttb, tracer-client.
 
 ## Stewardship
 
@@ -278,7 +276,7 @@ docs and bumped deliberately with regenerated fixtures. See
 - "This is O(n) on a hot path" -> need realistic N + profile.
 - "Split this large module" -> need forcing function.
 - "Match Dialyzer behaviour byte-for-byte" -> decline.
-- "Position erly as a Dialyzer / diarizer competitor"
+- "Position erly as a Dialyzer competitor"
   -> decline; we serve tool builders, we are not an analyser.
 - "Bump a crate to ready without walking the release-readiness
   checklist" -> decline; ADR 0005 mandates it for every
@@ -511,10 +509,6 @@ expensive mistakes.
   and deferred (with engineering reason) entries each need
   their own kind of reasoning; "we don't need it yet" and "we
   will get to it later" are not valid for either.
-- **Borrowing diarizer code without divergence-honesty.** It is
-  fine to copy from diarizer as a starting point. It is not
-  fine to assume diarizer and erly will stay in sync; they
-  will not. Diarizer is not an authority erly matches.
 - **Writing a parser without round-trip property tests.** Format
   and protocol crates round-trip or they don't ship.
 - **Treating "no obvious footguns" as enforceable by tooling.**

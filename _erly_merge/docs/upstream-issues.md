@@ -93,7 +93,7 @@ or `fixed: <release>` (merged + shipped).
   `erts/emulator/beam/jit/beam_jit_common.cpp`,
   `erts/emulator/beam/erl_trace.c`)
 - **Found while:** investigating a false-negative report from the
-  rizer-tools `erly-trace-engine` Msg011 heuristic
+  a downstream `erly-trace-engine` Msg011 heuristic
   (send-to-receive-ratio detector).
 - **Status:** noted (documentation gap candidate, not a bug)
 - **Body:**
@@ -185,9 +185,8 @@ or `fixed: <release>` (merged + shipped).
 ## Dialyzer `erl_bif_types`: `erlang:rem/2` claims `non_neg_integer()` return
 
 - **Project / module:** `erlang/otp`, `lib/dialyzer/src/erl_bif_types.erl`
-- **Found while:** restoring diarizer's arg-aware BIF refinement table
-  on top of `erly-types`'s ctx-threaded lattice (diarizer Track B
-  ckpt 9 partial).
+- **Found while:** building an arg-aware BIF refinement table
+  on top of `erly-types`'s ctx-threaded lattice.
 - **Status:** noted
 - **Body:**
 
@@ -206,15 +205,13 @@ or `fixed: <release>` (merged + shipped).
   correct lattice classification is `integer()`, not
   `non_neg_integer()`.
 
-  Diarizer's old hand-written override mirrored the dialyzer entry
-  and inherited the bug. The Track B port to `erly-types-stdlib` +
-  diarizer-side arg-aware table fixed this to `integer()` (see
-  `crates/diarizer-typesig/src/bif.rs` in the diarizer
-  `track-b-erly-types-adoption` branch, commit `19e1339`).
+  A prior-art hand-written override mirrored the dialyzer entry
+  and inherited the bug. The `erly-types-stdlib` arg-aware table
+  fixed this to `integer()`.
 
   This is dialyzer's bug, not OTP runtime's. Worth filing against
   the erl_bif_types module when there's an opportunity; the fix is
-  one-line. Diarizer's correctness improvement is independent of
+  one-line. The correctness improvement is independent of
   the upstream fix landing -- it just stops mirroring the buggy
   classification.
 

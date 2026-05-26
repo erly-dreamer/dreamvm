@@ -26,17 +26,10 @@ disciplines (`../stewardship/README.md`, the ADRs) are the
 glue that keeps the ecosystem coherent as it grows. The thinking
 framework for what to invest in lives in `03-axes-of-growth.md`.
 
-## Why a separate ecosystem from `diarizer`
+## Design rationale: foundation-first architecture
 
-`diarizer` (`~/projects/diarizer`) is a static analyzer for the
-BEAM languages. It is salsa-end-to-end, sync, single-application.
-The disciplines that earned diarizer its quality (layered
-architecture, ADRs, real fixtures, scope honesty) transfer
-directly. The architectural choices (salsa coupling, sans-io-at-all-tiers
-discipline, single canonical IR) do not.
-
-`erly` builds out a parallel ecosystem with foundation crates
-that don't presume:
+`erly` builds out a foundation-layer ecosystem with crates that
+don't presume:
 
 - which incremental engine the application uses (salsa is opt-in
   via adapter crates, ADR 0003).
@@ -46,9 +39,11 @@ that don't presume:
 - which IR the application uses (multiple representations are
   supported when consumers need them).
 
-Code may be borrowed from diarizer as a starting point. The two
-repos are not coupled; they are free to evolve independently and
-will diverge.
+Prior-art Rust/BEAM tooling (salsa-coupled, sync, single-application
+analysers) informed the disciplines (layered architecture, ADRs,
+real fixtures, scope honesty). The architectural choices diverge:
+salsa is opt-in, the runtime is consumer-chosen, and the foundation
+is runtime-neutral.
 
 ## Future direction: `erly-` / `erly-` split
 
@@ -167,7 +162,7 @@ The phased plan with per-crate scope sketches lives in
 4. **HCR safety primitives.** `erly-spec`, `erly-beam-diff`,
    `erly-appup`, `erly-relup`, `erly-release`.
 5. **Source / static analysis.** Land only when an analyzer
-   consumer demands them. `erly-types` stays in diarizer until
+   consumer demands them. `erly-types` is deferred until
    a second consumer materialises.
 6. **Rollout.** `erly-rollout` is the user-facing safe-deploy
    orchestrator, far enough out that we revisit its design when

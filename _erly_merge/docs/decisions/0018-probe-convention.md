@@ -5,7 +5,7 @@ Date: 2026-05-12
 
 ## Context
 
-`rizer-tools`' umbrella TUI (`erly-tui::detect_format`) dispatches a
+A downstream operator toolkit's umbrella TUI (`erly-tui::detect_format`) dispatches a
 file to the right viewer by calling each format crate's full `parse()`
 in turn and returning the first success. This works today only because
 the format families happen not to silently accept each other's bytes

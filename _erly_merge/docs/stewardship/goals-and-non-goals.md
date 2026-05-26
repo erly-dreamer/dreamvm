@@ -114,6 +114,5 @@ lost a priority contest.
   be accepted in a project-introspection crate. Analysis runs
   in-process in Rust.
 - **Consuming Dialyzer PLTs as input.** We start fresh.
-- **Matching Dialyzer behaviour byte-for-byte.** Inherited
-  from diarizer's posture. Compatibility profiles may map
-  diagnostics; the default is a different default.
+- **Matching Dialyzer behaviour byte-for-byte.** Compatibility
+  profiles may map diagnostics; the default is a different default.

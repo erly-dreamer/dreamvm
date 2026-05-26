@@ -2633,7 +2633,7 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
             Ok(s) => s,
             Err(_) => continue,
         };
-        if !cargo_toml_declares_rizer_rpc(&cargo_toml) {
+        if !cargo_toml_declares_erly_rpc(&cargo_toml) {
             continue;
         }
 
@@ -2738,7 +2738,7 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
 /// (`erly-rpc = { path = "../erly-rpc" }`); intentionally not a TOML
 /// parser, because pulling in `toml` for one boolean check is excess
 /// machinery for a check that itself is one line of grep semantics.
-fn cargo_toml_declares_rizer_rpc(content: &str) -> bool {
+fn cargo_toml_declares_erly_rpc(content: &str) -> bool {
     for line in content.lines() {
         let trimmed = line.trim_start();
         // Skip commented-out deps.
@@ -3146,7 +3146,7 @@ fn body_invokes_badrpc_transitively(
 mod badrpc_discipline_tests {
     use super::{
         BadrpcCheck, all_fn_bodies, badrpc_precedes_match, body_invokes_badrpc_transitively,
-        cargo_toml_declares_rizer_rpc, is_decoder_name, preceding_line_exempts,
+        cargo_toml_declares_erly_rpc, is_decoder_name, preceding_line_exempts,
         public_decoder_bodies, rpc_issuer_bodies, strip_cfg_test_mods,
     };
 
@@ -3159,25 +3159,25 @@ name = "erly-foo"
 [dependencies]
 erly-rpc = { path = "../erly-rpc" }
 "#;
-        assert!(cargo_toml_declares_rizer_rpc(toml));
+        assert!(cargo_toml_declares_erly_rpc(toml));
     }
 
     #[test]
     fn cargo_toml_detects_version_dep() {
         let toml = "erly-rpc = \"0.0.1\"";
-        assert!(cargo_toml_declares_rizer_rpc(toml));
+        assert!(cargo_toml_declares_erly_rpc(toml));
     }
 
     #[test]
     fn cargo_toml_ignores_commented_dep() {
         let toml = "# erly-rpc = { path = \"../erly-rpc\" }";
-        assert!(!cargo_toml_declares_rizer_rpc(toml));
+        assert!(!cargo_toml_declares_erly_rpc(toml));
     }
 
     #[test]
     fn cargo_toml_misses_when_no_dep() {
-        let toml = "[dependencies]\nrizer-etf = { path = \"../erly-etf\" }";
-        assert!(!cargo_toml_declares_rizer_rpc(toml));
+        let toml = "[dependencies]\nerly-etf = { path = \"../erly-etf\" }";
+        assert!(!cargo_toml_declares_erly_rpc(toml));
     }
 
     #[test]

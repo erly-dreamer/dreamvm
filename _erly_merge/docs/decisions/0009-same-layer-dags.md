@@ -48,14 +48,11 @@ diagram into deeper tiers:
 
 The choice between cascade-renumbering the architecture doc
 (and every future "uses" relationship between same-tier crates)
-and relaxing the rule was made on architectural grounds, not on
-appeal to precedent: diarizer's `check-layers` enforces the
-strict rule and its layer-2 crates do not depend on each other,
-so the diarizer precedent is consistent with the strict rule
-rather than the relaxed one. The decision here departs from
-diarizer because the erly toolbox has explicit
-service-consumption relationships between format-reader siblings
-that diarizer's layer-2 crates happen not to have.
+and relaxing the rule was made on architectural grounds: erly has
+explicit service-consumption relationships between format-reader
+siblings (e.g. `erly-beam-format` consuming `erly-etf` as a service)
+that a pure-analysis tool's layer-2 crates do not have, where the
+strict rule imposes unnecessary cascade without architectural benefit.
 
 ## Decision
 

@@ -2,9 +2,9 @@
 //!
 //! Per the resilience discipline: malformed metadata surfaces typed errors
 //! (`DbgiError`), not panics. Unknown shapes carry a `TermDescription` for
-//! diagnostic without dumping the full term. The diarizer silent-Nil
-//! substitution pattern is explicitly rejected (documented in
-//! `docs/by-design.md`).
+//! diagnostic without dumping the full term. The silent-Nil substitution
+//! pattern (anti-pattern from prior-art analysers) is explicitly rejected
+//! (documented in `docs/by-design.md`).
 
 use std::fmt;
 

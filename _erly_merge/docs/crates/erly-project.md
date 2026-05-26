@@ -46,7 +46,7 @@ References:
 - `https://hexdocs.pm/elixir/Mix.html` — Mix conventions.
 - `https://rebar3.org/docs/` — rebar3 conventions.
 - `https://gleam.run/writing-gleam/` — Gleam project structure.
-- `~/projects/diarizer/crates/diarizer-base-db/src/loader/` —
+- Prior-art Rust/BEAM analyser project loader —
   prior-art reference for the heuristic detection pipeline
   (port without the salsa pieces).
 
@@ -338,7 +338,7 @@ input.
 
 ## Open questions
 
-1. **Multi-tool combiner.** Diarizer ships a `combine_projects`
+1. **Multi-tool combiner.** Prior-art analysers ship a `combine_projects`
    helper that merges Mix + rebar3 detections for projects that
    use both. v0.1 picks the first match by precedence;
    multi-tool combination lands in a future release. The shape
@@ -366,13 +366,13 @@ input.
 ## Notes on design choices
 
 - **Heuristics over probe-tool at v0.1.** The roadmap mentions
-  "probe-tool approach" but diarizer's reality is heuristic file
+  "probe-tool approach" but the prior-art reality is heuristic file
   scan. The heuristic approach works without the build tool
   installed (CI, read-only analysis), is faster, and covers the
   90% of projects that follow conventions. Probe-tool is a
   deferred adapter for the long tail.
-- **Three detect entry points + a precedence wrapper.** Mirrors
-  diarizer's `detect_mix` / `detect_rebar3` / `detect_gleam` /
+- **Three detect entry points + a precedence wrapper.** Standard
+  `detect_mix` / `detect_rebar3` / `detect_gleam` /
   `detect_project` shape. Tool builders that want explicit
   ordering have it; the convenience wrapper handles the typical
   case.

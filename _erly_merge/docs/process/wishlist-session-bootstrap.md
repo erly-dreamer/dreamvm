@@ -7,10 +7,10 @@ re-deriving the reasoning. Not maintained -- treat as a snapshot.
 
 ## What this work is
 
-The `erly-node` operator tool (lives in the rizer-tools project,
+The `erly-node` operator tool (lives in the companion operator-toolkit project,
 **not** to be confused with the erly-side `erly-node-blocking` crate that
 is the current Wave 4 *Now*) keeps a wishlist of upstream gaps it
-hits in this project. Source of truth: the rizer-tools project's
+hits in this project. Source of truth: the companion project's
 upstream-wishlist doc for that tool.
 
 This sweep works each entry to one of three outcomes:
@@ -317,7 +317,7 @@ existing read-only sibling fresh).
 2. `CLAUDE.md` at repo root.
 3. `docs/process/bootstrap.md`.
 4. `docs/process/loop.md`, `docs/process/plan.md`.
-5. The wishlist source: the rizer-tools project's upstream-wishlist
+5. The wishlist source: the companion operator-toolkit project's upstream-wishlist
    doc for the erly-node operator tool.
 6. ADRs 0005, 0008, 0017, 0022. ADR-0024 once it lands.
 7. `docs/stewardship/capability-family-shape.md`,

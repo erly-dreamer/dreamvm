@@ -26,9 +26,9 @@ well-specified protocols (`quinn` for QUIC, `h2` for HTTP/2,
 `rustls` for TLS, `s2n-quic` etc.). The pattern is mature and
 well-understood.
 
-The sister project `diarizer` bans `tokio` and `async-std`
-outright because diarizer never opens a socket. That ban does not
-transfer to `erly`, which fundamentally lives on the wire.
+A pure-analysis tool bans `tokio` and `async-std` outright because it never
+opens a socket. That ban does not transfer to `erly`, which fundamentally
+lives on the wire.
 
 ## Decision
 

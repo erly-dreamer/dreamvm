@@ -45,9 +45,9 @@ References:
   grammar.
 - `https://github.com/gleam-lang/tree-sitter-gleam` — Gleam
   grammar.
-- `~/projects/diarizer/crates/diarizer-syntax/` — prior-art
+- Prior-art Rust/BEAM source-analysis crate (single-crate, multi-language shape) —
   reference for the parse/CST pipeline (port without copying
-  diarizer-specific suppression and salsa pieces).
+  analyser-specific suppression and salsa pieces).
 
 ## Scope
 
@@ -214,9 +214,9 @@ the crate does not arm).
   abstractions.
 - **Type checking, name resolution, callgraph.** Analysis lives
   above source; source is the substrate.
-- **Suppression/comment-attribute extraction.** A diarizer-specific
-  concept tied to its rule engine; not portable as-is. A
-  consumer that wants suppressions builds its own visitor over
+- **Suppression/comment-attribute extraction.** Analyser-specific
+  concept tied to a rule engine; not portable as a foundation primitive.
+  A consumer that wants suppressions builds its own visitor over
   the rowan tree.
 - **Salsa-aware parsing.** Per ADR 0003, salsa adapters are
   separate crates (`erly-source-salsa` if and when a consumer
@@ -360,8 +360,7 @@ across versions used here). Std-only plus `tree-sitter`,
   types, line maps, language detection) dominates over the
   per-language grammar selection. Splitting per-language would
   duplicate the infrastructure or require a base-plus-adapters
-  shape; the single-crate shape mirrors diarizer-syntax and
-  matches the ergonomics tool builders expect (one dep, one
+  shape; the single-crate shape matches the ergonomics tool builders expect (one dep, one
   crate, one `parse(language, ...)` entry point).
 - **`ParsedSource` carries the live `tree_sitter::Tree`.** This
   is `!PartialEq`, which means consumers wanting hashable /

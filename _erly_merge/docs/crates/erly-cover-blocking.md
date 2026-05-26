@@ -666,7 +666,7 @@ crate does.
   `CoverageSnapshot` to disk in lcov / cobertura / clover / html
   / cobertura / coveralls JSON is the consumer's job. The
   snapshot is the typed primitive; presentation is a different
-  crate's domain (or downstream tooling like `rizer-tools`).
+  crate's domain (or downstream operator tooling).
 - **Coverage analysis -- diffs, deltas, baseline comparisons.**
   Computing "what was newly hit since the previous snapshot,"
   per-PR coverage attribution, or trend analysis lives in a

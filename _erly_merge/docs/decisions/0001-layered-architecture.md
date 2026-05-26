@@ -11,8 +11,8 @@ multi-crate workspaces accrete cycles and accidental upward
 dependencies, which compound into "everything depends on
 everything" within a year.
 
-The sister project `diarizer` enforces a layered architecture via
-`cargo xtask check-layers`. It has paid off: the rule has caught
+Prior-art Rust/BEAM analysers enforce a layered architecture via
+`cargo xtask check-layers`. It has paid off: the rule catches
 real layering mistakes during reviews, and contributors reach for
 the right crate to extend rather than hooking back into a higher
 layer.

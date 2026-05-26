@@ -45,7 +45,7 @@ fn connect_to_fixture(fixture: &OtpFixture) -> PersistentTermClient {
 
 /// A key that is guaranteed not to exist on a freshly-started OTP node.
 fn absent_key() -> Term {
-    Term::Atom(Atom::from_utf8(b"no_such_rizer_persistent_term_key_xyz").unwrap())
+    Term::Atom(Atom::from_utf8(b"no_such_erly_persistent_term_key_xyz").unwrap())
 }
 
 /// A default term to use with `get_with_default`.

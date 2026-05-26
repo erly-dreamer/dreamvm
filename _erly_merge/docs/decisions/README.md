@@ -158,8 +158,8 @@ one that links the old.
   encoding) implemented as a self-contained BDD manager: `Type` is a
   `Copy` arena index into an explicitly-passed `TypeCtx` (unique-table +
   computed-table behind interior mutability), identity from
-  `erly-symbols`, ops as free functions. Borrows diarizer's lattice
-  algorithm but replaces salsa interning with the arena, for both ADR
+  `erly-symbols`, ops as free functions. Ports a BDD lattice algorithm
+  (replacing salsa interning with the arena) for both ADR
   0003 compliance and hot-path performance. Stdlib signatures split into
   `erly-types-stdlib`. No ADR-0008 oracle (not an OTP format);
   correctness via lattice-law property tests. Resolves roadmap open

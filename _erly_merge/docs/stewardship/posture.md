@@ -79,7 +79,7 @@ tool builders and service developers who do.
   built *on* erly are first-class applications that may live
   in this workspace, but they are consumers of the toolbox, not
   the toolbox itself. For working static analysers today, see
-  `dialyzer`, `eqWAlizer`, and `diarizer`.
+  `dialyzer` and `eqWAlizer`.
 
 Saying no to the wrong asks is part of the contract. The list
 above is the canonical "see X for that" reference.

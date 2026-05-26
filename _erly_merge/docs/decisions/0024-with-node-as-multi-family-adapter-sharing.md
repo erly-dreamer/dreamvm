@@ -34,7 +34,7 @@ ADR 0017's *Consequences* section (this repo's
 > earned at this point.
 
 The forcing function has now arrived. The `erly-node` operator
-tool (in `rizer-tools`, a consumer of this project) needs to
+tool (a downstream consumer of this project) needs to
 issue RPCs across many BIF families against the same remote BEAM
 peer: process_info, system_info, supervisor, sys, app_runtime,
 net_kernel, global, pg, persistent_term, plus port-info / code /
@@ -48,8 +48,8 @@ and its own log line in the peer's `error_logger`. Multiplied
 across the cluster the operator is monitoring, the cost is
 noticeable.
 
-The wish (the rizer-tools project's multi-family RPC wishlist
-entry) is a way to share one dist connection across `XLive`
+The wish (a multi-family RPC wishlist entry from a downstream
+operator tool) is a way to share one dist connection across `XLive`
 clients from
 multiple BIF families. Three candidate shapes were named:
 
@@ -112,8 +112,8 @@ The three entry points and their domains:
    -- caller-built adapter, fabricated identity. The shape
    ADR 0017 originally framed as a test / escape hatch. Per
    the capability-family-shape doc pass that lands alongside this
-   ADR (the rizer-tools project's TLS-capable-connect wishlist
-   entry), the documented
+   ADR (motivated by a TLS-capable-connect wishlist entry from a
+   downstream operator tool), the documented
    role widens: this is also the first-class entry point for
    non-default transports. A consumer that wants TLS dist
    builds a `erly_erldist_tls_blocking::TlsDistConnection`
@@ -224,7 +224,7 @@ crate's status:
   crate, or behind a transitive dep that the layer-checker
   permits.
 
-- **The rizer-tools project's multi-family RPC wishlist entry
+- **The downstream operator tool's multi-family RPC wishlist entry
   closes when Wave 4 lands.** Until then, the tool uses
   `with_adapter` plus an
   externally constructed adapter for the single-connection
@@ -303,7 +303,7 @@ crate's status:
 - **`docs/crates/erly-node-blocking.md`** -- the Node scope doc;
   carries the `ProcessRegistry::allocate_client_pid()` and
   adapter-borrow primitives this ADR builds on.
-- **The rizer-tools project's upstream wishlist** -- contains
+- **The downstream operator toolkit's upstream wishlist** -- contains
   the multi-family RPC need that drove this ADR.
 - **`docs/process/wishlist-session-bootstrap.md`** -- session
   snapshot covering this sweep's other deliverables.

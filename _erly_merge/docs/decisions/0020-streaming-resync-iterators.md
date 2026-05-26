@@ -5,7 +5,7 @@ Date: 2026-05-11
 
 ## Context
 
-Two pain points surfaced from `rizer-tools` and from the design of
+Two pain points surfaced from downstream tool builds and from the design of
 streaming aggregation engines built on `erly-fprof` and
 `erly-trace-events`.
 

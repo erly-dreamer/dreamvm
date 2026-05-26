@@ -18,8 +18,8 @@ types (`erly-symbols`, `erly-etf`) stay neutral. The analogy is ADR 0003's
 salsa adapter crates: the foundation carries plain types; the opinion lives in
 a separate crate. ADR 0021.
 
-The forcing function is observable: `erly-crashdump-engine` (in
-`rizer-tools`) already defines a local `trait Dialect` with `ErlangDialect`
+The forcing function is observable: `erly-crashdump-engine` (in the companion
+operator-toolkit) already defines a local `trait Dialect` with `ErlangDialect`
 and `ElixirDialect` impls; `erly-trace-blocking`, `erly-fprof`, `erly-eprof`,
 and `erly-cprof` each face the same need the moment they produce user-visible
 output. `erly-dialect` is where they converge.

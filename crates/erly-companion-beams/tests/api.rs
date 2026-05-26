@@ -47,7 +47,7 @@ fn bytes_nonempty() {
 }
 
 #[test]
-fn module_is_rizer_companion() {
+fn module_is_erly_companion() {
     for entry in all() {
         assert_eq!(
             entry.module.as_str(),

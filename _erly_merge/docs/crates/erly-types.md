@@ -18,10 +18,8 @@ type system is built on -- encoded with binary decision diagrams (BDDs).
 It is the keystone of erly's analysis substrate (see
 `docs/design/04-analysis-substrate.md`): signature inference, dataflow,
 and any type-aware tool (an LSP hover, a spec suggester, a doc generator,
-a discrepancy analyzer) build on it. The algebra is borrowed from the
-sister project `diarizer` (per CLAUDE.md; diarizer is not an authority
-erly matches) but re-architected to be sans-io and salsa-free per
-ADR 0027.
+a discrepancy analyzer) build on it. The algebra is ported from a prior-art Rust/BEAM analyser but
+re-architected to be sans-io and salsa-free per ADR 0027.
 
 ## Design (ADR 0027)
 
@@ -198,8 +196,8 @@ rendering is `erly-dialect`'s job, not this crate's.
   crate holds the ctx in-process). Trigger: a persistent-cache consumer
   that wants to serialize a resolved type independent of its arena (e.g.
   a primed-signature cache) -- at which point a `PrimedType`-style
-  serializable projection is the right shape, per ADR 0014. Diarizer's
-  `PrimedType` is precedent.
+  serializable projection is the right shape, per ADR 0014. A `PrimedType`-
+  style wrapper is the prior-art pattern for this.
 - **Finer map-shape subsumption in the emptiness walk.** When deciding
   whether a positive map line is cancelled by a negative one, the lattice
   only treats *identical* map shapes (same required / optional / rest) as
@@ -224,7 +222,7 @@ rendering is `erly-dialect`'s job, not this crate's.
 - The view / pretty surface renders a BDD back to a readable
   (Erlang-canonical) type.
 - The lattice-law property tests pass (see Test strategy) and the ported
-  diarizer test corpus (algebra, substitution, merge, opaque-view,
+  prior-art test corpus (algebra, substitution, merge, opaque-view,
   widening) passes.
 - Scope doc matches the shipped API; layer registered at tier 2 in the
   xtask layer map; `just preflight` green.
@@ -260,7 +258,7 @@ repeated apply pairs, no per-op allocation storms. Criterion benchmarks
 for the BDD operations (union / intersection / emptiness) are **required
 for v0.1** here (not deferred per ADR 0015): this is the one crate whose
 performance is a stated product driver, so it ships measured. Port
-diarizer's `benches/bdd.rs` as the starting point.
+prior-art BDD bench as the starting point.
 
 ## Test strategy
 
@@ -268,12 +266,12 @@ diarizer's `benches/bdd.rs` as the starting point.
   `sup` / `inf` commutative, associative, idempotent; `A & any = A`;
   `A | none = A`; double negation; De Morgan; `A <: B` iff
   `is_empty(A & ~B)`; subtype reflexive and transitive; constructor
-  round-trips through the view surface. Port diarizer's
+  round-trips through the view surface. Port from the prior-art
   `lattice_proptest.rs` / `algebra.rs`.
 - **Per-kind unit tests:** integer-range gcd intersection, tuple
   arity-disjointness, cons / proper-list structure, map required /
   optional / rest, Frisch arrow emptiness, opaque D-OPAQUE-VIEW. Port
-  diarizer's `bdd_*.rs`, `opaque_view.rs`, `widening.rs`, `view.rs`,
+  prior-art `bdd_*.rs`, `opaque_view.rs`, `widening.rs`, `view.rs`,
   `pretty.rs`.
 - **Benchmarks:** `benches/bdd.rs` (see Performance budget).
 - **Fuzz:** N/A -- no parser; constructors take typed inputs.

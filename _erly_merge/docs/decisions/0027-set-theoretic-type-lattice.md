@@ -12,21 +12,20 @@ with the algebra a type-aware tool needs (subtyping, union/intersection/
 negation, emptiness). It is the foundation every later analysis layer
 stands on, and the most complex crate in the stack.
 
-A reusable, production-grade BEAM type lattice already exists in the
-sister project `diarizer`: a set-theoretic lattice in the
+A reusable, production-grade BEAM type lattice already exists in a
+prior-art Rust/BEAM analyser: a set-theoretic lattice in the
 Castagna / Duboc / Petrucciani lineage (the same family as Elixir's
 set-theoretic types), encoded with binary decision diagrams (BDDs). It
 covers atoms, integer ranges, floats, bitstrings, tuples, lists (cons /
 proper), maps (required / optional / rest), functions (Frisch arrow
 tally), and user-types / opaques (with the in-module-transparent /
-outside-opaque view rule). It is well-factored and exercised. Per
-CLAUDE.md the projects may borrow code in either direction; diarizer is
-not an authority erly matches, but its lattice algebra is the right
-starting point and reimplementing it from scratch would be wasteful.
+outside-opaque view rule). It is well-factored and exercised. The lattice
+algebra is the right starting point; reimplementing it from scratch would
+be wasteful.
 
 Two forces shape how we adopt it:
 
-1. **ADR 0003 (salsa is opt-in).** diarizer's lattice is salsa-interned
+1. **ADR 0003 (salsa is opt-in).** The prior-art lattice is salsa-interned
    to the bone: `Type<'db>` is `#[salsa::interned]`, the ops are
    `#[salsa::tracked]`, and `&'db dyn salsa::Database` threads through
    every operation. Foundation crates in erly carry no salsa dependency.
@@ -35,8 +34,8 @@ Two forces shape how we adopt it:
 2. **Performance.** Routing a set-theoretic lattice's interning through
    salsa is the *expensive* option for the hot path: per-construction db
    handle + revision bookkeeping, `'db` threaded through the innermost
-   apply recursion, and -- in diarizer today -- no dedicated computed
-   table (it leans on salsa's tracked-fn cache, which is heavier and
+   apply recursion, and no dedicated computed table in the prior art
+   (it leans on salsa's tracked-fn cache, which is heavier and
    revision-scoped than a BDD apply cache). A typesig fixpoint runs
    millions of lattice operations; this is the wrong place to pay salsa
    overhead. The maintainer has committed to a salsa-free design.
@@ -52,7 +51,7 @@ This crate is also the keystone of a broader direction (see
 inference) is generic BEAM tool-building machinery that belongs in erly
 (future `erly-*` per `docs/design/00-overview.md`), while analysis
 *policy* (rule definitions, severities, presentation) stays in an
-analysis application like diarizer. The lattice API must therefore serve
+an analysis application. The lattice API must therefore serve
 *a* generic inference engine, not be reverse-engineered from one
 consumer's call sites.
 
@@ -96,15 +95,15 @@ consumer's call sites.
 **Gains.**
 - The hot path pays no salsa cost: index equality, a Vec-backed arena, a
   purpose-built apply cache, no revision bookkeeping, no `'db` threading.
-  This serves the diarizer performance goal directly.
+  This eliminates the salsa overhead on the hot path.
 - ADR 0003 is satisfied by construction; salsa never enters the erly
   workspace on account of this crate.
 - The lattice is a pure value algebra usable by any BEAM type tool
   (inference, an LSP hover, a spec suggester, a doc generator), not just
   a Dialyzer-style checker.
-- Resolves roadmap open question #2 ("copy the BDD core out of diarizer
-  or share a crate"): copy the *algorithm*, replace the *interner*, ship
-  as erly's own crate. No shared crate; the two will diverge.
+- Resolves roadmap open question #2: copy the *algorithm* from the prior-art
+  analyser, replace the *interner*, ship as erly's own crate. No shared crate;
+  the two will diverge.
 
 **Costs.**
 - It is a re-architecting, not a copy: every `Type::from_node(db, ..)`
@@ -117,7 +116,7 @@ consumer's call sites.
   against. Correctness rests on property tests of the lattice laws
   (commutativity / associativity / idempotence of `sup`/`inf`, De
   Morgan, `A <: B` iff `A & ~B` is empty, subtype reflexivity /
-  transitivity) plus the ported diarizer test corpus. The OTP-faithful
+  transitivity) plus the ported prior-art test corpus. The OTP-faithful
   obligation lands on `erly-types-stdlib` (signatures generated from
   real OTP), not on the algebra. (Differential against Elixir's
   `Module.Types.Descr` is noted as a future option, not a v0.1
@@ -130,8 +129,8 @@ consumer's call sites.
 **Forecloses.**
 - A salsa-interned `Type` in `erly-types`. If an incremental consumer
   ever wants salsa-interned types, that is a `-salsa` adapter's job (ADR
-  0003), not a change to the foundation. With diarizer going salsa-free
-  (`docs/design/04-analysis-substrate.md`), no such consumer is in view.
+  0003), not a change to the foundation. No salsa-interned consumer is
+  currently in view.
 - A global type interner. The ctx is explicit; there is no ambient
   lattice state.
 - Baking stdlib signatures into the algebra crate. Signature coverage,

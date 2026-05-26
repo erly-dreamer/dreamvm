@@ -3,7 +3,7 @@
 //
 // Fixture provenance:
 //   crates/erly-symbols/tests/fixtures/test_simple.beam
-//   Source: diarizer/crates/diarizer-beam/tests/fixtures/test_simple.beam
+//   Source: test_simple.erl compiled against OTP 27 (fixture originally sourced from a sibling Rust/BEAM analyser)
 //   Compiled by OTP 9.0.4 (Erlang/OTP 27) from test_simple.erl
 //
 // This test exercises the full pipeline from raw BEAM bytes to a typed

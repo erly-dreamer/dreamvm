@@ -156,9 +156,9 @@ discipline. All five in-scope crates (`erly-fprof`, `erly-eprof`,
 together. The commit message enumerates each crate and its
 pre-consolidation state.
 
-`erly-crashdump-engine::OwnedMfaArgs` (rizer-tools side) is out of
+`erly-crashdump-engine::OwnedMfaArgs` (in the companion operator toolkit) is out of
 domain and does not migrate. When (and if) the tools workspace picks up
-the canonical `Mfa`, that is a rizer-tools-level decision; it does not
+the canonical `Mfa`, that is a decision for the companion workspace; it does not
 block the erly-workspace consolidation.
 
 ## Consequences
@@ -225,7 +225,7 @@ block the erly-workspace consolidation.
   `MfaArgsKind { Source(&'a str) | Arity(u8) }`. Domain-specific
   to crash-dump parsing; the source-text arm places it out of domain.
 - `erly-crashdump-engine::OwnedMfaArgs` -- owned counterpart of the
-  above. Same reasoning; rizer-tools side.
+  above. Same reasoning; companion toolkit side.
 
 **`MfaArgs` in `erly-trace-events` after consolidation.** The enum
 keeps its existing `Arity(u32) | Args(Vec<Term>)` shape. It can derive

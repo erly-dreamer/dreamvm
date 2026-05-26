@@ -25,7 +25,7 @@
 //!
 //! [`parse`] fails loud: an unparseable form returns a typed
 //! [`ElixirSpecError`]. No `any()`/`nil` fabrication occurs; that is the
-//! diarizer brittleness the resilience discipline rejects.
+//! the "infallible-by-design" brittleness the resilience discipline rejects.
 //!
 //! # Deferred
 //!

@@ -61,7 +61,7 @@ replace the hand-curated entry with an OTP-extracted one.
 
 Sibling crates that exercise heap-related sections (`=proc_heap`,
 `=literals`, `=binary`) -- `rizer-crashdump-resolver` and
-`rizer-crashdump-diff` -- get useful fixture coverage from
+`rizer-crashdump-diff` (both in rizer-tools) -- get useful fixture coverage from
 `minimal.dump` and `with-many-processes.dump` only. `with-distribution.dump`
 has zero `=proc_heap` / `=literals` / `=binary` sections by construction
 (it is a synthetic distribution-only fixture, see above), so heap-related

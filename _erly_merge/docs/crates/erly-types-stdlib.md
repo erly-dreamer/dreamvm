@@ -21,10 +21,10 @@ standard library.
 
 It is split out from `erly-types` (ADR 0027) so the algebra crate stays
 lean and the heavy generated data -- with its own size, OTP-version-drift
-lifecycle, and no-fabrication discipline -- has a focused home. (Diarizer
-keeps the analogous `builtins` inside its types crate; erly separates
-them because the corpus is large generated data with a version lifecycle
-distinct from the algebra.)
+lifecycle, and no-fabrication discipline -- has a focused home. (Prior-art
+analysers keep the analogous `builtins` inside their types crate; erly
+separates them because the corpus is large generated data with a version
+lifecycle distinct from the algebra.)
 
 ## Scope
 
@@ -358,7 +358,7 @@ no benchmark gate at v0.1.
   imprecision. A handle-based API (`StdlibTypes::loaded(ctx) -> Handle`,
   with lookups on the handle) would make the precondition unforgeable.
   Deferred: pre-1.0 shape is cheap, and the right ergonomics want a real
-  consumer to anchor them. Revisit when the diarizer adoption wires up.
+  consumer to anchor them. Revisit when the first analyser consumer wires up.
 - **Union/intersection/map member emission is canonically sorted.**
   The emitter sorts union and intersection member strings, and required /
   optional map entry strings, before joining. This makes regeneration diffs

@@ -52,7 +52,7 @@ fn parses_handcrafted_high_level_appup_source() {
 }
 
 #[test]
-fn surfaces_rizer_erl_term_lex_error_as_source_parse() {
+fn surfaces_erly_erl_term_lex_error_as_source_parse() {
     // Mismatched quote -- tokeniser-level error.
     let src = b"{\"unterminated string.\n";
     let err = from_source_bytes(src).unwrap_err();

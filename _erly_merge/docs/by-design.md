@@ -698,24 +698,21 @@ each `-blocking` crate's Cross-references section, and the
 behavioural-guarantees discussion in
 `docs/crates/erly-cprof-blocking.md` for the canonical articulation.
 
-## Why does `erly-elixir-dbgi` reject diarizer's silent-Nil substitution pattern?
+## Why does `erly-elixir-dbgi` reject the silent-Nil substitution pattern?
 
 Why does the Elixir-Dbgi scope doc explicitly call out and reject
-the warn-and-substitute-`Nil` pattern that diarizer's
-`crates/diarizer-lift-elixir/src/clause.rs` uses for unrecognised
-Elixir AST shapes? Diarizer is a working analyser; if the pattern
-works there, why not borrow it?
+the warn-and-substitute-`Nil` pattern used in some analyser lifters for
+unrecognised Elixir AST shapes? If the pattern works in an analyser, why not
+borrow it?
 
-**Answer.** Diarizer is an analyser; erly is a toolbox. The two
-projects have different downstream costs for the same recovery
-posture.
+**Answer.** An analyser is a single application; erly is a toolbox. The two
+shapes have different downstream costs for the same recovery posture.
 
 In an analyser, an unhandled AST shape at the lifter boundary
 collapses to a placeholder, the analysis continues with reduced
 fidelity, and the maintainer accepts the cost of "this rule
 might silently misfire if the placeholder hit a load-bearing
-branch." Diarizer's own by-design entry (`docs/by-design.md`
-in the diarizer repo) flags this as a known brittleness with
+branch." Prior-art analysers document this as a known brittleness with
 the trigger "revisit if a real user surfaces a rule misfire
 that traces back to a silent Nil placeholder." The recovery
 posture works because the analyser's tests are exhaustive
@@ -738,11 +735,11 @@ The resilience discipline (`docs/stewardship/resilience.md`)
 makes the call explicit: format crates surface typed errors
 carrying a `TermDescription` for diagnostic; they do not
 fabricate. This applies project-wide, not just to elixir-dbgi.
-The diarizer pattern is named explicitly in the elixir-dbgi
-scope doc precisely because a future maintainer reading
-diarizer's lifter code might be tempted to mirror it without
-seeing the trust-model and resilience-tier distinctions that
-make it work there and not work here.
+The pattern is named explicitly in the elixir-dbgi scope doc
+precisely because a future maintainer familiar with analyser-tier
+lifters might be tempted to mirror it without seeing the
+trust-model and resilience-tier distinctions that make it
+appropriate there and not here.
 
 A future `erly-elixir-expr` (or similar) sibling crate could
 choose to offer a richer recovery posture on top of the format-
@@ -1244,7 +1241,7 @@ ordering rules for sugar constructors. The lattice canonicalises both
 shapes consistently, so identity / hashing / subtype queries work
 without per-sugar-variant code.
 
-**The implication for boundary consumers (e.g. diarizer-types).** Code
+**The implication for boundary consumers.** Code
 that projects a `erly_types::Type` back to a flat representation
 like `PrimedType` must recognise these two specific structural shapes
 and map them back to their named sugar form (e.g.
@@ -1254,11 +1251,10 @@ fidelity.
 
 **Stability contract.** Changing the canonical encoding (e.g. adding a
 leaf `AtomKind::Boolean` or `AtomKind::NonemptyList`) is a **breaking
-change for boundary consumers**. The recognisers in
-`diarizer-types::bridge::project_to_primed` depend on the exact shape
-the lattice produces today. Any future change to `ctx.boolean()` /
-`ctx.nonempty_list()` must announce the canonicalisation change
-explicitly and audit downstream recognisers. The periodic-audit
+change for boundary consumers**. Any boundary consumer's bridge recognisers
+depend on the exact shape the lattice produces today. Any future change to
+`ctx.boolean()` / `ctx.nonempty_list()` must announce the canonicalisation
+change explicitly and audit downstream recognisers. The periodic-audit
 checklist (`docs/process/periodic-audit.md`, when present) should
 include "bridge recognisers still fire after erly-types ctx-method
 changes" as a sweep item.
@@ -1298,14 +1294,13 @@ pretty printers, eq-on-Type) saw the wrong shape and had to either
 re-run `is_subtype` to recover or accept a precision loss. With the
 reductions in place, structural identity matches operational identity
 on this family of shapes -- and consumer code can drop its
-compensating workarounds (the diarizer-types bridge's `O(parts)`
-mutual-subtype recovery in the Intersection arm was deleted on the
-back of this fix).
+compensating workarounds (a boundary bridge's `O(parts)` mutual-subtype
+recovery in the Intersection arm was deleted on the back of this fix).
 
 **Stability.** Any change to these reductions (adding more shapes,
 relaxing the conservative chain check, deleting them) must run
 `tests/canonicalisation.rs` and confirm the boundary-consumer
-recognisers in `diarizer-types::bridge` still fire. The reductions
+bridge recognisers still fire. The reductions
 are tested under proptest-style enumeration (commutativity, cross-
 kind union membership, disjoint same-kind union, foreign-kind-leg
 variant); any new shape recognised should land with at least the

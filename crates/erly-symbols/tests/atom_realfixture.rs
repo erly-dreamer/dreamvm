@@ -2,14 +2,14 @@
 //
 // Fixture provenance:
 //   tests/fixtures/test_simple.beam
-//     Source: diarizer/crates/diarizer-beam/tests/fixtures/test_simple.beam
+//     Source: test_simple.erl compiled against OTP 27 (fixture originally sourced from a sibling Rust/BEAM analyser)
 //     Compiled by OTP 9.0.4 (Erlang/OTP 27) from test_simple.erl
 //     Atom table extracted 2026-05-07 via:
 //       erl -noshell -eval '{ok,{_,[{atoms,A}]}}=beam_lib:chunks("test_simple.beam",[atoms]),
 //                           [io:format("~p ~s~n",[I,atom_to_list(N)])||{I,N}<-A],init:stop().'
 //
 //   tests/fixtures/cross_lang_calls_gleam.beam
-//     Source: diarizer/crates/diarizer-lift-erlang/tests/fixtures/cross_lang_calls_gleam.beam
+//     Source: cross_lang_calls_gleam.beam (fixture originally sourced from a sibling Rust/BEAM analyser)
 //     Erlang module that calls a Gleam module; the atom table therefore
 //     contains both Erlang-style and Gleam-style (no '@' here, but Gleam
 //     module refs would be present in a cross-lang cluster).

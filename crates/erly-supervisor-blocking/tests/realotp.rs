@@ -14,7 +14,7 @@
 //!   `simple_one_for_one`).
 //! - `count_children(kernel_sup)` -> specs >= 1.
 //! - `get_childspec(kernel_sup, first_child_id)` -> `Some(spec)`.
-//! - `get_childspec(kernel_sup, no_such_child_rizer_xyz)` -> `None`.
+//! - `get_childspec(kernel_sup, no_such_child_erly_xyz)` -> `None`.
 //! - `terminate_child(sup, id)` -> `Ok(())`; subsequent `which_children`
 //!   shows `ChildState::Undefined` for that id.
 //! - `restart_child(sup, id)` -> `Ok(RestartChildOk { child: Some(<new_pid>), info: None })`.
@@ -61,7 +61,7 @@ fn connect_to_fixture(fixture: &OtpFixture) -> SupervisorClient {
 }
 
 fn unknown_child_id() -> Term {
-    Term::Atom(Atom::from_utf8(b"no_such_child_rizer_xyz").unwrap())
+    Term::Atom(Atom::from_utf8(b"no_such_child_erly_xyz").unwrap())
 }
 
 /// End-to-end test: `which_children` / `count_children` / `get_childspec`
@@ -147,7 +147,7 @@ fn supervisor_live_against_real_otp() {
         );
     }
 
-    // -- get_childspec(kernel_sup, no_such_child_rizer_xyz) -> None --
+    // -- get_childspec(kernel_sup, no_such_child_erly_xyz) -> None --
     let not_found = live
         .get_childspec(sup, unknown_child_id())
         .expect("get_childspec(unknown)");
@@ -399,7 +399,7 @@ fn supervisor_live_destructive_verbs_against_real_otp() {
     let sup_name_atom = module_atom.clone();
     let sup_ref = sup_local(sup_name_atom.clone());
     let worker1_id = Term::Atom(Atom::from_utf8(b"worker1").unwrap());
-    let nonexistent_id = Term::Atom(Atom::from_utf8(b"no_such_child_rizer_xyz").unwrap());
+    let nonexistent_id = Term::Atom(Atom::from_utf8(b"no_such_child_erly_xyz").unwrap());
 
     // Connect SupervisorClient; the sentinel confirms which_children resolves
     // (supervisor is fully initialised with its child spec).

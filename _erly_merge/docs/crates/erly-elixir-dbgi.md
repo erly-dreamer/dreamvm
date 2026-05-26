@@ -56,7 +56,7 @@ Deep-typed expression / pattern / guard trees inside each
 clause's body are NOT in v0.1 scope. The body surfaces as raw
 `Term`; consumers wanting deep traversal walk the term shape
 themselves or wait on a future `erly-elixir-expr` sibling.
-Diarizer's experience suggests this is substantial separable
+Prior-art experience suggests this is substantial separable
 work; toolbox philosophy ships small focused crates rather than
 bundling.
 
@@ -232,10 +232,10 @@ Format-crate-tier resilience: malformed metadata surfaces typed
 errors (`DbgiError`), not panics. Per the resilience discipline
 in CLAUDE.md: never fabricate typed values from untyped ones;
 unknown shapes get a `TermDescription` for diagnostic. The
-diarizer-lifter pattern of silently substituting `Nil` for
-unrecognised forms is explicitly REJECTED here -- diarizer's
-maintainer documented it as a known brittleness, and the erly
-toolbox philosophy is "fail loud on unexpected shapes." A future
+silent-Nil-substitution pattern (from prior-art analysers) for
+unrecognised forms is explicitly REJECTED here -- the erly
+toolbox philosophy is "fail loud on unexpected shapes."
+This pattern was documented as a known brittleness in prior art. A future
 expression-typing sibling crate can offer a richer recovery
 posture; this one is honest about decode failures.
 
@@ -373,11 +373,11 @@ for `Term` / `TermDescription`.
    safety) does not have a forcing function yet -- those
    crates are not next on the roadmap. Revisit only if a
    concrete dbgi consumer surfaces before quoted lands.
-3. **Diarizer-style silent-Nil-substitution -- rejected and
+3. **Silent-Nil-substitution -- rejected and
    documented in `docs/by-design.md`.** Reasoning is captured
-   there ("Why does `erly-elixir-dbgi` reject diarizer's
-   silent-Nil substitution pattern?"); the short version is
-   that diarizer is an analyser owning its downstream rules,
+   there ("Why does `erly-elixir-dbgi` reject the silent-Nil
+   substitution pattern?"); the short version is
+   that an analyser can own its downstream rules,
    while erly is a toolbox whose consumers we cannot see.
    This Open Question is resolved -- the entry stays as an
    audit trail.

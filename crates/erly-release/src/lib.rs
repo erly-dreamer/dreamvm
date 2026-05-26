@@ -45,7 +45,7 @@
 //! *consistency*. It does not verify that every application referenced in the
 //! `.rel` has a matching `lib/<App>-<Vsn>/` directory, or that any two
 //! `.beam` files agree on module attributes. Consistency analysis belongs one
-//! level up in `rizer-hcr-safety` or a hypothetical `erly-release-validator`.
+//! level up in `rizer-hcr-safety` (in rizer-tools) or a hypothetical `erly-release-validator`.
 //!
 //! Sans-io per ADR 0002: `flate2` and `tar` are pure-data crates; neither
 //! opens files or sockets. The crate takes `&[u8]` in and gives a typed

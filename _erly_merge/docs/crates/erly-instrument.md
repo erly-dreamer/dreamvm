@@ -466,8 +466,8 @@ Std-only at the public surface plus `erly-etf`,
 - **`AllocationOrigin::Named` carries `Atom`, not a closed
   enum.** Origin atoms include user NIF / driver names that
   are not knowable at compile time; the closed-enum approach
-  diarizer originally took on similar shapes was the wrong
-  call.
+  prior-art analysers that took on similar shapes landed the wrong
+  design.
 - **`NotEnabled` as a distinct error variant.**
   `{error, not_enabled}` is documented and operationally
   expected (the caller flips

@@ -405,8 +405,7 @@ enforced on deserialize.
    `erly-symbols-display` adapter crate per ADR 0014 (heavier,
    but matches the adapter pattern when serialization opinions
    pile up). No commitment yet; the foundation crate stays
-   neutral. Tracked upstream in the rizer-tools project's
-   crashdump wishlist.
+   neutral. Tracked upstream in the companion toolkit's crashdump wishlist.
 2. **Pid construction from crash-dump text.** Resolved:
    `Pid::from_crashdump_text(text, local_node)` added. Parses
    `<NodeIndex.Id.Serial>` from crash-dump text; discards the
@@ -418,7 +417,7 @@ enforced on deserialize.
    The convention is now documented in code rather than as
    tribal knowledge inside `erly-crashdump`'s pid_port module.
    ADR 0012 permits any creation value. Original question
-   tracked as SYM-002 in the rizer-tools wishlist.
+   tracked as SYM-002 in the companion toolkit's wishlist.
 
 ## Notes on design choices
 

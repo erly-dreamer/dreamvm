@@ -462,8 +462,8 @@ Three load-bearing decisions:
   `TypeExpr` from absform; reproducing that work here would
   duplicate logic and create drift. The crate's value is the
   per-module *index* (lookup by `FunctionRef` / `TypeRef`)
-  plus the pretty-printer. Diarizer's `spec_view` module ships
-  a similar shape; erly's design is independent but lands at
+  plus the pretty-printer. Prior-art analysers ship a similar
+  `spec_view` shape; erly's design is independent but lands at
   a similar place because the OTP source forces it.
 - **`BTreeMap` / `BTreeSet` for stable iteration.** A
   `SpecDb`'s consumers benefit from deterministic order. The

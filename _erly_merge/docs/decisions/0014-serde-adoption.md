@@ -5,7 +5,7 @@ Date: 2026-05-10
 
 ## Context
 
-`erly-crashdump-inspector` (a tool in the rizer-tools project)
+`erly-crashdump-inspector` (a downstream operator tool)
 is the first non-test consumer of the erly toolbox to want
 `serde::Serialize` / `serde::Deserialize` on erly's public types.
 Its needs:

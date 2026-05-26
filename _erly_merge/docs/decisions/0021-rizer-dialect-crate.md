@@ -24,7 +24,7 @@ stay neutral.
 Without a consolidation home for rendering, every tool that wants a
 consistent output dialect reinvents a `Dialect` trait locally:
 
-- `erly-crashdump-engine` (in the companion `rizer-tools` repo)
+- `erly-crashdump-engine` (in the companion operator-toolkit repo)
   defines `trait Dialect` with `ErlangDialect` and `ElixirDialect`
   impls. `format_pid`, `format_port`, `format_atom`, `format_module`,
   `format_mfa`, plus internal helpers for map braces and term
@@ -155,7 +155,7 @@ is opt-in; consumers that do not depend on it pay no cost.
 map. A scope doc at `docs/crates/erly-dialect.md` is required before
 any dependents land, per ADR 0005.
 
-**rizer-tools migration.** `erly-crashdump-engine::display::Dialect`
+**Companion toolkit migration.** `erly-crashdump-engine::display::Dialect`
 is replaced by `erly_dialect::Dialect`. The trait impl surface
 (`ErlangDialect`, `ElixirDialect`) is replaced by enum variant
 dispatch. Method names align with the new API. This is a mechanical

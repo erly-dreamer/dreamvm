@@ -438,7 +438,7 @@ impl BlockingDistState {
 // Private helpers
 // ---------------------------------------------------------------------------
 
-/// Hex-dump an outbound dist frame to stderr when `RIZER_DIST_HEXDUMP` is set.
+/// Hex-dump an outbound dist frame to stderr when `ERLY_DIST_HEXDUMP` is set.
 ///
 /// The env-var gate keeps the hot path zero-overhead in production (a single
 /// `std::env::var` check returns immediately when the var is unset). When the
@@ -450,7 +450,7 @@ impl BlockingDistState {
 /// Limitation: tick frames are not captured (they go through the dedicated
 /// `send_tick` path); only `DistMessage`-bearing frames appear.
 fn maybe_hexdump_send(bytes: &[u8]) {
-    if std::env::var("RIZER_DIST_HEXDUMP").is_ok() {
+    if std::env::var("ERLY_DIST_HEXDUMP").is_ok() {
         let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
         eprintln!("[dist_send] {} bytes: {}", bytes.len(), hex);
     }

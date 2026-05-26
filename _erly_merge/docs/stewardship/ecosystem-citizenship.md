@@ -88,9 +88,8 @@ Examples in active use:
   direction.
 - `gleam` as a BEAM language. We serve languages; we do not
   compete.
-- `dialyzer`, `eqWAlizer`, `diarizer` for working static
-  analysers today. We may grow analyser tooling in the
-  workspace, but we do not pose as one.
+- `dialyzer`, `eqWAlizer` and other working static analysers.
+  We may grow analyser tooling in the workspace, but we do not pose as one.
 - ELP for Erlang LSP. We may produce LSP servers for our own
   analysers; we are not an LSP framework.
 
@@ -132,23 +131,6 @@ The shape:
   tag with a typed error and the scope doc gains an *Open
   question* about wiring it in.
 
-## Same-direction work with `diarizer`
-
-Sister project. Many disciplines (real fixtures, BDD analysis,
-salsa wiring) were forged there. Code may flow in either
-direction. The discipline:
-
-- Borrowing from diarizer is fine as a starting point.
-- Assuming diarizer and erly stay in sync is not. They
-  will diverge; erly's posture stands on its own.
-- Memories or scope-doc claims of the form "erly matches
-  diarizer's choice for X" are framed as parallel evolution,
-  not authority. Diarizer is not a specification we conform
-  to.
-
-This was an explicit early correction; preserving it as a
-durable note here.
-
 ## Implications for triage
 
 - Findings that surface OTP-side ambiguities or doc gaps:
@@ -159,7 +141,5 @@ durable note here.
 - Proposals to silently bump a supported OTP range: declined;
   the bump is a deliberate scope-doc edit with regenerated
   fixtures.
-- Proposals to position erly's analyser tooling as a
-  Dialyzer / diarizer competitor in messaging: declined; the
-  audience is tool builders building analysers, not analyser
-  end-users.
+- Proposals to position erly as a Dialyzer competitor in messaging:
+  declined; the audience is tool builders, not analyser end-users.

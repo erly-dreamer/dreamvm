@@ -5,13 +5,10 @@ Date: 2026-05-07
 
 ## Context
 
-The sister project `diarizer` is built on Salsa end-to-end:
+A salsa-incremental analyser is built on Salsa end-to-end:
 foundational types are interned in Salsa, foundational traits
 extend `salsa::Database`, parse functions are `#[salsa::tracked]`.
-This is correct for diarizer, which is a salsa-incremental
-analyzer.
-
-It is not correct for `erly`. Many anticipated consumers of
+This is correct for an incremental analyser, but not for `erly`. Many anticipated consumers of
 foundation crates have nothing to do with incremental analysis:
 
 - A one-off CLI that reads a `.beam` and dumps its chunks does

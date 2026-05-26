@@ -504,8 +504,7 @@ Decoded via `erly_trace_events::Timestamp::NowStyle`.
   scheduler wait because `running_procs` was off"). Deferred
   until a concrete tool consumer surfaces with the use case;
   defining a new file format without that demand risks
-  over-fitting. Tracked in the rizer-tools project's fprof
-  wishlist.
+  over-fitting. Tracked in the companion toolkit's fprof wishlist.
 
 ## Definition of done for v0.1
 

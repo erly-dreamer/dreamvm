@@ -186,14 +186,11 @@ design contract.
   not erly's). The substrate is salsa-free by design. **Trigger** for
   items past `erly-types-stdlib`: an analyzer or other concrete consumer
   being wired onto the substrate, so the IR and inference design is
-  validated against real use rather than guessed. **The named consumer is
-  the diarizer adoption** (the campaign's end goal): a thin first slice
-  refactors diarizer's type module onto `erly-types` + `erly-types-stdlib`
-  (dropping its salsa lattice -- the performance goal), keeping diarizer's
-  own IR/inference initially; the IR/callgraph/inference migration is the
-  second slice, anchored by that now-real consumer. This is the move that
-  un-defers the whole tier. Maintainer greenlight pending; detail in
-  `~/diarizer-core-refactor.md` and `docs/process/plan.md` *Now*.
+  validated against real use rather than guessed. The named consumer is
+  an analyser that adopts `erly-types` + `erly-types-stdlib` (dropping
+  a salsa-coupled lattice -- the performance goal), using erly's own
+  IR/callgraph/inference. This is the move that un-defers the whole tier.
+  Maintainer greenlight pending; detail in `docs/process/plan.md` *Now*.
 
 - **`erly-cluster-mutate`** -- the mutating sibling of
   `erly-cluster`. Same `(PendingId, DistMessage, ReplyParser)`
@@ -320,8 +317,8 @@ Shipped pairs and single-crate live wrappers are listed in the
 `docs/crates/erly-<name>-live.md`.
 
 Three further ADR-0017 pairs are queued by the tool-builder
-wishlist sweep (consumer profile: the erly-node operator tool in
-`rizer-tools`): `erly-code` + `erly-code-blocking` (code-server
+wishlist sweep (consumer profile: a downstream erly-node operator tool):
+`erly-code` + `erly-code-blocking` (code-server
 reads + purge mutations), `erly-port-info` + `erly-port-info-blocking`
 (port enumeration and per-port info), and `erly-file` +
 `erly-file-blocking` (file:read_file / list_dir / read_file_info).
@@ -662,8 +659,8 @@ commitment when the relevant work begins.
    shape, and cancellation. Final API surface decides at scope-
    doc finalization.
 2. ~~**Set-theoretic lattice ownership.**~~ **Resolved
-   (ADR 0027).** Copy the *algorithm* out of diarizer, replace
-   its salsa interner with a self-contained arena BDD-manager
+   (ADR 0027).** Copy the *algorithm* from a prior-art salsa-coupled
+   lattice, replace its salsa interner with a self-contained arena BDD-manager
    (`Type` = `Copy` index into an explicit `TypeCtx`), ship as
    erly's own crate. No shared crate; the two diverge. Driven
    by both ADR 0003 (salsa-free foundations) and hot-path
@@ -690,7 +687,7 @@ commitment when the relevant work begins.
   for regeneration.
 - ~~`rizer-diagnostics` vs LSP types.~~ Resolved at scope-doc
   time (phase 10): erly-native shape. LSP projection deferred
-  to a future bridge crate. (rizer-diagnostics moved to
+  to a future bridge crate. (`rizer-diagnostics` moved to
   rizer-tools; scope doc lives there.)
 - ~~Cluster crate granularity.~~ Resolved by Wave 2 widening:
   `erly-cluster` stays single crate with submodules;

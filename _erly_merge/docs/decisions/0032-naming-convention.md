@@ -200,8 +200,7 @@ coordinating commits.
   by name gets updated.
 - The roadmap (`docs/design/02-roadmap.md`) is rewritten with
   the new names.
-- Sister project `diarizer` is not affected; it has its own
-  naming.
+- Sibling projects are not affected; each maintains its own naming.
 
 ## Alternatives considered
 

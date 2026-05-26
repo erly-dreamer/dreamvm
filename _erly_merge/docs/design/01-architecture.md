@@ -84,7 +84,7 @@ erly-beam-diff   erly-epmd   erly-appup          <- layer 3: small diffs /
                                 erly-release                   resource readers
                           |
                           v
-                  [rizer-spec-diff]  erly-erldist   <- layer 4: signature diff
+                  [rizer-spec-diff*] erly-erldist   <- layer 4: signature diff
                   (rizer-tools)      erly-rpc                 / distribution
                                     (sans-io)                  protocol + RPC
                           |
@@ -119,8 +119,8 @@ erly-core-erlang      erly-project                <- layer 3: Core Erlang AST /
    erly-elixir-ast  erly-project-lock                         doc extraction /
                                                                 Elixir AST / lock files
    erly-ets-snapshot                               <- layer 2: ETS snapshot reader
-   rizer-diagnostics (rizer-tools)                  <- layer 2: shared diagnostic model
-   rizer-xref  rizer-callgraph (rizer-tools)        <- layer 5+ (analysis pipeline)
+   [rizer-diagnostics] (rizer-tools)                <- layer 2: shared diagnostic model
+   [rizer-xref  rizer-callgraph] (rizer-tools)      <- layer 5+ (analysis pipeline)
    erly-typesig  erly-dataflow  erly-rules
    erly-checker
    erly-<base>-salsa adapters                      <- per ADR 0003
@@ -133,7 +133,7 @@ tracks status per crate.
 
 ## Dataflow shapes
 
-### Static analysis flow (mirrors diarizer's pipeline)
+### Static analysis flow (example consumer pipeline)
 
 ```
 .beam bytes --[erly-beam-format]--> ParsedBeam
@@ -150,8 +150,8 @@ tracks status per crate.
 
 This pipeline is what an external static analyzer would build on
 top of `erly`. The `erly-types` and analysis crates are
-deferred to "second consumer demands them"; until that, diarizer
-keeps its own.
+deferred to "second consumer demands them"; `erly-types` is a
+standalone crate once a second consumer appears.
 
 ### Cluster introspection flow
 

@@ -1,20 +1,22 @@
 # erly
 
-**Production-grade Rust crates for BEAM tool builders.**
+**Production-grade Rust primitives for BEAM/OTP/Erlang/Elixir/Gleam.**
 
-A deliberately small, growing ecosystem of focused crates for
-people building tools that touch the BEAM and BEAM-based languages
-(Erlang, Elixir, Gleam): static analyzers, deployment systems,
-observability agents, language servers, forensic tools, custom
-RPC clients. Each crate is meant to stand on its own, compose
-cleanly with the others, and be reached for in production-like
-scenarios within its declared scope.
+A foundational layer of focused crates: format parsers (BEAM, ETF,
+crashdump, DETS, disk_log, ETS snapshot, cover, fprof, eprof),
+identity types (atoms, modules, terms, type lattice), protocol
+state machines (distribution, EPMD, cluster strategies, dist
+pools), node and cluster participation, OTP-equivalent libraries
+(genserver, supervisor, application runtime), BIF wrappers
+(rpc, code, pg, global, sys, system_info, process_info, file,
+io), profiler clients (cprof, eprof, fprof, msacc), tracing
+(trace, ttb, tracer-client), and an OTP-driven test harness.
 
-Coverage spans BEAM file formats, the Erlang distribution
-protocol, project introspection, identity types, source trees,
-type lattices, hot code reload safety, cluster introspection, and
-analysis primitives. The shape grows as applications demand;
-foundations come first, applications validate them.
+Each crate is meant to stand on its own, compose cleanly with the
+others, and be reached for in production-like scenarios within
+its declared scope. Identity types flow without conversion noise;
+foundations do not impose runtime or framework choices on
+consumers; layered architecture is enforced.
 
 See `docs/README.md` for navigation,
 `docs/stewardship/README.md` for goals and non-goals,
@@ -51,16 +53,10 @@ its scope:
   Language Platform from WhatsApp). We may produce LSP servers
   for our own analysers; we are not an LSP framework.
 - **Static analysis for production Erlang/Elixir** -- use
-  Dialyzer, eqWAlizer, or `diarizer`. We provide primitives a
-  static analyser can be built on.
+  Dialyzer or eqWAlizer. We provide primitives a static analyser
+  can be built on.
 - **In-cluster diagnostics from inside an Erlang shell** -- use
   the OTP observer application and `recon`. We provide
   cluster-side introspection from outside the cluster, not from
   within it.
 
-## Sister project
-
-Many of the disciplines here were forged in `diarizer`
-(`~/projects/diarizer`), a static analyzer for the BEAM languages.
-The two repos are not coupled; code may be borrowed in either
-direction, but they are free to diverge.
