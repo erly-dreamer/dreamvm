@@ -1,0 +1,1374 @@
+//! `Term` and `Repr` -- the foundational value types.
+//!
+//! `Term` is the universal currency across every BEAM-facing surface
+//! in DREAM. `Repr` is its internal discriminant; `Term` is a newtype
+//! wrapper carrying a single `Repr` value.
+//!
+//! ## BEAM term ordering
+//!
+//! BEAM imposes a total order across all term types:
+//!
+//! ```text
+//! number < atom < ref < fun < port < pid < tuple < map < nil < list < binary
+//! ```
+//!
+//! This ordering is implemented on `PartialOrd` / `Ord`. The integer
+//! rank of each variant is returned by `term_rank`; cross-type
+//! comparisons compare ranks first, then the values within a rank.
+//!
+//! ## Placeholder variants
+//!
+//! `Repr::Map` and `Repr::Binary` are present with minimal
+//! representations. Their internal shapes are deferred to v0.2 with
+//! `dreamvm-gc`; v0.1 programs do not exercise maps or binaries.
+//!
+//! `Repr::BigInt` is likewise deferred: v0.1 programs that overflow
+//! `i64` produce a runtime exception. The variant is not present in
+//! `Repr` yet -- it will land at v0.2 alongside the allocator.
+//!
+//! ## `BifRef` and `Repr`
+//!
+//! `BifRef` is a sibling type in `dreamvm-term`, not a `Repr` variant.
+//! It is an IR-internal operand handle, not a BEAM term; including it in
+//! `Repr` would pollute `Term`'s `Ord` / `Eq` surface with a non-BEAM
+//! concept. The IR layer wraps it in its own operand enum.
+
+use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
+
+use crate::{AtomIndex, Pid, Port, Ref};
+
+// ---------------------------------------------------------------------------
+// Repr
+// ---------------------------------------------------------------------------
+
+/// The internal representation of a BEAM term.
+///
+/// Each variant covers one shape in the BEAM term universe.
+/// The `#[repr(transparent)]` on `Term` makes `Term` layout-identical
+/// to `Repr`; the discriminant lives in `Repr`.
+///
+/// ## Placeholder variants
+///
+/// `Map` and `Binary` are present but carry minimal data. Their full
+/// representation (hash-array-mapped-trie for large maps, refc-binary
+/// for heap binaries) lands at v0.2 with `dreamvm-gc`.
+///
+/// ## `BifRef`
+///
+/// `BifRef` is NOT a variant of `Repr`. It is a sibling type in this
+/// crate used as an IR operand; it is not a BEAM term and must not
+/// participate in `Term`'s `Ord` / `Eq` surface.
+pub enum Repr {
+    // --- number rank (rank 0) ---
+    /// A small integer. BEAM's `INTEGER_EXT` / `SMALL_INTEGER_EXT` shapes
+    /// decoded into a signed 64-bit integer. Programs that overflow `i64`
+    /// produce a runtime exception at v0.1; bigint support lands at v0.2.
+    Int(i64),
+    /// An IEEE 754 double. BEAM's `NEW_FLOAT_EXT` (tag 70).
+    Float(f64),
+
+    // --- atom rank (rank 1) ---
+    /// An atom, identified by its in-VM `AtomIndex`.
+    Atom(AtomIndex),
+
+    // --- ref rank (rank 2) ---
+    /// An Erlang reference. BEAM's `NEWER_REFERENCE_EXT` (tag 90).
+    Ref(Ref),
+
+    // --- port rank (rank 4) ---
+    /// An Erlang port identifier. BEAM's `V4_PORT_EXT` (tag 120).
+    Port(Port),
+
+    // --- pid rank (rank 5) ---
+    /// An Erlang process identifier. BEAM's `NEW_PID_EXT` (tag 88).
+    Pid(Pid),
+
+    // --- tuple rank (rank 6) ---
+    /// A tuple of arbitrary arity. BEAM's `SMALL_TUPLE_EXT` / `LARGE_TUPLE_EXT`.
+    Tuple(Vec<Term>),
+
+    // --- map rank (rank 7) -- placeholder for v0.1 ---
+    /// A map term. Representation deferred to v0.2.
+    ///
+    /// The `Vec<(Term, Term)>` is a minimal placeholder carrying key-value
+    /// pairs in insertion order. The full small-map / HAMT representation
+    /// lands at v0.2 with `dreamvm-gc`.
+    Map(Vec<(Term, Term)>),
+
+    // --- nil rank (rank 8) ---
+    /// The empty list, `[]`. BEAM's `NIL_EXT` (tag 106).
+    Nil,
+
+    // --- list rank (rank 9) ---
+    /// A list cons cell: a head and a tail. BEAM's `LIST_EXT` (tag 108).
+    ///
+    /// Proper lists are a chain of `Cons` cells terminated by `Nil`.
+    /// Improper lists terminate with a non-`Nil` tail.
+    Cons(Box<(Term, Term)>),
+
+    // --- binary rank (rank 10) -- placeholder for v0.1 ---
+    /// A binary. Representation deferred to v0.2.
+    ///
+    /// The `Vec<u8>` is a minimal placeholder carrying the raw bytes.
+    /// The full heap-binary / refc-binary / sub-binary representation
+    /// lands at v0.2 with `dreamvm-gc`.
+    Binary(Vec<u8>),
+}
+
+// Manual Debug to give clean output even for the boxed variants.
+impl std::fmt::Debug for Repr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Int(n) => write!(f, "Int({n})"),
+            Self::Float(v) => write!(f, "Float({v})"),
+            Self::Atom(a) => write!(f, "Atom({:?})", a.atom()),
+            Self::Ref(r) => write!(f, "Ref({r:?})"),
+            Self::Port(p) => write!(f, "Port({p:?})"),
+            Self::Pid(p) => write!(f, "Pid({p:?})"),
+            Self::Tuple(elems) => write!(f, "Tuple({elems:?})"),
+            Self::Map(pairs) => write!(f, "Map({pairs:?})"),
+            Self::Nil => write!(f, "Nil"),
+            Self::Cons(cell) => write!(f, "Cons({:?}, {:?})", cell.0, cell.1),
+            Self::Binary(bytes) => write!(f, "Binary({bytes:?})"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Term
+// ---------------------------------------------------------------------------
+
+/// The universal BEAM value type.
+///
+/// All BEAM-facing surfaces in DREAM (BIFs, interpreter, mailbox,
+/// distribution) pass values as `Term`. The internal shape is `Repr`;
+/// `Term` is a newtype wrapper for a coherent public API.
+///
+/// ## BEAM term ordering
+///
+/// `PartialOrd` / `Ord` implement BEAM's total term ordering. See
+/// the module-level documentation for the rank table.
+///
+/// ## Equality
+///
+/// `PartialEq` / `Eq` match BEAM's `=:=` operator semantics (exact
+/// equality: same type AND same value). In particular:
+///
+/// - `Int(a) == Int(b)` iff `a == b`.
+/// - `Float(a) == Float(b)` iff `a.to_bits() == b.to_bits()` (bit-exact;
+///   NaN equals itself only if bit patterns match; `Float(-0.0) != Float(0.0)`).
+/// - `Int(_) == Float(_)` is always `false` regardless of numeric value.
+///   BEAM's loose `==` (`1 == 1.0`) is a separate BIF-level operation not
+///   reflected in the Rust `Eq` impl; modelling it here would violate the
+///   `Hash` and `Ord` contracts.
+/// - For `Ref`, `Pid`, and `Port`, equality is defined by `cmp() == Equal`
+///   using the normalised comparison (trailing-zero stripping for refs;
+///   creation-ignoring for pids and ports) that matches BEAM `=:=`
+///   semantics for identity types. `Hash` is consistent with this.
+///
+/// ## Ord tie-break for cross-type numerics
+///
+/// Within the number rank, when `Int(a)` and `Float(b)` are numerically
+/// equal, `Ord` returns `Int < Float` as a deterministic tie-break.
+/// OTP's `erts_float_comp` returns 0 on numeric equality, making it
+/// non-total in the lossless range; Rust's `Ord` requires a total order.
+/// `Int < Float` on tie is DREAM's sound-Rust-Ord departure from OTP `==`.
+/// It is consistent with `Eq` (which returns `false` for cross-type pairs),
+/// satisfying the Rust contract `cmp() == Equal iff ==`.
+#[repr(transparent)]
+pub struct Term(pub Repr);
+
+impl std::fmt::Debug for Term {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BEAM term rank (for cross-type ordering)
+// ---------------------------------------------------------------------------
+
+/// Returns the BEAM ordering rank for a `Repr` variant.
+///
+/// Rank table per OTP source (`erts/emulator/beam/utils.c`,
+/// `compare_terms`):
+///
+/// | rank | type(s)        |
+/// |------|----------------|
+/// | 0    | number (int/float) |
+/// | 1    | atom           |
+/// | 2    | ref            |
+/// | 3    | fun (absent in v0.1) |
+/// | 4    | port           |
+/// | 5    | pid            |
+/// | 6    | tuple          |
+/// | 7    | map            |
+/// | 8    | nil            |
+/// | 9    | list (cons)    |
+/// | 10   | binary         |
+fn term_rank(repr: &Repr) -> u8 {
+    match repr {
+        Repr::Int(_) | Repr::Float(_) => 0,
+        Repr::Atom(_) => 1,
+        Repr::Ref(_) => 2,
+        // rank 3: fun -- not in v0.1
+        Repr::Port(_) => 4,
+        Repr::Pid(_) => 5,
+        Repr::Tuple(_) => 6,
+        Repr::Map(_) => 7,
+        Repr::Nil => 8,
+        Repr::Cons(_) => 9,
+        Repr::Binary(_) => 10,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PartialEq / Eq
+// ---------------------------------------------------------------------------
+
+impl PartialEq for Term {
+    /// BEAM `=:=` semantics (exact equality: same type AND same value).
+    ///
+    /// - Numeric variants: `Int` never equals `Float` even when numerically
+    ///   equal. `Int(a) == Int(b)` iff `a == b`; `Float(a) == Float(b)` iff
+    ///   `a.to_bits() == b.to_bits()` (bit-exact; `Float(-0.0) != Float(0.0)`).
+    /// - `Atom(a) == Atom(b)` iff the canonical `AtomId`s are equal (delegated
+    ///   to `AtomIndex`'s `PartialEq`).
+    /// - `Ref`, `Pid`, `Port`: equality is `cmp() == Equal`, using normalised
+    ///   comparison (trailing-zero stripping for refs; creation-ignoring for
+    ///   pids and ports). This is consistent with `Ord` and `Hash`.
+    /// - All other variants: structural equality.
+    ///
+    /// This impl does NOT delegate to `cmp()` for numeric types. The Rust
+    /// `Eq` contract requires `a == b iff cmp(a, b) == Equal`; using the
+    /// BEAM-ordering tie-break (`Int < Float` on numeric equality) means
+    /// `Int(1).cmp(&Float(1.0)) == Less`, so `eq` must also return `false`
+    /// for that pair -- which is exactly what `=:=` gives us.
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            // Numeric variants: strict type-and-value equality.
+            (Repr::Int(a), Repr::Int(b)) => a == b,
+            (Repr::Float(a), Repr::Float(b)) => a.to_bits() == b.to_bits(),
+            // Cross-type numeric: always false under =:= .
+            (Repr::Int(_), Repr::Float(_)) | (Repr::Float(_), Repr::Int(_)) => false,
+            // Atom: delegates to AtomIndex's PartialEq (canonical AtomId).
+            (Repr::Atom(a), Repr::Atom(b)) => a == b,
+            // Identity types: use cmp() == Equal (normalised comparison
+            // matching BEAM =:= for refs/pids/ports).
+            (Repr::Ref(_), Repr::Ref(_)) => self.cmp(other) == Ordering::Equal,
+            (Repr::Port(_), Repr::Port(_)) => self.cmp(other) == Ordering::Equal,
+            (Repr::Pid(_), Repr::Pid(_)) => self.cmp(other) == Ordering::Equal,
+            // Structural variants.
+            (Repr::Tuple(a), Repr::Tuple(b)) => a == b,
+            (Repr::Map(a), Repr::Map(b)) => a == b,
+            (Repr::Nil, Repr::Nil) => true,
+            (Repr::Cons(a), Repr::Cons(b)) => a == b,
+            (Repr::Binary(a), Repr::Binary(b)) => a == b,
+            // Cross-type (different discriminants): never equal.
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Term {}
+
+// ---------------------------------------------------------------------------
+// PartialOrd / Ord
+// ---------------------------------------------------------------------------
+
+impl PartialOrd for Term {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Term {
+    /// BEAM total term ordering with DREAM's deterministic tie-break.
+    ///
+    /// Cross-type: compare ranks first, then the values within a rank.
+    /// Same-type: delegate to the variant's own ordering.
+    ///
+    /// ## Mixed-numeric ordering (`Int` vs `Float`)
+    ///
+    /// Numbers (int and float) share rank 0. The numeric comparison uses
+    /// `compare_floats(a as f64, b)` (i.e. OTP's `erts_float_comp`
+    /// semantics), which returns 0 on numeric equality. On a numeric tie,
+    /// DREAM adds a deterministic tie-break: **`Int < Float`**.
+    ///
+    /// OTP's `erts_float_comp` (`(x<y)?-1:((x==y)?0:1)`) is non-total in
+    /// the lossless range because multiple distinct `i64` values can round
+    /// to the same `f64`, making `Int(n) == Float(X) == Int(n+k)` under
+    /// OTP `==` while `Int(n) != Int(n+k)`, which violates transitivity.
+    /// The `Int < Float` tie-break avoids this and is the only sound choice
+    /// under Rust's `Ord` contract. This is a deliberate, documented
+    /// departure from OTP `==` in the lossless range; pure-BEAM code
+    /// never observes the tie-break because BEAM's `==` does not expose a
+    /// total order.
+    ///
+    /// Consistency with `Eq`: `cmp(a, b) == Equal` iff `a == b`. For
+    /// cross-type numeric pairs, `cmp` always returns `Less` or `Greater`
+    /// (never `Equal`), and `Eq` returns `false`. This satisfies the Rust
+    /// `Ord` contract.
+    ///
+    /// OTP source: `erts/emulator/beam/utils.c` lines 2366-2391
+    /// (`SMALL_FLOAT` case) and `erts/emulator/beam/erl_utils.h` line 187
+    /// (`erts_float_comp` macro: `(x<y)?-1:((x==y)?0:1)`).
+    fn cmp(&self, other: &Self) -> Ordering {
+        let ra = term_rank(&self.0);
+        let rb = term_rank(&other.0);
+        if ra != rb {
+            return ra.cmp(&rb);
+        }
+        // Same rank -- compare within the type.
+        match (&self.0, &other.0) {
+            (Repr::Int(a), Repr::Int(b)) => a.cmp(b),
+            // Float/Float: numeric order first; on IEEE tie (covers ±0.0),
+            // use bit-pattern ordering to stay consistent with Eq (which
+            // is bit-exact). This ensures cmp == Equal iff bits equal.
+            (Repr::Float(a), Repr::Float(b)) => compare_float_terms(*a, *b),
+            // Mixed numbers (rank 0 but different variant):
+            // compare numerically, then apply Int < Float tie-break on
+            // numeric equality. OTP source: utils.c lines 2366-2391
+            // (SMALL_FLOAT case), erl_utils.h line 187.
+            (Repr::Int(a), Repr::Float(b)) => {
+                match compare_floats(*a as f64, *b) {
+                    Ordering::Equal => Ordering::Less, // Int < Float tie-break
+                    other => other,
+                }
+            }
+            (Repr::Float(a), Repr::Int(b)) => {
+                match compare_floats(*a, *b as f64) {
+                    Ordering::Equal => Ordering::Greater, // Float > Int tie-break
+                    other => other,
+                }
+            }
+            (Repr::Atom(a), Repr::Atom(b)) => a.cmp(b),
+            (Repr::Ref(a), Repr::Ref(b)) => compare_refs(a, b),
+            (Repr::Port(a), Repr::Port(b)) => compare_ports(a, b),
+            (Repr::Pid(a), Repr::Pid(b)) => compare_pids(a, b),
+            (Repr::Tuple(a), Repr::Tuple(b)) => compare_tuples(a, b),
+            (Repr::Map(a), Repr::Map(b)) => compare_maps(a, b),
+            (Repr::Nil, Repr::Nil) => Ordering::Equal,
+            (Repr::Cons(a), Repr::Cons(b)) => compare_cons(a, b),
+            (Repr::Binary(a), Repr::Binary(b)) => compare_binaries(a, b),
+            // All same-rank pairs should be handled above; this branch
+            // is unreachable given the rank assignments in `term_rank`.
+            _ => unreachable!("same rank but unhandled variant pair"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hash
+// ---------------------------------------------------------------------------
+
+impl Hash for Term {
+    /// Hash consistent with `Eq` (`=:=` semantics).
+    ///
+    /// Two terms that compare equal under `Eq` have the same hash.
+    ///
+    /// - `Int(n)`: hashed as discriminant `0u8` + the `i64` value. `Int`
+    ///   never equals `Float` under `Eq`, so they need not share a hash.
+    ///
+    /// - `Float(v)`: hashed as discriminant `1u8` + `v.to_bits()`. Two
+    ///   floats are equal under `Eq` iff their bit patterns match, so
+    ///   bit-pattern hashing is correct. `Float(-0.0)` and `Float(0.0)`
+    ///   have different bit patterns and different hashes, consistent with
+    ///   `Eq` (`-0.0 != 0.0`).
+    ///   NaN: two NaN values with different payloads have different bit
+    ///   patterns and thus different hashes; they are not equal under `Eq`
+    ///   (bit patterns differ). This satisfies the `Hash`/`Eq` contract
+    ///   (equal terms must hash equal; unequal terms may hash equal or not).
+    ///
+    /// - `Atom(a)`: hashed via `AtomIndex`'s `Hash` (canonical atom id).
+    ///
+    /// - `Ref`: hashed on node atom + significant id words (trailing zeros
+    ///   stripped), matching `compare_refs` which defines `Eq` for refs.
+    ///   OTP citation: `utils.c` lines 2262-2287.
+    ///   `creation` is NOT hashed: it does not participate in `compare_refs`
+    ///   (creation enters only through `CMP_NODES` when node objects differ).
+    ///
+    /// - `Port`: hashed on node atom + id (not creation), matching
+    ///   `compare_ports`. OTP citation: `utils.c` lines 2229-2234.
+    ///
+    /// - `Pid`: hashed on serial + id + node atom (not creation), matching
+    ///   `compare_pids`. OTP citation: `utils.c` lines 1804-1809.
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match &self.0 {
+            // Int: discriminant 0u8 + i64 value. Int never equals Float, so
+            // no shared numeric hash tag.
+            Repr::Int(n) => {
+                0u8.hash(state);
+                n.hash(state);
+            }
+            // Float: discriminant 1u8 + bit-exact f64 representation.
+            // Consistent with Eq (Float(a) == Float(b) iff a.to_bits() ==
+            // b.to_bits()), so bit-pattern hashing is correct.
+            Repr::Float(v) => {
+                1u8.hash(state);
+                v.to_bits().hash(state);
+            }
+            Repr::Atom(a) => {
+                2u8.hash(state);
+                a.hash(state);
+            }
+            // Ref: hash only the fields that define equality: node atom and
+            // the significant id words (trailing zeros stripped), matching
+            // compare_refs. creation is NOT hashed.
+            Repr::Ref(r) => {
+                3u8.hash(state);
+                let ir = r.inner();
+                ir.node().hash(state);
+                let ids = ir.ids();
+                // Strip trailing zeros for hash consistency with compare_refs.
+                let sig_len = ids.iter().rposition(|&w| w != 0).map_or(0, |p| p + 1);
+                ids[..sig_len].hash(state);
+            }
+            // Port: hash node atom + id (not creation), matching compare_ports.
+            Repr::Port(p) => {
+                4u8.hash(state);
+                let ip = p.inner();
+                ip.node().hash(state);
+                ip.id().hash(state);
+            }
+            // Pid: hash serial + id + node atom (not creation), matching compare_pids.
+            Repr::Pid(p) => {
+                5u8.hash(state);
+                let ip = p.inner();
+                ip.serial().hash(state);
+                ip.id().hash(state);
+                ip.node().hash(state);
+            }
+            Repr::Tuple(elems) => {
+                6u8.hash(state);
+                elems.hash(state);
+            }
+            Repr::Map(pairs) => {
+                7u8.hash(state);
+                pairs.hash(state);
+            }
+            Repr::Nil => {
+                8u8.hash(state);
+            }
+            Repr::Cons(cell) => {
+                9u8.hash(state);
+                cell.hash(state);
+            }
+            Repr::Binary(bytes) => {
+                10u8.hash(state);
+                bytes.hash(state);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clone
+// ---------------------------------------------------------------------------
+
+impl Clone for Term {
+    fn clone(&self) -> Self {
+        match &self.0 {
+            Repr::Int(n) => Self(Repr::Int(*n)),
+            Repr::Float(v) => Self(Repr::Float(*v)),
+            Repr::Atom(a) => Self(Repr::Atom(a.clone())),
+            Repr::Ref(r) => Self(Repr::Ref(r.clone())),
+            Repr::Port(p) => Self(Repr::Port(p.clone())),
+            Repr::Pid(p) => Self(Repr::Pid(p.clone())),
+            Repr::Tuple(elems) => Self(Repr::Tuple(elems.clone())),
+            Repr::Map(pairs) => Self(Repr::Map(pairs.clone())),
+            Repr::Nil => Self(Repr::Nil),
+            Repr::Cons(cell) => Self(Repr::Cons(cell.clone())),
+            Repr::Binary(bytes) => Self(Repr::Binary(bytes.clone())),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comparison helpers
+// ---------------------------------------------------------------------------
+
+/// Total comparison on `f64`, extending IEEE 754 partial order to a total order.
+///
+/// OTP's `erts_float_comp` (`erl_utils.h` line 187) is
+/// `(x < y) ? -1 : ((x == y) ? 0 : 1)`, which is non-total on NaN (both
+/// `x < y` and `x == y` are false when either operand is NaN, so the result
+/// is always `1`, making NaN "greater" than everything but not consistently
+/// ordered against itself). DREAM symmetrizes this by treating two NaN values
+/// as Equal. This is a sound-Rust-Ord choice, not a claim about OTP's
+/// behaviour.
+///
+/// NaN-to-NaN: `Equal` (both comparisons in `partial_cmp` return `None` iff
+/// NaN is involved; we break the tie deterministically).
+/// NaN vs non-NaN: NaN is `Greater` (consistent with `erts_float_comp`'s
+/// implicit "not less, not equal => 1" for NaN operands).
+fn compare_floats(a: f64, b: f64) -> Ordering {
+    match a.partial_cmp(&b) {
+        Some(ord) => ord,
+        None => {
+            // At least one is NaN. DREAM imposes a deterministic total order:
+            // NaN > all non-NaN; NaN == NaN. This is consistent with
+            // erts_float_comp's implicit behavior and makes Ord total.
+            match (a.is_nan(), b.is_nan()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => unreachable!(),
+            }
+        }
+    }
+}
+
+/// Float-to-float comparison for `Term::cmp`, consistent with `Eq`.
+///
+/// Uses `compare_floats` (numeric / NaN-total) as the primary key. When
+/// `compare_floats` returns `Equal` but the bit patterns differ (the only
+/// case is `+0.0` vs `-0.0`, since IEEE 754 defines `+0.0 == -0.0`), falls
+/// back to bit-pattern ordering so that `cmp == Equal iff bits equal`.
+///
+/// This is required to keep `Ord` consistent with `Eq`: `Term`'s `Eq` for
+/// `Float` is bit-exact (`a.to_bits() == b.to_bits()`), so `cmp` must also
+/// return non-Equal for `+0.0` and `-0.0`.
+fn compare_float_terms(a: f64, b: f64) -> Ordering {
+    match compare_floats(a, b) {
+        Ordering::Equal => {
+            // compare_floats is Equal. Check if bits actually match.
+            // If not (the only case: ±0.0), use bit-pattern ordering
+            // as deterministic tiebreak.
+            a.to_bits().cmp(&b.to_bits())
+        }
+        other => other,
+    }
+}
+
+/// Ref comparison: node atom first, then id words from high index to low index.
+///
+/// OTP source: `erts/emulator/beam/utils.c` lines 2262-2287 (`ref_common` label).
+///
+/// The algorithm (from OTP):
+/// 1. Compare node atoms via `CMP_NODES` (node sysname, then creation if nodes
+///    are different objects).
+/// 2. Length-normalize: strip trailing zero words from the longer ref until
+///    lengths match (a ref with trailing zeros compares equal to a shorter ref
+///    with the same non-zero prefix).
+/// 3. Compare words from highest index down to 0 (high-to-low).
+///
+/// Specifically lines 2284-2286:
+///   `for (i = (Sint) alen - 1; i >= 0; i--)`
+///   `  if (anum[i] != bnum[i])`
+///   `    RETURN_NEQ(anum[i] < bnum[i] ? -1 : 1);`
+///
+/// Note: `compare_refs` does NOT compare `creation` as an independent field.
+/// Creation enters only through `CMP_NODES` (lines 1714-1723) when the node
+/// atom objects differ. For v0.1 (no distribution), all refs share one node
+/// so the node comparison is a no-op.
+fn compare_refs(a: &Ref, b: &Ref) -> Ordering {
+    let ia = a.inner();
+    let ib = b.inner();
+    // Step 1: node atom (and creation via CMP_NODES if node objects differ).
+    let node_cmp = ia.node().cmp(ib.node());
+    if node_cmp != Ordering::Equal {
+        return node_cmp;
+    }
+    // For v0.1 (no distribution) all refs share one logical node; creation
+    // is not compared independently -- CMP_NODES only fires when node objects
+    // differ (utils.c line 1717: `if ((AN) != (BN))`).
+
+    // Steps 2-3: trailing-zero stripping then high-to-low word comparison.
+    let a_ids = ia.ids();
+    let b_ids = ib.ids();
+    // Logical length after stripping trailing zeros.
+    let a_len = a_ids.iter().rposition(|&w| w != 0).map_or(0, |p| p + 1);
+    let b_len = b_ids.iter().rposition(|&w| w != 0).map_or(0, |p| p + 1);
+    let sig_len = a_len.max(b_len);
+    // Compare from high index down to 0, treating out-of-bounds as 0.
+    for i in (0..sig_len).rev() {
+        let aw = a_ids.get(i).copied().unwrap_or(0);
+        let bw = b_ids.get(i).copied().unwrap_or(0);
+        if aw != bw {
+            return aw.cmp(&bw);
+        }
+    }
+    Ordering::Equal
+}
+
+/// Port comparison: node atom first, then id only.
+///
+/// OTP source: `erts/emulator/beam/utils.c` lines 2219-2238
+/// (`_TAG_HEADER_EXTERNAL_PORT` case). For external ports:
+///   1. `CMP_NODES(anode, bnode)` -- compare node sysname; if nodes differ,
+///      creation enters through `CMP_NODES` (lines 1714-1723).
+///   2. Compare `port_number` (the id) -- lines 2230-2234.
+///
+/// For internal ports the comparison is simply `internal_port_data`
+/// subtraction (lines 1753-1755), which encodes only the port id.
+///
+/// Creation does NOT enter port comparison as an independent field. It
+/// appears only inside `CMP_NODES` when node objects are not pointer-equal.
+/// For v0.1 (no distribution), all ports are local and share one node;
+/// the node comparison is a no-op.
+fn compare_ports(a: &Port, b: &Port) -> Ordering {
+    let ia = a.inner();
+    let ib = b.inner();
+    ia.node().cmp(ib.node()).then_with(|| ia.id().cmp(&ib.id()))
+}
+
+/// Pid comparison: serial first, then id (number), then node atom.
+///
+/// OTP source: `erts/emulator/beam/utils.c` lines 1804-1810 (`pid_common` label):
+///   ```c
+///   if (a_pid_ser != b_pid_ser)
+///       RETURN_NEQ(a_pid_ser < b_pid_ser ? -1 : 1);   // line 1805-1806
+///   if (a_pid_num != b_pid_num)
+///       RETURN_NEQ(a_pid_num < b_pid_num ? -1 : 1);   // line 1807-1808
+///   CMP_NODES(anode, bnode);                           // line 1809
+///   ```
+///
+/// Order is: serial, then id (pid_number/num), then node atom (and creation
+/// via `CMP_NODES` only if node objects differ). Creation is NOT an
+/// independent comparison tier; it enters only through `CMP_NODES`.
+/// For v0.1 (no distribution), all pids share one node so `CMP_NODES`
+/// is a no-op.
+fn compare_pids(a: &Pid, b: &Pid) -> Ordering {
+    let ia = a.inner();
+    let ib = b.inner();
+    ia.serial()
+        .cmp(&ib.serial())
+        .then_with(|| ia.id().cmp(&ib.id()))
+        .then_with(|| ia.node().cmp(ib.node()))
+}
+
+/// Tuple comparison: arity first, then element-wise.
+///
+/// Per BEAM: shorter tuple < longer tuple regardless of content.
+fn compare_tuples(a: &[Term], b: &[Term]) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.iter().cmp(b.iter()))
+}
+
+/// Map comparison (v0.1 placeholder).
+///
+/// ## Ordering is provisional -- v0.1 only
+///
+/// This implementation compares maps by size first, then pairs in insertion
+/// order. OTP's canonical map ordering is defined in
+/// `erts/emulator/beam/utils.c` and compares keys in sorted term order;
+/// the full HAMT-based comparison lands at v0.2 with `dreamvm-gc`. v0.1
+/// programs do not exercise maps, so this placeholder does not affect
+/// the v0.1 factorial test path. Do not rely on this ordering being
+/// OTP-faithful; it will change at v0.2.
+fn compare_maps(a: &[(Term, Term)], b: &[(Term, Term)]) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.iter().cmp(b.iter()))
+}
+
+/// Cons (list) comparison: element-wise, head then tail.
+fn compare_cons(a: &(Term, Term), b: &(Term, Term)) -> Ordering {
+    a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+}
+
+/// Binary comparison (placeholder for v0.1).
+///
+/// OTP compares byte-by-byte up to `min(len1, len2)`, then length.
+/// From `erts/emulator/beam/utils.c` `compare_terms` for binaries:
+/// `compare_bits` (byte-by-byte up to `min(len1, len2)`), then
+/// length comparison (lines 2322-2335).
+fn compare_binaries(a: &[u8], b: &[u8]) -> Ordering {
+    let min_len = a.len().min(b.len());
+    a[..min_len]
+        .cmp(&b[..min_len])
+        .then_with(|| a.len().cmp(&b.len()))
+}
+
+// ---------------------------------------------------------------------------
+// From impls: primitive Rust types -> Term
+// ---------------------------------------------------------------------------
+
+impl From<i64> for Term {
+    /// Construct an integer `Term` from an `i64`. Zero-cost.
+    fn from(n: i64) -> Self {
+        Self(Repr::Int(n))
+    }
+}
+
+impl From<i32> for Term {
+    /// Construct an integer `Term` from an `i32`. Widens to `i64`. Zero-cost.
+    fn from(n: i32) -> Self {
+        Self(Repr::Int(i64::from(n)))
+    }
+}
+
+impl From<u32> for Term {
+    /// Construct an integer `Term` from a `u32`. Widens to `i64`. Zero-cost.
+    fn from(n: u32) -> Self {
+        Self(Repr::Int(i64::from(n)))
+    }
+}
+
+impl From<f64> for Term {
+    /// Construct a float `Term` from an `f64`. Zero-cost.
+    fn from(v: f64) -> Self {
+        Self(Repr::Float(v))
+    }
+}
+
+impl From<AtomIndex> for Term {
+    /// Construct an atom `Term` from an `AtomIndex`.
+    fn from(a: AtomIndex) -> Self {
+        Self(Repr::Atom(a))
+    }
+}
+
+impl From<Pid> for Term {
+    /// Construct a pid `Term` from a `Pid`.
+    fn from(p: Pid) -> Self {
+        Self(Repr::Pid(p))
+    }
+}
+
+impl From<Ref> for Term {
+    /// Construct a ref `Term` from a `Ref`.
+    fn from(r: Ref) -> Self {
+        Self(Repr::Ref(r))
+    }
+}
+
+impl From<Port> for Term {
+    /// Construct a port `Term` from a `Port`.
+    fn from(p: Port) -> Self {
+        Self(Repr::Port(p))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TryFrom impls: Term -> primitive Rust types
+// ---------------------------------------------------------------------------
+
+/// Errors when extracting a typed value out of a `Term`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TermExtractError {
+    /// The `Term` variant did not match the expected type.
+    WrongType {
+        /// What the caller expected.
+        expected: &'static str,
+    },
+}
+
+impl std::fmt::Display for TermExtractError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongType { expected } => write!(f, "expected {expected}"),
+        }
+    }
+}
+
+impl std::error::Error for TermExtractError {}
+
+impl TryFrom<Term> for i64 {
+    type Error = TermExtractError;
+
+    fn try_from(t: Term) -> Result<Self, Self::Error> {
+        match t.0 {
+            Repr::Int(n) => Ok(n),
+            _ => Err(TermExtractError::WrongType { expected: "Int" }),
+        }
+    }
+}
+
+impl TryFrom<Term> for f64 {
+    type Error = TermExtractError;
+
+    fn try_from(t: Term) -> Result<Self, Self::Error> {
+        match t.0 {
+            Repr::Float(v) => Ok(v),
+            _ => Err(TermExtractError::WrongType { expected: "Float" }),
+        }
+    }
+}
+
+impl TryFrom<Term> for AtomIndex {
+    type Error = TermExtractError;
+
+    fn try_from(t: Term) -> Result<Self, Self::Error> {
+        match t.0 {
+            Repr::Atom(a) => Ok(a),
+            _ => Err(TermExtractError::WrongType { expected: "Atom" }),
+        }
+    }
+}
+
+impl TryFrom<Term> for Pid {
+    type Error = TermExtractError;
+
+    fn try_from(t: Term) -> Result<Self, Self::Error> {
+        match t.0 {
+            Repr::Pid(p) => Ok(p),
+            _ => Err(TermExtractError::WrongType { expected: "Pid" }),
+        }
+    }
+}
+
+impl TryFrom<Term> for Ref {
+    type Error = TermExtractError;
+
+    fn try_from(t: Term) -> Result<Self, Self::Error> {
+        match t.0 {
+            Repr::Ref(r) => Ok(r),
+            _ => Err(TermExtractError::WrongType { expected: "Ref" }),
+        }
+    }
+}
+
+impl TryFrom<Term> for Port {
+    type Error = TermExtractError;
+
+    fn try_from(t: Term) -> Result<Self, Self::Error> {
+        match t.0 {
+            Repr::Port(p) => Ok(p),
+            _ => Err(TermExtractError::WrongType { expected: "Port" }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atom_index::AtomIndex;
+
+    // Helper: make an AtomIndex from a string atom, zeroed packed bits.
+    fn atom_idx(s: &str) -> AtomIndex {
+        AtomIndex::pack(s.parse().expect("valid atom"), 0, 0)
+    }
+
+    fn int(n: i64) -> Term {
+        Term::from(n)
+    }
+
+    fn float(v: f64) -> Term {
+        Term::from(v)
+    }
+
+    fn atom(s: &str) -> Term {
+        Term::from(atom_idx(s))
+    }
+
+    fn nil() -> Term {
+        Term(Repr::Nil)
+    }
+
+    fn tuple(elems: Vec<Term>) -> Term {
+        Term(Repr::Tuple(elems))
+    }
+
+    fn cons(head: Term, tail: Term) -> Term {
+        Term(Repr::Cons(Box::new((head, tail))))
+    }
+
+    fn make_pid(node: &str, id: u32, serial: u32, creation: u32) -> Term {
+        let node_atom = node.parse::<erly_symbols::Atom>().expect("valid atom");
+        let inner = erly_symbols::Pid::new(node_atom, id, serial, creation);
+        Term::from(crate::Pid::new(inner))
+    }
+
+    fn make_ref(node: &str, creation: u32, ids: &[u32]) -> Term {
+        let node_atom = node.parse::<erly_symbols::Atom>().expect("valid atom");
+        let inner = erly_symbols::Ref::new(node_atom, creation, ids).expect("valid ref");
+        Term::from(crate::Ref::new(inner))
+    }
+
+    fn make_port(node: &str, id: u64, creation: u32) -> Term {
+        let node_atom = node.parse::<erly_symbols::Atom>().expect("valid atom");
+        let inner = erly_symbols::Port::new(node_atom, id, creation);
+        Term::from(crate::Port::new(inner))
+    }
+
+    // ------------------------------------------------------------------
+    // Reflexivity: t == t and t.cmp(t) == Equal
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn int_is_reflexive() {
+        let t = int(42);
+        assert_eq!(t, t.clone());
+        assert_eq!(t.cmp(&t.clone()), Ordering::Equal);
+    }
+
+    #[test]
+    fn float_is_reflexive() {
+        let t = float(1.234_567_89);
+        assert_eq!(t, t.clone());
+        assert_eq!(t.cmp(&t.clone()), Ordering::Equal);
+    }
+
+    #[test]
+    fn atom_is_reflexive() {
+        let t = atom("hello");
+        assert_eq!(t, t.clone());
+        assert_eq!(t.cmp(&t.clone()), Ordering::Equal);
+    }
+
+    #[test]
+    fn nil_is_reflexive() {
+        let t = nil();
+        assert_eq!(t, t.clone());
+        assert_eq!(t.cmp(&t.clone()), Ordering::Equal);
+    }
+
+    #[test]
+    fn tuple_is_reflexive() {
+        let t = tuple(vec![int(1), atom("ok")]);
+        assert_eq!(t, t.clone());
+        assert_eq!(t.cmp(&t.clone()), Ordering::Equal);
+    }
+
+    // ------------------------------------------------------------------
+    // Antisymmetry: a <= b and b <= a implies a == b
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn antisymmetry_ints() {
+        let a = int(1);
+        let b = int(1);
+        assert!(a <= b);
+        assert!(b <= a);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn antisymmetry_different_ints() {
+        let a = int(1);
+        let b = int(2);
+        assert!(a < b);
+        assert!(b > a);
+    }
+
+    // ------------------------------------------------------------------
+    // Transitivity: a <= b and b <= c implies a <= c
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn transitivity_ints() {
+        let a = int(1);
+        let b = int(2);
+        let c = int(3);
+        assert!(a < b);
+        assert!(b < c);
+        assert!(a < c);
+    }
+
+    #[test]
+    fn transitivity_cross_type() {
+        // number < atom < nil
+        let n = int(42);
+        let a = atom("foo");
+        let nl = nil();
+        assert!(n < a, "number < atom");
+        assert!(a < nl, "atom < nil");
+        assert!(n < nl, "number < nil (transitivity)");
+    }
+
+    // ------------------------------------------------------------------
+    // BEAM cross-type ordering
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn beam_ordering_number_lt_atom() {
+        assert!(int(999) < atom("a"));
+        assert!(float(1.5) < atom("a"));
+    }
+
+    #[test]
+    fn beam_ordering_atom_lt_nil() {
+        assert!(atom("z") < nil());
+    }
+
+    #[test]
+    fn beam_ordering_nil_lt_cons() {
+        assert!(nil() < cons(int(1), nil()));
+    }
+
+    #[test]
+    fn beam_ordering_tuple_lt_nil() {
+        assert!(tuple(vec![]) < nil());
+    }
+
+    #[test]
+    fn beam_ordering_number_lt_tuple() {
+        assert!(int(0) < tuple(vec![]));
+    }
+
+    // ------------------------------------------------------------------
+    // Integer vs float (same rank, numeric comparison)
+    //
+    // Eq: =:= semantics -- Int never equals Float.
+    // Ord: numeric comparison first; on numeric tie, Int < Float (DREAM
+    //      deterministic tie-break to make Ord total).
+    //
+    // OTP source: erl_utils.h line 187 (erts_float_comp),
+    // utils.c lines 2366-2391 (SMALL_FLOAT case).
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn int_and_float_same_numeric_value_ord_int_lt_float() {
+        // On numeric tie, DREAM's Int < Float tie-break kicks in.
+        assert_eq!(int(1).cmp(&float(1.0)), Ordering::Less);
+        assert_eq!(float(1.0).cmp(&int(1)), Ordering::Greater);
+    }
+
+    #[test]
+    fn int_and_float_same_numeric_value_not_eq() {
+        // =:= semantics: Int and Float are never equal, even when numerically
+        // equal. BEAM's loose `==` is a separate BIF-level operation.
+        assert_ne!(int(1), float(1.0));
+        assert_ne!(float(1.0), int(1));
+    }
+
+    #[test]
+    fn int_and_float_zero_not_eq() {
+        // Int(0) and Float(0.0) are NOT equal under =:= .
+        assert_ne!(int(0), float(0.0));
+        assert_ne!(float(0.0), int(0));
+    }
+
+    #[test]
+    fn float_negative_zero_not_eq_positive_zero() {
+        // Float(-0.0) and Float(0.0) have different bit patterns;
+        // under =:= (bit-exact float equality) they are NOT equal.
+        assert_ne!(float(-0.0_f64), float(0.0_f64));
+    }
+
+    #[test]
+    fn float_negative_zero_ord_is_total() {
+        // Float(+0.0) and Float(-0.0) differ in bit pattern
+        // (0x0 vs 0x8000_0000_0000_0000). Under =:= Eq they are NOT equal.
+        // Ord must also be non-Equal (contract: cmp == Equal iff == true).
+        // compare_float_terms falls back to to_bits() ordering when IEEE
+        // 754 partial_cmp returns Equal for ±0.0.
+        let pos = float(0.0_f64);
+        let neg = float(-0.0_f64);
+        let cmp = pos.cmp(&neg);
+        assert_ne!(
+            cmp,
+            Ordering::Equal,
+            "Float(+0.0) and Float(-0.0) must not be Ord-Equal"
+        );
+        // Antisymmetry: reverse must be the mirror.
+        assert_eq!(neg.cmp(&pos), cmp.reverse());
+        // Deterministic: 0.0.to_bits() == 0 < -0.0.to_bits() == 0x8000...
+        assert_eq!(
+            cmp,
+            Ordering::Less,
+            "Float(0.0) < Float(-0.0) by bit-pattern tiebreak"
+        );
+    }
+
+    #[test]
+    fn float_lt_int_numerically_larger() {
+        assert!(float(0.5) < int(1));
+    }
+
+    #[test]
+    fn int_lt_float_numerically_larger() {
+        assert!(int(1) < float(1.5));
+    }
+
+    // ------------------------------------------------------------------
+    // Atom lexicographic ordering
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn atoms_order_lexicographically() {
+        assert!(atom("a") < atom("b"));
+        assert!(atom("aa") < atom("ab"));
+        assert!(atom("abc") > atom("ab"));
+    }
+
+    // ------------------------------------------------------------------
+    // Tuple arity-first ordering
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn shorter_tuple_lt_longer_tuple() {
+        assert!(tuple(vec![int(99)]) < tuple(vec![int(1), int(2)]));
+    }
+
+    #[test]
+    fn tuples_same_arity_compare_element_wise() {
+        assert!(tuple(vec![int(1)]) < tuple(vec![int(2)]));
+    }
+
+    // ------------------------------------------------------------------
+    // Pid ordering (OTP: serial, then id, then node)
+    // erts/emulator/beam/utils.c lines 1804-1810 (pid_common).
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn pid_ordering_serial_first() {
+        // Same node and id, different serial: higher serial is larger.
+        let p1 = make_pid("nonode@nohost", 1, 0, 0);
+        let p2 = make_pid("nonode@nohost", 1, 1, 0);
+        assert!(p1 < p2, "pid with serial=0 < pid with serial=1");
+    }
+
+    #[test]
+    fn pid_ordering_id_second_when_serial_equal() {
+        // Same node and serial, different id: higher id is larger.
+        let p1 = make_pid("nonode@nohost", 1, 0, 0);
+        let p2 = make_pid("nonode@nohost", 2, 0, 0);
+        assert!(p1 < p2, "pid with id=1 < pid with id=2 when serial equal");
+    }
+
+    #[test]
+    fn pid_ordering_node_third_when_serial_and_id_equal() {
+        // Same serial and id, different node: node atom lexicographic order.
+        let p1 = make_pid("anode@host", 1, 0, 0);
+        let p2 = make_pid("bnode@host", 1, 0, 0);
+        assert!(
+            p1 < p2,
+            "earlier node atom < later node atom when serial+id equal"
+        );
+    }
+
+    #[test]
+    fn pid_reflexive() {
+        let p = make_pid("nonode@nohost", 42, 7, 0);
+        assert_eq!(p.cmp(&p.clone()), Ordering::Equal);
+    }
+
+    // ------------------------------------------------------------------
+    // Ref ordering (OTP: node, then high-to-low words with zero stripping)
+    // erts/emulator/beam/utils.c lines 2262-2287 (ref_common).
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn ref_ordering_high_word_dominates() {
+        // [0, 2] vs [1, 1]: high-index word (index 1) is 2 vs 1; first wins.
+        let r1 = make_ref("nonode@nohost", 0, &[0, 1]);
+        let r2 = make_ref("nonode@nohost", 0, &[0, 2]);
+        assert!(r1 < r2, "ref with lower high-word is smaller");
+    }
+
+    #[test]
+    fn ref_ordering_low_word_tiebreaks() {
+        // [1, 1] vs [2, 1]: same high word (1), low-index word (index 0) is 1 vs 2.
+        let r1 = make_ref("nonode@nohost", 0, &[1, 1]);
+        let r2 = make_ref("nonode@nohost", 0, &[2, 1]);
+        assert!(
+            r1 < r2,
+            "lower-index word is tiebreaker when high words equal"
+        );
+    }
+
+    #[test]
+    fn ref_ordering_trailing_zero_normalization() {
+        // [1, 0] should equal [1] after trailing-zero stripping.
+        let r1 = make_ref("nonode@nohost", 0, &[1]);
+        let r2 = make_ref("nonode@nohost", 0, &[1, 0]);
+        assert_eq!(
+            r1.cmp(&r2),
+            Ordering::Equal,
+            "trailing zero stripped; [1] == [1, 0]"
+        );
+    }
+
+    #[test]
+    fn ref_reflexive() {
+        let r = make_ref("nonode@nohost", 0, &[1, 2, 3]);
+        assert_eq!(r.cmp(&r.clone()), Ordering::Equal);
+    }
+
+    // ------------------------------------------------------------------
+    // Port ordering (OTP: node then id; no creation tier)
+    // erts/emulator/beam/utils.c lines 2219-2238 (external port case),
+    // lines 1751-1763 (internal port case).
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn port_ordering_id_determines_order() {
+        let p1 = make_port("nonode@nohost", 1, 0);
+        let p2 = make_port("nonode@nohost", 2, 0);
+        assert!(p1 < p2, "port with lower id is smaller");
+    }
+
+    #[test]
+    fn port_ordering_creation_does_not_affect_same_node_and_id() {
+        // Creation is NOT an independent comparison tier. Two ports with
+        // the same node and id but different creation values compare equal
+        // (creation enters only through CMP_NODES when node objects differ,
+        // which cannot happen when node atoms are equal).
+        let p1 = make_port("nonode@nohost", 1, 0);
+        let p2 = make_port("nonode@nohost", 1, 99);
+        assert_eq!(
+            p1.cmp(&p2),
+            Ordering::Equal,
+            "creation is not compared when node and id are equal"
+        );
+    }
+
+    #[test]
+    fn port_reflexive() {
+        let p = make_port("nonode@nohost", 42, 0);
+        assert_eq!(p.cmp(&p.clone()), Ordering::Equal);
+    }
+
+    // ------------------------------------------------------------------
+    // Conversion round-trips
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn int_roundtrip() {
+        let n: i64 = 42;
+        let t = Term::from(n);
+        let back: i64 = t.try_into().unwrap();
+        assert_eq!(back, n);
+    }
+
+    #[test]
+    fn float_roundtrip() {
+        let v: f64 = 1.234_567;
+        let t = Term::from(v);
+        let back: f64 = t.try_into().unwrap();
+        assert!((back - v).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn wrong_type_extraction_is_error() {
+        let t = int(1);
+        let result: Result<f64, _> = t.try_into();
+        assert!(result.is_err());
+    }
+
+    // ------------------------------------------------------------------
+    // Ref equality: normalised via cmp (trailing-zero stripping)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn ref_eq_trailing_zero_normalised() {
+        // Ref([1]) and Ref([1, 0]) compare Equal under cmp (trailing zeros
+        // stripped). Under Term's Eq they must also be equal: Eq for Ref is
+        // defined as cmp == Equal.
+        let r1 = make_ref("nonode@nohost", 0, &[1]);
+        let r2 = make_ref("nonode@nohost", 0, &[1, 0]);
+        assert_eq!(r1, r2, "Ref([1]) == Ref([1,0]) after normalisation");
+    }
+
+    #[test]
+    fn ref_eq_all_zero_normalised() {
+        // Ref([0]) and Ref([0, 0]): both normalise to an empty significant
+        // slice (all words are zero). cmp returns Equal; Eq must too.
+        let r1 = make_ref("nonode@nohost", 0, &[0]);
+        let r2 = make_ref("nonode@nohost", 0, &[0, 0]);
+        assert_eq!(
+            r1.cmp(&r2),
+            Ordering::Equal,
+            "Ref([0]) and Ref([0,0]) cmp-equal after zero stripping"
+        );
+        assert_eq!(r1, r2, "Ref([0]) == Ref([0,0]) under normalised Eq");
+    }
+
+    #[test]
+    fn ref_different_ids_not_eq() {
+        let r1 = make_ref("nonode@nohost", 0, &[1]);
+        let r2 = make_ref("nonode@nohost", 0, &[2]);
+        assert_ne!(r1, r2);
+    }
+
+    // ------------------------------------------------------------------
+    // Port equality: normalised via cmp (creation ignored)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn port_eq_creation_ignored() {
+        // Two ports with same node+id but different creation compare Equal
+        // under cmp and are therefore == under Term's Eq.
+        let p1 = make_port("nonode@nohost", 1, 0);
+        let p2 = make_port("nonode@nohost", 1, 99);
+        assert_eq!(p1, p2, "Port Eq ignores creation (matches compare_ports)");
+    }
+
+    // ------------------------------------------------------------------
+    // Pid equality: normalised via cmp (creation ignored)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn pid_eq_creation_ignored() {
+        // Two pids with same node+id+serial but different creation compare
+        // Equal under cmp and are therefore == under Term's Eq.
+        let p1 = make_pid("nonode@nohost", 1, 0, 0);
+        let p2 = make_pid("nonode@nohost", 1, 0, 99);
+        assert_eq!(p1, p2, "Pid Eq ignores creation (matches compare_pids)");
+    }
+
+    // ------------------------------------------------------------------
+    // Hash consistency with Eq
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn hash_int_and_float_differ() {
+        // Int(0) and Float(0.0) are NOT equal under =:=; they have
+        // different discriminants and thus different hashes.
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        fn term_hash(t: &Term) -> u64 {
+            let mut h = DefaultHasher::new();
+            t.hash(&mut h);
+            h.finish()
+        }
+        // Different discriminants (0u8 for Int, 1u8 for Float) ensure
+        // different hashes for Int(0) vs Float(0.0).
+        let h_int = term_hash(&int(0));
+        let h_float = term_hash(&float(0.0));
+        assert_ne!(
+            h_int, h_float,
+            "Int(0) and Float(0.0) must have different hashes (different Eq)"
+        );
+    }
+
+    #[test]
+    fn hash_float_negative_zero_differs_from_positive_zero() {
+        // Float(-0.0) != Float(0.0) under Eq; hashes must be allowed to
+        // differ (required by the stronger direction of the Hash contract:
+        // equal => same hash; here they're unequal so hashes MAY differ).
+        // We verify they DO differ (bit patterns differ so to_bits() differs).
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        fn term_hash(t: &Term) -> u64 {
+            let mut h = DefaultHasher::new();
+            t.hash(&mut h);
+            h.finish()
+        }
+        let h_pos = term_hash(&float(0.0_f64));
+        let h_neg = term_hash(&float(-0.0_f64));
+        assert_ne!(
+            h_pos, h_neg,
+            "Float(+0.0) and Float(-0.0) must have different hashes"
+        );
+    }
+
+    #[test]
+    fn hash_equal_refs_same_hash() {
+        // Ref([1]) and Ref([1, 0]) are equal under Eq; they must hash equal.
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        fn term_hash(t: &Term) -> u64 {
+            let mut h = DefaultHasher::new();
+            t.hash(&mut h);
+            h.finish()
+        }
+        let r1 = make_ref("nonode@nohost", 0, &[1]);
+        let r2 = make_ref("nonode@nohost", 0, &[1, 0]);
+        assert_eq!(
+            term_hash(&r1),
+            term_hash(&r2),
+            "equal Refs (after zero stripping) must hash equal"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // TODO(post-test-harness): differential oracle tests for BEAM term
+    // ordering against a pinned OTP instance. These tests compare
+    // DREAM's ordering against the output of `cargo xtask gen-term-oracle`,
+    // committed under `crates/dreamvm-term/tests/fixtures/`. The oracle
+    // infrastructure lands with `dreamvm-test-harness`; add oracle tests
+    // here once that crate ships.
+    // ------------------------------------------------------------------
+}

@@ -1,6 +1,6 @@
 # dreamvm-term
 
-Status: not started
+Status: ready
 Milestone: v0.1
 Layer: 4 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -35,13 +35,12 @@ canonical identity remains in erly.
     follow-on
   - `Binary(...)` -- representation per the binary-representation
     follow-on
-  - `BigInt(...)` -- via `num-bigint`
-  - `BifRef(BifRef)` -- for IR operands; not a BEAM term per se
 - **`AtomIndex`** -- the packed in-VM atom identity. Wraps
   `erly_symbols::AtomId`; carries the 24-bit index + 16-bit
-  generation that the atom table assigns at intern time. The
-  4-bit tag is part of `Repr`'s discriminant; the 20-bit reserved
-  field is zero for v0.1 per decision-deck #2.
+  generation that the atom table assigns at intern time. Packed
+  layout: 24-bit index + 16-bit generation + 24-bit reserved. The
+  Rust enum discriminant for `Repr::Atom` is compiler-managed; v0.1
+  does not manually pack a tag into `AtomIndex`.
 - **`Pid`, `Ref`, `Port`, `NodeName`** -- in-VM wrappers over
   `erly_symbols` canonical types. Carry the data layout DREAM
   needs internally; identity semantics delegate to `erly-symbols`.
@@ -55,8 +54,12 @@ canonical identity remains in erly.
   `#[repr(transparent)]` newtypes; `Term::from(AtomIndex)`
   constructs a `Term(Repr::Atom(...))`).
 - **`PartialEq` / `Eq` / `PartialOrd` / `Ord` / `Hash` impls** on
-  `Term` matching BEAM's term ordering (number < atom < ref <
-  fun < port < pid < tuple < map < nil < list < binary).
+  `Term`. `Eq` matches BEAM's `=:=` (exact equality: same type AND same
+  value; `Int` never equals `Float`). `Ord` is BEAM's total term ordering
+  (number < atom < ref < fun < port < pid < tuple < map < nil < list <
+  binary), extended with a deterministic tie-break (`Int < Float` on
+  numeric equality; bit-pattern comparison for `±0.0`) to satisfy Rust's
+  `Ord` contract. `Hash` is consistent with `=:=`.
 
 ## Out of scope
 
@@ -86,9 +89,10 @@ canonical identity remains in erly.
 
 ### Deferred (with engineering reason)
 
-- **Bigint variant.** v0.1 ships `Int(i64)` only; programs that
-  overflow `i64` produce a runtime exception. Bigints land at
-  v0.2 alongside `dreamvm-process` and `dreamvm-gc` where the
+- **Bigint variant.** `Repr::BigInt` is NOT present in v0.1.
+  v0.1 ships `Int(i64)` only; programs that overflow `i64`
+  produce a runtime exception. The `BigInt(...)` variant lands
+  at v0.2 alongside `dreamvm-process` and `dreamvm-gc` where the
   allocator interface is ready to support boxed bignum values.
   *Engineering reason:* the bigint variant needs an allocator,
   and v0.1 has no allocator subsystem; factorial of 20 fits in
@@ -97,6 +101,10 @@ canonical identity remains in erly.
   exist on `Repr` but the in-memory representation is minimal;
   the full small-map / large-map / heap-binary / refc-binary /
   sub-binary representation lands at v0.2 with `dreamvm-gc`.
+  The v0.1 map ordering function (`compare_maps`) is provisional
+  and NOT OTP-faithful; it compares by size then insertion order.
+  OTP-faithful key-sorted map comparison lands at v0.2 with the
+  full HAMT representation. v0.1 programs do not exercise maps.
   *Engineering reason:* full representations require the heap
   layout that v0.2 ships; v0.1 factorial does not exercise maps
   or binaries.

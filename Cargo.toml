@@ -43,3 +43,4 @@ erly-beam-disasm = { path = "../erly/crates/erly-beam-disasm" }
 # an ADR or the consuming crate's scope doc.
 cargo_metadata = "0.22"
 thiserror = "2.0"
+proptest = "1"

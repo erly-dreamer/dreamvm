@@ -8,3 +8,6 @@ description = "The Term(Repr) newtype and in-VM identity wrappers (AtomIndex, Pi
 
 [dependencies]
 erly-symbols = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
