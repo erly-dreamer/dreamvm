@@ -22,43 +22,47 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**v0.3 D2: GC trigger wireup**. Wire the `Scheduler` to call
-`Heap::gc_minor` / `gc_major` between slots; install the
-`ResourceDropHook` from `dreamvm-resources` into `ProcessHeap`;
-add a GC-stress differential oracle. Cross-crate
-(sched + gc + resources). DoD: a GC-stress fixture (a workload
-that allocates aggressively in a loop) runs end-to-end on the
-release binary with observable minor + major GC activity and
-matches the C BEAM oracle on the final term values. See
-`~/projects/dreamvm-docs/gc-strategy/` for trigger-placement
-patterns.
+**v0.3 E1: `#[bif(wants_process = true)]` macro extension**.
+Extend `dreamvm-bif-macro` to accept `wants_process = true` and
+generate wrappers that pass `&mut Process<P>` to the inner BIF
+function alongside normal args. Small surface touch to
+`dreamvm-bif-traits` if a new trait variant is needed.
+**Out of scope** for this chunk: migrating the 3 v0.2 hand-written
+process BIFs (spawn/3, send/2, self/0) onto the macro -- that's
+F1. E1 ships the macro + a compile-pass trybuild test; migration
+is F1.
 
 ## Last completed
 
-**D1: ring.beam end-to-end -- fix CallExt + Send IP advancement**
-(2026-05-26). Three opcode-dispatch sites in `dreamvm-interp`
-(both `CallExt` BIF arms + `Send`) were popping the call stack
-after a synchronous BIF dispatch / send; for entry processes with
-an empty `call_stack` this terminated execution on the first
-`CallExt erlang:spawn/3` and returned the worker's Pid as the
-process exit value. Fix replaces the pop with `process.ip += 1`
-at each site; `CallExtOnly` (tail) intentionally keeps its pop
-(matches OTP's `i_call_ext Bif | deallocate D | return` lowering).
-Three integration tests pin the corrected behaviour; ring(3, 300)
-now returns 100. v0.1 factorial regression continues to ship
-(GcBif* path never touched the buggy arms).
+**D2: GC trigger wireup** (2026-05-26; landed as buildout commit
+plus review-fix follow-up). `Scheduler::run_one` now calls
+`proc.heap.gc_minor(&roots, None)` at every slot boundary (after
+wakeup drain, before spawn-intent drain). `gc_minor` auto-escalates
+to `gc_major` per `erl_gc.c:800`. `ResourceDropHook` parameter slot
+in place; passed `None` pending `Term::Resource` variant (A6+).
+GC-stress oracle ships at `crates/dreamvm-sched/tests/oracle_gc.rs`
+with 4 entries from `gc_stress.beam` (N=0,1,10,500). Two BEAM-compat
+deviations documented in `dreamvm-sched.md`: trigger-on-every-slot
+vs C BEAM's need-driven allocation-pressure trigger; full-x_regs
+root set vs C BEAM's `live`-tagged subset. Both narrow in v0.3+
+when the relevant interp grow items land.
 
-**W0: v0.3 workspace coordination** (2026-05-26; ran in parallel
-with D1). Registered the 10 v0.3 new crates (`dreamvm-bif-lists`,
-`-bif-maps`, `-persistent-term`, `-ets`, `-code-server`, `-port`,
-`-bif-crypto`, `-bif-jiffy`, `-distribution`, `-node`) as stub
-crates (Cargo.toml + empty `src/lib.rs` + skeleton scope doc per
-ADR 0005). Added workspace-deps for `ring`, `num-bigint`,
-`serde_json`, and the erly Wave 2 path deps
-(`erly-erldist-tokio`, `-epmd-tokio`, `-rpc-tokio`, `-node-tokio`).
-Updated `xtask::layer_map` with the new entries (layer 6 BIFs,
-layer 7 subsystems, layer 8 distribution / node alongside CLI).
-Mirrors v0.2's `df6da89` pattern; unblocks A/B-chunk fan-out.
+## Recent landings (carry-forward from v0.2)
+
+These shipped in the D1+W0 burst at the start of v0.3 and are no
+longer in *Last completed* (which only holds one item):
+
+- **D1: ring.beam end-to-end** (2026-05-26). Three opcode handlers
+  in `dreamvm-interp` (both `CallExt` BIF arms + `Send`) were
+  popping call_stack after a synchronous BIF dispatch; for entry
+  processes with an empty stack this terminated execution at the
+  first `CallExt erlang:spawn/3`. Fixed by replacing pop with
+  `process.ip += 1`; three integration tests pin the corrected
+  behaviour (ring(3, 300) returns 100). OTP-verified.
+- **W0: v0.3 workspace coordination** (2026-05-26). Registered
+  the 10 v0.3 new crates as stubs + workspace-deps + xtask
+  layer_map. Mirrors v0.2's `df6da89`. Unblocks A/B-chunk
+  implementation.
 
 ## Up next
 
