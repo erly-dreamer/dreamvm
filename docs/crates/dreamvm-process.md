@@ -1,6 +1,6 @@
 # dreamvm-process
 
-Status: in progress
+Status: ready
 Milestone: v0.2
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 

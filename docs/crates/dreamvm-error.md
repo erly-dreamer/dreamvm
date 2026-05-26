@@ -1,7 +1,7 @@
 # dreamvm-error
 
 Status: ready
-Milestone: v0.1
+Milestone: v0.2 (badarg_no_interner / badarith_no_interner added at B3b)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

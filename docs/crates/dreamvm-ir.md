@@ -1,7 +1,7 @@
 # dreamvm-ir
 
 Status: ready
-Milestone: v0.1
+Milestone: v0.2 (new opcodes for process model at C1)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

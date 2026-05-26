@@ -1,6 +1,6 @@
 # dreamvm-resources
 
-Status: in progress
+Status: ready
 Milestone: v0.2
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -202,6 +202,16 @@ no I/O. Per ADR 0002, layer-5 crates are foundation tier.
 
 - **`strong_count` includes all Arc clones.** *(resolved in A5 fix
   pass: doc note added to `Resource<T>::strong_count`.)*
+- **Re-entrant deadlock in `with_value`.** `with_value` acquires the
+  `Mutex` guard. If a caller calls `with_value` from within the closure
+  passed to `with_value` (re-entrant call on the same `Resource<T>`),
+  the Mutex deadlocks. At v0.2 this cannot occur: BIF bodies are
+  short and do not re-enter the resource they are borrowing. Revisit
+  at v0.5 multi-tenant hardening when user-supplied BIF code may
+  introduce re-entrant patterns. The re-entrant case is a programming
+  error detectable by a `try_lock` + explicit error, but the API
+  change is non-trivial. Severity: low at v0.2 single-tenant scope.
+
 - **Mutex poisoning is treated as closed.** If a thread panics while
   holding the `ResourceInner` lock, the Mutex becomes poisoned. The
   current impl treats a poisoned lock as "closed" in `is_closed` and

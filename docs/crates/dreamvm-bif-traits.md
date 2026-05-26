@@ -1,6 +1,6 @@
 # dreamvm-bif-traits
 
-Status: in progress
+Status: ready
 Milestone: v0.2
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -88,6 +88,13 @@ reach into `dreamvm-interp`.
 - `dreamvm-error` -- for `Exception` referenced in `BifProcess::set_exception`.
 
 No erly deps; no other dreamvm-* deps; no external deps.
+
+## Performance budget
+
+Not applicable. This crate defines traits only; it contains no runtime
+code. The cost of trait method dispatch appears in the implementing
+crates (`dreamvm-interp` for `BifProcess`; monomorphized away for
+`SchedulingPolicy` via `const` associated items).
 
 ## Tests
 

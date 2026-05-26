@@ -1,7 +1,7 @@
 # dreamvm-test-fixtures
 
 Status: ready
-Milestone: v0.1
+Milestone: v0.2 (ring.erl / ring.beam fixture added at C1)
 Layer: exempt -- test infra (per ADR 0001)
 
 ## What this crate is
@@ -47,6 +47,14 @@ Five `.erl` sources, each a complete Erlang module:
   `erlang:throw/1`, `erlang:exit/1`; one clause per exception class.
 
 All five `.beam` outputs are committed under `fixtures/`.
+
+### v0.2 fixture additions
+
+- `ring.erl` -- `ring:start(N, K)` spawns N processes in a ring and
+  sends a token around K times; exercises spawn + send + selective
+  receive end-to-end. Added at C1 alongside the scheduled integration.
+  ring.beam runs via the scheduler; final hop-count correctness is a
+  v0.3 D1 item (see `dreamvm` and `dreamvm-cli` scope docs).
 
 ### Loader API (`src/lib.rs`)
 

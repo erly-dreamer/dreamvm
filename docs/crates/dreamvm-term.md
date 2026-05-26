@@ -1,7 +1,7 @@
 # dreamvm-term
 
 Status: ready
-Milestone: v0.1
+Milestone: v0.2 (NonValue / Term::NON_VALUE / Term::atom added at B3a)
 Layer: 4 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

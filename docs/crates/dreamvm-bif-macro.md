@@ -1,6 +1,6 @@
 # dreamvm-bif-macro
 
-Status: in progress
+Status: ready
 Milestone: v0.2
 Layer: exempt -- proc-macro crate (per ADR 0001)
 

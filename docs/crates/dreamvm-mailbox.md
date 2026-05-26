@@ -1,6 +1,6 @@
 # dreamvm-mailbox
 
-Status: in progress
+Status: ready
 Milestone: v0.2
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 

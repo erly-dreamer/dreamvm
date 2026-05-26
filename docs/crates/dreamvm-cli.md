@@ -1,7 +1,7 @@
 # dreamvm-cli
 
 Status: ready
-Milestone: v0.1
+Milestone: v0.2 (routes through Vm::run_scheduled at C1)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -115,6 +115,12 @@ skin over the `dreamvm` library; it owns no VM logic itself.
   internal-error path surfaces with a clean trigger.
 - **Full `dream.toml` loading** (`[vm]`, `[logging]`, `[crashdump]`
   sections) -- implemented when `dreamvm-config` lands at v0.5.
+- **ring.beam end-to-end correctness (v0.3 D1).** `ring.beam` runs via
+  `dreamvm-cli run` but returns a Pid instead of the integer hop count.
+  Root cause is a register-convention or receive-resume issue in the
+  interpreter; tracked as the first v0.3 debug chunk. The v0.1 factorial
+  success criterion is unaffected and verified correct via the v0.2
+  scheduled path.
 
 ## Definition of done (v0.1)
 

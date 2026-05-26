@@ -1,7 +1,7 @@
 # dreamvm
 
 Status: ready
-Milestone: v0.1
+Milestone: v0.2 (scheduled integration at C1; Vm::run_scheduled replaces synchronous call path)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -134,6 +134,15 @@ exposed to it and will not need to change as those internals grow.
 - **Multi-VM-instance support / multi-tenancy.** In-domain. Deferred
   to post-v0.5: requires tenant isolation, per-tenant atom tables, and
   the multi-tenancy work in `dreamvm-config`.
+- **ring.beam end-to-end correctness.** Deferred to v0.3 D1.
+  *Engineering reason:* the C1 substrate runs `ring.beam` bytecode but
+  the entry process returns a Pid instead of the expected integer hop
+  count. Root cause is a function-exit register convention or
+  receive-resume ordering issue in `dreamvm-interp` / `dreamvm-ir`;
+  fixing it requires a focused debug pass on the receive / return
+  instruction sequence before the full ring fixture is declared correct.
+  The v0.1 factorial headline (`fact(20) -> 2432902008176640000`) runs
+  correctly through the v0.2 scheduled path.
 
 ## Definition of done (v0.1)
 
