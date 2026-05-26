@@ -6,6 +6,9 @@
 //!
 //! See `docs/crates/dreamvm-cli.md` for scope and design rationale.
 
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
 use clap::{Parser, Subcommand};
 use dreamvm_term::Repr;
 use std::path::PathBuf;

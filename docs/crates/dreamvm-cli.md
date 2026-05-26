@@ -23,14 +23,6 @@ skin over the `dreamvm` library; it owns no VM logic itself.
   Load a `.beam` file and call the named export. v0.1 success criterion:
   `dreamvm-cli run factorial.beam factorial:fact/1 20` prints
   `2432902008176640000` and exits 0.
-  Key flags:
-  - `-L, --library-path <PATH>` (repeatable) -- extra `.beam` search dirs.
-  - `--arg-format <FMT>` -- `erlang-term` (default) | `integer` | `binary` | `json`.
-  - `--print-format <FMT>` -- `erlang` (default) | `json` | `binary` | `none`.
-  - `--format <FMT>` -- error output format: `text` (default) | `json`.
-  - `--no-banner`, `-v`/`-q`, `--log-format`, `--crashdump-path`.
-  - `--pool`, `--reductions`, `--tenant`, `--jit` -- parsed but inert at v0.1;
-    become load-bearing at their respective milestones.
 
 - **`dreamvm-cli inspect <SUBCOMMAND>`**
   Analysis tools over module structure; do not run user code.
@@ -38,11 +30,14 @@ skin over the `dreamvm` library; it owns no VM logic itself.
   - `inspect atoms <FILE>` -- dump the atom table.
   - `inspect ir <FILE> <FUN>/<ARITY>` -- dump DREAM IR for a function.
 
-- **`dreamvm-cli --version`** -- print `dreamvm-cli 0.1.0`.
+- **`dreamvm-cli --version`** -- print the compiled-in package version
+  and exit 0. Reports `dreamvm-cli 0.0.0` during development; becomes
+  `dreamvm-cli 0.1.0` after the v0.1.0 tag lands (chunk C5 per
+  `docs/process/plan.md`).
 - **`dreamvm-cli --help`** -- print top-level help.
 
-- **Term-literal arg parser** (internal; used by `run` with `--arg-format
-  erlang-term`). Converts CLI positional args to `dreamvm_term::Term`.
+- **Term-literal arg parser** (internal; used by `run` with integer
+  positional args). Converts CLI positional args to `dreamvm_term::Term`.
   v0.1 coverage: integers (`20`, `-1`), atoms (`ok`, `'My Atom'`), lists
   (`[1,2,3]`, `[]`), tuples (`{ok,42}`). Binary syntax (`<<...>>`)
   deferred to v0.2.
@@ -57,27 +52,8 @@ skin over the `dreamvm` library; it owns no VM logic itself.
   | 3    | Load error: malformed `.beam`, missing module or export. |
   | 4    | Internal DREAM bug; structured diagnostic on stderr. |
 
-- **Error reporting:** human-readable on stderr by default; structured
-  JSON on stderr when `--format json`. Exit code always reflects the
-  error class above.
-
-- **Startup sequence** (`dreamvm-cli run`):
-  1. Parse CLI args; resolve precedence: CLI > env > `dream.toml` > defaults.
-  2. Init logging via `tracing-subscriber`.
-  3. Print startup banner unless `--no-banner` / `$DREAM_NO_BANNER`.
-  4. Delegate to `dreamvm::Vm` for load + call.
-  5. Print result; exit with the appropriate code.
-
-- **Startup banner** (example):
-  ```
-  DREAM 0.1.0 (commit abc1234)
-  Built with rustc 1.88.0
-  JIT: not available in v0.1
-  ```
-
-- **Crashdump output:** exit code 4 writes a CBOR crashdump (DREAM
-  version, active config, structured error context) to `--crashdump-path`
-  (default: cwd). Full process-state crashdumps are v0.4.
+- **Error reporting:** human-readable on stderr. Exit code always
+  reflects the error class above.
 
 - **Arg parser:** `clap` (workspace dep). Chosen over argh for its
   nested-subcommand ergonomics.
@@ -112,10 +88,31 @@ skin over the `dreamvm` library; it owns no VM logic itself.
   `Repr` variant in `dreamvm-term`. That variant is a placeholder at
   v0.1; full representation lands at v0.2 with `dreamvm-gc`. Coupling
   the CLI parser to an unstable layout is avoided.
-- **`--pool`, `--reductions`, `--tenant` taking effect** -- multiple
-  pools land at v0.2; multi-tenancy at v0.5. Flags are parsed now to
-  preserve forward compatibility.
-- **`--jit` taking effect** -- Cranelift JIT lands at v0.4.
+- **Forward-compat flags (`--pool`, `--reductions`, `--tenant`, `--jit`,
+  `--arg-format`, `--print-format`, `--format`, `-L/--library-path`,
+  `--no-banner`, `-v`/`-q`, `--log-format`, `--crashdump-path`)** --
+  the underlying features (multi-pool at v0.2, multi-tenancy at v0.5,
+  JIT at v0.4, structured JSON errors at v0.5, logging at v0.5) do not
+  exist yet. Parsing dead flags now would mislead users about current
+  capabilities. These flags land when the features they configure land.
+- **Startup banner** -- banner output requires structured logging setup
+  (`tracing-subscriber`) which lands with `dreamvm-logging` at v0.5.
+- **`--format json` for error output** -- structured error JSON requires
+  a stable error schema; deferred until `dreamvm-config` at v0.5 lands
+  the JSON-emission helpers.
+- **Snapshot tests (`insta`)** -- snapshot tests pin stdout/stderr
+  shape; deferred until the CLI output format stabilizes (post-v0.2
+  when daemon/release modes settle the output conventions).
+- **Crashdump output** -- CBOR crashdump format requires a stable error
+  context schema; lands with v0.4 `dreamvm-rust-process` which surfaces
+  the full process state.
+- **Exit-code-4 integration test** -- exit 4 is reachable today only
+  via an interpreter fault path that has no stable way to trigger from
+  the CLI without a specially crafted corrupt `.beam`. At v0.1 there is
+  no distinct internal-fault path that is both reachable and exercisable
+  without a real internal bug. Exit codes 0-3 are exercised in
+  integration tests; exit code 4 testing is deferred until a real
+  internal-error path surfaces with a clean trigger.
 - **Full `dream.toml` loading** (`[vm]`, `[logging]`, `[crashdump]`
   sections) -- implemented when `dreamvm-config` lands at v0.5.
 
@@ -123,16 +120,19 @@ skin over the `dreamvm` library; it owns no VM logic itself.
 
 - `dreamvm-cli run factorial.beam factorial:fact/1 20` prints
   `2432902008176640000` and exits 0.
-- Exit codes 0-4 exercised in integration tests.
-- `--version` prints `dreamvm-cli 0.1.0` and exits 0.
+- Exit codes 0-3 exercised in integration tests; exit code 4 reserved
+  for internal DREAM bugs (no reachable path at v0.1; tested when a
+  real internal-error path surfaces -- see Deferred above).
+- `--version` prints the compiled-in package version and exits 0.
+  Reports `0.0.0` during development; becomes `0.1.0` after the v0.1.0
+  tag lands (chunk C5 per `docs/process/plan.md`).
 - `--help` prints usage and exits 0.
 - `inspect chunks` and `inspect atoms` work against the factorial fixture.
-- `inspect ir factorial.beam fact/1` dumps DREAM IR for `fact/1`.
+- `inspect ir factorial.beam factorial:fact/1` dumps DREAM IR for `fact/1`.
 - Term-literal parser handles integer, atom, list, and tuple inputs.
-- `--format json` emits structured JSON on stderr for error cases.
-- Integration tests via `assert_cmd` cover happy path + all four error
-  exit codes. Live in `crates/dreamvm-cli/tests/`.
-- Snapshot tests (`insta`) pin stdout/stderr shape for each subcommand.
+- Integration tests via `assert_cmd` cover happy path + error exit codes
+  0-3. Live in `crates/dreamvm-cli/tests/`.
+- `#![forbid(unsafe_code)]` and `#![warn(missing_docs)]` in `main.rs`.
 - Cross-compiled and built clean on Linux x86_64.
 - Scope doc bumped to `Status: ready` after release-readiness walk per
   ADR 0005.
@@ -152,10 +152,7 @@ process or prewarmed state).
 
 - **Integration tests via `assert_cmd`:** real binary invocations
   against committed `.beam` fixtures in `crates/dreamvm-cli/tests/`.
-  Cover happy path and all four error exit codes.
-- **Snapshot tests (`insta`):** pinned stdout/stderr for `run`,
-  `inspect chunks`, `inspect atoms`, `inspect ir`. Factorial result
-  snapshot is the primary acceptance check.
+  Cover happy path and error exit codes 0-3.
 - **Arg parser unit tests:** inline; integer/atom/list/tuple round-
   trips; edge cases: `[]`, nested tuples, negative integers.
 - **No differential testing at the CLI layer.** Correctness is
@@ -173,19 +170,36 @@ scoped.
 
 - `dreamvm` (workspace dep) -- `Vm`, `Term`, `VmError`.
 - `clap` (workspace dep) -- arg parsing and subcommand dispatch.
-- `tracing` / `tracing-subscriber` (workspace deps) -- logging init.
+- `dreamvm-atom-table`, `dreamvm-bif-erlang`, `dreamvm-interp`,
+  `dreamvm-ir`, `dreamvm-loader`, `dreamvm-term` -- accessed directly
+  by `inspect` subcommands (see Open questions).
 - `assert_cmd` (dev-dep) -- integration test harness.
-- `insta` (dev-dep) -- snapshot tests for stdout/stderr.
 
 ## Open questions
 
-- **Auto-suppress banner on non-TTY?** Piped output might silently
-  include the banner. v0.1 always prints unless explicitly suppressed;
-  revisit after first integration feedback.
-- **`--format json` scope:** does it apply to `run` result output or
-  only error diagnostics? At v0.1: errors only; `--print-format`
-  controls result output. Worth validating the two-flag split is obvious
-  to users before v0.2.
+- **Should `Vm` expose `ModuleRepr`/`DreamModule` introspection methods
+  so the CLI can depend only on `dreamvm`?** Currently `inspect`
+  subcommands import lower crates directly (dreamvm-loader, dreamvm-ir,
+  etc.). Surfacing introspection methods on `Vm` is a larger refactor
+  that can land at v0.2. Trigger: v0.2 `dreamvm-mailbox` or v0.3
+  `dreamvm-distribution` either way provides a forcing function to
+  reconsider the `Vm` API.
+- **`AtomTable::default()` per call in CLI helpers** -- `make_atom_term`
+  and `format_term` each construct a fresh `AtomTable`. The `run`
+  result display in particular uses a throwaway table separate from the
+  `Vm`'s own table, meaning returned atoms resolve correctly only
+  because `AtomIndex` carries the atom string inline. This is acceptable
+  at v0.1 but should be revisited when `Vm` exposes an introspection
+  surface at v0.2.
+- **Duplicate `AtomLowerer` impl** -- `dreamvm-cli` duplicates the
+  `IrAtomLowerer` adapter that exists as `TableLowerer` in `dreamvm`.
+  The cleanest fix is hoisting the trait impl into `dreamvm-atom-table`
+  itself; blocked on clarifying the layer rules (atom-table is layer 5;
+  `AtomLowerer` lives in dreamvm-ir at layer 6). Note for v0.2.
+- **`expect("atom table cap exceeded")` on user-supplied input** -- the
+  cap is 1M atoms; exotic to hit from CLI args. Acceptable at v0.1. If
+  CLI arg-parsing grows complex enough to plausibly fill the atom table,
+  this should become a typed error. Note for v0.2.
 - **`inspect ir` output format:** v0.1 dumps `Debug`-formatted IR.
   Structured JSON for tooling integration is a reasonable v0.2
-  follow-on; `--format json` plumbing should be wired for it.
+  follow-on.

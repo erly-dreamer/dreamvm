@@ -52,18 +52,27 @@ exposed to it and will not need to change as those internals grow.
 - **`pub enum VmError`** -- the top-level error type. Variants:
   - `LoadError(LoaderError)` -- `.beam` parse or validation failure,
     wrapping `dreamvm-loader`'s error type.
+  - `IrError(IrError)` -- IR lowering failure (unsupported opcode,
+    unknown BIF, malformed operand), wrapping `dreamvm-ir`'s error type.
   - `CallError(InterpError)` -- interpreter fault or unhandled
     exception, wrapping `dreamvm-interp`'s error type.
-  - `UnknownModule(Atom)` -- no module with the given name has been
-    loaded.
-  - `UnknownFunction(Atom, Atom, u32)` -- module exists but exports no
-    function matching the given (module, function, arity) triple.
+  - `UnknownModule(String)` -- no module with the given name has been
+    loaded. `String` rather than `Atom` so `dreamvm-cli` can format the
+    error without holding a reference into the `Vm`'s atom table.
+  - `UnknownFunction { module: String, function: String, arity: u32 }`
+    -- module exists but exports no function matching the given
+    (module, function, arity) triple. Named fields for readability at
+    the call site; `String` fields for the same reason as
+    `UnknownModule`.
 
-- **Internal: `Vm` owns a `ModuleRegistry`** (from `dreamvm-loader`),
-  an `AtomTable` (from `dreamvm-atom-table`), and a BIF inventory
-  (from `dreamvm-bif-erlang`). Constructs a `Process` per `call`
-  invocation (v0.1 single-process model). None of these types appear
-  in the public API surface.
+- **Internal: `Vm` owns a `ModuleStore`** -- an internal map from
+  `AtomIndex` to `(ModuleRepr, DreamModule)` pairs. Both the raw
+  `ModuleRepr` (from `dreamvm-loader`, used by `inspect` subcommands)
+  and the lowered `DreamModule` (from `dreamvm-ir`, used for execution)
+  are retained. Also owns an `AtomTable` (from `dreamvm-atom-table`)
+  and a `BifTable` (from `dreamvm-bif-erlang`). Constructs a `Process`
+  per `call` invocation (v0.1 single-process model). None of these
+  types appear in the public API surface.
 
 - **Forward-compat: `Vm::spawn` (v0.2 placeholder).** v0.1 does not
   define `Vm::spawn`; the v0.1 surface does not constrain its shape.
@@ -185,13 +194,16 @@ not affected by their introduction.
 
 ## Dependencies
 
-- `dreamvm-bif-erlang` -- BIF inventory (static `V0_1_BIFS` array).
-- `dreamvm-interp` -- interpreter; `Process` construction and
-  execution.
-- `dreamvm-loader` -- `.beam` parsing and `ModuleRegistry`.
-- `dreamvm-term` -- `Term` and `Repr` types; currency of all values
-  crossing the public API.
-- Transitively: `dreamvm-atom-table`, `dreamvm-error`, `dreamvm-ir`.
+- `dreamvm-atom-table` -- `AtomTable`; owns the atom intern pool.
+- `dreamvm-bif-erlang` -- `BifTable`; static v0.1 BIF inventory.
+- `dreamvm-error` -- `Class` and `Exception` types (re-exported).
+- `dreamvm-interp` -- interpreter; `call_function` entry and
+  `InterpError`.
+- `dreamvm-ir` -- `lower()` pass; `DreamModule` and `IrError`.
+- `dreamvm-loader` -- `load_beam()` and `ModuleRepr`.
+- `dreamvm-term` -- `Term`, `Repr`, and `AtomIndex`; public value
+  currency.
+- `erly-symbols` -- `Atom` type used in the `AtomLowerer` adapter.
 
 ## Open questions
 
@@ -200,13 +212,20 @@ not affected by their introduction.
   deferred to v0.2 when a consumer (`dreamvm-cli`) exists to drive
   the config shape. Revisit if interim config knobs are needed before
   v0.2.
-- **`VmError` display format.** The variants carry typed sub-errors;
-  `dreamvm-cli` needs a printable form. Should `VmError` impl
-  `Display` directly, or should `dreamvm-cli` pattern-match and format
-  itself? Lean toward `Display` on `VmError` for library courtesy;
-  decide when `dreamvm-cli` is written.
+- **`VmError` display format.** Resolved: `VmError` derives
+  `thiserror::Error` and implements `Display` directly. `dreamvm-cli`
+  pattern-matches for exit-code classification and falls back to the
+  `Display` form for the human-readable message. The two-layer approach
+  (match for codes, Display for prose) proved clean in practice.
 - **`Vm::load` idempotency semantics.** Replacing a loaded module
   silently is the v0.1 choice (no hot-reload protocol). Should loading
   a module that is already loaded be an error, a no-op, or a silent
   replace? v0.1 ships silent replace; revisit at v0.3 when the
   code-server protocol lands.
+- **Duplicate `AtomLowerer` adapter.** `dreamvm` has `TableLowerer` and
+  `dreamvm-cli` has `IrAtomLowerer` -- both are one-line wrappers over
+  `AtomTable` that implement `dreamvm_ir::AtomLowerer`. The cleanest fix
+  is hoisting the blanket impl into `dreamvm-atom-table` itself; blocked
+  on the layer rule (`dreamvm-atom-table` is layer 5 and
+  `dreamvm-ir::AtomLowerer` lives at layer 6). Note for v0.2 when the
+  layer map is reconsidered.

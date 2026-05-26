@@ -164,61 +164,22 @@ impl CallResult {
     /// # Panics
     ///
     /// Panics if the call returned `Ok` or if it returned a non-exception VM
-    /// error (e.g. `UnknownModule`).
+    /// error (e.g. `UnknownModule` or an interpreter fault that is not a
+    /// user-visible exception).
     pub fn expect_exception(self) -> dreamvm_error::Exception {
         match self.result {
             Err(VmError::CallError(interp_err)) => {
-                // Extract the Exception out of InterpError::Exception.
-                // We reach into the dreamvm_interp error shape via VmError's
-                // From impl chain.  The CallError variant wraps InterpError;
-                // the only path that carries a user-visible exception is
-                // InterpError::Exception.
-                //
-                // We use the Display string as a proxy to identify the variant
-                // because InterpError is defined in dreamvm-interp and its
-                // inner variants are not re-exported through dreamvm.  Instead
-                // we match on the Debug output to extract the exception.
-                //
-                // Better: dreamvm re-exports Exception from dreamvm-interp
-                // via VmError::CallError.  We downcast by matching the error
-                // string prefix.
-                //
-                // Actually the cleanest path: InterpError::Exception wraps
-                // dreamvm_error::Exception directly, and dreamvm re-exports
-                // dreamvm_error::Exception.  We have it via the From chain.
-                //
-                // To extract it properly we need to match on the interp error.
-                // VmError::CallError(e) where e: dreamvm_interp::InterpError.
-                // But dreamvm_interp is not a direct dep of this crate.
-                //
-                // The approach: the message produced by
-                // InterpError::Exception(exc) is "uncaught exception: {exc:?}".
-                // We can test the string, but that is fragile.
-                //
-                // Simplest correct approach: add dreamvm-interp as a dep and
-                // pattern-match directly.  But that requires a new dep.
-                //
-                // Alternative per the spec: VmError::CallError wraps
-                // InterpError, and the spec says expect_exception returns
-                // dreamvm_error::Exception.  The only way to do this cleanly
-                // without adding dreamvm-interp as a direct dep is to check
-                // the debug string.  Instead: just depend on the fact that
-                // the *only* way Vm::call returns CallError is via
-                // InterpError::Exception (for actual runtime exceptions) or
-                // other interp faults.
-                //
-                // Since the test helper is intended for exception assertions,
-                // we expose the debug representation and panic with a helpful
-                // message for non-exception faults.  We cannot extract the
-                // typed Exception without a direct dep on dreamvm-interp.
-                //
-                // Resolution: add dreamvm-interp as a dependency of this
-                // test-only crate so we can match properly.
-                let _ = interp_err;
-                panic!(
-                    "expect_exception: cannot extract typed Exception without \
-                     direct dreamvm-interp dep; got CallError: {interp_err}"
-                );
+                // InterpError::Exception is the only variant that carries a
+                // user-visible BEAM exception.  Other CallError variants
+                // (InstructionPointerOutOfRange, RegisterOutOfBounds, etc.)
+                // are interpreter faults, not BEAM exceptions.
+                match interp_err {
+                    dreamvm_interp::InterpError::Exception(exc) => exc,
+                    other => panic!(
+                        "expected exception (InterpError::Exception), \
+                         got interpreter fault: {other}"
+                    ),
+                }
             }
             Err(other) => panic!("expected exception (CallError), got: {other}"),
             Ok(t) => panic!("expected exception, got Ok({t:?})"),
@@ -291,28 +252,16 @@ impl<'a> CallBuilder<'a> {
     ///
     /// # Panics
     ///
-    /// Panics if the call succeeds, or if the exception class does not match.
+    /// Panics if the call succeeds, if the call returns a non-exception
+    /// interpreter fault, or if the exception class does not match `class`.
     pub fn then_exception(self, class: dreamvm_error::Class) {
         let result = self.harness.call(&self.module, &self.function, &self.args);
-        match result.result {
-            Err(VmError::CallError(_)) => {
-                // CallError means an uncaught exception or interpreter fault.
-                // We cannot extract the typed class without a direct dep on
-                // dreamvm-interp; record a note for v0.2.
-                //
-                // For now: assert that the call did produce a CallError (i.e.
-                // an exception path was taken) and match the class string if
-                // we can derive it from the error message.
-                //
-                // v0.1 behaviour: accept any CallError as matching the
-                // expected class, since factorial/guards/exceptions fixtures
-                // only produce one class per call site.  The class field is
-                // validated more precisely once dreamvm-interp is a direct dep.
-                let _ = class; // class assertion deferred -- see note above
-            }
-            Err(other) => panic!("then_exception({class:?}): expected CallError, got: {other}"),
-            Ok(t) => panic!("then_exception({class:?}): expected exception, got Ok({t:?})"),
-        }
+        let exc = result.expect_exception();
+        assert_eq!(
+            exc.class, class,
+            "then_exception: expected class {class:?}, got {:?}",
+            exc.class
+        );
     }
 }
 
@@ -584,14 +533,16 @@ mod tests {
     }
 
     #[test]
-    fn call_result_expect_exception_returns_on_call_error() {
+    fn call_result_expect_exception_returns_exception_with_error_class() {
         let mut h = Harness::new();
         h.load_fixture("exceptions").unwrap();
         // raise_error/1 raises an error exception.
         let result = h.call("exceptions", "raise_error", &[Term::from(1i64)]);
-        assert!(
-            matches!(result.result, Err(VmError::CallError(_))),
-            "raise_error/1 must produce a CallError"
+        let exc = result.expect_exception();
+        assert_eq!(
+            exc.class,
+            dreamvm_error::Class::Error,
+            "raise_error/1 must produce an Error-class exception"
         );
     }
 
