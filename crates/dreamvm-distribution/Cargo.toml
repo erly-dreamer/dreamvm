@@ -4,4 +4,20 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Erlang distribution client: initiator-only; consumes erly-erldist-tokio + erly-epmd-tokio + erly-rpc-tokio"
+description = "Erlang distribution client: initiator-only; consumes erly-erldist-tokio + erly-epmd-tokio"
+
+[dependencies]
+dreamvm-term        = { path = "../dreamvm-term" }
+dreamvm-error       = { path = "../dreamvm-error" }
+dreamvm-atom-table  = { path = "../dreamvm-atom-table" }
+dreamvm-mailbox     = { path = "../dreamvm-mailbox" }
+dreamvm-process     = { path = "../dreamvm-process" }
+erly-symbols        = { workspace = true }
+erly-etf            = { workspace = true }
+erly-erldist-tokio  = { workspace = true }
+erly-epmd-tokio     = { workspace = true }
+thiserror           = { workspace = true }
+tokio               = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

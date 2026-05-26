@@ -82,3 +82,4 @@ erly-erldist-tokio = { path = "../erly/crates/erly-erldist-tokio" }
 erly-epmd-tokio = { path = "../erly/crates/erly-epmd-tokio" }
 erly-rpc-tokio = { path = "../erly/crates/erly-rpc-tokio" }
 erly-node-tokio = { path = "../erly/crates/erly-node-tokio" }
+tokio = { version = "1", features = ["net", "rt", "io-util", "time", "sync", "macros", "rt-multi-thread"] }

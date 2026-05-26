@@ -1,6 +1,6 @@
 # dreamvm-distribution
 
-Status: not started
+Status: in progress (v0.3 C1 shipped; acceptor + REG_SEND name-table + RPC deferred)
 Milestone: v0.3
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 

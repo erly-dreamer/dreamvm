@@ -1,6 +1,62 @@
-//! Initiator-only distribution client mode; consumes erly-erldist-tokio, erly-epmd-tokio, and erly-rpc-tokio.
+//! `dreamvm-distribution` -- initiator-only Erlang distribution client.
+//!
+//! # What this crate is
+//!
+//! The v0.3 distribution layer for DREAM.  Provides:
+//!
+//! - **EPMD client**: resolve a remote node's distribution port via
+//!   `erly-epmd-tokio`.
+//! - **Dist handshake** (initiator side): complete the OTP-26+ distribution
+//!   handshake via `erly-erldist-tokio`, advertising mandatory flags
+//!   (`DFLAG_BIG_CREATION`, `DFLAG_MANDATORY_25_DIGEST`) per
+//!   `erts/emulator/beam/erl_dflags.h`.
+//! - **Connection lifecycle**: `DistClient::connect` dials a named node and
+//!   stores the live `DistConnection`.  One connection per peer at v0.3.
+//! - **Outgoing SEND**: encodes a DREAM `Term` into ETF and dispatches a
+//!   `DOP_SEND` (or `DOP_SEND_SENDER`) control message.
+//! - **Incoming control-message routing**: SEND -> mailbox; EXIT / EXIT2 /
+//!   PAYLOAD_EXIT -> `Signal::Exit`; LINK -> `Signal::Link`; MONITOR_P_EXIT /
+//!   PAYLOAD_MONITOR_P_EXIT -> `Signal::Down`.  All via `router::route_message`.
+//! - **Atom cache**: handled automatically by `erly-erldist-tokio`'s codec.
+//!
+//! # Deferred to v0.5 (with engineering reasons)
+//!
+//! - Visible-node mode (inbound connection acceptor + EPMD registration):
+//!   deferred until `dreamvm-node` (C2) establishes the multi-peer pool and
+//!   topology model.
+//! - Auto-reconnect on net_tick timeout: v0.4; no production workload forces
+//!   this at v0.3.
+//! - `nodes/0` / `node()` BIFs: no stable local name in client-only mode;
+//!   land with visible-node mode.
+//! - `:erpc` integration (`erly-rpc-tokio`): consumed at C2.
+//! - Cross-node monitor with alias demonitor: needs the alias-table from F1's
+//!   deferred `monitor/3 alias` work; lands together at v0.4.
+//!
+//! # Differential oracle (ADR 0008)
+//!
+//! The OTP distribution protocol is the oracle by construction: conformance is
+//! tested via the actual round-trip against a pinned OTP node (see the
+//! `live_node` integration test in `tests/`).  There is no separate
+//! xtask-generated oracle file for this crate; the live round-trip is the
+//! authoritative test.
+//!
+//! # Layer
+//!
+//! Layer 8 per `crates/xtask/src/main.rs::layer_map`.  Depends on:
+//! `dreamvm-term` (4), `dreamvm-atom-table` (5), `dreamvm-mailbox` (5),
+//! `dreamvm-error` (5), `dreamvm-process` (6), `erly-erldist-tokio`,
+//! `erly-epmd-tokio`, `erly-symbols`.
 //!
 //! See `docs/crates/dreamvm-distribution.md` for the canonical scope doc.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+
+pub mod client;
+pub mod error;
+pub mod router;
+pub mod term_conv;
+
+pub use client::DistClient;
+pub use error::DistError;
+pub use router::{RouteOutcome, route_message};

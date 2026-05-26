@@ -575,6 +575,19 @@ dependencies = [
 [[package]]
 name = "dreamvm-distribution"
 version = "0.2.0"
+dependencies = [
+ "dreamvm-atom-table",
+ "dreamvm-error",
+ "dreamvm-mailbox",
+ "dreamvm-process",
+ "dreamvm-term",
+ "erly-epmd-tokio",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "dreamvm-error"
@@ -792,6 +805,42 @@ dependencies = [
  "erly-symbols",
  "flate2",
  "md-5",
+]
+
+[[package]]
+name = "erly-epmd"
+version = "0.0.0"
+
+[[package]]
+name = "erly-epmd-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-erldist"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "md-5",
+ "rand",
+ "trait-variant",
+]
+
+[[package]]
+name = "erly-erldist-tokio"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "erly-epmd-tokio",
+ "erly-erldist",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -1647,6 +1696,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 
 [[package]]
+name = "socket2"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
+dependencies = [
+ "libc",
+ "windows-sys",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1765,6 +1824,7 @@ dependencies = [
  "mio",
  "pin-project-lite",
  "signal-hook-registry",
+ "socket2",
  "tokio-macros",
  "windows-sys",
 ]
@@ -1859,6 +1919,17 @@ name = "toml_writer"
 version = "1.1.1+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "756daf9b1013ebe47a8776667b466417e2d4c5679d441c26230efd9ef78692db"
+
+[[package]]
+name = "trait-variant"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "70977707304198400eb4835a78f6a9f928bf41bba420deb8fdb175cd965d77a7"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
 
 [[package]]
 name = "trybuild"
