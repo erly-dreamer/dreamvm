@@ -16,7 +16,7 @@
 //! - `erlang:self/0`:    OTP `bif.c` `self_0` -- returns `BIF_P->common.id`.
 //! - `erlang:send/2`:    OTP `erl_message.c` `erl_send` -- dead PID silently
 //!   drops; returns the message arg.
-//! - `erlang:send/3`:    OTP `erl_message.c` `send_3`. Options list parsed for
+//! - `erlang:send/3`:    OTP `bif.c:2687` `send_3`. Options list parsed for
 //!   `noconnect`; at v0.3 with no distribution, `noconnect` is a no-op but
 //!   parsed correctly. `nosuspend` is accepted and silently treated as a no-op.
 //! - `erlang:spawn/3`:   OTP `bif.c` `spawn_3` -- calls `erl_create_process`.
@@ -27,7 +27,7 @@
 //!   receive, closing the spawn-link race.
 //! - `erlang:link/1`:    OTP `bif.c` `link_1`. Pushes `Signal::Link` into
 //!   target's signal queue. Self-link is a no-op.
-//!   OTP `erts/emulator/beam/bif.c` line ~3165 `link_1`.
+//!   OTP `erts/emulator/beam/bif.c:424` `link_1`.
 //! - `erlang:unlink/1`:  OTP `bif.c` `unlink_1`. Pushes `Signal::Unlink`.
 //!   `erl_proc_sig_queue.h:182` -- `ERTS_SIG_Q_OP_UNLINK`.
 //! - `erlang:exit/2`:    OTP `bif.c` `exit_2` -- delivers exit signal to
@@ -52,7 +52,7 @@
 //! - `erlang:function_exported/3`: OTP `bif.c` `function_exported_3`.
 //!   At v0.3 with single-module and no code server, always returns `false`
 //!   (deferred with engineering reason).
-//! - `erlang:cancel_timer/2`: OTP `bif.c` `cancel_timer_2`.
+//! - `erlang:cancel_timer/2`: OTP `erl_hl_timer.c:2649` `cancel_timer_2`.
 //!   No timer wheel at v0.3; returns `false` (no active timer found), which is
 //!   valid BEAM semantics when no timer has been set.
 //!
@@ -284,8 +284,8 @@ fn bif_send(
 /// option was set and the condition applies. At v0.3 (single node, no
 /// distribution) this always returns `ok`.
 ///
-/// OTP source: `erl_message.c` `send_3` --
-/// `erts/emulator/beam/erl_message.c` `erts_send_message_x`.
+/// OTP source: `erts/emulator/beam/bif.c:2687` `send_3` --
+/// calls `erts_send_message_x` in `erl_message.c`.
 /// The `noconnect` option is parsed from `BIF_ARG_3`; at v0.3 there is no
 /// cross-node send so `noconnect` cannot trigger.
 ///
@@ -497,18 +497,20 @@ fn spawn_mfa(
 
 /// `erlang:link/1` -- establish a bidirectional link to `target`.
 ///
-/// If `target` does not exist (dead PID), raises `error:noproc` per OTP
-/// semantics (v0.3; OTP actually raises `error:{badarg, Pid}` for non-pid
-/// args, and the link-to-dead-process behaviour depends on `trap_exit`).
-/// For v0.3 (single node, synchronous): raises `badarg` on non-pid, and
-/// delivers an EXIT signal immediately if the target is not in the table.
+/// Dead target: OTP delivers an immediate `noproc` exit signal to the caller
+/// (`erts_proc_sig_send_exit` in `erl_proc_sig_queue.c`; the BIF itself
+/// always returns `true`). DREAM mirrors this: if the target is not in the
+/// process table, we push `Signal::Exit { from: target, reason: noproc,
+/// link_exit: true }` into the *caller's* signal queue. The caller's signal
+/// drain at the next `LoopRec` boundary will then deliver `{'EXIT', Target,
+/// noproc}` (if `trap_exit = true`) or kill the caller (if `trap_exit = false`).
 ///
 /// Self-link: no-op, returns `true`.
 ///
-/// Pushes `Signal::Link` into the target's signal queue rather than mutating
-/// the link set directly, which is the correct E2 signal-queue path.
+/// Live target: pushes `Signal::Link` into the target's signal queue so the
+/// drain loop records the link on the target's side during its next LoopRec.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `link_1` (~line 3165).
+/// OTP source: `erts/emulator/beam/bif.c:424` `link_1`.
 /// `erl_proc_sig_queue.h:181` -- `ERTS_SIG_Q_OP_LINK (5)`.
 #[bif(
     module = "erlang",
@@ -529,18 +531,33 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
         return Ok(cached_atom!("true"));
     }
 
-    // Establish bidirectional link via the process table.
-    // If target is not in the table: at v0.3 we raise noproc.
-    // OTP raises noproc (or delivers EXIT if caller traps exits).
-    // Simplified: we just fail if not present.
-    if !table.link(&caller_erl, &target_erl) {
-        // Target not in table: push Exit signal to self (simulating EXIT from dead process).
-        // But at v0.3 we keep it simple: return true (link to dead pid is allowed; the exit
-        // signal arrives asynchronously per BEAM). The actual signal-push is the right
-        // approach only when we have the caller's Process, not just the ProcessTable.
-        // For now, treat dead-pid link as a no-op (BEAM behaviour depends on trap_exit).
+    // Dead target: deliver an immediate noproc exit signal to the caller.
+    // OTP: `link_1` in `bif.c:424` calls `erts_proc_sig_send_link`; when the
+    // target PID does not exist, a noproc exit signal is sent back to the
+    // caller. The BIF still returns `true`.
+    if !table.contains(&target_erl) {
+        let noproc_reason = {
+            let at = dreamvm_atom_table::AtomTable::default();
+            let idx = at.intern("noproc").expect("noproc atom intern");
+            Term(Repr::Atom(idx))
+        };
+        let target_pid = Pid::new(target_erl.clone());
+        if let Some(caller_proc) = table.get_mut(&caller_erl) {
+            caller_proc.push_signal(Signal::Exit {
+                from: target_pid,
+                reason: ExitReason::Abnormal(noproc_reason),
+                link_exit: true,
+            });
+            // Wake caller if it was Waiting so the signal drain fires.
+            if caller_proc.status == ProcessStatus::Waiting {
+                caller_proc.status = ProcessStatus::Runnable;
+            }
+        }
         return Ok(cached_atom!("true"));
     }
+
+    // Live target: establish bidirectional link.
+    table.link(&caller_erl, &target_erl);
 
     // Push Signal::Link into the target's signal queue so the drain loop
     // records the link on the target's side during its next LoopRec.
@@ -1153,16 +1170,18 @@ fn terms_to_list(mut v: Vec<Term>) -> Term {
 
 /// `erlang:function_exported/3` -- check if a function is exported.
 ///
-/// At v0.3 there is no code server (`dreamvm-code-server` is B2, a v0.3 new
-/// crate). This BIF always returns `false`.
+/// OTP `bif.c:4400-4406` `function_exported_3` -- checks `erts_is_builtin`
+/// first, then the code table. DREAM mirrors this: BIFs registered in
+/// `BIF_REGISTRY` or `PROCESS_BIF_REGISTRY` are always exported (they are
+/// builtins); user-loaded modules would need a code server (B2, v0.3 new
+/// crate). At v0.3 with no code server we return `true` for registered BIFs
+/// and `false` for everything else.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `function_exported_3` -- looks up
-/// the module in the code table.
+/// Raises `badarg` if M or F is not an atom, or A is not a non-negative integer.
 ///
-/// Deferral: returning `false` is BEAM-faithful when no modules are loaded.
-/// The real implementation depends on `dreamvm-code-server` which is a
-/// separate v0.3 chunk. Engineering reason: we cannot fabricate semantics
-/// for a code-table lookup that does not exist yet.
+/// Deferral: user-module lookup depends on `dreamvm-code-server` (B2).
+/// Engineering reason: the code server is a separate v0.3 chunk; we cannot
+/// fabricate code-table semantics that do not exist yet.
 #[bif(
     module = "erlang",
     name = "function_exported",
@@ -1172,23 +1191,65 @@ fn terms_to_list(mut v: Vec<Term>) -> Term {
 )]
 fn bif_function_exported(
     _caller: &Pid,
-    _module: Term,
-    _function: Term,
-    _arity: Term,
+    module: Term,
+    function: Term,
+    arity_term: Term,
     _table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    // v0.3: no code server; always false.
-    // Validate args are atom, atom, integer to match OTP badarg semantics.
-    if !matches!(&_module.0, Repr::Atom(_)) {
-        return Err(Exception::badarg_no_interner());
+    // Validate arg types to match OTP badarg semantics.
+    let module_name = match &module.0 {
+        Repr::Atom(a) => a.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let function_name = match &function.0 {
+        Repr::Atom(a) => a.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let arity: u32 = match &arity_term.0 {
+        Repr::Int(n) if *n >= 0 => *n as u32,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    // Builtins registered in BIF_REGISTRY or PROCESS_BIF_REGISTRY are always
+    // exported -- they are the `erts_is_builtin` set in OTP `bif.c:4400`.
+    if is_builtin_by_idx(&module_name, &function_name, arity) {
+        return Ok(cached_atom!("true"));
     }
-    if !matches!(&_function.0, Repr::Atom(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
-    if !matches!(&_arity.0, Repr::Int(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
+
+    // Not a known builtin; code-server lookup deferred to B2.
     Ok(cached_atom!("false"))
+}
+
+/// Returns `true` if `(module_atom, function_atom, arity)` matches any entry
+/// in `BIF_REGISTRY` or `PROCESS_BIF_REGISTRY`.
+///
+/// Compares `AtomIndex` values by interning BIF entry strings into the same
+/// static `AtomTable` instance used by `is_atom_named`.
+fn is_builtin_by_idx(
+    module_atom: &dreamvm_term::AtomIndex,
+    function_atom: &dreamvm_term::AtomIndex,
+    arity: u32,
+) -> bool {
+    use crate::dispatch::BIF_REGISTRY;
+    // Check pure BIF registry.
+    for entry in BIF_REGISTRY {
+        if entry.arity == arity
+            && is_atom_named_idx(module_atom, entry.module)
+            && is_atom_named_idx(function_atom, entry.function)
+        {
+            return true;
+        }
+    }
+    // Check process BIF registry.
+    for entry in PROCESS_BIF_REGISTRY {
+        if entry.arity == arity
+            && is_atom_named_idx(module_atom, entry.module)
+            && is_atom_named_idx(function_atom, entry.function)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1201,10 +1262,11 @@ fn bif_function_exported(
 /// is valid BEAM semantics when no timer has been set with `erlang:send_after`
 /// or `erlang:start_timer`.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `cancel_timer_2`.
+/// OTP source: `erts/emulator/beam/erl_hl_timer.c:2649` `cancel_timer_2`.
 /// The `{async, true}` option causes the result to be sent as a message
-/// instead of returned; at v0.3 the option is parsed but ignored (we always
-/// return `false` directly).
+/// instead of returned; at v0.3 we reject `{async, true}` with `badarg`
+/// so gen_server callers fail loud rather than hanging on a message that
+/// never arrives (timer wheel required; v0.4+).
 ///
 /// Deferral: timer wheel is a v0.4+ concern. Returning `false` is safe
 /// because no timers have been set (the BIFs `send_after/3` and
@@ -1229,6 +1291,11 @@ fn bif_cancel_timer(
 
     // Parse options: [{async, Bool}, {info, Bool}].
     // Unknown options raise badarg.
+    // {async, true} raises badarg at v0.3: the timer wheel required to
+    // deliver {cancel_timer, Ref, Result} does not exist. Rejecting loud
+    // is safer than silently swallowing the option and leaving gen_server
+    // callers hanging on a message that never arrives.
+    // Engineering reason: async cancel_timer requires a timer wheel (v0.4+).
     let mut cur = &opts;
     loop {
         match &cur.0 {
@@ -1236,9 +1303,21 @@ fn bif_cancel_timer(
             Repr::Cons(cell) => {
                 if let Repr::Tuple(elems) = &cell.0.0
                     && elems.len() == 2
-                    && (is_atom_named(&elems[0], "async") || is_atom_named(&elems[0], "info"))
+                    && is_atom_named(&elems[0], "async")
                 {
-                    // Option is valid; value not checked (true/false both ok).
+                    // {async, true} is not supported at v0.3 (no timer wheel
+                    // to deliver the result message). Raise badarg so callers
+                    // fail loud. {async, false} is the synchronous return path
+                    // and is safe to accept.
+                    if is_atom_named(&elems[1], "true") {
+                        return Err(Exception::badarg_no_interner());
+                    }
+                    // {async, false}: synchronous path; falls through to return false.
+                } else if let Repr::Tuple(elems) = &cell.0.0
+                    && elems.len() == 2
+                    && is_atom_named(&elems[0], "info")
+                {
+                    // {info, Bool}: accepted; ignored at v0.3 (no timer to query).
                 } else {
                     return Err(Exception::badarg_no_interner());
                 }
@@ -1403,20 +1482,21 @@ fn shim_exit_2(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<
         Repr::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    // signal_wakeups: not available in the shim; the interp's ProcessBifCtx
-    // drains wakeups from the ctx fields separately. We push the target into
-    // the table's signal queue; the scheduler will check it at the next poll.
-    // This is a v0.3 limitation of the shim path: full wakeup propagation
-    // requires the ctx-level signal_wakeups list, which is only available
-    // in the `_bif` generated wrapper path.
+    // Wakeups cannot be passed through the `ProcessBifFn` signature directly.
+    // We collect them locally then stash on `ProcessTable::pending_signal_wakeups`;
+    // the interp drains that buffer into `ProcessBifCtx::signal_wakeups` after
+    // each process-BIF dispatch so the scheduler sees them.
+    // OTP: `erts_proc_notify_new_sig` is called after the signal is enqueued.
     let mut local_wakeups = Vec::new();
-    do_exit_2(
+    let result = do_exit_2(
         caller,
         &target_erl,
         args[1].clone(),
         table,
         &mut local_wakeups,
-    )
+    );
+    table.pending_signal_wakeups.extend(local_wakeups);
+    result
 }
 
 fn shim_monitor_2(
@@ -1960,6 +2040,39 @@ mod tests {
         assert!(pt.get(&b_erl).unwrap().links.is_empty());
     }
 
+    #[test]
+    fn link_to_dead_pid_delivers_noproc_exit_signal_to_caller() {
+        // OTP bif.c:424 link_1: linking to a dead PID sends a noproc exit
+        // signal back to the caller. The BIF returns true.
+        // DREAM: push Signal::Exit { from: dead_pid, reason: noproc,
+        // link_exit: true } into the caller's signal queue.
+        use dreamvm_term::Repr;
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        // Construct a dead PID (not in the table).
+        let dead_erl = {
+            use erly_symbols::Atom;
+            let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
+            erly_symbols::Pid::new(node, 9999, 9999, 0)
+        };
+        let dead_term = Term(Repr::Pid(Pid::new(dead_erl.clone())));
+
+        let result = bif_link_inner(&caller, dead_term, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&result, "true"),
+            "link/1 must return true even for dead target"
+        );
+
+        // Caller must have a pending Exit signal.
+        let caller_proc = pt.get(&caller_erl).unwrap();
+        assert!(
+            caller_proc.has_pending_signals(),
+            "caller must have a pending noproc exit signal after linking to dead pid"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // erlang:exit/2
     // -----------------------------------------------------------------------
@@ -2007,6 +2120,34 @@ mod tests {
                 }
             ),
             "kill reason must produce ExitReason::Kill signal"
+        );
+    }
+
+    #[test]
+    fn exit_2_shim_populates_table_pending_wakeups() {
+        // Blocker 1 regression test: the shim path (ProcessBifFn) cannot accept
+        // a signal_wakeups argument directly. Instead, shim_exit_2 drains
+        // local_wakeups into table.pending_signal_wakeups. The interp drains
+        // that into ProcessBifCtx::signal_wakeups after dispatch.
+        // This test verifies the intermediate state: after shim dispatch,
+        // table.pending_signal_wakeups must contain the target.
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        let at = AtomTable::default();
+        let reason_term = Term(Repr::Atom(at.intern("normal").unwrap()));
+        let args = vec![Term(Repr::Pid(Pid::new(target_erl.clone()))), reason_term];
+
+        // Drive through the shim (same code path as the interp dispatch).
+        shim_exit_2(&caller, &args, &mut pt).unwrap();
+
+        let wakeups = pt.take_pending_wakeups();
+        assert_eq!(
+            wakeups,
+            vec![target_erl],
+            "shim_exit_2 must populate table.pending_signal_wakeups with the target pid"
         );
     }
 
@@ -2250,8 +2391,12 @@ mod tests {
     // erlang:function_exported/3
     // -----------------------------------------------------------------------
 
+    // OTP bif.c:4400 returns true for erts_is_builtin matches.
+    // DREAM maps this to BIF_REGISTRY + PROCESS_BIF_REGISTRY lookups.
+
     #[test]
-    fn function_exported_always_returns_false() {
+    fn function_exported_returns_true_for_builtin_self_0() {
+        // erlang:self/0 is in PROCESS_BIF_REGISTRY; must return true.
         let at = Arc::new(AtomTable::default());
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller = make_pid();
@@ -2260,7 +2405,44 @@ mod tests {
         let a = Term::from(0i64);
 
         let result = bif_function_exported_inner(&caller, m, f, a, &mut pt).unwrap();
-        assert!(is_atom_named(&result, "false"));
+        assert!(
+            is_atom_named(&result, "true"),
+            "erlang:self/0 is a registered BIF and must be reported as exported"
+        );
+    }
+
+    #[test]
+    fn function_exported_returns_true_for_pure_bif_add_2() {
+        // erlang:+/2 is in BIF_REGISTRY; must return true.
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let m = atom_term(&at, "erlang");
+        let f = atom_term(&at, "+");
+        let a = Term::from(2i64);
+
+        let result = bif_function_exported_inner(&caller, m, f, a, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&result, "true"),
+            "erlang:+/2 is a registered BIF and must be reported as exported"
+        );
+    }
+
+    #[test]
+    fn function_exported_returns_false_for_unknown_mfa() {
+        // erlang:nonexistent_function/99 is not registered; must return false.
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let m = atom_term(&at, "erlang");
+        let f = atom_term(&at, "nonexistent_function_xyz");
+        let a = Term::from(99i64);
+
+        let result = bif_function_exported_inner(&caller, m, f, a, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&result, "false"),
+            "unknown MFA must return false (no code server at v0.3)"
+        );
     }
 
     #[test]
@@ -2303,6 +2485,49 @@ mod tests {
         let err = bif_cancel_timer_inner(&caller, Term::from(42i64), Term(Repr::Nil), &mut pt)
             .unwrap_err();
         assert!(matches!(err.class, dreamvm_error::Class::Error));
+    }
+
+    #[test]
+    fn cancel_timer_async_true_raises_badarg() {
+        // {async, true} is rejected at v0.3 (no timer wheel for message delivery).
+        // gen_server callers must fail loud rather than hang on a message that
+        // never arrives.
+        let mut pt = make_table();
+        let caller = make_pid();
+        let at = AtomTable::default();
+        let r = fresh_ref();
+        let ref_term = Term(Repr::Ref(Ref::new(r)));
+        // Build [{async, true}] option list.
+        let async_atom = Term(Repr::Atom(at.intern("async").unwrap()));
+        let true_atom = Term(Repr::Atom(at.intern("true").unwrap()));
+        let opt = Term(Repr::Tuple(vec![async_atom, true_atom]));
+        let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
+
+        let err = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap_err();
+        assert!(
+            matches!(err.class, dreamvm_error::Class::Error),
+            "cancel_timer with {{async, true}} must raise badarg at v0.3"
+        );
+    }
+
+    #[test]
+    fn cancel_timer_async_false_returns_false() {
+        // {async, false} is the synchronous path -- accepted.
+        let mut pt = make_table();
+        let caller = make_pid();
+        let at = AtomTable::default();
+        let r = fresh_ref();
+        let ref_term = Term(Repr::Ref(Ref::new(r)));
+        let async_atom = Term(Repr::Atom(at.intern("async").unwrap()));
+        let false_atom = Term(Repr::Atom(at.intern("false").unwrap()));
+        let opt = Term(Repr::Tuple(vec![async_atom, false_atom]));
+        let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
+
+        let result = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&result, "false"),
+            "cancel_timer with {{async, false}} must return false (no timer set)"
+        );
     }
 
     // -----------------------------------------------------------------------

@@ -236,7 +236,8 @@ in `ProcessBifTable` bridge the interp dispatch path.
 - `erlang:spawn_link/3` -- atomic spawn + bidirectional link via
   `ProcessTable::spawn_link`. OTP `bif.c` `spawn_link_3`.
 - `erlang:link/1` -- establishes bidirectional link; pushes `Signal::Link`
-  into target's signal queue. OTP `bif.c` `link_1` (~line 3165).
+  into target's signal queue. Dead target pushes `Signal::Exit { reason:
+  noproc }` into caller's queue. OTP `bif.c:424` `link_1`.
   `erl_proc_sig_queue.h:181` -- `ERTS_SIG_Q_OP_LINK`.
 - `erlang:unlink/1` -- removes link; pushes `Signal::Unlink`.
   OTP `bif.c` `unlink_1`. `erl_proc_sig_queue.h:182`.
@@ -257,14 +258,22 @@ in `ProcessBifTable` bridge the interp dispatch path.
   supported. Others raise `badarg`. OTP `bif.c` `process_flag_2`.
   `erl_process.h:1643` -- `F_TRAP_EXIT`.
 - `erlang:send/3` -- with `[noconnect]`/`[nosuspend]` options (parsed,
-  no-op at v0.3 single-node). Returns `ok`. OTP `erl_message.c` `send_3`.
+  no-op at v0.3 single-node). Returns `ok`. OTP `bif.c:2687` `send_3`.
 - `erlang:process_info/2` -- keys `messages`, `links`, `monitors`,
   `priority`, `trap_exit`. Returns `undefined` for dead PIDs.
   OTP `erl_bif_info.c` `process_info_2`.
-- `erlang:function_exported/3` -- always returns `false` at v0.3 (no code
-  server). OTP `bif.c` `function_exported_3`.
+- `erlang:function_exported/3` -- returns `true` for BIFs registered in
+  `BIF_REGISTRY` or `PROCESS_BIF_REGISTRY` (these are the `erts_is_builtin`
+  set per OTP `bif.c:4400`). Returns `false` for all other MFAs (user-module
+  lookup deferred; no code server at v0.3). OTP `bif.c:4400`
+  `function_exported_3`.
 - `erlang:cancel_timer/2` -- returns `false` (no timer wheel at v0.3).
-  Options `{async, Bool}`, `{info, Bool}` parsed. OTP `bif.c` `cancel_timer_2`.
+  `{info, Bool}` accepted and ignored. `{async, false}` accepted.
+  `{async, true}` raises `badarg` (timer wheel required to deliver the
+  result message; v0.4+). OTP `erl_hl_timer.c:2649` `cancel_timer_2`.
+- `erlang:link/1` -- dead target delivers an immediate `noproc` exit signal
+  to the *caller's* signal queue (`Signal::Exit { from: target, reason:
+  noproc, link_exit: true }`). OTP `bif.c:424` `link_1`.
 
 ### Signal-queue integration points (F1)
 
@@ -274,16 +283,24 @@ PID is added to `signal_wakeups` in `ProcessBifCtx` where available so
 the scheduler wakes a `Waiting` process. `monitor/2` pushes `Signal::Monitor`
 into the target's queue.
 
+`exit/2` wakeup propagation via the shim path (Blocker 1 fix, F1 review):
+the `ProcessBifFn` shim cannot accept a `signal_wakeups` parameter directly.
+Instead, `shim_exit_2` stashes wakeups in `ProcessTable::pending_signal_wakeups`
+and the interpreter drains them into `ProcessBifCtx::signal_wakeups` after
+each process-BIF dispatch.
+
 ### Deferrals (with engineering reasons, v0.3 F1)
 
 - **`monitor/3` alias option** -- alias table (`Process::alias_table`) does
   not exist at v0.3. Landing it requires new BIFs `alias/1`, `unalias/1`
   and a distribution-aware alias-to-Pid lookup. Phoenix-readiness concern;
   deferred to v0.5+ (C2 distribution chunk).
-- **`function_exported/3` real lookup** -- depends on `dreamvm-code-server`
-  (B2), which is a separate v0.3 chunk. Returning `false` is BEAM-faithful.
+- **`function_exported/3` user-module lookup** -- depends on
+  `dreamvm-code-server` (B2), a separate v0.3 chunk. BIF lookups are
+  returned correctly; user-loaded modules return `false` until B2 lands.
 - **`cancel_timer/2` real cancellation** -- timer wheel is v0.4+.
-  Returning `false` is BEAM-faithful when no timers have been set.
+  `{async, true}` raises `badarg` at v0.3 rather than silently swallowing
+  the option and leaving callers hung on a message that never arrives.
 - **`process_info/2` `memory`/`heap_size`/`stack_size` keys** -- require
   GC heap accounting API not exposed by `dreamvm-gc` at v0.3.
 - **`process_info/2` `current_function`/`current_stacktrace`** -- require

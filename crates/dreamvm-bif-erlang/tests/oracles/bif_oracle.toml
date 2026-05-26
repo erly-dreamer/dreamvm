@@ -479,15 +479,28 @@ args = ["trap_exit", "true"]
 expected_value = "false"
 oracle_tag = "process_bif"
 
-# erlang:function_exported/3 -- check if MFA is exported; at v0.3 always false
-#   1> function_exported(erlang, self, 0). -> false (no code server at v0.3)
+# erlang:function_exported/3 -- check if a function is exported.
+#   OTP bif.c:4400 calls erts_is_builtin first; if it matches, returns true.
+#   1> erlang:function_exported(erlang, '+', 2). -> true
+#   2> erlang:function_exported(no_such_module, no_such_function, 99). -> false
 #
-# OTP source: bif.c `function_exported_3`. v0.3 deferral: no code server.
+# DREAM: BIFs in BIF_REGISTRY and PROCESS_BIF_REGISTRY are always exported
+# (they are the erts_is_builtin set). User-module lookup deferred to B2
+# (dreamvm-code-server).
+#
+# OTP source: erts/emulator/beam/bif.c function_exported_3 (line ~4400).
 
 [[entries]]
-name = "function_exported_3_returns_false_v3"
+name = "function_exported_3_returns_true_for_builtin"
 function = "function_exported"
-args = ["erlang", "self", "0"]
+args = ["erlang", "is_integer", "1"]
+expected_value = "true"
+oracle_tag = "process_bif"
+
+[[entries]]
+name = "function_exported_3_returns_false_for_unknown"
+function = "function_exported"
+args = ["no_such_module", "no_such_fn", "0"]
 expected_value = "false"
 oracle_tag = "process_bif"
 

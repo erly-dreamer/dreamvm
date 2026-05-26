@@ -799,6 +799,11 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         return Err(InterpError::Exception(exc));
                                     }
                                 }
+                                // Drain signal wakeups stashed by BIF shims
+                                // (e.g. exit/2) into the ctx-level vec so the
+                                // scheduler sees them. OTP equivalent:
+                                // `erts_proc_notify_new_sig` called post-enqueue.
+                                ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
                             } else {
                                 return Err(InterpError::UnsupportedInstruction(format!(
                                     "{:?}",
@@ -865,13 +870,21 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         // Tail: pop same as Return.
                                         match process.call_stack.pop() {
                                             Some(frame) => process.ip = frame.return_ip,
-                                            None => return Ok(process.x_regs[0].clone()),
+                                            None => {
+                                                // Drain before returning.
+                                                ctx.signal_wakeups
+                                                    .extend(ctx.table.take_pending_wakeups());
+                                                return Ok(process.x_regs[0].clone());
+                                            }
                                         }
                                     }
                                     Err(exc) => {
                                         return Err(InterpError::Exception(exc));
                                     }
                                 }
+                                // Drain signal wakeups stashed by BIF shims
+                                // into the ctx-level vec (tail-call path).
+                                ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
                             } else {
                                 return Err(InterpError::UnsupportedInstruction(format!(
                                     "{:?}",
