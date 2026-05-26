@@ -40,6 +40,13 @@ enum PeerInternalState<A: AsyncAdapter> {
         cmd_tx: mpsc::Sender<ActorRequest<A>>,
         host: PeerHost,
         connected_at: Instant,
+        /// Monotonically-increasing per-pool counter stamped at spawn time
+        /// and carried through to the matching [`ExitNotice`]. The supervisor
+        /// only acts on a notice whose `epoch` matches the current `Up`
+        /// generation's epoch -- a stale notice from a prior `Up` (e.g. after
+        /// a remove + add cycle for the same `NodeName`) is ignored. See
+        /// [`Inner::next_epoch`] for allocation.
+        epoch: u64,
     },
     Reconnecting {
         attempt: u32,
@@ -153,6 +160,11 @@ struct Inner<A: AsyncAdapter + Send + 'static> {
     coordinators: HashMap<CoordinatorId, CoordinatorHandle>,
     /// Multiplexed-only: monotonically increasing coordinator id source.
     next_coordinator_id: u64,
+    /// Monotonically-increasing source of per-`Up` epochs, used by the
+    /// supervisor to discard stale [`ExitNotice`]s after a remove + add
+    /// cycle on the same `NodeName`. Global within one pool so different
+    /// `PeerEntry`s never share an epoch value.
+    next_epoch: u64,
     /// Channel each peer-actor wrapper uses to notify the supervisor of its
     /// exit. Cloned into every wrapper at spawn time. `None` after
     /// `shutdown()` has cleared it so the supervisor's `recv()` returns
@@ -177,6 +189,11 @@ struct Inner<A: AsyncAdapter + Send + 'static> {
 /// reconnect timer if the policy permits.
 pub(crate) struct ExitNotice {
     pub(crate) node: NodeName,
+    /// Per-`Up` generation epoch stamped at wrapper-spawn time. The
+    /// supervisor compares against the entry's current `Up.epoch` and
+    /// discards the notice if they differ (stale: the original `Up` was
+    /// removed and a fresh one took its place before this notice landed).
+    pub(crate) epoch: u64,
     pub(crate) reason: Option<PeerDownReason>,
 }
 
@@ -205,6 +222,24 @@ impl<A: AsyncAdapter + Send + 'static> Inner<A> {
             .iter()
             .filter_map(|n| self.peers.get(n).map(|e| e.snapshot(n.clone())))
             .collect()
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> Drop for Inner<A> {
+    /// Abort the supervisor task if it is still alive when `Inner` drops.
+    ///
+    /// The supported teardown path is `Pool::shutdown().await`, which takes
+    /// `supervisor_join` in step 1 (so this `Option` is `None` here on the
+    /// graceful path). When a consumer instead drops the `Pool` without
+    /// calling `shutdown`, in-flight reconnect-timer tasks keep cloned
+    /// `Arc<Mutex<Inner<A>>>`s alive, delaying this `Drop` until the longest
+    /// pending timer expires; once it fires, this `abort()` cancels the
+    /// otherwise-orphaned supervisor task without waiting for its `recv`
+    /// to close.
+    fn drop(&mut self) {
+        if let Some(join) = self.supervisor_join.take() {
+            join.abort();
+        }
     }
 }
 
@@ -283,6 +318,7 @@ where
             events_dropped: 0,
             coordinators: HashMap::new(),
             next_coordinator_id: 0,
+            next_epoch: 0,
             exit_tx: Some(exit_tx),
             supervisor_join: None,
         };
@@ -753,29 +789,37 @@ async fn spawn_peer_task_inner<A>(
 {
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
 
-    let (exit_tx, local_caller, layout) = {
-        let inner_g = inner.lock().unwrap();
+    let (exit_tx, local_caller, layout, epoch) = {
+        let mut inner_g = inner.lock().unwrap();
         let Some(exit_tx) = inner_g.exit_tx.as_ref().cloned() else {
-            // Pool is shutting down. `exit_tx` was cleared in step 4 of
-            // `shutdown()`; nothing to spawn. The adapter we were handed
-            // drops here.
+            // Pool is shutting down (shutdown() step 4 cleared `exit_tx`).
+            // The live adapter we were handed has no owner; it drops here,
+            // closing the underlying socket. The peer's remote end sees a
+            // fresh connect immediately followed by a clean close.
+            // Acceptable cost on the shutdown-during-reconnect-window race.
             return;
         };
+        let epoch = inner_g.next_epoch;
+        inner_g.next_epoch += 1;
         (
             exit_tx,
             inner_g.local_caller.clone(),
             inner_g.layout.clone(),
+            epoch,
         )
     };
 
     // Build a fresh Rpc for this peer connection.
     let rpc = Rpc::new(local_caller, false);
-    let actor = PeerActor::new(node.clone(), adapter, rpc);
+    let actor = PeerActor::new(adapter, rpc);
 
     // Build the per-peer body future once. Both layouts use the same wrapper
     // so panic-to-event and completion-signal semantics are identical
-    // regardless of host.
-    let (body, completion_rx) = build_peer_body(node.clone(), actor, cmd_rx, exit_tx);
+    // regardless of host. `epoch` is stamped into the eventual `ExitNotice`
+    // so the supervisor can distinguish a stale notice (from a prior `Up`
+    // generation that has since been removed and re-added) from a current
+    // one.
+    let (body, completion_rx) = build_peer_body(node.clone(), epoch, actor, cmd_rx, exit_tx);
 
     let host = match layout {
         PoolLayout::TaskPerPeer => {
@@ -801,6 +845,7 @@ async fn spawn_peer_task_inner<A>(
             cmd_tx,
             host,
             connected_at: now,
+            epoch,
         };
         inner_g.push_event(PoolEvent::PeerUp {
             node: node.clone(),
@@ -1000,13 +1045,17 @@ fn on_connect_failure_inner<A>(
 /// loss (matching the connect-failure-after-handshake behaviour: each
 /// fresh disconnect starts its own backoff sequence). `entry.failure_count`
 /// is incremented for observability.
-fn on_peer_exit_inner<A>(inner: &Arc<Mutex<Inner<A>>>, node: NodeName, reason: PeerDownReason)
-where
+fn on_peer_exit_inner<A>(
+    inner: &Arc<Mutex<Inner<A>>>,
+    node: NodeName,
+    notice_epoch: u64,
+    reason: PeerDownReason,
+) where
     A: AsyncAdapter + Send + 'static,
     A::Error: Send + Sync + 'static,
 {
     let now = Instant::now();
-    let reason_str = format!("{reason:?}");
+    let reason_str = reason.to_string();
 
     let jitter_rand = {
         let mut inner_g = inner.lock().unwrap();
@@ -1018,10 +1067,14 @@ where
         let Some(entry) = inner_g.peers.get_mut(&node) else {
             return;
         };
-        // Only transition if still `Up`. `remove_peer` or `shutdown` may
-        // have already removed/transitioned the entry concurrently.
-        if !matches!(entry.state, PeerInternalState::Up { .. }) {
-            return;
+        // Only transition if the entry is still `Up` AND the notice's epoch
+        // matches the current generation. If the entry was removed and
+        // re-added (or transitioned by a sibling supervisor pass), the
+        // notice is stale and must be ignored -- otherwise we would tear
+        // down a freshly-healthy peer with a spurious `PeerDown`.
+        match &entry.state {
+            PeerInternalState::Up { epoch, .. } if *epoch == notice_epoch => {}
+            _ => return,
         }
 
         let reconnect = entry.reconnect.clone();
@@ -1096,7 +1149,12 @@ async fn run_supervisor<A>(
     A: AsyncAdapter + Send + 'static,
     A::Error: Send + Sync + 'static,
 {
-    while let Some(ExitNotice { node, reason }) = exit_rx.recv().await {
+    while let Some(ExitNotice {
+        node,
+        epoch,
+        reason,
+    }) = exit_rx.recv().await
+    {
         let Some(reason) = reason else {
             // Clean shutdown (peer received `ActorRequest::Shutdown`). The
             // `remove_peer` / pool-shutdown path has already removed the
@@ -1107,7 +1165,7 @@ async fn run_supervisor<A>(
             // Pool dropped; no state left to mutate. Exit.
             return;
         };
-        on_peer_exit_inner(&inner_arc, node, reason);
+        on_peer_exit_inner(&inner_arc, node, epoch, reason);
     }
 }
 
@@ -1271,6 +1329,7 @@ fn sample_jitter_rand(rng: &mut Option<Box<dyn rand::RngCore + Send>>) -> f32 {
 ///    pool discards the receiver and awaits the `JoinHandle` instead.)
 fn build_peer_body<A>(
     node: NodeName,
+    epoch: u64,
     actor: PeerActor<A>,
     cmd_rx: mpsc::Receiver<ActorRequest<A>>,
     exit_tx: mpsc::UnboundedSender<ExitNotice>,
@@ -1301,7 +1360,11 @@ where
         // Notify the supervisor. `let _ = ...` because the supervisor task
         // may already be gone (pool shutting down); the wrapper's own
         // CompletionGuard still fires for the host-completion path.
-        let _ = exit_tx.send(ExitNotice { node, reason });
+        let _ = exit_tx.send(ExitNotice {
+            node,
+            epoch,
+            reason,
+        });
     });
     (body, completion_rx)
 }

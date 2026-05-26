@@ -30,7 +30,6 @@ use std::pin::Pin;
 use rizer_dist_pool_types::PeerDownReason;
 use rizer_erldist::{AsyncAdapter, DistEvent, DistMessage, NodeDownReason};
 use rizer_rpc::Rpc;
-use rizer_symbols::NodeName;
 use tokio::sync::{mpsc, oneshot};
 
 const MAX_OUTBOUND_PER_STEP: usize = 64;
@@ -102,19 +101,18 @@ where
 /// The per-peer async actor.
 ///
 /// Drives adapter I/O interleaved with command intake. Owned exclusively by
-/// its host task.
+/// its host task. Carries no identity field: the wrapper (in
+/// `crate::pool::build_peer_body`) holds the `NodeName` and stamps it onto
+/// the [`crate::pool::ExitNotice`] when the actor returns.
 pub(crate) struct PeerActor<A: AsyncAdapter> {
-    #[allow(dead_code)]
-    node: NodeName,
     adapter: A,
     rpc: Rpc,
     pending_sends: VecDeque<DistMessage>,
 }
 
 impl<A: AsyncAdapter + Send + 'static> PeerActor<A> {
-    pub(crate) fn new(node: NodeName, adapter: A, rpc: Rpc) -> Self {
+    pub(crate) fn new(adapter: A, rpc: Rpc) -> Self {
         Self {
-            node,
             adapter,
             rpc,
             pending_sends: VecDeque::new(),

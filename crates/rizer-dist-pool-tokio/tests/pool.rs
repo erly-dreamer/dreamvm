@@ -500,6 +500,63 @@ async fn panicked_peer_reconnects_when_policy_allows() {
 }
 
 // ---------------------------------------------------------------------------
+// Regression: stale ExitNotice from a previous `Up` generation must not
+// tear down a freshly-added peer of the same name. Without per-`Up` epoch
+// stamping, a `remove + add` cycle that races a queued exit notice would
+// see the supervisor walk into the new `Up`, emit a spurious `PeerDown`,
+// and transition the fresh entry to `Reconnecting` / `Failed`.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_exit_notice_does_not_tear_down_re_added_peer() {
+    let pool = mock_pool();
+    let node = test_node("recycle@localhost");
+
+    // Run the race many times: each iteration adds, panics, removes, re-adds,
+    // and asserts the new entry stays `Up` after a brief settling window.
+    // Without the epoch fix, this test is flaky under multi-thread tokio
+    // because the supervisor's processing of the stale notice can race past
+    // the re-add and tear the new entry down.
+    for i in 0..32 {
+        pool.add_peer(node.clone()).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            pool.healthy_count() == 1,
+            "iter {i}: pool should be healthy after add"
+        );
+
+        // Provoke the exit. The wrapper sends an ExitNotice for THIS Up
+        // generation; the supervisor will process it asynchronously.
+        let _ = pool
+            .with_peer(&node, |_a, _r| {
+                Box::pin(async move {
+                    panic!("provoke-exit");
+                })
+            })
+            .await;
+
+        // Immediately remove + re-add. We want to win the race against the
+        // supervisor: the new entry's `Up` arrives before the supervisor
+        // processes the stale notice from the panicked actor.
+        pool.remove_peer(&node).await;
+        pool.add_peer(node.clone()).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Give the supervisor plenty of time to drain anything queued.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // The fresh `Up` must NOT have been torn down by the stale notice.
+        assert!(
+            pool.healthy_count() == 1,
+            "iter {i}: fresh `Up` should survive stale notice; peers: {:?}",
+            pool.peers()
+        );
+
+        pool.remove_peer(&node).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Reconnect: connector failure emits ReconnectFailed then ReconnectGaveUp
 // ---------------------------------------------------------------------------
 

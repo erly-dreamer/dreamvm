@@ -1,5 +1,6 @@
 //! Shared types for the dist-pool tier: events, config, snapshots, and fan-out results.
 
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use rizer_symbols::NodeName;
@@ -224,15 +225,22 @@ pub enum PeerDownReason {
     /// (`&'static str` and `String` payloads are extracted; other payload
     /// types render as `<non-string panic payload>`). The pool catches the
     /// panic (via `catch_unwind`) and emits this event; other peers in the
-    /// same coordinator (under `Multiplexed`) are unaffected.
-    ///
-    /// Note: today this event is emitted by the actor wrapper, but the
-    /// pool's per-peer entry is not yet transitioned to `Reconnecting` /
-    /// `Failed` from any after-`Up` exit path (adapter close, peer not
-    /// responding, panic). That gap is tracked in
-    /// `docs/process/plan.md` and applies symmetrically to every
-    /// `PeerDownReason` variant emitted post-handshake.
+    /// same coordinator (under `Multiplexed`) are unaffected. The pool's
+    /// supervisor transitions the entry through `compute_next_state` per
+    /// the configured `ReconnectPolicy`, mirroring the connect-failure path.
     Panicked(String),
+}
+
+impl fmt::Display for PeerDownReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PeerNotResponding => write!(f, "peer not responding (net_ticktime exceeded)"),
+            Self::Closed => write!(f, "peer closed the connection"),
+            Self::LivenessProbeFailed(detail) => write!(f, "liveness probe failed: {detail}"),
+            Self::AdapterError(detail) => write!(f, "adapter error: {detail}"),
+            Self::Panicked(payload) => write!(f, "actor panicked: {payload}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
