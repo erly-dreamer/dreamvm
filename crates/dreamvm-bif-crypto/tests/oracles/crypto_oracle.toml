@@ -66,14 +66,35 @@ input_hex = ""
 expected_hex = "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
 
 # ---------------------------------------------------------------------------
-# crypto:hash/2 -- sha1
+# crypto:hash/2 -- sha (SHA-1 canonical OTP atom)
 #
+# OTP uses atom 'sha' for SHA-1 (crypto.erl:704: -type sha1() :: sha.).
 # Verified against OTP 28.3:
-#   1> crypto:hash(sha, <<"abc">>).   % OTP uses atom 'sha' for SHA-1
+#   1> crypto:hash(sha, <<"abc">>).
 #   hex: a9993e364706816aba3e25717850c26c9cd0d89d
+#   2> crypto:hash(sha, <<>>).
+#   hex: da39a3ee5e6b4b0d3255bfef95601890afd80709
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "hash_sha_abc"
+function = "hash"
+algo = "sha"
+input_hex = "616263"
+expected_hex = "a9993e364706816aba3e25717850c26c9cd0d89d"
+
+[[entries]]
+name = "hash_sha_empty"
+function = "hash"
+algo = "sha"
+input_hex = ""
+expected_hex = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+
+# ---------------------------------------------------------------------------
+# crypto:hash/2 -- sha1 (alias; DREAM accepts both 'sha' and 'sha1')
 #
-# Note: OTP uses the atom 'sha' (not 'sha1') for SHA-1. DREAM registers both
-# 'sha1' and 'sha' for compatibility. This oracle entry tests 'sha1'.
+# 'sha1' is not an OTP-public atom but DREAM accepts it for compatibility.
+# Both 'sha' and 'sha1' produce identical digest bytes (same algorithm).
 # ---------------------------------------------------------------------------
 
 [[entries]]

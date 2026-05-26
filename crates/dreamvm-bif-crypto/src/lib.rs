@@ -6,8 +6,9 @@
 //! ship:
 //!
 //! - `crypto:hash/2` -- one-shot hash over a binary using a named algorithm.
-//!   Algorithms: `sha256`, `sha512`, `sha1`, `md5`, `sha3_256`, `sha3_512`.
-//!   `blake2b` returns `notsup` (no cached offline-available crate; deferred).
+//!   Algorithms: `sha` (canonical OTP SHA-1 atom), `sha256`, `sha512`,
+//!   `sha1` (alias for `sha`), `md5`, `sha3_256`, `sha3_512`.
+//!   `blake2b` returns `notsup` (deferred to v0.3+/v0.4 algorithm sweep).
 //!   Uses `ring::digest` for SHA-family; `tiny-keccak` for SHA-3; `md-5` for MD5.
 //!
 //! - `crypto:strong_rand_bytes/1` -- fills N bytes via `ring::rand::SystemRandom`.

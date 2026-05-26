@@ -148,8 +148,14 @@ fn crypto_oracle_hash_passes() {
 
             // Exception expected.
             (Err(_), None, Some(_class_reason)) => {
-                // Exception raised as expected; class/reason check below would
-                // require an AtomInterner -- deferred for BIF-level oracle tests.
+                // Exception raised as expected.
+                // v0.3 limitation: verifying the exception class/reason string
+                // (e.g. "error:notsup") requires an AtomInterner to decode the
+                // atom Term back to a string. The harness atom support lands at
+                // v0.4 alongside the broader harness extension. For now we verify
+                // that an exception is raised; the exception-case oracle entries
+                // still catch silent divergence (DREAM returning Ok when OTP
+                // raises an exception).
             }
 
             // Mismatch: expected Ok but got Err.

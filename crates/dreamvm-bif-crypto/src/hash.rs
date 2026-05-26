@@ -15,19 +15,25 @@
 //!
 //! | OTP atom    | Backend          | ring const / crate          |
 //! |-------------|------------------|-----------------------------|
+//! | `sha`       | `ring::digest`   | `digest::SHA1_FOR_LEGACY_USE_ONLY` |
 //! | `sha256`    | `ring::digest`   | `digest::SHA256`            |
 //! | `sha512`    | `ring::digest`   | `digest::SHA512`            |
-//! | `sha1`      | `ring::digest`   | `digest::SHA1_FOR_LEGACY_USE_ONLY` |
+//! | `sha1`      | `ring::digest`   | `digest::SHA1_FOR_LEGACY_USE_ONLY` (alias) |
 //! | `md5`       | `md-5`           | `Md5::digest`               |
 //! | `sha3_256`  | `tiny-keccak`    | `Sha3::v256()`              |
 //! | `sha3_512`  | `tiny-keccak`    | `Sha3::v512()`              |
-//! | `blake2b`   | deferred         | `notsup` (no cached crate)  |
+//! | `blake2b`   | deferred         | `notsup`                    |
+//!
+//! OTP atom for SHA-1 is `sha` (OTP `lib/crypto/src/crypto.erl:704`:
+//! `-type sha1() :: sha.`). DREAM accepts both `sha` and `sha1`; both
+//! map to the same digest. OTP callers use `sha`; `sha1` is accepted for
+//! compatibility with code that was written against the OTP-internal alias.
 //!
 //! OTP citations:
-//!   sha256/sha512/sha1: `lib/crypto/c_src/hash.c` `engine_hash_nif`.
+//!   sha/sha1/sha256/sha512: `lib/crypto/c_src/hash.c` `engine_hash_nif`.
 //!   sha3_256/sha3_512:  OTP 26+ wraps OpenSSL `EVP_sha3_256/EVP_sha3_512`.
 //!   md5:                OTP `EVP_md5` (legacy; still required by TLS/HTTP).
-//!   blake2b:            OTP `EVP_blake2b512`; deferred pending offline crate.
+//!   blake2b:            OTP `EVP_blake2b512`; deferred (v0.3+/v0.4 sweep).
 
 use std::sync::OnceLock;
 
@@ -87,9 +93,12 @@ pub(crate) fn bif_hash_2_inner(algo: Term, data: Term) -> Result<Term, Exception
                 let d = digest::digest(&digest::SHA512, bytes);
                 d.as_ref().to_vec()
             }
+            // OTP atom for SHA-1 is `sha` (crypto.erl:704: `-type sha1() :: sha.`).
+            // DREAM accepts `sha1` as an alias for compatibility with non-OTP callers.
+            // Both map to the same digest bytes.
             // OTP: lib/crypto/c_src/hash.c, EVP_sha1 path.
             // ring uses a legacy label but the algorithm is standard SHA-1.
-            "sha1" => {
+            "sha" | "sha1" => {
                 let d = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, bytes);
                 d.as_ref().to_vec()
             }
@@ -119,10 +128,11 @@ pub(crate) fn bif_hash_2_inner(algo: Term, data: Term) -> Result<Term, Exception
                 h.finalize(&mut out);
                 out.to_vec()
             }
-            // blake2b: deferred -- no offline-available Rust crate in this
-            // workspace build. Engineering reason: the `blake2` RustCrypto crate
-            // was not in the local cargo cache at B4 implementation time. Defers
-            // alongside streaming-hash in a v0.3+ follow-up.
+            // blake2b: deferred. The `blake2` RustCrypto crate exists but is not
+            // yet in the workspace dependency set. Adding it in isolation (for a
+            // single algorithm) would be premature; it belongs in the v0.3+/v0.4
+            // algorithm sweep when broader Phoenix-needed crypto algorithms are
+            // added together and the workspace dep footprint is reviewed as a unit.
             // OTP: lib/crypto/c_src/hash.c, EVP_blake2b512 path.
             "blake2b" => {
                 let atom = atom_notsup().clone();
