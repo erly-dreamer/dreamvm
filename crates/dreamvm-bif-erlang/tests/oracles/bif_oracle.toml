@@ -322,3 +322,63 @@ name = "is_integer_on_negative_returns_true"
 function = "is_integer"
 args = ["-1"]
 expected_value = "true"
+
+# ---------------------------------------------------------------------------
+# erlang:self/0 -- returns the calling process's Pid
+#
+# Verified against OTP 28.3:
+#   1> self().
+#   <0.1.0>   (a Pid; exact value is process-dependent)
+#
+# The oracle entry documents that self/0 always returns a term whose type is
+# Pid. The exact Pid value is bound at test time via the ProcessBifTable path,
+# not through BifTable::dispatch (self/0 is a process-aware BIF). The
+# oracle_tag = "pid_result" field signals to the process-oracle test that the
+# expected result is a Pid placeholder, not a parseable value literal.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "self_returns_pid"
+function = "self"
+args = []
+expected_value = "Pid(0)"
+oracle_tag = "pid_result"
+
+# ---------------------------------------------------------------------------
+# erlang:send/2 -- enqueue msg into target mailbox; returns msg
+#
+# Verified against OTP 28.3:
+#   1> Self = self(), Self ! hello.
+#   hello
+#   (mailbox contains hello)
+#
+# send/2 returns the message (second arg). Not dispatched via BifTable;
+# lives in ProcessBifTable. Tested by the process-oracle at the DREAM level.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "send_returns_msg"
+function = "send"
+args = ["Pid(0)", "42"]
+expected_value = "42"
+oracle_tag = "process_bif"
+
+# ---------------------------------------------------------------------------
+# erlang:spawn/3 -- spawn a process; returns a fresh Pid
+#
+# Verified against OTP 28.3:
+#   1> spawn(erlang, self, []).
+#   <0.N.0>   (a Pid distinct from the caller)
+#
+# spawn/3 returns a Pid. The returned Pid is distinct from the caller.
+# Not dispatched via BifTable; lives in ProcessBifTable. Tested by the
+# process-oracle at the DREAM level. The v0.2 spawn is a placeholder that
+# registers a Pid without executing the MFA (see bif_spawn_3 doc).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "spawn_3_returns_pid"
+function = "spawn"
+args = ["erlang", "self", "[]"]
+expected_value = "Pid(0)"
+oracle_tag = "pid_result"

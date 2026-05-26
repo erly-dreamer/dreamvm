@@ -11,6 +11,8 @@ dreamvm-term = { path = "../dreamvm-term" }
 
 [dev-dependencies]
 criterion = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
 
 [[bench]]
 name = "mailbox"

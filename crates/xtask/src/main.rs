@@ -1,16 +1,20 @@
 //! DREAM workspace maintenance commands.
 //!
 //! Subcommands:
-//! - `preflight`       -- run the full local CI sweep.
-//! - `check-layers`    -- enforce the layered-architecture rule (ADR 0001).
-//! - `gen-fixtures`    -- recompile `.beam` fixtures from sources under
+//! - `preflight`          -- run the full local CI sweep.
+//! - `check-layers`       -- enforce the layered-architecture rule (ADR 0001).
+//! - `gen-fixtures`       -- recompile `.beam` fixtures from sources under
 //!   `crates/dreamvm-test-fixtures/sources/` via the mise-pinned OTP toolchain
 //!   and write provenance.
-//! - `gen-bif-oracle`  -- spot-check the committed BIF oracle against the
+//! - `gen-bif-oracle`     -- spot-check the committed BIF oracle against the
 //!   pinned OTP and report whether the oracle is still valid. Does not
 //!   regenerate the file from scratch; the oracle is curated (see ADR 0008).
-//! - `gen-interp-oracle` -- spot-check the committed interp oracle against
+//! - `gen-interp-oracle`  -- spot-check the committed interp oracle against
 //!   the pinned OTP and report validity. Same regeneration policy as above.
+//! - `gen-process-oracle` -- spot-check the committed process-lifecycle oracle
+//!   against the pinned OTP. Verifies spawn + is_pid against OTP.
+//! - `gen-mailbox-oracle` -- spot-check the committed mailbox oracle against
+//!   the pinned OTP. Verifies FIFO self-send ordering against OTP.
 
 #![forbid(unsafe_code)]
 
@@ -31,6 +35,8 @@ fn main() {
         Some("gen-fixtures") => exit_on_err(fixtures::cmd_gen_fixtures()),
         Some("gen-bif-oracle") => exit_on_err(oracle::gen_bif_oracle()),
         Some("gen-interp-oracle") => exit_on_err(oracle::gen_interp_oracle()),
+        Some("gen-process-oracle") => exit_on_err(oracle::gen_process_oracle()),
+        Some("gen-mailbox-oracle") => exit_on_err(oracle::gen_mailbox_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -57,8 +63,10 @@ fn usage() {
     eprintln!("  preflight         run the full local CI sweep");
     eprintln!("  check-layers      enforce the layered-architecture rule");
     eprintln!("  gen-fixtures      recompile .beam fixtures via the mise-pinned OTP");
-    eprintln!("  gen-bif-oracle    spot-check the BIF oracle against pinned OTP");
-    eprintln!("  gen-interp-oracle spot-check the interp oracle against pinned OTP");
+    eprintln!("  gen-bif-oracle     spot-check the BIF oracle against pinned OTP");
+    eprintln!("  gen-interp-oracle  spot-check the interp oracle against pinned OTP");
+    eprintln!("  gen-process-oracle spot-check the process-lifecycle oracle against pinned OTP");
+    eprintln!("  gen-mailbox-oracle spot-check the mailbox oracle against pinned OTP");
 }
 
 fn cmd_preflight() -> Result<(), String> {

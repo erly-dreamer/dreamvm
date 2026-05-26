@@ -41,6 +41,12 @@ use mock_interner::{false_term, true_term};
 /// reads it alongside the standard fields. TOML unknown fields are silently
 /// ignored when deserialising into the shared struct, so the oracle file is
 /// compatible with both.
+///
+/// `oracle_tag` is an optional marker for entries that cannot be dispatched
+/// through `BifTable::dispatch`. Entries tagged `"pid_result"` or
+/// `"process_bif"` are process-aware BIFs whose dispatch requires the
+/// `ProcessBifTable`; they are documented here for coverage and verified in
+/// the process-oracle test (`crates/dreamvm-process/tests/oracle.rs`).
 #[derive(Debug, serde::Deserialize)]
 struct BifOracleEntry {
     name: String,
@@ -48,6 +54,12 @@ struct BifOracleEntry {
     args: Vec<String>,
     expected_value: Option<String>,
     expected_exception: Option<String>,
+    /// Optional tag that routes an entry to a non-standard dispatch path.
+    ///
+    /// `"pid_result"` and `"process_bif"` mark process-aware BIFs that live
+    /// in `ProcessBifTable` and cannot be dispatched via `BifTable::dispatch`.
+    #[serde(default)]
+    oracle_tag: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -118,6 +130,17 @@ fn bif_oracle_passes() {
     let bif_table = BifTable::new();
 
     for entry in &oracle.entries {
+        // Skip process-aware BIF entries: they live in ProcessBifTable, not
+        // BifTable, and are dispatched with a &Pid + &mut ProcessTable context
+        // that pure oracle dispatch cannot supply. These entries are documented
+        // here for coverage; they are verified in
+        // crates/dreamvm-process/tests/oracle.rs.
+        if entry.oracle_tag.as_deref() == Some("pid_result")
+            || entry.oracle_tag.as_deref() == Some("process_bif")
+        {
+            continue;
+        }
+
         // Parse args.
         let args: Vec<Term> = entry.args.iter().map(|a| parse_arg(a)).collect();
         let arity = args.len() as u32;
@@ -193,9 +216,19 @@ fn bif_oracle_passes() {
         }
     }
 
+    let dispatched = oracle
+        .entries
+        .iter()
+        .filter(|e| {
+            e.oracle_tag.as_deref() != Some("pid_result")
+                && e.oracle_tag.as_deref() != Some("process_bif")
+        })
+        .count();
     eprintln!(
-        "bif_oracle_passes: {} entries verified against OTP {}",
+        "bif_oracle_passes: {} entries dispatched via BifTable ({} total, {} process-bif skipped) against OTP {}",
+        dispatched,
         oracle.entries.len(),
+        oracle.entries.len() - dispatched,
         oracle.provenance.otp_version
     );
 }
