@@ -23,7 +23,7 @@ rizer-rpc = { path = "../rizer-rpc" }
 rizer-rpc-tokio = { path = "../rizer-rpc-tokio" }
 rizer-symbols = { path = "../rizer-symbols" }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
 thiserror = { workspace = true }
 rand = { workspace = true }
 console-subscriber = { version = "0.4", optional = true }

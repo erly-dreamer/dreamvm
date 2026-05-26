@@ -23,6 +23,7 @@
 #![warn(missing_docs)]
 
 mod actor;
+mod coordinator;
 mod layout;
 mod pool;
 

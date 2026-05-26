@@ -220,6 +220,12 @@ pub enum PeerDownReason {
     /// reports here rather than as `Closed` (the peer did not close) or
     /// `PeerNotResponding` (that is the missed-tick silence path).
     AdapterError(String),
+    /// The peer's actor panicked. Carries the panic payload as a string
+    /// (`&'static str` and `String` payloads are extracted; other payload
+    /// types render as `<non-string panic payload>`). The pool catches the
+    /// panic (via `catch_unwind`) and emits this event before continuing;
+    /// reconnect (if configured) fires on the usual schedule.
+    Panicked(String),
 }
 
 // ---------------------------------------------------------------------------

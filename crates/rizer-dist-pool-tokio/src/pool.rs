@@ -4,17 +4,22 @@
 //! same peer set. Peer actors run as tokio tasks (`TaskPerPeer` layout, the
 //! default) or in groups under a coordinator task (`Multiplexed` layout).
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
+use std::num::NonZeroUsize;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
 use rand::Rng as _;
 use rizer_dist_pool_types::{
-    ConnectError, FanOutError, FanOutResult, PeerSnapshot, PeerState, PoolConfig, PoolError,
-    PoolEvent, ReconnectPolicy, SkipReason,
+    ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerSnapshot, PeerState, PoolConfig,
+    PoolError, PoolEvent, ReconnectPolicy, SkipReason,
 };
 use rizer_erldist::AsyncAdapter;
 use rizer_rpc::{LocalCaller, Rpc};
@@ -22,6 +27,7 @@ use rizer_symbols::NodeName;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::actor::{ActorRequest, PeerActor, make_with_peer_request};
+use crate::coordinator::{CoordinatorId, run_coordinator};
 use crate::layout::PoolLayout;
 
 // ---------------------------------------------------------------------------
@@ -32,7 +38,7 @@ enum PeerInternalState<A: AsyncAdapter> {
     Connecting,
     Up {
         cmd_tx: mpsc::Sender<ActorRequest<A>>,
-        task: tokio::task::JoinHandle<()>,
+        host: PeerHost,
         connected_at: Instant,
     },
     Reconnecting {
@@ -45,6 +51,38 @@ enum PeerInternalState<A: AsyncAdapter> {
         since: Instant,
         last_error: String,
     },
+}
+
+/// How a peer's actor future is hosted on the tokio runtime.
+///
+/// `TaskPerPeer` layout produces `OwnTask`; `Multiplexed` layout produces
+/// `Coordinator`. The shape lets `remove_peer` and `shutdown` await the
+/// actor's exit symmetrically across layouts.
+enum PeerHost {
+    /// `tokio::spawn`'d dedicated task (one per peer).
+    OwnTask(tokio::task::JoinHandle<()>),
+    /// Future hosted inside a multiplexed coordinator. `completion_rx`
+    /// resolves when the wrapped actor future returns (normal exit, adapter
+    /// close, or caught panic).
+    Coordinator {
+        #[allow(dead_code)]
+        coord_id: CoordinatorId,
+        completion_rx: oneshot::Receiver<()>,
+    },
+}
+
+impl PeerHost {
+    /// Wait until the peer's actor future has returned.
+    async fn await_completion(self) {
+        match self {
+            Self::OwnTask(join) => {
+                let _ = join.await;
+            }
+            Self::Coordinator { completion_rx, .. } => {
+                let _ = completion_rx.await;
+            }
+        }
+    }
 }
 
 struct PeerEntry<A: AsyncAdapter> {
@@ -96,10 +134,8 @@ impl<A: AsyncAdapter> PeerEntry<A> {
 
 struct Inner<A: AsyncAdapter + Send + 'static> {
     config: PoolConfig,
-    /// Layout selects task-per-peer vs. multiplexed coordinator hosting.
-    /// Read at `spawn_peer_task` dispatch time; Multiplexed coordinator wiring
-    /// is the next v0.1 step.
-    #[allow(dead_code)]
+    /// Selects per-peer task hosting (`TaskPerPeer`) or coordinator-shared
+    /// hosting (`Multiplexed`). Read at `spawn_peer_task` dispatch time.
     layout: PoolLayout,
     local_caller: LocalCaller,
     #[allow(clippy::type_complexity)]
@@ -113,6 +149,22 @@ struct Inner<A: AsyncAdapter + Send + 'static> {
     events_tx: mpsc::Sender<PoolEvent>,
     broadcast_tx: broadcast::Sender<PoolEvent>,
     events_dropped: usize,
+    /// Multiplexed-only: live coordinator tasks. Empty under `TaskPerPeer`.
+    coordinators: HashMap<CoordinatorId, CoordinatorHandle>,
+    /// Multiplexed-only: monotonically increasing coordinator id source.
+    next_coordinator_id: u64,
+}
+
+/// Pool-side handle to a live multiplexed coordinator task.
+///
+/// The pool clones `new_peer_tx` to submit new peer futures, reads
+/// `live_count` during placement to decide whether this coordinator still
+/// has capacity, and awaits `join` during `shutdown` after dropping all
+/// senders.
+struct CoordinatorHandle {
+    join: tokio::task::JoinHandle<()>,
+    new_peer_tx: mpsc::Sender<BoxFuture<'static, ()>>,
+    live_count: Arc<AtomicUsize>,
 }
 
 impl<A: AsyncAdapter + Send + 'static> Inner<A> {
@@ -203,6 +255,8 @@ where
             events_tx,
             broadcast_tx,
             events_dropped: 0,
+            coordinators: HashMap::new(),
+            next_coordinator_id: 0,
         };
 
         Self {
@@ -261,16 +315,17 @@ where
         }
     }
 
-    /// Remove a peer. Any running task is signalled to shut down gracefully.
+    /// Remove a peer. Any running actor is signalled to shut down gracefully
+    /// and awaited (semantics are identical across both layouts).
     pub async fn remove_peer(&self, node: &NodeName) {
-        let task = {
+        let host = {
             let mut inner = self.inner.lock().unwrap();
             if let Some(entry) = inner.peers.remove(node) {
                 inner.peer_order.retain(|n| n != node);
                 match entry.state {
-                    PeerInternalState::Up { cmd_tx, task, .. } => {
+                    PeerInternalState::Up { cmd_tx, host, .. } => {
                         let _ = cmd_tx.try_send(ActorRequest::Shutdown);
-                        Some(task)
+                        Some(host)
                     }
                     _ => None,
                 }
@@ -278,8 +333,8 @@ where
                 None
             }
         };
-        if let Some(t) = task {
-            let _ = t.await;
+        if let Some(h) = host {
+            h.await_completion().await;
         }
     }
 
@@ -527,24 +582,49 @@ where
     // Shutdown
     // -----------------------------------------------------------------------
 
-    /// Gracefully shut down the pool, awaiting all peer tasks.
+    /// Gracefully shut down the pool, awaiting all peer actors and (in
+    /// `Multiplexed` layout) all coordinator tasks.
     pub async fn shutdown(self) {
-        let tasks: Vec<tokio::task::JoinHandle<()>> = {
+        // Step 1: drain peer entries, signal Shutdown to every Up peer, and
+        // collect their host handles to await. Done under the lock.
+        let (hosts, coordinators) = {
             let mut inner = self.inner.lock().unwrap();
-            inner
+            let hosts: Vec<PeerHost> = inner
                 .peers
                 .drain()
                 .filter_map(|(_, entry)| match entry.state {
-                    PeerInternalState::Up { cmd_tx, task, .. } => {
+                    PeerInternalState::Up { cmd_tx, host, .. } => {
                         let _ = cmd_tx.try_send(ActorRequest::Shutdown);
-                        Some(task)
+                        Some(host)
                     }
                     _ => None,
                 })
-                .collect()
+                .collect();
+            // Drain coordinator handles. Dropping each `new_peer_tx` (held
+            // inside `CoordinatorHandle`) signals the coordinator to exit
+            // its loop after its `FuturesUnordered` drains.
+            let coordinators: Vec<CoordinatorHandle> =
+                inner.coordinators.drain().map(|(_, h)| h).collect();
+            (hosts, coordinators)
         };
-        for t in tasks {
-            let _ = t.await;
+
+        // Step 2: await each peer's actor completion (the actor exits after
+        // processing the Shutdown request; for `Multiplexed`, this also
+        // means the peer's slot in its coordinator has been released).
+        for h in hosts {
+            h.await_completion().await;
+        }
+
+        // Step 3: await every coordinator's join. By this point every
+        // peer-future has completed, so the coordinator's `FuturesUnordered`
+        // is empty; the only thing left is for `new_peer_rx.recv()` to
+        // observe the dropped sender and return `None`.
+        for handle in coordinators {
+            // The drop in step 1 closed the channel sender; coordinator now
+            // sees `recv() = None` and returns. Join.
+            drop(handle.new_peer_tx);
+            drop(handle.live_count);
+            let _ = handle.join.await;
         }
     }
 
@@ -583,42 +663,121 @@ where
         }
     }
 
-    /// Spawn a peer actor task, transition peer to `Up`, emit `PeerUp`.
+    /// Spawn a peer actor (or place it into a multiplexed coordinator),
+    /// transition the peer to `Up`, and emit `PeerUp`.
     async fn spawn_peer_task(&self, node: NodeName, adapter: A, _reconnect: ReconnectPolicy) {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
 
-        let (events_tx, local_caller) = {
+        let (events_tx, local_caller, layout) = {
             let inner = self.inner.lock().unwrap();
-            (inner.events_tx.clone(), inner.local_caller.clone())
+            (
+                inner.events_tx.clone(),
+                inner.local_caller.clone(),
+                inner.layout.clone(),
+            )
         };
 
         // Build a fresh Rpc for this peer connection.
         let rpc = Rpc::new(local_caller, false);
+        let actor = PeerActor::new(node.clone(), adapter, rpc, events_tx.clone());
 
-        let node_for_actor = node.clone();
-        let actor = PeerActor::new(node_for_actor, adapter, rpc, events_tx);
+        // Build the per-peer body future once. Both layouts use the same
+        // wrapper so panic-to-event and completion-signal semantics are
+        // identical regardless of host.
+        let (body, completion_rx) = build_peer_body(node.clone(), actor, cmd_rx, events_tx);
 
-        let task = tokio::spawn(async move {
-            actor.run(cmd_rx).await;
-        });
+        let host = match layout {
+            PoolLayout::TaskPerPeer => {
+                let join = tokio::spawn(body);
+                // Discard the completion oneshot: JoinHandle serves the same
+                // role for the TaskPerPeer layout.
+                drop(completion_rx);
+                PeerHost::OwnTask(join)
+            }
+            PoolLayout::Multiplexed { peers_per_task } => {
+                let coord_id = self.place_into_coordinator(body, peers_per_task).await;
+                PeerHost::Coordinator {
+                    coord_id,
+                    completion_rx,
+                }
+            }
+        };
 
         let now = Instant::now();
-        {
-            let mut inner = self.inner.lock().unwrap();
-            if let Some(entry) = inner.peers.get_mut(&node) {
-                entry.state = PeerInternalState::Up {
-                    cmd_tx,
-                    task,
-                    connected_at: now,
-                };
-                inner.push_event(PoolEvent::PeerUp {
-                    node: node.clone(),
-                    at: now,
-                });
-            }
-            // If the peer was removed while we were connecting, the task exits
-            // when cmd_rx is dropped (its send-side went out of scope above).
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(entry) = inner.peers.get_mut(&node) {
+            entry.state = PeerInternalState::Up {
+                cmd_tx,
+                host,
+                connected_at: now,
+            };
+            inner.push_event(PoolEvent::PeerUp {
+                node: node.clone(),
+                at: now,
+            });
         }
+        // If the peer was removed while we were connecting, the actor exits
+        // when cmd_rx is dropped (its send-side went out of scope above).
+        // The host (task or coordinator slot) cleans itself up.
+    }
+
+    /// Place a per-peer body future into a multiplexed coordinator.
+    ///
+    /// Fill-up placement: scans existing coordinators for the first one with
+    /// `live_count < peers_per_task` and reuses it; otherwise spawns a new
+    /// coordinator. Coordinators stay alive until pool shutdown.
+    async fn place_into_coordinator(
+        &self,
+        body: BoxFuture<'static, ()>,
+        peers_per_task: NonZeroUsize,
+    ) -> CoordinatorId {
+        let max = peers_per_task.get();
+
+        // Step 1: under the inner lock, pick (or create) a coordinator,
+        // bump its live_count, and clone its sender. The lock is released
+        // before any `.await` (channel sends below).
+        let (coord_id, sender) = {
+            let mut inner = self.inner.lock().unwrap();
+
+            let chosen = inner
+                .coordinators
+                .iter()
+                .find(|(_, h)| h.live_count.load(Ordering::Relaxed) < max)
+                .map(|(id, _)| *id);
+
+            let id = match chosen {
+                Some(id) => id,
+                None => {
+                    let id = CoordinatorId(inner.next_coordinator_id);
+                    inner.next_coordinator_id += 1;
+                    let live_count = Arc::new(AtomicUsize::new(0));
+                    let (new_peer_tx, new_peer_rx) = mpsc::channel::<BoxFuture<'static, ()>>(16);
+                    let join = tokio::spawn(run_coordinator(id, new_peer_rx, live_count.clone()));
+                    inner.coordinators.insert(
+                        id,
+                        CoordinatorHandle {
+                            join,
+                            new_peer_tx,
+                            live_count,
+                        },
+                    );
+                    id
+                }
+            };
+
+            let handle = inner.coordinators.get(&id).expect("just inserted or found");
+            handle.live_count.fetch_add(1, Ordering::Relaxed);
+            (id, handle.new_peer_tx.clone())
+        };
+
+        // Step 2: send the body to the coordinator. Bounded channel; await
+        // is fine. If send fails (coordinator gone — shouldn't happen since
+        // we hold a handle through `coordinators`, but be defensive), the
+        // body drops, no panic event is emitted (the actor never ran), and
+        // the slot leaks until pool shutdown. Acceptable cost for the
+        // unreachable path.
+        let _ = sender.send(body).await;
+        coord_id
     }
 
     /// Handle a connect failure: update state, emit events, schedule retry.
@@ -867,5 +1026,63 @@ fn sample_jitter_rand(rng: &mut Option<Box<dyn rand::RngCore + Send>>) -> f32 {
     match rng {
         Some(r) => rand::Rng::random::<f32>(r.as_mut()),
         None => rand::rng().random(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Peer body wrapper
+// ---------------------------------------------------------------------------
+
+/// Build the per-peer body future and its completion signal.
+///
+/// The wrapper:
+/// 1. Runs `actor.run(cmd_rx)` inside `AssertUnwindSafe(...).catch_unwind()`.
+///    Both layouts use this so a peer panic surfaces as a typed
+///    [`PeerDownReason::Panicked`] event and never propagates further.
+///    Under `Multiplexed`, this is what preserves per-peer isolation despite
+///    the shared coordinator task.
+/// 2. After the actor returns (normal exit, adapter close, or caught panic),
+///    sends `()` on `completion_tx`. The `oneshot::Receiver<()>` is held by
+///    `PeerHost::Coordinator` so `remove_peer` and `shutdown` can await the
+///    actor's exit symmetrically across layouts. (For `TaskPerPeer`, the
+///    pool discards the receiver and awaits the `JoinHandle` instead.)
+fn build_peer_body<A>(
+    node: NodeName,
+    actor: PeerActor<A>,
+    cmd_rx: mpsc::Receiver<ActorRequest<A>>,
+    events_tx: mpsc::Sender<PoolEvent>,
+) -> (BoxFuture<'static, ()>, oneshot::Receiver<()>)
+where
+    A: AsyncAdapter + Send + 'static,
+    A::Error: Send + Sync + 'static,
+{
+    let (completion_tx, completion_rx) = oneshot::channel();
+    let body: BoxFuture<'static, ()> = Box::pin(async move {
+        let result = AssertUnwindSafe(actor.run(cmd_rx)).catch_unwind().await;
+        if let Err(payload) = result {
+            let msg = panic_message(&*payload);
+            let _ = events_tx.try_send(PoolEvent::PeerDown {
+                node,
+                reason: PeerDownReason::Panicked(msg),
+                at: Instant::now(),
+            });
+        }
+        let _ = completion_tx.send(());
+    });
+    (body, completion_rx)
+}
+
+/// Extract a printable message from a panic payload.
+///
+/// Handles the two common payload types (`&'static str` and `String`); other
+/// payload types fall back to a placeholder string. Matches the behaviour
+/// most users see in default panic hooks.
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic payload>".to_string()
     }
 }

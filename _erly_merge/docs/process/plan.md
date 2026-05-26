@@ -34,12 +34,17 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Now: Concurrency buildout substantively complete (Waves 0-9 landed; Wave 10 deferred-with-trigger).**
+**Now: Concurrency buildout substantively complete (Waves 0-9 landed;
+Wave 10 partially landed -- pool-multiplexing item done, two items remain
+deferred-with-trigger).**
 
 All ten waves of the concurrency buildout have been worked through.
-Waves 0-9 landed across ~70 commits; Wave 10 is "opportunistic"
-deferred-with-trigger items per the buildout plan and roadmap (each
-revisits when its trigger fires; nothing scheduled here).
+Waves 0-9 landed across ~70 commits. Wave 10's three "opportunistic"
+items: the `Multiplexed` pool layout coordinator landed (the config
+shape was already public; this wave completes its dispatch). The
+remaining two (`tokio-console` integration polish; per-core
+`LocalSet` variant) stay deferred per the buildout plan -- each
+revisits when its workload trigger fires.
 
 ### Landed
 - **Wave 0 (docs PR)**: ADRs 0028-0032, design docs 06-08 + glossary,
@@ -81,10 +86,16 @@ revisits when its trigger fires; nothing scheduled here).
 
 ### Wave 10 (opportunistic, deferred-with-trigger)
 Per `docs/process/concurrency-buildout-plan.md` Phase 10:
-- Pool multiplexing layout tuning.
+- ~~Pool multiplexing layout~~ -- **landed**: `rizer-dist-pool-tokio`
+  now honours `PoolLayout::Multiplexed { peers_per_task }` via a
+  coordinator that hosts grouped peer actors in a `FuturesUnordered`.
+  Fill-up placement; coordinators live until pool shutdown; per-peer
+  panics are caught at the actor-future boundary and surface as
+  `PeerDownReason::Panicked` events (same wrapping under `TaskPerPeer`
+  for symmetric semantics, closing a latent silent-panic gap there).
 - `tokio-console` integration polish.
 - Single-threaded async pool variant refinements.
-Each revisits when its workload trigger fires.
+Remaining items revisit when their workload triggers fire.
 
 ### Status
 
@@ -110,8 +121,10 @@ The follow-ups are gated work, not in-scope drift.
   in `rizer-otp-harness` behind `mock-tokio` feature. Known
   Wave-6 follow-up: async acceptor-path handshake bug (`#[ignore]`'d
   test in rizer-erldist-tokio).
-- **Wave 3 (async pool, partial):** `rizer-dist-pool-tokio` built
-  (TaskPerPeer + Multiplexed layouts, cancellation-safe).
+- **Wave 3 (async pool):** `rizer-dist-pool-tokio` built with
+  `TaskPerPeer` layout, cancellation-safe. `Multiplexed` layout
+  shipped initially as a config knob only; the coordinator that
+  realises it landed under Wave 10 (above).
 
 **Wave 3 deferred items (follow-ups before promoting blocking pool
 status to ready):**

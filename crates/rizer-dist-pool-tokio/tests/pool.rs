@@ -6,7 +6,9 @@
 
 use std::time::Duration;
 
-use rizer_dist_pool_tokio::{ConnectError, LocalCaller, Pool, PoolConfig, PoolEvent, PoolLayout};
+use rizer_dist_pool_tokio::{
+    ConnectError, LocalCaller, PeerDownReason, Pool, PoolConfig, PoolEvent, PoolLayout,
+};
 use rizer_dist_pool_types::ReconnectPolicy;
 use rizer_otp_harness::mock_async::{MockAsyncAdapter, mock_local_caller};
 use rizer_symbols::NodeName;
@@ -282,6 +284,112 @@ async fn with_peer_cancellation_does_not_corrupt_pool() {
         .with_peer(&node, |_a, _r| Box::pin(async move { 7u32 }))
         .await;
     assert_eq!(result.unwrap(), 7u32);
+}
+
+// ---------------------------------------------------------------------------
+// Per-peer panic isolation: a panicking closure surfaces as a typed
+// `PeerDownReason::Panicked` event and does not affect other peers. Runs
+// under both layouts; in `Multiplexed`, this exercises the coordinator's
+// `catch_unwind` wrapping that preserves per-peer isolation across the
+// shared task.
+// ---------------------------------------------------------------------------
+
+both_layouts!(panic_in_one_peer_does_not_affect_others, |pool: Pool<
+    MockAsyncAdapter,
+>| async move {
+    // Three peers; under `mock_pool_multiplexed` (peers_per_task=4) they
+    // all share one coordinator.
+    let nodes: Vec<NodeName> = (0..3)
+        .map(|i| test_node(&format!("p{i}@localhost")))
+        .collect();
+    for node in &nodes {
+        pool.add_peer(node.clone()).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(pool.healthy_count(), 3);
+
+    // Panic inside one peer's closure.
+    let panicking = nodes[0].clone();
+    let _ = pool
+        .with_peer(&panicking, |_a, _r| {
+            Box::pin(async move {
+                panic!("test-panic-message");
+            })
+        })
+        .await;
+
+    // Let the panic propagate through the wrapper.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // The other peers must still be reachable.
+    for node in &nodes[1..] {
+        let r = pool
+            .with_peer(node, |_a, _r| Box::pin(async move { 99u32 }))
+            .await;
+        assert_eq!(
+            r.unwrap(),
+            99u32,
+            "peer {node:?} should still work after sibling panicked"
+        );
+    }
+
+    // The PeerDown { reason: Panicked } event must have been emitted.
+    let events = pool.poll_events(Duration::from_millis(50)).await;
+    let saw_panic_event = events.iter().any(|e| {
+        matches!(
+            e,
+            PoolEvent::PeerDown {
+                reason: PeerDownReason::Panicked(msg),
+                node,
+                ..
+            } if node == &panicking && msg.contains("test-panic-message")
+        )
+    });
+    assert!(
+        saw_panic_event,
+        "expected PeerDown::Panicked for {panicking:?}; got events: {events:?}"
+    );
+});
+
+// ---------------------------------------------------------------------------
+// Multiplexed fill-up placement: with `peers_per_task = 2` and 5 peers, the
+// behavioural guarantee is that every peer ends up `Up` and reachable. We
+// exercise that placement spawns however many coordinators are needed
+// without violating per-peer health -- the internal coordinator count is not
+// public, so this test asserts the user-visible contract.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn multiplexed_fill_up_supports_more_peers_than_one_group() {
+    let pool: Pool<MockAsyncAdapter> = Pool::with_connector(
+        no_reconnect_config(),
+        test_local_caller(),
+        PoolLayout::Multiplexed {
+            peers_per_task: std::num::NonZeroUsize::new(2).unwrap(),
+        },
+        move |_node| {
+            let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+            futures_util::future::ready(Ok::<MockAsyncAdapter, ConnectError>(adapter))
+        },
+    );
+
+    let nodes: Vec<NodeName> = (0..5)
+        .map(|i| test_node(&format!("fill{i}@localhost")))
+        .collect();
+    for node in &nodes {
+        pool.add_peer(node.clone()).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(pool.healthy_count(), 5);
+
+    // Every peer is independently reachable -- a placement bug that wedged
+    // peers onto a stuck coordinator would surface here.
+    for node in &nodes {
+        let r = pool
+            .with_peer(node, |_a, _r| Box::pin(async move { 1u32 }))
+            .await;
+        assert_eq!(r.unwrap(), 1u32, "peer {node:?} not reachable");
+    }
 }
 
 // ---------------------------------------------------------------------------
