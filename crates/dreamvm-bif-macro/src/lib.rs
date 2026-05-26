@@ -44,10 +44,9 @@
 //!             ::dreamvm_term::Term::NON_VALUE
 //!         }
 //!         Err(_payload) => {
+//!             // OnceLock-cached atom; Term::atom wraps it at index=0.
 //!             process.set_exception(::dreamvm_error::Exception::error(
-//!                 ::dreamvm_term::Term(::dreamvm_term::Repr::Atom(
-//!                     ::erly_symbols::Atom::from_static("rust_panic").into(),
-//!                 )),
+//!                 ::dreamvm_term::Term::atom(/* "rust_panic" atom */),
 //!             ));
 //!             ::dreamvm_term::Term::NON_VALUE
 //!         }
@@ -453,13 +452,23 @@ fn build_wrapper_fn(
     //
     // Reason shape: fixed atom `rust_panic`. A richer `{rust_panic, Msg}`
     // shape lands at v0.3 when the process has an allocator for the message
-    // string. Using a static atom avoids allocation at BIF panic time.
+    // string. Using a OnceLock-cached atom avoids repeated allocation while
+    // not relying on a non-existent `Atom::from_static` constructor.
+    //
+    // `erly_symbols::Atom::from_utf8` takes `&[u8]`; "rust_panic" is ASCII
+    // so this never fails.
     let panic_to_exc = quote! {
-        ::dreamvm_error::Exception::error(
-            ::dreamvm_term::Term(::dreamvm_term::Repr::Atom(
-                ::erly_symbols::Atom::from_static("rust_panic").into(),
-            ))
-        )
+        {
+            use ::std::sync::OnceLock;
+            static RUST_PANIC_ATOM: OnceLock<::erly_symbols::Atom> = OnceLock::new();
+            let __atom = RUST_PANIC_ATOM.get_or_init(|| {
+                ::erly_symbols::Atom::from_utf8(b"rust_panic")
+                    .expect("rust_panic is a valid ASCII atom")
+            }).clone();
+            ::dreamvm_error::Exception::error(
+                ::dreamvm_term::Term::atom(__atom)
+            )
+        }
     };
 
     let call_and_convert = if is_result {

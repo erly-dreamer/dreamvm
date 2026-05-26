@@ -208,15 +208,29 @@ are deps of the *consumer crate*, not this crate.
   in `dreamvm-bif-erlang`, referenced as `::dreamvm_bif_erlang::BifRegistration`.
   B3 confirms or adjusts this path.
 
-- **`Term::NON_VALUE` constant path**. The wrapper generates
-  `::dreamvm_term::Term::NON_VALUE`. This assumes `Term` has a `NON_VALUE`
-  associated constant. Confirm at B3 that this constant exists and matches
-  the expected sentinel value (the BEAM THE_NON_VALUE equivalent).
+- **`Term::NON_VALUE` constant path** -- *resolved at B3a*. The
+  constant lives at `::dreamvm_term::Term::NON_VALUE`, backed by the
+  `Repr::NonValue` variant added to `dreamvm-term` at B3a. The
+  sentinel value is DREAM's equivalent of BEAM's `THE_NON_VALUE`
+  (`0xFFFFFFFFFFFFFFC0` on 64-bit BEAM); DREAM uses an enum variant
+  rather than a raw bit pattern because `Term` is not pointer-sized.
 
-- **`Atom::from_static` stability**. The panic-to-exception inline uses
-  `::erly_symbols::Atom::from_static("rust_panic")`. Confirm at B3 that
-  `erly_symbols::Atom::from_static` exists and does what the name implies
-  (creates a static-lifetime atom without runtime interning).
+- **`Atom::from_static` stability** -- *resolved at B3a*. Replaced by
+  a per-wrapper `OnceLock<Atom>` initialized via
+  `Atom::from_utf8(b"rust_panic")` on first use. `Atom::from_static`
+  does not exist in `erly_symbols`; the OnceLock pattern avoids the
+  dependency on a non-existent API. Note: N BIFs allocate N copies of
+  the `rust_panic` atom (one per OnceLock); see the new note below.
+
+- **Per-wrapper OnceLock rust_panic atom copies** (v0.5 candidate).
+  Each `#[bif]`-annotated function gets its own `OnceLock<Atom>` for
+  the `rust_panic` reason atom, meaning N BIFs allocate N copies of
+  the string. At v0.2 BIF counts are small (tens, not hundreds), so
+  the overhead is negligible. If BIF count meaningfully exceeds the
+  hundreds, v0.5 trust-model review may want to hoist this to a single
+  `pub static RUST_PANIC_ATOM: OnceLock<Atom>` in a shared location
+  (e.g., `dreamvm-bif-erlang` or `dreamvm-error`) and reference it by
+  path from the generated wrapper.
 
 - **`Term::as_list_len()` method** (B3 integration point). The macro's
   `len(argN)` cost DSL expansion calls `as_list_len()` on `&Term` and falls

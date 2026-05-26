@@ -95,9 +95,42 @@ interpreter stays as the fallback for un-JIT'd functions and unsupported opcodes
     and `P::YieldStrategy::should_yield` returns `true`, the yield path fires (v0.2
     wires the scheduler return; at v0.1 execution continues with budget reset pending
     a scheduler).
+  - `exception: Option<Exception>` -- pending exception set by
+    `#[bif]`-generated wrappers via `set_exception`. The dispatch loop
+    must `.take()` this field after every BIF wrapper call where the
+    returned term `is_non_value()` is true. Without consumption, the
+    next `set_exception` call will trip the `debug_assert` that guards
+    against stale exceptions.
   - `ip: usize` -- instruction pointer into `DreamModule::instructions`.
   - `pid: Pid` -- process identity.
   - `_policy: PhantomData<P>` -- zero-sized marker; zero runtime cost.
+
+  Methods:
+  - `pub fn set_exception(&mut self, exc: Exception)` -- records a
+    pending exception. Guarded by `debug_assert!(self.exception.is_none())`
+    to detect dispatch-loop bugs where a prior exception was not consumed.
+    Called by `#[bif]`-generated wrappers on the error and panic paths.
+  - `pub fn charge_reductions(&mut self, cost: u32)` -- decrements
+    `fcalls` by `cost` using saturating subtraction so `fcalls` stays
+    within `i32` range under extreme BIF costs. The scheduler integration
+    detects `fcalls <= 0` via `P::YieldStrategy::should_yield`.
+
+  **B2 / dispatch-loop integration contract:** when a `#[bif]`-wrapped
+  BIF is invoked and returns a term where `is_non_value()` is true, the
+  dispatch loop must `.take()` `process.exception` and propagate it:
+
+  ```text
+  let result = some_bif_bif(process, args);
+  if result.is_non_value() {
+      let exc = process.exception.take()
+          .expect("NON_VALUE implies exception was set");
+      return Err(InterpError::Exception(exc));
+  }
+  ```
+
+  Without this consumption, the next `set_exception` call from a
+  subsequent BIF dispatch will trip the `debug_assert`, surfacing the
+  bug immediately in debug builds.
 
 - **`pub type Process = ProcessImpl<LatencyPolicy>`** -- the v0.1 public type
   alias. All existing code naming `Process` continues to compile unchanged.

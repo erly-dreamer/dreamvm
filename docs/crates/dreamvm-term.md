@@ -35,6 +35,20 @@ canonical identity remains in erly.
     follow-on
   - `Binary(...)` -- representation per the binary-representation
     follow-on
+  - `NonValue` -- internal sentinel; not a BEAM term. Used by
+    `#[bif]`-generated wrappers to signal that the BIF raised an
+    exception (via `process.set_exception`) and the caller must
+    propagate it. Must never appear in a mailbox, a live register
+    that escapes the BIF-dispatch boundary, or ETF-encoded output.
+- **`Term::NON_VALUE: Term`** -- associated constant; the canonical
+  sentinel value (`Term(Repr::NonValue)`). The dispatch loop checks
+  `Term::is_non_value()` after every BIF wrapper call.
+- **`Term::is_non_value() -> bool`** -- returns `true` iff the term
+  is the `NonValue` sentinel.
+- **`Term::atom(Atom) -> Term`** -- construct an atom term outside
+  the live atom table (index=0, generation=0). See doc for foot-gun
+  caveat. Intended use: `#[bif]` macro's OnceLock-cached `rust_panic`
+  atom.
 - **`AtomIndex`** -- the packed in-VM atom identity. Wraps
   `erly_symbols::AtomId`; carries the 24-bit index + 16-bit
   generation that the atom table assigns at intern time. Packed
@@ -127,7 +141,8 @@ canonical identity remains in erly.
   `NodeName` types defined and public.
 - `Repr` covers `Atom`, `Int(i64)`, `Float(f64)`, `Pid`, `Ref`,
   `Port`, `Cons`, `Nil`, `Tuple`. Map and Binary variants exist
-  with placeholder representations.
+  with placeholder representations. `NonValue` sentinel variant
+  added at v0.2 B3a for `#[bif]`-generated wrapper signalling.
 - Conversion helpers (`From` / `Into` impls) between `Term` and
   identity types, between `Term` and primitive Rust types where
   unambiguous.
@@ -195,6 +210,13 @@ foundation tier.
 No DREAM-crate dependencies; this is the foundation.
 
 ## Open questions
+
+- **`Term::atom(Atom)` index-0 collision.** The constructor packs
+  `index=0, generation=0`, safe today because no v0.2 caller reads
+  `.index()` on reason atoms. The v0.5 multi-tenant trust review
+  should audit all `.index()` call sites against this potential
+  collision (table index 0 belongs to whatever atom was interned
+  first, usually the module name or `nonode@nohost`).
 
 - **Map representation choice for v0.2.** Small-map (sorted
   array) vs hash-array-mapped-trie threshold. Per

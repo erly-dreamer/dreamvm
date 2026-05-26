@@ -36,6 +36,8 @@
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
+use erly_symbols::Atom;
+
 use crate::{AtomIndex, Pid, Port, Ref};
 
 // ---------------------------------------------------------------------------
@@ -114,6 +116,32 @@ pub enum Repr {
     /// The full heap-binary / refc-binary / sub-binary representation
     /// lands at v0.2 with `dreamvm-gc`.
     Binary(Vec<u8>),
+
+    // --- internal sentinel -- not a BEAM term ---
+    /// Internal sentinel: not a valid BEAM term.
+    ///
+    /// `NonValue` is DREAM's equivalent of BEAM's `THE_NON_VALUE` sentinel
+    /// (the bit pattern `0xFFFFFFFFFFFFFFC0` on 64-bit BEAM). It is used
+    /// exclusively by `#[bif]`-generated wrappers to signal that the BIF
+    /// raised an exception (via `process.set_exception`) and the caller
+    /// must propagate that exception rather than consume the returned term.
+    ///
+    /// ## Visibility rules
+    ///
+    /// - The dispatch loop checks `Term::is_non_value()` after every BIF
+    ///   call site and routes to exception handling.
+    /// - User-visible BIF bodies (`_inner` functions) must never return
+    ///   `NonValue`; the `#[bif]` wrapper is the only constructor site.
+    /// - `NonValue` must never appear in a mailbox, a register file that
+    ///   escapes the BIF-dispatch boundary, or an ETF-encoded term.
+    ///
+    /// ## Match behaviour
+    ///
+    /// `Debug`, `PartialEq`, `Ord`, `Hash`, and `Clone` handle `NonValue`
+    /// with `unreachable!()` or identity semantics as documented on each
+    /// impl. `term_rank` panics on `NonValue`; callers must gate on
+    /// `is_non_value()` before comparing or ordering.
+    NonValue,
 }
 
 // Manual Debug to give clean output even for the boxed variants.
@@ -131,6 +159,7 @@ impl std::fmt::Debug for Repr {
             Self::Nil => write!(f, "Nil"),
             Self::Cons(cell) => write!(f, "Cons({:?}, {:?})", cell.0, cell.1),
             Self::Binary(bytes) => write!(f, "Binary({bytes:?})"),
+            Self::NonValue => write!(f, "NonValue"),
         }
     }
 }
@@ -179,6 +208,49 @@ impl std::fmt::Debug for Repr {
 #[repr(transparent)]
 pub struct Term(pub Repr);
 
+impl Term {
+    /// Internal sentinel used by `#[bif]`-generated wrappers to signal that
+    /// the BIF raised an exception.
+    ///
+    /// The dispatch loop checks `Term::is_non_value()` after every BIF call
+    /// and routes to the process's pending exception when true. `NON_VALUE`
+    /// must never appear in a mailbox, a live register, or ETF-encoded output.
+    ///
+    /// Corresponds conceptually to BEAM's `THE_NON_VALUE` sentinel
+    /// (`0xFFFFFFFFFFFFFFC0` on 64-bit BEAM). DREAM uses an enum variant
+    /// rather than a raw bit pattern because `Term` is not pointer-sized.
+    pub const NON_VALUE: Term = Term(Repr::NonValue);
+
+    /// Returns `true` iff this term is the internal `NON_VALUE` sentinel.
+    ///
+    /// Call sites that accept a `Term` returned by a BIF wrapper must gate
+    /// on this before using the value.
+    #[inline]
+    pub fn is_non_value(&self) -> bool {
+        matches!(self.0, Repr::NonValue)
+    }
+
+    /// Construct an atom Term outside the live atom table.
+    ///
+    /// Packs the atom with `index=0, generation=0`, bypassing the atom
+    /// table. Equality on the returned AtomIndex delegates to the
+    /// canonical `erly_symbols::Atom` (string content), so this works
+    /// for any code path that uses `==` or `Hash` on the atom.
+    ///
+    /// **Foot-gun:** any code that calls `.index()` on the returned
+    /// AtomIndex will get 0, which collides with whatever atom IS at
+    /// table index 0. Safe today (no v0.2 caller reads `.index()` on
+    /// reason atoms), but documented to flag the v0.5 trust-model
+    /// review trigger.
+    ///
+    /// Intended use: BIF panic-recovery exception reasons via the
+    /// `#[bif]` macro's OnceLock-cached `rust_panic` atom.
+    #[inline]
+    pub fn atom(a: Atom) -> Term {
+        Term(Repr::Atom(AtomIndex::pack(a, 0, 0)))
+    }
+}
+
 impl std::fmt::Debug for Term {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
@@ -220,6 +292,12 @@ fn term_rank(repr: &Repr) -> u8 {
         Repr::Nil => 8,
         Repr::Cons(_) => 9,
         Repr::Binary(_) => 10,
+        // NonValue is not a BEAM term and has no rank. The dispatch loop gates
+        // on is_non_value() before invoking any comparison; reaching here is
+        // a bug in the calling code.
+        Repr::NonValue => {
+            panic!("term_rank called on Term::NON_VALUE -- caller must check is_non_value() first")
+        }
     }
 }
 
@@ -265,6 +343,10 @@ impl PartialEq for Term {
             (Repr::Nil, Repr::Nil) => true,
             (Repr::Cons(a), Repr::Cons(b)) => a == b,
             (Repr::Binary(a), Repr::Binary(b)) => a == b,
+            // NonValue == NonValue: true, so that `result == Term::NON_VALUE`
+            // works in the dispatch loop. NonValue != any valid BEAM term
+            // (cross-type wildcard below handles those cases).
+            (Repr::NonValue, Repr::NonValue) => true,
             // Cross-type (different discriminants): never equal.
             _ => false,
         }
@@ -354,6 +436,7 @@ impl Ord for Term {
             (Repr::Binary(a), Repr::Binary(b)) => compare_binaries(a, b),
             // All same-rank pairs should be handled above; this branch
             // is unreachable given the rank assignments in `term_rank`.
+            // NonValue has no rank and is caught by term_rank's panic above.
             _ => unreachable!("same rank but unhandled variant pair"),
         }
     }
@@ -459,6 +542,12 @@ impl Hash for Term {
                 10u8.hash(state);
                 bytes.hash(state);
             }
+            // NonValue: stable hash for the sentinel. Uses discriminant 255u8
+            // (outside the 0..10 range used by valid BEAM terms) so it cannot
+            // collide with any valid term's hash under any reasonable hasher.
+            Repr::NonValue => {
+                255u8.hash(state);
+            }
         }
     }
 }
@@ -481,6 +570,7 @@ impl Clone for Term {
             Repr::Nil => Self(Repr::Nil),
             Repr::Cons(cell) => Self(Repr::Cons(cell.clone())),
             Repr::Binary(bytes) => Self(Repr::Binary(bytes.clone())),
+            Repr::NonValue => Self(Repr::NonValue),
         }
     }
 }
@@ -1361,6 +1451,51 @@ mod tests {
             term_hash(&r2),
             "equal Refs (after zero stripping) must hash equal"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Term::NON_VALUE sentinel
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn non_value_is_non_value() {
+        assert!(Term::NON_VALUE.is_non_value());
+    }
+
+    #[test]
+    fn non_value_distinct_from_int_zero() {
+        assert!(!Term::from(0i64).is_non_value());
+        assert_ne!(Term::NON_VALUE, Term::from(0i64));
+    }
+
+    #[test]
+    fn non_value_distinct_from_nil() {
+        assert!(!nil().is_non_value());
+        assert_ne!(Term::NON_VALUE, nil());
+    }
+
+    #[test]
+    fn non_value_distinct_from_false_atom() {
+        // The Erlang atom `false` is a valid term; NON_VALUE must not equal it.
+        let false_atom = atom("false");
+        assert!(!false_atom.is_non_value());
+        assert_ne!(Term::NON_VALUE, false_atom);
+    }
+
+    #[test]
+    fn non_value_equals_itself() {
+        // Needed for dispatch-loop `result == Term::NON_VALUE` checks.
+        assert_eq!(Term::NON_VALUE, Term::NON_VALUE);
+    }
+
+    #[test]
+    fn term_atom_constructor_creates_valid_atom() {
+        let a: erly_symbols::Atom = "rust_panic".parse().expect("valid atom");
+        let t = Term::atom(a.clone());
+        assert!(!t.is_non_value());
+        // The term should compare equal to another atom with the same name.
+        let t2 = Term::atom(a);
+        assert_eq!(t, t2);
     }
 
     // ------------------------------------------------------------------

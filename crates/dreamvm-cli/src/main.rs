@@ -285,6 +285,7 @@ fn format_term(term: &dreamvm::Term, atom_table: &dreamvm_atom_table::AtomTable)
         Repr::Port(_) => "#Port<...>".to_string(),
         Repr::Map(_) => "#{...}".to_string(),
         Repr::Binary(bytes) => format!("<<{bytes:?}>>"),
+        Repr::NonValue => "#NonValue<sentinel>".to_string(),
     }
 }
 

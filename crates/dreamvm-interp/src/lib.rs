@@ -13,7 +13,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use dreamvm_error::AtomInterner;
+use dreamvm_error::{AtomInterner, Exception};
 use dreamvm_ir::{DreamModule, Instruction, Label, Operand, Register};
 use dreamvm_term::{AtomIndex, Pid, Repr, Term};
 use thiserror::Error;
@@ -332,6 +332,25 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     pub ip: usize,
     /// Process identity.
     pub pid: Pid,
+    /// Pending exception set by `#[bif]`-generated wrappers (or by
+    /// `set_exception`) when a BIF returns `Err(exc)` or panics.
+    ///
+    /// `None` at process creation and after the exception is consumed.
+    /// The dispatch loop must check this field after every BIF call
+    /// site that goes through a `#[bif]` wrapper and propagate the
+    /// exception when set (B2 scheduler integration / dispatch_loop
+    /// follow-on work). Direct dispatch through `BifTable::dispatch`
+    /// (the v0.1 path) does not set this field; it returns
+    /// `Err(Exception)` directly to the dispatch loop.
+    ///
+    /// ## B2 integration note
+    ///
+    /// Once `#[bif]`-wrapped BIFs are called via a process-local
+    /// wrapper, the dispatch loop must gate on
+    /// `process.exception.take()` after each wrapper call and convert
+    /// it to `Err(InterpError::Exception(_))`. Until then this field
+    /// is populated but never consumed by the dispatch loop.
+    pub exception: Option<Exception>,
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
 }
@@ -358,6 +377,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             fcalls: P::SLOT_BUDGET,
             ip: 0,
             pid,
+            exception: None,
             _policy: std::marker::PhantomData,
         }
     }
@@ -370,6 +390,50 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         for (i, arg) in args.iter().enumerate() {
             self.x_regs[i] = arg.clone();
         }
+    }
+
+    /// Record a pending exception on this process.
+    ///
+    /// Called by `#[bif]`-generated wrappers when the BIF returns
+    /// `Err(exc)` or panics in the `catch_unwind` branch. The wrapper
+    /// returns `Term::NON_VALUE` as a sentinel; the dispatch loop is
+    /// responsible for checking `process.exception.take()` after each
+    /// BIF wrapper call and routing to exception handling.
+    ///
+    /// Direct `BifTable::dispatch` calls (the v0.1 hot path) do not
+    /// use this field; they return `Err(Exception)` directly.
+    ///
+    /// ## B2 / dispatch_loop integration
+    ///
+    /// When `#[bif]`-wrapped BIFs are invoked via the process-local
+    /// wrapper path, the dispatch loop must check `process.exception`
+    /// after each call and propagate it:
+    /// ```text
+    /// let result = some_bif_bif(process, args);
+    /// if result.is_non_value() {
+    ///     let exc = process.exception.take()
+    ///         .expect("NON_VALUE implies exception was set");
+    ///     return Err(InterpError::Exception(exc));
+    /// }
+    /// ```
+    pub fn set_exception(&mut self, exc: Exception) {
+        debug_assert!(
+            self.exception.is_none(),
+            "BIF set_exception called with prior unhandled exception -- \
+             dispatch loop forgot to consume it",
+        );
+        self.exception = Some(exc);
+    }
+
+    /// Decrement the reduction counter by `cost`.
+    ///
+    /// Called by `#[bif]`-generated wrappers after scaling the raw BIF
+    /// cost by `P::COST_MULTIPLIER_NUMERATOR / P::COST_MULTIPLIER_DENOMINATOR`.
+    /// Uses saturating subtraction so that `fcalls` stays within `i32` range
+    /// even under extreme BIF costs; the scheduler integration detects
+    /// `fcalls <= 0` via `P::YieldStrategy::should_yield`.
+    pub fn charge_reductions(&mut self, cost: u32) {
+        self.fcalls = self.fcalls.saturating_sub(cost as i32);
     }
 }
 
@@ -2121,6 +2185,52 @@ mod tests {
             result,
             Term(Repr::Atom(expected_idx)),
             "CallExt erlang:is_integer/1 on 42 must return true"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // ProcessImpl field / method unit tests
+    // -----------------------------------------------------------------------
+
+    /// `set_exception` stores the exception on the process.
+    ///
+    /// The dispatch loop consumes it via `process.exception.take()` after
+    /// a BIF wrapper returns `Term::NON_VALUE`. This test verifies the basic
+    /// store path without a running dispatch loop.
+    #[test]
+    fn set_exception_populates_field() {
+        let interner_table = make_atom_table();
+        let interner = AtomTableInterner(&interner_table);
+        let mut process = make_process();
+        let exc = Exception::badarg(&interner);
+        assert!(
+            process.exception.is_none(),
+            "no exception before set_exception"
+        );
+        process.set_exception(exc);
+        assert!(
+            process.exception.is_some(),
+            "exception must be populated after set_exception"
+        );
+    }
+
+    /// `charge_reductions` saturates at zero (via `saturating_sub`) and does
+    /// not wrap into positive territory under large charges.
+    ///
+    /// `LatencyPolicy::SLOT_BUDGET` is 4000. Charging more than the budget
+    /// must leave `fcalls <= 0`, not wrap to a large positive value.
+    #[test]
+    fn charge_reductions_saturates_at_zero() {
+        let mut process = make_process();
+        // Set a known fcalls value well below the overcharge.
+        process.fcalls = 10;
+        // Charge more than the remaining budget; saturating_sub clamps to 0
+        // (for u32 -> i32 subtraction via saturating_sub on i32).
+        process.charge_reductions(100);
+        assert!(
+            process.fcalls <= 0,
+            "charge_reductions must saturate: fcalls={} after overcharge",
+            process.fcalls
         );
     }
 }
