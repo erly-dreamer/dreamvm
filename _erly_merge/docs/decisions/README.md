@@ -187,6 +187,11 @@ one that links the old.
   everywhere: `erly-X` (sans-io codec), `erly-X-blocking`,
   `erly-X-tokio`, `erly-X-host-{blocking,tokio}`. The
   `-live` suffix is retired.
+- [0033](0033-msrv-1.85-for-edition-2024.md) -- Supersedes
+  ADR 0028's MSRV. Workspace MSRV bumps to 1.85 to match
+  the edition-2024 floor; the previous 1.75 was inconsistent
+  with `edition = "2024"`. ADR 0028's RPITIT motivation is
+  still satisfied (1.85 >> 1.75).
 
 ### Concurrency direction (2026-05)
 

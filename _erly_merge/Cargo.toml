@@ -150,7 +150,7 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
-rust-version = "1.75"
+rust-version = "1.85"
 
 [workspace.dependencies]
 # Build-time deps. Workspace deps for runtime crates land here as
@@ -227,7 +227,8 @@ rustls-pki-types = { version = "1.9", features = ["std"] }
 # trait-variant provides #[trait_variant::make(AsyncAdapter: Send)] for deriving
 # Send-bounded async trait variants from a LocalAsyncAdapter source. Type-only
 # macro machinery; no runtime pull-in. Required by erly-erldist (ADR 0028).
-# Requires Rust >= 1.75 for RPITIT support (workspace MSRV is already 1.75).
+# Requires Rust >= 1.75 for RPITIT support (workspace MSRV is 1.85 per ADR 0033;
+# more than satisfies the 1.75 floor that ADR 0028 originally introduced).
 trait-variant = "0.1"
 # nix provides POSIX wrappers (eventfd, socketpair, select) for the blocking
 # adapter waker (ADR 0030). Used by erly-erldist-blocking and the TLS sibling.
