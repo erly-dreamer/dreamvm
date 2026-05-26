@@ -1,0 +1,7 @@
+error: #[bif] requires `name = "..."`
+ --> tests/compile_fail/missing_name.rs:5:1
+  |
+5 | #[bif(module = "erlang", arity = 1, cost = 1)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `bif` (in Nightly builds, run with -Z macro-backtrace for more info)

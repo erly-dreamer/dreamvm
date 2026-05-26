@@ -1,0 +1,5 @@
+error: unknown #[bif] key `trapping`
+ --> tests/compile_fail/unknown_key.rs:5:61
+  |
+5 | #[bif(module = "erlang", name = "abs", arity = 1, cost = 1, trapping = true)]
+  |                                                             ^^^^^^^^

@@ -1,0 +1,7 @@
+error: #[bif] requires `arity = N`
+ --> tests/compile_fail/missing_arity.rs:5:1
+  |
+5 | #[bif(module = "erlang", name = "abs", cost = 1)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `bif` (in Nightly builds, run with -Z macro-backtrace for more info)

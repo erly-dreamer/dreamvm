@@ -1,0 +1,246 @@
+# dreamvm-bif-macro
+
+Status: in progress
+Milestone: v0.2
+Layer: exempt -- proc-macro crate (per ADR 0001)
+
+## What this crate is
+
+`dreamvm-bif-macro` is the proc-macro crate that provides the `#[bif]`
+attribute for declaring DREAM native functions (BIFs). From v0.2 onward,
+every BIF DREAM ships is written via `#[bif]` (ADR 0003). The macro
+generates the per-pool monomorphized wrapper, the reduction-cost function,
+and metadata constants from a simple attributed Rust function, eliminating
+the repetitive boilerplate that v0.1's hand-written BIFs required.
+
+The crate is compile-time only: `proc-macro = true`, no runtime deps. The
+generated code references types in the consumer crate's context.
+
+## Scope
+
+- **`#[bif(module, name, arity, cost)]` attribute macro** -- the sole
+  public export. Annotates a Rust function to declare it as a BEAM BIF.
+
+- **Generated inner function** -- the user's body, renamed to
+  `<fn_name>_inner`. Preserves all user-supplied attributes and doc
+  comments.
+
+- **Generated cost function** -- `fn <fn_name>_cost(...)  -> u32`.
+  Evaluates the cost DSL expression at call time. Parameters are
+  `_`-prefixed to suppress unused-variable warnings for the common
+  `cost = N` (literal) case.
+
+- **Generated per-pool wrapper** -- `pub fn <fn_name>_bif<P: SchedulingPolicy>`.
+  Extracts arguments from `&[Term]`, applies reduction cost scaled by
+  `P::COST_MULTIPLIER_NUMERATOR / COST_MULTIPLIER_DENOMINATOR`, calls the
+  inner function, isolates Rust panics (converting them to `error:rust_panic`
+  exceptions), and returns `Term::NON_VALUE` with the exception recorded on
+  the process if the inner function raises or panics.
+
+- **Generated metadata constants** -- `<FN_NAME>_MODULE: &str`,
+  `<FN_NAME>_NAME: &str`, `<FN_NAME>_ARITY: u32`. Useful for introspection
+  and for B3's inventory registration extension.
+
+- **Cost expression DSL** (v0.2 Phase 1 scope):
+  - Literal integer: `cost = 1`.
+  - `len(argN)` call returning the list/binary length of the Nth arg
+    (1-indexed); falls back to 1 for non-list/non-binary terms.
+  - Binary arithmetic: `+`, `-`, `*`, `/` combining the above.
+  - Parentheses for grouping.
+  - Division by zero guard: `div` in the DSL returns 0 on zero divisor ("free BIF", aligns with the wrapper's outer `checked_div -> unwrap_or(0)` policy scaling).
+  - All operations saturate at `u32::MAX` to avoid wrapping.
+
+- **Arity validation** -- compile error if `arity = N` does not match the
+  Rust function's actual parameter count.
+
+- **Unknown key rejection** -- compile error on any unrecognised `#[bif]`
+  attribute key (e.g. `trapping = true` before trapping support lands).
+
+- **`arg0` rejection** -- cost DSL arguments are 1-indexed; `arg0` is a
+  compile error with a clear message.
+
+- **Self-receiver rejection** -- `fn bif_foo(&mut self, ...)` is rejected
+  at macro time.
+
+## Out of scope
+
+### Out of domain
+
+- **BIF semantics.** The macro owns wiring, not behaviour. Correctness of
+  what a BIF computes is the BIF author's responsibility.
+- **Scheduler policy implementation.** `SchedulingPolicy`, `Process`,
+  `LatencyPolicy` etc. live in `dreamvm-interp` (introduced at A1).
+- **BIF dispatch table (BifTable).** The runtime dispatch table and MFA
+  lookup live in `dreamvm-bif-erlang` (v0.1) and will be rewritten at B3.
+- **Runtime types (Term, Exception, AtomInterner).** These live in
+  `dreamvm-term` and `dreamvm-error`. The macro generates code that
+  references them by absolute path in the consumer's context; it does not
+  own them.
+
+### Deferred (with engineering reason)
+
+- **`inventory::submit!` registration** (B3). The generated wrapper emits
+  metadata constants but NOT an `inventory::submit!` call. Reasons: (1) the
+  `BifRegistration` type lives in `dreamvm-bif-erlang`, which is rewritten at
+  B3; (2) proc-macro crates cannot export runtime types, so `BifRegistration`
+  cannot live here; (3) the B3 rewrite is where the registration type and
+  `inventory::collect!` call will be introduced. B3 extends the macro to emit
+  the `inventory::submit!` block once `BifRegistration` exists.
+
+- **`#[bif(trapping)]` and `TrappingBif<T>`** (v0.3). Trapping BIFs yield
+  mid-call and need dispatcher trap-and-resume support. Per
+  `scheduler-policy/discussion.md`, that infrastructure lands with multi-pool
+  work at v0.3+. Attempting to use `trapping = true` at v0.2 is a compile
+  error (unknown key).
+
+- **Type-specialized signatures** (v0.4). `fn bif_add_typed(a: i64, b: i64) -> ...`
+  generates both a Term entry and a native-typed entry for JIT use. Deferred
+  with the Cranelift JIT at v0.4.
+
+- **`spec` annotation** (v0.5+). Erlang-spec string attached to the BIF for
+  module-load-time type checking and JIT call-site verification. Deferred with
+  `dreamvm-types` at v0.5+.
+
+- **`size(argN)` and `depth(argN)` cost functions** (v0.3+). In-domain DSL
+  extensions; deferred because no v0.2 BIF requires them, and adding without a
+  consumer is premature abstraction.
+
+- **Full wrapper compile-pass tests** (B3). The generated wrapper calls
+  `process.set_exception(exc)` and `process.charge_reductions(cost)`. At A3,
+  `dreamvm-interp`'s `ProcessImpl` does not yet have those methods (they land
+  with B3's process-model integration). The compile-fail tests and DSL unit
+  tests are A3-gated; the full wrapper integration tests are B3-gated.
+
+- **Richer panic reason shape** (`{rust_panic, Msg}`) (v0.3+). Currently
+  panics become `error:rust_panic` (a fixed atom). A richer
+  `{rust_panic, Msg, Backtrace}` tuple lands at v0.3 when the process has a
+  heap allocator for the message string.
+
+## Definition of done (v0.2)
+
+- `#[bif(module, name, arity, cost)]` macro attribute compiles and produces
+  the inner function, cost function, wrapper, and metadata constants.
+- Arity mismatch detected at compile time.
+- Unknown keys detected at compile time.
+- Cost DSL Phase 1 parsed at macro time: literal integers and `len(argN)`
+  combined with `+`, `-`, `*`, `/`, and parentheses.
+- `arg0` rejected with a clear compile error.
+- Wrapper generates `process.set_exception(exc)` for `Err(exc)` returns and
+  for panics; `process.charge_reductions(cost)` for reduction accounting.
+  (Compiles in the consumer crate's context once B3 adds those methods.)
+- 17 DSL unit tests + 8 compile-fail trybuild tests green.
+- `cargo xtask check-layers` green (crate in excluded set as proc-macro).
+- `just preflight` green (fmt + build + clippy + test + check-layers).
+- Scope doc written; status `in progress` until C6 release-readiness walk.
+
+## Performance budget
+
+- **Macro expansion** (compile time): O(arity) token generation; no heap
+  pressure beyond normal `proc_macro2` token tree allocation. No budget
+  constraint; macro expansion is not on the hot path.
+- **Generated cost function** (runtime): inlined; for a literal cost the
+  compiler folds to a constant. For `len(argN)`: one field access or a
+  short iteration; no allocation.
+- **Generated wrapper overhead** (runtime): argument extraction from `args`
+  slice (N array reads), one `catch_unwind` frame (zero overhead on the
+  happy path with modern Rust's exception tables), one cost multiplication
+  (folded for LatencyPolicy), one match arm.
+- No formal benchmarks at A3. The criterion benchmark harness (C4 chunk)
+  will set baselines for BIF dispatch overhead at v0.2.
+
+## Test strategy
+
+- **DSL unit tests** (17 in `src/cost.rs`): cover the tokenizer and parser
+  for all grammar constructs; boundary cases (`arg0`, trailing tokens, unknown
+  identifiers, overflow, whitespace variants). These run under `cargo test`
+  with no external deps.
+
+- **Compile-fail trybuild tests** (8 in `tests/compile_fail/`): verify that
+  invalid `#[bif]` invocations produce the expected compile errors. Error
+  messages are captured in committed `.stderr` sidecar files and diffed on each
+  run. Cover: missing `module`, `name`, `arity`, `cost`; arity mismatch;
+  unknown key; `arg0` in cost DSL; out-of-range `argN` in cost DSL.
+
+- **Full wrapper integration tests** (deferred to B3): verify that the
+  generated wrapper compiles and behaves correctly with live `dreamvm-interp`
+  types (`process.set_exception`, `process.charge_reductions`). The B3 rewrite
+  of `dreamvm-bif-erlang` is the real integration test.
+
+- No `.beam` fixtures or differential oracle: this crate does not execute
+  BEAM bytecode; its output is Rust code, not BEAM-observable behaviour.
+
+## Runtime stance
+
+Compile-time only. The `proc-macro = true` lib produces no runtime code.
+The generated code runs in the consumer crate; its runtime stance is
+determined by the consumer (typically sans-io per ADR 0002 for BIF crates).
+
+## Dependencies
+
+- `syn = "2"` (with `full` + `extra-traits` features) -- Rust item parsing.
+- `quote = "1"` -- token stream construction.
+- `proc-macro2 = "1"` -- typed token stream manipulation.
+
+**Dev dependencies:**
+
+- `trybuild = "1"` -- compile-fail test harness; drives the `.rs` test
+  fixtures in `tests/compile_fail/` and diffs expected `.stderr` snapshots.
+
+No runtime deps. The generated code references `::dreamvm_interp`,
+`::dreamvm_term`, `::dreamvm_error`, `::erly_symbols` by absolute path; those
+are deps of the *consumer crate*, not this crate.
+
+## Open questions
+
+- **`set_exception` and `charge_reductions` method signatures** (B3
+  integration point). The generated wrapper calls these methods on
+  `::dreamvm_interp::ProcessImpl<P>`. B3 must add them with the signatures
+  the generated code expects:
+  - `fn set_exception(&mut self, exc: dreamvm_error::Exception)`
+  - `fn charge_reductions(&mut self, cost: u32)` -- or equivalent direct
+    `fcalls` manipulation.
+  At A3, the compile-pass trybuild tests are deferred for this reason.
+
+- **Inventory registration type path** (B3 integration point). At B3, the
+  macro should be extended to emit `inventory::submit!` with a
+  `BifRegistration` type. The type needs to live in a non-proc-macro crate
+  (proc-macro crates cannot export runtime types). Current plan: type lives
+  in `dreamvm-bif-erlang`, referenced as `::dreamvm_bif_erlang::BifRegistration`.
+  B3 confirms or adjusts this path.
+
+- **`Term::NON_VALUE` constant path**. The wrapper generates
+  `::dreamvm_term::Term::NON_VALUE`. This assumes `Term` has a `NON_VALUE`
+  associated constant. Confirm at B3 that this constant exists and matches
+  the expected sentinel value (the BEAM THE_NON_VALUE equivalent).
+
+- **`Atom::from_static` stability**. The panic-to-exception inline uses
+  `::erly_symbols::Atom::from_static("rust_panic")`. Confirm at B3 that
+  `erly_symbols::Atom::from_static` exists and does what the name implies
+  (creates a static-lifetime atom without runtime interning).
+
+- **`Term::as_list_len()` method** (B3 integration point). The macro's
+  `len(argN)` cost DSL expansion calls `as_list_len()` on `&Term` and falls
+  back to 1 on `None`. Confirm at B3 that `dreamvm_term::Term::as_list_len`
+  exists with signature `fn(&self) -> Option<usize>` and returns the proper
+  length for `Repr::Cons` chains and `Repr::Binary`, consistent with the cost
+  model in `bif-integration/discussion.md`.
+
+- **Panic payload dropped** (v0.3 enrichment). The wrapper's `catch_unwind`
+  recovery branch produces `error:rust_panic` and silently drops the panic
+  payload. At v0.3, when the process has a heap allocator, the wrapper should
+  capture the panic message in the exception reason (a `{rust_panic, Msg}`
+  tuple) to aid debugging.
+
+- **`debug_assert_eq!` arity check** (v0.5+ hardening). The generated wrapper
+  uses `debug_assert_eq!` to verify `args.len() == arity`. In the v0.2
+  single-tenant trust model this is sufficient (the interpreter is trusted
+  to pass the right arity). At v0.5+ with multi-tenant hardening, this should
+  be upgraded to a hard `assert_eq!` or a proper checked rejection path so
+  that malicious or buggy bytecode cannot underindex `args` and panic.
+
+- **`is_result_return` is a name-only heuristic**. The macro recognises
+  `Result<Term, _>` returns by matching the outermost path segment `Result`.
+  Type aliases (`type MyResult<T> = Result<T, Exception>`) and qualified paths
+  (`std::result::Result`) are treated as bare `Term` returns, not
+  `Result`-returns. BIF authors must use the unqualified `Result` ident for
+  the heuristic to fire correctly.

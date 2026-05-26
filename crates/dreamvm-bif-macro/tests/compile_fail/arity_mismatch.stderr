@@ -1,0 +1,5 @@
+error: #[bif(arity = 2)] but function has 1 parameter(s)
+ --> tests/compile_fail/arity_mismatch.rs:6:1
+  |
+6 | fn bif_abs(n: u32) -> u32 {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -1,0 +1,38 @@
+//! Integration tests for the `#[bif]` macro using `trybuild`.
+//!
+//! ## Test categories
+//!
+//! **Compile-fail** (all gating at A3):
+//! These verify that invalid `#[bif]` invocations produce the correct
+//! compile errors. They exercise the macro's parse and validation logic
+//! without requiring any runtime types.
+//!
+//! **Compile-pass** (partial at A3; full wrapper tests deferred to B3):
+//! A3's compile-pass tests verify the inner function and metadata constant
+//! generation only -- the parts that don't reference `::dreamvm_interp::Process`.
+//! The full wrapper tests (exercising `process.set_exception` and
+//! `process.charge_reductions`) are deferred to B3 when those methods land
+//! on `ProcessImpl`. See the scope doc's Open questions.
+//!
+//! ## Why not test the wrapper at A3
+//!
+//! The generated wrapper references `::dreamvm_interp::Process<P>` and calls
+//! `process.set_exception(exc)` and `process.charge_reductions(cost)`.
+//! At A3, `dreamvm-interp`'s `ProcessImpl` does not yet have those methods
+//! (they land as part of the B3 process-model integration). The compile-fail
+//! tests confirm that the macro's parse/validation logic is correct;
+//! the B3 integration tests will confirm the wrapper compiles and behaves
+//! correctly with the live runtime types.
+
+#[test]
+fn compile_fail_tests() {
+    let t = trybuild::TestCases::new();
+    t.compile_fail("tests/compile_fail/missing_module.rs");
+    t.compile_fail("tests/compile_fail/missing_name.rs");
+    t.compile_fail("tests/compile_fail/missing_arity.rs");
+    t.compile_fail("tests/compile_fail/missing_cost.rs");
+    t.compile_fail("tests/compile_fail/arity_mismatch.rs");
+    t.compile_fail("tests/compile_fail/unknown_key.rs");
+    t.compile_fail("tests/compile_fail/cost_arg0.rs");
+    t.compile_fail("tests/compile_fail/cost_arg_out_of_range.rs");
+}

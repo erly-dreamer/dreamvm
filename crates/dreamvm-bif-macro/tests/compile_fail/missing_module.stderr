@@ -1,0 +1,7 @@
+error: #[bif] requires `module = "..."`
+ --> tests/compile_fail/missing_module.rs:5:1
+  |
+5 | #[bif(name = "abs", arity = 1, cost = 1)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `bif` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -1,0 +1,18 @@
+[package]
+name = "dreamvm-bif-macro"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The #[bif] proc-macro: generates per-pool monomorphized BIF wrappers with reduction accounting, panic isolation, and inventory registration"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { workspace = true }
+quote = { workspace = true }
+proc-macro2 = { workspace = true }
+
+[dev-dependencies]
+trybuild = { workspace = true }

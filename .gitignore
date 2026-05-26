@@ -3,6 +3,8 @@
 Cargo.lock.bak
 .DS_Store
 erl_crash.dump
+# trybuild scratch dirs (regenerated per test run)
+**/wip/
 
 # Override global gitignore: this project intentionally tracks CLAUDE.md
 # as project documentation for agents working in the repo.

@@ -1,0 +1,5 @@
+error: `arg0` is not valid; arguments are 1-indexed in the cost DSL
+ --> tests/compile_fail/cost_arg0.rs:5:60
+  |
+5 | #[bif(module = "lists", name = "length", arity = 1, cost = "len(arg0)")]
+  |                                                            ^^^^^^^^^^^

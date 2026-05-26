@@ -1,0 +1,7 @@
+error: cost DSL `len(arg3)` is out of range: the BIF has 2 parameter(s) (1-indexed)
+ --> tests/compile_fail/cost_arg_out_of_range.rs:9:1
+  |
+9 | #[bif(module = "erlang", name = "foo", arity = 2, cost = "len(arg3)")]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `bif` (in Nightly builds, run with -Z macro-backtrace for more info)
