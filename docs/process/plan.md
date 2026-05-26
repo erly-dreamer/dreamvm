@@ -22,35 +22,36 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**v0.3 F1: process BIF expansion in `dreamvm-bif-erlang`**.
-Migrate `erlang:spawn/3`, `erlang:send/2`, `erlang:self/0` off the
-hand-written `ProcessBifTable` path and onto `#[bif(wants_process =
-true)]`. Add the v0.3 process BIF surface (`process_flag/2`,
-`monitor/2-3`, `demonitor/1-2`, `exit/2`, `link/1`, `unlink/1`,
-`spawn_link/3`, `send/3` with `[noconnect]`, `cancel_timer/2`,
-`process_info/2`, `function_exported/3`). Closes the v0.2
-partial-ADR-0003 exception. Depends on E1 (landed).
+**v0.3 A1: `dreamvm-bif-lists`**. Implement the v0.3 `lists:*` BIF
+surface on `#[bif]` -- a prioritised subset of OTP's `lists` module
+(target ~80 functions; ship the load-bearing set for OTP
+behaviours + Phoenix-readiness survey). Pure functional BIFs; no
+process context. New crate at layer 6 (stub registered at W0).
+DoD: `Status: ready` flip on `dreamvm-bif-lists.md` once the
+release-readiness walk clears at Z3; oracle entries added to the
+shared BIF oracle. OTP citations in code comments. Depends on
+W0 (landed) + E1 (landed; `#[bif]` macro is the substrate).
 
 ## Last completed
 
-**E2: signal queue separation** (2026-05-26; 3 commits -- impl +
-scope docs + fix-pass per loop.md's review-post-commit pattern).
-`dreamvm-process` gains a typed `Signal` enum (Exit / Down /
-Monitor / Link / Unlink) with a per-process `SignalQueue`. The
-dispatcher drains signals at `LoopRec` boundaries before peeking
-the mailbox; `Signal::Exit` either kills the process or converts
-to `{'EXIT', From, Reason}` per the `trap_exit` flag; `Signal::Down`
-converts to the standard `{'DOWN', Ref, process, Pid, Reason}`
-message shape. The scheduler's wakeup path drains both message
-wakeups and signal wakeups (Waiting -> Runnable on either). Two
-integration tests (`crates/dreamvm-sched/tests/signal_drain.rs`)
-pin the dispatcher signal-drain + scheduler signal-wakeup round
-trip end-to-end -- including both kill-path and `trap_exit=true`
-mailbox-conversion paths. BEAM-compat deviation: drain happens
-only at `LoopRec`, not at slot entry/exit; CPU-bound processes
-with no receive will not see incoming signals until the next
-receive (documented in `dreamvm-process.md` and the dispatcher
-comment). Unblocks F1 + G1.
+**F1: process BIF expansion in `dreamvm-bif-erlang`** (2026-05-26;
+2 commits -- impl `74a6b34` + fix-pass `4640143`). Migrated 3
+v0.2 hand-rolled process BIFs (`spawn/3`, `send/2`, `self/0`) onto
+`#[bif(wants_process = true)]`. Added 13 new v0.3 process BIFs
+(`process_flag/2`, `monitor/2-3`, `demonitor/1-2`, `exit/2`,
+`link/1`, `unlink/1`, `spawn_link/3`, `send/3` with `[noconnect]`,
+`cancel_timer/2`, `process_info/2`, `function_exported/3`).
+Signal-queue integration on the 4 BIFs that need it
+(`exit/2`, `link/1`, `unlink/1`, `monitor/2`); `exit/2` wakeup
+propagation threaded via a `ProcessTable::pending_signal_wakeups`
+stash that the interp drains into `ProcessBifCtx.signal_wakeups`
+post-dispatch. `function_exported/3` consults `BifTable::lookup`
+for builtins (`erlang:+/2` etc. now return `true`).
+`cancel_timer/2` with `{async, true}` raises `badarg` (timer wheel
+is v0.4+; fail-loud preserves gen_server hibernate_after
+correctness). 35 process BIF unit tests + integration tests for
+signal-drain wakeup propagation + 10 oracle entries. Closes the
+v0.2 partial-ADR-0003 exception.
 
 ## Up next
 
