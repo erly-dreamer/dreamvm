@@ -13,7 +13,7 @@
 //! }
 //! ```
 //!
-//! ## Generated code shape
+//! ## Generated code shape (normal BIF)
 //!
 //! For the example above the macro emits approximately:
 //!
@@ -57,6 +57,48 @@
 //!     }
 //! }
 //! ```
+//!
+//! ## Generated code shape (`wants_process = true`)
+//!
+//! When `wants_process = true` is set, the user writes an inner function with
+//! `caller: &Pid` as the first parameter and `table: &mut ConcreteType` as the
+//! last, sandwiching the normal Erlang-arity arguments:
+//!
+//! ```rust,ignore
+//! #[bif(module = "erlang", name = "self", arity = 0, cost = 1, wants_process = true)]
+//! fn bif_self(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+//!     Ok(Term(Repr::Pid(caller.clone())))
+//! }
+//! ```
+//!
+//! The generated wrapper adds `caller` and `table` as extra parameters. The
+//! table type is taken directly from the user's last parameter type (concrete,
+//! not generic), so the inner call type-checks without a generic bound:
+//!
+//! ```text
+//! pub fn bif_self_bif<P, Proc>(
+//!     process: &mut Proc,
+//!     caller: &::dreamvm_term::Pid,
+//!     table: &mut ProcessTable,   // concrete -- from user's fn signature
+//!     args: &[::dreamvm_term::Term],
+//! ) -> ::dreamvm_term::Term
+//! where
+//!     P: ::dreamvm_bif_traits::SchedulingPolicy,
+//!     Proc: ::dreamvm_bif_traits::BifProcess,
+//! { ... }
+//! ```
+//!
+//! The inner fn is renamed to `bif_self_inner`; the cost fn sees only the
+//! middle `arity` params (empty for arity=0). This matches the v0.2
+//! hand-written `ProcessBifFn` signature shape exactly.
+//!
+//! ## Arity validation (`wants_process = true`)
+//!
+//! When `wants_process = true`, the Rust function must have exactly
+//! `arity + 2` parameters: the first is `caller` and the last is `table`.
+//! The middle `arity` parameters are the Erlang arguments extracted from
+//! `args`. For example, `erlang:spawn/3` with `wants_process = true` expects
+//! a Rust function with 5 parameters: `caller`, 3 Erlang args, `table`.
 //!
 //! ## Inventory registration (B3 integration)
 //!
@@ -171,6 +213,13 @@ struct BifArgs {
     name: String,
     arity: u32,
     cost: CostExpr,
+    /// When `true`, the user function has `caller: &Pid` as its first
+    /// parameter and `table: &mut ProcTable` as its last parameter,
+    /// sandwiching the normal Erlang-arity arguments. The generated wrapper
+    /// gains two extra parameters (`caller` and `table`) and passes them
+    /// through to the inner function. See the crate-level doc for the full
+    /// generated shape.
+    wants_process: bool,
 }
 
 fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
@@ -181,6 +230,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     let mut name: Option<String> = None;
     let mut arity: Option<u32> = None;
     let mut cost: Option<CostExpr> = None;
+    let mut wants_process: bool = false;
 
     for meta in &metas {
         match meta {
@@ -238,6 +288,16 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                             }
                         });
                     }
+                    "wants_process" => {
+                        if let Lit::Bool(b) = lit {
+                            wants_process = b.value();
+                        } else {
+                            return Err(syn::Error::new_spanned(
+                                lit,
+                                "wants_process must be a bool literal (`true` or `false`)",
+                            ));
+                        }
+                    }
                     other => {
                         return Err(syn::Error::new_spanned(
                             path,
@@ -273,6 +333,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         name,
         arity,
         cost,
+        wants_process,
     })
 }
 
@@ -284,24 +345,41 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     let args = parse_bif_args(attr)?;
 
     // Validate arity against the Rust function's parameter count.
+    //
+    // `wants_process = true`: the Rust function has `arity + 2` parameters --
+    // `caller: &Pid` prepended and `table: &mut ProcTable` appended. The
+    // middle `arity` parameters are the Erlang-level arguments.
+    //
+    // Normal BIF: `arity` parameters exactly (the Erlang arguments).
     let param_count = user_fn.sig.inputs.len() as u32;
-    if param_count != args.arity {
-        return Err(syn::Error::new_spanned(
-            &user_fn.sig,
+    let expected_param_count = if args.wants_process {
+        args.arity + 2
+    } else {
+        args.arity
+    };
+    if param_count != expected_param_count {
+        let msg = if args.wants_process {
+            format!(
+                "#[bif(arity = {}, wants_process = true)] but function has {} parameter(s) \
+                 (expected {} = arity + 2: caller + {} Erlang arg(s) + table)",
+                args.arity, param_count, expected_param_count, args.arity
+            )
+        } else {
             format!(
                 "#[bif(arity = {})] but function has {} parameter(s)",
                 args.arity, param_count
-            ),
-        ));
+            )
+        };
+        return Err(syn::Error::new_spanned(&user_fn.sig, msg));
     }
 
-    // Collect parameter names (or synthesise argN for complex patterns).
-    let mut param_names: Vec<Ident> = Vec::new();
+    // Collect all parameter names (or synthesise argN for complex patterns).
+    let mut all_param_names: Vec<Ident> = Vec::new();
     for (i, input) in user_fn.sig.inputs.iter().enumerate() {
         match input {
             FnArg::Typed(pat_type) => match pat_type.pat.as_ref() {
-                Pat::Ident(PatIdent { ident, .. }) => param_names.push(ident.clone()),
-                _ => param_names.push(format_ident!("arg{}", i)),
+                Pat::Ident(PatIdent { ident, .. }) => all_param_names.push(ident.clone()),
+                _ => all_param_names.push(format_ident!("arg{}", i)),
             },
             FnArg::Receiver(r) => {
                 return Err(syn::Error::new_spanned(
@@ -312,8 +390,26 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         }
     }
 
+    // For `wants_process = true`, split param lists:
+    //   caller_name = all_param_names[0]
+    //   erlang_param_names = all_param_names[1..=arity]
+    //   table_name = all_param_names[arity + 1]
+    // For normal BIFs, all params are the Erlang params.
+    let (caller_name, erlang_param_names, table_name): (Option<Ident>, Vec<Ident>, Option<Ident>) =
+        if args.wants_process {
+            let caller = all_param_names[0].clone();
+            // Middle slice: indices 1..1+arity. Safe for arity=0 (empty slice).
+            let arity = args.arity as usize;
+            let erlang: Vec<Ident> = all_param_names[1..1 + arity].to_vec();
+            let table = all_param_names[1 + arity].clone();
+            (Some(caller), erlang, Some(table))
+        } else {
+            (None, all_param_names.clone(), None)
+        };
+
     // Collect parameter types for the cost function signature.
-    let param_types: Vec<&Type> = user_fn
+    // For `wants_process`, cost only sees the middle `arity` params.
+    let all_param_types: Vec<&Type> = user_fn
         .sig
         .inputs
         .iter()
@@ -323,23 +419,57 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         })
         .collect();
 
+    let erlang_param_types: Vec<&Type> = if args.wants_process {
+        let arity = args.arity as usize;
+        all_param_types[1..1 + arity].to_vec()
+    } else {
+        all_param_types.clone()
+    };
+
     let orig_name = &user_fn.sig.ident;
     let inner_name = format_ident!("{}_inner", orig_name);
     let wrapper_name = format_ident!("{}_bif", orig_name);
     let cost_fn_name = format_ident!("{}_cost", orig_name);
 
     let inner_fn = build_inner_fn(&user_fn, &inner_name);
-    let cost_fn = build_cost_fn(&cost_fn_name, &param_names, &param_types, &args.cost)?;
+    let cost_fn = build_cost_fn(
+        &cost_fn_name,
+        &erlang_param_names,
+        &erlang_param_types,
+        &args.cost,
+    )?;
 
     let is_result = is_result_return(&user_fn.sig.output);
-    let wrapper_fn = build_wrapper_fn(
-        &wrapper_name,
-        &inner_name,
-        &cost_fn_name,
-        &param_names,
-        args.arity,
-        is_result,
-    );
+    let wrapper_fn = if args.wants_process {
+        let caller = caller_name.expect("wants_process guarantees caller_name is Some");
+        let table = table_name.expect("wants_process guarantees table_name is Some");
+        // Extract the concrete table type from the last parameter's type.
+        // We use all_param_types (not erlang_param_types) since the table is the
+        // last param in the full list.
+        let table_type = all_param_types
+            .last()
+            .expect("wants_process guarantees at least 2 params (caller + table)");
+        build_process_wrapper_fn(
+            &wrapper_name,
+            &inner_name,
+            &cost_fn_name,
+            &caller,
+            &erlang_param_names,
+            &table,
+            table_type,
+            args.arity,
+            is_result,
+        )
+    } else {
+        build_wrapper_fn(
+            &wrapper_name,
+            &inner_name,
+            &cost_fn_name,
+            &erlang_param_names,
+            args.arity,
+            is_result,
+        )
+    };
 
     // Metadata constants for the MFA triple. Useful for introspection and
     // for the B3-era inventory registration that will be added when
@@ -543,6 +673,168 @@ fn build_wrapper_fn(
             // (1/10) the division reduces yield frequency. checked_div guards
             // CooperativePolicy (DENOMINATOR = 1, NUMERATOR = 0) which
             // evaluates to 0 via saturating_mul, not a divide-by-zero.
+            let __cost: u32 = __raw_cost
+                .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                .unwrap_or(0);
+            process.charge_reductions(__cost);
+
+            #call_and_convert
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Process-aware wrapper function (`wants_process = true`)
+// ---------------------------------------------------------------------------
+
+/// Build the wrapper for a BIF that needs access to the calling process and
+/// the process table.
+///
+/// The generated signature is:
+/// ```text
+/// pub fn bif_foo_bif<P, Proc>(
+///     process: &mut Proc,
+///     caller: &::dreamvm_term::Pid,
+///     table: &mut <user_table_type>,
+///     args: &[::dreamvm_term::Term],
+/// ) -> ::dreamvm_term::Term
+/// where
+///     P: ::dreamvm_bif_traits::SchedulingPolicy,
+///     Proc: ::dreamvm_bif_traits::BifProcess,
+/// ```
+///
+/// `table_type` is the concrete type extracted from the user's last
+/// parameter. Using a concrete type avoids the `ProcTable: ?Sized` generic
+/// that would prevent the inner function (which uses the concrete type) from
+/// being called -- Rust cannot unify a generic `ProcTable` at the wrapper's
+/// call boundary with a concrete type in the inner function's signature. The
+/// concrete type is typically `dreamvm_process::ProcessTable` for v0.3 BIFs;
+/// any type works at v0.2 (e.g. stub types in compile-pass tests).
+///
+/// This also avoids introducing a `dreamvm-process` dependency into
+/// `dreamvm-bif-traits` (layer 5; `dreamvm-process` is layer 6): the macro
+/// emits the type name as a token, not as a trait bound, so no import is
+/// needed in the traits crate.
+///
+/// The inner function is called with `(caller, arg0, ..., argN, table)`,
+/// matching the v0.2 hand-written `ProcessBifFn` shape exactly. The Erlang
+/// arguments are extracted from `args[0..arity]`; `caller` and `table` are
+/// passed through from the wrapper's own parameters.
+#[allow(clippy::too_many_arguments)]
+fn build_process_wrapper_fn(
+    wrapper_name: &Ident,
+    inner_name: &Ident,
+    cost_fn_name: &Ident,
+    caller_name: &Ident,
+    erlang_param_names: &[Ident],
+    table_name: &Ident,
+    table_type: &Type,
+    arity: u32,
+    is_result: bool,
+) -> TokenStream2 {
+    // Extract each Erlang argument from the `args` slice.
+    let arg_extractions: Vec<TokenStream2> = (0..arity as usize)
+        .map(|i| {
+            let name = &erlang_param_names[i];
+            quote! { let #name = args[#i].clone(); }
+        })
+        .collect();
+
+    // References passed to the cost function.
+    let cost_args: Vec<TokenStream2> = erlang_param_names.iter().map(|n| quote! { &#n }).collect();
+
+    // Inline panic-to-exception conversion (same as the normal wrapper).
+    let panic_to_exc = quote! {
+        {
+            use ::std::sync::OnceLock;
+            static RUST_PANIC_ATOM: OnceLock<::erly_symbols::Atom> = OnceLock::new();
+            let __atom = RUST_PANIC_ATOM.get_or_init(|| {
+                ::erly_symbols::Atom::from_utf8(b"rust_panic")
+                    .expect("rust_panic is a valid ASCII atom")
+            }).clone();
+            ::dreamvm_error::Exception::error(
+                ::dreamvm_term::Term::atom(__atom)
+            )
+        }
+    };
+
+    // The inner function call includes caller and table alongside Erlang args.
+    // Signature: fn bif_foo_inner(caller, arg0, ..., argN, table) -> ...
+    let inner_call_args = {
+        let mut v: Vec<TokenStream2> = Vec::new();
+        v.push(quote! { #caller_name });
+        for name in erlang_param_names {
+            v.push(quote! { #name });
+        }
+        v.push(quote! { #table_name });
+        v
+    };
+
+    let call_and_convert = if is_result {
+        quote! {
+            let __result = ::std::panic::catch_unwind(
+                ::std::panic::AssertUnwindSafe(|| #inner_name(#(#inner_call_args),*))
+            );
+            match __result {
+                Ok(Ok(t)) => t,
+                Ok(Err(exc)) => {
+                    process.set_exception(exc);
+                    ::dreamvm_term::Term::NON_VALUE
+                }
+                Err(_payload) => {
+                    process.set_exception(#panic_to_exc);
+                    ::dreamvm_term::Term::NON_VALUE
+                }
+            }
+        }
+    } else {
+        quote! {
+            let __result = ::std::panic::catch_unwind(
+                ::std::panic::AssertUnwindSafe(|| #inner_name(#(#inner_call_args),*))
+            );
+            match __result {
+                Ok(t) => t,
+                Err(_payload) => {
+                    process.set_exception(#panic_to_exc);
+                    ::dreamvm_term::Term::NON_VALUE
+                }
+            }
+        }
+    };
+
+    quote! {
+        /// Per-pool monomorphized process-aware BIF wrapper (generated by `#[bif(wants_process = true)]`).
+        ///
+        /// Extracts Erlang arguments from `args`, applies reduction cost, passes
+        /// `caller` and `table` through to the inner function, isolates panics,
+        /// and returns `Term::NON_VALUE` with the exception recorded on `process`
+        /// if the inner function raises or panics.
+        ///
+        /// `P: SchedulingPolicy`, `Proc: BifProcess` are from `dreamvm-bif-traits`.
+        /// The `table` parameter type matches the user's declared last-parameter
+        /// type exactly (concrete, not generic), so the call to the inner function
+        /// type-checks without a generic `ProcTable` parameter on the wrapper.
+        #[inline]
+        pub fn #wrapper_name<P, Proc>(
+            process: &mut Proc,
+            #caller_name: &::dreamvm_term::Pid,
+            #table_name: #table_type,
+            args: &[::dreamvm_term::Term],
+        ) -> ::dreamvm_term::Term
+        where
+            P: ::dreamvm_bif_traits::SchedulingPolicy,
+            Proc: ::dreamvm_bif_traits::BifProcess,
+        {
+            debug_assert_eq!(
+                args.len(),
+                #arity as usize,
+                "process-aware BIF {} called with wrong argument count",
+                stringify!(#wrapper_name),
+            );
+            #(#arg_extractions)*
+
+            let __raw_cost: u32 = #cost_fn_name(#(#cost_args),*);
             let __cost: u32 = __raw_cost
                 .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
                 .checked_div(P::COST_MULTIPLIER_DENOMINATOR)

@@ -18,8 +18,10 @@ generated code references types in the consumer crate's context.
 
 ## Scope
 
-- **`#[bif(module, name, arity, cost)]` attribute macro** -- the sole
+- **`#[bif(module, name, arity, cost)]` attribute macro** -- the primary
   public export. Annotates a Rust function to declare it as a BEAM BIF.
+  The optional `wants_process = true` attribute (v0.3 E1) selects the
+  process-aware wrapper variant (see below).
 
 - **Generated inner function** -- the user's body, renamed to
   `<fn_name>_inner`. Preserves all user-supplied attributes and doc
@@ -50,8 +52,28 @@ generated code references types in the consumer crate's context.
   - Division by zero guard: `div` in the DSL returns 0 on zero divisor ("free BIF", aligns with the wrapper's outer `checked_div -> unwrap_or(0)` policy scaling).
   - All operations saturate at `u32::MAX` to avoid wrapping.
 
+- **`wants_process = true` extension** (v0.3 E1) -- generates a
+  process-aware wrapper. The user function must have `arity + 2` parameters:
+  `caller: &Pid` first, the normal `arity` Erlang args in the middle, and
+  `table: &mut ConcreteTableType` last. The generated wrapper signature:
+  ```rust
+  pub fn bif_foo_bif<P, Proc>(
+      process: &mut Proc,
+      caller: &::dreamvm_term::Pid,
+      table: &mut ConcreteTableType,   // concrete from user's fn param
+      args: &[::dreamvm_term::Term],
+  ) -> ::dreamvm_term::Term
+  where
+      P: ::dreamvm_bif_traits::SchedulingPolicy,
+      Proc: ::dreamvm_bif_traits::BifProcess,
+  ```
+  The table type is taken directly from the user's last parameter type
+  (concrete, not generic), so no layer violation in `dreamvm-bif-traits`.
+  The cost function sees only the middle `arity` Erlang params.
+
 - **Arity validation** -- compile error if `arity = N` does not match the
-  Rust function's actual parameter count.
+  Rust function's actual parameter count (or `arity + 2` when
+  `wants_process = true`).
 
 - **Unknown key rejection** -- compile error on any unrecognised `#[bif]`
   attribute key (e.g. `trapping = true` before trapping support lands).
@@ -133,6 +155,18 @@ generated code references types in the consumer crate's context.
 - `just preflight` green (fmt + build + clippy + test + check-layers).
 - Scope doc written; status `in progress` until C6 release-readiness walk.
 
+## Definition of done (v0.3 E1 extension)
+
+- `wants_process = true` parsed without error; unknown keys still rejected.
+- `arity + 2` parameter count enforced at compile time.
+- Process-aware wrapper generated with the `(process, caller, table, args)`
+  signature; concrete table type taken from the user's last fn parameter.
+- Inner function renamed to `_inner`; cost function sees only the middle
+  `arity` Erlang params (correct for cost DSL `argN` references).
+- 17 DSL unit tests + 8 compile-fail trybuild tests still green (no regression).
+- 1 compile-pass trybuild test (`tests/compile_pass/wants_process.rs`) green,
+  exercising arity=0, arity=1, and arity=3 with end-to-end wrapper invocation.
+
 ## Performance budget
 
 - **Macro expansion** (compile time): O(arity) token generation; no heap
@@ -183,8 +217,10 @@ determined by the consumer (typically sans-io per ADR 0002 for BIF crates).
 
 **Dev dependencies:**
 
-- `trybuild = "1"` -- compile-fail test harness; drives the `.rs` test
-  fixtures in `tests/compile_fail/` and diffs expected `.stderr` snapshots.
+- `trybuild = "1"` -- compile-fail + compile-pass test harness.
+- `dreamvm-bif-traits`, `dreamvm-term`, `dreamvm-error`, `erly-symbols` --
+  added at E1 to support the `wants_process` compile-pass test which
+  exercises the generated wrapper end-to-end with stub trait impls.
 
 No runtime deps. The generated code references `::dreamvm_interp`,
 `::dreamvm_term`, `::dreamvm_error`, `::erly_symbols` by absolute path; those

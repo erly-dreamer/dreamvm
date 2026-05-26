@@ -7,14 +7,18 @@
 //! compile errors. They exercise the macro's parse and validation logic
 //! without requiring any runtime types.
 //!
-//! **Compile-pass** (partial at A3; full wrapper tests deferred to B3):
+//! **Compile-pass** (partial at A3; `wants_process` added at E1):
 //! A3's compile-pass tests verify the inner function and metadata constant
 //! generation only -- the parts that don't reference `::dreamvm_interp::Process`.
 //! The full wrapper tests (exercising `process.set_exception` and
 //! `process.charge_reductions`) are deferred to B3 when those methods land
 //! on `ProcessImpl`. See the scope doc's Open questions.
 //!
-//! ## Why not test the wrapper at A3
+//! `wants_process.rs` (added at E1) exercises `#[bif(wants_process = true)]`
+//! end-to-end with stub `BifProcess` / `SchedulingPolicy` impls. The generated
+//! wrapper is invoked in `main` to confirm the full signature compiles.
+//!
+//! ## Why not test the normal wrapper at A3
 //!
 //! The generated wrapper references `::dreamvm_interp::Process<P>` and calls
 //! `process.set_exception(exc)` and `process.charge_reductions(cost)`.
@@ -35,4 +39,10 @@ fn compile_fail_tests() {
     t.compile_fail("tests/compile_fail/unknown_key.rs");
     t.compile_fail("tests/compile_fail/cost_arg0.rs");
     t.compile_fail("tests/compile_fail/cost_arg_out_of_range.rs");
+}
+
+#[test]
+fn wants_process_compile_pass() {
+    let t = trybuild::TestCases::new();
+    t.pass("tests/compile_pass/wants_process.rs");
 }

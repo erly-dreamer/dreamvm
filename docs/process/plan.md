@@ -22,30 +22,27 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**v0.3 E1: `#[bif(wants_process = true)]` macro extension**.
-Extend `dreamvm-bif-macro` to accept `wants_process = true` and
-generate wrappers that pass `&mut Process<P>` to the inner BIF
-function alongside normal args. Small surface touch to
-`dreamvm-bif-traits` if a new trait variant is needed.
-**Out of scope** for this chunk: migrating the 3 v0.2 hand-written
-process BIFs (spawn/3, send/2, self/0) onto the macro -- that's
-F1. E1 ships the macro + a compile-pass trybuild test; migration
-is F1.
+**v0.3 F1: process BIF expansion in `dreamvm-bif-erlang`**.
+Migrate `erlang:spawn/3`, `erlang:send/2`, `erlang:self/0` off the
+hand-written `ProcessBifTable` path and onto `#[bif(wants_process =
+true)]`. Add the v0.3 process BIF surface (`process_flag/2`,
+`monitor/2-3`, `demonitor/1-2`, `exit/2`, `link/1`, `unlink/1`,
+`spawn_link/3`, `send/3` with `[noconnect]`, `cancel_timer/2`,
+`process_info/2`, `function_exported/3`). Closes the v0.2
+partial-ADR-0003 exception. Depends on E1 (landed).
 
 ## Last completed
 
-**D2: GC trigger wireup** (2026-05-26; landed as buildout commit
-plus review-fix follow-up). `Scheduler::run_one` now calls
-`proc.heap.gc_minor(&roots, None)` at every slot boundary (after
-wakeup drain, before spawn-intent drain). `gc_minor` auto-escalates
-to `gc_major` per `erl_gc.c:800`. `ResourceDropHook` parameter slot
-in place; passed `None` pending `Term::Resource` variant (A6+).
-GC-stress oracle ships at `crates/dreamvm-sched/tests/oracle_gc.rs`
-with 4 entries from `gc_stress.beam` (N=0,1,10,500). Two BEAM-compat
-deviations documented in `dreamvm-sched.md`: trigger-on-every-slot
-vs C BEAM's need-driven allocation-pressure trigger; full-x_regs
-root set vs C BEAM's `live`-tagged subset. Both narrow in v0.3+
-when the relevant interp grow items land.
+**E1: `#[bif(wants_process = true)]` macro extension** (2026-05-26).
+`dreamvm-bif-macro` now accepts `wants_process = true`. The generated
+wrapper signature: `pub fn bif_foo_bif<P, Proc>(process, caller:
+&::dreamvm_term::Pid, table: <concrete-type>, args)`. Table type taken
+from the user's last fn parameter (concrete, not generic -- avoids
+layer violation in `dreamvm-bif-traits`). Arity check enforces
+`arity + 2` Rust params when `wants_process = true`. Compile-pass test
+at `tests/compile_pass/wants_process.rs` exercises arity=0/1/3 with
+end-to-end wrapper invocation. All gates green; `dreamvm-bif-erlang.md`
+Open Q resolved.
 
 ## Recent landings (carry-forward from v0.2)
 

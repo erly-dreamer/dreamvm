@@ -304,12 +304,11 @@ maintainer):
   not differential-tested until v0.2 when `dreamvm-term` gains
   `Float`-vs-`Int` cross-tag tests and the term-notation parser
   expansion enables oracle entries for mixed-numeric inputs.
-- **`#[bif(wants_process = true)]` macro extension** (v0.3). At v0.2 the
-  three process BIFs (`spawn/3`, `send/2`, `self/0`) are hand-written and
-  registered in `ProcessBifTable` rather than `BIF_REGISTRY`. At v0.3+,
-  when the multi-threaded scheduler redesign settles the signature for BIFs
-  that need process-table access, the `#[bif]` macro should gain a
-  `wants_process = true` attribute that generates the extended signature and
-  registers the BIF in a unified registry. The hand-written form is the
-  documented v0.2 exception; it should be removed in the v0.3 macro
-  extension pass.
+- **`#[bif(wants_process = true)]` macro extension** -- *resolved at E1*.
+  The `#[bif]` macro gained `wants_process = true` in v0.3 chunk E1. The
+  generated wrapper signature is `pub fn bif_foo_bif<P, Proc>(process, caller,
+  table: &mut ConcreteTableType, args)` where the table type is the concrete
+  type from the user's last fn parameter. The three hand-written process BIFs
+  (`spawn/3`, `send/2`, `self/0`) in `src/process.rs` remain on the
+  `ProcessBifTable` hand-written path; migrating them onto `#[bif(wants_process
+  = true)]` is F1 work.

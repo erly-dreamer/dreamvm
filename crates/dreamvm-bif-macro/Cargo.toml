@@ -16,3 +16,7 @@ proc-macro2 = { workspace = true }
 
 [dev-dependencies]
 trybuild = { workspace = true }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-error = { path = "../dreamvm-error" }
+erly-symbols = { workspace = true }

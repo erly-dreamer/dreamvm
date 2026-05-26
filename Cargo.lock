@@ -474,6 +474,10 @@ version = "0.2.0"
 name = "dreamvm-bif-macro"
 version = "0.2.0"
 dependencies = [
+ "dreamvm-bif-traits",
+ "dreamvm-error",
+ "dreamvm-term",
+ "erly-symbols",
  "proc-macro2",
  "quote",
  "syn",

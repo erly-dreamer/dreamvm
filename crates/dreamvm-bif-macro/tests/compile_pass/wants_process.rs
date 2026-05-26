@@ -1,0 +1,122 @@
+//! Compile-pass: `#[bif(wants_process = true)]` generates a valid process-
+//! aware wrapper.
+//!
+//! Exercises three cases:
+//!   1. arity = 0: caller + table only (erlang:self/0 shape).
+//!   2. arity = 1: caller + 1 Erlang arg + table.
+//!   3. arity = 3: caller + 3 Erlang args + table (erlang:spawn/3 shape).
+//!
+//! The generated wrappers reference `::dreamvm_bif_traits::SchedulingPolicy`
+//! and `::dreamvm_bif_traits::BifProcess` in their where clauses. Stub impls
+//! below satisfy those bounds so the generated items typecheck. `ProcTable`
+//! is generic with no bound; a local `FakeTable` struct satisfies inference.
+//!
+//! The wrappers are invoked in `main` to confirm the full generated
+//! signature compiles end-to-end, not just at the item definition level.
+
+use dreamvm_bif_macro::bif;
+use dreamvm_bif_traits::{BifProcess, SchedulingPolicy};
+use dreamvm_error::Exception;
+use dreamvm_term::{Pid, Repr, Term};
+use erly_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Stubs
+// ---------------------------------------------------------------------------
+
+struct TestPolicy;
+
+impl SchedulingPolicy for TestPolicy {
+    const COST_MULTIPLIER_NUMERATOR: u32 = 1;
+    const COST_MULTIPLIER_DENOMINATOR: u32 = 1;
+}
+
+struct TestProcess {
+    exception: Option<Exception>,
+    fcalls: i32,
+}
+
+impl TestProcess {
+    fn new() -> Self {
+        Self {
+            exception: None,
+            fcalls: 2000,
+        }
+    }
+}
+
+impl BifProcess for TestProcess {
+    fn set_exception(&mut self, exc: Exception) {
+        self.exception = Some(exc);
+    }
+
+    fn charge_reductions(&mut self, cost: u32) {
+        self.fcalls -= cost as i32;
+    }
+}
+
+/// Unconstrained table stub -- the `ProcTable` type parameter in the
+/// generated wrapper has no trait bound, so any type works at the call site.
+struct FakeTable;
+
+// ---------------------------------------------------------------------------
+// BIF definitions
+// ---------------------------------------------------------------------------
+
+/// Case 1: arity = 0, no Erlang args between caller and table.
+#[bif(module = "erlang", name = "self", arity = 0, cost = 1, wants_process = true)]
+fn bif_test_self(caller: &Pid, _table: &mut FakeTable) -> Result<Term, Exception> {
+    Ok(Term(Repr::Pid(caller.clone())))
+}
+
+/// Case 2: arity = 1, one Erlang arg.
+#[bif(module = "erlang", name = "echo", arity = 1, cost = 1, wants_process = true)]
+fn bif_test_echo(_caller: &Pid, val: Term, _table: &mut FakeTable) -> Result<Term, Exception> {
+    Ok(val)
+}
+
+/// Case 3: arity = 3, three Erlang args (mirrors erlang:spawn/3 shape).
+#[bif(module = "erlang", name = "spawn", arity = 3, cost = 5, wants_process = true)]
+fn bif_test_spawn(
+    _caller: &Pid,
+    _module: Term,
+    _function: Term,
+    _args: Term,
+    _table: &mut FakeTable,
+) -> Result<Term, Exception> {
+    Err(Exception::error(Term(Repr::Int(42))))
+}
+
+// ---------------------------------------------------------------------------
+// Call-site exercise
+// ---------------------------------------------------------------------------
+
+fn make_pid() -> Pid {
+    // Construct a minimal local Pid for testing.  erly_symbols::Pid::new
+    // requires a node Atom; `nonode@nohost` is the standard single-node name.
+    let node = Atom::from_utf8(b"nonode@nohost").expect("valid ASCII atom");
+    Pid::new(erly_symbols::Pid::new(node, 1, 0, 0))
+}
+
+fn main() {
+    let mut proc = TestProcess::new();
+    let mut table = FakeTable;
+    let caller = make_pid();
+
+    // Case 1: self/0 -- no args from args slice.
+    // The wrapper takes `table: &mut FakeTable` (concrete, from the inner fn).
+    let _r = bif_test_self_bif::<TestPolicy, _>(&mut proc, &caller, &mut table, &[]);
+
+    // Case 2: echo/1 -- one Term arg.
+    let arg = Term(Repr::Int(99));
+    let _r = bif_test_echo_bif::<TestPolicy, _>(&mut proc, &caller, &mut table, &[arg]);
+
+    // Case 3: spawn/3 -- three Term args.
+    let nil = Term(Repr::Nil);
+    let _r = bif_test_spawn_bif::<TestPolicy, _>(
+        &mut proc,
+        &caller,
+        &mut table,
+        &[nil.clone(), nil.clone(), nil.clone()],
+    );
+}
