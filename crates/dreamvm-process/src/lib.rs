@@ -28,15 +28,17 @@
 //! here, which is correct: `dreamvm-process` does not need to know about the
 //! interpreter's execution registers to manage the process lifecycle.
 //!
-//! # Signal handling at v0.2
+//! # Signal handling at v0.3
 //!
-//! At v0.2 the signal queue is a simple synchronous dispatch: signals (exit,
-//! DOWN) are applied immediately at the point where `exit_process` /
-//! `propagate_exit` are called. The full OTP-faithful signal queue (a separate
-//! FIFO per process, drained at receive boundaries with the correct
-//! `handle_exit_signal` preemption semantics from `erl_proc_sig_queue.c`) is
-//! a v0.3+ concern requiring the scheduler infrastructure to be in place.
-//! The deferred scope-doc entry records the concrete engineering reason.
+//! At v0.3 each `Process` carries a typed `SignalQueue` (separate from the
+//! message mailbox). Signals (`Exit`, `Down`, `Monitor`, `Link`, `Unlink`)
+//! arrive via `Process::push_signal` and are drained preemptively by the
+//! interpreter at `LoopRec` dispatch boundaries before the message scan.
+//! Signal conversion rules (EXIT message construction, DOWN delivery,
+//! monitor/link table updates) are applied per `erl_proc_sig_queue.c`.
+//! Synchronous dispatch (the v0.2 path in `SignalDispatch`) continues to
+//! serve the existing `ProcessTable::exit_process` propagation path until F1
+//! migrates it to the new signal API.
 //!
 //! # BEAM-compat citation
 //!
@@ -56,10 +58,12 @@
 
 mod pid_gen;
 mod process;
+pub mod signal_queue;
 mod signals;
 mod table;
 
 pub use pid_gen::PidGenerator;
 pub use process::{Process, ProcessFlags, ProcessPriority, ProcessStatus, SpawnIntent, SpawnOpts};
+pub use signal_queue::{Signal, SignalQueue};
 pub use signals::{ExitReason, MonitorRef, SignalDispatch};
 pub use table::ProcessTable;

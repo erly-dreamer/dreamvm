@@ -13,10 +13,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_error::Exception;
 use dreamvm_ir::{DreamModule, Instruction, Label, Operand, Register};
-use dreamvm_process::ProcessTable;
+use dreamvm_process::{ProcessTable, Signal, SignalDispatch};
 use dreamvm_term::{AtomIndex, Pid, Repr, Term};
 use thiserror::Error;
 
@@ -59,6 +60,13 @@ pub struct ProcessBifCtx<'a> {
     pub table: &'a mut ProcessTable,
     /// Table of process-aware BIF bodies.
     pub process_bif_table: &'a ProcessBifTable,
+    /// Atom table shared between the scheduler and the process table.
+    ///
+    /// Required by the signal drain loop to construct EXIT and DOWN message
+    /// terms (`{'EXIT', From, Reason}` and `{'DOWN', Ref, process, Pid,
+    /// Reason}`). Carried here rather than as a separate parameter so the
+    /// `dispatch_loop` signature stays stable.
+    pub atom_table: &'a AtomTable,
     /// Pending spawn requests from `bif_spawn_3`.
     ///
     /// The scheduler drains this after each `run_one` slot, creating a
@@ -72,6 +80,19 @@ pub struct ProcessBifCtx<'a> {
     /// only touches `ProcessTable`) from pool scheduling (which lives in
     /// `dreamvm-sched`).
     pub wakeups: Vec<erly_symbols::Pid>,
+    /// PIDs of processes whose signal queues received a new signal this slot.
+    ///
+    /// Signal arrival should wake a `Waiting` process just as message arrival
+    /// does: a process parked on `receive` must be rescheduled when an exit
+    /// signal or DOWN arrives, even if no message matches. The scheduler drains
+    /// this list after each `run_one` slot and calls `pool.wake(pid)` for each
+    /// entry whose process is in `Waiting` state.
+    ///
+    /// OTP: a Waiting process is transitioned `Waiting -> Runnable` by
+    /// `erts_proc_notify_new_sig` when a non-message signal is enqueued in the
+    /// outer queue (`erl_proc_sig_queue.c` signal-enqueue functions call
+    /// `erts_proc_notify_new_sig` after inserting into the outer queue).
+    pub signal_wakeups: Vec<erly_symbols::Pid>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1304,14 +1325,154 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // ------------------------------------------------------------------
             // loop_rec {fail, dst} -- peek at the mailbox head
             //
-            // If the process has a message, put it in `dst` and fall through.
-            // If no message, jump to `fail` (which should reach a `wait`).
+            // Signal drain (E2): before each LoopRec scan, drain the process's
+            // signal queue. Signals checked preemptively here -- Exit signals
+            // may kill the process (returning immediately), while Down/Monitor/
+            // Link/Unlink signals update process state or deliver mailbox
+            // messages.
             //
-            // Requires ProcessBifCtx to access the process's mailbox via the
-            // ProcessTable. If proc_ctx is None (single-process mode without a
-            // scheduler), jump to fail unconditionally (no mailbox available).
+            // OTP: the middle-queue drain (`erts_proc_sig_handle_pending_signals`
+            // in `erl_proc_sig_queue.c`) is invoked at receive-loop boundaries
+            // in the C BEAM before the `loop_rec` message scan. DREAM mirrors
+            // this by draining before each `LoopRec` dispatch.
+            //
+            // If the process has a message (after signal drain), put it in `dst`
+            // and fall through. If no message, jump to `fail` (which should
+            // reach a `wait`).
+            //
+            // Requires ProcessBifCtx to access the process's mailbox and signal
+            // queue via the ProcessTable. If proc_ctx is None (single-process
+            // mode without a scheduler), jump to fail unconditionally.
             // ------------------------------------------------------------------
             Instruction::LoopRec { fail, dst } => {
+                // ---- Signal drain ----
+                if let Some(ctx) = proc_ctx.as_mut() {
+                    let caller_erl_pid = process.pid.inner().clone();
+                    // Check for pending signals before touching the mailbox.
+                    // Use a loop: drain all signals in the queue before
+                    // proceeding to the message scan.
+                    loop {
+                        // Take the next signal from the process's signal queue.
+                        let signal = ctx
+                            .table
+                            .get_mut(&caller_erl_pid)
+                            .and_then(|p| p.next_signal());
+                        match signal {
+                            None => break, // Queue drained.
+                            Some(Signal::Exit { from, reason, .. }) => {
+                                // Deliver exit signal to this process.
+                                //
+                                // OTP: `handle_exit_signal` in
+                                // `erl_proc_sig_queue.c:4633`.
+                                //
+                                // kill bypasses trap_exit; the process dies
+                                // with reason `killed`.
+                                //
+                                // Normal exit with trap_exit=false: silently
+                                // consumed (no effect, no message).
+                                //
+                                // Normal exit with trap_exit=true: converted
+                                // to `{'EXIT', From, normal}` in the mailbox.
+                                //
+                                // Abnormal exit with trap_exit=false: process
+                                // transitions to `Exiting(reason)`.
+                                //
+                                // Abnormal exit with trap_exit=true: converted
+                                // to `{'EXIT', From, Reason}` in the mailbox.
+                                let died = if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                                    SignalDispatch::deliver_exit_signal(
+                                        proc,
+                                        &from,
+                                        reason,
+                                        ctx.atom_table,
+                                    )
+                                } else {
+                                    false
+                                };
+                                if died {
+                                    // Process is now Exiting -- stop executing.
+                                    // Return an exception so the scheduler sees
+                                    // the process as having exited abnormally.
+                                    // The exact reason is already recorded in
+                                    // the process's status; use `killed` as the
+                                    // sentinel (the scheduler reads status, not
+                                    // this term, for the actual reason).
+                                    let killed_idx = ctx
+                                        .atom_table
+                                        .intern("killed")
+                                        .expect("atom table cap exceeded");
+                                    return Err(InterpError::Exception(
+                                        dreamvm_error::Exception::exit(Term(Repr::Atom(
+                                            killed_idx,
+                                        ))),
+                                    ));
+                                }
+                            }
+                            Some(Signal::Down {
+                                ref_id,
+                                pid,
+                                reason,
+                            }) => {
+                                // Convert to `{'DOWN', Ref, process, Pid, Reason}`
+                                // and push into the regular mailbox.
+                                //
+                                // OTP: `convert_prepared_down_message` in
+                                // `erl_proc_sig_queue.c`. DOWN signals always
+                                // become mailbox messages regardless of
+                                // trap_exit.
+                                let msg = dreamvm_process::signal_queue::down_message(
+                                    &ref_id,
+                                    &pid,
+                                    reason,
+                                    ctx.atom_table,
+                                );
+                                if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                                    proc.mailbox.push(msg);
+                                    // Waking self: the message we just pushed
+                                    // will be visible to the upcoming LoopRec
+                                    // scan below, so no explicit self-wakeup
+                                    // is needed.
+                                }
+                            }
+                            Some(Signal::Monitor { ref_id, by }) => {
+                                // Record the incoming monitor in monitors_in.
+                                //
+                                // OTP: the monitor setup path in
+                                // `erts_proc_sig_send_monitor` -- after the
+                                // signal is received, the target process records
+                                // the observer in its `monitors_in` table so it
+                                // can deliver DOWN on exit.
+                                if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                                    let observer_erl_pid = by.inner().clone();
+                                    proc.monitors_in.insert(observer_erl_pid, ref_id);
+                                }
+                            }
+                            Some(Signal::Link { from }) => {
+                                // Insert the linker's pid into our links set.
+                                //
+                                // OTP: `erts_link_tree_insert` called on the
+                                // receiver's link tree when processing a
+                                // `ERTS_SIG_Q_OP_LINK` signal.
+                                if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                                    let from_erl_pid = from.inner().clone();
+                                    proc.links.insert(from_erl_pid);
+                                }
+                            }
+                            Some(Signal::Unlink { from }) => {
+                                // Remove the unlinker's pid from our links set.
+                                //
+                                // OTP: `erts_link_tree_delete` called on the
+                                // receiver's link tree when processing a
+                                // `ERTS_SIG_Q_OP_UNLINK` signal.
+                                if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                                    let from_erl_pid = from.inner().clone();
+                                    proc.links.remove(&from_erl_pid);
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let has_msg = if let Some(ctx) = proc_ctx.as_mut() {
                     let caller_erl_pid = process.pid.inner().clone();
                     if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
@@ -2753,8 +2914,10 @@ mod tests {
         let mut ctx = ProcessBifCtx {
             table: &mut process_table,
             process_bif_table: &process_bif_table,
+            atom_table: &atom_table,
             spawn_requests: Vec::new(),
             wakeups: Vec::new(),
+            signal_wakeups: Vec::new(),
         };
 
         let result =

@@ -277,12 +277,14 @@ impl Scheduler {
         // process table. The block scope ensures `proc_ctx` (and thus the
         // mutable borrow of `self.table`) is dropped before the subsequent
         // `self.table.exit_process(...)` calls below.
-        let (result, wakeups) = {
+        let (result, wakeups, signal_wakeups) = {
             let mut proc_ctx = ProcessBifCtx {
                 table: &mut self.table,
                 process_bif_table: &self.process_bif_table,
+                atom_table: &self.atom_table,
                 spawn_requests: Vec::new(),
                 wakeups: Vec::new(),
+                signal_wakeups: Vec::new(),
             };
             let dispatcher = Dispatcher::<LatencyPolicy>::new();
             let outcome = dispatcher.run(
@@ -292,7 +294,8 @@ impl Scheduler {
                 Some(&mut proc_ctx),
             );
             let wakeups = proc_ctx.wakeups;
-            (outcome, wakeups)
+            let signal_wakeups = proc_ctx.signal_wakeups;
+            (outcome, wakeups, signal_wakeups)
         };
 
         // Process wakeups: re-enqueue any Waiting processes that received a message.
@@ -301,6 +304,31 @@ impl Scheduler {
         // gets re-enqueued on the run queue.
         for wake_pid in wakeups {
             // Only wake if the process is actually Waiting (parked on receive).
+            if self
+                .table
+                .get(&wake_pid)
+                .map(|p| p.status == ProcessStatus::Waiting)
+                .unwrap_or(false)
+            {
+                if let Some(proc) = self.table.get_mut(&wake_pid) {
+                    proc.status = ProcessStatus::Runnable;
+                }
+                self.pool.wake(wake_pid);
+            }
+        }
+
+        // Signal wakeups: re-enqueue any Waiting processes that received a signal.
+        //
+        // A process parked on `receive` must be rescheduled when a typed signal
+        // arrives (Exit, Down, etc.) even if no matching message is in the
+        // mailbox. The signal will be processed at the next `LoopRec` boundary
+        // in the resumed slot.
+        //
+        // OTP: `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c` is called
+        // whenever a non-message signal is enqueued in the outer queue. It
+        // transitions the receiving process from `Waiting` to `Runnable` if it
+        // is parked in a receive.
+        for wake_pid in signal_wakeups {
             if self
                 .table
                 .get(&wake_pid)

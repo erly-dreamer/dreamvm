@@ -29,6 +29,8 @@ use dreamvm_term::Pid;
 use erly_symbols::Pid as ErlPid;
 use erly_symbols::Ref as ErlRef;
 
+use crate::signal_queue::{Signal, SignalQueue};
+
 // ---------------------------------------------------------------------------
 // ProcessStatus
 // ---------------------------------------------------------------------------
@@ -262,6 +264,25 @@ pub struct Process {
     /// `None` for the root process (which is spawned directly by the caller
     /// rather than via `erlang:spawn/3`).
     pub spawn_intent: Option<SpawnIntent>,
+
+    /// Per-process typed signal queue.
+    ///
+    /// Carries `Exit`, `Down`, `Monitor`, `Link`, and `Unlink` signals that
+    /// arrive between receive scans. The interpreter drains this queue
+    /// preemptively at each `LoopRec` dispatch boundary before scanning the
+    /// inner message queue -- matching OTP's middle-queue drain semantics
+    /// (`erts_proc_sig_handle_pending_signals` in `erl_proc_sig_queue.c`).
+    ///
+    /// Normal messages (from `erlang:send/2` / `!`) continue to arrive in
+    /// `mailbox` (the inner queue) via `ProcessTable::send`. Signal variants
+    /// take a separate path: signal-generating BIFs (from F1's process BIF
+    /// surface) call `Process::push_signal` rather than `mailbox.push`.
+    ///
+    /// At v0.3 this queue is single-threaded (no outer-queue locking needed).
+    /// The concurrent outer-queue (inner/middle/outer queue split from
+    /// `erl_proc_sig_queue.h`) is a v0.5+ concern when multi-scheduler
+    /// concurrent delivery is implemented.
+    pub signal_queue: SignalQueue,
 }
 
 impl Process {
@@ -289,12 +310,47 @@ impl Process {
             },
             status: ProcessStatus::Created,
             spawn_intent: None,
+            signal_queue: SignalQueue::new(),
         }
     }
 
     /// The canonical `erly_symbols::Pid` for this process.
     pub fn canonical_pid(&self) -> &ErlPid {
         self.pid.inner()
+    }
+
+    /// Enqueue a typed signal for preemptive delivery.
+    ///
+    /// Called by signal-generating BIFs (F1's `exit/2`, `link/1`, `monitor/2`,
+    /// etc.) instead of pushing to the message mailbox directly. The interpreter
+    /// drains this queue at `LoopRec` boundaries before scanning for messages.
+    ///
+    /// OTP: signal enqueue corresponds to `erts_proc_sig_send_*` family
+    /// in `erl_proc_sig_queue.c` (outer-queue insertion path).
+    pub fn push_signal(&mut self, signal: Signal) {
+        self.signal_queue.push(signal);
+    }
+
+    /// Dequeue the next pending signal for processing.
+    ///
+    /// Returns `None` when the signal queue is empty. The interpreter calls
+    /// this in a drain loop at each `LoopRec` boundary until `None` is
+    /// returned, processing each signal before proceeding to the message scan.
+    ///
+    /// OTP: corresponds to the middle-queue drain in
+    /// `erts_proc_sig_handle_pending_signals` / `handle_msg_trapping` path
+    /// inside `erl_proc_sig_queue.c`.
+    pub fn next_signal(&mut self) -> Option<Signal> {
+        self.signal_queue.pop()
+    }
+
+    /// Returns `true` if there are any pending signals.
+    ///
+    /// Used by the interpreter to decide whether to run the drain loop at a
+    /// `LoopRec` boundary without paying the cost of a `next()` call on every
+    /// empty check.
+    pub fn has_pending_signals(&self) -> bool {
+        !self.signal_queue.is_empty()
     }
 }
 
