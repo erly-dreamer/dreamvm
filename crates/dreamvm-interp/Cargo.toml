@@ -17,8 +17,13 @@ erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 erly-symbols = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
+
+[[bench]]
+name = "dispatch"
+harness = false

@@ -8,3 +8,10 @@ description = "Untyped FIFO process mailbox with BEAM-equivalent selective-recei
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "mailbox"
+harness = false

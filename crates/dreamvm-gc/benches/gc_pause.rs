@@ -1,0 +1,140 @@
+// Criterion benchmarks for dreamvm-gc pause distribution.
+//
+// Two benchmark groups:
+//
+//   gc_minor  -- Minor GC (young-gen promotion) across young heap sizes of
+//                100, 1000, and 10000 terms, at 0%, 50%, and 100% live.
+//                Measures the clone-based promotion cost and the linear root-set
+//                scan that is the v0.2 liveness oracle.
+//
+//   gc_major  -- Major (full) GC: both young and old generations collected.
+//                Same heap sizes and live fractions as above.
+//                Post-promotion heaps carry all survivors in old-gen; major GC
+//                exercises the `gc_major_inner` path that merges young + old into
+//                a fresh compacted old generation.
+//
+// Captures wall-clock pause distribution via criterion's sampler; `GcStats` is
+// computed for correctness but its `elapsed` is not what's measured.
+//
+// Performance budget (from `docs/crates/dreamvm-gc.md`):
+//   Minor pause: < 1 ms for heaps up to ~512 KB live data.
+//   Major pause: < 10 ms for heaps up to ~4 MB live.
+//
+// These benchmarks provide the C4 baseline evidence required by ADR 0009:
+// if the safe-Rust clone-based promotion cost is material, the `unsafe-arena`
+// feature flag path can be evaluated against this baseline.
+
+#![forbid(unsafe_code)]
+
+use std::hint::black_box;
+
+use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
+use dreamvm_gc::ProcessHeap;
+use dreamvm_term::Term;
+
+// ---------------------------------------------------------------------------
+// Bench constants
+// ---------------------------------------------------------------------------
+
+const HEAP_SIZES: &[usize] = &[100, 1_000, 10_000];
+const LIVE_FRACTIONS: &[(&str, f64)] = &[("0pct", 0.0), ("50pct", 0.5), ("100pct", 1.0)];
+
+// ---------------------------------------------------------------------------
+// Workload builders
+// ---------------------------------------------------------------------------
+
+/// Build a young heap of `size` terms. `live_fraction` in [0.0, 1.0] controls
+/// how many of those terms appear in the root set (i.e. are "live").
+///
+/// Terms are integers for cheapness; the liveness check is `Term::eq`.
+fn make_heap_with_roots(size: usize, live_fraction: f64) -> (ProcessHeap, Vec<Term>) {
+    let live_count = ((size as f64) * live_fraction).round() as usize;
+
+    let mut heap = ProcessHeap::with_capacity(size + 1);
+    let mut roots: Vec<Term> = Vec::with_capacity(live_count);
+
+    for i in 0..size {
+        let term = Term::from(i as i64);
+        heap.alloc(term.clone());
+        if roots.len() < live_count {
+            roots.push(term);
+        }
+    }
+
+    (heap, roots)
+}
+
+/// Build a heap primed for major GC: allocate `size` terms, run a minor GC
+/// to populate old-gen with survivors, then allocate another `size` batch
+/// into young-gen. The timed region only performs the major GC.
+fn make_heap_for_major_gc(size: usize, live_fraction: f64) -> (ProcessHeap, Vec<Term>) {
+    let (mut heap, roots) = make_heap_with_roots(size, live_fraction);
+
+    // Prime old generation: run a minor GC to promote survivors.
+    // This gives the major GC both a non-empty young and old gen.
+    let _ = heap.gc_minor(&roots, None);
+
+    // Allocate another batch into young.
+    for i in 0..size {
+        heap.alloc(Term::from(-(i as i64) - 1));
+    }
+
+    (heap, roots)
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark group: minor GC
+// ---------------------------------------------------------------------------
+
+fn bench_gc_minor(c: &mut Criterion) {
+    let mut group = c.benchmark_group("gc_minor");
+
+    for &size in HEAP_SIZES {
+        for &(label, live_frac) in LIVE_FRACTIONS {
+            let bench_id = BenchmarkId::new(format!("size_{size}"), label);
+
+            group.bench_function(bench_id, |b| {
+                b.iter_batched(
+                    || make_heap_with_roots(size, live_frac),
+                    |(mut heap, roots)| {
+                        let stats = heap.gc_minor(black_box(&roots), None);
+                        black_box(stats);
+                    },
+                    BatchSize::PerIteration,
+                );
+            });
+        }
+    }
+
+    group.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark group: major GC
+// ---------------------------------------------------------------------------
+
+fn bench_gc_major(c: &mut Criterion) {
+    let mut group = c.benchmark_group("gc_major");
+
+    for &size in HEAP_SIZES {
+        for &(label, live_frac) in LIVE_FRACTIONS {
+            let bench_id = BenchmarkId::new(format!("size_{size}"), label);
+
+            group.bench_function(bench_id, |b| {
+                b.iter_batched(
+                    || make_heap_for_major_gc(size, live_frac),
+                    |(mut heap, roots)| {
+                        let stats = heap.gc_major(black_box(&roots), None);
+                        black_box(stats);
+                    },
+                    BatchSize::PerIteration,
+                );
+            });
+        }
+    }
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_gc_minor, bench_gc_major);
+criterion_main!(benches);

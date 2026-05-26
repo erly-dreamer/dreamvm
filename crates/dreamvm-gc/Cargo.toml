@@ -8,3 +8,10 @@ description = "Generational copying GC, stop-the-world, per-process; BEAM-defaul
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "gc_pause"
+harness = false
