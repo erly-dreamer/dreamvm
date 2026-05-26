@@ -33,43 +33,32 @@ partial-ADR-0003 exception. Depends on E1 (landed).
 
 ## Last completed
 
-**E1: `#[bif(wants_process = true)]` macro extension** (2026-05-26).
-`dreamvm-bif-macro` now accepts `wants_process = true`. The generated
-wrapper signature: `pub fn bif_foo_bif<P, Proc>(process, caller:
-&::dreamvm_term::Pid, table: <concrete-type>, args)`. Table type taken
-from the user's last fn parameter (concrete, not generic -- avoids
-layer violation in `dreamvm-bif-traits`). Arity check enforces
-`arity + 2` Rust params when `wants_process = true`. Compile-pass test
-at `tests/compile_pass/wants_process.rs` exercises arity=0/1/3 with
-end-to-end wrapper invocation. All gates green; `dreamvm-bif-erlang.md`
-Open Q resolved.
-
-## Recent landings (carry-forward from v0.2)
-
-These shipped in the D1+W0 burst at the start of v0.3 and are no
-longer in *Last completed* (which only holds one item):
-
-- **D1: ring.beam end-to-end** (2026-05-26). Three opcode handlers
-  in `dreamvm-interp` (both `CallExt` BIF arms + `Send`) were
-  popping call_stack after a synchronous BIF dispatch; for entry
-  processes with an empty stack this terminated execution at the
-  first `CallExt erlang:spawn/3`. Fixed by replacing pop with
-  `process.ip += 1`; three integration tests pin the corrected
-  behaviour (ring(3, 300) returns 100). OTP-verified.
-- **W0: v0.3 workspace coordination** (2026-05-26). Registered
-  the 10 v0.3 new crates as stubs + workspace-deps + xtask
-  layer_map. Mirrors v0.2's `df6da89`. Unblocks A/B-chunk
-  implementation.
+**E2: signal queue separation** (2026-05-26; 3 commits -- impl +
+scope docs + fix-pass per loop.md's review-post-commit pattern).
+`dreamvm-process` gains a typed `Signal` enum (Exit / Down /
+Monitor / Link / Unlink) with a per-process `SignalQueue`. The
+dispatcher drains signals at `LoopRec` boundaries before peeking
+the mailbox; `Signal::Exit` either kills the process or converts
+to `{'EXIT', From, Reason}` per the `trap_exit` flag; `Signal::Down`
+converts to the standard `{'DOWN', Ref, process, Pid, Reason}`
+message shape. The scheduler's wakeup path drains both message
+wakeups and signal wakeups (Waiting -> Runnable on either). Two
+integration tests (`crates/dreamvm-sched/tests/signal_drain.rs`)
+pin the dispatcher signal-drain + scheduler signal-wakeup round
+trip end-to-end -- including both kill-path and `trap_exit=true`
+mailbox-conversion paths. BEAM-compat deviation: drain happens
+only at `LoopRec`, not at slot entry/exit; CPU-bound processes
+with no receive will not see incoming signals until the next
+receive (documented in `dreamvm-process.md` and the dispatcher
+comment). Unblocks F1 + G1.
 
 ## Up next
 
 The v0.3 milestone ships in four tiers: pre-foundation D-chunks
-(carry-forward fixes that solidify the v0.2 substrate; D1 done,
-D2 now), foundation E/F chunks (substrate extensions for the v0.3
-BIF surface), A/B/C chunks (new crates -- unblocked by W0's stubs),
-and Z chunks (cross-cutting + release). The W0 coordination chunk
-inserted between v0.2 tag and the A-chunks so concurrent
-implementation agents can each touch only their own crate.
+(landed: D1 + D2), foundation E/F chunks (E1 + E2 landed; F1
+now), A/B/C chunks (new crates -- unblocked by W0's stubs;
+sequential dispatch only per the parallel-build-state lesson),
+and Z chunks (cross-cutting + release).
 
 **Pre-foundation (carry-forward from v0.2):**
 - **D1** (done): ring.beam debug -- see *Last completed*.
