@@ -1,0 +1,10 @@
+[package]
+name = "dreamvm-gc"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Generational copying GC, stop-the-world, per-process; BEAM-default algorithm"
+
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }

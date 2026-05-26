@@ -1,0 +1,48 @@
+//! `dreamvm-gc` -- generational copying GC, stop-the-world, per-process.
+//!
+//! # What this crate is
+//!
+//! The per-process garbage collector for DREAM. Implements BEAM-default
+//! generational copying collection: new terms land in the *young generation*;
+//! survivors are promoted to the *old generation* on minor GC; a major (full)
+//! GC collects both. Collection is stop-the-world for the individual process
+//! (not the VM) -- other processes continue on other scheduler threads.
+//!
+//! # Algorithm
+//!
+//! BEAM uses a copying collector that moves live terms from the young
+//! generation to the old generation by rewriting in-heap pointers (the
+//! "copy + forward" idiom). DREAM v0.2 terms (`dreamvm_term::Term`) are
+//! Rust-owned trees (`Vec`, `Box`) rather than flat word-addressed heap
+//! cells, so no pointer-forwarding is needed: promoting a live term is
+//! a `Clone` + `Drop` of the source. The post-GC invariant is identical
+//! to BEAM's -- live terms survive in old-gen, dead terms are freed -- and
+//! the BEAM-observable behaviour (output of `garbage_collect/0`, heap sizes
+//! reported by `process_info`) is unchanged.
+//!
+//! # BEAM-default constants (OTP source)
+//!
+//! - Initial heap: 233 words (`erl_vm.h:66`, `H_DEFAULT_SIZE`).
+//! - Growth factor: ~1.5x (OTP uses a Fibonacci-like table `heap_sizes[]`
+//!   in `erl_gc.c`; DREAM uses 1.5x directly for clarity).
+//! - Max minor GCs before forced major: `u16::MAX` (`erl_init.c:839`).
+//!
+//! # Layer
+//!
+//! Layer 6. Depends on `dreamvm-term` (layer 4). No higher-layer deps.
+//! Sans-io per ADR 0002.
+//!
+//! # Scope doc
+//!
+//! `docs/crates/dreamvm-gc.md`.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod heap;
+mod hook;
+mod stats;
+
+pub use heap::{DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap};
+pub use hook::ResourceDropHook;
+pub use stats::GcStats;

@@ -1,0 +1,810 @@
+//! Per-process heap with generational collecting GC.
+//!
+//! ## Algorithm shape
+//!
+//! BEAM uses a generational copying collector where new terms land in the
+//! *young generation* (new-space) and long-lived terms are promoted to the
+//! *old generation*. Minor GC copies live young terms to old; major (full)
+//! GC copies live terms from *both* generations to a fresh heap.
+//!
+//! At v0.2, DREAM's `Term` type stores its data in Rust-owned heap
+//! allocations (`Vec`, `Box`) rather than in a flat word-addressable arena.
+//! There is therefore no pointer-forwarding phase: "copying" a live term
+//! means cloning its owned subtree into the target generation, then
+//! dropping the source. The net effect is identical to what BEAM achieves
+//! with `MOVE_CONS` / `MOVE_BOXED`: the live term is alive in one place,
+//! dead terms are freed. The approach is correct; it is slower than a
+//! pointer-copying GC. The unsafe question (raw pointer copying for speed)
+//! is surfaced as an open question in `docs/crates/dreamvm-gc.md`.
+//!
+//! ## Heap size policy
+//!
+//! Follows BEAM's defaults from `erl_vm.h`:
+//! - Initial heap: 233 words. DREAM maps "words" to "term slots" (one
+//!   term per slot at v0.2).
+//! - Growth factor: 1.5x (OTP uses a table of Fibonacci-like sizes that
+//!   approaches 1.5x; DREAM uses 1.5x directly for simplicity).
+//! - Full sweep trigger: after `max_minor_gcs` minor collections with
+//!   surviving terms (OTP default: `u16::MAX`, effectively "never unless
+//!   heap pressure requires it"). A full sweep is also triggered when the
+//!   old generation is full *at the start of a minor-GC call*. Promotion
+//!   that pushes old past its limit mid-minor-GC grows the limit instead
+//!   of escalating.
+//!
+//! ## `ResourceDropHook`
+//!
+//! Before a dead term is dropped, the heap calls the registered
+//! [`ResourceDropHook`] (if any). The hook is wired up by
+//! `dreamvm-process` (B1), which holds both the heap and a resource
+//! registry. At v0.2, the hook slot defaults to `None`.
+//!
+//! OTP citations:
+//! - `H_DEFAULT_SIZE = 233` -- `erts/emulator/beam/erl_vm.h:66`.
+//! - `MAX_GEN_GCS` default `u16::MAX` -- `erts/emulator/beam/erl_init.c:839`.
+//! - Growth table and the 1.3MW inflection -- `erts/emulator/beam/erl_gc.c:282`.
+
+use std::time::Instant;
+
+use dreamvm_term::Term;
+
+use crate::hook::ResourceDropHook;
+use crate::stats::GcStats;
+
+// ---------------------------------------------------------------------------
+// Constants (BEAM defaults)
+// ---------------------------------------------------------------------------
+
+/// Initial young-generation capacity in term slots.
+///
+/// Matches BEAM's `H_DEFAULT_SIZE = 233` from `erl_vm.h:66`. DREAM maps
+/// BEAM "words" to "term slots" at v0.2 (one term per slot).
+pub const INITIAL_HEAP_SIZE: usize = 233;
+
+/// Growth factor applied when a generation runs out of capacity.
+///
+/// OTP uses a Fibonacci-like table (`heap_sizes[]` in `erl_gc.c`) that
+/// approaches 1.5x for large heaps. DREAM uses 1.5x directly (rounding
+/// up) for clarity; the performance delta is immaterial at v0.2 scale.
+/// The criterion benchmark harness (C4) will flag any observable difference.
+const GROWTH_FACTOR_NUM: usize = 3;
+const GROWTH_FACTOR_DEN: usize = 2;
+
+/// Maximum number of minor GCs before a major GC is forced.
+///
+/// OTP default: `u16::MAX` (initialised in `erl_init.c:839` as
+/// `(erts_aint32_t) ((Uint16) -1)`). In practice, OTP forces a full sweep
+/// on heap pressure rather than hitting this counter. DREAM keeps the same
+/// high default.
+pub const DEFAULT_MAX_MINOR_GCS: u16 = u16::MAX;
+
+// ---------------------------------------------------------------------------
+// ProcessHeap
+// ---------------------------------------------------------------------------
+
+/// Per-process heap with a young and an old generation.
+///
+/// Each DREAM process owns exactly one `ProcessHeap`. Allocation always
+/// lands in the young generation. The GC runs synchronously in the
+/// process's scheduler slot (stop-the-world for the individual process;
+/// other processes on other schedulers continue running).
+///
+/// ## Usage
+///
+/// ```
+/// use dreamvm_gc::ProcessHeap;
+/// use dreamvm_term::Term;
+///
+/// let mut heap = ProcessHeap::new();
+/// heap.alloc(Term::from(42_i64));
+/// heap.alloc(Term::from(1.0_f64));
+///
+/// // Roots are the terms the interpreter is currently live on (registers,
+/// // stack slots). Here we keep only the integer alive.
+/// let roots = vec![Term::from(42_i64)];
+/// let stats = heap.gc_minor(&roots, None);
+/// assert_eq!(stats.young_kept, 1);
+/// assert_eq!(stats.young_dropped, 1);
+/// ```
+///
+/// ## Thread safety
+///
+/// `ProcessHeap` is `Send` but not `Sync`: it is owned and accessed
+/// exclusively by the process's scheduler thread. Cross-process message
+/// passing deep-copies terms; the heap is never shared.
+pub struct ProcessHeap {
+    /// Terms allocated since the last minor GC (new-space).
+    young: Vec<Term>,
+    /// Terms that have survived at least one minor GC.
+    old: Vec<Term>,
+    /// Capacity limit for the young generation before triggering GC.
+    young_limit: usize,
+    /// Capacity limit for the old generation before triggering a major GC.
+    old_limit: usize,
+    /// Number of minor GCs performed since the last major GC.
+    minor_gc_count: u16,
+    /// Maximum minor GCs before a major GC is forced.
+    ///
+    /// OTP default: `u16::MAX`. See `DEFAULT_MAX_MINOR_GCS`.
+    max_minor_gcs: u16,
+}
+
+impl ProcessHeap {
+    /// Create a new `ProcessHeap` with BEAM-default initial sizes.
+    ///
+    /// Young-generation initial capacity: `INITIAL_HEAP_SIZE` (233 slots).
+    /// Old-generation initial capacity: `INITIAL_HEAP_SIZE * 2` (466 slots).
+    pub fn new() -> Self {
+        Self::with_capacity(INITIAL_HEAP_SIZE)
+    }
+
+    /// Create a new `ProcessHeap` with a given initial young-generation
+    /// capacity (in term slots). Old-generation capacity is set to
+    /// `initial_young * 2`.
+    pub fn with_capacity(initial_young: usize) -> Self {
+        Self {
+            young: Vec::with_capacity(initial_young),
+            old: Vec::new(),
+            young_limit: initial_young,
+            old_limit: initial_young * 2,
+            minor_gc_count: 0,
+            max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
+        }
+    }
+
+    /// Override the maximum minor GC count before a forced major GC.
+    ///
+    /// Useful in tests or to replicate specific OTP spawn options
+    /// (`{fullsweep_after, N}`). Normal callers leave this at the
+    /// BEAM default (`u16::MAX`).
+    ///
+    /// Setting `max_minor_gcs = 0` makes every `gc_minor` call escalate to a
+    /// full major sweep -- equivalent to "always full-sweep" mode.
+    pub fn set_max_minor_gcs(&mut self, n: u16) {
+        self.max_minor_gcs = n;
+    }
+
+    /// Allocate a term in the young generation.
+    ///
+    /// The term is pushed onto the young-generation `Vec`. If the young
+    /// generation has reached its limit, the caller is expected to run
+    /// `gc_minor` before the next allocation (the scheduler handles this
+    /// decision; `ProcessHeap` does not auto-collect).
+    pub fn alloc(&mut self, term: Term) {
+        self.young.push(term);
+    }
+
+    /// Whether the young generation has reached its current size limit.
+    ///
+    /// The scheduler consults this to decide when to trigger a minor GC.
+    pub fn young_full(&self) -> bool {
+        self.young.len() >= self.young_limit
+    }
+
+    /// Whether the old generation has reached its current size limit.
+    ///
+    /// When true, the next collection should be a major GC regardless of
+    /// the minor-GC counter.
+    pub fn old_full(&self) -> bool {
+        self.old.len() >= self.old_limit
+    }
+
+    /// Current number of live terms in the young generation.
+    pub fn young_len(&self) -> usize {
+        self.young.len()
+    }
+
+    /// Current number of live terms in the old generation.
+    pub fn old_len(&self) -> usize {
+        self.old.len()
+    }
+
+    /// Run a minor GC: promote surviving young terms to the old generation.
+    ///
+    /// ## Algorithm
+    ///
+    /// 1. Walk the root set. A young term is "live" if it compares equal
+    ///    (`Term::eq`) to any root. Dead terms are passed to the drop hook
+    ///    (if registered) and then dropped.
+    /// 2. Live young terms are cloned and appended to the old generation.
+    /// 3. The young generation is cleared.
+    /// 4. If the old generation is now over `old_limit`, grow `old_limit`
+    ///    by the growth factor.
+    /// 5. If `minor_gc_count` has reached `max_minor_gcs`, escalate to a
+    ///    major GC automatically (calls `gc_major` internally).
+    ///
+    /// ## Root set semantics
+    ///
+    /// `roots` is the set of terms the interpreter currently holds live
+    /// (register file, stack slots). Any young-generation term not
+    /// reachable from `roots` is considered dead and is freed.
+    ///
+    /// ## BEAM equivalence note
+    ///
+    /// BEAM's minor GC walks the process stack, argument registers, and
+    /// heap fragments; it moves (copies + forwards) each live term. DREAM's
+    /// safe-Rust implementation achieves the same observable state: live
+    /// terms survive in old-gen; dead terms are freed. The mechanism differs
+    /// (clone vs pointer-copy) but the post-GC invariant is identical.
+    ///
+    /// ## Parameters
+    ///
+    /// - `roots`: slice of live terms (by value; the caller clones from
+    ///   its register file / stack).
+    /// - `hook`: optional drop hook for resource cleanup. Pass `None`
+    ///   until `dreamvm-resources` is wired up by `dreamvm-process` (B1).
+    pub fn gc_minor(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
+        let start = Instant::now();
+
+        if self.minor_gc_count >= self.max_minor_gcs || self.old_full() {
+            // Escalate to major GC.
+            let mut stats = self.gc_major_inner(roots, hook);
+            stats.elapsed = start.elapsed();
+            return stats;
+        }
+
+        let young_before = self.young.len();
+        let drained: Vec<Term> = self.young.drain(..).collect();
+        let mut kept = 0usize;
+        let mut dropped = 0usize;
+
+        for term in drained {
+            if is_live(&term, roots) {
+                self.old.push(term);
+                kept += 1;
+            } else {
+                if let Some(h) = hook {
+                    h.on_term_dropped(&term);
+                }
+                dropped += 1;
+                // `term` drops here.
+            }
+        }
+
+        // Grow young limit if the pre-GC young gen had hit the limit
+        // (prepare for next allocation burst).
+        if young_before >= self.young_limit {
+            self.young_limit = grow(self.young_limit);
+        }
+
+        // Grow old limit if it is now under pressure.
+        while self.old.len() >= self.old_limit {
+            self.old_limit = grow(self.old_limit);
+        }
+
+        self.minor_gc_count = self.minor_gc_count.saturating_add(1);
+
+        debug_assert_eq!(kept + dropped, young_before);
+
+        GcStats {
+            young_kept: kept,
+            young_dropped: dropped,
+            old_kept: 0,
+            old_dropped: 0,
+            elapsed: start.elapsed(),
+        }
+    }
+
+    /// Run a major (full) GC: collect both young and old generations.
+    ///
+    /// ## Algorithm
+    ///
+    /// 1. Merge young + old into a single candidate list.
+    /// 2. Walk the root set; any term matching a root is live.
+    /// 3. Live terms are cloned into a fresh old generation.
+    /// 4. Dead terms get the drop hook invoked, then are dropped.
+    /// 5. The young generation is cleared; old generation replaced by
+    ///    the fresh copy.
+    /// 6. `minor_gc_count` is reset to zero.
+    ///
+    /// ## BEAM equivalence note
+    ///
+    /// BEAM's `erts_garbage_collect_literals` / full-sweep path copies all
+    /// live terms to a new heap and frees the old one. DREAM's safe-Rust
+    /// implementation achieves the same observable post-GC invariant. The
+    /// young generation is always empty after a major GC; all survivors are
+    /// in old-gen.
+    ///
+    /// ## Parameters
+    ///
+    /// Same as [`gc_minor`][ProcessHeap::gc_minor].
+    pub fn gc_major(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
+        let start = Instant::now();
+        let mut stats = self.gc_major_inner(roots, hook);
+        stats.elapsed = start.elapsed();
+        stats
+    }
+
+    /// Inner major-GC logic (no timing).
+    fn gc_major_inner(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
+        let young_before = self.young.len();
+        let old_before = self.old.len();
+
+        // Drain both generations into candidates.
+        let mut candidates: Vec<Term> = Vec::with_capacity(young_before + old_before);
+        candidates.append(&mut self.young);
+        candidates.append(&mut self.old);
+
+        let mut new_old: Vec<Term> = Vec::with_capacity(candidates.len().max(INITIAL_HEAP_SIZE));
+        let mut young_kept = 0usize;
+        let mut young_dropped = 0usize;
+        let mut old_kept = 0usize;
+        let mut old_dropped = 0usize;
+
+        for (i, term) in candidates.into_iter().enumerate() {
+            let was_young = i < young_before;
+            if is_live(&term, roots) {
+                new_old.push(term);
+                if was_young {
+                    young_kept += 1;
+                } else {
+                    old_kept += 1;
+                }
+            } else {
+                if let Some(h) = hook {
+                    h.on_term_dropped(&term);
+                }
+                if was_young {
+                    young_dropped += 1;
+                } else {
+                    old_dropped += 1;
+                }
+                // `term` drops here.
+            }
+        }
+
+        // Replace old generation with the compacted survivors.
+        self.old = new_old;
+
+        // Recalibrate old limit: grow until it comfortably exceeds current
+        // occupancy. This mirrors BEAM's `adjust_after_fullsweep`.
+        while self.old.len() >= self.old_limit {
+            self.old_limit = grow(self.old_limit);
+        }
+
+        // Reset minor GC counter.
+        self.minor_gc_count = 0;
+
+        GcStats {
+            young_kept,
+            young_dropped,
+            old_kept,
+            old_dropped,
+            elapsed: std::time::Duration::ZERO,
+        }
+    }
+
+    /// Hibernate: run a full GC and collapse the heap to the minimal footprint.
+    ///
+    /// Matches `erlang:hibernate/3` semantics: both generations are fully
+    /// collected (the same liveness check and drop-hook pipeline as a major
+    /// GC), then the old generation's size limit is shrunk to the minimum.
+    ///
+    /// Post-hibernate state: young generation is empty; old generation
+    /// contains only the surviving root terms; `old_limit` is at the
+    /// `INITIAL_HEAP_SIZE` floor (minimum heap footprint).
+    ///
+    /// ## Why a full GC rather than a blind copy
+    ///
+    /// A naive implementation that clones roots directly bypasses the drop
+    /// hook for dead terms (terms in young or old that are NOT in `roots`).
+    /// Resources with explicit-close semantics (file descriptors, sockets)
+    /// would then lose their `ResourceDropHook::on_term_dropped` callback,
+    /// silently leaking the underlying OS handle. Routing through
+    /// `gc_major_inner` ensures every dead term is visited by the hook before
+    /// the heap is compacted.
+    ///
+    /// OTP citation: `erl_gc.c:1019` -- `garbage_collect_hibernate` routes
+    /// through `full_sweep_heaps`, which performs a complete liveness pass
+    /// over both generations before shrinking to the final size.
+    ///
+    /// ## Parameters
+    ///
+    /// Same as [`gc_minor`][ProcessHeap::gc_minor] and
+    /// [`gc_major`][ProcessHeap::gc_major].
+    pub fn hibernate(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) {
+        self.gc_major_inner(roots, hook);
+        // Shrink old limit to minimal (INITIAL_HEAP_SIZE floor).
+        self.old_limit = INITIAL_HEAP_SIZE.max(self.old.len() + 1);
+    }
+}
+
+impl Default for ProcessHeap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Determine whether `term` is reachable from `roots`.
+///
+/// At v0.2 the root set is a flat slice of `Term` values that the
+/// interpreter passes to the GC. A heap term is live if it equals any
+/// root under `Term::eq` (`=:=` semantics).
+///
+/// ## v0.2 limitation
+///
+/// This is a flat equality check, not a full recursive reachability walk.
+/// It is correct when heap terms are *top-level* (i.e., the interpreter
+/// always hands the GC the exact term values it allocated, not sub-terms
+/// of larger structures). This holds at v0.2 because `ProcessHeap::alloc`
+/// receives whole `Term` values. Sub-term sharing (e.g., pointing into the
+/// interior of a tuple) requires a real tracing GC with forwarding pointers,
+/// which is the `unsafe` question surfaced in the scope doc.
+///
+/// When `dreamvm-process` (B1) is built, the root set will be constructed
+/// from the interpreter's register file and stack slots -- all of which
+/// are whole `Term` values -- so this flat check remains correct.
+fn is_live(term: &Term, roots: &[Term]) -> bool {
+    roots.iter().any(|r| r == term)
+}
+
+/// Apply the growth factor to a generation limit.
+///
+/// Uses integer arithmetic: `new = old * 3 / 2` (1.5x), rounded up.
+/// Minimum growth is 1 to prevent infinite loops at tiny sizes.
+fn grow(current: usize) -> usize {
+    let grown = current
+        .saturating_mul(GROWTH_FACTOR_NUM)
+        .saturating_add(GROWTH_FACTOR_DEN - 1)
+        / GROWTH_FACTOR_DEN;
+    grown.max(current + 1)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn int(n: i64) -> Term {
+        Term::from(n)
+    }
+
+    // ------------------------------------------------------------------
+    // Allocation
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn alloc_populates_young_gen() {
+        let mut heap = ProcessHeap::new();
+        assert_eq!(heap.young_len(), 0);
+        heap.alloc(int(1));
+        heap.alloc(int(2));
+        assert_eq!(heap.young_len(), 2);
+        assert_eq!(heap.old_len(), 0);
+    }
+
+    #[test]
+    fn new_heap_has_beam_default_capacity() {
+        let heap = ProcessHeap::new();
+        assert_eq!(heap.young_limit, INITIAL_HEAP_SIZE);
+    }
+
+    // ------------------------------------------------------------------
+    // Minor GC: survivor promotion
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn gc_minor_promotes_surviving_terms_to_old() {
+        let mut heap = ProcessHeap::new();
+        heap.alloc(int(10));
+        heap.alloc(int(20));
+        heap.alloc(int(30));
+
+        // Only 10 and 30 are roots.
+        let roots = vec![int(10), int(30)];
+        let stats = heap.gc_minor(&roots, None);
+
+        assert_eq!(stats.young_kept, 2, "two survivors promoted");
+        assert_eq!(stats.young_dropped, 1, "one dead term freed");
+        assert_eq!(heap.young_len(), 0, "young gen cleared");
+        assert_eq!(heap.old_len(), 2, "survivors now in old");
+    }
+
+    #[test]
+    fn gc_minor_empty_roots_frees_everything() {
+        let mut heap = ProcessHeap::new();
+        heap.alloc(int(1));
+        heap.alloc(int(2));
+        heap.alloc(int(3));
+
+        let stats = heap.gc_minor(&[], None);
+
+        assert_eq!(stats.young_kept, 0);
+        assert_eq!(stats.young_dropped, 3);
+        assert_eq!(heap.young_len(), 0);
+        assert_eq!(heap.old_len(), 0);
+    }
+
+    #[test]
+    fn gc_minor_all_roots_survive() {
+        let mut heap = ProcessHeap::new();
+        heap.alloc(int(1));
+        heap.alloc(int(2));
+
+        let roots = vec![int(1), int(2)];
+        let stats = heap.gc_minor(&roots, None);
+
+        assert_eq!(stats.young_kept, 2);
+        assert_eq!(stats.young_dropped, 0);
+        assert_eq!(heap.old_len(), 2);
+    }
+
+    #[test]
+    fn gc_minor_survivors_are_valid_after_collection() {
+        let mut heap = ProcessHeap::new();
+        heap.alloc(int(42));
+        heap.alloc(int(99));
+
+        let roots = vec![int(42)];
+        heap.gc_minor(&roots, None);
+
+        // The surviving term must still be reachable from old-gen.
+        assert!(heap.old.iter().any(|t| t == &int(42)));
+        assert!(!heap.old.iter().any(|t| t == &int(99)));
+    }
+
+    // ------------------------------------------------------------------
+    // Minor GC: drop hook fires for dead terms
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn gc_minor_drop_hook_fires_for_dead_terms() {
+        use std::sync::{Arc, Mutex};
+
+        struct TrackingHook(Arc<Mutex<Vec<i64>>>);
+        impl ResourceDropHook for TrackingHook {
+            fn on_term_dropped(&self, term: &Term) {
+                if let dreamvm_term::Repr::Int(n) = &term.0 {
+                    self.0.lock().unwrap().push(*n);
+                }
+            }
+        }
+
+        let dropped: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook = TrackingHook(Arc::clone(&dropped));
+
+        let mut heap = ProcessHeap::new();
+        heap.alloc(int(1));
+        heap.alloc(int(2));
+        heap.alloc(int(3));
+
+        let roots = vec![int(2)];
+        heap.gc_minor(&roots, Some(&hook));
+
+        let mut recorded = dropped.lock().unwrap().clone();
+        recorded.sort_unstable();
+        assert_eq!(recorded, vec![1, 3], "hook fired for dead terms 1 and 3");
+    }
+
+    #[test]
+    fn gc_minor_drop_hook_does_not_fire_for_live_terms() {
+        use std::sync::{Arc, Mutex};
+
+        struct TrackingHook(Arc<Mutex<Vec<i64>>>);
+        impl ResourceDropHook for TrackingHook {
+            fn on_term_dropped(&self, term: &Term) {
+                if let dreamvm_term::Repr::Int(n) = &term.0 {
+                    self.0.lock().unwrap().push(*n);
+                }
+            }
+        }
+
+        let dropped: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook = TrackingHook(Arc::clone(&dropped));
+
+        let mut heap = ProcessHeap::new();
+        heap.alloc(int(7));
+        heap.alloc(int(8));
+
+        let roots = vec![int(7), int(8)];
+        heap.gc_minor(&roots, Some(&hook));
+
+        let recorded = dropped.lock().unwrap().clone();
+        assert!(recorded.is_empty(), "no hook call for live terms");
+    }
+
+    // ------------------------------------------------------------------
+    // Major GC: collects old + young
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn gc_major_collects_old_and_young() {
+        let mut heap = ProcessHeap::new();
+        heap.alloc(int(1));
+        heap.alloc(int(2));
+
+        // Minor GC: both survive -> promote to old.
+        let roots1 = vec![int(1), int(2)];
+        heap.gc_minor(&roots1, None);
+        assert_eq!(heap.old_len(), 2);
+
+        // More young allocations.
+        heap.alloc(int(3));
+        heap.alloc(int(4));
+
+        // Major GC: only keep 1 and 3.
+        let roots2 = vec![int(1), int(3)];
+        let stats = heap.gc_major(&roots2, None);
+
+        // 2 was in old, 4 was in young.
+        assert_eq!(stats.old_kept, 1, "term 1 from old-gen survived");
+        assert_eq!(stats.old_dropped, 1, "term 2 from old-gen freed");
+        assert_eq!(stats.young_kept, 1, "term 3 from young-gen survived");
+        assert_eq!(stats.young_dropped, 1, "term 4 from young-gen freed");
+        assert_eq!(heap.young_len(), 0, "young cleared by major GC");
+        assert_eq!(heap.old_len(), 2, "two survivors in old");
+    }
+
+    #[test]
+    fn gc_major_resets_minor_gc_counter() {
+        let mut heap = ProcessHeap::new();
+        heap.set_max_minor_gcs(3);
+
+        heap.alloc(int(1));
+        heap.gc_minor(&[int(1)], None);
+        heap.alloc(int(1));
+        heap.gc_minor(&[int(1)], None);
+        // Counter is now 2.
+        assert_eq!(heap.minor_gc_count, 2);
+
+        // Major GC.
+        heap.gc_major(&[int(1)], None);
+        assert_eq!(heap.minor_gc_count, 0, "counter reset after major GC");
+    }
+
+    #[test]
+    fn gc_major_drop_hook_fires_for_old_gen_dead_terms() {
+        use std::sync::{Arc, Mutex};
+
+        struct TrackingHook(Arc<Mutex<Vec<i64>>>);
+        impl ResourceDropHook for TrackingHook {
+            fn on_term_dropped(&self, term: &Term) {
+                if let dreamvm_term::Repr::Int(n) = &term.0 {
+                    self.0.lock().unwrap().push(*n);
+                }
+            }
+        }
+
+        let dropped: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook = TrackingHook(Arc::clone(&dropped));
+
+        let mut heap = ProcessHeap::new();
+        heap.alloc(int(10));
+        heap.alloc(int(20));
+        heap.gc_minor(&[int(10), int(20)], None); // both promoted to old
+        assert_eq!(heap.old_len(), 2);
+
+        // Major GC: drop 20.
+        heap.gc_major(&[int(10)], Some(&hook));
+
+        let recorded = dropped.lock().unwrap().clone();
+        assert_eq!(recorded, vec![20], "hook fired for dead old-gen term");
+    }
+
+    // ------------------------------------------------------------------
+    // Escalation: minor -> major on counter saturation
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn minor_gc_escalates_to_major_when_counter_saturates() {
+        // BEAM semantics (erl_gc.c): after `max_minor_gcs` minor GCs have
+        // completed, the NEXT call to gc_minor triggers a full sweep.
+        // With max=1: call 1 (counter=0, 0>=1 false) -> minor, counter=1.
+        //             call 2 (counter=1, 1>=1 true)  -> major, counter=0.
+        let mut heap = ProcessHeap::new();
+        heap.set_max_minor_gcs(1);
+
+        heap.alloc(int(1));
+        heap.gc_minor(&[int(1)], None); // minor GC; counter goes 0 -> 1
+
+        // Second call: counter=1 >= max=1 -> escalate to major.
+        heap.alloc(int(2));
+        heap.gc_minor(&[int(2)], None);
+
+        // After major GC the counter is reset.
+        assert_eq!(heap.minor_gc_count, 0, "escalation to major resets counter");
+        // int(1) was promoted to old in first minor, int(2) was in young.
+        // roots on second call: [int(2)] -- so int(1) is dead.
+        assert!(!heap.old.iter().any(|t| t == &int(1)));
+        assert!(heap.old.iter().any(|t| t == &int(2)));
+    }
+
+    // ------------------------------------------------------------------
+    // Hibernate
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn hibernate_clears_young_and_compacts_old() {
+        let mut heap = ProcessHeap::new();
+        heap.alloc(int(1));
+        heap.alloc(int(2));
+        heap.alloc(int(3));
+        heap.gc_minor(&[int(1), int(2), int(3)], None); // all to old
+        heap.alloc(int(4)); // new young term
+
+        let roots = vec![int(1)];
+        heap.hibernate(&roots, None);
+
+        assert_eq!(heap.young_len(), 0, "young cleared by hibernate");
+        assert_eq!(heap.old_len(), 1, "only root survives in old");
+        assert!(heap.old.iter().any(|t| t == &int(1)));
+    }
+
+    #[test]
+    fn hibernate_drop_hook_fires_for_dead_terms() {
+        // Three dead terms (not in roots=[]) must each invoke the hook.
+        // This verifies that hibernate cannot bypass the drop-hook pipeline
+        // by blindly cloning roots -- a real GC pass must occur.
+        use std::sync::{Arc, Mutex};
+
+        struct TrackingHook(Arc<Mutex<Vec<i64>>>);
+        impl ResourceDropHook for TrackingHook {
+            fn on_term_dropped(&self, term: &Term) {
+                if let dreamvm_term::Repr::Int(n) = &term.0 {
+                    self.0.lock().unwrap().push(*n);
+                }
+            }
+        }
+
+        let dropped: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook = TrackingHook(Arc::clone(&dropped));
+
+        let mut heap = ProcessHeap::new();
+        heap.alloc(int(10));
+        heap.alloc(int(20));
+        heap.alloc(int(30));
+
+        // Hibernate with empty roots: all three terms are dead.
+        heap.hibernate(&[], Some(&hook));
+
+        let mut recorded = dropped.lock().unwrap().clone();
+        recorded.sort_unstable();
+        assert_eq!(
+            recorded,
+            vec![10, 20, 30],
+            "hook fired for all 3 dead terms during hibernate"
+        );
+        assert_eq!(heap.old_len(), 0, "no survivors when roots is empty");
+    }
+
+    // ------------------------------------------------------------------
+    // Growth factor helper
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn grow_increases_capacity() {
+        assert!(grow(100) > 100);
+        assert!(grow(233) > 233);
+        // 233 * 3 / 2 = 349 (integer, rounded).
+        assert_eq!(grow(233), 350); // ceil(233 * 3 / 2) = ceil(349.5) = 350
+    }
+
+    #[test]
+    fn grow_minimum_is_plus_one() {
+        // Even at size 1, grow() must return at least 2.
+        assert!(grow(1) >= 2);
+    }
+
+    // ------------------------------------------------------------------
+    // Stats helpers
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn gc_stats_total_helpers() {
+        let stats = GcStats {
+            young_kept: 3,
+            young_dropped: 1,
+            old_kept: 2,
+            old_dropped: 4,
+            elapsed: std::time::Duration::ZERO,
+        };
+        assert_eq!(stats.total_kept(), 5);
+        assert_eq!(stats.total_dropped(), 5);
+    }
+}

@@ -1,0 +1,278 @@
+# dreamvm-gc
+
+Status: in progress
+Milestone: v0.2
+Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
+
+## What this crate is
+
+The per-process garbage collector for DREAM. Implements generational
+copying collection in stop-the-world mode on a per-process heap,
+matching BEAM's default GC algorithm. At v0.2, each process has its
+own private heap and a single collector run; multi-pool GC variation
+and concurrent / incremental strategies are deferred to v0.4+.
+
+## Design background
+
+BEAM uses a per-process generational copying collector: each process
+heap is divided into a young generation (new-space) and an old
+generation, with a minor collection copying live young objects to old
+and a full sweep collecting both. Collection is stop-the-world for
+the individual process (not the VM) -- other processes continue
+running on other schedulers. This is the algorithm DREAM ships at
+v0.2: minor + full collection, stop-the-world per-process, no
+concurrent phases.
+
+### BEAM defaults (OTP source citations)
+
+- **Initial heap size: 233 words.** `erts/emulator/beam/erl_vm.h:66`,
+  `H_DEFAULT_SIZE = 233`. DREAM maps "words" to "term slots" at v0.2
+  (one `Term` value per slot).
+- **Growth factor: ~1.5x.** OTP uses a Fibonacci-like table
+  `heap_sizes[]` (`erl_gc.c:282`, with a 1.3MW inflection where growth
+  slows to 20% incremental). DREAM uses 1.5x directly for clarity;
+  the C4 criterion benchmark will flag any material difference.
+- **Max minor GCs before full sweep: `u16::MAX`.** OTP initialises
+  `erts_max_gen_gcs` to `(Uint16) -1` in `erl_init.c:839`. Full sweeps
+  in practice are triggered by heap pressure (old-gen full), not by the
+  counter alone. `set_max_minor_gcs` lets tests and spawn options
+  override this (equivalent to `{fullsweep_after, N}` in OTP).
+- **Escalation semantics.** Minor GC increments `minor_gc_count`; when
+  the count at the START of a gc_minor call is `>= max_minor_gcs`, the
+  call escalates to a full major GC instead. This matches OTP's
+  `erl_gc.c` check pattern: check-before-increment, reset on fullsweep.
+  A full sweep is also triggered when the old generation is full *at
+  the start of a minor-GC call*. Promotion that pushes old past its
+  limit mid-minor-GC grows the limit instead of escalating (single-pass
+  minor is simpler and correct at v0.2 scale).
+
+### Algorithm at v0.2
+
+BEAM's minor GC copies live terms from young to old by rewriting
+in-heap pointers (the "copy + forward" idiom using `MOVE_CONS` /
+`MOVE_BOXED` macros). DREAM's `Term` type stores its data in Rust-owned
+allocations (`Vec`, `Box`) rather than in a flat word-addressed arena.
+There is no pointer-forwarding phase: "copying" a live term means
+moving it (semantically: checking liveness then either retaining or
+dropping), since Clone would create a second copy which is not the
+BEAM idiom. The post-GC invariant is identical to BEAM's: live terms
+survive in their target generation, dead terms are freed. The mechanism
+differs (Rust ownership + equality-based liveness vs pointer copying)
+but the observable behaviour (term values, heap sizes) is the same.
+
+The liveness check at v0.2 is a flat equality scan: a heap term is
+"live" if it equals (`Term::eq`, i.e. `=:=`) any term in the root set.
+This is correct when the heap holds top-level term values (which it does,
+because `ProcessHeap::alloc` receives whole `Term` values). See the
+open questions section for the `unsafe` question on sub-term sharing.
+
+### v0.2 invariants for the liveness model
+
+The flat-equality liveness check is sound under the following invariant,
+which holds at v0.2:
+
+> `Repr::Cons(Box<(Term, Term)>)` and `Repr::Tuple(Vec<Term>)` own their
+> sub-Terms inline; sub-Terms are **not** separately heap-allocated via
+> `ProcessHeap::alloc`. The only values pushed to `ProcessHeap::alloc`
+> are whole top-level `Term` values from the interpreter's register file
+> or stack.
+
+If `dreamvm-process` (B1) later introduces a storage model where
+sub-Terms are separately heap-allocated (e.g., storing the head of a
+cons cell as an independent heap slot pointing into a larger structure),
+the GC must switch to a full recursive reachability walk. That walk
+likely requires `unsafe` or an arena redesign. This is tracked in Open
+question #2.
+
+### `ResourceDropHook` contract
+
+Before a dead term is dropped, the heap invokes the registered
+`ResourceDropHook` (if any). The hook is wired up by `dreamvm-process`
+(B1), which holds both the heap and a resource registry.
+
+Contract:
+- Called exactly once per dead term, before the `Term`'s `Drop` runs.
+- Called in an unspecified order relative to other dead terms in the same
+  GC pass.
+- The hook must not allocate into the `ProcessHeap` being collected.
+- The hook must not panic.
+- At v0.2 the hook slot is `None`; the trait (`ResourceDropHook`) is
+  defined here for `dreamvm-resources` (A5) to implement and B1 to wire.
+
+### Resource lifecycle
+
+A Rust BIF returns a `Resource<FileHandle>` (from `dreamvm-resources`).
+The resource is stored as a `Term`. When all term references are GC'd,
+the resource's `Drop` hook runs. For scarce resources (file descriptors,
+sockets), the `explicit-close BIF` pattern (`dreamvm-resources`) allows
+deterministic release without waiting for GC.
+
+## Scope
+
+- `ProcessHeap`: the per-process memory region with young and old
+  generation areas.
+- Minor collection (young-gen copy): promote live young terms to old;
+  drop dead young terms (invoking the drop hook first).
+- Full collection (major sweep): collect both generations; compact
+  survivors into a fresh old generation.
+- Root-set interface: the interpreter provides the root set (live
+  stack slots, register file, message queue) to the collector.
+- `ResourceDropHook` trait: defines the callback interface for
+  `dreamvm-resources` to implement; invoked per dead term.
+- Heap size policy: initial size (233 slots), growth factor (1.5x),
+  full-sweep trigger (old-gen full OR counter saturation).
+- `hibernate`: collapses the heap to the minimal root footprint
+  (matching `erlang:hibernate/3` semantics).
+- `GcStats`: per-collection diagnostic counters + elapsed time.
+
+## Out of scope
+
+### Out of domain
+
+- **Atom interning.** Atoms are never GC'd; they live in
+  `dreamvm-atom-table` which has its own lifetime.
+- **Cross-process message copying.** When a message is sent, the
+  term is deep-copied onto the recipient's heap. The copy operation
+  is triggered by the messaging layer (`dreamvm-process`); GC owns
+  the heap from which the copy is made, not the copy protocol.
+- **Scheduler integration / preemption.** When to stop a process
+  for GC is `dreamvm-sched`'s concern. GC exposes a "run
+  collection" entry point; the scheduler decides when to call it.
+
+### Deferred (with engineering reason)
+
+- **Per-pool GC variation (throughput vs. latency).** v0.4+.
+  Engineering reason: the multi-pool scheduler (v0.4+
+  `dreamvm-sched` growth) defines what pools exist and what their
+  GC requirements are; building per-pool GC strategies before the
+  pool taxonomy is stable produces dead variants.
+- **Concurrent / incremental collection.** v0.5+. Engineering
+  reason: concurrent GC requires write barriers woven into the
+  interpreter fast path, which in turn requires the Cranelift JIT
+  (v0.4) to understand the barrier sites. Stop-the-world is correct
+  at v0.2 and matches BEAM's per-process model.
+- **Atom GC.** v0.5+ (large mark phase at atom table growth
+  threshold). Engineering reason: atom GC requires a global mark
+  phase across all process heaps, which in turn requires the full
+  multi-pool scheduler and concurrent collection infrastructure.
+- **JIT stack-map integration.** v0.4+ with `dreamvm-jit-cranelift`.
+  Engineering reason: JIT-aware GC requires stack maps that the JIT
+  generates; the JIT lands at v0.4.
+- **Differential oracle for GC pause distribution.** C4 chunk
+  (criterion benchmarks). Engineering reason: GC pause is a
+  performance observable, not a correctness observable; it belongs
+  with the benchmark harness rather than the correctness oracle.
+  Correctness is verified by the C3 differential oracle on the GC-
+  stress `.beam` workload.
+- **Stress-level correctness validation.** C3 chunk. Engineering
+  reason: stress validation requires a `dreamvm-process` consumer
+  (B1) to construct realistic root sets and exercise promotion
+  under a GC-intensive `.beam` fixture. The oracle generator lands
+  at C3.
+- **`unsafe` raw-pointer copying.** Open question (see below).
+  Engineering reason: safe-Rust `Clone`-based promotion is correct
+  at v0.2 scale; the criterion harness (C4) will quantify the cost
+  before committing to an unsafe implementation.
+
+## Definition of done
+
+- `ProcessHeap` type defined with young and old generation areas. ✓
+- Minor collection and full collection implemented; live objects
+  promoted / retained correctly; dead objects freed post-collection. ✓
+- Root-set interface defined; interpreter can hand off its live
+  `Term` set. ✓
+- `ResourceDropHook` trait defined; invoked for dead terms. ✓
+- Heap size policy (initial size, growth, shrink) implemented. ✓
+- Constructed-input tests: allocation, minor GC survivor promotion,
+  full GC of old + young, drop hook fires for dead terms, escalation
+  to major on counter saturation, hibernate collapses heap, hibernate
+  fires drop hook for dead terms. ✓
+- Gates: fmt, build, clippy -D warnings, test, check-layers. ✓
+- The ADR 0005 7-item release-readiness checklist applies; details
+  deferred to the C6 walk.
+
+## Performance budget
+
+- Minor collection pause: under 1ms for heaps up to 512 KB of live
+  data. Target derived from BEAM's typical minor-GC latency budget.
+- Full collection pause: under 10ms for heaps up to 4 MB live.
+- Benchmarks: criterion harness (C4 chunk); GC pause distribution
+  histograms included.
+
+## Test strategy
+
+- **Constructed-input tests (v0.2)**: allocation fills young gen; minor
+  GC promotes survivors; major GC reclaims dead old-gen; pointer fixup
+  is correct (no dangling references); `ResourceDropHook` fires exactly
+  once per dead term; escalation to major on counter saturation; hibernate
+  collapses heap; hibernate fires drop hook for dead terms. 17 unit tests
+  + 1 doctest. All pass.
+- **Real fixtures**: a GC-stress `.beam` fixture (compiled from `.erl`
+  against pinned OTP) that allocates heavily and exercises promotion.
+  Committed under `dreamvm-test-fixtures` at C3.
+- **Differential tests against C BEAM**: C3 chunk. The GC-stress
+  workload's observable output (final term value, no crashes) is
+  compared against C BEAM on the same fixture.
+
+## Runtime stance
+
+Sans-io. No async, no I/O, no `tokio`. GC runs synchronously in
+the process's scheduler slot. Per ADR 0002, layer-6 crates that
+are not the scheduler may be sans-io.
+
+## Dependencies
+
+- `dreamvm-term` (path dep, layer 4). The `Term` type that GC traces
+  and promotes.
+- No dependency on `dreamvm-resources` at v0.2. The `ResourceDropHook`
+  trait is defined here; `dreamvm-resources` (A5) implements it;
+  `dreamvm-process` (B1) wires the concrete impl into `ProcessHeap`.
+  This avoids a circular dependency (resources at layer 5, GC at
+  layer 6 -- GC depending on resources is fine layering, but the
+  resources stub has no API yet at A6 shipping time).
+
+## Open questions
+
+1. **`unsafe` raw-pointer copying for the promotion path.** At v0.2,
+   "copying" a live term is moving the Rust-owned `Term` value from the
+   young `Vec` to the old `Vec`. This is correct and safe. A BEAM-faithful
+   flat-arena GC would use raw pointers and `ptr::copy` for sub-word-level
+   copying, which requires `unsafe`. The engineering case for lifting
+   `#![forbid(unsafe_code)]`: if the criterion benchmarks (C4) show the
+   move/drop promotion cost is measurable under the GC stress fixture, a
+   flat-arena redesign with `unsafe` copying would recover it.
+
+   Candidate approach: a Cargo feature flag (`unsafe-gc`) that selects
+   between the current safe `Vec<Term>` arena and a future raw-pointer
+   arena. The safe path stays the default; the `unsafe-gc` feature is
+   opt-in and gated on C4 benchmark evidence. No `forbid` lifting needed
+   until then -- `unsafe` blocks land only inside the feature-gated path,
+   each with a safety comment citing the invariant (aligned, non-aliased
+   heap words, no concurrent access). Defer until C4 data is available.
+
+2. **Sub-term sharing and the flat equality liveness check.** The v0.2
+   liveness check is `roots.iter().any(|r| r == term)` -- a flat `=:=`
+   equality scan. This is correct when the heap holds top-level `Term`
+   values (the only caller is `ProcessHeap::alloc`, which receives whole
+   terms). If a future consumer stores sub-terms (e.g., the head of a
+   cons cell) as separate heap allocations pointing into a larger
+   structure, the flat equality check would fail to find them live and
+   they would be incorrectly freed. The proper fix is a full recursive
+   reachability walk with pointer-based forwarding (which requires `unsafe`
+   or a redesigned arena). This is deferred until `dreamvm-process` (B1)
+   establishes the actual root-set construction pattern.
+
+3. **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE` (466
+   slots). BEAM's old heap starts at zero and grows on demand; DREAM
+   pre-allocates for performance. The C4 benchmark will tell whether this
+   matters. Candidate: defer old-gen allocation entirely until the first
+   minor GC triggers promotion.
+
+4. **`need`-driven escalation parity with BEAM.** OTP forces full sweeps
+   via `F_NEED_FULLSWEEP` on heap pressure or allocation failure
+   (`erts/emulator/beam/erl_gc.c:800-818`), not via the minor-GC counter
+   alone. DREAM's `gc_minor` lacks an equivalent `need` parameter. At v0.2
+   with single-pool workloads this is fine; B2's scheduler integration may
+   need a `gc_with_need(roots, hook, need: usize) -> GcStats` API to mirror
+   BEAM's "allocation needed this much; please ensure heap has room"
+   semantics.
