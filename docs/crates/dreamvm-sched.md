@@ -1,0 +1,399 @@
+# dreamvm-sched
+
+Status: in progress
+Milestone: v0.2
+Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
+
+## What this crate is
+
+The process scheduler for DREAM. Owns the run-queue, reduction-budget
+preemption, and the top-level `Scheduler` coordinator that drives the
+interpreter loop. At v0.2 a single `Pool<LatencyPolicy>` is the only
+concrete pool; the multi-pool infrastructure (`ThroughputPolicy`,
+priority queues, work-stealing) is architecturally ready but
+unpopulated until v0.3+. The scheduler stays sans-io per ADR 0002;
+async I/O adapters are separate crates.
+
+## Design background
+
+BEAM's scheduler assigns each process a reduction budget (4000
+reductions per v0.2; matches `CONTEXT_REDS` in OTP's `erl_vm.h:53`),
+drives it through the interpreter until the budget is exhausted or the
+process blocks, then picks the next runnable process. The
+`SchedulingPolicy` generic (introduced in `dreamvm-interp` A1 reshape)
+lets the scheduler inject per-pool reduction accounting without the
+interpreter knowing which pool it is on. v0.2 ships a single
+`Pool<LatencyPolicy>` (the latency-optimised shape from the A1 work)
+and a `Scheduler` that owns the run queue and drives the `Dispatcher`.
+Multi-pool coordination (a throughput pool, priority queues, work-
+stealing across OS threads) is infrastructure-ready at v0.2 but only
+one concrete pool runs.
+
+### Slot model at v0.2
+
+At v0.2 the `dispatch_loop` inside `dreamvm-interp` does not return at
+yield points -- it runs until the process returns normally or raises an
+uncaught exception. Each call to `Dispatcher::run()` therefore
+represents one complete function call (one "work item" for the
+process). The scheduler resets `task.interp.fcalls` to
+`LatencyPolicy::SLOT_BUDGET` at the start of each slot.
+
+True mid-execution preemption (the scheduler-return in `dispatch_loop`)
+lands when the JIT generates yield-safe suspension points (v0.3+). The
+hook site in `dispatch_loop` (`// v0.2: replace this stub...`) is the
+integration target; adding it there without modifying B2 is
+straightforward once the JIT machinery lands.
+
+## Scope
+
+### In scope
+
+- `Pool<P: SchedulingPolicy>`: a run queue + pool of processes driven
+  by policy `P`. Generic; only `Pool<LatencyPolicy>` is instantiated.
+- `Pool<LatencyPolicy>`: the single concrete pool shipped at v0.2.
+- `Scheduler`: top-level coordinator. Owns one `Pool<LatencyPolicy>`
+  and a `ProcessTable`. Exposes `spawn`, `run_one`, `run`,
+  `process_table`, `process_table_mut`, `atom_table`.
+- `Task<P>`: the per-process composition type. Holds
+  `dreamvm_process::Process` (lifecycle) and
+  `dreamvm_interp::ProcessImpl<P>` (execution) in one slot.
+- `PriorityQueue`: four-level run queue (max/high/normal/low, BEAM-
+  compatible). FIFO within each level.
+- `Priority`: the four BEAM priority levels, plus `from_process_priority`
+  to map `ProcessPriority` flags.
+- `EntryPoint`: carries the function atom index and arguments for the
+  initial scheduler-side function call.
+- `RunResult`: outcome enum (`Drained`, `Yielded`, `Exited`, `Exception`).
+- Reduction-budget preemption: `fcalls` is reset to `SLOT_BUDGET` at
+  the start of each slot; the result of `Dispatcher::run()` determines
+  whether the process exits, raises, or (at v0.3+) yields mid-run.
+- Process enqueue / dequeue: `Scheduler::spawn` enqueues a new process;
+  `Pool::park` and `Pool::wake` manage blocked processes.
+- `ProcessTable` threading: `Scheduler::process_table()` and
+  `Scheduler::process_table_mut()` expose the table for B3 BIFs
+  (`spawn/1,3`, `send/2,3`, link/monitor BIFs).
+
+### Out of scope
+
+#### Out of domain
+
+- **Network I/O and timer polling.** Per ADR 0002, the scheduler is
+  sans-io. Epoll / kqueue / timer-wheel adapters are separate crates
+  and attach to the scheduler via a wakeup callback.
+- **Distribution-aware process registry.** Remote PID lookup and
+  cross-node run queues are `dreamvm-distribution` / `dreamvm-node`
+  (v0.3). The scheduler owns local run queues only.
+- **ETS / code-server interactions.** ETS table inheritance on process
+  death and hot-reload pauses are v0.3+ concerns; the scheduler exposes
+  hooks for them but does not implement them.
+
+#### Deferred (with engineering reason)
+
+- **Multi-pool scheduling (ThroughputPolicy, CooperativePolicy,
+  OsThreadPolicy).** v0.3+. Engineering reason: monomorphizing a second
+  pool before a second consumer exists (per ADR 0009's safe-by-default
+  discipline) produces dead generic code with no correctness signal.
+  `Pool<ThroughputPolicy>` lands when Phoenix LiveView's WebSocket
+  workloads (v0.5 acceptance target) force the design; `Pool<Cooperative
+  Policy>` lands when LiveBook's notebook-execution workload demands it.
+  The `Pool<P>` generic is infrastructure-ready; the concrete
+  instantiations wait for forcing consumers.
+- **Multi-scheduler / threaded execution.** v0.3+. Engineering reason:
+  multi-threaded scheduler coordination requires `erly-concurrency`
+  Wave-2 primitives (`erly-erldist-tokio`, `erly-rpc-tokio`) which are
+  not yet landed. The single-threaded v0.2 scheduler has no concurrency
+  bugs to fix once Wave-2 lands; the change is additive.
+- **Cross-pool migration.** v0.5+. Engineering reason: migration requires
+  both the source and target pools to co-exist and be reachable. Until
+  v0.3+ pools land, migration is definitionally impossible. The v0.5
+  cross-pool BIF (`process_flag(scheduler_pool, latency)`) requires pool
+  affinity data on `Process` (a B1 field gap) and a safe migration-at-
+  slot-boundary protocol that cannot be designed until real multi-pool
+  scheduling is in place.
+- **Pool-aware spawn defaults (child inherits parent's pool).** v0.5+.
+  Engineering reason: the pool-affinity rule ("child inherits parent's
+  pool by default") requires `Process.pool_affinity` to be populated at
+  spawn and consulted at `spawn_impl`; this field does not exist on
+  `dreamvm-process::Process` at v0.2. The rule can be added atomically
+  when the second pool ships without retroactive design debt.
+- **Dirty schedulers (dirty CPU + dirty I/O pools).** v0.4+. Engineering
+  reason: dirty schedulers exist to run blocking NIFs without starving
+  the latency pool; DREAM has no NIF ABI until v0.4. The slot-budget
+  model at v0.2 is correct for pure BEAM code.
+- **Differential oracle for scheduling fairness.** C3 chunk. Engineering
+  reason: scheduling fairness (interleaving of multiple processes across
+  reduction boundaries) requires the `ring.beam` or `ping-pong.beam`
+  fixture from C1 and the term-notation parser from C2 to express multi-
+  process outputs in oracle form. Neither exists at B2 time.
+- **Mid-run preemption (true yield from dispatch_loop).** v0.3+. Engineering
+  reason: the hook site in `dispatch_loop` is a comment stub at v0.2
+  (`// v0.2: replace this stub...`). Wiring it requires the JIT or a
+  cooperative yield BIF; both are v0.3+ concerns. The scheduler's
+  `Yielded` result variant is present so the API is stable when
+  preemption lands.
+
+## Public API
+
+```rust
+// --- Types ---
+
+pub enum Priority { Max, High, Normal, Low }
+impl Priority {
+    pub fn from_process_priority(p: dreamvm_process::ProcessPriority) -> Self;
+}
+
+pub struct EntryPoint {
+    pub function: AtomIndex,
+    pub args: Vec<Term>,
+}
+
+pub enum RunResult {
+    Drained,
+    Yielded(ErlPid),
+    Exited(ErlPid, ExitReason),
+    Exception(ErlPid, InterpError),
+}
+
+pub struct Task<P: SchedulingPolicy> {
+    // pid, entry_fn: pub(crate); interp, module, priority: pub
+    pub interp: ProcessImpl<P>,
+    pub module: DreamModule,
+    pub priority: Priority,
+    // ...
+}
+impl<P: SchedulingPolicy> Task<P> {
+    pub fn new(pid, interp, module, entry_fn, priority) -> Self;
+}
+
+pub struct Pool<P: SchedulingPolicy> { ... }
+impl<P: SchedulingPolicy> Pool<P> {
+    pub fn new() -> Self;
+    pub fn enqueue(&mut self, pid: ErlPid, task: Task<P>, priority: Priority);
+    pub fn dequeue(&mut self) -> Option<ErlPid>;
+    pub fn reenqueue(&mut self, pid: ErlPid);
+    pub fn get_task_mut(&mut self, pid: &ErlPid) -> Option<&mut Task<P>>;
+    pub fn remove_task(&mut self, pid: &ErlPid);
+    pub fn park(&mut self, pid: &ErlPid);
+    pub fn wake(&mut self, pid: ErlPid);
+    pub fn task_count(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+}
+
+pub struct Scheduler { ... }
+impl Scheduler {
+    pub fn new(atom_table: AtomTable, bif_table: BifTable) -> Self;
+    // Priority is derived from opts.priority; no separate priority parameter.
+    pub fn spawn(&mut self, module: DreamModule, entry: EntryPoint, opts: SpawnOpts) -> ErlPid;
+    pub fn run_one(&mut self) -> RunResult;
+    pub fn run(&mut self) -> RunResult;  // drains the full pool; always returns Drained
+    pub fn process_table(&self) -> &ProcessTable;
+    pub fn process_table_mut(&mut self) -> &mut ProcessTable;
+    pub fn atom_table(&self) -> &AtomTable;
+    pub fn arc_atom_table(&self) -> Arc<AtomTable>;  // for B3 shared-ownership wiring
+    pub fn process_count(&self) -> usize;
+}
+```
+
+## Composition pattern
+
+`Task<P>` holds the execution-side state for one scheduler slot:
+
+```
+Task<P>
+├── pid: dreamvm_term::Pid          (fast identity access; v0.3+ resume)
+├── interp: dreamvm_interp::ProcessImpl<P>  (execution: registers, call
+│                                            stack, ip, fcalls)
+├── module: dreamvm_ir::DreamModule  (the bytecode the process runs)
+├── entry_fn: AtomIndex              (top-level function atom index)
+└── priority: Priority               (run-queue placement)
+```
+
+Lifecycle state (heap, mailbox, links, monitors, flags, status) is the
+canonical record in `ProcessTable`. `Task<P>` does NOT carry a
+`dreamvm_process::Process` copy: the copy-vs-table dual-record problem
+was a correctness risk (any mutation of the task copy would diverge from
+the table), and the copy was never read within the crate -- only written
+at construction with discarded `SpawnOpts::default()`. Removed in B2 fix
+pass.
+
+The scheduler picks a runnable `Task` from `Pool::dequeue()`, resets
+`task.interp.fcalls`, calls `Dispatcher::<P>::run(&mut task.interp,
+&task.module, ...)`, and reads `ProcessTable` to update status based on
+the outcome.
+
+`dreamvm-process` is layer 6 and `dreamvm-interp` is layer 7. Neither
+can depend on the other without a layer violation. `Task<P>` at layer 7
+is the correct composition point; it imports both without creating a
+cycle.
+
+## ProcessTable threading for BIFs (B3)
+
+B3's process BIFs (`spawn/1,3`, `send/2,3`, `link/1`, `monitor/2,3`,
+etc.) need to reach the `ProcessTable`. The threading path:
+
+1. `Scheduler::process_table()` / `process_table_mut()` expose the
+   table as a borrow.
+2. At v0.2, B3 threads the table reference through the BIF call site
+   (as a parameter to the BIF dispatch mechanism). The exact wiring
+   depends on how `dreamvm-interp` exposes a context slot; B3 resolves
+   this at B3 time without modifying B2.
+
+Open question: whether `dreamvm-interp` will grow a context field on
+`ProcessImpl<P>` or a parameter to `dispatch_loop` for the B3 BIFs.
+This is a B3 concern; B2 exposes the table and leaves the threading
+to B3.
+
+## Dependencies
+
+- `dreamvm-interp` (layer 7, same-layer allowed). Provides
+  `SchedulingPolicy`, `LatencyPolicy`, `ProcessImpl<P>`,
+  `Dispatcher<P>`, `AtomTableInterner`, `InterpError`.
+- `dreamvm-process` (layer 6). Provides `ProcessTable`, `ProcessStatus`,
+  `SpawnOpts`, `ExitReason`, `ProcessPriority`. `Process` is no longer
+  directly held in `Task<P>`; `ProcessTable` is the canonical record.
+- `dreamvm-atom-table` (layer 5). Provides `AtomTable`, wrapped in
+  `Arc<AtomTable>` and shared between `Scheduler` and `ProcessTable`
+  so atom indices compare correctly across both subsystems.
+- `dreamvm-bif-erlang` (layer 6). Provides `BifTable` for BIF dispatch
+  during `Dispatcher::run()`.
+- `dreamvm-ir` (layer 6). Provides `DreamModule`, `Instruction`,
+  `FunctionIr`, `Label` for module storage and entry-function resolution.
+- `dreamvm-term` (layer 4). Provides `Term`, `AtomIndex`, `Pid`.
+- `erly-symbols` (erly foundation). Provides `Pid as ErlPid` as the
+  canonical process identity key.
+
+Dev-dependencies (test only):
+- `dreamvm-loader` -- loads `.beam` fixture bytes (reserved for future
+  real-fixture tests).
+- `dreamvm-test-fixtures` -- committed `.beam` bytes (reserved for
+  future real-fixture tests; C1 chunk wires the `ring.beam` fixture).
+
+## Tests
+
+21 tests across 3 modules. All are constructed-input unit tests
+(no `.beam` fixtures at B2; `ring.beam` fixture deferred to C1).
+
+### `queue` (7 tests)
+
+- `empty_queue_dequeues_none` -- dequeue on empty queue returns `None`.
+- `single_enqueue_dequeues_same_pid` -- enqueue/dequeue round-trip.
+- `fifo_within_same_priority` -- three `Normal` PIDs dequeue in order.
+- `high_priority_before_normal` -- `High` dequeues before `Normal` even
+  when enqueued after.
+- `max_priority_before_high_and_normal` -- full priority ordering.
+- `len_tracks_total_count` -- `len()` reflects enqueue/dequeue.
+- `is_empty_reflects_state` -- `is_empty()` transitions correctly.
+
+### `pool` (6 tests)
+
+- `new_pool_is_empty` -- fresh pool has zero tasks.
+- `enqueue_and_dequeue_single_task` -- enqueue inserts; dequeue removes
+  from run queue but not task map.
+- `remove_task_clears_task_map` -- `remove_task` clears the map.
+- `reenqueue_puts_task_back_on_run_queue` -- yielded task is re-
+  runnable.
+- `get_task_mut_returns_task` -- mutable borrow access.
+- `empty_dequeue_returns_none` -- dequeue on pool with no runnable
+  processes.
+
+### `lib` (8 tests, top-level `Scheduler`)
+
+- `new_scheduler_is_empty` -- `process_count == 0`, empty process table.
+- `spawn_enqueues_runnable_task` -- PID is in process table and pool
+  after spawn.
+- `run_drains_cleanly_exiting_process` -- `run()` on a trivially-
+  returning process returns `Drained` and empties both pool and table.
+- `multiple_processes_run_in_fifo_order` -- two `Normal` processes exit
+  in spawn order (via `run_one()`).
+- `high_priority_strictly_preempts_normal_v0_2_limitation` -- `High`
+  process exits before `Normal` even when normal was spawned first.
+  Pins v0.2 strict-drain behaviour; see BEAM-compat deviations.
+- `slot_budget_reset_on_each_run` -- trivial process exits cleanly,
+  confirming the slot budget reset doesn't prevent normal termination.
+- `run_on_empty_scheduler_returns_drained` -- `run_one()` on empty
+  scheduler returns `Drained`.
+- `park_blocks_process_wake_unblocks_it` -- park removes PID from run
+  queue; wake re-enqueues at stored priority.
+
+Real `.beam` fixture integration deferred to C1 (`ring.beam` multi-
+process correctness fixture with C BEAM differential).
+
+## Open questions
+
+1. **ProcessImpl<P> context slot for B3 BIFs.** B3 needs to pass the
+   `ProcessTable` into BIF call sites so process BIFs (`spawn/3`,
+   `send/2,3`, etc.) can mutate the table. The threading mechanism --
+   whether a parameter to `dispatch_loop`, a field on `ProcessImpl<P>`,
+   or an out-of-band context passed through the `BifTable::dispatch`
+   call -- is a B3 design decision. B2 does not expose the mechanism;
+   it exposes the table via `Scheduler::process_table_mut()` and leaves
+   the wiring to B3. For shared `AtomTable` access, B3 can call
+   `Scheduler::arc_atom_table()` to obtain an `Arc<AtomTable>` clone.
+
+2. **`F_NEED_FULLSWEEP` parity gap in GC trigger.** The scope doc notes
+   (inherited from `dreamvm-gc` open questions) that BEAM forces full
+   GC sweeps when allocation pressure exceeds a threshold (`need` arg
+   in `gc_minor`). The scheduler's GC trigger at v0.2 is a simple heap-
+   size check (`Process.heap.young_len() > threshold`); the
+   `gc_with_need(roots, hook, need: usize)` API gap is deferred until
+   the GC team adds it. B2 does not implement the GC trigger beyond
+   status-update between slots; the full trigger lands in a GC follow-
+   on patch.
+
+3. **Task::process copy -- RESOLVED.** The `Task<P>` struct no longer
+   carries a `dreamvm_process::Process` field. Lifecycle state is the
+   canonical record in `ProcessTable`. The field was removed in the B2
+   fix pass because it was (a) never read in the crate, only written at
+   construction with discarded `SpawnOpts::default()`; (b) a dual-record
+   correctness risk if any code ever mutated the copy without updating
+   the table. No sync concern remains.
+
+## BEAM-compat deviations
+
+- **Strict priority drain (no schedule_count fairness ratio).** v0.2's
+  `PriorityQueue::dequeue` drains Max -> High -> Normal -> Low without
+  the BEAM 1:8 ratio (`erl_process.c::check_requeue_process` line ~4039).
+  Under sustained High-priority load this starves Normal. v0.2 single-
+  pool workloads (factorial, ring.beam) don't exercise the scenario;
+  C3's differential oracle will surface starvation if it shows up on
+  the v0.2 process-spawn fixtures. Fix lands in v0.3 alongside the
+  Wave-2 multi-scheduler work, which needs a schedule_count counter
+  per process anyway.
+
+## Definition of done
+
+- `Pool<LatencyPolicy>` and `Scheduler` types defined and building.
+- Run queue: enqueue, dequeue, reenqueue, park, wake.
+- Reduction-budget reset: `fcalls` set to `SLOT_BUDGET` at slot start.
+- Status updated in `ProcessTable` after each slot; GC trigger deferred
+  (open question 2).
+- `AtomTable` shared via `Arc<AtomTable>` between `Scheduler` and
+  `ProcessTable` -- no disjoint-table bug.
+- `Task<P>` holds execution-side state only; lifecycle state is the
+  canonical record in `ProcessTable`.
+- `Scheduler::run()` drains the full pool (returns `Drained`).
+- `Scheduler::spawn` derives priority from `opts.priority`.
+- Framework invariant violations in `run_one` (task missing from map
+  after dequeue) panic immediately per resilience.md.
+- 21 constructed-input unit tests passing.
+- Gates: `cargo fmt -p dreamvm-sched -p dreamvm-process`,
+  `cargo build -p dreamvm-sched`,
+  `cargo clippy -p dreamvm-sched --all-targets -- -D warnings`,
+  `cargo test -p dreamvm-sched`, `cargo test -p dreamvm-process`,
+  `cargo xtask check-layers` -- all green.
+- ADR 0005 7-item release-readiness checklist deferred to C6 walk.
+
+## Performance budget
+
+- Scheduler overhead per reduction slot: under 500ns (run queue
+  dequeue + dispatcher drive + re-enqueue). Baseline measurements land
+  in C4 criterion harness.
+- Spawn throughput: criterion harness (C4 chunk); target from the
+  `ring.beam` C1 acceptance workload.
+- GC trigger latency: see `dreamvm-gc` performance budget.
+
+## Runtime stance
+
+Sans-io. The scheduler loop is synchronous; it drives the interpreter
+without async. No `tokio` in this crate. Per ADR 0002, async adapters
+(timer, epoll) attach via the wakeup hook interface (`Pool::wake`).

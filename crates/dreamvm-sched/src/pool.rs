@@ -1,0 +1,253 @@
+//! `Pool<P>` -- a run queue and task map for processes on scheduling policy `P`.
+//!
+//! `Pool<P>` is generic over `P: SchedulingPolicy` so the monomorphized
+//! dispatcher inside each pool generates zero-cost, policy-specific code.
+//! At v0.2 only `Pool<LatencyPolicy>` is instantiated; the generic shape
+//! is infrastructure-ready for v0.3+ pools.
+//!
+//! # Structure
+//!
+//! - `run_queue`: a `PriorityQueue` of runnable PIDs, ordered by priority
+//!   then enqueue order (FIFO within a level).
+//! - `tasks`: a `HashMap<ErlPid, Task<P>>` holding the per-process
+//!   composition of lifecycle state + execution state.
+//!
+//! The pool does NOT own the `ProcessTable` -- that lives in the `Scheduler`
+//! and is threaded through to BIFs at v0.2 via the call site. This keeps
+//! the pool focused on scheduling mechanics (queue management, task storage)
+//! without coupling it to the lifecycle registry.
+
+use std::collections::HashMap;
+
+use dreamvm_interp::SchedulingPolicy;
+use erly_symbols::Pid as ErlPid;
+
+use crate::queue::{Priority, PriorityQueue};
+use crate::task::Task;
+
+/// A run queue and task storage for processes on policy `P`.
+///
+/// Generic over `P: SchedulingPolicy`. At v0.2 only
+/// `Pool<LatencyPolicy>` is instantiated; the generic shape is
+/// infrastructure-ready for additional pools in v0.3+.
+pub struct Pool<P: SchedulingPolicy> {
+    /// Priority run queue. Contains PIDs of runnable processes in priority
+    /// order. PIDs of processes that are waiting (blocked on receive) are
+    /// NOT in this queue.
+    run_queue: PriorityQueue,
+    /// All tasks this pool owns, keyed by canonical PID. Includes both
+    /// runnable and waiting tasks. The `run_queue` holds a subset of these
+    /// keys (the runnable ones).
+    tasks: HashMap<ErlPid, Task<P>>,
+}
+
+impl<P: SchedulingPolicy> Pool<P> {
+    /// Create a new empty pool.
+    pub fn new() -> Self {
+        Self {
+            run_queue: PriorityQueue::new(),
+            tasks: HashMap::new(),
+        }
+    }
+
+    /// Enqueue a task at the given priority.
+    ///
+    /// Inserts `task` into the task map and `pid` into the run queue.
+    /// The task's `process.status` should be `Runnable` at this point;
+    /// `Pool` does not enforce this -- it is the caller's responsibility.
+    pub fn enqueue(&mut self, pid: ErlPid, task: Task<P>, priority: Priority) {
+        self.tasks.insert(pid.clone(), task);
+        self.run_queue.enqueue(pid, priority);
+    }
+
+    /// Dequeue the next runnable PID from the run queue.
+    ///
+    /// Returns `None` if no runnable processes exist. The task remains in
+    /// `self.tasks`; the caller drives it via `get_task_mut` and then either
+    /// re-enqueues it (yield) or removes it (exit).
+    pub fn dequeue(&mut self) -> Option<ErlPid> {
+        self.run_queue.dequeue()
+    }
+
+    /// Re-enqueue a yielded task.
+    ///
+    /// Called when a process used its reduction budget but has not exited.
+    /// Re-adds the PID to the run queue at the task's stored priority.
+    /// The task itself remains in `self.tasks` (no re-insert needed).
+    pub fn reenqueue(&mut self, pid: ErlPid) {
+        if let Some(task) = self.tasks.get(&pid) {
+            let prio = task.priority;
+            self.run_queue.enqueue(pid, prio);
+        }
+    }
+
+    /// Borrow a task mutably.
+    ///
+    /// Used by the scheduler to access `task.interp` for `Dispatcher::run()`.
+    pub fn get_task_mut(&mut self, pid: &ErlPid) -> Option<&mut Task<P>> {
+        self.tasks.get_mut(pid)
+    }
+
+    /// Remove a task from the pool (process has exited or raised).
+    pub fn remove_task(&mut self, pid: &ErlPid) {
+        self.tasks.remove(pid);
+    }
+
+    /// Move a process from runnable to waiting (blocked on receive).
+    ///
+    /// The PID is NOT placed in the run queue; the task stays in `self.tasks`
+    /// so it can be woken later by `wake`. The process's `status` is updated
+    /// by the caller before calling this method.
+    ///
+    /// At v0.2 this method is present for API completeness; the receive path
+    /// and wakeup path land with B3 process BIFs.
+    pub fn park(&mut self, _pid: &ErlPid) {
+        // The PID is no longer in the run_queue (it was dequeued before this
+        // call). The task stays in self.tasks. No additional work needed at
+        // v0.2.
+    }
+
+    /// Wake a parked process back into the run queue.
+    ///
+    /// Called when a message is sent to a `Waiting` process (by the
+    /// `ProcessTable::send` path). The process's `status` has already been
+    /// set to `Runnable` by `ProcessTable::send`.
+    pub fn wake(&mut self, pid: ErlPid) {
+        if let Some(task) = self.tasks.get(&pid) {
+            let prio = task.priority;
+            self.run_queue.enqueue(pid, prio);
+        }
+    }
+
+    /// Number of tasks in this pool (runnable + waiting).
+    pub fn task_count(&self) -> usize {
+        self.tasks.len()
+    }
+
+    /// Whether the pool has no tasks at all.
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+}
+
+impl<P: SchedulingPolicy> Default for Pool<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_interp::{LatencyPolicy, ProcessImpl};
+    use dreamvm_ir::{DreamModule, Instruction, Label};
+    use dreamvm_term::{AtomIndex, Pid};
+    use erly_symbols::Atom;
+    use std::collections::HashMap;
+
+    fn make_pid(id: u32) -> ErlPid {
+        let node = "nonode@nohost"
+            .parse::<Atom>()
+            .expect("static atom is valid");
+        ErlPid::new(node, id, 0, 0)
+    }
+
+    fn make_term_pid(id: u32) -> Pid {
+        Pid::new(make_pid(id))
+    }
+
+    fn make_atom_idx(atom_table: &AtomTable, name: &str) -> AtomIndex {
+        atom_table.intern(name).expect("intern must succeed")
+    }
+
+    fn make_interp(id: u32) -> ProcessImpl<LatencyPolicy> {
+        ProcessImpl::<LatencyPolicy>::new(make_term_pid(id))
+    }
+
+    fn empty_module(atom_table: &AtomTable) -> DreamModule {
+        let name = make_atom_idx(atom_table, "test");
+        DreamModule {
+            name,
+            functions: vec![],
+            instructions: vec![Instruction::Return],
+            label_offsets: HashMap::from([(Label(1), 0)]),
+        }
+    }
+
+    fn make_task(id: u32, atom_table: &AtomTable, priority: Priority) -> Task<LatencyPolicy> {
+        let pid = make_term_pid(id);
+        let interp = make_interp(id);
+        let module = empty_module(atom_table);
+        let entry_fn = make_atom_idx(atom_table, "run");
+        Task::new(pid, interp, module, entry_fn, priority)
+    }
+
+    #[test]
+    fn new_pool_is_empty() {
+        let pool: Pool<LatencyPolicy> = Pool::new();
+        assert_eq!(pool.task_count(), 0);
+        assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn enqueue_and_dequeue_single_task() {
+        let atom_table = AtomTable::default();
+        let mut pool: Pool<LatencyPolicy> = Pool::new();
+        let erl_pid = make_pid(1);
+        let task = make_task(1, &atom_table, Priority::Normal);
+        pool.enqueue(erl_pid.clone(), task, Priority::Normal);
+
+        assert_eq!(pool.task_count(), 1);
+        let dequeued = pool.dequeue();
+        assert_eq!(dequeued, Some(erl_pid));
+        // Task still in map after dequeue; only removed by remove_task.
+        assert_eq!(pool.task_count(), 1);
+    }
+
+    #[test]
+    fn remove_task_clears_task_map() {
+        let atom_table = AtomTable::default();
+        let mut pool: Pool<LatencyPolicy> = Pool::new();
+        let erl_pid = make_pid(1);
+        let task = make_task(1, &atom_table, Priority::Normal);
+        pool.enqueue(erl_pid.clone(), task, Priority::Normal);
+        pool.dequeue();
+        pool.remove_task(&erl_pid);
+        assert_eq!(pool.task_count(), 0);
+        assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn reenqueue_puts_task_back_on_run_queue() {
+        let atom_table = AtomTable::default();
+        let mut pool: Pool<LatencyPolicy> = Pool::new();
+        let erl_pid = make_pid(1);
+        let task = make_task(1, &atom_table, Priority::Normal);
+        pool.enqueue(erl_pid.clone(), task, Priority::Normal);
+        pool.dequeue(); // remove from run queue
+        pool.reenqueue(erl_pid.clone()); // put back
+        let dequeued = pool.dequeue();
+        assert_eq!(dequeued, Some(erl_pid));
+    }
+
+    #[test]
+    fn get_task_mut_returns_task() {
+        let atom_table = AtomTable::default();
+        let mut pool: Pool<LatencyPolicy> = Pool::new();
+        let erl_pid = make_pid(1);
+        let task = make_task(1, &atom_table, Priority::Normal);
+        pool.enqueue(erl_pid.clone(), task, Priority::Normal);
+        assert!(pool.get_task_mut(&erl_pid).is_some());
+    }
+
+    #[test]
+    fn empty_dequeue_returns_none() {
+        let mut pool: Pool<LatencyPolicy> = Pool::new();
+        assert!(pool.dequeue().is_none());
+    }
+}

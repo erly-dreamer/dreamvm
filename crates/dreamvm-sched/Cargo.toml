@@ -1,0 +1,20 @@
+[package]
+name = "dreamvm-sched"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Single LatencyPolicy pool and top-level Scheduler coordinator; sans-io per ADR 0002"
+
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-interp = { path = "../dreamvm-interp" }
+dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-ir = { path = "../dreamvm-ir" }
+erly-symbols = { workspace = true }
+
+[dev-dependencies]
+dreamvm-loader = { path = "../dreamvm-loader" }
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }

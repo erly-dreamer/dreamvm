@@ -571,6 +571,17 @@ version = "0.1.0"
 [[package]]
 name = "dreamvm-sched"
 version = "0.1.0"
+dependencies = [
+ "dreamvm-atom-table",
+ "dreamvm-bif-erlang",
+ "dreamvm-interp",
+ "dreamvm-ir",
+ "dreamvm-loader",
+ "dreamvm-process",
+ "dreamvm-term",
+ "dreamvm-test-fixtures",
+ "erly-symbols",
+]
 
 [[package]]
 name = "dreamvm-term"

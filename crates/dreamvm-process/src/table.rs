@@ -25,6 +25,7 @@
 //! 4. Mark the process as `Exited` and remove it from the table.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_term::{Pid, Ref, Repr, Term};
@@ -44,12 +45,21 @@ pub struct ProcessTable {
     /// PID generator for this node.
     pid_gen: PidGenerator,
     /// Shared atom table (needed for EXIT/DOWN message construction).
-    atom_table: AtomTable,
+    ///
+    /// Held as `Arc<AtomTable>` so the `Scheduler` and `ProcessTable` share
+    /// the same atom index space. `AtomTable` uses interior mutability
+    /// (`intern(&self)` takes `&self`), so the `Arc` is sufficient without
+    /// any additional lock wrapper.
+    atom_table: Arc<AtomTable>,
 }
 
 impl ProcessTable {
     /// Create an empty process table with a local PID generator.
-    pub fn new(atom_table: AtomTable) -> Self {
+    ///
+    /// `atom_table` is an `Arc<AtomTable>` shared with the `Scheduler` so
+    /// atom indices interned by either party refer to the same underlying
+    /// table and compare correctly.
+    pub fn new(atom_table: Arc<AtomTable>) -> Self {
         Self {
             processes: HashMap::new(),
             pid_gen: PidGenerator::local(),
@@ -58,7 +68,7 @@ impl ProcessTable {
     }
 
     /// Create a table with a custom `PidGenerator` (e.g., for a named node).
-    pub fn with_pid_gen(pid_gen: PidGenerator, atom_table: AtomTable) -> Self {
+    pub fn with_pid_gen(pid_gen: PidGenerator, atom_table: Arc<AtomTable>) -> Self {
         Self {
             processes: HashMap::new(),
             pid_gen,
@@ -445,7 +455,7 @@ mod tests {
     use erly_symbols::Atom;
 
     fn table() -> ProcessTable {
-        ProcessTable::new(AtomTable::default())
+        ProcessTable::new(Arc::new(AtomTable::default()))
     }
 
     fn make_ref(n: u32) -> ErlRef {
