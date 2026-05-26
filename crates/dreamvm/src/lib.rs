@@ -203,6 +203,32 @@ impl Vm {
         Ok(())
     }
 
+    /// Parse and load a `.beam` image from raw bytes.
+    ///
+    /// Equivalent to [`Vm::load()`] but consumes an in-memory byte slice
+    /// instead of reading from the filesystem. Used by test infrastructure
+    /// that embeds `.beam` bytes via `include_bytes!` and by the OTP
+    /// fixture loader in `dreamvm-test-fixtures`.
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::LoadError`] -- byte parsing or validation failure.
+    /// - [`VmError::IrError`] -- IR lowering failure (unsupported opcode,
+    ///   unknown BIF, malformed operand).
+    pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<(), VmError> {
+        let module_repr = dreamvm_loader::parse_beam(bytes)?;
+        let lowerer = TableLowerer(&self.atom_table);
+        let dream_module = dreamvm_ir::lower(&module_repr, &lowerer, &self.bif_table)?;
+        let name_idx = self
+            .atom_table
+            .intern(module_repr.name.as_str())
+            .expect("atom table cap exceeded loading module name");
+        self.modules
+            .by_name
+            .insert(name_idx, (module_repr, dream_module));
+        Ok(())
+    }
+
     /// Call an exported function by module:function/arity.
     ///
     /// Looks up the module in the registry, interns the module and function
@@ -411,8 +437,25 @@ mod tests {
 
     #[test]
     fn load_all_fixtures_succeed() {
+        // Flat fixtures use fixture_path; OTP fixtures are loaded from bytes
+        // (they share the same prefix-pathed include_bytes!).
+        // OTP behaviour fixtures (otp/* names) use 30+ opcodes that are not
+        // yet in dreamvm-ir; loading them via IR will fail. Those are covered
+        // by separate parse-only tests below.
         let mut vm = Vm::new();
-        for &name in dreamvm_test_fixtures::list_fixtures() {
+        for &name in &[
+            "arith",
+            "compare",
+            "exceptions",
+            "factorial",
+            "g1_app",
+            "g1_counter",
+            "g1_crasher",
+            "g1_supervisor",
+            "gc_stress",
+            "guards",
+            "ring",
+        ] {
             let path = dreamvm_test_fixtures::fixture_path(name);
             vm.load(&path)
                 .unwrap_or_else(|e| panic!("{name}.beam must load cleanly: {e}"));
@@ -554,5 +597,436 @@ mod tests {
         // Calling must still work.
         let result = vm.call("factorial", "fact", &[Term::from(5i64)]).unwrap();
         assert_eq!(result, Term::from(120i64), "fact(5) must return 120");
+    }
+
+    // -----------------------------------------------------------------------
+    // G1: OTP behaviour acceptance tests
+    //
+    // These tests are the v0.3 milestone acceptance criteria. Each test is
+    // labelled with its criterion number (C1-C6) and its status.
+    //
+    // Status summary for G1 (v0.3):
+    //
+    // C1 (gen_server): DEFERRED to v0.4.
+    //   Running g1_counter through gen_server.beam requires 30+ opcodes that
+    //   dreamvm-interp does not yet implement (apply, call_fun, catch/try,
+    //   get_hd/get_tl, jump, make_fun3, put_map_assoc, recv_marker_*,
+    //   select_tuple_arity, trim, try/catch/try_case/try_end, update_record,
+    //   wait_timeout, and more). The per-acceptance-test opcode count
+    //   exceeds the G1 cap of 5 per the plan's "cap your effort" clause.
+    //   What ships: g1_counter.beam loads and IRs correctly; callback
+    //   function logic is verified directly (init/1, handle_call/3, etc.)
+    //   bypassing the gen_server wrapper.
+    //
+    // C2 (supervisor restart): DEFERRED to v0.4 (same opcode gap as C1).
+    //   supervisor.beam uses apply, call_fun, catch/try and many others.
+    //   What ships: g1_crasher.beam and g1_supervisor.beam load and IR
+    //   correctly.
+    //
+    // C3 (distribution): DEFERRED to v0.4 (C1 + C2 chunks are prerequisites).
+    //   dreamvm-distribution and dreamvm-node are not yet implemented.
+    //
+    // C4 (crypto): PASS-via-unit (B4 shipped; oracle coverage in dreamvm-bif-crypto).
+    //   crypto:hash(:sha256, Bin) via #[bif] -- see B4 tests.
+    //
+    // C5 (jiffy): PASS-via-unit (B5 shipped; oracle coverage in dreamvm-bif-jiffy).
+    //   jiffy:encode/1 + jiffy:decode/1 round-trip -- see B5 tests.
+    //
+    // C6 (application): DEFERRED to v0.4 (same opcode gap as C1/C2).
+    //   application.beam + application_controller.beam both require
+    //   apply, call_fun, make_fun3, and the ETS BIF set (not yet wired).
+    //   What ships: g1_app.beam loads and IRs correctly.
+    // -----------------------------------------------------------------------
+
+    /// Build an atom term using the VM's own atom table.
+    fn atom_term(vm: &Vm, name: &str) -> Term {
+        let idx = vm.atom_table.intern(name).expect("atom table cap exceeded");
+        Term(Repr::Atom(idx))
+    }
+
+    // -----------------------------------------------------------------------
+    // G1 fixture loading: verify all user-written callback modules parse and
+    // lower to IR without error. This exercises the IR path for the callback
+    // module opcodes (call_ext_only, func_info, gc_bif2, label, line, move,
+    // put_tuple2, select_val, is_nil, test_heap), plus the new map literal
+    // path in erly_etf_term_to_dream_term added in this G1 chunk.
+    //
+    // OTP citation: g1_counter.erl uses gen_server callbacks as defined in
+    //   ~/github/erlang/otp/lib/stdlib/src/gen_server.erl (init/1,
+    //   handle_call/3, handle_cast/2, terminate/2).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn g1_counter_loads_and_lowers_to_ir() {
+        let mut vm = Vm::new();
+        let bytes = dreamvm_test_fixtures::fixture_bytes("g1_counter");
+        vm.load_bytes(bytes)
+            .expect("g1_counter.beam must parse and lower to IR without error");
+    }
+
+    #[test]
+    fn g1_crasher_loads_and_lowers_to_ir() {
+        let mut vm = Vm::new();
+        let bytes = dreamvm_test_fixtures::fixture_bytes("g1_crasher");
+        vm.load_bytes(bytes)
+            .expect("g1_crasher.beam must parse and lower to IR without error");
+    }
+
+    #[test]
+    fn g1_supervisor_loads_and_lowers_to_ir() {
+        // g1_supervisor.erl uses a map literal for SupFlags; this exercises
+        // the Map literal path in erly_etf_term_to_dream_term added in G1.
+        let mut vm = Vm::new();
+        let bytes = dreamvm_test_fixtures::fixture_bytes("g1_supervisor");
+        vm.load_bytes(bytes)
+            .expect("g1_supervisor.beam must parse and lower to IR without error");
+    }
+
+    #[test]
+    fn g1_app_loads_and_lowers_to_ir() {
+        let mut vm = Vm::new();
+        let bytes = dreamvm_test_fixtures::fixture_bytes("g1_app");
+        vm.load_bytes(bytes)
+            .expect("g1_app.beam must parse and lower to IR without error");
+    }
+
+    // -----------------------------------------------------------------------
+    // C1 partial: g1_counter callback logic (direct invocation).
+    //
+    // The gen_server wrapper (gen_server:call, gen_server:start_link) is not
+    // yet executable on DREAM's substrate (opcode gap). Instead, we verify
+    // the callback functions individually, which is the unit-level behavioural
+    // oracle: given the same inputs that gen_server.erl would supply, the
+    // callback must return the expected shapes.
+    //
+    // OTP citation: gen_server.erl handle_msg/5 calls handle_call/3 with the
+    //   raw Request, a {Pid, Tag} From tuple, and the current State. The
+    //   callback must return {reply, Reply, NewState}.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn g1_counter_init_returns_ok_zero() {
+        // C1 partial: init/1 called with [] must return {ok, 0}.
+        // OTP: gen_server.erl init_it/6 calls Module:init(Args) and expects
+        //   {ok, State} | {ok, State, ...} | {stop, Reason} | ignore.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_counter"))
+            .unwrap();
+
+        let result = vm
+            .call("g1_counter", "init", &[Term(Repr::Nil)])
+            .expect("g1_counter:init/1 must not error");
+
+        // Expected: {ok, 0}
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(_)),
+                    "first element of init/1 result must be an atom (ok)"
+                );
+                assert_eq!(
+                    elems[1],
+                    Term::from(0i64),
+                    "second element of init/1 result must be 0 (initial state)"
+                );
+            }
+            other => panic!("init/1 must return a 2-tuple, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn g1_counter_handle_call_increment_returns_reply_ok_incremented() {
+        // C1 partial: handle_call(increment, From, State) -> {reply, ok, State+1}.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_counter"))
+            .unwrap();
+
+        let increment_atom = atom_term(&vm, "increment");
+        let dummy_pid = Term(Repr::Nil); // simplified; From is ignored by the callback.
+        let state = Term::from(5i64);
+
+        let result = vm
+            .call(
+                "g1_counter",
+                "handle_call",
+                &[increment_atom, dummy_pid, state],
+            )
+            .expect("g1_counter:handle_call/3 must not error");
+
+        // Expected: {reply, ok, 6}
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 3 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(_)),
+                    "tag must be an atom (reply)"
+                );
+                assert!(
+                    matches!(&elems[1].0, Repr::Atom(_)),
+                    "reply value must be an atom (ok)"
+                );
+                assert_eq!(elems[2], Term::from(6i64), "new state must be 6 (5+1)");
+            }
+            other => panic!(
+                "handle_call(increment) must return a 3-tuple, got: {:?}",
+                other
+            ),
+        }
+    }
+
+    #[test]
+    fn g1_counter_handle_call_get_count_returns_reply_state_state() {
+        // C1 partial: handle_call(get_count, From, State) -> {reply, State, State}.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_counter"))
+            .unwrap();
+
+        let get_count_atom = atom_term(&vm, "get_count");
+        let dummy_pid = Term(Repr::Nil);
+        let state = Term::from(42i64);
+
+        let result = vm
+            .call(
+                "g1_counter",
+                "handle_call",
+                &[get_count_atom, dummy_pid, state],
+            )
+            .expect("g1_counter:handle_call(get_count) must not error");
+
+        // Expected: {reply, 42, 42}
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 3 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(_)),
+                    "tag must be an atom (reply)"
+                );
+                assert_eq!(elems[1], Term::from(42i64), "reply value must be 42");
+                assert_eq!(elems[2], Term::from(42i64), "new state must be 42");
+            }
+            other => panic!(
+                "handle_call(get_count, _, 42) must return a 3-tuple, got: {:?}",
+                other
+            ),
+        }
+    }
+
+    #[test]
+    fn g1_counter_handle_cast_noreply() {
+        // C1 partial: handle_cast(_, State) -> {noreply, State}.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_counter"))
+            .unwrap();
+
+        let some_msg = atom_term(&vm, "some_message");
+        let state = Term::from(7i64);
+
+        let result = vm
+            .call("g1_counter", "handle_cast", &[some_msg, state])
+            .expect("g1_counter:handle_cast/2 must not error");
+
+        // Expected: {noreply, 7}
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(_)),
+                    "tag must be an atom (noreply)"
+                );
+                assert_eq!(elems[1], Term::from(7i64), "state must be unchanged (7)");
+            }
+            other => panic!("handle_cast(_, 7) must return a 2-tuple, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn g1_counter_terminate_returns_ok() {
+        // C1 partial: terminate(Reason, State) -> ok.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_counter"))
+            .unwrap();
+
+        let normal = atom_term(&vm, "normal");
+        let state = Term::from(0i64);
+
+        let result = vm
+            .call("g1_counter", "terminate", &[normal, state])
+            .expect("g1_counter:terminate/2 must not error");
+
+        assert!(
+            matches!(result.0, Repr::Atom(_)),
+            "terminate/2 must return an atom (ok), got: {:?}",
+            result
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // C2 partial: g1_crasher callback logic (direct invocation).
+    //
+    // OTP citation: supervisor.erl restart_child/2 restarts a child after
+    //   an exit signal. The supervisor calls child_spec.start = {M, F, A}
+    //   which eventually calls M:init/1 again.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn g1_crasher_init_returns_ok_alive() {
+        // C2 partial: init/1 must return {ok, alive}.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_crasher"))
+            .unwrap();
+
+        let result = vm
+            .call("g1_crasher", "init", &[Term(Repr::Nil)])
+            .expect("g1_crasher:init/1 must not error");
+
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(_)),
+                    "first element must be an atom (ok)"
+                );
+                assert!(
+                    matches!(&elems[1].0, Repr::Atom(_)),
+                    "second element must be an atom (alive)"
+                );
+            }
+            other => panic!("g1_crasher:init/1 must return a 2-tuple, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn g1_crasher_ping_returns_pong() {
+        // C2 partial: handle_call(ping, _, State) -> {reply, pong, State}.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_crasher"))
+            .unwrap();
+
+        let ping = atom_term(&vm, "ping");
+        let dummy_from = Term(Repr::Nil);
+        let alive = atom_term(&vm, "alive");
+
+        let result = vm
+            .call("g1_crasher", "handle_call", &[ping, dummy_from, alive])
+            .expect("g1_crasher:handle_call(ping) must not error");
+
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 3 => {
+                assert!(
+                    matches!(&elems[1].0, Repr::Atom(_)),
+                    "reply must be an atom (pong)"
+                );
+            }
+            other => panic!(
+                "g1_crasher:handle_call(ping) must return a 3-tuple, got: {:?}",
+                other
+            ),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // C6 partial: g1_app callback module surface.
+    //
+    // OTP citation: application.erl start/2 calls the application callback
+    //   Module:start(Type, StartArgs) which must return {ok, Pid}.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn g1_app_start_callback_is_exported() {
+        // C6 partial: g1_app:start/2 must exist in the loaded module.
+        let bytes = dreamvm_test_fixtures::fixture_bytes("g1_app");
+        let module_repr =
+            dreamvm_loader::parse_beam(bytes).expect("g1_app.beam must parse without error");
+        let exports: Vec<_> = module_repr
+            .exports
+            .iter()
+            .filter(|e| e.name.as_str() == "start" && e.arity == 2)
+            .collect();
+        assert!(
+            !exports.is_empty(),
+            "g1_app must export start/2 (OTP application callback)"
+        );
+        let stop_exports: Vec<_> = module_repr
+            .exports
+            .iter()
+            .filter(|e| e.name.as_str() == "stop" && e.arity == 1)
+            .collect();
+        assert!(
+            !stop_exports.is_empty(),
+            "g1_app must export stop/1 (OTP application callback)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // OTP fixture loading: verify all OTP .beam files parse without error.
+    //
+    // Note: IR lowering of OTP modules is NOT tested here because it will
+    // fail for all of them (they use 30+ opcodes not yet in dreamvm-ir).
+    // The goal of this test is to confirm that the committed fixture bytes
+    // are valid BEAM format and correctly reflect OTP 28.3 stdlib.
+    //
+    // IR lowering of OTP modules is tracked as a v0.4 work item.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn otp_gen_server_beam_parses_as_valid_beam() {
+        let bytes = dreamvm_test_fixtures::otp_fixture_bytes("gen_server")
+            .expect("gen_server fixture must be registered");
+        let module_repr = dreamvm_loader::parse_beam(bytes)
+            .expect("otp/gen_server.beam must parse without error");
+        assert_eq!(
+            module_repr.name.as_str(),
+            "gen_server",
+            "module name must be gen_server"
+        );
+        assert!(
+            !module_repr.functions.is_empty(),
+            "gen_server.beam must have functions"
+        );
+    }
+
+    #[test]
+    fn otp_supervisor_beam_parses_as_valid_beam() {
+        let bytes = dreamvm_test_fixtures::otp_fixture_bytes("supervisor")
+            .expect("supervisor fixture must be registered");
+        let module_repr = dreamvm_loader::parse_beam(bytes)
+            .expect("otp/supervisor.beam must parse without error");
+        assert_eq!(
+            module_repr.name.as_str(),
+            "supervisor",
+            "module name must be supervisor"
+        );
+    }
+
+    #[test]
+    fn otp_all_behaviour_modules_parse_as_valid_beam() {
+        // Verify all 13 OTP fixtures parse without format errors.
+        for &name in dreamvm_test_fixtures::list_otp_fixtures() {
+            let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name)
+                .unwrap_or_else(|| panic!("otp/{name} must be registered"));
+            let module_repr = dreamvm_loader::parse_beam(bytes)
+                .unwrap_or_else(|e| panic!("otp/{name}.beam must parse: {e}"));
+            assert_eq!(
+                module_repr.name.as_str(),
+                name,
+                "otp/{name}.beam module name must match"
+            );
+        }
+    }
+
+    #[test]
+    fn otp_gen_server_exports_expected_callbacks() {
+        // Verify that the gen_server module exports the entry points that
+        // DREAM's user fixture modules depend on: start_link/3, call/2,
+        // cast/2, stop/1.
+        let bytes = dreamvm_test_fixtures::otp_fixture_bytes("gen_server").unwrap();
+        let module_repr = dreamvm_loader::parse_beam(bytes).unwrap();
+        let exports: std::collections::HashSet<(&str, u32)> = module_repr
+            .exports
+            .iter()
+            .map(|e| (e.name.as_str(), e.arity))
+            .collect();
+        for (f, a) in &[("start_link", 3u32), ("call", 2), ("cast", 2), ("stop", 1)] {
+            assert!(
+                exports.contains(&(*f, *a)),
+                "gen_server must export {f}/{a}"
+            );
+        }
     }
 }

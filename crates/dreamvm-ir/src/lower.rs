@@ -1098,6 +1098,28 @@ fn erly_etf_term_to_dream_term(
             })?;
             Ok(result)
         }
+        E::Map(pairs) => {
+            // ETF map -> DREAM Repr::Map(Vec<(Term, Term)>).
+            //
+            // Map literals appear in OTP 18+ .beam files for code that uses
+            // the map syntax directly in pattern position or as a literal
+            // value (e.g. supervisor SupFlags = #{strategy => one_for_one}).
+            //
+            // OTP: beam_lib.erl literal_table/1 encodes all map literals
+            // via ETF MAP_EXT (tag 116). erly-etf decodes these as
+            // `Term::Map(pairs)` in sorted key order (MAP_EXT mandates
+            // sorted keys per erl_ext_dist.md 5.3.6). DREAM preserves the
+            // key order verbatim; the sort order is BEAM-canonical.
+            let dream_pairs: Result<Vec<(Term, Term)>, IrError> = pairs
+                .iter()
+                .map(|(k, v)| {
+                    let dk = erly_etf_term_to_dream_term(op, k, name, atom_table)?;
+                    let dv = erly_etf_term_to_dream_term(op, v, name, atom_table)?;
+                    Ok((dk, dv))
+                })
+                .collect();
+            Ok(Term(Repr::Map(dream_pairs?)))
+        }
         other => Err(mismatch(
             op,
             name,

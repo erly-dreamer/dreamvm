@@ -8,6 +8,24 @@
 //! `ring.beam` fixture exercises multi-process spawn and message passing.
 //! The v0.3 `gc_stress.beam` fixture runs an integer-arithmetic loop over
 //! 500 iterations to exercise the scheduler's slot-boundary GC trigger.
+//!
+//! ## v0.3 G1 fixtures: OTP behaviour acceptance
+//!
+//! The G1 set adds user-written callback-module fixtures and committed copies
+//! of the standard OTP behaviour `.beam` files from the pinned OTP installation
+//! (OTP 28.3, stdlib-7.2, kernel-10.5).
+//!
+//! User-written callback modules (compiled from `sources/g1_*.erl`):
+//! - `g1_counter`  -- minimal gen_server callback (increment/get_count).
+//! - `g1_crasher`  -- gen_server that exits abnormally on demand.
+//! - `g1_supervisor` -- one_for_one supervisor wrapping g1_crasher.
+//! - `g1_app`      -- OTP application callback that starts g1_supervisor.
+//!
+//! OTP behaviour modules (source: OTP 28.3 stdlib + kernel ebin):
+//! - `gen_server`, `gen`, `proc_lib`, `supervisor`, `gen_statem`
+//! - `application`, `code`, `error_logger`, `logger`
+//! - `lists`, `maps`, `io`, `io_lib`
+//!
 //! All `.beam` bytes are embedded at compile time via `include_bytes!`; no
 //! I/O at runtime.
 //!
@@ -32,6 +50,36 @@ static GUARDS_BEAM: &[u8] = include_bytes!("../fixtures/guards.beam");
 static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
 
 // ---------------------------------------------------------------------------
+// G1 user-written callback modules (compiled from sources/g1_*.erl).
+// OTP 28.3, stdlib-7.2.
+// ---------------------------------------------------------------------------
+
+static G1_COUNTER_BEAM: &[u8] = include_bytes!("../fixtures/g1_counter.beam");
+static G1_CRASHER_BEAM: &[u8] = include_bytes!("../fixtures/g1_crasher.beam");
+static G1_SUPERVISOR_BEAM: &[u8] = include_bytes!("../fixtures/g1_supervisor.beam");
+static G1_APP_BEAM: &[u8] = include_bytes!("../fixtures/g1_app.beam");
+
+// ---------------------------------------------------------------------------
+// OTP behaviour modules from the pinned OTP installation.
+// Source: OTP 28.3, stdlib-7.2, kernel-10.5.
+// These are the canonical .beam files DREAM must be compatible with.
+// ---------------------------------------------------------------------------
+
+static OTP_GEN_SERVER_BEAM: &[u8] = include_bytes!("../fixtures/otp/gen_server.beam");
+static OTP_GEN_BEAM: &[u8] = include_bytes!("../fixtures/otp/gen.beam");
+static OTP_GEN_STATEM_BEAM: &[u8] = include_bytes!("../fixtures/otp/gen_statem.beam");
+static OTP_PROC_LIB_BEAM: &[u8] = include_bytes!("../fixtures/otp/proc_lib.beam");
+static OTP_SUPERVISOR_BEAM: &[u8] = include_bytes!("../fixtures/otp/supervisor.beam");
+static OTP_APPLICATION_BEAM: &[u8] = include_bytes!("../fixtures/otp/application.beam");
+static OTP_CODE_BEAM: &[u8] = include_bytes!("../fixtures/otp/code.beam");
+static OTP_ERROR_LOGGER_BEAM: &[u8] = include_bytes!("../fixtures/otp/error_logger.beam");
+static OTP_LOGGER_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger.beam");
+static OTP_LISTS_BEAM: &[u8] = include_bytes!("../fixtures/otp/lists.beam");
+static OTP_MAPS_BEAM: &[u8] = include_bytes!("../fixtures/otp/maps.beam");
+static OTP_IO_BEAM: &[u8] = include_bytes!("../fixtures/otp/io.beam");
+static OTP_IO_LIB_BEAM: &[u8] = include_bytes!("../fixtures/otp/io_lib.beam");
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
@@ -54,6 +102,25 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "gc_stress" => GC_STRESS_BEAM,
         "guards" => GUARDS_BEAM,
         "ring" => RING_BEAM,
+        // G1 user-written callback modules.
+        "g1_counter" => G1_COUNTER_BEAM,
+        "g1_crasher" => G1_CRASHER_BEAM,
+        "g1_supervisor" => G1_SUPERVISOR_BEAM,
+        "g1_app" => G1_APP_BEAM,
+        // OTP behaviour modules (OTP 28.3, stdlib-7.2, kernel-10.5).
+        "otp/gen_server" => OTP_GEN_SERVER_BEAM,
+        "otp/gen" => OTP_GEN_BEAM,
+        "otp/gen_statem" => OTP_GEN_STATEM_BEAM,
+        "otp/proc_lib" => OTP_PROC_LIB_BEAM,
+        "otp/supervisor" => OTP_SUPERVISOR_BEAM,
+        "otp/application" => OTP_APPLICATION_BEAM,
+        "otp/code" => OTP_CODE_BEAM,
+        "otp/error_logger" => OTP_ERROR_LOGGER_BEAM,
+        "otp/logger" => OTP_LOGGER_BEAM,
+        "otp/lists" => OTP_LISTS_BEAM,
+        "otp/maps" => OTP_MAPS_BEAM,
+        "otp/io" => OTP_IO_BEAM,
+        "otp/io_lib" => OTP_IO_LIB_BEAM,
         other => panic!(
             "unknown fixture: {other:?}; known fixtures: {known:?}",
             known = list_fixtures()
@@ -73,6 +140,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
 /// # Panics
 ///
 /// Panics if `name` is not a known fixture (same discipline as `fixture_bytes`).
+/// Note: this only supports flat fixture names. For OTP fixtures (paths like
+/// `otp/gen_server`), use `fixture_bytes` and `Vm::load_bytes` instead.
 pub fn fixture_path(name: &str) -> PathBuf {
     // Validate that the name is known before constructing the path.
     // This keeps the failure mode consistent with fixture_bytes.
@@ -92,9 +161,72 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "compare",
         "exceptions",
         "factorial",
+        "g1_app",
+        "g1_counter",
+        "g1_crasher",
+        "g1_supervisor",
         "gc_stress",
         "guards",
+        "otp/application",
+        "otp/code",
+        "otp/error_logger",
+        "otp/gen",
+        "otp/gen_server",
+        "otp/gen_statem",
+        "otp/io",
+        "otp/io_lib",
+        "otp/lists",
+        "otp/logger",
+        "otp/maps",
+        "otp/proc_lib",
+        "otp/supervisor",
         "ring",
+    ]
+}
+
+/// Returns fixture bytes for a named OTP behaviour module.
+///
+/// Convenience wrapper over `fixture_bytes("otp/<name>")`.
+/// Returns `None` if the name is not a recognised OTP fixture.
+/// Unlike `fixture_bytes`, this function does not panic -- it returns
+/// `None` for unknown names so callers can enumerate gracefully.
+pub fn otp_fixture_bytes(name: &str) -> Option<&'static [u8]> {
+    match name {
+        "gen_server" => Some(OTP_GEN_SERVER_BEAM),
+        "gen" => Some(OTP_GEN_BEAM),
+        "gen_statem" => Some(OTP_GEN_STATEM_BEAM),
+        "proc_lib" => Some(OTP_PROC_LIB_BEAM),
+        "supervisor" => Some(OTP_SUPERVISOR_BEAM),
+        "application" => Some(OTP_APPLICATION_BEAM),
+        "code" => Some(OTP_CODE_BEAM),
+        "error_logger" => Some(OTP_ERROR_LOGGER_BEAM),
+        "logger" => Some(OTP_LOGGER_BEAM),
+        "lists" => Some(OTP_LISTS_BEAM),
+        "maps" => Some(OTP_MAPS_BEAM),
+        "io" => Some(OTP_IO_BEAM),
+        "io_lib" => Some(OTP_IO_LIB_BEAM),
+        _ => None,
+    }
+}
+
+/// Returns the names of all OTP fixture modules in sorted order.
+///
+/// O(1): returns a reference to a `&'static` slice.
+pub fn list_otp_fixtures() -> &'static [&'static str] {
+    &[
+        "application",
+        "code",
+        "error_logger",
+        "gen",
+        "gen_server",
+        "gen_statem",
+        "io",
+        "io_lib",
+        "lists",
+        "logger",
+        "maps",
+        "proc_lib",
+        "supervisor",
     ]
 }
 
@@ -107,25 +239,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn list_fixtures_returns_seven_names_in_sorted_order() {
+    fn list_fixtures_returns_expected_names_in_sorted_order() {
         let names = list_fixtures();
-        assert_eq!(names.len(), 7);
+        // 7 original + 4 G1 user fixtures + 13 OTP fixtures = 24.
+        assert_eq!(names.len(), 24, "expected 24 fixtures; got {names:?}");
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
-        assert_eq!(names, sorted.as_slice());
-        // Verify exact contents.
         assert_eq!(
             names,
-            &[
-                "arith",
-                "compare",
-                "exceptions",
-                "factorial",
-                "gc_stress",
-                "guards",
-                "ring"
-            ]
+            sorted.as_slice(),
+            "fixture names must be in sorted order"
+        );
+        // Spot-check key names.
+        assert!(names.contains(&"factorial"), "must include factorial");
+        assert!(names.contains(&"g1_counter"), "must include g1_counter");
+        assert!(
+            names.contains(&"otp/gen_server"),
+            "must include otp/gen_server"
+        );
+        assert!(
+            names.contains(&"otp/supervisor"),
+            "must include otp/supervisor"
+        );
+    }
+
+    #[test]
+    fn list_otp_fixtures_returns_thirteen_names_in_sorted_order() {
+        let names = list_otp_fixtures();
+        assert_eq!(names.len(), 13, "expected 13 OTP fixtures; got {names:?}");
+        let mut sorted = names.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(
+            names,
+            sorted.as_slice(),
+            "OTP fixture names must be in sorted order"
         );
     }
 
@@ -166,12 +314,39 @@ mod tests {
     }
 
     #[test]
-    fn fixture_path_all_fixtures_exist_on_disk() {
-        for &name in list_fixtures() {
+    fn fixture_path_non_otp_fixtures_exist_on_disk() {
+        // fixture_path only supports the flat (non-otp/) fixtures.
+        // OTP fixtures are accessed via otp_fixture_bytes() directly.
+        for &name in &[
+            "arith",
+            "compare",
+            "exceptions",
+            "factorial",
+            "g1_app",
+            "g1_counter",
+            "g1_crasher",
+            "g1_supervisor",
+            "gc_stress",
+            "guards",
+            "ring",
+        ] {
             let path = fixture_path(name);
             assert!(
                 path.exists(),
                 "fixture_path({name:?}) must point to an existing file: {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn otp_fixture_bytes_all_modules_are_valid_beam() {
+        for &name in list_otp_fixtures() {
+            let bytes = otp_fixture_bytes(name)
+                .unwrap_or_else(|| panic!("otp_fixture_bytes({name:?}) must return Some"));
+            assert!(!bytes.is_empty(), "otp/{name}.beam must be non-empty");
+            assert!(
+                bytes.starts_with(b"FOR1"),
+                "otp/{name}.beam must start with BEAM IFF magic b\"FOR1\""
             );
         }
     }
