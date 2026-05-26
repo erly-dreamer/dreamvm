@@ -3,8 +3,12 @@
 //! Subcommands:
 //! - `preflight`     -- run the full local CI sweep.
 //! - `check-layers`  -- enforce the layered-architecture rule (ADR 0001).
+//! - `gen-fixtures`  -- recompile `.beam` fixtures from sources under
+//!   `crates/dreamvm-test-fixtures/sources/` via the mise-pinned OTP toolchain
+//!   and write provenance.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::Instant;
 
@@ -15,6 +19,7 @@ fn main() {
     match args.next().as_deref() {
         Some("preflight") => exit_on_err(cmd_preflight()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
+        Some("gen-fixtures") => exit_on_err(cmd_gen_fixtures()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -40,6 +45,7 @@ fn usage() {
     eprintln!("subcommands:");
     eprintln!("  preflight     run the full local CI sweep");
     eprintln!("  check-layers  enforce the layered-architecture rule");
+    eprintln!("  gen-fixtures  recompile .beam fixtures via the mise-pinned OTP");
 }
 
 fn cmd_preflight() -> Result<(), String> {
@@ -192,4 +198,223 @@ fn cmd_check_layers() -> Result<(), String> {
         }
         Err(format!("{} layer violation(s)", errors.len()))
     }
+}
+
+// ---------------------------------------------------------------------------
+// gen-fixtures
+// ---------------------------------------------------------------------------
+
+/// True if `mise` is on PATH and functional.
+///
+/// A plain `mise exec -- erlc` with no source args exits non-zero but the
+/// spawn itself succeeds if mise is installed. `is_ok()` on the status result
+/// checks only that the OS could launch the process, not the exit code.
+fn mise_available() -> bool {
+    Command::new("mise")
+        .args(["exec", "--", "erlc"])
+        .stdout(process::Stdio::null())
+        .stderr(process::Stdio::null())
+        .status()
+        .is_ok()
+}
+
+/// Parse the `[tools] erlang = "X.Y"` line from `mise.toml` in the workspace
+/// root and return the version string (e.g. `"28.3"`).
+///
+/// Uses a minimal regex-free parse: look for a line matching
+/// `erlang = "<version>"` in the `[tools]` section.
+fn read_pinned_otp_version(workspace_root: &Path) -> Result<String, String> {
+    let mise_path = workspace_root.join("mise.toml");
+    let text = std::fs::read_to_string(&mise_path)
+        .map_err(|e| format!("reading {}: {e}", mise_path.display()))?;
+
+    // Parse via toml crate: look for tools.erlang.
+    let value: toml::Value =
+        toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", mise_path.display()))?;
+
+    value
+        .get("tools")
+        .and_then(|t| t.get("erlang"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| {
+            format!(
+                "could not find [tools] erlang = \"...\" in {}",
+                mise_path.display()
+            )
+        })
+}
+
+/// Return the current HEAD commit hash via `git rev-parse HEAD`.
+fn current_git_commit(workspace_root: &Path) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(workspace_root)
+        .output()
+        .map_err(|e| format!("spawning git rev-parse: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("git rev-parse HEAD failed: {}", stderr.trim()));
+    }
+    String::from_utf8(out.stdout)
+        .map(|s| s.trim().to_string())
+        .map_err(|e| format!("git rev-parse output not UTF-8: {e}"))
+}
+
+/// Compile a single `.erl` file into `out_dir` via `mise exec -- erlc`.
+///
+/// The compilation is run with `sources_dir` as the working directory so
+/// that the source path passed to erlc is a simple filename, which keeps
+/// error messages clean.
+fn compile_erl(source_path: &Path, sources_dir: &Path, out_dir: &Path) -> Result<(), String> {
+    let file_name = source_path
+        .file_name()
+        .ok_or_else(|| format!("source has no filename: {}", source_path.display()))?;
+
+    let out = Command::new("mise")
+        .args(["exec", "--", "erlc", "-o"])
+        .arg(out_dir)
+        .arg(file_name)
+        .current_dir(sources_dir)
+        .output()
+        .map_err(|e| format!("spawning erlc for {}: {e}", source_path.display()))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "erlc failed for {}:\n{}",
+            source_path.display(),
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_gen_fixtures() -> Result<(), String> {
+    let start = Instant::now();
+
+    if !mise_available() {
+        return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
+             then run `mise install` to activate the pinned OTP toolchain"
+            .to_string());
+    }
+
+    // Locate the workspace root from xtask's CARGO_MANIFEST_DIR.
+    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = xtask_dir
+        .ancestors()
+        .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
+        .ok_or("could not locate workspace root from xtask CARGO_MANIFEST_DIR")?
+        .to_path_buf();
+
+    let fixture_crate = workspace_root.join("crates").join("dreamvm-test-fixtures");
+    let sources_dir = fixture_crate.join("sources");
+    let fixtures_dir = fixture_crate.join("fixtures");
+
+    std::fs::create_dir_all(&fixtures_dir).map_err(|e| format!("creating fixtures dir: {e}"))?;
+
+    // Read the pinned OTP version for provenance.
+    let otp_version = read_pinned_otp_version(&workspace_root)?;
+
+    // Walk sources/ and classify by extension.
+    let entries = std::fs::read_dir(&sources_dir)
+        .map_err(|e| format!("reading sources dir {}: {e}", sources_dir.display()))?;
+
+    let mut erl_sources: Vec<PathBuf> = Vec::new();
+
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("reading sources entry: {e}"))?;
+        let path = entry.path();
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("erl") => erl_sources.push(path),
+            Some("ex") => {
+                // v0.2+: Elixir sources are reserved; skip at v0.1.
+                eprintln!(
+                    "gen-fixtures: skipping {} (Elixir support is v0.2+)",
+                    path.display()
+                );
+            }
+            Some("gleam") => {
+                // v0.3+: Gleam sources are reserved; skip at v0.1.
+                eprintln!(
+                    "gen-fixtures: skipping {} (Gleam support is v0.3+)",
+                    path.display()
+                );
+            }
+            _ => {} // ignore other files (e.g. .gitkeep)
+        }
+    }
+
+    erl_sources.sort();
+
+    if erl_sources.is_empty() {
+        return Err(format!(
+            "no .erl sources found in {}",
+            sources_dir.display()
+        ));
+    }
+
+    // Compile each .erl source.
+    let mut compiled = 0usize;
+    for source in &erl_sources {
+        let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
+        eprintln!("gen-fixtures: compiling {stem}.erl ...");
+        compile_erl(source, &sources_dir, &fixtures_dir)?;
+        compiled += 1;
+    }
+
+    // Write provenance file.
+    let git_commit = current_git_commit(&workspace_root)?;
+    let generated_at = chrono_free_timestamp();
+    let provenance_path = fixtures_dir.join(".provenance.toml");
+    let provenance = format!(
+        "# Generated by: cargo xtask gen-fixtures\n\
+         # Do not hand-edit. Regenerate via the same command.\n\
+         \n\
+         otp_version  = \"{otp_version}\"\n\
+         generated_at = \"{generated_at}\"\n\
+         git_commit   = \"{git_commit}\"\n"
+    );
+    std::fs::write(&provenance_path, &provenance)
+        .map_err(|e| format!("writing {}: {e}", provenance_path.display()))?;
+
+    let elapsed = start.elapsed().as_secs_f32();
+    eprintln!(
+        "gen-fixtures: {compiled} fixtures regenerated against OTP {otp_version} in {elapsed:.1}s"
+    );
+    Ok(())
+}
+
+/// Return an ISO 8601 UTC timestamp using only std facilities.
+///
+/// Format: `YYYY-MM-DDTHH:MM:SSZ`. We derive the timestamp from
+/// `SystemTime::now()` without pulling in a date/time crate.
+fn chrono_free_timestamp() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    // Decompose Unix timestamp into calendar components (Gregorian calendar,
+    // UTC). Algorithm: Euclidean decomposition -- no leap seconds.
+    let s = secs % 60;
+    let m = (secs / 60) % 60;
+    let h = (secs / 3600) % 24;
+    let days = secs / 86400; // days since 1970-01-01
+
+    // Gregorian calendar from day count (algorithm by Howard Hinnant, public domain).
+    let z = days as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }

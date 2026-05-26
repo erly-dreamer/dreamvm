@@ -44,3 +44,4 @@ erly-beam-disasm = { path = "../erly/crates/erly-beam-disasm" }
 cargo_metadata = "0.22"
 thiserror = "2.0"
 proptest = "1"
+toml = "0.8"

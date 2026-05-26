@@ -8,3 +8,4 @@ description = "Repository maintenance commands for the DREAM workspace"
 
 [dependencies]
 cargo_metadata = { workspace = true }
+toml = { workspace = true }

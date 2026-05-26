@@ -1,6 +1,6 @@
 # dreamvm-test-fixtures
 
-Status: not started
+Status: ready
 Milestone: v0.1
 Layer: exempt -- test infra (per ADR 0001)
 
