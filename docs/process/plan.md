@@ -22,44 +22,48 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**v0.3 A1: `dreamvm-bif-lists`**. Implement the v0.3 `lists:*` BIF
-surface on `#[bif]` -- a prioritised subset of OTP's `lists` module
-(target ~80 functions; ship the load-bearing set for OTP
-behaviours + Phoenix-readiness survey). Pure functional BIFs; no
-process context. New crate at layer 6 (stub registered at W0).
-DoD: `Status: ready` flip on `dreamvm-bif-lists.md` once the
-release-readiness walk clears at Z3; oracle entries added to the
-shared BIF oracle. OTP citations in code comments. Depends on
-W0 (landed) + E1 (landed; `#[bif]` macro is the substrate).
+**v0.3 A3: `dreamvm-persistent-term`**. Implement the
+`persistent_term:*` BIF surface (put/2, get/1-2, erase/0-1, info/0)
+as a new crate. Global key-value store with atomic snapshots for
+read concurrency. Load-bearing for B2 (`dreamvm-code-server` caches
+mode in persistent_term at runtime). New crate at layer 6 (stub
+from W0). Heap-scan-on-write coordination deferred to v0.5+
+multi-tenant primitives (v0.3 ships deep-copy-on-get; correct at
+v0.3 workload scale per `dreamvm-term`'s ownership shape).
+Running in worktree isolation alongside main; rebase + ff-merge
+back. Depends on W0 (landed).
 
 ## Last completed
 
-**F1: process BIF expansion in `dreamvm-bif-erlang`** (2026-05-26;
-2 commits -- impl `74a6b34` + fix-pass `4640143`). Migrated 3
-v0.2 hand-rolled process BIFs (`spawn/3`, `send/2`, `self/0`) onto
-`#[bif(wants_process = true)]`. Added 13 new v0.3 process BIFs
-(`process_flag/2`, `monitor/2-3`, `demonitor/1-2`, `exit/2`,
-`link/1`, `unlink/1`, `spawn_link/3`, `send/3` with `[noconnect]`,
-`cancel_timer/2`, `process_info/2`, `function_exported/3`).
-Signal-queue integration on the 4 BIFs that need it
-(`exit/2`, `link/1`, `unlink/1`, `monitor/2`); `exit/2` wakeup
-propagation threaded via a `ProcessTable::pending_signal_wakeups`
-stash that the interp drains into `ProcessBifCtx.signal_wakeups`
-post-dispatch. `function_exported/3` consults `BifTable::lookup`
-for builtins (`erlang:+/2` etc. now return `true`).
-`cancel_timer/2` with `{async, true}` raises `badarg` (timer wheel
-is v0.4+; fail-loud preserves gen_server hibernate_after
-correctness). 35 process BIF unit tests + integration tests for
-signal-drain wakeup propagation + 10 oracle entries. Closes the
-v0.2 partial-ADR-0003 exception.
+**B5: `dreamvm-bif-jiffy`** (2026-05-26; 2 commits -- impl `267442d`
++ review fix-pass `1c15a9b`). Implements `jiffy:encode/1` +
+`jiffy:decode/1` on `#[bif]` via `serde_json` as the canonical
+JSON engine. Full term-JSON mapping: integers, floats, atoms
+(true/false/null specials), binaries, lists, maps. Map encode/decode
+implemented inline (the v0.1-stable `Repr::Map(Vec<(Term, Term)>)`
+shape is correct for v0.3 without needing flatmap/HAMT split).
+Map keys must be Binary or Atom; numeric/tuple keys badarg. 35
+unit tests + 22 oracle entries cover encode/decode/round-trip +
+error paths. Deferrals documented: i64 overflow -> Float (lossy;
+needs BigInt variant); error class simplification (jiffy's
+`{error, ...}` tuple framing lands v0.4 when error-classification
+consumers exercise the distinction).
+
+## Recent landings (v0.3 A-chunks)
+
+- **A1: `dreamvm-bif-lists`** (38 BIFs on `#[bif]`; 82 oracle
+  entries; higher-order functions deferred to v0.4).
+- **A2: `dreamvm-bif-maps`** (18 BIFs; sorted-Vec map repr; 34
+  oracle entries; higher-order functions deferred).
 
 ## Up next
 
 The v0.3 milestone ships in four tiers: pre-foundation D-chunks
-(landed: D1 + D2), foundation E/F chunks (E1 + E2 landed; F1
-now), A/B/C chunks (new crates -- unblocked by W0's stubs;
-sequential dispatch only per the parallel-build-state lesson),
-and Z chunks (cross-cutting + release).
+(landed: D1, D2), foundation E/F chunks (landed: E1, E2, F1),
+A/B/C chunks (landed: A1, A2, B5; A3 now), and Z chunks
+(cross-cutting + release). Parallel implementation via git
+worktree isolation works cleanly for new-crate chunks per the
+[[feedback_linear_history_worktree_merges]] discipline.
 
 **Pre-foundation (carry-forward from v0.2):**
 - **D1** (done): ring.beam debug -- see *Last completed*.
