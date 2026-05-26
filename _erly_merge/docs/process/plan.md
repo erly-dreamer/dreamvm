@@ -78,6 +78,13 @@ revisits when its workload trigger fires.
 - **Wave 2 / Wave 6**: async acceptor-path handshake bug in
   `rizer-erldist-tokio` (`#[ignore]`'d test). Initiator path works;
   Mode B/C on `rizer-node-tokio` is gated on this fix.
+- **Host-tokio Mode A scaffolding** (gated on the Wave 2 / Wave 6
+  async-acceptor fix above): `rizer-erpc-host-tokio` ships a
+  `SpawnHandler` that returns `Reply(default_refused())` and carries
+  `#[allow(dead_code)]` `PendingEntry` / `results_tx` plumbing for the
+  Mode B/C pivot. Once the acceptor handshake lands, the handler flips
+  to `Defer(handle)` using the same pattern as
+  `rizer-erpc-host-blocking`.
 - **Wave 8 / Wave 9 scope-reductions** documented per-crate:
   global-host's cluster-wide lock-set protocol; io-host's extended
   group-leader behaviour; erpc-host's alias-reply / abandon /

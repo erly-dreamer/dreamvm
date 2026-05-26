@@ -122,11 +122,12 @@ fn non_erpc_mfa_is_refused() {
 }
 
 #[test]
-fn erpc_execute_call_is_refused_at_mode_a() {
+fn erpc_execute_call_is_refused_until_mode_b_lands() {
     // At v0.1 Mode A, the handler stubs Refused (no inbound connections anyway).
+    // Gated on the async acceptor-path handshake bug in `rizer-erldist-tokio`;
+    // once that lands, Mode B/C enables real `Defer(handle)` dispatch here.
     let (handler, _host) = ErpcHost::build(|_call: ErpcCall| async { Term::Nil });
     let decision = handler.handle(erpc_spawn_request());
-    // Mode A stub always refuses; Mode B/C will change this to Defer.
     assert!(
         matches!(
             decision,
@@ -152,7 +153,7 @@ fn wrong_arity_is_refused() {
 }
 
 #[tokio::test]
-async fn handle_node_events_is_noop_at_mode_a() {
+async fn handle_node_events_is_noop_until_mode_b_lands() {
     let node = Node::new(test_node_config()).expect("node builds");
     let (_, mut host) = ErpcHost::build(|_: ErpcCall| async { Term::Nil });
     let events = host.handle_node_events(&[], &node).await.expect("no error");
@@ -160,7 +161,7 @@ async fn handle_node_events_is_noop_at_mode_a() {
 }
 
 #[tokio::test]
-async fn drain_results_is_noop_at_mode_a() {
+async fn drain_results_is_noop_until_mode_b_lands() {
     let node = Node::new(test_node_config()).expect("node builds");
     let (_, mut host) = ErpcHost::build(|_: ErpcCall| async { Term::Nil });
     let count = host.drain_results(&node).await.expect("no error");
