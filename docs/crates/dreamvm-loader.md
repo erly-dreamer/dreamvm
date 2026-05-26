@@ -149,12 +149,17 @@ once the bytes are read the rest is pure transformation.
 - **Differential oracle vs `beam_disasm:file/1`.** Comparing
   `ModuleRepr::functions` shape (name, arity, instruction count per
   function) against the term produced by `beam_disasm:file/1` on each
-  fixture. *Engineering reason:* the differential oracle infrastructure
-  (xtask `gen-*-oracle` subcommands + harness assertion helpers) is the
-  C2 chunk per `docs/process/plan.md`, scheduled to land after all
-  crates' implementations. Shipping a per-crate oracle ahead of the
-  shared infrastructure means writing throwaway xtask code that gets
-  reworked at C2. *Triggers:* C2 lands.
+  fixture. *Engineering reason:* the C2 oracle infrastructure has
+  landed (dreamvm-bif-erlang and dreamvm-interp), but the loader oracle
+  requires a different comparison shape: `beam_disasm:file/1` output is
+  an Erlang term tree, not a scalar integer or boolean. Parsing and
+  comparing that tree requires a TOML oracle entry format that can encode
+  arbitrary Erlang terms -- beyond v0.1's `parse_term_notation` which
+  handles only integers. Additionally, the `.beam` files themselves ARE
+  the OTP reference (compiled by the pinned `erlc`); any drift in
+  `ModuleRepr` would surface as a load or execution failure in the
+  dreamvm-interp oracle tests. *Trigger:* v0.2 term notation parser
+  supports atoms and tuples, enabling `beam_disasm` output comparison.
 
 ## Definition of done (v0.1)
 
@@ -217,8 +222,10 @@ a committed `kernel.beam` from the pinned OTP fixture set.
 - **MD5 tests**: `parse_beam` on `factorial.beam` asserts the md5 is
   non-zero and identical across two independent calls (stability,
   not snapshot).
-- **Differential oracle against C BEAM**: deferred to C2 per
-  `docs/process/plan.md`. See Deferred section.
+- **Differential oracle against C BEAM**: deferred to v0.2 per
+  the Deferred section. The C2 oracle pass (dreamvm-interp) transitively
+  validates loader correctness: if `ModuleRepr` is wrong, the interp
+  oracle fails.
 - **Registry tests**: register two modules; verify `lookup` returns the
   right one for each name; verify `lookup` of an unregistered name
   returns `None`.

@@ -149,12 +149,17 @@ in-VM shape; the split resolves the circular dep that would arise if
   exercised until the full loader + interpreter pipeline exists at
   v0.2+; optimizing it before it appears in a profile is premature.
 - **Differential oracle (xtask gen-atom-oracle + committed expected
-  file).** Consolidated into C2 per `docs/process/plan.md`.
-  *Engineering reason:* per-crate oracle xtask code ahead of the
-  shared oracle infrastructure (C2) would be throwaway work; the
-  Latin-1 / UTF-8 canonical form correctness that the oracle covers
-  is already exercised by the constructed-input tests. Trigger: C2
-  lands.
+  file).** Deferred to v0.2. *Engineering reason:* the C2 oracle pass
+  (landed) covers dreamvm-bif-erlang and dreamvm-interp; those oracles
+  transitively exercise atom interning correctness via real `.beam`
+  execution. A standalone atom-table oracle (Latin-1 / UTF-8 canonical
+  form vs OTP) requires driving `erl -noshell` with multi-byte atom
+  names and comparing them against DREAM's intern output -- testable
+  once `dreamvm-term` has a term `Display` impl and `parse_term_notation`
+  handles atoms. The Latin-1 correctness is covered by the
+  constructed-input tests at v0.1. *Trigger:* v0.2 term notation parser
+  lands and `intern_latin1` has at least one consumer exercising
+  non-ASCII atom names in a `.beam` fixture.
 
 ## Definition of done (v0.1)
 

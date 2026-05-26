@@ -155,9 +155,13 @@ v0.2. The rewrite is mechanical.
 - Real-fixture tests via `.beam` files in `dreamvm-test-fixtures`:
   one fixture per BIF group exercises the normal path and at least
   one exception path end-to-end through `dreamvm-interp`.
-- Differential oracle per BIF: `cargo xtask gen-bif-oracle` runs a
-  curated input set against `erl -noshell -eval ...`; oracle committed
-  under `crates/dreamvm-bif-erlang/tests/fixtures/`.
+- Differential oracle per BIF: `cargo xtask gen-bif-oracle` spot-checks
+  the curated oracle committed under
+  `crates/dreamvm-bif-erlang/tests/oracles/bif_oracle.toml` against the
+  pinned OTP; `tests/oracle.rs` asserts DREAM's BIF table matches every
+  entry. Oracle covers arithmetic (+/-/*/div/rem), comparison
+  (==, =:=, <, >), and is_integer/1 on integer args (35 entries). See
+  C2 delivery note: oracle landed, xtask spot-checks pass.
 - Exception paths covered: `error:badarith` on non-integer args;
   `error:badarith` on divide-by-zero (`div/2`, `rem/2`);
   `erlang:error/1`, `erlang:throw/1`, `erlang:exit/1` each raising
@@ -192,9 +196,9 @@ with pre-constructed `Term` args. Baseline committed at v0.1 ship.
   (`i64::MAX + 1` -> `error:badarith`); divide-by-zero; mixed
   integer/float on the v0.1 integer-only surface; wrong-arity calls.
 - **Differential oracle** per BIF: `cargo xtask gen-bif-oracle`
-  runs a curated input set against `erl -noshell -eval ...`; OTP
-  outputs committed under `crates/dreamvm-bif-erlang/tests/fixtures/`
-  and compared in CI.
+  spot-checks the committed oracle; `tests/oracle.rs` asserts DREAM
+  matches every entry. Oracle committed under
+  `crates/dreamvm-bif-erlang/tests/oracles/bif_oracle.toml` (C2 landed).
 
 ## Runtime stance
 

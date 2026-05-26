@@ -166,14 +166,13 @@ un-JIT'd functions and unsupported opcodes.
 
 ### Deferred (with engineering reason)
 
-- **Differential oracle for return values and reduction counts** (C2) --
-  the oracle comparing `dreamvm-interp` output against the C BEAM reference
-  for each fixture requires `cargo xtask gen-interp-oracle` and a committed
-  oracle file. *Engineering reason:* the xtask oracle generator and the
-  `dreamvm-test-harness` fixture infrastructure are C2 deliverables
-  (see `docs/process/plan.md`). The v0.1 DoD pins return-value correctness
-  via direct assertions and reduction-counter direction via `fact(5)`; the
-  full delta-vs-OTP precision check lands at C2.
+- **Reduction-count oracle** (v0.2) -- the exact reduction delta for each
+  fixture vs C BEAM is not yet pinned; only the direction (fcalls decreases)
+  is asserted. *Engineering reason:* the reduction count depends on the
+  interpreter's cost model, which is uniform-cost-1 at v0.1; exact count
+  assertions would be brittle until `ThroughputPolicy` and per-instruction
+  costs land at v0.2. The return-value and exception oracle entries are
+  live (C2 delivered; see `crates/dreamvm-interp/tests/oracles/interp_oracle.toml`).
 - **Trait-based cost model (`P::CostModel::cost`)** (v0.2) -- v0.1 uses
   uniform cost=1 per instruction. The `CostModel` trait and per-BIF cost
   deduction land when `ThroughputPolicy` arrives at v0.2. *Engineering
@@ -240,10 +239,13 @@ un-JIT'd functions and unsupported opcodes.
   `guards.beam`, `exceptions.beam` from `dreamvm-test-fixtures`. Each
   fixture exercises a distinct slice of the v0.1 opcode set via
   `call_function` with known inputs and asserted return values.
-- **Differential oracle:** per-fixture return value + reduction count
-  asserted against the committed C BEAM oracle. Deferred to C2; see
-  Deferred section above. The v0.1 set uses direct value assertions
-  and a `fact(5)` reduction-direction check in lieu of the oracle.
+- **Differential oracle:** per-fixture return value and exception class
+  asserted against the committed C BEAM oracle (C2 delivered).
+  Oracle committed under `crates/dreamvm-interp/tests/oracles/
+  interp_oracle.toml`; `tests/oracle.rs` uses `dreamvm-test-harness`
+  to run each entry through the full VM pipeline. Covers factorial,
+  arith, and exceptions fixtures (10 entries). Reduction-count oracle
+  entries deferred to v0.2; see Deferred section.
 - **Unit tests for opcode arms:** each dispatcher arm covered by at least
   one happy-path and one error-path constructed-input test (e.g., `GcBif2`
   with a BIF returning `Err`).

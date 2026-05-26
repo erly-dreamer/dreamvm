@@ -316,7 +316,10 @@ version = "0.0.0"
 dependencies = [
  "dreamvm-error",
  "dreamvm-term",
+ "dreamvm-test-harness",
  "erly-symbols",
+ "serde",
+ "toml",
 ]
 
 [[package]]
@@ -356,8 +359,11 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-term",
  "dreamvm-test-fixtures",
+ "dreamvm-test-harness",
  "erly-symbols",
+ "serde",
  "thiserror",
+ "toml",
 ]
 
 [[package]]

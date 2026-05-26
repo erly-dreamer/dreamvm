@@ -12,3 +12,6 @@ dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
 
 [dev-dependencies]
+dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+serde = { workspace = true }
+toml = { workspace = true }
