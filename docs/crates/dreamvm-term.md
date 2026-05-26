@@ -1,0 +1,178 @@
+# dreamvm-term
+
+Status: not started
+Milestone: v0.1
+Layer: 4 (see `crates/xtask/src/main.rs::layer_map`)
+
+## What this crate is
+
+The foundational data model for DREAM. Owns the `Term(Repr)`
+newtype that every other DREAM crate uses as the currency of
+values, plus the in-VM identity wrappers (`AtomIndex`, `Pid`, `Ref`,
+`Port`, `BifRef`) that appear inside `Repr` variants.
+
+Sits at the bottom of the DREAM stack, consuming only `erly-
+symbols` for canonical identity types. Per ADR 0004, the identity
+types are wrapped here for in-VM packing but never forked; the
+canonical identity remains in erly.
+
+## Scope
+
+- **`pub struct Term(Repr)`** with `#[repr(transparent)]`. The
+  universal currency type across the BEAM-facing surface (BIFs,
+  interpreter, mailbox, distribution).
+- **`Repr` enum** -- the v0.1 representation. Boxed-tagged variant
+  per `~/projects/dreamvm-docs/term-representation/discussion.md`.
+  Variants cover the BEAM term universe:
+  - `Atom(AtomIndex)`
+  - `Int(i64)` (small integers; bigints are boxed)
+  - `Float(f64)`
+  - `Pid(Pid)`, `Ref(Ref)`, `Port(Port)`
+  - `Cons(Box<(Term, Term)>)` -- list cell
+  - `Nil`
+  - `Tuple(Vec<Term>)`
+  - `Map(...)` -- representation per the map-representation
+    follow-on
+  - `Binary(...)` -- representation per the binary-representation
+    follow-on
+  - `BigInt(...)` -- via `num-bigint`
+  - `BifRef(BifRef)` -- for IR operands; not a BEAM term per se
+- **`AtomIndex`** -- the packed in-VM atom identity. Wraps
+  `erly_symbols::AtomId`; carries the 24-bit index + 16-bit
+  generation that the atom table assigns at intern time. The
+  4-bit tag is part of `Repr`'s discriminant; the 20-bit reserved
+  field is zero for v0.1 per decision-deck #2.
+- **`Pid`, `Ref`, `Port`, `NodeName`** -- in-VM wrappers over
+  `erly_symbols` canonical types. Carry the data layout DREAM
+  needs internally; identity semantics delegate to `erly-symbols`.
+- **`BifRef`** -- the BIF reference type used in IR operands.
+  `pub struct BifRef(u32)` -- index into the inventory-registered
+  BIF table built at VM startup. Stable within a `dreamvm`
+  instance; re-resolved on restart.
+- **Conversion helpers** between `Term`, `Repr`, and the underlying
+  identity types. Zero-cost where the layouts permit (
+  `#[repr(transparent)]` newtypes; `Term::from(AtomIndex)`
+  constructs a `Term(Repr::Atom(...))`).
+- **`PartialEq` / `Eq` / `PartialOrd` / `Ord` / `Hash` impls** on
+  `Term` matching BEAM's term ordering (number < atom < ref <
+  fun < port < pid < tuple < map < nil < list < binary).
+
+## Out of scope
+
+### Out of domain
+
+- **Atom interning and table management.** That is
+  `dreamvm-atom-table`. `dreamvm-term` owns the `AtomIndex` shape;
+  the table that allocates indices lives one layer up. The split
+  resolves the would-be circular dep (`Repr::Atom(AtomIndex)` in
+  `dreamvm-term` would otherwise need to depend on `dreamvm-atom-
+  table`).
+- **Exception machinery.** Three-class taxonomy (error / exit /
+  throw), try / catch unwinding, stack trace generation -- all
+  `dreamvm-error`. `dreamvm-term` owns the `Term` value; the
+  surrounding control flow is elsewhere.
+- **BIF dispatch table population.** The `BifRef` type lives here;
+  the inventory that resolves a `BifRef` to a callable lives at
+  `dreamvm-bif-erlang` (and at v0.2+, in any `dreamvm-bif-X`
+  crate that uses the `#[bif]` macro).
+- **NaN-boxed / per-context representations.** v0.4+ JIT may use
+  alternative representations at call sites; the BEAM-facing
+  surface remains `Term`. Future work, not v0.1 work.
+- **ETF encode / decode.** That lives at `erly-etf`. `dreamvm-
+  term` types may have `From<erly_etf::Term>` and reverse impls
+  (a v0.2 ETF I/O follow-on), but the encoder / decoder is not
+  here.
+
+### Deferred (with engineering reason)
+
+- **Bigint variant.** v0.1 ships `Int(i64)` only; programs that
+  overflow `i64` produce a runtime exception. Bigints land at
+  v0.2 alongside `dreamvm-process` and `dreamvm-gc` where the
+  allocator interface is ready to support boxed bignum values.
+  *Engineering reason:* the bigint variant needs an allocator,
+  and v0.1 has no allocator subsystem; factorial of 20 fits in
+  i64 (2432902008176640000 < 2^63).
+- **Map and binary representations.** v0.1 placeholder variants
+  exist on `Repr` but the in-memory representation is minimal;
+  the full small-map / large-map / heap-binary / refc-binary /
+  sub-binary representation lands at v0.2 with `dreamvm-gc`.
+  *Engineering reason:* full representations require the heap
+  layout that v0.2 ships; v0.1 factorial does not exercise maps
+  or binaries.
+
+## Definition of done (v0.1)
+
+- `Term`, `Repr`, `AtomIndex`, `Pid`, `Ref`, `Port`, `BifRef`,
+  `NodeName` types defined and public.
+- `Repr` covers `Atom`, `Int(i64)`, `Float(f64)`, `Pid`, `Ref`,
+  `Port`, `Cons`, `Nil`, `Tuple`. Map and Binary variants exist
+  with placeholder representations.
+- Conversion helpers (`From` / `Into` impls) between `Term` and
+  identity types, between `Term` and primitive Rust types where
+  unambiguous.
+- BEAM term ordering implemented on `PartialOrd` / `Ord`.
+- Differential oracle: BEAM term ordering on a curated input set
+  (small integers, atoms in lexicographic order, mixed-type
+  comparisons), green against pinned OTP.
+- Real-fixture tests via `erly-etf` round-trip (encode `Term`,
+  decode via OTP's `binary_to_term/1`, compare).
+- Scope doc bumped to `Status: ready` after the release-readiness
+  walk per ADR 0005.
+
+## Performance budget
+
+- **Term construction**: zero-cost. `Term::from(Int(42))` is a
+  `mov` plus a discriminant set; no allocation.
+- **Term comparison** (same-tag, same-rank): under 5ns on the
+  hot path. Integer / float / atom comparisons are direct.
+- **Term comparison** (cross-tag): under 20ns. Pays a small
+  branch cost for the type-rank lookup.
+- **AtomIndex equality**: under 2ns. `#[repr(transparent)]`
+  wrapper over `erly_symbols::AtomId`; the comparison is the
+  same op.
+
+Cold-path workloads (BigInt construction, Tuple cloning) are
+"don't be embarrassing" -- not measured at v0.1.
+
+## Test strategy
+
+- **Real fixtures**: ETF round-trip. Generate a curated set of
+  Erlang terms via `term_to_binary/1` on the pinned OTP; commit
+  the binaries; tests assert `decode -> Term -> encode` returns
+  the same bytes. Lives in `dreamvm-test-fixtures`.
+- **Constructed-input tests**: term ordering invariants
+  (reflexivity, antisymmetry, transitivity), `AtomIndex` equality
+  (two `AtomIndex(same_atom_id)` are equal), conversion
+  round-trips (`Term::from(x).try_into().unwrap() == x`).
+- **Property tests**: term-ordering invariants over generated
+  inputs (use `proptest` against a `proptest::strategy::Strategy`
+  for `Term`).
+- **Differential tests against C BEAM**: BEAM term ordering on
+  the curated input set. Oracle generated by
+  `cargo xtask gen-term-oracle`, committed under
+  `crates/dreamvm-term/tests/fixtures/`.
+
+## Runtime stance
+
+Sans-io. Pure data + algorithms. No `tokio`, `async-std`,
+`socket2`, `mio` dependencies; no async functions. Per ADR 0002,
+foundation tier.
+
+## Dependencies
+
+- `erly-symbols` (workspace dep). Identity types.
+- (At v0.2+) `num-bigint` (workspace dep). Bigint variant.
+
+No DREAM-crate dependencies; this is the foundation.
+
+## Open questions
+
+- **Map representation choice for v0.2.** Small-map (sorted
+  array) vs hash-array-mapped-trie threshold. Per
+  `~/projects/dreamvm-docs/term-representation/discussion.md`.
+  Defer to v0.2 with the heap layout work.
+- **Binary representation choice for v0.2.** Heap-binary vs
+  refc-binary threshold. Defer to v0.2 with the GC work.
+- **Should `Term` impl `Display`?** Useful for debugging; the
+  default `Debug` derive is verbose. v0.1 defers; impl when a
+  consumer (probably `dreamvm-cli`'s error reporter) needs it.
