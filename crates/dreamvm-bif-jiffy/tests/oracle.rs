@@ -73,6 +73,9 @@ struct JiffyOracleFile {
 ///
 /// Special prefixes:
 /// - `"integer_arg:N"` -- produce `Term::Int(N)` (used in badarg decode tests).
+/// - `"float:F"` -- produce `Term::Float(F)` (encode) or JSON bytes (decode).
+/// - `"atom:NAME"` -- produce atom `NAME` (encode only).
+/// - `"binary:TEXT"` -- produce `Binary(TEXT)` (encode) or JSON bytes (decode).
 fn parse_arg_for_function(function: &str, s: &str) -> Term {
     let s = s.trim();
 
@@ -95,7 +98,58 @@ fn parse_arg_for_function(function: &str, s: &str) -> Term {
 }
 
 /// Parse an arg for `encode` entries -- the Erlang term to be encoded.
+///
+/// Supported notations:
+/// - Integer literal -> `Term::Int`.
+/// - `"true"`, `"false"`, `"null"`, `"[]"` -> corresponding terms.
+/// - `"float:F"` -> `Term::Float(F)`.
+/// - `"atom:NAME"` -> atom term.
+/// - `"binary:TEXT"` -> `Binary(TEXT.as_bytes())`.
+/// - `"map_empty"` -> empty `Repr::Map`.
+/// - `"map_bin_kv:KEY=INTVAL"` -> single-pair map with `Binary(KEY)` and `Int(INTVAL)`.
 fn parse_encode_arg(s: &str) -> Term {
+    if let Some(rest) = s.strip_prefix("float:") {
+        let v: f64 = rest
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid float arg: {s}"));
+        return Term::from(v);
+    }
+    if let Some(rest) = s.strip_prefix("atom:") {
+        return make_atom(rest);
+    }
+    if let Some(rest) = s.strip_prefix("binary:") {
+        return Term(Repr::Binary(rest.as_bytes().to_vec()));
+    }
+    if let Some(rest) = s.strip_prefix("list_of_int:") {
+        // Format: "[N1,N2,...]" -- parse comma-separated integers inside brackets.
+        let inner = rest.trim_start_matches('[').trim_end_matches(']');
+        let ints: Vec<i64> = inner
+            .split(',')
+            .map(|t| {
+                t.trim()
+                    .parse()
+                    .unwrap_or_else(|_| panic!("invalid int in list_of_int: {s}"))
+            })
+            .collect();
+        let terms: Vec<Term> = ints.into_iter().map(Term::from).collect();
+        return terms.into_iter().rev().fold(Term(Repr::Nil), |tail, head| {
+            Term(Repr::Cons(Box::new((head, tail))))
+        });
+    }
+    if s == "map_empty" {
+        return Term(Repr::Map(vec![]));
+    }
+    if let Some(rest) = s.strip_prefix("map_bin_kv:") {
+        // Format: "KEY=INTVAL"
+        let (key_str, val_str) = rest
+            .split_once('=')
+            .unwrap_or_else(|| panic!("invalid map_bin_kv notation: {s}"));
+        let val: i64 = val_str
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid int val in map_bin_kv: {s}"));
+        let key = Term(Repr::Binary(key_str.as_bytes().to_vec()));
+        return Term(Repr::Map(vec![(key, Term::from(val))]));
+    }
     match s {
         "true" => make_atom("true"),
         "false" => make_atom("false"),
@@ -106,11 +160,7 @@ fn parse_encode_arg(s: &str) -> Term {
             if let Ok(n) = other.parse::<i64>() {
                 return Term::from(n);
             }
-            panic!(
-                "unsupported encode arg notation {:?} in oracle \
-                 (v0.3 oracle supports integers, true, false, null, [])",
-                s
-            )
+            panic!("unsupported encode arg notation {:?} in oracle", s)
         }
     }
 }
@@ -144,6 +194,28 @@ fn parse_expected_for_function(function: &str, s: &str) -> ExpectedOutcome {
         }
         "decode" => {
             // Expected is an Erlang term.
+            if let Some(rest) = s.strip_prefix("binary:") {
+                return ExpectedOutcome::Term(Term(Repr::Binary(rest.as_bytes().to_vec())));
+            }
+            if let Some(rest) = s.strip_prefix("float:") {
+                let v: f64 = rest
+                    .parse()
+                    .unwrap_or_else(|_| panic!("invalid float expected: {s}"));
+                return ExpectedOutcome::Term(Term::from(v));
+            }
+            if s == "map_empty" {
+                return ExpectedOutcome::Term(Term(Repr::Map(vec![])));
+            }
+            if let Some(rest) = s.strip_prefix("map_bin_kv:") {
+                let (key_str, val_str) = rest
+                    .split_once('=')
+                    .unwrap_or_else(|| panic!("invalid map_bin_kv expected: {s}"));
+                let val: i64 = val_str
+                    .parse()
+                    .unwrap_or_else(|_| panic!("invalid int val in map_bin_kv expected: {s}"));
+                let key = Term(Repr::Binary(key_str.as_bytes().to_vec()));
+                return ExpectedOutcome::Term(Term(Repr::Map(vec![(key, Term::from(val))])));
+            }
             match s {
                 "true" => ExpectedOutcome::Term(make_atom("true")),
                 "false" => ExpectedOutcome::Term(make_atom("false")),

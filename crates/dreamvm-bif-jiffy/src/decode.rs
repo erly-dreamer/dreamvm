@@ -10,16 +10,18 @@
 //! | `null`         | atom `null`                              |
 //! | `true`         | atom `true`                              |
 //! | `false`        | atom `false`                             |
-//! | integer number | `Int(i64)` (badarg if out of i64 range)  |
+//! | integer number | `Int(i64)` (Float if out of i64 range)   |
 //! | float number   | `Float(f64)`                             |
 //! | string         | `Binary` (UTF-8 bytes)                   |
 //! | array          | proper list                              |
-//! | object         | deferred (Repr::Map shape in flight)     |
+//! | object         | `Repr::Map` (keys as `Binary`)           |
 //!
-//! ## Deferred
+//! ## Key asymmetry
 //!
-//! - JSON object decoding: deferred pending A2 worktree resolution of
-//!   `Repr::Map`'s internal shape. See crate scope doc for details.
+//! JSON object keys are always strings. They decode to `Binary` (UTF-8 bytes),
+//! not `Atom`. This means atom-keyed maps round-trip as binary-keyed maps when
+//! passed through jiffy, matching jiffy's default behaviour (without
+//! `return_maps` / `atom_keys` options, which are v0.3 deferred).
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -43,8 +45,6 @@ pub const DECODE_COST: u32 = 10;
 /// - Non-binary input.
 /// - Input bytes that are not valid UTF-8.
 /// - Malformed JSON.
-/// - JSON numbers outside `i64` range (integer case).
-/// - JSON objects (map decoding is deferred; see crate scope doc).
 pub fn decode_term(term: Term) -> Result<Term, Exception> {
     let bytes = match term.0 {
         Repr::Binary(b) => b,
@@ -76,12 +76,7 @@ fn json_to_term(value: serde_json::Value) -> Result<Term, Exception> {
             Ok(Term(Repr::Binary(s.into_bytes())))
         }
         serde_json::Value::Array(items) => json_array_to_term(items),
-        serde_json::Value::Object(_) => {
-            // JSON object decoding requires Repr::Map. The parallel A2 worktree
-            // may reshape Repr::Map; map decoding lands in a follow-up sub-chunk
-            // once A2 merges to avoid rebase conflicts. Raise badarg for now.
-            Err(Exception::badarg_no_interner())
-        }
+        serde_json::Value::Object(obj) => json_object_to_term(obj),
     }
 }
 
@@ -123,4 +118,27 @@ fn json_array_to_term(items: Vec<serde_json::Value>) -> Result<Term, Exception> 
     Ok(terms.into_iter().rev().fold(Term(Repr::Nil), |tail, head| {
         Term(Repr::Cons(Box::new((head, tail))))
     }))
+}
+
+/// Convert a JSON object to a `Repr::Map`.
+///
+/// JSON object keys are always strings. They decode to `Binary` (UTF-8 bytes),
+/// not `Atom` -- this is intentional and matches jiffy's default behaviour.
+/// Atom-keyed maps round-trip as binary-keyed maps when passed through
+/// `encode/decode` without options.
+///
+/// Pairs are sorted by key in BEAM term order to satisfy the `Repr::Map`
+/// sorted-Vec invariant.
+fn json_object_to_term(obj: serde_json::Map<String, serde_json::Value>) -> Result<Term, Exception> {
+    let mut pairs: Vec<(Term, Term)> = Vec::with_capacity(obj.len());
+    for (k, v) in obj {
+        let key = Term(Repr::Binary(k.into_bytes()));
+        let val = json_to_term(v)?;
+        pairs.push((key, val));
+    }
+    // Sort by key in BEAM term order to maintain the Repr::Map sorted-Vec
+    // invariant. serde_json preserves JSON object key order (insertion order);
+    // JSON does not mandate any order, so we must sort ourselves.
+    pairs.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+    Ok(Term(Repr::Map(pairs)))
 }

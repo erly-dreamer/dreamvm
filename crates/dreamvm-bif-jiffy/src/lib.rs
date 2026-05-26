@@ -23,14 +23,16 @@
 //! | `binary` (UTF-8)            | JSON string                      |
 //! | proper list `[T1, T2, ...]` | JSON array                       |
 //! | `[]` (nil)                  | JSON array `[]`                  |
+//! | `map` (string/atom keys)    | JSON object                      |
+//!
+//! JSON objects decode to `Repr::Map`; keys decode to `Binary` (not `Atom`).
+//! See `decode.rs` for the key-asymmetry note.
 //!
 //! ## Deferred from v0.3
 //!
 //! - `jiffy:encode/2` and `jiffy:decode/2` (option-bearing variants). jiffy's option
 //!   matrix is large and the v0.3 headline does not require it.
-//! - Map encoding/decoding (`Repr::Map`). The parallel A2 worktree may reshape
-//!   `Repr::Map`; map support lands in a follow-up sub-chunk after A2 merges.
-//! - Proplist `[{K, V}, ...]` -> JSON object encoding. Deferred with map support.
+//! - Proplist `[{K, V}, ...]` -> JSON object encoding. Deferred to a follow-up sub-chunk.
 //!
 //! ## Layer
 //!
@@ -68,8 +70,8 @@ pub use encode::ENCODE_COST;
 /// ## Errors
 ///
 /// Raises `error:badarg` for terms that cannot be represented in JSON at v0.3
-/// scope: maps (deferred), improper lists, non-UTF-8 binaries, and any other
-/// un-encodable term shapes.
+/// scope: map keys that are not string-like (non-Binary, non-Atom), improper
+/// lists, non-UTF-8 binaries, and other un-encodable term shapes.
 ///
 /// ## v0.3 deferral
 ///
@@ -136,12 +138,12 @@ pub struct BifEntry {
 
 fn shim_encode(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    encode::encode_term(args[0].clone())
+    bif_encode_inner(args[0].clone())
 }
 
 fn shim_decode(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    decode::decode_term(args[0].clone())
+    bif_decode_inner(args[0].clone())
 }
 
 /// The v0.3 jiffy BIF registry.
@@ -420,5 +422,85 @@ mod tests {
         let encoded = bif_encode_inner(original.clone()).unwrap();
         let decoded = bif_decode_inner(encoded).unwrap();
         assert_eq!(decoded, original);
+    }
+
+    // -----------------------------------------------------------------------
+    // Map encode / decode tests
+    // -----------------------------------------------------------------------
+
+    fn map(pairs: Vec<(Term, Term)>) -> Term {
+        // Sort by BEAM term order to satisfy the Repr::Map sorted-Vec invariant.
+        let mut sorted = pairs;
+        sorted.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+        Term(Repr::Map(sorted))
+    }
+
+    #[test]
+    fn encode_empty_map() {
+        let m = map(vec![]);
+        let result = bif_encode_inner(m).unwrap();
+        assert_eq!(json_str(result), "{}");
+    }
+
+    #[test]
+    fn encode_map_with_binary_key() {
+        // #{"a" => 1} encodes to {"a":1}
+        let m = map(vec![(binary(b"a"), Term::from(1i64))]);
+        let result = bif_encode_inner(m).unwrap();
+        assert_eq!(json_str(result), r#"{"a":1}"#);
+    }
+
+    #[test]
+    fn encode_map_with_atom_key() {
+        // #{hello => 42} encodes to {"hello":42}
+        let m = map(vec![(atom("hello"), Term::from(42i64))]);
+        let result = bif_encode_inner(m).unwrap();
+        assert_eq!(json_str(result), r#"{"hello":42}"#);
+    }
+
+    #[test]
+    fn encode_map_with_integer_key_is_badarg() {
+        let m = map(vec![(Term::from(1i64), Term::from(2i64))]);
+        let result = bif_encode_inner(m);
+        assert!(result.is_err(), "integer map key should raise badarg");
+    }
+
+    #[test]
+    fn decode_json_object_to_map() {
+        let result = bif_decode_inner(binary(br#"{"a":1}"#)).unwrap();
+        let expected = map(vec![(binary(b"a"), Term::from(1i64))]);
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn decode_empty_json_object() {
+        let result = bif_decode_inner(binary(b"{}")).unwrap();
+        let expected = map(vec![]);
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn round_trip_map_values() {
+        // Encode a binary-keyed map; decode it; values round-trip exactly.
+        // Keys decode as Binary (not Atom) -- this is the documented asymmetry.
+        let key = binary(b"x");
+        let val = Term::from(99i64);
+        let original = map(vec![(key.clone(), val.clone())]);
+        let encoded = bif_encode_inner(original).unwrap();
+        let decoded = bif_decode_inner(encoded).unwrap();
+        // Key comes back as Binary; value is unchanged.
+        let expected = map(vec![(key, val)]);
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn round_trip_atom_key_becomes_binary() {
+        // Atom key encodes to a JSON string; decodes back as Binary, not Atom.
+        let original = map(vec![(atom("foo"), Term::from(7i64))]);
+        let encoded = bif_encode_inner(original).unwrap();
+        let decoded = bif_decode_inner(encoded).unwrap();
+        // The decoded key is Binary(b"foo"), not atom("foo").
+        let expected = map(vec![(binary(b"foo"), Term::from(7i64))]);
+        assert_eq!(decoded, expected);
     }
 }

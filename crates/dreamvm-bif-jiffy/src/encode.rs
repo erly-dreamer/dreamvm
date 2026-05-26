@@ -9,9 +9,7 @@
 //!
 //! ## Deferred
 //!
-//! - Map (`Repr::Map`) encoding: deferred pending A2 worktree resolution of
-//!   `Repr::Map`'s internal shape. See crate scope doc for details.
-//! - Proplist `[{K, V}, ...]` detection: deferred with map support.
+//! - Proplist `[{K, V}, ...]` detection: deferred to a follow-up sub-chunk.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -32,8 +30,8 @@ pub const ENCODE_COST: u32 = 10;
 /// Called by the `#[bif]`-generated wrapper in `lib.rs`. Converts the term to
 /// a `serde_json::Value` and serialises to a `Binary` containing UTF-8 JSON.
 ///
-/// Returns `Err(Exception::badarg)` for un-encodable terms (maps in v0.3,
-/// improper lists, non-UTF-8 binaries).
+/// Returns `Err(Exception::badarg)` for un-encodable terms (maps with non-string
+/// keys, improper lists, non-UTF-8 binaries).
 pub fn encode_term(term: Term) -> Result<Term, Exception> {
     let value = term_to_json(term)?;
     // serde_json::to_string produces compact JSON. JSON is always UTF-8 by
@@ -69,14 +67,10 @@ fn term_to_json(term: Term) -> Result<serde_json::Value, Exception> {
         Repr::Cons(cell) => cons_to_json_array(*cell),
         Repr::Tuple(_) => {
             // Tuples: proplist encoding ({K, V} in a list) is deferred to
-            // a follow-up sub-chunk alongside map support.
+            // a follow-up sub-chunk.
             Err(Exception::badarg_no_interner())
         }
-        Repr::Map(_) => {
-            // Repr::Map shape resolution is in flight at A2; jiffy map support
-            // lands in a follow-up sub-chunk once A2 merges.
-            Err(Exception::badarg_no_interner())
-        }
+        Repr::Map(pairs) => map_to_json(pairs),
         // Ref, Port, Pid, NonValue: no JSON representation.
         Repr::Ref(_) | Repr::Port(_) | Repr::Pid(_) | Repr::NonValue => {
             Err(Exception::badarg_no_interner())
@@ -95,6 +89,27 @@ fn atom_to_json(name: &str) -> Result<serde_json::Value, Exception> {
         "null" => Ok(serde_json::Value::Null),
         other => Ok(serde_json::Value::String(other.to_string())),
     }
+}
+
+/// Convert a `Repr::Map` to a JSON object.
+///
+/// Keys must be string-like: `Binary` (UTF-8) or `Atom`. Numeric, list, tuple,
+/// or other key types are not valid JSON object keys and raise `badarg`. Values
+/// are encoded recursively.
+fn map_to_json(pairs: Vec<(Term, Term)>) -> Result<serde_json::Value, Exception> {
+    let mut obj = serde_json::Map::new();
+    for (k, v) in pairs {
+        let key_str = match k.0 {
+            Repr::Binary(bytes) => std::str::from_utf8(&bytes)
+                .map_err(|_| Exception::badarg_no_interner())?
+                .to_string(),
+            Repr::Atom(a) => a.atom().as_str().to_string(),
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        let val_json = term_to_json(v)?;
+        obj.insert(key_str, val_json);
+    }
+    Ok(serde_json::Value::Object(obj))
 }
 
 /// Convert a Cons cell (and its tail chain) into a JSON array.

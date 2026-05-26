@@ -67,6 +67,42 @@ function = "encode"
 args = ["[]"]
 expected_value = "[]"
 
+[[entries]]
+name = "encode_float_1_5"
+function = "encode"
+args = ["float:1.5"]
+expected_value = "1.5"
+
+[[entries]]
+name = "encode_atom_as_string"
+function = "encode"
+args = ["atom:hello"]
+expected_value = "\"hello\""
+
+[[entries]]
+name = "encode_utf8_binary_as_string"
+function = "encode"
+args = ["binary:hello"]
+expected_value = "\"hello\""
+
+[[entries]]
+name = "encode_list_of_integers"
+function = "encode"
+args = ["list_of_int:[1,2,3]"]
+expected_value = "[1,2,3]"
+
+[[entries]]
+name = "encode_empty_map"
+function = "encode"
+args = ["map_empty"]
+expected_value = "{}"
+
+[[entries]]
+name = "encode_map_with_binary_key"
+function = "encode"
+args = ["map_bin_kv:a=1"]
+expected_value = "{\"a\":1}"
+
 # ---------------------------------------------------------------------------
 # jiffy:decode/1 -- JSON binary to Erlang term
 #
@@ -102,6 +138,30 @@ name = "decode_null"
 function = "decode"
 args = ["null"]
 expected_value = "null"
+
+[[entries]]
+name = "decode_float_1_5"
+function = "decode"
+args = ["1.5"]
+expected_value = "float:1.5"
+
+[[entries]]
+name = "decode_string_to_binary"
+function = "decode"
+args = ["\"hello\""]
+expected_value = "binary:hello"
+
+[[entries]]
+name = "decode_json_object_to_map"
+function = "decode"
+args = ["{\"a\":1}"]
+expected_value = "map_bin_kv:a=1"
+
+[[entries]]
+name = "decode_empty_object_to_empty_map"
+function = "decode"
+args = ["{}"]
+expected_value = "map_empty"
 
 # Error cases.
 

@@ -38,6 +38,13 @@ raise `error:badarg` matching jiffy's own convention.
 | `binary` (UTF-8)                | JSON string                       |
 | proper list `[T1, T2, ...]`     | JSON array                        |
 | `[]` (nil)                      | JSON array `[]`                   |
+| `map` (Binary or Atom keys)     | JSON object                       |
+
+Note on atom -> JSON string asymmetry: `decode/1` of a JSON string always
+returns `Binary`, never `Atom`. Round-trips that include atoms will get Binary
+back for the key. For example, `#{foo => 1}` encodes to `{"foo":1}` and
+decodes to `#{<<"foo">> => 1}`. This matches jiffy's default behaviour (without
+the `atom_keys` option, which is deferred with the option matrix).
 
 ### Deferred from v0.3 scope
 
@@ -49,16 +56,21 @@ raise `error:badarg` matching jiffy's own convention.
   full set lands. Options land in a follow-up sub-chunk once the v0.3 NIF-compat layer is
   more settled.
 
-- **Map encoding/decoding (`Repr::Map`).** `dreamvm-term::Repr::Map` has a usable
-  `Vec<(Term, Term)>` placeholder shape. However, the worktree-parallel A2 chunk may
-  reshape it. To minimise rebase conflict risk, map support is deferred to a follow-up
-  sub-chunk to land after A2 merges. Engineering reason: any map encoding here that touches
-  the internal `Repr::Map` layout will conflict if A2 changes that layout; a post-A2
-  follow-up is the zero-conflict path.
-
 - **Proplist `[{K, V}, ...]` -> JSON object encoding.** Proplist detection requires
   inspecting each list element as a 2-tuple; it adds complexity and the v0.3 headline
-  does not require it. Deferred to a follow-up alongside map support.
+  does not require it. Deferred to a follow-up sub-chunk.
+
+- **JSON integers beyond i64 range (bignum).** OTP's jiffy returns a bignum Erlang
+  integer for JSON numbers outside i64 range. DREAM silently falls back to `Float(f64)`
+  (lossy). Engineering reason: `dreamvm-term::Repr` has no `BigInt` variant at v0.3;
+  lands alongside the existing bignum-deferral in `dreamvm-bif-erlang`. v0.3 acceptance
+  tests do not exercise this scenario.
+
+- **Tuple error reasons.** jiffy raises `{error, {Reason, Detail}}` tuples for structured
+  errors (e.g. `{error, {invalid_json, <<>>}}`). DREAM raises plain `badarg` at v0.3.
+  Engineering reason: v0.3 simplification; tuple error reasons land in a v0.4 sub-chunk
+  when error-classification consumers (e.g. Phoenix's JSON pipeline) exercise the
+  distinction.
 
 - **Non-UTF-8 binaries.** jiffy can force-encode non-UTF-8 bytes with `force_utf8`; that
   option is deferred with the option matrix above. v0.3 raises `badarg` on non-UTF-8 input
@@ -82,15 +94,18 @@ raise `error:badarg` matching jiffy's own convention.
 
 ## Test strategy
 
-- **Unit tests** (in `src/lib.rs`): cover each mapping rule (integer, float, true/false/null,
-  atom-as-string, binary-as-string, list, nil) for both encode and decode. Round-trip tests
-  for symmetric cases. Error path tests for invalid JSON and un-encodable types.
-- **Differential oracle** (`tests/oracles/jiffy_oracle.toml`): hand-curated values
-  verified against `serde_json` round-trips. jiffy is not OTP-bundled; generating the
+- **Unit tests** (in `src/lib.rs`): 35 tests covering each mapping rule (integer, float,
+  true/false/null, atom-as-string, binary-as-string, list, nil, map encode/decode) for
+  both encode and decode. Round-trip tests for symmetric cases. Error path tests for
+  invalid JSON and un-encodable types (integer map key, improper list, non-UTF-8 binary,
+  non-binary decode arg). Map-specific: empty map encode/decode, binary-key map, atom-key
+  map, atom-key-becomes-binary round-trip.
+- **Differential oracle** (`tests/oracles/jiffy_oracle.toml`): 22 hand-curated entries
+  verified against `serde_json` behaviour. jiffy is not OTP-bundled; generating the
   oracle against a real jiffy install would require building jiffy as part of the OTP
   toolchain, which is out of scope for v0.3. The xtask gen-oracle pattern is documented
-  as deferred for this reason. Simple cases (integers, booleans, strings, arrays) are
-  curated by hand and verified in `tests/oracle.rs`.
+  as deferred for this reason. All cases are curated by hand and verified in
+  `tests/oracle.rs`.
 
 ## Runtime stance
 
@@ -102,7 +117,7 @@ Sans-io. Pure function calls; no I/O, no async, no `tokio`. Per ADR 0002.
 - `dreamvm-error` (workspace dep). `Exception`.
 - `dreamvm-bif-macro` (workspace dep). `#[bif]` attribute.
 - `dreamvm-bif-traits` (workspace dep). `SchedulingPolicy`, `BifProcess`.
-- `serde_json` (version-pinned in crate `Cargo.toml`). JSON encode/decode backend.
+- `serde_json` (workspace dep). JSON encode/decode backend.
 
 Does not depend on `dreamvm-interp`; the dependency flows the other way. Layer 6;
 same-layer DAGs are allowed (per ADR 0001).
@@ -110,10 +125,11 @@ same-layer DAGs are allowed (per ADR 0001).
 ## Definition of done (v0.3 B5)
 
 - `jiffy:encode/1` and `jiffy:decode/1` implemented via `#[bif]`.
-- All term-JSON mapping rules exercised by unit tests (13+ test cases).
-- Differential oracle for hand-curated simple values committed under
-  `crates/dreamvm-bif-jiffy/tests/oracles/jiffy_oracle.toml`; `tests/oracle.rs`
-  asserts DREAM's BIF output matches every entry.
+- All term-JSON mapping rules exercised by unit tests (35 test cases: 27 original
+  + 8 map-specific).
+- Differential oracle for hand-curated values committed under
+  `crates/dreamvm-bif-jiffy/tests/oracles/jiffy_oracle.toml` (22 entries);
+  `tests/oracle.rs` asserts DREAM's BIF output matches every entry.
 - All five preflight gates green: `cargo fmt --check --all`, `cargo clippy --workspace
   --all-targets -- -D warnings`, `cargo build --workspace`, `cargo test --workspace`,
   `cargo xtask check-layers`.
