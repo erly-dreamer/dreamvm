@@ -22,48 +22,43 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**v0.3 A3: `dreamvm-persistent-term`**. Implement the
-`persistent_term:*` BIF surface (put/2, get/1-2, erase/0-1, info/0)
-as a new crate. Global key-value store with atomic snapshots for
-read concurrency. Load-bearing for B2 (`dreamvm-code-server` caches
-mode in persistent_term at runtime). New crate at layer 6 (stub
-from W0). Heap-scan-on-write coordination deferred to v0.5+
-multi-tenant primitives (v0.3 ships deep-copy-on-get; correct at
-v0.3 workload scale per `dreamvm-term`'s ownership shape).
-Running in worktree isolation alongside main; rebase + ff-merge
-back. Depends on W0 (landed).
+**v0.3 G1: OTP behaviour acceptance**. Wire the standard OTP
+modules (`gen_server`, `supervisor`, `gen_statem`, `application`)
+to actually run on DREAM. Adds `.beam` fixtures for each + a
+differential oracle entry per success criterion. Discovers and
+expands `dreamvm-interp` opcode coverage as needed (bias toward
+inline expansion). The v0.3 success criteria from
+`docs/design/02-roadmap.md` ("gen_server starts / handles calls /
+terminates", "supervisor restarts crashing child", "application
+boots supervisor tree", "DREAM connects to a C BEAM node and
+exchanges messages") are met here. Depends on B2 (code-server),
+F1 (process BIFs), E2 (signal queue), A1+A2 (lists+maps), C1+C2
+(distribution). All landed.
 
 ## Last completed
 
-**B5: `dreamvm-bif-jiffy`** (2026-05-26; 2 commits -- impl `267442d`
-+ review fix-pass `1c15a9b`). Implements `jiffy:encode/1` +
-`jiffy:decode/1` on `#[bif]` via `serde_json` as the canonical
-JSON engine. Full term-JSON mapping: integers, floats, atoms
-(true/false/null specials), binaries, lists, maps. Map encode/decode
-implemented inline (the v0.1-stable `Repr::Map(Vec<(Term, Term)>)`
-shape is correct for v0.3 without needing flatmap/HAMT split).
-Map keys must be Binary or Atom; numeric/tuple keys badarg. 35
-unit tests + 22 oracle entries cover encode/decode/round-trip +
-error paths. Deferrals documented: i64 overflow -> Float (lossy;
-needs BigInt variant); error class simplification (jiffy's
-`{error, ...}` tuple framing lands v0.4 when error-classification
-consumers exercise the distinction).
+All v0.3 implementation chunks landed (16 of 21): D1, D2, E1, E2,
+F1, A1, A2, A3, B1, B2, B3, B4, B5, C1, C2, W0. Each with its
+buildout commit + review-driven fix-pass(es) per the
+review-post-commit loop discipline. The four remaining chunks
+are G1 (OTP behaviour acceptance, *Now*) and the Z-chunks
+(differential oracle coverage pass; smoke-test discipline pass
+across 2 personas; release-readiness walks per ADR 0005; tag
+v0.3.0).
 
-## Recent landings (v0.3 A-chunks)
-
-- **A1: `dreamvm-bif-lists`** (38 BIFs on `#[bif]`; 82 oracle
-  entries; higher-order functions deferred to v0.4).
-- **A2: `dreamvm-bif-maps`** (18 BIFs; sorted-Vec map repr; 34
-  oracle entries; higher-order functions deferred).
+The v0.3 surface as shipped:
+- 12 new crates (bif-lists, bif-maps, persistent-term, ets,
+  code-server, port, bif-crypto, bif-jiffy, distribution, node,
+  plus W0's stub coordination).
+- Process model extensions: signal queue separation (E2), process
+  BIF expansion onto `#[bif(wants_process = true)]` (F1), GC
+  trigger wireup (D2), ring.beam end-to-end (D1).
+- Distribution: initiator-only client mode + per-node coordinator
+  with single-peer dispatch + SEND-wakeup propagation.
 
 ## Up next
 
-The v0.3 milestone ships in four tiers: pre-foundation D-chunks
-(landed: D1, D2), foundation E/F chunks (landed: E1, E2, F1),
-A/B/C chunks (landed: A1, A2, B5; A3 now), and Z chunks
-(cross-cutting + release). Parallel implementation via git
-worktree isolation works cleanly for new-crate chunks per the
-[[feedback_linear_history_worktree_merges]] discipline.
+Z-chunks (cross-cutting + release):
 
 **Pre-foundation (carry-forward from v0.2):**
 - **D1** (done): ring.beam debug -- see *Last completed*.
