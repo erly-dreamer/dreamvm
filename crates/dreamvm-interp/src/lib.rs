@@ -3,6 +3,11 @@
 //! Drives the DREAM IR end-to-end: one synchronous dispatch loop, one process,
 //! no scheduler. v0.1 target: `factorial(20)` returns `Term::Int(2432902008176640000)`.
 //!
+//! v0.2 substrate: [`ProcessImpl`] and [`Dispatcher`] are now generic over
+//! [`SchedulingPolicy`]. The concrete [`LatencyPolicy`] implementation produces
+//! identical codegen to the v0.1 hand-written single-policy version (zero vtable,
+//! all consts folded). The public [`Process`] type alias preserves the v0.1 surface.
+//!
 //! See `docs/crates/dreamvm-interp.md` for scope and design rationale.
 
 #![forbid(unsafe_code)]
@@ -36,6 +41,192 @@ mod interner {
             self.0.intern(name).expect("atom table cap exceeded")
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// SchedulingPolicy trait family
+//
+// Zero-cost abstraction over per-pool scheduler knobs. The dispatcher and
+// process are generic over `P: SchedulingPolicy`; each pool instantiates its
+// own monomorphized copy. All constants are compile-time; no vtable, no runtime
+// branching on policy. Codegen on the default `LatencyPolicy` path is identical
+// to the v0.1 hand-written single-policy version.
+//
+// Sub-trait definitions live here for v0.2 substrate; the full GcStrategy and
+// pool-coordinator machinery lands when dreamvm-gc and dreamvm-sched arrive.
+// ---------------------------------------------------------------------------
+
+/// Per-instruction cost model.
+///
+/// Const-foldable by design. Every impl should return compile-time constants
+/// (or simple arithmetic on them) so the compiler can fold the reduction
+/// decrement to a single immediate.
+pub trait CostModel: Send + Sync + 'static {
+    /// The reduction cost of executing one IR instruction.
+    ///
+    /// Returns a `u32`; 0 means free (cooperative/no-preempt pools can return
+    /// 0 here and the compiler eliminates the decrement entirely).
+    fn cost(op: &Instruction) -> u32;
+}
+
+/// When to check the reduction budget.
+///
+/// Compile-time specialised per pool; the check site is a simple `bool`
+/// predicate on `fcalls` that the compiler inlines at every call boundary
+/// (or never, for `NoYield`).
+pub trait YieldStrategy: Send + Sync + 'static {
+    /// Return `true` if the process should yield to the scheduler.
+    ///
+    /// Called after every cost decrement. The pool's `ALLOW_PREEMPTION` const
+    /// guards whether this is ever called at all; when `false` the call site
+    /// is dead code and the compiler removes it.
+    fn should_yield(fcalls: i32) -> bool;
+}
+
+/// Placeholder GC strategy associated type.
+///
+/// Full `GcStrategy` trait and implementations land with `dreamvm-gc` at v0.2.
+/// This marker keeps the `SchedulingPolicy` shape stable so downstream v0.2
+/// crates can bind `type GcStrategy = DefaultGc` without an API change.
+pub trait GcStrategy: Send + Sync + 'static {}
+
+/// The complete per-pool scheduling policy.
+///
+/// Every associated constant is compile-time; every associated type is a
+/// zero-sized marker or a const-only trait. The dispatcher is generic over
+/// `P: SchedulingPolicy`; `Pool<P>` instantiates its own monomorphized copy.
+///
+/// Zero-cost discipline: NEVER add runtime state to this trait. Policy is
+/// compile-time identity, not runtime data.
+pub trait SchedulingPolicy: Send + Sync + 'static {
+    /// Per-instruction cost model. Const-foldable per pool.
+    type CostModel: CostModel;
+
+    /// Yield-check strategy. Inlined at every call boundary; dead code when
+    /// `ALLOW_PREEMPTION = false`.
+    type YieldStrategy: YieldStrategy;
+
+    /// GC strategy for processes on this pool. Placeholder until `dreamvm-gc`
+    /// lands; bind to [`DefaultGc`] for the standard generational collector.
+    type GcStrategy: GcStrategy;
+
+    /// Initial reduction budget per scheduler slot.
+    ///
+    /// `LatencyPolicy` uses 4000, matching BEAM's `CONTEXT_REDS`. Throughput
+    /// pools use larger values (e.g., 40000). Cooperative pools use `i32::MAX`.
+    const SLOT_BUDGET: i32;
+
+    /// Whether the dispatcher inserts preemption checks.
+    ///
+    /// When `false`, all yield checks are elided by the compiler. Set to
+    /// `false` for cooperative/OS-thread pools.
+    const ALLOW_PREEMPTION: bool;
+
+    /// Whether async preemption (signal-based watchdog) is active for
+    /// processes on this pool.
+    const ALLOW_ASYNC_PREEMPT: bool;
+
+    /// BIF cost scaling: numerator of the `raw_cost * NUMER / DENOM` factor
+    /// applied in the macro-generated BIF wrapper.
+    ///
+    /// - `LatencyPolicy`: 1 (identity).
+    /// - `ThroughputPolicy`: 1 (yields 10x less via denominator = 10).
+    /// - `CooperativePolicy`: 0 (check elided entirely).
+    const COST_MULTIPLIER_NUMERATOR: u32;
+
+    /// BIF cost scaling: denominator. Must be > 0.
+    const COST_MULTIPLIER_DENOMINATOR: u32;
+
+    /// `true` iff processes on this pool run on dedicated OS threads (1:1)
+    /// rather than multiplexed (M:N).
+    const USE_OS_THREADS: bool;
+}
+
+// ---------------------------------------------------------------------------
+// Standard cost model: uniform cost 1 per instruction.
+// ---------------------------------------------------------------------------
+
+/// Standard uniform-cost model: every instruction costs 1 reduction.
+///
+/// v0.1 uses uniform cost throughout. The per-instruction cost table and
+/// per-BIF annotation path land with the `#[bif]` macro at v0.2 (A3).
+pub struct StandardCost;
+
+impl CostModel for StandardCost {
+    #[inline(always)]
+    fn cost(_op: &Instruction) -> u32 {
+        1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Yield strategies
+// ---------------------------------------------------------------------------
+
+/// Yield at every call boundary when `fcalls` reaches zero.
+///
+/// Matches BEAM's cooperative preemption model: the reduction counter is
+/// checked at every function call; when it hits zero the process yields.
+pub struct AtCallBoundary;
+
+impl YieldStrategy for AtCallBoundary {
+    #[inline(always)]
+    fn should_yield(fcalls: i32) -> bool {
+        fcalls <= 0
+    }
+}
+
+/// Never yield.
+///
+/// Used by cooperative and OS-thread pools where yield is explicit-only.
+/// The compiler sees this as a dead branch and removes the check site.
+pub struct NoYield;
+
+impl YieldStrategy for NoYield {
+    #[inline(always)]
+    fn should_yield(_fcalls: i32) -> bool {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GC strategy placeholders
+// ---------------------------------------------------------------------------
+
+/// Default generational copying collector.
+///
+/// Placeholder until `dreamvm-gc` lands at v0.2. `LatencyPolicy` binds this.
+pub struct DefaultGc;
+impl GcStrategy for DefaultGc {}
+
+// ---------------------------------------------------------------------------
+// LatencyPolicy: BEAM-compatible default
+// ---------------------------------------------------------------------------
+
+/// BEAM-compatible latency policy.
+///
+/// - Slot budget: 4000 (matches `CONTEXT_REDS` in `erl_vm.h:53`).
+/// - Yield at every call boundary.
+/// - Async preemption: on.
+/// - BIF cost scaling: 1/1 (identity).
+/// - OS threads: no (M:N green threads).
+///
+/// This is the default pool policy. All v0.1 code runs on this policy.
+/// The monomorphized dispatcher for `LatencyPolicy` generates code identical
+/// to the v0.1 hand-written single-policy version.
+pub struct LatencyPolicy;
+
+impl SchedulingPolicy for LatencyPolicy {
+    type CostModel = StandardCost;
+    type YieldStrategy = AtCallBoundary;
+    type GcStrategy = DefaultGc;
+
+    const SLOT_BUDGET: i32 = 4000;
+    const ALLOW_PREEMPTION: bool = true;
+    const ALLOW_ASYNC_PREEMPT: bool = true;
+    const COST_MULTIPLIER_NUMERATOR: u32 = 1;
+    const COST_MULTIPLIER_DENOMINATOR: u32 = 1;
+    const USE_OS_THREADS: bool = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -107,17 +298,22 @@ pub struct ReturnFrame {
 }
 
 // ---------------------------------------------------------------------------
-// Process
+// ProcessImpl<P> and Process alias
 // ---------------------------------------------------------------------------
 
-/// Per-process interpreter state.
+/// Per-process interpreter state, generic over the pool's scheduling policy.
 ///
-/// v0.1: one process, main OS thread, no scheduler.
-pub struct Process {
+/// v0.2 substrate: `ProcessImpl<P>` carries a `PhantomData<P>` so the
+/// monomorphized dispatcher can specialize per policy without any runtime cost.
+/// The policy type is a zero-sized marker; no policy data is stored in the
+/// process.
+///
+/// For the v0.1 public surface, use the [`Process`] type alias instead.
+pub struct ProcessImpl<P: SchedulingPolicy> {
     /// X-register file.
     ///
-    /// Fixed 1024-slot allocation matching BEAM's register count and the
-    /// decision-deck #4 requirement. See `docs/crates/dreamvm-interp.md`.
+    /// Fixed 1024-slot allocation matching BEAM's register count. See
+    /// `docs/crates/dreamvm-interp.md`.
     pub x_regs: Vec<Term>,
     /// Y-register stack (stack-frame locals; Allocate pushes, Deallocate pops).
     pub y_stack: Vec<Term>,
@@ -125,32 +321,44 @@ pub struct Process {
     pub call_stack: Vec<ReturnFrame>,
     /// Reduction counter.
     ///
-    /// Decremented by 1 per instruction. No scheduler in v0.1; present
-    /// so v0.2 can wire the yield path without changing the `Process` layout.
-    /// Initial value matches BEAM's 4000 default.
+    /// Decremented by `P::CostModel::cost(op)` per instruction. When
+    /// `P::ALLOW_PREEMPTION` is true and `P::YieldStrategy::should_yield`
+    /// returns true, the dispatcher will yield (v0.2+ with scheduler). At
+    /// v0.1 there is no scheduler; the counter is present so v0.2 can wire
+    /// the yield path without changing the `ProcessImpl` layout. Initial value
+    /// is `P::SLOT_BUDGET`.
     pub fcalls: i32,
     /// Instruction pointer: offset into `DreamModule::instructions`.
     pub ip: usize,
     /// Process identity.
     pub pid: Pid,
+    /// Zero-sized policy marker. No runtime cost.
+    _policy: std::marker::PhantomData<P>,
 }
 
-/// X-register file size. 1024 slots matches BEAM's register count per decision-deck #4.
+/// The default process type, using the BEAM-compatible [`LatencyPolicy`].
+///
+/// This alias preserves the v0.1 public surface: all existing code that
+/// names `Process` continues to compile unchanged.
+pub type Process = ProcessImpl<LatencyPolicy>;
+
+/// X-register file size. 1024 slots matches BEAM's register count.
 const X_REG_COUNT: usize = 1024;
 
-/// Initial reduction budget matching BEAM's default (4000).
-const INITIAL_FCALLS: i32 = 4000;
-
-impl Process {
+impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Create a new process with zeroed registers and a fresh reduction budget.
+    ///
+    /// The initial `fcalls` value is taken from `P::SLOT_BUDGET`, so each pool
+    /// starts processes with the correct budget for its policy.
     pub fn new(pid: Pid) -> Self {
         Self {
             x_regs: (0..X_REG_COUNT).map(|_| Term(Repr::Nil)).collect(),
             y_stack: Vec::new(),
             call_stack: Vec::new(),
-            fcalls: INITIAL_FCALLS,
+            fcalls: P::SLOT_BUDGET,
             ip: 0,
             pid,
+            _policy: std::marker::PhantomData,
         }
     }
 
@@ -166,15 +374,150 @@ impl Process {
 }
 
 // ---------------------------------------------------------------------------
-// run
+// Dispatcher<P>
+// ---------------------------------------------------------------------------
+
+/// The per-pool bytecode dispatcher, generic over [`SchedulingPolicy`].
+///
+/// At v0.2 this becomes the per-pool entry point used by `dreamvm-sched`.
+/// At v0.1 it is called directly via `run` and `call_function`. The struct
+/// carries no state; it exists as a named container for the generic so the
+/// pool-of-dispatchers design (`Pool<P>` holds a `Dispatcher<P>`) can be
+/// assembled later without an API change.
+pub struct Dispatcher<P: SchedulingPolicy> {
+    _policy: std::marker::PhantomData<P>,
+}
+
+impl<P: SchedulingPolicy> Dispatcher<P> {
+    /// Create a new dispatcher for policy `P`.
+    pub fn new() -> Self {
+        Self {
+            _policy: std::marker::PhantomData,
+        }
+    }
+
+    /// Run `process` against `module` until it returns or raises.
+    ///
+    /// This is the hot path. Every policy-specific knob (`SLOT_BUDGET`,
+    /// `ALLOW_PREEMPTION`, `CostModel::cost`, `YieldStrategy::should_yield`)
+    /// is a compile-time constant or inline function; the compiler folds them
+    /// into the generated machine code for each pool's monomorphized copy.
+    pub fn run(
+        &self,
+        process: &mut ProcessImpl<P>,
+        module: &DreamModule,
+        bif_table: &dreamvm_bif_erlang::BifTable,
+        atom_interner: &dyn AtomInterner,
+    ) -> Result<Term, InterpError> {
+        dispatch_loop::<P>(process, module, bif_table, atom_interner)
+    }
+}
+
+impl<P: SchedulingPolicy> Default for Dispatcher<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// run -- public convenience entry using LatencyPolicy
 // ---------------------------------------------------------------------------
 
 /// Run a process against a module until it returns normally or raises.
+///
+/// Uses [`LatencyPolicy`] (the BEAM-compatible default). For other policies,
+/// construct a [`Dispatcher<P>`] directly.
 ///
 /// Returns the value in `X[0]` at top-level `Return`, or an [`InterpError`]
 /// if an uncaught exception propagates or an interpreter fault occurs.
 pub fn run(
     process: &mut Process,
+    module: &DreamModule,
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    atom_interner: &dyn AtomInterner,
+) -> Result<Term, InterpError> {
+    dispatch_loop::<LatencyPolicy>(process, module, bif_table, atom_interner)
+}
+
+// ---------------------------------------------------------------------------
+// call_function -- convenience entry point
+// ---------------------------------------------------------------------------
+
+/// Run a function by name and arity against a loaded [`DreamModule`].
+///
+/// Looks up the function in `module.functions` by `(name, arity)`, sets
+/// `X[0..arity]` from `args`, and runs the interpreter to completion using
+/// [`LatencyPolicy`].
+///
+/// Returns the value in `X[0]` on normal return, or an [`InterpError`] on
+/// an uncaught exception or interpreter fault.
+pub fn call_function(
+    module: &DreamModule,
+    function: AtomIndex,
+    args: &[Term],
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    atom_interner: &dyn AtomInterner,
+) -> Result<Term, InterpError> {
+    call_function_with_policy::<LatencyPolicy>(module, function, args, bif_table, atom_interner)
+}
+
+/// Run a function by name and arity using a caller-specified policy.
+///
+/// Policy-generic companion to [`call_function`]. Used by v0.2+ pools
+/// (`dreamvm-sched`'s `Pool<P>`) to invoke functions without going through the
+/// `LatencyPolicy`-fixed convenience entry.
+pub fn call_function_with_policy<P: SchedulingPolicy>(
+    module: &DreamModule,
+    function: AtomIndex,
+    args: &[Term],
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    atom_interner: &dyn AtomInterner,
+) -> Result<Term, InterpError> {
+    let arity = args.len() as u32;
+
+    let func_ir = module
+        .functions
+        .iter()
+        .find(|f| f.name == function && f.arity == arity)
+        .ok_or(InterpError::FunctionNotFound {
+            name: function,
+            arity,
+        })?;
+
+    let entry_ip = resolve_label(module, func_ir.entry)?;
+
+    let node = "nonode@nohost"
+        .parse::<erly_symbols::Atom>()
+        .expect("static node name is a valid atom");
+    let inner_pid = erly_symbols::Pid::new(node, 0, 0, 0);
+    let pid = Pid::new(inner_pid);
+
+    let mut process = ProcessImpl::<P>::new(pid);
+    process.set_args(args);
+    process.ip = entry_ip;
+
+    dispatch_loop::<P>(&mut process, module, bif_table, atom_interner)
+}
+
+// ---------------------------------------------------------------------------
+// dispatch_loop -- the generic hot path
+// ---------------------------------------------------------------------------
+
+/// The inner dispatch loop, monomorphized per `P: SchedulingPolicy`.
+///
+/// All policy-specific constants (`P::SLOT_BUDGET`, `P::ALLOW_PREEMPTION`,
+/// `P::CostModel::cost`, `P::YieldStrategy::should_yield`) are compile-time
+/// or inlined pure functions. The compiler sees one concrete type per
+/// instantiation and generates code equivalent to a hand-written single-policy
+/// loop.
+///
+/// v0.1 note: the yield path (`P::YieldStrategy::should_yield`) is present but
+/// there is no scheduler to yield into. When `ALLOW_PREEMPTION = true` and the
+/// budget hits zero, the counter saturates and execution continues; the
+/// scheduler integration (v0.2 `dreamvm-sched`) will wire the actual yield
+/// return here.
+fn dispatch_loop<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
     module: &DreamModule,
     bif_table: &dreamvm_bif_erlang::BifTable,
     atom_interner: &dyn AtomInterner,
@@ -185,8 +528,30 @@ pub fn run(
             .get(process.ip)
             .ok_or(InterpError::InstructionPointerOutOfRange { ip: process.ip })?;
 
-        // Reduction counting (v0.1: no scheduler, so this just observes).
-        process.fcalls = process.fcalls.saturating_sub(1);
+        // Reduction accounting.
+        //
+        // `P::CostModel::cost(instr)` is a compile-time constant for all v0.1
+        // opcodes (StandardCost returns 1 unconditionally). The compiler folds
+        // this to a single `sub` instruction. `saturating_sub` keeps `fcalls`
+        // from wrapping below i32::MIN on very long-running programs.
+        let cost = P::CostModel::cost(instr);
+        process.fcalls = process.fcalls.saturating_sub(cost as i32);
+
+        // Yield check.
+        //
+        // When `P::ALLOW_PREEMPTION = false` (CooperativePolicy, OsThreadPolicy)
+        // the compiler sees `if false { ... }` here and removes the block
+        // entirely. When true, `P::YieldStrategy::should_yield` is inlined; at
+        // v0.1 there is no scheduler so we continue regardless.
+        //
+        // v0.2: replace this stub with the actual scheduler return.
+        if P::ALLOW_PREEMPTION && P::YieldStrategy::should_yield(process.fcalls) {
+            // Yield path: at v0.1 the scheduler does not exist; execution
+            // continues past this point.
+            // B2: when the scheduler return lands here, reset fcalls to
+            // P::SLOT_BUDGET on resume; otherwise the predicate fires every
+            // instruction past zero.
+        }
 
         match instr {
             // ------------------------------------------------------------------
@@ -494,50 +859,6 @@ pub fn run(
 }
 
 // ---------------------------------------------------------------------------
-// call_function -- convenience entry point
-// ---------------------------------------------------------------------------
-
-/// Run a function by name and arity against a loaded [`DreamModule`].
-///
-/// Looks up the function in `module.functions` by `(name, arity)`, sets
-/// `X[0..arity]` from `args`, and runs the interpreter to completion.
-///
-/// Returns the value in `X[0]` on normal return, or an [`InterpError`] on
-/// an uncaught exception or interpreter fault.
-pub fn call_function(
-    module: &DreamModule,
-    function: AtomIndex,
-    args: &[Term],
-    bif_table: &dreamvm_bif_erlang::BifTable,
-    atom_interner: &dyn AtomInterner,
-) -> Result<Term, InterpError> {
-    let arity = args.len() as u32;
-
-    let func_ir = module
-        .functions
-        .iter()
-        .find(|f| f.name == function && f.arity == arity)
-        .ok_or(InterpError::FunctionNotFound {
-            name: function,
-            arity,
-        })?;
-
-    let entry_ip = resolve_label(module, func_ir.entry)?;
-
-    let node = "nonode@nohost"
-        .parse::<erly_symbols::Atom>()
-        .expect("static node name is a valid atom");
-    let inner_pid = erly_symbols::Pid::new(node, 0, 0, 0);
-    let pid = Pid::new(inner_pid);
-
-    let mut process = Process::new(pid);
-    process.set_args(args);
-    process.ip = entry_ip;
-
-    run(&mut process, module, bif_table, atom_interner)
-}
-
-// ---------------------------------------------------------------------------
 // eval_operand
 // ---------------------------------------------------------------------------
 
@@ -547,7 +868,10 @@ pub fn call_function(
 /// access. Per `docs/stewardship/resilience.md`: fail-fast at framework
 /// invariants -- a correct IR never references a register outside the
 /// allocated file.
-fn eval_operand(op: &Operand, process: &Process) -> Result<Term, InterpError> {
+fn eval_operand<P: SchedulingPolicy>(
+    op: &Operand,
+    process: &ProcessImpl<P>,
+) -> Result<Term, InterpError> {
     match op {
         Operand::Literal(t) => Ok(t.clone()),
         Operand::Register(reg @ Register::X(idx)) => {
@@ -579,7 +903,11 @@ fn eval_operand(op: &Operand, process: &Process) -> Result<Term, InterpError> {
 /// Returns [`InterpError::RegisterOutOfBounds`] for any out-of-range write.
 /// Per `docs/stewardship/resilience.md`: fail-fast at framework invariants --
 /// a correct IR never writes to a register outside the allocated file.
-fn store_register(reg: Register, v: Term, process: &mut Process) -> Result<(), InterpError> {
+fn store_register<P: SchedulingPolicy>(
+    reg: Register,
+    v: Term,
+    process: &mut ProcessImpl<P>,
+) -> Result<(), InterpError> {
     match reg {
         Register::X(idx) => {
             let idx = idx as usize;
@@ -1569,6 +1897,70 @@ mod tests {
             process.fcalls < initial_fcalls,
             "fcalls must have decreased: initial={initial_fcalls}, final={}",
             process.fcalls
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // SchedulingPolicy: LatencyPolicy slot budget matches BEAM CONTEXT_REDS
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn latency_policy_slot_budget_is_4000() {
+        assert_eq!(
+            LatencyPolicy::SLOT_BUDGET,
+            4000,
+            "LatencyPolicy::SLOT_BUDGET must match BEAM CONTEXT_REDS (4000)"
+        );
+    }
+
+    #[test]
+    fn latency_policy_process_initial_fcalls_matches_slot_budget() {
+        let pid = test_pid();
+        let process = Process::new(pid);
+        assert_eq!(
+            process.fcalls,
+            LatencyPolicy::SLOT_BUDGET,
+            "ProcessImpl<LatencyPolicy>::new must initialise fcalls to SLOT_BUDGET"
+        );
+    }
+
+    #[test]
+    fn dispatcher_new_runs_factorial_20() {
+        // Exercises Dispatcher::<LatencyPolicy>::new() and .run() directly,
+        // giving Dispatcher real test coverage rather than letting it sit as
+        // dead substrate.
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let module = load_module(bytes, &atom_table, &bif_table);
+        let interner = AtomTableInterner(&atom_table);
+        let func_atom = atom_table.intern("fact").expect("intern");
+
+        // Locate the entry point and wire up a process manually so we can
+        // call Dispatcher::run rather than the call_function_with_policy
+        // convenience wrapper.
+        let func_ir = module
+            .functions
+            .iter()
+            .find(|f| f.name == func_atom && f.arity == 1)
+            .expect("fact/1 must be in the factorial fixture");
+        let entry_ip = module.label_offsets[&func_ir.entry];
+
+        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
+        let inner_pid = erly_symbols::Pid::new(node, 0, 0, 0);
+        let pid = Pid::new(inner_pid);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(pid);
+        process.set_args(&[Term::from(20i64)]);
+        process.ip = entry_ip;
+
+        let dispatcher = Dispatcher::<LatencyPolicy>::new();
+        let result = dispatcher
+            .run(&mut process, &module, &bif_table, &interner)
+            .unwrap();
+        assert_eq!(
+            result,
+            Term::from(2_432_902_008_176_640_000i64),
+            "Dispatcher::<LatencyPolicy>::run fact(20) must return 2432902008176640000"
         );
     }
 

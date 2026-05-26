@@ -22,55 +22,103 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**v0.1 shipped (tag `v0.1.0`); awaiting v0.2 plan creation.**
-
-The v0.1 milestone is complete:
-
-- All 11 v0.1 crates at `Status: ready` per ADR 0005.
-- `dreamvm-cli run factorial.beam factorial:fact/1 20` prints
-  `2432902008176640000` end-to-end via the release binary.
-- Differential oracle coverage shipped for `dreamvm-bif-erlang`
-  (34 entries) and `dreamvm-interp` (10 entries) against OTP 28.3.
-- GitHub Actions CI workflow at `.github/workflows/ci.yml`.
-- Tag `v0.1.0` placed on the final commit.
-
-See `CHANGELOG.md` for the full v0.1.0 entry.
-
-The next session that picks this up to drive v0.2 should follow
-**`~/projects/dreamvm-docs/bootstrap-next-release-plan.md`** —
-that's the meta-process for creating the v0.2 plan and executing
-it. Step 0 prereq checks, Step 1 build-the-plan, Step 2 execute,
-end-of-milestone reflection.
-
-When the v0.2 chunks land in this file, they replace the *Now*,
-*Up next*, *Soon*, *Eventually* sections below.
+**A3 review + workspace coordination bundle**: A3 (`dreamvm-bif-macro`
+implementation) completed; fresh-eyes opus review is in flight. Once
+that lands, the orchestrator commits A3's source + the stub agent's
+5 new crate skeletons (`dreamvm-mailbox`, `dreamvm-resources`,
+`dreamvm-gc`, `dreamvm-process`, `dreamvm-sched`) + the workspace
+`Cargo.toml` member registration + xtask `layer_map` entries as a
+single coordinated commit. The skeletons unblock A4/A5/A6 to run
+fully parallel (no workspace contention).
 
 ## Last completed
 
-**C5: tag v0.1.0** (2026-05-26). Bumped workspace version from
-`0.0.0` to `0.1.0`; added `CHANGELOG.md`; finalized `README.md`;
-tagged. End-to-end verification via the actual binary confirmed.
+**A1: `dreamvm-interp` substrate reshape** (2026-05-26).
+Introduced `SchedulingPolicy`, `CostModel`, `YieldStrategy`,
+`GcStrategy` traits; `LatencyPolicy` with BEAM-default values
+(`SLOT_BUDGET = 4000`); `ProcessImpl<P>` generic with `PhantomData<P>`;
+`type Process = ProcessImpl<LatencyPolicy>` alias; `Dispatcher<P>`;
+`call_function_with_policy::<P>` generic entry; `dispatch_loop::<P>`
+hot path with policy-parameterized cost and yield-check sites.
+All 43 unit tests + 10 oracle entries green; downstream crates
+build unchanged; layer check clean.
+
+A2 (`xtask` layout split) shipped in the same parallel burst; see
+`git log` for both commits.
 
 ## Up next
 
-(empty — v0.2 chunks land here when the v0.2 plan is created per
-the bootstrap doc)
+The v0.2 chunk sequence per the milestone plan. Three tiers (A:
+foundation, B: mid-stack, C: cross-cutting + release) following
+the bootstrap doc's pattern from v0.1.
+
+- **A3**: `dreamvm-bif-macro` -- proc-macro for the `#[bif]`
+  attribute. Generates per-pool monomorphized wrappers with
+  reduction accounting, panic isolation, and exception conversion.
+  Standalone (no v0.2 dreamvm-* deps). Per ADR 0003.
+- **A4**: `dreamvm-mailbox` -- untyped FIFO mailbox with BEAM-
+  equivalent selective receive. Typed and hybrid shapes deferred
+  to v0.3+.
+- **A5**: `dreamvm-resources` -- `Resource<T>` wrappers, explicit-
+  close BIF pattern, Drop coordination with GC.
+- **A6**: `dreamvm-gc` -- generational copying, stop-the-world,
+  per-process. BEAM-default algorithm; per-pool variation v0.4+.
+- **B1**: `dreamvm-process` -- spawn / link / monitor / exit /
+  hibernate lifecycle. PID identity wraps `erly_symbols::Pid` per
+  ADR 0004.
+- **B2**: `dreamvm-sched` -- single `Pool<LatencyPolicy>` and
+  top-level `Scheduler` coordinator. Multi-pool infrastructure
+  ready; only one concrete pool ships at v0.2. Core scheduler
+  stays sans-io per ADR 0002.
+- **B3**: `dreamvm-bif-erlang` rewrite onto `#[bif]`. Mechanical
+  rewrite of the v0.1 hand-written BIFs plus the v0.2 process
+  BIFs (`spawn/1,3`, `send/2,3`, `link/1`, `monitor/2,3`,
+  `demonitor/1,2`, `self/0`, `exit/1,2`, `process_flag/2`).
+- **C1**: `dreamvm` + `dreamvm-cli` integration; ship the
+  `ring.beam` fixture and v0.2 headline command
+  (`dreamvm-cli run ring.beam ring:run/2 <N> <K>` printing the
+  final ring count, matching C BEAM bit-for-bit).
+- **C2**: term-notation parser extension in
+  `dreamvm-test-harness` -- extend the `OracleEntry` parser to
+  handle atoms, lists, tuples, and pid/ref placeholders. Lands
+  before C3.
+- **C3**: differential oracle coverage pass for v0.2 BEAM-
+  observable crates per ADR 0008.
+- **C4**: criterion benchmark harness -- one-time infrastructure;
+  baseline measurements for interp dispatch, BIF dispatch, mailbox
+  scan, GC pause distribution, spawn throughput. Sets perf
+  baselines for v0.3+; does not gate v0.2.
+- **C5**: smoke-test discipline pass (2 personas) -- day-1 v0.3
+  OTP-behaviour implementor + GC-stress evaluator.
+- **C6**: release-readiness walks per ADR 0005 -- per-crate 7-item
+  checklist; flip `Status: ready` where the walk clears; update
+  the at-a-glance table in `docs/design/02-roadmap.md`.
+- **C7**: tag `v0.2.0` -- workspace version bump, CHANGELOG entry,
+  README refresh, reflection + memory capture, tag.
 
 ## Soon
 
-(empty)
+Beyond v0.2, see the roadmap. v0.3 cannot begin until
+erly-concurrency Wave 2 (`erly-erldist-tokio`, `erly-rpc-tokio`,
+`erly-epmd-tokio`) has landed; per the bootstrap doc, if those
+waves haven't landed when v0.3 starts, the agent picks up the
+erly side themselves.
 
 ## Eventually
 
 See `docs/design/02-roadmap.md` for the v0.2-v0.5 milestone arc.
-v0.2 introduces the process model, mailboxes, generational GC, and
-the `#[bif]` proc-macro. v0.3 begins distribution + OTP behaviours.
-v0.4 lands the Cranelift JIT. v0.5 ships the Phoenix LiveView
-clustered acceptance test.
+v0.3 begins distribution + OTP behaviours. v0.4 lands the
+Cranelift JIT. v0.5 ships the Phoenix LiveView clustered
+acceptance test.
 
 ## Recent discoveries
 
-(empty)
+xtask polish items deferred from A2 review (READY verdict; non-blocking):
+
+- **Entry-fn naming inconsistency** in `crates/xtask/src/`: `fixtures::cmd_gen_fixtures` keeps the `cmd_` prefix; `oracle::gen_bif_oracle` / `oracle::gen_interp_oracle` drop it. Pick one when next touching xtask. Most visible at the dispatch table in `main.rs`.
+- **Cross-borrow of toolchain helpers**: `fixtures.rs` reaches into `oracle::mod`'s `workspace_root` / `mise_available` / `read_pinned_otp_version`. Sibling-into-sibling-submodule is structurally odd. Cleaner: peer `toolchain.rs` module hosting the shared helpers.
+- **`gen-interp-oracle`'s dead precondition**: `fixtures_dir.exists()` check at `crates/xtask/src/oracle/interp.rs` is misleading -- the spot-check uses an inline anonymous fun (`fun fact/1`), not `factorial.beam`. Either drop the precondition or rewrite the spot-check to actually load the fixture (which would make the gate meaningful per test-discipline).
+- **`oracle/bif.rs` and `oracle/interp.rs` near-duplicates**: both ~70 lines following the same skeleton (mise-check -> workspace_root -> read OTP version -> spawn erl -noshell with inline expr -> compare). A shared `spot_check(label, expr, expected, regen_path)` helper would collapse each to ~15 lines and make adding a new oracle obvious. Address when v0.2's C3 oracle-coverage chunk adds the next generator.
 
 ## Open questions
 
@@ -81,31 +129,3 @@ clustered acceptance test.
   "Working on erly directly" section, if those waves haven't
   landed when v0.3 starts, the agent picks up the erly side
   themselves.
-
-## Substrate observations from v0.1 (input for v0.2 planning)
-
-These are notes for the v0.2 plan-creation step. Each is also
-captured as a memory entry under
-`~/.claude/projects/-home-devuser-projects-dreamvm/memory/`.
-
-- **Interpreter substrate reshape (v0.2 A-chunk candidate).** v0.1's
-  `dreamvm-interp::Process` is single-pool with flat `x_regs`
-  fields. v0.2 introduces `SchedulingPolicy` generic, `ProcessImpl<P>`
-  shape, and type-erased `ProcessHandle` in `dreamvm`. v0.1 scope
-  docs already document this as forward-compat; v0.2 unwinds the
-  simplification. Structural change, not feature-bearing — should be
-  among the first chunks.
-- **xtask layout refactor (v0.2 late C-chunk candidate).** `xtask/
-  src/main.rs` is ~750 lines with 5 subcommands at end of v0.1.
-  v0.2's added oracle generators push toward unwieldy. Split into
-  per-oracle modules under `crates/xtask/src/oracle/` per erly's
-  pattern.
-- **Test-harness term-notation parser extension (v0.2 A-chunk
-  candidate).** `dreamvm-test-harness`'s `OracleEntry` parser
-  supports integer literals only at v0.1. v0.2's BIF tests need
-  atoms, lists, tuples in oracle entries. Cheap to extend.
-- **Criterion benchmark harness (v0.2 C-chunk candidate).** v0.1
-  performance budgets are all "projection, not measurement." v0.2
-  introduces scheduling decisions where perf matters more. Land a
-  criterion harness as a one-time infrastructure C-chunk; sets
-  baselines for v0.3+.
