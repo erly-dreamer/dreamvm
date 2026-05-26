@@ -22,43 +22,50 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**v0.3 G1: OTP behaviour acceptance**. Wire the standard OTP
-modules (`gen_server`, `supervisor`, `gen_statem`, `application`)
-to actually run on DREAM. Adds `.beam` fixtures for each + a
-differential oracle entry per success criterion. Discovers and
-expands `dreamvm-interp` opcode coverage as needed (bias toward
-inline expansion). The v0.3 success criteria from
-`docs/design/02-roadmap.md` ("gen_server starts / handles calls /
-terminates", "supervisor restarts crashing child", "application
-boots supervisor tree", "DREAM connects to a C BEAM node and
-exchanges messages") are met here. Depends on B2 (code-server),
-F1 (process BIFs), E2 (signal queue), A1+A2 (lists+maps), C1+C2
-(distribution). All landed.
+(empty -- v0.3 shipped at tag `v0.3.0`. The next *Now* item is
+whatever v0.4's bootstrap pass picks as the first chunk per
+`~/projects/dreamvm-docs/bootstrap-next-release-plan.md` +
+`project_v0_4_substrate_gaps` memory. Likely candidates:
+W0-equivalent stub burst for v0.4 new crates; then a substrate
+pre-foundation chunk adding `Repr::Resource(ResourceRef)` to
+`dreamvm-term`; then either the ~30-opcode interp coverage chunk
+unblocking gen_server / supervisor end-to-end OR the ETS
+robustness chunk -- whichever the v0.4 bootstrap agent decides.)
 
 ## Last completed
 
-All v0.3 implementation chunks landed (16 of 21): D1, D2, E1, E2,
-F1, A1, A2, A3, B1, B2, B3, B4, B5, C1, C2, W0. Each with its
-buildout commit + review-driven fix-pass(es) per the
-review-post-commit loop discipline. The four remaining chunks
-are G1 (OTP behaviour acceptance, *Now*) and the Z-chunks
-(differential oracle coverage pass; smoke-test discipline pass
-across 2 personas; release-readiness walks per ADR 0005; tag
-v0.3.0).
+**v0.3.0 tagged** (2026-05-27). All 21 chunks landed: W0 + D1 + D2
++ E1 + E2 + F1 + A1 + A2 + A3 + B1 + B2 + B3 + B4 + B5 + C1 + C2
++ G1 + Z1 + Z2 + Z3 + Z4. Per-chunk buildout commit + review-
+driven fix-pass(es) per the loop's review-post-commit pattern.
+The v0.3 surface:
 
-The v0.3 surface as shipped:
-- 12 new crates (bif-lists, bif-maps, persistent-term, ets,
-  code-server, port, bif-crypto, bif-jiffy, distribution, node,
-  plus W0's stub coordination).
-- Process model extensions: signal queue separation (E2), process
-  BIF expansion onto `#[bif(wants_process = true)]` (F1), GC
-  trigger wireup (D2), ring.beam end-to-end (D1).
-- Distribution: initiator-only client mode + per-node coordinator
-  with single-peer dispatch + SEND-wakeup propagation.
+- 10 new crates: bif-lists, bif-maps, persistent-term, ets,
+  code-server, port, bif-crypto, bif-jiffy, distribution, node.
+- Process model extensions: signal queue (E2), process BIF
+  expansion (F1), GC trigger wireup (D2), ring.beam fix (D1).
+- Distribution: initiator-only client + per-node coordinator
+  with SEND-wakeup propagation.
+- OTP behaviour substrate: callback-body verification ships
+  (gen_server / supervisor / application). Full behaviour-loop
+  end-to-end + cross-node round-trip defer to v0.4 alongside the
+  ~30-opcode interp-coverage chunk + sibling-erl-spawn acceptance
+  test.
+
+See `CHANGELOG.md` for the full v0.3.0 entry.
 
 ## Up next
 
-Z-chunks (cross-cutting + release):
+v0.4 -- per `docs/design/02-roadmap.md`: JIT (Cranelift Tier 1),
+`dreamvm-rust-process`, `dreamvm-types`, `dreamvm-bif-ssl`,
+`dreamvm-bif-asn1`, `dreamvm-bif-public-key`, pg integration,
+ETS production-robustness, hot-reload polish. Plus the v0.3-
+deferred items consolidated via project memory
+[[project_v0_4_substrate_gaps]]: ~30 BEAM opcodes,
+`Repr::Resource` extension, TCP listener BIFs, HMAC,
+fun-invocation surface, ETS `update_element`, `#[bif]` dispatch
+shims for v0.3 crates. The v0.4 bootstrap agent reads memory +
+`bootstrap-next-release-plan.md` to assemble the plan.
 
 **Pre-foundation (carry-forward from v0.2):**
 - **D1** (done): ring.beam debug -- see *Last completed*.
