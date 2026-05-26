@@ -1,6 +1,6 @@
 # dreamvm-loader
 
-Status: not started
+Status: ready
 Milestone: v0.1
 Layer: 4 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -16,8 +16,8 @@ a `ModuleRepr` -- DREAM's in-memory module shape -- ready for
 `ModuleRegistry` that maps module-name atoms to their loaded
 `ModuleRepr`, covering the access pattern the interpreter needs
 (`lookup by atom -> reference to instructions`). The crate has no
-I/O interface of its own beyond accepting a `&Path`; once the bytes
-are read the rest is pure transformation.
+I/O interface of its own beyond accepting a path or a byte slice;
+once the bytes are read the rest is pure transformation.
 
 ## Scope
 
@@ -41,21 +41,40 @@ are read the rest is pure transformation.
   - `attributes: Option<erly_etf::Term>` -- module attributes from
     `Attr`; `None` when stripped
   - `md5: [u8; 16]` -- module identity digest per `beam_lib:md5/1`
-- **`pub fn load_beam(path: &Path) -> Result<ModuleRepr, LoaderError>`**
-  -- the primary entry point. Reads the file, parses via
-  `erly_beam_format::ParsedBeam::parse`, decodes via
-  `erly_beam_disasm::disassemble`, assembles into `ModuleRepr`.
+- **`pub fn load_beam(path: impl AsRef<Path>) -> Result<ModuleRepr, LoaderError>`**
+  -- the filesystem entry point. Performs one synchronous
+  `std::fs::read` then delegates to `parse_beam`. Sans-io beyond the
+  single read.
+- **`pub fn parse_beam(bytes: &[u8]) -> Result<ModuleRepr, LoaderError>`**
+  -- the core entry point; `load_beam` calls this. Accepts bytes
+  already in memory (test fixtures, pre-loaded modules, network-
+  fetched code). All chunk decoding happens here; the sans-io shape
+  keeps the decoding logic testable without filesystem round trips.
 - **`pub enum LoaderError`** -- structured error type (`thiserror`-based):
   - `Io(std::io::Error)` -- file read failure
   - `BeamFormat(erly_beam_format::BeamError)` -- IFF / chunk decode
     failure
   - `Disasm(erly_beam_disasm::DisasmError)` -- bytecode decode failure
+- **`pub fn atom_at(&self, wire_idx: u32) -> Option<&Atom>`** (on
+  `ModuleRepr`) -- returns the atom at the given 1-based wire index
+  (the index used in `.beam` bytecode operands), or `None` if out of
+  range. Wire index 0 is reserved by BEAM; `atom_at(0)` returns
+  `None`. Bridges the 1-based-wire / 0-based-vec gap that is
+  otherwise a footgun for IR-lowering code.
 - **`pub struct ModuleRegistry`** -- in-memory module store:
   - `pub fn new() -> Self`
-  - `pub fn register(&mut self, module: ModuleRepr)`
+  - `pub fn register(&mut self, module: ModuleRepr) -> Option<ModuleRepr>` --
+    returns the previous `ModuleRepr` for that name on a replace,
+    `None` on a fresh insert. The caller sees the displaced entry so
+    hot-reload callers can manage old-code lifetime without a
+    separate lookup.
   - `pub fn lookup(&self, name: &erly_symbols::Atom) -> Option<&ModuleRepr>`
   - `pub fn len(&self) -> usize`
   - `pub fn is_empty(&self) -> bool`
+  - `pub fn iter(&self) -> impl Iterator<Item = (&Atom, &ModuleRepr)>` --
+    yields pairs in deterministic lexicographic order (BTreeMap).
+    Useful for diagnostics, inspect subcommands, and module-table
+    dumps in `dreamvm-interp`.
 - **Chunks parsed at v0.1**: `AtU8` / `Atom` (atom table), `ExpT`
   (exports), `ImpT` (imports), `LocT` (locals), `Code` (bytecode via
   disasm), `LitT` (literals), `Line` (source locations), `Attr`
@@ -127,12 +146,23 @@ are read the rest is pure transformation.
   variant is an open question in erly's scope doc. The mmap path
   lands when module load time appears in benchmarks as a bottleneck,
   which is not expected at v0.1 single-module scale.
+- **Differential oracle vs `beam_disasm:file/1`.** Comparing
+  `ModuleRepr::functions` shape (name, arity, instruction count per
+  function) against the term produced by `beam_disasm:file/1` on each
+  fixture. *Engineering reason:* the differential oracle infrastructure
+  (xtask `gen-*-oracle` subcommands + harness assertion helpers) is the
+  C2 chunk per `docs/process/plan.md`, scheduled to land after all
+  crates' implementations. Shipping a per-crate oracle ahead of the
+  shared infrastructure means writing throwaway xtask code that gets
+  reworked at C2. *Triggers:* C2 lands.
 
 ## Definition of done (v0.1)
 
 - `ModuleRepr`, `LoaderError`, `ModuleRegistry` types defined and
   public.
-- `load_beam(path: &Path) -> Result<ModuleRepr, LoaderError>`
+- `load_beam(path: impl AsRef<Path>) -> Result<ModuleRepr, LoaderError>`
+  implemented and public.
+- `parse_beam(bytes: &[u8]) -> Result<ModuleRepr, LoaderError>`
   implemented and public.
 - `load_beam("factorial.beam")` succeeds; resulting `ModuleRepr` has:
   - `name` == atom `factorial`
@@ -141,14 +171,14 @@ are read the rest is pure transformation.
   - `atoms` populated from the `AtU8` chunk
   - `literals` and `line_table` populated or absent per fixture
 - `ModuleRegistry::register` + `ModuleRegistry::lookup` implemented;
-  `lookup` by atom returns the registered `ModuleRepr`.
+  `lookup` by `&Atom` returns the registered `ModuleRepr`.
 - `LoaderError` variants cover Io, BeamFormat, Disasm; all three
   surface distinct errors in tests.
-- Differential test: `load_beam` on `factorial.beam`, compare exported
-  function list against the oracle generated by `beam_disasm:file/1`
-  on the same fixture (via `cargo xtask gen-loader-oracle`).
-- Tests via `dreamvm-test-fixtures`: `factorial.beam` committed; test
-  asserts module name, export shape, non-empty instruction list.
+- `ModuleRepr::atom_at(wire_idx: u32) -> Option<&Atom>` implemented;
+  `atom_at(0)` returns `None`, `atom_at(1)` returns the module name.
+- Tests via `dreamvm-test-fixtures`: `factorial.beam` committed; tests
+  assert module name, export shape, non-empty instruction list, md5
+  non-zero and deterministic.
 - Scope doc bumped to `Status: ready` after the release-readiness walk
   per ADR 0005.
 
@@ -158,8 +188,11 @@ are read the rest is pure transformation.
   ~500 instructions): under 5ms wall time on the benchmark host
   (single-threaded; no parallelism at v0.1). The factorial fixture is
   small; the budget is stated for a realistic production-module size.
-- **`ModuleRegistry::lookup`**: under 100ns. HashMap lookup on
-  `erly_symbols::Atom`; cost is dominated by the hash operation.
+- **`ModuleRegistry::lookup`**: under 100ns. BTreeMap lookup on
+  `erly_symbols::Atom`; O(log n) in the number of registered modules.
+  Deterministic iteration order is the trade-off against HashMap's O(1)
+  average-case lookup. v0.2 may switch to HashMap if profiling shows
+  lookup as a hot path.
 - **Memory per `ModuleRepr`**: not to exceed 4x the `.beam` file size.
   Decoded instructions are richer than raw bytes but the multiplier
   is bounded by the operand expansion in `erly-beam-disasm`.
@@ -178,15 +211,14 @@ a committed `kernel.beam` from the pinned OTP fixture set.
   OTP's stdlib (e.g. `lists.beam`) to exercise a module with many
   functions and a `LitT` chunk.
 - **Error-path tests**: constructed malformed inputs exercising each
-  `LoaderError` variant. Use `erly_beam_format::probe` to verify a
-  non-BEAM file produces `LoaderError::BeamFormat(BeamError::
-  InvalidMagic)`; use a truncated fixture to exercise `Io`.
-- **Differential oracle against C BEAM**: `beam_disasm:file/1` on each
-  fixture produces a term describing the module's function/instruction
-  structure. `cargo xtask gen-loader-oracle` runs this and commits the
-  result under `crates/dreamvm-loader/tests/fixtures/`. Tests compare
-  `ModuleRepr::functions` shape (name, arity, instruction count per
-  function) against the oracle.
+  `LoaderError` variant. Non-BEAM bytes produce `BeamFormat`; a
+  nonexistent path produces `Io`; a structurally valid BEAM with a
+  corrupted Code sub-header (InstructionSet != 0) produces `Disasm`.
+- **MD5 tests**: `parse_beam` on `factorial.beam` asserts the md5 is
+  non-zero and identical across two independent calls (stability,
+  not snapshot).
+- **Differential oracle against C BEAM**: deferred to C2 per
+  `docs/process/plan.md`. See Deferred section.
 - **Registry tests**: register two modules; verify `lookup` returns the
   right one for each name; verify `lookup` of an unregistered name
   returns `None`.
@@ -207,6 +239,9 @@ and then pure in-memory transformation. No `tokio`, `async-std`,
   `Operand` types that `ModuleRepr::functions` carries.
 - `erly-symbols` (workspace path dep). `Atom` type used as module
   name and registry key.
+- `erly-etf` (workspace path dep). `Term` type used in
+  `ModuleRepr::literals` (`Vec<Term>` from `LitT`) and
+  `ModuleRepr::attributes` (`Option<Term>` from `Attr`).
 - `thiserror` (workspace dep). `LoaderError` derive.
 
 No DREAM-crate dependencies; this is a layer 4 foundation crate.
@@ -220,12 +255,7 @@ No DREAM-crate dependencies; this is a layer 4 foundation crate.
   (loader -> IR -> interpreter) is in place and memory layout
   measurements are possible.
 - **Registry concurrency model.** v0.1 `ModuleRegistry` is a plain
-  `HashMap` behind `&mut self` -- single-threaded access. When the
+  `BTreeMap` behind `&mut self` -- single-threaded access. When the
   scheduler (v0.2) needs concurrent module lookup, the registry needs
   either a `RwLock` or a persistent/immutable structure (similar to
   OTP's code server). Defer to v0.2 with `dreamvm-sched`.
-- **`load_beam` from bytes (not path).** Useful for pre-loaded modules
-  baked into the binary (the `preLoaded` boot-script set). The v0.1
-  API takes a `&Path`; a `load_beam_bytes(bytes: &[u8])` variant
-  lands when `dreamvm-code-server` needs to load pre-compiled modules
-  from memory at v0.3.

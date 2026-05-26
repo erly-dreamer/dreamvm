@@ -9,4 +9,9 @@ description = ".beam file loader and in-memory module registry"
 [dependencies]
 erly-beam-format = { workspace = true }
 erly-beam-disasm = { workspace = true }
+erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
