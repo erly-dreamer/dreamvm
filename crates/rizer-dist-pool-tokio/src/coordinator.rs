@@ -44,7 +44,6 @@ pub(crate) struct CoordinatorId(pub(crate) u64);
 /// Returns when `new_peer_rx` is closed (pool shutdown) and the
 /// `FuturesUnordered` has drained.
 pub(crate) async fn run_coordinator(
-    _id: CoordinatorId,
     mut new_peer_rx: mpsc::Receiver<BoxFuture<'static, ()>>,
     live_count: Arc<AtomicUsize>,
 ) {
@@ -77,7 +76,14 @@ pub(crate) async fn run_coordinator(
                     }
                 }
 
-                Some(()) = peers.next() => {
+                completion = peers.next() => {
+                    // Reached only when `peers` is non-empty (the outer
+                    // `if peers.is_empty()` guard above); `next()` on a
+                    // non-empty `FuturesUnordered` resolves to `Some(_)`.
+                    debug_assert!(
+                        completion.is_some(),
+                        "FuturesUnordered::next returned None on a non-empty stream",
+                    );
                     // A peer's future completed (normal exit, adapter close,
                     // or caught panic). Decrement so the pool can reuse the
                     // slot.

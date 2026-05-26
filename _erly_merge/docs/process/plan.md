@@ -126,6 +126,19 @@ The follow-ups are gated work, not in-scope drift.
   shipped initially as a config knob only; the coordinator that
   realises it landed under Wave 10 (above).
 
+**Wave 3 known gaps (pre-existing; not blocking but worth fixing):**
+- `rizer-dist-pool-tokio` does not transition a peer's entry out of
+  `Up` when its actor exits after handshake (adapter close,
+  `PeerNotResponding`, panic). The actor emits the right
+  `PoolEvent::PeerDown` and the cmd_tx becomes dead, but the entry
+  stays `Up`, `with_peer` returns `NoSuchPeer` opaquely, and reconnect
+  never fires for these paths. `on_connect_failure` covers the
+  pre-`Up` connect-time failure path only. Fix: a small supervisor
+  task draining `events_tx` and routing post-`Up` `PeerDown` events
+  through a `compute_next_state` analog (mirroring the connect-failure
+  path). Symmetric to the blocking pool's lazy `cmd_tx.send -> Err`
+  panic detection per ADR 0030.
+
 **Wave 3 deferred items (follow-ups before promoting blocking pool
 status to ready):**
 - Re-architect `rizer-dist-pool-blocking` per ADR 0030 (thread-per-

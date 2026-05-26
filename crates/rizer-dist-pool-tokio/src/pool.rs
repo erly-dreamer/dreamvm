@@ -620,8 +620,9 @@ where
         // is empty; the only thing left is for `new_peer_rx.recv()` to
         // observe the dropped sender and return `None`.
         for handle in coordinators {
-            // The drop in step 1 closed the channel sender; coordinator now
-            // sees `recv() = None` and returns. Join.
+            // Dropping `new_peer_tx` here closes the channel; the coordinator
+            // sees `recv() = None` and returns. Step 1 drained peer command
+            // senders, not these.
             drop(handle.new_peer_tx);
             drop(handle.live_count);
             let _ = handle.join.await;
@@ -752,7 +753,7 @@ where
                     inner.next_coordinator_id += 1;
                     let live_count = Arc::new(AtomicUsize::new(0));
                     let (new_peer_tx, new_peer_rx) = mpsc::channel::<BoxFuture<'static, ()>>(16);
-                    let join = tokio::spawn(run_coordinator(id, new_peer_rx, live_count.clone()));
+                    let join = tokio::spawn(run_coordinator(new_peer_rx, live_count.clone()));
                     inner.coordinators.insert(
                         id,
                         CoordinatorHandle {
@@ -771,12 +772,15 @@ where
         };
 
         // Step 2: send the body to the coordinator. Bounded channel; await
-        // is fine. If send fails (coordinator gone — shouldn't happen since
-        // we hold a handle through `coordinators`, but be defensive), the
-        // body drops, no panic event is emitted (the actor never ran), and
-        // the slot leaks until pool shutdown. Acceptable cost for the
-        // unreachable path.
-        let _ = sender.send(body).await;
+        // is fine. If send fails (would mean the coordinator task exited
+        // unexpectedly, which it shouldn't while we hold a handle), undo
+        // the load increment so the per-coordinator counter stays accurate.
+        if sender.send(body).await.is_err() {
+            let inner = self.inner.lock().unwrap();
+            if let Some(handle) = inner.coordinators.get(&coord_id) {
+                handle.live_count.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
         coord_id
     }
 
@@ -1058,6 +1062,15 @@ where
 {
     let (completion_tx, completion_rx) = oneshot::channel();
     let body: BoxFuture<'static, ()> = Box::pin(async move {
+        // Signal completion via the guard's Drop. This fires when the
+        // *future* is dropped (i.e. after `FuturesUnordered` removes it
+        // under Multiplexed, or after `tokio::spawn` releases the task
+        // under TaskPerPeer) -- strictly after the body's code returns.
+        // Keeps `PeerHost::await_completion` semantics symmetric across
+        // layouts: when `completion_rx` resolves, the actor's future is
+        // truly gone, not just returning.
+        let _completion = CompletionGuard(Some(completion_tx));
+
         let result = AssertUnwindSafe(actor.run(cmd_rx)).catch_unwind().await;
         if let Err(payload) = result {
             let msg = panic_message(&*payload);
@@ -1067,9 +1080,20 @@ where
                 at: Instant::now(),
             });
         }
-        let _ = completion_tx.send(());
     });
     (body, completion_rx)
+}
+
+/// Drop guard that fires the completion oneshot when the per-peer body
+/// future is dropped. See [`build_peer_body`].
+struct CompletionGuard(Option<oneshot::Sender<()>>);
+
+impl Drop for CompletionGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
 }
 
 /// Extract a printable message from a panic payload.

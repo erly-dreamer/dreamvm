@@ -223,8 +223,15 @@ pub enum PeerDownReason {
     /// The peer's actor panicked. Carries the panic payload as a string
     /// (`&'static str` and `String` payloads are extracted; other payload
     /// types render as `<non-string panic payload>`). The pool catches the
-    /// panic (via `catch_unwind`) and emits this event before continuing;
-    /// reconnect (if configured) fires on the usual schedule.
+    /// panic (via `catch_unwind`) and emits this event; other peers in the
+    /// same coordinator (under `Multiplexed`) are unaffected.
+    ///
+    /// Note: today this event is emitted by the actor wrapper, but the
+    /// pool's per-peer entry is not yet transitioned to `Reconnecting` /
+    /// `Failed` from any after-`Up` exit path (adapter close, peer not
+    /// responding, panic). That gap is tracked in
+    /// `docs/process/plan.md` and applies symmetrically to every
+    /// `PeerDownReason` variant emitted post-handshake.
     Panicked(String),
 }
 
