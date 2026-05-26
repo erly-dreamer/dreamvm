@@ -120,7 +120,7 @@ Per ADR 0004:
 
 Per ADR 0003:
 
-- v0.1: hand-written BIFs in `dreamvm-bif-erlang`. ~10 BIFs
+- v0.1: hand-written BIFs in `dreamvm-bif-erlang`. 16 BIFs
   covering the factorial run path (arithmetic, comparison, list
   basics, `is_*` guards, `+`, `-`, `*`, `==`, `=:=`).
 - v0.2+: the `#[bif]` macro from `dreamvm-bif-macro` is the

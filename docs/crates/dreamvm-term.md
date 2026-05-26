@@ -46,9 +46,10 @@ canonical identity remains in erly.
   `erly_symbols` canonical types. Carry the data layout DREAM
   needs internally; identity semantics delegate to `erly-symbols`.
 - **`BifRef`** -- the BIF reference type used in IR operands.
-  `pub struct BifRef(u32)` -- index into the inventory-registered
-  BIF table built at VM startup. Stable within a `dreamvm`
-  instance; re-resolved on restart.
+  `pub struct BifRef(u32)` -- index into the BIF registry built
+  at VM startup (a static array at v0.1; the `inventory`-driven
+  shape lands with the `#[bif]` macro at v0.2 per ADR 0003).
+  Stable within a `dreamvm` instance; re-resolved on restart.
 - **Conversion helpers** between `Term`, `Repr`, and the underlying
   identity types. Zero-cost where the layouts permit (
   `#[repr(transparent)]` newtypes; `Term::from(AtomIndex)`
@@ -72,7 +73,7 @@ canonical identity remains in erly.
   `dreamvm-error`. `dreamvm-term` owns the `Term` value; the
   surrounding control flow is elsewhere.
 - **BIF dispatch table population.** The `BifRef` type lives here;
-  the inventory that resolves a `BifRef` to a callable lives at
+  the registry that resolves a `BifRef` to a callable lives at
   `dreamvm-bif-erlang` (and at v0.2+, in any `dreamvm-bif-X`
   crate that uses the `#[bif]` macro).
 - **NaN-boxed / per-context representations.** v0.4+ JIT may use

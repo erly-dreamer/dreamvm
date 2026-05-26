@@ -8,6 +8,7 @@ description = "DREAM bytecode interpreter -- the v0.1 execution engine"
 
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-term = { path = "../dreamvm-term" }
