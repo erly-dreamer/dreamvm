@@ -22,42 +22,57 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**v0.3 D1: ring.beam end-to-end debug**. The v0.2 substrate runs
-the bytecode but the entry process returns a Pid where it should
-return an integer hop count. Suspected: function-exit register
-convention + case + receive + post-spawn-sequence interaction
-in `dreamvm-interp` / `dreamvm-ir`. Debug-driven chunk; needs a
-smaller reproduction case first, then root-cause fix. DoD: ring(N=3)
-returns the correct hop count via `dreamvm-cli run ring.beam
-ring:start/2 3 100`; the original C1 regression test re-enabled.
-See `~/projects/dreamvm-docs/dispatcher-internals/` for
-register-allocation and trap-and-resume patterns.
+**v0.3 D2: GC trigger wireup**. Wire the `Scheduler` to call
+`Heap::gc_minor` / `gc_major` between slots; install the
+`ResourceDropHook` from `dreamvm-resources` into `ProcessHeap`;
+add a GC-stress differential oracle. Cross-crate
+(sched + gc + resources). DoD: a GC-stress fixture (a workload
+that allocates aggressively in a loop) runs end-to-end on the
+release binary with observable minor + major GC activity and
+matches the C BEAM oracle on the final term values. See
+`~/projects/dreamvm-docs/gc-strategy/` for trigger-placement
+patterns.
 
 ## Last completed
 
-**C7: tag v0.2.0** (2026-05-26). Workspace version bumped to
-0.2.0; CHANGELOG entry for the process-model release; README
-refresh. v0.2 shipped 7 new crates (bif-traits, mailbox, resources,
-bif-macro, gc, process, sched) on top of 11 v0.1 carry-forwards.
-Headline: factorial(20) through the new scheduled execution path.
-ring.beam runs the substrate end-to-end but returns the wrong
-value -- deferred to v0.3 D1 (now *Now*).
+**D1: ring.beam end-to-end -- fix CallExt + Send IP advancement**
+(2026-05-26). Three opcode-dispatch sites in `dreamvm-interp`
+(both `CallExt` BIF arms + `Send`) were popping the call stack
+after a synchronous BIF dispatch / send; for entry processes with
+an empty `call_stack` this terminated execution on the first
+`CallExt erlang:spawn/3` and returned the worker's Pid as the
+process exit value. Fix replaces the pop with `process.ip += 1`
+at each site; `CallExtOnly` (tail) intentionally keeps its pop
+(matches OTP's `i_call_ext Bif | deallocate D | return` lowering).
+Three integration tests pin the corrected behaviour; ring(3, 300)
+now returns 100. v0.1 factorial regression continues to ship
+(GcBif* path never touched the buggy arms).
+
+**W0: v0.3 workspace coordination** (2026-05-26; ran in parallel
+with D1). Registered the 10 v0.3 new crates (`dreamvm-bif-lists`,
+`-bif-maps`, `-persistent-term`, `-ets`, `-code-server`, `-port`,
+`-bif-crypto`, `-bif-jiffy`, `-distribution`, `-node`) as stub
+crates (Cargo.toml + empty `src/lib.rs` + skeleton scope doc per
+ADR 0005). Added workspace-deps for `ring`, `num-bigint`,
+`serde_json`, and the erly Wave 2 path deps
+(`erly-erldist-tokio`, `-epmd-tokio`, `-rpc-tokio`, `-node-tokio`).
+Updated `xtask::layer_map` with the new entries (layer 6 BIFs,
+layer 7 subsystems, layer 8 distribution / node alongside CLI).
+Mirrors v0.2's `df6da89` pattern; unblocks A/B-chunk fan-out.
 
 ## Up next
 
-The v0.3 milestone ships in three tiers: pre-foundation D-chunks
-(carry-forward fixes that solidify the v0.2 substrate), foundation
-E/F chunks (substrate extensions for the v0.3 BIF surface), A/B/C
-chunks (new crates), and Z chunks (cross-cutting + release).
+The v0.3 milestone ships in four tiers: pre-foundation D-chunks
+(carry-forward fixes that solidify the v0.2 substrate; D1 done,
+D2 now), foundation E/F chunks (substrate extensions for the v0.3
+BIF surface), A/B/C chunks (new crates -- unblocked by W0's stubs),
+and Z chunks (cross-cutting + release). The W0 coordination chunk
+inserted between v0.2 tag and the A-chunks so concurrent
+implementation agents can each touch only their own crate.
 
 **Pre-foundation (carry-forward from v0.2):**
-- **D1** (this *Now*): ring.beam debug -- see above.
-- **D2**: GC trigger wireup -- wire `Scheduler` to call
-  `Heap::gc_minor` / `gc_major` between slots; install
-  `ResourceDropHook` from `dreamvm-resources` into `ProcessHeap`;
-  add a GC-stress differential oracle. Cross-crate (sched + gc +
-  resources). See `~/projects/dreamvm-docs/gc-strategy/` for
-  trigger placement.
+- **D1** (done): ring.beam debug -- see *Last completed*.
+- **D2** (this *Now*): GC trigger wireup -- see above.
 
 **Foundation extensions:**
 - **E1**: `#[bif(wants_process = true)]` macro extension in
