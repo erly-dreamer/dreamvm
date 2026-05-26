@@ -13,35 +13,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use dreamvm_error::{AtomInterner, Exception};
+use dreamvm_error::Exception;
 use dreamvm_ir::{DreamModule, Instruction, Label, Operand, Register};
 use dreamvm_term::{AtomIndex, Pid, Repr, Term};
 use thiserror::Error;
-
-// ---------------------------------------------------------------------------
-// Public re-export of the AtomInterner adapter so callers can wire AtomTable
-// ---------------------------------------------------------------------------
-
-pub use interner::AtomTableInterner;
-
-mod interner {
-    use dreamvm_atom_table::AtomTable;
-    use dreamvm_error::AtomInterner;
-    use dreamvm_term::AtomIndex;
-
-    /// Adapter that makes an [`AtomTable`] implement [`AtomInterner`].
-    ///
-    /// Panics on cap-exceeded; that condition does not arise in normal v0.1
-    /// operation (short ASCII exception-reason atoms fit well within the
-    /// 1M-atom default cap).
-    pub struct AtomTableInterner<'a>(pub &'a AtomTable);
-
-    impl<'a> AtomInterner for AtomTableInterner<'a> {
-        fn intern(&self, name: &str) -> AtomIndex {
-            self.0.intern(name).expect("atom table cap exceeded")
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // SchedulingPolicy trait family
@@ -471,9 +446,8 @@ impl<P: SchedulingPolicy> Dispatcher<P> {
         process: &mut ProcessImpl<P>,
         module: &DreamModule,
         bif_table: &dreamvm_bif_erlang::BifTable,
-        atom_interner: &dyn AtomInterner,
     ) -> Result<Term, InterpError> {
-        dispatch_loop::<P>(process, module, bif_table, atom_interner)
+        dispatch_loop::<P>(process, module, bif_table)
     }
 }
 
@@ -498,9 +472,8 @@ pub fn run(
     process: &mut Process,
     module: &DreamModule,
     bif_table: &dreamvm_bif_erlang::BifTable,
-    atom_interner: &dyn AtomInterner,
 ) -> Result<Term, InterpError> {
-    dispatch_loop::<LatencyPolicy>(process, module, bif_table, atom_interner)
+    dispatch_loop::<LatencyPolicy>(process, module, bif_table)
 }
 
 // ---------------------------------------------------------------------------
@@ -520,9 +493,8 @@ pub fn call_function(
     function: AtomIndex,
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
-    atom_interner: &dyn AtomInterner,
 ) -> Result<Term, InterpError> {
-    call_function_with_policy::<LatencyPolicy>(module, function, args, bif_table, atom_interner)
+    call_function_with_policy::<LatencyPolicy>(module, function, args, bif_table)
 }
 
 /// Run a function by name and arity using a caller-specified policy.
@@ -535,7 +507,6 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
     function: AtomIndex,
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
-    atom_interner: &dyn AtomInterner,
 ) -> Result<Term, InterpError> {
     let arity = args.len() as u32;
 
@@ -560,7 +531,7 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
     process.set_args(args);
     process.ip = entry_ip;
 
-    dispatch_loop::<P>(&mut process, module, bif_table, atom_interner)
+    dispatch_loop::<P>(&mut process, module, bif_table)
 }
 
 // ---------------------------------------------------------------------------
@@ -584,7 +555,6 @@ fn dispatch_loop<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
     bif_table: &dreamvm_bif_erlang::BifTable,
-    atom_interner: &dyn AtomInterner,
 ) -> Result<Term, InterpError> {
     loop {
         let instr = module
@@ -676,7 +646,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         let arg_count = *arity as usize;
                         let args: Vec<Term> =
                             (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
-                        match bif_table.dispatch(bif_ref, &args, atom_interner) {
+                        match bif_table.dispatch(bif_ref, &args) {
                             Ok(result) => {
                                 process.x_regs[0] = result;
                                 // Non-tail: resume at caller.
@@ -711,7 +681,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         let arg_count = *arity as usize;
                         let args: Vec<Term> =
                             (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
-                        match bif_table.dispatch(bif_ref, &args, atom_interner) {
+                        match bif_table.dispatch(bif_ref, &args) {
                             Ok(result) => {
                                 process.x_regs[0] = result;
                                 // Tail call: do not push a return frame; pop the
@@ -826,7 +796,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
             } => {
                 let av = eval_operand(a, process)?;
                 let bv = eval_operand(b, process)?;
-                match bif_table.dispatch(*bif, &[av, bv], atom_interner) {
+                match bif_table.dispatch(*bif, &[av, bv]) {
                     Ok(result) => {
                         store_register(*dst, result, process)?;
                         process.ip += 1;
@@ -847,7 +817,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 fail, bif, a, dst, ..
             } => {
                 let av = eval_operand(a, process)?;
-                match bif_table.dispatch(*bif, &[av], atom_interner) {
+                match bif_table.dispatch(*bif, &[av]) {
                     Ok(result) => {
                         store_register(*dst, result, process)?;
                         process.ip += 1;
@@ -873,7 +843,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
             } => {
                 let av = eval_operand(a, process)?;
                 let bv = eval_operand(b, process)?;
-                match bif_table.dispatch(*bif, &[av, bv], atom_interner) {
+                match bif_table.dispatch(*bif, &[av, bv]) {
                     Ok(result) => {
                         store_register(*dst, result, process)?;
                         process.ip += 1;
@@ -892,7 +862,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // ------------------------------------------------------------------
             Instruction::Bif1 { fail, bif, a, dst } => {
                 let av = eval_operand(a, process)?;
-                match bif_table.dispatch(*bif, &[av], atom_interner) {
+                match bif_table.dispatch(*bif, &[av]) {
                     Ok(result) => {
                         store_register(*dst, result, process)?;
                         process.ip += 1;
@@ -1031,7 +1001,7 @@ mod tests {
     // Test helpers
     // -----------------------------------------------------------------------
 
-    /// Build a fresh atom table + interner adapter.
+    /// Build a fresh atom table for tests.
     fn make_atom_table() -> AtomTable {
         AtomTable::default()
     }
@@ -1066,9 +1036,8 @@ mod tests {
         let bif_table = BifTable::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes(fixture);
         let module = load_module(bytes, &atom_table, &bif_table);
-        let interner = AtomTableInterner(&atom_table);
         let func_atom = atom_table.intern(function).expect("intern must succeed");
-        call_function(&module, func_atom, args, &bif_table, &interner)
+        call_function(&module, func_atom, args, &bif_table)
     }
 
     // -----------------------------------------------------------------------
@@ -1100,9 +1069,8 @@ mod tests {
     // Move: literal-to-X copy
     #[test]
     fn move_literal_to_x() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
         let module = minimal_module(vec![
             Instruction::Move {
                 src: Operand::Literal(Term::from(42i64)),
@@ -1114,7 +1082,7 @@ mod tests {
         // X[0] must survive as the return value.
         process.x_regs[0] = Term::from(99i64);
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table, &interner).unwrap();
+        let result = run(&mut process, &module, &bif_table).unwrap();
         // Top-level return returns X[0]; we verify X[1] was written correctly.
         assert_eq!(process.x_regs[1], Term::from(42i64));
         assert_eq!(result, Term::from(99i64)); // X[0] unchanged
@@ -1123,9 +1091,8 @@ mod tests {
     // Move: Literal to Y
     #[test]
     fn move_literal_to_y() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
         let module = minimal_module(vec![
             Instruction::Allocate {
                 stack_need: 1,
@@ -1141,7 +1108,7 @@ mod tests {
         process.x_regs[0] = Term::from(0i64);
         process.ip = 0;
         // Let it run; just check Y[0] was written.
-        let _ = run(&mut process, &module, &bif_table, &interner);
+        let _ = run(&mut process, &module, &bif_table);
         // After Allocate pushes 1 slot and Move writes Y(0), the top of stack
         // holds 7.
         assert!(
@@ -1161,9 +1128,8 @@ mod tests {
     // Allocate + Deallocate: stack grows and shrinks correctly
     #[test]
     fn allocate_deallocate_stack_balance() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
         let module = minimal_module(vec![
             Instruction::Allocate {
                 stack_need: 3,
@@ -1175,16 +1141,15 @@ mod tests {
         let mut process = make_process();
         process.x_regs[0] = Term::from(1i64);
         process.ip = 0;
-        run(&mut process, &module, &bif_table, &interner).unwrap();
+        run(&mut process, &module, &bif_table).unwrap();
         assert!(process.y_stack.is_empty());
     }
 
     // IsEqExact: equal values advance IP
     #[test]
     fn is_eq_exact_equal_values_falls_through() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
 
         // Label 1 is the "fail" label -- we should NOT go there.
         let module = minimal_module(vec![
@@ -1213,7 +1178,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table, &interner).unwrap();
+        let result = run(&mut process, &module, &bif_table).unwrap();
         assert_eq!(
             result,
             Term::from(42i64),
@@ -1224,9 +1189,8 @@ mod tests {
     // IsEqExact: unequal values branch to fail label
     #[test]
     fn is_eq_exact_unequal_values_branches_to_fail() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
 
         let module = minimal_module(vec![
             // ip 0
@@ -1254,7 +1218,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table, &interner).unwrap();
+        let result = run(&mut process, &module, &bif_table).unwrap();
         assert_eq!(
             result,
             Term::from(99i64),
@@ -1265,9 +1229,8 @@ mod tests {
     // IsEqExact: NO_FAIL + unequal => GuardFailedNoBranch
     #[test]
     fn is_eq_exact_no_fail_unequal_returns_guard_failed() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
 
         let module = minimal_module(vec![Instruction::IsEqExact {
             fail: Label::NO_FAIL,
@@ -1276,16 +1239,15 @@ mod tests {
         }]);
         let mut process = make_process();
         process.ip = 0;
-        let err = run(&mut process, &module, &bif_table, &interner).unwrap_err();
+        let err = run(&mut process, &module, &bif_table).unwrap_err();
         assert!(matches!(err, InterpError::GuardFailedNoBranch));
     }
 
     // GcBif2: success path
     #[test]
     fn gc_bif2_success_writes_result() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
         let add_ref = bif_table
             .lookup("erlang", "+", 2)
             .expect("erlang:+/2 must be registered");
@@ -1303,7 +1265,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table, &interner).unwrap();
+        let result = run(&mut process, &module, &bif_table).unwrap();
         assert_eq!(result, Term::from(7i64));
     }
 
@@ -1312,7 +1274,6 @@ mod tests {
     fn gc_bif2_failure_with_fail_label_branches() {
         let atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
         let add_ref = bif_table
             .lookup("erlang", "+", 2)
             .expect("erlang:+/2 must be registered");
@@ -1350,7 +1311,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table, &interner).unwrap();
+        let result = run(&mut process, &module, &bif_table).unwrap();
         assert_eq!(
             result,
             Term::from(-1i64),
@@ -1363,7 +1324,6 @@ mod tests {
     fn gc_bif2_failure_no_fail_raises_exception() {
         let atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
         let add_ref = bif_table
             .lookup("erlang", "+", 2)
             .expect("erlang:+/2 must be registered");
@@ -1386,7 +1346,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let err = run(&mut process, &module, &bif_table, &interner).unwrap_err();
+        let err = run(&mut process, &module, &bif_table).unwrap_err();
         assert!(
             matches!(err, InterpError::Exception(_)),
             "expected InterpError::Exception, got: {err:?}"
@@ -1396,9 +1356,8 @@ mod tests {
     // SelectVal: matching case
     #[test]
     fn select_val_matching_case_jumps() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
 
         let module = minimal_module(vec![
             // ip 0: X[0] = 2; then select_val X[0]
@@ -1429,16 +1388,15 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table, &interner).unwrap();
+        let result = run(&mut process, &module, &bif_table).unwrap();
         assert_eq!(result, Term::from(20i64));
     }
 
     // SelectVal: no match falls through to fail label
     #[test]
     fn select_val_no_match_jumps_to_fail() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
 
         let module = minimal_module(vec![
             // ip 0
@@ -1469,16 +1427,15 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table, &interner).unwrap();
+        let result = run(&mut process, &module, &bif_table).unwrap();
         assert_eq!(result, Term::from(-1i64));
     }
 
     // Call / Return: call pushes frame and returns to correct IP
     #[test]
     fn call_and_return_resumes_correct_ip() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
 
         // Module layout:
         //   ip 0: Label(1)      -- entry for caller
@@ -1505,16 +1462,15 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0; // start at Label(1)
-        let result = run(&mut process, &module, &bif_table, &interner).unwrap();
+        let result = run(&mut process, &module, &bif_table).unwrap();
         assert_eq!(result, Term::from(7i64));
     }
 
     // CallOnly: tail call does not push a return frame
     #[test]
     fn call_only_does_not_push_return_frame() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
 
         let module = minimal_module(vec![
             Instruction::Label { n: 1 }, // ip 0
@@ -1535,7 +1491,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table, &interner).unwrap();
+        let result = run(&mut process, &module, &bif_table).unwrap();
         assert_eq!(result, Term::from(42i64));
         // Call stack should be empty after a tail call that terminates.
         assert!(process.call_stack.is_empty());
@@ -1544,9 +1500,8 @@ mod tests {
     // IsInteger: pass
     #[test]
     fn is_integer_passes_for_int() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
 
         let module = minimal_module(vec![
             Instruction::IsInteger {
@@ -1567,7 +1522,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table, &interner).unwrap();
+        let result = run(&mut process, &module, &bif_table).unwrap();
         assert_eq!(result, Term::from(1i64));
     }
 
@@ -1576,7 +1531,6 @@ mod tests {
     fn is_integer_fails_for_atom() {
         let atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
         let atom_val = {
             let idx = atom_table.intern("foo").unwrap();
             Term(Repr::Atom(idx))
@@ -1601,7 +1555,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table, &interner).unwrap();
+        let result = run(&mut process, &module, &bif_table).unwrap();
         assert_eq!(result, Term::from(0i64));
     }
 
@@ -1610,7 +1564,6 @@ mod tests {
     fn is_atom_passes_for_atom() {
         let atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
         let atom_val = {
             let idx = atom_table.intern("yes").unwrap();
             Term(Repr::Atom(idx))
@@ -1635,16 +1588,15 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table, &interner).unwrap();
+        let result = run(&mut process, &module, &bif_table).unwrap();
         assert_eq!(result, Term::from(1i64));
     }
 
     // IsAtom: fail for integer
     #[test]
     fn is_atom_fails_for_integer() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
 
         let module = minimal_module(vec![
             Instruction::IsAtom {
@@ -1665,7 +1617,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table, &interner).unwrap();
+        let result = run(&mut process, &module, &bif_table).unwrap();
         assert_eq!(result, Term::from(0i64));
     }
 
@@ -1743,14 +1695,12 @@ mod tests {
         let bif_table = BifTable::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("compare");
         let module = load_module(bytes, &atom_table, &bif_table);
-        let interner = AtomTableInterner(&atom_table);
         let func = atom_table.intern("eq").unwrap();
         let result = call_function(
             &module,
             func,
             &[Term::from(1i64), Term::from(1i64)],
             &bif_table,
-            &interner,
         )
         .unwrap();
         assert_eq!(result, atom_true(&atom_table), "eq(1, 1) must return true");
@@ -1763,14 +1713,12 @@ mod tests {
         let bif_table = BifTable::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("compare");
         let module = load_module(bytes, &atom_table, &bif_table);
-        let interner = AtomTableInterner(&atom_table);
         let func = atom_table.intern("neq").unwrap();
         let result = call_function(
             &module,
             func,
             &[Term::from(1i64), Term::from(2i64)],
             &bif_table,
-            &interner,
         )
         .unwrap();
         assert_eq!(result, atom_true(&atom_table), "neq(1, 2) must return true");
@@ -1783,14 +1731,12 @@ mod tests {
         let bif_table = BifTable::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("compare");
         let module = load_module(bytes, &atom_table, &bif_table);
-        let interner = AtomTableInterner(&atom_table);
         let func = atom_table.intern("lt").unwrap();
         let result = call_function(
             &module,
             func,
             &[Term::from(1i64), Term::from(2i64)],
             &bif_table,
-            &interner,
         )
         .unwrap();
         assert_eq!(result, atom_true(&atom_table), "lt(1, 2) must return true");
@@ -1803,14 +1749,12 @@ mod tests {
         let bif_table = BifTable::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("compare");
         let module = load_module(bytes, &atom_table, &bif_table);
-        let interner = AtomTableInterner(&atom_table);
         let func = atom_table.intern("gt").unwrap();
         let result = call_function(
             &module,
             func,
             &[Term::from(2i64), Term::from(1i64)],
             &bif_table,
-            &interner,
         )
         .unwrap();
         assert_eq!(result, atom_true(&atom_table), "gt(2, 1) must return true");
@@ -1823,14 +1767,12 @@ mod tests {
         let bif_table = BifTable::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("compare");
         let module = load_module(bytes, &atom_table, &bif_table);
-        let interner = AtomTableInterner(&atom_table);
         let func = atom_table.intern("exact_eq").unwrap();
         let result = call_function(
             &module,
             func,
             &[Term::from(1i64), Term(Repr::Float(1.0))],
             &bif_table,
-            &interner,
         )
         .unwrap();
         assert_eq!(
@@ -1853,10 +1795,8 @@ mod tests {
         let bif_table = BifTable::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("guards");
         let module = load_module(bytes, &atom_table, &bif_table);
-        let interner = AtomTableInterner(&atom_table);
         let func = atom_table.intern("is_int").unwrap();
-        let result =
-            call_function(&module, func, &[Term::from(1i64)], &bif_table, &interner).unwrap();
+        let result = call_function(&module, func, &[Term::from(1i64)], &bif_table).unwrap();
         assert_eq!(result, atom_true(&atom_table), "is_int(1) must return true");
     }
 
@@ -1867,11 +1807,10 @@ mod tests {
         let bif_table = BifTable::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("guards");
         let module = load_module(bytes, &atom_table, &bif_table);
-        let interner = AtomTableInterner(&atom_table);
         let func = atom_table.intern("is_atom_").unwrap();
         let foo_idx = atom_table.intern("foo").unwrap();
         let foo = Term(Repr::Atom(foo_idx));
-        let result = call_function(&module, func, &[foo], &bif_table, &interner).unwrap();
+        let result = call_function(&module, func, &[foo], &bif_table).unwrap();
         assert_eq!(
             result,
             atom_true(&atom_table),
@@ -1886,10 +1825,8 @@ mod tests {
         let bif_table = BifTable::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("guards");
         let module = load_module(bytes, &atom_table, &bif_table);
-        let interner = AtomTableInterner(&atom_table);
         let func = atom_table.intern("classify").unwrap();
-        let result =
-            call_function(&module, func, &[Term::from(1i64)], &bif_table, &interner).unwrap();
+        let result = call_function(&module, func, &[Term::from(1i64)], &bif_table).unwrap();
         let expected_idx = atom_table.intern("integer").unwrap();
         let expected = Term(Repr::Atom(expected_idx));
         assert_eq!(
@@ -1937,7 +1874,6 @@ mod tests {
         let bif_table = BifTable::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
         let module = load_module(bytes, &atom_table, &bif_table);
-        let interner = AtomTableInterner(&atom_table);
         let func_atom = atom_table.intern("fact").unwrap();
         let func_ir = module
             .functions
@@ -1954,7 +1890,7 @@ mod tests {
         process.ip = entry_ip;
 
         let initial_fcalls = process.fcalls;
-        let result = run(&mut process, &module, &bif_table, &interner).unwrap();
+        let result = run(&mut process, &module, &bif_table).unwrap();
 
         assert_eq!(result, Term::from(120i64), "fact(5) must return 120");
         assert!(
@@ -1997,7 +1933,6 @@ mod tests {
         let bif_table = BifTable::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
         let module = load_module(bytes, &atom_table, &bif_table);
-        let interner = AtomTableInterner(&atom_table);
         let func_atom = atom_table.intern("fact").expect("intern");
 
         // Locate the entry point and wire up a process manually so we can
@@ -2018,9 +1953,7 @@ mod tests {
         process.ip = entry_ip;
 
         let dispatcher = Dispatcher::<LatencyPolicy>::new();
-        let result = dispatcher
-            .run(&mut process, &module, &bif_table, &interner)
-            .unwrap();
+        let result = dispatcher.run(&mut process, &module, &bif_table).unwrap();
         assert_eq!(
             result,
             Term::from(2_432_902_008_176_640_000i64),
@@ -2037,14 +1970,13 @@ mod tests {
     // InstructionPointerOutOfRange: IP points past end of instruction stream.
     #[test]
     fn error_instruction_pointer_out_of_range() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
         // Empty module -- IP 0 is already out of range.
         let module = minimal_module(vec![]);
         let mut process = make_process();
         process.ip = 0;
-        let err = run(&mut process, &module, &bif_table, &interner).unwrap_err();
+        let err = run(&mut process, &module, &bif_table).unwrap_err();
         assert!(
             matches!(err, InterpError::InstructionPointerOutOfRange { .. }),
             "expected InstructionPointerOutOfRange, got: {err:?}"
@@ -2054,9 +1986,8 @@ mod tests {
     // InvalidLabel: Call with a label not in the module.
     #[test]
     fn error_invalid_label() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
         // Label(999) is never defined in this module.
         let module = minimal_module(vec![Instruction::Call {
             arity: 0,
@@ -2064,7 +1995,7 @@ mod tests {
         }]);
         let mut process = make_process();
         process.ip = 0;
-        let err = run(&mut process, &module, &bif_table, &interner).unwrap_err();
+        let err = run(&mut process, &module, &bif_table).unwrap_err();
         assert!(
             matches!(err, InterpError::InvalidLabel(_)),
             "expected InvalidLabel, got: {err:?}"
@@ -2078,9 +2009,8 @@ mod tests {
     // RegisterOutOfBounds: Move from a Y-register that was never allocated.
     #[test]
     fn error_register_out_of_bounds_y_read() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
         // Y(999) without a preceding Allocate -- the Y stack is empty.
         let module = minimal_module(vec![Instruction::Move {
             src: Operand::Register(Register::Y(999)),
@@ -2088,7 +2018,7 @@ mod tests {
         }]);
         let mut process = make_process();
         process.ip = 0;
-        let err = run(&mut process, &module, &bif_table, &interner).unwrap_err();
+        let err = run(&mut process, &module, &bif_table).unwrap_err();
         assert!(
             matches!(err, InterpError::RegisterOutOfBounds { .. }),
             "expected RegisterOutOfBounds, got: {err:?}"
@@ -2098,9 +2028,8 @@ mod tests {
     // RegisterOutOfBounds: Move to an X-register beyond the 1024 allocation.
     #[test]
     fn error_register_out_of_bounds_x_write() {
-        let atom_table = make_atom_table();
+        let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
         // X(9999) is past the 1024-slot allocation.
         let module = minimal_module(vec![Instruction::Move {
             src: Operand::Literal(Term::from(1i64)),
@@ -2108,7 +2037,7 @@ mod tests {
         }]);
         let mut process = make_process();
         process.ip = 0;
-        let err = run(&mut process, &module, &bif_table, &interner).unwrap_err();
+        let err = run(&mut process, &module, &bif_table).unwrap_err();
         assert!(
             matches!(err, InterpError::RegisterOutOfBounds { .. }),
             "expected RegisterOutOfBounds, got: {err:?}"
@@ -2120,12 +2049,10 @@ mod tests {
     fn error_function_not_found() {
         let atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
         let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
         let module = load_module(bytes, &atom_table, &bif_table);
         let missing = atom_table.intern("nonexistent_fn_xyz").unwrap();
-        let err = call_function(&module, missing, &[Term::from(1i64)], &bif_table, &interner)
-            .unwrap_err();
+        let err = call_function(&module, missing, &[Term::from(1i64)], &bif_table).unwrap_err();
         assert!(
             matches!(err, InterpError::FunctionNotFound { .. }),
             "expected FunctionNotFound, got: {err:?}"
@@ -2145,7 +2072,6 @@ mod tests {
     fn call_ext_is_integer_returns_true() {
         let atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let interner = AtomTableInterner(&atom_table);
 
         // Build the is_integer/1 ExtFunc target.
         let erlang_mod = atom_table.intern("erlang").unwrap();
@@ -2179,7 +2105,7 @@ mod tests {
         ]);
         let mut process = make_process();
         process.ip = 0;
-        let result = run(&mut process, &module, &bif_table, &interner).unwrap();
+        let result = run(&mut process, &module, &bif_table).unwrap();
         let expected_idx = atom_table.intern("true").unwrap();
         assert_eq!(
             result,
@@ -2199,10 +2125,8 @@ mod tests {
     /// store path without a running dispatch loop.
     #[test]
     fn set_exception_populates_field() {
-        let interner_table = make_atom_table();
-        let interner = AtomTableInterner(&interner_table);
         let mut process = make_process();
-        let exc = Exception::badarg(&interner);
+        let exc = Exception::badarg_no_interner();
         assert!(
             process.exception.is_none(),
             "no exception before set_exception"

@@ -445,6 +445,8 @@ name = "dreamvm-bif-erlang"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "dreamvm-bif-macro",
+ "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-term",
  "dreamvm-test-harness",
@@ -461,6 +463,14 @@ dependencies = [
  "quote",
  "syn",
  "trybuild",
+]
+
+[[package]]
+name = "dreamvm-bif-traits"
+version = "0.1.0"
+dependencies = [
+ "dreamvm-error",
+ "dreamvm-term",
 ]
 
 [[package]]
@@ -504,6 +514,7 @@ dependencies = [
  "criterion",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
+ "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-ir",
  "dreamvm-loader",

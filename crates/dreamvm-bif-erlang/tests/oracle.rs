@@ -15,22 +15,21 @@
 //! `OracleEntry` schema) that routes each entry to the correct BIF. Arity is
 //! inferred from `args.len()`.
 //!
-//! # v0.1 scope
+//! # v0.2 scope
 //!
 //! - Integer-valued return entries: compared via `str::parse::<i64>`.
-//! - Boolean atom return entries (`"true"` / `"false"`): compared via a
-//!   `MockInterner`-backed atom term.
+//! - Boolean atom return entries (`"true"` / `"false"`): compared via
+//!   `mock_interner::true_term()` / `false_term()` (same path as BIF bodies).
 //! - Exception entries: asserted as `Err(_)`.
-//! - Atom-valued arg entries (e.g. `is_integer(foo)`): deferred to v0.2
-//!   when `parse_term_notation` supports atom notation.
+//! - Atom-valued arg entries (e.g. `is_integer(foo)`): deferred until
+//!   `parse_term_notation` supports atom notation.
 
 mod mock_interner;
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::AtomInterner;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 use dreamvm_test_harness::load_oracle;
-use mock_interner::MockInterner;
+use mock_interner::{false_term, true_term};
 
 // ---------------------------------------------------------------------------
 // Extended oracle entry -- reads the `function` extra field.
@@ -77,11 +76,12 @@ fn parse_arg(s: &str) -> Term {
 /// Parse an expected-value string into a Term.
 ///
 /// Supports integer literals and the boolean atoms "true" / "false".
-fn parse_expected(s: &str, interner: &MockInterner) -> Term {
+/// Atoms are constructed via `Term::atom` (same path as BIF bodies use).
+fn parse_expected(s: &str) -> Term {
     let s = s.trim();
     match s {
-        "true" => Term(Repr::Atom(interner.intern("true"))),
-        "false" => Term(Repr::Atom(interner.intern("false"))),
+        "true" => true_term(),
+        "false" => false_term(),
         other => other.parse::<i64>().map(Term::from).unwrap_or_else(|_| {
             panic!(
                 "oracle expected_value {:?} is not a supported v0.1 term notation",
@@ -116,7 +116,6 @@ fn bif_oracle_passes() {
     );
 
     let bif_table = BifTable::new();
-    let interner = MockInterner::new();
 
     for entry in &oracle.entries {
         // Parse args.
@@ -134,12 +133,12 @@ fn bif_oracle_passes() {
             });
 
         // Dispatch.
-        let result = bif_table.dispatch(bif_ref, &args, &interner);
+        let result = bif_table.dispatch(bif_ref, &args);
 
         match (&result, &entry.expected_value, &entry.expected_exception) {
             // Normal return expected.
             (Ok(got), Some(expected_str), None) => {
-                let expected = parse_expected(expected_str, &interner);
+                let expected = parse_expected(expected_str);
                 assert_eq!(
                     *got,
                     expected,

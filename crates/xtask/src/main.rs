@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::process::{self, Command};
 use std::time::Instant;
 
-use cargo_metadata::MetadataCommand;
+use cargo_metadata::{DependencyKind, MetadataCommand};
 
 mod fixtures;
 mod oracle;
@@ -125,6 +125,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-loader", 4),
         // Layer 5: subsystems built on dreamvm-term.
         ("dreamvm-atom-table", 5),
+        ("dreamvm-bif-traits", 5),
         ("dreamvm-error", 5),
         ("dreamvm-mailbox", 5),
         ("dreamvm-resources", 5),
@@ -188,6 +189,11 @@ fn cmd_check_layers() -> Result<(), String> {
         };
 
         for dep in &package.dependencies {
+            // Dev-dependencies and build-dependencies are exempt: they do
+            // not enter the published runtime dep graph. See ADR 0001.
+            if dep.kind == DependencyKind::Development || dep.kind == DependencyKind::Build {
+                continue;
+            }
             let dep_name = dep.name.as_str();
             // We only enforce against workspace crates. External deps
             // are always allowed.

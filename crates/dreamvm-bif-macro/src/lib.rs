@@ -25,10 +25,14 @@
 //! fn bif_add_cost(_a: &Term, _b: &Term) -> u32 { 1u32 }
 //!
 //! // 3. Per-pool monomorphized wrapper.
-//! pub fn bif_add_bif<P: ::dreamvm_interp::SchedulingPolicy>(
-//!     process: &mut ::dreamvm_interp::ProcessImpl<P>,
+//! pub fn bif_add_bif<P, Proc>(
+//!     process: &mut Proc,
 //!     args: &[::dreamvm_term::Term],
-//! ) -> ::dreamvm_term::Term {
+//! ) -> ::dreamvm_term::Term
+//! where
+//!     P: ::dreamvm_bif_traits::SchedulingPolicy,
+//!     Proc: ::dreamvm_bif_traits::BifProcess,
+//! {
 //!     let a = args[0].clone();
 //!     let b = args[1].clone();
 //!     let __raw_cost: u32 = bif_add_cost(&a, &b);
@@ -86,11 +90,12 @@
 //!
 //! ## SchedulingPolicy path
 //!
-//! The generated wrapper references `::dreamvm_interp::SchedulingPolicy` and
-//! `::dreamvm_interp::Process` by absolute path. These are resolved in the
-//! **consumer crate's** compile context; the macro crate itself does NOT
-//! depend on `dreamvm-interp`. A1 introduces these types; B3 (the
-//! `dreamvm-bif-erlang` rewrite) is the first real consumer.
+//! The generated wrapper references `::dreamvm_bif_traits::SchedulingPolicy`
+//! and `::dreamvm_bif_traits::BifProcess` as trait bounds. These are resolved
+//! in the **consumer crate's** compile context; the macro crate itself does NOT
+//! depend on `dreamvm-bif-traits` at compile time. B3 (the `dreamvm-bif-erlang`
+//! rewrite) is the first real consumer; `dreamvm-interp::ProcessImpl<P>`
+//! implements both traits via blanket impl.
 //!
 //! ## Layer
 //!
@@ -143,7 +148,7 @@ use cost::CostExpr;
 ///
 /// ## Consumer requirements
 ///
-/// The consumer crate must have `dreamvm-interp`, `dreamvm-term`,
+/// The consumer crate must have `dreamvm-bif-traits`, `dreamvm-term`,
 /// `dreamvm-error`, and `erly-symbols` as dependencies. The macro generates
 /// code that references types from those crates by absolute path.
 #[proc_macro_attribute]
@@ -512,14 +517,18 @@ fn build_wrapper_fn(
         /// `Term::NON_VALUE` with the exception recorded on `process` if
         /// the inner function raises or panics.
         ///
-        /// The `SchedulingPolicy` and `Process` types are resolved from
-        /// `::dreamvm_interp` in the consumer crate's compile context (A1
-        /// introduces those types; this macro does not dep on `dreamvm-interp`).
+        /// `P` must implement `::dreamvm_bif_traits::SchedulingPolicy`;
+        /// `Proc` must implement `::dreamvm_bif_traits::BifProcess`.
+        /// `dreamvm-interp::ProcessImpl<P>` satisfies both via blanket impls.
         #[inline]
-        pub fn #wrapper_name<P: ::dreamvm_interp::SchedulingPolicy>(
-            process: &mut ::dreamvm_interp::ProcessImpl<P>,
+        pub fn #wrapper_name<P, Proc>(
+            process: &mut Proc,
             args: &[::dreamvm_term::Term],
-        ) -> ::dreamvm_term::Term {
+        ) -> ::dreamvm_term::Term
+        where
+            P: ::dreamvm_bif_traits::SchedulingPolicy,
+            Proc: ::dreamvm_bif_traits::BifProcess,
+        {
             debug_assert_eq!(
                 args.len(),
                 #arity as usize,

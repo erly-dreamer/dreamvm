@@ -1,5 +1,5 @@
-//! Tests for the six comparison BIFs:
-//! `==/2`, `=:=/2`, `</2`, `>/2`, `=</2`, `>=/2`.
+//! Tests for the comparison BIFs:
+//! `==/2`, `=:=/2`, `</2`, `>/2`, `=</2`, `>=/2`, `/=/2`, `=/=/2`.
 //!
 //! Coverage:
 //! - Happy path: each BIF on canonical inputs.
@@ -11,7 +11,8 @@ mod mock_interner;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_term::{Repr, Term};
-use mock_interner::{AtomInterner, MockInterner, false_term, true_term};
+use erly_symbols::Atom;
+use mock_interner::{false_term, true_term};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -25,6 +26,12 @@ fn float(v: f64) -> Term {
     Term::from(v)
 }
 
+/// Construct an atom term the same way the BIFs do (no interner needed).
+fn atom_term(name: &str) -> Term {
+    let a = Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom");
+    Term::atom(a)
+}
+
 fn find_bif(function: &str, arity: u32) -> &'static dreamvm_bif_erlang::BifEntry {
     BIF_REGISTRY
         .iter()
@@ -33,12 +40,7 @@ fn find_bif(function: &str, arity: u32) -> &'static dreamvm_bif_erlang::BifEntry
 }
 
 fn call(function: &str, arity: u32, args: &[Term]) -> Term {
-    let i = MockInterner::new();
-    (find_bif(function, arity).func)(args, &i).unwrap()
-}
-
-fn atom(i: &MockInterner, name: &str) -> Term {
-    Term(Repr::Atom(i.intern(name)))
+    (find_bif(function, arity).func)(args).unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -47,28 +49,24 @@ fn atom(i: &MockInterner, name: &str) -> Term {
 
 #[test]
 fn eq_two_equal_integers_returns_true() {
-    let i = MockInterner::new();
-    assert_eq!(call("==", 2, &[int(5), int(5)]), true_term(&i));
+    assert_eq!(call("==", 2, &[int(5), int(5)]), true_term());
 }
 
 #[test]
 fn eq_two_different_integers_returns_false() {
-    let i = MockInterner::new();
-    assert_eq!(call("==", 2, &[int(3), int(4)]), false_term(&i));
+    assert_eq!(call("==", 2, &[int(3), int(4)]), false_term());
 }
 
 #[test]
 fn eq_int_and_float_same_value_returns_true() {
     // BEAM `==` coerces: 1 == 1.0 is true.
     // OTP source: erl_bif_op.c line 113 (seq_2 calls eq which handles SMALL_FLOAT).
-    let i = MockInterner::new();
-    assert_eq!(call("==", 2, &[int(1), float(1.0)]), true_term(&i));
+    assert_eq!(call("==", 2, &[int(1), float(1.0)]), true_term());
 }
 
 #[test]
 fn eq_int_and_float_different_value_returns_false() {
-    let i = MockInterner::new();
-    assert_eq!(call("==", 2, &[int(1), float(2.0)]), false_term(&i));
+    assert_eq!(call("==", 2, &[int(1), float(2.0)]), false_term());
 }
 
 #[test]
@@ -82,43 +80,33 @@ fn eq_cost_is_1() {
 
 #[test]
 fn exact_eq_two_equal_integers_returns_true() {
-    let i = MockInterner::new();
-    assert_eq!(call("=:=", 2, &[int(5), int(5)]), true_term(&i));
+    assert_eq!(call("=:=", 2, &[int(5), int(5)]), true_term());
 }
 
 #[test]
 fn exact_eq_two_different_integers_returns_false() {
-    let i = MockInterner::new();
-    assert_eq!(call("=:=", 2, &[int(3), int(4)]), false_term(&i));
+    assert_eq!(call("=:=", 2, &[int(3), int(4)]), false_term());
 }
 
 #[test]
 fn exact_eq_int_and_float_same_numeric_value_returns_false() {
     // BEAM `=:=` does NOT coerce: 1 =:= 1.0 is false.
     // OTP source: erl_bif_op.c line 118 (seqeq_2 calls CMP_EQ, no coercion).
-    let i = MockInterner::new();
-    assert_eq!(call("=:=", 2, &[int(1), float(1.0)]), false_term(&i));
+    assert_eq!(call("=:=", 2, &[int(1), float(1.0)]), false_term());
 }
 
 #[test]
 fn exact_eq_atoms_equal() {
-    let i = MockInterner::new();
-    let a = atom(&i, "ok");
-    let b = atom(&i, "ok");
-    // Use a fresh interner for the expected result to get a consistent bool_term.
-    let j = MockInterner::new();
-    let result = (find_bif("=:=", 2).func)(&[a, b], &j).unwrap();
-    assert_eq!(result, true_term(&j));
+    let a = atom_term("ok");
+    let b = atom_term("ok");
+    assert_eq!((find_bif("=:=", 2).func)(&[a, b]).unwrap(), true_term());
 }
 
 #[test]
 fn exact_eq_atoms_different() {
-    let i = MockInterner::new();
-    let a = atom(&i, "ok");
-    let b = atom(&i, "error");
-    let j = MockInterner::new();
-    let result = (find_bif("=:=", 2).func)(&[a, b], &j).unwrap();
-    assert_eq!(result, false_term(&j));
+    let a = atom_term("ok");
+    let b = atom_term("error");
+    assert_eq!((find_bif("=:=", 2).func)(&[a, b]).unwrap(), false_term());
 }
 
 #[test]
@@ -132,31 +120,25 @@ fn exact_eq_cost_is_1() {
 
 #[test]
 fn lt_smaller_than_larger_returns_true() {
-    let i = MockInterner::new();
-    assert_eq!(call("<", 2, &[int(1), int(2)]), true_term(&i));
+    assert_eq!(call("<", 2, &[int(1), int(2)]), true_term());
 }
 
 #[test]
 fn lt_equal_returns_false() {
-    let i = MockInterner::new();
-    assert_eq!(call("<", 2, &[int(2), int(2)]), false_term(&i));
+    assert_eq!(call("<", 2, &[int(2), int(2)]), false_term());
 }
 
 #[test]
 fn lt_larger_than_smaller_returns_false() {
-    let i = MockInterner::new();
-    assert_eq!(call("<", 2, &[int(3), int(2)]), false_term(&i));
+    assert_eq!(call("<", 2, &[int(3), int(2)]), false_term());
 }
 
 #[test]
 fn lt_number_lt_atom_per_beam_ordering() {
     // BEAM total order: number < atom.
-    let i = MockInterner::new();
     let num = int(999);
-    let at = atom(&i, "a");
-    let j = MockInterner::new();
-    let result = (find_bif("<", 2).func)(&[num, at], &j).unwrap();
-    assert_eq!(result, true_term(&j));
+    let at = atom_term("a");
+    assert_eq!((find_bif("<", 2).func)(&[num, at]).unwrap(), true_term());
 }
 
 #[test]
@@ -170,20 +152,17 @@ fn lt_cost_is_1() {
 
 #[test]
 fn gt_larger_than_smaller_returns_true() {
-    let i = MockInterner::new();
-    assert_eq!(call(">", 2, &[int(3), int(1)]), true_term(&i));
+    assert_eq!(call(">", 2, &[int(3), int(1)]), true_term());
 }
 
 #[test]
 fn gt_equal_returns_false() {
-    let i = MockInterner::new();
-    assert_eq!(call(">", 2, &[int(2), int(2)]), false_term(&i));
+    assert_eq!(call(">", 2, &[int(2), int(2)]), false_term());
 }
 
 #[test]
 fn gt_smaller_than_larger_returns_false() {
-    let i = MockInterner::new();
-    assert_eq!(call(">", 2, &[int(1), int(2)]), false_term(&i));
+    assert_eq!(call(">", 2, &[int(1), int(2)]), false_term());
 }
 
 #[test]
@@ -197,20 +176,17 @@ fn gt_cost_is_1() {
 
 #[test]
 fn lte_smaller_returns_true() {
-    let i = MockInterner::new();
-    assert_eq!(call("=<", 2, &[int(1), int(2)]), true_term(&i));
+    assert_eq!(call("=<", 2, &[int(1), int(2)]), true_term());
 }
 
 #[test]
 fn lte_equal_returns_true() {
-    let i = MockInterner::new();
-    assert_eq!(call("=<", 2, &[int(2), int(2)]), true_term(&i));
+    assert_eq!(call("=<", 2, &[int(2), int(2)]), true_term());
 }
 
 #[test]
 fn lte_larger_returns_false() {
-    let i = MockInterner::new();
-    assert_eq!(call("=<", 2, &[int(3), int(2)]), false_term(&i));
+    assert_eq!(call("=<", 2, &[int(3), int(2)]), false_term());
 }
 
 #[test]
@@ -224,23 +200,25 @@ fn lte_cost_is_1() {
 
 #[test]
 fn gte_larger_returns_true() {
-    let i = MockInterner::new();
-    assert_eq!(call(">=", 2, &[int(3), int(2)]), true_term(&i));
+    assert_eq!(call(">=", 2, &[int(3), int(2)]), true_term());
 }
 
 #[test]
 fn gte_equal_returns_true() {
-    let i = MockInterner::new();
-    assert_eq!(call(">=", 2, &[int(2), int(2)]), true_term(&i));
+    assert_eq!(call(">=", 2, &[int(2), int(2)]), true_term());
 }
 
 #[test]
 fn gte_smaller_returns_false() {
-    let i = MockInterner::new();
-    assert_eq!(call(">=", 2, &[int(1), int(2)]), false_term(&i));
+    assert_eq!(call(">=", 2, &[int(1), int(2)]), false_term());
 }
 
 #[test]
 fn gte_cost_is_1() {
     assert_eq!(find_bif(">=", 2).cost, 1);
 }
+
+// ---------------------------------------------------------------------------
+// Unused import suppression
+// ---------------------------------------------------------------------------
+fn _use_repr(_r: Repr) {}

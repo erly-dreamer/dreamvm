@@ -222,6 +222,50 @@ impl Exception {
     }
 
     // -----------------------------------------------------------------------
+    // Interner-free constructors (for macro-generated BIF wrappers)
+    // -----------------------------------------------------------------------
+
+    /// `error:badarith` -- arithmetic operation on a non-numeric value.
+    ///
+    /// Interner-free variant for `#[bif]`-generated wrappers that do not have
+    /// access to an `AtomInterner`. Uses a `OnceLock`-cached atom so the
+    /// allocation happens at most once per process lifetime.
+    ///
+    /// OTP: `EXC_BADARITH` (index 4), `error_atom[4] = am_badarith`.
+    /// `erts/emulator/beam/error.h` line 137.
+    pub fn badarith_no_interner() -> Self {
+        use std::sync::OnceLock;
+        static BADARITH_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = BADARITH_ATOM
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"badarith").expect("badarith is a valid ASCII atom")
+            })
+            .clone();
+        let value = dreamvm_term::Term::atom(atom);
+        Self::error_with_code(value, 4)
+    }
+
+    /// `error:badarg` -- argument failed a type or shape check.
+    ///
+    /// Interner-free variant for `#[bif]`-generated wrappers that do not have
+    /// access to an `AtomInterner`. Uses a `OnceLock`-cached atom so the
+    /// allocation happens at most once per process lifetime.
+    ///
+    /// OTP: `EXC_BADARG` (index 3), `error_atom[3] = am_badarg`.
+    /// `erts/emulator/beam/error.h` line 135.
+    pub fn badarg_no_interner() -> Self {
+        use std::sync::OnceLock;
+        static BADARG_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = BADARG_ATOM
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"badarg").expect("badarg is a valid ASCII atom")
+            })
+            .clone();
+        let value = dreamvm_term::Term::atom(atom);
+        Self::error_with_code(value, 3)
+    }
+
+    // -----------------------------------------------------------------------
     // Generic constructors
     // -----------------------------------------------------------------------
 

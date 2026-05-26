@@ -28,13 +28,12 @@
 //!   ```
 //!   Sets `fvalue` and raises `EXC_THROWN` (class Throw).
 
-use dreamvm_error::{AtomInterner, Exception};
+use dreamvm_error::Exception;
 use dreamvm_term::Term;
 
 /// Reduction cost for exception-raising BIFs.
 ///
-/// Matches the v0.1 hard-coded value in `docs/crates/dreamvm-bif-erlang.md`.
-/// At v0.2 this becomes `#[bif(cost = 1)]`.
+/// At v0.2 this is supplied via `#[bif(cost = 1)]`.
 pub const EXC_COST: u32 = 1;
 
 // ---------------------------------------------------------------------------
@@ -48,8 +47,9 @@ pub const EXC_COST: u32 = 1;
 ///
 /// OTP source: `bif.c` line 1426 (`error_1`). Sets `fvalue = BIF_ARG_1`
 /// and raises `EXC_ERROR` (class Error, flags `EXF_SAVETRACE | EXF_LOG`).
-pub fn bif_error(args: &[Term], _interner: &dyn AtomInterner) -> Result<Term, Exception> {
-    Err(Exception::error(args[0].clone()))
+#[dreamvm_bif_macro::bif(module = "erlang", name = "error", arity = 1, cost = 1)]
+pub fn bif_error(reason: Term) -> Result<Term, Exception> {
+    Err(Exception::error(reason))
 }
 
 // ---------------------------------------------------------------------------
@@ -64,8 +64,9 @@ pub fn bif_error(args: &[Term], _interner: &dyn AtomInterner) -> Result<Term, Ex
 ///
 /// OTP source: `bif.c` line 4122 (`throw_1`). Sets `fvalue = BIF_ARG_1`
 /// and raises `EXC_THROWN` (class Throw, flags `EXF_SAVETRACE | EXF_THROWN`).
-pub fn bif_throw(args: &[Term], _interner: &dyn AtomInterner) -> Result<Term, Exception> {
-    Err(Exception::throw(args[0].clone()))
+#[dreamvm_bif_macro::bif(module = "erlang", name = "throw", arity = 1, cost = 1)]
+pub fn bif_throw(value: Term) -> Result<Term, Exception> {
+    Err(Exception::throw(value))
 }
 
 // ---------------------------------------------------------------------------
@@ -79,6 +80,7 @@ pub fn bif_throw(args: &[Term], _interner: &dyn AtomInterner) -> Result<Term, Ex
 ///
 /// OTP source: `bif.c` line 1526 (`exit_1`). Sets `fvalue = BIF_ARG_1`
 /// and raises `EXC_EXIT` (class Exit, flags `EXF_SAVETRACE`; no `EXF_LOG`).
-pub fn bif_exit(args: &[Term], _interner: &dyn AtomInterner) -> Result<Term, Exception> {
-    Err(Exception::exit(args[0].clone()))
+#[dreamvm_bif_macro::bif(module = "erlang", name = "exit", arity = 1, cost = 1)]
+pub fn bif_exit(reason: Term) -> Result<Term, Exception> {
+    Err(Exception::exit(reason))
 }

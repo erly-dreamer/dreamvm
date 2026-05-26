@@ -12,7 +12,6 @@ mod mock_interner;
 use dreamvm_bif_erlang::{BIF_REGISTRY, BifTable};
 use dreamvm_error::Class;
 use dreamvm_term::Term;
-use mock_interner::MockInterner;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -27,7 +26,7 @@ fn int(n: i64) -> Term {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn lookup_all_16_bifs_returns_some() {
+fn lookup_all_18_bifs_returns_some() {
     let table = BifTable::new();
     let expected_mfas: &[(&str, &str, u32)] = &[
         ("erlang", "+", 2),
@@ -41,6 +40,8 @@ fn lookup_all_16_bifs_returns_some() {
         ("erlang", ">", 2),
         ("erlang", "=<", 2),
         ("erlang", ">=", 2),
+        ("erlang", "/=", 2),
+        ("erlang", "=/=", 2),
         ("erlang", "is_integer", 1),
         ("erlang", "is_atom", 1),
         ("erlang", "error", 1),
@@ -116,8 +117,7 @@ fn entry_for_out_of_range_bif_ref_returns_none() {
 fn dispatch_add_returns_correct_result() {
     let table = BifTable::new();
     let bif_ref = table.lookup("erlang", "+", 2).unwrap();
-    let i = MockInterner::new();
-    let result = table.dispatch(bif_ref, &[int(3), int(4)], &i).unwrap();
+    let result = table.dispatch(bif_ref, &[int(3), int(4)]).unwrap();
     assert_eq!(result, int(7));
 }
 
@@ -125,8 +125,7 @@ fn dispatch_add_returns_correct_result() {
 fn dispatch_sub_returns_correct_result() {
     let table = BifTable::new();
     let bif_ref = table.lookup("erlang", "-", 2).unwrap();
-    let i = MockInterner::new();
-    let result = table.dispatch(bif_ref, &[int(10), int(3)], &i).unwrap();
+    let result = table.dispatch(bif_ref, &[int(10), int(3)]).unwrap();
     assert_eq!(result, int(7));
 }
 
@@ -134,8 +133,7 @@ fn dispatch_sub_returns_correct_result() {
 fn dispatch_error_raises_error_class() {
     let table = BifTable::new();
     let bif_ref = table.lookup("erlang", "error", 1).unwrap();
-    let i = MockInterner::new();
-    let err = table.dispatch(bif_ref, &[int(42)], &i).unwrap_err();
+    let err = table.dispatch(bif_ref, &[int(42)]).unwrap_err();
     assert_eq!(err.class, Class::Error);
     assert_eq!(err.value, int(42));
 }
@@ -144,8 +142,7 @@ fn dispatch_error_raises_error_class() {
 fn dispatch_exit_raises_exit_class() {
     let table = BifTable::new();
     let bif_ref = table.lookup("erlang", "exit", 1).unwrap();
-    let i = MockInterner::new();
-    let err = table.dispatch(bif_ref, &[int(99)], &i).unwrap_err();
+    let err = table.dispatch(bif_ref, &[int(99)]).unwrap_err();
     assert_eq!(err.class, Class::Exit);
 }
 
@@ -153,8 +150,7 @@ fn dispatch_exit_raises_exit_class() {
 fn dispatch_throw_raises_throw_class() {
     let table = BifTable::new();
     let bif_ref = table.lookup("erlang", "throw", 1).unwrap();
-    let i = MockInterner::new();
-    let err = table.dispatch(bif_ref, &[int(7)], &i).unwrap_err();
+    let err = table.dispatch(bif_ref, &[int(7)]).unwrap_err();
     assert_eq!(err.class, Class::Throw);
 }
 
@@ -167,7 +163,7 @@ fn registry_has_exactly_18_entries() {
     assert_eq!(
         BIF_REGISTRY.len(),
         18,
-        "v0.1 registry must have exactly 18 BIFs (16 original + /= and =/=)"
+        "v0.2 registry must have exactly 18 BIFs"
     );
 }
 
@@ -176,7 +172,7 @@ fn registry_all_entries_are_erlang_module() {
     for entry in BIF_REGISTRY {
         assert_eq!(
             entry.module, "erlang",
-            "all v0.1 BIFs are in the erlang module"
+            "all v0.2 BIFs are in the erlang module"
         );
     }
 }

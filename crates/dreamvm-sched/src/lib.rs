@@ -57,7 +57,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_interp::{AtomTableInterner, Dispatcher, InterpError, ProcessImpl, SchedulingPolicy};
+use dreamvm_interp::{Dispatcher, InterpError, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable, SpawnOpts};
 use dreamvm_term::{AtomIndex, Term};
@@ -240,8 +240,7 @@ impl Scheduler {
 
         // Drive the process for one slot via the dispatcher.
         let dispatcher = Dispatcher::<LatencyPolicy>::new();
-        let interner = AtomTableInterner(&self.atom_table);
-        let result = dispatcher.run(&mut task.interp, &task.module, &self.bif_table, &interner);
+        let result = dispatcher.run(&mut task.interp, &task.module, &self.bif_table);
 
         match result {
             Ok(_return_value) => {

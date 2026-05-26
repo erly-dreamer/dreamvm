@@ -11,8 +11,8 @@ mod mock_interner;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::Class;
-use dreamvm_term::{Repr, Term};
-use mock_interner::{AtomInterner, MockInterner};
+use dreamvm_term::Term;
+use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -22,8 +22,9 @@ fn int(n: i64) -> Term {
     Term::from(n)
 }
 
-fn atom_term(i: &MockInterner, name: &str) -> Term {
-    Term(Repr::Atom(i.intern(name)))
+fn atom_term(name: &str) -> Term {
+    let a = Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom");
+    Term::atom(a)
 }
 
 fn find_bif(function: &str, arity: u32) -> &'static dreamvm_bif_erlang::BifEntry {
@@ -34,8 +35,7 @@ fn find_bif(function: &str, arity: u32) -> &'static dreamvm_bif_erlang::BifEntry
 }
 
 fn call_err(function: &str, args: &[Term]) -> dreamvm_error::Exception {
-    let i = MockInterner::new();
-    (find_bif(function, 1).func)(args, &i).unwrap_err()
+    (find_bif(function, 1).func)(args).unwrap_err()
 }
 
 // ---------------------------------------------------------------------------
@@ -44,10 +44,7 @@ fn call_err(function: &str, args: &[Term]) -> dreamvm_error::Exception {
 
 #[test]
 fn error_1_always_raises() {
-    let result = {
-        let i = MockInterner::new();
-        (find_bif("error", 1).func)(&[int(42)], &i)
-    };
+    let result = (find_bif("error", 1).func)(&[int(42)]);
     assert!(result.is_err(), "erlang:error/1 must always return Err");
 }
 
@@ -65,10 +62,8 @@ fn error_1_value_is_the_reason_term() {
 
 #[test]
 fn error_1_value_is_atom_reason() {
-    let i = MockInterner::new();
-    let reason = atom_term(&i, "my_error");
-    let j = MockInterner::new();
-    let ex = (find_bif("error", 1).func)(std::slice::from_ref(&reason), &j).unwrap_err();
+    let reason = atom_term("my_error");
+    let ex = (find_bif("error", 1).func)(std::slice::from_ref(&reason)).unwrap_err();
     assert_eq!(ex.class, Class::Error);
     assert_eq!(ex.value, reason);
 }
@@ -93,10 +88,7 @@ fn error_1_cost_is_1() {
 
 #[test]
 fn throw_1_always_raises() {
-    let result = {
-        let i = MockInterner::new();
-        (find_bif("throw", 1).func)(&[int(42)], &i)
-    };
+    let result = (find_bif("throw", 1).func)(&[int(42)]);
     assert!(result.is_err(), "erlang:throw/1 must always return Err");
 }
 
@@ -133,10 +125,7 @@ fn throw_1_cost_is_1() {
 
 #[test]
 fn exit_1_always_raises() {
-    let result = {
-        let i = MockInterner::new();
-        (find_bif("exit", 1).func)(&[int(42)], &i)
-    };
+    let result = (find_bif("exit", 1).func)(&[int(42)]);
     assert!(result.is_err(), "erlang:exit/1 must always return Err");
 }
 

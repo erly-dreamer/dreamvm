@@ -11,26 +11,42 @@
 //! - `is_atom_1` (line 133): `if (is_atom(BIF_ARG_1)) BIF_RET(am_true); BIF_RET(am_false);`
 //! - `is_integer_1` (line 149): `if (is_integer(BIF_ARG_1)) BIF_RET(am_true); BIF_RET(am_false);`
 
-use dreamvm_error::{AtomInterner, Exception};
+use std::sync::OnceLock;
+
+use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
 /// Reduction cost for type-test BIFs.
 ///
-/// Matches the v0.1 hard-coded value in `docs/crates/dreamvm-bif-erlang.md`.
-/// At v0.2 this becomes `#[bif(cost = 1)]`.
+/// At v0.2 this is supplied via `#[bif(cost = 1)]`.
 pub const TYPE_TEST_COST: u32 = 1;
 
 // ---------------------------------------------------------------------------
 // Internal helper
 // ---------------------------------------------------------------------------
 
-/// Return the atom `true` or `false` as a `Term`.
+/// Return the atom `true` or `false` as a `Term`, without an interner.
+///
+/// Uses OnceLock-cached atoms. See `cmp::bool_term` for the same pattern and
+/// caveats about the `Term::atom` index-0 foot-gun.
 #[inline]
-fn bool_term(v: bool, interner: &dyn AtomInterner) -> Term {
+fn bool_term(v: bool) -> Term {
+    static TRUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    static FALSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
     if v {
-        Term(Repr::Atom(interner.intern("true")))
+        let atom = TRUE_ATOM
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"true").expect("true is a valid ASCII atom")
+            })
+            .clone();
+        Term::atom(atom)
     } else {
-        Term(Repr::Atom(interner.intern("false")))
+        let atom = FALSE_ATOM
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"false").expect("false is a valid ASCII atom")
+            })
+            .clone();
+        Term::atom(atom)
     }
 }
 
@@ -43,9 +59,9 @@ fn bool_term(v: bool, interner: &dyn AtomInterner) -> Term {
 /// Never raises. Discriminant-match only.
 ///
 /// OTP source: `erl_bif_op.c` line 149 (`is_integer_1`).
-pub fn bif_is_integer(args: &[Term], interner: &dyn AtomInterner) -> Result<Term, Exception> {
-    let result = matches!(&args[0].0, Repr::Int(_));
-    Ok(bool_term(result, interner))
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_integer", arity = 1, cost = 1)]
+pub fn bif_is_integer(term: Term) -> Result<Term, Exception> {
+    Ok(bool_term(matches!(&term.0, Repr::Int(_))))
 }
 
 // ---------------------------------------------------------------------------
@@ -57,7 +73,7 @@ pub fn bif_is_integer(args: &[Term], interner: &dyn AtomInterner) -> Result<Term
 /// Never raises. Discriminant-match only.
 ///
 /// OTP source: `erl_bif_op.c` line 133 (`is_atom_1`).
-pub fn bif_is_atom(args: &[Term], interner: &dyn AtomInterner) -> Result<Term, Exception> {
-    let result = matches!(&args[0].0, Repr::Atom(_));
-    Ok(bool_term(result, interner))
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_atom", arity = 1, cost = 1)]
+pub fn bif_is_atom(term: Term) -> Result<Term, Exception> {
+    Ok(bool_term(matches!(&term.0, Repr::Atom(_))))
 }

@@ -9,7 +9,8 @@ mod mock_interner;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_term::{Repr, Term};
-use mock_interner::{AtomInterner, MockInterner, false_term, true_term};
+use erly_symbols::Atom;
+use mock_interner::{false_term, true_term};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -23,6 +24,12 @@ fn float(v: f64) -> Term {
     Term::from(v)
 }
 
+/// Construct an atom term the same way the BIFs do (no interner needed).
+fn atom_term(name: &str) -> Term {
+    let a = Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom");
+    Term::atom(a)
+}
+
 fn find_bif(function: &str, arity: u32) -> &'static dreamvm_bif_erlang::BifEntry {
     BIF_REGISTRY
         .iter()
@@ -31,8 +38,7 @@ fn find_bif(function: &str, arity: u32) -> &'static dreamvm_bif_erlang::BifEntry
 }
 
 fn call(function: &str, args: &[Term]) -> Term {
-    let i = MockInterner::new();
-    (find_bif(function, 1).func)(args, &i).unwrap()
+    (find_bif(function, 1).func)(args).unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -41,48 +47,40 @@ fn call(function: &str, args: &[Term]) -> Term {
 
 #[test]
 fn is_integer_of_integer_returns_true() {
-    let i = MockInterner::new();
-    assert_eq!(call("is_integer", &[int(42)]), true_term(&i));
+    assert_eq!(call("is_integer", &[int(42)]), true_term());
 }
 
 #[test]
 fn is_integer_of_zero_returns_true() {
-    let i = MockInterner::new();
-    assert_eq!(call("is_integer", &[int(0)]), true_term(&i));
+    assert_eq!(call("is_integer", &[int(0)]), true_term());
 }
 
 #[test]
 fn is_integer_of_negative_integer_returns_true() {
-    let i = MockInterner::new();
-    assert_eq!(call("is_integer", &[int(-100)]), true_term(&i));
+    assert_eq!(call("is_integer", &[int(-100)]), true_term());
 }
 
 #[test]
 fn is_integer_of_float_returns_false() {
-    let i = MockInterner::new();
-    assert_eq!(call("is_integer", &[float(1.0)]), false_term(&i));
+    assert_eq!(call("is_integer", &[float(1.0)]), false_term());
 }
 
 #[test]
 fn is_integer_of_atom_returns_false() {
-    let i = MockInterner::new();
-    let a = Term(Repr::Atom(i.intern("hello")));
-    let j = MockInterner::new();
-    let result = (find_bif("is_integer", 1).func)(&[a], &j).unwrap();
-    assert_eq!(result, false_term(&j));
+    let a = atom_term("hello");
+    let result = (find_bif("is_integer", 1).func)(&[a]).unwrap();
+    assert_eq!(result, false_term());
 }
 
 #[test]
 fn is_integer_of_nil_returns_false() {
-    let i = MockInterner::new();
-    assert_eq!(call("is_integer", &[Term(Repr::Nil)]), false_term(&i));
+    assert_eq!(call("is_integer", &[Term(Repr::Nil)]), false_term());
 }
 
 #[test]
 fn is_integer_never_raises() {
     // Guard BIFs must never raise; calling with any term must return Ok.
-    let i = MockInterner::new();
-    let result = (find_bif("is_integer", 1).func)(&[float(3.5)], &i);
+    let result = (find_bif("is_integer", 1).func)(&[float(3.5)]);
     assert!(
         result.is_ok(),
         "is_integer/1 must not raise on non-integer arg"
@@ -100,35 +98,29 @@ fn is_integer_cost_is_1() {
 
 #[test]
 fn is_atom_of_atom_returns_true() {
-    let i = MockInterner::new();
-    let a = Term(Repr::Atom(i.intern("ok")));
-    let j = MockInterner::new();
-    let result = (find_bif("is_atom", 1).func)(&[a], &j).unwrap();
-    assert_eq!(result, true_term(&j));
+    let a = atom_term("ok");
+    let result = (find_bif("is_atom", 1).func)(&[a]).unwrap();
+    assert_eq!(result, true_term());
 }
 
 #[test]
 fn is_atom_of_integer_returns_false() {
-    let i = MockInterner::new();
-    assert_eq!(call("is_atom", &[int(1)]), false_term(&i));
+    assert_eq!(call("is_atom", &[int(1)]), false_term());
 }
 
 #[test]
 fn is_atom_of_float_returns_false() {
-    let i = MockInterner::new();
-    assert_eq!(call("is_atom", &[float(0.0)]), false_term(&i));
+    assert_eq!(call("is_atom", &[float(0.0)]), false_term());
 }
 
 #[test]
 fn is_atom_of_nil_returns_false() {
-    let i = MockInterner::new();
-    assert_eq!(call("is_atom", &[Term(Repr::Nil)]), false_term(&i));
+    assert_eq!(call("is_atom", &[Term(Repr::Nil)]), false_term());
 }
 
 #[test]
 fn is_atom_never_raises() {
-    let i = MockInterner::new();
-    let result = (find_bif("is_atom", 1).func)(&[int(0)], &i);
+    let result = (find_bif("is_atom", 1).func)(&[int(0)]);
     assert!(result.is_ok(), "is_atom/1 must not raise on non-atom arg");
 }
 

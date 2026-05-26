@@ -17,6 +17,7 @@ members = [
     "crates/dreamvm-test-harness",
     "crates/dreamvm-test-fixtures",
     "crates/dreamvm-bif-macro",
+    "crates/dreamvm-bif-traits",
     "crates/dreamvm-mailbox",
     "crates/dreamvm-resources",
     "crates/dreamvm-gc",

@@ -24,7 +24,7 @@ use std::hint::black_box;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_interp::{AtomTableInterner, LatencyPolicy, call_function_with_policy};
+use dreamvm_interp::{LatencyPolicy, call_function_with_policy};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
@@ -47,7 +47,6 @@ impl<'a> AtomLowerer for AtomTableLowerer<'a> {
 struct BenchFixture {
     module: DreamModule,
     bif_table: BifTable,
-    atom_table: AtomTable,
     fact_atom: AtomIndex,
 }
 
@@ -63,7 +62,6 @@ impl BenchFixture {
         Self {
             module,
             bif_table,
-            atom_table,
             fact_atom,
         }
     }
@@ -75,7 +73,6 @@ impl BenchFixture {
 
 fn bench_interp(c: &mut Criterion) {
     let fixture = BenchFixture::new();
-    let interner = AtomTableInterner(&fixture.atom_table);
 
     let mut group = c.benchmark_group("interp");
 
@@ -90,7 +87,6 @@ fn bench_interp(c: &mut Criterion) {
                     atom,
                     black_box(std::slice::from_ref(&arg20)),
                     &fixture.bif_table,
-                    &interner,
                 )
                 .expect("factorial(20) must not fail");
                 black_box(result);
@@ -110,7 +106,6 @@ fn bench_interp(c: &mut Criterion) {
                     atom,
                     black_box(std::slice::from_ref(&arg5)),
                     &fixture.bif_table,
-                    &interner,
                 )
                 .expect("factorial(5) must not fail");
                 black_box(result);

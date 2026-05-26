@@ -28,24 +28,7 @@ use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::AtomInterner;
-use dreamvm_term::{AtomIndex, Term};
-
-// ---------------------------------------------------------------------------
-// Minimal AtomInterner stub for bench use.
-//
-// Arithmetic BIFs on valid integer arguments never call the interner (the
-// error path is never reached). A panic stub is correct for the happy-path
-// benchmarks here. If benchmarking error-path behaviour, swap in AtomTable.
-// ---------------------------------------------------------------------------
-
-struct PanicInterner;
-
-impl AtomInterner for PanicInterner {
-    fn intern(&self, _name: &str) -> AtomIndex {
-        panic!("AtomInterner::intern called unexpectedly in BIF dispatch bench")
-    }
-}
+use dreamvm_term::Term;
 
 // ---------------------------------------------------------------------------
 // Setup (outside the timed region)
@@ -55,7 +38,6 @@ const ITERS: u64 = 1_000;
 
 fn bench_add_throughput(c: &mut Criterion) {
     let bif_table = BifTable::new();
-    let interner = PanicInterner;
 
     let add_ref = bif_table
         .lookup("erlang", "+", 2)
@@ -72,7 +54,7 @@ fn bench_add_throughput(c: &mut Criterion) {
         b.iter(|| {
             for _ in 0..ITERS {
                 let _ = bif_table
-                    .dispatch(black_box(add_ref), black_box(&args), &interner)
+                    .dispatch(black_box(add_ref), black_box(&args))
                     .expect("add must not fail");
             }
         });
@@ -83,7 +65,6 @@ fn bench_add_throughput(c: &mut Criterion) {
 
 fn bench_mul_throughput(c: &mut Criterion) {
     let bif_table = BifTable::new();
-    let interner = PanicInterner;
 
     let mul_ref = bif_table
         .lookup("erlang", "*", 2)
@@ -100,7 +81,7 @@ fn bench_mul_throughput(c: &mut Criterion) {
         b.iter(|| {
             for _ in 0..ITERS {
                 let _ = bif_table
-                    .dispatch(black_box(mul_ref), black_box(&args), &interner)
+                    .dispatch(black_box(mul_ref), black_box(&args))
                     .expect("mul must not fail");
             }
         });

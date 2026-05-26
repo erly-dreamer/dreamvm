@@ -232,17 +232,17 @@ impl Vm {
             .expect("atom table cap exceeded interning function name");
 
         let arity = args.len() as u32;
-        let interner = dreamvm_interp::AtomTableInterner(&self.atom_table);
 
-        dreamvm_interp::call_function(dream_module, function_idx, args, &self.bif_table, &interner)
-            .map_err(|e| match e {
+        dreamvm_interp::call_function(dream_module, function_idx, args, &self.bif_table).map_err(
+            |e| match e {
                 dreamvm_interp::InterpError::FunctionNotFound { .. } => VmError::UnknownFunction {
                     module: module.to_string(),
                     function: function.to_string(),
                     arity,
                 },
                 other => VmError::CallError(other),
-            })
+            },
+        )
     }
 }
 

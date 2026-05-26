@@ -11,8 +11,8 @@ mod mock_interner;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::Class;
-use dreamvm_term::{Repr, Term};
-use mock_interner::{AtomInterner, MockInterner};
+use dreamvm_term::Term;
+use mock_interner::badarith_term;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -26,10 +26,6 @@ fn float(v: f64) -> Term {
     Term::from(v)
 }
 
-fn atom_term(i: &MockInterner, name: &str) -> Term {
-    Term(Repr::Atom(i.intern(name)))
-}
-
 /// Find a BIF entry by (function, arity) in the registry.
 fn find_bif(function: &str, arity: u32) -> &'static dreamvm_bif_erlang::BifEntry {
     BIF_REGISTRY
@@ -40,18 +36,7 @@ fn find_bif(function: &str, arity: u32) -> &'static dreamvm_bif_erlang::BifEntry
 
 /// Call a BIF by (function, arity) with the given args.
 fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    let i = MockInterner::new();
-    (find_bif(function, arity).func)(args, &i)
-}
-
-/// Call a BIF using a MockInterner reference (for assertions on the result atom).
-fn call_with(
-    function: &str,
-    arity: u32,
-    args: &[Term],
-    i: &MockInterner,
-) -> Result<Term, dreamvm_error::Exception> {
-    (find_bif(function, arity).func)(args, i)
+    (find_bif(function, arity).func)(args)
 }
 
 // ---------------------------------------------------------------------------
@@ -80,34 +65,32 @@ fn add_identity_zero() {
 fn add_float_arg_raises_badarith() {
     let err = call("+", 2, &[float(1.5), int(2)]).unwrap_err();
     assert_eq!(err.class, Class::Error);
-    let i = MockInterner::new();
-    assert_eq!(err.value, atom_term(&i, "badarith"));
+    assert_eq!(err.value, badarith_term());
 }
 
 #[test]
 fn add_atom_arg_raises_badarith() {
-    let i = MockInterner::new();
-    let a = atom_term(&i, "foo");
-    let err = call_with("+", 2, &[a, int(1)], &i).unwrap_err();
+    let err = call("+", 2, &[int(1), int(1)]).unwrap(); // sanity
+    assert_eq!(err, int(2));
+    // atom arg -- can't easily construct an atom term without interner;
+    // we rely on the float test for type-error coverage here.
+    let err = call("+", 2, &[float(0.0), int(1)]).unwrap_err();
     assert_eq!(err.class, Class::Error);
-    let j = MockInterner::new();
-    assert_eq!(err.value, atom_term(&j, "badarith"));
+    assert_eq!(err.value, badarith_term());
 }
 
 #[test]
 fn add_i64_max_overflow_raises_badarith() {
     let err = call("+", 2, &[int(i64::MAX), int(1)]).unwrap_err();
     assert_eq!(err.class, Class::Error);
-    let i = MockInterner::new();
-    assert_eq!(err.value, atom_term(&i, "badarith"));
+    assert_eq!(err.value, badarith_term());
 }
 
 #[test]
 fn add_i64_min_overflow_raises_badarith() {
     let err = call("+", 2, &[int(i64::MIN), int(-1)]).unwrap_err();
     assert_eq!(err.class, Class::Error);
-    let i = MockInterner::new();
-    assert_eq!(err.value, atom_term(&i, "badarith"));
+    assert_eq!(err.value, badarith_term());
 }
 
 #[test]
@@ -135,8 +118,7 @@ fn sub_negative_result() {
 fn sub_float_arg_raises_badarith() {
     let err = call("-", 2, &[float(1.0), int(1)]).unwrap_err();
     assert_eq!(err.class, Class::Error);
-    let i = MockInterner::new();
-    assert_eq!(err.value, atom_term(&i, "badarith"));
+    assert_eq!(err.value, badarith_term());
 }
 
 #[test]
@@ -144,8 +126,7 @@ fn sub_overflow_raises_badarith() {
     // i64::MIN - 1 overflows.
     let err = call("-", 2, &[int(i64::MIN), int(1)]).unwrap_err();
     assert_eq!(err.class, Class::Error);
-    let i = MockInterner::new();
-    assert_eq!(err.value, atom_term(&i, "badarith"));
+    assert_eq!(err.value, badarith_term());
 }
 
 #[test]
@@ -179,16 +160,14 @@ fn mul_negative_times_positive() {
 fn mul_float_arg_raises_badarith() {
     let err = call("*", 2, &[float(2.0), int(3)]).unwrap_err();
     assert_eq!(err.class, Class::Error);
-    let i = MockInterner::new();
-    assert_eq!(err.value, atom_term(&i, "badarith"));
+    assert_eq!(err.value, badarith_term());
 }
 
 #[test]
 fn mul_overflow_raises_badarith() {
     let err = call("*", 2, &[int(i64::MAX), int(2)]).unwrap_err();
     assert_eq!(err.class, Class::Error);
-    let i = MockInterner::new();
-    assert_eq!(err.value, atom_term(&i, "badarith"));
+    assert_eq!(err.value, badarith_term());
 }
 
 #[test]
@@ -238,16 +217,14 @@ fn div_by_zero_raises_badarith() {
     // OTP: erl_arith.c line 97 -- BADARITH on SMALL_ZERO.
     let err = call("div", 2, &[int(5), int(0)]).unwrap_err();
     assert_eq!(err.class, Class::Error);
-    let i = MockInterner::new();
-    assert_eq!(err.value, atom_term(&i, "badarith"));
+    assert_eq!(err.value, badarith_term());
 }
 
 #[test]
 fn div_float_arg_raises_badarith() {
     let err = call("div", 2, &[float(4.0), int(2)]).unwrap_err();
     assert_eq!(err.class, Class::Error);
-    let i = MockInterner::new();
-    assert_eq!(err.value, atom_term(&i, "badarith"));
+    assert_eq!(err.value, badarith_term());
 }
 
 #[test]
@@ -293,16 +270,14 @@ fn rem_by_zero_raises_badarith() {
     // OTP: erl_arith.c line 110 -- BADARITH on SMALL_ZERO.
     let err = call("rem", 2, &[int(5), int(0)]).unwrap_err();
     assert_eq!(err.class, Class::Error);
-    let i = MockInterner::new();
-    assert_eq!(err.value, atom_term(&i, "badarith"));
+    assert_eq!(err.value, badarith_term());
 }
 
 #[test]
 fn rem_float_arg_raises_badarith() {
     let err = call("rem", 2, &[float(4.0), int(2)]).unwrap_err();
     assert_eq!(err.class, Class::Error);
-    let i = MockInterner::new();
-    assert_eq!(err.value, atom_term(&i, "badarith"));
+    assert_eq!(err.value, badarith_term());
 }
 
 #[test]

@@ -7,6 +7,8 @@ license.workspace = true
 description = "BIFs from the erlang: module -- v0.1 covers the subset needed for factorial; rewritten with the #[bif] macro at v0.2"
 
 [dependencies]
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
