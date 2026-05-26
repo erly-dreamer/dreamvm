@@ -124,10 +124,14 @@ once the bytes are read the rest is pure transformation.
   on a field that nothing reads.
 - **`CInf` (compile info) chunk.** `ParsedBeam::compile_info()` is
   available; `ModuleRepr` does not surface it at v0.1. *Engineering
-  reason:* compile info is used for tooling (understanding compiler
-  flags, source path) and hot-reload version checks; neither is a
-  v0.1 requirement. Included in a follow-on when `dreamvm-code-
-  server` needs compiler-option metadata for code-loading decisions.
+  reason:* the hot-reload version check that uses compile info is
+  the load-time predicate "is this `.beam` the same compile
+  artifact as what is already loaded?", and the answer at v0.1 is
+  the MD5 digest (already surfaced in `ModuleRepr::md5`). Lifting
+  `CInf` to a structured field requires deciding the version-
+  predicate shape, which is `dreamvm-code-server`'s scope at v0.3.
+  Adding the field with no consumer means the field's structure is
+  unconstrained and will likely be reshaped on its first real use.
 - **`FunT` (lambda / fun table) chunk.** Higher-order functions and
   `fun` literals require the lambda table for closure construction.
   The v0.1 acceptance test (`factorial(20)`) has no `fun` literals.
@@ -135,10 +139,17 @@ once the bytes are read the rest is pure transformation.
   v0.1; adding `FunT` decode now would produce a field with no
   consumer, and the lambda layout interacts with the GC and process
   model that land at v0.2.
-- **`Docs` (EEP 48 documentation) chunk.** Documentation-chunk decode
-  is useful for tooling (IDE integration, `h/1` in a shell). No
-  v0.1 consumer. *Engineering reason:* deferred until `dreamvm-cli`
-  ships an `inspect` subcommand that needs module documentation.
+- **`Docs` (EEP 48 documentation) chunk.** Documentation-chunk
+  decode is useful for tooling (IDE integration, `h/1` in a shell).
+  *Engineering reason:* the EEP 48 chunk format is per-language
+  (different encodings for Erlang docs vs Elixir docs vs Gleam docs);
+  decoding it correctly without a documented schema target requires
+  the per-language `dreamvm-bif-erlang` / future Elixir / Gleam BIF
+  surfaces to settle their formatting conventions first. Carrying
+  raw, unparsed `Docs` bytes in `ModuleRepr` would surface them as
+  an opaque blob that any downstream tooling would have to re-parse;
+  better to land the full decode alongside the first language-aware
+  consumer.
 - **Streaming / mmap load path.** `load_beam` reads the whole file
   into a `Vec<u8>` before parsing. A zero-copy mmap path is an
   optimization for large modules or hot-reload scenarios. *Engineering
@@ -204,8 +215,12 @@ once the bytes are read the rest is pure transformation.
 
 `load_beam` is not on the hot path; it runs at module-load time, not
 per-call. The budget is "don't be embarrassing" rather than
-microsecond-class. Benchmark: `cargo bench --bench load_beam` against
-a committed `kernel.beam` from the pinned OTP fixture set.
+microsecond-class. The numeric bounds above are projections from the
+chunk-decoding cost in `erly-beam-format` and `erly-beam-disasm`;
+they are not measured at v0.1. The criterion harness (`cargo bench
+--bench load_beam` against a committed `kernel.beam` from the pinned
+OTP fixture set) lands at v0.2 alongside the loader's first
+real-application-scale consumer.
 
 ## Test strategy
 

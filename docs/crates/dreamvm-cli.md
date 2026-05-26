@@ -139,14 +139,19 @@ skin over the `dreamvm` library; it owns no VM logic itself.
 
 ## Performance budget
 
-- **Cold startup:** < 50ms (process start to first output); measured by
-  `hyperfine 'dreamvm-cli --version'`.
+- **Cold startup:** < 50ms (process start to first output);
+  benchmark via `hyperfine 'dreamvm-cli --version'`.
 - **`run` end-to-end for `factorial(20)`:** < 100ms cold (process
-  start + `.beam` load + execution); measured by `hyperfine
+  start + `.beam` load + execution); benchmark via `hyperfine
   'dreamvm-cli run factorial.beam factorial:fact/1 20'`.
 
-Sub-millisecond startup is a post-v0.5 goal (needs a persistent VM
-process or prewarmed state).
+Numeric targets above are projections from the constituent-crate
+cold-startup costs; not measured at v0.1 (no `hyperfine` baseline
+committed). A measured baseline lands at v0.2 alongside the
+`dreamvm-interp` criterion harness, when the per-instruction cost
+shape is stable enough to make CLI-level wall-time targets
+meaningful. Sub-millisecond startup is a post-v0.5 goal (needs a
+persistent VM process or prewarmed state).
 
 ## Test strategy
 

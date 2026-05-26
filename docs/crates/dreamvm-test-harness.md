@@ -34,38 +34,52 @@ dependencies]` only; ships no production code.
   `HarnessError::LoadError(dreamvm::VmError)` on `Vm::load` failure.
 
 - **`Harness::call(module: &str, function: &str, args: &[Term]) -> CallResult`**
-  -- wraps `Vm::call`. Returns a `CallResult`, a rich result type with
+  -- wraps `Vm::call`. Returns a `CallResult`, a result wrapper with
   assertion helpers:
   - `.expect_ok(self) -> Term` -- asserts no exception; returns the
     return value; panics with a helpful message otherwise.
-  - `.expect_exception(self) -> ExceptionInfo` -- asserts an exception
-    was raised; returns its class, reason, and stack trace.
-  - `.expect_reductions(self, n: u64) -> &Self` -- asserts the call
-    consumed exactly `n` reductions; returns `&Self` for chaining.
+  - `.expect_exception(self) -> dreamvm_error::Exception` -- asserts an
+    exception was raised; returns the full `Exception` value (class,
+    value, stacktrace shape).
+  - `.expect_value(self, expected: Term)` -- assert helper for a known
+    return value; panics with a diff if the result is `Err` or the
+    value differs.
+  - `.expect_reductions(self, n: u64)` -- deferred to v0.2 with the
+    reduction-count oracle (see `dreamvm-interp` Deferred section);
+    not present at v0.1.
 
-- **`assert_matches_oracle(call_result: &CallResult, oracle_path: &Path)`**
-  -- loads a committed oracle TOML from `oracle_path` and asserts the
-  `CallResult` matches each `OracleEntry` in the file. Panics with a
-  diff-shaped message on any mismatch. The oracle TOML begins with a
-  comment block recording the OTP version, generation date, and the
-  xtask command that produced it; `assert_matches_oracle` reads those
-  fields for diagnostic output on failure.
+- **`pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError>`**
+  -- loads a committed oracle TOML from `path` and deserialises it
+  into a typed `OracleFile` (provenance + entries).
+- **`pub fn assert_matches_oracle(call_result: &CallResult, entry: &OracleEntry)`**
+  -- asserts the `CallResult` matches the entry, panicking with a
+  diff-shaped message on any mismatch.
+
+- **`pub struct OracleFile`** -- `{ provenance: OracleProvenance,
+  entries: Vec<OracleEntry> }`.
+- **`pub struct OracleProvenance`** -- the TOML `[provenance]`
+  section: `otp_version`, `generated_at`, `xtask_command`. Read for
+  diagnostic output on oracle mismatches.
 
 - **`pub struct OracleEntry`** -- the TOML-deserializable entry shape.
-  Fields:
+  Fields at v0.1:
+  - `name: String` -- entry label (e.g. `"factorial_20"`); used in
+    diagnostic output.
   - `args: Vec<String>` -- input arguments in human-readable term
-    notation (used for labelling; the harness re-parses them via
-    `dreamvm::term::parse_term_notation`).
-  - `expected_return: Option<String>` -- expected return value in term
-    notation; `None` if the entry expects an exception.
-  - `expected_exception: Option<OracleException>` -- expected exception
-    class and reason; `None` if the entry expects a normal return.
-  - `expected_reductions: Option<u64>` -- expected reduction count;
-    `None` to skip the reduction assertion for this entry.
+    notation (re-parsed via `dreamvm::term::parse_term_notation`).
+  - `expected_value: Option<String>` -- expected return value in
+    term notation; `None` if the entry expects an exception.
+  - `expected_exception: Option<String>` -- expected exception class
+    name (`"error"` / `"exit"` / `"throw"`); `None` if the entry
+    expects a normal return. v0.1 asserts class only; structured
+    reason matching lands at v0.2 with the term-notation parser
+    expansion that lets oracles encode `{Reason, Trace}` tuples.
 
-- **`pub struct OracleException`** -- the nested exception shape within
-  `OracleEntry`. Fields: `class: String` (`"error"`, `"exit"`, or
-  `"throw"`), `reason: String` (term notation).
+  v0.1 deliberately keeps `expected_exception` as a plain class
+  string (not a nested `OracleException` struct with a reason field)
+  because v0.1's term-notation parser handles integers only -- a
+  structured reason field would have no way to encode the tuple
+  reasons OTP produces. The richer shape lands at v0.2.
 
 - **`gen_oracle_input` helpers** -- curated-input builders used by the
   xtask oracle-generation subcommands when constructing the input sets
@@ -74,21 +88,24 @@ dependencies]` only; ships no production code.
   gen_oracle_input` and are the single source of truth for what inputs
   each oracle covers.
 
-- **BDD-shaped fluent helpers** -- a `GivenModule`, `WhenCalled`, and
-  `ThenAssert` builder chain:
+- **BDD-shaped fluent helpers** -- a `ModuleContext` / `CallBuilder`
+  builder chain:
   ```rust
   harness.given_module("factorial")
-         .when_called("fact", &[10.into()])
-         .then_returns(3628800.into());
+         .when_called("fact", &[Term(Repr::Int(10))])
+         .then_returns(Term(Repr::Int(3628800)));
 
-  harness.given_module("factorial")
-         .when_called("fact", &[10.into()])
-         .then_exception("error", &atom!("function_clause"));
+  harness.given_module("exceptions")
+         .when_called("raise_error", &[Term(Repr::Int(1))])
+         .then_exception(dreamvm_error::Class::Error);
   ```
-  `given_module` asserts the named fixture is already loaded (returns
-  `GivenModule`); `when_called` records the call site (returns
-  `WhenCalled`); `then_returns` / `then_exception` drive `Harness::call`
-  and delegate to the appropriate `CallResult` assertion helper.
+  `given_module` returns a `ModuleContext` bound to the loaded
+  module; `when_called` records the call site (returns `CallBuilder`);
+  `then_returns` / `then_exception` drive `Harness::call` and delegate
+  to the appropriate `CallResult` assertion helper. The v0.1 oracle
+  uses class-only assertions for exceptions (see `OracleEntry` above);
+  the `then_exception` helper accepts a `dreamvm_error::Class` for the
+  same reason.
 
 ## Out of scope
 
@@ -131,13 +148,18 @@ dependencies]` only; ships no production code.
 
 ## Definition of done (v0.1)
 
-- `Harness`, `CallResult`, `OracleEntry`, `OracleException`,
-  `HarnessError` types defined, public, and documented.
+- `Harness`, `CallResult`, `ModuleContext`, `CallBuilder`,
+  `OracleFile`, `OracleProvenance`, `OracleEntry`, `HarnessError`
+  types defined, public, and documented. (The `OracleException`
+  struct shape from earlier drafts deferred to v0.2; v0.1 uses
+  `expected_exception: Option<String>` on `OracleEntry` directly --
+  see Scope section for the engineering reason.)
 - `Harness::new`, `load_fixture`, and `call` implemented against the
   v0.1 `dreamvm` crate's `Vm` API.
-- `assert_matches_oracle` parses a TOML oracle file and asserts
-  return value, exception class / reason, and reduction count per
-  entry.
+- `load_oracle` parses a TOML oracle file into `OracleFile`;
+  `assert_matches_oracle` asserts return value or exception class per
+  entry. Structured exception-reason and reduction-count assertions
+  deferred to v0.2 (see Scope and Deferred sections).
 - BDD-shaped fluent helpers (`given_module` / `when_called` /
   `then_returns` / `then_exception`) compile and tests written with
   them read as specification prose.
@@ -174,14 +196,18 @@ for `Harness::new`, `load_fixture`, and a single `call` with a trivial
 - **Harness self-tests**: the harness wraps `Vm`; if `Vm`'s API
   changes shape, the harness tests catch it. Tests exercise each
   public method against a known-good fixture (`factorial.beam`).
-- **Snapshot tests for oracle TOML deserialization**: a committed
-  sample oracle TOML is parsed and the resulting `Vec<OracleEntry>` is
-  compared against a hard-coded expected value. Catches regressions in
-  the TOML schema.
-- **Property tests for `OracleEntry` round-trip**: serialize an
-  `OracleEntry` to TOML and deserialize back; assert the result equals
-  the original. Verifies `serde` derive correctness and TOML encoding
-  symmetry. Uses `proptest`.
+- **Oracle TOML deserialization**: the committed `dreamvm-interp` and
+  `dreamvm-bif-erlang` oracle TOML files are parsed and asserted
+  entry-by-entry against real `Vm` execution via the consuming crates'
+  `tests/oracle.rs`. The harness's `load_oracle` and
+  `assert_matches_oracle` paths are exercised end-to-end there;
+  isolated schema snapshot tests deferred to v0.2 when the schema
+  expands (reduction counts, structured exception reasons).
+- **Property tests for `OracleEntry` round-trip**: deferred to v0.2.
+  No `proptest` dependency is wired at v0.1; the schema is small
+  enough that the integration usage in the consuming crates catches
+  shape regressions. Adding proptest is paired with the v0.2 schema
+  expansion that introduces fields worth round-tripping.
 - **Integration smoke**: a test that loads `factorial.beam`, calls
   `fact/1` with a known input, and asserts via both the fluent helpers
   and `assert_matches_oracle` against a committed oracle file. Green
@@ -206,10 +232,9 @@ functions.
 - `serde` with the `derive` feature -- `OracleEntry` and
   `OracleException` deserialization.
 - `toml` (workspace dep) -- oracle TOML file parsing.
-- `proptest` (dev-dep) -- property tests for `OracleEntry` round-trip.
-
 No production dependencies beyond `serde` and `toml`; the crate is
-test-only by design.
+test-only by design. `proptest` is not wired at v0.1 (see Test
+strategy); it lands with the v0.2 schema expansion.
 
 ## Open questions
 
@@ -219,13 +244,13 @@ test-only by design.
   needs a spec and a `dreamvm::term::parse_term_notation` entry point.
   Placeholder notation (Erlang-style) is the obvious choice; confirm
   when `dreamvm-term` has a `Display` impl.
-- **Reduction count sensitivity.** The `expected_reductions` field
-  asserts an exact count. Exact counts may be brittle if the
-  interpreter's reduction accounting changes between commits. Consider
-  a tolerance band (`expected_reductions_min` / `_max`) or a
-  `#[ignore]` attribute for reduction assertions until the scheduler
-  model stabilises. Decide before v0.1 ships.
-- **`proptest` vs `quickcheck`.** The test-infrastructure design
-  discussion does not mandate one over the other; `proptest` is the
-  current assumption here based on its shrinking quality. Confirm when
-  the workspace-level property-test crate choice is settled.
+- **Reduction count sensitivity.** Resolved: deferred to v0.2.
+  The `expected_reductions` field and `expect_reductions` helper are
+  not present at v0.1; reduction-count oracle entries land with the
+  per-instruction cost model in `dreamvm-interp` at v0.2. Tolerance-
+  band vs exact-count remains an open question to settle when the
+  field is added.
+- **`proptest` vs `quickcheck`.** Not relevant at v0.1 (no property
+  tests wired). The decision lands when the v0.2 schema expansion
+  introduces fields worth property-testing; `proptest` remains the
+  current assumption based on shrinking quality.

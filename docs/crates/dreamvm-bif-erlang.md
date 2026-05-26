@@ -1,13 +1,13 @@
 # dreamvm-bif-erlang
 
-Status: in progress
+Status: ready
 Milestone: v0.1
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
 
 Native Rust implementations of the `erlang:` module BIFs needed to
-run the v0.1 factorial path. v0.1 is hand-written: 16 BIFs, a
+run the v0.1 factorial path. v0.1 is hand-written: 18 BIFs, a
 static registration array, and a hand-rolled dispatcher. The
 hand-written shape mirrors what the `#[bif]` proc-macro from
 `dreamvm-bif-macro` will generate at v0.2, so the rewrite is a
@@ -38,6 +38,8 @@ Comparison (each `cost = 1`):
 - `erlang:>/2` -- greater-than
 - `erlang:=</2` -- less-than-or-equal
 - `erlang:>=/2` -- greater-than-or-equal
+- `erlang:/=/2` -- structural inequality (coercion mirrors `==/2`)
+- `erlang:=/=/2` -- exact inequality (no coercion; mirrors `=:=/2`)
 
 Type tests / guards (each `cost = 1`):
 - `erlang:is_integer/1` -- returns `true` or `false` as `Term`; never raises
@@ -67,17 +69,20 @@ macro; the signature stays the same.
 Hand-written BIFs register via a static array consumed at startup:
 
 ```rust
-pub static V0_1_BIFS: &[(&str, &str, u32, BifImpl)] = &[
-    ("erlang", "+", 2, bif_add), ..., ("erlang", "exit", 1, bif_exit),
+pub static BIF_REGISTRY: &[BifEntry] = &[
+    BifEntry { module: "erlang", function: "+", arity: 2, cost: 2, dispatch: bif_add },
+    /* ... */
+    BifEntry { module: "erlang", function: "exit", arity: 1, cost: 1, dispatch: bif_exit },
 ];
 ```
 
-where `BifImpl = fn(&[Term]) -> Result<Term, Exception>`. The
-interpreter's `bif_table` is a `BTreeMap<(AtomIndex, AtomIndex, u32),
-BifImpl>` built once at `Vm::new()`. `BifRef(u32)` indexes that
-table; stable within a VM instance, re-resolved on restart. At v0.2
-this is replaced by `inventory`-based registration from the `#[bif]`
-macro.
+where `BifFn = fn(&[Term], &dyn AtomInterner) -> Result<Term, Exception>`.
+`BifTable::new()` walks the registry and builds a `HashMap<(module,
+function, arity), BifRef>` for `lookup`; the `BifRef(u32)` is the
+position in `BIF_REGISTRY` and stable within a VM instance, re-resolved
+on restart. At v0.2 this is replaced by `inventory`-based registration
+from the `#[bif]` macro; the public surface (`BifTable::new`, `lookup`,
+`entry`, `dispatch`, `BifResolver` impl) stays the same.
 
 ### Reduction-cost accounting
 
@@ -147,9 +152,9 @@ v0.2. The rewrite is mechanical.
 
 ## Definition of done (v0.1)
 
-- All 16 BIFs implemented; `dispatch(bif: BifRef, args: &[Term]) ->
+- All 18 BIFs implemented; `dispatch(bif: BifRef, args: &[Term]) ->
   Result<Term, Exception>` callable from `dreamvm-interp`; each BIF
-  reachable via `V0_1_BIFS` and its resolved `BifRef`.
+  reachable via `BIF_REGISTRY` and its resolved `BifRef`.
 - Dispatch-level unit tests for each BIF: at least one happy-path
   call through `dispatch(...)`.
 - Real-fixture tests via `.beam` files in `dreamvm-test-fixtures`:
@@ -183,7 +188,11 @@ v0.2. The rewrite is mechanical.
   budget target; not on any hot path.
 
 Benchmarks: `criterion` microbenchmarks calling through `dispatch(...)`
-with pre-constructed `Term` args. Baseline committed at v0.1 ship.
+with pre-constructed `Term` args. Not measured at v0.1; the criterion
+harness lands at v0.2 when the `#[bif]` macro rewrite changes the
+dispatch shape (per ADR 0003) and a baseline is worth pinning. The
+v0.1 numeric targets above are projections from the table-lookup +
+function-pointer-call cost; they are not measured budgets.
 
 ## Test strategy
 
@@ -215,15 +224,25 @@ way.
 
 ## Open questions
 
+(none open at v0.1 ship; the float / bigint / coercion items below
+graduated from open questions into documented v0.1 deferrals.)
+
+Closed by the v0.1 implementation (recorded for the next
+maintainer):
+
 - **Float handling in arithmetic BIFs.** v0.1 targets integer-only
   arithmetic; `+/2` et al. raise `error:badarith` on float args.
-  OTP promotes floats through mixed arithmetic. The divergence is
-  documented; full float arithmetic lands at v0.2.
+  OTP promotes floats through mixed arithmetic. Documented v0.1
+  divergence; full float arithmetic lands at v0.2 when
+  `dreamvm-term` and `dreamvm-gc` settle the boxed-float layout.
 - **i64 overflow behaviour.** v0.1 ships `Int(i64)` only (see
   `dreamvm-term` scope doc). On overflow, arithmetic BIFs raise
   `error:badarith`; OTP silently promotes to bigint. OTP-compatible
-  overflow semantics land when `dreamvm-term` adds `BigInt` at v0.2.
+  overflow semantics land when `dreamvm-term` adds `BigInt` at v0.2
+  (the allocator dep gates both deferrals together).
 - **`==/2` float coercion.** OTP's `==` coerces (`1 == 1.0` is
-  `true`); `=:=` does not. v0.1 implements both but factorial only
-  exercises integer-vs-integer. Float coercion in `==/2` is
-  implemented but not differential-tested until v0.2.
+  `true`); `=:=` does not. v0.1 implements both; the integer-only
+  factorial path exercises only `=:=` semantics. Float coercion is
+  not differential-tested until v0.2 when `dreamvm-term` gains
+  `Float`-vs-`Int` cross-tag tests and the term-notation parser
+  expansion enables oracle entries for mixed-numeric inputs.

@@ -179,12 +179,14 @@ directly.
   heap and process model introduced in `dreamvm-interp` at v0.1 and
   `dreamvm-gc` at v0.2; a dependency here would invert the layer order.
 - **`SelectVal` case table as `Box<[(Term, Label)]>`.** Currently uses
-  `Vec<(Term, Label)>` because the case count is variable. The fixed-size
-  constraint is bent here: `SelectVal` carries a heap allocation. Deferred
-  to v0.2 when benchmarking can inform whether inline storage or a
-  separately-stored case table is worth the complexity. *Engineering
-  reason:* acceptable at v0.1 scale; the benchmark infrastructure
-  (`criterion`-based) lands with the v0.1 module.
+  `Vec<(Term, Label)>` because the case count is variable. The
+  fixed-size constraint is bent here: `SelectVal` carries a heap
+  allocation. *Engineering reason:* picking between inline storage,
+  boxed slice, or a separately-stored case table requires
+  representative workloads to measure dispatch cost; the v0.1 fixtures
+  exercise `SelectVal` only at trivial case counts. The decision lands
+  at v0.2 alongside the criterion harness and the broader opcode
+  coverage that brings realistic case-table sizes into the picture.
 
 ## Definition of done (v0.1)
 
@@ -222,15 +224,20 @@ directly.
 
 - **`lower()` per module:** <100us for a small module (factorial-class,
   ~5 functions, ~50 instructions). <10ms for a Phoenix.Endpoint-class
-  module (~500 functions, ~5000 instructions). Measured in a
-  `criterion`-based benchmark under `crates/dreamvm-ir/benches/`.
+  module (~500 functions, ~5000 instructions). Not measured at v0.1;
+  the criterion harness under `crates/dreamvm-ir/benches/` lands at
+  v0.2 alongside the v0.2 opcode-coverage expansion that will exercise
+  realistic application-module sizes. The factorial-class lowering
+  pass is dominated by per-opcode `match` arms; the numeric bound is
+  a projection, not a measurement.
 - The hot-path cost of reading `Instruction` values in the interpreter
   dispatch loop is `dreamvm-interp`'s concern; `dreamvm-ir`'s budget is
   decode time only.
 - Memory: the fixed-size instruction encoding costs more than a
   variable-length alternative. At the scale of a small module this is
   negligible; at Phoenix scale it is measurable but acceptable
-  (decision-deck #5 documents the trade-off explicitly).
+  (decision-deck #5 documents the trade-off explicitly). Memory cost
+  not measured at v0.1.
 
 ## Test strategy
 

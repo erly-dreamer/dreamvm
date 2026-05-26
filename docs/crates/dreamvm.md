@@ -24,12 +24,16 @@ exposed to it and will not need to change as those internals grow.
   inventory. Constructed once; reused across `load` and `call`
   invocations.
 
-- **`Vm::new() -> Result<Vm, VmError>`** -- construct a VM with
-  default configuration: initialises the atom table with well-known
-  atoms (`ok`, `error`, `true`, `false`, `nil`, etc.), builds the BIF
-  registry from `dreamvm-bif-erlang`'s static inventory, and
-  constructs an empty `ModuleRegistry`. No heap allocation beyond
-  that; no background threads.
+- **`Vm::new() -> Self`** -- construct a VM with default
+  configuration: initialises the atom table (default cap matches
+  OTP's `+t` 1M-atom limit), builds the BIF registry from
+  `dreamvm-bif-erlang`'s static inventory, and constructs an empty
+  module store. Infallible at v0.1 (no path that can fail without a
+  programmer error); returns `Self` directly. `Vm::with_config`
+  returning `Result` is the v0.2 fallible path (see Deferred). Well-
+  known atoms (`ok`, `error`, `true`, `false`, etc.) are interned
+  lazily on first use rather than pre-seeded; the atom table's cap
+  is enforced regardless of when atoms are interned.
 
 - **`Vm::load(&mut self, path: impl AsRef<Path>) -> Result<(), VmError>`**
   -- load a `.beam` file into the module registry. Delegates to
@@ -137,8 +141,8 @@ exposed to it and will not need to change as those internals grow.
 - `VmError` variants cover `LoadError`, `CallError`, `UnknownModule`,
   `UnknownFunction`; each carries enough detail for `dreamvm-cli` to
   produce a clean error message without further introspection.
-- Integration test: `Vm::new()?; vm.load("factorial.beam")?;
-  vm.call("factorial", "fact", &[Term::Int(20)])?` returns
+- Integration test: `Vm::new(); vm.load("factorial.beam")?;
+  vm.call("factorial", "fact", &[Term::Int(20).into()])?` returns
   `Term::Int(2432902008176640000)`.
 - Error-path integration tests: missing module returns
   `VmError::UnknownModule`; missing function returns
@@ -163,8 +167,14 @@ exposed to it and will not need to change as those internals grow.
   one module-registry lookup, one function-export lookup, one
   `Process` construction, one call into the interpreter.
 
-Benchmarks: `cargo bench -p dreamvm` against the factorial fixture.
-Baselines committed to `crates/dreamvm/benches/`.
+Benchmarks: not measured at v0.1. The `cargo bench -p dreamvm`
+harness against the factorial fixture and committed baselines under
+`crates/dreamvm/benches/` land at v0.2 alongside the
+`dreamvm-interp` benchmark harness (the dispatch overhead added here
+is too small to measure meaningfully without first benchmarking the
+interpreter regime). The numeric targets above are projections from
+the constituent crates' implementations; they are not measured
+budgets.
 
 ## Test strategy
 

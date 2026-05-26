@@ -136,7 +136,10 @@ canonical identity remains in erly.
   BEAM term ordering is transitively verified by the C2 dreamvm-interp
   and dreamvm-bif-erlang oracles via real execution paths.
 - Real-fixture tests via `erly-etf` round-trip (encode `Term`,
-  decode via OTP's `binary_to_term/1`, compare).
+  decode via OTP's `binary_to_term/1`, compare): deferred to v0.2.
+  See Open questions / future work below. Constructed-input conversion
+  round-trips and the property-test suite for term ordering cover the
+  v0.1 surface; ETF I/O has no v0.1 consumer.
 - Scope doc bumped to `Status: ready` after the release-readiness
   walk per ADR 0005.
 
@@ -154,6 +157,11 @@ canonical identity remains in erly.
 
 Cold-path workloads (BigInt construction, Tuple cloning) are
 "don't be embarrassing" -- not measured at v0.1.
+
+The hot-path numbers above are projections from the `#[repr(transparent)]`
+layout and discriminant-match cost; they are not measured at v0.1. The
+criterion harness lands with v0.2 alongside the bigint variant. The
+budget is "don't be embarrassing" pending that measurement.
 
 ## Test strategy
 
@@ -197,3 +205,10 @@ No DREAM-crate dependencies; this is the foundation.
 - **Should `Term` impl `Display`?** Useful for debugging; the
   default `Debug` derive is verbose. v0.1 defers; impl when a
   consumer (probably `dreamvm-cli`'s error reporter) needs it.
+- **ETF round-trip real-fixture tests** (`binary_to_term/1` on
+  pinned OTP, decode via `erly-etf`, encode back, compare bytes).
+  v0.1 has no `erly-etf` dependency in `dreamvm-term` (the conversion
+  trait surface lands as a v0.2 ETF I/O follow-on per the
+  Out-of-domain note above). Trigger: when a v0.2 consumer needs
+  `Term <-> erly_etf::Term` conversion, wire it up and add the
+  round-trip fixture under `dreamvm-test-fixtures`.

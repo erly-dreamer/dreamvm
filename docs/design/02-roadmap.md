@@ -20,15 +20,17 @@ microcontroller) are post-headline.
 
 | Crate                  | Layer | v0.1   | v0.2   | v0.3   | v0.4   | v0.5   |
 | ---------------------- | ----- | ------ | ------ | ------ | ------ | ------ |
-| dreamvm-term           | 4     | new    | grow   | grow   | grow   | stable |
-| dreamvm-loader         | 4     | new    | stable | grow   | stable | stable |
-| dreamvm-atom-table     | 5     | new    | stable | stable | stable | grow   |
-| dreamvm-error          | 5     | new    | grow   | stable | stable | stable |
-| dreamvm-ir             | 6     | new    | grow   | grow   | grow   | stable |
-| dreamvm-bif-erlang     | 6     | new    | rewrite| grow   | grow   | stable |
-| dreamvm-interp         | 7     | new    | grow   | grow   | grow   | grow   |
-| dreamvm                | 7     | new    | grow   | grow   | grow   | grow   |
-| dreamvm-cli            | 8     | new    | grow   | grow   | grow   | grow   |
+| dreamvm-term           | 4     | ready  | grow   | grow   | grow   | stable |
+| dreamvm-loader         | 4     | ready  | stable | grow   | stable | stable |
+| dreamvm-atom-table     | 5     | ready  | stable | stable | stable | grow   |
+| dreamvm-error          | 5     | ready  | grow   | stable | stable | stable |
+| dreamvm-ir             | 6     | ready  | grow   | grow   | grow   | stable |
+| dreamvm-bif-erlang     | 6     | ready  | rewrite| grow   | grow   | stable |
+| dreamvm-interp         | 7     | ready  | grow   | grow   | grow   | grow   |
+| dreamvm                | 7     | ready  | grow   | grow   | grow   | grow   |
+| dreamvm-cli            | 8     | ready  | grow   | grow   | grow   | grow   |
+| dreamvm-test-harness   | n/a   | ready  | grow   | grow   | grow   | grow   |
+| dreamvm-test-fixtures  | n/a   | ready  | grow   | grow   | grow   | grow   |
 | dreamvm-bif-macro      | n/a   | --     | new    | stable | stable | stable |
 | dreamvm-mailbox        | 5     | --     | new    | grow   | grow   | grow   |
 | dreamvm-process        | 6     | --     | new    | grow   | grow   | grow   |
@@ -53,9 +55,12 @@ microcontroller) are post-headline.
 | dreamvm-config         | 7     | --     | --     | --     | --     | new    |
 | dreamvm-logging        | 7     | --     | --     | --     | --     | new    |
 
-Status legend: `new` = first ships this milestone; `grow` = scope
-expands; `rewrite` = significant refactor against new substrate;
-`stable` = no change. Layer numbers are projections; the xtask
+Status legend: `new` = first ships this milestone (scope doc
+declares the deliverable, not yet implemented); `ready` = scope
+doc at `Status: ready` for this milestone with the release-
+readiness walk per ADR 0005 clean; `grow` = scope expands;
+`rewrite` = significant refactor against new substrate; `stable`
+= no change. Layer numbers are projections; the xtask
 `layer_map` is the authoritative source.
 
 ## v0.1 -- bootstrap (factorial runs)

@@ -20,48 +20,59 @@ un-JIT'd functions and unsupported opcodes.
 
 ## Scope
 
-- **`pub struct ProcessImpl<P: SchedulingPolicy>`** -- the per-process state
-  block. Fields:
+- **`pub struct Process`** -- the per-process interpreter state.
+  v0.1 fields are direct (no `SchedulingPolicy` generic at v0.1; the
+  generic shape lands at v0.2 when a second pool exists to validate
+  the abstraction):
   - `pid: Pid` -- process identity; assigned at process creation.
-  - `registers: RegisterFile` -- the X and Y register file (see below).
-  - `heap: Heap` -- v0.1 stub: a fixed-size arena sufficient for the
-    factorial run path; no collection, no overflow handling. Full heap
-    layout and allocator integration land at v0.2 with `dreamvm-gc`.
-  - `fcalls: i32` -- reduction counter. Decremented by
-    `P::CostModel::cost(&instr)` at each instruction. Reaches zero only in
-    long-running programs; v0.1 has no scheduler to yield into but the
-    field and decrement are present so v0.2 can attach the yield path
-    without changing the `Process` layout.
-  - `instruction_pointer: InstructionPointer` -- the current position in the
-    IR instruction stream. `InstructionPointer` is
-    `(FunctionIndex, InstructionOffset)` within the executing `DreamModule`;
-    kept as a pair so module-level label resolution is a single array index.
-  - `_policy: PhantomData<P>` -- zero-size compile-time tag for the
-    scheduling policy.
+  - `x_regs: Vec<Term>` -- X-register file; fixed 1024-slot
+    allocation matching BEAM's register count per decision-deck #4.
+    A `Vec<Term>` rather than `[Term; 1024]` because `Term` is not
+    `Copy` (the v0.1 boxed-tagged representation owns heap fields
+    for `Cons` / `Tuple`); the allocation is one-shot at process
+    construction. Out-of-bounds writes return
+    `InterpError::RegisterOutOfBounds`.
+  - `y_stack: Vec<Term>` -- Y-register stack (stack-frame locals;
+    `Allocate` pushes, `Deallocate` pops).
+  - `call_stack: Vec<ReturnFrame>` -- call-return stack pushed on
+    `Call`, popped on `Return`. v0.1 `ReturnFrame` holds just the
+    return IP; Y-register frames live separately on `y_stack`.
+  - `fcalls: i32` -- reduction counter. Decremented by 1 per
+    instruction (uniform cost at v0.1). Reaches zero only in
+    long-running programs; v0.1 has no scheduler to yield into but
+    the field and decrement are present so v0.2 can attach the yield
+    path without changing the `Process` layout. Initial value 4000
+    matches BEAM's default.
+  - `ip: usize` -- instruction pointer: offset into
+    `DreamModule::instructions`. Direct flat-stream indexing per the
+    `DreamModule` shape (see `dreamvm-ir`).
 
-- **`pub type Process = ProcessImpl<LatencyPolicy>`** -- the v0.1 public
-  alias. Hides the `P` generic from callers at v0.1; the alias unwinds at
-  v0.2 when a second pool (ThroughputPolicy) is added and the multi-pool
-  type-erasure point moves to the `dreamvm` top-level crate.
+- **Forward compatibility** -- The `ProcessImpl<P: SchedulingPolicy>`
+  / `RegisterFile` / `InstructionPointer` shapes referenced in
+  decision-deck #4 are not present at v0.1; they land at v0.2 when
+  `ThroughputPolicy` arrives to validate the generic abstraction.
+  v0.1 ships the simplest shape that runs factorial; the v0.2
+  refactor reshapes `Process` without changing the `dreamvm` public
+  surface (the `Vm` handle insulates downstream callers).
 
-- **`pub struct RegisterFile`** -- X registers (0..1023) and Y registers
-  (the current stack frame's saved slots). Per decision-deck #4, the X
-  array is a fixed 1024-entry allocation (`[Term; 1024]`) per process,
-  matching BEAM's register count and avoiding per-call allocation.
-  Y registers are `Vec<Term>` -- stack-allocated via the process's
-  `y_stack` field. v0.1 ships a growable allocation for Y (pushed by
-  `Allocate`, popped by `Deallocate`); the 1024-slot X array is
-  pre-allocated at process creation. Out-of-bounds register accesses
-  (both X and Y) return `InterpError::RegisterOutOfBounds` per the
-  fail-fast invariant in `docs/stewardship/resilience.md`.
+- **`pub fn run(process: &mut Process, module: &DreamModule, bif_table: &BifTable, atom_interner: &dyn AtomInterner) -> Result<Term, InterpError>`**
+  -- the dispatcher entry point. Drives the inner loop until the
+  top-level function returns normally or an unhandled exception
+  propagates to the top. Takes the BIF table and atom interner by
+  reference so BIF dispatch and atom comparisons inside opcode arms
+  do not need to re-resolve them per instruction. Returns the value
+  in `X[0]` on normal return.
 
-- **`pub fn run(process: &mut Process, module: &DreamModule) -> Result<Term, InterpError>`**
-  -- the dispatcher entry point. Drives the inner loop until the top-level
-  function returns normally or an unhandled exception propagates to the top.
+- **`pub fn call_function(module: &DreamModule, function: AtomIndex, args: &[Term], bif_table: &BifTable, atom_interner: &dyn AtomInterner) -> Result<Term, InterpError>`**
+  -- entry helper used by `dreamvm::Vm::call`. Constructs a fresh
+  `Process`, loads `args` into `X[0..]`, sets the IP to the named
+  function's entry label, and calls `run`. Returns
+  `InterpError::FunctionNotFound` if the (name, arity) tuple is not
+  exported.
 
 - **The dispatcher loop** -- the inner hot path inside `run`:
-  1. Fetch: `module.fetch(process.instruction_pointer)` -- direct array
-     index into `DreamFunction::instructions`; no secondary operand
+  1. Fetch: `module.instructions.get(process.ip)` -- direct array
+     index into `DreamModule::instructions`; no secondary operand
      dispatch (per decision-deck #5 fixed-size encoding).
   2. Reduce: `process.fcalls -= 1` -- uniform cost per instruction at v0.1.
      No `CostModel` trait at this layer; v0.1 has only `LatencyPolicy` with
@@ -230,8 +241,13 @@ un-JIT'd functions and unsupported opcodes.
 - **Factorial(20) end-to-end:** <500us. C BEAM is in single-digit
   microseconds; 500us is the "don't be embarrassing" bound.
 - **Function call overhead (CallOnly path):** <100ns per tail call.
-- **Benchmarks:** `criterion`-based under `crates/dreamvm-interp/benches/`.
-  Baselines committed via `cargo xtask gen-bench-baseline`.
+- **Benchmarks:** not measured at v0.1. The `criterion`-based harness
+  under `crates/dreamvm-interp/benches/` and the
+  `cargo xtask gen-bench-baseline` subcommand land at v0.2 when the
+  generic `Dispatcher<P>` shape is in place and a per-pool monomorphized
+  body exists to compare against. The numeric targets above are
+  projections from the interpreter regime (dispatch overhead bounded by
+  the per-opcode `match` arm cost); they are not measured budgets.
 
 ## Test strategy
 
@@ -270,12 +286,14 @@ the scheduler exists.
 - `dreamvm-error` (workspace dep). `Exception` type wrapped by
   `InterpError::Exception`; exception class taxonomy used in the
   exception propagation path.
-- `dreamvm-ir` (workspace dep). `DreamModule`, `DreamFunction`,
+- `dreamvm-ir` (workspace dep). `DreamModule`, `FunctionIr`,
   `Instruction`, `Register`, `Label` -- the IR the dispatcher consumes.
 - `dreamvm-term` (workspace dep). `Term`, `Repr`, `Pid` -- the value
   currency throughout the dispatcher and register file.
-- `dreamvm-bif-erlang` (workspace dep). Inventory-registered BIFs resolved
-  by `BifRef` at `GcBif2` dispatch time.
+- `dreamvm-bif-erlang` (workspace dep). The static `BIF_REGISTRY`
+  resolved by `BifRef` at every BIF-dispatching opcode (`GcBif1`/`2`,
+  `Bif1`/`2`, `CallExt`, `CallExtOnly`). v0.1 hand-rolled dispatcher;
+  v0.2 `#[bif]` macro replacement keeps the call shape unchanged.
 
 ## Open questions
 

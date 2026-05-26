@@ -1,6 +1,6 @@
 # dreamvm-error
 
-Status: in-progress
+Status: ready
 Milestone: v0.1
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -96,11 +96,15 @@ Sits at layer 5, above `dreamvm-term` (which it depends on for
   interpreter allocates these on its virtual stack; this crate
   defines the shape; `dreamvm-interp` manages the stack.
 
-- **Stack-trace generation entry point** --
-  `StackTrace::capture(depth: usize) -> StackTrace`; collects raw
-  code pointers up to `depth` (default 32). Materialization
-  (`StackTrace::materialize(&self, module_registry: &dyn ModuleMeta)
-  -> Vec<StackFrame>`) is separate and called lazily.
+- **Stack-trace primitives** -- `StackTrace::empty()`, `::new()`,
+  `::push(frame)`, `::frames()`, `::depth()`, `::is_empty()`. v0.1 ships
+  the data shape and the push-based construction path used by the
+  interpreter; runtime capture from raw code pointers
+  (`StackTrace::capture(depth)`) and lazy materialization through a
+  `ModuleMeta` trait are deferred to v0.2 with `dreamvm-interp`'s
+  try/catch and stack-frame work. Until then, `to_beam_tuple` emits
+  `[]` for the stacktrace element, which is BEAM-compatible for code
+  that does not inspect the trace.
 
 - **Conversion helpers** -- `Exception::to_beam_tuple(&self, interner:
   &impl AtomInterner) -> Term` produces the `{Class, Reason,
@@ -167,6 +171,28 @@ Sits at layer 5, above `dreamvm-term` (which it depends on for
   v0.2+. *Engineering reason:* v0.1 has no process model; async
   exceptions are physically impossible before `dreamvm-process`
   ships.
+- **`StackTrace::capture(depth)` runtime collection.** v0.1 ships the
+  push-based construction path (`StackTrace::new()` +
+  `::push(frame)`) used by the interpreter when assembling a trace
+  during unwinding. Raw code-pointer collection is deferred to v0.2.
+  *Engineering reason:* runtime capture from interpreter PCs requires
+  the per-frame `(module, function, arity, location)` lookup that
+  `dreamvm-interp` populates only at v0.2 when `FuncInfo` writes into
+  the call frame for stack-trace generation (see `dreamvm-interp`
+  Open questions). Capturing before that population exists would
+  yield empty or fabricated frames.
+- **Standalone `gen-exception-oracle` xtask.** Deferred to v0.2.
+  *Engineering reason:* v0.1 exception correctness is validated
+  transitively through the `dreamvm-interp` oracle
+  (`exceptions:raise_error(1)` entry covers Exception construction +
+  propagation end-to-end). A standalone exception oracle requires
+  driving `erl -noshell` with structured `{Class, Reason, Trace}`
+  capture and a TOML schema that encodes the trace tuple --
+  testable when `dreamvm-term` gains `Display` and
+  `parse_term_notation` supports tuples (the same trigger as the
+  other v0.2 oracle expansions). The other exception clauses
+  (`raise_throw`, `raise_exit`, `divide(_, 0)`) are wired into the
+  same shared oracle when that trigger lands.
 
 ## Definition of done (v0.1)
 
@@ -178,20 +204,27 @@ Sits at layer 5, above `dreamvm-term` (which it depends on for
   `badmatch`, `case_clause`, `function_clause`, `undef`, `nocatch`,
   `error`, `exit`, `throw`) compile and produce the correct
   `Exception` shape.
-- `StackTrace::capture` collects up to 32 frames by default;
-  depth is configurable.
+- `StackTrace::empty()`, `::new()`, `::push(frame)`, accessors, and
+  the bounded-ring cap (`DEFAULT_BACKTRACE_SIZE = 8`) are present;
+  `StackTrace::capture(depth)` deferred to v0.2 (see Deferred section).
 - `Exception::to_beam_tuple` produces the `{Class, Reason,
-  Stacktrace}` triple OTP expects.
-- Real-fixture tests: `.beam` files that raise exceptions of each
-  class; the test asserts that `{Class, Reason, Stacktrace}` tuples
-  from DREAM match OTP's output for the same inputs. Fixtures live
-  in `dreamvm-test-fixtures`.
-- Differential oracle: `cargo xtask gen-exception-oracle` generates
-  the expected `{Class, Reason, Stacktrace}` shapes from pinned OTP;
-  tests are green against that oracle.
-- `error:badarith` propagation works end-to-end through the
-  factorial test path: `fact(-1)` raises, the interpreter unwinds
-  to the catch frame, the exception shape matches OTP.
+  Stacktrace}` triple OTP expects; the stacktrace slot is `[]` at v0.1
+  per the StackTrace deferral above.
+- Real-fixture: `exceptions.erl` ships under `dreamvm-test-fixtures`
+  with clauses for each class (`raise_error/1`, `raise_throw/1`,
+  `raise_exit/1`, `divide/2`). The `raise_error/1` path is wired into
+  the `dreamvm-interp` oracle (committed under
+  `crates/dreamvm-interp/tests/oracles/interp_oracle.toml`), proving
+  end-to-end exception construction + propagation against OTP 28.3.
+  Throw / exit / `error(badarith)` oracle entries are deferred to v0.2
+  (see Deferred section).
+- Differential oracle: shared through the `dreamvm-interp` oracle
+  rather than a standalone `gen-exception-oracle` xtask; deferred to
+  v0.2 (see Deferred section).
+- `error/1` propagation works end-to-end through the exceptions
+  fixture: `exceptions:raise_error(1)` raises, the interpreter
+  unwinds to the top frame, and the exception class matches OTP via
+  the committed oracle entry.
 - Scope doc bumped to `Status: ready` after the release-readiness
   walk per ADR 0005.
 
@@ -216,22 +249,30 @@ Sits at layer 5, above `dreamvm-term` (which it depends on for
   the `Option<StackTrace>` is `None`; no overhead to code paths
   that never raise.
 
-## Test strategy
+The numeric bounds above are projections from the data shapes
+(`Arc<str>` clone for interned atom names; bounded `StackTrace` ring;
+zero-allocation `Exception` value layout) rather than measured
+budgets. Not measured at v0.1; a criterion harness lands with v0.2
+alongside the `StackTrace::capture` work and the static
+`am_badarg`-style atom constants in `dreamvm-atom-table`.
 
-- **Real fixtures**: `.beam` files covering each exception class and
-  each pre-built constructor. Each fixture is run via
-  `dreamvm-test-harness`; the resulting `Exception` is converted
-  to `{Class, Reason, Stacktrace}` and compared to the OTP-generated
-  oracle.
-- **Differential oracle**: `cargo xtask gen-exception-oracle` runs
-  the same `.erl` sources on pinned OTP; commits the
-  `{Class, Reason, Stacktrace}` tuples under
-  `crates/dreamvm-error/tests/fixtures/`. Tests assert equality.
-- **Constructed-input tests**: direct Rust tests that build each
-  `Exception` constructor and assert `class`, `value`, and that
-  `to_beam_tuple` round-trips correctly.
-- **Stack-depth tests**: verify capture truncates at `depth` and
-  does not panic at depth=0 or depth=64.
+- **Real fixture (`exceptions.erl`)**: clauses for each class
+  (`raise_error/1`, `raise_throw/1`, `raise_exit/1`, `divide/2`)
+  ship under `dreamvm-test-fixtures`. The `raise_error/1` clause is
+  driven through the `dreamvm-interp` oracle at v0.1, proving the
+  full construction + propagation path against OTP 28.3.
+- **Differential oracle**: shared through `dreamvm-interp`'s
+  oracle (`crates/dreamvm-interp/tests/oracles/interp_oracle.toml`)
+  rather than a standalone `gen-exception-oracle` xtask. Throw /
+  exit / `divide(_, 0)` oracle entries deferred to v0.2 with the
+  term-notation parser expansion (see Deferred section).
+- **Constructed-input tests**: per-constructor Rust tests under
+  `crates/dreamvm-error/src/exception.rs` and `class.rs` build each
+  pre-built `Exception` and assert `class`, `value`, and
+  `to_beam_tuple` shape. Class `as_str` and `freason_tag` covered.
+- **StackTrace push tests**: verify the bounded ring caps at
+  `DEFAULT_BACKTRACE_SIZE = 8` frames; `is_empty` / `depth`
+  accessors covered.
 
 ## Runtime stance
 
@@ -248,25 +289,20 @@ foundation tier.
 
 ## Open questions
 
-- **`DEFAULT_BACKTRACE_SIZE` = 32 vs OTP's 8. RESOLVED.** The v0.1
-  implementation uses **8**, matching OTP's `DEFAULT_BACKTRACE_SIZE`
-  (`erts/emulator/beam/error.h:207`). The scope doc's 32-frame suggestion
-  was unconfirmed and not intentional; 8 is the correct BEAM-compatible
-  default. Configurability via `Vm::set_backtrace_depth` is deferred to
-  v0.2+; the constant `DEFAULT_BACKTRACE_SIZE: usize = 8` is public in the
-  crate for callers that need the value.
 - **`ModuleMeta` trait shape for lazy materialization.** The
   materializer needs a `PC -> (module, function, arity, location)`
   lookup. The trait shape needs agreement with `dreamvm-loader`'s
   module registry interface before the first materialization test
-  can be written.
+  can be written. Trigger: `StackTrace::capture` work at v0.2.
 - **Stack frame format for Rust BIF frames at v0.1.** Without the
   `#[bif]` macro (v0.2), Rust frames in v0.1 traces are raw symbol
-  names from `backtrace`. Decide whether v0.1 exposes these or
-  simply omits Rust frames from the trace.
+  names from `backtrace`. v0.1 omits Rust frames from the trace
+  entirely (the `Rust` variant is shape-only with no producer);
+  decide the formatter when stack-trace materialization lands.
 - **`nocatch` promotion.** When a `throw` escapes all catch frames,
-  BEAM promotes it to `error({nocatch, Value})`. Confirm this
-  conversion happens in `dreamvm-error` (at the exception shape
-  level) rather than in `dreamvm-interp` (at the dispatch loop
-  level), since it is a semantic rule on the exception value, not
-  a loop mechanic.
+  BEAM promotes it to `error({nocatch, Value})`. v0.1 has no
+  try/catch unwinding (deferred to v0.2 with the `Try`/`TryCaseEnd`
+  opcodes in `dreamvm-interp`); the promotion lands when those
+  opcodes do. Confirm at that point whether the conversion happens
+  in `dreamvm-error` (exception-shape rule) or `dreamvm-interp`
+  (loop mechanic).
