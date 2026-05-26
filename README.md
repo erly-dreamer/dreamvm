@@ -9,30 +9,40 @@ node in clusters.
 
 ## Status
 
-**v0.2 -- process model + GC + `#[bif]` macro ships.**
+**v0.3 -- stdlib core, distribution begins, first NIFs, OTP behaviour
+substrate.**
 
 ```
 $ dreamvm-cli run factorial.beam factorial:fact/1 20
 2432902008176640000
+
+$ dreamvm-cli run ring.beam ring:run/2 3 300
+100
 ```
 
-The v0.1 factorial headline continues to ship correctly via the new
-v0.2 scheduled execution path (`Vm::run_scheduled` -> `Scheduler` ->
-`Pool<LatencyPolicy>` -> `Dispatcher`), demonstrating that the v0.2
-process-model substrate runs end-to-end.
+v0.3 ships the substrate for OTP behaviours: `gen_server`,
+`supervisor`, and `application` callback bodies execute correctly
+under the v0.2 scheduler + the v0.3 process-BIF surface (signal queue,
+`#[bif(wants_process = true)]` macro, link/monitor/exit semantics).
+The full behaviour-loop end-to-end is deferred to v0.4 alongside the
+~30 BEAM opcodes the OTP behaviour modules emit which `dreamvm-interp`
+doesn't yet support (enumerated in `docs/crates/dreamvm-interp.md`'s
+v0.4 opcode-coverage section).
 
-v0.2 adds 7 new crates (`dreamvm-bif-macro`, `dreamvm-bif-traits`,
-`dreamvm-mailbox`, `dreamvm-resources`, `dreamvm-gc`, `dreamvm-process`,
-`dreamvm-sched`) and grows 9 v0.1 crates. All 18 v0.2-shipping scope
-docs are at `Status: ready` per ADR 0005. See `CHANGELOG.md` for the
-full v0.2.0 entry and `docs/design/02-roadmap.md` for the v0.3-v0.5
-arc.
+v0.3 adds 10 new crates (`dreamvm-bif-lists`, `-bif-maps`,
+`-persistent-term`, `-ets`, `-code-server`, `-port`, `-bif-crypto`,
+`-bif-jiffy`, `-distribution`, `-node`) and grows the v0.1/v0.2 crates
+that the new surface depends on. All 26 v0.3-shipping scope docs are
+at `Status: ready` per ADR 0005. See `CHANGELOG.md` for the full
+v0.3.0 entry and `docs/design/02-roadmap.md` for the v0.4-v0.5 arc.
 
-Two known issues are explicitly deferred to v0.3:
-- **D1**: `ring.beam` end-to-end correctness -- the substrate runs the
-  fixture but the function-exit return value path drops the result.
-- **D2**: scheduler-side GC trigger wire-up + `ResourceDropHook`
-  installation + GC-stress differential oracle.
+Known v0.3 deferrals (each with concrete engineering reasons in the
+relevant scope doc): full OTP behaviour-loop end-to-end; cross-node
+distribution round-trip integration test; HMAC + streaming hash;
+fun-invocation surface for higher-order lists/maps BIFs; ETS
+`update_element/3` + CATree backend; cluster-wide hot reload;
+`Repr::Resource` variant + `bif-ssl`/`-asn1`/`-public-key`. All
+land at v0.4.
 
 The v0.5 acceptance target is a 3-node DREAM cluster running Phoenix
 LiveView with Phoenix.PubSub + Phoenix.Presence across nodes, with

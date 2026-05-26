@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-atom-table"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-loader",
  "dreamvm-term",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-crypto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
@@ -466,7 +466,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-erlang"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "dreamvm-atom-table",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-jiffy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-macro",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-lists"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-macro"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-maps"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-traits"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-error",
  "dreamvm-term",
@@ -549,7 +549,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-code-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-error",
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-distribution"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-error",
@@ -604,7 +604,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-error"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-term",
  "erly-symbols",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-ets"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-error",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-gc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "dreamvm-term",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-interp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "dreamvm-atom-table",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-ir"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-loader"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-test-fixtures",
  "erly-beam-disasm",
@@ -682,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-mailbox"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "dreamvm-term",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-node"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-distribution",
@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-persistent-term"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-port"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-error",
@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-process"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-error",
@@ -753,11 +753,11 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-resources"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "dreamvm-sched"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-term"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "erly-symbols",
  "proptest",
@@ -783,11 +783,11 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-test-fixtures"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "dreamvm-test-harness"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dreamvm",
  "dreamvm-error",
@@ -2461,7 +2461,7 @@ checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cargo_metadata",
  "toml 0.8.23",
