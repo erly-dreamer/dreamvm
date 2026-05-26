@@ -4,10 +4,14 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "lists:* BIF set (~50 BIFs) on the #[bif] macro"
+description = "lists:* BIF set (38 BIFs) on the #[bif] macro"
 
 [dependencies]
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
+# dreamvm-bif-traits is required as an indirect dep: the #[bif] proc-macro
+# generates code that references dreamvm_bif_traits symbols at expansion time.
+# Removing it causes E0433 compile failures even though src/ does not
+# directly import from it.
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-term = { path = "../dreamvm-term" }

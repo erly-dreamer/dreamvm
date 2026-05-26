@@ -1,5 +1,10 @@
 //! Key-tuple operations: `keydelete/3`, `keyreplace/4`, `keystore/4`,
 //! `keytake/3`.
+//!
+// TODO(v0.4-floats): switch to structural-eq helper -- OTP keystore/keydelete/
+// keyreplace/keytake use CMP_EQ (== with numeric coercion); DREAM uses Rust
+// PartialEq on Term which matches =:= per term.rs:308-356. Latent until
+// Repr::Float lands; surfaces immediately when it does.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};

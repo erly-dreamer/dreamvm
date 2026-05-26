@@ -169,34 +169,70 @@ pub fn bif_append_1(list_of_lists: Term) -> Result<Term, Exception> {
 // lists:concat/1 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:concat/1` -- concatenate a list of atoms/strings/integers to atom.
+/// `lists:concat/1` -- concatenate a list of atoms/integers/strings to a charlist.
 ///
-/// OTP: `lib/stdlib/src/lists.erl` `concat/1`. Converts each element to
-/// a string using `atom_to_list` or `integer_to_list` semantics, joins them,
-/// and returns an atom.
+/// OTP: `lib/stdlib/src/lists.erl:1280` `concat(List) -> flatmap(fun thing_to_list/1, List)`.
+/// OTP: `lib/stdlib/src/lists.erl:1290` `thing_to_list/1`:
+///   integer X -> integer_to_list(X)  (decimal digits)
+///   atom X    -> atom_to_list(X)     (UTF-8 codepoints)
+///   list X    -> X                   (assumed to be a string, flattened as-is)
 ///
-/// v0.3 scope: elements must be atoms (printed by their name) or integers
-/// (printed as decimal). Float support deferred (requires float-to-string
-/// formatting; not exercised by OTP gen_server / supervisor load path).
-/// Returns `badarg` on non-atom, non-integer elements.
+/// Returns a charlist (list of integer codepoints), NOT an atom.
+/// Example: `concat([doc, '/', file])` -> `[100,111,99,47,102,105,108,101]`
+/// (= `"doc/file"` as a charlist).
+///
+/// v0.3 scope: atoms and integers only; list elements (string passthrough)
+/// are supported. Float support deferred (requires float-to-string formatting;
+/// not exercised by OTP gen_server / supervisor load path). Returns `badarg`
+/// on non-atom, non-integer, non-list elements.
 #[dreamvm_bif_macro::bif(module = "lists", name = "concat", arity = 1, cost = 3)]
 pub fn bif_concat_1(things: Term) -> Result<Term, Exception> {
     let elems = term_to_vec(&things).ok_or_else(Exception::badarg_no_interner)?;
-    let mut buf = String::new();
+    // Collect all codepoints via thing_to_list for each element.
+    let mut codepoints: Vec<Term> = Vec::new();
     for elem in elems {
-        match elem.0 {
-            Repr::Atom(a) => buf.push_str(a.atom().as_str()),
-            Repr::Int(n) => {
-                use std::fmt::Write as _;
-                write!(buf, "{n}").expect("write to String never fails");
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
+        thing_to_list(elem, &mut codepoints)?;
     }
-    // Return the result as an atom.
-    let result_atom = erly_symbols::Atom::from_utf8(buf.as_bytes())
-        .map_err(|_| Exception::badarg_no_interner())?;
-    Ok(Term::atom(result_atom))
+    Ok(vec_to_list(codepoints))
+}
+
+/// `thing_to_list/1` helper per OTP `lib/stdlib/src/lists.erl:1290`.
+///
+/// Converts one element to its codepoint sequence and appends to `out`.
+/// integer X -> decimal representation codepoints (integer_to_list semantics)
+/// atom X    -> UTF-8 codepoints of the atom name (atom_to_list semantics)
+/// list X    -> the list elements appended as-is (string passthrough)
+/// Raises badarg on any other type (matching OTP's guard failure).
+fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
+    match elem.0 {
+        Repr::Atom(a) => {
+            for byte in a.atom().as_str().bytes() {
+                out.push(Term::from(byte as i64));
+            }
+            Ok(())
+        }
+        Repr::Int(n) => {
+            // integer_to_list semantics: decimal representation.
+            let s = format!("{n}");
+            for byte in s.bytes() {
+                out.push(Term::from(byte as i64));
+            }
+            Ok(())
+        }
+        Repr::Nil => {
+            // Empty list: nothing to append.
+            Ok(())
+        }
+        Repr::Cons(cell) => {
+            // List element: append as-is (assumed to be a charlist/string).
+            // Reconstruct the Cons term and walk it with term_to_vec.
+            let list_term = Term(Repr::Cons(cell));
+            let inner = term_to_vec(&list_term).ok_or_else(Exception::badarg_no_interner)?;
+            out.extend(inner);
+            Ok(())
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -206,35 +242,60 @@ pub fn bif_concat_1(things: Term) -> Result<Term, Exception> {
 /// `lists:flatten/1` -- flatten a deep list.
 ///
 /// OTP: `lib/stdlib/src/lists.erl:1303` `flatten(List) when is_list(List) ->
-/// do_flatten(List, [])`. Recursively flattens nested lists. Non-list
+/// do_flatten(List, [])`. Iteratively flattens nested lists. Non-list
 /// elements are kept as-is. Raises `badarg` on non-list input.
 #[dreamvm_bif_macro::bif(module = "lists", name = "flatten", arity = 1, cost = 3)]
 pub fn bif_flatten_1(list: Term) -> Result<Term, Exception> {
-    match list.0 {
-        Repr::Nil | Repr::Cons(_) => {
-            let mut result = Vec::new();
-            do_flatten(&list.0, &mut result)?;
-            // list.0 was moved, reconstruct for the fn argument.
-            // We already have result; just build it.
-            Ok(vec_to_list(result))
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
+    let mut result = Vec::new();
+    do_flatten(list, &mut result)?;
+    Ok(vec_to_list(result))
 }
 
-/// Recursive flatten helper: appends flattened elements into `out`.
-fn do_flatten(repr: &Repr, out: &mut Vec<Term>) -> Result<(), Exception> {
-    match repr {
-        Repr::Nil => Ok(()),
-        Repr::Cons(cell) => {
-            match &cell.0.0 {
-                Repr::Cons(_) | Repr::Nil => do_flatten(&cell.0.0, out)?,
-                _ => out.push(cell.0.clone()),
-            }
-            do_flatten(&cell.1.0, out)
-        }
-        _ => Err(Exception::badarg_no_interner()),
+/// Iterative flatten helper: appends flattened elements into `out`.
+///
+/// Uses an explicit work stack (`Vec<Term>`) rather than recursion so that
+/// deeply-nested or very long lists do not blow the Rust call stack. A
+/// 100k-element flat list and a 10k-depth nested list are both handled safely.
+///
+/// The stack holds pending `Term` items to process, in reverse order (last
+/// item on the stack is processed first). When we encounter a list element we
+/// push its tail first and its head second (so head is processed next).
+fn do_flatten(list: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
+    // Validate that the top-level input is a list (Nil or Cons).
+    match &list.0 {
+        Repr::Nil | Repr::Cons(_) => {}
+        _ => return Err(Exception::badarg_no_interner()),
     }
+    // Work stack: each item is a Term awaiting processing.
+    let mut stack: Vec<Term> = vec![list];
+    while let Some(item) = stack.pop() {
+        match item.0 {
+            Repr::Nil => {
+                // End of a (sub)list: nothing to emit.
+            }
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                // Push tail first so head is processed next.
+                stack.push(tail);
+                match head.0 {
+                    Repr::Cons(_) | Repr::Nil => {
+                        // Head is itself a list: push it to be flattened.
+                        stack.push(head);
+                    }
+                    _ => {
+                        out.push(head);
+                    }
+                }
+            }
+            _ => {
+                // Non-list item encountered at the top level of a sublist:
+                // this can only happen if the original input contained an
+                // improper list tail, which is a badarg in OTP's flatten.
+                return Err(Exception::badarg_no_interner());
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -250,17 +311,12 @@ pub fn bif_flatten_2(list: Term, tail: Term) -> Result<Term, Exception> {
     if !matches!(tail.0, Repr::Nil | Repr::Cons(_)) {
         return Err(Exception::badarg_no_interner());
     }
-    match list.0 {
-        Repr::Nil | Repr::Cons(_) => {
-            let mut result = Vec::new();
-            do_flatten(&list.0, &mut result)?;
-            // Append the tail elements.
-            let tail_elems = term_to_vec(&tail).ok_or_else(Exception::badarg_no_interner)?;
-            result.extend(tail_elems);
-            Ok(vec_to_list(result))
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
+    let mut result = Vec::new();
+    do_flatten(list, &mut result)?;
+    // Append the tail elements.
+    let tail_elems = term_to_vec(&tail).ok_or_else(Exception::badarg_no_interner)?;
+    result.extend(tail_elems);
+    Ok(vec_to_list(result))
 }
 
 // ---------------------------------------------------------------------------
@@ -271,6 +327,11 @@ pub fn bif_flatten_2(list: Term, tail: Term) -> Result<Term, Exception> {
 ///
 /// OTP: `lib/stdlib/src/lists.erl:467` `last([E|Es]) -> last(E, Es)`.
 /// Raises `badarg` (function_clause in OTP) on empty list or non-list.
+///
+/// Note: OTP raises `function_clause` on `last([])` and on non-list inputs;
+/// DREAM maps these to `badarg` (equivalent class in the interpreter's
+/// catch paths -- the distinction only matters for `erlang:error_info`
+/// which DREAM does not implement at v0.3).
 #[dreamvm_bif_macro::bif(module = "lists", name = "last", arity = 1, cost = 3)]
 pub fn bif_last_1(list: Term) -> Result<Term, Exception> {
     // Must be non-empty.
@@ -473,6 +534,11 @@ pub fn bif_delete_2(elem: Term, list: Term) -> Result<Term, Exception> {
 /// OTP: `lib/stdlib/src/lists.erl:442` `droplast([_T]) -> []; droplast([H|T]) ->
 /// [H|droplast(T)]`. Raises `badarg` (function_clause in OTP) on empty
 /// list or non-list.
+///
+/// Note: OTP raises `function_clause` on `droplast([])` and on non-list inputs;
+/// DREAM maps these to `badarg` (equivalent class in the interpreter's
+/// catch paths -- the distinction only matters for `erlang:error_info`
+/// which DREAM does not implement at v0.3).
 #[dreamvm_bif_macro::bif(module = "lists", name = "droplast", arity = 1, cost = 3)]
 pub fn bif_droplast_1(list: Term) -> Result<Term, Exception> {
     let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;

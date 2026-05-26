@@ -100,6 +100,32 @@ args = ["[]"]
 expected_value = "[]"
 
 # ---------------------------------------------------------------------------
+# lists:concat/1 -- OTP lib/stdlib/src/lists.erl:1280
+# Verified against OTP 28.3:
+#   1> lists:concat([doc, '/', file]). -> "doc/file" = [100,111,99,47,102,105,108,101]
+#   2> lists:concat([hello, 42]).      -> "hello42"  = [104,101,108,108,111,52,50]
+#   3> lists:concat([]).               -> []
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "concat_1_atoms_and_slash"
+function = "concat"
+args = ["[doc, '/', file]"]
+expected_value = "[100, 111, 99, 47, 102, 105, 108, 101]"
+
+[[entries]]
+name = "concat_1_atom_and_integer"
+function = "concat"
+args = ["[hello, 42]"]
+expected_value = "[104, 101, 108, 108, 111, 52, 50]"
+
+[[entries]]
+name = "concat_1_empty"
+function = "concat"
+args = ["[]"]
+expected_value = "[]"
+
+# ---------------------------------------------------------------------------
 # lists:flatten/1 -- OTP lib/stdlib/src/lists.erl:1303
 # Verified against OTP 28.3:
 #   1> lists:flatten([1,[2,3],[4]]). -> [1,2,3,4]
@@ -117,6 +143,12 @@ name = "flatten_1_empty"
 function = "flatten"
 args = ["[]"]
 expected_value = "[]"
+
+[[entries]]
+name = "flatten_1_deeply_nested"
+function = "flatten"
+args = ["[1, [2, [3, [4, [5]]]]]"]
+expected_value = "[1, 2, 3, 4, 5]"
 
 # ---------------------------------------------------------------------------
 # lists:last/1 -- OTP lib/stdlib/src/lists.erl:467
@@ -559,6 +591,144 @@ name = "keysort_2_basic"
 function = "keysort"
 args = ["1", "[{b, 2}, {a, 1}, {c, 3}]"]
 expected_value = "[{a, 1}, {b, 2}, {c, 3}]"
+
+# ---------------------------------------------------------------------------
+# lists:keysearch/3 -- OTP erts/emulator/beam/erl_bif_lists.c:1280
+# Verified against OTP 28.3:
+#   1> lists:keysearch(b, 1, [{a,1},{b,2},{c,3}]). -> {value,{b,2}}
+#   2> lists:keysearch(z, 1, [{a,1}]).             -> false
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "keysearch_3_found"
+function = "keysearch"
+args = ["b", "1", "[{a, 1}, {b, 2}, {c, 3}]"]
+expected_value = "{value, {b, 2}}"
+
+[[entries]]
+name = "keysearch_3_not_found"
+function = "keysearch"
+args = ["z", "1", "[{a, 1}]"]
+expected_value = "false"
+
+# ---------------------------------------------------------------------------
+# lists:keyreplace/4 -- OTP lib/stdlib/src/lists.erl:1442
+# Verified against OTP 28.3:
+#   1> lists:keyreplace(b, 1, [{a,1},{b,2}], {b,99}). -> [{a,1},{b,99}]
+#   2> lists:keyreplace(z, 1, [{a,1}], {z,0}).        -> [{a,1}]
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "keyreplace_4_found"
+function = "keyreplace"
+args = ["b", "1", "[{a, 1}, {b, 2}]", "{b, 99}"]
+expected_value = "[{a, 1}, {b, 99}]"
+
+[[entries]]
+name = "keyreplace_4_not_found"
+function = "keyreplace"
+args = ["z", "1", "[{a, 1}]", "{z, 0}"]
+expected_value = "[{a, 1}]"
+
+# ---------------------------------------------------------------------------
+# lists:keystore/4 -- OTP lib/stdlib/src/lists.erl:1487
+# Verified against OTP 28.3:
+#   1> lists:keystore(b, 1, [{a,1},{b,2}], {b,99}). -> [{a,1},{b,99}]
+#   2> lists:keystore(z, 1, [{a,1}], {z,0}).        -> [{a,1},{z,0}]
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "keystore_4_replace"
+function = "keystore"
+args = ["b", "1", "[{a, 1}, {b, 2}]", "{b, 99}"]
+expected_value = "[{a, 1}, {b, 99}]"
+
+[[entries]]
+name = "keystore_4_append"
+function = "keystore"
+args = ["z", "1", "[{a, 1}]", "{z, 0}"]
+expected_value = "[{a, 1}, {z, 0}]"
+
+# ---------------------------------------------------------------------------
+# lists:keytake/3 -- OTP lib/stdlib/src/lists.erl:1476
+# Verified against OTP 28.3:
+#   1> lists:keytake(b, 1, [{a,1},{b,2},{c,3}]). -> {value,{b,2},[{a,1},{c,3}]}
+#   2> lists:keytake(z, 1, [{a,1}]).             -> false
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "keytake_3_found"
+function = "keytake"
+args = ["b", "1", "[{a, 1}, {b, 2}, {c, 3}]"]
+expected_value = "{value, {b, 2}, [{a, 1}, {c, 3}]}"
+
+[[entries]]
+name = "keytake_3_not_found"
+function = "keytake"
+args = ["z", "1", "[{a, 1}]"]
+expected_value = "false"
+
+# ---------------------------------------------------------------------------
+# lists:zip/2 -- OTP lib/stdlib/src/lists.erl:739
+# Verified against OTP 28.3:
+#   1> lists:zip([a,b,c], [1,2,3]). -> [{a,1},{b,2},{c,3}]
+#   2> lists:zip([], []).            -> []
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "zip_2_basic"
+function = "zip"
+args = ["[a, b, c]", "[1, 2, 3]"]
+expected_value = "[{a, 1}, {b, 2}, {c, 3}]"
+
+[[entries]]
+name = "zip_2_empty"
+function = "zip"
+args = ["[]", "[]"]
+expected_value = "[]"
+
+# ---------------------------------------------------------------------------
+# lists:unzip/1 -- OTP lib/stdlib/src/lists.erl:823
+# Verified against OTP 28.3:
+#   1> lists:unzip([{a,1},{b,2},{c,3}]). -> {[a,b,c],[1,2,3]}
+#   2> lists:unzip([]).                  -> {[],[]}
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "unzip_1_basic"
+function = "unzip"
+args = ["[{a, 1}, {b, 2}, {c, 3}]"]
+expected_value = "{[a, b, c], [1, 2, 3]}"
+
+[[entries]]
+name = "unzip_1_empty"
+function = "unzip"
+args = ["[]"]
+expected_value = "{[], []}"
+
+# ---------------------------------------------------------------------------
+# lists:zip3/3 -- OTP lib/stdlib/src/lists.erl:838
+# Verified against OTP 28.3:
+#   1> lists:zip3([a,b], [1,2], [x,y]). -> [{a,1,x},{b,2,y}]
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "zip3_3_basic"
+function = "zip3"
+args = ["[a, b]", "[1, 2]", "[x, y]"]
+expected_value = "[{a, 1, x}, {b, 2, y}]"
+
+# ---------------------------------------------------------------------------
+# lists:unzip3/1 -- OTP lib/stdlib/src/lists.erl:938
+# Verified against OTP 28.3:
+#   1> lists:unzip3([{a,1,x},{b,2,y}]). -> {[a,b],[1,2],[x,y]}
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "unzip3_1_basic"
+function = "unzip3"
+args = ["[{a, 1, x}, {b, 2, y}]"]
+expected_value = "{[a, b], [1, 2], [x, y]}"
 
 # ---------------------------------------------------------------------------
 # Badarg error cases

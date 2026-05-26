@@ -22,10 +22,10 @@
 //!
 //! ## Layer
 //!
-//! Layer 6. Depends on `dreamvm-bif-traits` (layer 5), `dreamvm-term`
-//! (layer 4), and `dreamvm-error` (layer 5). Does not depend on
-//! `dreamvm-interp`; the dependency flows the other way. Pure data
-//! transforms; no I/O, no async, no tokio. Per ADR 0002.
+//! Layer 6. Depends on `dreamvm-bif-traits` (layer 5, indirect via `#[bif]`
+//! macro expansion), `dreamvm-term` (layer 4), and `dreamvm-error` (layer 5).
+//! Does not depend on `dreamvm-interp`; the dependency flows the other way.
+//! Pure data transforms; no I/O, no async, no tokio. Per ADR 0002.
 //!
 //! ## OTP citation density
 //!

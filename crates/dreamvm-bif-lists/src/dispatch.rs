@@ -37,8 +37,7 @@ use crate::key::{
 use crate::sequence::{bif_seq_2_inner, bif_seq_3_inner};
 // sort BIFs
 use crate::sort::{
-    bif_keysort_2_inner, bif_merge_2_inner, bif_merge_3_inner, bif_sort_1_inner,
-    bif_umerge_2_inner, bif_umerge_3_inner, bif_usort_1_inner,
+    bif_keysort_2_inner, bif_merge_2_inner, bif_sort_1_inner, bif_umerge_2_inner, bif_usort_1_inner,
 };
 
 // ---------------------------------------------------------------------------
@@ -201,15 +200,6 @@ fn shim_seq_3(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
     bif_seq_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
 }
-fn shim_merge_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_merge_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-fn shim_umerge_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_umerge_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
 // arity 4
 fn shim_keyreplace_4(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 4);
@@ -254,10 +244,11 @@ pub struct BifEntry {
 
 /// The v0.3 static BIF registry for `lists:*`.
 ///
-/// ~50 BIFs covering pure construction / traversal, search / lookup,
+/// 38 BIFs covering pure construction / traversal, search / lookup,
 /// key-tuple operations, sequence generation, and sort / merge.
 /// Higher-order functions (`foldl`, `map`, `filter`, etc.) are deferred --
-/// see the crate-level doc.
+/// see the crate-level doc. `merge/3` and `umerge/3` are not registered
+/// (deferred: require higher-order fun invocation; interp returns `undef`).
 pub static BIF_REGISTRY: &[BifEntry] = &[
     // --- Construction / traversal (arity 1) ---
     BifEntry {
@@ -514,20 +505,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: LISTS_LINEAR_COST,
         func: shim_seq_3,
-    },
-    BifEntry {
-        module: "lists",
-        function: "merge",
-        arity: 3,
-        cost: LISTS_SORT_COST,
-        func: shim_merge_3,
-    },
-    BifEntry {
-        module: "lists",
-        function: "umerge",
-        arity: 3,
-        cost: LISTS_SORT_COST,
-        func: shim_umerge_3,
     },
     // --- Arity 4 ---
     BifEntry {

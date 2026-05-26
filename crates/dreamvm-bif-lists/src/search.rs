@@ -1,4 +1,9 @@
 //! Search / lookup BIFs: `member/2`, `keyfind/3`, `keysearch/3`, `keymember/3`.
+//!
+// TODO(v0.4-floats): switch to structural-eq helper -- OTP keyfind/keysearch/keymember
+// use CMP_EQ (== with numeric coercion); DREAM uses Rust PartialEq on Term which
+// matches =:= per term.rs:308-356. Latent until Repr::Float lands; surfaces
+// immediately when it does.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};

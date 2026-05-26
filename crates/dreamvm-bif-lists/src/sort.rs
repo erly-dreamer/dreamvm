@@ -1,9 +1,14 @@
-//! Sort and merge BIFs: `sort/1`, `sort/2` (higher-order, deferred),
-//! `keysort/2`, `usort/1`, `merge/2`, `merge/3`, `umerge/2`, `umerge/3`.
+//! Sort and merge BIFs: `sort/1`, `keysort/2`, `usort/1`, `merge/2`, `umerge/2`.
 //!
-//! Note: `sort/2` (with comparator fun), `usort/2`, `merge3/3`, `umerge3/3`
-//! require a higher-order Fun argument and are deferred. See module-level
-//! doc in `lib.rs` for the engineering reason.
+//! Note: `sort/2` (with comparator fun), `usort/2`, `merge/3`, `umerge/3`
+//! require a higher-order Fun argument and are NOT registered. See module-level
+//! doc in `lib.rs` for the engineering reason. The interp returns `undef` for
+//! those MFAs, which is BEAM-faithful for unimplemented functions.
+//!
+// TODO(v0.4-floats): switch to structural-eq helper -- OTP keysort/usort/umerge
+// use CMP_EQ (== with numeric coercion for sort order); DREAM uses Rust Ord on
+// Term which matches =:= per term.rs:308-356. Latent until Repr::Float lands;
+// surfaces immediately when it does.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -101,34 +106,11 @@ pub fn bif_merge_2(list1: Term, list2: Term) -> Result<Term, Exception> {
     Ok(vec_to_list(merge_vecs(a, b)))
 }
 
-// ---------------------------------------------------------------------------
-// lists:merge/3 -- OTP stdlib (merge/1 is deferred -- needs fun)
-// ---------------------------------------------------------------------------
-
-/// `lists:merge/3` -- merge two sorted lists with a comparator.
-///
-/// OTP: `lib/stdlib/src/lists.erl` `merge(Fun, List1, List2)` (OTP 26+).
-/// Deferred: requires calling a `Fun` term into the interpreter (higher-order).
-/// The 3-arg `merge/3` with a fun-first arg is the higher-order form; at v0.3
-/// DREAM ships the 2-arg merge only. The Fun-based form requires the
-/// `Dispatcher::apply_fun` surface (layer 7 call from a layer-6 BIF).
-///
-/// Temporary placeholder registered as `lists:merge/3` at v0.3 -- raises
-/// `badarg` to signal "not yet" rather than silently producing wrong results.
-/// This slot will be replaced when the fun-invocation surface ships.
-#[dreamvm_bif_macro::bif(module = "lists", name = "merge", arity = 3, cost = 5)]
-pub fn bif_merge_3(
-    _fun_or_list1: Term,
-    _list1_or_list2: Term,
-    _list2: Term,
-) -> Result<Term, Exception> {
-    // Higher-order fun-based merge: deferred to the fun-invocation surface.
-    // Engineering reason: merge/3's Fun argument must be called back into the
-    // interpreter (layer 7); this is not possible from a layer-6 BIF without
-    // a circular dependency. This will be resolved alongside the
-    // dreamvm-interp opcode-coverage gap.
-    Err(Exception::badarg_no_interner())
-}
+// lists:merge/3 is NOT registered: higher-order fun comparator cannot be
+// called from a layer-6 BIF without a circular dependency (requires
+// Dispatcher::apply_fun at layer 7). The interp returns `undef` on attempted
+// call, which is the BEAM-faithful response for unimplemented functions.
+// Deferred to v0.4 alongside the fun-invocation / opcode-coverage work.
 
 // ---------------------------------------------------------------------------
 // lists:umerge/2 -- OTP stdlib
@@ -155,17 +137,9 @@ pub fn bif_umerge_2(list1: Term, list2: Term) -> Result<Term, Exception> {
     Ok(vec_to_list(result))
 }
 
-// ---------------------------------------------------------------------------
-// lists:umerge/3 -- OTP stdlib (higher-order, deferred)
-// ---------------------------------------------------------------------------
-
-/// `lists:umerge/3` -- higher-order umerge (deferred).
-///
-/// Requires calling a `Fun` argument; deferred for same reason as `merge/3`.
-#[dreamvm_bif_macro::bif(module = "lists", name = "umerge", arity = 3, cost = 5)]
-pub fn bif_umerge_3(_fun: Term, _list1: Term, _list2: Term) -> Result<Term, Exception> {
-    Err(Exception::badarg_no_interner())
-}
+// lists:umerge/3 is NOT registered: same engineering reason as merge/3
+// (higher-order fun comparator requires Dispatcher::apply_fun). Deferred
+// to v0.4. The interp returns `undef` on attempted call.
 
 // ---------------------------------------------------------------------------
 // Internal merge helper
