@@ -30,7 +30,22 @@ Every runtime crate is assigned an integer layer in
 depend on workspace crates at layer **less than or equal to N**
 (same-layer DAGs allowed; no upward dependencies). Build-time and
 test-only crates (`xtask`, `dreamvm-test-harness`,
-`dreamvm-test-fixtures`) are exempt and named in the excluded set.
+`dreamvm-test-fixtures`, `dreamvm-bif-macro`) are exempt and named
+in the excluded set.
+
+**Dev-dependencies and build-dependencies are exempt from layer
+enforcement** (added v0.2). The `cmd_check_layers` walk in xtask
+skips `cargo_metadata::DependencyKind::Development` and
+`DependencyKind::Build` entries when iterating a package's
+dependencies. Reason: dev-deps and build-deps do not enter the
+published runtime dep graph; a trybuild compile-pass test in a
+layer-6 crate that pulls in a layer-7 crate (e.g.
+`dreamvm-bif-erlang` exercising `#[bif]` against
+`dreamvm-interp::ProcessImpl<P>`) is correct usage and would
+otherwise trip a false-positive layer violation. Named-crate
+exemptions remain for crates whose entire purpose is test/build
+tooling and whose presence as a runtime dep would itself be an
+error.
 
 `cargo xtask check-layers` is the enforcement tool. It runs in
 `just gate` (pre-commit) and `just preflight` (pre-push).

@@ -1,0 +1,124 @@
+# dreamvm-bif-traits
+
+Status: in progress
+Milestone: v0.2
+Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
+
+## What this crate is
+
+The traits the `#[bif]` macro (in `dreamvm-bif-macro`) emits
+generated wrapper code against. Decouples the macro from any
+specific runtime crate so `dreamvm-bif-erlang` (layer 6) can host
+BIFs decorated with `#[bif]` without depending on `dreamvm-interp`
+(layer 7) -- which would be a layer violation and a cycle, since
+`dreamvm-interp` already depends on `dreamvm-bif-erlang`.
+
+Tiny crate by design: two traits, no implementations. Concrete impls
+live in the runtime crates that consume them (`dreamvm-interp`
+implements both for `ProcessImpl<P>`).
+
+## Design background
+
+The `#[bif]` macro generates a per-pool monomorphized wrapper
+function. The wrapper needs:
+
+- A type for the process the BIF runs on, so it can call
+  `set_exception(...)` and `charge_reductions(...)`.
+- A `SchedulingPolicy` parameter so the per-pool cost-scaling
+  constants (`COST_MULTIPLIER_NUMERATOR` / `_DENOMINATOR`) const-fold
+  into the body.
+
+If the macro emits absolute paths (`::dreamvm_interp::ProcessImpl
+<P>`, `::dreamvm_interp::SchedulingPolicy`), every consumer crate
+that wears `#[bif]` becomes a runtime dependent of `dreamvm-interp`.
+For `dreamvm-bif-erlang` (layer 6 depending on layer 7) that is
+cycle + layer violation; for third-party NIF crates the same
+applies.
+
+The fix: the macro emits trait bounds against the traits hosted in
+this crate. Consumer crates depend on `dreamvm-bif-traits` (layer 5)
+only. Runtime crates implement the traits and re-export their
+concrete types.
+
+## Scope
+
+### Public API
+
+```rust
+pub trait BifProcess {
+    fn set_exception(&mut self, exc: Exception);
+    fn charge_reductions(&mut self, cost: u32);
+}
+
+pub trait SchedulingPolicy: Send + Sync + 'static {
+    const COST_MULTIPLIER_NUMERATOR: u32;
+    const COST_MULTIPLIER_DENOMINATOR: u32;
+}
+```
+
+`BifProcess` is the per-call hook surface the macro-generated
+wrapper calls after the user body returns. `SchedulingPolicy`
+mirrors the same-named trait in `dreamvm-interp` (which provides a
+blanket impl); the duplication exists so the macro doesn't need to
+reach into `dreamvm-interp`.
+
+### Out of scope
+
+#### Out of domain
+
+- **Concrete implementations.** `dreamvm-interp::ProcessImpl<P>`
+  impls `BifProcess`; `dreamvm-interp::LatencyPolicy` impls
+  `SchedulingPolicy` (via blanket on the interp trait). The traits
+  crate stays free of runtime dependencies beyond `dreamvm-error`
+  (for the `Exception` type) and `dreamvm-term` (transitively).
+- **BIF dispatch table.** `dreamvm-bif-erlang::BifTable` is the
+  registry; this crate doesn't enumerate BIFs.
+
+#### Deferred
+
+- **Additional trait surface for process BIFs.** B3c (process BIFs)
+  may need methods on `BifProcess` for mailbox push, link table
+  mutation, monitor table mutation, etc. The exact surface is
+  decided in B3c when the consumers exist; v0.2 lands the minimal
+  set the macro currently emits against.
+
+## Dependencies
+
+- `dreamvm-term` -- for the `Term` type referenced in macro output.
+- `dreamvm-error` -- for `Exception` referenced in `BifProcess::set_exception`.
+
+No erly deps; no other dreamvm-* deps; no external deps.
+
+## Tests
+
+Trait crates with no implementations have minimal test surface. The
+real coverage is via consumers (`dreamvm-interp` impl + `dreamvm-bif-erlang`
+applications) and the macro's compile-pass tests in
+`dreamvm-bif-erlang/tests/compile_pass/`.
+
+## Runtime stance
+
+Sans-io. No tokio. No async. No I/O. The traits describe per-call
+hooks; the impls are runtime crates that have their own I/O posture.
+
+## Open questions
+
+- **Trait surface evolution.** When B3c lands the process BIFs, the
+  surface `BifProcess` exposes will likely need to grow (mailbox
+  push, signal delivery, link/monitor mutations). The growth path:
+  add methods to `BifProcess` here (additive, no breaking impact),
+  then `dreamvm-interp::ProcessImpl<P>` impls the new methods. The
+  shape decisions land per-method when the consumer surfaces.
+
+## Definition of done
+
+ADR 0005's 7-item checklist applies at C6 (release-readiness walk).
+v0.2 ship criteria:
+
+- Two traits defined with the shape above.
+- `dreamvm-interp::ProcessImpl<P>` impls `BifProcess` (lands with B3a).
+- `dreamvm-bif-erlang` BIFs wear real `#[bif]` and produce wrappers
+  that compile against the trait bounds (lands with B3b).
+- `cargo xtask check-layers` clean.
+- BIF differential oracle (`crates/dreamvm-bif-erlang/tests/oracles/
+  bif_oracle.toml`) passes with no value drift.
