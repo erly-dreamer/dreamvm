@@ -6,6 +6,7 @@
 //! See ADR 0008 for the oracle curation policy.
 
 mod bif;
+mod code_server;
 mod gc;
 mod interp;
 mod lists;
@@ -15,6 +16,7 @@ mod persistent_term;
 mod process;
 
 pub use bif::gen_bif_oracle;
+pub use code_server::gen_code_server_oracle;
 pub use gc::gen_gc_oracle;
 pub use interp::gen_interp_oracle;
 pub use lists::gen_lists_oracle;

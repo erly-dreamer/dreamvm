@@ -5,3 +5,21 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 description = "Two-version module model; soft/hard purge; on_load hook; boot-script interpreter"
+
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-loader = { path = "../dreamvm-loader" }
+dreamvm-ir = { path = "../dreamvm-ir" }
+dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
+erly-etf = { workspace = true }
+erly-symbols = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+serde = { workspace = true }
+toml = { workspace = true }

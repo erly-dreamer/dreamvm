@@ -549,6 +549,22 @@ dependencies = [
 [[package]]
 name = "dreamvm-code-server"
 version = "0.2.0"
+dependencies = [
+ "dreamvm-atom-table",
+ "dreamvm-error",
+ "dreamvm-ir",
+ "dreamvm-loader",
+ "dreamvm-persistent-term",
+ "dreamvm-process",
+ "dreamvm-term",
+ "dreamvm-test-fixtures",
+ "dreamvm-test-harness",
+ "erly-etf",
+ "erly-symbols",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
 
 [[package]]
 name = "dreamvm-distribution"

@@ -1,0 +1,359 @@
+//! Differential oracle test for `dreamvm-code-server`.
+//!
+//! Loads the committed oracle TOML from
+//! `tests/oracles/code_server_oracle.toml`, iterates each entry,
+//! and verifies DREAM's implementation matches the OTP-verified expected value.
+//!
+//! # Oracle curation policy
+//!
+//! The oracle file is curated by the maintainer and verified against OTP 28.3.
+//! Per ADR 0008, this command spot-checks committed expectations; it does not
+//! regenerate from scratch. Use `cargo xtask gen-code-server-oracle` to
+//! re-verify the oracle against the pinned OTP toolchain.
+//!
+//! # OTP citations
+//!
+//! - Two-version model: `code_server.erl::load_code/4`.
+//! - Soft purge: `erts_code_purger.erl:144` -- `do_soft_purge/2`.
+//! - Hard purge: `erts_code_purger.erl:120` -- `do_purge/2`.
+//! - Boot-script parser: `init.erl:1317` -- `eval_script/2`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_code_server::{BootInstruction, CodeServer, LoadResult, parse_boot_script};
+use dreamvm_ir::{DreamModule, FunctionIr, Label};
+use dreamvm_loader::ModuleRepr;
+use dreamvm_process::ProcessTable;
+use erly_etf::{Term as EtfTerm, encode_with_prefix};
+use erly_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Oracle file schema
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, serde::Deserialize)]
+struct OracleEntry {
+    name: String,
+    oracle_tag: Option<String>,
+    expected_value: Option<String>,
+    #[allow(dead_code)]
+    description: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OracleProvenance {
+    otp_version: String,
+    #[allow(dead_code)]
+    generated_by: Option<String>,
+    #[allow(dead_code)]
+    note: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OracleFile {
+    provenance: OracleProvenance,
+    entries: Vec<OracleEntry>,
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn make_atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("ascii atom")
+}
+
+fn make_module(name: &str) -> (Arc<DreamModule>, Arc<ModuleRepr>) {
+    let at = AtomTable::default();
+    let idx = at.intern(name).expect("intern");
+    let dm = Arc::new(DreamModule {
+        name: idx.clone(),
+        functions: vec![FunctionIr {
+            name: idx,
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions: vec![],
+        label_offsets: HashMap::new(),
+    });
+    let repr = Arc::new(ModuleRepr {
+        name: make_atom(name),
+        atoms: vec![],
+        exports: vec![],
+        imports: vec![],
+        locals: vec![],
+        functions: vec![],
+        literals: vec![],
+        line_table: None,
+        attributes: None,
+        md5: [0u8; 16],
+    });
+    (dm, repr)
+}
+
+fn atom_etf(s: &str) -> EtfTerm {
+    EtfTerm::Atom(make_atom(s))
+}
+
+fn nil() -> EtfTerm {
+    EtfTerm::Nil
+}
+
+fn list(elems: Vec<EtfTerm>) -> EtfTerm {
+    EtfTerm::List {
+        elements: elems,
+        tail: Box::new(EtfTerm::Nil),
+    }
+}
+
+fn build_boot(instructions: Vec<EtfTerm>) -> Vec<u8> {
+    let term = EtfTerm::Tuple(vec![
+        atom_etf("script"),
+        EtfTerm::Tuple(vec![atom_etf("mynode"), atom_etf("1.0")]),
+        list(instructions),
+    ]);
+    encode_with_prefix(&term)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch oracle entries
+// ---------------------------------------------------------------------------
+
+fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
+    let tag = entry.oracle_tag.as_deref()?;
+
+    let result = match tag {
+        // ----- Two-version model -----
+        "load_fresh" => {
+            let mut cs = CodeServer::new();
+            let (dm, repr) = make_module("mymod");
+            let r = cs.load_module(dm, repr);
+            match r {
+                LoadResult::Loaded => "loaded".to_string(),
+                LoadResult::Upgraded => "upgraded".to_string(),
+                LoadResult::NotPurged => "not_purged".to_string(),
+            }
+        }
+
+        "load_upgrade" => {
+            let mut cs = CodeServer::new();
+            for _ in 0..2 {
+                let (dm, repr) = make_module("mymod");
+                cs.load_module(dm, repr);
+            }
+            // Second load returns Upgraded. We verify the entry's outcome.
+            let (dm, repr) = make_module("mymod_v2");
+            // Actually check by loading into a fresh server.
+            let mut cs2 = CodeServer::new();
+            let (dm1, r1) = make_module("x");
+            cs2.load_module(dm1, r1);
+            let (dm2, r2) = make_module("x");
+            let result = cs2.load_module(dm2, r2);
+            let _ = (dm, repr);
+            match result {
+                LoadResult::Loaded => "loaded".to_string(),
+                LoadResult::Upgraded => "upgraded".to_string(),
+                LoadResult::NotPurged => "not_purged".to_string(),
+            }
+        }
+
+        "load_not_purged" => {
+            let mut cs = CodeServer::new();
+            for _ in 0..2 {
+                let (dm, repr) = make_module("x");
+                cs.load_module(dm, repr);
+            }
+            let (dm, repr) = make_module("x");
+            let result = cs.load_module(dm, repr);
+            match result {
+                LoadResult::Loaded => "loaded".to_string(),
+                LoadResult::Upgraded => "upgraded".to_string(),
+                LoadResult::NotPurged => "not_purged".to_string(),
+            }
+        }
+
+        // ----- Boot-script parser -----
+        "boot_pre_loaded" => {
+            let instr = EtfTerm::Tuple(vec![
+                atom_etf("preLoaded"),
+                list(vec![atom_etf("erlang"), atom_etf("init")]),
+            ]);
+            let bytes = build_boot(vec![instr]);
+            let script = parse_boot_script(&bytes).expect("parse must succeed");
+            match &script.instructions[0] {
+                BootInstruction::PreLoaded(mods) if mods.len() == 2 => "ok".to_string(),
+                other => format!("unexpected: {other:?}"),
+            }
+        }
+
+        "boot_prim_load" => {
+            let instr = EtfTerm::Tuple(vec![
+                atom_etf("primLoad"),
+                list(vec![atom_etf("kernel"), atom_etf("stdlib")]),
+            ]);
+            let bytes = build_boot(vec![instr]);
+            let script = parse_boot_script(&bytes).expect("parse must succeed");
+            match &script.instructions[0] {
+                BootInstruction::PrimLoad(mods) if mods[0].as_str() == "kernel" => "ok".to_string(),
+                other => format!("unexpected: {other:?}"),
+            }
+        }
+
+        "boot_progress" => {
+            let instr = EtfTerm::Tuple(vec![atom_etf("progress"), atom_etf("started")]);
+            let bytes = build_boot(vec![instr]);
+            let script = parse_boot_script(&bytes).expect("parse");
+            match &script.instructions[0] {
+                BootInstruction::Progress(info) if info.as_str() == "started" => "ok".to_string(),
+                other => format!("unexpected: {other:?}"),
+            }
+        }
+
+        "boot_kernel_process" => {
+            let mfa = EtfTerm::Tuple(vec![atom_etf("kernel"), atom_etf("start"), nil()]);
+            let instr =
+                EtfTerm::Tuple(vec![atom_etf("kernelProcess"), atom_etf("kernel_sup"), mfa]);
+            let bytes = build_boot(vec![instr]);
+            let script = parse_boot_script(&bytes).expect("parse");
+            match &script.instructions[0] {
+                BootInstruction::KernelProcess(e) if e.name.as_str() == "kernel_sup" => {
+                    "ok".to_string()
+                }
+                other => format!("unexpected: {other:?}"),
+            }
+        }
+
+        "boot_apply" => {
+            let mfa = EtfTerm::Tuple(vec![atom_etf("app"), atom_etf("boot"), nil()]);
+            let instr = EtfTerm::Tuple(vec![atom_etf("apply"), mfa]);
+            let bytes = build_boot(vec![instr]);
+            let script = parse_boot_script(&bytes).expect("parse");
+            match &script.instructions[0] {
+                BootInstruction::Apply(e) if e.module.as_str() == "app" => "ok".to_string(),
+                other => format!("unexpected: {other:?}"),
+            }
+        }
+
+        "boot_empty" => {
+            let bytes = build_boot(vec![]);
+            let script = parse_boot_script(&bytes).expect("parse");
+            script.instructions.len().to_string()
+        }
+
+        // ----- Purge -----
+        "soft_purge_absent" => {
+            let mut cs = CodeServer::new();
+            let at = Arc::new(AtomTable::default());
+            let pt = ProcessTable::new(at);
+            let r = cs.soft_purge(&make_atom("ghost"), &pt);
+            if r { "true" } else { "false" }.to_string()
+        }
+
+        "soft_purge_no_consumers" => {
+            let mut cs = CodeServer::new();
+            for _ in 0..2 {
+                let (dm, repr) = make_module("m");
+                cs.load_module(dm, repr);
+            }
+            let at = Arc::new(AtomTable::default());
+            let pt = ProcessTable::new(at); // empty table
+            let r = cs.soft_purge(&make_atom("m"), &pt);
+            if r { "true" } else { "false" }.to_string()
+        }
+
+        "hard_purge_clears_old" => {
+            let mut cs = CodeServer::new();
+            for _ in 0..2 {
+                let (dm, repr) = make_module("m");
+                cs.load_module(dm, repr);
+            }
+            let at = Arc::new(AtomTable::default());
+            let mut pt = ProcessTable::new(at);
+            cs.hard_purge(&make_atom("m"), &mut pt);
+            // Verify old is gone.
+            let old_gone = cs.entry(&make_atom("m")).unwrap().old.is_none();
+            if old_gone { "true" } else { "false" }.to_string()
+        }
+
+        other => {
+            panic!(
+                "oracle entry {:?}: unknown oracle_tag {:?}",
+                entry.name, other
+            )
+        }
+    };
+
+    Some(result)
+}
+
+// ---------------------------------------------------------------------------
+// Main oracle test
+// ---------------------------------------------------------------------------
+
+#[test]
+fn code_server_oracle_passes() {
+    let oracle_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/oracles/code_server_oracle.toml"
+    );
+    let text = std::fs::read_to_string(oracle_path)
+        .unwrap_or_else(|e| panic!("failed to read oracle {oracle_path}: {e}"));
+    let oracle: OracleFile =
+        toml::from_str(&text).unwrap_or_else(|e| panic!("failed to parse oracle: {e}"));
+
+    assert_eq!(
+        oracle.provenance.otp_version, "28.3",
+        "oracle provenance mismatch"
+    );
+
+    let mut dispatched = 0usize;
+
+    for entry in &oracle.entries {
+        let got = match dispatch_entry(entry) {
+            Some(v) => v,
+            None => continue,
+        };
+        dispatched += 1;
+
+        let expected = entry
+            .expected_value
+            .as_deref()
+            .unwrap_or_else(|| panic!("oracle entry {:?}: expected_value missing", entry.name));
+
+        assert_eq!(
+            got,
+            expected,
+            "oracle entry {:?} (tag {:?}): expected {:?}, got {:?}",
+            entry.name,
+            entry.oracle_tag.as_deref().unwrap_or(""),
+            expected,
+            got
+        );
+    }
+
+    eprintln!(
+        "code_server_oracle_passes: {dispatched}/{} entries dispatched against OTP {}",
+        oracle.entries.len(),
+        oracle.provenance.otp_version
+    );
+}
+
+/// Smoke test: oracle file parses cleanly.
+#[test]
+fn code_server_oracle_file_loads_cleanly() {
+    let oracle_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/oracles/code_server_oracle.toml"
+    );
+    let text = std::fs::read_to_string(oracle_path)
+        .unwrap_or_else(|e| panic!("failed to read oracle {oracle_path}: {e}"));
+    let oracle: OracleFile =
+        toml::from_str(&text).unwrap_or_else(|e| panic!("failed to parse oracle: {e}"));
+    assert!(
+        !oracle.entries.is_empty(),
+        "oracle must contain at least one entry"
+    );
+    assert_eq!(oracle.provenance.otp_version, "28.3");
+}

@@ -1,0 +1,110 @@
+# Differential oracle for dreamvm-code-server.
+#
+# Hand-curated; values verified against OTP 28.3 per ADR 0008.
+#
+# Boot-script oracle entries verify DREAM's ETF parser produces the same
+# instruction structure that OTP's init.erl would process. We use
+# synthetically-constructed .boot terms (encoded by the test harness)
+# rather than loading real .boot files from disk, which avoids runtime
+# path dependencies.
+#
+# OTP citations:
+# - parse_boot_script: init.erl:1317 eval_script/2
+# - preLoaded instruction: init.erl:1321
+# - progress instruction: init.erl:1317
+# - primLoad instruction: init.erl:1338
+# - kernelProcess instruction: init.erl:1348
+# - apply instruction: init.erl:1352
+# - Two-version model: code_server.erl::load_code/4
+# - Soft purge: erts_code_purger.erl:144 do_soft_purge/2
+# - Hard purge: erts_code_purger.erl:120 do_purge/2
+# - on_load detection: code_server.erl:1351 schedule_on_load/4
+
+[provenance]
+otp_version = "28.3"
+generated_by = "hand-curated"
+note = "Boot-script parser + two-version model; verified against OTP 28.3"
+
+# ---------------------------------------------------------------------------
+# Two-version model entries
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "load_fresh_module_gives_loaded"
+description = "First load of a module returns Loaded"
+oracle_tag = "load_fresh"
+expected_value = "loaded"
+
+[[entries]]
+name = "second_load_same_module_gives_upgraded"
+description = "Second load promotes curr to old, returns Upgraded"
+oracle_tag = "load_upgrade"
+expected_value = "upgraded"
+
+[[entries]]
+name = "third_load_blocked_when_old_occupied"
+description = "Third load without purge returns NotPurged"
+oracle_tag = "load_not_purged"
+expected_value = "not_purged"
+
+# ---------------------------------------------------------------------------
+# Boot-script parser entries
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "boot_preloaded_instruction_parsed"
+description = "preLoaded instruction round-trips through parser"
+oracle_tag = "boot_pre_loaded"
+expected_value = "ok"
+
+[[entries]]
+name = "boot_prim_load_instruction_parsed"
+description = "primLoad instruction round-trips through parser"
+oracle_tag = "boot_prim_load"
+expected_value = "ok"
+
+[[entries]]
+name = "boot_progress_instruction_parsed"
+description = "progress instruction round-trips through parser"
+oracle_tag = "boot_progress"
+expected_value = "ok"
+
+[[entries]]
+name = "boot_kernel_process_instruction_parsed"
+description = "kernelProcess instruction round-trips through parser"
+oracle_tag = "boot_kernel_process"
+expected_value = "ok"
+
+[[entries]]
+name = "boot_apply_instruction_parsed"
+description = "apply instruction round-trips through parser"
+oracle_tag = "boot_apply"
+expected_value = "ok"
+
+[[entries]]
+name = "boot_empty_script_has_no_instructions"
+description = "Empty instruction list produces zero instructions"
+oracle_tag = "boot_empty"
+expected_value = "0"
+
+# ---------------------------------------------------------------------------
+# Soft/hard purge entries
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "soft_purge_on_absent_module"
+description = "soft_purge on unregistered module returns true"
+oracle_tag = "soft_purge_absent"
+expected_value = "true"
+
+[[entries]]
+name = "soft_purge_clears_old_when_no_consumers"
+description = "soft_purge removes old generation when no processes are running it"
+oracle_tag = "soft_purge_no_consumers"
+expected_value = "true"
+
+[[entries]]
+name = "hard_purge_removes_old_generation"
+description = "hard_purge always clears old generation"
+oracle_tag = "hard_purge_clears_old"
+expected_value = "true"

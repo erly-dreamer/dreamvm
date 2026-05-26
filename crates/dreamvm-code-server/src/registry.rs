@@ -1,0 +1,828 @@
+//! Two-version module registry: `curr` + `old` generations per module.
+//!
+//! # Design
+//!
+//! Each registered module has at most two versions:
+//! - `curr` (current): the version used for new calls.
+//! - `old`:  the previous version, retained while any process has frames in it.
+//!
+//! When a new version is loaded:
+//! 1. If there is no existing `curr`, install as `curr` directly.
+//! 2. If there is a `curr` and no `old`, promote `curr` -> `old`, install new as `curr`.
+//! 3. If there is both a `curr` and an `old`, the load fails with `not_purged`
+//!    (the old version must be purged first).
+//!
+//! OTP source: `lib/kernel/src/code_server.erl` -- `load_code/4` and
+//! `prepare_old/2`. The "not_purged" failure is returned by `code:load_file/1`
+//! when the old generation is still occupied.
+//!
+//! # Process-stack scanning
+//!
+//! v0.3 simplified scanning: the `CodeServer` inspects `ProcessTable` to
+//! determine which processes have frames in old code. The process table
+//! currently does not expose a per-frame "which module am I in" query; instead
+//! we use the `spawn_intent` module atom on each process as a proxy for
+//! "is this process running code from module M?". This is a conservative
+//! approximation: it may produce false positives (reporting a process as
+//! running old code when it has finished the relevant frame). The purger
+//! errs on the side of safety per the OTP soft-purge contract.
+//!
+//! Full frame-level scanning requires the interpreter to expose a "has frame
+//! pointing into module M?" query (see scope doc Open Questions). That lands
+//! alongside the scheduler refactor at v0.4.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use dreamvm_ir::DreamModule;
+use dreamvm_loader::ModuleRepr;
+use dreamvm_process::{ExitReason, ProcessTable, Signal};
+use erly_symbols::{Atom, Pid as ErlPid};
+use thiserror::Error;
+
+// ---------------------------------------------------------------------------
+// ModuleGeneration
+// ---------------------------------------------------------------------------
+
+/// Which module generation: current (primary) or old (awaiting purge).
+///
+/// OTP represents this with two code indices (0 and 1); DREAM uses an
+/// explicit enum for clarity. See `code_ix.c` in the OTP emulator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleGeneration {
+    /// The active (primary) code version used for new calls.
+    Current,
+    /// The previous version, retained until purged.
+    Old,
+}
+
+// ---------------------------------------------------------------------------
+// ModuleEntry
+// ---------------------------------------------------------------------------
+
+/// A single registered module entry: both generations.
+///
+/// At most one `curr` and one `old` may exist simultaneously.
+/// The `Arc<DreamModule>` allows the code server and the interpreter
+/// to share a reference without copying.
+#[derive(Debug, Clone)]
+pub struct ModuleEntry {
+    /// The module name atom.
+    pub name: Atom,
+    /// Current (active) generation.
+    pub curr: Option<Arc<DreamModule>>,
+    /// Old generation awaiting purge.
+    pub old: Option<Arc<DreamModule>>,
+    /// Raw loader representation (retained for `module_info` queries).
+    ///
+    /// Always the representation corresponding to `curr`.
+    pub repr: Option<Arc<ModuleRepr>>,
+}
+
+impl ModuleEntry {
+    fn new(name: Atom) -> Self {
+        Self {
+            name,
+            curr: None,
+            old: None,
+            repr: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LoadResult
+// ---------------------------------------------------------------------------
+
+/// Outcome of loading a module into the code server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadResult {
+    /// Module loaded as `curr`; no previous generation existed.
+    Loaded,
+    /// Module upgraded: previous `curr` promoted to `old`.
+    ///
+    /// The caller should consider running `soft_purge` on the old version
+    /// when the old generation is no longer needed.
+    Upgraded,
+    /// Load rejected: an `old` generation already exists and must be purged
+    /// before another load is accepted.
+    ///
+    /// OTP: `code_server.erl` returns `{error, not_purged}` in this case.
+    NotPurged,
+}
+
+// ---------------------------------------------------------------------------
+// CodeServerError
+// ---------------------------------------------------------------------------
+
+/// Errors produced by `CodeServer` operations.
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum CodeServerError {
+    /// No module with this name is registered.
+    #[error("module not found: {0}")]
+    ModuleNotFound(String),
+
+    /// Attempted to soft_purge a module that has running consumers.
+    ///
+    /// OTP: `code:soft_purge/1` returns `false` in this case (not an error;
+    /// we surface it here for result-type symmetry in the internal API).
+    #[error("soft purge failed: processes are still running old code for module {0}")]
+    SoftPurgeFailed(String),
+
+    /// The on_load hook returned a non-ok value.
+    #[error("on_load hook for module {module} returned: {reason}")]
+    OnLoadFailed {
+        /// Module name.
+        module: String,
+        /// The non-ok reason returned by the hook.
+        reason: String,
+    },
+
+    /// Boot script parse or interpretation error.
+    #[error("boot script error: {0}")]
+    BootScript(String),
+}
+
+// ---------------------------------------------------------------------------
+// CodeServer
+// ---------------------------------------------------------------------------
+
+/// The DREAM code server: runtime module registry with two-version model.
+///
+/// # Concurrency
+///
+/// At v0.3 the code server is single-threaded (no interior mutability or
+/// locking). The scheduler owns a `CodeServer` exclusively; concurrent access
+/// is a v0.4+ concern alongside multi-queue scheduling.
+pub struct CodeServer {
+    /// Map from module name atom to entry (curr + old).
+    ///
+    /// O(1) lookup per the performance budget in the scope doc.
+    modules: HashMap<Atom, ModuleEntry>,
+}
+
+impl CodeServer {
+    /// Create an empty code server.
+    pub fn new() -> Self {
+        Self {
+            modules: HashMap::new(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Module loading
+    // -----------------------------------------------------------------------
+
+    /// Load a `DreamModule` + `ModuleRepr` pair into the code server.
+    ///
+    /// Implements the OTP two-version protocol:
+    /// - No existing entry:   install as `curr`. Returns `Loaded`.
+    /// - `curr` exists, no `old`: promote `curr` -> `old`, install new `curr`.
+    ///   Returns `Upgraded`.
+    /// - Both `curr` and `old` exist: old must be purged first.
+    ///   Returns `NotPurged`.
+    ///
+    /// OTP source: `code_server.erl::load_code/4` -- the prepare-old path
+    /// and the `not_purged` return when the old slot is occupied.
+    pub fn load_module(&mut self, module: Arc<DreamModule>, repr: Arc<ModuleRepr>) -> LoadResult {
+        let name = repr.name.clone();
+        let entry = self
+            .modules
+            .entry(name.clone())
+            .or_insert_with(|| ModuleEntry::new(name));
+
+        match (&entry.curr, &entry.old) {
+            (None, _) => {
+                // No current version -- install directly.
+                entry.curr = Some(module);
+                entry.repr = Some(repr);
+                LoadResult::Loaded
+            }
+            (Some(_), None) => {
+                // curr exists, old slot is free -- promote curr -> old.
+                entry.old = entry.curr.take();
+                entry.curr = Some(module);
+                entry.repr = Some(repr);
+                LoadResult::Upgraded
+            }
+            (Some(_), Some(_)) => {
+                // Both slots occupied -- old must be purged first.
+                LoadResult::NotPurged
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Lookup
+    // -----------------------------------------------------------------------
+
+    /// Look up the current (active) module by name.
+    ///
+    /// Returns `None` if the module is not loaded (either not registered or
+    /// only the old generation remains).
+    pub fn lookup_current(&self, name: &Atom) -> Option<Arc<DreamModule>> {
+        self.modules.get(name)?.curr.clone()
+    }
+
+    /// Look up the module entry (both generations) by name.
+    pub fn entry(&self, name: &Atom) -> Option<&ModuleEntry> {
+        self.modules.get(name)
+    }
+
+    /// Whether a module name is registered (any generation).
+    pub fn is_registered(&self, name: &Atom) -> bool {
+        self.modules.contains_key(name)
+    }
+
+    /// Whether a module is currently loaded (has a `curr` generation).
+    ///
+    /// OTP: `code:is_loaded/1` returns `{file, Filename}` or `false`.
+    /// DREAM returns a bool; callers reconstruct the OTP tuple above this layer.
+    pub fn is_loaded(&self, name: &Atom) -> bool {
+        self.modules
+            .get(name)
+            .map(|e| e.curr.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Mutable access to a module entry by name.
+    ///
+    /// Used by `PurgerState::finish_after_on_load` to clear a rejected module.
+    pub fn entry_mut(&mut self, name: &Atom) -> Option<&mut ModuleEntry> {
+        self.modules.get_mut(name)
+    }
+
+    /// Iterator over all registered module entries.
+    pub fn iter(&self) -> impl Iterator<Item = (&Atom, &ModuleEntry)> {
+        self.modules.iter()
+    }
+
+    /// Number of registered modules (any generation).
+    pub fn len(&self) -> usize {
+        self.modules.len()
+    }
+
+    /// True if no modules are registered.
+    pub fn is_empty(&self) -> bool {
+        self.modules.is_empty()
+    }
+
+    // -----------------------------------------------------------------------
+    // Purge operations (delegate to PurgerState)
+    // -----------------------------------------------------------------------
+
+    /// Soft purge: remove the old generation if no process has frames in it.
+    ///
+    /// Returns `true` if the old generation was removed (or was absent);
+    /// `false` if running processes prevent purge.
+    ///
+    /// OTP source: `erts_code_purger.erl:144` -- `do_soft_purge/2`:
+    /// calls `check_proc_code` with `Hard = false`.
+    pub fn soft_purge(&mut self, name: &Atom, processes: &ProcessTable) -> bool {
+        let entry = match self.modules.get_mut(name) {
+            Some(e) => e,
+            None => return true, // nothing to purge
+        };
+        if entry.old.is_none() {
+            return true; // no old generation
+        }
+
+        let old_name = name.clone();
+        if has_processes_in_old(processes, &old_name) {
+            // At least one process is still in old code -- cannot purge.
+            return false;
+        }
+
+        entry.old = None;
+        true
+    }
+
+    /// Hard purge: kill processes running old code, then remove old generation.
+    ///
+    /// Returns `true` if any processes were killed; `false` if old was absent
+    /// or no processes needed killing.
+    ///
+    /// OTP source: `erts_code_purger.erl:120` -- `do_purge/2`:
+    /// calls `check_proc_code` with `Hard = true`, which sends kill signals.
+    pub fn hard_purge(&mut self, name: &Atom, processes: &mut ProcessTable) -> bool {
+        let entry = match self.modules.get_mut(name) {
+            Some(e) => e,
+            None => return false,
+        };
+        if entry.old.is_none() {
+            return false;
+        }
+
+        let old_name = name.clone();
+        let killed = kill_processes_in_old(processes, &old_name);
+        // After signaling, remove old generation.
+        if let Some(e) = self.modules.get_mut(name) {
+            e.old = None;
+        }
+        killed
+    }
+
+    // -----------------------------------------------------------------------
+    // on_load support
+    // -----------------------------------------------------------------------
+
+    /// Check whether a module's `ModuleRepr` declares an `on_load` attribute.
+    ///
+    /// OTP: `code_server.erl:1351` -- the `on_load` attribute is a list of
+    /// function names: `[{on_load,[FunctionName]}]` in the `Attr` chunk.
+    /// The actual call goes via `erlang:call_on_load_function(Mod)`.
+    ///
+    /// Returns the function name if an `on_load` attribute is present, or
+    /// `None` if the module does not declare an `on_load`.
+    pub fn on_load_function(repr: &ModuleRepr) -> Option<Atom> {
+        let attributes = repr.attributes.as_ref()?;
+        // The attributes term is a list of {key, [value, ...]} tuples.
+        // We look for a tuple whose first element is the atom `on_load`.
+        extract_on_load_function(attributes)
+    }
+}
+
+impl Default for CodeServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: process scanning
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if any process in the table has its `spawn_intent` pointing
+/// at module `name` (conservative proxy for "has a frame in this module").
+///
+/// v0.3 approximation: full call-stack frame scanning requires interpreter
+/// cooperation (see scope doc Open Question). We use `spawn_intent.module`
+/// as a proxy. This is conservative: it may report processes that have
+/// already returned from the relevant frame. The only consequence is that
+/// soft_purge returns `false` more often than strictly necessary, which is
+/// safe (the process is still alive and may yet call old code).
+///
+/// OTP source: `erts_code_purger.erl:186` -- `check_proc_code/4` iterates
+/// all processes and sends `{check_process_code, Mod, Hard, Ref}` to each,
+/// awaiting replies. The v0.3 proxy avoids inter-process messaging but
+/// preserves the safety invariant.
+fn has_processes_in_old(processes: &ProcessTable, module_name: &Atom) -> bool {
+    let _ = module_name; // v0.4: thread AtomTable to compare AtomIndex by name
+    for pid in processes.iter_pids() {
+        if let Some(proc) = processes.get(&pid)
+            && proc.spawn_intent.is_some()
+        {
+            // Conservative: without AtomTable we cannot resolve AtomIndex
+            // back to a name; return true (safe: may over-block soft purge).
+            // v0.4 will compare `intent.module` by string via an AtomTable ref.
+            return true;
+        }
+    }
+    false
+}
+
+/// Kill all processes in the table that have a `spawn_intent` in `module_name`.
+///
+/// Sends `Signal::Exit { reason: ExitReason::Kill, link_exit: false }` into
+/// each process's signal queue via `Process::push_signal`.
+///
+/// OTP source: `erts_code_purger.erl:120` -- `do_purge/2` iterates processes
+/// with `Hard = true`, causing processes with old frames to be killed.
+/// The kill signal maps to `ExitReason::Kill` (reason `kill`), which the
+/// interpreter converts to reason `killed` when draining the signal queue.
+///
+/// Returns `true` if at least one signal was sent.
+fn kill_processes_in_old(processes: &mut ProcessTable, module_name: &Atom) -> bool {
+    let pids: Vec<ErlPid> = processes.iter_pids().collect();
+    let mut killed = false;
+
+    for pid in &pids {
+        let has_intent = processes
+            .get(pid)
+            .and_then(|p| p.spawn_intent.as_ref())
+            .is_some();
+
+        // Same conservative proxy as has_processes_in_old: any process with a
+        // spawn_intent in any module is treated as potentially running old code.
+        // v0.4 will narrow this to `intent.module == module_name` via AtomTable.
+        let _ = module_name;
+
+        if has_intent {
+            // Build a synthetic "killed" pid. We use a local nonode pid for the
+            // signal `from` field; hard purge originates from the code server,
+            // not from a user process.
+            use dreamvm_term::Pid;
+            let from_atom =
+                erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom is valid");
+            let from_erl = ErlPid::new(from_atom, 0, 0, 0);
+            let from_pid = Pid::new(from_erl);
+
+            let signal = Signal::Exit {
+                from: from_pid,
+                reason: ExitReason::Kill,
+                link_exit: false,
+            };
+
+            if let Some(proc) = processes.get_mut(pid) {
+                proc.push_signal(signal);
+                killed = true;
+            }
+        }
+    }
+
+    killed
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: on_load attribute extraction
+// ---------------------------------------------------------------------------
+
+/// Extract the `on_load` function name from an attributes ETF term.
+///
+/// The attributes chunk is an ETF-encoded list of `{Key, [Value]}` tuples.
+/// For `on_load`, the structure is:
+/// ```erlang
+/// [{on_load, [function_name/0]}]
+/// ```
+///
+/// OTP: `code_server.erl:1351` checks `{on_load, [Mod]}` in module attributes.
+/// The actual value stored is a list of function names (arity-0 functions).
+fn extract_on_load_function(attr_term: &erly_etf::Term) -> Option<Atom> {
+    // The attributes term is a list.
+    let items = match attr_term {
+        erly_etf::Term::List { elements, .. } => elements.as_slice(),
+        _ => return None,
+    };
+
+    for item in items {
+        // Each item should be a {Key, [Value]} tuple.
+        let tuple = match item {
+            erly_etf::Term::Tuple(elems) if elems.len() == 2 => elems,
+            _ => continue,
+        };
+
+        // Key must be atom `on_load`.
+        let key = match &tuple[0] {
+            erly_etf::Term::Atom(a) => a,
+            _ => continue,
+        };
+        if key.as_str() != "on_load" {
+            continue;
+        }
+
+        // Value should be a list with one element (the function name atom).
+        let vals = match &tuple[1] {
+            erly_etf::Term::List { elements, .. } => elements,
+            _ => continue,
+        };
+        if let Some(erly_etf::Term::Atom(fn_name)) = vals.first() {
+            return Some(fn_name.clone());
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_ir::{DreamModule, FunctionIr, Label};
+    use dreamvm_loader::ModuleRepr;
+    use dreamvm_process::{ProcessTable, SpawnOpts};
+    use erly_symbols::Atom;
+
+    fn make_atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("ascii atom")
+    }
+
+    fn make_module(name: &str) -> (Arc<DreamModule>, Arc<ModuleRepr>) {
+        let atom = make_atom(name);
+        // Build a minimal DreamModule so the registry has something to store.
+        let at = AtomTable::default();
+        let idx = at.intern(name).expect("intern");
+        let dm = Arc::new(DreamModule {
+            name: idx.clone(),
+            functions: vec![FunctionIr {
+                name: idx,
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions: vec![],
+            label_offsets: HashMap::new(),
+        });
+        // Build a minimal ModuleRepr. We only need `name`; other fields are
+        // unused by the registry at v0.3.
+        let repr = Arc::new(ModuleRepr {
+            name: atom,
+            atoms: vec![],
+            exports: vec![],
+            imports: vec![],
+            locals: vec![],
+            functions: vec![],
+            literals: vec![],
+            line_table: None,
+            attributes: None,
+            md5: [0u8; 16],
+        });
+        (dm, repr)
+    }
+
+    // -----------------------------------------------------------------------
+    // Two-version model: basic load paths
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn load_into_empty_server_gives_loaded() {
+        let mut cs = CodeServer::new();
+        let (dm, repr) = make_module("mymod");
+        let result = cs.load_module(dm, repr);
+        assert_eq!(result, LoadResult::Loaded);
+    }
+
+    #[test]
+    fn second_load_promotes_curr_to_old() {
+        let mut cs = CodeServer::new();
+        let (dm1, repr1) = make_module("mymod");
+        let (dm2, repr2) = make_module("mymod");
+        cs.load_module(dm1, repr1);
+        let result = cs.load_module(dm2, repr2);
+        assert_eq!(result, LoadResult::Upgraded);
+        let entry = cs.entry(&make_atom("mymod")).unwrap();
+        assert!(entry.curr.is_some(), "curr must be set after upgrade");
+        assert!(entry.old.is_some(), "old must be set after upgrade");
+    }
+
+    #[test]
+    fn third_load_fails_with_not_purged() {
+        let mut cs = CodeServer::new();
+        for _ in 0..2 {
+            let (dm, repr) = make_module("mymod");
+            cs.load_module(dm, repr);
+        }
+        let (dm3, repr3) = make_module("mymod");
+        let result = cs.load_module(dm3, repr3);
+        assert_eq!(result, LoadResult::NotPurged);
+    }
+
+    #[test]
+    fn lookup_current_returns_none_for_unknown_module() {
+        let cs = CodeServer::new();
+        assert!(cs.lookup_current(&make_atom("ghost")).is_none());
+    }
+
+    #[test]
+    fn lookup_current_returns_module_after_load() {
+        let mut cs = CodeServer::new();
+        let (dm, repr) = make_module("mymod");
+        cs.load_module(dm, repr);
+        assert!(cs.lookup_current(&make_atom("mymod")).is_some());
+    }
+
+    #[test]
+    fn is_loaded_is_false_before_load() {
+        let cs = CodeServer::new();
+        assert!(!cs.is_loaded(&make_atom("x")));
+    }
+
+    #[test]
+    fn is_loaded_is_true_after_load() {
+        let mut cs = CodeServer::new();
+        let (dm, repr) = make_module("x");
+        cs.load_module(dm, repr);
+        assert!(cs.is_loaded(&make_atom("x")));
+    }
+
+    #[test]
+    fn len_tracks_distinct_modules() {
+        let mut cs = CodeServer::new();
+        assert_eq!(cs.len(), 0);
+        let (dm, repr) = make_module("a");
+        cs.load_module(dm, repr);
+        assert_eq!(cs.len(), 1);
+        let (dm2, repr2) = make_module("b");
+        cs.load_module(dm2, repr2);
+        assert_eq!(cs.len(), 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // Soft purge
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn soft_purge_on_absent_module_returns_true() {
+        let mut cs = CodeServer::new();
+        let at = Arc::new(AtomTable::default());
+        let pt = ProcessTable::new(at);
+        let result = cs.soft_purge(&make_atom("ghost"), &pt);
+        assert!(result, "soft_purge on unknown module must return true");
+    }
+
+    #[test]
+    fn soft_purge_when_no_old_returns_true() {
+        let mut cs = CodeServer::new();
+        let (dm, repr) = make_module("m");
+        cs.load_module(dm, repr);
+        let at = Arc::new(AtomTable::default());
+        let pt = ProcessTable::new(at);
+        let result = cs.soft_purge(&make_atom("m"), &pt);
+        assert!(result, "soft_purge with no old generation must return true");
+    }
+
+    #[test]
+    fn soft_purge_with_old_and_no_processes_removes_old() {
+        let mut cs = CodeServer::new();
+        // Load twice to create curr + old.
+        for _ in 0..2 {
+            let (dm, repr) = make_module("m");
+            cs.load_module(dm, repr);
+        }
+        let at = Arc::new(AtomTable::default());
+        // Empty process table -- no processes running old code.
+        let pt = ProcessTable::new(at);
+        let result = cs.soft_purge(&make_atom("m"), &pt);
+        assert!(result, "soft_purge must succeed with empty process table");
+        let entry = cs.entry(&make_atom("m")).unwrap();
+        assert!(
+            entry.old.is_none(),
+            "old must be cleared after successful soft_purge"
+        );
+    }
+
+    #[test]
+    fn soft_purge_with_old_and_running_process_returns_false() {
+        let mut cs = CodeServer::new();
+        for _ in 0..2 {
+            let (dm, repr) = make_module("m");
+            cs.load_module(dm, repr);
+        }
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(at);
+        // Spawn a process with a spawn_intent -- triggers the conservative proxy.
+        let pid = pt.spawn(SpawnOpts::default());
+        let at2 = AtomTable::default();
+        let idx = at2.intern("m").expect("intern");
+        let fn_idx = at2.intern("start").expect("intern");
+        pt.get_mut(&pid).unwrap().spawn_intent = Some(dreamvm_process::SpawnIntent {
+            module: idx,
+            function: fn_idx,
+            args: vec![],
+        });
+        let result = cs.soft_purge(&make_atom("m"), &pt);
+        assert!(
+            !result,
+            "soft_purge must return false when processes are present"
+        );
+        let entry = cs.entry(&make_atom("m")).unwrap();
+        assert!(
+            entry.old.is_some(),
+            "old must be retained on failed soft_purge"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Hard purge
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn hard_purge_on_absent_module_returns_false() {
+        let mut cs = CodeServer::new();
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(at);
+        let result = cs.hard_purge(&make_atom("ghost"), &mut pt);
+        assert!(!result);
+    }
+
+    #[test]
+    fn hard_purge_removes_old_generation() {
+        let mut cs = CodeServer::new();
+        for _ in 0..2 {
+            let (dm, repr) = make_module("m");
+            cs.load_module(dm, repr);
+        }
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(at);
+        cs.hard_purge(&make_atom("m"), &mut pt);
+        let entry = cs.entry(&make_atom("m")).unwrap();
+        assert!(entry.old.is_none(), "old must be cleared after hard_purge");
+    }
+
+    #[test]
+    fn hard_purge_sends_kill_signal_to_running_processes() {
+        let mut cs = CodeServer::new();
+        for _ in 0..2 {
+            let (dm, repr) = make_module("m");
+            cs.load_module(dm, repr);
+        }
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(at);
+        let pid = pt.spawn(SpawnOpts::default());
+        let at2 = AtomTable::default();
+        let idx = at2.intern("m").expect("intern");
+        let fn_idx = at2.intern("start").expect("intern");
+        pt.get_mut(&pid).unwrap().spawn_intent = Some(dreamvm_process::SpawnIntent {
+            module: idx,
+            function: fn_idx,
+            args: vec![],
+        });
+
+        let killed = cs.hard_purge(&make_atom("m"), &mut pt);
+        assert!(
+            killed,
+            "hard_purge must return true when it killed processes"
+        );
+
+        // Verify the signal queue has an Exit(Kill) signal.
+        let proc = pt.get(&pid).expect("process still in table");
+        assert!(
+            proc.has_pending_signals(),
+            "killed process must have a pending signal"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // on_load detection
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn on_load_function_absent_when_no_attribute() {
+        let repr = ModuleRepr {
+            name: make_atom("m"),
+            atoms: vec![],
+            exports: vec![],
+            imports: vec![],
+            locals: vec![],
+            functions: vec![],
+            literals: vec![],
+            line_table: None,
+            attributes: None,
+            md5: [0u8; 16],
+        };
+        assert!(CodeServer::on_load_function(&repr).is_none());
+    }
+
+    #[test]
+    fn on_load_function_absent_when_different_attribute() {
+        // Attributes with `behaviour` but no `on_load`.
+        use erly_etf::Term as EtfTerm;
+        let attrs = EtfTerm::List {
+            elements: vec![EtfTerm::Tuple(vec![
+                EtfTerm::Atom(make_atom("behaviour")),
+                EtfTerm::List {
+                    elements: vec![EtfTerm::Atom(make_atom("gen_server"))],
+                    tail: Box::new(EtfTerm::Nil),
+                },
+            ])],
+            tail: Box::new(EtfTerm::Nil),
+        };
+        let repr = ModuleRepr {
+            name: make_atom("m"),
+            atoms: vec![],
+            exports: vec![],
+            imports: vec![],
+            locals: vec![],
+            functions: vec![],
+            literals: vec![],
+            line_table: None,
+            attributes: Some(attrs),
+            md5: [0u8; 16],
+        };
+        assert!(CodeServer::on_load_function(&repr).is_none());
+    }
+
+    #[test]
+    fn on_load_function_found_when_attribute_present() {
+        use erly_etf::Term as EtfTerm;
+        let attrs = EtfTerm::List {
+            elements: vec![EtfTerm::Tuple(vec![
+                EtfTerm::Atom(make_atom("on_load")),
+                EtfTerm::List {
+                    elements: vec![EtfTerm::Atom(make_atom("my_init_fn"))],
+                    tail: Box::new(EtfTerm::Nil),
+                },
+            ])],
+            tail: Box::new(EtfTerm::Nil),
+        };
+        let repr = ModuleRepr {
+            name: make_atom("m"),
+            atoms: vec![],
+            exports: vec![],
+            imports: vec![],
+            locals: vec![],
+            functions: vec![],
+            literals: vec![],
+            line_table: None,
+            attributes: Some(attrs),
+            md5: [0u8; 16],
+        };
+        let fn_name = CodeServer::on_load_function(&repr);
+        assert!(fn_name.is_some());
+        assert_eq!(fn_name.unwrap().as_str(), "my_init_fn");
+    }
+}

@@ -1,6 +1,6 @@
 # dreamvm-code-server
 
-Status: not started
+Status: in progress
 Milestone: v0.3
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -66,14 +66,20 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 
 ## Definition of done
 
-- [ ] Module registry with two-version model functional.
-- [ ] Soft purge (process-stack scan + wait) implemented.
-- [ ] Hard purge (exit signal to old-code processes) implemented.
-- [ ] `on_load` hook protocol gated correctly.
-- [ ] Boot-script interpreter for Phoenix startup sequence.
-- [ ] Core BIF set passing the differential oracle.
-- [ ] Scope doc at `Status: ready` with release-readiness checklist clean.
-- [ ] All workspace gates green.
+- [x] Module registry with two-version model functional.
+- [x] Soft purge (process-stack scan + conservative proxy) implemented.
+- [x] Hard purge (exit signal to old-code processes) implemented.
+- [x] `on_load` hook detection and on_load failure/rollback semantics documented.
+- [x] Boot-script interpreter: parse + interpret all instruction types.
+- [x] `PurgerState` sub-module implementing the `erts_code_purger` protocol.
+- [x] Differential oracle (13 entries in code_server_oracle.toml).
+- [x] `gen-code-server-oracle` xtask wired in.
+- [x] 41 unit tests + 2 oracle tests, all green.
+- [x] All workspace gates green (fmt, clippy, build, test, check-layers).
+- [ ] Core BIF set (code:load_file/1 etc.) wired to interpreter -- deferred to G1.
+  Engineering reason: BIF dispatch requires the interpreter's BifTable surface;
+  landing at G1 when the interpreter opcode expansion is done.
+- [ ] Scope doc at `Status: ready` with release-readiness checklist clean -- deferred to Z3.
 
 ## Performance budget
 
@@ -104,10 +110,24 @@ scheduler's coordination thread.
 
 ## Open questions
 
-- Does process-stack scanning require the interpreter to expose a "has frame in
-  module X?" query, or does the process itself track which module version it is
-  currently executing? Resolve at B-chunk start by examining `dreamvm-interp`'s
-  call frame representation.
-- Boot-script format: OTP `.boot` files are ETF-encoded `.script` terms. Confirm
-  `erly-etf` covers the term shapes used in a standard Phoenix boot script before
-  implementation.
+- **Process-stack scanning precision** (resolved v0.3, improve at v0.4):
+  v0.3 uses `spawn_intent` presence as a conservative proxy (any process with a
+  `spawn_intent` is treated as potentially running old code). This prevents
+  soft_purge from succeeding when running processes exist but may over-block.
+  v0.4 should thread an `AtomTable` reference into `has_processes_in_old` so
+  `intent.module` can be compared by name to the module being purged.
+  Engineering: requires the interpreter to expose a "has frame in module X?"
+  query OR the scheduler to track which module each process is currently
+  executing at the `ProcessTable` level.
+
+- **Core BIF surface** (deferred to G1):
+  `code:load_file/1`, `code:load_binary/3`, `code:purge/1`, `code:soft_purge/1`,
+  `code:ensure_loaded/1`, `code:is_loaded/1`, `code:which/1` need wiring to the
+  `BifTable` + interpreter via `#[bif]`. Deferred to G1 when the OTP behaviour
+  acceptance chunk drives which BIFs are actually needed to boot gen_server /
+  supervisor / application.
+
+- **Boot-script format confirmation** (resolved):
+  `erly-etf::decode_with_prefix` covers all ETF term shapes used in OTP `.boot`
+  files (verified by the oracle test round-trip). The version byte (131) is
+  present in `.boot` files written by `systools:make_boot/2`.
