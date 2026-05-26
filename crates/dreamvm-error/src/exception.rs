@@ -1,0 +1,296 @@
+//! [`Exception`] -- the runtime exception value.
+//!
+//! ## Pre-built constructor shapes
+//!
+//! Each constructor matches the OTP-canonical expanded exception value as
+//! produced by `expand_error_value` in
+//! `erts/emulator/beam/beam_common.c:742-778`. The shapes are:
+//!
+//! | Constructor       | Class | Expanded value               | OTP index |
+//! |-------------------|-------|------------------------------|-----------|
+//! | `badarg`          | Error | atom `badarg`                | 3         |
+//! | `badarith`        | Error | atom `badarith`              | 4         |
+//! | `badmatch(V)`     | Error | `{badmatch, V}`              | 5         |
+//! | `function_clause` | Error | atom `function_clause`       | 6         |
+//! | `case_clause(V)`  | Error | `{case_clause, V}`           | 7         |
+//! | `if_clause`       | Error | atom `if_clause`             | 8         |
+//! | `undef`           | Error | atom `undef`                 | 9         |
+//! | `badfun(V)`       | Error | `{badfun, V}`                | 10        |
+//! | `badarity(F, A)`  | Error | `{badarity, {F, A}}`         | 11        |
+//! | `nocatch(V)`      | Error | `{nocatch, V}` (see below)   | –         |
+//! | `error(R)`        | Error | `R` (generic)                | –         |
+//! | `exit(R)`         | Exit  | `R`                          | –         |
+//! | `throw(V)`        | Throw | `V`                          | –         |
+//!
+//! ## `undef` shape
+//!
+//! OTP's raw `freason = EXC_UNDEF` expands to the atom `undef` via
+//! `error_atom[9]` in `beam_common.c:392`. The formatted error report
+//! from `error_handler` may wrap this in `{undef, [{M,F,A,[]}]}` for
+//! display purposes, but the raw `fvalue` seen by a `try/catch` is just
+//! the atom `undef`. `Exception::undef()` matches this.
+//!
+//! ## `nocatch` shape
+//!
+//! When a `throw` escapes all catch frames, the interpreter in
+//! `beam_common.c:512-515` promotes it:
+//! ```c
+//! Value = TUPLE2(hp, am_nocatch, Value);  // {nocatch, OldValue}
+//! c_p->freason = EXC_ERROR;               // class becomes Error
+//! ```
+//! `Exception::nocatch(V)` constructs the post-promotion shape directly.
+//! The promotion itself is a dispatch-loop concern in `dreamvm-interp`.
+
+use dreamvm_term::{Repr, Term};
+
+use crate::class::Class;
+use crate::flags::ExceptionFlags;
+use crate::interner::AtomInterner;
+use crate::stack_trace::StackTrace;
+
+/// The runtime exception value.
+///
+/// Process-local: set on raise, cleared on catch. Carries the exception
+/// class, packed `freason` flags, the reason term, and the raw stack trace.
+///
+/// ## Construction
+///
+/// Use the pre-built constructors (`Exception::badarg`, `Exception::exit`,
+/// etc.) or the generic `Exception::error` / `Exception::exit` /
+/// `Exception::throw` constructors. All constructors that need to produce
+/// atom-valued reason terms take an `&impl AtomInterner` argument.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Exception {
+    /// The exception class.
+    pub class: Class,
+    /// Packed `freason` flags (OTP `EXF_*` bits and pre-built code index).
+    pub flags: ExceptionFlags,
+    /// The exception reason term (the `fvalue` on OTP's `Process` struct).
+    pub value: Term,
+    /// The raw stack trace, captured at raise time.
+    pub stack_trace: StackTrace,
+}
+
+impl Exception {
+    // -----------------------------------------------------------------------
+    // Internal helpers
+    // -----------------------------------------------------------------------
+
+    /// Constructs a plain `error`-class exception with the given value and
+    /// pre-built code index.
+    ///
+    /// Sets `EXF_SAVETRACE | EXF_LOG` matching OTP's `EXC_ERROR` constant
+    /// (`erts/emulator/beam/error.h` line 112:
+    /// `#define EXC_ERROR (EXC_PRIMARY | EXTAG_ERROR | EXF_LOG)`
+    /// where `EXC_PRIMARY = 0 | EXF_SAVETRACE`).
+    fn error_with_code(value: Term, code_index: u8) -> Self {
+        let flags = ExceptionFlags::new()
+            .with_bits(ExceptionFlags::FLAG_SAVETRACE | ExceptionFlags::FLAG_LOG)
+            .with_reason_code(code_index);
+        Self {
+            class: Class::Error,
+            flags,
+            value,
+            stack_trace: StackTrace::empty(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pre-built constructors (atom-valued reasons)
+    // -----------------------------------------------------------------------
+
+    /// `error:badarg` -- argument failed a type or shape check.
+    ///
+    /// OTP: `EXC_BADARG` (index 3), `error_atom[3] = am_badarg`.
+    /// `erts/emulator/beam/error.h` line 135.
+    pub fn badarg<I: AtomInterner>(interner: &I) -> Self {
+        let value = Term(Repr::Atom(interner.intern("badarg")));
+        Self::error_with_code(value, 3)
+    }
+
+    /// `error:badarith` -- arithmetic operation on a non-numeric value.
+    ///
+    /// OTP: `EXC_BADARITH` (index 4), `error_atom[4] = am_badarith`.
+    /// `erts/emulator/beam/error.h` line 137.
+    pub fn badarith<I: AtomInterner>(interner: &I) -> Self {
+        let value = Term(Repr::Atom(interner.intern("badarith")));
+        Self::error_with_code(value, 4)
+    }
+
+    /// `error:function_clause` -- no function clause matched the arguments.
+    ///
+    /// OTP: `EXC_FUNCTION_CLAUSE` (index 6), `error_atom[6] = am_function_clause`.
+    /// `erts/emulator/beam/error.h` line 141.
+    pub fn function_clause<I: AtomInterner>(interner: &I) -> Self {
+        let value = Term(Repr::Atom(interner.intern("function_clause")));
+        Self::error_with_code(value, 6)
+    }
+
+    /// `error:if_clause` -- no `if` guard matched.
+    ///
+    /// OTP: `EXC_IF_CLAUSE` (index 8), `error_atom[8] = am_if_clause`.
+    /// `erts/emulator/beam/error.h` line 145.
+    pub fn if_clause<I: AtomInterner>(interner: &I) -> Self {
+        let value = Term(Repr::Atom(interner.intern("if_clause")));
+        Self::error_with_code(value, 8)
+    }
+
+    /// `error:undef` -- undefined function.
+    ///
+    /// OTP: `EXC_UNDEF` (index 9), `error_atom[9] = am_undef`.
+    /// `erts/emulator/beam/error.h` line 147; `beam_common.c:392`.
+    ///
+    /// The raw `fvalue` visible to `try/catch` is the atom `undef`.
+    /// Formatted crash reports may display `{undef,[{M,F,A,[]}]}`; that
+    /// shape comes from `error_handler`, not from the raw exception value.
+    pub fn undef<I: AtomInterner>(interner: &I) -> Self {
+        let value = Term(Repr::Atom(interner.intern("undef")));
+        Self::error_with_code(value, 9)
+    }
+
+    // -----------------------------------------------------------------------
+    // Pre-built constructors (tuple-valued reasons)
+    // -----------------------------------------------------------------------
+
+    /// `error:{badmatch, V}` -- pattern match failed on value `V`.
+    ///
+    /// OTP: `EXC_BADMATCH` (index 5); `expand_error_value` wraps the stored
+    /// value in `TUPLE2(am_badmatch, Value)`.
+    /// `erts/emulator/beam/beam_common.c:754,766-768`.
+    pub fn badmatch<I: AtomInterner>(interner: &I, v: Term) -> Self {
+        let tag = Term(Repr::Atom(interner.intern("badmatch")));
+        let value = Term(Repr::Tuple(vec![tag, v]));
+        Self::error_with_code(value, 5)
+    }
+
+    /// `error:{case_clause, V}` -- no `case` clause matched value `V`.
+    ///
+    /// OTP: `EXC_CASE_CLAUSE` (index 7); `expand_error_value` wraps in
+    /// `TUPLE2(am_case_clause, Value)`.
+    /// `erts/emulator/beam/beam_common.c:755,766-768`.
+    pub fn case_clause<I: AtomInterner>(interner: &I, v: Term) -> Self {
+        let tag = Term(Repr::Atom(interner.intern("case_clause")));
+        let value = Term(Repr::Tuple(vec![tag, v]));
+        Self::error_with_code(value, 7)
+    }
+
+    /// `error:{badfun, V}` -- attempted to call a non-fun value `V`.
+    ///
+    /// OTP: `EXC_BADFUN` (index 10); `expand_error_value` wraps in
+    /// `TUPLE2(am_badfun, Value)`.
+    /// `erts/emulator/beam/beam_common.c:757,766-768`.
+    pub fn badfun<I: AtomInterner>(interner: &I, v: Term) -> Self {
+        let tag = Term(Repr::Atom(interner.intern("badfun")));
+        let value = Term(Repr::Tuple(vec![tag, v]));
+        Self::error_with_code(value, 10)
+    }
+
+    /// `error:{badarity, {Fun, Args}}` -- fun called with wrong arity.
+    ///
+    /// OTP: `EXC_BADARITY` (index 11); `expand_error_value` wraps in
+    /// `TUPLE2(am_badarity, Value)`.
+    /// `erts/emulator/beam/beam_common.c:758,766-768`.
+    pub fn badarity<I: AtomInterner>(interner: &I, fun: Term, args: Term) -> Self {
+        let tag = Term(Repr::Atom(interner.intern("badarity")));
+        let inner = Term(Repr::Tuple(vec![fun, args]));
+        let value = Term(Repr::Tuple(vec![tag, inner]));
+        Self::error_with_code(value, 11)
+    }
+
+    /// `error:{nocatch, V}` -- a `throw` escaped all catch frames.
+    ///
+    /// BEAM's dispatch loop promotes an uncaught throw in `beam_common.c:512-515`:
+    /// ```c
+    /// Value = TUPLE2(hp, am_nocatch, Value);
+    /// c_p->freason = EXC_ERROR;
+    /// ```
+    /// This constructor produces the post-promotion shape. The promotion
+    /// itself is a dispatch-loop mechanic in `dreamvm-interp`.
+    pub fn nocatch<I: AtomInterner>(interner: &I, v: Term) -> Self {
+        let tag = Term(Repr::Atom(interner.intern("nocatch")));
+        let value = Term(Repr::Tuple(vec![tag, v]));
+        // No pre-built code index; nocatch is a runtime promotion, not a
+        // static BEAM exception code.
+        let flags = ExceptionFlags::new()
+            .with_bits(ExceptionFlags::FLAG_SAVETRACE | ExceptionFlags::FLAG_LOG);
+        Self {
+            class: Class::Error,
+            flags,
+            value,
+            stack_trace: StackTrace::empty(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Generic constructors
+    // -----------------------------------------------------------------------
+
+    /// `error:Reason` -- generic error class with an arbitrary reason term.
+    ///
+    /// Sets `EXF_SAVETRACE | EXF_LOG` matching OTP's `EXC_ERROR`.
+    pub fn error(reason: Term) -> Self {
+        let flags = ExceptionFlags::new()
+            .with_bits(ExceptionFlags::FLAG_SAVETRACE | ExceptionFlags::FLAG_LOG);
+        Self {
+            class: Class::Error,
+            flags,
+            value: reason,
+            stack_trace: StackTrace::empty(),
+        }
+    }
+
+    /// `exit:Reason` -- explicit process termination.
+    ///
+    /// Sets `EXF_SAVETRACE` matching OTP's `EXC_EXIT` (no `EXF_LOG`).
+    /// OTP source: `error.h` line 115: `#define EXC_EXIT (EXC_PRIMARY | EXTAG_EXIT)`.
+    pub fn exit(reason: Term) -> Self {
+        let flags = ExceptionFlags::new().with_bits(ExceptionFlags::FLAG_SAVETRACE);
+        Self {
+            class: Class::Exit,
+            flags,
+            value: reason,
+            stack_trace: StackTrace::empty(),
+        }
+    }
+
+    /// `throw:Value` -- non-local control flow.
+    ///
+    /// Sets `EXF_SAVETRACE | EXF_THROWN` matching OTP's `EXC_THROWN`.
+    /// OTP source: `error.h` line 118:
+    /// `#define EXC_THROWN (EXC_PRIMARY | EXTAG_THROWN | EXF_THROWN)`.
+    pub fn throw(value: Term) -> Self {
+        let flags = ExceptionFlags::new()
+            .with_bits(ExceptionFlags::FLAG_SAVETRACE | ExceptionFlags::FLAG_THROWN);
+        Self {
+            class: Class::Throw,
+            flags,
+            value,
+            stack_trace: StackTrace::empty(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Conversion helpers
+    // -----------------------------------------------------------------------
+
+    /// Produces the `{Class, Reason, Stacktrace}` triple that OTP exposes
+    /// from `try`/`catch` pattern matching.
+    ///
+    /// The class atom (`error`, `exit`, or `throw`) and the reason term are
+    /// taken from `self`. **v0.1 always returns `Nil` (`[]`) for the stacktrace
+    /// element.** Live trace materialisation -- converting the captured
+    /// `StackTrace` to the `[{M,F,A,Info}]` term list OTP produces -- arrives
+    /// with `dreamvm-interp`'s try/catch landing in B5.
+    ///
+    /// OTP source: the `{Class, Reason, Stacktrace}` shape is documented in
+    /// `https://www.erlang.org/doc/system/errors.html` and produced by the
+    /// `try`/`catch` instruction handler in `beam_emu.c`.
+    pub fn to_beam_tuple<I: AtomInterner>(&self, interner: &I) -> Term {
+        let class_atom = Term(Repr::Atom(interner.intern(self.class.as_str())));
+        let reason = self.value.clone();
+        // v0.1: stacktrace is always []. Full materialisation lands with
+        // dreamvm-interp's try/catch implementation.
+        let stacktrace = Term(Repr::Nil);
+        Term(Repr::Tuple(vec![class_atom, reason, stacktrace]))
+    }
+}
