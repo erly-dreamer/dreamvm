@@ -1,0 +1,10 @@
+[package]
+name = "dreamvm-mailbox"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Untyped FIFO process mailbox with BEAM-equivalent selective-receive semantics"
+
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
