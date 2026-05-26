@@ -161,8 +161,11 @@ dependencies = [
 name = "dreamvm-atom-table"
 version = "0.0.0"
 dependencies = [
+ "dreamvm-loader",
  "dreamvm-term",
+ "dreamvm-test-fixtures",
  "erly-symbols",
+ "proptest",
 ]
 
 [[package]]
@@ -212,9 +215,12 @@ dependencies = [
 name = "dreamvm-loader"
 version = "0.0.0"
 dependencies = [
+ "dreamvm-test-fixtures",
  "erly-beam-disasm",
  "erly-beam-format",
+ "erly-etf",
  "erly-symbols",
+ "thiserror",
 ]
 
 [[package]]

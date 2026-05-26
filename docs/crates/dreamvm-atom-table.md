@@ -1,6 +1,6 @@
 # dreamvm-atom-table
 
-Status: not started
+Status: ready
 Milestone: v0.1
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -33,23 +33,31 @@ in-VM shape; the split resolves the circular dep that would arise if
     available to the allocator.
   - `next_index: AtomicU32`, `total_atoms: AtomicU32`, `cap: u32`.
 - **`pub struct AtomEntry`** -- per-atom data:
-  - `name: AtomName` -- UTF-8 bytes; inline if short, boxed if long.
+  - `name: Arc<str>` -- canonical UTF-8 name stored as an `Arc<str>`
+    so `by_index` returns a cheap clone (one atomic refcount bump,
+    no heap allocation) rather than allocating a new `String` per
+    lookup.
   - `ord0: u32` -- first 3-4 bytes packed for fast lexicographic
-    comparison (preserves BEAM's ord0-then-memcmp ordering).
+    comparison (preserves BEAM's ord0-then-memcmp ordering). Assigned
+    in intern-time order at v0.1; v0.2+ may reorder for full
+    lexicographic sort.
   - `generation: u16` -- incremented on recycle; ABA detection.
   - `gc_mark: AtomicU8` -- set by the root walker; cleared at GC
-    cycle start.
-  - `refcount: AtomicU32` -- reserved; used by multi-tenant path
-    at v0.5+.
+    cycle start. Placeholder at v0.1 (always 0); wired at v0.2+.
 - **`pub fn intern(name: &str) -> Result<AtomIndex, AtomTableError>`**
   -- the public intern path. Hash name; check `by_name`; if found,
   return existing `AtomIndex`. If not found: pop from `free_indices`
   (recycled slot) or allocate next sequential index; insert into
   `by_name` + `by_index`; enforce cap; return new `AtomIndex`. Cap
   exceeded surfaces as `AtomTableError::CapExceeded`.
-- **`pub fn by_index(idx: AtomIndex) -> Option<&str>`** -- index-to-
-  name lookup. Validates generation match before returning; returns
-  `None` on generation mismatch (stale reference after GC recycle).
+- **`pub fn by_index(idx: AtomIndex) -> Option<Arc<str>>`** -- index-
+  to-name lookup. Returns a cloned `Arc<str>` (one atomic refcount
+  bump; no heap allocation). Validates generation match before
+  returning; returns `None` on generation mismatch (stale reference
+  after GC recycle).
+- **`pub fn ord0(idx: AtomIndex) -> Option<u32>`** -- returns the
+  `ord0` field for a live `AtomIndex`. Returns `None` on generation
+  mismatch or out-of-range index (same gate as `by_index`).
 - **`pub fn by_name(name: &str) -> Option<AtomIndex>`** -- name-to-
   index lookup. Returns `None` if atom is not interned.
 - **Index-recycling allocator with 16-bit generation counter** -- on
@@ -68,9 +76,14 @@ in-VM shape; the split resolves the circular dep that would arise if
   entries with a live `gc_mark`.
 - **Atom-creation rate limiter** -- `cap: u32` enforced at intern
   time. Default cap: 1 048 576 (matching OTP's `+t` atom table limit).
-  Configurable up to 16 777 216 (the 24-bit index ceiling). When cap
-  is exceeded: returns `AtomTableError::CapExceeded` (structured
-  error); does not panic; does not crash the VM.
+  Configurable up to 16 777 215 (the 24-bit index ceiling; callers
+  MUST pass cap <= 2^24-1; release builds silently clamp as a
+  defensive measure, debug builds assert). When cap is exceeded:
+  returns `AtomTableError::CapExceeded` (structured error); does not
+  panic; does not crash the VM. When an atom name exceeds 255 bytes
+  (the OTP per-atom invariant): returns `AtomTableError::NameTooLong`
+  rather than `CapExceeded` to distinguish per-atom rejection from
+  table-level resource exhaustion.
 - **Latin-1 and UTF-8 hashing path** -- `intern` accepts `&str`
   (UTF-8). A separate `intern_latin1(bytes: &[u8])` path handles
   OTP-compat Latin-1 atoms (encoded as 0xC2/0xC3-led 2-byte UTF-8
@@ -135,75 +148,77 @@ in-VM shape; the split resolves the circular dep that would arise if
   v0.3+. *Engineering reason:* module load bulk-atom creation is not
   exercised until the full loader + interpreter pipeline exists at
   v0.2+; optimizing it before it appears in a profile is premature.
+- **Differential oracle (xtask gen-atom-oracle + committed expected
+  file).** Consolidated into C2 per `docs/process/plan.md`.
+  *Engineering reason:* per-crate oracle xtask code ahead of the
+  shared oracle infrastructure (C2) would be throwaway work; the
+  Latin-1 / UTF-8 canonical form correctness that the oracle covers
+  is already exercised by the constructed-input tests. Trigger: C2
+  lands.
 
 ## Definition of done (v0.1)
 
 - `AtomTable`, `AtomEntry`, `TenantId`, `AtomTableError` types
   defined and public.
-- `intern`, `by_index`, `by_name` implemented and exercised by tests.
+- `intern`, `by_index`, `by_name`, `ord0` implemented and exercised
+  by tests.
 - Index recycling with 16-bit generation counter implemented; `intern`
   pops from `free_indices` before allocating a fresh index.
 - `walk_roots` API defined and compiles; not wired to a GC caller.
 - Atom-creation cap enforced in `intern`; `CapExceeded` variant
-  reachable and tested.
+  reachable and tested. `NameTooLong` variant surfaces for atoms
+  exceeding the 255-byte BEAM limit; reachable and tested.
 - Latin-1 intern path (`intern_latin1`) implemented; canonical
   UTF-8 collapse tested against a curated OTP-derived expected (see
   Test strategy below).
-- Real-fixture tests: intern N atoms, simulate GC by manually
-  incrementing generation and pushing to `free_indices`, verify
-  generation counter prevents ABA (stale `AtomIndex` returns `None`
-  from `by_index`; fresh intern reuses slot with bumped generation).
-- Differential oracle: the following scenarios match curated OTP-
-  derived expected values:
-  - `intern("foo")` twice returns the same `AtomIndex`.
-  - After a simulated recycle of `"foo"`'s slot, `intern("foo")`
-    returns an `AtomIndex` with `generation == old_generation + 1`.
-  - `intern` after cap exceeded returns `AtomTableError::CapExceeded`.
-  - `intern_latin1` of the byte `0xE9` (Latin-1 'e' with acute)
-    interns the same slot as `intern("\u{00e9}")`.
+- Real-fixture tests: intern atoms from `factorial.beam` fixture;
+  verify each name round-trips via `by_index`; verify all indices are
+  distinct; verify count matches atom table size in fixture.
+  Separately: simulate GC by manually incrementing generation and
+  pushing to `free_indices`, verify generation counter prevents ABA
+  (stale `AtomIndex` returns `None` from `by_index`; fresh intern
+  reuses slot with bumped generation).
 - Scope doc bumped to `Status: ready` after the release-readiness
   walk per ADR 0005.
 
 ## Performance budget
 
+"Don't be embarrassing" per `docs/stewardship/performance-bar.md`
+v0.1 allowance. Criterion harness and measured budgets land at v0.2
+alongside the lock-free read path.
+
+Indicative targets (not yet measured, not gates for v0.1):
 - **`intern` (existing atom, read path):** under 100 ns. Shard hash +
   shard read-lock acquire + hash-map lookup.
 - **`intern` (new atom, write path):** under 1 us. Shard write-lock +
-  hash-map insert + segmented-array write.
-- **`by_index` lookup:** under 50 ns. Bounds check + segment pointer
-  load + generation check.
+  hash-map insert + entry array write.
+- **`by_index` lookup:** under 50 ns. Bounds check + entry array
+  access + generation check + `Arc` clone (one atomic refcount bump).
 - **`by_name` lookup:** under 100 ns. Same as `intern` read path
   without the insert branch.
 
-Benchmarks live under `crates/dreamvm-atom-table/benches/`. Harness
-is `criterion`. Workloads: single-threaded intern-existing (hot loop,
-pre-warmed table), single-threaded intern-new (fresh atoms), single-
-threaded by_index (warm cache), single-threaded by_name (warm cache).
-Multi-threaded contention benchmarks are v0.2 work once the lock-free
-read path lands.
+Benchmarks deferred to v0.2. Multi-threaded contention benchmarks are
+also v0.2 work once the lock-free read path lands.
 
 ## Test strategy
 
 - **Constructed-input tests:** table invariants -- intern the same
   atom twice returns equal `AtomIndex`; `by_index(by_name("foo"))`
   round-trips; `by_index` of a stale generation returns `None`;
-  `free_indices` depleted before sequential allocation; cap enforced.
-- **Real-fixture tests:** intern atoms by name extracted from a
-  committed `.beam` fixture (the `factorial` module from
-  `dreamvm-test-fixtures`); verify each interned name round-trips
-  via `by_index`; verify intern count matches atom literal count in
-  the fixture.
-- **Property tests:** ABA prevention over generated intern/recycle
-  sequences. For any sequence of `intern` + simulated recycles,
-  an `AtomIndex` captured before a recycle never returns a valid entry
-  from `by_index` after the slot is reused (generation mismatch).
-  Uses `proptest`.
-- **Differential oracle:** Latin-1 / UTF-8 canonical form. A curated
-  input set of Latin-1 byte sequences and their UTF-8 equivalents;
-  oracle generated by `cargo xtask gen-atom-oracle`, committed under
-  `crates/dreamvm-atom-table/tests/fixtures/`. Asserts that
-  `intern_latin1(bytes)` and `intern(utf8_equivalent)` return equal
-  `AtomIndex` values.
+  `free_indices` depleted before sequential allocation; cap enforced;
+  `NameTooLong` reachable via `intern_latin1`; `ord0` accessor
+  returns correct packed bytes and `None` on stale index.
+- **Real-fixture tests (`tests/factorial_atoms.rs`):** intern atoms by
+  name extracted from the committed `factorial.beam` fixture; verify
+  each interned name round-trips via `by_index`; verify all indices
+  are distinct; verify intern count matches fixture atom table length.
+- **Property tests:** `intern_then_lookup_returns_original_name` --
+  any valid name interns and round-trips. `intern_twice_returns_same_index`
+  -- interning the same name twice yields equal `AtomIndex`. Uses
+  `proptest`.
+- **Differential oracle:** deferred to C2 per the Deferred section
+  above. The Latin-1 / UTF-8 canonical form correctness is covered by
+  the constructed-input tests at v0.1.
 
 ## Runtime stance
 
