@@ -146,12 +146,6 @@
 //!                              The probe calls erl_parse:parse_term/1 on each snippet
 //!                              and emits term_to_binary/1 as ETF hex. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`). See ADR 0008.
-//!   gen-hcr-safety-fixtures    Compile the five HCR-safety fixture BEAM pairs under
-//!                              `oracles/hcr-safety/` and write them to
-//!                              `crates/rizer-hcr-safety/tests/fixtures/`. Each pair
-//!                              exercises one finding category; regenerate when the
-//!                              OTP toolchain is bumped. Requires OTP (`erlc`) on PATH
-//!                              (pinned via `mise.toml`).
 //!   sync-fixture-cache         Populate or update the project-local OTP source cache
 //!                              at `target/fixture-cache/otp/`. Clones the repo on first
 //!                              use (full clone); runs `git pull --ff-only` on subsequent
@@ -184,17 +178,6 @@
 //!                              `erlang:halt/1`, and copies the resulting erl_crash.dump
 //!                              files into `crates/rizer-crashdump/tests/fixtures/`.
 //!                              Requires OTP (`erl`) on PATH (pinned via `mise.toml`).
-//!   gen-crashdump-diff-fixtures  Regenerate the rizer-crashdump-diff digest fixture.
-//!                              Runs `cargo test --test gen_digest -- generate --ignored`
-//!                              inside the rizer-crashdump-diff crate, writing
-//!                              `crates/rizer-crashdump-diff/tests/fixtures/diff_expected.toml`.
-//!                              No OTP required (uses already-committed dump fixtures).
-//!   gen-crashdump-resolver-fixtures
-//!                              Regenerate the rizer-crashdump-resolver digest fixture.
-//!                              Runs `cargo test --test gen_digest -- generate --ignored`
-//!                              inside the rizer-crashdump-resolver crate, writing
-//!                              `crates/rizer-crashdump-resolver/tests/fixtures/resolver_expected.toml`.
-//!                              No OTP required (uses already-committed dump fixtures).
 //!   gen-gleam-cache-fixtures   Regenerate the rizer-gleam-cache real-fixture corpus.
 //!                              Builds five fixture projects from the committed
 //!                              `.gleam` source files under `tests/fixtures/`
@@ -273,17 +256,6 @@
 //!                              fixture and emitting a per-fixture TOML digest.
 //!                              Requires OTP (`escript`) on PATH (pinned via
 //!                              `mise.toml`). See ADR 0008.
-//!   gen-xref-fixtures          Compile the rizer-xref demo Erlang modules
-//!                              (xref_demo_main, xref_demo_util, xref_demo_dep)
-//!                              to .beam files under
-//!                              `crates/rizer-xref/tests/fixtures/`. Requires
-//!                              OTP (`erlc`) on PATH (pinned via `mise.toml`).
-//!   gen-xref-oracle            Regenerate the rizer-xref differential oracle
-//!                              by running OTP `xref:m/1` against each fixture
-//!                              .beam. Writes `xref_oracle.toml` under
-//!                              `crates/rizer-xref/tests/fixtures/`. Requires
-//!                              OTP (`escript`) on PATH (pinned via `mise.toml`).
-//!                              See ADR 0008.
 //!   gen-eprof-fixtures         Regenerate the rizer-eprof test fixture analysis text
 //!                              files. Drives eprof against five curated workloads
 //!                              (procs-typical, total-typical, multi-process, empty,
@@ -457,15 +429,10 @@ fn main() {
         Some("gen-appup-fixtures") => exit_on_err(oracle::gen_appup_fixtures()),
         Some("gen-relup-fixtures") => exit_on_err(oracle::gen_relup_fixtures()),
         Some("gen-release-fixtures") => exit_on_err(oracle::gen_release_fixtures()),
-        Some("gen-hcr-safety-fixtures") => exit_on_err(oracle::gen_hcr_safety_fixtures()),
         Some("gen-boot-script-fixtures") => exit_on_err(oracle::gen_boot_script_fixtures()),
         Some("gen-behaviours-fixtures") => exit_on_err(oracle::gen_behaviours_fixtures()),
         Some("gen-app-resource-fixtures") => exit_on_err(oracle::gen_app_resource_fixtures()),
         Some("gen-crashdump-fixtures") => exit_on_err(oracle::gen_crashdump_fixtures()),
-        Some("gen-crashdump-diff-fixtures") => exit_on_err(oracle::gen_crashdump_diff_fixtures()),
-        Some("gen-crashdump-resolver-fixtures") => {
-            exit_on_err(oracle::gen_crashdump_resolver_fixtures())
-        }
         Some("gen-core-erlang-oracle") => exit_on_err(oracle::gen_core_erlang_oracle()),
         Some("gen-crashdump-oracle") => exit_on_err(oracle::gen_crashdump_oracle()),
         Some("gen-gleam-cache-fixtures") => exit_on_err(oracle::gen_gleam_cache_fixtures()),
@@ -487,8 +454,6 @@ fn main() {
         Some("gen-cprof-oracle") => exit_on_err(oracle::gen_cprof_oracle()),
         Some("gen-project-lock-fixtures") => exit_on_err(oracle::gen_project_lock_fixtures()),
         Some("gen-project-probe-oracle") => exit_on_err(oracle::gen_project_probe_oracle()),
-        Some("gen-xref-fixtures") => exit_on_err(oracle::gen_xref_fixtures()),
-        Some("gen-xref-oracle") => exit_on_err(oracle::gen_xref_oracle()),
         Some("gen-ets-snapshot-fixtures") => exit_on_err(oracle::gen_ets_snapshot_fixtures()),
         Some("gen-ets-snapshot-oracle") => exit_on_err(oracle::gen_ets_snapshot_oracle()),
         Some("gen-cover-fixtures") => exit_on_err(oracle::gen_cover_fixtures()),
@@ -533,21 +498,18 @@ fn usage() {
          gen-types-stdlib, check-types-stdlib, check-types-stdlib-coverage, \
          gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \
          gen-boot-script-fixtures, \
-         gen-hcr-safety-fixtures, gen-app-resource-fixtures, gen-crashdump-fixtures, \
+         gen-app-resource-fixtures, gen-crashdump-fixtures, \
          gen-core-erlang-oracle, gen-crashdump-oracle, gen-gleam-cache-fixtures, \
          gen-trace-events-fixtures, gen-trace-events-oracle, \
          gen-mnesia-fixtures, gen-mnesia-oracle, gen-ttb-fixtures, gen-ttb-oracle, \
          gen-fprof-fixtures, gen-fprof-oracle, gen-eprof-fixtures, gen-eprof-oracle, \
          gen-cprof-fixtures, gen-cprof-oracle, \
          gen-project-lock-fixtures, gen-project-probe-oracle, \
-         gen-xref-fixtures, gen-xref-oracle, \
          gen-ets-snapshot-fixtures, gen-ets-snapshot-oracle, \
          gen-cover-fixtures, gen-cover-oracle, \
          gen-msacc-fixtures, gen-msacc-oracle, \
          gen-instrument-fixtures, gen-instrument-oracle, \
          gen-behaviours-fixtures, \
-         gen-crashdump-diff-fixtures, \
-         gen-crashdump-resolver-fixtures, \
          gen-edoc-fixtures, gen-exdoc-fixtures, gen-elixir-spec-oracle"
     );
 }
@@ -1840,14 +1802,12 @@ fn parse_path_deps_from_toml(content: &str) -> Vec<String> {
 ///   Layer 1: identity foundation (`rizer-symbols`).
 ///   Layer 2: format readers (`rizer-etf`, `rizer-beam-format`,
 ///            `rizer-erl-ast`, `rizer-cookie`, `rizer-source`)
-///            and shared data models (`rizer-diagnostics`).
 ///            Same-layer DAGs are allowed per ADR 0009.
 ///   Layer 3: project introspection, EPMD client.
 ///   Layer 4: distribution state machine, RPC, runtime adapters.
 ///   Layer 5+: blocking adapters and analysis-tier model crates.
 ///   Layer 6+: cluster introspection.
-///   Layer 7: applications such as HCR safety.
-///   Layer 9: end-user applications (`rizer-explorer`).
+///   Layer 9: end-user applications.
 ///
 /// Layer numbers are conventional but stable; renumbering
 /// invalidates docs. Sibling splits within a layer are explicit
@@ -1864,7 +1824,6 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-companion-beams", 2),
         ("rizer-cookie", 2),
         ("rizer-dets", 2),
-        ("rizer-diagnostics", 2),
         ("rizer-disk-log", 2),
         ("rizer-erl-ast", 2),
         ("rizer-elixir-dbgi", 2),
@@ -1907,19 +1866,14 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-instrument", 3),
         // Layer 4: distribution state machine and application-protocol crates.
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
-        // rizer-spec-diff is a same-layer sibling: signature-level diff over
-        // rizer-spec (layer 3) values.
         ("rizer-behaviours", 4),
-        ("rizer-crashdump-diff", 4),
         ("rizer-project-lock", 4),
-        ("rizer-crashdump-resolver", 4),
         // Shared sans-io types for the dist-pool tier; blocking and tokio pool
         // crates are siblings of each other through this layer-4 dep.
         ("rizer-dist-pool-types", 4),
         ("rizer-erldist", 4),
         ("rizer-project-probe", 4),
         ("rizer-rpc", 4),
-        ("rizer-spec-diff", 4),
         ("rizer-spec-lower", 4),
         ("rizer-tracer-client", 4),
         ("rizer-ttb", 4),
@@ -1942,9 +1896,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // Same-layer DAG sibling of rizer-rpc-blocking (also layer 5) per ADR 0009.
         ("rizer-rpc-tokio", 5),
         ("rizer-code-server-model", 5),
-        ("rizer-callgraph", 5),
         ("rizer-childspec", 5),
-        ("rizer-xref", 5),
         ("rizer-trace-blocking", 5),
         ("rizer-instrument-blocking", 5),
         ("rizer-msacc-blocking", 5),
@@ -1999,13 +1951,11 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-dist-pool-tokio", 6),
         ("rizer-cluster", 6),
         ("rizer-cluster-strategy", 6),
-        // Layer 7: HCR safety analyzer + cluster fan-out + node + cover-live + cluster-blocking + cluster-tokio.
+        // Layer 7: cluster fan-out + node + cover-live + cluster-blocking + cluster-tokio.
         ("rizer-cluster-fanout", 7),
         ("rizer-cluster-blocking", 7),
         ("rizer-cluster-tokio", 7),
         ("rizer-cover-blocking", 7),
-        ("rizer-cover-report", 5),
-        ("rizer-hcr-safety", 7),
         ("rizer-node-blocking", 7),
         ("rizer-node-tokio", 7),
         // Layer 8: host crates (genserver, supervisor-host, pg-host, erpc-host, code-host).
@@ -2025,8 +1975,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-io-host-tokio", 8),
         ("rizer-net-kernel-host-blocking", 8),
         ("rizer-net-kernel-host-tokio", 8),
-        // Layer 9: applications (HCR safety, observer, ...).
-        ("rizer-explorer", 9),
+        // Layer 9: applications.
     ];
     entries.iter().copied().collect()
 }
