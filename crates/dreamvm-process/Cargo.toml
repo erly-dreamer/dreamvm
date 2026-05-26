@@ -1,0 +1,16 @@
+[package]
+name = "dreamvm-process"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Spawn / link / monitor / exit / hibernate process lifecycle; PID identity wraps erly_symbols::Pid"
+
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-mailbox = { path = "../dreamvm-mailbox" }
+dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-gc = { path = "../dreamvm-gc" }
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-error = { path = "../dreamvm-error" }
+erly-symbols = { workspace = true }

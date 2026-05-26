@@ -1,0 +1,340 @@
+//! `Process` -- the per-process lifecycle struct.
+//!
+//! Holds all BEAM-observable process state except for the interpreter's
+//! execution registers (those live in `dreamvm_interp::ProcessImpl<P>`).
+//! The scheduler (`dreamvm-sched`, B2) composes both in each per-process slot.
+//!
+//! # Field notes
+//!
+//! - `pid`: identity via `dreamvm_term::Pid` (wraps `erly_symbols::Pid`, ADR 0004).
+//! - `parent`: the spawning process; `None` for the first process.
+//! - `heap`: per-process generational heap from `dreamvm-gc`.
+//! - `mailbox`: per-process FIFO with BEAM selective-receive semantics.
+//! - `links`: bidirectional link set. Only local PIDs at v0.2.
+//! - `monitors_out`: monitors *this process* placed on other processes.
+//!   Key: `erly_symbols::Ref` (the monitor ref); Value: target PID.
+//! - `monitors_in`: monitors other processes placed *on this process*.
+//!   Key: observer PID; Value: ref issued by the observer. One entry per
+//!   observer (BEAM allows multiple monitors from the same observer, each
+//!   with a distinct ref; v0.2 tracks the most-recent ref per observer for
+//!   simplicity -- full multi-ref support deferred with the signal queue).
+//! - `flags`: process flags (`trap_exit`, `min_heap_size`, `priority`).
+//! - `status`: current lifecycle state.
+
+use std::collections::{HashMap, HashSet};
+
+use dreamvm_gc::ProcessHeap;
+use dreamvm_mailbox::Mailbox;
+use dreamvm_term::Pid;
+use erly_symbols::Pid as ErlPid;
+use erly_symbols::Ref as ErlRef;
+
+// ---------------------------------------------------------------------------
+// ProcessStatus
+// ---------------------------------------------------------------------------
+
+/// The current lifecycle state of a DREAM process.
+///
+/// Corresponds to BEAM's `erts_proc_lock_t` state flags and the higher-level
+/// lifecycle states visible in `process_info/1`.
+///
+/// OTP reference: `erl_process.h` -- `ERTS_PSFLG_*` flags (e.g.
+/// `ERTS_PSFLG_RUN_Q_MASK`, `ERTS_PSFLG_EXITING`, `ERTS_PSFLG_FREE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessStatus {
+    /// Created but not yet enqueued on a scheduler run queue.
+    Created,
+    /// Enqueued and waiting to run.
+    Runnable,
+    /// Currently executing on a scheduler thread.
+    Running,
+    /// Suspended in a `receive` expression awaiting a matching message.
+    Waiting,
+    /// Suspended via `erlang:hibernate/3`. Heap is at minimum footprint;
+    /// process wakes when a message matching the MFA arrives.
+    Hibernated,
+    /// Exit has been initiated; cleanup (link/monitor notification) in progress.
+    Exiting(ExitStatusReason),
+    /// Cleanup complete; PID slot released.
+    Exited,
+}
+
+/// The reason carried in `ProcessStatus::Exiting`.
+///
+/// Separate from `ExitReason` (the public API type) to keep the status
+/// enum lightweight (no `Term` clone in the common `Runnable` / `Running`
+/// variants).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitStatusReason {
+    /// `true` if the reason is `normal`; `false` for any abnormal exit.
+    pub is_normal: bool,
+}
+
+// ---------------------------------------------------------------------------
+// ProcessFlags
+// ---------------------------------------------------------------------------
+
+/// Per-process behavioural flags.
+///
+/// Set by `process_flag/2`. Most flags are BEAM-faithful; `priority` is accepted
+/// but has no scheduling effect at v0.2 (deferred to v0.3+ multi-queue scheduler).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessFlags {
+    /// Whether this process traps exit signals as messages.
+    ///
+    /// When `true`, exit signals from linked processes arrive in the mailbox
+    /// as `{'EXIT', From, Reason}` tuples instead of killing the process.
+    /// Normal exits (`reason = normal`) always deliver a message when
+    /// `trap_exit = true`.
+    ///
+    /// OTP citation: `erl_process.h` line 1643: `#define F_TRAP_EXIT (1 << 22)`.
+    pub trap_exit: bool,
+
+    /// Minimum heap size in term slots (BEAM `min_heap_size` process flag).
+    ///
+    /// At v0.2 this sets `ProcessHeap`'s initial capacity but is not enforced
+    /// as a live-heap floor post-GC (that enforcement is a GC policy detail
+    /// deferred to the `gc_with_need` API, see the Open Questions in
+    /// `docs/crates/dreamvm-gc.md`).
+    pub min_heap_size: usize,
+
+    /// Process priority.
+    ///
+    /// Accepted by `process_flag/2` for BEAM API surface completeness. Has no
+    /// scheduling effect at v0.2 (the single-pool scheduler runs a simple FIFO;
+    /// multi-queue priority scheduling lands at v0.3+).
+    pub priority: ProcessPriority,
+}
+
+impl Default for ProcessFlags {
+    fn default() -> Self {
+        Self {
+            trap_exit: false,
+            min_heap_size: dreamvm_gc::INITIAL_HEAP_SIZE,
+            priority: ProcessPriority::Normal,
+        }
+    }
+}
+
+/// BEAM process priority levels.
+///
+/// Accepted by `process_flag(priority, ...)`. At v0.2 all priorities behave
+/// identically (no multi-queue scheduler). The variant set matches BEAM's
+/// four-level priority model.
+///
+/// OTP citation: `erl_process.h` -- `PRIORITY_MAX`, `PRIORITY_HIGH`,
+/// `PRIORITY_NORMAL`, `PRIORITY_LOW`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessPriority {
+    /// Maximum priority. OTP: `PRIORITY_MAX`.
+    Max,
+    /// High priority. OTP: `PRIORITY_HIGH`.
+    High,
+    /// Normal priority (default). OTP: `PRIORITY_NORMAL`.
+    Normal,
+    /// Low priority. OTP: `PRIORITY_LOW`.
+    Low,
+}
+
+// ---------------------------------------------------------------------------
+// SpawnOpts
+// ---------------------------------------------------------------------------
+
+/// Options for `Process::spawn` / `Process::spawn_link`.
+///
+/// At v0.2 the meaningful options are `min_heap_size` and `priority` (the
+/// latter accepted but without scheduling effect). Future options (pool
+/// affinity, sandbox policy, tenant tag) land at later milestones.
+#[derive(Debug, Clone, Default)]
+pub struct SpawnOpts {
+    /// Override the initial heap capacity. Defaults to `INITIAL_HEAP_SIZE`
+    /// (233 term slots, BEAM default).
+    pub min_heap_size: Option<usize>,
+
+    /// Initial priority. Stored in `ProcessFlags`; no scheduling effect at v0.2.
+    pub priority: Option<ProcessPriority>,
+}
+
+// ---------------------------------------------------------------------------
+// Process
+// ---------------------------------------------------------------------------
+
+/// Per-process lifecycle state for a DREAM process.
+///
+/// Owns the BEAM-observable process fields: identity, heap, mailbox,
+/// link set, monitor tables, flags, status. Does NOT own interpreter
+/// execution state (registers, instruction pointer); those live in
+/// `dreamvm_interp::ProcessImpl<P>` and are composed by the scheduler.
+///
+/// ## Design decision: separate struct, not merged with ProcessImpl
+///
+/// `dreamvm-process` is layer 6; `dreamvm-interp` is layer 7. Merging
+/// lifecycle state into `ProcessImpl<P>` would require `dreamvm-interp`
+/// to import `dreamvm-process` (layer 6 -> layer 6: fine) OR require
+/// `dreamvm-process` to import `dreamvm-interp` (layer 6 -> layer 7:
+/// a layer violation per ADR 0001). Keeping them separate lets the
+/// scheduler compose both at layer 7 without any layer violation.
+///
+/// ## Monitor table representation
+///
+/// `monitors_out` is keyed by `ErlRef` (the ref issued at `monitor` time):
+/// the observer always has the ref and needs to look up which PID it belongs
+/// to for `demonitor` and for routing DOWN messages. Lookup is by ref.
+///
+/// `monitors_in` is keyed by the observer's `ErlPid`: when this process
+/// exits it walks monitors_in to deliver DOWN to each observer. v0.2 maps
+/// each observer PID to a single ref (the last ref they placed). Full
+/// multi-ref tracking per observer defers with the signal queue (v0.3+).
+pub struct Process {
+    /// This process's canonical PID (wraps `erly_symbols::Pid` per ADR 0004).
+    pub pid: Pid,
+
+    /// The spawning process's canonical PID. `None` for the root process.
+    pub parent: Option<ErlPid>,
+
+    /// Per-process generational heap.
+    pub heap: ProcessHeap,
+
+    /// Per-process message queue (BEAM selective-receive semantics).
+    pub mailbox: Mailbox,
+
+    /// Bidirectional link set: pids this process is linked to.
+    ///
+    /// When this process exits, each pid in `links` receives an exit signal.
+    /// When a linked process exits, it (or its exit propagation path) calls
+    /// `exit_process` on this process.
+    ///
+    /// BEAM invariant: links are always bidirectional; the partner holds a
+    /// symmetric entry. Self-link is a no-op (not inserted).
+    pub links: HashSet<ErlPid>,
+
+    /// Monitors this process has placed on other processes.
+    ///
+    /// Key: the `ErlRef` issued when the monitor was created.
+    /// Value: the monitored process's canonical PID.
+    ///
+    /// Populated by `monitor`, drained by `demonitor` and by `exit_process`
+    /// (each monitor-out is removed when this process exits, without delivering
+    /// DOWN -- the monitored process gets demonitor notification instead;
+    /// v0.2 skips the notification since we have no process table lookup yet).
+    pub monitors_out: HashMap<ErlRef, ErlPid>,
+
+    /// Monitors other processes have placed on this process.
+    ///
+    /// Key: observer's canonical PID.
+    /// Value: the ref the observer issued.
+    ///
+    /// When this process exits, each observer receives
+    /// `{'DOWN', Ref, process, Pid, Reason}` in its mailbox.
+    pub monitors_in: HashMap<ErlPid, ErlRef>,
+
+    /// Process behavioural flags.
+    pub flags: ProcessFlags,
+
+    /// Current lifecycle status.
+    pub status: ProcessStatus,
+}
+
+impl Process {
+    /// Allocate a new process in `Created` state with empty mailbox and empty
+    /// link/monitor sets.
+    ///
+    /// The caller is responsible for:
+    /// 1. Setting `parent` if this is a spawned process.
+    /// 2. Adding a link entry if spawned via `spawn_link`.
+    /// 3. Transitioning status to `Runnable` and enqueuing on the scheduler.
+    pub fn new(pid: Pid, opts: SpawnOpts) -> Self {
+        let initial_heap = opts.min_heap_size.unwrap_or(dreamvm_gc::INITIAL_HEAP_SIZE);
+        Self {
+            pid,
+            parent: None,
+            heap: ProcessHeap::with_capacity(initial_heap),
+            mailbox: Mailbox::new(),
+            links: HashSet::new(),
+            monitors_out: HashMap::new(),
+            monitors_in: HashMap::new(),
+            flags: ProcessFlags {
+                min_heap_size: initial_heap,
+                priority: opts.priority.unwrap_or(ProcessPriority::Normal),
+                ..Default::default()
+            },
+            status: ProcessStatus::Created,
+        }
+    }
+
+    /// The canonical `erly_symbols::Pid` for this process.
+    pub fn canonical_pid(&self) -> &ErlPid {
+        self.pid.inner()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pid_gen::PidGenerator;
+
+    fn make_pid() -> Pid {
+        let pid_gen = PidGenerator::local();
+        Pid::new(pid_gen.next())
+    }
+
+    #[test]
+    fn new_process_has_empty_mailbox() {
+        let p = Process::new(make_pid(), SpawnOpts::default());
+        assert!(
+            p.mailbox.is_empty(),
+            "fresh process must have empty mailbox"
+        );
+    }
+
+    #[test]
+    fn new_process_has_empty_link_set() {
+        let p = Process::new(make_pid(), SpawnOpts::default());
+        assert!(p.links.is_empty(), "fresh process must have empty link set");
+    }
+
+    #[test]
+    fn new_process_has_empty_monitor_tables() {
+        let p = Process::new(make_pid(), SpawnOpts::default());
+        assert!(
+            p.monitors_out.is_empty(),
+            "fresh process must have empty monitors_out"
+        );
+        assert!(
+            p.monitors_in.is_empty(),
+            "fresh process must have empty monitors_in"
+        );
+    }
+
+    #[test]
+    fn new_process_status_is_created() {
+        let p = Process::new(make_pid(), SpawnOpts::default());
+        assert_eq!(p.status, ProcessStatus::Created);
+    }
+
+    #[test]
+    fn new_process_trap_exit_is_false() {
+        let p = Process::new(make_pid(), SpawnOpts::default());
+        assert!(!p.flags.trap_exit, "trap_exit must default to false");
+    }
+
+    #[test]
+    fn spawn_opts_min_heap_size_is_honoured() {
+        let opts = SpawnOpts {
+            min_heap_size: Some(512),
+            ..Default::default()
+        };
+        let p = Process::new(make_pid(), opts);
+        assert_eq!(p.flags.min_heap_size, 512);
+    }
+
+    #[test]
+    fn spawn_opts_priority_is_honoured() {
+        let opts = SpawnOpts {
+            priority: Some(ProcessPriority::High),
+            ..Default::default()
+        };
+        let p = Process::new(make_pid(), opts);
+        assert_eq!(p.flags.priority, ProcessPriority::High);
+    }
+}
