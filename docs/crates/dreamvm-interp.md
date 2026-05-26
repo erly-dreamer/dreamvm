@@ -390,9 +390,10 @@ queue, `dispatch_loop` drains the current process's `signal_queue` via
 - `Monitor`: inserts into `monitors_in`.
 - `Link`/`Unlink`: inserts/removes from `links`.
 
-OTP: matches middle-queue drain in `erts_proc_sig_handle_pending_signals`
-in `erl_proc_sig_queue.c`. Non-message signals are processed before the
-`loop_rec` message scan in the C BEAM.
+OTP: matches the drain driven by `erts_proc_sig_receive_helper` in
+`erl_proc_sig_queue.c:7716` (called at `msg_instrs.tab:88` when the inner
+message queue is empty at the `loop_rec__` label). Non-message signals are
+processed before the `loop_rec` message scan resumes in the C BEAM.
 
 ## Dependencies
 

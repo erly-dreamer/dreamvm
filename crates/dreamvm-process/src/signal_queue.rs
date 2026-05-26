@@ -52,7 +52,7 @@
 //! outer queue is a v0.5+ concern when `dreamvm-sched` gains multiple OS
 //! threads). The dispatcher drains it preemptively before scanning the
 //! inner message queue at each `LoopRec` boundary, matching OTP's
-//! middle-queue drain semantics (`erts_proc_sig_handle_pending_signals`).
+//! middle-queue drain semantics (`erts_proc_sig_receive_helper`).
 //!
 //! Deferred to v0.4+:
 //! - Cross-node EXIT/DOWN propagation (C2 dist work).

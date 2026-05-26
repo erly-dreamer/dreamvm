@@ -1331,10 +1331,11 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // Link/Unlink signals update process state or deliver mailbox
             // messages.
             //
-            // OTP: the middle-queue drain (`erts_proc_sig_handle_pending_signals`
-            // in `erl_proc_sig_queue.c`) is invoked at receive-loop boundaries
-            // in the C BEAM before the `loop_rec` message scan. DREAM mirrors
-            // this by draining before each `LoopRec` dispatch.
+            // OTP: the middle-queue drain (`erts_proc_sig_receive_helper` in
+            // `erl_proc_sig_queue.c:7716`, called from `msg_instrs.tab:88`)
+            // is invoked when the mailbox is empty at the `loop_rec__` entry
+            // point. DREAM mirrors this by draining before each `LoopRec`
+            // dispatch.
             //
             // If the process has a message (after signal drain), put it in `dst`
             // and fall through. If no message, jump to `fail` (which should
@@ -1379,6 +1380,19 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 //
                                 // Abnormal exit with trap_exit=true: converted
                                 // to `{'EXIT', From, Reason}` in the mailbox.
+                                // TODO(F1): When F1 migrates the synchronous
+                                // `bif_exit_2` dispatch path to push Exit
+                                // signals via `push_signal` instead of calling
+                                // `deliver_exit_signal` directly, this arm will
+                                // be the sole kill path for all exits. Verify
+                                // then that `run_one`'s subsequent
+                                // `exit_process` call (triggered by the
+                                // Exception return below) does not double-
+                                // propagate to links already visited by
+                                // `deliver_exit_signal`'s link-set walk. The
+                                // double-propagation is benign today (both walks
+                                // are idempotent via `SignalDispatch`), but
+                                // fragile once `exit_process` gains side-effects.
                                 let died = if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
                                     SignalDispatch::deliver_exit_signal(
                                         proc,

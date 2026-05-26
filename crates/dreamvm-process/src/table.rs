@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_term::{Pid, Ref, Repr, Term};
+use dreamvm_term::{Pid, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 use crate::pid_gen::PidGenerator;
@@ -380,7 +380,7 @@ impl ProcessTable {
         let reason_term = reason.term_clone(&self.atom_table);
         for (observer_pid, monitor_ref) in &monitors_in {
             if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
-                let down = build_down_message(
+                let down = crate::signal_queue::down_message(
                     monitor_ref,
                     &exit_pid_term,
                     reason_term.clone(),
@@ -415,31 +415,6 @@ impl ProcessTable {
             false
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Build a `{'DOWN', Ref, process, From, Reason}` term.
-fn build_down_message(
-    monitor_ref: &ErlRef,
-    from_pid: &Pid,
-    reason: Term,
-    atom_table: &AtomTable,
-) -> Term {
-    let down_idx = atom_table.intern("DOWN").expect("atom table cap exceeded");
-    let process_idx = atom_table
-        .intern("process")
-        .expect("atom table cap exceeded");
-    let ref_term = Term(Repr::Ref(Ref::new(monitor_ref.clone())));
-    Term(Repr::Tuple(vec![
-        Term(Repr::Atom(down_idx)),
-        ref_term,
-        Term(Repr::Atom(process_idx)),
-        Term(Repr::Pid(from_pid.clone())),
-        reason,
-    ]))
 }
 
 // ---------------------------------------------------------------------------

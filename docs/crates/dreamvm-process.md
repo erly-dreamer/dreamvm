@@ -237,6 +237,27 @@ crates.
 - `erly-symbols` (workspace dep). `erly_symbols::Pid`, `erly_symbols::Ref`
   as canonical identity types per ADR 0004.
 
+## BEAM-compat deviations
+
+- **Signal drain only at `LoopRec` boundaries** (E2, v0.3). DREAM drains the
+  per-process signal queue exclusively at `Instruction::LoopRec` dispatch
+  boundaries, before the mailbox scan. A CPU-bound process with no receive
+  expression will not see incoming signals (Exit, Monitor, Link, Unlink, Down)
+  until it enters a receive. C BEAM checks signals at multiple boundaries:
+  `erts_proc_sig_receive_helper` is called at the `loop_rec__` label when the
+  inner queue is empty (`msg_instrs.tab:88`), and a separate signal-fetch
+  (`erts_proc_sig_fetch`) runs in the `do_schedule` preemption path when
+  `FCALLS <= neg_o_reds` (`msg_instrs.tab:69-71`). In C BEAM, reduction-budget
+  exhaustion therefore triggers a signal check even without a receive; DREAM
+  does not yet do this. The deviation is bounded: v0.3 processes either finish
+  within one slot (factorial, ring workers) or are blocked in a receive (the
+  common concurrent case). The gap narrows when `dreamvm-interp`'s preemption
+  hook gains additional signal-check boundaries, which is a v0.4+ growth item.
+  OTP citations: `msg_instrs.tab:69-71` (`do_schedule` branch on budget
+  exhaustion), `msg_instrs.tab:88` (`erts_proc_sig_receive_helper` call at
+  `loop_rec__`), `beam_common.c:1587` (`erts_proc_sig_fetch` in the hibernate
+  path).
+
 ## Open questions
 
 - **`dreamvm-resources` is listed as a dependency but not actively
@@ -257,9 +278,16 @@ crates.
   concurrent map or per-process `RwLock`. Flag for the v0.3 kickoff.
 - **`ProcessTable::monitors_in` single-ref-per-observer limitation.**
   Multiple monitors from the same observer (each with distinct refs)
-  are collapsed to the last ref. This is correct at v0.2 (synchronous
-  signal dispatch; no ordering ambiguity) but will surface as a
-  correctness gap when the full signal queue lands. Flag for v0.3.
+  are collapsed to the last ref. The v0.3 E2 signal queue landed without
+  addressing this: `monitors_in` remains `HashMap<ErlPid, ErlRef>` (one ref
+  per observer). Multi-ref tracking requires changing the map to
+  `HashMap<ErlPid, Vec<ErlRef>>` and teaching the DOWN delivery path to
+  iterate all refs for an observer. Deferred to v0.4, where
+  `dreamvm-distribution` cross-node monitor refs introduce a concrete
+  forcing consumer: a process monitored by the same remote node twice with
+  different refs would silently drop one DOWN today. The single-scheduler
+  v0.3 workload is bounded (gen_server does not monitor itself more than
+  once), so the gap is low-risk until v0.4.
 - **Exit-propagation order is non-deterministic at v0.2.**
   `links` is a `HashSet<ErlPid>`, so propagation order across the link
   set is hash-randomised. BEAM uses `erts_link_tree` (an AA-tree keyed

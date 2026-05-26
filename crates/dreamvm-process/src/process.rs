@@ -271,7 +271,7 @@ pub struct Process {
     /// arrive between receive scans. The interpreter drains this queue
     /// preemptively at each `LoopRec` dispatch boundary before scanning the
     /// inner message queue -- matching OTP's middle-queue drain semantics
-    /// (`erts_proc_sig_handle_pending_signals` in `erl_proc_sig_queue.c`).
+    /// (`erts_proc_sig_receive_helper` in `erl_proc_sig_queue.c`).
     ///
     /// Normal messages (from `erlang:send/2` / `!`) continue to arrive in
     /// `mailbox` (the inner queue) via `ProcessTable::send`. Signal variants
@@ -338,7 +338,7 @@ impl Process {
     /// returned, processing each signal before proceeding to the message scan.
     ///
     /// OTP: corresponds to the middle-queue drain in
-    /// `erts_proc_sig_handle_pending_signals` / `handle_msg_trapping` path
+    /// `erts_proc_sig_receive_helper` / `handle_msg_trapping` path
     /// inside `erl_proc_sig_queue.c`.
     pub fn next_signal(&mut self) -> Option<Signal> {
         self.signal_queue.pop()

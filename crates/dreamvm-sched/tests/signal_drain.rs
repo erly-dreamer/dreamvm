@@ -1,0 +1,292 @@
+//! Integration tests for the signal-drain + scheduler signal-wakeup symmetry.
+//!
+//! # What these tests cover
+//!
+//! `Scheduler::run_one` drains `signal_wakeups` from `ProcessBifCtx` after
+//! each slot (mirroring `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c`).
+//! `dispatch_loop` drains the per-process signal queue at every `LoopRec`
+//! boundary (mirroring `erts_proc_sig_receive_helper` at `msg_instrs.tab:88`).
+//!
+//! Both paths were previously dead in production code: no production path
+//! called `Process::push_signal` or populated `signal_wakeups`. These tests
+//! exercise the end-to-end cycle:
+//!
+//! 1. A process enters a receive (`LoopRec` -> `Wait`), parking itself.
+//! 2. An `Exit` signal is pushed directly into its signal queue.
+//! 3. The process is re-enqueued via `Scheduler::wake_for_signal`.
+//! 4. On the next slot the resumed process hits `LoopRec`, drains the signal,
+//!    and either dies (trap_exit = false) or converts the signal to a mailbox
+//!    message and returns normally (trap_exit = true).
+//!
+//! # OTP citations
+//!
+//! - Signal drain at LoopRec: `erts_proc_sig_receive_helper` in
+//!   `erl_proc_sig_queue.c:7716`, called from `msg_instrs.tab:88`.
+//! - Wakeup on signal enqueue: `erts_proc_notify_new_sig` in
+//!   `erl_proc_sig_queue.c`.
+//! - Exit signal routing: `handle_exit_signal` in
+//!   `erl_proc_sig_queue.c:4633` (trap_exit gate at line 4741).
+
+use std::collections::HashMap;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_process::{ExitReason, ProcessStatus, Signal, SpawnOpts};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_term::{AtomIndex, Repr, Term};
+use erly_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+/// Build a `DreamModule` that enters a receive, accepts any message, and
+/// returns `ok`.
+///
+/// Bytecode layout:
+/// ```
+/// Label(1)  <- function entry
+///   LoopRec { fail: Label(2), dst: X(0) }   <- peek mailbox; jump to L2 if empty
+///   RemoveMessage                             <- consume the peeked message
+///   Move { src: Atom(ok), dst: X(0) }        <- return value
+///   Return
+/// Label(2)  <- no message: park
+///   Wait { start: Label(1) }                 <- resume at LoopRec
+/// ```
+///
+/// The process parks at `Wait` if the mailbox is empty on first entry, or
+/// after each unsuccessful pattern match.  Signal drain happens at `LoopRec`
+/// (before the mailbox scan).
+fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
+    let mod_name = atom_table.intern("recv_test").expect("intern");
+    let func_name = atom_table.intern("run").expect("intern");
+    let ok_idx = atom_table.intern("ok").expect("intern");
+
+    // Instruction offsets (0-indexed):
+    //   0: Label(1)
+    //   1: LoopRec { fail: Label(2), dst: X(0) }
+    //   2: RemoveMessage
+    //   3: Move { src: Atom(ok), dst: X(0) }
+    //   4: Return
+    //   5: Label(2)
+    //   6: Wait { start: Label(1) }
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::LoopRec {
+            fail: Label(2),
+            dst: Register::X(0),
+        },
+        Instruction::RemoveMessage,
+        Instruction::Move {
+            src: Operand::Literal(Term(Repr::Atom(ok_idx.clone()))),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+        Instruction::Label { n: 2 },
+        Instruction::Wait { start: Label(1) },
+    ];
+
+    let mut label_offsets = HashMap::new();
+    for (i, instr) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            label_offsets.insert(Label(*n), i);
+        }
+    }
+
+    let module = DreamModule {
+        name: mod_name,
+        functions: vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    };
+
+    (module, func_name)
+}
+
+/// Make a fresh `ErlPid` from the nonode@nohost atom for use as a signal sender.
+fn dummy_sender_pid(n: u32) -> dreamvm_term::Pid {
+    let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
+    let erl_pid = erly_symbols::Pid::new(node, n, 0, 0);
+    dreamvm_term::Pid::new(erl_pid)
+}
+
+/// Build a scheduler with default atom table and BIF table.
+fn make_scheduler() -> Scheduler {
+    let atom_table = AtomTable::default();
+    let bif_table = BifTable::new();
+    Scheduler::new(atom_table, bif_table)
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: trap_exit = false  ->  process dies on Exit signal drain
+//
+// Scenario:
+//   1. Spawn a process running `receive _ -> ok end`.
+//   2. Run one slot: the process finds no message, parks (Waiting).
+//   3. Push Signal::Exit { from, reason: Abnormal("die"), link_exit: false }
+//      into the target's signal queue.
+//   4. Call wake_for_signal to re-enqueue the parked process.
+//   5. Run one more slot: the process resumes at LoopRec, drains the Exit
+//      signal, and dies (deliver_exit_signal returns true for non-trapping
+//      abnormal exit -> InterpError::Exception).
+//
+// Expected: run_one() returns RunResult::Exception for the target PID.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn signal_drain_exit_kills_non_trapping_waiting_process() {
+    let mut sched = make_scheduler();
+    let (module, func_idx) = receive_any_module(sched.atom_table());
+
+    let pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: func_idx,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Slot 1: the process hits LoopRec, finds no message, parks via Wait.
+    let slot1 = sched.run_one();
+    assert!(
+        matches!(slot1, RunResult::Waiting(ref p) if p == &pid),
+        "process must park on empty receive; got: {:?}",
+        slot1
+    );
+    assert_eq!(
+        sched.process_table().get(&pid).unwrap().status,
+        ProcessStatus::Waiting,
+        "process status must be Waiting after parking"
+    );
+
+    // Push an abnormal Exit signal directly into the target's signal queue.
+    // This simulates what an F1 BIF (erlang:exit/2) would do in production.
+    let from = dummy_sender_pid(999);
+    let die_reason = {
+        let die_idx = sched.atom_table().intern("die").expect("intern");
+        ExitReason::Abnormal(Term(Repr::Atom(die_idx)))
+    };
+    sched
+        .process_table_mut()
+        .get_mut(&pid)
+        .expect("target must be in table")
+        .push_signal(Signal::Exit {
+            from,
+            reason: die_reason,
+            link_exit: false,
+        });
+
+    // Re-enqueue the parked process as if the signal wakeup path fired.
+    // In production this is driven by signal_wakeups from ProcessBifCtx;
+    // here we call wake_for_signal directly per Scheduler's public API.
+    sched.wake_for_signal(pid.clone());
+
+    assert_eq!(
+        sched.process_table().get(&pid).unwrap().status,
+        ProcessStatus::Runnable,
+        "process must be Runnable after wake_for_signal"
+    );
+
+    // Slot 2: process resumes at LoopRec, drains the Exit signal, dies.
+    let slot2 = sched.run_one();
+    assert!(
+        matches!(slot2, RunResult::Exception(ref p, _) if p == &pid),
+        "process must raise an exception after Exit signal drain; got: {:?}",
+        slot2
+    );
+
+    // The process must have been removed from the table by run_one's exit path.
+    assert!(
+        !sched.process_table().contains(&pid),
+        "exited process must be removed from the process table"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: trap_exit = true  ->  Exit signal converts to message; process exits normally
+//
+// Scenario:
+//   1. Spawn a process running `receive _ -> ok end` with trap_exit = true.
+//   2. Run one slot: process parks (Waiting).
+//   3. Push Signal::Exit { from, reason: Abnormal("die"), link_exit: false }.
+//   4. Call wake_for_signal.
+//   5. Run one more slot: LoopRec drains the Exit signal; with trap_exit = true
+//      the signal is converted to {'EXIT', From, die} in the mailbox instead
+//      of killing the process.  LoopRec then finds the message, RemoveMessage
+//      consumes it, and the process returns `ok` normally.
+//
+// Expected: run_one() returns RunResult::Exited (normal) for the target PID.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn signal_drain_exit_converts_to_message_when_trap_exit_true() {
+    let mut sched = make_scheduler();
+    let (module, func_idx) = receive_any_module(sched.atom_table());
+
+    let pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: func_idx,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Enable trap_exit before the first slot.
+    sched
+        .process_table_mut()
+        .get_mut(&pid)
+        .expect("target must be in table")
+        .flags
+        .trap_exit = true;
+
+    // Slot 1: process parks -- trap_exit does not prevent parking (mailbox
+    // is empty; the receive still blocks).
+    let slot1 = sched.run_one();
+    assert!(
+        matches!(slot1, RunResult::Waiting(ref p) if p == &pid),
+        "trap_exit process must park on empty receive; got: {:?}",
+        slot1
+    );
+
+    // Push an abnormal Exit signal.
+    let from = dummy_sender_pid(998);
+    let die_reason = {
+        let die_idx = sched.atom_table().intern("die").expect("intern");
+        ExitReason::Abnormal(Term(Repr::Atom(die_idx)))
+    };
+    sched
+        .process_table_mut()
+        .get_mut(&pid)
+        .expect("target must be in table")
+        .push_signal(Signal::Exit {
+            from,
+            reason: die_reason,
+            link_exit: false,
+        });
+
+    // Re-enqueue via the signal wakeup path.
+    sched.wake_for_signal(pid.clone());
+
+    // Slot 2: process resumes at LoopRec, drains the Exit signal; with
+    // trap_exit = true the signal becomes {'EXIT', From, die} in the mailbox.
+    // LoopRec then finds the message, RemoveMessage accepts it, and the
+    // process returns `ok` normally.
+    let slot2 = sched.run_one();
+    assert!(
+        matches!(slot2, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &pid),
+        "trap_exit process must exit normally after receiving EXIT message; got: {:?}",
+        slot2
+    );
+
+    assert!(
+        !sched.process_table().contains(&pid),
+        "normally-exited process must be removed from the process table"
+    );
+}

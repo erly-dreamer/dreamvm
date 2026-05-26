@@ -652,6 +652,34 @@ impl Scheduler {
     pub fn process_count(&self) -> usize {
         self.pool.task_count()
     }
+
+    /// Re-enqueue a `Waiting` process that received a typed signal.
+    ///
+    /// In production this transition is driven by the `signal_wakeups` drain
+    /// inside `run_one` (populated by `ProcessBifCtx` when a BIF calls
+    /// `push_signal` on a target during a slot). This method exposes the same
+    /// transition for integration tests that push signals directly via
+    /// `process_table_mut().get_mut(pid).push_signal(...)` without an active
+    /// BIF slot.
+    ///
+    /// No-op if the process is not in `Waiting` state or is not in the table.
+    ///
+    /// OTP: mirrors `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c`,
+    /// which transitions the receiving process `Waiting -> Runnable` whenever
+    /// a non-message signal is enqueued in the outer queue.
+    pub fn wake_for_signal(&mut self, pid: ErlPid) {
+        if self
+            .table
+            .get(&pid)
+            .map(|p| p.status == ProcessStatus::Waiting)
+            .unwrap_or(false)
+        {
+            if let Some(proc) = self.table.get_mut(&pid) {
+                proc.status = ProcessStatus::Runnable;
+            }
+            self.pool.wake(pid);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
