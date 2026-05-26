@@ -22,47 +22,42 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**A3 review + workspace coordination bundle**: A3 (`dreamvm-bif-macro`
-implementation) completed; fresh-eyes opus review is in flight. Once
-that lands, the orchestrator commits A3's source + the stub agent's
-5 new crate skeletons (`dreamvm-mailbox`, `dreamvm-resources`,
-`dreamvm-gc`, `dreamvm-process`, `dreamvm-sched`) + the workspace
-`Cargo.toml` member registration + xtask `layer_map` entries as a
-single coordinated commit. The skeletons unblock A4/A5/A6 to run
-fully parallel (no workspace contention).
+**B1 + B3 in parallel.** A-tier foundation is complete (A1-A6 + the
+v0.2 workspace coordination commit + ADR 0009 codifying the safe-by-
+default discipline). The two B-chunks with satisfied dependencies run
+in parallel:
+
+- **B1**: `dreamvm-process` -- depends on A4 (mailbox), A5 (resources),
+  A6 (gc). All shipped.
+- **B3**: `dreamvm-bif-erlang` rewrite onto `#[bif]` -- depends on A3
+  (bif-macro). Shipped. Includes adding the runtime hooks A3's
+  generated code expects (`set_exception`, `charge_reductions`,
+  `Term::NON_VALUE`, `Atom::from_static("rust_panic")`).
+
+B2 (`dreamvm-sched`) waits for B1 to land (needs the process
+lifecycle to schedule).
 
 ## Last completed
 
-**A1: `dreamvm-interp` substrate reshape** (2026-05-26).
-Introduced `SchedulingPolicy`, `CostModel`, `YieldStrategy`,
-`GcStrategy` traits; `LatencyPolicy` with BEAM-default values
-(`SLOT_BUDGET = 4000`); `ProcessImpl<P>` generic with `PhantomData<P>`;
-`type Process = ProcessImpl<LatencyPolicy>` alias; `Dispatcher<P>`;
-`call_function_with_policy::<P>` generic entry; `dispatch_loop::<P>`
-hot path with policy-parameterized cost and yield-check sites.
-All 43 unit tests + 10 oracle entries green; downstream crates
-build unchanged; layer check clean.
+**A6: `dreamvm-gc` generational copying** (2026-05-26). Per-process
+young+old heap, minor/major collection via flat `Term::eq` liveness
+against roots (sound under the v0.2 owned-`Term` model), stop-the-
+world, `ResourceDropHook` for explicit-close cooperation with A5's
+`Resource<T>`, hibernate routes through the major-GC pipeline so
+the drop hook fires consistently. 17 tests; safe Rust per ADR 0009.
 
-A2 (`xtask` layout split) shipped in the same parallel burst; see
-`git log` for both commits.
+A3 (`dreamvm-bif-macro`), A4 (`dreamvm-mailbox`), A5
+(`dreamvm-resources`) all shipped in the same parallel burst plus
+ADR 0009 (feature-gated unsafe performance paths) and the v0.2
+workspace coordination commit. See `git log` for the full sequence.
 
 ## Up next
 
 The v0.2 chunk sequence per the milestone plan. Three tiers (A:
 foundation, B: mid-stack, C: cross-cutting + release) following
-the bootstrap doc's pattern from v0.1.
+the bootstrap doc's pattern from v0.1. A-tier complete; B-tier
+in flight.
 
-- **A3**: `dreamvm-bif-macro` -- proc-macro for the `#[bif]`
-  attribute. Generates per-pool monomorphized wrappers with
-  reduction accounting, panic isolation, and exception conversion.
-  Standalone (no v0.2 dreamvm-* deps). Per ADR 0003.
-- **A4**: `dreamvm-mailbox` -- untyped FIFO mailbox with BEAM-
-  equivalent selective receive. Typed and hybrid shapes deferred
-  to v0.3+.
-- **A5**: `dreamvm-resources` -- `Resource<T>` wrappers, explicit-
-  close BIF pattern, Drop coordination with GC.
-- **A6**: `dreamvm-gc` -- generational copying, stop-the-world,
-  per-process. BEAM-default algorithm; per-pool variation v0.4+.
 - **B1**: `dreamvm-process` -- spawn / link / monitor / exit /
   hibernate lifecycle. PID identity wraps `erly_symbols::Pid` per
   ADR 0004.
@@ -115,10 +110,22 @@ acceptance test.
 
 xtask polish items deferred from A2 review (READY verdict; non-blocking):
 
-- **Entry-fn naming inconsistency** in `crates/xtask/src/`: `fixtures::cmd_gen_fixtures` keeps the `cmd_` prefix; `oracle::gen_bif_oracle` / `oracle::gen_interp_oracle` drop it. Pick one when next touching xtask. Most visible at the dispatch table in `main.rs`.
-- **Cross-borrow of toolchain helpers**: `fixtures.rs` reaches into `oracle::mod`'s `workspace_root` / `mise_available` / `read_pinned_otp_version`. Sibling-into-sibling-submodule is structurally odd. Cleaner: peer `toolchain.rs` module hosting the shared helpers.
-- **`gen-interp-oracle`'s dead precondition**: `fixtures_dir.exists()` check at `crates/xtask/src/oracle/interp.rs` is misleading -- the spot-check uses an inline anonymous fun (`fun fact/1`), not `factorial.beam`. Either drop the precondition or rewrite the spot-check to actually load the fixture (which would make the gate meaningful per test-discipline).
-- **`oracle/bif.rs` and `oracle/interp.rs` near-duplicates**: both ~70 lines following the same skeleton (mise-check -> workspace_root -> read OTP version -> spawn erl -noshell with inline expr -> compare). A shared `spot_check(label, expr, expected, regen_path)` helper would collapse each to ~15 lines and make adding a new oracle obvious. Address when v0.2's C3 oracle-coverage chunk adds the next generator.
+- **Entry-fn naming inconsistency** in `crates/xtask/src/`: `fixtures::cmd_gen_fixtures` keeps the `cmd_` prefix; `oracle::gen_bif_oracle` / `oracle::gen_interp_oracle` drop it. Pick one when next touching xtask.
+- **Cross-borrow of toolchain helpers**: `fixtures.rs` reaches into `oracle::mod`'s `workspace_root` / `mise_available` / `read_pinned_otp_version`. Cleaner: peer `toolchain.rs` module hosting the shared helpers.
+- **`gen-interp-oracle`'s dead precondition**: `fixtures_dir.exists()` check at `crates/xtask/src/oracle/interp.rs` is misleading -- the spot-check uses an inline anonymous fun, not `factorial.beam`. Either drop the precondition or rewrite the spot-check to actually load the fixture.
+- **`oracle/bif.rs` and `oracle/interp.rs` near-duplicates**: shared `spot_check(label, expr, expected, regen_path)` helper would collapse each to ~15 lines. Address when C3 adds the next generator.
+
+A5 review surfaced (deferred to C6 release-readiness walk):
+
+- **`dreamvm-resources::Resource::with_value` recovers from a poisoned `Mutex`** and returns `Ok(...)` while `is_closed()` returns `true` after the same poison event. Asymmetric. Likely fix: `with_value` returns `AlreadyClosed` on poison, aligning with `is_closed`. One-liner change with a targeted test.
+- **Re-entrant deadlock potential** in `Resource::with_value` if the closure calls back into the same Resource (`std::sync::Mutex` is non-reentrant). v0.2 single-tenant trust model accepts; document explicitly in doc-sweep.
+- **Three deferred entries in `dreamvm-resources` scope doc** lean on the disallowed "no internal consumer yet" framing per ADR 0005. Reword before the C6 status flip: each needs a concrete engineering reason about *design ambiguity* the next consumer would force rather than mere consumer-absence.
+
+A6 review surfaced (carried as Open questions in `dreamvm-gc` scope doc):
+
+- **`F_NEED_FULLSWEEP` parity gap**: BEAM forces full sweeps on allocation pressure via a `need` arg; DREAM's `gc_minor` has no equivalent. B2 scheduler integration may need a `gc_with_need(roots, hook, need: usize) -> GcStats` API.
+- **Old-gen pre-allocation** (`2 * INITIAL_HEAP_SIZE` per process) may not pay at 100k processes. C4 benchmark on real workloads will give data.
+- **`gc_major_inner` returns `Duration::ZERO`**: footgun if anyone calls inner directly. Cosmetic; rename to `_no_timing` or return `Option<Duration>` next time the file is touched.
 
 ## Open questions
 
