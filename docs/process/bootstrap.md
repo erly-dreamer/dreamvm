@@ -45,7 +45,7 @@ A fresh agent needs the following before driving implementation:
   `../erly/`. Make sure that checkout is present and at the
   intended commit before building.
 - **Rust toolchain.** Standard `rustup` install; `Cargo.toml`
-  pins edition 2024 and MSRV 1.75. No nightly features in use.
+  pins edition 2024 and MSRV 1.85. No nightly features in use.
 - **`just`.** Install via package manager. `just gate` is the
   pre-commit gate; `just preflight` is the pre-push gate.
 
