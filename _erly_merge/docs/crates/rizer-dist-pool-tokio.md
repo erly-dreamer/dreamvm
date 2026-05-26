@@ -1,7 +1,6 @@
 # rizer-dist-pool-tokio
 
-Status: in progress (Wave 3 of the concurrency buildout;
-post-`Up` state-leak fix in flight)
+Status: in progress (Wave 3 of the concurrency buildout)
 Release: v0.1
 Layer: 6
 Peer-OTP: not directly applicable (pool tier does not call
@@ -64,7 +63,6 @@ pub use rizer_dist_pool_types::{
     ReconnectPolicy, ShutdownResult, SkipReason,
 };
 
-pub use error::PoolTokioError;
 pub use layout::PoolLayout;          // TaskPerPeer | Multiplexed { peers_per_task }
 pub use pool::{EventStream, Pool};
 
@@ -167,21 +165,14 @@ pub struct EventStream { /* opaque */ }
 impl futures_util::Stream for EventStream { /* Item = PoolEvent */ }
 ```
 
-### Tokio-pool-specific errors
-
-`PoolTokioError` carries failure modes that exist only in this
-crate's tier (the shared errors live in `rizer-dist-pool-types`):
-
-```rust
-pub enum PoolTokioError {
-    /// Peer actor task panicked and the cmd channel is closed.
-    /// A new task will be spawned on the next reconnect attempt.
-    TaskPanicked { node: NodeName },
-}
-```
+### Errors
 
 `PoolError` and `ConnectError` are re-exported from
-`rizer-dist-pool-types` -- consumers depend on this crate only.
+`rizer-dist-pool-types`; consumers depend on this crate only.
+Peer-actor panics surface as `PoolEvent::PeerDown { reason:
+PeerDownReason::Panicked(_) }` and trigger the same supervisor-
+driven state transition + reconnect path as adapter close --
+no tokio-pool-specific error type is needed.
 
 ### Cargo features
 
@@ -285,23 +276,22 @@ drop.
   `AbortHandle` exposure is an ergonomic question; defer until
   a consumer asks.
 
-### Known limitations (tracked, being fixed)
+### Lifecycle supervisor
 
-- **Post-`Up` state-leak on actor exit.** When an actor exits
-  after handshake (adapter close, `PeerNotResponding`, caught
-  panic), the actor emits the correct `PoolEvent::PeerDown`
-  and the per-peer `cmd_tx` becomes dead, but the pool's entry
-  is not transitioned out of `Up`. Subsequent `with_peer`
-  calls return `NoSuchPeer` opaquely, and reconnect never
-  fires for these paths -- `on_connect_failure` covers the
-  pre-`Up` connect-time failure path only. The fix is a small
-  supervisor task draining `events_tx` and routing post-`Up`
-  `PeerDown` events through a `compute_next_state` analog,
-  mirroring the connect-failure path. Symmetric to the
-  blocking pool's lazy `cmd_tx.send -> Err` panic-detection
-  discipline per ADR 0030. Tracked in `docs/process/plan.md`
-  "Wave 3 known gaps"; fix lands as a sibling commit and
-  flips this item off the list.
+A single `run_supervisor` task drains an unbounded mpsc of
+`ExitNotice { node, reason }` records sent by every peer's
+actor wrapper on exit. For `reason = Some(_)` (adapter close,
+adapter error, caught panic) the supervisor calls
+`on_peer_exit_inner`, which mirrors `on_connect_failure_inner`:
+transition the entry to `Reconnecting` or `Failed` per the
+peer's `ReconnectPolicy`, emit `PoolEvent::PeerDown` and the
+follow-on `ReconnectAttempt` / `ReconnectGaveUp`, and schedule
+a reconnect timer if applicable. For `reason = None` (explicit
+`ActorRequest::Shutdown`) the supervisor takes no action --
+`remove_peer` / `shutdown` have already removed the entry. The
+supervisor holds a `Weak<Mutex<Inner<A>>>` so a dropped pool
+tears it down cleanly; `Pool::shutdown` drains its exit_tx and
+awaits the supervisor's join handle.
 
 ## Definition of done for v0.1
 
@@ -333,8 +323,9 @@ drop.
 - [x] Sibling parity (shared types): `PoolConfig`,
   `PoolEvent`, `PeerDownReason`, `PoolError`, `ReconnectPolicy`
   all come from `rizer-dist-pool-types`; no fork.
-- [ ] **Post-`Up` state-leak fix landed** (see Known
-  limitations). Required before `Status: ready`.
+- [x] Post-`Up` state-leak fix landed (see Lifecycle
+  supervisor): panic / adapter-close transitions entry out
+  of `Up` and fires reconnect under the configured policy.
 - [ ] Sibling-equivalence test (subset): selected OtpFixture
   scenarios run against both blocking and tokio pools and
   produce the same lifecycle-event sequence (deferred until
@@ -368,8 +359,7 @@ Pi-class = Raspberry Pi 4 / 5 ARM. For >100K peers consider
 `Multiplexed` or per-core sharding.
 
 Per ADR 0015, benchmarks are deferred-with-trigger at v0.1:
-they ship before the `ready` flip, alongside the post-`Up`
-state-leak fix.
+they ship before the `ready` flip.
 
 ## Test strategy
 
@@ -389,8 +379,7 @@ state-leak fix.
 - **Reconnect lifecycle test** for the connect-time failure
   path (`ReconnectFailed` / `ReconnectGaveUp` event sequence).
 - **OtpFixture integration tests** (via `rizer-erldist-tokio`)
-  -- deferred until the post-`Up` state-leak fix lands so the
-  reconnect-loop path is exercised end-to-end.
+  -- deferred until a downstream consumer surfaces the need.
 - **Sibling-equivalence tests** vs `rizer-dist-pool-blocking`
   for shared semantics -- deferred until the blocking-pool
   re-architecture per ADR 0030 lands; sibling equivalence is
@@ -443,22 +432,16 @@ Dev:
 
 These remain deferred-with-engineering-reason:
 
-1. **Post-`Up` state-leak supervisor task shape.** The fix
-   needs a single supervisor task draining `events_tx` rather
-   than per-actor heartbeating. The shape is settled; the work
-   is small-bounded; tracked as a sibling commit. Once it
-   lands, this question closes and the entry above moves out
-   of "Known limitations."
-2. **`rizer-dist-pool-tokio-local` (Pattern G).** Per-core /
+1. **`rizer-dist-pool-tokio-local` (Pattern G).** Per-core /
    `LocalSet` consumers need a non-`Send` sibling. Same actor
    abstraction; different host. Trigger: a concrete per-core
    consumer shape surfaces.
-3. **Bounded peer count + eviction.** Mirrors the blocking
+2. **Bounded peer count + eviction.** Mirrors the blocking
    sibling. Trigger: a deployment needing admission control.
-4. **First-class multi-cluster operator API.** Mirrors the
+3. **First-class multi-cluster operator API.** Mirrors the
    blocking sibling. Trigger: a consumer surfaces concrete
    shapes.
-5. **Direct `AbortHandle` exposure.** Ergonomic question;
+4. **Direct `AbortHandle` exposure.** Ergonomic question;
    defer to first consumer asking.
 
 ## Notes on design choices

@@ -393,6 +393,113 @@ async fn multiplexed_fill_up_supports_more_peers_than_one_group() {
 }
 
 // ---------------------------------------------------------------------------
+// Supervisor: after a peer panics with `ReconnectPolicy::None`, the entry
+// transitions out of `Up` to `Failed`. Without the supervisor, the entry
+// would stay in `Up` with a dead `cmd_tx`, and subsequent `with_peer`
+// calls would fail opaquely as `NoSuchPeer`.
+// ---------------------------------------------------------------------------
+
+both_layouts!(
+    panicked_peer_transitions_to_failed_when_no_reconnect,
+    |pool: Pool<MockAsyncAdapter>| async move {
+        let node = test_node("perish@localhost");
+        pool.add_peer(node.clone()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(pool.healthy_count(), 1);
+
+        // Drive the panic.
+        let _ = pool
+            .with_peer(&node, |_a, _r| {
+                Box::pin(async move {
+                    panic!("test-panic");
+                })
+            })
+            .await;
+
+        // Supervisor processes the ExitNotice asynchronously.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // healthy_count should drop because the peer is no longer `Up`.
+        assert_eq!(
+            pool.healthy_count(),
+            0,
+            "panicked peer should leave `Up`; got: {:?}",
+            pool.peers()
+        );
+
+        // With `ReconnectPolicy::None`, the peer should land in `Failed`.
+        let snap = pool
+            .peers()
+            .into_iter()
+            .find(|p| p.node == node)
+            .expect("peer entry still registered");
+        assert!(
+            matches!(snap.state, rizer_dist_pool_tokio::PeerState::Failed { .. }),
+            "expected Failed state for {node:?}; got: {snap:?}"
+        );
+    }
+);
+
+// ---------------------------------------------------------------------------
+// Supervisor: with a reconnect policy, a panicked peer is rearmed --
+// `ReconnectAttempt` fires and (since the mock connector still succeeds)
+// the peer returns to `Up`.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn panicked_peer_reconnects_when_policy_allows() {
+    let pool: Pool<MockAsyncAdapter> = Pool::with_connector(
+        PoolConfig {
+            reconnect: ReconnectPolicy::FixedDelay {
+                delay: Duration::from_millis(10),
+                max_attempts: Some(3),
+            },
+            ..Default::default()
+        },
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        move |_node| {
+            let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+            futures_util::future::ready(Ok::<MockAsyncAdapter, ConnectError>(adapter))
+        },
+    );
+
+    let node = test_node("rearm@localhost");
+    pool.add_peer(node.clone()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(pool.healthy_count(), 1);
+
+    let _ = pool
+        .with_peer(&node, |_a, _r| {
+            Box::pin(async move {
+                panic!("test-panic-with-reconnect");
+            })
+        })
+        .await;
+
+    // Supervisor processes panic + reconnect timer fires (10ms delay).
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Pool should be healthy again (peer reconnected).
+    assert_eq!(
+        pool.healthy_count(),
+        1,
+        "peer should reconnect after panic; got: {:?}",
+        pool.peers()
+    );
+
+    // Confirm reconnect events were emitted.
+    let events = pool.poll_events(Duration::from_millis(50)).await;
+    let saw_reconnect_attempt = events
+        .iter()
+        .any(|e| matches!(e, PoolEvent::ReconnectAttempt { node: n, .. } if n == &node));
+    assert!(
+        saw_reconnect_attempt,
+        "expected ReconnectAttempt; got events: {events:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Reconnect: connector failure emits ReconnectFailed then ReconnectGaveUp
 // ---------------------------------------------------------------------------
 

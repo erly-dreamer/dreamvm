@@ -27,9 +27,6 @@ mod coordinator;
 mod layout;
 mod pool;
 
-pub mod error;
-
-pub use error::PoolTokioError;
 pub use layout::PoolLayout;
 pub use pool::{EventStream, Pool};
 

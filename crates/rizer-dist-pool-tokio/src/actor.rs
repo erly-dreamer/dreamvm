@@ -13,13 +13,21 @@
 //! the actor gives the closure direct access.
 //! The I/O step logic is a short inline port of `AsyncRpcDriver::step`:
 //! poll -> feed Rpc -> drain outbound.
+//!
+//! ## Why `run` returns `Option<PeerDownReason>`
+//!
+//! The actor does not emit `PoolEvent::PeerDown` itself. It returns the
+//! reason for exit (`Some` for adapter-close / error, `None` for an explicit
+//! `Shutdown` command) and lets the pool's supervisor task drive the
+//! after-`Up` state transition (`Up -> Reconnecting` / `Failed`), event
+//! emission, and reconnect scheduling. Centralising that in one place keeps
+//! the entry state and the observable event consistent.
 
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Instant;
 
-use rizer_dist_pool_types::{PeerDownReason, PoolEvent};
+use rizer_dist_pool_types::PeerDownReason;
 use rizer_erldist::{AsyncAdapter, DistEvent, DistMessage, NodeDownReason};
 use rizer_rpc::Rpc;
 use rizer_symbols::NodeName;
@@ -96,42 +104,41 @@ where
 /// Drives adapter I/O interleaved with command intake. Owned exclusively by
 /// its host task.
 pub(crate) struct PeerActor<A: AsyncAdapter> {
+    #[allow(dead_code)]
     node: NodeName,
     adapter: A,
     rpc: Rpc,
     pending_sends: VecDeque<DistMessage>,
-    events_tx: mpsc::Sender<PoolEvent>,
 }
 
 impl<A: AsyncAdapter + Send + 'static> PeerActor<A> {
-    pub(crate) fn new(
-        node: NodeName,
-        adapter: A,
-        rpc: Rpc,
-        events_tx: mpsc::Sender<PoolEvent>,
-    ) -> Self {
+    pub(crate) fn new(node: NodeName, adapter: A, rpc: Rpc) -> Self {
         Self {
             node,
             adapter,
             rpc,
             pending_sends: VecDeque::new(),
-            events_tx,
         }
     }
 
-    fn emit(&self, event: PoolEvent) {
-        let _ = self.events_tx.try_send(event);
-    }
-
     /// Run the actor loop until the adapter closes or a `Shutdown` arrives.
-    pub(crate) async fn run(mut self, mut cmd_rx: mpsc::Receiver<ActorRequest<A>>) {
+    ///
+    /// Returns `Some(reason)` if the actor exits because the adapter closed
+    /// or errored; `None` if it received `ActorRequest::Shutdown` or its
+    /// command channel was dropped. The wrapper (see
+    /// `crate::pool::build_peer_body`) forwards this to the pool's
+    /// supervisor task.
+    pub(crate) async fn run(
+        mut self,
+        mut cmd_rx: mpsc::Receiver<ActorRequest<A>>,
+    ) -> Option<PeerDownReason> {
         loop {
             tokio::select! {
                 biased;
 
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        None | Some(ActorRequest::Shutdown) => return,
+                        None | Some(ActorRequest::Shutdown) => return None,
                         Some(ActorRequest::WithPeer { work }) => {
                             work(&mut self.adapter, &mut self.rpc).await;
                         }
@@ -140,12 +147,7 @@ impl<A: AsyncAdapter + Send + 'static> PeerActor<A> {
 
                 poll_result = self.adapter.poll() => {
                     if let StepOutcome::Closed(reason) = self.step_inbound(poll_result).await {
-                        self.emit(PoolEvent::PeerDown {
-                            node: self.node.clone(),
-                            reason,
-                            at: Instant::now(),
-                        });
-                        return;
+                        return Some(reason);
                     }
                 }
             }
