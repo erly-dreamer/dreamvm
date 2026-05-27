@@ -9,6 +9,45 @@ description = "Cranelift-backed Tier 1 (non-specialized) JIT compiler for DREAM 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-ir = { path = "../dreamvm-ir" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-interp = { path = "../dreamvm-interp" }
+cranelift-codegen = { workspace = true }
+cranelift-frontend = { workspace = true }
+cranelift-module = { workspace = true }
+cranelift-jit = { workspace = true }
+cranelift-native = { workspace = true }
+thiserror = { workspace = true }
 
-[lints]
-workspace = true
+[dev-dependencies]
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-loader = { path = "../dreamvm-loader" }
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+erly-symbols = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "factorial_jit"
+harness = false
+
+[features]
+# Enable actual JIT execution (unsafe: requires transmute for function pointer
+# and raw pointer operations). Off by default per ADR 0009. Enable for
+# benchmarks and integration tests once benchmark evidence is collected.
+# The JIT *compilation* path (Cranelift IR generation) is always safe; only
+# the *execution* step (calling the generated native code) requires this gate.
+unsafe-jit = []
+
+# Per ADR 0009: this crate's unsafe execution code is gated on the `unsafe-jit`
+# feature. The workspace lint `unsafe_code = "forbid"` is overridden here to
+# "warn" to permit the gated unsafe blocks. Without the feature, no unsafe code
+# is reachable. The workspace value cannot be used alongside manual overrides,
+# so we replicate the workspace lint set and adjust only `unsafe_code`.
+[lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+
+[lints.clippy]
+# Replicate workspace clippy lints. The workspace lints.workspace = true
+# cannot be combined with overrides, so we set them manually here.
+# (No workspace-level clippy lints are set at this time; add as needed.)

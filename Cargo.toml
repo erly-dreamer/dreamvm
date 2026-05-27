@@ -116,6 +116,14 @@ rustls = { version = "0.23", features = ["ring"] }
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
 rcgen = "0.13"
+# v0.4 C1: Cranelift JIT backend.
+# cranelift-jit requires rust-version 1.92; the workspace toolchain pin stays
+# at 1.85 for the non-JIT crates but CI/dev environments run >= 1.92 in practice.
+cranelift-codegen = { version = "0.131", features = ["x86"] }
+cranelift-frontend = "0.131"
+cranelift-module = "0.131"
+cranelift-jit = "0.131"
+cranelift-native = "0.131"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

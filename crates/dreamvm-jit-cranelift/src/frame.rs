@@ -1,0 +1,77 @@
+//! `JitFrame`: the per-call register context passed to every JIT'd function.
+//!
+//! The JIT compiles each BEAM function to a native function with signature:
+//! ```text
+//! fn jit_fn(frame: *mut JitFrame) -> u64
+//! ```
+//! The frame is allocated on the Rust call stack of the outermost JIT entry
+//! point and threaded through all intra-module JIT'd calls. Cross-module calls
+//! and deopt-to-interpreter paths construct a temporary interpreter process
+//! view from the frame content.
+//!
+//! ## Layout contract
+//!
+//! The layout of `JitFrame` is ABI-relevant: the shim functions (in `shims.rs`)
+//! receive a `*mut JitFrame` cast from the raw pointer the JIT passes. The
+//! `#[repr(C)]` annotation ensures stable field ordering across Rust compiler
+//! versions.
+//!
+//! ## Register file model
+//!
+//! BEAM uses up to 1024 X-registers and a variable-depth Y-stack. The JIT
+//! allocates a fixed X-register slab (1024 slots) on the caller's stack and a
+//! growable Y-stack on the Rust heap. Pointers to both slabs are stored in the
+//! frame so shim functions can access them without additional ABI arguments.
+
+use dreamvm_term::Term;
+
+/// The register-file context threaded through every JIT'd function call.
+///
+/// Laid out as `#[repr(C)]` so the shim functions (called via raw function
+/// pointers from Cranelift-generated code) can access fields by fixed offsets.
+#[repr(C)]
+pub struct JitFrame {
+    /// Pointer to the X-register slab (`[Term; X_REG_COUNT]`).
+    ///
+    /// The slab is allocated on the outer `run_jit` stack frame. Lifetime:
+    /// valid for the duration of the JIT execution.
+    pub x_regs: *mut Term,
+    /// Pointer to the Y-stack backing storage.
+    ///
+    /// The Y-stack is a `Vec<Term>` whose underlying buffer pointer is stored
+    /// here. The `y_len` field tracks the logical length. The shim functions
+    /// use `y_regs` + `y_len` + `y_cap` to implement Allocate/Deallocate.
+    pub y_regs: *mut Term,
+    /// Logical length of the Y-stack (number of currently live Y slots).
+    pub y_len: usize,
+    /// Allocated capacity of the Y-stack (total slots available).
+    pub y_cap: usize,
+    /// Reduction counter. Decremented at each JIT call boundary.
+    pub fcalls: i32,
+    /// Status flag set by shims to signal deopt or exception.
+    ///
+    /// Zero means "continue". Non-zero codes:
+    /// - `JITFRAME_DEOPT`: unsupported opcode encountered; caller must restart
+    ///   the function in the interpreter.
+    /// - `JITFRAME_EXCEPTION`: an exception was raised; `exception_data` is set.
+    pub status: u32,
+    /// Opaque exception data when `status == JITFRAME_EXCEPTION`.
+    ///
+    /// Stores a pointer to a heap-allocated `dreamvm_error::Exception`. The
+    /// caller is responsible for dropping it via `exception_drop` shim.
+    pub exception_ptr: *mut u8,
+}
+
+/// Status: normal (no error, no deopt).
+pub const JITFRAME_OK: u32 = 0;
+/// Status: deopt requested (unsupported opcode in function being JIT'd).
+pub const JITFRAME_DEOPT: u32 = 1;
+/// Status: exception raised.
+pub const JITFRAME_EXCEPTION: u32 = 2;
+/// Status: return instruction reached at top of call stack.
+/// Reserved for intra-module call support (Tier 2 / v0.5).
+#[allow(dead_code)]
+pub const JITFRAME_RETURN: u32 = 3;
+
+/// Number of X-register slots in the JIT register file.
+pub const X_REG_COUNT: usize = 1024;

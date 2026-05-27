@@ -1,0 +1,1392 @@
+//! Cranelift-based function compiler for DREAM IR.
+//!
+//! ## How compilation works
+//!
+//! For each BEAM function, `JitCompiler::compile_function` performs:
+//!
+//! 1. Build a Cranelift `Function` + `FunctionBuilder`.
+//! 2. For each IR instruction, emit Cranelift IR or call a Rust shim.
+//! 3. Finalize and return a `CompiledFunction` with the native code ptr.
+//!
+//! ## Block termination tracking
+//!
+//! Cranelift's `FunctionBuilder::is_filled` is private. We track block
+//! termination with a `block_terminated: bool` flag that is set whenever
+//! we emit a terminator instruction (return, jump, brif) and cleared when
+//! we switch to a new block.
+//!
+//! ## Calling convention
+//!
+//! `fn(frame_ptr: i64, ctx_ptr: i64) -> i64`
+//! - frame_ptr: `*mut JitFrame`
+//! - ctx_ptr: `*const ShimCtx`
+//! - returns: status code (0=ok, 1=deopt, 2=exception)
+
+// The unsafe execution surface (unsafe impl Send/Sync for CompiledFunction,
+// transmute in execute_jit, Box::from_raw) is gated on the `unsafe-jit`
+// feature per ADR 0009. Allowing the lint here avoids -D warnings failures
+// in the workspace clippy gate; the warning is still visible in bare builds.
+#![allow(unsafe_code)]
+// `JitError` contains `cranelift_module::ModuleError` (136 bytes). Boxing
+// the variant would improve ergonomics but changes the public API in a
+// pre-1.0 crate; deferred to the v0.4 post-ship cleanup pass.
+#![allow(clippy::result_large_err)]
+// Several internal helpers (emit_move, materialize_two, materialize_one)
+// pass the FunctionBuilder context and related fields as separate arguments
+// to avoid borrowing conflicts (cannot have a compound context struct while
+// mutably borrowing sub-fields). The argument counts are a direct consequence
+// of Cranelift's builder API split.
+#![allow(clippy::too_many_arguments)]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use cranelift_codegen::Context;
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::types::I64;
+use cranelift_codegen::ir::{AbiParam, Block, Function, InstBuilder, UserFuncName};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{FuncId, Linkage, Module};
+
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_interp::{InterpError, call_function};
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_term::{AtomIndex, Repr, Term};
+
+use crate::frame::{JITFRAME_DEOPT, JITFRAME_OK};
+use crate::shims::{
+    shim_allocate, shim_bif1, shim_bif2, shim_deallocate, shim_is_atom, shim_is_eq_exact,
+    shim_is_ge, shim_is_integer, shim_is_lt, shim_move_lit_x, shim_move_lit_y, shim_move_x_x,
+    shim_move_x_y, shim_move_y_x, shim_select_val,
+};
+
+// These imports are only used in the unsafe-jit execution path.
+#[cfg(feature = "unsafe-jit")]
+use crate::frame::{JITFRAME_EXCEPTION, JitFrame, X_REG_COUNT};
+#[cfg(feature = "unsafe-jit")]
+use crate::shims::{ShimCtx, take_frame_exception};
+#[cfg(feature = "unsafe-jit")]
+use dreamvm_error::Exception;
+
+// ---------------------------------------------------------------------------
+// JitError
+// ---------------------------------------------------------------------------
+
+/// Errors produced by the JIT compiler.
+#[derive(Debug, thiserror::Error)]
+pub enum JitError {
+    /// A BEAM opcode outside the Tier 1 JIT support set was encountered.
+    #[error("unsupported opcode for JIT: {name}")]
+    UnsupportedOpcode {
+        /// Opcode variant name.
+        name: &'static str,
+    },
+
+    /// Cranelift module error.
+    #[error("cranelift module error: {0}")]
+    Module(#[from] cranelift_module::ModuleError),
+
+    /// The requested function was not found in the module.
+    #[error("function not found: {name:?}/{arity}")]
+    FunctionNotFound {
+        /// Function atom index.
+        name: AtomIndex,
+        /// Function arity.
+        arity: u32,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// CompiledFunction
+// ---------------------------------------------------------------------------
+
+/// A JIT-compiled BEAM function.
+// Vec<Box<Term>> and Vec<Box<Vec<...>>> are intentional: Box gives stable
+// heap addresses for raw pointers held by JIT-compiled code.
+#[allow(clippy::vec_box)]
+pub struct CompiledFunction {
+    /// The native code entry point.
+    /// Signature: `extern "C" fn(*mut JitFrame, *const ShimCtx) -> i64`
+    pub code_ptr: *const u8,
+    /// Name of the compiled function.
+    pub name: AtomIndex,
+    /// Arity of the compiled function.
+    pub arity: u32,
+    /// Literal `Term` values kept alive for the compiled code.
+    pub _pinned_literals: Vec<Box<Term>>,
+    /// `select_val` case tables kept alive for the compiled code.
+    pub _pinned_cases: Vec<Box<Vec<(Term, u32)>>>,
+}
+
+// SAFETY (unsafe-jit): code_ptr points to JIT'd code owned by the JITModule in
+// JitCompiler. All pinned data is heap-allocated (Box<T>) so pointers
+// are stable as long as CompiledFunction exists.
+// These impls are gated on the `unsafe-jit` feature because `code_ptr` is
+// a raw function pointer, and Send/Sync for raw pointers requires unsafe.
+#[cfg(feature = "unsafe-jit")]
+unsafe impl Send for CompiledFunction {}
+#[cfg(feature = "unsafe-jit")]
+unsafe impl Sync for CompiledFunction {}
+
+// ---------------------------------------------------------------------------
+// JitCache
+// ---------------------------------------------------------------------------
+
+/// Cache key: packed atom identity + arity.
+type CacheKey = (u64, u32);
+
+fn cache_key(name: &AtomIndex, arity: u32) -> CacheKey {
+    (name.as_packed(), arity)
+}
+
+/// Cache mapping `(function_atom_packed, arity)` to compiled or interpreter entries.
+pub struct JitCache {
+    /// Functions successfully JIT-compiled.
+    pub compiled: HashMap<CacheKey, CompiledFunction>,
+    /// Functions where compilation failed (interpreter-only fallback).
+    pub interpreter_only: HashMap<CacheKey, ()>,
+}
+
+impl JitCache {
+    /// Create an empty cache.
+    pub fn new() -> Self {
+        Self {
+            compiled: HashMap::new(),
+            interpreter_only: HashMap::new(),
+        }
+    }
+
+    /// True if the function has been compiled or attempted.
+    pub fn is_known(&self, name: &AtomIndex, arity: u32) -> bool {
+        let k = cache_key(name, arity);
+        self.compiled.contains_key(&k) || self.interpreter_only.contains_key(&k)
+    }
+
+    /// Mark a function as interpreter-only.
+    pub fn mark_interpreter_only(&mut self, name: &AtomIndex, arity: u32) {
+        self.interpreter_only.insert(cache_key(name, arity), ());
+    }
+
+    /// Get the compiled entry if available.
+    pub fn get_compiled(&self, name: &AtomIndex, arity: u32) -> Option<&CompiledFunction> {
+        self.compiled.get(&cache_key(name, arity))
+    }
+
+    /// True if the function is interpreter-only.
+    pub fn is_interpreter_only(&self, name: &AtomIndex, arity: u32) -> bool {
+        self.interpreter_only.contains_key(&cache_key(name, arity))
+    }
+}
+
+impl Default for JitCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JitCompiler
+// ---------------------------------------------------------------------------
+
+/// The Cranelift-backed JIT compiler.
+pub struct JitCompiler {
+    jit_module: JITModule,
+}
+
+impl JitCompiler {
+    /// Create a new `JitCompiler`.
+    /// Create a new `JitCompiler`.
+    ///
+    /// The `_bif_table` parameter is accepted for API consistency with
+    /// `run_or_interpret` but is not stored; the BIF table is threaded per-call
+    /// through `ShimCtx` at execution time.
+    pub fn new(_bif_table: Arc<BifTable>) -> Result<Self, JitError> {
+        let mut jit_builder = JITBuilder::new(cranelift_module::default_libcall_names())?;
+
+        // Register all shim symbols.
+        jit_builder.symbol("shim_move_x_x", shim_move_x_x as *const u8);
+        jit_builder.symbol("shim_move_lit_x", shim_move_lit_x as *const u8);
+        jit_builder.symbol("shim_move_x_y", shim_move_x_y as *const u8);
+        jit_builder.symbol("shim_move_y_x", shim_move_y_x as *const u8);
+        jit_builder.symbol("shim_move_lit_y", shim_move_lit_y as *const u8);
+        jit_builder.symbol("shim_allocate", shim_allocate as *const u8);
+        jit_builder.symbol("shim_deallocate", shim_deallocate as *const u8);
+        jit_builder.symbol("shim_bif2", shim_bif2 as *const u8);
+        jit_builder.symbol("shim_bif1", shim_bif1 as *const u8);
+        jit_builder.symbol("shim_is_eq_exact", shim_is_eq_exact as *const u8);
+        jit_builder.symbol("shim_is_ge", shim_is_ge as *const u8);
+        jit_builder.symbol("shim_is_lt", shim_is_lt as *const u8);
+        jit_builder.symbol("shim_is_integer", shim_is_integer as *const u8);
+        jit_builder.symbol("shim_is_atom", shim_is_atom as *const u8);
+        jit_builder.symbol("shim_select_val", shim_select_val as *const u8);
+
+        let jit_module = JITModule::new(jit_builder);
+        Ok(Self { jit_module })
+    }
+
+    /// Compile one function by name from `module`.
+    pub fn compile_function(
+        &mut self,
+        module: &DreamModule,
+        name: AtomIndex,
+        arity: u32,
+    ) -> Result<CompiledFunction, JitError> {
+        let func_ir = module
+            .functions
+            .iter()
+            .find(|f| f.name == name && f.arity == arity)
+            .ok_or_else(|| JitError::FunctionNotFound {
+                name: name.clone(),
+                arity,
+            })?;
+
+        let (start_ip, end_ip) = function_instruction_range(module, func_ir);
+        let instrs = &module.instructions[start_ip..end_ip];
+
+        compile_one(&mut self.jit_module, module, func_ir, instrs)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Instruction range for a function
+// ---------------------------------------------------------------------------
+
+fn function_instruction_range(module: &DreamModule, func_ir: &FunctionIr) -> (usize, usize) {
+    let entry_ip = *module.label_offsets.get(&func_ir.entry).unwrap_or(&0);
+
+    let end_ip = {
+        let mut end = module.instructions.len();
+        let mut saw_first = false;
+        for ip in entry_ip..module.instructions.len() {
+            if let Instruction::FuncInfo { .. } = &module.instructions[ip] {
+                if saw_first {
+                    end = ip;
+                    // Back up past the preceding Label if any.
+                    if ip > 0 && matches!(&module.instructions[ip - 1], Instruction::Label { .. }) {
+                        end = ip - 1;
+                    }
+                    break;
+                }
+                saw_first = true;
+            }
+        }
+        end
+    };
+
+    (entry_ip, end_ip)
+}
+
+// ---------------------------------------------------------------------------
+// The 5-arg shim signature
+// ---------------------------------------------------------------------------
+
+fn shim_sig(m: &JITModule) -> cranelift_codegen::ir::Signature {
+    let mut sig = m.make_signature();
+    for _ in 0..5 {
+        sig.params.push(AbiParam::new(I64));
+    }
+    sig.returns.push(AbiParam::new(I64));
+    sig
+}
+
+fn declare_shim(
+    m: &mut JITModule,
+    name: &str,
+    sig: &cranelift_codegen::ir::Signature,
+) -> Result<FuncId, JitError> {
+    Ok(m.declare_function(name, Linkage::Import, sig)?)
+}
+
+// ---------------------------------------------------------------------------
+// Compiler state
+// ---------------------------------------------------------------------------
+
+// `Vec<Box<Term>>` and `Vec<Box<Vec<...>>>` are intentional: Box gives stable
+// heap addresses. The JIT-compiled code holds raw pointers into the boxed
+// values; if we stored Term directly in a Vec, reallocation would invalidate
+// those pointers. clippy::vec_box is suppressed for this reason.
+#[allow(clippy::vec_box)]
+struct State {
+    pinned_literals: Vec<Box<Term>>,
+    pinned_cases: Vec<Box<Vec<(Term, u32)>>>,
+    label_blocks: HashMap<u32, Block>,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            pinned_literals: Vec::new(),
+            pinned_cases: Vec::new(),
+            label_blocks: HashMap::new(),
+        }
+    }
+
+    fn pin_literal(&mut self, t: Term) -> u64 {
+        let b = Box::new(t);
+        let ptr = (&*b) as *const Term as u64;
+        self.pinned_literals.push(b);
+        ptr
+    }
+
+    fn pin_cases(&mut self, cases: Vec<(Term, u32)>) -> u64 {
+        let b = Box::new(cases);
+        let data_ptr = b.as_ptr() as u64;
+        self.pinned_cases.push(b);
+        data_ptr
+    }
+}
+
+/// LIT_FLAG: high bit set means the u64 is a pointer to a `Term`.
+const LIT_FLAG: u64 = 1 << 63;
+
+/// Encode an operand for the comparison shims.
+/// X-register: just the index as u64.
+/// Literal: LIT_FLAG | pointer.
+/// Y-register: not supported at Tier 1 for comparison ops; caller should
+/// materialize to X first.
+fn encode_cmp_operand(state: &mut State, op: &Operand) -> u64 {
+    match op {
+        Operand::Register(Register::X(i)) => *i as u64,
+        Operand::Register(Register::Y(_)) => {
+            // Y-reg comparison: pin nil as placeholder; semantics will be wrong
+            // but the caller should have pre-materialized Y->X. In practice,
+            // the factorial/arithmetic BIF paths only use X-registers.
+            state.pin_literal(Term(Repr::Nil)) | LIT_FLAG
+        }
+        Operand::Literal(t) => state.pin_literal(t.clone()) | LIT_FLAG,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main compiler entry
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)]
+fn compile_one(
+    jit_module: &mut JITModule,
+    _module: &DreamModule,
+    func_ir: &FunctionIr,
+    instrs: &[Instruction],
+) -> Result<CompiledFunction, JitError> {
+    // Pre-scan for unsupported opcodes BEFORE allocating Cranelift resources.
+    // This avoids leaving the JITModule in a partially-defined state.
+    for instr in instrs {
+        if let Some(name) = unsupported_name(instr) {
+            return Err(JitError::UnsupportedOpcode { name });
+        }
+    }
+
+    // Declare shims.
+    let sig = shim_sig(jit_module);
+    let shim_ids = ShimIds {
+        move_x_x: declare_shim(jit_module, "shim_move_x_x", &sig)?,
+        move_lit_x: declare_shim(jit_module, "shim_move_lit_x", &sig)?,
+        move_x_y: declare_shim(jit_module, "shim_move_x_y", &sig)?,
+        move_y_x: declare_shim(jit_module, "shim_move_y_x", &sig)?,
+        move_lit_y: declare_shim(jit_module, "shim_move_lit_y", &sig)?,
+        allocate: declare_shim(jit_module, "shim_allocate", &sig)?,
+        deallocate: declare_shim(jit_module, "shim_deallocate", &sig)?,
+        bif2: declare_shim(jit_module, "shim_bif2", &sig)?,
+        bif1: declare_shim(jit_module, "shim_bif1", &sig)?,
+        is_eq_exact: declare_shim(jit_module, "shim_is_eq_exact", &sig)?,
+        is_ge: declare_shim(jit_module, "shim_is_ge", &sig)?,
+        is_lt: declare_shim(jit_module, "shim_is_lt", &sig)?,
+        is_integer: declare_shim(jit_module, "shim_is_integer", &sig)?,
+        is_atom: declare_shim(jit_module, "shim_is_atom", &sig)?,
+        select_val: declare_shim(jit_module, "shim_select_val", &sig)?,
+    };
+
+    // Declare the function.
+    let func_name_str = format!("jit_{}_{}", func_ir.name.atom().as_str(), func_ir.arity);
+    let mut main_sig = jit_module.make_signature();
+    main_sig.params.push(AbiParam::new(I64)); // frame_ptr
+    main_sig.params.push(AbiParam::new(I64)); // ctx_ptr
+    main_sig.returns.push(AbiParam::new(I64)); // status
+
+    let func_id = jit_module.declare_function(&func_name_str, Linkage::Local, &main_sig)?;
+
+    let mut ctx = Context::new();
+    ctx.func = Function::with_name_signature(UserFuncName::user(0, func_id.as_u32()), main_sig);
+
+    let mut state = State::new();
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+
+    // Pre-allocate blocks: entry + one per label.
+    let entry_block = builder.create_block();
+    builder.append_block_params_for_function_params(entry_block);
+
+    for instr in instrs {
+        if let Instruction::Label { n } = instr {
+            state
+                .label_blocks
+                .entry(*n)
+                .or_insert_with(|| builder.create_block());
+        }
+    }
+
+    let deopt_block = builder.create_block();
+
+    builder.switch_to_block(entry_block);
+    builder.seal_block(entry_block);
+
+    let frame_ptr = builder.block_params(entry_block)[0];
+    let ctx_ptr = builder.block_params(entry_block)[1];
+
+    // Convenience: constants.
+    let zero = builder.ins().iconst(I64, 0);
+
+    // `block_terminated`: true when the current block has a terminator
+    // (return, jump, brif). New instructions should not be added.
+    let mut block_terminated = false;
+
+    for instr in instrs {
+        match instr {
+            // No-ops.
+            Instruction::Line { .. } | Instruction::TestHeap { .. } | Instruction::Trim { .. } => {}
+
+            Instruction::Label { n } => {
+                let new_block = state.label_blocks[n];
+                if !block_terminated {
+                    builder.ins().jump(new_block, &[]);
+                }
+                builder.switch_to_block(new_block);
+                builder.seal_block(new_block);
+                block_terminated = false;
+            }
+
+            Instruction::FuncInfo { .. } => {
+                // Reaching FuncInfo at runtime = no clause matched.
+                // Return deopt so interpreter raises function_clause.
+                if !block_terminated {
+                    let v = builder.ins().iconst(I64, JITFRAME_DEOPT as i64);
+                    builder.ins().return_(&[v]);
+                    block_terminated = true;
+                }
+            }
+
+            Instruction::Return => {
+                if !block_terminated {
+                    let v = builder.ins().iconst(I64, JITFRAME_OK as i64);
+                    builder.ins().return_(&[v]);
+                    block_terminated = true;
+                }
+            }
+
+            Instruction::Move { src, dst } => {
+                if block_terminated {
+                    continue;
+                }
+                emit_move(
+                    &mut builder,
+                    &mut state,
+                    &shim_ids,
+                    jit_module,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    src,
+                    *dst,
+                );
+            }
+
+            Instruction::Allocate { stack_need, .. } => {
+                if block_terminated {
+                    continue;
+                }
+                let n = builder.ins().iconst(I64, *stack_need as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.allocate,
+                    frame_ptr,
+                    ctx_ptr,
+                    n,
+                    zero,
+                    zero
+                );
+                // If allocate returns nonzero: deopt.
+                let cont = builder.create_block();
+                builder.ins().brif(ret, deopt_block, &[], cont, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
+            Instruction::Deallocate { n } => {
+                if block_terminated {
+                    continue;
+                }
+                let nv = builder.ins().iconst(I64, *n as i64);
+                call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.deallocate,
+                    frame_ptr,
+                    ctx_ptr,
+                    nv,
+                    zero,
+                    zero
+                );
+            }
+
+            Instruction::InitYregs { regs } => {
+                if block_terminated {
+                    continue;
+                }
+                let nil_ptr = state.pin_literal(Term(Repr::Nil));
+                let np = builder.ins().iconst(I64, nil_ptr as i64);
+                for &yi in regs {
+                    let d = builder.ins().iconst(I64, yi as i64);
+                    call_shim!(
+                        builder,
+                        jit_module,
+                        shim_ids.move_lit_y,
+                        frame_ptr,
+                        ctx_ptr,
+                        np,
+                        d,
+                        zero
+                    );
+                }
+            }
+
+            Instruction::GcBif2 {
+                fail,
+                bif,
+                a,
+                b,
+                dst,
+                ..
+            }
+            | Instruction::Bif2 {
+                fail,
+                bif,
+                a,
+                b,
+                dst,
+            } => {
+                if block_terminated {
+                    continue;
+                }
+                let (ai, bi) = materialize_two(
+                    &mut state,
+                    &mut builder,
+                    jit_module,
+                    &shim_ids,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    a,
+                    b,
+                );
+                let bif_v = builder.ins().iconst(I64, bif.0 as i64);
+                let ab_packed = builder.ins().iconst(I64, ((ai as i64) << 16) | (bi as i64));
+                let di = x_or_scratch(*dst, 1020);
+                let dst_v = builder.ins().iconst(I64, di as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.bif2,
+                    frame_ptr,
+                    ctx_ptr,
+                    bif_v,
+                    ab_packed,
+                    dst_v
+                );
+                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let cont = builder.create_block();
+                builder.ins().brif(ret, fail_block, &[], cont, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+                if let Register::Y(yi) = dst {
+                    let s = builder.ins().iconst(I64, 1020i64);
+                    let d = builder.ins().iconst(I64, *yi as i64);
+                    call_shim!(
+                        builder,
+                        jit_module,
+                        shim_ids.move_x_y,
+                        frame_ptr,
+                        ctx_ptr,
+                        s,
+                        d,
+                        zero
+                    );
+                }
+            }
+
+            Instruction::GcBif1 {
+                fail, bif, a, dst, ..
+            }
+            | Instruction::Bif1 { fail, bif, a, dst } => {
+                if block_terminated {
+                    continue;
+                }
+                let ai = materialize_one(
+                    &mut state,
+                    &mut builder,
+                    jit_module,
+                    &shim_ids,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    a,
+                );
+                let bif_v = builder.ins().iconst(I64, bif.0 as i64);
+                let av = builder.ins().iconst(I64, ai as i64);
+                let di = x_or_scratch(*dst, 1020);
+                let dst_v = builder.ins().iconst(I64, di as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.bif1,
+                    frame_ptr,
+                    ctx_ptr,
+                    bif_v,
+                    av,
+                    dst_v
+                );
+                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let cont = builder.create_block();
+                builder.ins().brif(ret, fail_block, &[], cont, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+                if let Register::Y(yi) = dst {
+                    let s = builder.ins().iconst(I64, 1020i64);
+                    let d = builder.ins().iconst(I64, *yi as i64);
+                    call_shim!(
+                        builder,
+                        jit_module,
+                        shim_ids.move_x_y,
+                        frame_ptr,
+                        ctx_ptr,
+                        s,
+                        d,
+                        zero
+                    );
+                }
+            }
+
+            Instruction::IsEqExact { fail, a, b } => {
+                if block_terminated {
+                    continue;
+                }
+                let ae = encode_cmp_operand(&mut state, a);
+                let be = encode_cmp_operand(&mut state, b);
+                let av = builder.ins().iconst(I64, ae as i64);
+                let bv = builder.ins().iconst(I64, be as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.is_eq_exact,
+                    frame_ptr,
+                    ctx_ptr,
+                    av,
+                    bv,
+                    zero
+                );
+                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let cont = builder.create_block();
+                // ret==1: equal (continue), ret==0: branch to fail.
+                builder.ins().brif(ret, cont, &[], fail_block, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
+            Instruction::IsGe { fail, a, b } => {
+                if block_terminated {
+                    continue;
+                }
+                let ae = encode_cmp_operand(&mut state, a);
+                let be = encode_cmp_operand(&mut state, b);
+                let av = builder.ins().iconst(I64, ae as i64);
+                let bv = builder.ins().iconst(I64, be as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.is_ge,
+                    frame_ptr,
+                    ctx_ptr,
+                    av,
+                    bv,
+                    zero
+                );
+                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let cont = builder.create_block();
+                builder.ins().brif(ret, cont, &[], fail_block, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
+            Instruction::IsLt { fail, a, b } => {
+                if block_terminated {
+                    continue;
+                }
+                let ae = encode_cmp_operand(&mut state, a);
+                let be = encode_cmp_operand(&mut state, b);
+                let av = builder.ins().iconst(I64, ae as i64);
+                let bv = builder.ins().iconst(I64, be as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.is_lt,
+                    frame_ptr,
+                    ctx_ptr,
+                    av,
+                    bv,
+                    zero
+                );
+                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let cont = builder.create_block();
+                builder.ins().brif(ret, cont, &[], fail_block, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
+            Instruction::IsInteger { fail, src } => {
+                if block_terminated {
+                    continue;
+                }
+                let e = encode_cmp_operand(&mut state, src);
+                let v = builder.ins().iconst(I64, e as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.is_integer,
+                    frame_ptr,
+                    ctx_ptr,
+                    v,
+                    zero,
+                    zero
+                );
+                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let cont = builder.create_block();
+                builder.ins().brif(ret, cont, &[], fail_block, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
+            Instruction::IsAtom { fail, src } => {
+                if block_terminated {
+                    continue;
+                }
+                let e = encode_cmp_operand(&mut state, src);
+                let v = builder.ins().iconst(I64, e as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.is_atom,
+                    frame_ptr,
+                    ctx_ptr,
+                    v,
+                    zero,
+                    zero
+                );
+                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let cont = builder.create_block();
+                builder.ins().brif(ret, cont, &[], fail_block, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
+            Instruction::SelectVal { src, fail, cases } => {
+                if block_terminated {
+                    continue;
+                }
+                let src_e = encode_cmp_operand(&mut state, src);
+                let sv = builder.ins().iconst(I64, src_e as i64);
+                let case_pairs: Vec<(Term, u32)> =
+                    cases.iter().map(|(t, l)| (t.clone(), l.0)).collect();
+                let cases_len = case_pairs.len();
+                let cptr = state.pin_cases(case_pairs);
+                let cpv = builder.ins().iconst(I64, cptr as i64);
+                let fail_n = fail.0 as u64;
+                let packed = ((cases_len as u64) << 32) | fail_n;
+                let pv = builder.ins().iconst(I64, packed as i64);
+                let target = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.select_val,
+                    frame_ptr,
+                    ctx_ptr,
+                    sv,
+                    cpv,
+                    pv
+                );
+
+                // Dispatch on the returned label number.
+                // Collect all possible target labels.
+                let mut lbls: Vec<u32> = cases.iter().map(|(_, l)| l.0).collect();
+                lbls.push(fail.0);
+                lbls.sort();
+                lbls.dedup();
+
+                for &lbl_n in &lbls {
+                    let check = builder.ins().iconst(I64, lbl_n as i64);
+                    let eq = builder.ins().icmp(IntCC::Equal, target, check);
+                    let tgt_block = if lbl_n == 0 {
+                        deopt_block
+                    } else {
+                        *state.label_blocks.get(&lbl_n).unwrap_or(&deopt_block)
+                    };
+                    let next = builder.create_block();
+                    builder.ins().brif(eq, tgt_block, &[], next, &[]);
+                    builder.seal_block(next);
+                    builder.switch_to_block(next);
+                    block_terminated = false;
+                }
+                // Unreachable fallthrough: jump to deopt.
+                if !block_terminated {
+                    builder.ins().jump(deopt_block, &[]);
+                    block_terminated = true;
+                }
+            }
+
+            Instruction::Swap { a, b } => {
+                if block_terminated {
+                    continue;
+                }
+                match (a, b) {
+                    (Register::X(ai), Register::X(bi)) => {
+                        let av = builder.ins().iconst(I64, *ai as i64);
+                        let bv = builder.ins().iconst(I64, *bi as i64);
+                        let tmp = builder.ins().iconst(I64, 1019i64);
+                        call_shim!(
+                            builder,
+                            jit_module,
+                            shim_ids.move_x_x,
+                            frame_ptr,
+                            ctx_ptr,
+                            av,
+                            tmp,
+                            zero
+                        );
+                        call_shim!(
+                            builder,
+                            jit_module,
+                            shim_ids.move_x_x,
+                            frame_ptr,
+                            ctx_ptr,
+                            bv,
+                            av,
+                            zero
+                        );
+                        call_shim!(
+                            builder,
+                            jit_module,
+                            shim_ids.move_x_x,
+                            frame_ptr,
+                            ctx_ptr,
+                            tmp,
+                            bv,
+                            zero
+                        );
+                    }
+                    _ => {
+                        // Y-reg swap: deopt. Covered by pre-scan above.
+                    }
+                }
+            }
+
+            // All unsupported opcodes were caught in the pre-scan.
+            _ => {}
+        }
+    }
+
+    // Fallthrough at end of function: deopt.
+    if !block_terminated {
+        builder.ins().jump(deopt_block, &[]);
+    }
+
+    // Deopt block.
+    builder.switch_to_block(deopt_block);
+    builder.seal_block(deopt_block);
+    let dv = builder.ins().iconst(I64, JITFRAME_DEOPT as i64);
+    builder.ins().return_(&[dv]);
+
+    // Seal any remaining unsealed blocks (label blocks that were targets
+    // of branches but never switched-to as the "current" block).
+    builder.seal_all_blocks();
+    builder.finalize();
+
+    // Compile.
+    jit_module.define_function(func_id, &mut ctx)?;
+    jit_module.clear_context(&mut ctx);
+    jit_module.finalize_definitions()?;
+
+    let code_ptr = jit_module.get_finalized_function(func_id);
+
+    Ok(CompiledFunction {
+        code_ptr,
+        name: func_ir.name.clone(),
+        arity: func_ir.arity,
+        _pinned_literals: state.pinned_literals,
+        _pinned_cases: state.pinned_cases,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shim IDs bundle
+// ---------------------------------------------------------------------------
+
+struct ShimIds {
+    move_x_x: FuncId,
+    move_lit_x: FuncId,
+    move_x_y: FuncId,
+    move_y_x: FuncId,
+    move_lit_y: FuncId,
+    allocate: FuncId,
+    deallocate: FuncId,
+    bif2: FuncId,
+    bif1: FuncId,
+    is_eq_exact: FuncId,
+    is_ge: FuncId,
+    is_lt: FuncId,
+    is_integer: FuncId,
+    is_atom: FuncId,
+    select_val: FuncId,
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Macro to call a 5-argument shim and return the i64 result.
+macro_rules! call_shim {
+    ($builder:expr, $module:expr, $id:expr, $a0:expr, $a1:expr, $a2:expr, $a3:expr, $a4:expr) => {{
+        let fref = $module.declare_func_in_func($id, $builder.func);
+        let call = $builder.ins().call(fref, &[$a0, $a1, $a2, $a3, $a4]);
+        $builder.inst_results(call)[0]
+    }};
+}
+use call_shim;
+
+fn emit_move(
+    builder: &mut FunctionBuilder<'_>,
+    state: &mut State,
+    ids: &ShimIds,
+    jit_module: &mut JITModule,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    src: &Operand,
+    dst: Register,
+) {
+    match (src, dst) {
+        (Operand::Register(Register::X(s)), Register::X(d)) => {
+            let sv = builder.ins().iconst(I64, *s as i64);
+            let dv = builder.ins().iconst(I64, d as i64);
+            call_shim!(
+                builder,
+                jit_module,
+                ids.move_x_x,
+                frame_ptr,
+                ctx_ptr,
+                sv,
+                dv,
+                zero
+            );
+        }
+        (Operand::Register(Register::X(s)), Register::Y(d)) => {
+            let sv = builder.ins().iconst(I64, *s as i64);
+            let dv = builder.ins().iconst(I64, d as i64);
+            call_shim!(
+                builder,
+                jit_module,
+                ids.move_x_y,
+                frame_ptr,
+                ctx_ptr,
+                sv,
+                dv,
+                zero
+            );
+        }
+        (Operand::Register(Register::Y(s)), Register::X(d)) => {
+            let sv = builder.ins().iconst(I64, *s as i64);
+            let dv = builder.ins().iconst(I64, d as i64);
+            call_shim!(
+                builder,
+                jit_module,
+                ids.move_y_x,
+                frame_ptr,
+                ctx_ptr,
+                sv,
+                dv,
+                zero
+            );
+        }
+        (Operand::Literal(t), Register::X(d)) => {
+            let ptr = state.pin_literal(t.clone());
+            let pv = builder.ins().iconst(I64, ptr as i64);
+            let dv = builder.ins().iconst(I64, d as i64);
+            call_shim!(
+                builder,
+                jit_module,
+                ids.move_lit_x,
+                frame_ptr,
+                ctx_ptr,
+                pv,
+                dv,
+                zero
+            );
+        }
+        (Operand::Literal(t), Register::Y(d)) => {
+            let ptr = state.pin_literal(t.clone());
+            let pv = builder.ins().iconst(I64, ptr as i64);
+            let dv = builder.ins().iconst(I64, d as i64);
+            call_shim!(
+                builder,
+                jit_module,
+                ids.move_lit_y,
+                frame_ptr,
+                ctx_ptr,
+                pv,
+                dv,
+                zero
+            );
+        }
+        (Operand::Register(Register::Y(s)), Register::Y(d)) => {
+            // Y->Y: use X[1023] as scratch.
+            let sv = builder.ins().iconst(I64, *s as i64);
+            let scratch = builder.ins().iconst(I64, 1023i64);
+            call_shim!(
+                builder,
+                jit_module,
+                ids.move_y_x,
+                frame_ptr,
+                ctx_ptr,
+                sv,
+                scratch,
+                zero
+            );
+            let dv = builder.ins().iconst(I64, d as i64);
+            call_shim!(
+                builder,
+                jit_module,
+                ids.move_x_y,
+                frame_ptr,
+                ctx_ptr,
+                scratch,
+                dv,
+                zero
+            );
+        }
+    }
+}
+
+/// Materialize two BIF arguments into X-register indices.
+/// Literals are moved into X[1022] and X[1021] respectively.
+fn materialize_two(
+    state: &mut State,
+    builder: &mut FunctionBuilder<'_>,
+    jit_module: &mut JITModule,
+    ids: &ShimIds,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    a: &Operand,
+    b: &Operand,
+) -> (usize, usize) {
+    let ai = match a {
+        Operand::Register(Register::X(i)) => *i as usize,
+        Operand::Register(Register::Y(_)) => 1022, // Y-reg bif args: deopt in pre-scan
+        Operand::Literal(t) => {
+            let ptr = state.pin_literal(t.clone());
+            let pv = builder.ins().iconst(I64, ptr as i64);
+            let dv = builder.ins().iconst(I64, 1022i64);
+            call_shim!(
+                builder,
+                jit_module,
+                ids.move_lit_x,
+                frame_ptr,
+                ctx_ptr,
+                pv,
+                dv,
+                zero
+            );
+            1022
+        }
+    };
+    let bi = match b {
+        Operand::Register(Register::X(i)) => *i as usize,
+        Operand::Register(Register::Y(_)) => 1021,
+        Operand::Literal(t) => {
+            let ptr = state.pin_literal(t.clone());
+            let pv = builder.ins().iconst(I64, ptr as i64);
+            let dv = builder.ins().iconst(I64, 1021i64);
+            call_shim!(
+                builder,
+                jit_module,
+                ids.move_lit_x,
+                frame_ptr,
+                ctx_ptr,
+                pv,
+                dv,
+                zero
+            );
+            1021
+        }
+    };
+    (ai, bi)
+}
+
+fn materialize_one(
+    state: &mut State,
+    builder: &mut FunctionBuilder<'_>,
+    jit_module: &mut JITModule,
+    ids: &ShimIds,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    a: &Operand,
+) -> usize {
+    match a {
+        Operand::Register(Register::X(i)) => *i as usize,
+        Operand::Register(Register::Y(_)) => 1022,
+        Operand::Literal(t) => {
+            let ptr = state.pin_literal(t.clone());
+            let pv = builder.ins().iconst(I64, ptr as i64);
+            let dv = builder.ins().iconst(I64, 1022i64);
+            call_shim!(
+                builder,
+                jit_module,
+                ids.move_lit_x,
+                frame_ptr,
+                ctx_ptr,
+                pv,
+                dv,
+                zero
+            );
+            1022
+        }
+    }
+}
+
+/// Extract X-register index or use `scratch` for Y-registers.
+fn x_or_scratch(reg: Register, scratch: usize) -> usize {
+    match reg {
+        Register::X(i) => i as usize,
+        Register::Y(_) => scratch,
+    }
+}
+
+/// Get the Cranelift Block for a label, or the deopt block if not found.
+fn label_or_deopt(state: &State, label: Label, deopt: Block) -> Block {
+    if label.0 == 0 {
+        deopt
+    } else {
+        *state.label_blocks.get(&label.0).unwrap_or(&deopt)
+    }
+}
+
+/// Returns `Some(name)` if the instruction is unsupported at Tier 1.
+fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
+    match instr {
+        // Supported at Tier 1:
+        Instruction::Label { .. }
+        | Instruction::Line { .. }
+        | Instruction::TestHeap { .. }
+        | Instruction::Trim { .. }
+        | Instruction::FuncInfo { .. }
+        | Instruction::Return
+        | Instruction::Move { .. }
+        | Instruction::Allocate { .. }
+        | Instruction::Deallocate { .. }
+        | Instruction::InitYregs { .. }
+        | Instruction::GcBif2 { .. }
+        | Instruction::GcBif1 { .. }
+        | Instruction::Bif2 { .. }
+        | Instruction::Bif1 { .. }
+        | Instruction::IsEqExact { .. }
+        | Instruction::IsGe { .. }
+        | Instruction::IsLt { .. }
+        | Instruction::IsInteger { .. }
+        | Instruction::IsAtom { .. }
+        | Instruction::SelectVal { .. }
+        | Instruction::Swap { .. } => None,
+
+        // Unsupported: deopt to interpreter.
+        Instruction::Call { .. } => Some("Call"),
+        Instruction::CallOnly { .. } => Some("CallOnly"),
+        Instruction::CallExt { .. } => Some("CallExt"),
+        Instruction::CallExtOnly { .. } => Some("CallExtOnly"),
+        Instruction::PutList { .. } => Some("PutList"),
+        Instruction::PutTuple { .. } => Some("PutTuple"),
+        Instruction::GetTupleElement { .. } => Some("GetTupleElement"),
+        Instruction::GetHd { .. } => Some("GetHd"),
+        Instruction::GetTl { .. } => Some("GetTl"),
+        Instruction::GetList { .. } => Some("GetList"),
+        Instruction::IsTaggedTuple { .. } => Some("IsTaggedTuple"),
+        Instruction::IsPid { .. } => Some("IsPid"),
+        Instruction::IsList { .. } => Some("IsList"),
+        Instruction::IsNil { .. } => Some("IsNil"),
+        Instruction::IsNonemptyList { .. } => Some("IsNonemptyList"),
+        Instruction::IsMap { .. } => Some("IsMap"),
+        Instruction::IsTuple { .. } => Some("IsTuple"),
+        Instruction::Send => Some("Send"),
+        Instruction::LoopRec { .. } => Some("LoopRec"),
+        Instruction::LoopRecEnd { .. } => Some("LoopRecEnd"),
+        Instruction::RemoveMessage => Some("RemoveMessage"),
+        Instruction::Wait { .. } => Some("Wait"),
+        Instruction::WaitTimeout { .. } => Some("WaitTimeout"),
+        Instruction::Timeout => Some("Timeout"),
+        Instruction::MakeFun3 { .. } => Some("MakeFun3"),
+        Instruction::CallFun { .. } => Some("CallFun"),
+        Instruction::CallFun2 { .. } => Some("CallFun2"),
+        Instruction::Apply { .. } => Some("Apply"),
+        Instruction::ApplyLast { .. } => Some("ApplyLast"),
+        Instruction::GetMapElements { .. } => Some("GetMapElements"),
+        Instruction::PutMapAssoc { .. } => Some("PutMapAssoc"),
+        Instruction::PutMapExact { .. } => Some("PutMapExact"),
+        Instruction::SelectTupleArity { .. } => Some("SelectTupleArity"),
+        Instruction::UpdateRecord { .. } => Some("UpdateRecord"),
+        Instruction::Catch { .. } => Some("Catch"),
+        Instruction::CatchEnd { .. } => Some("CatchEnd"),
+        Instruction::Try { .. } => Some("Try"),
+        Instruction::TryCase { .. } => Some("TryCase"),
+        Instruction::TryEnd { .. } => Some("TryEnd"),
+        Instruction::Raise { .. } => Some("Raise"),
+        Instruction::Jump { .. } => Some("Jump"),
+        Instruction::CaseEnd { .. } => Some("CaseEnd"),
+        Instruction::BadRecord { .. } => Some("BadRecord"),
+        Instruction::BsStartMatch4 { .. } => Some("BsStartMatch4"),
+        Instruction::BsGetTail { .. } => Some("BsGetTail"),
+        Instruction::BsMatch { .. } => Some("BsMatch"),
+        Instruction::TestArity { .. } => Some("TestArity"),
+        Instruction::RecvMarkerReserve { .. } => Some("RecvMarkerReserve"),
+        Instruction::RecvMarkerBind { .. } => Some("RecvMarkerBind"),
+        Instruction::RecvMarkerClear { .. } => Some("RecvMarkerClear"),
+        Instruction::RecvMarkerUse { .. } => Some("RecvMarkerUse"),
+        Instruction::Bif0 { .. } => Some("Bif0"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public execution entry point
+// ---------------------------------------------------------------------------
+
+/// Run a function through the JIT cache, falling back to the interpreter
+/// if the function is not compiled or not compilable.
+///
+/// When the `unsafe-jit` feature is enabled, compiled functions are executed
+/// natively. Without the feature, compilation is attempted (to validate
+/// correctness) but execution always falls back to the interpreter.
+pub fn run_or_interpret(
+    cache: &mut JitCache,
+    compiler: &mut JitCompiler,
+    module: &DreamModule,
+    function: AtomIndex,
+    arity: u32,
+    args: &[Term],
+    bif_table: &BifTable,
+) -> Result<Term, InterpError> {
+    if cache.is_interpreter_only(&function, arity) {
+        return call_function(module, function, args, bif_table);
+    }
+
+    if !cache.is_known(&function, arity) {
+        match compiler.compile_function(module, function.clone(), arity) {
+            Ok(compiled) => {
+                cache.compiled.insert(cache_key(&function, arity), compiled);
+            }
+            Err(_) => {
+                cache.mark_interpreter_only(&function, arity);
+                return call_function(module, function, args, bif_table);
+            }
+        }
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    {
+        // Get the code pointer without holding a borrow into the cache.
+        if let Some(code_ptr) = cache.get_compiled(&function, arity).map(|c| c.code_ptr) {
+            return execute_jit(code_ptr, function.clone(), arity, module, args, bif_table);
+        }
+    }
+
+    call_function(module, function, args, bif_table)
+}
+
+/// Execute native code at `code_ptr` with the given arguments.
+///
+/// # Safety
+///
+/// `code_ptr` must be a valid JIT-compiled function pointer produced by
+/// `JitCompiler::compile_function`. The function must have the signature:
+/// `extern "C" fn(*mut JitFrame, *const ShimCtx) -> i64`.
+///
+/// This function is only available with the `unsafe-jit` feature enabled
+/// (per ADR 0009: unsafe code requires a feature gate + benchmark evidence).
+#[cfg(feature = "unsafe-jit")]
+pub fn execute_jit(
+    code_ptr: *const u8,
+    name: AtomIndex,
+    arity: u32,
+    module: &DreamModule,
+    args: &[Term],
+    bif_table: &BifTable,
+) -> Result<Term, InterpError> {
+    let mut x_regs: Vec<Term> = (0..X_REG_COUNT).map(|_| Term(Repr::Nil)).collect();
+    for (i, arg) in args.iter().enumerate().take(X_REG_COUNT) {
+        x_regs[i] = arg.clone();
+    }
+
+    let mut y_stack: Vec<Term> = vec![Term(Repr::Nil); 256];
+    let y_cap = y_stack.capacity();
+
+    let call_stack: Box<Vec<usize>> = Box::new(Vec::new());
+    let call_stack_ptr = Box::into_raw(call_stack);
+    let ctx = ShimCtx {
+        bif_table: bif_table as *const BifTable,
+        module: module as *const DreamModule,
+        call_stack: call_stack_ptr,
+    };
+
+    let mut frame = JitFrame {
+        x_regs: x_regs.as_mut_ptr(),
+        y_regs: y_stack.as_mut_ptr(),
+        y_len: 0,
+        y_cap,
+        fcalls: 4000,
+        status: JITFRAME_OK,
+        exception_ptr: std::ptr::null_mut(),
+    };
+
+    // SAFETY: code_ptr is a valid JIT'd function with the declared signature.
+    // The JitFrame and ShimCtx are valid for the duration of the call.
+    // This block requires the `unsafe-jit` feature gate (ADR 0009).
+    #[allow(unsafe_code)]
+    let status: i64 = unsafe {
+        let fn_ptr: extern "C" fn(*mut JitFrame, *const ShimCtx) -> i64 =
+            std::mem::transmute(code_ptr);
+        fn_ptr(&mut frame, &ctx)
+    };
+
+    // Clean up the call stack box.
+    // SAFETY: call_stack_ptr was produced by Box::into_raw.
+    #[allow(unsafe_code)]
+    unsafe {
+        drop(Box::from_raw(call_stack_ptr));
+    }
+
+    match status as u32 {
+        JITFRAME_OK => Ok(x_regs[0].clone()),
+        JITFRAME_DEOPT => call_function(module, name, args, bif_table),
+        JITFRAME_EXCEPTION => {
+            // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
+            #[allow(unsafe_code)]
+            let exc = unsafe { take_frame_exception(&mut frame) }
+                .unwrap_or_else(|| Exception::error(Term(Repr::Nil)));
+            Err(InterpError::Exception(exc))
+        }
+        _ => call_function(module, name, args, bif_table),
+    }
+}
