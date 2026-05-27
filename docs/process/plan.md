@@ -22,37 +22,41 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**A2** -- `dreamvm-bif-crypto` algorithm sweep + HMAC
-(`crypto:mac/4`) + streaming hash via P1.  Per
-`docs/crates/dreamvm-bif-crypto.md`.
+**A2 / A6 in-flight** (parallel worktrees); B1 (`08e8e8c`) and
+B3 (`9583bc5`) landed. After A2 + A6 close, dispatch A3 + A4 + A5
++ B2 in the next parallel wave.
 
 ## Last completed
 
-**A1c + A1d landed back-to-back** in a single agent run on 2026-05-27.
+**B3 landed at `9583bc5`** (2026-05-27, worktree cherry-pick).
+`dreamvm-bif-asn1` ships 3 BIFs (`decode_ber_tlv/1`, `encode_ber_tlv/1`,
+`encode_per_complete/1`) via hand-rolled BER TLV codec transcribed
+from OTP 28.3 `asn1_erl_nif.c`. 22 unit tests + 8-entry oracle.
+Backing-crate decision: hand-roll over `asn1-rs` (less code, more
+auditable than a shim).
 
-- **A1c** (`47c5aba`): fun-call family + apply_fun impl. Adds
-  `Repr::Fun(Box<FunClosure>)` to `dreamvm-term` with BEAM term-
-  ordering support. Lands `make_fun3`, `call_fun`, `call_fun2`,
-  `apply`, `apply_last` (IR variants + lowering + dispatch). Replaces
-  the P3 stub on `ProcessImpl<P>::apply_fun` with a real synchronous
-  re-entrant dispatcher. Folds the A1b-flagged catch-frame fix:
-  `CatchFrame` gains `y_stack_depth`, `raise_exception` truncates
-  `y_stack` on unwind. Fixture: `fun_call_test.erl` + 6 unit tests.
-- **A1d** (`cbf52da`): 8 opcodes (5 net-new dispatch + 3 stubs).
-  `recv_marker_reserve/bind/clear/use` (selective-receive marker
-  opt; no-ops until JIT exists -- `_reserve` writes nil so dst slot
-  initialises). `test_arity` tuple-arity guard. `bs_start_match4`,
-  `bs_get_tail`, `bs_match` IR variants + lowering ship so modules
-  load cleanly; dispatch arms return `UnsupportedInstruction`
-  pending `BinaryMatchContext` term type. Fixture:
-  `recv_marker_test.erl`.
+**B1 landed at `08e8e8c`** (2026-05-27, worktree merge).
+`dreamvm-types` ships `Type` lattice + `classify`/`meet`/`join`/
+`satisfies` operations for JIT type-guarded entries. Open question
+resolved: defines `Type` from scratch against `dreamvm-term::Repr`
+rather than adapting erly-types' arena BDD lattice (erly-types is
+the right tool for full set-theoretic inference but too heavy for
+the flat `Copy` descriptors a JIT guard table needs). 31 unit
+tests + 4 doctests.
 
-A1 done end-to-end. The 31-opcode v0.4 floor from
-`docs/crates/dreamvm-interp.md` is now landed in the IR + interp
-(some bs_* arms stub at runtime, deferred to a follow-up with
-`BinaryMatchContext`).
+**A1c follow-up at `af51d57`** (2026-05-27). Per the opus A1c+A1d
+review (verdict NEEDS-FIX), the `Apply`/`ApplyLast` dispatch arms
+now check the module operand against the loaded module and raise
+catchable `error:undef` instead of the non-catchable
+`InterpError::FunctionNotFound`. Adds `Exception::undef_no_interner()`.
+Two constructed-IR regression tests pin the contract.
 
-Gates: fmt + clippy + check-layers all green; 1071 passed / 0
+**A1 (a/b/c/d) done end-to-end** -- see prior plan-sync commits.
+The 31-opcode v0.4 floor from `docs/crates/dreamvm-interp.md` is
+landed in the IR + interp (some `bs_*` arms runtime-stub pending
+`BinaryMatchContext` term type).
+
+Gates: fmt + clippy + check-layers all green; 1130 passed / 0
 failed / 2 ignored (pre-existing `dreamvm-bif-macro` doctests).
 
 ## Up next
