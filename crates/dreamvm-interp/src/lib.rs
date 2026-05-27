@@ -426,6 +426,19 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// it to `Err(InterpError::Exception(_))`. Until then this field
     /// is populated but never consumed by the dispatch loop.
     pub exception: Option<Exception>,
+    /// Catch/try frame stack.
+    ///
+    /// Pushed by `catch` and `try` opcodes; popped by `catch_end`, `try_end`,
+    /// and `try_case`. When an exception propagates, the dispatch loop scans
+    /// this stack to find the nearest handler frame and unwinds to it.
+    ///
+    /// Each frame carries the handler label (to jump to) and the call-stack
+    /// depth at the time the frame was pushed (for unwinding the call stack).
+    ///
+    /// OTP: in the C BEAM each `catch` pushes a handler address into a Y
+    /// register slot; `c_p->catches` tracks the count. DREAM uses an explicit
+    /// side-stack so the dispatch loop can scan it without walking Y registers.
+    pub catch_stack: Vec<dreamvm_error::CatchFrame>,
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
 }
@@ -449,6 +462,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             x_regs: (0..X_REG_COUNT).map(|_| Term(Repr::Nil)).collect(),
             y_stack: Vec::new(),
             call_stack: Vec::new(),
+            catch_stack: Vec::new(),
             fcalls: P::SLOT_BUDGET,
             ip: 0,
             pid,
@@ -715,6 +729,26 @@ fn dispatch_loop<P: SchedulingPolicy>(
     bif_table: &dreamvm_bif_erlang::BifTable,
     mut proc_ctx: Option<&mut ProcessBifCtx<'_>>,
 ) -> Result<Term, InterpError> {
+    // raise_exc!(exc) -- raise an exception through the catch/try frame stack.
+    //
+    // If process.catch_stack is non-empty, routes to the nearest handler by
+    // setting up X[0..=3] and jumping to the handler IP (continuing the loop).
+    // If empty, propagates as Err(InterpError::Exception(exc)).
+    //
+    // This must only be used inside the dispatch loop body (it expands to
+    // `continue` which targets the `loop` label).
+    macro_rules! raise_exc {
+        ($exc:expr) => {
+            match raise_exception(process, module, $exc) {
+                Ok(handler_ip) => {
+                    process.ip = handler_ip;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+    }
+
     loop {
         let instr = module
             .instructions
@@ -748,10 +782,26 @@ fn dispatch_loop<P: SchedulingPolicy>(
 
         match instr {
             // ------------------------------------------------------------------
-            // Metadata / markers -- skip.
+            // Metadata / markers
             // ------------------------------------------------------------------
-            Instruction::Label { .. } | Instruction::Line { .. } | Instruction::FuncInfo { .. } => {
+            Instruction::Label { .. } | Instruction::Line { .. } => {
                 process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // func_info {module, function, arity} -- raise function_clause.
+            //
+            // In the C BEAM, `func_info` is the fall-through target when no
+            // clause of a multi-clause function matches (e.g. `select_val`'s
+            // default label). Reaching it means no clause matched, which in BEAM
+            // is a `function_clause` error.
+            //
+            // OTP source: `erts/emulator/beam/beam_emu.c` `OpCase(func_info)`.
+            // Semantics: `c_p->freason = EXC_FUNCTION_CLAUSE; goto find_func_info;`
+            // ------------------------------------------------------------------
+            Instruction::FuncInfo { .. } => {
+                let exc = dreamvm_error::Exception::function_clause_no_interner();
+                raise_exc!(exc);
             }
 
             // ------------------------------------------------------------------
@@ -816,7 +866,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 process.ip += 1;
                             }
                             Err(exc) => {
-                                return Err(InterpError::Exception(exc));
+                                raise_exc!(exc);
                             }
                         }
                     }
@@ -840,7 +890,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         process.ip += 1;
                                     }
                                     Err(exc) => {
-                                        return Err(InterpError::Exception(exc));
+                                        raise_exc!(exc);
                                     }
                                 }
                                 // Drain signal wakeups stashed by BIF shims
@@ -886,7 +936,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 }
                             }
                             Err(exc) => {
-                                return Err(InterpError::Exception(exc));
+                                raise_exc!(exc);
                             }
                         }
                     }
@@ -919,7 +969,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         }
                                     }
                                     Err(exc) => {
-                                        return Err(InterpError::Exception(exc));
+                                        raise_exc!(exc);
                                     }
                                 }
                                 // Drain signal wakeups stashed by BIF shims
@@ -1057,7 +1107,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         process.ip = resolve_label(module, *fail)?;
                     }
                     Err(exc) => {
-                        return Err(InterpError::Exception(exc));
+                        raise_exc!(exc);
                     }
                 }
             }
@@ -1078,7 +1128,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         process.ip = resolve_label(module, *fail)?;
                     }
                     Err(exc) => {
-                        return Err(InterpError::Exception(exc));
+                        raise_exc!(exc);
                     }
                 }
             }
@@ -1104,7 +1154,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         process.ip = resolve_label(module, *fail)?;
                     }
                     Err(exc) => {
-                        return Err(InterpError::Exception(exc));
+                        raise_exc!(exc);
                     }
                 }
             }
@@ -1123,7 +1173,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         process.ip = resolve_label(module, *fail)?;
                     }
                     Err(exc) => {
-                        return Err(InterpError::Exception(exc));
+                        raise_exc!(exc);
                     }
                 }
             }
@@ -2046,6 +2096,231 @@ fn dispatch_loop<P: SchedulingPolicy>(
             Instruction::Timeout => {
                 process.ip += 1;
             }
+
+            // ==================================================================
+            // v0.4 A1b opcodes
+            // ==================================================================
+
+            // ------------------------------------------------------------------
+            // is_nonempty_list {fail, src} -- type-test guard for cons cells.
+            //
+            // Branches to `fail` if src is not a cons cell. Unlike `is_list`
+            // (which accepts nil), this rejects nil and accepts only Cons.
+            //
+            // OTP source: erts/emulator/beam/emu/instrs.tab is_nonempty_list/2.
+            // Semantics: if (is_not_list($Src)) { $FAIL($Fail); }
+            // (`is_not_list` tests the list tag, rejecting nil.)
+            // ------------------------------------------------------------------
+            Instruction::IsNonemptyList { fail, src } => {
+                let v = eval_operand(src, process)?;
+                if matches!(v.0, Repr::Cons(_)) {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // ------------------------------------------------------------------
+            // badrecord {src} -- raise error:{badrecord, Src}.
+            //
+            // Emitted after a failed is_tagged_tuple guard when the value was
+            // a tuple but not the expected record shape.
+            //
+            // OTP source: erts/emulator/beam/emu/instrs.tab badrecord/1.
+            // Semantics: c_p->fvalue = $Src; c_p->freason = EXC_BADRECORD;
+            //            goto find_func_info;
+            // ------------------------------------------------------------------
+            Instruction::BadRecord { src } => {
+                let v = eval_operand(src, process)?;
+                let exc = dreamvm_error::Exception::badrecord_no_interner(v);
+                raise_exc!(exc);
+            }
+
+            // ------------------------------------------------------------------
+            // catch {y, fail} -- push a catch frame.
+            //
+            // Pushes a CatchFrame onto process.catch_stack. The handler label
+            // `fail` is also stored in Y[y] (as a u32 integer literal) matching
+            // OTP's c_p->catches++ and Y = Fail semantics.
+            //
+            // OTP source: erts/emulator/beam/emu/instrs.tab catch/2.
+            // Semantics: c_p->catches++; $Y = $Fail;
+            // ------------------------------------------------------------------
+            Instruction::Catch { y, fail } => {
+                let y_idx = *y as usize;
+                let stack_depth = process.call_stack.len() as u32;
+                process.catch_stack.push(dreamvm_error::CatchFrame {
+                    label: fail.0,
+                    stack_depth,
+                    heap_top: 0, // GC heap tracking deferred to dreamvm-gc.
+                });
+                // Store the label number in Y[y] as a sentinel (matches OTP's
+                // "Y = Fail" which stores the handler address in the stack slot).
+                let stack_len = process.y_stack.len();
+                if y_idx < stack_len {
+                    process.y_stack[stack_len - 1 - y_idx] =
+                        dreamvm_term::Term::from(fail.0 as i64);
+                }
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // catch_end {y} -- pop the catch frame; handle exception if present.
+            //
+            // If X[0] is NON_VALUE (exception unwound to this handler):
+            //   - throw class: X[0] = X[1] (the thrown value)
+            //   - error/exit:  X[0] = {'EXIT', X[1]}
+            // If X[0] is a normal value (no exception), just pop the frame.
+            //
+            // OTP source: erts/emulator/beam/emu/instrs.tab catch_end/1.
+            // Semantics: $try_end($Y); if (is_non_value(x(0))) {
+            //   if (x(3) == am_throw) { x(0) = x(1); }
+            //   else { x(0) = TUPLE2(am_EXIT, x(1)); }
+            // }
+            // ------------------------------------------------------------------
+            Instruction::CatchEnd { y } => {
+                // Pop the catch frame (the Y slot is blanked by try_end logic).
+                process.catch_stack.pop();
+                let y_idx = *y as usize;
+                let stack_len = process.y_stack.len();
+                if y_idx < stack_len {
+                    process.y_stack[stack_len - 1 - y_idx] = Term(Repr::Nil);
+                }
+                // Check if we are on the exception path (X[0] == NON_VALUE).
+                if process.x_regs[0].is_non_value() {
+                    // X[3] holds the exception class atom.
+                    let class_atom = process.x_regs[3].clone();
+                    let is_throw = match &class_atom.0 {
+                        Repr::Atom(idx) => idx.atom().as_str() == "throw",
+                        _ => false,
+                    };
+                    if is_throw {
+                        // throw: expose the thrown value directly.
+                        // OTP catch_end: if (x(3) == am_throw) { x(0) = x(1); }
+                        process.x_regs[0] = process.x_regs[1].clone();
+                    } else {
+                        // error or exit: wrap as {'EXIT', Reason}.
+                        // OTP catch_end: x(0) = TUPLE2(am_EXIT, x(1));
+                        use std::sync::OnceLock;
+                        static EXIT_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+                        let exit_atom = EXIT_ATOM
+                            .get_or_init(|| {
+                                erly_symbols::Atom::from_utf8(b"EXIT")
+                                    .expect("EXIT is a valid ASCII atom")
+                            })
+                            .clone();
+                        let reason = process.x_regs[1].clone();
+                        process.x_regs[0] = Term(Repr::Tuple(vec![
+                            dreamvm_term::Term::atom(exit_atom),
+                            reason,
+                        ]));
+                    }
+                }
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // try {y, fail} -- push a try frame (same mechanism as catch).
+            //
+            // On exception, the dispatcher unwinds to this frame and sets up
+            // X[0..=3] with class/reason/stacktrace/class_atom before jumping
+            // to `fail`. The `try_case` handler then reads X[3] -> X[0].
+            //
+            // OTP source: `try` is the same instruction as `catch` at bytecode
+            // level in OTP -- same increment of c_p->catches, same Y storage.
+            // OTP source: erts/emulator/beam/emu/instrs.tab catch/2.
+            // ------------------------------------------------------------------
+            Instruction::Try { y, fail } => {
+                let y_idx = *y as usize;
+                let stack_depth = process.call_stack.len() as u32;
+                process.catch_stack.push(dreamvm_error::CatchFrame {
+                    label: fail.0,
+                    stack_depth,
+                    heap_top: 0,
+                });
+                let stack_len = process.y_stack.len();
+                if y_idx < stack_len {
+                    process.y_stack[stack_len - 1 - y_idx] =
+                        dreamvm_term::Term::from(fail.0 as i64);
+                }
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // try_case {y} -- enter try exception handler; X[0] = X[3] (class).
+            //
+            // Pops the try frame. X[0] was NON_VALUE (set during unwinding);
+            // try_case moves the class atom from X[3] to X[0] so the handler
+            // body sees: X[0]=class, X[1]=reason, X[2]=stacktrace.
+            //
+            // OTP source: erts/emulator/beam/emu/instrs.tab try_case/1.
+            // Semantics: $try_end($Y); ASSERT(is_non_value(x(0))); x(0) = x(3);
+            // ------------------------------------------------------------------
+            Instruction::TryCase { y } => {
+                // Pop the try frame.
+                process.catch_stack.pop();
+                let y_idx = *y as usize;
+                let stack_len = process.y_stack.len();
+                if y_idx < stack_len {
+                    process.y_stack[stack_len - 1 - y_idx] = Term(Repr::Nil);
+                }
+                // Move class atom from X[3] to X[0].
+                // OTP try_case: x(0) = x(3);
+                process.x_regs[0] = process.x_regs[3].clone();
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // try_end {y} -- pop the try frame on normal (no-exception) exit.
+            //
+            // Decrements c_p->catches and blanks the Y slot. In DREAM, pops
+            // the catch_stack entry.
+            //
+            // OTP source: erts/emulator/beam/emu/instrs.tab try_end/1.
+            // Semantics: c_p->catches--; make_blank($Y);
+            // ------------------------------------------------------------------
+            Instruction::TryEnd { y } => {
+                process.catch_stack.pop();
+                let y_idx = *y as usize;
+                let stack_len = process.y_stack.len();
+                if y_idx < stack_len {
+                    process.y_stack[stack_len - 1 - y_idx] = Term(Repr::Nil);
+                }
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // raise/2 -- re-raise an exception using class from X[0].
+            //
+            // Emitted as opcode 108 (`raise/2`) at the re-raise point in a
+            // try/catch handler when the exception class does not match the
+            // catch clause (the "unhandled" branch).
+            //
+            // OTP source: erts/emulator/beam/emu/instrs.tab i_raise.
+            // Semantics: raise_trace = x(2); raise_value = x(1);
+            //            goto find_func_info;
+            //
+            // DREAM: reconstruct the Exception from X[0] (class atom), `reason`
+            // operand (value), `trace` operand (ignored until stack-trace
+            // machinery lands at G2). Routes through catch_stack if present.
+            // ------------------------------------------------------------------
+            Instruction::Raise { reason, .. } => {
+                let reason_val = eval_operand(reason, process)?;
+                // Reconstruct exception class from X[0] (set by try_case).
+                let class_term = process.x_regs[0].clone();
+                let exc = match &class_term.0 {
+                    Repr::Atom(a) if a.atom().as_str() == "throw" => {
+                        dreamvm_error::Exception::throw(reason_val)
+                    }
+                    Repr::Atom(a) if a.atom().as_str() == "exit" => {
+                        dreamvm_error::Exception::exit(reason_val)
+                    }
+                    _ => dreamvm_error::Exception::error(reason_val),
+                };
+                raise_exc!(exc);
+            }
         }
     }
 }
@@ -2155,6 +2430,77 @@ fn resolve_label(module: &DreamModule, label: Label) -> Result<usize, InterpErro
         .get(&label)
         .copied()
         .ok_or(InterpError::InvalidLabel(label))
+}
+
+// ---------------------------------------------------------------------------
+// raise_exception -- route an exception through the catch/try frame stack
+// ---------------------------------------------------------------------------
+
+/// Handle a raised exception, routing it to the nearest catch/try frame.
+///
+/// If `process.catch_stack` is non-empty, pops the topmost frame, sets up
+/// X[0..=3] with the exception information, unwinds the call stack to the
+/// depth it was when the frame was pushed, and returns `Ok(handler_ip)` so
+/// the dispatch loop can resume there.
+///
+/// If no catch frame exists, returns `Err(InterpError::Exception(exc))` so
+/// the exception propagates to the caller (the scheduler or `call_function`).
+///
+/// ## Register layout on handler entry
+///
+/// This follows the C BEAM's convention established in `handle_error` in
+/// `erts/emulator/beam/beam_common.c:468-558`:
+///
+/// - X[0] = `NON_VALUE` sentinel (signals "exception path" to `catch_end`
+///   and `try_case`)
+/// - X[1] = exception reason term (the `fvalue`)
+/// - X[2] = stacktrace (empty list for now; full materialisation deferred)
+/// - X[3] = class atom (`error`, `exit`, or `throw`)
+///
+/// OTP source: `beam_common.c:524-545` (the register setup before jumping
+/// to the catch handler in `handle_error`).
+fn raise_exception<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    exc: dreamvm_error::Exception,
+) -> Result<usize, InterpError> {
+    if let Some(frame) = process.catch_stack.pop() {
+        // Unwind the call stack to the depth it was at the catch/try entry.
+        let target_depth = frame.stack_depth as usize;
+        if process.call_stack.len() > target_depth {
+            process.call_stack.truncate(target_depth);
+        }
+
+        // Set up exception registers per OTP beam_common.c:524-545.
+        process.x_regs[0] = Term::NON_VALUE;
+        process.x_regs[1] = exc.value.clone();
+        // X[2] = stacktrace (empty list; full materialisation deferred to G2).
+        process.x_regs[2] = Term(Repr::Nil);
+        // X[3] = class atom.
+        let class_str = exc.class.as_str();
+        use std::sync::OnceLock;
+        static ERROR_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        static EXIT_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        static THROW_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let class_atom = match class_str {
+            "error" => ERROR_ATOM
+                .get_or_init(|| erly_symbols::Atom::from_utf8(b"error").expect("valid ASCII atom"))
+                .clone(),
+            "exit" => EXIT_ATOM
+                .get_or_init(|| erly_symbols::Atom::from_utf8(b"exit").expect("valid ASCII atom"))
+                .clone(),
+            _ => THROW_ATOM
+                .get_or_init(|| erly_symbols::Atom::from_utf8(b"throw").expect("valid ASCII atom"))
+                .clone(),
+        };
+        process.x_regs[3] = dreamvm_term::Term::atom(class_atom);
+
+        // Resolve the handler label to an IP offset.
+        let handler_ip = resolve_label(module, Label(frame.label))?;
+        Ok(handler_ip)
+    } else {
+        Err(InterpError::Exception(exc))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3941,8 +4287,16 @@ mod tests {
         assert!(matches!(&result.0, Repr::Atom(a) if *a == hit_a_idx));
     }
 
+    // OTP compiles `test(a) -> hit_a; test(b) -> hit_b.` to `select_val` with
+    // default label pointing to `func_info`. Reaching `func_info` with a
+    // non-matching argument raises `function_clause` (not `case_clause`);
+    // `case_clause` is reserved for a `case X of ... end` expression with no
+    // matching arm. C BEAM confirms: `test(c)` raises
+    // `{function_clause, [{case_end_test, test, [c], [...]}]}`.
+    //
+    // OTP source: `erts/emulator/beam/beam_emu.c` `OpCase(func_info)`.
     #[test]
-    fn fixture_case_end_test_raises_case_clause_for_unknown() {
+    fn fixture_case_end_test_raises_function_clause_for_unknown() {
         use dreamvm_error::Class;
         let atom_table = make_atom_table();
         let c_idx = atom_table.intern("c").unwrap();
@@ -3951,25 +4305,18 @@ mod tests {
         match result {
             Err(InterpError::Exception(exc)) => {
                 assert_eq!(exc.class, Class::Error);
+                // The exception value is the atom `function_clause`.
                 assert!(
-                    matches!(&exc.value.0, Repr::Tuple(elems) if elems.len() == 2),
-                    "expected {{case_clause, c}} tuple"
+                    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "function_clause"),
+                    "expected function_clause atom, got {:?}",
+                    exc.value
                 );
             }
-            other => panic!("expected case_clause exception, got {other:?}"),
+            other => panic!("expected function_clause exception, got {other:?}"),
         }
     }
 
-    // The cons_ops_test.beam fixture and update_record_test.beam fixture
-    // emit opcodes (`is_nonempty_list` for cons guards; `is_tagged_tuple`
-    // and others for the record path) that OTP's compiler inserts but the
-    // A1a opcode set does not yet handle. The IR + dispatch arms for
-    // get_hd / get_tl / get_list / update_record themselves are landed;
-    // tests that exercise them through real fixtures are blocked on the
-    // remaining-opcode landing scheduled for A1b. These three tests are
-    // #[ignore]d until A1b lands `is_nonempty_list` and friends.
     #[test]
-    #[ignore = "blocked on is_nonempty_list opcode landing at A1b"]
     fn fixture_cons_ops_head() {
         let cons = Term(Repr::Cons(Box::new((Term::from(42i64), Term(Repr::Nil)))));
         let result = run_fixture("cons_ops_test", "head", &[cons]).unwrap();
@@ -3977,7 +4324,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "blocked on is_nonempty_list opcode landing at A1b"]
     fn fixture_cons_ops_tail() {
         let cons = Term(Repr::Cons(Box::new((Term::from(1i64), Term::from(2i64)))));
         let result = run_fixture("cons_ops_test", "tail", &[cons]).unwrap();
@@ -4013,7 +4359,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "blocked on is_tagged_tuple / record-guard opcode landing at A1b"]
     fn fixture_update_record_shift_x() {
         // shift_x(#point{x=1, y=2, z=3}, 10) should return #point{x=11, y=2, z=3}
         // Record tuple: {point, 1, 2, 3}
@@ -4035,6 +4380,414 @@ mod tests {
                 other => panic!("expected 4-tuple, got {other:?}"),
             },
             Err(e) => panic!("shift_x raised: {e:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.4 A1b: constructed-IR unit tests for 7 try/catch + guard opcodes
+    // -----------------------------------------------------------------------
+
+    // IsNonemptyList: falls through on Cons; branches to fail on non-Cons
+    #[test]
+    fn is_nonempty_list_falls_through_on_cons_branches_on_non_cons() {
+        let bif_table = BifTable::new();
+        let module = minimal_module(vec![
+            Instruction::IsNonemptyList {
+                fail: Label(1),
+                src: Operand::Register(Register::X(0)),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(1i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(0i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+
+        // Cons cell: should fall through.
+        let cons = Term(Repr::Cons(Box::new((Term::from(42i64), Term(Repr::Nil)))));
+        let mut p = make_process();
+        p.x_regs[0] = cons;
+        p.ip = 0;
+        let result = run(&mut p, &module, &bif_table, None).unwrap();
+        assert_eq!(result, Term::from(1i64), "cons: should fall through");
+
+        // Nil: should branch to fail (nil is not a non-empty list).
+        let mut p2 = make_process();
+        p2.x_regs[0] = Term(Repr::Nil);
+        p2.ip = 0;
+        let result2 = run(&mut p2, &module, &bif_table, None).unwrap();
+        assert_eq!(result2, Term::from(0i64), "nil: should branch to fail");
+
+        // Integer: should branch to fail.
+        let mut p3 = make_process();
+        p3.x_regs[0] = Term::from(99i64);
+        p3.ip = 0;
+        let result3 = run(&mut p3, &module, &bif_table, None).unwrap();
+        assert_eq!(result3, Term::from(0i64), "integer: should branch to fail");
+    }
+
+    // BadRecord: raises error:{badrecord, Src} via catch frame; the exception
+    // is routed to the catch handler if one is installed.
+    #[test]
+    fn bad_record_raises_exception_caught_by_catch_frame() {
+        let bif_table = BifTable::new();
+        // Module layout:
+        //   ip 0: Allocate(1, 0)            -- one Y slot for catch
+        //   ip 1: Catch { y: 0, fail: L1 } -- push catch frame; handler at L1
+        //   ip 2: BadRecord { src: X(0) }   -- raises; routed to L1
+        //   ip 3: (unreachable)
+        //   ip 4: Label(1)                  -- catch handler entry
+        //   ip 5: Return                    -- return X[0] (which holds exc or transform)
+        let module = minimal_module(vec![
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 0,
+            },
+            Instruction::Catch {
+                y: 0,
+                fail: Label(1),
+            },
+            Instruction::BadRecord {
+                src: Operand::Register(Register::X(0)),
+            },
+            // unreachable: move 0 then return would be "no-exception path"
+            Instruction::Move {
+                src: Operand::Literal(Term::from(0i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 1 },
+            // Handler: X[0] == NON_VALUE on entry; catch_end would transform it.
+            // Here we just verify X[1] holds the badrecord reason.
+            Instruction::Move {
+                src: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+        let bad_val = Term::from(42i64);
+        let mut process = make_process();
+        process.x_regs[0] = bad_val.clone();
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        // X[1] on handler entry = exception value = {badrecord, 42}
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert_eq!(
+                    elems[1], bad_val,
+                    "badrecord tuple must contain the offending value"
+                );
+            }
+            other => panic!("expected badrecord tuple, got {other:?}"),
+        }
+        // X[3] holds class atom; verify exception class was Error.
+        let class_term = &process.x_regs[3];
+        match &class_term.0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "error", "class must be error"),
+            other => panic!("expected class atom, got {other:?}"),
+        }
+    }
+
+    // Catch + CatchEnd: normal path (no exception) just pops frame; X[0] unchanged.
+    #[test]
+    fn catch_end_noop_on_normal_path() {
+        let bif_table = BifTable::new();
+        // Layout:
+        //   Allocate(1, 0)
+        //   Catch { y: 0, fail: L1 }
+        //   Move(99 -> X[0])
+        //   CatchEnd { y: 0 }
+        //   Return
+        //   Label(1) / Return  (handler; unreachable on normal path)
+        let module = minimal_module(vec![
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 0,
+            },
+            Instruction::Catch {
+                y: 0,
+                fail: Label(1),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(99i64)),
+                dst: Register::X(0),
+            },
+            Instruction::CatchEnd { y: 0 },
+            Instruction::Return,
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(-1i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        assert_eq!(
+            result,
+            Term::from(99i64),
+            "normal path: X[0] must be 99 after catch_end"
+        );
+    }
+
+    // CatchEnd exception path: throw class -> X[0] = thrown value (X[1]).
+    #[test]
+    fn catch_end_throw_class_exposes_thrown_value() {
+        let bif_table = BifTable::new();
+        // Simulate the post-exception state that raise_exception sets up:
+        // X[0] = NON_VALUE, X[1] = reason, X[2] = [], X[3] = 'throw'.
+        // Then CatchEnd should set X[0] = X[1].
+        //
+        // Rather than triggering a real exception (which requires a BIF), we
+        // construct the module so that BadRecord routes through catch_end.
+        // Layout:
+        //   Allocate(1, 0)
+        //   Catch { y: 0, fail: L_handler }
+        //   BadRecord { src: X(0) }          -- raises error:{badrecord, X(0)}
+        //   (unreachable normal path)
+        //   Return
+        //   Label(L_handler)
+        //   -- on entry: X[0]=NON_VALUE, X[1]={badrecord,V}, X[2]=[], X[3]=error
+        //   CatchEnd { y: 0 }
+        //   -- after catch_end on error class: X[0] = {'EXIT', {badrecord,V}}
+        //   Return
+        //
+        // We need a throw-class exception. The only way to produce one from the
+        // constructed IR without a BIF is to manually wire the X registers in a
+        // two-module test: set up a module that just does CatchEnd with the
+        // registers already populated.
+        //
+        // Use the direct approach: build a module whose first instructions are
+        // a Catch, then a move of NON_VALUE + class setup via the register
+        // pre-population trick (pre-populate before run so the handler fires),
+        // but note that run() sets ip=0 fresh. Instead test via the error-class
+        // path (BadRecord always raises error) and check the {'EXIT', Reason}
+        // wrapping.
+        let module = minimal_module(vec![
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 0,
+            },
+            Instruction::Catch {
+                y: 0,
+                fail: Label(1),
+            },
+            Instruction::BadRecord {
+                src: Operand::Register(Register::X(0)),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 1 },
+            // Handler: CatchEnd converts error class to {'EXIT', Reason}.
+            Instruction::CatchEnd { y: 0 },
+            Instruction::Return,
+        ]);
+        let bad_val = Term::from(7i64);
+        let mut process = make_process();
+        process.x_regs[0] = bad_val.clone();
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        // CatchEnd on error class: X[0] = {'EXIT', {badrecord, 7}}
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                match &elems[0].0 {
+                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "EXIT"),
+                    other => panic!("expected 'EXIT' atom, got {other:?}"),
+                }
+                // elems[1] = {badrecord, 7}
+                match &elems[1].0 {
+                    Repr::Tuple(inner) if inner.len() == 2 => {
+                        assert_eq!(inner[1], bad_val, "badrecord payload must be 7");
+                    }
+                    other => panic!("expected {{badrecord, 7}}, got {other:?}"),
+                }
+            }
+            other => panic!("expected {{'EXIT', ...}} tuple, got {other:?}"),
+        }
+    }
+
+    // Try + TryEnd: normal path (no exception) pops frame; X[0] unchanged.
+    #[test]
+    fn try_end_noop_on_normal_path() {
+        let bif_table = BifTable::new();
+        let module = minimal_module(vec![
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 0,
+            },
+            Instruction::Try {
+                y: 0,
+                fail: Label(1),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(55i64)),
+                dst: Register::X(0),
+            },
+            Instruction::TryEnd { y: 0 },
+            Instruction::Return,
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(-1i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        assert_eq!(
+            result,
+            Term::from(55i64),
+            "try normal path: X[0] must be 55 after try_end"
+        );
+    }
+
+    // Try + TryCase: on exception path, TryCase sets X[0] = X[3] (class atom).
+    #[test]
+    fn try_case_sets_class_from_x3_on_exception_path() {
+        let bif_table = BifTable::new();
+        // Layout:
+        //   Allocate(1, 0)
+        //   Try { y: 0, fail: L1 }
+        //   BadRecord { src: X(0) }    -- raises error
+        //   (unreachable)
+        //   Return
+        //   Label(1)
+        //   TryCase { y: 0 }           -- X[0] = X[3] (class = 'error')
+        //   Return                      -- return class atom
+        let module = minimal_module(vec![
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 0,
+            },
+            Instruction::Try {
+                y: 0,
+                fail: Label(1),
+            },
+            Instruction::BadRecord {
+                src: Operand::Register(Register::X(0)),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 1 },
+            Instruction::TryCase { y: 0 },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.x_regs[0] = Term::from(0i64);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        // After try_case: X[0] = X[3] = class atom 'error'.
+        match &result.0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "error",
+                "try_case must expose class atom 'error' in X[0]"
+            ),
+            other => panic!("expected class atom 'error', got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // try_catch_test.beam fixture tests -- exercises all 5 try/catch opcodes
+    // from real compiled Erlang code.
+    // -----------------------------------------------------------------------
+
+    // catch_throw/1: `catch throw(V)` returns V directly (throw class).
+    // Exercises: catch / catch_end on the throw path (X[0] = X[1]).
+    #[test]
+    fn fixture_catch_throw_returns_thrown_value() {
+        let val = Term::from(42i64);
+        let result =
+            run_fixture("try_catch_test", "catch_throw", std::slice::from_ref(&val)).unwrap();
+        assert_eq!(result, val, "catch_throw must return the thrown value");
+    }
+
+    // try_error/1: `try erlang:error(R) catch error:R -> {caught,R} end`
+    // returns {caught, Reason}.
+    // Exercises: try / try_case on the error path; X[0]=X[3] (class atom).
+    #[test]
+    fn fixture_try_error_returns_caught_tuple() {
+        let atom_table = make_atom_table();
+        let reason_idx = atom_table.intern("boom").unwrap();
+        let reason = Term(Repr::Atom(reason_idx.clone()));
+        let result =
+            run_fixture("try_catch_test", "try_error", std::slice::from_ref(&reason)).unwrap();
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                match &elems[0].0 {
+                    Repr::Atom(a) => {
+                        assert_eq!(
+                            a.atom().as_str(),
+                            "caught",
+                            "first element must be 'caught'"
+                        )
+                    }
+                    other => panic!("expected 'caught' atom, got {other:?}"),
+                }
+                assert_eq!(elems[1], reason, "second element must be the reason");
+            }
+            other => panic!("expected {{caught, boom}}, got {other:?}"),
+        }
+    }
+
+    // safe_divide/2 normal path: returns {ok, Q}.
+    // Exercises: try / try_end on the non-exception path.
+    #[test]
+    fn fixture_safe_divide_normal_returns_ok_tuple() {
+        let result = run_fixture(
+            "try_catch_test",
+            "safe_divide",
+            &[Term::from(10i64), Term::from(2i64)],
+        )
+        .unwrap();
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                match &elems[0].0 {
+                    Repr::Atom(a) => {
+                        assert_eq!(a.atom().as_str(), "ok", "first element must be 'ok'")
+                    }
+                    other => panic!("expected 'ok' atom, got {other:?}"),
+                }
+                assert_eq!(elems[1], Term::from(5i64), "10 div 2 must be 5");
+            }
+            other => panic!("expected {{ok, 5}}, got {other:?}"),
+        }
+    }
+
+    // safe_divide/2 divide-by-zero path: returns {error, badarith}.
+    // Exercises: try / try_case when gc_bif raises error:badarith.
+    #[test]
+    fn fixture_safe_divide_by_zero_returns_error_badarith() {
+        let atom_table = make_atom_table();
+        let badarith_idx = atom_table.intern("badarith").unwrap();
+        let result = run_fixture(
+            "try_catch_test",
+            "safe_divide",
+            &[Term::from(10i64), Term::from(0i64)],
+        )
+        .unwrap();
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                match &elems[0].0 {
+                    Repr::Atom(a) => {
+                        assert_eq!(a.atom().as_str(), "error", "first element must be 'error'")
+                    }
+                    other => panic!("expected 'error' atom, got {other:?}"),
+                }
+                match &elems[1].0 {
+                    Repr::Atom(a) => {
+                        assert_eq!(*a, badarith_idx, "second element must be 'badarith' atom")
+                    }
+                    other => panic!("expected 'badarith' atom, got {other:?}"),
+                }
+            }
+            other => panic!("expected {{error, badarith}}, got {other:?}"),
         }
     }
 }

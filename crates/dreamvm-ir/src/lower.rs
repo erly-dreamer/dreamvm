@@ -116,6 +116,7 @@ fn check_label_refs(
             | Instruction::IsTaggedTuple { fail, .. }
             | Instruction::IsMap { fail, .. }
             | Instruction::IsTuple { fail, .. }
+            | Instruction::IsNonemptyList { fail, .. }
             | Instruction::GcBif2 { fail, .. }
             | Instruction::GcBif1 { fail, .. }
             | Instruction::Bif2 { fail, .. }
@@ -126,7 +127,9 @@ fn check_label_refs(
             | Instruction::LoopRecEnd { start: fail }
             | Instruction::GetMapElements { fail, .. }
             | Instruction::PutMapAssoc { fail, .. }
-            | Instruction::PutMapExact { fail, .. } => std::slice::from_ref(fail),
+            | Instruction::PutMapExact { fail, .. }
+            | Instruction::Catch { fail, .. }
+            | Instruction::Try { fail, .. } => std::slice::from_ref(fail),
             Instruction::SelectVal { fail, cases, .. } => {
                 // Check fail and each case label.
                 if *fail != Label::NO_FAIL && !label_offsets.contains_key(fail) {
@@ -1096,6 +1099,132 @@ fn lower_instruction_into(
             out.push(Instruction::Timeout);
         }
 
+        // ==================================================================
+        // v0.4 A1b opcodes
+        // ==================================================================
+
+        // ------------------------------------------------------------------
+        // is_nonempty_list/2 -- type-test guard; branch to fail if src is not
+        // a cons cell.
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab is_nonempty_list/2.
+        // Semantics: if (is_not_list($Src)) { $FAIL($Fail); }
+        // (`is_not_list` checks the cons tag, rejecting nil.)
+        // ------------------------------------------------------------------
+        "is_nonempty_list" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsNonemptyList { fail, src });
+        }
+
+        // ------------------------------------------------------------------
+        // badrecord/1 -- raise error:{badrecord, Src}.
+        //
+        // Emitted by the compiler after a failed is_tagged_tuple guard when
+        // the value was a tuple but not the expected record shape.
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab badrecord/1.
+        // Semantics: c_p->fvalue = $Src; c_p->freason = EXC_BADRECORD;
+        //            goto find_func_info;
+        // ------------------------------------------------------------------
+        "badrecord" => {
+            expect_arg_count(op, args, 1)?;
+            let src = lower_operand(op, args, 0, "src", atom_table)?;
+            out.push(Instruction::BadRecord { src });
+        }
+
+        // ------------------------------------------------------------------
+        // catch/2 -- push catch frame; store handler label in Y register.
+        //
+        // Operands: Y-register slot, handler label.
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab catch/2.
+        // Semantics: c_p->catches++; $Y = $Fail;
+        // ------------------------------------------------------------------
+        "catch" => {
+            expect_arg_count(op, args, 2)?;
+            let y = require_y_reg(op, args, 0, "y")?;
+            let fail = require_label(op, args, 1, "fail")?;
+            out.push(Instruction::Catch { y, fail });
+        }
+
+        // ------------------------------------------------------------------
+        // catch_end/1 -- pop catch frame; transform exception if present.
+        //
+        // Operand: Y-register slot (identifies the frame to pop).
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab catch_end/1.
+        // ------------------------------------------------------------------
+        "catch_end" => {
+            expect_arg_count(op, args, 1)?;
+            let y = require_y_reg(op, args, 0, "y")?;
+            out.push(Instruction::CatchEnd { y });
+        }
+
+        // ------------------------------------------------------------------
+        // try/2 -- push try frame; store handler label in Y register.
+        //
+        // Operands: Y-register slot, handler label.
+        //
+        // OTP source: `try` is the same instruction as `catch` at bytecode
+        // level in modern OTP; the compiler emits `try` and `try_case` /
+        // `try_end` for the structured try/catch syntax, and `catch` /
+        // `catch_end` for the legacy catch form.
+        // ------------------------------------------------------------------
+        "try" => {
+            expect_arg_count(op, args, 2)?;
+            let y = require_y_reg(op, args, 0, "y")?;
+            let fail = require_label(op, args, 1, "fail")?;
+            out.push(Instruction::Try { y, fail });
+        }
+
+        // ------------------------------------------------------------------
+        // try_case/1 -- enter try exception handler; X[0] = X[3] (class).
+        //
+        // Operand: Y-register slot (identifies the frame to pop).
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab try_case/1.
+        // Semantics: $try_end($Y); x(0) = x(3);
+        // ------------------------------------------------------------------
+        "try_case" => {
+            expect_arg_count(op, args, 1)?;
+            let y = require_y_reg(op, args, 0, "y")?;
+            out.push(Instruction::TryCase { y });
+        }
+
+        // ------------------------------------------------------------------
+        // try_end/1 -- pop try frame on normal (non-exception) exit.
+        //
+        // Operand: Y-register slot (identifies the frame to pop).
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab try_end/1.
+        // Semantics: c_p->catches--; make_blank($Y);
+        // ------------------------------------------------------------------
+        "try_end" => {
+            expect_arg_count(op, args, 1)?;
+            let y = require_y_reg(op, args, 0, "y")?;
+            out.push(Instruction::TryEnd { y });
+        }
+
+        // ------------------------------------------------------------------
+        // raise/2 -- re-raise an exception; opcode 108 (OTP genop.tab).
+        //
+        // Operands: [trace_src, reason_src].
+        //   - trace_src: the stacktrace (typically X[2] or nil).
+        //   - reason_src: the exception reason/value (typically X[1]).
+        // The exception class is implicitly X[0] (set by a preceding try_case).
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab i_raise.
+        // Semantics: raise_trace = x(2); raise_value = x(1); goto find_func_info;
+        // ------------------------------------------------------------------
+        "raise" => {
+            expect_arg_count(op, args, 2)?;
+            let trace = lower_operand(op, args, 0, "trace", atom_table)?;
+            let reason = lower_operand(op, args, 1, "reason", atom_table)?;
+            out.push(Instruction::Raise { trace, reason });
+        }
+
         // ------------------------------------------------------------------
         // All other opcodes: unsupported.
         // ------------------------------------------------------------------
@@ -1256,6 +1385,39 @@ fn require_dst_reg(
 ) -> Result<Register, IrError> {
     let raw = get_arg(op, args, pos, name)?;
     operand_to_register(op, raw, name)
+}
+
+/// Require a `YReg(n)` operand at `pos` and return the index as `u16`.
+///
+/// Used by `catch`, `catch_end`, `try`, `try_case`, and `try_end` which
+/// operate on a specific Y-register slot.
+fn require_y_reg(
+    op: Opcode,
+    args: &[DisasmOperand],
+    pos: usize,
+    name: &'static str,
+) -> Result<u16, IrError> {
+    match get_arg(op, args, pos, name)? {
+        DisasmOperand::YReg(n) => {
+            u16::try_from(*n).map_err(|_| mismatch(op, name, "YReg index > u16"))
+        }
+        DisasmOperand::TypedReg { reg, .. } => {
+            if let DisasmOperand::YReg(n) = reg.as_ref() {
+                u16::try_from(*n).map_err(|_| mismatch(op, name, "YReg index > u16"))
+            } else {
+                Err(mismatch(
+                    op,
+                    name,
+                    "expected YReg, got XReg inside TypedReg",
+                ))
+            }
+        }
+        other => Err(mismatch(
+            op,
+            name,
+            &format!("expected YReg, got {:?}", std::mem::discriminant(other)),
+        )),
+    }
 }
 
 /// Extract a `Register` from a raw operand (handles TypedReg stripping).

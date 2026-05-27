@@ -765,6 +765,126 @@ pub enum Instruction {
     ///
     /// OTP source: `erts/emulator/beam/emu/msg_instrs.tab` `timeout/0`.
     Timeout,
+
+    // -----------------------------------------------------------------------
+    // v0.4 A1b opcodes
+    // -----------------------------------------------------------------------
+    /// `is_nonempty_list {fail, src}` -- type-test guard for non-empty lists.
+    ///
+    /// Branches to `fail` if `src` is not a cons cell (`Repr::Cons`). Unlike
+    /// `is_list`, this rejects nil; it tests only for a proper cons (non-empty
+    /// list head).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `is_nonempty_list/2`.
+    /// Semantics: `if (is_not_list($Src)) { $FAIL($Fail); }`
+    /// (`is_not_list` in OTP checks for a cons tag, not nil.)
+    IsNonemptyList {
+        /// Branch target on failure.
+        fail: Label,
+        /// The value to test.
+        src: Operand,
+    },
+
+    /// `badrecord {src}` -- raise `error:{badrecord, Src}`.
+    ///
+    /// Emitted after `is_tagged_tuple` fails with a non-matching tag,
+    /// indicating the value was a tuple but not the expected record shape.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `badrecord/1`.
+    /// Semantics: `c_p->fvalue = $Src; c_p->freason = EXC_BADRECORD;`
+    BadRecord {
+        /// The value that failed the record check.
+        src: Operand,
+    },
+
+    /// `catch {y, fail}` -- push a catch frame; store handler label in Y register.
+    ///
+    /// Increments `c_p->catches` and stores the handler label address in the
+    /// Y register slot. On an uncaught exception, the dispatcher unwinds to
+    /// this frame and jumps to `fail`.
+    ///
+    /// DREAM stores a `CatchFrame` on `process.catch_stack` and stores the
+    /// label number in Y[y] (as a sentinel; the label is also in the frame).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `catch/2`.
+    /// Semantics: `c_p->catches++; $Y = $Fail;`
+    Catch {
+        /// Y-register slot that stores the catch-frame label value.
+        y: u16,
+        /// The handler label to jump to on exception.
+        fail: Label,
+    },
+
+    /// `catch_end {y}` -- pop the catch frame; transform exception if present.
+    ///
+    /// If X[0] is NON_VALUE on entry (exception path), transforms the
+    /// registers based on exception class:
+    /// - `throw`: X[0] = X[1] (the thrown value)
+    /// - `error`/`exit`: X[0] = `{'EXIT', X[1]}`
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `catch_end/1`.
+    CatchEnd {
+        /// Y-register slot holding the catch-frame label (to identify the frame).
+        y: u16,
+    },
+
+    /// `try {y, fail}` -- push a try frame; store handler label in Y register.
+    ///
+    /// Like `catch` but uses `try` semantics: on exception, registers are set
+    /// up as X[0]=class, X[1]=reason, X[2]=stacktrace before jumping to fail.
+    /// No automatic `{'EXIT', Reason}` wrapping; the handler code inspects the
+    /// class explicitly.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` -- `try` is a `catch`
+    /// alias at the instruction level (same opcode, same semantics); the
+    /// difference is in how `try_case` vs `catch_end` post-processes the result.
+    Try {
+        /// Y-register slot for the try-frame label.
+        y: u16,
+        /// The handler label to jump to on exception.
+        fail: Label,
+    },
+
+    /// `try_case {y}` -- enter the try exception handler.
+    ///
+    /// Pops the try frame and moves the exception class from X[3] to X[0],
+    /// leaving X[0]=class, X[1]=reason, X[2]=stacktrace for the handler body.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `try_case/1`.
+    /// Semantics: `$try_end($Y); x(0) = x(3);`
+    TryCase {
+        /// Y-register slot for the try-frame label.
+        y: u16,
+    },
+
+    /// `try_end {y}` -- pop the try frame (normal path; no exception).
+    ///
+    /// Called when execution exits a `try` block without raising an exception.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `try_end/1`.
+    /// Semantics: `c_p->catches--; make_blank($Y);`
+    TryEnd {
+        /// Y-register slot for the try-frame label.
+        y: u16,
+    },
+
+    /// `raise/2` -- re-raise an exception using class/reason/trace from registers.
+    ///
+    /// Emitted as opcode 108 (`raise/2`) with operands `[trace_src, reason_src]`.
+    /// The exception class is taken from X[0] (set by a preceding `try_case`).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `i_raise`.
+    /// Semantics: `raise_trace = x(2); raise_value = x(1); goto find_func_info;`
+    ///
+    /// DREAM: re-raise via `raise_exception` using class from X[0], reason from
+    /// `reason`, trace from `trace`. Routes through `catch_stack` if a frame is
+    /// present; otherwise propagates as `InterpError::Exception`.
+    Raise {
+        /// Source for the stacktrace (typically X[2] or a literal nil).
+        trace: Operand,
+        /// Source for the exception value/reason (typically X[1]).
+        reason: Operand,
+    },
 }
 
 // ---------------------------------------------------------------------------

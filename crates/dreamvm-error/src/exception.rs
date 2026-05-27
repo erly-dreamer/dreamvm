@@ -225,6 +225,44 @@ impl Exception {
     // Interner-free constructors (for macro-generated BIF wrappers)
     // -----------------------------------------------------------------------
 
+    /// `error:{badrecord, V}` -- value was a tuple but not the expected record.
+    ///
+    /// OTP: `EXC_BADRECORD` (index 20); `error.h` line 170.
+    /// Emitted by the compiler when `is_tagged_tuple` fails due to a wrong tag
+    /// at the `badrecord` instruction site.
+    pub fn badrecord_no_interner(v: Term) -> Self {
+        use std::sync::OnceLock;
+        static BADRECORD_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = BADRECORD_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"badrecord").expect("valid ASCII atom"))
+            .clone();
+        let tag = dreamvm_term::Term::atom(atom);
+        let value = Term(Repr::Tuple(vec![tag, v]));
+        Self::error_with_code(value, 20)
+    }
+
+    /// `error:function_clause` -- no function clause matched the arguments.
+    ///
+    /// Interner-free variant used by the `func_info` dispatch arm in
+    /// `dreamvm-interp`. `func_info` is reached when `select_val`'s default
+    /// label falls through to the function entry marker with no matching clause.
+    ///
+    /// OTP: `EXC_FUNCTION_CLAUSE` (index 6), `error_atom[6] = am_function_clause`.
+    /// `erts/emulator/beam/error.h` line 141.
+    /// OTP source: `erts/emulator/beam/beam_emu.c` `OpCase(func_info)`.
+    pub fn function_clause_no_interner() -> Self {
+        use std::sync::OnceLock;
+        static FUNCTION_CLAUSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = FUNCTION_CLAUSE_ATOM
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"function_clause")
+                    .expect("function_clause is a valid ASCII atom")
+            })
+            .clone();
+        let value = dreamvm_term::Term::atom(atom);
+        Self::error_with_code(value, 6)
+    }
+
     /// `error:badarith` -- arithmetic operation on a non-numeric value.
     ///
     /// Interner-free variant for `#[bif]`-generated wrappers that do not have

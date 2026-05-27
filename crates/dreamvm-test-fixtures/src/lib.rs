@@ -69,6 +69,7 @@ static CONS_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/cons_ops_test.bea
 static MAP_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/map_ops_test.beam");
 static SELECT_ARITY_TEST_BEAM: &[u8] = include_bytes!("../fixtures/select_arity_test.beam");
 static TRIM_TEST_BEAM: &[u8] = include_bytes!("../fixtures/trim_test.beam");
+static TRY_CATCH_TEST_BEAM: &[u8] = include_bytes!("../fixtures/try_catch_test.beam");
 static UPDATE_RECORD_TEST_BEAM: &[u8] = include_bytes!("../fixtures/update_record_test.beam");
 static WAIT_TIMEOUT_TEST_BEAM: &[u8] = include_bytes!("../fixtures/wait_timeout_test.beam");
 
@@ -127,6 +128,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "map_ops_test" => MAP_OPS_TEST_BEAM,
         "select_arity_test" => SELECT_ARITY_TEST_BEAM,
         "trim_test" => TRIM_TEST_BEAM,
+        "try_catch_test" => TRY_CATCH_TEST_BEAM,
         "update_record_test" => UPDATE_RECORD_TEST_BEAM,
         "wait_timeout_test" => WAIT_TIMEOUT_TEST_BEAM,
         // OTP behaviour modules (OTP 28.3, stdlib-7.2, kernel-10.5).
@@ -209,6 +211,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ring",
         "select_arity_test",
         "trim_test",
+        "try_catch_test",
         "update_record_test",
         "wait_timeout_test",
     ]
@@ -271,8 +274,8 @@ mod tests {
     #[test]
     fn list_fixtures_returns_expected_names_in_sorted_order() {
         let names = list_fixtures();
-        // 7 original + 4 G1 user fixtures + 13 OTP fixtures + 8 A1a fixtures = 32.
-        assert_eq!(names.len(), 32, "expected 32 fixtures; got {names:?}");
+        // 7 original + 4 G1 user + 13 OTP + 8 A1a + 1 A1b (try_catch_test) = 33.
+        assert_eq!(names.len(), 33, "expected 33 fixtures; got {names:?}");
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
@@ -365,6 +368,7 @@ mod tests {
             "ring",
             "select_arity_test",
             "trim_test",
+            "try_catch_test",
             "update_record_test",
             "wait_timeout_test",
         ] {
