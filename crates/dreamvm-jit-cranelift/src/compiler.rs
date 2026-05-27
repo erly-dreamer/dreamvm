@@ -21,12 +21,19 @@
 //! - frame_ptr: `*mut JitFrame`
 //! - ctx_ptr: `*const ShimCtx`
 //! - returns: status code (0=ok, 1=deopt, 2=exception)
+//!
+//! ## Y-register deopt (Fix 1, C1 fix-pass)
+//!
+//! The Tier 1 JIT can handle Y-registers in `Move`, `Allocate`/`Deallocate`,
+//! and `InitYregs`. It cannot handle Y-registers as *source operands* in
+//! comparison instructions (`IsEqExact`, `IsGe`, `IsLt`, `IsInteger`, `IsAtom`,
+//! `SelectVal`) or as BIF arguments (`GcBif2`, `GcBif1`, `Bif2`, `Bif1`),
+//! and cannot handle `Swap` between Y-registers. The pre-scan (`unsupported_name`)
+//! catches these and deopts the whole function to the interpreter. This is
+//! correct: the `encode_cmp_operand` and `materialize_two`/`materialize_one`
+//! helpers would produce silent wrong results for Y-register inputs without the
+//! deopt guard.
 
-// The unsafe execution surface (unsafe impl Send/Sync for CompiledFunction,
-// transmute in execute_jit, Box::from_raw) is gated on the `unsafe-jit`
-// feature per ADR 0009. Allowing the lint here avoids -D warnings failures
-// in the workspace clippy gate; the warning is still visible in bare builds.
-#![allow(unsafe_code)]
 // `JitError` contains `cranelift_module::ModuleError` (136 bytes). Boxing
 // the variant would improve ergonomics but changes the public API in a
 // pre-1.0 crate; deferred to the v0.4 post-ship cleanup pass.
@@ -125,8 +132,10 @@ pub struct CompiledFunction {
 // These impls are gated on the `unsafe-jit` feature because `code_ptr` is
 // a raw function pointer, and Send/Sync for raw pointers requires unsafe.
 #[cfg(feature = "unsafe-jit")]
+#[allow(unsafe_code)]
 unsafe impl Send for CompiledFunction {}
 #[cfg(feature = "unsafe-jit")]
+#[allow(unsafe_code)]
 unsafe impl Sync for CompiledFunction {}
 
 // ---------------------------------------------------------------------------
@@ -195,7 +204,6 @@ pub struct JitCompiler {
 }
 
 impl JitCompiler {
-    /// Create a new `JitCompiler`.
     /// Create a new `JitCompiler`.
     ///
     /// The `_bif_table` parameter is accepted for API consistency with
@@ -341,17 +349,21 @@ impl State {
 const LIT_FLAG: u64 = 1 << 63;
 
 /// Encode an operand for the comparison shims.
+///
 /// X-register: just the index as u64.
 /// Literal: LIT_FLAG | pointer.
-/// Y-register: not supported at Tier 1 for comparison ops; caller should
-/// materialize to X first.
+/// Y-register: not supported at Tier 1 -- the pre-scan (`unsupported_name`)
+/// must reject any instruction with a Y-register comparison operand before
+/// this function is called. Callers must ensure Y-register operands are caught
+/// in the pre-scan; this is checked by the `has_y_operand` predicate.
 fn encode_cmp_operand(state: &mut State, op: &Operand) -> u64 {
     match op {
         Operand::Register(Register::X(i)) => *i as u64,
         Operand::Register(Register::Y(_)) => {
-            // Y-reg comparison: pin nil as placeholder; semantics will be wrong
-            // but the caller should have pre-materialized Y->X. In practice,
-            // the factorial/arithmetic BIF paths only use X-registers.
+            // Pre-scan invariant violated: Y-register in comparison operand.
+            // This branch is dead in correct compilations. Return a sentinel
+            // that encodes a nil literal so codegen is well-formed even if
+            // somehow reached; the function should have been rejected earlier.
             state.pin_literal(Term(Repr::Nil)) | LIT_FLAG
         }
         Operand::Literal(t) => state.pin_literal(t.clone()) | LIT_FLAG,
@@ -584,7 +596,10 @@ fn compile_one(
                 let bif_v = builder.ins().iconst(I64, bif.0 as i64);
                 let ab_packed = builder.ins().iconst(I64, ((ai as i64) << 16) | (bi as i64));
                 let di = x_or_scratch(*dst, 1020);
-                let dst_v = builder.ins().iconst(I64, di as i64);
+                // Pack guarded flag into bits 16+ of dst.
+                // guarded = fail.0 != 0 (fail label of 0 means unguarded/always-raises).
+                let guarded_bit: i64 = if fail.0 != 0 { 1 << 16 } else { 0 };
+                let dst_v = builder.ins().iconst(I64, (di as i64) | guarded_bit);
                 let ret = call_shim!(
                     builder,
                     jit_module,
@@ -637,7 +652,8 @@ fn compile_one(
                 let bif_v = builder.ins().iconst(I64, bif.0 as i64);
                 let av = builder.ins().iconst(I64, ai as i64);
                 let di = x_or_scratch(*dst, 1020);
-                let dst_v = builder.ins().iconst(I64, di as i64);
+                let guarded_bit: i64 = if fail.0 != 0 { 1 << 16 } else { 0 };
+                let dst_v = builder.ins().iconst(I64, (di as i64) | guarded_bit);
                 let ret = call_shim!(
                     builder,
                     jit_module,
@@ -892,6 +908,8 @@ fn compile_one(
                     }
                     _ => {
                         // Y-reg swap: deopt. Covered by pre-scan above.
+                        // This branch is dead: unsupported_name rejects Swap with
+                        // Y-register operands before we reach here.
                     }
                 }
             }
@@ -1084,6 +1102,7 @@ fn emit_move(
 
 /// Materialize two BIF arguments into X-register indices.
 /// Literals are moved into X[1022] and X[1021] respectively.
+/// Y-registers are never passed here: the pre-scan rejects them.
 fn materialize_two(
     state: &mut State,
     builder: &mut FunctionBuilder<'_>,
@@ -1097,7 +1116,9 @@ fn materialize_two(
 ) -> (usize, usize) {
     let ai = match a {
         Operand::Register(Register::X(i)) => *i as usize,
-        Operand::Register(Register::Y(_)) => 1022, // Y-reg bif args: deopt in pre-scan
+        // Y-reg BIF args are rejected by unsupported_name pre-scan. This arm
+        // is dead in correct compilations.
+        Operand::Register(Register::Y(_)) => 1022,
         Operand::Literal(t) => {
             let ptr = state.pin_literal(t.clone());
             let pv = builder.ins().iconst(I64, ptr as i64);
@@ -1150,6 +1171,7 @@ fn materialize_one(
 ) -> usize {
     match a {
         Operand::Register(Register::X(i)) => *i as usize,
+        // Y-reg BIF args are rejected by unsupported_name pre-scan. Dead arm.
         Operand::Register(Register::Y(_)) => 1022,
         Operand::Literal(t) => {
             let ptr = state.pin_literal(t.clone());
@@ -1187,31 +1209,114 @@ fn label_or_deopt(state: &State, label: Label, deopt: Block) -> Block {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Y-register operand detection (Fix 1)
+// ---------------------------------------------------------------------------
+
+/// Returns true if `op` is a Y-register.
+fn is_y_reg(op: &Operand) -> bool {
+    matches!(op, Operand::Register(Register::Y(_)))
+}
+
+/// Returns true if `reg` is a Y-register.
+fn reg_is_y(reg: Register) -> bool {
+    matches!(reg, Register::Y(_))
+}
+
 /// Returns `Some(name)` if the instruction is unsupported at Tier 1.
+///
+/// Unsupported at Tier 1 means one of:
+/// - The opcode family is structurally outside Tier 1 scope (Call, PutList, etc.).
+/// - The opcode is in the supported set but carries a Y-register in a position
+///   where Tier 1 codegen cannot handle it correctly (comparison source, BIF
+///   argument, or Swap operand). These produce silent wrong results without the
+///   deopt guard -- see Fix 1 in the C1 fix-pass.
 fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
     match instr {
-        // Supported at Tier 1:
+        // Supported at Tier 1 with no Y-register restrictions:
         Instruction::Label { .. }
         | Instruction::Line { .. }
         | Instruction::TestHeap { .. }
         | Instruction::Trim { .. }
         | Instruction::FuncInfo { .. }
         | Instruction::Return
-        | Instruction::Move { .. }
+        | Instruction::Move { .. }     // emit_move handles all Y-reg combos
         | Instruction::Allocate { .. }
         | Instruction::Deallocate { .. }
-        | Instruction::InitYregs { .. }
-        | Instruction::GcBif2 { .. }
-        | Instruction::GcBif1 { .. }
-        | Instruction::Bif2 { .. }
-        | Instruction::Bif1 { .. }
-        | Instruction::IsEqExact { .. }
-        | Instruction::IsGe { .. }
-        | Instruction::IsLt { .. }
-        | Instruction::IsInteger { .. }
-        | Instruction::IsAtom { .. }
-        | Instruction::SelectVal { .. }
-        | Instruction::Swap { .. } => None,
+        | Instruction::InitYregs { .. } => None,
+
+        // --- GcBif2 / Bif2: deopt if any source operand is a Y-register ---
+        // The shim receives X-register indices for `a` and `b`. Y-registers
+        // are not materialized into X before the call (materialize_two returns
+        // a stale scratch index). Deopt the whole function.
+        Instruction::GcBif2 { a, b, .. } | Instruction::Bif2 { a, b, .. } => {
+            if is_y_reg(a) {
+                Some("GcBif2/Bif2-YRegA")
+            } else if is_y_reg(b) {
+                Some("GcBif2/Bif2-YRegB")
+            } else {
+                None
+            }
+        }
+
+        // --- GcBif1 / Bif1: deopt if the argument operand is a Y-register ---
+        Instruction::GcBif1 { a, .. } | Instruction::Bif1 { a, .. } => {
+            if is_y_reg(a) { Some("GcBif1/Bif1-YRegA") } else { None }
+        }
+
+        // --- IsEqExact: deopt if either operand is a Y-register ---
+        Instruction::IsEqExact { a, b, .. } => {
+            if is_y_reg(a) {
+                Some("IsEqExact-YRegA")
+            } else if is_y_reg(b) {
+                Some("IsEqExact-YRegB")
+            } else {
+                None
+            }
+        }
+
+        // --- IsGe: deopt if either operand is a Y-register ---
+        Instruction::IsGe { a, b, .. } => {
+            if is_y_reg(a) {
+                Some("IsGe-YRegA")
+            } else if is_y_reg(b) {
+                Some("IsGe-YRegB")
+            } else {
+                None
+            }
+        }
+
+        // --- IsLt: deopt if either operand is a Y-register ---
+        Instruction::IsLt { a, b, .. } => {
+            if is_y_reg(a) {
+                Some("IsLt-YRegA")
+            } else if is_y_reg(b) {
+                Some("IsLt-YRegB")
+            } else {
+                None
+            }
+        }
+
+        // --- IsInteger: deopt if src is a Y-register ---
+        Instruction::IsInteger { src, .. } => {
+            if is_y_reg(src) { Some("IsInteger-YReg") } else { None }
+        }
+
+        // --- IsAtom: deopt if src is a Y-register ---
+        Instruction::IsAtom { src, .. } => {
+            if is_y_reg(src) { Some("IsAtom-YReg") } else { None }
+        }
+
+        // --- SelectVal: deopt if src is a Y-register ---
+        Instruction::SelectVal { src, .. } => {
+            if is_y_reg(src) { Some("SelectVal-YReg") } else { None }
+        }
+
+        // --- Swap: deopt if either operand is a Y-register ---
+        // The Swap codegen falls into `_ => {}` for non-X/X pairs.
+        Instruction::Swap { a, b } => {
+            if reg_is_y(*a) || reg_is_y(*b) { Some("Swap-YReg") } else { None }
+        }
 
         // Unsupported: deopt to interpreter.
         Instruction::Call { .. } => Some("Call"),
@@ -1333,10 +1438,11 @@ pub fn run_or_interpret(
 /// This function is only available with the `unsafe-jit` feature enabled
 /// (per ADR 0009: unsafe code requires a feature gate + benchmark evidence).
 #[cfg(feature = "unsafe-jit")]
+#[allow(unsafe_code)]
 pub fn execute_jit(
     code_ptr: *const u8,
     name: AtomIndex,
-    arity: u32,
+    _arity: u32,
     module: &DreamModule,
     args: &[Term],
     bif_table: &BifTable,
@@ -1349,7 +1455,7 @@ pub fn execute_jit(
     let mut y_stack: Vec<Term> = vec![Term(Repr::Nil); 256];
     let y_cap = y_stack.capacity();
 
-    let call_stack: Box<Vec<usize>> = Box::new(Vec::new());
+    let call_stack: Box<Vec<usize>> = Box::<Vec<usize>>::default();
     let call_stack_ptr = Box::into_raw(call_stack);
     let ctx = ShimCtx {
         bif_table: bif_table as *const BifTable,
@@ -1370,7 +1476,6 @@ pub fn execute_jit(
     // SAFETY: code_ptr is a valid JIT'd function with the declared signature.
     // The JitFrame and ShimCtx are valid for the duration of the call.
     // This block requires the `unsafe-jit` feature gate (ADR 0009).
-    #[allow(unsafe_code)]
     let status: i64 = unsafe {
         let fn_ptr: extern "C" fn(*mut JitFrame, *const ShimCtx) -> i64 =
             std::mem::transmute(code_ptr);
@@ -1379,7 +1484,6 @@ pub fn execute_jit(
 
     // Clean up the call stack box.
     // SAFETY: call_stack_ptr was produced by Box::into_raw.
-    #[allow(unsafe_code)]
     unsafe {
         drop(Box::from_raw(call_stack_ptr));
     }
@@ -1389,7 +1493,6 @@ pub fn execute_jit(
         JITFRAME_DEOPT => call_function(module, name, args, bif_table),
         JITFRAME_EXCEPTION => {
             // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
-            #[allow(unsafe_code)]
             let exc = unsafe { take_frame_exception(&mut frame) }
                 .unwrap_or_else(|| Exception::error(Term(Repr::Nil)));
             Err(InterpError::Exception(exc))

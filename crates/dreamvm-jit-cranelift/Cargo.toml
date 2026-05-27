@@ -27,7 +27,7 @@ erly-symbols = { workspace = true }
 criterion = { workspace = true }
 
 [[bench]]
-name = "factorial_jit"
+name = "arith_jit"
 harness = false
 
 [features]
@@ -38,13 +38,13 @@ harness = false
 # the *execution* step (calling the generated native code) requires this gate.
 unsafe-jit = []
 
-# Per ADR 0009: this crate's unsafe execution code is gated on the `unsafe-jit`
-# feature. The workspace lint `unsafe_code = "forbid"` is overridden here to
-# "warn" to permit the gated unsafe blocks. Without the feature, no unsafe code
-# is reachable. The workspace value cannot be used alongside manual overrides,
-# so we replicate the workspace lint set and adjust only `unsafe_code`.
+# Per ADR 0009 §4: the default build forbids unsafe_code (enforced via
+# `#![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]` in lib.rs).
+# When `unsafe-jit` is enabled the unsafe shim implementations are compiled
+# under `#[cfg(feature = "unsafe-jit")]` with a local `#![allow(unsafe_code)]`.
+# The workspace lint `lints.workspace = true` cannot be mixed with per-crate
+# overrides, so we replicate the workspace lint set here.
 [lints.rust]
-unsafe_code = "warn"
 missing_docs = "warn"
 
 [lints.clippy]

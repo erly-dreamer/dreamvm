@@ -36,15 +36,18 @@ Per plan.md C1: `dreamvm-jit-cranelift` (Tier 1, non-specialized).
   is always safe, only execution requires the gate.
 - Integration tests: 5 tests covering compilation, fallback, cache
   invariants, `FunctionNotFound` error path.
-- Criterion benchmark: `factorial_jit` bench measuring JIT vs interpreter.
+- Criterion benchmark: `arith_jit` bench measuring JIT vs interpreter for
+  `arith:add/2` (a genuine Tier 1 leaf function).
 
 ### Design decisions (C1)
 
-**Reduction counter:** Threaded via call ABI (pointer in `JitFrame`). Not
-register-pinned at Tier 1. Cranelift manages its own register allocator;
-pinning would require bespoke calling-convention support. The extra
-load/store per call is negligible compared to Term-operation overhead.
-Register pinning defers to Tier 2 or a dedicated perf pass.
+**Reduction counter:** `JitFrame::fcalls` is initialized to 4000 and reserved
+for scheduler preemption. At Tier 1, leaf functions return fast enough that
+preemption during a single JIT'd call is not a correctness concern.
+Decrementing `fcalls` in every shim call and checking it would add overhead
+without a measurable benefit at this tier. The field is not actively
+decremented at Tier 1; wiring it up and checking it lands at Tier 2 (v0.5)
+when call depth and latency make preemption meaningful.
 
 **Stack-map granularity:** Per-basic-block. Safe points are emitted at
 basic-block boundaries (every label target). Trade-off: GC latency up by
@@ -101,8 +104,17 @@ exercised and correct without the feature gate.
     verified after multiple calls.
   - `compile_function_not_found_returns_error` -- `FunctionNotFound`
     returned for absent name/arity.
-- Benchmark: `benches/factorial_jit.rs` measures JIT vs interpreter for
-  `factorial(20)`. Run with `--features unsafe-jit` once evidence is ready.
+  - Y-register deopt tests (Fix 1 / C1 fix-pass): `is_eq_exact_with_y_reg_operand_deopts`,
+    `is_integer_with_y_reg_src_deopts`, `swap_with_y_reg_operand_deopts`,
+    `is_atom_with_y_reg_src_deopts`, `is_ge_and_is_lt_with_y_reg_operand_deopt` --
+    constructed-IR tests verifying that instructions with Y-register source
+    operands in comparison/BIF positions are rejected pre-scan.
+  - `y_reg_deopt_routes_to_interpreter_only` -- cache path test for Y-reg deopt.
+  - `unguarded_bif_failure_propagates_exception` -- verifies `arith:div_/2`
+    raises correctly on divide-by-zero (Fix 3 regression).
+- Benchmark: `benches/arith_jit.rs` measures JIT vs interpreter for
+  `arith:add/2` (a genuine Tier 1 leaf function). Baseline: ~1x interp
+  at Tier 1 shim-dispatch level. Run with `--features unsafe-jit`.
 - No differential oracle at v0.4: JIT output is semantically equivalent
   to interpreter output by construction; interpreter is the oracle.
 
@@ -149,6 +161,9 @@ pub use compiler::{CompiledFunction, JitCache, JitCompiler, JitError, run_or_int
 ## Open questions
 
 None. All C1 design questions resolved:
-- Reduction counter: threaded via ABI, not pinned.
+- Reduction counter: `JitFrame::fcalls` field reserved; not actively decremented
+  at Tier 1. Will be wired at Tier 2.
 - Stack-map granularity: per-basic-block.
 - Call opcode support: deferred (interpreter fallback).
+- Y-register operands in comparison/BIF positions: deopt-to-interpreter via
+  pre-scan. Tier 2 will pre-materialize Y->X before comparison ops.

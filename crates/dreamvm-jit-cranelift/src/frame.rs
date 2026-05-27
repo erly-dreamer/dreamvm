@@ -67,6 +67,7 @@ pub const JITFRAME_OK: u32 = 0;
 /// Status: deopt requested (unsupported opcode in function being JIT'd).
 pub const JITFRAME_DEOPT: u32 = 1;
 /// Status: exception raised.
+#[cfg(feature = "unsafe-jit")]
 pub const JITFRAME_EXCEPTION: u32 = 2;
 /// Status: return instruction reached at top of call stack.
 /// Reserved for intra-module call support (Tier 2 / v0.5).
@@ -74,4 +75,5 @@ pub const JITFRAME_EXCEPTION: u32 = 2;
 pub const JITFRAME_RETURN: u32 = 3;
 
 /// Number of X-register slots in the JIT register file.
+#[cfg(feature = "unsafe-jit")]
 pub const X_REG_COUNT: usize = 1024;

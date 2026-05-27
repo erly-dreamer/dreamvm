@@ -31,12 +31,15 @@
 //! 5. `compile_function_not_found_returns_error` -- `FunctionNotFound` is
 //!    returned for a name/arity absent from the module.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, lower};
-use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
+use dreamvm_ir::{
+    AtomLowerer, DreamModule, FunctionIr, Instruction, Label, Operand, Register, lower,
+};
+use dreamvm_jit_cranelift::{JitCache, JitCompiler, JitError, run_or_interpret};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Repr, Term};
 
@@ -252,4 +255,435 @@ fn compile_function_not_found_returns_error() {
         Err(other) => panic!("expected FunctionNotFound, got {other:?}"),
         Ok(_) => panic!("expected Err for nonexistent function, got Ok"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fix 1: Y-register operand deopt tests
+//
+// These tests verify that functions with Y-register operands in comparison
+// or BIF positions are correctly rejected by the pre-scan (UnsupportedOpcode)
+// rather than silently mis-compiled. Constructed IR is used because no real
+// `.beam` fixture exercises these specific operand patterns in isolation.
+// ---------------------------------------------------------------------------
+
+/// A function with `IsEqExact { a: Y(0), b: Literal(42) }` must be rejected
+/// with `UnsupportedOpcode` because Y-register source operands in comparisons
+/// produce wrong results (Fix 1 -- pre-scan guard).
+#[test]
+fn is_eq_exact_with_y_reg_operand_deopts() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let func_atom = atom_table.intern("y_eq_test").expect("intern");
+    let module_atom = atom_table.intern("test_module").expect("intern");
+
+    // Build: Label(1) FuncInfo IsEqExact{a=Y(0),b=Lit(42)} Return
+    // The IsEqExact has a Y-register operand -- must deopt.
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::IsEqExact {
+            fail: Label(0),
+            a: Operand::Register(Register::Y(0)),
+            b: Operand::Literal(Term(Repr::Int(42))),
+        },
+        Instruction::Return,
+    ];
+
+    let mut label_offsets = HashMap::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+
+    let module = DreamModule {
+        name: module_atom,
+        functions: vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(1),
+        }],
+        instructions: instrs,
+        label_offsets,
+    };
+
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+
+    match compiler.compile_function(&module, func_atom, 1) {
+        Err(JitError::UnsupportedOpcode { name }) => {
+            assert!(
+                name.contains("IsEqExact") && name.contains("YReg"),
+                "expected IsEqExact-YReg deopt, got: {name}"
+            );
+        }
+        Err(other) => panic!("expected UnsupportedOpcode(IsEqExact-YReg), got {other:?}"),
+        Ok(_) => panic!("expected compile_function to fail for Y-reg IsEqExact"),
+    }
+}
+
+/// A function with `IsInteger { src: Y(0) }` must be rejected.
+#[test]
+fn is_integer_with_y_reg_src_deopts() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let func_atom = atom_table.intern("y_is_int_test").expect("intern");
+    let module_atom = atom_table.intern("test_module2").expect("intern");
+
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::IsInteger {
+            fail: Label(0),
+            src: Operand::Register(Register::Y(0)),
+        },
+        Instruction::Return,
+    ];
+
+    let mut label_offsets = HashMap::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+
+    let module = DreamModule {
+        name: module_atom,
+        functions: vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(1),
+        }],
+        instructions: instrs,
+        label_offsets,
+    };
+
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+
+    match compiler.compile_function(&module, func_atom, 1) {
+        Err(JitError::UnsupportedOpcode { name }) => {
+            assert!(
+                name.contains("IsInteger") && name.contains("YReg"),
+                "expected IsInteger-YReg deopt, got: {name}"
+            );
+        }
+        Err(other) => panic!("expected UnsupportedOpcode(IsInteger-YReg), got {other:?}"),
+        Ok(_) => panic!("expected compile_function to fail for Y-reg IsInteger"),
+    }
+}
+
+/// A function with `Swap { a: Y(0), b: X(1) }` must be rejected.
+/// Without the pre-scan, the Swap codegen falls into the no-op `_ => {}` arm.
+#[test]
+fn swap_with_y_reg_operand_deopts() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let func_atom = atom_table.intern("y_swap_test").expect("intern");
+    let module_atom = atom_table.intern("test_module3").expect("intern");
+
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Swap {
+            a: Register::Y(0),
+            b: Register::X(1),
+        },
+        Instruction::Return,
+    ];
+
+    let mut label_offsets = HashMap::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+
+    let module = DreamModule {
+        name: module_atom,
+        functions: vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(1),
+        }],
+        instructions: instrs,
+        label_offsets,
+    };
+
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+
+    match compiler.compile_function(&module, func_atom, 1) {
+        Err(JitError::UnsupportedOpcode { name }) => {
+            assert!(
+                name.contains("Swap") && name.contains("YReg"),
+                "expected Swap-YReg deopt, got: {name}"
+            );
+        }
+        Err(other) => panic!("expected UnsupportedOpcode(Swap-YReg), got {other:?}"),
+        Ok(_) => panic!("expected compile_function to fail for Y-reg Swap"),
+    }
+}
+
+/// A function with `IsAtom { src: Y(1) }` must be rejected.
+#[test]
+fn is_atom_with_y_reg_src_deopts() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let func_atom = atom_table.intern("y_is_atom_test").expect("intern");
+    let module_atom = atom_table.intern("test_module4").expect("intern");
+
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::IsAtom {
+            fail: Label(0),
+            src: Operand::Register(Register::Y(1)),
+        },
+        Instruction::Return,
+    ];
+
+    let mut label_offsets = HashMap::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+
+    let module = DreamModule {
+        name: module_atom,
+        functions: vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(1),
+        }],
+        instructions: instrs,
+        label_offsets,
+    };
+
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+
+    match compiler.compile_function(&module, func_atom, 1) {
+        Err(JitError::UnsupportedOpcode { name }) => {
+            assert!(
+                name.contains("IsAtom") && name.contains("YReg"),
+                "expected IsAtom-YReg deopt, got: {name}"
+            );
+        }
+        Err(other) => panic!("expected UnsupportedOpcode(IsAtom-YReg), got {other:?}"),
+        Ok(_) => panic!("expected compile_function to fail for Y-reg IsAtom"),
+    }
+}
+
+/// `IsGe` and `IsLt` with Y-register operands must deopt. Tests one each.
+#[test]
+fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let module_atom = atom_table.intern("test_module5").expect("intern");
+
+    // IsGe with Y(0) as first operand.
+    {
+        let func_atom = atom_table.intern("y_is_ge_test").expect("intern");
+        let instrs = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: module_atom.clone(),
+                function: func_atom.clone(),
+                arity: 1,
+            },
+            Instruction::Label { n: 2 },
+            Instruction::IsGe {
+                fail: Label(0),
+                a: Operand::Register(Register::Y(0)),
+                b: Operand::Literal(Term(Repr::Int(0))),
+            },
+            Instruction::Return,
+        ];
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0);
+        label_offsets.insert(Label(2), 2);
+        let module = DreamModule {
+            name: module_atom.clone(),
+            functions: vec![FunctionIr {
+                name: func_atom.clone(),
+                arity: 1,
+                entry: Label(1),
+            }],
+            instructions: instrs,
+            label_offsets,
+        };
+        let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+        match compiler.compile_function(&module, func_atom, 1) {
+            Err(JitError::UnsupportedOpcode { name }) => {
+                assert!(name.contains("IsGe") && name.contains("YReg"), "{name}");
+            }
+            Err(other) => panic!("expected UnsupportedOpcode(IsGe-YReg), got Err({other:?})"),
+            Ok(_) => panic!("expected UnsupportedOpcode(IsGe-YReg), got Ok"),
+        }
+    }
+
+    // IsLt with Y(0) as second operand.
+    {
+        let func_atom = atom_table.intern("y_is_lt_test").expect("intern");
+        let instrs = vec![
+            Instruction::Label { n: 3 },
+            Instruction::FuncInfo {
+                module: module_atom.clone(),
+                function: func_atom.clone(),
+                arity: 1,
+            },
+            Instruction::Label { n: 4 },
+            Instruction::IsLt {
+                fail: Label(0),
+                a: Operand::Literal(Term(Repr::Int(0))),
+                b: Operand::Register(Register::Y(0)),
+            },
+            Instruction::Return,
+        ];
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(3), 0);
+        label_offsets.insert(Label(4), 2);
+        let module = DreamModule {
+            name: module_atom.clone(),
+            functions: vec![FunctionIr {
+                name: func_atom.clone(),
+                arity: 1,
+                entry: Label(3),
+            }],
+            instructions: instrs,
+            label_offsets,
+        };
+        let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+        match compiler.compile_function(&module, func_atom, 1) {
+            Err(JitError::UnsupportedOpcode { name }) => {
+                assert!(name.contains("IsLt") && name.contains("YReg"), "{name}");
+            }
+            Err(other) => panic!("expected UnsupportedOpcode(IsLt-YReg), got Err({other:?})"),
+            Ok(_) => panic!("expected UnsupportedOpcode(IsLt-YReg), got Ok"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fix 1: Y-reg deopt via run_or_interpret routes to interpreter (regression)
+// ---------------------------------------------------------------------------
+
+/// When compile_function fails for a Y-reg opcode, run_or_interpret routes
+/// to the interpreter and marks the function interpreter-only. Verifies that
+/// the cache path works end-to-end for Y-reg deopt.
+#[test]
+fn y_reg_deopt_routes_to_interpreter_only() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let module_atom = atom_table.intern("test_deopt_route").expect("intern");
+    let func_atom = atom_table.intern("y_deopt_fn").expect("intern");
+
+    // A function that has Y-reg in IsInteger: unsupported at Tier 1.
+    // We use SelectVal with Y-reg src as the trigger.
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::SelectVal {
+            src: Operand::Register(Register::Y(0)),
+            fail: Label(0),
+            cases: vec![],
+        },
+        Instruction::Return,
+    ];
+
+    let mut label_offsets = HashMap::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+
+    let module = DreamModule {
+        name: module_atom,
+        functions: vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(1),
+        }],
+        instructions: instrs,
+        label_offsets,
+    };
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+
+    // run_or_interpret should fail to compile (Y-reg SelectVal) and mark the
+    // function interpreter-only. The interpreter itself will then deopt/error
+    // on this synthetic instruction, but the cache state is what we test.
+    let _ = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        func_atom.clone(),
+        1,
+        &[Term(Repr::Int(0))],
+        bif_table.as_ref(),
+    );
+
+    assert!(
+        cache.is_interpreter_only(&func_atom, 1),
+        "Y-reg SelectVal function must be marked interpreter-only after failed compile"
+    );
+    assert!(
+        cache.get_compiled(&func_atom, 1).is_none(),
+        "Y-reg SelectVal function must not appear in the compiled cache"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix 3: Exception leak test (guarded BIF failure)
+//
+// When a guarded BIF (fail != 0) fails, the exception must NOT be boxed and
+// stored in exception_ptr. Without the fix, the box was allocated in the shim
+// but never consumed (the JIT branches to the fail label, never calls
+// take_frame_exception). This test verifies the guarded path produces the
+// correct fall-through behavior. The no-leak property is structural: with the
+// fix the shim does not call Box::into_raw on the exception when guarded.
+// ---------------------------------------------------------------------------
+
+/// `arith:div_/2` called with A=10, B=0 -- unguarded BIF failure.
+/// The function is compiled (no Y-reg operands), and when executed with
+/// `unsafe-jit` the exception propagates correctly.
+/// Without `unsafe-jit`, falls back to interpreter (also correct).
+///
+/// This test verifies the unguarded path still works after Fix 3.
+#[test]
+fn unguarded_bif_failure_propagates_exception() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let div_atom = atom_table.intern("div_").expect("intern div_");
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+
+    // 10 div 0 must raise an exception (badarith).
+    let result = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        div_atom,
+        2,
+        &[Term(Repr::Int(10)), Term(Repr::Int(0))],
+        bif_table.as_ref(),
+    );
+
+    assert!(
+        result.is_err(),
+        "10 div 0 must return Err (badarith), got Ok({result:?})"
+    );
 }

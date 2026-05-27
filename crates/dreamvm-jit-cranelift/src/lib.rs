@@ -9,15 +9,14 @@
 //! The v0.4 success criterion: JIT compiles a hot function and the compiled
 //! code runs faster than the interpreter for the same input.
 //!
-//! ## Reduction counter decision (C1)
+//! ## Reduction counter (Tier 1 -- field reserved, not threaded)
 //!
-//! **Threaded via call ABI.** Each JIT-compiled function receives a `*mut i32`
-//! pointer to the reduction counter. The JIT reads and decrements it at each
-//! call boundary. This is simpler than register pinning at Tier 1: Cranelift
-//! manages its own register allocator and pinning would require bespoke calling
-//! convention support. The extra load/store per call is negligible compared to
-//! Term-operation overhead. Register pinning defers to Tier 2 or a dedicated
-//! perf pass.
+//! The `JitFrame::fcalls` field is initialized to 4000 and reserved for
+//! scheduler preemption. At Tier 1, leaf functions return fast enough that
+//! preemption during a single JIT'd call is not a correctness concern.
+//! Decrementing `fcalls` in every shim call and checking it would add overhead
+//! without a measurable benefit. The field is wired up and decremented at Tier 2
+//! (v0.5) when call depth and latency make preemption meaningful.
 //!
 //! ## Stack-map granularity decision (C1)
 //!
@@ -38,21 +37,20 @@
 //!
 //! Each compiled function has the signature:
 //! ```text
-//! fn jit_fn(frame: *mut JitFrame) -> u64
+//! fn jit_fn(frame: *mut JitFrame, ctx: *const ShimCtx) -> u64
 //! ```
 //! where `JitFrame` holds pointers to the register file slabs and the
 //! reduction counter.
 //!
-//! ## Safety and `unsafe`
+//! ## Safety and `unsafe` (ADR 0009 §4)
 //!
-//! The shim functions called from JIT'd code use `unsafe` but only at the
-//! boundary between native code and Rust. All shims are wrapped in safe
-//! public entry points. No `unsafe` block appears in this crate's Rust
-//! source. The generated native code executes shims through raw function
-//! pointers, which Cranelift's `cranelift-jit` encapsulates; `cranelift-jit`
-//! contains its own `unsafe` for mmap and code execution. This follows ADR
-//! 0009: the unsafe execution surface is the `cranelift-jit` crate itself,
-//! not DREAM's wrapper layer.
+//! The default build (`no unsafe-jit`) enforces `#![forbid(unsafe_code)]`.
+//! JIT compilation (Cranelift IR generation and symbol registration) is fully
+//! safe. The shim bodies that perform raw-pointer register access live in
+//! `shims::shims_impl`, which is only compiled when `unsafe-jit` is enabled.
+//! Safe stubs with the same signatures are compiled in the default build for
+//! symbol registration; they will never be invoked because `execute_jit` is
+//! also gated on `unsafe-jit`.
 //!
 //! ## Opcodes JIT'd vs deopt-to-interpreter
 //!
@@ -62,26 +60,30 @@
 //! - `Move` (shim: reg-to-reg copy)
 //! - `Allocate`, `Deallocate` (shim: y-stack push/pop)
 //! - `Return` (call-stack pop / top-level return)
-//! - `Call`, `CallOnly` (call-stack push/pop + IP change via shim)
-//! - `GcBif2`, `GcBif1`, `Bif2`, `Bif1` (BIF dispatch via shim)
-//! - `IsEqExact`, `IsGe`, `IsLt`, `IsInteger`, `IsAtom` (comparison shims + branch)
-//! - `SelectVal` (linear scan shim)
+//! - `GcBif2`, `GcBif1`, `Bif2`, `Bif1` (BIF dispatch via shim, X-reg operands only)
+//! - `IsEqExact`, `IsGe`, `IsLt`, `IsInteger`, `IsAtom` (comparison shims + branch,
+//!   X-reg and literal operands only; Y-reg operands trigger deopt)
+//! - `SelectVal` (linear scan shim, X-reg and literal src only)
+//! - `Swap` (X-reg pairs only; Y-reg pairs trigger deopt)
 //!
-//! Deopt-to-interpreter (whole-function fallback when any unsupported opcode
-//! is encountered during compilation):
+//! Deopt-to-interpreter (whole-function fallback when any unsupported opcode or
+//! Y-register operand in a comparison/BIF position is encountered during
+//! compilation):
 //! - Everything else (PutList, PutTuple, Send, receive loop, fun-call, apply,
 //!   binary ops, map ops, exception handling, etc.)
+//! - Any supported opcode where a Y-register appears as a source for a
+//!   comparison, BIF argument, or Swap operand (Y-reg support deferred to
+//!   Tier 2).
 //!
 //! ## Layer
 //!
 //! Layer 8. Depends on `dreamvm-ir` (layer 6), `dreamvm-term` (layer 4),
 //! `dreamvm-bif-erlang` (layer 6), `dreamvm-interp` (layer 7).
 
-//! The `unsafe-jit` feature gates the actual execution of JIT-compiled code.
-//! Without it, JIT compilation is tested but execution falls back to the
-//! interpreter. Per ADR 0009: unsafe code requires a feature gate + benchmark
-//! evidence. The workspace lint `unsafe_code = "warn"` (set in this crate's
-//! `[lints.rust]`) allows the gated unsafe blocks.
+// Per ADR 0009 §4: forbid unsafe_code in the default build.
+// The `unsafe-jit` feature enables the unsafe shim implementations in
+// `shims::shims_impl`. Allowing it there keeps the unsafe blast-radius minimal.
+#![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]
 
 mod compiler;
 mod frame;
