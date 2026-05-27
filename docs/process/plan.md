@@ -28,25 +28,32 @@ and points at the canonical detail rather than duplicating it.
 
 ## Last completed
 
-**A1d landed at `cbf52da`** (2026-05-27). One buildout commit.
+**A1c + A1d landed back-to-back** in a single agent run on 2026-05-27.
 
-Surface:
-- 8 opcodes (5 net-new dispatch arms + 3 stubs): `recv_marker_reserve`,
-  `recv_marker_bind`, `recv_marker_clear`, `recv_marker_use` (no-ops;
-  selective-receive marker optimisation deferred), `test_arity` (tuple
-  arity guard with branch-to-fail semantics), `bs_start_match4`,
-  `bs_get_tail`, `bs_match` (load cleanly; runtime stubs return
-  `UnsupportedInstruction` pending `BinaryMatchContext` term).
-- New `recv_marker_test.erl` + `.beam` fixture exercising all 4 marker
-  opcodes.
-- Total tests: 1069 -> 1071 (2 net new).
+- **A1c** (`47c5aba`): fun-call family + apply_fun impl. Adds
+  `Repr::Fun(Box<FunClosure>)` to `dreamvm-term` with BEAM term-
+  ordering support. Lands `make_fun3`, `call_fun`, `call_fun2`,
+  `apply`, `apply_last` (IR variants + lowering + dispatch). Replaces
+  the P3 stub on `ProcessImpl<P>::apply_fun` with a real synchronous
+  re-entrant dispatcher. Folds the A1b-flagged catch-frame fix:
+  `CatchFrame` gains `y_stack_depth`, `raise_exception` truncates
+  `y_stack` on unwind. Fixture: `fun_call_test.erl` + 6 unit tests.
+- **A1d** (`cbf52da`): 8 opcodes (5 net-new dispatch + 3 stubs).
+  `recv_marker_reserve/bind/clear/use` (selective-receive marker
+  opt; no-ops until JIT exists -- `_reserve` writes nil so dst slot
+  initialises). `test_arity` tuple-arity guard. `bs_start_match4`,
+  `bs_get_tail`, `bs_match` IR variants + lowering ship so modules
+  load cleanly; dispatch arms return `UnsupportedInstruction`
+  pending `BinaryMatchContext` term type. Fixture:
+  `recv_marker_test.erl`.
+
+A1 done end-to-end. The 31-opcode v0.4 floor from
+`docs/crates/dreamvm-interp.md` is now landed in the IR + interp
+(some bs_* arms stub at runtime, deferred to a follow-up with
+`BinaryMatchContext`).
 
 Gates: fmt + clippy + check-layers all green; 1071 passed / 0
-failed / 2 ignored.
-
-Gates: fmt + clippy + check-layers all green; 1063 passed / 0
-failed / 2 ignored (pre-existing `dreamvm-bif-macro` doctests,
-unrelated).
+failed / 2 ignored (pre-existing `dreamvm-bif-macro` doctests).
 
 ## Up next
 
@@ -69,9 +76,6 @@ after the first A1 agent context-exhausted):
 - **A1b** (done): commit `173348c`.
 - **A1c** (done): commit `47c5aba` -- see *Last completed*.
 - **A1d** (done): commit `cbf52da` -- see *Last completed*.
-  `recv_marker_clear`, `recv_marker_reserve`, `recv_marker_use`)
-  + binary-match family (`bs_get_tail`, `bs_match`,
-  `bs_start_match4`).
 
 **Foundation BIF + ETS hardening** (parallelizable after
 P-chunks; worktree-isolated per
