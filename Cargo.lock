@@ -451,9 +451,14 @@ dependencies = [
 name = "dreamvm-bif-asn1"
 version = "0.3.0"
 dependencies = [
+ "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-term",
+ "dreamvm-test-harness",
+ "erly-symbols",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]

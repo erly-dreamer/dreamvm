@@ -1,0 +1,173 @@
+# Differential oracle for dreamvm-bif-asn1: BER TLV decode/encode.
+#
+# All entries verified against OTP 28.3 in an Erlang shell. The OTP
+# session transcripts are recorded in the entry comments below.
+#
+# OTP source: lib/asn1/c_src/asn1_erl_nif.c (OTP 28.3).
+# ber_decode_begin (line 841), ber_decode_tag (line 895).
+#
+# IMPORTANT: Do not hand-edit oracle values. If DREAM diverges from this
+# oracle, fix DREAM. Regenerate via OTP shell if OTP version is bumped.
+# See ADR 0008.
+
+[provenance]
+otp_version = "28.3"
+generated_at = "2026-05-27T00:00:00Z"
+xtask_command = "manual -- OTP session transcript in entry comments"
+
+# ---------------------------------------------------------------------------
+# UNIVERSAL PRIMITIVE INTEGER zero
+#
+# OTP 28.3 session:
+#   1> asn1rt_nif:decode_ber_tlv(<<2,1,0>>).
+#   {{2,<<0>>},<<>>}
+#
+# Tag byte 0x02: class=UNIVERSAL(00), form=PRIMITIVE(0), tag_num=2.
+# tag_uint = ((0x02 & 0xC0) << 10) | (0x02 & 0x1F) = 0 | 2 = 2.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "integer_zero"
+bif = "decode_ber_tlv"
+input_hex = "020100"
+expected_tag = 2
+expected_value_hex = "00"
+expected_value_kind = "primitive"
+expected_rest_hex = ""
+
+# ---------------------------------------------------------------------------
+# UNIVERSAL PRIMITIVE NULL
+#
+# OTP 28.3 session:
+#   1> asn1rt_nif:decode_ber_tlv(<<5,0>>).
+#   {{5,<<>>},<<>>}
+#
+# Tag byte 0x05: class=UNIVERSAL(00), form=PRIMITIVE(0), tag_num=5.
+# tag_uint = 5.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "null"
+bif = "decode_ber_tlv"
+input_hex = "0500"
+expected_tag = 5
+expected_value_hex = ""
+expected_value_kind = "primitive"
+expected_rest_hex = ""
+
+# ---------------------------------------------------------------------------
+# UNIVERSAL PRIMITIVE OCTET STRING (tag 4), 3 bytes
+#
+# OTP 28.3 session:
+#   1> asn1rt_nif:decode_ber_tlv(<<4,3,1,2,3>>).
+#   {{4,<<1,2,3>>},<<>>}
+#
+# Tag byte 0x04: class=UNIVERSAL(00), form=PRIMITIVE(0), tag_num=4.
+# tag_uint = 4.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "octet_string_3bytes"
+bif = "decode_ber_tlv"
+input_hex = "0403010203"
+expected_tag = 4
+expected_value_hex = "010203"
+expected_value_kind = "primitive"
+expected_rest_hex = ""
+
+# ---------------------------------------------------------------------------
+# UNIVERSAL CONSTRUCTED SEQUENCE containing two INTEGERs
+#
+# OTP 28.3 session:
+#   1> asn1rt_nif:decode_ber_tlv(<<48,6,2,1,1,2,1,2>>).
+#   {{16,[{2,<<1>>},{2,<<2>>}]},<<>>}
+#
+# Tag byte 0x30: class=UNIVERSAL(00), form=CONSTRUCTED(1), tag_num=16.
+# tag_uint = ((0x30 & 0xC0) << 10) | (0x30 & 0x1F) = (0 << 10) | 16 = 16.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "sequence_two_ints"
+bif = "decode_ber_tlv"
+input_hex = "3006020101020102"
+expected_tag = 16
+expected_value_kind = "constructed"
+expected_child_count = 2
+expected_rest_hex = ""
+
+# ---------------------------------------------------------------------------
+# CONTEXT-SPECIFIC CONSTRUCTED [0] containing INTEGER 1
+#
+# OTP 28.3 session:
+#   1> asn1rt_nif:decode_ber_tlv(<<160,3,2,1,1>>).
+#   {{131072,[{2,<<1>>}]},<<>>}
+#
+# Tag byte 0xA0: class=CONTEXT(10), form=CONSTRUCTED(1), tag_num=0.
+# tag_uint = ((0xA0 & 0xC0) << 10) | (0xA0 & 0x1F) = (0x80 << 10) | 0 = 131072.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "context_explicit_zero"
+bif = "decode_ber_tlv"
+input_hex = "a003020101"
+expected_tag = 131072
+expected_value_kind = "constructed"
+expected_child_count = 1
+expected_rest_hex = ""
+
+# ---------------------------------------------------------------------------
+# Decode with trailing rest bytes
+#
+# OTP 28.3 session:
+#   1> asn1rt_nif:decode_ber_tlv(<<2,1,7,222,173>>).
+#   {{2,<<7>>},<<222,173>>}
+#
+# After consuming the INTEGER TLV (3 bytes), the remaining <<0xDE, 0xAD>>
+# is returned as the rest binary.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "integer_with_trailing"
+bif = "decode_ber_tlv"
+input_hex = "020107dead"
+expected_tag = 2
+expected_value_hex = "07"
+expected_value_kind = "primitive"
+expected_rest_hex = "dead"
+
+# ---------------------------------------------------------------------------
+# Roundtrip: encode_ber_tlv(decode_ber_tlv(X)) == X
+#
+# Input: SEQUENCE containing one 3-byte INTEGER.
+# Bytes: 0x30 0x05 0x02 0x03 0x00 0xFF 0xE1
+# OTP 28.3 session:
+#   1> {TLV, _} = asn1rt_nif:decode_ber_tlv(<<48,5,2,3,0,255,225>>).
+#   {{16,[{2,<<0,255,225>>}]},<<>>}
+#   2> asn1rt_nif:encode_ber_tlv(TLV).
+#   <<48,5,2,3,0,255,225>>
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "roundtrip_sequence_large_int"
+bif = "roundtrip"
+input_hex = "3005020300ffe1"
+expected_roundtrip_hex = "3005020300ffe1"
+
+# ---------------------------------------------------------------------------
+# Roundtrip: PRIVATE CONSTRUCTED [1] containing OCTET STRING
+#
+# Bytes: 0xE1 0x04 0x04 0x02 0xAA 0xBB
+# Tag byte 0xE1: class=PRIVATE(11), form=CONSTRUCTED(1), tag_num=1.
+# tag_uint = ((0xE1 & 0xC0) << 10) | (0xE1 & 0x1F) = (0xC0 << 10) | 1 = 196609.
+# OTP 28.3 session:
+#   1> {TLV, _} = asn1rt_nif:decode_ber_tlv(<<225,4,4,2,170,187>>).
+#   {{196609,[{4,<<170,187>>}]},<<>>}
+#   2> asn1rt_nif:encode_ber_tlv(TLV).
+#   <<225,4,4,2,170,187>>
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "roundtrip_private_constructed"
+bif = "roundtrip"
+input_hex = "e1040402aabb"
+expected_roundtrip_hex = "e1040402aabb"

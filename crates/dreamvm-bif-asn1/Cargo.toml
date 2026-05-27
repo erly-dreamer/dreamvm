@@ -7,9 +7,16 @@ license.workspace = true
 description = "DER encode/decode BIFs for :public_key and OTP ASN.1 support (v0.4 B3)"
 
 [dependencies]
-dreamvm-term = { path = "../dreamvm-term" }
-dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-term = { path = "../dreamvm-term" }
+erly-symbols = { workspace = true }
+
+[dev-dependencies]
+dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+serde = { workspace = true }
+toml = { workspace = true }
 
 [lints]
 workspace = true
