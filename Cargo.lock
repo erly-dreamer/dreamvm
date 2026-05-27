@@ -682,6 +682,7 @@ name = "dreamvm-ets"
 version = "0.3.0"
 dependencies = [
  "dreamvm-atom-table",
+ "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-process",
  "dreamvm-term",

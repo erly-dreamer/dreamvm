@@ -20,22 +20,23 @@
 //! # Layer
 //!
 //! Layer 7. Depends on `dreamvm-process` (layer 6), `dreamvm-term` (layer 4),
-//! `dreamvm-error` (layer 5), `dreamvm-atom-table` (layer 5), and
-//! `erly-symbols` (external). See ADR 0001.
+//! `dreamvm-error` (layer 5), `dreamvm-bif-traits` (layer 5),
+//! `dreamvm-atom-table` (layer 5), and `erly-symbols` (external). See ADR 0001.
 //!
-//! # v0.3 deferrals
+//! # v0.4 deferrals
 //!
-//! - **CATree backend**: requires per-key sharding + lock-free reads; v0.4
-//!   optimisation once benchmarks surface contention.
-//! - **Match-spec compiled-to-native**: v0.4 alongside Cranelift JIT.
-//! - **`read_concurrency`/`write_concurrency` sharding**: v0.4 alongside
+//! - **CATree backend**: requires per-key sharding + lock-free reads; v0.5
+//!   optimisation once benchmarks surface contention. Neither `crossbeam-skiplist`
+//!   nor `parking_lot` is in workspace deps; the existing `BTreeMap` + RwLock
+//!   is correct for v0.4 single-scheduler operation.
+//! - **Match-spec compiled-to-native**: v0.5 alongside Cranelift JIT.
+//! - **`read_concurrency`/`write_concurrency` sharding**: v0.5 alongside
 //!   concurrent scheduler; flags are accepted and stored but have no
 //!   structural effect.
 //! - **`decentralized_counters`**: counters scoped to multi-scheduler
-//!   concurrency; v0.4+.
-//! - **`ets:foldl/3`, `ets:foldr/3`**: fun-invocation surface not available
-//!   at layer 7 without circular dependency; same engineering reason as
-//!   lists/maps higher-order deferrals. Deferred to v0.4.
+//!   concurrency; v0.5+.
+//! - **`#[bif]` dispatch shims for `ets:*/N` MFAs**: `EtsRegistry` API is
+//!   complete; shims in `dreamvm-bif-erlang` land in a coordinated v0.4 chunk.
 //!
 //! # Scope doc
 //!

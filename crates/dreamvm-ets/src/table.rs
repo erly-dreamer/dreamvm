@@ -57,6 +57,29 @@ use erly_symbols::Pid as ErlPid;
 use crate::error::EtsError;
 
 // ---------------------------------------------------------------------------
+// CounterOp
+// ---------------------------------------------------------------------------
+
+/// A single counter update operation for `ets:update_counter`.
+///
+/// Carries the 1-based element position, the increment (may be negative),
+/// and an optional `(threshold, warp_to)` pair for wrap semantics.
+///
+/// OTP source: `erts/emulator/beam/erl_db.c::do_update_counter` -- the
+/// `{Pos, Incr}` and `{Pos, Incr, Threshold, WarpTo}` tuple shapes
+/// (case 2 and case 4 in the arityval switch, lines ~1560-1590).
+#[derive(Debug, Clone)]
+pub(crate) struct CounterOp {
+    /// 1-based position of the counter field in the stored tuple.
+    pub pos: usize,
+    /// Amount to add (negative = decrement).
+    pub incr: i64,
+    /// Optional `(threshold, warp_to)`: if the result crosses `threshold`
+    /// in the direction of `incr`, the field is set to `warp_to`.
+    pub warp: Option<(i64, i64)>,
+}
+
+// ---------------------------------------------------------------------------
 // TableType
 // ---------------------------------------------------------------------------
 
@@ -677,6 +700,232 @@ impl Table {
         match &*guard {
             TableBackend::Hash(map) => map.values().flatten().cloned().collect(),
             TableBackend::BTree(map) => map.values().flatten().cloned().collect(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // update_element
+    // -----------------------------------------------------------------------
+
+    /// Atomically update one or more element positions of the first object
+    /// matching `key`.
+    ///
+    /// `updates` is a list of `{Pos, Value}` pairs (1-based positions, not
+    /// the key position). Only valid on `set` and `ordered_set` tables.
+    /// Returns `true` if the key exists (and the update was applied), or
+    /// `false` if the key was not found.  Returns `Err(EtsError::BadArg)`
+    /// if the table type is `bag`/`duplicate_bag`, or if a position is out
+    /// of range, or if a position matches the key position.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::do_update_element`
+    /// (lines 1371-1460). OTP restriction: "bag and duplicate_bag are not
+    /// supported" (`!(tb->common.status & (DB_SET | DB_ORDERED_SET |
+    /// DB_CA_ORDERED_SET))`).
+    ///
+    /// # Behaviour
+    ///
+    /// OTP applies all updates atomically: it first validates the full
+    /// `{Pos, Value}` list (checking that each Pos is valid and not the
+    /// keypos), then applies in a second pass. We mirror this two-pass
+    /// approach.
+    pub(crate) fn update_element(
+        &self,
+        key: &Term,
+        updates: &[(usize, Term)],
+    ) -> Result<bool, EtsError> {
+        // Restriction: only set / ordered_set.
+        if self.options.table_type.is_bag() {
+            return Err(EtsError::BadArg);
+        }
+        let keypos = self.options.keypos; // 1-based
+
+        // Validate positions before acquiring the write lock: all positions
+        // must be >= 1, != keypos, and within tuple arity.
+        for (pos, _) in updates {
+            if *pos == 0 {
+                return Err(EtsError::BadArg);
+            }
+            if *pos == keypos {
+                // OTP raises badarg when a position equals keypos.
+                // Source: erl_db.c::do_update_element "position == keypos"
+                // check (line ~1415).
+                return Err(EtsError::BadArg);
+            }
+        }
+
+        let mut guard = self.inner.write().unwrap();
+        let entries = match &mut *guard {
+            TableBackend::Hash(map) => map.get_mut(key),
+            TableBackend::BTree(map) => map.get_mut(key),
+        };
+
+        let Some(vec) = entries else {
+            return Ok(false);
+        };
+        let Some(obj) = vec.first_mut() else {
+            return Ok(false);
+        };
+
+        // Validate that all positions are within the tuple arity.
+        let arity = match &obj.0 {
+            Repr::Tuple(elems) => elems.len(),
+            _ => return Err(EtsError::BadArg),
+        };
+        for (pos, _) in updates {
+            if *pos > arity {
+                // OTP: "position > arityval(handle.dbterm->tpl[0])" -> badarg.
+                return Err(EtsError::BadArg);
+            }
+        }
+
+        // Apply updates: mutate the tuple in place.
+        let Repr::Tuple(elems) = &mut obj.0 else {
+            return Err(EtsError::BadArg);
+        };
+        for (pos, val) in updates {
+            elems[pos - 1] = val.clone();
+        }
+        Ok(true)
+    }
+
+    // -----------------------------------------------------------------------
+    // update_counter
+    // -----------------------------------------------------------------------
+
+    /// Atomically increment/decrement one or more integer counter fields of
+    /// the first object matching `key`.
+    ///
+    /// `ops` is a slice of counter operations. Each operation is one of:
+    /// - `(pos, incr, None)` -- add `incr` to field at `pos`.
+    /// - `(pos, incr, Some((threshold, warp_to)))` -- add `incr`; if the
+    ///   result exceeds `threshold` (positive `incr`) or is below `threshold`
+    ///   (negative `incr`), set to `warp_to` instead.
+    ///
+    /// Returns the new counter value(s) as a `Vec<i64>`.  When a single
+    /// `(pos, incr)` pair is passed (not as a list in the original Erlang
+    /// call), the Vec has exactly one element.  When a list of ops is passed,
+    /// the Vec mirrors the list length.
+    ///
+    /// Only valid on `set` and `ordered_set` tables.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::do_update_counter`
+    /// (lines 1494-1680).
+    pub(crate) fn update_counter(
+        &self,
+        key: &Term,
+        ops: &[CounterOp],
+    ) -> Result<Option<Vec<i64>>, EtsError> {
+        // Restriction: only set / ordered_set.
+        if self.options.table_type.is_bag() {
+            return Err(EtsError::BadArg);
+        }
+        let keypos = self.options.keypos; // 1-based
+
+        // Validate positions.
+        for op in ops {
+            if op.pos == 0 || op.pos == keypos {
+                return Err(EtsError::BadArg);
+            }
+        }
+
+        let mut guard = self.inner.write().unwrap();
+        let entries = match &mut *guard {
+            TableBackend::Hash(map) => map.get_mut(key),
+            TableBackend::BTree(map) => map.get_mut(key),
+        };
+
+        let Some(vec) = entries else {
+            return Ok(None); // key not found
+        };
+        let Some(obj) = vec.first_mut() else {
+            return Ok(None);
+        };
+
+        let arity = match &obj.0 {
+            Repr::Tuple(elems) => elems.len(),
+            _ => return Err(EtsError::BadArg),
+        };
+
+        // Validate that all positions are within arity and point to integers.
+        for op in ops {
+            if op.pos > arity {
+                return Err(EtsError::BadArg);
+            }
+            let Repr::Tuple(elems) = &obj.0 else {
+                return Err(EtsError::BadArg);
+            };
+            if !matches!(elems[op.pos - 1].0, Repr::Int(_)) {
+                // OTP: counter field must be an integer.
+                return Err(EtsError::BadArg);
+            }
+        }
+
+        // Apply ops.
+        let mut results = Vec::with_capacity(ops.len());
+        let Repr::Tuple(elems) = &mut obj.0 else {
+            return Err(EtsError::BadArg);
+        };
+        for op in ops {
+            let Repr::Int(current) = elems[op.pos - 1].0 else {
+                return Err(EtsError::BadArg);
+            };
+            let mut new_val = current.wrapping_add(op.incr);
+            if let Some((threshold, warp_to)) = op.warp {
+                let exceeded = if op.incr < 0 {
+                    new_val < threshold
+                } else {
+                    new_val > threshold
+                };
+                if exceeded {
+                    new_val = warp_to;
+                }
+            }
+            elems[op.pos - 1] = Term(Repr::Int(new_val));
+            results.push(new_val);
+        }
+        Ok(Some(results))
+    }
+
+    // -----------------------------------------------------------------------
+    // foldl / foldr (internal iteration helpers)
+    // -----------------------------------------------------------------------
+
+    /// Return all objects in insertion order for foldl.
+    ///
+    /// For `ordered_set`: returns objects in ascending key order.
+    /// For hash-backed tables: arbitrary (HashMap) iteration order.
+    ///
+    /// The fold itself is performed in `EtsRegistry` via `BifProcess::apply_fun`.
+    /// This method provides the traversal order.
+    pub(crate) fn all_objects_foldl(&self) -> Vec<Term> {
+        // tab2list already returns in the right order for foldl/foldr;
+        // OTP's foldl traversal order matches tab2list.
+        self.tab2list()
+    }
+
+    /// Return all objects in reverse order for foldr.
+    ///
+    /// For `ordered_set`: returns objects in descending key order.
+    /// For hash-backed tables: arbitrary (HashMap) reversed iteration order.
+    pub(crate) fn all_objects_foldr(&self) -> Vec<Term> {
+        let guard = self.inner.read().unwrap();
+        match &*guard {
+            TableBackend::Hash(map) => map
+                .values()
+                .flatten()
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect(),
+            TableBackend::BTree(map) => map
+                .values()
+                .flatten()
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect(),
         }
     }
 

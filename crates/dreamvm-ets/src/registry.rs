@@ -23,10 +23,14 @@ use std::sync::{Arc, RwLock};
 use dreamvm_term::{Repr, Term};
 use erly_symbols::Pid as ErlPid;
 
+use dreamvm_bif_traits::BifProcess;
+
 use crate::error::EtsError;
 use crate::match_spec::{compile_match_spec, term_to_list, vec_to_list};
 use crate::owner_exit::EtsOwnerExitHook;
-use crate::table::{AccessMode, HeirConfig, Table, TableOptions, TableType, atom_term, pid_term};
+use crate::table::{
+    AccessMode, CounterOp, HeirConfig, Table, TableOptions, TableType, atom_term, pid_term,
+};
 
 // ---------------------------------------------------------------------------
 // TableId
@@ -584,6 +588,219 @@ impl EtsRegistry {
     }
 
     // -----------------------------------------------------------------------
+    // ets:lookup_element/4 -- element extraction with default
+    // -----------------------------------------------------------------------
+
+    /// Return the `pos`-th element of the first object matching `key`, or
+    /// `default` if no object matches the key.
+    ///
+    /// Introduced in OTP 26.  Raises `error:badarg` if `pos` is out of range
+    /// (i.e. the matched object is shorter than `pos`), but returns `default`
+    /// on a missing key.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_lookup_element_4`
+    /// (lines 2972-3000).  The key difference from `lookup_element/3`: a
+    /// missing key returns `BIF_ARG_4` rather than raising `badarg`.
+    pub fn lookup_element_default(
+        &self,
+        tid: &Term,
+        caller: &ErlPid,
+        key: Term,
+        pos: usize,
+        default: Term,
+    ) -> Result<Term, EtsError> {
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_read(caller)?;
+        // OTP lookup_element/4 distinguishes two failure modes:
+        // - key not found  -> return Default (not an error)
+        // - key found but pos > tuple_size(Obj) -> raise badarg
+        // Source: erl_db.c::ets_lookup_element_4 switch on db_get_element
+        // return codes (DB_ERROR_BADKEY vs DB_ERROR_BADITEM); line ~2990.
+        if !t.member(&key) {
+            return Ok(default);
+        }
+        t.lookup_element(&key, pos)
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:update_element/3
+    // -----------------------------------------------------------------------
+
+    /// Atomically update one or more element positions of the object matching
+    /// `key` in a `set` or `ordered_set` table.
+    ///
+    /// `pos_val` is either a single `{Pos, Value}` tuple or a list of such
+    /// tuples.  Returns atom `true` if the key exists and all updates were
+    /// applied, or atom `false` if the key was not found.
+    ///
+    /// Raises `error:badarg` if:
+    /// - The table is a `bag` or `duplicate_bag`.
+    /// - Any position is out of range or equals the key position.
+    /// - `pos_val` is not a tuple or list of tuples.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_update_element_3` and
+    /// `do_update_element` (lines 1371-1460).
+    pub fn update_element(
+        &self,
+        tid: &Term,
+        caller: &ErlPid,
+        key: Term,
+        pos_val: &Term,
+    ) -> Result<Term, EtsError> {
+        let updates = parse_pos_val_list(pos_val)?;
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_write(caller)?;
+        match t.update_element(&key, &updates)? {
+            true => Ok(atom_term("true")),
+            false => Ok(atom_term("false")),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:update_counter/3 and ets:update_counter/4
+    // -----------------------------------------------------------------------
+
+    /// Atomically increment/decrement one or more integer counter fields of
+    /// the object matching `key`.
+    ///
+    /// `upop` may be:
+    /// - A plain integer `Incr` -- increment field at `keypos + 1`.
+    /// - A `{Pos, Incr}` tuple.
+    /// - A `{Pos, Incr, Threshold, WarpTo}` tuple.
+    /// - A list of the above tuple forms.
+    ///
+    /// Returns the new counter value (integer) when a single op is supplied,
+    /// or a list of new values when a list of ops is supplied.
+    ///
+    /// If `default_obj` is `Some(obj)`, it is inserted when the key is absent
+    /// (the `/4` form).  When `default_obj` is `None` and the key is absent,
+    /// raises `error:badarg`.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_update_counter_3`,
+    /// `ets_update_counter_4`, and `do_update_counter` (lines 1494-1680).
+    pub fn update_counter(
+        &self,
+        tid: &Term,
+        caller: &ErlPid,
+        key: Term,
+        upop: &Term,
+        default_obj: Option<Term>,
+    ) -> Result<Term, EtsError> {
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_write(caller)?;
+        let keypos = t.options.keypos;
+
+        // If a default is supplied and the key is missing, insert the default
+        // before attempting the update.  OTP does this for the /4 form.
+        // Source: ets_update_counter_4 (line 1715): inserts default then calls
+        // do_update_counter.
+        if let Some(default) = &default_obj
+            && !t.member(&key)
+        {
+            t.insert_one(default.clone())?;
+        }
+
+        let (ops, returns_list) = parse_counter_ops(upop, keypos)?;
+        let result = t.update_counter(&key, &ops)?;
+        drop(t);
+
+        match result {
+            None => Err(EtsError::BadArg), // key not found
+            Some(vals) => {
+                if returns_list {
+                    let terms: Vec<Term> = vals.iter().map(|&n| Term(Repr::Int(n))).collect();
+                    Ok(vec_to_list(terms))
+                } else {
+                    // Single result.
+                    Ok(Term(Repr::Int(vals[0])))
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:foldl/3
+    // -----------------------------------------------------------------------
+
+    /// Fold over all objects in the table left-to-right, calling `fun_term`
+    /// with `(Object, Acc)` for each object.
+    ///
+    /// Traversal order: unspecified for hash-backed tables; ascending key
+    /// order for `ordered_set`.
+    ///
+    /// `proc` is the calling process handle, used to invoke the fun via
+    /// `BifProcess::apply_fun`.  The process handle is passed by mutable
+    /// reference because applying a fun may modify process state (e.g.
+    /// reduction counter, exception slot).
+    ///
+    /// OTP source: `lib/stdlib/src/ets.erl::foldl/3` (lines 2487-2508).
+    /// OTP's `foldl` iterates via `ets:first/1` + `ets:next_lookup/2`;
+    /// DREAM collects all objects up front (safe because ETS tables are
+    /// not coroutine-resumed across the fold in our single-threaded v0.4
+    /// model) and folds the resulting Vec.
+    pub fn foldl<P: BifProcess>(
+        &self,
+        proc: &mut P,
+        tid: &Term,
+        caller: &ErlPid,
+        fun_term: &Term,
+        initial_acc: Term,
+    ) -> Result<Term, EtsError> {
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_read(caller)?;
+        let objects = t.all_objects_foldl();
+        drop(t);
+
+        let mut acc = initial_acc;
+        for obj in objects {
+            let args = [obj, acc];
+            acc = proc
+                .apply_fun(fun_term, &args)
+                .map_err(|_| EtsError::BadArg)?;
+        }
+        Ok(acc)
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:foldr/3
+    // -----------------------------------------------------------------------
+
+    /// Fold over all objects in the table right-to-left, calling `fun_term`
+    /// with `(Object, Acc)` for each object.
+    ///
+    /// Traversal order: reverse of `foldl`.  For `ordered_set` this is
+    /// descending key order.
+    ///
+    /// OTP source: `lib/stdlib/src/ets.erl::foldr/3` (lines 2529-2550).
+    pub fn foldr<P: BifProcess>(
+        &self,
+        proc: &mut P,
+        tid: &Term,
+        caller: &ErlPid,
+        fun_term: &Term,
+        initial_acc: Term,
+    ) -> Result<Term, EtsError> {
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_read(caller)?;
+        let objects = t.all_objects_foldr();
+        drop(t);
+
+        let mut acc = initial_acc;
+        for obj in objects {
+            let args = [obj, acc];
+            acc = proc
+                .apply_fun(fun_term, &args)
+                .map_err(|_| EtsError::BadArg)?;
+        }
+        Ok(acc)
+    }
+
+    // -----------------------------------------------------------------------
     // Owner-exit hook construction
     // -----------------------------------------------------------------------
 
@@ -647,6 +864,140 @@ fn build_dollar_underscore_spec(pattern: &Term) -> Term {
     let body = atom_term("$_");
     let clause = Term(Repr::Tuple(vec![pattern.clone(), Term(Repr::Nil), body]));
     vec_to_list(vec![clause])
+}
+
+/// Parse a `{Pos, Value}` tuple or a list of `{Pos, Value}` tuples into a
+/// `Vec<(usize, Term)>`.
+///
+/// Returns `Err(EtsError::BadArg)` if the input is not a tuple or list of
+/// 2-tuples where the first element is a positive integer.
+///
+/// OTP source: `erl_db.c::do_update_element` -- the input normalisation that
+/// wraps a single tuple in a cons-list before iteration (line ~1390).
+fn parse_pos_val_list(pos_val: &Term) -> Result<Vec<(usize, Term)>, EtsError> {
+    let list = if matches!(pos_val.0, Repr::Tuple(_)) {
+        vec![pos_val.clone()]
+    } else {
+        term_to_list(pos_val).ok_or(EtsError::BadArg)?
+    };
+    let mut result = Vec::with_capacity(list.len());
+    for item in list {
+        let Repr::Tuple(elems) = &item.0 else {
+            return Err(EtsError::BadArg);
+        };
+        if elems.len() != 2 {
+            return Err(EtsError::BadArg);
+        }
+        let pos = match &elems[0].0 {
+            Repr::Int(n) if *n >= 1 => *n as usize,
+            _ => return Err(EtsError::BadArg),
+        };
+        result.push((pos, elems[1].clone()));
+    }
+    Ok(result)
+}
+
+/// Parse an `update_counter` operation argument into a `Vec<CounterOp>` and
+/// a flag indicating whether the original input was a list (affecting the
+/// return shape of `update_counter`).
+///
+/// `keypos` is the table's 1-based key position, used to expand a plain
+/// integer `Incr` into a `{keypos+1, Incr}` op per OTP semantics.
+///
+/// Accepts:
+/// - A plain integer `Incr` -- a single `(keypos+1, Incr)` op; `returns_list = false`.
+/// - A `{Pos, Incr}` tuple -- single op; `returns_list = false`.
+/// - A `{Pos, Incr, Threshold, WarpTo}` tuple -- single op with wrap;
+///   `returns_list = false`.
+/// - A list of the above tuple forms -- multiple ops; `returns_list = true`.
+///
+/// OTP source: `erl_db.c::do_update_counter` normalisation (lines ~1526-1540).
+fn parse_counter_ops(upop: &Term, keypos: usize) -> Result<(Vec<CounterOp>, bool), EtsError> {
+    match &upop.0 {
+        Repr::Int(incr) => {
+            // Plain integer: OTP creates {keypos+1, Incr} as the single op.
+            // Source: `if (is_integer(arg3)) { upop_list = CONS(cell,
+            //   TUPLE2(tuple, make_small(tb->common.keypos+1), arg3), NIL); }`
+            // (erl_db.c line ~1526)
+            Ok((
+                vec![CounterOp {
+                    pos: keypos + 1,
+                    incr: *incr,
+                    warp: None,
+                }],
+                false,
+            ))
+        }
+        Repr::Tuple(elems) => {
+            let op = parse_single_counter_op(elems)?;
+            Ok((vec![op], false))
+        }
+        _ => {
+            // Try as list of ops.
+            let list = term_to_list(upop).ok_or(EtsError::BadArg)?;
+            if list.is_empty() {
+                return Err(EtsError::BadArg);
+            }
+            let mut ops = Vec::with_capacity(list.len());
+            for item in list {
+                let Repr::Tuple(elems) = &item.0 else {
+                    return Err(EtsError::BadArg);
+                };
+                ops.push(parse_single_counter_op(elems)?);
+            }
+            Ok((ops, true))
+        }
+    }
+}
+
+/// Parse a single counter op from a tuple's element slice.
+///
+/// Handles arity 2 `{Pos, Incr}` and arity 4 `{Pos, Incr, Threshold, WarpTo}`.
+///
+/// OTP source: `do_update_counter` arityval switch (case 2 and case 4,
+/// lines ~1556-1600).
+fn parse_single_counter_op(elems: &[Term]) -> Result<CounterOp, EtsError> {
+    match elems.len() {
+        2 => {
+            let pos = match &elems[0].0 {
+                Repr::Int(n) if *n >= 1 => *n as usize,
+                _ => return Err(EtsError::BadArg),
+            };
+            let incr = match &elems[1].0 {
+                Repr::Int(n) => *n,
+                _ => return Err(EtsError::BadArg),
+            };
+            Ok(CounterOp {
+                pos,
+                incr,
+                warp: None,
+            })
+        }
+        4 => {
+            let pos = match &elems[0].0 {
+                Repr::Int(n) if *n >= 1 => *n as usize,
+                _ => return Err(EtsError::BadArg),
+            };
+            let incr = match &elems[1].0 {
+                Repr::Int(n) => *n,
+                _ => return Err(EtsError::BadArg),
+            };
+            let threshold = match &elems[2].0 {
+                Repr::Int(n) => *n,
+                _ => return Err(EtsError::BadArg),
+            };
+            let warp_to = match &elems[3].0 {
+                Repr::Int(n) => *n,
+                _ => return Err(EtsError::BadArg),
+            };
+            Ok(CounterOp {
+                pos,
+                incr,
+                warp: Some((threshold, warp_to)),
+            })
+        }
+        _ => Err(EtsError::BadArg),
+    }
 }
 
 /// Parse `ets:new/2` option list into `TableOptions`.
@@ -1217,5 +1568,426 @@ mod tests {
             .unwrap();
         let elem = reg.lookup_element(&tid, &owner, int(10), 3).unwrap();
         assert_eq!(elem, int(30));
+    }
+
+    // -----------------------------------------------------------------------
+    // lookup_element/4 -- default on missing key
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn lookup_element_default_returns_default_on_missing_key() {
+        // OTP: ets:lookup_element/4 returns Default when Key is absent.
+        // Source: erts/emulator/beam/erl_db.c::ets_lookup_element_4 (line 2972).
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let result = reg
+            .lookup_element_default(&tid, &owner, int(99), 1, atom("fallback"))
+            .unwrap();
+        assert_eq!(result, atom("fallback"));
+    }
+
+    #[test]
+    fn lookup_element_default_returns_element_when_key_found() {
+        // OTP: when key exists, lookup_element/4 returns the element like /3.
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(5), int(42)]))
+            .unwrap();
+        let result = reg
+            .lookup_element_default(&tid, &owner, int(5), 2, atom("fallback"))
+            .unwrap();
+        assert_eq!(result, int(42));
+    }
+
+    #[test]
+    fn lookup_element_default_badarg_on_out_of_range_pos() {
+        // OTP: ets:lookup_element/4 raises badarg when Pos > tuple_size(Obj).
+        // Source: erts/emulator/beam/erl_db.c::ets_lookup_element_4; the
+        // out-of-range case still raises badarg (different from missing-key).
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(5), int(42)]))
+            .unwrap();
+        let result = reg.lookup_element_default(&tid, &owner, int(5), 99, atom("default"));
+        assert_eq!(result, Err(EtsError::ElementNotFound));
+    }
+
+    // -----------------------------------------------------------------------
+    // update_element/3
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn update_element_updates_single_field() {
+        // OTP: ets:update_element(T, Key, {Pos, Value}) atomically updates
+        // the element at Pos in the stored tuple. Returns true.
+        // Source: erts/emulator/beam/erl_db.c::ets_update_element_3 (line 1464).
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(10), int(20)]))
+            .unwrap();
+        // Update position 2 to 99.
+        let pv = tuple(vec![int(2), int(99)]);
+        let result = reg.update_element(&tid, &owner, int(1), &pv).unwrap();
+        assert_eq!(result, atom("true"));
+        let updated = reg.lookup(&tid, &owner, int(1)).unwrap();
+        let list = term_to_list(&updated).unwrap();
+        assert_eq!(list[0], tuple(vec![int(1), int(99), int(20)]));
+    }
+
+    #[test]
+    fn update_element_list_of_updates_applied_atomically() {
+        // OTP: [{Pos,Val}, ...] form applies all updates in one operation.
+        // Source: erl_db.c::do_update_element two-pass loop (lines ~1420-1450).
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(10), int(20)]))
+            .unwrap();
+        let pv_list = list_term(vec![
+            tuple(vec![int(2), int(77)]),
+            tuple(vec![int(3), int(88)]),
+        ]);
+        let result = reg.update_element(&tid, &owner, int(1), &pv_list).unwrap();
+        assert_eq!(result, atom("true"));
+        let updated = reg.lookup(&tid, &owner, int(1)).unwrap();
+        let list = term_to_list(&updated).unwrap();
+        assert_eq!(list[0], tuple(vec![int(1), int(77), int(88)]));
+    }
+
+    #[test]
+    fn update_element_missing_key_returns_false() {
+        // OTP: ets:update_element/3 returns false when key not found.
+        // Source: erl_db.c::do_update_element DB_ERROR_BADKEY -> BIF_RET(am_false).
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let pv = tuple(vec![int(2), int(99)]);
+        let result = reg.update_element(&tid, &owner, int(999), &pv).unwrap();
+        assert_eq!(result, atom("false"));
+    }
+
+    #[test]
+    fn update_element_keypos_raises_badarg() {
+        // OTP: updating the key position is not allowed.
+        // Source: erl_db.c::do_update_element "position == keypos" check (line ~1415).
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
+            .unwrap();
+        // Attempt to update position 1 (the keypos).
+        let pv = tuple(vec![int(1), int(99)]);
+        let result = reg.update_element(&tid, &owner, int(1), &pv);
+        assert_eq!(result, Err(EtsError::BadArg));
+    }
+
+    #[test]
+    fn update_element_bag_table_raises_badarg() {
+        // OTP: update_element is not supported for bag/duplicate_bag tables.
+        // Source: erl_db.c::do_update_element "!(DB_SET | DB_ORDERED_SET)" check.
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let mut opts = default_opts();
+        opts.table_type = TableType::Bag;
+        let id = reg.new_table(atom("t"), opts, owner.clone()).unwrap();
+        let tid = id.to_term();
+        let pv = tuple(vec![int(2), int(99)]);
+        let result = reg.update_element(&tid, &owner, int(1), &pv);
+        assert_eq!(result, Err(EtsError::BadArg));
+    }
+
+    // -----------------------------------------------------------------------
+    // update_counter/3-4
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn update_counter_plain_incr_increments_keypos_plus_one_field() {
+        // OTP: ets:update_counter(T, Key, Incr) increments field at keypos+1.
+        // Source: erl_db.c::do_update_counter plain integer branch (line ~1526).
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
+            .unwrap();
+        let result = reg
+            .update_counter(&tid, &owner, int(1), &int(5), None)
+            .unwrap();
+        assert_eq!(result, int(15));
+        // Verify the stored value changed.
+        let stored = reg.lookup(&tid, &owner, int(1)).unwrap();
+        let list = term_to_list(&stored).unwrap();
+        assert_eq!(list[0], tuple(vec![int(1), int(15)]));
+    }
+
+    #[test]
+    fn update_counter_tuple_op_increments_specified_field() {
+        // OTP: ets:update_counter(T, Key, {Pos, Incr}).
+        // Source: erl_db.c::do_update_counter tuple-op branch.
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(0), int(100)]))
+            .unwrap();
+        let op = tuple(vec![int(3), int(-10)]);
+        let result = reg.update_counter(&tid, &owner, int(1), &op, None).unwrap();
+        assert_eq!(result, int(90));
+    }
+
+    #[test]
+    fn update_counter_warp_op_wraps_when_threshold_exceeded() {
+        // OTP: ets:update_counter(T, Key, {Pos, Incr, Threshold, WarpTo}).
+        // Source: erl_db.c::do_update_counter threshold/warp logic (line ~1630).
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(8)]))
+            .unwrap();
+        // Increment by 5; if result > 10, wrap to 0.
+        let op = tuple(vec![int(2), int(5), int(10), int(0)]);
+        let result = reg.update_counter(&tid, &owner, int(1), &op, None).unwrap();
+        // 8 + 5 = 13 > 10, so wraps to 0.
+        assert_eq!(result, int(0));
+    }
+
+    #[test]
+    fn update_counter_list_of_ops_returns_list() {
+        // OTP: when a list of ops is supplied, returns a list of new values.
+        // Source: erl_db.c::do_update_counter ret_list_prevp branch.
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(10), int(20)]))
+            .unwrap();
+        let ops = list_term(vec![
+            tuple(vec![int(2), int(1)]),
+            tuple(vec![int(3), int(-5)]),
+        ]);
+        let result = reg
+            .update_counter(&tid, &owner, int(1), &ops, None)
+            .unwrap();
+        let list = term_to_list(&result).unwrap();
+        assert_eq!(list, vec![int(11), int(15)]);
+    }
+
+    #[test]
+    fn update_counter_missing_key_raises_badarg() {
+        // OTP: ets:update_counter/3 raises badarg when key not found.
+        // Source: erl_db.c::do_update_counter DB_ERROR_BADPARAM on missing key.
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let result = reg.update_counter(&tid, &owner, int(99), &int(1), None);
+        assert_eq!(result, Err(EtsError::BadArg));
+    }
+
+    #[test]
+    fn update_counter_with_default_inserts_on_missing_key() {
+        // OTP: ets:update_counter/4 inserts default if key absent, then increments.
+        // Source: ets_update_counter_4 (line 1715).
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let default_obj = tuple(vec![int(42), int(0)]);
+        let result = reg
+            .update_counter(&tid, &owner, int(42), &int(3), Some(default_obj))
+            .unwrap();
+        assert_eq!(result, int(3));
+    }
+
+    // -----------------------------------------------------------------------
+    // foldl / foldr
+    // -----------------------------------------------------------------------
+
+    struct SumProcess {
+        /// The calls received: (fun_term, [obj, acc]).
+        calls: Vec<(Term, Vec<Term>)>,
+    }
+
+    impl SumProcess {
+        fn new() -> Self {
+            Self { calls: Vec::new() }
+        }
+    }
+
+    impl dreamvm_bif_traits::BifProcess for SumProcess {
+        fn set_exception(&mut self, _exc: dreamvm_error::Exception) {}
+        fn charge_reductions(&mut self, _cost: u32) {}
+        fn apply_fun(
+            &mut self,
+            fun_term: &Term,
+            args: &[Term],
+        ) -> Result<Term, dreamvm_error::Exception> {
+            self.calls.push((fun_term.clone(), args.to_vec()));
+            // Accumulator is args[1]; object is args[0].  Sum integers.
+            let val = match &args[0].0 {
+                Repr::Tuple(elems) => match &elems.get(1) {
+                    Some(t) => match &t.0 {
+                        Repr::Int(n) => *n,
+                        _ => 0,
+                    },
+                    None => 0,
+                },
+                _ => 0,
+            };
+            let acc = match &args[1].0 {
+                Repr::Int(n) => *n,
+                _ => 0,
+            };
+            Ok(Term(Repr::Int(acc + val)))
+        }
+    }
+
+    #[test]
+    fn foldl_sums_all_values() {
+        // OTP: ets:foldl(Fun, Acc0, Tab) folds left over table objects.
+        // Source: lib/stdlib/src/ets.erl::foldl/3 (line 2487).
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
+            .unwrap();
+        reg.insert(&tid, &owner, tuple(vec![int(2), int(20)]))
+            .unwrap();
+        reg.insert(&tid, &owner, tuple(vec![int(3), int(30)]))
+            .unwrap();
+        let mut proc = SumProcess::new();
+        let fun_term = atom("fake_fun"); // value is irrelevant; SumProcess ignores it
+        let result = reg
+            .foldl(&mut proc, &tid, &owner, &fun_term, int(0))
+            .unwrap();
+        // Sum of values: 10 + 20 + 30 = 60.
+        assert_eq!(result, int(60));
+        // Three calls made.
+        assert_eq!(proc.calls.len(), 3);
+    }
+
+    #[test]
+    fn foldl_empty_table_returns_initial_acc() {
+        // OTP: ets:foldl on an empty table returns Acc0.
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let mut proc = SumProcess::new();
+        let result = reg
+            .foldl(&mut proc, &tid, &owner, &atom("f"), int(42))
+            .unwrap();
+        assert_eq!(result, int(42));
+        assert!(proc.calls.is_empty());
+    }
+
+    #[test]
+    fn foldr_sums_all_values() {
+        // OTP: ets:foldr(Fun, Acc0, Tab) folds right over table objects.
+        // Source: lib/stdlib/src/ets.erl::foldr/3 (line 2529).
+        // For a sum the order does not affect the result; we verify the call
+        // count and final accumulator.
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let mut opts = default_opts();
+        opts.table_type = TableType::OrderedSet;
+        let id = reg.new_table(atom("t"), opts, owner.clone()).unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(5)]))
+            .unwrap();
+        reg.insert(&tid, &owner, tuple(vec![int(2), int(15)]))
+            .unwrap();
+        let mut proc = SumProcess::new();
+        let result = reg
+            .foldr(&mut proc, &tid, &owner, &atom("f"), int(0))
+            .unwrap();
+        assert_eq!(result, int(20));
+        assert_eq!(proc.calls.len(), 2);
+    }
+
+    #[test]
+    fn foldr_ordered_set_visits_in_reverse_key_order() {
+        // For ordered_set, foldr visits keys in descending order.
+        // We verify this by tracking which key (element 1) each call sees.
+        struct TrackingProcess {
+            visited_keys: Vec<i64>,
+        }
+        impl dreamvm_bif_traits::BifProcess for TrackingProcess {
+            fn set_exception(&mut self, _exc: dreamvm_error::Exception) {}
+            fn charge_reductions(&mut self, _cost: u32) {}
+            fn apply_fun(
+                &mut self,
+                _fun_term: &Term,
+                args: &[Term],
+            ) -> Result<Term, dreamvm_error::Exception> {
+                if let Repr::Tuple(elems) = &args[0].0
+                    && let Repr::Int(k) = &elems[0].0
+                {
+                    self.visited_keys.push(*k);
+                }
+                Ok(args[1].clone()) // pass acc through
+            }
+        }
+
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let mut opts = default_opts();
+        opts.table_type = TableType::OrderedSet;
+        let id = reg.new_table(atom("t"), opts, owner.clone()).unwrap();
+        let tid = id.to_term();
+        for k in [3i64, 1, 2] {
+            reg.insert(&tid, &owner, tuple(vec![int(k), int(k * 10)]))
+                .unwrap();
+        }
+        let mut proc = TrackingProcess {
+            visited_keys: Vec::new(),
+        };
+        reg.foldr(&mut proc, &tid, &owner, &atom("f"), atom("nil"))
+            .unwrap();
+        // Ordered_set foldr must visit in descending key order.
+        assert_eq!(proc.visited_keys, vec![3, 2, 1]);
     }
 }

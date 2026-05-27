@@ -466,3 +466,205 @@ end),
 ets:give_away(T, Heir, gift_data).
 """
 expected_tag = "transfer_message_shape"
+
+# ---------------------------------------------------------------------------
+# ets:lookup_element/4 (OTP 26+) -- default on missing key
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, [set, public]),
+#   ets:insert(T, {1, hello}),
+#   hello = ets:lookup_element(T, 1, 2, fallback),
+#   fallback = ets:lookup_element(T, 99, 2, fallback).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "lookup_element_4_returns_default_on_missing_key"
+bif = "lookup_element_4"
+description = "lookup_element/4: returns Default when key is absent (OTP 26+)"
+otp_verification = """
+T = ets:new(t, [set, public]),
+fallback = ets:lookup_element(T, 99, 1, fallback).
+"""
+expected_value = "fallback"
+
+[[entries]]
+name = "lookup_element_4_returns_element_when_key_found"
+bif = "lookup_element_4"
+description = "lookup_element/4: returns element when key is present"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, hello}),
+hello = ets:lookup_element(T, 1, 2, fallback).
+"""
+expected_value = "hello"
+
+# ---------------------------------------------------------------------------
+# ets:update_element/3 -- in-place field update
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, [set, public]),
+#   ets:insert(T, {1, old, extra}),
+#   true = ets:update_element(T, 1, {2, new}),
+#   [{1, new, extra}] = ets:lookup(T, 1).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "update_element_returns_true_on_existing_key"
+bif = "update_element"
+description = "update_element/3: returns true and updates field when key exists"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, old, extra}),
+true = ets:update_element(T, 1, {2, new}),
+[{1, new, extra}] = ets:lookup(T, 1).
+"""
+expected_value = "true"
+
+[[entries]]
+name = "update_element_returns_false_on_missing_key"
+bif = "update_element"
+description = "update_element/3: returns false when key is absent"
+otp_verification = """
+T = ets:new(t, [set, public]),
+false = ets:update_element(T, 99, {2, new}).
+"""
+expected_value = "false"
+
+[[entries]]
+name = "update_element_list_form_updates_multiple_fields"
+bif = "update_element"
+description = "update_element/3: [{Pos,Val},...] form atomically updates multiple fields"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {key, 10, 20}),
+true = ets:update_element(T, key, [{2, 77}, {3, 88}]),
+[{key, 77, 88}] = ets:lookup(T, key).
+"""
+expected_value = "true"
+
+[[entries]]
+name = "update_element_bag_raises_badarg"
+bif = "update_element"
+description = "update_element/3: bag tables are not supported; raises badarg"
+otp_verification = """
+T = ets:new(t, [bag, public]),
+try ets:update_element(T, 1, {2, new})
+catch error:badarg -> ok
+end.
+"""
+expected_exception = "error:badarg"
+
+# ---------------------------------------------------------------------------
+# ets:update_counter/3-4 -- atomic counter update
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, [set, public]),
+#   ets:insert(T, {1, 0}),
+#   5 = ets:update_counter(T, 1, 5),
+#   [{1, 5}] = ets:lookup(T, 1).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "update_counter_plain_incr_increments_counter"
+bif = "update_counter"
+description = "update_counter/3: plain integer increments field at keypos+1"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, 0}),
+5 = ets:update_counter(T, 1, 5),
+[{1, 5}] = ets:lookup(T, 1).
+"""
+expected_value = "5"
+
+[[entries]]
+name = "update_counter_tuple_op_increments_specified_field"
+bif = "update_counter"
+description = "update_counter/3: {Pos, Incr} tuple form"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {key, 100}),
+90 = ets:update_counter(T, key, {2, -10}).
+"""
+expected_value = "90"
+
+[[entries]]
+name = "update_counter_warp_wraps_when_threshold_exceeded"
+bif = "update_counter"
+description = "update_counter/3: {Pos,Incr,Threshold,WarpTo} wraps at threshold"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, 8}),
+0 = ets:update_counter(T, 1, {2, 5, 10, 0}).
+"""
+expected_value = "0"
+
+[[entries]]
+name = "update_counter_missing_key_raises_badarg"
+bif = "update_counter"
+description = "update_counter/3: raises badarg when key is absent"
+otp_verification = """
+T = ets:new(t, [set, public]),
+try ets:update_counter(T, missing, 1)
+catch error:badarg -> ok
+end.
+"""
+expected_exception = "error:badarg"
+
+[[entries]]
+name = "update_counter_4_inserts_default_on_missing_key"
+bif = "update_counter_4"
+description = "update_counter/4: inserts default tuple when key is absent"
+otp_verification = """
+T = ets:new(t, [set, public]),
+3 = ets:update_counter(T, 42, 3, {42, 0}),
+[{42, 3}] = ets:lookup(T, 42).
+"""
+expected_value = "3"
+
+# ---------------------------------------------------------------------------
+# ets:foldl/3 -- left fold over table
+#
+# Verified against OTP 28.3:
+#   T = ets:new(t, [set, public]),
+#   ets:insert(T, {1, 10}), ets:insert(T, {2, 20}), ets:insert(T, {3, 30}),
+#   60 = ets:foldl(fun({_,V}, Acc) -> Acc + V end, 0, T).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "foldl_sums_values"
+bif = "foldl"
+description = "foldl/3: accumulates over all objects; sum of second elements"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, 10}),
+ets:insert(T, {2, 20}),
+ets:insert(T, {3, 30}),
+60 = ets:foldl(fun({_,V}, Acc) -> Acc + V end, 0, T).
+"""
+expected_value = "60"
+
+[[entries]]
+name = "foldl_empty_table_returns_acc0"
+bif = "foldl"
+description = "foldl/3: empty table returns Acc0 unchanged"
+otp_verification = """
+T = ets:new(t, [set, public]),
+seed = ets:foldl(fun(_, A) -> A end, seed, T).
+"""
+expected_value = "seed"
+
+# ---------------------------------------------------------------------------
+# ets:foldr/3 -- right fold over table
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "foldr_sums_values"
+bif = "foldr"
+description = "foldr/3: accumulates over all objects (same as foldl for sum)"
+otp_verification = """
+T = ets:new(t, [ordered_set, public]),
+ets:insert(T, {1, 5}),
+ets:insert(T, {2, 15}),
+20 = ets:foldr(fun({_,V}, Acc) -> Acc + V end, 0, T).
+"""
+expected_value = "20"

@@ -17,6 +17,7 @@
 //! `erl -noshell -eval "<expression>, halt(0)"`.
 //! The oracle TOML records the OTP verification expression as documentation.
 
+use dreamvm_bif_traits::BifProcess;
 use dreamvm_ets::{AccessMode, EtsError, EtsRegistry, TableOptions, TableType};
 use dreamvm_ets::{term_to_list, vec_to_list};
 use dreamvm_term::{Repr, Term};
@@ -534,4 +535,314 @@ fn oracle_give_away_transfer_message_shape() {
         panic!("fourth element must be atom");
     };
     assert_eq!(data.atom().as_str(), "gift_data");
+}
+
+// ---------------------------------------------------------------------------
+// v0.4 BIFs: lookup_element/4, update_element/3, update_counter/3-4,
+//            foldl/3, foldr/3
+// ---------------------------------------------------------------------------
+
+// Minimal BifProcess for fold oracle tests.
+//
+// Implements a summation fold: extracts the second element of the object
+// tuple, adds it to the running i64 accumulator stored in Repr::Int.
+struct SumFoldProcess;
+
+impl BifProcess for SumFoldProcess {
+    fn set_exception(&mut self, _exc: dreamvm_error::Exception) {}
+    fn charge_reductions(&mut self, _cost: u32) {}
+    fn apply_fun(
+        &mut self,
+        _fun_term: &Term,
+        args: &[Term],
+    ) -> Result<Term, dreamvm_error::Exception> {
+        // args[0] = {Key, Value}; args[1] = Acc (Int).
+        let val = match &args[0].0 {
+            Repr::Tuple(elems) => match elems.get(1) {
+                Some(t) => match t.0 {
+                    Repr::Int(n) => n,
+                    _ => 0,
+                },
+                None => 0,
+            },
+            _ => 0,
+        };
+        let acc = match args[1].0 {
+            Repr::Int(n) => n,
+            _ => 0,
+        };
+        Ok(Term(Repr::Int(acc + val)))
+    }
+}
+
+#[test]
+fn oracle_lookup_element_4_returns_default_on_missing_key() {
+    // OTP: ets:lookup_element(T, 99, 1, fallback) = fallback when 99 absent.
+    // Source: erts/emulator/beam/erl_db.c::ets_lookup_element_4 (line 2972);
+    // DB_ERROR_BADKEY branch returns Default.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    let result = reg
+        .lookup_element_default(&tid, &owner, int(99), 1, atom_term("fallback"))
+        .unwrap();
+    assert_eq!(result, atom_term("fallback"));
+}
+
+#[test]
+fn oracle_lookup_element_4_returns_element_when_key_found() {
+    // OTP: ets:lookup_element(T, 1, 2, fallback) = hello after insert({1, hello}).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("hello")]))
+        .unwrap();
+    let result = reg
+        .lookup_element_default(&tid, &owner, int(1), 2, atom_term("fallback"))
+        .unwrap();
+    assert_eq!(result, atom_term("hello"));
+}
+
+#[test]
+fn oracle_update_element_returns_true_on_existing_key() {
+    // OTP: ets:update_element(T, 1, {2, new}) = true when key exists.
+    // Source: erl_db.c::do_update_element DB_ERROR_NONE -> BIF_RET(am_true).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    reg.insert(
+        &tid,
+        &owner,
+        tuple(vec![int(1), atom_term("old"), atom_term("extra")]),
+    )
+    .unwrap();
+    let pv = tuple(vec![int(2), atom_term("new")]);
+    let result = reg.update_element(&tid, &owner, int(1), &pv).unwrap();
+    assert_eq!(result, atom_term("true"));
+    let lookup = reg.lookup(&tid, &owner, int(1)).unwrap();
+    let objs = term_to_list_vec(&lookup);
+    assert_eq!(
+        objs,
+        vec![tuple(vec![int(1), atom_term("new"), atom_term("extra")])]
+    );
+}
+
+#[test]
+fn oracle_update_element_returns_false_on_missing_key() {
+    // OTP: ets:update_element(T, 99, {2, new}) = false when key absent.
+    // Source: erl_db.c::do_update_element DB_ERROR_BADKEY -> BIF_RET(am_false).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    let pv = tuple(vec![int(2), atom_term("new")]);
+    let result = reg.update_element(&tid, &owner, int(99), &pv).unwrap();
+    assert_eq!(result, atom_term("false"));
+}
+
+#[test]
+fn oracle_update_element_list_form_updates_multiple_fields() {
+    // OTP: [{key, 77, 88}] after [{2,77},{3,88}] update.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, &owner, tuple(vec![int(1), int(10), int(20)]))
+        .unwrap();
+    let pv_list = list(vec![
+        tuple(vec![int(2), int(77)]),
+        tuple(vec![int(3), int(88)]),
+    ]);
+    let result = reg.update_element(&tid, &owner, int(1), &pv_list).unwrap();
+    assert_eq!(result, atom_term("true"));
+    let lookup = reg.lookup(&tid, &owner, int(1)).unwrap();
+    let objs = term_to_list_vec(&lookup);
+    assert_eq!(objs, vec![tuple(vec![int(1), int(77), int(88)])]);
+}
+
+#[test]
+fn oracle_update_element_bag_raises_badarg() {
+    // OTP: ets:update_element on a bag table raises error:badarg.
+    // Source: erl_db.c::do_update_element "!(DB_SET|DB_ORDERED_SET)" check.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        table_type: TableType::Bag,
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    let pv = tuple(vec![int(2), int(99)]);
+    let result = reg.update_element(&tid, &owner, int(1), &pv);
+    assert!(result.is_err(), "update_element on bag must fail");
+}
+
+#[test]
+fn oracle_update_counter_plain_incr_increments_counter() {
+    // OTP: 5 = ets:update_counter(T, 1, 5) after insert({1, 0}).
+    // Source: erl_db.c::do_update_counter plain integer form (line ~1526).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, &owner, tuple(vec![int(1), int(0)]))
+        .unwrap();
+    let result = reg
+        .update_counter(&tid, &owner, int(1), &int(5), None)
+        .unwrap();
+    assert_eq!(result, int(5));
+    let stored = reg.lookup(&tid, &owner, int(1)).unwrap();
+    let objs = term_to_list_vec(&stored);
+    assert_eq!(objs, vec![tuple(vec![int(1), int(5)])]);
+}
+
+#[test]
+fn oracle_update_counter_tuple_op_increments_specified_field() {
+    // OTP: 90 = ets:update_counter(T, key, {2, -10}) after insert({key, 100}).
+    // Source: erl_db.c::do_update_counter {Pos, Incr} tuple branch.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, &owner, tuple(vec![atom_term("key"), int(100)]))
+        .unwrap();
+    let op = tuple(vec![int(2), int(-10)]);
+    let result = reg
+        .update_counter(&tid, &owner, atom_term("key"), &op, None)
+        .unwrap();
+    assert_eq!(result, int(90));
+}
+
+#[test]
+fn oracle_update_counter_warp_wraps_when_threshold_exceeded() {
+    // OTP: 0 = ets:update_counter(T, 1, {2, 5, 10, 0}) after insert({1, 8}).
+    // 8 + 5 = 13 > 10, so wraps to 0.
+    // Source: erl_db.c::do_update_counter warp logic (line ~1630).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, &owner, tuple(vec![int(1), int(8)]))
+        .unwrap();
+    let op = tuple(vec![int(2), int(5), int(10), int(0)]);
+    let result = reg.update_counter(&tid, &owner, int(1), &op, None).unwrap();
+    assert_eq!(result, int(0));
+}
+
+#[test]
+fn oracle_update_counter_missing_key_raises_badarg() {
+    // OTP: ets:update_counter(T, missing, 1) raises error:badarg.
+    // Source: erl_db.c::do_update_counter DB_ERROR_BADPARAM on missing key.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    let result = reg.update_counter(&tid, &owner, int(99), &int(1), None);
+    assert!(result.is_err(), "update_counter on missing key must fail");
+}
+
+#[test]
+fn oracle_update_counter_4_inserts_default_on_missing_key() {
+    // OTP: 3 = ets:update_counter(T, 42, 3, {42, 0}); [{42,3}] = ets:lookup(T,42).
+    // Source: ets_update_counter_4 (line 1715) inserts default then increments.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    let default_obj = tuple(vec![int(42), int(0)]);
+    let result = reg
+        .update_counter(&tid, &owner, int(42), &int(3), Some(default_obj))
+        .unwrap();
+    assert_eq!(result, int(3));
+    let stored = reg.lookup(&tid, &owner, int(42)).unwrap();
+    let objs = term_to_list_vec(&stored);
+    assert_eq!(objs, vec![tuple(vec![int(42), int(3)])]);
+}
+
+#[test]
+fn oracle_foldl_sums_values() {
+    // OTP: 60 = ets:foldl(fun({_,V},Acc) -> Acc+V end, 0, T)
+    //           after inserting {1,10},{2,20},{3,30}.
+    // Source: lib/stdlib/src/ets.erl::foldl/3 (line 2487).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
+        .unwrap();
+    reg.insert(&tid, &owner, tuple(vec![int(2), int(20)]))
+        .unwrap();
+    reg.insert(&tid, &owner, tuple(vec![int(3), int(30)]))
+        .unwrap();
+    let mut proc = SumFoldProcess;
+    let fun_term = nil();
+    let result = reg
+        .foldl(&mut proc, &tid, &owner, &fun_term, int(0))
+        .unwrap();
+    assert_eq!(result, int(60));
+}
+
+#[test]
+fn oracle_foldl_empty_table_returns_acc0() {
+    // OTP: seed = ets:foldl(fun(_, A) -> A end, seed, T) on empty table.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    let mut proc = SumFoldProcess;
+    let result = reg
+        .foldl(&mut proc, &tid, &owner, &nil(), atom_term("seed"))
+        .unwrap();
+    assert_eq!(result, atom_term("seed"));
+}
+
+#[test]
+fn oracle_foldr_sums_values() {
+    // OTP: 20 = ets:foldr(fun({_,V},Acc) -> Acc+V end, 0, T)
+    //           after inserting {1,5},{2,15}.
+    // Source: lib/stdlib/src/ets.erl::foldr/3 (line 2529).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        table_type: TableType::OrderedSet,
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, &owner, tuple(vec![int(1), int(5)]))
+        .unwrap();
+    reg.insert(&tid, &owner, tuple(vec![int(2), int(15)]))
+        .unwrap();
+    let mut proc = SumFoldProcess;
+    let result = reg.foldr(&mut proc, &tid, &owner, &nil(), int(0)).unwrap();
+    assert_eq!(result, int(20));
 }

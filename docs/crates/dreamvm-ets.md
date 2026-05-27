@@ -1,7 +1,7 @@
 # dreamvm-ets
 
 Status: ready
-Milestone: v0.3
+Milestone: v0.4
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -34,12 +34,14 @@ is deferred.
 - Backends: `HashMap<Term, Vec<Term>>` for set/bag/duplicate_bag; `BTreeMap`
   for `ordered_set`.
 - Table-level `RwLock` for concurrent read access.
-- Core BIFs shipped (20):
+- Core BIFs shipped (26):
   - `ets:new/2` -- table creation with full option parsing
     (`parse_table_options` is a public export for BIF dispatch callers).
   - `ets:insert/2` -- single tuple or list of tuples.
   - `ets:lookup/2` -- returns BEAM list of matching objects.
   - `ets:lookup_element/3` -- 1-based element extraction.
+  - `ets:lookup_element/4` -- 1-based element extraction with default on
+    missing key (OTP 26+); `EtsRegistry::lookup_element_default`.
   - `ets:member/2` -- key membership test.
   - `ets:delete/1` -- destroy table.
   - `ets:delete/2` -- delete all objects by key.
@@ -52,6 +54,14 @@ is deferred.
   - `ets:match_object/2` -- pattern match returning full objects.
   - `ets:give_away/3` -- ownership transfer; returns ETS-TRANSFER message.
   - `handle_owner_exit` -- owner-exit signaling; destroy or transfer to heir.
+  - `ets:update_element/3` -- atomic in-place update of one or more tuple
+    fields; `{Pos, Value}` or `[{Pos, Value}]` form. Set/ordered_set only.
+  - `ets:update_counter/3` -- atomic counter increment/decrement; plain
+    integer, `{Pos, Incr}`, `{Pos, Incr, Threshold, WarpTo}`, or list form.
+  - `ets:update_counter/4` -- same as `/3` with a default object inserted
+    when the key is absent.
+  - `ets:foldl/3` -- left fold over table via `BifProcess::apply_fun`.
+  - `ets:foldr/3` -- right fold over table via `BifProcess::apply_fun`.
 - Match-spec compiler and evaluator for `ets:select/2` (wired; not a stub).
   Supported guard set: `==`, `/=`, `=:=`, `=/=`, `<`, `>`, `=<`, `>=`,
   `is_integer`, `is_atom`, `is_float`, `is_list`, `is_tuple`, `is_binary`,
@@ -82,52 +92,50 @@ is deferred.
 
 ### Deferred (with engineering reason)
 
-- **`ets:update_element/3`, `ets:update_counter/3-4`**: in-place element and
-  counter update BIFs. Deferred to v0.4: requires atomic read-modify-write on
-  the table entry, which interacts with the v0.4 per-shard locking design.
-  The current table-level `RwLock` would make a safe implementation possible
-  but the semantics of counter wrapping (`{wrap, Limit}` and
-  `{wrap, Min, Max}`) add surface area not required for gen_server or
-  Phoenix.PubSub at v0.3.
-- **`ets:lookup_element/4`** (the 4-arity form with a `Default` argument):
-  introduced in OTP 26. Deferred to v0.4 alongside the option-tuple parse
-  extension. `lookup_element/3` is shipped.
-- **`ets:foldl/3`, `ets:foldr/3`**: fun-invocation surface not available at
-  layer 7 without circular dependency into the interpreter; same engineering
-  reason as lists/maps higher-order deferrals. Deferred to v0.4.
-- **Full match-spec guard language.** v0.3 implements the subset used by
+- **Full match-spec guard language.** v0.3/v0.4 implement the subset used by
   `ets:select` in Phoenix.PubSub tables. The full OTP guard language (arithmetic
   guards `+/2`, `element/2` inside guards, `orelse`/`andalso` with side
-  effects) defers to v0.4 alongside the full DMC opcode set. Engineering reason:
+  effects) defers to v0.5 alongside the full DMC opcode set. Engineering reason:
   implement what the acceptance test exercises; validate the design before
   building out the full evaluator.
-- **CATree backend**: requires per-key sharding + lock-free reads; v0.4
-  optimisation once benchmarks surface contention.
-- **Match-spec compiled-to-native**: v0.4 alongside Cranelift JIT.
+- **CATree backend**: requires per-key sharding + lock-free reads; v0.5
+  optimisation once the concurrent scheduler and benchmarks surface contention.
+  Decision at A3 chunk start: neither `crossbeam-skiplist` nor `parking_lot`
+  is in workspace deps; the existing `std::sync::RwLock` over `BTreeMap` is
+  functionally equivalent for `ordered_set` at v0.4 single-scheduler scale.
+  The `read_concurrency`/`write_concurrency` flags are accepted and stored but
+  have no structural shard effect until the concurrent scheduler lands.
+- **Match-spec compiled-to-native**: v0.5 alongside Cranelift JIT.
 - **`read_concurrency`/`write_concurrency` sharding**: accepted and stored;
-  no shard split at v0.3. Engineering reason: shard implementation requires
-  v0.4 concurrent scheduler.
+  no shard split at v0.4. Engineering reason: shard implementation requires
+  the v0.5 concurrent scheduler; shard-free is correct and sufficient for
+  single-scheduler operation.
 - **`decentralized_counters`**: counters scoped to multi-scheduler concurrency;
-  v0.4+.
-- **ETS-to-dets sync.** Not required until Mnesia support is targeted (v0.4+).
+  v0.5+.
+- **ETS-to-dets sync.** Not required until Mnesia support is targeted (v0.5+).
 - **Multi-tenant ETS quotas (per-tenant table limits, reduction budgets).** v0.5+
-  per the multi-tenant security roadmap; single-tenant trust model at v0.3.
+  per the multi-tenant security roadmap; single-tenant trust model at v0.4.
+- **`#[bif]` dispatch shims for `ets:*/N` MFAs**: the `EtsRegistry` API is
+  complete but no `ets:*/N` MFA dispatch entries are registered in
+  `dreamvm-bif-erlang`'s BIF table. Coordinated v0.4 chunk lands the
+  ets:*/persistent_term:*/code:* shim set.
 
 ## Definition of done
 
 - [x] Four table types functional with correct OTP access semantics.
-- [x] Core BIF set implemented and passing the differential oracle (21 BIFs;
-      26 oracle entries; all tests green).
+- [x] Core BIF set implemented and passing the differential oracle (26 BIFs;
+      40 oracle entries; all tests green).
 - [x] Match-spec compiler and evaluator for `ets:select/2` (wired, not a stub).
 - [x] Heir/give_away protocol and owner-exit signaling.
 - [x] Table-level RwLock.
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean.
 - [x] All workspace gates green (fmt-check + clippy + build + test + check-layers).
 - [x] Oracle entries committed (`tests/oracles/ets_oracle.toml`).
-- [ ] `ets:update_element/3`, `ets:update_counter/3-4` -- deferred to v0.4
-      (see Deferred section).
-- [ ] `ets:lookup_element/4` -- deferred to v0.4 (see Deferred section).
-- [ ] `ets:foldl/3`, `ets:foldr/3` -- deferred to v0.4 (see Deferred section).
+- [x] `ets:update_element/3` -- shipped at v0.4 (see A3 chunk).
+- [x] `ets:update_counter/3-4` -- shipped at v0.4 (see A3 chunk).
+- [x] `ets:lookup_element/4` -- shipped at v0.4 (see A3 chunk).
+- [x] `ets:foldl/3`, `ets:foldr/3` -- shipped at v0.4 via `BifProcess::apply_fun`
+      (see A3 chunk; higher-order surface now available via `dreamvm-bif-traits`).
 
 ## Performance budget
 
@@ -140,23 +148,20 @@ is deferred.
 
 ## Test strategy
 
-- **Differential oracle**: 26 entries in `tests/oracles/ets_oracle.toml` against
-  OTP 28.3, verified green by `cargo xtask gen-ets-oracle` (5 spot-checks:
-  `member/2` on fresh table, `insert/lookup` roundtrip, `ordered_set first/1`,
-  bag multi-entry, `select/2` with guard filter). Coverage: all 20 shipped BIF
-  operations have at least one oracle entry; bag, ordered_set, set table types
-  covered; error shapes for `badarg` on non-tuple insert and delete of
-  non-existent table covered.
-- **Oracle gap (v0.3 scope boundary)**: `ets:update_element/3`,
-  `ets:update_counter/3-4`, `ets:lookup_element/4`, `ets:foldl/3`, and
-  `ets:foldr/3` have no oracle entries because they are not shipped at v0.3
-  (engineering reasons documented in the Deferred section; counter semantics,
-  option-tuple parse extension, and fun-invocation surface). Oracle entries land
-  with the implementations at v0.4.
+- **Differential oracle**: 40 entries in `tests/oracles/ets_oracle.toml` against
+  OTP 28.3 (26 v0.3 entries + 14 v0.4 entries for the new BIF surface).
+  Coverage: all 26 shipped BIF operations have at least one oracle entry; bag,
+  ordered_set, set table types covered; error shapes for `badarg` covered.
+  v0.4 entries spot-check `lookup_element/4` default semantics,
+  `update_element/3` both true/false/badarg cases, `update_counter/3-4`
+  plain/tuple/warp/list/missing/default forms, `foldl/3` sum and empty-table,
+  `foldr/3` sum.
 - **Constructed-input tests**: access-control violations; missing-table errors;
-  heir protocol state transitions; all four table types; match-spec guard forms.
-  Unit tests in `src/table.rs` (21 tests) + `src/registry.rs` (29 tests) +
-  `src/match_spec.rs` (19 tests) + `src/owner_exit.rs` (3 tests) = 72 unit tests.
+  heir protocol state transitions; all four table types; match-spec guard forms;
+  `update_element` keypos/bag restrictions; `update_counter` warp semantics;
+  `foldl`/`foldr` ordering on `ordered_set`.
+  Unit tests in `src/table.rs` (21 tests) + `src/registry.rs` (47 tests) +
+  `src/match_spec.rs` (19 tests) + `src/owner_exit.rs` (3 tests) = 90 unit tests.
 - **Real fixtures**: OTP-behaviour and Phoenix.PubSub `.beam` files that use ETS
   (deferred to G1 acceptance chunk).
 
@@ -166,12 +171,13 @@ Sync core (table data structures, match-spec evaluator). Owner-exit signaling
 interfaces with `dreamvm-process` via a hook trait. Layer-7 crate; may hold
 `Arc<RwLock<Table>>` for concurrent access. No async at this layer per ADR 0002.
 
-## Dependencies (v0.3)
+## Dependencies (v0.4)
 
 - `dreamvm-term` (path dep) -- `Term` as keys and values.
 - `dreamvm-process` (path dep) -- `Pid` type for ownership.
 - `dreamvm-error` (path dep) -- `Exception` for BIF error conversion.
 - `dreamvm-atom-table` (path dep) -- atom interning (used transitively).
+- `dreamvm-bif-traits` (path dep) -- `BifProcess::apply_fun` for `foldl`/`foldr`.
 - `erly-symbols` (workspace) -- `Atom`, `Pid` identity types.
 
 ## Open questions
