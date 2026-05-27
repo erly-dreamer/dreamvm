@@ -43,7 +43,7 @@ mod exc;
 pub mod process;
 mod type_tests;
 
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+pub use dispatch::{BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry};
 pub use process::{
     CANCEL_TIMER_COST,
     DEMONITOR1_COST,

@@ -39,6 +39,102 @@ pub use dreamvm_error::{Class, Exception};
 pub use dreamvm_term::{AtomIndex, Repr, Term};
 
 // ---------------------------------------------------------------------------
+// Internal: build_bif_table
+// ---------------------------------------------------------------------------
+
+/// Build the full merged BIF dispatch table.
+///
+/// Starts from the static 18-BIF `erlang:*` registry and extends with all
+/// pure BIF crates active at v0.4:
+/// - `lists:*`         (38 BIFs, dreamvm-bif-lists)
+/// - `maps:*`          (16 BIFs, dreamvm-bif-maps)
+/// - `crypto:*`        (7 BIFs, dreamvm-bif-crypto)
+/// - `persistent_term:*` (7 BIFs, dreamvm-persistent-term)
+/// - `asn1rt_nif:*`    (3 BIFs, dreamvm-bif-asn1)
+/// - `gen_tcp:*` / `inet:*` (13 BIFs, dreamvm-bif-inet)
+///
+/// ETS BIFs (`ets:*`) are process-context BIFs that require `&mut EtsRegistry`
+/// and are dispatched through `dreamvm-interp`'s `EtsBifCtx` fallback chain
+/// rather than through the pure `BifTable`. See `dreamvm-ets::EtsBifTable`.
+///
+/// code:* BIFs are deferred: `code:load_file/1`, `code:purge/1`, and friends
+/// need access to `Arc<DreamModule>` + `ProcessTable` + the IR lowering
+/// pipeline. Wiring them requires a `CodeBifCtx` analogous to `EtsBifCtx`;
+/// deferred to a follow-on chunk once the code-server integration in
+/// `dreamvm-interp` is designed.
+fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
+    let mut table = dreamvm_bif_erlang::BifTable::new();
+
+    // --- lists:* ---
+    table.extend(dreamvm_bif_lists::BIF_REGISTRY.iter().map(|e| {
+        (
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+        )
+    }));
+
+    // --- maps:* ---
+    table.extend(dreamvm_bif_maps::BIF_REGISTRY.iter().map(|e| {
+        (
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+        )
+    }));
+
+    // --- crypto:* ---
+    table.extend(dreamvm_bif_crypto::BIF_REGISTRY.iter().map(|e| {
+        (
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+        )
+    }));
+
+    // --- persistent_term:* ---
+    table.extend(dreamvm_persistent_term::BIF_REGISTRY.iter().map(|e| {
+        (
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+        )
+    }));
+
+    // --- asn1rt_nif:* ---
+    table.extend(dreamvm_bif_asn1::BIF_REGISTRY.iter().map(|e| {
+        (
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+        )
+    }));
+
+    // --- gen_tcp:* and inet:* ---
+    table.extend(dreamvm_bif_inet::BIF_REGISTRY.iter().map(|e| {
+        (
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+        )
+    }));
+
+    table
+}
+
+// ---------------------------------------------------------------------------
 // Internal: AtomLowerer adapter
 // ---------------------------------------------------------------------------
 
@@ -160,7 +256,7 @@ impl Vm {
     pub fn new() -> Self {
         Self {
             atom_table: dreamvm_atom_table::AtomTable::default(),
-            bif_table: dreamvm_bif_erlang::BifTable::new(),
+            bif_table: build_bif_table(),
             modules: ModuleStore::new(),
         }
     }
@@ -338,15 +434,14 @@ impl Vm {
             });
         }
 
-        // Build a scheduler with a fresh atom table and BIF table.
+        // Build a scheduler with a fresh atom table and merged BIF table.
         // `AtomIndex` equality is defined on the canonical atom string (not the
         // packed integer), so atom indices from `self.atom_table` (used in the
         // loaded `DreamModule`) compare correctly against atoms interned into the
         // scheduler's fresh table.
-        // `BifTable::new()` is cheap (static registry hash).
         let mut sched = dreamvm_sched::Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
+            build_bif_table(),
         );
 
         let entry_pid = sched.spawn(
@@ -1012,5 +1107,100 @@ mod tests {
                 "gen_server must export {f}/{a}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // A5: BIF dispatch shim sweep -- merged table MFA resolution
+    //
+    // build_bif_table() merges erlang:*, lists:*, maps:*, crypto:*,
+    // persistent_term:*, asn1rt_nif:*, and gen_tcp:*/inet:* into a single
+    // BifTable. Each test here verifies that a representative MFA from each
+    // wired crate resolves via the merged table.
+    //
+    // ETS BIFs (ets:*) are NOT in the pure BifTable; they route through
+    // EtsBifTable in the interpreter's ProcessBifCtx fallback chain.
+    // code:* BIFs are deferred pending CodeBifCtx design.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn merged_table_resolves_erlang_add() {
+        // Baseline: the static erlang:+/2 must still be present after extending.
+        let table = build_bif_table();
+        assert!(
+            table.lookup("erlang", "+", 2).is_some(),
+            "erlang:+/2 must resolve in the merged BIF table"
+        );
+    }
+
+    #[test]
+    fn merged_table_resolves_lists_reverse() {
+        // dreamvm-bif-lists wired via A5.
+        let table = build_bif_table();
+        assert!(
+            table.lookup("lists", "reverse", 1).is_some(),
+            "lists:reverse/1 must resolve in the merged BIF table"
+        );
+    }
+
+    #[test]
+    fn merged_table_resolves_maps_new() {
+        // dreamvm-bif-maps wired via A5.
+        let table = build_bif_table();
+        assert!(
+            table.lookup("maps", "new", 0).is_some(),
+            "maps:new/0 must resolve in the merged BIF table"
+        );
+    }
+
+    #[test]
+    fn merged_table_resolves_crypto_hash() {
+        // dreamvm-bif-crypto wired via A5.
+        let table = build_bif_table();
+        assert!(
+            table.lookup("crypto", "hash", 2).is_some(),
+            "crypto:hash/2 must resolve in the merged BIF table"
+        );
+    }
+
+    #[test]
+    fn merged_table_resolves_persistent_term_get() {
+        // dreamvm-persistent-term wired via A5.
+        let table = build_bif_table();
+        assert!(
+            table.lookup("persistent_term", "get", 1).is_some(),
+            "persistent_term:get/1 must resolve in the merged BIF table"
+        );
+    }
+
+    #[test]
+    fn merged_table_resolves_asn1rt_nif_encode_per_complete() {
+        // dreamvm-bif-asn1 wired via A5.
+        let table = build_bif_table();
+        assert!(
+            table
+                .lookup("asn1rt_nif", "encode_per_complete", 1)
+                .is_some(),
+            "asn1rt_nif:encode_per_complete/1 must resolve in the merged BIF table"
+        );
+    }
+
+    #[test]
+    fn merged_table_resolves_gen_tcp_listen() {
+        // dreamvm-bif-inet wired via A5 (includes gen_tcp:*).
+        let table = build_bif_table();
+        assert!(
+            table.lookup("gen_tcp", "listen", 2).is_some(),
+            "gen_tcp:listen/2 must resolve in the merged BIF table"
+        );
+    }
+
+    #[test]
+    fn merged_table_does_not_resolve_ets_new() {
+        // ets:new/2 is NOT in the pure BifTable; it routes via EtsBifTable.
+        let table = build_bif_table();
+        assert!(
+            table.lookup("ets", "new", 2).is_none(),
+            "ets:new/2 must NOT resolve in the pure BifTable (routes via EtsBifTable)"
+        );
     }
 }

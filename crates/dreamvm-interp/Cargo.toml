@@ -13,6 +13,7 @@ dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-process = { path = "../dreamvm-process" }

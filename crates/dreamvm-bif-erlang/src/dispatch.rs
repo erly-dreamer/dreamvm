@@ -314,17 +314,49 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
 ];
 
 // ---------------------------------------------------------------------------
+// ExtBifEntry
+// ---------------------------------------------------------------------------
+
+/// A dynamically-added BIF entry, for BIFs from crates outside the static
+/// `BIF_REGISTRY` (e.g. `lists:*`, `maps:*`, `crypto:*`, `persistent_term:*`).
+///
+/// Structurally identical to [`BifEntry`] but owned (not `'static`-keyed),
+/// stored inside [`BifTable`] alongside the static registry. Indices into
+/// the combined table are assigned as `BIF_REGISTRY.len() + offset_in_ext`.
+#[derive(Clone)]
+pub struct ExtBifEntry {
+    /// The Erlang module (e.g. `"lists"`).
+    pub module: &'static str,
+    /// The function name (e.g. `"reverse"`).
+    pub function: &'static str,
+    /// The function arity.
+    pub arity: u32,
+    /// Reduction cost charged to the calling process.
+    pub cost: u32,
+    /// The BIF body function pointer (via per-arity shim).
+    pub func: BifFn,
+}
+
+// ---------------------------------------------------------------------------
 // BifTable
 // ---------------------------------------------------------------------------
 
 /// The runtime BIF dispatch table.
 ///
-/// Built once at VM startup from [`BIF_REGISTRY`]. Maps `(module, function,
-/// arity)` MFA triples to [`BifRef`] handles; resolves handles back to
-/// [`BifEntry`] references and dispatches function calls.
+/// Built from the static [`BIF_REGISTRY`] (18 `erlang:*` BIFs) plus any
+/// additional entries registered at VM startup via [`BifTable::extend`].
+///
+/// `BifRef` indices 0..N point into the static registry; indices N..M point
+/// into the owned [`ExtBifEntry`] vec appended by `extend`. The combined
+/// length is `BIF_REGISTRY.len() + self.ext.len()`.
+///
+/// Maps `(module, function, arity)` MFA triples to [`BifRef`] handles;
+/// resolves handles back to the entry and dispatches function calls.
 #[derive(Clone)]
 pub struct BifTable {
     by_mfa: HashMap<(String, String, u32), BifRef>,
+    /// Extra entries from external BIF crates (lists, maps, crypto, etc.).
+    ext: Vec<ExtBifEntry>,
 }
 
 impl BifTable {
@@ -349,7 +381,51 @@ impl BifTable {
                 entry.arity,
             );
         }
-        Self { by_mfa }
+        Self {
+            by_mfa,
+            ext: Vec::new(),
+        }
+    }
+
+    /// Extend the dispatch table with BIF entries from an external registry.
+    ///
+    /// Accepts an iterator of `(module, function, arity, cost, func)` tuples.
+    /// Assigns each entry a `BifRef` index of `BIF_REGISTRY.len() + offset_in_ext`
+    /// so it does not collide with the static registry.
+    ///
+    /// Panics in debug builds if a duplicate MFA is registered.
+    ///
+    /// Called at VM startup to wire in BIFs from other crates (`lists:*`,
+    /// `maps:*`, `crypto:*`, `persistent_term:*`, `inet:*`, `asn1:*`).
+    pub fn extend(
+        &mut self,
+        entries: impl IntoIterator<
+            Item = (
+                &'static str, // module
+                &'static str, // function
+                u32,          // arity
+                u32,          // cost
+                BifFn,        // func
+            ),
+        >,
+    ) {
+        for (module, function, arity, cost, func) in entries {
+            let idx = BIF_REGISTRY.len() + self.ext.len();
+            let key = (module.to_string(), function.to_string(), arity);
+            let bif_ref = BifRef::new(idx as u32);
+            let existing = self.by_mfa.insert(key, bif_ref);
+            debug_assert!(
+                existing.is_none(),
+                "duplicate BIF registration for {module}:{function}/{arity} at ext index {idx}",
+            );
+            self.ext.push(ExtBifEntry {
+                module,
+                function,
+                arity,
+                cost,
+                func,
+            });
+        }
     }
 
     /// Look up a BIF by MFA.
@@ -362,26 +438,96 @@ impl BifTable {
 
     /// Retrieve the `BifEntry` for a resolved [`BifRef`].
     ///
-    /// Returns `None` if the index is out of range.
+    /// Returns `None` if the index is out of range (covers both static and ext).
+    /// Returns `Some` for the static registry slice entries; for ext entries the
+    /// returned struct is constructed inline from the stored `ExtBifEntry`.
+    ///
+    /// Note: the return type is `Option<BifEntryView<'_>>` where the view borrows
+    /// from the table for ext entries. For backwards compatibility with tests that
+    /// only need the field values, this method returns `Some(&'static BifEntry)`
+    /// for static indices and `None` for ext indices (ext entries are only
+    /// reachable via `dispatch`, not through `entry`). Use `entry_view` for a
+    /// unified view across both.
     pub fn entry(&self, bif: BifRef) -> Option<&'static BifEntry> {
         BIF_REGISTRY.get(bif.index() as usize)
+    }
+
+    /// Retrieve a [`BifEntryView`] for a resolved [`BifRef`].
+    ///
+    /// Covers both static (0..N) and ext (N..M) indices.
+    pub fn entry_view(&self, bif: BifRef) -> Option<BifEntryView<'_>> {
+        let idx = bif.index() as usize;
+        if idx < BIF_REGISTRY.len() {
+            let e = &BIF_REGISTRY[idx];
+            Some(BifEntryView {
+                module: e.module,
+                function: e.function,
+                arity: e.arity,
+                cost: e.cost,
+                func: e.func,
+            })
+        } else {
+            let ext_idx = idx - BIF_REGISTRY.len();
+            let e = self.ext.get(ext_idx)?;
+            Some(BifEntryView {
+                module: e.module,
+                function: e.function,
+                arity: e.arity,
+                cost: e.cost,
+                func: e.func,
+            })
+        }
     }
 
     /// Dispatch a BIF call by [`BifRef`].
     ///
     /// Retrieves the entry and invokes the BIF body shim with `args`.
-    /// Returns `Err` if the [`BifRef`] is out of range (a programming error;
+    /// Panics if the [`BifRef`] is out of range (a programming error;
     /// the interpreter should only dispatch valid refs).
     pub fn dispatch(&self, bif: BifRef, args: &[Term]) -> Result<Term, Exception> {
-        let entry = BIF_REGISTRY.get(bif.index() as usize).unwrap_or_else(|| {
-            panic!(
-                "BifRef({}) out of range (registry len {})",
-                bif.index(),
-                BIF_REGISTRY.len()
-            )
-        });
-        (entry.func)(args)
+        let idx = bif.index() as usize;
+        if idx < BIF_REGISTRY.len() {
+            (BIF_REGISTRY[idx].func)(args)
+        } else {
+            let ext_idx = idx - BIF_REGISTRY.len();
+            let entry = self.ext.get(ext_idx).unwrap_or_else(|| {
+                panic!(
+                    "BifRef({}) out of range (static len {}, ext len {})",
+                    bif.index(),
+                    BIF_REGISTRY.len(),
+                    self.ext.len()
+                )
+            });
+            (entry.func)(args)
+        }
     }
+
+    /// Return the total number of registered BIFs (static + ext).
+    pub fn total_len(&self) -> usize {
+        BIF_REGISTRY.len() + self.ext.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BifEntryView
+// ---------------------------------------------------------------------------
+
+/// A borrowed view of a BIF entry, covering both static and ext entries.
+///
+/// Returned by [`BifTable::entry_view`]; avoids the `'static` limitation of
+/// [`BifTable::entry`] for dynamically added ext entries.
+#[derive(Debug, Clone, Copy)]
+pub struct BifEntryView<'a> {
+    /// The Erlang module.
+    pub module: &'a str,
+    /// The function name.
+    pub function: &'a str,
+    /// The function arity.
+    pub arity: u32,
+    /// Reduction cost.
+    pub cost: u32,
+    /// The BIF body function pointer.
+    pub func: BifFn,
 }
 
 impl Default for BifTable {
@@ -393,5 +539,174 @@ impl Default for BifTable {
 impl BifResolver for BifTable {
     fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.lookup(module.as_str(), function.as_str(), arity)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use dreamvm_term::Term;
+
+    use super::*;
+
+    // -----------------------------------------------------------------------
+    // BifTable: static registry
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn new_table_resolves_erlang_plus_2() {
+        // erlang:+/2 is BIF_REGISTRY[0].
+        let table = BifTable::new();
+        assert!(
+            table.lookup("erlang", "+", 2).is_some(),
+            "erlang:+/2 must resolve in a fresh BifTable"
+        );
+    }
+
+    #[test]
+    fn new_table_does_not_resolve_unknown_mfa() {
+        let table = BifTable::new();
+        assert!(
+            table.lookup("lists", "reverse", 1).is_none(),
+            "lists:reverse/1 must NOT resolve in a fresh BifTable (only erlang:* are static)"
+        );
+    }
+
+    #[test]
+    fn entry_for_out_of_range_bif_ref_returns_none() {
+        let table = BifTable::new();
+        // Index 19 is past the static registry (18 entries, indices 0-17).
+        let out_of_range = BifRef::new(19);
+        assert!(
+            table.entry(out_of_range).is_none(),
+            "entry() must return None for out-of-range BifRef"
+        );
+    }
+
+    #[test]
+    fn entry_view_for_out_of_range_returns_none() {
+        let table = BifTable::new();
+        let out_of_range = BifRef::new(9999);
+        assert!(
+            table.entry_view(out_of_range).is_none(),
+            "entry_view() must return None for out-of-range BifRef"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // BifTable::extend: ext entries are reachable via lookup + entry_view
+    // -----------------------------------------------------------------------
+
+    fn dummy_bif(args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
+        Ok(args.first().cloned().unwrap_or(Term::from(0i64)))
+    }
+
+    #[test]
+    fn extend_registers_ext_entry_and_lookup_resolves_it() {
+        // Adding a single fake BIF should make it findable by MFA.
+        let mut table = BifTable::new();
+        table.extend(std::iter::once((
+            "lists",
+            "reverse",
+            1u32,
+            5u32,
+            dummy_bif as BifFn,
+        )));
+        let bif_ref = table.lookup("lists", "reverse", 1);
+        assert!(
+            bif_ref.is_some(),
+            "lists:reverse/1 must resolve after extend()"
+        );
+    }
+
+    #[test]
+    fn extend_ext_index_is_past_static_registry() {
+        // Ext BifRef indices must not overlap with static indices.
+        let mut table = BifTable::new();
+        let static_len = BIF_REGISTRY.len();
+        table.extend(std::iter::once((
+            "lists",
+            "reverse",
+            1u32,
+            5u32,
+            dummy_bif as BifFn,
+        )));
+        let bif_ref = table
+            .lookup("lists", "reverse", 1)
+            .expect("must resolve after extend");
+        assert!(
+            bif_ref.index() as usize >= static_len,
+            "ext BifRef index {} must be >= static_len {}",
+            bif_ref.index(),
+            static_len,
+        );
+    }
+
+    #[test]
+    fn entry_view_returns_correct_mfa_for_ext_entry() {
+        let mut table = BifTable::new();
+        table.extend(std::iter::once((
+            "maps",
+            "get",
+            2u32,
+            3u32,
+            dummy_bif as BifFn,
+        )));
+        let bif_ref = table
+            .lookup("maps", "get", 2)
+            .expect("maps:get/2 must resolve");
+        let view = table
+            .entry_view(bif_ref)
+            .expect("entry_view must return Some");
+        assert_eq!(view.module, "maps");
+        assert_eq!(view.function, "get");
+        assert_eq!(view.arity, 2);
+        assert_eq!(view.cost, 3);
+    }
+
+    #[test]
+    fn dispatch_ext_entry_calls_registered_function() {
+        let mut table = BifTable::new();
+        table.extend(std::iter::once((
+            "lists",
+            "last",
+            1u32,
+            5u32,
+            dummy_bif as BifFn,
+        )));
+        let bif_ref = table
+            .lookup("lists", "last", 1)
+            .expect("lists:last/1 must resolve");
+        let arg = Term::from(42i64);
+        let result = table
+            .dispatch(bif_ref, std::slice::from_ref(&arg))
+            .expect("dispatch must not error");
+        assert_eq!(result, arg, "dummy_bif returns the first argument");
+    }
+
+    #[test]
+    fn total_len_includes_both_static_and_ext() {
+        let mut table = BifTable::new();
+        let before = table.total_len();
+        assert_eq!(
+            before,
+            BIF_REGISTRY.len(),
+            "before extend, total_len == static len"
+        );
+        table.extend(std::iter::once((
+            "crypto",
+            "hash",
+            2u32,
+            10u32,
+            dummy_bif as BifFn,
+        )));
+        assert_eq!(
+            table.total_len(),
+            before + 1,
+            "after extend with one entry, total_len must be static + 1"
+        );
     }
 }

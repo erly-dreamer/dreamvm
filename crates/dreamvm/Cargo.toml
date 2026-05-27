@@ -8,11 +8,18 @@ description = "Top-level DREAM library -- the embeddable Vm API"
 
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
+dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
+dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
+dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }
+dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }

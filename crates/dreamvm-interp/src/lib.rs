@@ -17,6 +17,7 @@ use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
 use dreamvm_error::Exception;
+use dreamvm_ets::{EtsBifTable, EtsRegistry};
 use dreamvm_ir::{DreamModule, Instruction, Label, Operand, Register};
 use dreamvm_process::{ProcessTable, Signal, SignalDispatch};
 use dreamvm_term::{AtomIndex, FunClosure, Pid, Repr, Term};
@@ -106,6 +107,23 @@ pub struct ProcessBifCtx<'a> {
     /// Same fallback position as `lists_ho_bif_table`. `None` means HO maps
     /// BIFs are disabled for this slot.
     pub maps_ho_bif_table: Option<&'a MapsHoBifTable>,
+    /// ETS BIF dispatch table (A5: ets:* MFA wiring).
+    ///
+    /// When `Some`, the dispatch loop routes `ets:*` external calls through
+    /// `ets_registry` via `EtsBifTable`. When `None`, `ets:*` calls return
+    /// `UnsupportedInstruction` (same as any other unregistered MFA).
+    ///
+    /// Separate from `process_bif_table` because the context type is
+    /// `EtsRegistry` rather than `ProcessTable`. The V0.4 single-scheduler
+    /// design makes this a simple `Option<&mut EtsRegistry>` -- no locking
+    /// needed since the scheduler runs one process slot at a time.
+    pub ets_bif_table: Option<&'a EtsBifTable>,
+    /// The per-VM ETS registry, required when `ets_bif_table` is `Some`.
+    ///
+    /// `None` when ETS is not configured (e.g. single-function call paths
+    /// via `call_function` that do not need ETS). Must be `Some` when
+    /// `ets_bif_table` is `Some`.
+    pub ets_registry: Option<&'a mut EtsRegistry>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,7 +1027,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         }
                     }
                     None => {
-                        // Fallback 1: check the process-aware BIF table.
+                        // Fallback 1: process-aware BIF table (spawn, send, self, ...).
                         if let Some(ctx) = proc_ctx.as_mut() {
                             if let Some(idx) =
                                 ctx.process_bif_table
@@ -1040,7 +1058,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 .lists_ho_bif_table
                                 .and_then(|t| t.lookup(module_name, func_name, dest.arity))
                             {
-                                // Fallback 2a: higher-order lists BIF.
+                                // Fallback 2a: higher-order lists BIF (A4).
                                 let args: Vec<Term> =
                                     (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
                                 let table = ctx.lists_ho_bif_table.unwrap();
@@ -1057,7 +1075,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 .maps_ho_bif_table
                                 .and_then(|t| t.lookup(module_name, func_name, dest.arity))
                             {
-                                // Fallback 2b: higher-order maps BIF.
+                                // Fallback 2b: higher-order maps BIF (A4).
                                 let args: Vec<Term> =
                                     (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
                                 let table = ctx.maps_ho_bif_table.unwrap();
@@ -1069,6 +1087,41 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     Err(exc) => {
                                         raise_exc!(exc);
                                     }
+                                }
+                            } else if module_name == "ets" {
+                                // Fallback 2c: ETS BIF table (A5; ets:new, ets:insert, ...).
+                                let ets_idx = ctx
+                                    .ets_bif_table
+                                    .and_then(|t| t.lookup(func_name, dest.arity));
+                                if let Some(ets_idx) = ets_idx {
+                                    if let Some(ets) = ctx.ets_registry.as_mut() {
+                                        let args: Vec<Term> = (0..arg_count)
+                                            .map(|i| process.x_regs[i].clone())
+                                            .collect();
+                                        let caller_erl = process.pid.inner().clone();
+                                        match ctx.ets_bif_table.unwrap().dispatch(
+                                            ets_idx,
+                                            &caller_erl,
+                                            &args,
+                                            ets,
+                                        ) {
+                                            Ok(result) => {
+                                                process.x_regs[0] = result;
+                                                process.ip += 1;
+                                            }
+                                            Err(exc) => {
+                                                raise_exc!(exc);
+                                            }
+                                        }
+                                    } else {
+                                        return Err(InterpError::UnsupportedInstruction {
+                                            name: "call_ext",
+                                        });
+                                    }
+                                } else {
+                                    return Err(InterpError::UnsupportedInstruction {
+                                        name: "call_ext",
+                                    });
                                 }
                             } else {
                                 return Err(InterpError::UnsupportedInstruction {
@@ -1113,7 +1166,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         }
                     }
                     None => {
-                        // Fallback 1: check the process-aware BIF table.
+                        // Fallback 1: process-aware BIF table (spawn, send, self, ...).
                         if let Some(ctx) = proc_ctx.as_mut() {
                             if let Some(idx) =
                                 ctx.process_bif_table
@@ -1151,7 +1204,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 .lists_ho_bif_table
                                 .and_then(|t| t.lookup(module_name, func_name, dest.arity))
                             {
-                                // Fallback 2a: higher-order lists BIF (tail).
+                                // Fallback 2a: higher-order lists BIF (tail, A4).
                                 let args: Vec<Term> =
                                     (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
                                 let table = ctx.lists_ho_bif_table.unwrap();
@@ -1171,7 +1224,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 .maps_ho_bif_table
                                 .and_then(|t| t.lookup(module_name, func_name, dest.arity))
                             {
-                                // Fallback 2b: higher-order maps BIF (tail).
+                                // Fallback 2b: higher-order maps BIF (tail, A4).
                                 let args: Vec<Term> =
                                     (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
                                 let table = ctx.maps_ho_bif_table.unwrap();
@@ -1186,6 +1239,45 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     Err(exc) => {
                                         raise_exc!(exc);
                                     }
+                                }
+                            } else if module_name == "ets" {
+                                // Fallback 2c: ETS BIF table (tail, A5).
+                                let ets_idx = ctx
+                                    .ets_bif_table
+                                    .and_then(|t| t.lookup(func_name, dest.arity));
+                                if let Some(ets_idx) = ets_idx {
+                                    if let Some(ets) = ctx.ets_registry.as_mut() {
+                                        let args: Vec<Term> = (0..arg_count)
+                                            .map(|i| process.x_regs[i].clone())
+                                            .collect();
+                                        let caller_erl = process.pid.inner().clone();
+                                        match ctx.ets_bif_table.unwrap().dispatch(
+                                            ets_idx,
+                                            &caller_erl,
+                                            &args,
+                                            ets,
+                                        ) {
+                                            Ok(result) => {
+                                                process.x_regs[0] = result;
+                                                // Tail: pop same as Return.
+                                                match process.call_stack.pop() {
+                                                    Some(frame) => process.ip = frame.return_ip,
+                                                    None => return Ok(process.x_regs[0].clone()),
+                                                }
+                                            }
+                                            Err(exc) => {
+                                                raise_exc!(exc);
+                                            }
+                                        }
+                                    } else {
+                                        return Err(InterpError::UnsupportedInstruction {
+                                            name: "call_ext_only",
+                                        });
+                                    }
+                                } else {
+                                    return Err(InterpError::UnsupportedInstruction {
+                                        name: "call_ext_only",
+                                    });
                                 }
                             } else {
                                 return Err(InterpError::UnsupportedInstruction {
@@ -4340,6 +4432,8 @@ mod tests {
             signal_wakeups: Vec::new(),
             lists_ho_bif_table: None,
             maps_ho_bif_table: None,
+            ets_bif_table: None,
+            ets_registry: None,
         };
 
         let result =

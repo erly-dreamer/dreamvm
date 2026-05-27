@@ -293,6 +293,8 @@ impl Scheduler {
                 signal_wakeups: Vec::new(),
                 lists_ho_bif_table: Some(&self.lists_ho_bif_table),
                 maps_ho_bif_table: Some(&self.maps_ho_bif_table),
+                ets_bif_table: None,
+                ets_registry: None,
             };
             let dispatcher = Dispatcher::<LatencyPolicy>::new();
             let outcome = dispatcher.run(
