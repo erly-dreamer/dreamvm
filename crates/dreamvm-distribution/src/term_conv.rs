@@ -21,8 +21,9 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr, Term};
-use erly_etf::{EtfFloat, Term as EtfTerm};
+use erly_etf::{BigInt as EtfBigInt, EtfFloat, Sign as EtfSign, Term as EtfTerm};
 use erly_symbols::{Atom as ErlAtom, Ref as ErlRef};
+use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
 
 use crate::error::DistError;
 
@@ -83,9 +84,24 @@ pub fn etf_to_dream(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, DistE
 
         EtfTerm::Binary(bytes) => Ok(Term(Repr::Binary(bytes.clone()))),
 
-        EtfTerm::BigInt(_) => Err(DistError::UnsupportedTermShape {
-            reason: "BigInt not supported at v0.3; deferred with GC bignum support",
-        }),
+        // SMALL_BIG_EXT (tag 110) / LARGE_BIG_EXT (tag 111) -- both arrive
+        // as EtfTerm::BigInt after erly-etf decoding.
+        // OTP source: `erts/emulator/beam/external.c` `dec_term` tag 110:
+        // reads sign byte + little-endian magnitude bytes; if the value fits
+        // in a small integer, OTP returns a small (DREAM demotes to Int too).
+        EtfTerm::BigInt(b) => {
+            let sign = match b.sign {
+                EtfSign::Positive => NumSign::Plus,
+                EtfSign::Negative => NumSign::Minus,
+            };
+            // erly-etf BigInt.digits is little-endian base-256 (d[0] = LSB),
+            // which matches num_bigint::BigInt::from_bytes_le.
+            let n = NumBigInt::from_bytes_le(sign, &b.digits);
+            // Demote to Int when the value fits in i64, matching OTP's
+            // "small integers stay small" invariant.
+            // OTP source: external.c dec_term tag 110, IS_SSMALL check.
+            Ok(Term::bigint_or_int(n))
+        }
 
         EtfTerm::Map(_) => Err(DistError::UnsupportedTermShape {
             reason: "Map not supported at v0.3; deferred with persistent-term / ETS work",
@@ -126,9 +142,12 @@ pub fn dream_to_etf(term: &Term, atom_table: &AtomTable) -> Result<EtfTerm, Dist
             if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 {
                 Ok(EtfTerm::Integer(*v as i32))
             } else {
-                Err(DistError::UnsupportedTermShape {
-                    reason: "integer out of i32 range at v0.3; bignum encoding deferred",
-                })
+                // i64 value outside i32 range: encode as SMALL_BIG_EXT.
+                // OTP encodes out-of-range integers as bignums on the wire.
+                // OTP source: `external.c` `enc_term` INTEGER_EXT path falls
+                // through to bignum encoding for values outside sint32 range.
+                let n = NumBigInt::from(*v);
+                Ok(bigint_to_etf(&n))
             }
         }
 
@@ -179,6 +198,12 @@ pub fn dream_to_etf(term: &Term, atom_table: &AtomTable) -> Result<EtfTerm, Dist
 
         Repr::Binary(bytes) => Ok(EtfTerm::Binary(bytes.clone())),
 
+        // BigInt -> SMALL_BIG_EXT (tag 110) if magnitude fits in u8 bytes,
+        // else LARGE_BIG_EXT (tag 111). erly-etf's encode selects tag based
+        // on the digit count (n <= 255 -> SMALL_BIG_EXT, else LARGE_BIG_EXT).
+        // OTP source: `external.c` `enc_term` bignum path (enc_big / tag 110/111).
+        Repr::BigInt(n) => Ok(bigint_to_etf(n)),
+
         Repr::Map(_) => Err(DistError::UnsupportedTermShape {
             reason: "Map encoding not supported at v0.3",
         }),
@@ -199,6 +224,28 @@ pub fn dream_to_etf(term: &Term, atom_table: &AtomTable) -> Result<EtfTerm, Dist
             reason: "NonValue sentinel must never appear in an outbound dist message",
         }),
     }
+}
+
+/// Convert a `num_bigint::BigInt` to an `erly_etf::Term::BigInt`.
+///
+/// erly-etf's encoder selects SMALL_BIG_EXT (tag 110) when the digit count
+/// fits in u8 (0..=255 bytes), otherwise LARGE_BIG_EXT (tag 111).
+///
+/// OTP source: `erts/emulator/beam/external.c` `enc_big` function:
+/// uses `SMALL_BIG_EXT` when `bignum_header_arity(*bp) <= 255`, else
+/// `LARGE_BIG_EXT`. The body in both cases is: sign byte + little-endian
+/// base-256 magnitude digits.
+fn bigint_to_etf(n: &NumBigInt) -> EtfTerm {
+    let (sign, bytes) = n.to_bytes_le();
+    let etf_sign = match sign {
+        NumSign::Minus => EtfSign::Negative,
+        // Plus and NoSign (zero) are both positive for the wire encoding.
+        NumSign::Plus | NumSign::NoSign => EtfSign::Positive,
+    };
+    EtfTerm::BigInt(EtfBigInt {
+        sign: etf_sign,
+        digits: bytes,
+    })
 }
 
 /// Flatten a Cons chain into `(head_elements, tail)` for ETF List encoding.
@@ -237,7 +284,6 @@ mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_term::{Repr, Term};
-    use erly_etf::{BigInt, Sign};
 
     fn atom_table() -> AtomTable {
         AtomTable::default()
@@ -337,16 +383,55 @@ mod tests {
     }
 
     #[test]
-    fn bigint_returns_error() {
+    fn bigint_round_trips() {
+        // Encode a BigInt that doesn't fit in i64 (2^64), round-trip through
+        // ETF and verify we get the same BigInt back.
+        use num_bigint::BigInt as NumBigInt;
         let at = atom_table();
-        let etf = EtfTerm::BigInt(BigInt {
-            sign: Sign::Positive,
-            digits: vec![1, 0, 0, 0, 0, 0, 0, 0, 1],
-        });
-        assert!(matches!(
-            etf_to_dream(&etf, &at),
-            Err(DistError::UnsupportedTermShape { .. })
-        ));
+        let n: NumBigInt = NumBigInt::from(1u64) << 64; // 2^64
+        let dream_in = Term::bigint(n.clone());
+        // Encode to ETF
+        let etf = dream_to_etf(&dream_in, &at).unwrap();
+        // Decode back
+        let dream_out = etf_to_dream(&etf, &at).unwrap();
+        assert!(
+            dream_out.is_bigint(),
+            "2^64 should decode to BigInt (doesn't fit in i64)"
+        );
+        assert_eq!(dream_in, dream_out, "BigInt round-trip preserves value");
+    }
+
+    #[test]
+    fn bigint_demotes_to_int_when_small() {
+        // A BigInt that fits in i64 should demote to Int on decode.
+        use num_bigint::BigInt as NumBigInt;
+        let at = atom_table();
+        // Use a BigInt wrapping 42 for the encode
+        let n: NumBigInt = NumBigInt::from(42i64);
+        let dream_in = Term::bigint(n);
+        let etf = dream_to_etf(&dream_in, &at).unwrap();
+        let dream_out = etf_to_dream(&etf, &at).unwrap();
+        // Should demote to Int(42) because 42 fits in i64.
+        assert!(
+            matches!(dream_out.0, Repr::Int(42)),
+            "BigInt(42) round-trips to Int(42) after demotion"
+        );
+    }
+
+    #[test]
+    fn int_out_of_i32_encodes_as_bigint() {
+        // i64 values outside i32 range should encode via bigint path.
+        let at = atom_table();
+        let big_int = Term::from(i64::MAX);
+        let etf = dream_to_etf(&big_int, &at).unwrap();
+        // Should be a BigInt in ETF
+        assert!(
+            matches!(etf, EtfTerm::BigInt(_)),
+            "i64::MAX encodes as BigInt in ETF"
+        );
+        // And round-trip back
+        let back = etf_to_dream(&etf, &at).unwrap();
+        assert_eq!(back, Term::from(i64::MAX), "i64::MAX round-trips correctly");
     }
 
     #[test]

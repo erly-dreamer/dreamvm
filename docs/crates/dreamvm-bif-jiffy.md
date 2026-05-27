@@ -29,7 +29,7 @@ raise `error:badarg` matching jiffy's own convention.
 
 | Erlang term                     | JSON                              |
 |---------------------------------|-----------------------------------|
-| `integer`                       | number (integer)                  |
+| `integer` (Int or BigInt)       | number (integer); BigInt -> badarg on encode |
 | `float`                         | number (float, via serde_json)    |
 | `atom 'true'`                   | `true`                            |
 | `atom 'false'`                  | `false`                           |
@@ -60,11 +60,14 @@ the `atom_keys` option, which is deferred with the option matrix).
   inspecting each list element as a 2-tuple; it adds complexity and the v0.3 headline
   does not require it. Deferred to a follow-up sub-chunk.
 
-- **JSON integers beyond i64 range (bignum).** OTP's jiffy returns a bignum Erlang
-  integer for JSON numbers outside i64 range. DREAM silently falls back to `Float(f64)`
-  (lossy). Engineering reason: `dreamvm-term::Repr` has no `BigInt` variant at v0.3;
-  lands alongside the existing bignum-deferral in `dreamvm-bif-erlang`. v0.3 acceptance
-  tests do not exercise this scenario.
+- **JSON integers beyond i64 range (bignum).** RESOLVED at v0.4 P2
+  (post-mortem #C cross-ref). Out-of-i64-range integer JSON tokens now decode to
+  `Repr::BigInt` instead of silently falling back to `Float(f64)`. Uses
+  `serde_json`'s `arbitrary_precision` feature to preserve the exact decimal
+  representation before parsing with `num_bigint::BigInt::from_str`. Fractional
+  numbers (containing `.` or `e`/`E`) still decode to Float. Encoding a BigInt
+  back to JSON raises `badarg` (safe default; string-encoding option deferred with
+  the jiffy option matrix).
 
 - **Tuple error reasons.** jiffy raises `{error, {Reason, Detail}}` tuples for structured
   errors (e.g. `{error, {invalid_json, <<>>}}`). DREAM raises plain `badarg` at v0.3.

@@ -500,4 +500,74 @@ mod tests {
         let expected = map(vec![(binary(b"foo"), Term::from(7i64))]);
         assert_eq!(decoded, expected);
     }
+
+    // -----------------------------------------------------------------------
+    // BigInt decode tests (post-mortem #C fix)
+    //
+    // Out-of-i64-range integer JSON tokens must decode to BigInt, not Float.
+    // This tests the fix for the silent precision loss in v0.3.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn decode_large_integer_to_bigint() {
+        // A 30-digit integer: 123456789012345678901234567890
+        // This doesn't fit in i64 (max ~9.2e18), so it must decode to BigInt.
+        let json = binary(b"123456789012345678901234567890");
+        let result = bif_decode_inner(json).unwrap();
+        assert!(
+            result.is_bigint(),
+            "30-digit integer should decode to BigInt, not Float"
+        );
+        // Verify the exact numeric value is preserved.
+        use num_bigint::BigInt as NumBigInt;
+        use std::str::FromStr;
+        let expected = Term::bigint(NumBigInt::from_str("123456789012345678901234567890").unwrap());
+        assert_eq!(result, expected, "BigInt value must be exact");
+    }
+
+    #[test]
+    fn decode_negative_large_integer_to_bigint() {
+        let json = binary(b"-123456789012345678901234567890");
+        let result = bif_decode_inner(json).unwrap();
+        assert!(
+            result.is_bigint(),
+            "negative 30-digit integer should decode to BigInt"
+        );
+    }
+
+    #[test]
+    fn decode_i64_max_stays_int() {
+        // i64::MAX fits in i64; should remain Int, not BigInt.
+        let json = binary(b"9223372036854775807");
+        let result = bif_decode_inner(json).unwrap();
+        assert!(
+            matches!(result.0, Repr::Int(9223372036854775807)),
+            "i64::MAX should decode to Int(i64::MAX)"
+        );
+    }
+
+    #[test]
+    fn decode_fractional_stays_float() {
+        // A fractional number is not an integer; must stay Float.
+        let json = binary(b"1.23456789012345678901234567890");
+        let result = bif_decode_inner(json).unwrap();
+        // Should be Float, not BigInt.
+        assert!(
+            matches!(result.0, Repr::Float(_)),
+            "fractional number should decode to Float"
+        );
+    }
+
+    #[test]
+    fn encode_bigint_is_badarg() {
+        // BigInt cannot be encoded to JSON; must raise badarg.
+        use num_bigint::BigInt as NumBigInt;
+        use std::str::FromStr;
+        let big = Term::bigint(NumBigInt::from_str("123456789012345678901234567890").unwrap());
+        let result = bif_encode_inner(big);
+        assert!(
+            result.is_err(),
+            "encoding a BigInt to JSON should raise badarg"
+        );
+    }
 }

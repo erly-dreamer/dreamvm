@@ -262,6 +262,9 @@ fn parse_tuple(inner: &str) -> Result<dreamvm::Term, String> {
 fn format_term(term: &dreamvm::Term, atom_table: &dreamvm_atom_table::AtomTable) -> String {
     match &term.0 {
         Repr::Int(n) => n.to_string(),
+        // BigInt: print in decimal, matching BEAM's integer printing.
+        // OTP: io_lib:format("~p", [BigInt]) prints the decimal representation.
+        Repr::BigInt(n) => n.to_string(),
         Repr::Float(v) => format!("{v}"),
         Repr::Atom(idx) => {
             if let Some(name) = atom_table.by_index(idx.clone()) {

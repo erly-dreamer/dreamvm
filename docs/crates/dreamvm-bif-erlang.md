@@ -23,9 +23,12 @@ exception-raising BIFs.
 ### BIF list (v0.1)
 
 Arithmetic (each `cost = 2`):
-- `erlang:+/2` -- integer addition; `error:badarith` on type mismatch or overflow
-- `erlang:-/2` -- integer subtraction; `error:badarith` on type mismatch or overflow
-- `erlang:*/2` -- integer multiplication; `error:badarith` on type mismatch or overflow
+- `erlang:+/2` -- addition; auto-promotes on `i64` overflow (v0.4 P2); Float + Int
+  returns Float; `error:badarith` on non-number args
+- `erlang:-/2` -- subtraction; auto-promotes on `i64` overflow (v0.4 P2); Float - Int
+  returns Float; `error:badarith` on non-number args
+- `erlang:*/2` -- multiplication; auto-promotes on `i64` overflow (v0.4 P2); Float * Int
+  returns Float; `error:badarith` on non-number args
 - `erlang:div/2` -- integer division (truncates toward zero); `error:badarith` on
   type mismatch or divide-by-zero
 - `erlang:rem/2` -- integer remainder; `error:badarith` on type mismatch or
@@ -335,16 +338,16 @@ graduated from open questions into documented v0.1 deferrals.)
 Closed by the v0.1 implementation (recorded for the next
 maintainer):
 
-- **Float handling in arithmetic BIFs.** v0.1 targets integer-only
-  arithmetic; `+/2` et al. raise `error:badarith` on float args.
-  OTP promotes floats through mixed arithmetic. Documented v0.1
-  divergence; full float arithmetic lands at v0.2 when
-  `dreamvm-term` and `dreamvm-gc` settle the boxed-float layout.
-- **i64 overflow behaviour.** v0.1 ships `Int(i64)` only (see
-  `dreamvm-term` scope doc). On overflow, arithmetic BIFs raise
-  `error:badarith`; OTP silently promotes to bigint. OTP-compatible
-  overflow semantics land when `dreamvm-term` adds `BigInt` at v0.2
-  (the allocator dep gates both deferrals together).
+- **Float handling in arithmetic BIFs.** RESOLVED at v0.4 P2.
+  `+/2`, `-/2`, `*/2` now accept Float operands and return Float
+  (matching OTP's `erts_mixed_plus` `do_float` path). `div/2` and
+  `rem/2` remain integer-only (float args raise `error:badarith`),
+  matching OTP's `intdiv_2` / `rem_2` which only handle small integers
+  and bignums.
+- **i64 overflow behaviour.** RESOLVED at v0.4 P2. Arithmetic BIFs
+  auto-promote on `i64` overflow and demote back to `Int` when the
+  result fits. `factorial(21+)` now works. OTP source: `erl_arith.c`
+  `IS_SSMALL` check in `erts_mixed_plus`.
 - **`==/2` float coercion.** OTP's `==` coerces (`1 == 1.0` is
   `true`); `=:=` does not. v0.1 implements both; the integer-only
   factorial path exercises only `=:=` semantics. Float coercion is

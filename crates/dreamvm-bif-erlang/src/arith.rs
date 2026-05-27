@@ -1,34 +1,38 @@
 //! Integer arithmetic BIFs: `+/2`, `-/2`, `*/2`, `div/2`, `rem/2`.
 //!
-//! All five raise `error:badarith` on non-integer arguments. `div/2` and
-//! `rem/2` additionally raise `error:badarith` on division by zero, matching
-//! OTP's `BADARITH` path in `erts/emulator/beam/erl_arith.c`.
+//! All five raise `error:badarith` on non-number arguments (float args are
+//! accepted for the binary operators but not for `div/2` and `rem/2`, which
+//! are integer-only). `div/2` and `rem/2` additionally raise `error:badarith`
+//! on division by zero.
 //!
-//! ## Overflow handling (v0.1)
+//! ## Overflow and BigInt promotion (v0.4 P2)
 //!
-//! v0.1 ships `Int(i64)` only. On `i64` overflow, arithmetic BIFs raise
-//! `error:badarith`. OTP silently promotes to bigint; the OTP-compatible
-//! overflow semantics land when `dreamvm-term` adds `BigInt` at v0.2.
+//! When two `Int(i64)` operands overflow, the BIF promotes both to `BigInt`
+//! and re-does the operation, matching OTP's transparent bignum promotion.
+//! After any BigInt operation the result is demoted back to `Int` when it
+//! fits in `i64` (OTP's "normalize-to-small" behaviour).
 //!
-//! ## Float handling (v0.1)
-//!
-//! `+/2` et al. raise `error:badarith` on float args. OTP promotes floats
-//! through mixed arithmetic. The divergence is documented in the crate scope
-//! doc; full float arithmetic lands at v0.2.
+//! Mixed-arity rules:
+//! - `Int + BigInt`, `BigInt + Int`, `BigInt + BigInt`: operate in BigInt space.
+//! - `Float + Int/BigInt` or `Int/BigInt + Float`: convert integer to `f64`,
+//!   return Float. OTP source: `erts_mixed_plus` `do_float` label (line ~439).
 //!
 //! ## OTP sources
 //!
-//! - `erts/emulator/beam/erl_arith.c`, lines 70-120 (`splus_2`, `sminus_2`,
-//!   `stimes_2`, `intdiv_2`, `rem_2`).
-//! - `intdiv_2` (line 95): checks `BIF_ARG_2 == SMALL_ZERO` before calling
-//!   `erts_int_div`; raises `BADARITH` on zero denominator.
-//! - `rem_2` (line 108): same zero-check pattern.
-//! - Both `intdiv_2` and `rem_2` use `signed_val / signed_val` for small
-//!   integers, which in C truncates toward zero -- matching Erlang's `div`
-//!   semantics and Rust's `i64::checked_div`.
+//! - `erts/emulator/beam/erl_arith.c`, `erts_mixed_plus` (line 314),
+//!   `erts_mixed_minus`, `erts_mixed_times`, `intdiv_2` (line 95),
+//!   `rem_2` (line 108).
+//! - SMALL+SMALL path in `erts_mixed_plus` (line 336): `IS_SSMALL(ires)` check
+//!   returns a small integer if the sum fits; otherwise boxes a bignum.
+//! - Sign convention for `intdiv_2` (line 100): `signed_val(a) / signed_val(b)`,
+//!   truncates toward zero -- same as Rust `i64 /` and `BigInt /`.
+//! - Sign convention for `rem_2` (line 117): `signed_val(a) % signed_val(b)`,
+//!   result sign follows dividend -- same as Rust `i64 %` and `BigInt %`.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
+use num_bigint::BigInt as NumBigInt;
+use num_traits::ToPrimitive;
 
 /// Reduction cost for arithmetic BIFs.
 ///
@@ -39,35 +43,86 @@ pub const ARITH_COST: u32 = 2;
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Extract the `i64` value from a `Term::Int`, or return `None`.
+/// Extract the integer value of a `Term` as a `BigInt`, or return `None`.
+///
+/// Accepts both `Int(i64)` and `BigInt(NumBigInt)`; rejects all other variants.
 #[inline]
-fn as_int(t: &Term) -> Option<i64> {
+fn as_bigint(t: &Term) -> Option<NumBigInt> {
     match &t.0 {
-        Repr::Int(n) => Some(*n),
+        Repr::Int(n) => Some(NumBigInt::from(*n)),
+        Repr::BigInt(n) => Some(n.clone()),
         _ => None,
     }
+}
+
+/// Integer to f64 for mixed Float+Integer arithmetic.
+///
+/// Returns `f64::INFINITY` / `f64::NEG_INFINITY` for BigInts that exceed
+/// the `f64` range. Matches OTP's `big_to_double` behaviour.
+#[inline]
+fn int_to_f64(n: &NumBigInt) -> f64 {
+    n.to_f64().unwrap_or_else(|| {
+        if *n < NumBigInt::ZERO {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
 // erlang:+/2
 // ---------------------------------------------------------------------------
 
-/// `erlang:+/2` -- integer addition.
+/// `erlang:+/2` -- addition.
 ///
-/// Returns `Term::Int(a + b)` for two integer operands. Raises
-/// `error:badarith` on type mismatch or `i64` overflow.
+/// - Both integers: `i64` fast path with overflow -> BigInt promotion.
+/// - Mixed float + integer: convert integer to `f64`, return Float.
+/// - Any Float operand: Float result.
+/// - Non-number operand: `error:badarith`.
 ///
 /// OTP source: `erl_arith.c` line 70 (`splus_2` calls `erts_mixed_plus`).
-/// v0.1 integer-only path: `is_both_small` branch in `erts_mixed_plus`.
-/// Overflow: OTP promotes to bigint; v0.1 raises `error:badarith`.
+/// SMALL+SMALL path (line 336): `IS_SSMALL(ires)` gates demotion.
+/// BigInt+anything path: `big_plus` (line 394); result demoted if small.
+/// Float path (line 439): `do_float` label, `f1.fd + f2.fd`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "+", arity = 2, cost = 2)]
 pub fn bif_add(a: Term, b: Term) -> Result<Term, Exception> {
-    match (as_int(&a), as_int(&b)) {
-        (Some(x), Some(y)) => match x.checked_add(y) {
-            Some(result) => Ok(Term::from(result)),
-            None => Err(Exception::badarith_no_interner()),
-        },
-        _ => Err(Exception::badarith_no_interner()),
+    match (&a.0, &b.0) {
+        (Repr::Int(x), Repr::Int(y)) => {
+            // i64 fast path: return Int if no overflow.
+            // OTP: IS_SSMALL(ires) check in erts_mixed_plus line 336.
+            if let Some(result) = x.checked_add(*y) {
+                return Ok(Term::from(result));
+            }
+            // Overflow: promote to BigInt, then maybe demote.
+            let result = NumBigInt::from(*x) + NumBigInt::from(*y);
+            Ok(Term::bigint_or_int(result))
+        }
+        (Repr::Float(fa), Repr::Float(fb)) => Ok(Term::from(fa + fb)),
+        (Repr::Float(fa), _) => {
+            // Float + Int/BigInt: convert integer side to f64.
+            // OTP: erts_mixed_plus do_float path (line ~420).
+            if let Some(bi) = as_bigint(&b) {
+                Ok(Term::from(fa + int_to_f64(&bi)))
+            } else {
+                Err(Exception::badarith_no_interner())
+            }
+        }
+        (_, Repr::Float(fb)) => {
+            if let Some(ai) = as_bigint(&a) {
+                Ok(Term::from(int_to_f64(&ai) + fb))
+            } else {
+                Err(Exception::badarith_no_interner())
+            }
+        }
+        _ => {
+            // BigInt + Int, Int + BigInt, BigInt + BigInt.
+            if let (Some(ai), Some(bi)) = (as_bigint(&a), as_bigint(&b)) {
+                Ok(Term::bigint_or_int(ai + bi))
+            } else {
+                Err(Exception::badarith_no_interner())
+            }
+        }
     }
 }
 
@@ -75,21 +130,41 @@ pub fn bif_add(a: Term, b: Term) -> Result<Term, Exception> {
 // erlang:-/2
 // ---------------------------------------------------------------------------
 
-/// `erlang:-/2` -- integer subtraction.
-///
-/// Returns `Term::Int(a - b)` for two integer operands. Raises
-/// `error:badarith` on type mismatch or `i64` overflow.
+/// `erlang:-/2` -- subtraction.
 ///
 /// OTP source: `erl_arith.c` line 80 (`sminus_2` calls `erts_mixed_minus`).
-/// Overflow: OTP promotes to bigint; v0.1 raises `error:badarith`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "-", arity = 2, cost = 2)]
 pub fn bif_sub(a: Term, b: Term) -> Result<Term, Exception> {
-    match (as_int(&a), as_int(&b)) {
-        (Some(x), Some(y)) => match x.checked_sub(y) {
-            Some(result) => Ok(Term::from(result)),
-            None => Err(Exception::badarith_no_interner()),
-        },
-        _ => Err(Exception::badarith_no_interner()),
+    match (&a.0, &b.0) {
+        (Repr::Int(x), Repr::Int(y)) => {
+            if let Some(result) = x.checked_sub(*y) {
+                return Ok(Term::from(result));
+            }
+            let result = NumBigInt::from(*x) - NumBigInt::from(*y);
+            Ok(Term::bigint_or_int(result))
+        }
+        (Repr::Float(fa), Repr::Float(fb)) => Ok(Term::from(fa - fb)),
+        (Repr::Float(fa), _) => {
+            if let Some(bi) = as_bigint(&b) {
+                Ok(Term::from(fa - int_to_f64(&bi)))
+            } else {
+                Err(Exception::badarith_no_interner())
+            }
+        }
+        (_, Repr::Float(fb)) => {
+            if let Some(ai) = as_bigint(&a) {
+                Ok(Term::from(int_to_f64(&ai) - fb))
+            } else {
+                Err(Exception::badarith_no_interner())
+            }
+        }
+        _ => {
+            if let (Some(ai), Some(bi)) = (as_bigint(&a), as_bigint(&b)) {
+                Ok(Term::bigint_or_int(ai - bi))
+            } else {
+                Err(Exception::badarith_no_interner())
+            }
+        }
     }
 }
 
@@ -97,21 +172,41 @@ pub fn bif_sub(a: Term, b: Term) -> Result<Term, Exception> {
 // erlang:*/2
 // ---------------------------------------------------------------------------
 
-/// `erlang:*/2` -- integer multiplication.
-///
-/// Returns `Term::Int(a * b)` for two integer operands. Raises
-/// `error:badarith` on type mismatch or `i64` overflow.
+/// `erlang:*/2` -- multiplication.
 ///
 /// OTP source: `erl_arith.c` line 85 (`stimes_2` calls `erts_mixed_times`).
-/// Overflow: OTP promotes to bigint; v0.1 raises `error:badarith`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "*", arity = 2, cost = 2)]
 pub fn bif_mul(a: Term, b: Term) -> Result<Term, Exception> {
-    match (as_int(&a), as_int(&b)) {
-        (Some(x), Some(y)) => match x.checked_mul(y) {
-            Some(result) => Ok(Term::from(result)),
-            None => Err(Exception::badarith_no_interner()),
-        },
-        _ => Err(Exception::badarith_no_interner()),
+    match (&a.0, &b.0) {
+        (Repr::Int(x), Repr::Int(y)) => {
+            if let Some(result) = x.checked_mul(*y) {
+                return Ok(Term::from(result));
+            }
+            let result = NumBigInt::from(*x) * NumBigInt::from(*y);
+            Ok(Term::bigint_or_int(result))
+        }
+        (Repr::Float(fa), Repr::Float(fb)) => Ok(Term::from(fa * fb)),
+        (Repr::Float(fa), _) => {
+            if let Some(bi) = as_bigint(&b) {
+                Ok(Term::from(fa * int_to_f64(&bi)))
+            } else {
+                Err(Exception::badarith_no_interner())
+            }
+        }
+        (_, Repr::Float(fb)) => {
+            if let Some(ai) = as_bigint(&a) {
+                Ok(Term::from(int_to_f64(&ai) * fb))
+            } else {
+                Err(Exception::badarith_no_interner())
+            }
+        }
+        _ => {
+            if let (Some(ai), Some(bi)) = (as_bigint(&a), as_bigint(&b)) {
+                Ok(Term::bigint_or_int(ai * bi))
+            } else {
+                Err(Exception::badarith_no_interner())
+            }
+        }
     }
 }
 
@@ -122,19 +217,34 @@ pub fn bif_mul(a: Term, b: Term) -> Result<Term, Exception> {
 /// `erlang:div/2` -- integer division, truncates toward zero.
 ///
 /// Raises `error:badarith` on: non-integer arguments, or division by zero.
-/// Truncation-toward-zero matches both C's integer division (used by OTP's
-/// `signed_val(BIF_ARG_1) / signed_val(BIF_ARG_2)` in `intdiv_2`) and
-/// Rust's `i64::checked_div`.
+/// Float operands also raise `error:badarith` (div is integer-only in OTP).
+///
+/// Truncation-toward-zero: Rust's `/` on `i64` matches OTP's
+/// `signed_val(a) / signed_val(b)` in `intdiv_2`, and num_bigint's `/`
+/// also truncates toward zero (matches `quotient` semantics).
 ///
 /// OTP source: `erl_arith.c` lines 95-106 (`intdiv_2`):
 /// - Line 97: `if (BIF_ARG_2 == SMALL_ZERO) BIF_ERROR(BIF_P, BADARITH);`
 /// - Line 100: `Sint ires = signed_val(BIF_ARG_1) / signed_val(BIF_ARG_2);`
 #[dreamvm_bif_macro::bif(module = "erlang", name = "div", arity = 2, cost = 2)]
 pub fn bif_div(a: Term, b: Term) -> Result<Term, Exception> {
-    match (as_int(&a), as_int(&b)) {
-        (Some(_), Some(0)) => Err(Exception::badarith_no_interner()),
-        (Some(x), Some(y)) => Ok(Term::from(x / y)),
-        _ => Err(Exception::badarith_no_interner()),
+    // div is integer-only; Float operands raise badarith.
+    if !a.is_integer() || !b.is_integer() {
+        return Err(Exception::badarith_no_interner());
+    }
+    // Division by zero check.
+    let b_is_zero =
+        matches!(&b.0, Repr::Int(0)) || matches!(&b.0, Repr::BigInt(n) if *n == NumBigInt::ZERO);
+    if b_is_zero {
+        return Err(Exception::badarith_no_interner());
+    }
+    match (&a.0, &b.0) {
+        (Repr::Int(x), Repr::Int(y)) => Ok(Term::from(x / y)),
+        _ => {
+            let ai = as_bigint(&a).expect("is_integer checked above");
+            let bi = as_bigint(&b).expect("is_integer checked above");
+            Ok(Term::bigint_or_int(ai / bi))
+        }
     }
 }
 
@@ -145,18 +255,30 @@ pub fn bif_div(a: Term, b: Term) -> Result<Term, Exception> {
 /// `erlang:rem/2` -- integer remainder; sign follows the dividend.
 ///
 /// Raises `error:badarith` on: non-integer arguments, or B = 0.
-/// Sign-follows-dividend matches C's `%` operator (used by OTP's
-/// `signed_val(BIF_ARG_1) % signed_val(BIF_ARG_2)` in `rem_2`) and
-/// Rust's `i64 %`.
+/// Float operands raise `error:badarith` (rem is integer-only in OTP).
+///
+/// Sign-follows-dividend matches C's `%` operator (OTP's `signed_val(a) %
+/// signed_val(b)` in `rem_2`) and Rust's `i64 %` and num_bigint `%`.
 ///
 /// OTP source: `erl_arith.c` lines 108-120 (`rem_2`):
 /// - Line 110: `if (BIF_ARG_2 == SMALL_ZERO) BIF_ERROR(BIF_P, BADARITH);`
 /// - Line 117: `BIF_RET(make_small(signed_val(BIF_ARG_1) % signed_val(BIF_ARG_2)));`
 #[dreamvm_bif_macro::bif(module = "erlang", name = "rem", arity = 2, cost = 2)]
 pub fn bif_rem(a: Term, b: Term) -> Result<Term, Exception> {
-    match (as_int(&a), as_int(&b)) {
-        (Some(_), Some(0)) => Err(Exception::badarith_no_interner()),
-        (Some(x), Some(y)) => Ok(Term::from(x % y)),
-        _ => Err(Exception::badarith_no_interner()),
+    if !a.is_integer() || !b.is_integer() {
+        return Err(Exception::badarith_no_interner());
+    }
+    let b_is_zero =
+        matches!(&b.0, Repr::Int(0)) || matches!(&b.0, Repr::BigInt(n) if *n == NumBigInt::ZERO);
+    if b_is_zero {
+        return Err(Exception::badarith_no_interner());
+    }
+    match (&a.0, &b.0) {
+        (Repr::Int(x), Repr::Int(y)) => Ok(Term::from(x % y)),
+        _ => {
+            let ai = as_bigint(&a).expect("is_integer checked above");
+            let bi = as_bigint(&b).expect("is_integer checked above");
+            Ok(Term::bigint_or_int(ai % bi))
+        }
     }
 }

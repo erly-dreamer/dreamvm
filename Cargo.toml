@@ -84,7 +84,8 @@ criterion = { version = "0.8", features = ["html_reports"] }
 # v0.3 new crate dependencies.
 ring = "0.17"
 num-bigint = "0.4"
-serde_json = "1"
+num-traits = "0.2"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 erly-erldist-tokio = { path = "../erly/crates/erly-erldist-tokio" }
 erly-epmd-tokio = { path = "../erly/crates/erly-epmd-tokio" }
 erly-rpc-tokio = { path = "../erly/crates/erly-rpc-tokio" }

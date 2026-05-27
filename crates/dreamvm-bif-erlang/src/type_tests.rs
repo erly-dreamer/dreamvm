@@ -54,14 +54,18 @@ fn bool_term(v: bool) -> Term {
 // erlang:is_integer/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:is_integer/1` -- returns `true` for `Int` terms, `false` otherwise.
+/// `erlang:is_integer/1` -- returns `true` for `Int` and `BigInt` terms,
+/// `false` otherwise.
 ///
-/// Never raises. Discriminant-match only.
+/// Never raises. BEAM's `is_integer/1` covers both small integers (`Int`)
+/// and bignums (`BigInt`).
 ///
-/// OTP source: `erl_bif_op.c` line 149 (`is_integer_1`).
+/// OTP source: `erl_bif_op.c` line 149 (`is_integer_1`):
+/// `if (is_integer(BIF_ARG_1)) BIF_RET(am_true);` where `is_integer` macro
+/// covers both `is_small` and `is_big` (bignum header check).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_integer", arity = 1, cost = 1)]
 pub fn bif_is_integer(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(matches!(&term.0, Repr::Int(_))))
+    Ok(bool_term(term.is_integer()))
 }
 
 // ---------------------------------------------------------------------------

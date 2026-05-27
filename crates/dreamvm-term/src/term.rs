@@ -22,9 +22,10 @@
 //! representations. Their internal shapes are deferred to v0.2 with
 //! `dreamvm-gc`; v0.1 programs do not exercise maps or binaries.
 //!
-//! `Repr::BigInt` is likewise deferred: v0.1 programs that overflow
-//! `i64` produce a runtime exception. The variant is not present in
-//! `Repr` yet -- it will land at v0.2 alongside the allocator.
+//! `Repr::BigInt(NumBigInt)` is present from v0.4 P2 onward. Arithmetic
+//! BIFs promote `Int` to `BigInt` on overflow and demote back to `Int`
+//! when the result fits in `i64`, matching OTP's normalize-to-small
+//! behaviour (`erts/emulator/beam/erl_arith.c`, `IS_SSMALL` check).
 //!
 //! ## `BifRef` and `Repr`
 //!
@@ -37,6 +38,8 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
 use erly_symbols::Atom;
+use num_bigint::BigInt as NumBigInt;
+use num_traits::ToPrimitive;
 
 use crate::resource::ResourceRef;
 use crate::{AtomIndex, Pid, Port, Ref};
@@ -65,9 +68,24 @@ use crate::{AtomIndex, Pid, Port, Ref};
 pub enum Repr {
     // --- number rank (rank 0) ---
     /// A small integer. BEAM's `INTEGER_EXT` / `SMALL_INTEGER_EXT` shapes
-    /// decoded into a signed 64-bit integer. Programs that overflow `i64`
-    /// produce a runtime exception at v0.1; bigint support lands at v0.2.
+    /// decoded into a signed 64-bit integer. Arithmetic that overflows `i64`
+    /// promotes to `BigInt` transparently.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_arith.c` `erts_mixed_plus` line 336
+    /// (`IS_SSMALL(ires)` check): if the result fits in a small integer,
+    /// return it as a small; otherwise box it as a bignum.
     Int(i64),
+    /// A bignum integer. Arbitrary-precision, heap-allocated. BEAM's
+    /// `SMALL_BIG_EXT` (tag 110) / `LARGE_BIG_EXT` (tag 111) shapes.
+    ///
+    /// Arithmetic BIFs promote `Int` to `BigInt` on overflow and demote
+    /// `BigInt` back to `Int` when the result fits in `i64`. This matches
+    /// OTP's normalize-to-small behaviour after bignum arithmetic.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_arith.c` `erts_mixed_plus` --
+    /// SMALL+SMALL path (line 336): `IS_SSMALL(ires)` check gates whether
+    /// the sum is returned as a small integer or boxed as a bignum.
+    BigInt(NumBigInt),
     /// An IEEE 754 double. BEAM's `NEW_FLOAT_EXT` (tag 70).
     Float(f64),
 
@@ -182,6 +200,7 @@ impl std::fmt::Debug for Repr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Int(n) => write!(f, "Int({n})"),
+            Self::BigInt(n) => write!(f, "BigInt({n})"),
             Self::Float(v) => write!(f, "Float({v})"),
             Self::Atom(a) => write!(f, "Atom({:?})", a.atom()),
             Self::Ref(r) => write!(f, "Ref({r:?})"),
@@ -284,6 +303,55 @@ impl Term {
         Term(Repr::Atom(AtomIndex::pack(a, 0, 0)))
     }
 
+    /// Construct a bigint `Term` from a `num_bigint::BigInt`.
+    ///
+    /// Callers that want OTP-consistent demote-to-small behaviour should prefer
+    /// `Term::bigint_or_int`, which returns `Int(n)` when the value fits in
+    /// `i64`.
+    #[inline]
+    pub fn bigint(n: NumBigInt) -> Term {
+        Term(Repr::BigInt(n))
+    }
+
+    /// Construct a number `Term` from a `num_bigint::BigInt`, demoting to
+    /// `Int(i64)` when the value fits.
+    ///
+    /// OTP normalises bignum results back to small integers eagerly
+    /// (`erl_arith.c` `IS_SSMALL` check after every big-integer operation).
+    /// Callers that do bignum arithmetic should use this constructor for the
+    /// result to stay consistent with OTP.
+    #[inline]
+    pub fn bigint_or_int(n: NumBigInt) -> Term {
+        if let Some(i) = n.to_i64() {
+            Term(Repr::Int(i))
+        } else {
+            Term(Repr::BigInt(n))
+        }
+    }
+
+    /// Returns `true` iff this term is a bigint (`Repr::BigInt`).
+    ///
+    /// Note: BEAM's `is_integer/1` BIF returns `true` for both `Int` and
+    /// `BigInt`. Use `is_integer()` for that test; `is_bigint()` is for
+    /// internal use where the representation distinction matters.
+    #[inline]
+    pub fn is_bigint(&self) -> bool {
+        matches!(self.0, Repr::BigInt(_))
+    }
+
+    /// Returns `true` iff this term is an integer (either `Int` or `BigInt`).
+    ///
+    /// This matches BEAM's `is_integer/1` BIF semantics: both small integers
+    /// and bignums are integers.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_integer_1` line 149:
+    /// `if (is_integer(BIF_ARG_1)) BIF_RET(am_true);` where `is_integer`
+    /// covers both `is_small` and `is_big`.
+    #[inline]
+    pub fn is_integer(&self) -> bool {
+        matches!(self.0, Repr::Int(_) | Repr::BigInt(_))
+    }
+
     /// Construct a resource Term from a `ResourceRef`.
     ///
     /// Called by BIF implementations that return a resource handle to
@@ -334,7 +402,7 @@ impl std::fmt::Debug for Term {
 /// | 10   | binary         |
 fn term_rank(repr: &Repr) -> u8 {
     match repr {
-        Repr::Int(_) | Repr::Float(_) => 0,
+        Repr::Int(_) | Repr::BigInt(_) | Repr::Float(_) => 0,
         Repr::Atom(_) => 1,
         Repr::Ref(_) => 2,
         // rank 3: fun -- not in v0.1
@@ -387,10 +455,19 @@ impl PartialEq for Term {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             // Numeric variants: strict type-and-value equality.
+            // =:= never considers Int == BigInt even when numerically equal;
+            // they are different representations. OTP source: `erl_bif_op.c`
+            // `seqeq_2` uses `CMP_EQ` which compares the tag (small vs bignum).
             (Repr::Int(a), Repr::Int(b)) => a == b,
+            (Repr::BigInt(a), Repr::BigInt(b)) => a == b,
             (Repr::Float(a), Repr::Float(b)) => a.to_bits() == b.to_bits(),
             // Cross-type numeric: always false under =:= .
-            (Repr::Int(_), Repr::Float(_)) | (Repr::Float(_), Repr::Int(_)) => false,
+            (Repr::Int(_), Repr::Float(_))
+            | (Repr::Float(_), Repr::Int(_))
+            | (Repr::Int(_), Repr::BigInt(_))
+            | (Repr::BigInt(_), Repr::Int(_))
+            | (Repr::BigInt(_), Repr::Float(_))
+            | (Repr::Float(_), Repr::BigInt(_)) => false,
             // Atom: delegates to AtomIndex's PartialEq (canonical AtomId).
             (Repr::Atom(a), Repr::Atom(b)) => a == b,
             // Identity types: use cmp() == Equal (normalised comparison
@@ -470,6 +547,21 @@ impl Ord for Term {
         // Same rank -- compare within the type.
         match (&self.0, &other.0) {
             (Repr::Int(a), Repr::Int(b)) => a.cmp(b),
+            // BigInt/BigInt: delegate to num_bigint's Ord.
+            // OTP source: `erts/emulator/beam/utils.c` `compare_terms` BIG_BIG
+            // case -- compares sign then magnitude word-by-word.
+            (Repr::BigInt(a), Repr::BigInt(b)) => a.cmp(b),
+            // Int vs BigInt: promote Int to BigInt for comparison.
+            // OTP source: `erts/emulator/beam/utils.c` SMALL_BIG case
+            // (line ~2340): converts small to bignum then does big_comp.
+            (Repr::Int(a), Repr::BigInt(b)) => {
+                let a_big = NumBigInt::from(*a);
+                a_big.cmp(b)
+            }
+            (Repr::BigInt(a), Repr::Int(b)) => {
+                let b_big = NumBigInt::from(*b);
+                a.cmp(&b_big)
+            }
             // Float/Float: numeric order first; on IEEE tie (covers ±0.0),
             // use bit-pattern ordering to stay consistent with Eq (which
             // is bit-exact). This ensures cmp == Equal iff bits equal.
@@ -487,6 +579,33 @@ impl Ord for Term {
             (Repr::Float(a), Repr::Int(b)) => {
                 match compare_floats(*a, *b as f64) {
                     Ordering::Equal => Ordering::Greater, // Float > Int tie-break
+                    other => other,
+                }
+            }
+            // BigInt vs Float: convert BigInt to f64 for numeric comparison,
+            // then apply BigInt < Float tie-break on equality (same rationale
+            // as Int < Float: lossy-but-documented, deterministic total order).
+            // OTP source: `erts/emulator/beam/utils.c` BIG_FLOAT case (~line
+            // 2356): `big_to_double(arg1, &f1)` then `erts_float_comp(f1, f2)`.
+            (Repr::BigInt(a), Repr::Float(b)) => {
+                let a_f = a.to_f64().unwrap_or(if *a < NumBigInt::ZERO {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                });
+                match compare_floats(a_f, *b) {
+                    Ordering::Equal => Ordering::Less, // BigInt < Float tie-break
+                    other => other,
+                }
+            }
+            (Repr::Float(a), Repr::BigInt(b)) => {
+                let b_f = b.to_f64().unwrap_or(if *b < NumBigInt::ZERO {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                });
+                match compare_floats(*a, b_f) {
+                    Ordering::Equal => Ordering::Greater, // Float > BigInt tie-break
                     other => other,
                 }
             }
@@ -567,10 +686,19 @@ impl Hash for Term {
     ///   `compare_pids`. OTP citation: `utils.c` lines 1804-1809.
     fn hash<H: Hasher>(&self, state: &mut H) {
         match &self.0 {
-            // Int: discriminant 0u8 + i64 value. Int never equals Float, so
-            // no shared numeric hash tag.
+            // Int: discriminant 0u8 + i64 value. Int never equals Float or
+            // BigInt under =:=, so they need not share a hash tag.
             Repr::Int(n) => {
                 0u8.hash(state);
+                n.hash(state);
+            }
+            // BigInt: discriminant 12u8 + the BigInt value.
+            // Two BigInts that are == (same numeric value) hash equal because
+            // num_bigint::BigInt implements Hash consistently with its Eq.
+            // BigInt never equals Int or Float under =:=, so distinct
+            // discriminants are correct.
+            Repr::BigInt(n) => {
+                12u8.hash(state);
                 n.hash(state);
             }
             // Float: discriminant 1u8 + bit-exact f64 representation.
@@ -659,6 +787,7 @@ impl Clone for Term {
     fn clone(&self) -> Self {
         match &self.0 {
             Repr::Int(n) => Self(Repr::Int(*n)),
+            Repr::BigInt(n) => Self(Repr::BigInt(n.clone())),
             Repr::Float(v) => Self(Repr::Float(*v)),
             Repr::Atom(a) => Self(Repr::Atom(a.clone())),
             Repr::Ref(r) => Self(Repr::Ref(r.clone())),
@@ -877,6 +1006,16 @@ impl From<i64> for Term {
     /// Construct an integer `Term` from an `i64`. Zero-cost.
     fn from(n: i64) -> Self {
         Self(Repr::Int(n))
+    }
+}
+
+impl From<NumBigInt> for Term {
+    /// Construct a bigint `Term` from a `num_bigint::BigInt`.
+    ///
+    /// This does NOT demote to `Int`; use `Term::bigint_or_int` when you want
+    /// OTP-style normalize-to-small behaviour.
+    fn from(n: NumBigInt) -> Self {
+        Self(Repr::BigInt(n))
     }
 }
 
@@ -1699,6 +1838,201 @@ mod tests {
         let t = make_resource_term();
         let cloned = t.clone();
         assert_eq!(t, cloned, "cloned Resource term == original");
+    }
+
+    // ------------------------------------------------------------------
+    // BigInt variant (P2, v0.4)
+    //
+    // These tests cover:
+    //   - is_bigint() / is_integer() predicates
+    //   - Term::bigint() / Term::bigint_or_int() constructors
+    //   - Ordering: BigInt sorts within Number rank (rank 0)
+    //   - Ordering: BigInt(N) vs Int(N) cmp Equal (numerically equal)
+    //   - Equality: =:= distinguishes BigInt(10) from Int(10) (different repr)
+    //   - Equality: BigInt(N) =:= BigInt(N) is true
+    //   - Hash: equal BigInts hash equal
+    //   - Arith promotion: bigint_or_int demotes to Int when fits in i64
+    // ------------------------------------------------------------------
+
+    fn bigint_term(n: i128) -> Term {
+        Term::bigint(NumBigInt::from(n))
+    }
+
+    #[test]
+    fn bigint_is_bigint() {
+        let t = bigint_term(100);
+        assert!(t.is_bigint(), "bigint() term is_bigint()");
+        assert!(!t.is_non_value(), "bigint term is not NON_VALUE");
+    }
+
+    #[test]
+    fn bigint_is_integer() {
+        let t = bigint_term(100);
+        assert!(
+            t.is_integer(),
+            "bigint() term is_integer() -- BEAM is_integer/1 covers both"
+        );
+    }
+
+    #[test]
+    fn int_is_integer() {
+        let t = int(42);
+        assert!(t.is_integer(), "Int term is_integer()");
+        assert!(!t.is_bigint(), "Int term is NOT is_bigint()");
+    }
+
+    #[test]
+    fn non_integer_is_not_integer() {
+        assert!(!atom("ok").is_integer());
+        assert!(!float(1.0).is_integer());
+        assert!(!nil().is_integer());
+    }
+
+    #[test]
+    fn bigint_sorts_in_number_rank() {
+        // BigInt is at number rank (rank 0), before atom rank.
+        // BigInt(1000000000000) < atom("a")
+        let big = bigint_term(1_000_000_000_000);
+        let a = atom("a");
+        assert!(big < a, "BigInt sorts in number rank, before atoms");
+    }
+
+    #[test]
+    fn bigint_cmp_equals_int_numerically() {
+        // BigInt(10).cmp(&Int(10)) == Equal (numeric comparison within rank 0).
+        // This is intentional: Ord compares numerically across number variants.
+        // OTP source: utils.c SMALL_BIG case -- promotes small to bignum for cmp.
+        let big = bigint_term(10);
+        let i = int(10);
+        assert_eq!(
+            big.cmp(&i),
+            Ordering::Equal,
+            "BigInt(10).cmp(Int(10)) == Equal (numeric, within rank 0)"
+        );
+        assert_eq!(
+            i.cmp(&big),
+            Ordering::Equal,
+            "Int(10).cmp(BigInt(10)) == Equal"
+        );
+    }
+
+    #[test]
+    fn bigint_strict_eq_differs_from_int() {
+        // =:= (Term::Eq) distinguishes BigInt(10) from Int(10).
+        // They are different representations; =:= is tag-exact.
+        // OTP source: erl_bif_op.c seqeq_2 uses CMP_EQ which checks the tag.
+        let big = bigint_term(10);
+        let i = int(10);
+        assert_ne!(
+            big, i,
+            "BigInt(10) =/= Int(10) under =:= (different representations)"
+        );
+        assert_ne!(i, big, "Int(10) =/= BigInt(10) under =:=");
+    }
+
+    #[test]
+    fn bigint_strict_eq_same_value() {
+        // Two BigInts with the same value are =:= equal.
+        let a = bigint_term(99_999_999_999_999_999);
+        let b = bigint_term(99_999_999_999_999_999);
+        assert_eq!(a, b, "BigInt(N) =:= BigInt(N)");
+    }
+
+    #[test]
+    fn bigint_strict_eq_different_value() {
+        let a = bigint_term(1);
+        let b = bigint_term(2);
+        assert_ne!(a, b, "BigInt(1) =/= BigInt(2)");
+    }
+
+    #[test]
+    fn bigint_ordering_positive_vs_negative() {
+        let pos = bigint_term(1);
+        let neg = bigint_term(-1);
+        assert!(neg < pos, "BigInt(-1) < BigInt(1)");
+    }
+
+    #[test]
+    fn bigint_ordering_large_positive() {
+        // 2^64 > 2^63 - 1 (i64::MAX)
+        let two_64 = Term::bigint(NumBigInt::from(1u64) << 64);
+        let max_i64 = int(i64::MAX);
+        // BigInt(2^64).cmp(Int(i64::MAX)) == Greater
+        assert!(
+            two_64 > max_i64,
+            "BigInt(2^64) > Int(i64::MAX) by numeric comparison"
+        );
+    }
+
+    #[test]
+    fn bigint_hash_equal_values() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        fn term_hash(t: &Term) -> u64 {
+            let mut h = DefaultHasher::new();
+            t.hash(&mut h);
+            h.finish()
+        }
+        let a = bigint_term(999_888_777_666_555);
+        let b = bigint_term(999_888_777_666_555);
+        assert_eq!(
+            term_hash(&a),
+            term_hash(&b),
+            "equal BigInts must hash equal (required by Hash/Eq contract)"
+        );
+    }
+
+    #[test]
+    fn bigint_hash_differs_from_int_same_numeric_value() {
+        // BigInt(10) != Int(10) under Eq; they are allowed to have different hashes.
+        // We verify they DO differ (different discriminants: 12u8 vs 0u8).
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        fn term_hash(t: &Term) -> u64 {
+            let mut h = DefaultHasher::new();
+            t.hash(&mut h);
+            h.finish()
+        }
+        let big = bigint_term(10);
+        let i = int(10);
+        assert_ne!(
+            term_hash(&big),
+            term_hash(&i),
+            "BigInt(10) and Int(10) should have different hashes (different Eq)"
+        );
+    }
+
+    #[test]
+    fn bigint_or_int_demotes_when_fits() {
+        // bigint_or_int with a value that fits in i64 should return Int.
+        let n = NumBigInt::from(42i64);
+        let t = Term::bigint_or_int(n);
+        assert!(
+            matches!(t.0, Repr::Int(42)),
+            "bigint_or_int(42) should demote to Int(42)"
+        );
+        assert!(!t.is_bigint(), "demoted term is not is_bigint()");
+    }
+
+    #[test]
+    fn bigint_or_int_stays_bigint_when_overflow() {
+        // bigint_or_int with a value that doesn't fit in i64 stays BigInt.
+        let n = NumBigInt::from(1u64) << 100; // 2^100, way beyond i64::MAX
+        let t = Term::bigint_or_int(n);
+        assert!(t.is_bigint(), "bigint_or_int(2^100) stays BigInt");
+    }
+
+    #[test]
+    fn bigint_clone_is_equal() {
+        let t = bigint_term(123_456_789_012_345_678);
+        let cloned = t.clone();
+        assert_eq!(t, cloned, "cloned BigInt term == original");
+    }
+
+    #[test]
+    fn bigint_reflexive() {
+        let t = bigint_term(999);
+        assert_eq!(t.cmp(&t.clone()), Ordering::Equal);
     }
 
     #[test]

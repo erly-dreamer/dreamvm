@@ -39,21 +39,35 @@ pub const CMP_COST: u32 = 1;
 /// Returns `true` under BEAM's `==` operator (loose equality with numeric
 /// coercion).
 ///
-/// BEAM's `==` coerces integers and floats: `1 == 1.0` is `true`. For all
-/// other type pairs, it delegates to exact equality (`=:=`).
+/// BEAM's `==` coerces integers and floats: `1 == 1.0` is `true`.
+/// It also coerces `BigInt == Int` numerically: `BigInt(10) == Int(10)` is
+/// `true` under `==`, even though `BigInt(10) =:= Int(10)` is `false`.
+/// For all other type pairs it delegates to exact equality (`=:=`).
 ///
-/// Implementation note: the cast `*x as f64` is lossy for large `i64`
-/// values (integers outside `[-2^53, 2^53]` cannot be represented exactly
-/// in `f64`). This is the same loss OTP accepts: OTP's `eq` in
-/// `erts/emulator/beam/utils.c` compares `(double)small_val == float_val`,
-/// which has the same rounding.
+/// Implementation notes:
+/// - `Int as f64`: lossy for `i64` values outside `[-2^53, 2^53]`. Same
+///   loss OTP accepts: `eq` in utils.c does `(double)small_val == float_val`.
+/// - `BigInt vs Float`: convert BigInt to f64 (may lose precision for very
+///   large BigInts), then compare. Matches OTP `eq` BIG_FLOAT path in utils.c.
+/// - `BigInt vs Int`: promote Int to BigInt for exact comparison (no f64 loss).
 ///
 /// OTP source: `erts/emulator/beam/utils.c`, `eq` function.
 #[inline]
 fn beam_eq(a: &Term, b: &Term) -> bool {
+    use num_bigint::BigInt as NumBigInt;
+    use num_traits::ToPrimitive;
     match (&a.0, &b.0) {
         (Repr::Int(x), Repr::Float(y)) => (*x as f64) == *y,
         (Repr::Float(x), Repr::Int(y)) => *x == (*y as f64),
+        // BigInt vs Int: promote Int to BigInt for an exact comparison.
+        // OTP source: utils.c `eq` BIG_SMALL path -- converts small to bignum.
+        (Repr::BigInt(bx), Repr::Int(y)) => *bx == NumBigInt::from(*y),
+        (Repr::Int(x), Repr::BigInt(by)) => NumBigInt::from(*x) == *by,
+        // BigInt vs Float: convert BigInt to f64, accepting the same precision
+        // loss OTP accepts.
+        // OTP source: utils.c `eq` BIG_FLOAT path -- `big_to_double` then `==`.
+        (Repr::BigInt(bx), Repr::Float(y)) => bx.to_f64().is_some_and(|fx| fx == *y),
+        (Repr::Float(x), Repr::BigInt(by)) => by.to_f64().is_some_and(|fy| *x == fy),
         _ => a == b,
     }
 }

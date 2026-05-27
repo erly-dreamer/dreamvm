@@ -1,7 +1,7 @@
 # dreamvm-term
 
 Status: ready
-Milestone: v0.4 (Repr::Resource(ResourceRef) + ErasedResource + ResourceRef moved here at P1)
+Milestone: v0.4 (Repr::Resource + Repr::BigInt + ErasedResource + ResourceRef; P1+P2)
 Layer: 4 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -24,7 +24,11 @@ canonical identity remains in erly.
 - **`Repr` enum** -- the v0.1 representation extended through v0.4. Boxed-tagged
   variant per the term-representation design. Variants cover the BEAM term universe:
   - `Atom(AtomIndex)`
-  - `Int(i64)` (small integers; bigints are boxed)
+  - `Int(i64)` (small integers)
+  - `BigInt(num_bigint::BigInt)` -- arbitrary-precision integer (v0.4 P2). Arithmetic
+    BIFs promote `Int` to `BigInt` on overflow and demote back to `Int` when the result
+    fits in `i64`, matching OTP's normalize-to-small behaviour. OTP source:
+    `erl_arith.c` `IS_SSMALL` check.
   - `Float(f64)`
   - `Pid(Pid)`, `Ref(Ref)`, `Port(Port)`
   - `Resource(ResourceRef)` -- opaque resource handle (v0.4 P1). Identity-compared;
@@ -116,14 +120,11 @@ canonical identity remains in erly.
   v0.2 term notation parser lands and `dreamvm-term` adds `BigInt` and
   float comparison edge cases.
 
-- **Bigint variant.** `Repr::BigInt` is NOT present in v0.1.
-  v0.1 ships `Int(i64)` only; programs that overflow `i64`
-  produce a runtime exception. The `BigInt(...)` variant lands
-  at v0.2 alongside `dreamvm-process` and `dreamvm-gc` where the
-  allocator interface is ready to support boxed bignum values.
-  *Engineering reason:* the bigint variant needs an allocator,
-  and v0.1 has no allocator subsystem; factorial of 20 fits in
-  i64 (2432902008176640000 < 2^63).
+- **Bigint variant.** `Repr::BigInt(num_bigint::BigInt)` landed at v0.4 P2
+  alongside arith BIF promotion. No allocator required: num_bigint manages
+  its own heap allocation via `Vec<u32>` internally. The prior engineering
+  reason (needs v0.2 allocator) was resolved by choosing a pure-Rust bignum
+  library rather than coupling to the GC heap. Closed.
 - **Map and binary representations.** v0.1 placeholder variants
   exist on `Repr` but the in-memory representation is minimal;
   the full small-map / large-map / heap-binary / refc-binary /
@@ -206,7 +207,8 @@ foundation tier.
 ## Dependencies
 
 - `erly-symbols` (workspace dep). Identity types.
-- (At v0.2+) `num-bigint` (workspace dep). Bigint variant.
+- `num-bigint` (workspace dep). Bigint variant (v0.4 P2).
+- `num-traits` (workspace dep). `ToPrimitive` for BigInt-to-f64 in mixed comparisons.
 
 No DREAM-crate dependencies; this is the foundation.
 
@@ -226,6 +228,24 @@ layer-5 dreamvm-resources). Key decisions:
   which lives in dreamvm-resources, creating a circular dep). BIF-facing crates
   construct `ResourceError::TypeMismatch` directly; a convenience helper will land
   in a BIF-facing crate at B2.
+
+## v0.4 P2 architecture: Repr::BigInt + arith promotion
+
+`Repr::BigInt(num_bigint::BigInt)` added at v0.4 P2. Key decisions:
+
+- BigInt sorts at number rank (rank 0) alongside `Int` and `Float`. Cross-variant
+  `Ord` comparisons promote `Int` to `BigInt` (lossless) or convert BigInt to `f64`
+  (lossy, same as OTP) for Float comparisons.
+- `=:=` (Term::Eq): `BigInt(10) =/= Int(10)` -- different representations.
+  `==` (beam_eq in dreamvm-bif-erlang): `BigInt(10) == Int(10)` -- numeric coerce.
+  OTP source: `utils.c` `eq` function (BIG_SMALL path).
+- Hash uses discriminant 12u8 + `num_bigint::BigInt`'s own Hash impl, ensuring
+  equal BigInts (same value) hash equal. Distinct from Int's discriminant 0u8.
+- `Term::bigint_or_int(n)` demotes to `Int` when `n.to_i64()` succeeds, matching
+  OTP's normalize-to-small behaviour (erl_arith.c `IS_SSMALL` check).
+- No `num-bigint` lifetime coupling to DREAM's GC heap: num_bigint owns its storage
+  via `Vec<u32>`. GC tracing visits `BigInt` variants but does not recurse into them
+  (no embedded `Term` children).
 
 ## Open questions
 
@@ -270,11 +290,10 @@ release but need v0.4 attention.
   is owned; send-to-N = N copies. OTP uses refc-binaries (atomic
   refcount, shared bytes) for binaries > 64 bytes. Phoenix HTML
   broadcast = 10MB+ churn per send. v0.4-5 perf-hardening item.
-- **No bigint** (post-mortem C). `Repr::Int` is `i64`. `factorial(21)`
-  wraps. Erlang transparently promotes. Add `Repr::BigInt(num_bigint::
-  BigInt)` variant; arith BIFs auto-promote on overflow.
-  Forcing consumer: v0.4 `crypto:mod_pow/3` + any honest arithmetic
-  acceptance test. Cross-ref `dreamvm-bif-erlang` (arith BIFs).
+- **No bigint** (post-mortem C). RESOLVED at v0.4 P2. `Repr::BigInt(BigInt)`
+  added; arith BIFs auto-promote on `i64` overflow and demote back when result
+  fits. `factorial(21+)` now works. `dreamvm-bif-jiffy` decode of out-of-range
+  JSON integers also fixed (no longer silently falls back to Float).
 - **`Repr::Map` sorted-key invariant enforced by convention, not
   type** (post-mortem item 1, original list). Every Map-construction
   site must remember to sort. v0.3 G1 fix-pass plugged one site;

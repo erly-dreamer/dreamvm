@@ -71,6 +71,13 @@ fn term_to_json(term: Term) -> Result<serde_json::Value, Exception> {
             Err(Exception::badarg_no_interner())
         }
         Repr::Map(pairs) => map_to_json(pairs),
+        // BigInt: raise badarg. JSON has no native arbitrary-precision integer
+        // type; encoding a BigInt as a JSON number would silently lose precision
+        // on most JSON parsers. jiffy's upstream behaviour for bignums is to
+        // raise badarg unless `force_utf8` is set, which encodes as a string.
+        // DREAM's safe default is badarg; string-encoding support lands with the
+        // jiffy options surface in a future chunk.
+        Repr::BigInt(_) => Err(Exception::badarg_no_interner()),
         // Ref, Port, Pid, Resource, NonValue: no JSON representation.
         Repr::Ref(_) | Repr::Port(_) | Repr::Resource(_) | Repr::Pid(_) | Repr::NonValue => {
             Err(Exception::badarg_no_interner())

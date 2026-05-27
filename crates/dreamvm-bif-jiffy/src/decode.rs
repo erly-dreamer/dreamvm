@@ -10,7 +10,7 @@
 //! | `null`         | atom `null`                              |
 //! | `true`         | atom `true`                              |
 //! | `false`        | atom `false`                             |
-//! | integer number | `Int(i64)` (Float if out of i64 range)   |
+//! | integer number | `Int(i64)`, or `BigInt` if out of i64 range |
 //! | float number   | `Float(f64)`                             |
 //! | string         | `Binary` (UTF-8 bytes)                   |
 //! | array          | proper list                              |
@@ -23,8 +23,11 @@
 //! passed through jiffy, matching jiffy's default behaviour (without
 //! `return_maps` / `atom_keys` options, which are v0.3 deferred).
 
+use std::str::FromStr;
+
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
+use num_bigint::BigInt as NumBigInt;
 
 /// Reduction cost for `jiffy:decode/1`.
 ///
@@ -91,18 +94,36 @@ fn make_atom(s: &str) -> Term {
 
 /// Convert a `serde_json::Number` to an Erlang `Term`.
 ///
-/// - If the number is representable as `i64`, returns `Term::Int`.
-/// - Otherwise returns `Term::Float` (via `f64`).
-/// - If neither conversion works, raises `badarg`.
+/// Strategy (mirrors jiffy's behaviour):
+/// 1. If the number fits in `i64`, return `Term::Int`.
+/// 2. If the number is fractional (contains `.` or `e`/`E` in the source),
+///    return `Term::Float` via `f64` conversion. Fractional numbers are not
+///    integers; BigInt is integer-only.
+/// 3. If the number is an out-of-i64-range integer, parse its string
+///    representation as a `BigInt` and return `Term::BigInt`.
+/// 4. Raises `badarg` if none of the above applies.
+///
+/// Post-mortem #C cross-ref: the previous implementation silently fell back
+/// to `Float` for out-of-range integers, losing precision. This is corrected
+/// here: out-of-range integers produce `BigInt`, not `Float`.
 fn json_number_to_term(n: serde_json::Number) -> Result<Term, Exception> {
     if let Some(i) = n.as_i64() {
         return Ok(Term::from(i));
     }
-    if let Some(f) = n.as_f64() {
-        return Ok(Term::from(f));
+    // Get the raw string representation from serde_json. If the number
+    // contains a decimal point or exponent, it is fractional -> Float path.
+    let s = n.to_string();
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        // Fractional number: use f64. BigInt is integer-only.
+        if let Some(f) = n.as_f64() {
+            return Ok(Term::from(f));
+        }
+        return Err(Exception::badarg_no_interner());
     }
-    // serde_json numbers that cannot be represented as i64 or f64.
-    Err(Exception::badarg_no_interner())
+    // No decimal point or exponent: it is an integer that doesn't fit in i64.
+    // Parse as BigInt. serde_json preserves the exact decimal string.
+    let big = NumBigInt::from_str(&s).map_err(|_| Exception::badarg_no_interner())?;
+    Ok(Term::bigint(big))
 }
 
 /// Convert a JSON array to a proper Erlang list.
