@@ -51,6 +51,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 
+use num_bigint::BigInt as NumBigInt;
+
 use dreamvm_term::{Pid, Repr, Term};
 use erly_symbols::Pid as ErlPid;
 
@@ -65,6 +67,10 @@ use crate::error::EtsError;
 /// Carries the 1-based element position, the increment (may be negative),
 /// and an optional `(threshold, warp_to)` pair for wrap semantics.
 ///
+/// Both `incr` and `warp` values are `Term` to support arbitrarily large
+/// integers (OTP's `db_add_counter` uses bignum arithmetic throughout;
+/// see `erts/emulator/beam/erl_db_util.c::db_add_counter` lines 3206-3251).
+///
 /// OTP source: `erts/emulator/beam/erl_db.c::do_update_counter` -- the
 /// `{Pos, Incr}` and `{Pos, Incr, Threshold, WarpTo}` tuple shapes
 /// (case 2 and case 4 in the arityval switch, lines ~1560-1590).
@@ -72,11 +78,70 @@ use crate::error::EtsError;
 pub(crate) struct CounterOp {
     /// 1-based position of the counter field in the stored tuple.
     pub pos: usize,
-    /// Amount to add (negative = decrement).
-    pub incr: i64,
+    /// Amount to add (negative = decrement).  May be `Repr::Int` or
+    /// `Repr::BigInt`; callers must only pass integer terms.
+    pub incr: Term,
     /// Optional `(threshold, warp_to)`: if the result crosses `threshold`
     /// in the direction of `incr`, the field is set to `warp_to`.
-    pub warp: Option<(i64, i64)>,
+    /// Both values may be `Repr::Int` or `Repr::BigInt`.
+    pub warp: Option<(Term, Term)>,
+}
+
+// ---------------------------------------------------------------------------
+// Counter arithmetic helpers
+// ---------------------------------------------------------------------------
+
+/// Add two integer terms (each `Repr::Int` or `Repr::BigInt`) and return the
+/// result as a `Term`.
+///
+/// Uses `checked_add` for the `Int + Int` fast path; on overflow both operands
+/// are promoted to `NumBigInt` and added there.  When either operand is already
+/// `BigInt`, the BigInt path is taken directly.
+///
+/// This mirrors OTP's `db_add_counter` in
+/// `erts/emulator/beam/erl_db_util.c` (lines 3206-3251), which handles
+/// SMALL+SMALL, SMALL+BIG, BIG+SMALL, and BIG+BIG cases.
+///
+/// Callers must ensure both `a` and `b` are integer terms.
+fn counter_add(a: &Term, b: &Term) -> Term {
+    match (&a.0, &b.0) {
+        (Repr::Int(x), Repr::Int(y)) => {
+            if let Some(result) = x.checked_add(*y) {
+                Term::from(result)
+            } else {
+                // Overflow: promote to BigInt.
+                let big = NumBigInt::from(*x) + NumBigInt::from(*y);
+                Term::bigint(big)
+            }
+        }
+        (Repr::Int(x), Repr::BigInt(y)) => {
+            let big = NumBigInt::from(*x) + y;
+            Term::bigint(big)
+        }
+        (Repr::BigInt(x), Repr::Int(y)) => {
+            let big = x + NumBigInt::from(*y);
+            Term::bigint(big)
+        }
+        (Repr::BigInt(x), Repr::BigInt(y)) => {
+            let big = x + y;
+            Term::bigint(big)
+        }
+        // Callers are responsible for passing only integer terms.
+        _ => panic!("counter_add: non-integer operand"),
+    }
+}
+
+/// Return `true` if `t` (a `Repr::Int` or `Repr::BigInt`) is negative.
+///
+/// Used to select the threshold comparison direction, matching OTP's
+/// `CMP(incr, make_small(0)) < 0` test in `do_update_counter` (erl_db.c
+/// line 1645).
+fn counter_term_is_negative(t: &Term) -> bool {
+    match &t.0 {
+        Repr::Int(n) => *n < 0,
+        Repr::BigInt(n) => *n < NumBigInt::ZERO,
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -801,20 +866,24 @@ impl Table {
     ///   result exceeds `threshold` (positive `incr`) or is below `threshold`
     ///   (negative `incr`), set to `warp_to` instead.
     ///
-    /// Returns the new counter value(s) as a `Vec<i64>`.  When a single
+    /// Returns the new counter value(s) as a `Vec<Term>`.  When a single
     /// `(pos, incr)` pair is passed (not as a list in the original Erlang
     /// call), the Vec has exactly one element.  When a list of ops is passed,
     /// the Vec mirrors the list length.
     ///
-    /// Only valid on `set` and `ordered_set` tables.
+    /// Counter fields and increments may be `Repr::Int` (i64) or
+    /// `Repr::BigInt`.  Arithmetic uses `checked_add` with promotion to
+    /// `NumBigInt` on overflow, matching OTP's `db_add_counter` which uses
+    /// arbitrary-precision bignum addition throughout.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::do_update_counter`
-    /// (lines 1494-1680).
+    /// (lines 1494-1680); `erts/emulator/beam/erl_db_util.c::db_add_counter`
+    /// (lines 3206-3251).
     pub(crate) fn update_counter(
         &self,
         key: &Term,
         ops: &[CounterOp],
-    ) -> Result<Option<Vec<i64>>, EtsError> {
+    ) -> Result<Option<Vec<Term>>, EtsError> {
         // Restriction: only set / ordered_set.
         if self.options.table_type.is_bag() {
             return Err(EtsError::BadArg);
@@ -847,6 +916,8 @@ impl Table {
         };
 
         // Validate that all positions are within arity and point to integers.
+        // OTP accepts both small (i64-range) and big integers as counter
+        // fields; `is_big(oldcnt)` is handled (erl_db.c line 1594-1596).
         for op in ops {
             if op.pos > arity {
                 return Err(EtsError::BadArg);
@@ -854,8 +925,8 @@ impl Table {
             let Repr::Tuple(elems) = &obj.0 else {
                 return Err(EtsError::BadArg);
             };
-            if !matches!(elems[op.pos - 1].0, Repr::Int(_)) {
-                // OTP: counter field must be an integer.
+            if !matches!(elems[op.pos - 1].0, Repr::Int(_) | Repr::BigInt(_)) {
+                // OTP: counter field must be an integer (small or big).
                 return Err(EtsError::BadArg);
             }
         }
@@ -866,21 +937,23 @@ impl Table {
             return Err(EtsError::BadArg);
         };
         for op in ops {
-            let Repr::Int(current) = elems[op.pos - 1].0 else {
-                return Err(EtsError::BadArg);
-            };
-            let mut new_val = current.wrapping_add(op.incr);
-            if let Some((threshold, warp_to)) = op.warp {
-                let exceeded = if op.incr < 0 {
-                    new_val < threshold
+            let new_val = counter_add(&elems[op.pos - 1], &op.incr);
+            let new_val = if let Some((ref threshold, ref warp_to)) = op.warp {
+                // Threshold comparison mirrors OTP's CMP macro:
+                // negative incr -> wrap if new < threshold
+                // positive incr -> wrap if new > threshold
+                // OTP: erl_db.c lines 1645-1649.
+                let incr_negative = counter_term_is_negative(&op.incr);
+                let exceeded = if incr_negative {
+                    new_val.cmp(threshold) == std::cmp::Ordering::Less
                 } else {
-                    new_val > threshold
+                    new_val.cmp(threshold) == std::cmp::Ordering::Greater
                 };
-                if exceeded {
-                    new_val = warp_to;
-                }
-            }
-            elems[op.pos - 1] = Term(Repr::Int(new_val));
+                if exceeded { warp_to.clone() } else { new_val }
+            } else {
+                new_val
+            };
+            elems[op.pos - 1] = new_val.clone();
             results.push(new_val);
         }
         Ok(Some(results))

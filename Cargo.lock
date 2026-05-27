@@ -953,6 +953,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-harness",
  "erly-symbols",
+ "num-bigint",
  "serde",
  "toml 0.8.23",
 ]

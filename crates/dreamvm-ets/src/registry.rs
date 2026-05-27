@@ -711,11 +711,10 @@ impl EtsRegistry {
             None => Err(EtsError::BadArg), // key not found
             Some(vals) => {
                 if returns_list {
-                    let terms: Vec<Term> = vals.iter().map(|&n| Term(Repr::Int(n))).collect();
-                    Ok(vec_to_list(terms))
+                    Ok(vec_to_list(vals))
                 } else {
                     // Single result.
-                    Ok(Term(Repr::Int(vals[0])))
+                    Ok(vals.into_iter().next().unwrap())
                 }
             }
         }
@@ -914,15 +913,14 @@ fn parse_pos_val_list(pos_val: &Term) -> Result<Vec<(usize, Term)>, EtsError> {
 /// OTP source: `erl_db.c::do_update_counter` normalisation (lines ~1526-1540).
 fn parse_counter_ops(upop: &Term, keypos: usize) -> Result<(Vec<CounterOp>, bool), EtsError> {
     match &upop.0 {
-        Repr::Int(incr) => {
-            // Plain integer: OTP creates {keypos+1, Incr} as the single op.
-            // Source: `if (is_integer(arg3)) { upop_list = CONS(cell,
-            //   TUPLE2(tuple, make_small(tb->common.keypos+1), arg3), NIL); }`
-            // (erl_db.c line ~1526)
+        Repr::Int(_) | Repr::BigInt(_) => {
+            // Plain integer (small or big): OTP creates {keypos+1, Incr} as the
+            // single op.  OTP: `if (is_integer(arg3))` -- `is_integer` covers both
+            // smalls and bignums (erl_db.c line ~1526).
             Ok((
                 vec![CounterOp {
                     pos: keypos + 1,
-                    incr: *incr,
+                    incr: upop.clone(),
                     warp: None,
                 }],
                 false,
@@ -956,20 +954,32 @@ fn parse_counter_ops(upop: &Term, keypos: usize) -> Result<(Vec<CounterOp>, bool
 ///
 /// OTP source: `do_update_counter` arityval switch (case 2 and case 4,
 /// lines ~1556-1600).
+/// Return `true` if `t` is an integer term (small or big).
+///
+/// OTP's validation uses `is_integer(x)` which accepts both smalls and
+/// bignums; see `erl_db.c::do_update_counter` lines 1560-1580.
+#[inline]
+fn is_integer_term(t: &Term) -> bool {
+    matches!(t.0, Repr::Int(_) | Repr::BigInt(_))
+}
+
 fn parse_single_counter_op(elems: &[Term]) -> Result<CounterOp, EtsError> {
     match elems.len() {
         2 => {
+            // Position must be a small positive integer; OTP uses `is_small(tpl[1])`
+            // (erl_db.c line 1572).
             let pos = match &elems[0].0 {
                 Repr::Int(n) if *n >= 1 => *n as usize,
                 _ => return Err(EtsError::BadArg),
             };
-            let incr = match &elems[1].0 {
-                Repr::Int(n) => *n,
-                _ => return Err(EtsError::BadArg),
-            };
+            // Incr may be small or big: OTP checks `is_big(incr)` as valid
+            // (erl_db.c line 1576).
+            if !is_integer_term(&elems[1]) {
+                return Err(EtsError::BadArg);
+            }
             Ok(CounterOp {
                 pos,
-                incr,
+                incr: elems[1].clone(),
                 warp: None,
             })
         }
@@ -978,22 +988,22 @@ fn parse_single_counter_op(elems: &[Term]) -> Result<CounterOp, EtsError> {
                 Repr::Int(n) if *n >= 1 => *n as usize,
                 _ => return Err(EtsError::BadArg),
             };
-            let incr = match &elems[1].0 {
-                Repr::Int(n) => *n,
-                _ => return Err(EtsError::BadArg),
-            };
-            let threshold = match &elems[2].0 {
-                Repr::Int(n) => *n,
-                _ => return Err(EtsError::BadArg),
-            };
-            let warp_to = match &elems[3].0 {
-                Repr::Int(n) => *n,
-                _ => return Err(EtsError::BadArg),
-            };
+            if !is_integer_term(&elems[1]) {
+                return Err(EtsError::BadArg);
+            }
+            // Threshold and WarpTo also accept big integers per OTP's
+            // `is_not_integer(tpl[3])` check and the `is_big(warp)` heap
+            // allocation (erl_db.c lines 1560-1566).
+            if !is_integer_term(&elems[2]) {
+                return Err(EtsError::BadArg);
+            }
+            if !is_integer_term(&elems[3]) {
+                return Err(EtsError::BadArg);
+            }
             Ok(CounterOp {
                 pos,
-                incr,
-                warp: Some((threshold, warp_to)),
+                incr: elems[1].clone(),
+                warp: Some((elems[2].clone(), elems[3].clone())),
             })
         }
         _ => Err(EtsError::BadArg),

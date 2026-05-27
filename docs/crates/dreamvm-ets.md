@@ -58,6 +58,10 @@ is deferred.
     fields; `{Pos, Value}` or `[{Pos, Value}]` form. Set/ordered_set only.
   - `ets:update_counter/3` -- atomic counter increment/decrement; plain
     integer, `{Pos, Incr}`, `{Pos, Incr, Threshold, WarpTo}`, or list form.
+    Incr, stored counter fields, threshold, and warp-to values all accept
+    arbitrary-precision integers (`Repr::Int` or `Repr::BigInt`); arithmetic
+    uses `checked_add` with `NumBigInt` promotion on overflow, matching OTP's
+    `db_add_counter` (erl_db_util.c lines 3206-3251).
   - `ets:update_counter/4` -- same as `/3` with a default object inserted
     when the key is absent.
   - `ets:foldl/3` -- left fold over table via `BifProcess::apply_fun`.
@@ -78,8 +82,8 @@ is deferred.
   `#[bif]` the canonical BIF surface from v0.2 onward; the shims are not part
   of this crate's scope but are required before the VM can call ETS from
   interpreted Erlang code.
-- Differential oracle entries in `tests/oracles/ets_oracle.toml` (26 entries)
-  and `tests/oracle.rs` (26 tests, all green).
+- Differential oracle entries in `tests/oracles/ets_oracle.toml` (44 entries)
+  and `tests/oracle.rs` (44 tests, all green).
 
 ## Out of scope
 
@@ -124,7 +128,7 @@ is deferred.
 
 - [x] Four table types functional with correct OTP access semantics.
 - [x] Core BIF set implemented and passing the differential oracle (26 BIFs;
-      40 oracle entries; all tests green).
+      44 oracle entries; all tests green).
 - [x] Match-spec compiler and evaluator for `ets:select/2` (wired, not a stub).
 - [x] Heir/give_away protocol and owner-exit signaling.
 - [x] Table-level RwLock.
@@ -148,14 +152,17 @@ is deferred.
 
 ## Test strategy
 
-- **Differential oracle**: 40 entries in `tests/oracles/ets_oracle.toml` against
-  OTP 28.3 (26 v0.3 entries + 14 v0.4 entries for the new BIF surface).
+- **Differential oracle**: 44 entries in `tests/oracles/ets_oracle.toml` against
+  OTP 28.3 (26 v0.3 entries + 14 v0.4 entries for the new BIF surface +
+  4 A3 fix-pass entries for bigint counter arithmetic).
   Coverage: all 26 shipped BIF operations have at least one oracle entry; bag,
   ordered_set, set table types covered; error shapes for `badarg` covered.
   v0.4 entries spot-check `lookup_element/4` default semantics,
   `update_element/3` both true/false/badarg cases, `update_counter/3-4`
   plain/tuple/warp/list/missing/default forms, `foldl/3` sum and empty-table,
   `foldr/3` sum.
+  A3 fix-pass entries cover: `i64::MAX + 1` overflow promotion, bigint Incr
+  (`2^65`), bigint stored field, and bigint result crossing an Int threshold.
 - **Constructed-input tests**: access-control violations; missing-table errors;
   heir protocol state transitions; all four table types; match-spec guard forms;
   `update_element` keypos/bag restrictions; `update_counter` warp semantics;
@@ -179,6 +186,7 @@ interfaces with `dreamvm-process` via a hook trait. Layer-7 crate; may hold
 - `dreamvm-atom-table` (path dep) -- atom interning (used transitively).
 - `dreamvm-bif-traits` (path dep) -- `BifProcess::apply_fun` for `foldl`/`foldr`.
 - `erly-symbols` (workspace) -- `Atom`, `Pid` identity types.
+- `num-bigint` (workspace) -- arbitrary-precision arithmetic for counter ops.
 
 ## Open questions
 

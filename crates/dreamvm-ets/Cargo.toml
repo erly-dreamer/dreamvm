@@ -13,6 +13,7 @@ dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 erly-symbols = { workspace = true }
+num-bigint = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }

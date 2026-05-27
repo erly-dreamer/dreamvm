@@ -22,6 +22,7 @@ use dreamvm_ets::{AccessMode, EtsError, EtsRegistry, TableOptions, TableType};
 use dreamvm_ets::{term_to_list, vec_to_list};
 use dreamvm_term::{Repr, Term};
 use erly_symbols::Pid as ErlPid;
+use num_bigint::BigInt as NumBigInt;
 
 fn make_pid(id: u32) -> ErlPid {
     let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
@@ -35,6 +36,12 @@ fn atom_term(s: &str) -> Term {
 
 fn int(n: i64) -> Term {
     Term(Repr::Int(n))
+}
+
+/// Construct a `Term` from a `num_bigint::BigInt`, using the eager-demote
+/// invariant (demotes to `Repr::Int` when value fits in i64).
+fn bigint(n: NumBigInt) -> Term {
+    Term::bigint(n)
 }
 
 fn tuple(elems: Vec<Term>) -> Term {
@@ -845,4 +852,97 @@ fn oracle_foldr_sums_values() {
     let mut proc = SumFoldProcess;
     let result = reg.foldr(&mut proc, &tid, &owner, &nil(), int(0)).unwrap();
     assert_eq!(result, int(20));
+}
+
+// ---------------------------------------------------------------------------
+// update_counter bigint overflow + bigint field/incr acceptance
+// (oracle entries: update_counter_int_overflow_promotes_to_bigint,
+//  update_counter_bigint_incr_accepted, update_counter_bigint_field_accepted,
+//  update_counter_bigint_result_exceeds_threshold_wraps)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oracle_update_counter_int_overflow_promotes_to_bigint() {
+    // OTP: 9223372036854775808 = ets:update_counter(T, 1, 1)
+    //      after ets:insert(T, {1, 9223372036854775807}).
+    // Verified against OTP 28.3.
+    // Source: db_add_counter (erl_db_util.c lines 3206-3251) uses bignum
+    // arithmetic; there is no wrapping.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, &owner, tuple(vec![int(1), int(i64::MAX)]))
+        .unwrap();
+    let result = reg
+        .update_counter(&tid, &owner, int(1), &int(1), None)
+        .unwrap();
+    let expected = bigint(NumBigInt::from(i64::MAX) + NumBigInt::from(1u8));
+    assert_eq!(result, expected);
+}
+
+#[test]
+fn oracle_update_counter_bigint_incr_accepted() {
+    // OTP: 36893488147419103232 = ets:update_counter(T, 1, 1 bsl 65)
+    //      after ets:insert(T, {1, 0}).
+    // Verified against OTP 28.3.
+    // Source: do_update_counter line 1576: `if (is_big(incr))` is valid.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, &owner, tuple(vec![int(1), int(0)]))
+        .unwrap();
+    let big_incr = bigint(NumBigInt::from(1u8) << 65u32);
+    let result = reg
+        .update_counter(&tid, &owner, int(1), &big_incr, None)
+        .unwrap();
+    assert_eq!(result, big_incr);
+}
+
+#[test]
+fn oracle_update_counter_bigint_field_accepted() {
+    // OTP: 36893488147419103233 = ets:update_counter(T, 1, 1)
+    //      after ets:insert(T, {1, 1 bsl 65}).
+    // Verified against OTP 28.3.
+    // Source: do_update_counter line 1594: `if (is_big(oldcnt))` is valid.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    let big_field = bigint(NumBigInt::from(1u8) << 65u32);
+    reg.insert(&tid, &owner, tuple(vec![int(1), big_field]))
+        .unwrap();
+    let result = reg
+        .update_counter(&tid, &owner, int(1), &int(1), None)
+        .unwrap();
+    let expected = bigint((NumBigInt::from(1u8) << 65u32) + NumBigInt::from(1u8));
+    assert_eq!(result, expected);
+}
+
+#[test]
+fn oracle_update_counter_bigint_result_exceeds_threshold_wraps() {
+    // OTP: 0 = ets:update_counter(T, 1, {2, 5, Max, 0})
+    //      after ets:insert(T, {1, Max - 2})  where Max = i64::MAX.
+    // Result = i64::MAX + 3 (a bigint) > i64::MAX (threshold) -> wraps to 0.
+    // Verified against OTP 28.3.
+    // Source: do_update_counter lines 1643-1649: CMP(newcnt, threshold) > 0.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, &owner, tuple(vec![int(1), int(i64::MAX - 2)]))
+        .unwrap();
+    // {2, 5, i64::MAX, 0}: at position 2, add 5; if > i64::MAX wrap to 0.
+    let op = tuple(vec![int(2), int(5), int(i64::MAX), int(0)]);
+    let result = reg.update_counter(&tid, &owner, int(1), &op, None).unwrap();
+    assert_eq!(result, int(0));
 }

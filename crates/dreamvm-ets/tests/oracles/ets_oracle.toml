@@ -621,6 +621,54 @@ T = ets:new(t, [set, public]),
 """
 expected_value = "3"
 
+[[entries]]
+name = "update_counter_int_overflow_promotes_to_bigint"
+bif = "update_counter"
+description = "update_counter/3: i64::MAX + 1 overflows and produces a bigint result"
+otp_verification = """
+Max = 9223372036854775807,
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, Max}),
+9223372036854775808 = ets:update_counter(T, 1, 1).
+"""
+expected_value = "9223372036854775808"
+
+[[entries]]
+name = "update_counter_bigint_incr_accepted"
+bif = "update_counter"
+description = "update_counter/3: bigint Incr (2^65) is accepted and applied"
+otp_verification = """
+BigIncr = 1 bsl 65,
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, 0}),
+36893488147419103232 = ets:update_counter(T, 1, BigIncr).
+"""
+expected_value = "36893488147419103232"
+
+[[entries]]
+name = "update_counter_bigint_field_accepted"
+bif = "update_counter"
+description = "update_counter/3: bigint counter field (2^65) is accepted; incrementing by 1 gives 2^65+1"
+otp_verification = """
+BigField = 1 bsl 65,
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, BigField}),
+36893488147419103233 = ets:update_counter(T, 1, 1).
+"""
+expected_value = "36893488147419103233"
+
+[[entries]]
+name = "update_counter_bigint_result_exceeds_threshold_wraps"
+bif = "update_counter"
+description = "update_counter/3: bigint result (above i64::MAX) exceeds Int threshold and wraps"
+otp_verification = """
+Max = 9223372036854775807,
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, Max - 2}),
+0 = ets:update_counter(T, 1, {2, 5, Max, 0}).
+"""
+expected_value = "0"
+
 # ---------------------------------------------------------------------------
 # ets:foldl/3 -- left fold over table
 #
