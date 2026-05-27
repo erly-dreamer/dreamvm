@@ -22,66 +22,60 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**W0** -- workspace-wide foundation chunk for v0.4. Lands the stub
-burst for the 7 new v0.4 crates + a bundle of cheap, coordinated
-post-mortem cleanups that benefit from a single workspace touch.
+**P1** -- `Repr::Resource(ResourceRef)` extension to `dreamvm-term`.
+First v0.4 pre-foundation chunk; sequence on `dreamvm-term`
+match-arm sweeps (not parallelizable with P2 / P3 for that
+reason).
 
-Stub burst (new crate skeletons + `[workspace.members]` + workspace
-deps; scope docs declare deliverables but not yet implemented):
-`dreamvm-types`, `dreamvm-rust-process`, `dreamvm-jit-cranelift`,
-`dreamvm-bif-asn1`, `dreamvm-bif-ssl`, `dreamvm-bif-pg`,
-`dreamvm-bif-inet`.
+Workspace-wide match-arm sweep across every crate that
+pattern-matches on `Repr`. Audit every `gc_minor(.., None)` call
+site for the `ResourceDropHook` (post-mortem #5) and either thread
+`Some(&hook)` or document why None remains correct at that site.
 
-Coordinated cleanups (per `project_v0_3_post_mortem_v0_4_pickup`,
-sequencing G + L + N + V + P + T + S + #14):
-- `Process` alias replaces explicit `ProcessImpl<LatencyPolicy>` at
-  every test + BIF call site (unblocks v0.4 ThroughputPolicy).
-- `impl Display for Term` in `dreamvm-term`; `dreamvm-cli` switches
-  to it.
-- `#[bif]` macro marks generated inner / shim fns `#[doc(hidden)]`.
-- `InterpError::UnsupportedInstruction { name: &'static str }`
-  replaces the `String` Debug-format.
-- Workspace lints (`[workspace.lints]` in root + `[lints]
-  workspace = true` in all 28+7 crate manifests; lifts
-  `#![forbid(unsafe_code)]` + `#![warn(missing_docs)]` to the
-  workspace).
-- `.provenance.toml` adds `sha256` of every `.erl` next to its
-  `.beam`; `gen-fixtures` idempotency tightened to only touch the
-  file when bytes change.
-- Workspace-dep audit lift: every external dep declared once at
-  `[workspace.dependencies]`; per-crate version pins removed
-  (`tiny-keccak`, `md-5`, any tokio-version drift).
-- **S (time-sensitive):** capture criterion baselines against the
-  `v0.3.0` tag; commit `benches/baselines/v0.3.0.json`. Must land
-  before any v0.4 perf-affecting change touches a benchmarked path.
+Unblocks: streaming hash (A2), `dreamvm-bif-ssl` (C2),
+`dreamvm-bif-asn1` (B3), any future stateful NIF (B2's first real
+consumer of `dreamvm-resources` per post-mortem #9).
 
-DoD: workspace builds clean, `just preflight` green, the 7 new
-crates registered (empty lib.rs stubs are fine), baseline JSON
-committed, scope docs for new crates exist at `Status: in progress`
-with a deliverable section. Per loop's review-post-commit pattern,
-fresh-eyes review follows the buildout commit.
+Canonical detail: `docs/crates/dreamvm-term.md` +
+`~/projects/dreamvm-docs/c-nif-compat/`.
+
+DoD: `Repr::Resource(ResourceRef)` variant exists in
+`dreamvm_term::Repr`; every consumer of `Repr` (interp dispatch,
+GC trace, ETS, distribution ETF encode/decode, jiffy, term
+comparison, term ordering, `Display` if landed) handles the new
+variant correctly; `ResourceDropHook` audit complete with each
+`gc_minor` call site annotated; `just preflight` green; no
+constructed-input tests for `Resource` (the real B2 consumer
+exercises Drop under GC, per post-mortem #9 routing).
 
 ## Last completed
 
-**v0.3.0 tagged** (2026-05-27). All 21 chunks landed: W0 + D1 + D2
-+ E1 + E2 + F1 + A1 + A2 + A3 + B1 + B2 + B3 + B4 + B5 + C1 + C2
-+ G1 + Z1 + Z2 + Z3 + Z4. Per-chunk buildout commit + review-
-driven fix-pass(es) per the loop's review-post-commit pattern.
-The v0.3 surface:
+**W0 landed at `190205d`** (2026-05-27). Buildout commit
+`4d808f9` + fix-pass `190205d`. Per the loop's review-post-commit
+pattern: buildout -> opus review -> sonnet fix-pass.
 
-- 10 new crates: bif-lists, bif-maps, persistent-term, ets,
-  code-server, port, bif-crypto, bif-jiffy, distribution, node.
-- Process model extensions: signal queue (E2), process BIF
-  expansion (F1), GC trigger wireup (D2), ring.beam fix (D1).
-- Distribution: initiator-only client + per-node coordinator
-  with SEND-wakeup propagation.
-- OTP behaviour substrate: callback-body verification ships
-  (gen_server / supervisor / application). Full behaviour-loop
-  end-to-end + cross-node round-trip defer to v0.4 alongside the
-  ~30-opcode interp-coverage chunk + sibling-erl-spawn acceptance
-  test.
+Surface:
+- 7 v0.4 new-crate stubs (`dreamvm-types`, `-rust-process`,
+  `-jit-cranelift`, `-bif-asn1`, `-bif-ssl`, `-bif-pg`,
+  `-bif-inet`) with scope docs at `Status: in progress`.
+- Workspace lints (`[workspace.lints]` in root; `[lints]
+  workspace = true` in all 35 manifests); per-file forbid /
+  warn-missing-docs removed from lib.rs + bench files.
+- `#[bif]` macro emits `#[doc(hidden)]` on inner_fn + wrapper_fn
+  + process_wrapper_fn (#N).
+- `InterpError::UnsupportedInstruction { name: &'static str }`
+  (#V).
+- `Process` alias scrub at test + call sites (#G).
+- `tiny-keccak` + `md-5` lifted to `[workspace.dependencies]`
+  (#14).
+- Criterion baselines vs v0.3.0 at `benches/baselines/v0.3.0.json`
+  (time-sensitive #S).
 
-See `CHANGELOG.md` for the full v0.3.0 entry.
+Deferred to G2: `impl Display for Term` (#L) + `.provenance.toml`
+sha256 source hashes + `gen-fixtures` idempotency tightening
+(#T + #16). Routing recorded in G2's *Up next* entry.
+
+Gates: fmt + clippy + check-layers + 994/0 test results all green.
 
 ## Up next
 
@@ -94,11 +88,7 @@ work units and points at canonical detail.
 
 **Pre-foundation** (sequence on `dreamvm-term` match-arm sweeps;
 not parallelizable across each other):
-- **P1**: `Repr::Resource(ResourceRef)` extension to
-  `dreamvm-term`; workspace-wide match-arm sweep; audit every
-  `gc_minor(.., None)` call site for the `ResourceDropHook` (per
-  post-mortem #5). See `docs/crates/dreamvm-term.md` +
-  `~/projects/dreamvm-docs/c-nif-compat/`.
+- **P1**: this *Now* item -- see above.
 - **P2**: `Repr::BigInt(num_bigint::BigInt)` extension; arith
   BIFs auto-promote on `i64` overflow. See
   `~/projects/dreamvm-docs/term-representation/`.
