@@ -22,66 +22,54 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**P2** -- `Repr::BigInt(num_bigint::BigInt)` extension to
-`dreamvm-term`. Second v0.4 pre-foundation chunk; sequences on
-`dreamvm-term` match-arm sweeps after P1.
+**P3** -- `Dispatcher::apply_fun` surface for higher-order BIFs.
+Third v0.4 pre-foundation chunk; last sequence-required item
+before A-burst can run in parallel.
 
-Add the variant + arith BIFs in `dreamvm-bif-erlang` auto-promote
-on `i64` overflow (+, -, *, abs, neg; `div` and `rem` per BEAM
-semantics). Workspace-wide match-arm sweep across crates that
-exhaustively destructure `Repr` (the same shape P1 did for
-`Resource`).
+Trait indirection in `dreamvm-bif-traits` that lets layer-6 BIF
+crates (lists, maps, ETS match-spec body funs) invoke a fun
+callback at layer 7 without inverting layers. Implementation in
+`dreamvm-interp::Dispatcher::apply_fun`.
 
-Unblocks: `crypto:mod_pow/3` (A2), `factorial(>=21)`, jiffy decode
-of large JSON numbers (post-mortem #C cross-ref in
-`docs/crates/dreamvm-bif-jiffy.md`), `dreamvm-bif-asn1` (B3 needs
-arbitrary-precision integer DER).
+Unblocks: A4 (higher-order `lists:map/2`, `filter/2`, `foldl/3`,
+`foreach/2`, plus `maps:map/2`, `filter/2`, `fold/3`), A3 (ETS
+match-spec body funs in `dreamvm-ets`), and any future BIF that
+needs to invoke user-supplied funs.
 
-Canonical detail: `docs/crates/dreamvm-term.md` Open Question on
-BigInt + scope-doc Repr listing. Inline term-representation
-context as needed (workspace self-contained).
+Canonical detail: `docs/crates/dreamvm-bif-traits.md` +
+`dreamvm-interp.md`.
 
-DoD: `Repr::BigInt(BigInt)` exists; arith BIFs in
-`dreamvm-bif-erlang` auto-promote on overflow with OTP-faithful
-semantics (cite `~/github/erlang/otp/erts/emulator/beam/erl_arith.c`
-for promotion rules); term comparison + ordering handle BigInt
-correctly (BigInts sort within the Number rank per BEAM ordering);
-ETF encode/decode handles `SMALL_BIG_EXT` / `LARGE_BIG_EXT`
-(`erts/emulator/beam/external.c`); jiffy decode of out-of-range
-JSON numbers returns BigInt instead of silently falling back to
-Float; `just preflight` green; unit tests in `dreamvm-term`
-cover ordering + equality + ETF round-trip + arith promotion.
+DoD: `BifProcess` (or a new trait) gains an `apply_fun(&mut self,
+fun: &Term, args: &[Term]) -> Result<Term, Exception>` method;
+`dreamvm-interp::ProcessImpl<P>` implements it by calling the
+dispatcher's `call_fun` path; a unit test in `dreamvm-bif-traits`
+exercises a trivial fun (e.g., `fn(X) -> X + 1`) via the trait
+surface; `just preflight` green. Closes the `Dispatcher::apply_fun`
+deferral cited in lists/maps higher-order BIF deferrals from v0.3.
 
 ## Last completed
 
-**P1 landed at `5222a9b`** (2026-05-27). Buildout `40ddd0b` +
-fix-pass `5222a9b`. Per loop's review-post-commit pattern.
+**P2 landed at `329411a`** (2026-05-27). Buildout `46793ed` +
+fix-pass `329411a`. Per loop's review-post-commit pattern.
 
 Surface:
-- `Repr::Resource(ResourceRef)` variant in `dreamvm-term`.
-- `ErasedResource` trait + `ResourceRef` relocated from
-  `dreamvm-resources` (layer 5) to `dreamvm-term` (layer 4) so
-  `Repr` can hold the type without inverting layers.
-  `dreamvm-resources` re-exports + retains `Resource<T>` typed
-  wrapper.
-- Workspace-wide match-arm sweep: 2 non-exhaustive errors caught
-  (`bif-jiffy::encode`, `distribution::term_conv::dream_to_etf`),
-  both fixed.
-- `dreamvm_gc::NoopResourceDropHook` stub installed at the two
-  production hook-passing sites (`dreamvm-sched` `gc_minor`,
-  `dreamvm-process` `hibernate`); replaced with a real impl at B2.
-- 8 new unit tests; total 994 -> 1002.
-- `ResourceRef::as_ptr()` thin-pointer accessor (fix-pass perf
-  fix: no `Arc::clone` on Ord / Hash hot path).
-- B2 scope doc updated with the `NoopResourceDropHook` contract
-  + dependency on `dreamvm-gc`.
+- `Repr::BigInt(num_bigint::BigInt)` variant in `dreamvm-term`.
+- `Term::bigint(n)` eager-demotes to `Repr::Int(i64)` when value
+  fits (invariant: `Repr::BigInt` only ever holds values outside
+  i64 range -- closes a latent Ord/Eq contract violation).
+- Arith BIFs (`+`, `-`, `*`, `div`, `rem`) in `dreamvm-bif-erlang`
+  use checked-i64-ops with BigInt fallback. `i64::MIN / -1` and
+  `i64::MIN % -1` correctly promote (no panic-on-overflow).
+- ETF SMALL_BIG_EXT (tag 110) + LARGE_BIG_EXT (tag 111) encode +
+  decode in `dreamvm-distribution`; i64 outside i32 range now
+  promotes to SMALL_BIG_EXT on encode.
+- jiffy decode: JSON integers outside i64 range decode to BigInt
+  (closes post-mortem #C); fractional/exp keeps Float path.
+- Tests: 1002 -> 1029 (+27).
 
-Open questions routed to G2: Resource term ordering canonical
-slot (vs OTP), `Display for Term` shape, cross-rank equality test
-coverage. Pre-existing `dreamvm-term.md` `dreamvm-docs/` cross-ref
-flagged for the future scope-doc polish.
+Open questions: none; all P2 deliverables shipped.
 
-Gates: fmt + clippy + check-layers + 1002/0 test results all green.
+Gates: fmt + clippy + check-layers + 1029/0 all green.
 
 ## Up next
 
@@ -95,10 +83,8 @@ work units and points at canonical detail.
 **Pre-foundation** (sequence on `dreamvm-term` match-arm sweeps;
 not parallelizable across each other):
 - **P1** (done): see *Last completed*.
-- **P2**: this *Now* item -- see above.
-- **P3**: `Dispatcher::apply_fun` surface (layer-7-callable-from-
-  layer-6 trait indirection in `dreamvm-bif-traits`). See
-  `docs/crates/dreamvm-bif-traits.md` + `dreamvm-interp.md`.
+- **P2** (done): see *Last completed*.
+- **P3**: this *Now* item -- see above.
 
 **Opcode coverage** (independent; can run parallel to later
 P chunks via worktree isolation):
