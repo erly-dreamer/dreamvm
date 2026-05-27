@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
+use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
+use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
 use dreamvm_error::Exception;
 use dreamvm_ir::{DreamModule, Instruction, Label, Operand, Register};
 use dreamvm_process::{ProcessTable, Signal, SignalDispatch};
@@ -92,6 +94,18 @@ pub struct ProcessBifCtx<'a> {
     /// outer queue (`erl_proc_sig_queue.c` signal-enqueue functions call
     /// `erts_proc_notify_new_sig` after inserting into the outer queue).
     pub signal_wakeups: Vec<erly_symbols::Pid>,
+    /// Higher-order `lists:*` BIF dispatch table (v0.4 A4).
+    ///
+    /// Checked as a third fallback in `CallExt` / `CallExtOnly` when neither
+    /// the main `BifTable` nor the `ProcessBifTable` has a match. `None`
+    /// means HO lists BIFs are disabled for this slot (returns
+    /// `UnsupportedInstruction` on match attempt).
+    pub lists_ho_bif_table: Option<&'a ListsHoBifTable>,
+    /// Higher-order `maps:*` BIF dispatch table (v0.4 A4).
+    ///
+    /// Same fallback position as `lists_ho_bif_table`. `None` means HO maps
+    /// BIFs are disabled for this slot.
+    pub maps_ho_bif_table: Option<&'a MapsHoBifTable>,
 }
 
 // ---------------------------------------------------------------------------
@@ -995,7 +1009,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         }
                     }
                     None => {
-                        // Fallback: check the process-aware BIF table.
+                        // Fallback 1: check the process-aware BIF table.
                         if let Some(ctx) = proc_ctx.as_mut() {
                             if let Some(idx) =
                                 ctx.process_bif_table
@@ -1022,6 +1036,40 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 // scheduler sees them. OTP equivalent:
                                 // `erts_proc_notify_new_sig` called post-enqueue.
                                 ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+                            } else if let Some(idx) = ctx
+                                .lists_ho_bif_table
+                                .and_then(|t| t.lookup(module_name, func_name, dest.arity))
+                            {
+                                // Fallback 2a: higher-order lists BIF.
+                                let args: Vec<Term> =
+                                    (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                                let table = ctx.lists_ho_bif_table.unwrap();
+                                match table.dispatch(idx, process, &args) {
+                                    Ok(result) => {
+                                        process.x_regs[0] = result;
+                                        process.ip += 1;
+                                    }
+                                    Err(exc) => {
+                                        raise_exc!(exc);
+                                    }
+                                }
+                            } else if let Some(idx) = ctx
+                                .maps_ho_bif_table
+                                .and_then(|t| t.lookup(module_name, func_name, dest.arity))
+                            {
+                                // Fallback 2b: higher-order maps BIF.
+                                let args: Vec<Term> =
+                                    (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                                let table = ctx.maps_ho_bif_table.unwrap();
+                                match table.dispatch(idx, process, &args) {
+                                    Ok(result) => {
+                                        process.x_regs[0] = result;
+                                        process.ip += 1;
+                                    }
+                                    Err(exc) => {
+                                        raise_exc!(exc);
+                                    }
+                                }
                             } else {
                                 return Err(InterpError::UnsupportedInstruction {
                                     name: "call_ext",
@@ -1065,7 +1113,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         }
                     }
                     None => {
-                        // Fallback: check the process-aware BIF table.
+                        // Fallback 1: check the process-aware BIF table.
                         if let Some(ctx) = proc_ctx.as_mut() {
                             if let Some(idx) =
                                 ctx.process_bif_table
@@ -1099,6 +1147,46 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 // Drain signal wakeups stashed by BIF shims
                                 // into the ctx-level vec (tail-call path).
                                 ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+                            } else if let Some(idx) = ctx
+                                .lists_ho_bif_table
+                                .and_then(|t| t.lookup(module_name, func_name, dest.arity))
+                            {
+                                // Fallback 2a: higher-order lists BIF (tail).
+                                let args: Vec<Term> =
+                                    (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                                let table = ctx.lists_ho_bif_table.unwrap();
+                                match table.dispatch(idx, process, &args) {
+                                    Ok(result) => {
+                                        process.x_regs[0] = result;
+                                        match process.call_stack.pop() {
+                                            Some(frame) => process.ip = frame.return_ip,
+                                            None => return Ok(process.x_regs[0].clone()),
+                                        }
+                                    }
+                                    Err(exc) => {
+                                        raise_exc!(exc);
+                                    }
+                                }
+                            } else if let Some(idx) = ctx
+                                .maps_ho_bif_table
+                                .and_then(|t| t.lookup(module_name, func_name, dest.arity))
+                            {
+                                // Fallback 2b: higher-order maps BIF (tail).
+                                let args: Vec<Term> =
+                                    (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                                let table = ctx.maps_ho_bif_table.unwrap();
+                                match table.dispatch(idx, process, &args) {
+                                    Ok(result) => {
+                                        process.x_regs[0] = result;
+                                        match process.call_stack.pop() {
+                                            Some(frame) => process.ip = frame.return_ip,
+                                            None => return Ok(process.x_regs[0].clone()),
+                                        }
+                                    }
+                                    Err(exc) => {
+                                        raise_exc!(exc);
+                                    }
+                                }
                             } else {
                                 return Err(InterpError::UnsupportedInstruction {
                                     name: "call_ext_only",
@@ -4250,6 +4338,8 @@ mod tests {
             spawn_requests: Vec::new(),
             wakeups: Vec::new(),
             signal_wakeups: Vec::new(),
+            lists_ho_bif_table: None,
+            maps_ho_bif_table: None,
         };
 
         let result =

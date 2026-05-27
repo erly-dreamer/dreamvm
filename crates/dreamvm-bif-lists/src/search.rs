@@ -1,9 +1,9 @@
 //! Search / lookup BIFs: `member/2`, `keyfind/3`, `keysearch/3`, `keymember/3`.
 //!
-// TODO(v0.4-floats): switch to structural-eq helper -- OTP keyfind/keysearch/keymember
-// use CMP_EQ (== with numeric coercion); DREAM uses Rust PartialEq on Term which
-// matches =:= per term.rs:308-356. Latent until Repr::Float lands; surfaces
-// immediately when it does.
+//! All comparisons use `Term::cmp_equiv_eq` (BEAM `==` with numeric coercion).
+//! OTP source: `erts/emulator/beam/erl_bif_lists.c` `lists_member_2` (~line 1108)
+//! and `key_element_matches` (~line 95) use `CMP_EQ` (loose `==`).
+//! Switched from Rust `==` (which was =:=) in v0.4 A4 per post-mortem #3.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -28,7 +28,7 @@ pub fn bif_member_2(elem: Term, list: Term) -> Result<Term, Exception> {
         match cur.0 {
             Repr::Nil => return Ok(false_term()),
             Repr::Cons(cell) => {
-                if cell.0 == elem {
+                if cell.0.cmp_equiv_eq(&elem) {
                     return Ok(true_term());
                 }
                 cur = cell.1;
@@ -57,7 +57,7 @@ pub fn bif_keyfind_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> 
     for elem in elems {
         match &elem.0 {
             Repr::Tuple(v) if v.len() >= n_int => {
-                if v[n_int - 1] == key {
+                if v[n_int - 1].cmp_equiv_eq(&key) {
                     return Ok(elem);
                 }
             }
@@ -91,7 +91,7 @@ pub fn bif_keysearch_3(key: Term, n: Term, list: Term) -> Result<Term, Exception
     for elem in elems {
         match &elem.0 {
             Repr::Tuple(v) if v.len() >= n_int => {
-                if v[n_int - 1] == key {
+                if v[n_int - 1].cmp_equiv_eq(&key) {
                     let result = Term(Repr::Tuple(vec![value_atom_term(), elem]));
                     return Ok(result);
                 }
@@ -120,7 +120,7 @@ pub fn bif_keymember_3(key: Term, n: Term, list: Term) -> Result<Term, Exception
     for elem in elems {
         match &elem.0 {
             Repr::Tuple(v) if v.len() >= n_int => {
-                if v[n_int - 1] == key {
+                if v[n_int - 1].cmp_equiv_eq(&key) {
                     return Ok(true_term());
                 }
             }

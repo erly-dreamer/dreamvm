@@ -1,10 +1,11 @@
 //! Key-tuple operations: `keydelete/3`, `keyreplace/4`, `keystore/4`,
 //! `keytake/3`.
 //!
-// TODO(v0.4-floats): switch to structural-eq helper -- OTP keystore/keydelete/
-// keyreplace/keytake use CMP_EQ (== with numeric coercion); DREAM uses Rust
-// PartialEq on Term which matches =:= per term.rs:308-356. Latent until
-// Repr::Float lands; surfaces immediately when it does.
+//! All key comparisons use `Term::cmp_equiv_eq` (BEAM `==` with numeric
+//! coercion) per OTP source:
+//! `erts/emulator/beam/erl_bif_lists.c` `key_element_matches` (~line 95):
+//! `CMP_EQ(key, element)` where `CMP_EQ` is BEAM `==` (numeric coercion).
+//! Switched from Rust `==` (which was =:=) in v0.4 A4 per post-mortem #3.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -25,7 +26,7 @@ pub fn bif_keydelete_3(key: Term, n: Term, list: Term) -> Result<Term, Exception
     let n_int = extract_key_pos(&n)?;
     let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     if let Some(pos) = elems.iter().position(|e| match &e.0 {
-        Repr::Tuple(v) => v.len() >= n_int && v[n_int - 1] == key,
+        Repr::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
         _ => false,
     }) {
         elems.remove(pos);
@@ -57,7 +58,7 @@ pub fn bif_keyreplace_4(
     }
     let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     if let Some(pos) = elems.iter().position(|e| match &e.0 {
-        Repr::Tuple(v) => v.len() >= n_int && v[n_int - 1] == key,
+        Repr::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
         _ => false,
     }) {
         elems[pos] = new_tuple;
@@ -83,7 +84,7 @@ pub fn bif_keystore_4(key: Term, n: Term, list: Term, new_tuple: Term) -> Result
     }
     let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     if let Some(pos) = elems.iter().position(|e| match &e.0 {
-        Repr::Tuple(v) => v.len() >= n_int && v[n_int - 1] == key,
+        Repr::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
         _ => false,
     }) {
         elems[pos] = new_tuple;
@@ -107,7 +108,7 @@ pub fn bif_keytake_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> 
     let n_int = extract_key_pos(&n)?;
     let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     if let Some(pos) = elems.iter().position(|e| match &e.0 {
-        Repr::Tuple(v) => v.len() >= n_int && v[n_int - 1] == key,
+        Repr::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
         _ => false,
     }) {
         let found = elems.remove(pos);

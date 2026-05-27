@@ -5,10 +5,11 @@
 //! doc in `lib.rs` for the engineering reason. The interp returns `undef` for
 //! those MFAs, which is BEAM-faithful for unimplemented functions.
 //!
-// TODO(v0.4-floats): switch to structural-eq helper -- OTP keysort/usort/umerge
-// use CMP_EQ (== with numeric coercion for sort order); DREAM uses Rust Ord on
-// Term which matches =:= per term.rs:308-356. Latent until Repr::Float lands;
-// surfaces immediately when it does.
+// Deduplication in usort/1 and umerge/2 uses Rust's `dedup()` which calls
+// PartialEq (=:=). OTP's usort/umerge (no-fun forms) also use =:= for the
+// uniqueness comparison (the Erlang-level `=:=` operator, not `==`).
+// OTP source: `lib/stdlib/src/lists.erl` -- usort/1 body uses `=:=`.
+// No divergence issue with cmp_equiv_eq; no change needed here.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};

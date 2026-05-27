@@ -707,6 +707,8 @@ dependencies = [
  "criterion",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
+ "dreamvm-bif-lists",
+ "dreamvm-bif-maps",
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-ir",
@@ -853,6 +855,8 @@ version = "0.3.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
+ "dreamvm-bif-lists",
+ "dreamvm-bif-maps",
  "dreamvm-gc",
  "dreamvm-interp",
  "dreamvm-ir",

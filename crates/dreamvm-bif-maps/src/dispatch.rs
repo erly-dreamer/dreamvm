@@ -1,15 +1,19 @@
 //! BIF registry and runtime dispatch table for `dreamvm-bif-maps`.
 //!
-//! [`BIF_REGISTRY`] is a static array of all v0.3 maps: BIFs. [`BifTable`]
-//! is built once at VM startup by walking the registry and indexing entries
-//! by MFA (`(module, function, arity)`).
+//! [`BIF_REGISTRY`] is a static array of all v0.3 maps: BIFs.
+//! [`HO_BIF_REGISTRY`] is the v0.4 higher-order BIF set: BIFs that take a
+//! `Fun` argument and need `&mut dyn BifProcess` to call it via `apply_fun`.
 //!
-//! This module mirrors the shape of `dreamvm-bif-erlang::dispatch` exactly:
-//! same [`BifEntry`] struct, same [`BifFn`] type alias, same [`BifTable`]
-//! API. The top-level VM wires both registries at startup.
+//! Two separate registries because the function pointer types differ:
+//! - `BifFn = fn(&[Term]) -> Result<Term, Exception>` -- pure BIFs.
+//! - `HoBifFn = fn(&mut dyn BifProcess, &[Term]) -> Result<Term, Exception>` -- HO BIFs.
+//!
+//! The interpreter's `dispatch_loop` checks `HoBifTable` as a third fallback
+//! after `BifTable` (erlang BIFs) and `ProcessBifTable` (process BIFs).
 
 use std::collections::HashMap;
 
+use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::Exception;
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
@@ -22,6 +26,9 @@ use crate::combination::maps_merge_inner;
 use crate::construction::{
     maps_from_keys_inner, maps_from_list_inner, maps_is_key_inner, maps_new_inner, maps_size_inner,
     maps_to_list_inner,
+};
+use crate::higher_order::{
+    maps_filter_ho, maps_filtermap_ho, maps_fold_ho, maps_foreach_ho, maps_map_ho,
 };
 use crate::iteration::{maps_keys_inner, maps_values_inner};
 
@@ -354,5 +361,147 @@ impl Default for BifTable {
 impl BifResolver for BifTable {
     fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.lookup(module.as_str(), function.as_str(), arity)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HoBifFn -- higher-order BIF function pointer type (v0.4 A4)
+// ---------------------------------------------------------------------------
+
+/// Higher-order BIF function pointer type.
+///
+/// Takes `&mut dyn BifProcess` so the body can call `process.apply_fun()`
+/// to invoke user-supplied fun values.
+pub type HoBifFn = fn(&mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception>;
+
+// ---------------------------------------------------------------------------
+// HoBifEntry
+// ---------------------------------------------------------------------------
+
+/// A single higher-order BIF registration entry (v0.4 A4).
+pub struct HoBifEntry {
+    /// The Erlang module (`"maps"`).
+    pub module: &'static str,
+    /// The function name, e.g. `"map"`.
+    pub function: &'static str,
+    /// The function arity.
+    pub arity: u32,
+    /// Reduction cost.
+    pub cost: u32,
+    /// The HO BIF function pointer.
+    pub func: HoBifFn,
+}
+
+// ---------------------------------------------------------------------------
+// HO_BIF_REGISTRY
+// ---------------------------------------------------------------------------
+
+/// Higher-order `maps:*` BIF registry (v0.4 A4).
+///
+/// 5 BIFs: `map/2`, `filter/2`, `fold/3`, `foreach/2`, `filtermap/2`.
+/// `iterator/1`, `iterator/2`, `next/1` are deferred (require
+/// `erts_internal:map_next` iterator protocol).
+pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
+    HoBifEntry {
+        module: "maps",
+        function: "map",
+        arity: 2,
+        cost: 3,
+        func: maps_map_ho,
+    },
+    HoBifEntry {
+        module: "maps",
+        function: "filter",
+        arity: 2,
+        cost: 3,
+        func: maps_filter_ho,
+    },
+    HoBifEntry {
+        module: "maps",
+        function: "fold",
+        arity: 3,
+        cost: 3,
+        func: maps_fold_ho,
+    },
+    HoBifEntry {
+        module: "maps",
+        function: "foreach",
+        arity: 2,
+        cost: 3,
+        func: maps_foreach_ho,
+    },
+    HoBifEntry {
+        module: "maps",
+        function: "filtermap",
+        arity: 2,
+        cost: 3,
+        func: maps_filtermap_ho,
+    },
+];
+
+// ---------------------------------------------------------------------------
+// HoBifTable
+// ---------------------------------------------------------------------------
+
+/// Runtime dispatch table for higher-order `maps:*` BIFs.
+///
+/// Built once at VM startup from [`HO_BIF_REGISTRY`]. Maps MFA triples
+/// to index handles. Dispatch passes `&mut dyn BifProcess` so the BIF body
+/// can call `apply_fun`.
+#[derive(Clone)]
+pub struct HoBifTable {
+    /// Maps `(module, function, arity)` -> index into `HO_BIF_REGISTRY`.
+    by_mfa: HashMap<(String, String, u32), usize>,
+}
+
+impl HoBifTable {
+    /// Build the dispatch table from [`HO_BIF_REGISTRY`].
+    pub fn new() -> Self {
+        let mut by_mfa = HashMap::with_capacity(HO_BIF_REGISTRY.len());
+        for (idx, entry) in HO_BIF_REGISTRY.iter().enumerate() {
+            let key = (
+                entry.module.to_string(),
+                entry.function.to_string(),
+                entry.arity,
+            );
+            let prev = by_mfa.insert(key, idx);
+            debug_assert!(
+                prev.is_none(),
+                "duplicate HO BIF for {}:{}/{} at index {idx}",
+                entry.module,
+                entry.function,
+                entry.arity,
+            );
+        }
+        Self { by_mfa }
+    }
+
+    /// Look up a higher-order BIF by MFA. Returns the registry index.
+    pub fn lookup(&self, module: &str, function: &str, arity: u32) -> Option<usize> {
+        let key = (module.to_string(), function.to_string(), arity);
+        self.by_mfa.get(&key).copied()
+    }
+
+    /// Dispatch a higher-order BIF call.
+    pub fn dispatch(
+        &self,
+        idx: usize,
+        process: &mut dyn BifProcess,
+        args: &[Term],
+    ) -> Result<Term, Exception> {
+        let entry = HO_BIF_REGISTRY.get(idx).unwrap_or_else(|| {
+            panic!(
+                "HoBifTable index {} out of range (HO_BIF_REGISTRY len {})",
+                idx,
+                HO_BIF_REGISTRY.len()
+            )
+        });
+        (entry.func)(process, args)
+    }
+}
+
+impl Default for HoBifTable {
+    fn default() -> Self {
+        Self::new()
     }
 }

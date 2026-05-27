@@ -1,7 +1,7 @@
 # dreamvm-bif-maps
 
 Status: ready
-Milestone: v0.3 (A2)
+Milestone: v0.4 (A4)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -120,37 +120,44 @@ matching the pattern established in `dreamvm-bif-erlang`.
 
 ### Out of domain
 
-- **Higher-order BIFs** (`fold/3`, `map/2`, `foreach/2`, `filter/2`,
-  `filtermap/2`, `merge_with/3`, `intersect_with/3`). These require calling
-  a fun term with `Dispatcher::apply_fun` -- a surface that does not exist
-  at layer 6 (the dispatch loop lives in layer 7 `dreamvm-interp`). Calling
-  upward into the interpreter from a BIF body would violate the layer rule
-  (ADR 0001). Out of domain until an async-safe fun-call primitive is added
-  to `dreamvm-bif-traits` at layer 5.
-- **Iterator BIFs** (`iterator/1`, `iterator/2`, `next/1`). These require an
-  opaque `iterator()` term type (an improper list `[Iter | Map]` in OTP's
-  internal representation). The improper-list constructor is not in
-  `dreamvm-term` at v0.3; adding it would require a `Cons` variant extension.
-  Additionally, `next/1` returns a `{K, V, NextIter}` tuple with embedded
-  iterator state that modifies the Vec traversal cursor. Deferred to v0.4 with
+- **Iterator BIFs** (`iterator/1`, `iterator/2`, `next/1`). These require the
+  `erts_internal:map_next` protocol (an improper list `[Path | Map]` as the
+  iterator state). Implementing faithfully requires either a BEAM improper-list
+  repr in `dreamvm-term` or an opaque resource type. Deferred to v0.4+ with
   the HAMT transition.
-- **`maps:groups_from_list/2` and `/3`**. These are pure-Erlang functions in
-  `lib/stdlib/src/maps.erl` that internally call `maps:fold/3` via the iterator
-  interface. Since `fold/3` is out of domain (higher-order, requires
-  `apply_fun`), `groups_from_list` is also out of domain.
-- **`maps:intersect/2`**. Implemented as pure Erlang in OTP via `fold/3`.
-  Same higher-order dependency; out of domain.
+- **`maps:groups_from_list/2` and `/3`**. Pure-Erlang in OTP; internally calls
+  `fold/3`. Once `fold/3` is wired (now shipped), these can run. No layer-6
+  work needed; they execute via the interpreter.
+- **`maps:intersect/2`**. Pure Erlang in OTP via `fold/3`. Same as above.
+- **`maps:merge_with/3`, `intersect_with/3`**. Higher-order forms with a Fun
+  comparator; deferred alongside `sort/2`-style fun comparators.
 
-## Definition of done (v0.3)
+### Deferred (with engineering reason)
 
-- All 18 BIFs implemented; dispatch via `BifTable`; each reachable via `BIF_REGISTRY`.
-- Unit tests for all 18 BIFs via the oracle test (38 oracle entries).
-- Differential oracle: `cargo xtask gen-maps-oracle` spot-checks pass against
-  OTP 28.3; `tests/oracle.rs` asserts DREAM's BIF table matches every entry.
-- Scope doc at `Status: ready`.
-- All gates green: `cargo fmt --check --all`, `cargo clippy --workspace --all-targets
-  -- -D warnings`, `cargo build --workspace`, `cargo test --workspace`,
-  `cargo xtask check-layers`, `cargo xtask gen-maps-oracle`.
+- **HO BIF oracle entries** -- the 5 HO BIFs ship with unit tests using a
+  `StubProcess`; differential oracle entries require `.beam` fixtures with
+  real funs. Deferred to a v0.4 follow-up.
+- **`maps:filter/2` spec alignment** -- OTP's `filter/2` also accepts iterator
+  args; DREAM's implementation accepts only maps. Aligns with the iterator
+  deferral above.
+
+## Definition of done
+
+v0.3:
+- [x] All 18 BIFs implemented; dispatch via `BifTable`; each reachable via `BIF_REGISTRY`.
+- [x] Unit tests for all 18 BIFs via the oracle test (38 oracle entries).
+- [x] Differential oracle: `cargo xtask gen-maps-oracle` spot-checks pass against
+      OTP 28.3; `tests/oracle.rs` asserts DREAM's BIF table matches every entry.
+- [x] Scope doc at `Status: ready`.
+- [x] All gates green.
+
+v0.4 A4:
+- [x] 5 higher-order BIFs (`map/2`, `filter/2`, `fold/3`, `foreach/2`,
+      `filtermap/2`) implemented in `HO_BIF_REGISTRY` / `HoBifTable`.
+- [x] All 9 HO unit tests pass.
+- [x] Interpreter dispatch wired (interp checks HO BIF tables as third fallback).
+- [x] All workspace gates green (fmt, clippy, build, test, check-layers).
+- [ ] HO BIF oracle entries (deferred; need `.beam` fixtures with real funs).
 
 ## Test strategy
 

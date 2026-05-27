@@ -1,17 +1,19 @@
 //! BIF registry and runtime dispatch table for `dreamvm-bif-lists`.
 //!
-//! [`BIF_REGISTRY`] is a static array of all `lists:*` BIFs shipped at v0.3.
-//! [`BifTable`] is built once at VM startup by walking the registry and
-//! indexing the entries by MFA (`(module, function, arity)`). The resulting
-//! [`BifRef`] is an index into [`BIF_REGISTRY`]; it is stable within a VM
-//! instance but re-resolved on restart.
+//! [`BIF_REGISTRY`] is a static array of all pure `lists:*` BIFs (v0.3 set).
+//! [`HO_BIF_REGISTRY`] is the v0.4 higher-order BIF set: BIFs that take a
+//! `Fun` argument and need `&mut dyn BifProcess` to call it via `apply_fun`.
 //!
-//! The `BifEntry` / `BifFn` / `BifTable` types mirror the shapes in
-//! `dreamvm-bif-erlang::dispatch` exactly, so the interpreter can hold both
-//! registries without a shared trait dependency.
+//! Two separate registries because the function pointer types differ:
+//! - `BifFn = fn(&[Term]) -> Result<Term, Exception>` -- pure BIFs.
+//! - `HoBifFn = fn(&mut dyn BifProcess, &[Term]) -> Result<Term, Exception>` -- HO BIFs.
+//!
+//! The interpreter's `dispatch_loop` checks `HoBifTable` as a third fallback
+//! after `BifTable` (erlang BIFs) and `ProcessBifTable` (process BIFs).
 
 use std::collections::HashMap;
 
+use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::Exception;
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
@@ -40,12 +42,32 @@ use crate::sort::{
     bif_keysort_2_inner, bif_merge_2_inner, bif_sort_1_inner, bif_umerge_2_inner, bif_usort_1_inner,
 };
 
+// higher-order BIF functions (v0.4 A4)
+use crate::higher_order::{
+    lists_all, lists_any, lists_dropwhile, lists_filter, lists_flatmap, lists_foldl, lists_foldr,
+    lists_foreach, lists_map, lists_partition, lists_takewhile,
+};
+
 // ---------------------------------------------------------------------------
 // BifFn
 // ---------------------------------------------------------------------------
 
 /// The v0.3 BIF function pointer type (matches `dreamvm-bif-erlang`'s shape).
 pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
+
+// ---------------------------------------------------------------------------
+// HoBifFn -- higher-order BIF function pointer type (v0.4 A4)
+// ---------------------------------------------------------------------------
+
+/// Higher-order BIF function pointer type.
+///
+/// Takes `&mut dyn BifProcess` so the body can call `process.apply_fun()`
+/// to invoke user-supplied fun values. This is a separate type from `BifFn`
+/// because the interpreter's dispatch needs to pass the process context.
+///
+/// The `dyn BifProcess` erasure avoids a generic parameter on `HoBifEntry`
+/// and `HO_BIF_REGISTRY`, keeping them `'static`.
+pub type HoBifFn = fn(&mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception>;
 
 // ---------------------------------------------------------------------------
 // Per-arity shims (one per BIF; extracts args and calls _inner)
@@ -593,5 +615,184 @@ impl Default for BifTable {
 impl BifResolver for BifTable {
     fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.lookup(module.as_str(), function.as_str(), arity)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HoBifEntry
+// ---------------------------------------------------------------------------
+
+/// A single higher-order BIF registration entry (v0.4 A4).
+///
+/// Mirrors `BifEntry` but uses `HoBifFn` (which takes `&mut dyn BifProcess`)
+/// instead of `BifFn`.
+pub struct HoBifEntry {
+    /// The Erlang module (`"lists"`).
+    pub module: &'static str,
+    /// The function name, e.g. `"map"`.
+    pub function: &'static str,
+    /// The function arity.
+    pub arity: u32,
+    /// Reduction cost (per-element cost is accounted internally by each BIF).
+    pub cost: u32,
+    /// The HO BIF function pointer.
+    pub func: HoBifFn,
+}
+
+// ---------------------------------------------------------------------------
+// HO_BIF_REGISTRY
+// ---------------------------------------------------------------------------
+
+/// Higher-order `lists:*` BIF registry (v0.4 A4).
+///
+/// 11 BIFs: `map/2`, `filter/2`, `foldl/3`, `foldr/3`, `foreach/2`,
+/// `any/2`, `all/2`, `takewhile/2`, `dropwhile/2`, `partition/2`, `flatmap/2`.
+pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
+    HoBifEntry {
+        module: "lists",
+        function: "map",
+        arity: 2,
+        cost: LISTS_LINEAR_COST,
+        func: lists_map,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "filter",
+        arity: 2,
+        cost: LISTS_LINEAR_COST,
+        func: lists_filter,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "foldl",
+        arity: 3,
+        cost: LISTS_LINEAR_COST,
+        func: lists_foldl,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "foldr",
+        arity: 3,
+        cost: LISTS_LINEAR_COST,
+        func: lists_foldr,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "foreach",
+        arity: 2,
+        cost: LISTS_LINEAR_COST,
+        func: lists_foreach,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "any",
+        arity: 2,
+        cost: LISTS_LINEAR_COST,
+        func: lists_any,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "all",
+        arity: 2,
+        cost: LISTS_LINEAR_COST,
+        func: lists_all,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "takewhile",
+        arity: 2,
+        cost: LISTS_LINEAR_COST,
+        func: lists_takewhile,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "dropwhile",
+        arity: 2,
+        cost: LISTS_LINEAR_COST,
+        func: lists_dropwhile,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "partition",
+        arity: 2,
+        cost: LISTS_LINEAR_COST,
+        func: lists_partition,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "flatmap",
+        arity: 2,
+        cost: LISTS_LINEAR_COST,
+        func: lists_flatmap,
+    },
+];
+
+// ---------------------------------------------------------------------------
+// HoBifTable
+// ---------------------------------------------------------------------------
+
+/// Runtime dispatch table for higher-order `lists:*` BIFs.
+///
+/// Built once at VM startup from [`HO_BIF_REGISTRY`]. Maps MFA triples
+/// to index handles. Dispatch passes `&mut dyn BifProcess` so the BIF body
+/// can call `apply_fun`.
+#[derive(Clone)]
+pub struct HoBifTable {
+    /// Maps `(module, function, arity)` -> index into `HO_BIF_REGISTRY`.
+    by_mfa: HashMap<(String, String, u32), usize>,
+}
+
+impl HoBifTable {
+    /// Build the dispatch table from [`HO_BIF_REGISTRY`].
+    pub fn new() -> Self {
+        let mut by_mfa = HashMap::with_capacity(HO_BIF_REGISTRY.len());
+        for (idx, entry) in HO_BIF_REGISTRY.iter().enumerate() {
+            let key = (
+                entry.module.to_string(),
+                entry.function.to_string(),
+                entry.arity,
+            );
+            let prev = by_mfa.insert(key, idx);
+            debug_assert!(
+                prev.is_none(),
+                "duplicate HO BIF for {}:{}/{} at index {idx}",
+                entry.module,
+                entry.function,
+                entry.arity,
+            );
+        }
+        Self { by_mfa }
+    }
+
+    /// Look up a higher-order BIF by MFA. Returns the registry index.
+    pub fn lookup(&self, module: &str, function: &str, arity: u32) -> Option<usize> {
+        let key = (module.to_string(), function.to_string(), arity);
+        self.by_mfa.get(&key).copied()
+    }
+
+    /// Dispatch a higher-order BIF call.
+    ///
+    /// `process` provides `apply_fun` for the BIF body to invoke the
+    /// user-supplied fun.
+    pub fn dispatch(
+        &self,
+        idx: usize,
+        process: &mut dyn BifProcess,
+        args: &[Term],
+    ) -> Result<Term, Exception> {
+        let entry = HO_BIF_REGISTRY.get(idx).unwrap_or_else(|| {
+            panic!(
+                "HoBifTable index {} out of range (HO_BIF_REGISTRY len {})",
+                idx,
+                HO_BIF_REGISTRY.len()
+            )
+        });
+        (entry.func)(process, args)
+    }
+}
+
+impl Default for HoBifTable {
+    fn default() -> Self {
+        Self::new()
     }
 }

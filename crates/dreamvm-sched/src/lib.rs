@@ -54,6 +54,8 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
+use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
 use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_interp::{Dispatcher, InterpError, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
@@ -148,6 +150,10 @@ pub struct Scheduler {
     /// `bif_table` because their function signature carries `&mut ProcessTable`
     /// which the pure `BifFn` type cannot accommodate.
     process_bif_table: ProcessBifTable,
+    /// Higher-order `lists:*` BIF dispatch table (v0.4 A4).
+    lists_ho_bif_table: ListsHoBifTable,
+    /// Higher-order `maps:*` BIF dispatch table (v0.4 A4).
+    maps_ho_bif_table: MapsHoBifTable,
 }
 
 impl Scheduler {
@@ -165,6 +171,8 @@ impl Scheduler {
             atom_table,
             bif_table,
             process_bif_table: ProcessBifTable::new(),
+            lists_ho_bif_table: ListsHoBifTable::new(),
+            maps_ho_bif_table: MapsHoBifTable::new(),
         }
     }
 
@@ -283,6 +291,8 @@ impl Scheduler {
                 spawn_requests: Vec::new(),
                 wakeups: Vec::new(),
                 signal_wakeups: Vec::new(),
+                lists_ho_bif_table: Some(&self.lists_ho_bif_table),
+                maps_ho_bif_table: Some(&self.maps_ho_bif_table),
             };
             let dispatcher = Dispatcher::<LatencyPolicy>::new();
             let outcome = dispatcher.run(

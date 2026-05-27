@@ -1,22 +1,33 @@
 # dreamvm-bif-lists
 
 Status: ready
-Milestone: v0.3
+Milestone: v0.4 (A4)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
 
 The load-bearing subset of OTP's `lists:*` module for DREAM, implemented on
-the `#[bif]` macro from `dreamvm-bif-macro`. v0.3 ships 38 BIFs covering
-construction (`reverse`, `append`, `concat`, `flatten`, `last`, `nth`,
-`nthtail`, `prefix`, `suffix`, `subtract`, `delete`, `droplast`, `duplicate`),
-search / lookup (`member`, `keyfind`, `keysearch`, `keymember`, `keystore`,
-`keydelete`, `keyreplace`, `keytake`), sort / merge (`sort/1`, `sort/2`,
-`keysort`, `usort/1`, `usort/2`, `merge/2`, `umerge/2`), sequence + reductions
+the `#[bif]` macro from `dreamvm-bif-macro`.
+
+v0.3 ships 38 pure BIFs covering construction (`reverse`, `append`, `concat`,
+`flatten`, `last`, `nth`, `nthtail`, `prefix`, `suffix`, `subtract`, `delete`,
+`droplast`, `duplicate`), search / lookup (`member`, `keyfind`, `keysearch`,
+`keymember`, `keystore`, `keydelete`, `keyreplace`, `keytake`), sort / merge
+(`sort/1`, `keysort`, `usort/1`, `merge/2`, `umerge/2`), sequence + reductions
 (`seq/2`, `seq/3`, `min`, `max`, `sum`), and zip (`zip`, `unzip`, `zip3`,
-`unzip3`). Higher-order functions (`map`, `foldl`, `foldr`, `filter`, ...) are
-deferred to v0.4 -- see "Out of scope > Deferred". Each BIF is `#[bif]`-
-annotated; the macro generates the dispatch table entries.
+`unzip3`). Each BIF is `#[bif]`-annotated; the macro generates the dispatch
+table entries.
+
+v0.4 A4 adds 11 higher-order BIFs (`map/2`, `filter/2`, `foldl/3`, `foldr/3`,
+`foreach/2`, `any/2`, `all/2`, `takewhile/2`, `dropwhile/2`, `partition/2`,
+`flatmap/2`) via `HO_BIF_REGISTRY` and `HoBifTable`. These use
+`HoBifFn = fn(&mut dyn BifProcess, &[Term]) -> Result<Term, Exception>` so
+the BIF body can call `process.apply_fun()` to invoke the user-supplied fun.
+
+v0.4 A4 also completes the `==` vs `=:=` cleanup (post-mortem #3): all key/
+search BIFs now use `Term::cmp_equiv_eq` (BEAM `==` with numeric coercion)
+instead of Rust `==` (which was `=:=`). The change is latent until `Repr::Float`
+appears in practice but is correct by construction.
 
 ## Scope
 
@@ -37,26 +48,24 @@ annotated; the macro generates the dispatch table entries.
 ### Deferred (with engineering reason)
 
 - **Full `lists` module surface beyond the OTP-behaviour requirement.** v0.3
-  ships the load-bearing subset (reverse, append, concat, flatten, last, nth,
-  nthtail, prefix, suffix, subtract, delete, droplast, duplicate; member,
-  keyfind/keysearch/keymember/keystore/keydelete/keyreplace/keytake; sort,
-  keysort, usort, merge, umerge; seq, min, max, sum; zip, unzip, zipwith).
-  Remaining `lists` BIFs land in v0.4 when the broader OTP stdlib is exercised.
-  Engineering reason: deliver what the v0.3 acceptance test requires; add the
-  rest when they are exercised.
-- **Higher-order functions** (`foldl/3`, `foldr/3`, `map/2`, `flatmap/2`,
-  `filter/2`, `filtermap/2`, `partition/2`, `foreach/2`, `all/2`, `any/2`,
-  `zipwith*/3-4`). Engineering reason: the `#[bif]` macro currently generates
-  wrappers with signature `fn(process, args) -> Term`; there is no surface for
-  a BIF to re-enter the dispatcher with a `Term`-fun. Resolving requires a
-  `Dispatcher::apply_fun` surface on the interpreter (layer 7), which cannot
-  be called from a layer-6 BIF without a circular dependency. Lands alongside
-  the v0.4 `dreamvm-interp` opcode-coverage / fun-invocation work.
-- **`merge/3` and `umerge/3`** (Fun-comparator forms). Same engineering reason
-  as higher-order functions: the Fun argument must be called back into the
-  interpreter. These MFAs are NOT registered in BIF_REGISTRY; the interpreter
-  returns `undef` on attempted call, which is BEAM-faithful for unimplemented
-  functions. Lands at v0.4 alongside `Dispatcher::apply_fun`.
+  ships the load-bearing subset; remaining `lists` BIFs land when they are
+  exercised.
+- **`sort/2`, `usort/2`** (Fun-comparator forms). Engineering reason: same as
+  `merge/3`/`umerge/3` -- the Fun must be called back into the interpreter.
+  `HoBifFn` handles 1-arg funs; the sort Fun comparator takes 2 args and
+  integrates with Rust's sort comparator, which requires a separate adaptor.
+  Deferred to v0.4+.
+- **`merge/3` and `umerge/3`** (Fun-comparator forms). The Fun comparator must
+  be called at every comparison point inside the merge loop; the current
+  `HoBifFn` model makes this awkward. NOT registered; the interpreter returns
+  `undef` on attempted call. Deferred to v0.4+.
+- **`filtermap/2`, `zipwith/3`, `zipwith3/4`** -- `filtermap` requires a
+  fun returning `false | {true, Val}`; deferred to a v0.4 follow-up alongside
+  the extended oracle entries. `zipwith` variants not yet in load-bearing set.
+- **Higher-order oracle entries** -- the 11 HO BIFs ship with unit tests using
+  a `StubProcess`; differential oracle entries (`lists_oracle.toml`) for HO
+  BIFs require `.beam` fixtures with real funs, deferred to a v0.4 follow-up
+  once `.beam`-level fun construction (make_fun3/closure lowering) is exercised.
 
 ## Definition of done
 
@@ -69,6 +78,12 @@ annotated; the macro generates the dispatch table entries.
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 - [x] No regressions in existing test suite.
 - [x] Release-readiness walk at Z3 confirms the 7-item ADR 0005 checklist (clean).
+- [x] v0.4 A4: 11 higher-order BIFs implemented in `HO_BIF_REGISTRY` /
+      `HoBifTable`; all 18 unit tests pass.
+- [x] v0.4 A4: `==` vs `=:=` cleanup -- key/search BIFs use `cmp_equiv_eq`.
+- [x] v0.4 A4: interpreter dispatch wired (interp checks HO BIF tables as
+      third fallback in `CallExt` / `CallExtOnly`).
+- [ ] HO BIF oracle entries (deferred; need `.beam` fixtures with real funs).
 
 ## Performance budget
 

@@ -452,6 +452,68 @@ impl Term {
     pub fn is_fun(&self) -> bool {
         matches!(self.0, Repr::Fun(_))
     }
+
+    /// BEAM `==` (loose equality, with numeric coercion).
+    ///
+    /// Returns `true` iff `self` and `other` are equal under BEAM's `==`
+    /// operator. This differs from Rust `==` (which maps to BEAM `=:=`,
+    /// strict equality) in one case: cross-type numeric comparison.
+    ///
+    /// - `Int(1) == Float(1.0)` returns **`true`** under BEAM `==`.
+    /// - `Int(1) == Float(1.0)` returns **`false`** under BEAM `=:=`.
+    /// - All other pairs: identical to `=:=` (same as Rust `==` on `Term`).
+    ///
+    /// ## When to use this
+    ///
+    /// Use `cmp_equiv_eq` in BIF bodies that must match OTP's `==` semantics.
+    /// The key-lookup BIFs (`keyfind`, `keysearch`, `keymember`, `keydelete`,
+    /// `keyreplace`, `keystore`, `keytake`, `member`) use `==` in OTP:
+    ///
+    /// OTP source: `erl_bif_lists.c` `key_element_matches` (line ~95):
+    /// `db_is_variable(key) || CMP_EQ(key, element)` where `CMP_EQ` is the
+    /// loose `==` with numeric coercion (`erts/emulator/beam/erl_db_util.h`
+    /// line 47: `(erts_cmp_proc(P, A, B, 0) == 0)`).
+    ///
+    /// OTP source: `lists.erl` `member/2` (line 188): `E =:= Elem` for the
+    /// pure-Erlang fallback but the C BIF uses `==` semantics.
+    ///
+    /// ## Current behaviour (no Repr::Float yet)
+    ///
+    /// With only `Repr::Int` and `Repr::BigInt` as numeric variants,
+    /// `cmp_equiv_eq` behaves identically to `==` for all terms. Once
+    /// `Repr::Float` is used, `Int(1).cmp_equiv_eq(&Float(1.0))` returns
+    /// `true` while `Int(1) == Float(1.0)` returns `false`.
+    ///
+    /// ## Post-mortem #3 context
+    ///
+    /// This method was introduced in v0.4 (A4) to unblock BIF bodies
+    /// that were flagged with `TODO(v0.4-floats)` for using Rust `==`
+    /// where BEAM `==` semantics were required. The flagged sites in
+    /// `dreamvm-bif-lists` (key.rs, search.rs, sort.rs) and `dreamvm-bif-maps`
+    /// are switched to `cmp_equiv_eq` in the same chunk.
+    #[inline]
+    pub fn cmp_equiv_eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            // Numeric cross-type: compare as f64.
+            // OTP source: `erts/emulator/beam/erl_utils.h` line 187
+            // `erts_float_comp(x, y)` returns 0 on numeric equality.
+            (Repr::Int(a), Repr::Float(b)) => compare_floats(*a as f64, *b) == Ordering::Equal,
+            (Repr::Float(a), Repr::Int(b)) => compare_floats(*a, *b as f64) == Ordering::Equal,
+            (Repr::BigInt(a), Repr::Float(b)) => {
+                let a_f = a.to_f64().unwrap_or(f64::NAN);
+                compare_floats(a_f, *b) == Ordering::Equal
+            }
+            (Repr::Float(a), Repr::BigInt(b)) => {
+                let b_f = b.to_f64().unwrap_or(f64::NAN);
+                compare_floats(*a, b_f) == Ordering::Equal
+            }
+            // BigInt vs Int cross-type: numeric equality (same rank).
+            (Repr::Int(a), Repr::BigInt(b)) => NumBigInt::from(*a) == *b,
+            (Repr::BigInt(a), Repr::Int(b)) => *a == NumBigInt::from(*b),
+            // All other cases: strict equality (`=:=`), same as Rust `==`.
+            _ => self == other,
+        }
+    }
 }
 
 impl std::fmt::Debug for Term {

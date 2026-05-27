@@ -4,21 +4,27 @@
 //!
 //! Native Rust implementations of the `lists:` module BIFs on the
 //! `#[bif]` macro (ADR 0003). Covers the load-bearing subset for OTP
-//! behaviours + Phoenix-readiness survey: 38 pure, non-higher-order
-//! functions (count matches `dispatch::BIF_REGISTRY`).
+//! behaviours + Phoenix-readiness survey.
 //!
-//! ## Higher-order functions (deferred)
+//! v0.3: 38 pure, non-higher-order BIFs.
+//! v0.4 A4: 11 higher-order BIFs (`map/2`, `filter/2`, `foldl/3`,
+//! `foldr/3`, `foreach/2`, `any/2`, `all/2`, `takewhile/2`,
+//! `dropwhile/2`, `partition/2`, `flatmap/2`) that call user-supplied
+//! `Fun` terms via `BifProcess::apply_fun`.
 //!
-//! `lists:foldl/3`, `map/2`, `filter/2`, `foldr/3`, `foreach/2`,
-//! `flatmap/2`, `filtermap/2`, `partition/2`, `all/2`, `any/2`,
-//! `zipwith/3`, `zipwith3/4` require calling a `Fun` term back into the
-//! DREAM interpreter. The `#[bif]` macro currently generates wrappers with
-//! the signature `fn(process, args) -> Term`; there is no surface for a BIF
-//! to re-enter the dispatch loop with a Term-fun. Engineering reason for
-//! deferral: fun-invocation requires a `Dispatcher::apply_fun` surface on
-//! the interpreter (layer 7), which cannot be called from a layer-6 BIF
-//! without a circular dependency. This will be resolved in a future chunk
-//! alongside the existing `dreamvm-interp` opcode-coverage gap.
+//! ## Higher-order functions
+//!
+//! The 11 HO BIFs live in `higher_order.rs` and are exported via
+//! `HO_BIF_REGISTRY` / `HoBifTable`. They use a separate function pointer
+//! type `HoBifFn = fn(&mut dyn BifProcess, &[Term]) -> Result<Term, Exception>`
+//! so the BIF body can call `process.apply_fun()` to invoke the fun.
+//! The interpreter's `dispatch_loop` checks `HoBifTable` as a third
+//! fallback after `BifTable` (erlang BIFs) and `ProcessBifTable`.
+//!
+//! Note: `sort/2`, `usort/2`, `merge/3`, `umerge/3`, `filtermap/2`,
+//! `zipwith/3`, `zipwith3/4` remain deferred to a later chunk (require
+//! a richer process model or are low-priority for the gen_server
+//! load-bearing set).
 //!
 //! ## Layer
 //!
@@ -36,9 +42,12 @@
 
 mod construction;
 mod dispatch;
+mod higher_order;
 mod key;
 mod search;
 mod sequence;
 mod sort;
 
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+pub use dispatch::{
+    BIF_REGISTRY, BifEntry, BifFn, BifTable, HO_BIF_REGISTRY, HoBifEntry, HoBifFn, HoBifTable,
+};
