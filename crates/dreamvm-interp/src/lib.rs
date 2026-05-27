@@ -17,7 +17,7 @@ use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
 use dreamvm_error::Exception;
-use dreamvm_ets::{EtsBifTable, EtsRegistry};
+use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_ir::{DreamModule, Instruction, Label, Operand, Register};
 use dreamvm_process::{ProcessTable, Signal, SignalDispatch};
 use dreamvm_term::{AtomIndex, FunClosure, Pid, Repr, Term};
@@ -124,6 +124,12 @@ pub struct ProcessBifCtx<'a> {
     /// via `call_function` that do not need ETS). Must be `Some` when
     /// `ets_bif_table` is `Some`.
     pub ets_registry: Option<&'a mut EtsRegistry>,
+    /// Higher-order ETS BIF dispatch table (A5 fix-pass: ets:foldl/3, ets:foldr/3).
+    ///
+    /// When `Some`, the dispatch loop routes `ets:foldl/3` and `ets:foldr/3`
+    /// external calls through this table. `None` means HO ETS BIFs are disabled
+    /// for this slot (returns `UnsupportedInstruction` on match attempt).
+    pub ets_ho_bif_table: Option<&'a EtsHoBifTable>,
     /// Module table for cross-module `call_ext`/`call_ext_only` dispatch.
     ///
     /// When `Some`, the dispatch loop resolves non-BIF external calls by
@@ -1413,9 +1419,42 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             });
                                         }
                                     } else {
-                                        return Err(InterpError::UnsupportedInstruction {
-                                            name: "call_ext",
-                                        });
+                                        // Fallback 2d: ETS HO-BIF table (A5 fix-pass:
+                                        // ets:foldl/3, ets:foldr/3).
+                                        let ho_idx = ctx
+                                            .ets_ho_bif_table
+                                            .and_then(|t| t.lookup(func_name, dest.arity));
+                                        if let Some(ho_idx) = ho_idx {
+                                            if let Some(ets) = ctx.ets_registry.as_mut() {
+                                                let args: Vec<Term> = (0..arg_count)
+                                                    .map(|i| process.x_regs[i].clone())
+                                                    .collect();
+                                                let caller_erl = process.pid.inner().clone();
+                                                match ctx.ets_ho_bif_table.unwrap().dispatch(
+                                                    ho_idx,
+                                                    process,
+                                                    &caller_erl,
+                                                    &args,
+                                                    ets,
+                                                ) {
+                                                    Ok(result) => {
+                                                        process.x_regs[0] = result;
+                                                        process.ip += 1;
+                                                    }
+                                                    Err(exc) => {
+                                                        raise_exc!(exc);
+                                                    }
+                                                }
+                                            } else {
+                                                return Err(InterpError::UnsupportedInstruction {
+                                                    name: "call_ext",
+                                                });
+                                            }
+                                        } else {
+                                            return Err(InterpError::UnsupportedInstruction {
+                                                name: "call_ext",
+                                            });
+                                        }
                                     }
                                 } else {
                                     // Fallback 3: cross-module user-code dispatch via
@@ -1790,14 +1829,71 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             });
                                         }
                                     } else {
-                                        eprintln!(
-                                            "[DREAM debug] call_ext_only (ets, no idx): \
-                                         {}:{}/{} ip {} mod {}",
-                                            dbg_mod, dbg_fn, arg_count, process.ip, dbg_caller
-                                        );
-                                        return Err(InterpError::UnsupportedInstruction {
-                                            name: "call_ext_only",
-                                        });
+                                        // Fallback 2d: ETS HO-BIF table (tail, A5 fix-pass:
+                                        // ets:foldl/3, ets:foldr/3).
+                                        let ho_idx = ctx
+                                            .ets_ho_bif_table
+                                            .and_then(|t| t.lookup(func_name, dest.arity));
+                                        if let Some(ho_idx) = ho_idx {
+                                            if let Some(ets) = ctx.ets_registry.as_mut() {
+                                                let args: Vec<Term> = (0..arg_count)
+                                                    .map(|i| process.x_regs[i].clone())
+                                                    .collect();
+                                                let caller_erl = process.pid.inner().clone();
+                                                match ctx.ets_ho_bif_table.unwrap().dispatch(
+                                                    ho_idx,
+                                                    process,
+                                                    &caller_erl,
+                                                    &args,
+                                                    ets,
+                                                ) {
+                                                    Ok(result) => {
+                                                        process.x_regs[0] = result;
+                                                        // Tail: pop same as Return.
+                                                        match process.call_stack.pop() {
+                                                            Some(frame) => {
+                                                                process.ip = frame.return_ip;
+                                                                if let Some(cm) =
+                                                                    frame.return_module
+                                                                {
+                                                                    cur_module = cm;
+                                                                }
+                                                            }
+                                                            None => {
+                                                                return Ok(
+                                                                    process.x_regs[0].clone()
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(exc) => {
+                                                        raise_exc!(exc);
+                                                    }
+                                                }
+                                            } else {
+                                                eprintln!(
+                                                    "[DREAM debug] call_ext_only (ets ho, no \
+                                                 registry): {}:{}/{} ip {} mod {}",
+                                                    dbg_mod,
+                                                    dbg_fn,
+                                                    arg_count,
+                                                    process.ip,
+                                                    dbg_caller
+                                                );
+                                                return Err(InterpError::UnsupportedInstruction {
+                                                    name: "call_ext_only",
+                                                });
+                                            }
+                                        } else {
+                                            eprintln!(
+                                                "[DREAM debug] call_ext_only (ets, no idx): \
+                                             {}:{}/{} ip {} mod {}",
+                                                dbg_mod, dbg_fn, arg_count, process.ip, dbg_caller
+                                            );
+                                            return Err(InterpError::UnsupportedInstruction {
+                                                name: "call_ext_only",
+                                            });
+                                        }
                                     }
                                 } else {
                                     // Fallback 3: cross-module user-code dispatch via
@@ -5454,6 +5550,7 @@ mod tests {
             maps_ho_bif_table: None,
             ets_bif_table: None,
             ets_registry: None,
+            ets_ho_bif_table: None,
             module_table: None,
         };
 

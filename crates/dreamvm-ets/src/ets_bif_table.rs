@@ -494,6 +494,183 @@ impl Default for EtsBifTable {
 }
 
 // ---------------------------------------------------------------------------
+// EtsHoBifFn / EtsHoBifEntry / EtsHoBifTable
+//
+// Higher-order ETS BIFs: ets:foldl/3 and ets:foldr/3.
+//
+// These BIFs take a fun argument and must call it via `BifProcess::apply_fun`.
+// They cannot use the regular `EtsBifFn` type because that does not carry a
+// `&mut dyn BifProcess` parameter.
+//
+// The dispatch signature carries both `&mut dyn BifProcess` (for fun
+// application) and `&mut EtsRegistry` (for table access).  The caller PID is
+// derived from the args slice (`args[1]` is the table id; the ETS registry
+// does the owner check) but the *calling process* PID for ownership purposes
+// is passed separately as `caller`.
+//
+// OTP citations:
+// - ets:foldl/3: lib/stdlib/src/ets.erl lines 2487-2508.
+// - ets:foldr/3: lib/stdlib/src/ets.erl lines 2529-2550.
+// ---------------------------------------------------------------------------
+
+use dreamvm_bif_traits::BifProcess;
+
+/// Function pointer type for higher-order ETS BIFs.
+///
+/// Carries `&mut dyn BifProcess` for fun application, the caller's `ErlPid`
+/// for ownership checks, the argument slice, and `&mut EtsRegistry` for table
+/// access.
+pub type EtsHoBifFn = fn(
+    proc: &mut dyn BifProcess,
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception>;
+
+/// A single higher-order ETS BIF registration entry.
+pub struct EtsHoBifEntry {
+    /// Always `"ets"`.
+    pub module: &'static str,
+    /// The function name.
+    pub function: &'static str,
+    /// The function arity.
+    pub arity: u32,
+    /// Reduction cost.
+    pub cost: u32,
+    /// The BIF function pointer.
+    pub func: EtsHoBifFn,
+}
+
+// ---------------------------------------------------------------------------
+// Shims for ets:foldl/3 and ets:foldr/3
+// ---------------------------------------------------------------------------
+
+/// ets:foldl(Fun, Acc0, Table) -> Acc1.
+///
+/// OTP: lib/stdlib/src/ets.erl::foldl/3.
+/// Args: [Fun, Acc0, TableId].
+fn shim_foldl_3(
+    proc: &mut dyn BifProcess,
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    ets.foldl(proc, &args[2], caller, &args[0], args[1].clone())
+        .map_err(|e| e.into_exception())
+}
+
+/// ets:foldr(Fun, Acc0, Table) -> Acc1.
+///
+/// OTP: lib/stdlib/src/ets.erl::foldr/3.
+/// Args: [Fun, Acc0, TableId].
+fn shim_foldr_3(
+    proc: &mut dyn BifProcess,
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    ets.foldr(proc, &args[2], caller, &args[0], args[1].clone())
+        .map_err(|e| e.into_exception())
+}
+
+// ---------------------------------------------------------------------------
+// ETS_HO_BIF_REGISTRY
+// ---------------------------------------------------------------------------
+
+/// Static higher-order ETS BIF registry.
+///
+/// Contains `ets:foldl/3` and `ets:foldr/3`: the two ETS BIFs that require
+/// `BifProcess::apply_fun` for fun application.
+pub static ETS_HO_BIF_REGISTRY: &[EtsHoBifEntry] = &[
+    EtsHoBifEntry {
+        module: "ets",
+        function: "foldl",
+        arity: 3,
+        cost: 20,
+        func: shim_foldl_3,
+    },
+    EtsHoBifEntry {
+        module: "ets",
+        function: "foldr",
+        arity: 3,
+        cost: 20,
+        func: shim_foldr_3,
+    },
+];
+
+// ---------------------------------------------------------------------------
+// EtsHoBifTable
+// ---------------------------------------------------------------------------
+
+/// Runtime higher-order ETS BIF dispatch table.
+///
+/// Built once at VM startup from [`ETS_HO_BIF_REGISTRY`]. Maps `(function, arity)`
+/// pairs to registry indices. The module is always `"ets"` and can be elided
+/// from the key.
+///
+/// Callers must check `module == "ets"` before calling `lookup`. The dispatch
+/// index is an opaque `usize`; pass it directly to `dispatch`.
+pub struct EtsHoBifTable {
+    by_fa: HashMap<(String, u32), usize>,
+}
+
+impl EtsHoBifTable {
+    /// Build from [`ETS_HO_BIF_REGISTRY`].
+    pub fn new() -> Self {
+        let mut by_fa = HashMap::with_capacity(ETS_HO_BIF_REGISTRY.len());
+        for (idx, entry) in ETS_HO_BIF_REGISTRY.iter().enumerate() {
+            let key = (entry.function.to_string(), entry.arity);
+            let existing = by_fa.insert(key, idx);
+            debug_assert!(
+                existing.is_none(),
+                "duplicate ETS HO-BIF: ets:{}/{} at index {idx}",
+                entry.function,
+                entry.arity,
+            );
+        }
+        Self { by_fa }
+    }
+
+    /// Look up an ETS HO-BIF by function name and arity.
+    ///
+    /// Returns `Some(idx)` if registered, `None` otherwise. Callers must
+    /// confirm `module == "ets"` before calling this.
+    pub fn lookup(&self, function: &str, arity: u32) -> Option<usize> {
+        self.by_fa.get(&(function.to_string(), arity)).copied()
+    }
+
+    /// Dispatch an ETS HO-BIF call.
+    ///
+    /// Invokes `ETS_HO_BIF_REGISTRY[idx].func` with the process handle,
+    /// caller PID, args, and mutable `EtsRegistry`. Panics if `idx` is out
+    /// of range (a programming error).
+    pub fn dispatch(
+        &self,
+        idx: usize,
+        proc: &mut dyn BifProcess,
+        caller: &ErlPid,
+        args: &[Term],
+        ets: &mut EtsRegistry,
+    ) -> Result<Term, Exception> {
+        let entry = ETS_HO_BIF_REGISTRY.get(idx).unwrap_or_else(|| {
+            panic!(
+                "EtsHoBifTable index {idx} out of range (registry len {})",
+                ETS_HO_BIF_REGISTRY.len()
+            )
+        });
+        (entry.func)(proc, caller, args, ets)
+    }
+}
+
+impl Default for EtsHoBifTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 

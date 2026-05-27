@@ -740,7 +740,7 @@ impl EtsRegistry {
     /// DREAM collects all objects up front (safe because ETS tables are
     /// not coroutine-resumed across the fold in our single-threaded v0.4
     /// model) and folds the resulting Vec.
-    pub fn foldl<P: BifProcess>(
+    pub fn foldl<P: BifProcess + ?Sized>(
         &self,
         proc: &mut P,
         tid: &Term,
@@ -775,7 +775,7 @@ impl EtsRegistry {
     /// descending key order.
     ///
     /// OTP source: `lib/stdlib/src/ets.erl::foldr/3` (lines 2529-2550).
-    pub fn foldr<P: BifProcess>(
+    pub fn foldr<P: BifProcess + ?Sized>(
         &self,
         proc: &mut P,
         tid: &Term,

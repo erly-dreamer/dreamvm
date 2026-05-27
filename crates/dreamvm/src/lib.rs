@@ -52,6 +52,7 @@ pub use dreamvm_term::{AtomIndex, Repr, Term};
 /// - `persistent_term:*` (7 BIFs, dreamvm-persistent-term)
 /// - `asn1rt_nif:*`    (3 BIFs, dreamvm-bif-asn1)
 /// - `gen_tcp:*` / `inet:*` (13 BIFs, dreamvm-bif-inet)
+/// - `ssl:*`           (14 BIFs, dreamvm-bif-ssl)
 ///
 /// ETS BIFs (`ets:*`) are process-context BIFs that require `&mut EtsRegistry`
 /// and are dispatched through `dreamvm-interp`'s `EtsBifCtx` fallback chain
@@ -122,6 +123,17 @@ fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 
     // --- gen_tcp:* and inet:* ---
     table.extend(dreamvm_bif_inet::BIF_REGISTRY.iter().map(|e| {
+        (
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+        )
+    }));
+
+    // --- ssl:* ---
+    table.extend(dreamvm_bif_ssl::BIF_REGISTRY.iter().map(|e| {
         (
             e.module,
             e.function,
@@ -545,6 +557,7 @@ mod tests {
         for &name in &[
             "arith",
             "compare",
+            "ets_basic_test",
             "exceptions",
             "factorial",
             "g1_app",
@@ -1283,6 +1296,54 @@ mod tests {
         assert!(
             table.lookup("ets", "new", 2).is_none(),
             "ets:new/2 must NOT resolve in the pure BifTable (routes via EtsBifTable)"
+        );
+    }
+
+    #[test]
+    fn merged_table_resolves_ssl_listen() {
+        // dreamvm-bif-ssl wired via A5 fix-pass.
+        let table = build_bif_table();
+        assert!(
+            table.lookup("ssl", "listen", 2).is_some(),
+            "ssl:listen/2 must resolve in the merged BIF table"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // A5 fix-pass: EtsBifTable wired at Vm level
+    //
+    // Run ets_basic_test:run/0 via Vm::run_scheduled.  The fixture calls
+    // ets:new/2, ets:insert/2, ets:lookup/2, ets:delete/1 from interpreted
+    // bytecode. If EtsBifTable is wired correctly the result is Int(42).
+    //
+    // OTP citation: ets:new/2, ets:insert/2, ets:lookup/2 in
+    //   erts/emulator/beam/erl_db.c (ets_new_2, ets_insert_2, ets_lookup_2).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn ets_basic_roundtrip_via_run_scheduled() {
+        // A5 fix-pass (Fix 1): EtsBifTable must be wired at the Vm level so
+        // interpreted bytecode can call ets:new, ets:insert, ets:lookup.
+        //
+        // ets_basic_test:run/0 does:
+        //   Tid = ets:new(test_table, [set])
+        //   ets:insert(Tid, {key, 42})
+        //   [{key, Value}] = ets:lookup(Tid, key)
+        //   ets:delete(Tid)
+        //   Value   %% returns 42
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("ets_basic_test"))
+            .expect("ets_basic_test.beam must load and lower to IR");
+
+        let result = vm
+            .run_scheduled("ets_basic_test", "run", &[])
+            .expect("ets_basic_test:run/0 must complete without error");
+
+        assert_eq!(
+            result,
+            Term::from(42i64),
+            "ets_basic_test:run/0 must return 42 (the inserted value), got: {:?}",
+            result
         );
     }
 

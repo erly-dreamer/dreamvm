@@ -76,14 +76,15 @@ is deferred.
   scheduler drives the call site.
 - Heir/give_away protocol: `give_away/3` returns the ETS-TRANSFER 4-tuple for
   the scheduler to deliver; `{heir, Pid, Data}` option handled on owner exit.
-- **BIF dispatch note**: The registry surface (`pub fn` methods on `EtsRegistry`)
-  is the implementation layer. `#[bif]` shims bridging `ets:*/N` MFAs to
-  `EtsRegistry` methods land in a follow-up chunk per ADR 0003. ADR 0003 names
-  `#[bif]` the canonical BIF surface from v0.2 onward; the shims are not part
-  of this crate's scope but are required before the VM can call ETS from
-  interpreted Erlang code.
-- Differential oracle entries in `tests/oracles/ets_oracle.toml` (44 entries)
-  and `tests/oracle.rs` (44 tests, all green).
+- **BIF dispatch note**: `EtsBifTable` and `EtsHoBifTable` wire the 22 regular
+  `ets:*/N` MFAs and the 2 higher-order MFAs (`foldl/3`, `foldr/3`) into the
+  interpreter's `ProcessBifCtx` fallback chain. Both tables are constructed at
+  `Scheduler::new` and live for the scheduler's lifetime. Interpreted Erlang
+  bytecode can call all 24 wired ETS BIFs via the `call_ext` / `call_ext_only`
+  dispatch path (A5 fix-pass; wired in `dreamvm-sched`).
+- Differential oracle entries in `tests/oracles/ets_oracle.toml` (44 entries
+  including the A3 fix-pass bigint/overflow vectors) and `tests/oracle.rs`
+  (44 tests, all green).
 
 ## Out of scope
 
@@ -119,10 +120,12 @@ is deferred.
 - **ETS-to-dets sync.** Not required until Mnesia support is targeted (v0.5+).
 - **Multi-tenant ETS quotas (per-tenant table limits, reduction budgets).** v0.5+
   per the multi-tenant security roadmap; single-tenant trust model at v0.4.
-- **`#[bif]` dispatch shims for `ets:*/N` MFAs**: the `EtsRegistry` API is
-  complete but no `ets:*/N` MFA dispatch entries are registered in
-  `dreamvm-bif-erlang`'s BIF table. Coordinated v0.4 chunk lands the
-  ets:*/persistent_term:*/code:* shim set.
+- **Full `#[bif]` macro decoration for `ets:*/N`**: the A5 fix-pass wired
+  22 regular + 2 HO ETS BIFs via `EtsBifTable` / `EtsHoBifTable` in the
+  `ProcessBifCtx` fallback chain (not via the `#[bif]` macro). Full `#[bif]`
+  macro rewrite deferred to v0.5 alongside the macro extension for context-
+  bearing BIFs (`#[bif(wants_ets = true)]`). The wired dispatch is sufficient
+  for v0.4 acceptance criteria.
 
 ## Definition of done
 
@@ -201,11 +204,8 @@ release but need v0.4 attention.
   true` workloads) will surface writer-starves-readers behaviour.
   Already documented as v0.4 in `dreamvm-persistent-term.md` for
   the persistent-term store; ETS shares the pattern.
-- **`#[bif]` dispatch shims for `ets:*/N` MFAs** (cross-ref to the
-  scope-doc note above). The `EtsRegistry` API exists but no
-  `ets:*/N` MFA dispatch entries are registered in
-  `dreamvm-bif-erlang`'s BIF table -- interpreted bytecode that
-  calls `ets:new/2` would fail with `undef`. Z2 P2 (Phoenix-
-  readiness persona) flagged this as a critical gap for
-  Phoenix-readiness testing. v0.4 coordinated chunk: ship the
-  ets:* / persistent_term:* / code:* shim BIF set.
+- **`#[bif]` dispatch shims for `ets:*/N` MFAs** -- resolved at A5 fix-pass.
+  `EtsBifTable` (22 regular BIFs) and `EtsHoBifTable` (`foldl/3`, `foldr/3`)
+  are wired in `dreamvm-sched::Scheduler` and dispatched via `ProcessBifCtx`.
+  Interpreted bytecode calling `ets:new/2`, `ets:insert/2`, `ets:lookup/2`,
+  etc. routes correctly. Full `#[bif]` macro rewrite deferred to v0.5.

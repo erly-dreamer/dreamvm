@@ -50,7 +50,10 @@ mod registry;
 mod table;
 
 pub use error::EtsError;
-pub use ets_bif_table::{ETS_BIF_REGISTRY, EtsBifEntry, EtsBifFn, EtsBifTable};
+pub use ets_bif_table::{
+    ETS_BIF_REGISTRY, ETS_HO_BIF_REGISTRY, EtsBifEntry, EtsBifFn, EtsBifTable, EtsHoBifEntry,
+    EtsHoBifFn, EtsHoBifTable,
+};
 pub use match_spec::{MatchSpec, MatchSpecClause, compile_match_spec, term_to_list, vec_to_list};
 pub use owner_exit::EtsOwnerExitHook;
 pub use registry::{EtsRegistry, TableId, parse_table_options};

@@ -14,6 +14,7 @@ dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
+dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-interp = { path = "../dreamvm-interp" }

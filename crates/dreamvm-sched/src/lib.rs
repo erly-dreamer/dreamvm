@@ -57,6 +57,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
+use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_interp::{Dispatcher, InterpError, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
@@ -155,6 +156,19 @@ pub struct Scheduler {
     lists_ho_bif_table: ListsHoBifTable,
     /// Higher-order `maps:*` BIF dispatch table (v0.4 A4).
     maps_ho_bif_table: MapsHoBifTable,
+    /// ETS BIF dispatch table (A5 fix-pass).
+    ///
+    /// Routes `ets:*` external calls (new, insert, lookup, ...) through the
+    /// `EtsRegistry` at execution time. Owned by the scheduler so each slot's
+    /// `ProcessBifCtx` can borrow it.
+    ets_bif_table: EtsBifTable,
+    /// ETS higher-order BIF dispatch table (A5 fix-pass: ets:foldl/3, ets:foldr/3).
+    ets_ho_bif_table: EtsHoBifTable,
+    /// Per-VM ETS registry (A5 fix-pass).
+    ///
+    /// Owns all live ETS tables for this scheduler's VM. Each process slot's
+    /// `ProcessBifCtx` receives a `&mut EtsRegistry` borrow.
+    ets_registry: EtsRegistry,
     /// Cross-module dispatch table (G1b).
     ///
     /// Maps module-name `AtomIndex` -> lowered `DreamModule`. Used by
@@ -184,6 +198,9 @@ impl Scheduler {
             process_bif_table: ProcessBifTable::new(),
             lists_ho_bif_table: ListsHoBifTable::new(),
             maps_ho_bif_table: MapsHoBifTable::new(),
+            ets_bif_table: EtsBifTable::new(),
+            ets_ho_bif_table: EtsHoBifTable::new(),
+            ets_registry: EtsRegistry::new(),
             module_table: Arc::new(HashMap::new()),
         }
     }
@@ -319,8 +336,9 @@ impl Scheduler {
                 signal_wakeups: Vec::new(),
                 lists_ho_bif_table: Some(&self.lists_ho_bif_table),
                 maps_ho_bif_table: Some(&self.maps_ho_bif_table),
-                ets_bif_table: None,
-                ets_registry: None,
+                ets_bif_table: Some(&self.ets_bif_table),
+                ets_registry: Some(&mut self.ets_registry),
+                ets_ho_bif_table: Some(&self.ets_ho_bif_table),
                 module_table: Some(Arc::clone(&self.module_table)),
             };
             let dispatcher = Dispatcher::<LatencyPolicy>::new();
