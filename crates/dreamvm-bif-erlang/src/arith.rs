@@ -239,11 +239,16 @@ pub fn bif_div(a: Term, b: Term) -> Result<Term, Exception> {
         return Err(Exception::badarith_no_interner());
     }
     match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => Ok(Term::from(x / y)),
+        (Repr::Int(x), Repr::Int(y)) => match x.checked_div(*y) {
+            Some(q) => Ok(Term::from(q)),
+            // i64::MIN / -1 overflows the i64 range; promote to BigInt.
+            // BEAM does the same (erl_arith.c intdiv_2 promotes via mixed_div).
+            None => Ok(Term::bigint(NumBigInt::from(*x) / NumBigInt::from(*y))),
+        },
         _ => {
             let ai = as_bigint(&a).expect("is_integer checked above");
             let bi = as_bigint(&b).expect("is_integer checked above");
-            Ok(Term::bigint_or_int(ai / bi))
+            Ok(Term::bigint(ai / bi))
         }
     }
 }
@@ -274,11 +279,16 @@ pub fn bif_rem(a: Term, b: Term) -> Result<Term, Exception> {
         return Err(Exception::badarith_no_interner());
     }
     match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => Ok(Term::from(x % y)),
+        (Repr::Int(x), Repr::Int(y)) => match x.checked_rem(*y) {
+            Some(r) => Ok(Term::from(r)),
+            // i64::MIN % -1 overflows i64 internally even though the
+            // mathematical result is 0. Promote to BigInt for the safe op.
+            None => Ok(Term::bigint(NumBigInt::from(*x) % NumBigInt::from(*y))),
+        },
         _ => {
             let ai = as_bigint(&a).expect("is_integer checked above");
             let bi = as_bigint(&b).expect("is_integer checked above");
-            Ok(Term::bigint_or_int(ai % bi))
+            Ok(Term::bigint(ai % bi))
         }
     }
 }

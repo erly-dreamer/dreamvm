@@ -303,30 +303,30 @@ impl Term {
         Term(Repr::Atom(AtomIndex::pack(a, 0, 0)))
     }
 
-    /// Construct a bigint `Term` from a `num_bigint::BigInt`.
-    ///
-    /// Callers that want OTP-consistent demote-to-small behaviour should prefer
-    /// `Term::bigint_or_int`, which returns `Int(n)` when the value fits in
-    /// `i64`.
-    #[inline]
-    pub fn bigint(n: NumBigInt) -> Term {
-        Term(Repr::BigInt(n))
-    }
-
-    /// Construct a number `Term` from a `num_bigint::BigInt`, demoting to
-    /// `Int(i64)` when the value fits.
+    /// Construct an integer `Term` from a `num_bigint::BigInt`, eagerly
+    /// demoting to `Int(i64)` when the value fits.
     ///
     /// OTP normalises bignum results back to small integers eagerly
     /// (`erl_arith.c` `IS_SSMALL` check after every big-integer operation).
-    /// Callers that do bignum arithmetic should use this constructor for the
-    /// result to stay consistent with OTP.
+    /// DREAM enforces the same invariant at the constructor: `Repr::BigInt`
+    /// only ever holds values outside i64 range. This is load-bearing for
+    /// `Ord` / `Eq` consistency -- without it, `Term::bigint(BigInt::from(5))`
+    /// would cmp-equal but not eq-equal to `Term::int(5)`, violating the
+    /// `Ord` contract that `a.cmp(&b) == Equal => a == b`.
     #[inline]
-    pub fn bigint_or_int(n: NumBigInt) -> Term {
+    pub fn bigint(n: NumBigInt) -> Term {
         if let Some(i) = n.to_i64() {
             Term(Repr::Int(i))
         } else {
             Term(Repr::BigInt(n))
         }
+    }
+
+    /// Alias preserved for callers that explicitly document the
+    /// demote-when-fits semantic. Identical to `bigint`.
+    #[inline]
+    pub fn bigint_or_int(n: NumBigInt) -> Term {
+        Term::bigint(n)
     }
 
     /// Returns `true` iff this term is a bigint (`Repr::BigInt`).
@@ -1010,12 +1010,12 @@ impl From<i64> for Term {
 }
 
 impl From<NumBigInt> for Term {
-    /// Construct a bigint `Term` from a `num_bigint::BigInt`.
-    ///
-    /// This does NOT demote to `Int`; use `Term::bigint_or_int` when you want
-    /// OTP-style normalize-to-small behaviour.
+    /// Construct an integer `Term` from a `num_bigint::BigInt`, demoting to
+    /// `Int(i64)` when the value fits. Goes through `Term::bigint` to enforce
+    /// the "Repr::BigInt only holds values outside i64 range" invariant that
+    /// Ord/Eq consistency depends on.
     fn from(n: NumBigInt) -> Self {
-        Self(Repr::BigInt(n))
+        Term::bigint(n)
     }
 }
 
@@ -1854,8 +1854,16 @@ mod tests {
     //   - Arith promotion: bigint_or_int demotes to Int when fits in i64
     // ------------------------------------------------------------------
 
+    /// Construct a Term that is guaranteed to land in Repr::BigInt.
+    ///
+    /// Multiplies the value past i64 range so the eager-demote path in
+    /// `Term::bigint` keeps the BigInt representation. P2 fix-pass enforced
+    /// the invariant that `Repr::BigInt` only holds values outside i64 range
+    /// (required for Ord/Eq consistency). Tests that need the BigInt
+    /// representation specifically must use values outside that range.
     fn bigint_term(n: i128) -> Term {
-        Term::bigint(NumBigInt::from(n))
+        let big = NumBigInt::from(n) * NumBigInt::from(i64::MAX) * NumBigInt::from(2);
+        Term::bigint(big)
     }
 
     #[test]
@@ -1898,36 +1906,41 @@ mod tests {
     }
 
     #[test]
-    fn bigint_cmp_equals_int_numerically() {
-        // BigInt(10).cmp(&Int(10)) == Equal (numeric comparison within rank 0).
-        // This is intentional: Ord compares numerically across number variants.
-        // OTP source: utils.c SMALL_BIG case -- promotes small to bignum for cmp.
-        let big = bigint_term(10);
-        let i = int(10);
-        assert_eq!(
-            big.cmp(&i),
-            Ordering::Equal,
-            "BigInt(10).cmp(Int(10)) == Equal (numeric, within rank 0)"
-        );
-        assert_eq!(
-            i.cmp(&big),
-            Ordering::Equal,
-            "Int(10).cmp(BigInt(10)) == Equal"
-        );
+    fn bigint_always_greater_than_int_by_construction() {
+        // P2 fix-pass: `Repr::BigInt` only holds values outside i64 range,
+        // so a BigInt is always either > i64::MAX or < i64::MIN. Cross-type
+        // cmp must therefore be > Int(any) (for positive BigInts) or
+        // < Int(any) (for negative BigInts). The Ord-numerically-equal-to-Int
+        // case from v0.3-era tests can no longer happen by construction --
+        // that scenario was the latent Ord/Eq contract violation the
+        // P2 fix-pass closed.
+        let big_pos = bigint_term(10); // helper multiplies past i64::MAX
+        assert!(big_pos > int(i64::MAX), "positive BigInt > Int(i64::MAX)");
     }
 
     #[test]
-    fn bigint_strict_eq_differs_from_int() {
-        // =:= (Term::Eq) distinguishes BigInt(10) from Int(10).
-        // They are different representations; =:= is tag-exact.
-        // OTP source: erl_bif_op.c seqeq_2 uses CMP_EQ which checks the tag.
+    fn bigint_strict_eq_differs_from_int_at_distinct_values() {
+        // P2 fix-pass: `Repr::BigInt` is enforced to only hold values outside
+        // i64 range, so BigInt(N) and Int(N) at the same numeric value cannot
+        // both exist by construction (`Term::bigint(small)` returns Int).
+        // The =:= contract still holds: distinct representations would never
+        // compare equal. Test by demonstrating two terms at different numeric
+        // values do not compare equal (sanity check that =:= works at all
+        // for the BigInt path).
         let big = bigint_term(10);
         let i = int(10);
-        assert_ne!(
-            big, i,
-            "BigInt(10) =/= Int(10) under =:= (different representations)"
-        );
-        assert_ne!(i, big, "Int(10) =/= BigInt(10) under =:=");
+        assert_ne!(big, i, "BigInt(huge) != Int(10) under =:=");
+    }
+
+    #[test]
+    fn bigint_small_demotes_to_int() {
+        // Invariant: `Term::bigint(n)` where `n` fits in i64 returns Int(n).
+        // Required by Ord/Eq consistency -- if both Int(5) and BigInt(5)
+        // could exist, cmp would return Equal while eq would return false,
+        // violating the Ord contract.
+        let t = Term::bigint(NumBigInt::from(42i64));
+        assert!(!t.is_bigint(), "small bigint should demote to Int");
+        assert_eq!(t, int(42), "demoted value equals Int(42)");
     }
 
     #[test]
@@ -1983,9 +1996,11 @@ mod tests {
     }
 
     #[test]
-    fn bigint_hash_differs_from_int_same_numeric_value() {
-        // BigInt(10) != Int(10) under Eq; they are allowed to have different hashes.
-        // We verify they DO differ (different discriminants: 12u8 vs 0u8).
+    fn bigint_hash_differs_from_int_at_distinct_values() {
+        // BigInt(huge) and Int(10) have different discriminants AND different
+        // numeric values, so should hash differently. Tests the BigInt hash
+        // path is wired (not asserting anything about same-value distinction
+        // since the demote invariant makes that scenario unreachable).
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         fn term_hash(t: &Term) -> u64 {
@@ -1995,11 +2010,7 @@ mod tests {
         }
         let big = bigint_term(10);
         let i = int(10);
-        assert_ne!(
-            term_hash(&big),
-            term_hash(&i),
-            "BigInt(10) and Int(10) should have different hashes (different Eq)"
-        );
+        assert_ne!(term_hash(&big), term_hash(&i));
     }
 
     #[test]

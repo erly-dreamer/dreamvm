@@ -307,3 +307,36 @@ fn rem_float_arg_raises_badarith() {
 fn rem_cost_is_2() {
     assert_eq!(find_bif("rem", 2).cost, 2);
 }
+
+// ---------------------------------------------------------------------------
+// i64::MIN edge cases -- div and rem with i64::MIN / -1 would overflow i64
+// (the result -i64::MIN doesn't fit). BEAM promotes to BigInt; DREAM does too.
+// Without checked_div / checked_rem, both panic in debug and wrap in release.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn div_i64_min_by_negative_one_promotes_to_bigint() {
+    use dreamvm_term::Repr;
+    use num_bigint::BigInt as NumBigInt;
+    use std::ops::Neg;
+
+    let result = call("div", 2, &[int(i64::MIN), int(-1)]).unwrap();
+    assert!(
+        result.is_bigint(),
+        "i64::MIN div -1 should promote to BigInt (= 2^63)"
+    );
+    let expected = NumBigInt::from(i64::MIN).neg();
+    if let Repr::BigInt(actual) = &result.0 {
+        assert_eq!(actual, &expected, "value should be -i64::MIN = 2^63");
+    } else {
+        panic!("expected BigInt");
+    }
+}
+
+#[test]
+fn rem_i64_min_by_negative_one_is_zero() {
+    let result = call("rem", 2, &[int(i64::MIN), int(-1)]).unwrap();
+    // i64::MIN rem -1 is mathematically 0; DREAM goes through BigInt to
+    // avoid the intermediate i64 overflow, then demotes back to Int(0).
+    assert_eq!(result, int(0));
+}

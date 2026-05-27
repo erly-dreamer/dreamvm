@@ -41,6 +41,11 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 - Outgoing control message encode: SEND, REG_SEND.
 - ETF-encoded term transport via `erly-etf` + `erly-erldist-tokio`.
 - RPC support: `rpc:call/4` encoding and reply decode via `erly-rpc-tokio` (C3).
+- v0.4 P2: bignum wire format. ETF `SMALL_BIG_EXT` (tag 110) +
+  `LARGE_BIG_EXT` (tag 111) encode/decode for `Repr::BigInt(_)`. Sign
+  byte + little-endian magnitude bytes per OTP `external.c` enc_big.
+  i64 values outside i32 range now promote to `SMALL_BIG_EXT` on
+  encode (previously truncated through `INTEGER_EXT`).
 
 ## Out of scope
 
