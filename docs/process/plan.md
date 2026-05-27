@@ -202,12 +202,17 @@ headline goal). 1.0 sweep triggers post-v0.5 per ADR 0007.
 All v0.4 opus review fix-passes have landed.  Remaining items below
 route to specific chunks; clear them as each chunk lands.
 
-- **G1c**: G1b shipped substrate (commit `65d7417`) but the headline
-  `g1b_gen_server_full_lifecycle` test is `#[ignore]`'d -- gen_server
-  bytecode hits a `get_tuple_element` opcode on `Nil` at ip=1475
-  during `gen_server:call`.  G1c must trace the register flow, fix
-  the root cause, then finish supervisor / gen_statem / application
-  / cross-node coverage.  Three diagnostic-only tests also ignored.
+- **G1c landed at `c8a12a2`**: gen_server `start_link/call/cast/stop`
+  round-trip PASSES end-to-end on DREAM. Real root cause:
+  `monitors_in: HashMap<ErlPid, ErlRef>` silently overwrote when
+  proc_lib + sys both placed monitors on the same gen_server -- the
+  second monitor's ref ID clobbered the first, so when the gen_server
+  exited, proc_lib's receive saw a stale DOWN ref and hung. Fix:
+  re-key to `HashMap<ErlRef, ErlPid>` matching BEAM's monitor-tree
+  semantics. Same chunk also landed `erlang:raise/3`, `process_info/2`
+  stubs, `Apply`/`ApplyLast` BIF fallback. **G1d** picks up the rest:
+  supervisor restart, gen_statem transitions, application boot,
+  cross-node integration.
 - **A4-fixup**: `apply_fun` passes `proc_ctx=None` to the recursive
   dispatch_loop, so funs called from HO BIFs can't reach
   `self()/spawn/send/ets:*/lists:*/maps:*`.  BEAM-compat divergence.
