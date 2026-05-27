@@ -149,13 +149,16 @@ impl ResourceRef {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
-    /// Return the inner `Arc<dyn ErasedResource>` for address-based ordering.
+    /// Return the inner Arc's pointer address as a thin `*const ()`.
     ///
-    /// Used by `Term`'s `Ord` impl to give resources a deterministic total order
-    /// (pointer address). Not intended for other uses.
+    /// Used by `Term`'s `Ord` and `Hash` impls to give resources a
+    /// deterministic total order / hash based on Arc identity. Avoids
+    /// `Arc::clone` on the hot path (was a pair of atomic ref-count
+    /// increments per cmp / hash; identity-only comparison doesn't
+    /// need the inner alive any longer than `&self` already keeps it).
     #[doc(hidden)]
-    pub fn inner_arc(&self) -> Arc<dyn ErasedResource> {
-        Arc::clone(&self.inner)
+    pub fn as_ptr(&self) -> *const () {
+        Arc::as_ptr(&self.inner) as *const ()
     }
 }
 

@@ -35,6 +35,17 @@ Per plan.md B2: Rust-as-process; first real consumer of
 - Mailbox integration: messages sent to the process's `Pid` arrive via
   `handle_message`.
 - Unit tests exercising the spawn + message + exit lifecycle.
+- **Replace `dreamvm_gc::NoopResourceDropHook` with a real
+  `ResourceDropHook` impl** that releases the `Resource<T>`'s typed
+  state when the GC collects a `Repr::Resource(_)` term. P1 wired
+  `NoopResourceDropHook` at every `gc_minor` / `gc_major` /
+  `hibernate` site in `dreamvm-sched` + `dreamvm-process` as a stub;
+  B2 is the first chunk with a real Resource consumer, so it owns
+  swapping the noop for a hook that actually drops typed state.
+  Sites to update: `crates/dreamvm-sched/src/lib.rs` (around the
+  `gc_minor` slot call) and `crates/dreamvm-process/src/signals.rs`
+  (the `hibernate` call). The noop remains only for test fixtures
+  that have no real Resource consumers.
 
 ### Deferred from v0.4 scope
 
@@ -65,8 +76,12 @@ The `RustProcess` trait body is free to perform I/O.
 
 ## Dependencies (planned for B2)
 
-- `dreamvm-term` (workspace dep). `Term`, `Repr`, `Pid`.
-- `dreamvm-resources` (workspace dep). `Resource<T>`, `ResourceDropHook`.
+- `dreamvm-term` (workspace dep). `Term`, `Repr`, `Pid`,
+  `ResourceRef`, `ErasedResource` (relocated here at P1).
+- `dreamvm-resources` (workspace dep). `Resource<T>` typed wrapper.
+- `dreamvm-gc` (workspace dep). `ResourceDropHook`,
+  `NoopResourceDropHook` -- B2 ships a non-noop hook impl that
+  replaces the P1-installed stub at the two production call sites.
 - `dreamvm-process` (workspace dep). `ProcessTable`.
 - `dreamvm-mailbox` (workspace dep). `Mailbox`.
 
@@ -75,6 +90,9 @@ The `RustProcess` trait body is free to perform I/O.
 - `RustProcess` trait implemented and unit-tested.
 - Spawn + message + exit lifecycle covered by integration test.
 - Drop-hook fires on process exit (addresses post-mortem #5 + #9).
+- `NoopResourceDropHook` replaced at the two P1-stubbed sites
+  (`dreamvm-sched` `gc_minor`, `dreamvm-process` `hibernate`); first
+  real consumer of `Repr::Resource(_)` in the GC trace path.
 - Scope doc at `Status: ready`.
 - All five preflight gates green.
 

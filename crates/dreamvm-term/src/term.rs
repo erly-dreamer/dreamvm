@@ -35,7 +35,6 @@
 
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 
 use erly_symbols::Atom;
 
@@ -507,12 +506,10 @@ impl Ord for Term {
                 if a.ptr_eq(b) {
                     Ordering::Equal
                 } else {
-                    // Use Arc data pointer address as deterministic tiebreak.
-                    // Fat pointer (dyn Trait) cannot be cast to usize directly;
-                    // cast through *const () (the data half of the fat pointer).
-                    let pa = Arc::as_ptr(&a.inner_arc()) as *const () as usize;
-                    let pb = Arc::as_ptr(&b.inner_arc()) as *const () as usize;
-                    pa.cmp(&pb)
+                    // Arc data pointer address as deterministic tiebreak.
+                    // `ResourceRef::as_ptr` returns the thin half of the fat
+                    // pointer directly; no Arc clone needed on the hot path.
+                    (a.as_ptr() as usize).cmp(&(b.as_ptr() as usize))
                 }
             }
             // Port vs Resource: Port < Resource (Port has discriminant 4,
@@ -612,11 +609,10 @@ impl Hash for Term {
             // collide in hash (if addresses collide), which is fine -- hash
             // collision is allowed; it only means extra equality checks.
             // Discriminant 11u8 (outside 0..10 used by BEAM terms, 255 for NonValue).
-            // Fat pointer cast: cast through *const () (the data half) to get usize.
+            // `ResourceRef::as_ptr` is the thin half of the fat pointer.
             Repr::Resource(r) => {
                 11u8.hash(state);
-                let ptr = Arc::as_ptr(&r.inner_arc()) as *const () as usize;
-                ptr.hash(state);
+                (r.as_ptr() as usize).hash(state);
             }
             // Pid: hash serial + id + node atom (not creation), matching compare_pids.
             Repr::Pid(p) => {
@@ -1626,6 +1622,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     // Minimal ErasedResource implementation for tests.
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering as AOrdering};
     struct TestResource(AtomicBool);
     impl crate::resource::ErasedResource for TestResource {
