@@ -265,7 +265,14 @@ fn bif_send(
     match &to.0 {
         Repr::Pid(p) => {
             // Dead PID: silently drop per BEAM semantics; still return msg.
-            table.send(p.inner(), msg.clone());
+            if table.send(p.inner(), msg.clone()) {
+                // Target is alive: stash a wakeup so the scheduler wakes it
+                // if it is parked in a receive. Mirrors the `Instruction::Send`
+                // (`!`) path which pushes to `ctx.wakeups` directly; the interp
+                // drains `pending_signal_wakeups` into `ctx.signal_wakeups` after
+                // each process-BIF dispatch (see dreamvm-interp `CallExt` arm).
+                table.pending_signal_wakeups.push(p.inner().clone());
+            }
         }
         Repr::Ref(r) => {
             // Alias send: look up the ref in the alias table and deliver to
@@ -273,8 +280,10 @@ fn bif_send(
             // where `do_call/4` uses `erlang:monitor/3` with `{alias,demonitor}`.
             // OTP: `erts_proc_sig_send_to_alias` in `erl_proc_sig_queue.c`.
             let inner = r.inner().clone();
-            if let Some(owner_pid) = table.alias_table.get(&inner).cloned() {
-                table.send(&owner_pid, msg.clone());
+            if let Some(owner_pid) = table.alias_table.get(&inner).cloned()
+                && table.send(&owner_pid, msg.clone())
+            {
+                table.pending_signal_wakeups.push(owner_pid);
             }
             // Alias not found (already demonitored): silently drop.
         }
@@ -369,13 +378,18 @@ fn bif_send_3(
     // Perform the send (mirrors bif_send/2 alias logic).
     match &to.0 {
         Repr::Pid(p) => {
-            table.send(p.inner(), msg);
+            if table.send(p.inner(), msg) {
+                // Wake a parked receiver, same as bif_send/2.
+                table.pending_signal_wakeups.push(p.inner().clone());
+            }
         }
         Repr::Ref(r) => {
             // Alias send: same as send/2 -- look up alias_table.
             let inner = r.inner().clone();
-            if let Some(owner_pid) = table.alias_table.get(&inner).cloned() {
-                table.send(&owner_pid, msg);
+            if let Some(owner_pid) = table.alias_table.get(&inner).cloned()
+                && table.send(&owner_pid, msg)
+            {
+                table.pending_signal_wakeups.push(owner_pid);
             }
             // Alias not found: silently drop.
         }
@@ -1338,6 +1352,28 @@ fn bif_process_info(
         // mailbox. Used by OTP introspection and system_monitor.
         let count = proc.mailbox.len() as i64;
         Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(count))])))
+    } else if is_atom_named(&key, "current_stacktrace") {
+        // OTP: returns `{current_stacktrace, [{M, F, A, [{file, F}, {line, L}]}...]}`.
+        // The full stacktrace requires interpreter execution state (`ProcessImpl`),
+        // which is layer 7 and not accessible from `dreamvm-bif-erlang` (layer 6).
+        // Return an empty-list stacktrace: callers (gen_server error_info) treat
+        // the value as an opaque term for logging; an empty list is well-formed and
+        // does not crash downstream pattern-matches. Matches OTP semantics for a
+        // newly-started process where no frames have executed yet.
+        //
+        // OTP source: `erts/emulator/beam/erl_bif_info.c` `process_info_aux`,
+        // `ERTS_PI_IX_CURRENT_STACKTRACE`: calls `erts_get_stacktrace_from_map`
+        // with the current BEAM thread; DREAM defers the interpreter-side wiring.
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Nil)])))
+    } else if is_atom_named(&key, "current_function") || is_atom_named(&key, "current_location") {
+        // OTP: returns `{current_function, {M, F, A}}` / `{current_location, {File, Line}}`.
+        // Both require interpreter execution state (layer 7); stub returns the
+        // atom `undefined` as the value, matching the OTP fallback for a newly-
+        // spawned process that has not yet entered user code.
+        //
+        // Deferred: full wiring requires `ProcessImpl` pointer access, which
+        // violates the layer boundary. Tracked in v0.4 substrate gaps.
+        Ok(Term(Repr::Tuple(vec![key, cached_atom!("undefined")])))
     } else {
         // Unknown key: raise badarg per OTP semantics.
         Err(Exception::badarg_no_interner())

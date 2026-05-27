@@ -7,6 +7,7 @@ license.workspace = true
 description = "Single LatencyPolicy pool and top-level Scheduler coordinator; sans-io per ADR 0002"
 
 [dependencies]
+dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-process = { path = "../dreamvm-process" }

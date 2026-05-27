@@ -57,6 +57,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
+use dreamvm_error::Class as ExceptionClass;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_interp::{Dispatcher, InterpError, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
@@ -295,6 +296,12 @@ impl Scheduler {
     /// - **Wakeups**: PIDs of processes that received a message this slot. Each
     ///   `Waiting` process is woken by re-enqueueing it on the run queue.
     pub fn run_one(&mut self) -> RunResult {
+        // Drain any signal wakeups that were enqueued by exit_process (e.g.
+        // DOWN messages delivered when a monitored process exited last slot).
+        // This must happen before pool.dequeue() so that processes woken by
+        // monitor signals are in the run queue before we check for Drained.
+        self.drain_table_signal_wakeups();
+
         let erl_pid = match self.pool.dequeue() {
             Some(pid) => pid,
             None => {
@@ -493,11 +500,24 @@ impl Scheduler {
                 RunResult::Waiting(erl_pid)
             }
             Err(InterpError::Exception(exc)) => {
-                // Uncaught exception: extract the reason term and exit.
+                // Uncaught exception: extract the reason term and determine exit kind.
+                //
+                // BEAM semantics: `erlang:exit(normal)` is a normal exit -- no
+                // signal propagation to linked processes, DOWN reason = `normal`.
+                // Only `Class::Exit` with reason atom `normal` qualifies; all
+                // other exception classes (error, throw) and non-normal exit
+                // reasons are treated as abnormal exits.
                 let reason_term = exc.value.clone();
+                let is_normal_exit = exc.class == ExceptionClass::Exit
+                    && matches!(&reason_term.0, dreamvm_term::Repr::Atom(a)
+                        if a.atom().as_str() == "normal");
+                let exit_reason = if is_normal_exit {
+                    ExitReason::Normal
+                } else {
+                    ExitReason::Abnormal(reason_term)
+                };
                 self.pool.remove_task(&erl_pid);
-                self.table
-                    .exit_process(&erl_pid, ExitReason::Abnormal(reason_term));
+                self.table.exit_process(&erl_pid, exit_reason);
                 RunResult::Exception(erl_pid, InterpError::Exception(exc))
             }
             Err(other_err) => {
@@ -507,6 +527,32 @@ impl Scheduler {
                     "interpreter fault in process {:?}: {:?}",
                     erl_pid, other_err
                 );
+            }
+        }
+    }
+
+    /// Drain pending signal wakeups from `ProcessTable` into the run pool.
+    ///
+    /// `ProcessTable::exit_process` enqueues observer PIDs into
+    /// `pending_signal_wakeups` when delivering DOWN messages. Those wakeups
+    /// occur outside the normal slot execution (after `match result`), so they
+    /// are not covered by the `signal_wakeups` drain that runs mid-slot. This
+    /// method flushes them at the top of the next `run_one` call so that
+    /// observers woken by monitor DOWN signals are re-enqueued before the
+    /// run-queue empty check.
+    ///
+    /// OTP: `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c` handles the
+    /// equivalent wake-up when a signal is enqueued in the outer signal queue.
+    fn drain_table_signal_wakeups(&mut self) {
+        let pending = self.table.take_pending_wakeups();
+        for pid in pending {
+            if self
+                .table
+                .get(&pid)
+                .map(|p| p.status == ProcessStatus::Runnable)
+                .unwrap_or(false)
+            {
+                self.pool.wake(pid);
             }
         }
     }
@@ -676,12 +722,16 @@ impl Scheduler {
                     continue;
                 }
                 // Worker or entry with abnormal exit reason (normal is handled above).
-                RunResult::Exited(_, _, _) => continue,
+                RunResult::Exited(_, _, _) => {
+                    continue;
+                }
                 RunResult::Exception(pid, err) if &pid == entry_pid => {
                     return Err(err);
                 }
                 // Worker exception: silently consume and keep driving.
-                RunResult::Exception(_, _) => continue,
+                RunResult::Exception(_, _) => {
+                    continue;
+                }
                 RunResult::Yielded(_) => continue,
                 RunResult::Waiting(_) => continue,
             }

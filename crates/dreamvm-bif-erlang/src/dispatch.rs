@@ -32,8 +32,8 @@ use crate::stdlib::{
     STDLIB_COST, bif_and_inner, bif_element_inner, bif_fun_info_mfa_1_inner, bif_get_1_inner,
     bif_hd_inner, bif_is_map_key_inner, bif_length_inner, bif_make_fun_3_inner,
     bif_make_ref_0_inner, bif_map_get_inner, bif_map_size_inner, bif_max_inner, bif_min_inner,
-    bif_node_0_inner, bif_node_1_inner, bif_or_inner, bif_put_2_inner, bif_raise_inner,
-    bif_tl_inner,
+    bif_monotonic_time_1_inner, bif_node_0_inner, bif_node_1_inner, bif_or_inner, bif_put_2_inner,
+    bif_raise_3_inner, bif_raise_inner, bif_tl_inner, bif_tuple_size_inner,
 };
 use crate::type_tests::{TYPE_TEST_COST, bif_is_atom_inner, bif_is_integer_inner};
 
@@ -177,6 +177,11 @@ fn shim_element(args: &[Term]) -> Result<Term, Exception> {
     bif_element_inner(args[0].clone(), args[1].clone())
 }
 
+fn shim_tuple_size(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_tuple_size_inner(args[0].clone())
+}
+
 fn shim_map_get(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_map_get_inner(args[0].clone(), args[1].clone())
@@ -210,6 +215,11 @@ fn shim_or(args: &[Term]) -> Result<Term, Exception> {
 fn shim_raise(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_raise_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_raise_3(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_raise_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
 }
 
 fn shim_node_1(args: &[Term]) -> Result<Term, Exception> {
@@ -247,6 +257,11 @@ fn shim_make_fun_3(args: &[Term]) -> Result<Term, Exception> {
 fn shim_fun_info_mfa_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_fun_info_mfa_1_inner(args[0].clone())
+}
+
+fn shim_monotonic_time_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_monotonic_time_1_inner(args[0].clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -455,6 +470,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     },
     BifEntry {
         module: "erlang",
+        function: "tuple_size",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_tuple_size,
+    },
+    BifEntry {
+        module: "erlang",
         function: "map_get",
         arity: 2,
         cost: STDLIB_COST,
@@ -501,6 +523,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: STDLIB_COST,
         func: shim_raise,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "raise",
+        arity: 3,
+        cost: STDLIB_COST,
+        func: shim_raise_3,
     },
     BifEntry {
         module: "erlang",
@@ -556,6 +585,14 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: STDLIB_COST,
         func: shim_fun_info_mfa_1,
+    },
+    // --- Time BIFs needed by proc_lib:stop/3 (G1c) ---
+    BifEntry {
+        module: "erlang",
+        function: "monotonic_time",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_monotonic_time_1,
     },
 ];
 

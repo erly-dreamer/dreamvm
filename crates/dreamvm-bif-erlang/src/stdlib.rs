@@ -173,6 +173,23 @@ pub fn bif_element(index: Term, tuple: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:tuple_size/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:tuple_size/1` -- return the number of elements in a tuple.
+///
+/// Raises `error:badarg` on non-tuple arguments.
+///
+/// OTP source: `bif.c` `tuple_size_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "tuple_size", arity = 1, cost = 1)]
+pub fn bif_tuple_size(tuple: Term) -> Result<Term, Exception> {
+    match &tuple.0 {
+        Repr::Tuple(elems) => Ok(Term::from(elems.len() as i64)),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // erlang:map_size/1
 // ---------------------------------------------------------------------------
 
@@ -330,6 +347,35 @@ pub fn bif_raise(class: Term, reason: Term) -> Result<Term, Exception> {
             _ => Exception::error(reason),
         },
         _ => Exception::error(reason),
+    };
+    Err(exc)
+}
+
+/// `erlang:raise/3` -- re-raise an exception with an explicit stacktrace.
+///
+/// Public API: `erlang:raise(Class, Reason, Stacktrace)`. Re-raises the
+/// exception with the given class and reason. The stacktrace argument is
+/// accepted but ignored at v0.4; full stacktrace propagation is deferred
+/// to G2 (stacktrace materialisation).
+///
+/// Returns `error:badarg` if Class is not one of `error`, `exit`, or `throw`.
+/// Per OTP: `erlang:raise/3` itself never returns normally -- it always either
+/// raises the given exception or raises `badarg`.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `raise_3`.
+/// Stacktrace validation: OTP validates the stacktrace list structure and
+/// raises `badarg` on invalid entries. DREAM accepts any stacktrace term
+/// (deferred per the G2 scope note).
+#[dreamvm_bif_macro::bif(module = "erlang", name = "raise", arity = 3, cost = 1)]
+pub fn bif_raise_3(class: Term, reason: Term, _stacktrace: Term) -> Result<Term, Exception> {
+    let exc = match &class.0 {
+        Repr::Atom(idx) => match idx.atom().as_str() {
+            "error" => Exception::error(reason),
+            "exit" => Exception::exit(reason),
+            "throw" => Exception::throw(reason),
+            _ => return Err(Exception::badarg_no_interner()),
+        },
+        _ => return Err(Exception::badarg_no_interner()),
     };
     Err(exc)
 }
@@ -492,11 +538,39 @@ pub fn bif_make_fun_3(module: Term, function: Term, arity: Term) -> Result<Term,
 }
 
 // ---------------------------------------------------------------------------
-// erlang:fun_info_mfa/1
+// erlang:monotonic_time/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:fun_info_mfa/1` -- return `{Module, Function, Arity}` for a fun.
+/// `erlang:monotonic_time/1` -- monotonic clock in the given time unit.
 ///
+/// Returns the current value of the monotonic clock as an integer in the
+/// specified time unit. Accepts: `second`, `millisecond`, `microsecond`,
+/// `nanosecond`, `native` (treated as nanosecond).
+///
+/// Used by `proc_lib:stop/3` to compute elapsed time against a stop timeout.
+///
+/// OTP source: `erts/emulator/beam/time.c` `monotonic_time_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "monotonic_time", arity = 1, cost = 1)]
+pub fn bif_monotonic_time_1(unit: Term) -> Result<Term, Exception> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as i64;
+    let unit_name = match &unit.0 {
+        Repr::Atom(idx) => idx.atom().as_str().to_owned(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let result = match unit_name.as_str() {
+        "second" => now_ns / 1_000_000_000,
+        "millisecond" => now_ns / 1_000_000,
+        "microsecond" => now_ns / 1_000,
+        "nanosecond" | "native" | "perf_counter" => now_ns,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    Ok(Term(Repr::Int(result)))
+}
+
 /// Used by `proc_lib:init_p/5` to record the initial call in the process
 /// dictionary (`$initial_call`).
 ///

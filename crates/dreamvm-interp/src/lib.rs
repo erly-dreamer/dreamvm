@@ -550,6 +550,29 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// OTP: `erts/emulator/beam/bif.c` -- `put_2`, `get_1`, `erase_1`,
     /// `get_keys_0`, `get_keys_1`.
     pub pdict: Vec<(Term, Term)>,
+    /// Current cross-module dispatch module.
+    ///
+    /// Tracks the module that `cur_module` was set to during cross-module
+    /// `CallExt`/`CallExtOnly`/`erlang:apply` dispatch. Persists across
+    /// scheduler park/wake cycles so the dispatch loop can restore `cur_module`
+    /// to the correct module when a process resumes after being parked in a
+    /// `receive` inside a cross-module callee.
+    ///
+    /// ## Why this is separate from `module`
+    ///
+    /// `process.module` is the HOME module of the entry function -- used by
+    /// `apply_fun` to resolve closure labels. It never changes during a
+    /// process's lifetime.  `dispatch_module` is the CURRENT active module:
+    /// it changes on every cross-module call/return so the next resume
+    /// starts executing in the right instruction stream.
+    ///
+    /// `None` until the first cross-module dispatch; `Some(m)` thereafter
+    /// and kept up-to-date by the dispatch loop.
+    ///
+    /// OTP: the C BEAM uses absolute code pointers so there is no
+    /// "current module" to persist; the IP implicitly identifies the module.
+    /// DREAM's module-relative IP requires an explicit save.
+    pub dispatch_module: Option<Arc<DreamModule>>,
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
 }
@@ -581,6 +604,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             exception: None,
             module: None,
             bif_table: None,
+            dispatch_module: None,
             pdict: Vec::new(),
             _policy: std::marker::PhantomData,
         }
@@ -1012,13 +1036,19 @@ fn dispatch_loop<P: SchedulingPolicy>(
 ) -> Result<Term, InterpError> {
     // Current module Arc -- mutable to support cross-module CallExt dispatch.
     //
-    // Starts as the entry module. `CallExt` to a known user module updates
-    // this to the target module. `Return` restores it from the ReturnFrame's
-    // `return_module` field if present.
+    // On first entry: starts as the entry module.
+    // On resume (after park/wake): restored from `process.dispatch_module` so
+    // that a process parked inside a cross-module callee (e.g. proc_lib:sync_start
+    // waiting in a receive) resumes in the correct instruction stream.
     //
-    // `module` (the parameter) is kept as a fallback for the `process.module`
-    // lazy-init below; `cur_module` is the live binding used inside the loop.
-    let mut cur_module: Arc<DreamModule> = Arc::new(module.clone());
+    // `CallExt` to a known user module updates this to the target module.
+    // `Return` restores it from the ReturnFrame's `return_module` field.
+    // Whenever `cur_module` changes, `process.dispatch_module` is updated so
+    // the next resume (if any) sees the right module.
+    let mut cur_module: Arc<DreamModule> = match process.dispatch_module.take() {
+        Some(saved) => saved,
+        None => Arc::new(module.clone()),
+    };
 
     // Lazily populate the module and BIF table references on the process.
     // These are used by BifProcess::apply_fun which needs to re-enter the
@@ -1158,11 +1188,16 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // call {arity, label}
             // ------------------------------------------------------------------
             Instruction::Call { arity, label } => {
+                // Always save cur_module so that cross-module tail calls inside
+                // the callee (CallExtOnly) do not corrupt the module context
+                // on return. In a purely same-module world `return_module: None`
+                // would be safe; in the OTP stdlib gen_server ↔ gen mutually
+                // recursive tail-call pattern it is not.
                 process.call_stack.push(ReturnFrame {
                     return_ip: process.ip + 1,
-                    return_module: None,
+                    return_module: Some(Arc::clone(&cur_module)),
                 });
-                process.ip = resolve_label(module, *label)?;
+                process.ip = resolve_label(&cur_module, *label)?;
                 let _ = arity;
             }
 
@@ -1170,7 +1205,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // call_only {arity, label} -- tail call; no return frame pushed.
             // ------------------------------------------------------------------
             Instruction::CallOnly { arity, label } => {
-                process.ip = resolve_label(module, *label)?;
+                process.ip = resolve_label(&cur_module, *label)?;
                 let _ = arity;
             }
 
@@ -1990,7 +2025,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -2005,7 +2040,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -2020,7 +2055,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -2034,7 +2069,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -2048,7 +2083,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -2071,7 +2106,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         process.ip += 1;
                     }
                     Err(_) if *fail != Label::NO_FAIL => {
-                        process.ip = resolve_label(module, *fail)?;
+                        process.ip = resolve_label(&cur_module, *fail)?;
                     }
                     Err(exc) => {
                         raise_exc!(exc);
@@ -2092,7 +2127,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         process.ip += 1;
                     }
                     Err(_) if *fail != Label::NO_FAIL => {
-                        process.ip = resolve_label(module, *fail)?;
+                        process.ip = resolve_label(&cur_module, *fail)?;
                     }
                     Err(exc) => {
                         raise_exc!(exc);
@@ -2118,7 +2153,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         process.ip += 1;
                     }
                     Err(_) if *fail != Label::NO_FAIL => {
-                        process.ip = resolve_label(module, *fail)?;
+                        process.ip = resolve_label(&cur_module, *fail)?;
                     }
                     Err(exc) => {
                         raise_exc!(exc);
@@ -2137,7 +2172,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         process.ip += 1;
                     }
                     Err(_) if *fail != Label::NO_FAIL => {
-                        process.ip = resolve_label(module, *fail)?;
+                        process.ip = resolve_label(&cur_module, *fail)?;
                     }
                     Err(exc) => {
                         raise_exc!(exc);
@@ -2191,7 +2226,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     .find(|(case_val, _)| *case_val == v)
                     .map(|(_, label)| *label)
                     .unwrap_or(*fail);
-                process.ip = resolve_label(module, target)?;
+                process.ip = resolve_label(&cur_module, target)?;
             }
 
             // ------------------------------------------------------------------
@@ -2234,13 +2269,6 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             })?
                     }
                     _other => {
-                        eprintln!(
-                            "[DREAM debug] get_tuple_element: src={:?} index={} in module {} ip={}",
-                            tuple_term,
-                            index,
-                            cur_module.name.atom().as_str(),
-                            process.ip
-                        );
                         return Err(InterpError::UnsupportedInstruction {
                             name: "get_tuple_element",
                         });
@@ -2275,7 +2303,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -2289,7 +2317,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -2303,7 +2331,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -2317,7 +2345,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -2544,8 +2572,9 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 // the observer in its `monitors_in` table so it
                                 // can deliver DOWN on exit.
                                 if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                                    // monitors_in is keyed by ref (value = observer PID).
                                     let observer_erl_pid = by.inner().clone();
-                                    proc.monitors_in.insert(observer_erl_pid, ref_id);
+                                    proc.monitors_in.insert(ref_id, observer_erl_pid);
                                 }
                             }
                             Some(Signal::Link { from }) => {
@@ -2602,7 +2631,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -2616,7 +2645,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         proc.mailbox.advance_save();
                     }
                 }
-                process.ip = resolve_label(module, *start)?;
+                process.ip = resolve_label(&cur_module, *start)?;
             }
 
             // ------------------------------------------------------------------
@@ -2639,7 +2668,10 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // The `start` label is the LoopRec instruction to resume at.
             // ------------------------------------------------------------------
             Instruction::Wait { start } => {
-                let resume_ip = resolve_label(module, *start)?;
+                let resume_ip = resolve_label(&cur_module, *start)?;
+                // Save cur_module so the process resumes in the correct module
+                // if it was parked inside a cross-module callee.
+                process.dispatch_module = Some(Arc::clone(&cur_module));
                 return Err(InterpError::WaitingForMessage { resume_ip });
             }
 
@@ -2654,7 +2686,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // Semantics: goto $Fail (i.e. branch to label unconditionally).
             // ------------------------------------------------------------------
             Instruction::Jump { label } => {
-                process.ip = resolve_label(module, *label)?;
+                process.ip = resolve_label(&cur_module, *label)?;
             }
 
             // ------------------------------------------------------------------
@@ -2780,7 +2812,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 dreamvm_error::Exception::badmatch_no_interner(map_val),
                             ));
                         } else {
-                            process.ip = resolve_label(module, *fail)?;
+                            process.ip = resolve_label(&cur_module, *fail)?;
                         }
                     }
                     _ => {
@@ -2790,7 +2822,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 dreamvm_error::Exception::badmatch_no_interner(map_val),
                             ));
                         } else {
-                            process.ip = resolve_label(module, *fail)?;
+                            process.ip = resolve_label(&cur_module, *fail)?;
                         }
                     }
                 }
@@ -2815,7 +2847,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 dreamvm_error::Exception::badmatch_no_interner(map_val),
                             ));
                         } else {
-                            process.ip = resolve_label(module, *fail)?;
+                            process.ip = resolve_label(&cur_module, *fail)?;
                         }
                     }
                     _ => {
@@ -2824,7 +2856,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 dreamvm_error::Exception::badmatch_no_interner(map_val),
                             ));
                         } else {
-                            process.ip = resolve_label(module, *fail)?;
+                            process.ip = resolve_label(&cur_module, *fail)?;
                         }
                     }
                 }
@@ -2876,7 +2908,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 dreamvm_error::Exception::badarg_no_interner(),
                             ));
                         } else {
-                            process.ip = resolve_label(module, *fail)?;
+                            process.ip = resolve_label(&cur_module, *fail)?;
                         }
                     }
                 }
@@ -2929,7 +2961,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 dreamvm_error::Exception::badkey_no_interner(src_val),
                             ));
                         } else {
-                            process.ip = resolve_label(module, *fail)?;
+                            process.ip = resolve_label(&cur_module, *fail)?;
                         }
                     }
                     _ => {
@@ -2939,7 +2971,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 dreamvm_error::Exception::badarg_no_interner(),
                             ));
                         } else {
-                            process.ip = resolve_label(module, *fail)?;
+                            process.ip = resolve_label(&cur_module, *fail)?;
                         }
                     }
                 }
@@ -2957,7 +2989,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -2973,7 +3005,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -2993,7 +3025,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     _ => {
                         // Not a tuple: branch to fail (compiler always guards with
                         // is_tuple first; reaching here indicates a logic bug).
-                        process.ip = resolve_label(module, *fail)?;
+                        process.ip = resolve_label(&cur_module, *fail)?;
                         continue;
                     }
                 };
@@ -3002,7 +3034,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     .find(|(a, _)| *a == arity)
                     .map(|(_, lbl)| *lbl)
                     .unwrap_or(*fail);
-                process.ip = resolve_label(module, target)?;
+                process.ip = resolve_label(&cur_module, target)?;
             }
 
             // ------------------------------------------------------------------
@@ -3022,11 +3054,17 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 let words = *words as usize;
                 let len = process.y_stack.len();
                 if words <= len {
-                    // Drop the bottom (oldest, lowest-indexed) `words` slots.
-                    // In DREAM's y_stack layout, y_stack[0] is the oldest slot
-                    // (Y[stack_len-1] logically). Draining from the front discards
-                    // the oldest slots matching BEAM's E advance.
-                    process.y_stack.drain(0..words);
+                    // BEAM `trim N M`: advances E by N, removing Y(0)..Y(N-1) and
+                    // renumbering old Y(N)..Y(N+M-1) as the new Y(0)..Y(M-1).
+                    //
+                    // In DREAM's Vec layout Y(idx) = y_stack[len-1-idx]:
+                    //   Y(0) = y_stack[len-1]   (last element = top of stack)
+                    //   Y(N-1) = y_stack[len-N]
+                    //
+                    // So Y(0)..Y(N-1) are the last `N` elements. Truncating
+                    // the Vec to `len - N` removes them, leaving old Y(N..)
+                    // re-indexed as the new Y(0..) as BEAM requires.
+                    process.y_stack.truncate(len - words);
                 }
                 process.ip += 1;
             }
@@ -3105,10 +3143,12 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     false
                 };
                 if has_msg {
-                    process.ip = resolve_label(module, *start)?;
+                    process.ip = resolve_label(&cur_module, *start)?;
                 } else {
                     // No message: park (same as Wait). Timer-wheel wiring deferred.
-                    let resume_ip = resolve_label(module, *start)?;
+                    let resume_ip = resolve_label(&cur_module, *start)?;
+                    // Save cur_module for cross-module resume correctness.
+                    process.dispatch_module = Some(Arc::clone(&cur_module));
                     return Err(InterpError::WaitingForMessage { resume_ip });
                 }
             }
@@ -3147,7 +3187,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -3389,6 +3429,10 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 for env_op in env {
                     captured.push(eval_operand(env_op, process)?);
                 }
+                // `arity` in the IR MakeFun3 instruction is the callable arity
+                // (total FunT arity minus num_free), already adjusted by the
+                // lowerer. Store it directly; CallFun/CallFun2 compare against
+                // this value to verify argument count.
                 let closure = FunClosure {
                     module: mod_idx.clone(),
                     function: fun_idx.clone(),
@@ -3486,11 +3530,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     }
                 } else {
                     // Regular closure: intra-module dispatch.
+                    // Save cur_module so cross-module tail calls inside the
+                    // closure do not corrupt the caller's module context on return.
                     process.call_stack.push(ReturnFrame {
                         return_ip: process.ip + 1,
-                        return_module: None,
+                        return_module: Some(Arc::clone(&cur_module)),
                     });
-                    let entry_ip = resolve_label(module, Label(closure.fun_label))?;
+                    let entry_ip = resolve_label(&cur_module, Label(closure.fun_label))?;
                     process.ip = entry_ip;
                 }
             }
@@ -3562,11 +3608,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     }
                 } else {
                     // Regular closure: intra-module dispatch.
+                    // Save cur_module so cross-module tail calls inside the
+                    // closure do not corrupt the caller's module context on return.
                     process.call_stack.push(ReturnFrame {
                         return_ip: process.ip + 1,
-                        return_module: None,
+                        return_module: Some(Arc::clone(&cur_module)),
                     });
-                    let entry_ip = resolve_label(module, Label(closure.fun_label))?;
+                    let entry_ip = resolve_label(&cur_module, Label(closure.fun_label))?;
                     process.ip = entry_ip;
                 }
             }
@@ -3600,49 +3648,93 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 // Cross-module dispatch via module_table (G1b), mirrors the
                 // CallExt cross-module path. When M == current module, dispatch
                 // intra-module; when M is in the module_table, push a cross-module
-                // ReturnFrame and switch cur_module. Raises catchable error:undef
-                // when M is unknown.
+                // ReturnFrame and switch cur_module.
+                //
+                // BIF fallback: when M is not a user module (e.g. M = erlang),
+                // try bif_table then process_bif_table before raising undef.
+                // This mirrors the C BEAM's export table which includes both BIFs
+                // and user functions under the same lookup path.
                 //
                 // OTP source: erts/emulator/beam/beam_common.c i_apply.
-                let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
-                    Arc::clone(&cur_module)
+                let mod_name_str = mod_idx.atom().as_str().to_owned();
+                let fun_name_str = fun_idx.atom().as_str().to_owned();
+                let in_module_table = if mod_idx == module.name {
+                    true
                 } else if let Some(ctx) = proc_ctx.as_ref() {
-                    if let Some(ref mt) = ctx.module_table {
-                        if let Some(m) = mt.get(&mod_idx) {
-                            Arc::clone(m)
+                    ctx.module_table
+                        .as_ref()
+                        .map(|mt| mt.contains_key(&mod_idx))
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if in_module_table || mod_idx == module.name {
+                    let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
+                        Arc::clone(&cur_module)
+                    } else {
+                        let ctx = proc_ctx.as_ref().unwrap();
+                        Arc::clone(ctx.module_table.as_ref().unwrap().get(&mod_idx).unwrap())
+                    };
+                    let func_ir = target_mod_arc
+                        .functions
+                        .iter()
+                        .find(|fi| fi.name == fun_idx && fi.arity == *arity);
+                    match func_ir {
+                        Some(fi) => {
+                            let entry_ip = resolve_label(&target_mod_arc, fi.entry)?;
+                            let cross_module = mod_idx != module.name;
+                            process.call_stack.push(ReturnFrame {
+                                return_ip: process.ip + 1,
+                                return_module: if cross_module {
+                                    Some(Arc::clone(&cur_module))
+                                } else {
+                                    None
+                                },
+                            });
+                            if cross_module {
+                                cur_module = target_mod_arc;
+                            }
+                            process.ip = entry_ip;
+                        }
+                        None => {
+                            raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                        }
+                    }
+                } else {
+                    // Module not in user table: try BIF dispatch.
+                    let args: Vec<Term> = (0..arity_usize)
+                        .map(|i| process.x_regs[i].clone())
+                        .collect();
+                    if let Some(bif_ref) = bif_table.lookup(&mod_name_str, &fun_name_str, *arity) {
+                        match bif_table.dispatch(bif_ref, &args) {
+                            Ok(result) => {
+                                process.x_regs[0] = result;
+                                process.ip += 1;
+                            }
+                            Err(exc) => raise_exc!(exc),
+                        }
+                    } else if let Some(ctx) = proc_ctx.as_mut() {
+                        if let Some(idx) =
+                            ctx.process_bif_table
+                                .lookup(&mod_name_str, &fun_name_str, *arity)
+                        {
+                            match ctx.process_bif_table.dispatch(
+                                idx,
+                                &process.pid,
+                                &args,
+                                ctx.table,
+                            ) {
+                                Ok(result) => {
+                                    process.x_regs[0] = result;
+                                    process.ip += 1;
+                                }
+                                Err(exc) => raise_exc!(exc),
+                            }
+                            ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
                         } else {
                             raise_exc!(dreamvm_error::Exception::undef_no_interner());
                         }
                     } else {
-                        raise_exc!(dreamvm_error::Exception::undef_no_interner());
-                    }
-                } else {
-                    raise_exc!(dreamvm_error::Exception::undef_no_interner());
-                };
-                let target_mod: &DreamModule = &target_mod_arc;
-                let func_ir = target_mod
-                    .functions
-                    .iter()
-                    .find(|fi| fi.name == fun_idx && fi.arity == *arity);
-                match func_ir {
-                    Some(fi) => {
-                        let entry_label = fi.entry;
-                        let entry_ip = resolve_label(target_mod, entry_label)?;
-                        let cross_module = mod_idx != module.name;
-                        process.call_stack.push(ReturnFrame {
-                            return_ip: process.ip + 1,
-                            return_module: if cross_module {
-                                Some(Arc::clone(&cur_module))
-                            } else {
-                                None
-                            },
-                        });
-                        if cross_module {
-                            cur_module = target_mod_arc;
-                        }
-                        process.ip = entry_ip;
-                    }
-                    None => {
                         raise_exc!(dreamvm_error::Exception::undef_no_interner());
                     }
                 }
@@ -3653,6 +3745,11 @@ fn dispatch_loop<P: SchedulingPolicy>(
             //
             // Like apply but a tail call: deallocates `dealloc` Y-slots from the
             // top of the stack before dispatching (no return frame pushed).
+            //
+            // BIF fallback: same as Apply -- when M is not a user module, try
+            // bif_table then process_bif_table. The "tail call" vs "call" distinction
+            // does not apply to BIFs (they return inline), so a BIF match here
+            // behaves identically to CallExt: store result in X[0] and advance IP.
             //
             // OTP source: erts/emulator/beam/emu/instrs.tab i_apply_last.
             // ------------------------------------------------------------------
@@ -3666,53 +3763,87 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         raise_exc!(dreamvm_error::Exception::badarg_no_interner());
                     }
                 };
-                // Cross-module tail-call dispatch via module_table (G1b).
-                // ApplyLast is a tail call so we do NOT push a new return frame;
-                // instead swap cur_module (if cross-module) and the existing
-                // continuation is inherited from the callee's stack.
-                //
-                // OTP source: erts/emulator/beam/emu/instrs.tab i_apply_last.
-                let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
-                    Arc::clone(&cur_module)
+                let mod_name_str = mod_idx.atom().as_str().to_owned();
+                let fun_name_str = fun_idx.atom().as_str().to_owned();
+                let in_module_table = if mod_idx == module.name {
+                    true
                 } else if let Some(ctx) = proc_ctx.as_ref() {
-                    if let Some(ref mt) = ctx.module_table {
-                        if let Some(m) = mt.get(&mod_idx) {
-                            Arc::clone(m)
-                        } else {
-                            raise_exc!(dreamvm_error::Exception::undef_no_interner());
-                        }
-                    } else {
-                        raise_exc!(dreamvm_error::Exception::undef_no_interner());
-                    }
+                    ctx.module_table
+                        .as_ref()
+                        .map(|mt| mt.contains_key(&mod_idx))
+                        .unwrap_or(false)
                 } else {
-                    raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                    false
                 };
-                let target_mod: &DreamModule = &target_mod_arc;
-                // Deallocate Y-slots before the tail call.
+                // Deallocate Y-slots before the tail call (for user-module case).
+                // For BIFs this is a no-op in effect since BIFs return inline, but
+                // we must deallocate unconditionally to maintain stack consistency.
                 let dealloc_n = *dealloc as usize;
                 let stack_len = process.y_stack.len();
                 if dealloc_n <= stack_len {
                     process.y_stack.truncate(stack_len - dealloc_n);
                 }
-                // Tail call: no new return frame is pushed. The callee inherits
-                // the current call_stack entry. For cross-module: swap cur_module.
-                let func_ir = target_mod
-                    .functions
-                    .iter()
-                    .find(|fi| fi.name == fun_idx && fi.arity == *arity);
-                match func_ir {
-                    Some(fi) => {
-                        let entry_ip = resolve_label(target_mod, fi.entry)?;
-                        if mod_idx != module.name {
-                            // Cross-module tail call: swap cur_module.
-                            // The existing return frame (if any) points back to
-                            // the caller's module which was already recorded when
-                            // that frame was pushed.
-                            cur_module = target_mod_arc;
+                if in_module_table || mod_idx == module.name {
+                    let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
+                        Arc::clone(&cur_module)
+                    } else {
+                        let ctx = proc_ctx.as_ref().unwrap();
+                        Arc::clone(ctx.module_table.as_ref().unwrap().get(&mod_idx).unwrap())
+                    };
+                    let func_ir = target_mod_arc
+                        .functions
+                        .iter()
+                        .find(|fi| fi.name == fun_idx && fi.arity == *arity);
+                    match func_ir {
+                        Some(fi) => {
+                            let entry_ip = resolve_label(&target_mod_arc, fi.entry)?;
+                            if mod_idx != module.name {
+                                // Cross-module tail call: swap cur_module.
+                                cur_module = target_mod_arc;
+                            }
+                            process.ip = entry_ip;
                         }
-                        process.ip = entry_ip;
+                        None => {
+                            raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                        }
                     }
-                    None => {
+                } else {
+                    // Module not in user table: try BIF dispatch.
+                    // BIFs return inline so this becomes a synchronous call that
+                    // stores the result in X[0] and advances IP (same as CallExt BIF path).
+                    let args: Vec<Term> = (0..arity_usize)
+                        .map(|i| process.x_regs[i].clone())
+                        .collect();
+                    if let Some(bif_ref) = bif_table.lookup(&mod_name_str, &fun_name_str, *arity) {
+                        match bif_table.dispatch(bif_ref, &args) {
+                            Ok(result) => {
+                                process.x_regs[0] = result;
+                                process.ip += 1;
+                            }
+                            Err(exc) => raise_exc!(exc),
+                        }
+                    } else if let Some(ctx) = proc_ctx.as_mut() {
+                        if let Some(idx) =
+                            ctx.process_bif_table
+                                .lookup(&mod_name_str, &fun_name_str, *arity)
+                        {
+                            match ctx.process_bif_table.dispatch(
+                                idx,
+                                &process.pid,
+                                &args,
+                                ctx.table,
+                            ) {
+                                Ok(result) => {
+                                    process.x_regs[0] = result;
+                                    process.ip += 1;
+                                }
+                                Err(exc) => raise_exc!(exc),
+                            }
+                            ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+                        } else {
+                            raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                        }
+                    } else {
                         raise_exc!(dreamvm_error::Exception::undef_no_interner());
                     }
                 }
@@ -3742,7 +3873,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         if *fail == Label::NO_FAIL {
                             return Err(InterpError::GuardFailedNoBranch);
                         }
-                        process.ip = resolve_label(module, *fail)?;
+                        process.ip = resolve_label(&cur_module, *fail)?;
                     }
                 }
             }
@@ -3840,7 +3971,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -3855,7 +3986,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -3870,7 +4001,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -3883,7 +4014,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -3896,7 +4027,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -3909,7 +4040,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -3922,7 +4053,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -3935,7 +4066,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -3948,7 +4079,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -3971,7 +4102,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -3991,7 +4122,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -4004,7 +4135,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(module, *fail)?;
+                    process.ip = resolve_label(&cur_module, *fail)?;
                 }
             }
 
@@ -4270,12 +4401,6 @@ fn raise_exception<P: SchedulingPolicy>(
         let handler_ip = resolve_label(&handler_mod, Label(frame.label))?;
         Ok((handler_ip, handler_mod))
     } else {
-        eprintln!(
-            "[DREAM debug] uncaught exception in module {} at ip {}: {:?}",
-            module.name.atom().as_str(),
-            process.ip,
-            exc.value
-        );
         Err(InterpError::Exception(exc))
     }
 }
@@ -5996,20 +6121,18 @@ mod tests {
         let mut process = make_process();
         process.ip = 0;
         let result = run(&mut process, &module, &bif_table, None).unwrap();
-        // After Allocate(3): y_stack = [nil, nil, nil] (bottom to top)
-        // Y(0) = top = index len-1. Y(1) = len-2. Y(2) = len-3 = bottom.
-        // After writing: y_stack = [30, 20, 10] (bottom to top, i.e. index 0..3)
-        //   Y(0) = 10, Y(1) = 20, Y(2) = 30
-        // After trim(2): drain 0..2 -> y_stack = [10] (was at top = Y(0) = index 2)
-        // Wait, actually: y_stack[len-1-0] = Y(0) = 10, y_stack[len-1-1] = Y(1) = 20,
-        //   y_stack[len-1-2] = Y(2) = 30
-        // So y_stack = [30, 20, 10] (index 0, 1, 2)
-        // drain(0..2) removes indices 0 and 1 -> y_stack = [10]
-        // New Y(0) = y_stack[0] = 10
+        // Frame layout after Allocate(3) and writes (DREAM Vec, bottom-to-top):
+        //   index 0 = Y(2) = 30,  index 1 = Y(1) = 20,  index 2 = Y(0) = 10
+        //   y_stack = [30, 20, 10]  (Y(idx) = y_stack[len-1-idx])
+        //
+        // BEAM `trim 2 1`: E advances by 2, making old Y(2) the new Y(0).
+        // In DREAM's Vec: truncate(len - 2) removes the last 2 elements
+        // (old Y(0)=10 and Y(1)=20), leaving y_stack = [30].
+        // New Y(0) = y_stack[0] = 30.
         assert_eq!(
             result,
-            Term::from(10i64),
-            "trim: Y(0) after trim should be 10"
+            Term::from(30i64),
+            "trim: Y(0) after trim should be old Y(2) = 30"
         );
     }
 

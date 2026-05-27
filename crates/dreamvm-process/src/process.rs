@@ -14,10 +14,8 @@
 //! - `monitors_out`: monitors *this process* placed on other processes.
 //!   Key: `erly_symbols::Ref` (the monitor ref); Value: target PID.
 //! - `monitors_in`: monitors other processes placed *on this process*.
-//!   Key: observer PID; Value: ref issued by the observer. One entry per
-//!   observer (BEAM allows multiple monitors from the same observer, each
-//!   with a distinct ref; v0.2 tracks the most-recent ref per observer for
-//!   simplicity -- full multi-ref support deferred with the signal queue).
+//!   Key: monitor ref; Value: observer PID. Supports multiple monitors from
+//!   the same observer (each with a distinct ref), matching BEAM semantics.
 //! - `flags`: process flags (`trap_exit`, `min_heap_size`, `priority`).
 //! - `status`: current lifecycle state.
 
@@ -204,10 +202,10 @@ pub struct SpawnIntent {
 /// the observer always has the ref and needs to look up which PID it belongs
 /// to for `demonitor` and for routing DOWN messages. Lookup is by ref.
 ///
-/// `monitors_in` is keyed by the observer's `ErlPid`: when this process
-/// exits it walks monitors_in to deliver DOWN to each observer. v0.2 maps
-/// each observer PID to a single ref (the last ref they placed). Full
-/// multi-ref tracking per observer defers with the signal queue (v0.3+).
+/// `monitors_in` is keyed by the monitor `ErlRef`: when this process
+/// exits it walks monitors_in to deliver DOWN to each observer.
+/// One entry per active monitor ref -- supports multiple monitors from
+/// the same observer (each with a distinct ref), matching BEAM semantics.
 pub struct Process {
     /// This process's canonical PID (wraps `erly_symbols::Pid` per ADR 0004).
     pub pid: Pid,
@@ -244,12 +242,16 @@ pub struct Process {
 
     /// Monitors other processes have placed on this process.
     ///
-    /// Key: observer's canonical PID.
-    /// Value: the ref the observer issued.
+    /// Key: the monitor ref issued by the observer.
+    /// Value: the observer's canonical PID.
     ///
-    /// When this process exits, each observer receives
+    /// Keyed by ref so multiple monitors from the same observer are all
+    /// tracked independently (each gets its own DOWN on process exit).
+    /// Matches BEAM: the monitor tree on the target side is keyed by ref.
+    ///
+    /// When this process exits, each entry receives
     /// `{'DOWN', Ref, process, Pid, Reason}` in its mailbox.
-    pub monitors_in: HashMap<ErlPid, ErlRef>,
+    pub monitors_in: HashMap<ErlRef, ErlPid>,
 
     /// Process behavioural flags.
     pub flags: ProcessFlags,

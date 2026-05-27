@@ -1383,106 +1383,21 @@ mod tests {
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_counter"))
             .expect("g1_counter.beam must load");
 
-        // OTP behaviour stack (gen_server -> gen -> proc_lib).
+        // OTP behaviour stack (gen_server -> gen -> proc_lib -> sys -> logger).
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("gen_server").unwrap())
             .expect("otp/gen_server.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("gen").unwrap())
             .expect("otp/gen.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("proc_lib").unwrap())
             .expect("otp/proc_lib.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("sys").unwrap())
+            .expect("otp/sys.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("logger").unwrap())
+            .expect("otp/logger.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("logger_config").unwrap())
+            .expect("otp/logger_config.beam must load");
 
         vm
-    }
-
-    /// Diagnostic: inspect the instruction at proc_lib IP 2216 (where badarg fires).
-    #[test]
-    #[ignore = "G1c debug scaffolding -- diagnostic-only, not a DoD test"]
-    fn g1b_diag_proc_lib_ip_2216() {
-        let bytes = dreamvm_test_fixtures::otp_fixture_bytes("proc_lib").unwrap();
-        let repr = dreamvm_loader::parse_beam(bytes).unwrap();
-        let lowerer = TableLowerer(&self_atom_table());
-        let bt = build_bif_table();
-        let dm = dreamvm_ir::lower(&repr, &lowerer, &bt).unwrap();
-        eprintln!("proc_lib instruction count: {}", dm.instructions.len());
-        let instr = dm.instructions.get(2216);
-        eprintln!("proc_lib ip 2216: {:?}", instr);
-        // Find which function contains IP 2216.
-        let mut last_fn = None;
-        for f in &dm.functions {
-            if let Some(&ip) = dm.label_offsets.get(&f.entry)
-                && ip <= 2216
-            {
-                last_fn = Some((f.name.atom().as_str(), f.arity, ip));
-            }
-        }
-        eprintln!("proc_lib containing function: {:?}", last_fn);
-        // Also show a window of instructions around 2216.
-        for i in 2210..=2220.min(dm.instructions.len().saturating_sub(1)) {
-            eprintln!("  [{}]: {:?}", i, dm.instructions[i]);
-        }
-    }
-
-    /// Diagnostic: show gen_server instructions around IP 1221.
-    #[test]
-    #[ignore = "G1c debug scaffolding -- diagnostic-only, not a DoD test"]
-    fn g1b_diag_gen_ip_348() {
-        let bytes = dreamvm_test_fixtures::otp_fixture_bytes("gen_server").unwrap();
-        let repr = dreamvm_loader::parse_beam(bytes).unwrap();
-        let lowerer = TableLowerer(&self_atom_table());
-        let bt = build_bif_table();
-        let dm = dreamvm_ir::lower(&repr, &lowerer, &bt).unwrap();
-        eprintln!("gen_server instruction count: {}", dm.instructions.len());
-        // Find function containing IP 1475
-        let mut last_fn = None;
-        for f in &dm.functions {
-            if let Some(&ip) = dm.label_offsets.get(&f.entry)
-                && ip <= 1475
-            {
-                last_fn = Some((f.name.atom().as_str().to_owned(), f.arity, ip));
-            }
-        }
-        eprintln!("gen_server function at ip 1475: {:?}", last_fn);
-        // Show instructions around 1475
-        let lo = 1455_usize.min(dm.instructions.len().saturating_sub(1));
-        let hi = 1510_usize.min(dm.instructions.len().saturating_sub(1));
-        for i in lo..=hi {
-            eprintln!("  [{}]: {:?}", i, dm.instructions[i]);
-        }
-    }
-
-    /// Diagnostic: find gen_server:call function and its instructions.
-    #[test]
-    #[ignore = "G1c debug scaffolding -- diagnostic-only, not a DoD test"]
-    fn g1b_diag_gen_server_call() {
-        let bytes = dreamvm_test_fixtures::otp_fixture_bytes("gen_server").unwrap();
-        let repr = dreamvm_loader::parse_beam(bytes).unwrap();
-        let lowerer = TableLowerer(&self_atom_table());
-        let bt = build_bif_table();
-        let dm = dreamvm_ir::lower(&repr, &lowerer, &bt).unwrap();
-        eprintln!("gen_server instruction count: {}", dm.instructions.len());
-        // Find gen_server:call function entries
-        for f in &dm.functions {
-            let fname = f.name.atom().as_str();
-            if (fname == "call"
-                || fname == "handle_call"
-                || fname == "start_link"
-                || fname == "do_call")
-                && let Some(&ip) = dm.label_offsets.get(&f.entry)
-            {
-                eprintln!(
-                    "  function {}/{} entry label {:?} at ip {}",
-                    fname, f.arity, f.entry, ip
-                );
-                // Print up to 20 instructions from this function
-                for i in ip..=(ip + 20).min(dm.instructions.len().saturating_sub(1)) {
-                    eprintln!("    [{}]: {:?}", i, dm.instructions[i]);
-                }
-            }
-        }
-    }
-
-    fn self_atom_table() -> dreamvm_atom_table::AtomTable {
-        dreamvm_atom_table::AtomTable::default()
     }
 
     #[test]
@@ -1494,22 +1409,7 @@ mod tests {
             .expect("g1b_driver.beam must load and lower to IR");
     }
 
-    // G1b partial: this test exercises the full start_link/call/cast/stop
-    // cycle but fails during `gen_server:call` -- somewhere in gen_server's
-    // bytecode a `get_tuple_element` opcode hits a Nil register (debug print:
-    // "get_tuple_element: src=Nil index=5 in module gen_server ip=1475").
-    //
-    // The substrate G1b shipped (process dictionary, scheduler integration
-    // for gen_server message round-trip, the new BIFs and opcodes) is
-    // valuable enough to land separately; the actual end-to-end gen_server
-    // round-trip routes to G1c, which must debug the gen_server.beam state
-    // machine and identify the register that's wrongly Nil at ip=1475.
-    //
-    // Ignored, NOT removed: the assertion shape is canonical, and G1c
-    // should flip this back to `#[test]` once the get_tuple_element root
-    // cause is fixed.
     #[test]
-    #[ignore = "G1c blocker: get_tuple_element on Nil at gen_server ip=1475 during gen_server:call round-trip"]
     fn g1b_gen_server_full_lifecycle() {
         // C1 end-to-end (G1b DoD):
         //   start_link -> {ok, Pid}

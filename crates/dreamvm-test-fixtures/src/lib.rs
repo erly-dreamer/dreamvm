@@ -111,6 +111,8 @@ static OTP_LISTS_BEAM: &[u8] = include_bytes!("../fixtures/otp/lists.beam");
 static OTP_MAPS_BEAM: &[u8] = include_bytes!("../fixtures/otp/maps.beam");
 static OTP_IO_BEAM: &[u8] = include_bytes!("../fixtures/otp/io.beam");
 static OTP_IO_LIB_BEAM: &[u8] = include_bytes!("../fixtures/otp/io_lib.beam");
+static OTP_SYS_BEAM: &[u8] = include_bytes!("../fixtures/otp/sys.beam");
+static OTP_LOGGER_CONFIG_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger_config.beam");
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -172,6 +174,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "otp/maps" => OTP_MAPS_BEAM,
         "otp/io" => OTP_IO_BEAM,
         "otp/io_lib" => OTP_IO_LIB_BEAM,
+        "otp/sys" => OTP_SYS_BEAM,
+        "otp/logger_config" => OTP_LOGGER_CONFIG_BEAM,
         other => panic!(
             "unknown fixture: {other:?}; known fixtures: {known:?}",
             known = list_fixtures()
@@ -234,9 +238,11 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/io_lib",
         "otp/lists",
         "otp/logger",
+        "otp/logger_config",
         "otp/maps",
         "otp/proc_lib",
         "otp/supervisor",
+        "otp/sys",
         "recv_marker_test",
         "ring",
         "select_arity_test",
@@ -268,6 +274,8 @@ pub fn otp_fixture_bytes(name: &str) -> Option<&'static [u8]> {
         "maps" => Some(OTP_MAPS_BEAM),
         "io" => Some(OTP_IO_BEAM),
         "io_lib" => Some(OTP_IO_LIB_BEAM),
+        "logger_config" => Some(OTP_LOGGER_CONFIG_BEAM),
+        "sys" => Some(OTP_SYS_BEAM),
         _ => None,
     }
 }
@@ -287,9 +295,11 @@ pub fn list_otp_fixtures() -> &'static [&'static str] {
         "io_lib",
         "lists",
         "logger",
+        "logger_config",
         "maps",
         "proc_lib",
         "supervisor",
+        "sys",
     ]
 }
 
@@ -304,9 +314,9 @@ mod tests {
     #[test]
     fn list_fixtures_returns_expected_names_in_sorted_order() {
         let names = list_fixtures();
-        // 7 original + 4 G1 user + 13 OTP + 8 A1a + 1 A1b (try_catch_test) + 1 A1c (fun_call_test)
-        // + 1 A1d (recv_marker_test) + 1 A5 (ets_basic_test) = 36.
-        assert_eq!(names.len(), 36, "expected 36 fixtures; got {names:?}");
+        // 7 original + 4 G1 user + 15 OTP + 8 A1a + 1 A1b (try_catch_test) + 1 A1c (fun_call_test)
+        // + 1 A1d (recv_marker_test) + 1 A5 (ets_basic_test) = 38.
+        assert_eq!(names.len(), 38, "expected 38 fixtures; got {names:?}");
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
@@ -331,7 +341,7 @@ mod tests {
     #[test]
     fn list_otp_fixtures_returns_thirteen_names_in_sorted_order() {
         let names = list_otp_fixtures();
-        assert_eq!(names.len(), 13, "expected 13 OTP fixtures; got {names:?}");
+        assert_eq!(names.len(), 15, "expected 15 OTP fixtures; got {names:?}");
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
         assert_eq!(

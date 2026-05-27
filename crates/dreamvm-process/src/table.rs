@@ -388,7 +388,8 @@ impl ProcessTable {
             };
             proc.status = ProcessStatus::Exiting(reason.as_exit_status());
             let links: Vec<ErlPid> = proc.links.iter().cloned().collect();
-            let monitors_in: Vec<(ErlPid, ErlRef)> = proc
+            // monitors_in is keyed by ref (value = observer PID).
+            let monitors_in: Vec<(ErlRef, ErlPid)> = proc
                 .monitors_in
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -416,8 +417,11 @@ impl ProcessTable {
         }
 
         // Deliver DOWN messages to monitors-in (observers of this process).
+        // Observers that were Waiting must be re-enqueued; push them into
+        // pending_signal_wakeups so the scheduler can call pool.wake after
+        // this call returns.
         let reason_term = reason.term_clone(&self.atom_table);
-        for (observer_pid, monitor_ref) in &monitors_in {
+        for (monitor_ref, observer_pid) in &monitors_in {
             if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
                 let down = crate::signal_queue::down_message(
                     monitor_ref,
@@ -428,6 +432,7 @@ impl ProcessTable {
                 observer_proc.mailbox.push(down);
                 if observer_proc.status == ProcessStatus::Waiting {
                     observer_proc.status = ProcessStatus::Runnable;
+                    self.pending_signal_wakeups.push(observer_pid.clone());
                 }
             }
         }
@@ -611,13 +616,8 @@ mod tests {
                 .monitors_out
                 .contains_key(mref.inner())
         );
-        let observer_pid = t.get(&observer).unwrap().canonical_pid().clone();
-        assert!(
-            t.get(&target)
-                .unwrap()
-                .monitors_in
-                .contains_key(&observer_pid)
-        );
+        // monitors_in is keyed by ref; verify the ref is recorded.
+        assert!(t.get(&target).unwrap().monitors_in.contains_key(&r));
     }
 
     #[test]
@@ -626,17 +626,12 @@ mod tests {
         let observer = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
         let r = make_ref(2);
-        let mref = t.monitor(&observer, &target, r).unwrap();
+        let mref = t.monitor(&observer, &target, r.clone()).unwrap();
         t.demonitor(&observer, &target, &mref, false);
 
         assert!(t.get(&observer).unwrap().monitors_out.is_empty());
-        let observer_pid = t.get(&observer).unwrap().canonical_pid().clone();
-        assert!(
-            !t.get(&target)
-                .unwrap()
-                .monitors_in
-                .contains_key(&observer_pid)
-        );
+        // monitors_in is keyed by ref; verify the ref was removed.
+        assert!(!t.get(&target).unwrap().monitors_in.contains_key(&r));
     }
 
     // -----------------------------------------------------------------------

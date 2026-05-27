@@ -1332,10 +1332,16 @@ fn lower_instruction_into(
             }
             let module_idx = atom_table.lower_atom(&lambda.module);
             let function_idx = atom_table.lower_atom(&lambda.function);
+            // `lambda.arity` from FunT is the TOTAL arity including free vars.
+            // The IR MakeFun3.arity field documents the callable arity (args
+            // visible to the caller, not counting env). Adjust here so the IR
+            // is internally consistent and the interpreter does not need to
+            // re-subtract num_free when creating the FunClosure.
+            let callable_arity = lambda.arity.saturating_sub(lambda.num_free);
             out.push(Instruction::MakeFun3 {
                 module: module_idx,
                 function: function_idx,
-                arity: lambda.arity,
+                arity: callable_arity,
                 fun_label: lambda.label,
                 num_free: lambda.num_free,
                 dst,
@@ -1812,12 +1818,18 @@ fn lower_operand_val(
             // Fun/lambda reference. Lowered to a FunClosure literal so it
             // can be stored in registers and passed around; actual apply goes
             // through Apply/CallFun dispatch which already handles Fun terms.
+            //
+            // `lambda.arity` is the TOTAL arity from the FunT chunk (includes
+            // free variables). The callable arity (arguments passed by the
+            // caller) is `total_arity - num_free`. Store the callable arity so
+            // CallFun/CallFun2 comparisons work correctly.
             let module = atom_table.lower_atom(&lambda.module);
             let function = atom_table.lower_atom(&lambda.function);
+            let callable_arity = lambda.arity.saturating_sub(lambda.num_free);
             Ok(Operand::Literal(Term::fun(dreamvm_term::FunClosure {
                 module,
                 function,
-                arity: lambda.arity,
+                arity: callable_arity,
                 fun_label: lambda.label,
                 env: Vec::new(),
                 index: lambda.index,

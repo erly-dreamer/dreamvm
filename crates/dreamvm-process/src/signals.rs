@@ -258,8 +258,9 @@ impl SignalDispatch {
         observer
             .monitors_out
             .insert(monitor_ref.clone(), target_pid);
-        // Target records: observer pid -> ref (most-recent ref per observer).
-        target.monitors_in.insert(observer_pid, monitor_ref.clone());
+        // Target records: ref -> observer pid (keyed by ref so the same
+        // observer may hold multiple monitors on this process simultaneously).
+        target.monitors_in.insert(monitor_ref.clone(), observer_pid);
         MonitorRef(monitor_ref)
     }
 
@@ -278,13 +279,8 @@ impl SignalDispatch {
         let monitor_ref = &mref.0;
         // Remove from observer's out-table.
         if observer.monitors_out.remove(monitor_ref).is_some() {
-            // Remove the corresponding monitors_in entry from target.
-            let observer_pid = observer.canonical_pid().clone();
-            // Only remove if the ref still matches (guards against the v0.2
-            // simplification of one-ref-per-observer).
-            if target.monitors_in.get(&observer_pid) == Some(monitor_ref) {
-                target.monitors_in.remove(&observer_pid);
-            }
+            // Remove the corresponding monitors_in entry from target (keyed by ref).
+            target.monitors_in.remove(monitor_ref);
         }
 
         if flush {
@@ -659,8 +655,9 @@ mod tests {
 
         SignalDispatch::monitor(&mut observer, &mut target, r.clone());
 
-        assert!(target.monitors_in.contains_key(&observer_pid));
-        assert_eq!(target.monitors_in[&observer_pid], r);
+        // monitors_in is keyed by ref; the value is the observer PID.
+        assert!(target.monitors_in.contains_key(&r));
+        assert_eq!(target.monitors_in[&r], observer_pid);
     }
 
     #[test]
@@ -691,10 +688,10 @@ mod tests {
         let mut observer = make_process();
         let mut target = make_process();
         let r = make_ref(5);
-        let observer_pid = observer.canonical_pid().clone();
-        let mref = SignalDispatch::monitor(&mut observer, &mut target, r);
+        let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone());
         SignalDispatch::demonitor(&mut observer, &mut target, &mref, false);
-        assert!(!target.monitors_in.contains_key(&observer_pid));
+        // monitors_in is keyed by ref; verify the entry was removed.
+        assert!(!target.monitors_in.contains_key(&r));
     }
 
     #[test]
