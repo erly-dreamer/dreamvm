@@ -48,7 +48,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 use crate::atoms::{
-    atom_badarg, atom_closed, atom_eaddrinuse, atom_econnrefused, atom_error, atom_ok,
+    atom_badarg, atom_closed, atom_eaddrinuse, atom_econnrefused, atom_error, atom_ok, atom_timeout,
 };
 use crate::resource::{
     ListenerState, SocketState, listener_accept, listener_close, socket_close, socket_recv,
@@ -131,13 +131,6 @@ fn io_error_term(e: &std::io::Error) -> Term {
         _ => atom_closed(),
     };
     Term::atom(atom)
-}
-
-fn atom_timeout() -> erly_symbols::Atom {
-    use std::sync::OnceLock;
-    static ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    ATOM.get_or_init(|| erly_symbols::Atom::from_utf8(b"timeout").expect("valid ASCII atom"))
-        .clone()
 }
 
 /// Extract the raw bytes from a `Repr::Binary` term, or raise `badarg`.

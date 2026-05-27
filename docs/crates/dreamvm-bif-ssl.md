@@ -119,6 +119,31 @@ Blocking stance at v0.4 (`Handle::block_on`); trap-resume at v0.5.
 - Scope doc at `Status: ready`.
 - All five preflight gates green.
 
+## v0.5 follow-ups
+
+These are known limitations at v0.4 single-tenant scope that must be
+addressed before multi-process workloads or multi-tenant deployment at v0.5.
+
+- **Mutex over `TlsSocketState` serialises send and recv on the same socket.**
+  Same duplex caveat as `dreamvm-bif-inet` (`SocketInner`). v0.5 should split
+  `TlsSocketState` into independent read and write halves so concurrent send
+  and recv from separate processes can proceed without serialisation.
+
+- **PEM temp files in tests are not cleaned up.**
+  `write_temp_pem` writes to `/tmp/dreamvm-ssl-test-*.pem` but never removes
+  the files. Cosmetic for development; a CI job on shared infrastructure may
+  accumulate stale files. v0.5 cleanup: use `tempfile` crate or explicit
+  `std::fs::remove_file` in test teardown.
+
+- **`ssl:controlling_process/2` is a no-op at v0.4.**
+  The BIF accepts any `(Resource, Pid)` and returns `ok` without actually
+  transferring socket ownership. Phoenix uses `controlling_process/2` to hand a
+  newly-accepted TLS socket to a fresh connection process; the message-delivery
+  contract (`{ssl, Socket, Data}` delivered to the new owner) is silently
+  broken at v0.4. This is a correctness gap that must be resolved before
+  multi-process Phoenix workloads at v0.5. Requires the v0.5 process model /
+  socket ownership integration.
+
 ## OTP citations
 
 - `ssl:listen/2`:              `lib/ssl/src/ssl.erl:listen/2`

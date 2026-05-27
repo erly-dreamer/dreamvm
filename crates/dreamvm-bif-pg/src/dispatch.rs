@@ -47,6 +47,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
+use erly_erldist_tokio::AsyncAdapter;
 
 use crate::error::PgBifError;
 use crate::scope::PgScope;
@@ -76,19 +77,26 @@ impl PgBifId {
 
 /// Stateful BIF dispatch table for `pg:*`.
 ///
-/// Holds the live `PgScope` (the connection to the remote C BEAM pg host) and
-/// the `AtomTable` (for interning atom group names in results).
+/// Holds the live `PgScope<A>` (the connection to the remote C BEAM pg host)
+/// and the `AtomTable` (for interning atom group names in results).
+///
+/// Generic over `A: AsyncAdapter` so tests can inject a `MockAsyncAdapter`
+/// without a live C BEAM peer. Production code uses the type alias
+/// `PgBifDispatchProd`.
 ///
 /// Construct once at VM startup with `PgBifDispatch::new` after the
 /// distribution connection is established.
-pub struct PgBifDispatch {
-    scope: Arc<PgScope>,
+pub struct PgBifDispatch<A: AsyncAdapter + Send + 'static> {
+    scope: Arc<PgScope<A>>,
     atom_table: Arc<AtomTable>,
 }
 
-impl PgBifDispatch {
+/// Production alias: dispatch backed by the real tokio distribution connection.
+pub type PgBifDispatchProd = PgBifDispatch<erly_erldist_tokio::DistConnection>;
+
+impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
     /// Construct a dispatch table wrapping the given scope and atom table.
-    pub fn new(scope: Arc<PgScope>, atom_table: Arc<AtomTable>) -> Self {
+    pub fn new(scope: Arc<PgScope<A>>, atom_table: Arc<AtomTable>) -> Self {
         Self { scope, atom_table }
     }
 

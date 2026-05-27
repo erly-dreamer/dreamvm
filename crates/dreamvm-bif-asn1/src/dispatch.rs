@@ -178,7 +178,7 @@ mod tests {
     use dreamvm_term::Repr;
 
     #[test]
-    fn registry_has_three_biifs() {
+    fn registry_has_three_bifs() {
         assert_eq!(BIF_REGISTRY.len(), 3, "must have exactly 3 asn1rt_nif BIFs");
     }
 

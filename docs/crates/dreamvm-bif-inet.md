@@ -97,3 +97,47 @@ uses `tokio::net` or an erly adapter.
 - Layer 6 confirmed; check-layers green.
 - Scope doc at `Status: ready`.
 - All five preflight gates green.
+
+## v0.5 follow-ups
+
+These are known limitations that are acceptable at v0.4 single-tenant
+scope but must be addressed before multi-process workloads or multi-tenant
+deployment at v0.5.
+
+- **Mutex over `SocketInner` serialises send and recv on the same socket.**
+  Full-duplex operation (concurrent send + recv from separate processes) is
+  blocked at v0.4 because both paths acquire the same `Mutex<SocketInner>`.
+  v0.5 should split `SocketInner` into independent read and write halves (the
+  standard tokio `split()` / `into_split()` pattern) so send and recv can
+  proceed concurrently.
+
+- **Thread-local resource tables keyed by `ResourceRef::as_ptr()`.**
+  `LISTENER_TABLE` and `SOCKET_TABLE` in `tcp.rs` are `thread_local!`
+  `HashMap<usize, Resource<T>>`. The key is the raw pointer address of the
+  underlying `ResourceInner<T>`. At v0.5 these will be replaced by a
+  typed-downcast `ResourceTable` API in `dreamvm-resources`, which provides
+  safe cross-thread access for multi-threaded scheduling.
+
+- **No `ResourceDropHook` wired; terms that drop without explicit close leak.**
+  `Resource<ListenerState>` and `Resource<SocketState>` have no
+  `ResourceDropHook` registered, so if a process exits without calling
+  `gen_tcp:close/1` the underlying TCP socket is not closed until the
+  `Resource` is garbage-collected. Aligns with the v0.3 post-mortem
+  `ResourceDropHook always None` finding. v0.5 should wire the drop hook to
+  call `listener_close` / `socket_close` respectively.
+
+- **Hostname resolution not implemented (only dotted IPv4 in `gen_tcp:connect`).**
+  The `connect/3,4` implementation parses the host argument as a dotted IPv4
+  address only. DNS hostname resolution (e.g., `"localhost"`,
+  `"myhost.example.com"`) is not wired. v0.5 should use tokio's async DNS
+  resolver (`tokio::net::lookup_host`) to support the full OTP `connect/3`
+  address spec.
+
+- **`Handle::block_on` caller-honored contract.**
+  All async I/O in `tcp.rs` uses `Handle::current().block_on(...)`. Per the
+  tokio contract, `block_on` panics if called from within an existing tokio
+  worker thread. At v0.4 this is enforced by the single-threaded scheduler
+  running BIFs outside any tokio worker context. v0.5's multi-threaded
+  scheduler integration must ensure BIF calls that use `block_on` are
+  dispatched onto a dedicated blocking thread (tokio's `spawn_blocking` or a
+  dedicated OS thread pool).

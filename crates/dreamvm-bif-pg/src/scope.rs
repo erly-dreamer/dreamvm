@@ -1,8 +1,8 @@
 //! `PgScope` -- async pg client wrapper for DREAM BIF dispatch.
 //!
-//! `PgScope` wraps an `erly_pg_tokio::PgClient` (connected to a remote C BEAM
-//! node running the pg server) and exposes async query methods for the three
-//! read-only pg BIFs DREAM supports at v0.4:
+//! `PgScope<A>` wraps an `erly_pg_tokio::PgClient<A>` (connected to a remote C
+//! BEAM node running the pg server) and exposes async query methods for the
+//! three read-only pg BIFs DREAM supports at v0.4:
 //!
 //! - `which_groups(scope)` -> `Vec<erly_etf::Term>`
 //! - `get_members(scope, group)` -> `Vec<erly_symbols::Pid>`
@@ -21,6 +21,13 @@
 //! At v0.5, when the scheduler runs inside a full tokio executor, this becomes
 //! a pool via `erly-pg-tokio`'s connection-pool extension point.
 //!
+//! ## Generic over the adapter
+//!
+//! `PgScope<A>` is generic over `A: erly_erldist_tokio::AsyncAdapter + Send +
+//! 'static`. Production code instantiates
+//! `PgScope<erly_erldist_tokio::DistConnection>`; tests substitute a
+//! `MockAsyncAdapter`. Both share the same query paths and dispatch code.
+//!
 //! ## v0.4 scope
 //!
 //! Client-only: DREAM queries a C BEAM pg host. `join` / `leave` /
@@ -32,6 +39,7 @@
 
 use std::sync::Arc;
 
+use erly_erldist_tokio::AsyncAdapter;
 use erly_etf::Term as EtfTerm;
 use erly_pg_tokio::{PgClient, PgClientError};
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
@@ -44,13 +52,20 @@ use crate::error::PgBifError;
 ///
 /// Clone cheaply (inner `Arc`); all clones share the same underlying
 /// `PgClient` connection and the same tokio runtime handle.
+///
+/// Generic over `A: AsyncAdapter` so tests can substitute
+/// `MockAsyncAdapter` without a live C BEAM peer. Production code uses
+/// `PgScope<erly_erldist_tokio::DistConnection>`.
 #[derive(Clone)]
-pub struct PgScope {
-    inner: Arc<Mutex<PgClient<erly_erldist_tokio::DistConnection>>>,
+pub struct PgScope<A: AsyncAdapter + Send + 'static> {
+    inner: Arc<Mutex<PgClient<A>>>,
     handle: Handle,
 }
 
-impl PgScope {
+/// Production alias: `PgScope` backed by the real tokio distribution connection.
+pub type PgScopeProd = PgScope<erly_erldist_tokio::DistConnection>;
+
+impl PgScope<erly_erldist_tokio::DistConnection> {
     /// Wrap an already-connected `PgClient` and a tokio runtime handle.
     ///
     /// `handle` must be a live handle to the runtime that owns the
@@ -58,6 +73,20 @@ impl PgScope {
     /// `tokio::runtime::Handle::current()` from within async context, or
     /// store the handle at runtime startup and pass it in here.
     pub fn new(client: PgClient<erly_erldist_tokio::DistConnection>, handle: Handle) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(client)),
+            handle,
+        }
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> PgScope<A> {
+    /// Wrap a `PgClient<A>` and a tokio runtime handle.
+    ///
+    /// Used by tests to drive the scope through a `MockAsyncAdapter`.
+    /// Production code should use [`PgScope::new`].
+    #[doc(hidden)]
+    pub fn with_adapter(client: PgClient<A>, handle: Handle) -> Self {
         Self {
             inner: Arc::new(Mutex::new(client)),
             handle,

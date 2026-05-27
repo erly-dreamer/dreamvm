@@ -25,5 +25,6 @@ cached_atom!(atom_badarg, "badarg");
 cached_atom!(atom_closed, "closed");
 cached_atom!(atom_eaddrinuse, "eaddrinuse");
 cached_atom!(atom_econnrefused, "econnrefused");
+cached_atom!(atom_timeout, "timeout");
 cached_atom!(atom_true, "true");
 cached_atom!(atom_false, "false");

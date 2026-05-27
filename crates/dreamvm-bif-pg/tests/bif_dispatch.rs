@@ -18,10 +18,13 @@
 //! is already tested against the real OTP wire in its own integration tests;
 //! `dreamvm-bif-pg`'s responsibility is the DREAM-term-conversion wiring.
 
+use std::sync::Arc;
+
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_pg::term_conv::{
     dream_to_etf_group, etf_groups_to_dream_list, etf_pids_to_dream_list, extract_scope_atom,
 };
+use dreamvm_bif_pg::{PgBifDispatch, PgScope};
 use dreamvm_term::{AtomIndex, Repr, Term};
 use erly_etf::Term as EtfTerm;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
@@ -68,6 +71,31 @@ fn build_live_client(replies: Vec<EtfTerm>) -> PgClient<MockAsyncAdapter> {
 
 fn fresh_atom_table() -> AtomTable {
     AtomTable::new(1024)
+}
+
+/// Build a `PgScope<MockAsyncAdapter>` pre-loaded with canned RPC `replies`.
+///
+/// Uses a multi-threaded tokio runtime so `Handle::block_on` can be called
+/// from the test thread (which is not a tokio worker thread).
+/// `PgClient::with_adapter` calls `tokio::spawn` internally, so the client
+/// must be constructed while a runtime context is entered. We enter the
+/// runtime handle, build the client, then drop the guard -- `block_on` is
+/// called later from the test thread, outside the entered context.
+fn build_test_scope(replies: Vec<EtfTerm>) -> (PgScope<MockAsyncAdapter>, tokio::runtime::Runtime) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("test tokio runtime");
+    let handle = rt.handle().clone();
+    // Build the client within an entered runtime so tokio::spawn succeeds.
+    let scope = {
+        let _guard = handle.enter();
+        let (adapter, _sent) = MockAsyncAdapter::new(replies);
+        let client = PgClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        PgScope::with_adapter(client, handle)
+    };
+    (scope, rt)
 }
 
 // ---------------------------------------------------------------------------
@@ -412,4 +440,53 @@ fn pg_bif_error_unsupported_shape_maps_to_badarg() {
         msg.contains("badarg") || msg.contains("Error"),
         "expected badarg-shaped exception, got: {msg}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// PgBifDispatch::dispatch -- end-to-end through MockAsyncAdapter
+// ---------------------------------------------------------------------------
+
+/// `pg:which_groups/1` dispatched through `PgBifDispatch` returns the group
+/// list produced by the mock adapter.
+///
+/// This test exercises the full dispatch path:
+/// `lookup` -> `dispatch` -> `bif_which_groups` -> `PgScope::block_on` ->
+/// `which_groups` (mock adapter) -> `etf_groups_to_dream_list`.
+///
+/// The mock adapter returns `[workers, managers]` as the pg:which_groups reply.
+/// The DREAM result must be a proper list of two atom terms.
+#[test]
+fn pg_bif_dispatch_which_groups_returns_group_list() {
+    let reply = proper_etf_list(vec![etf_atom("workers"), etf_atom("managers")]);
+    let (scope, _rt) = build_test_scope(vec![reply]);
+    let atom_table = Arc::new(fresh_atom_table());
+    let dispatch = PgBifDispatch::new(Arc::new(scope), atom_table);
+
+    let id = dispatch
+        .lookup("pg", "which_groups", 1)
+        .expect("which_groups/1 must be registered");
+
+    let result = dispatch
+        .dispatch(id, &[atom_term("pg")])
+        .expect("dispatch must succeed");
+
+    // Flatten the resulting list and check we get exactly two atom terms.
+    let mut items: Vec<String> = Vec::new();
+    let mut cursor = result;
+    loop {
+        match cursor.0 {
+            Repr::Cons(cell) => {
+                match &cell.0.0 {
+                    Repr::Atom(idx) => items.push(idx.atom().as_str().to_string()),
+                    other => panic!("expected Atom in group list, got {other:?}"),
+                }
+                cursor = cell.1;
+            }
+            Repr::Nil => break,
+            other => panic!("expected proper list tail, got {other:?}"),
+        }
+    }
+    assert_eq!(items.len(), 2, "which_groups must return two groups");
+    assert_eq!(items[0], "workers");
+    assert_eq!(items[1], "managers");
 }

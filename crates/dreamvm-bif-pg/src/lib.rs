@@ -68,6 +68,6 @@ pub mod error;
 pub mod scope;
 pub mod term_conv;
 
-pub use dispatch::{PgBifDispatch, PgBifId};
+pub use dispatch::{PgBifDispatch, PgBifDispatchProd, PgBifId};
 pub use error::PgBifError;
-pub use scope::PgScope;
+pub use scope::{PgScope, PgScopeProd};

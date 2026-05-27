@@ -243,13 +243,19 @@ fn load_server_config(cert_path: &str, key_path: &str) -> Result<ServerConfig, T
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Load certificate chain.
+    // Any parse error in the PEM (malformed entry, truncated cert, etc.) returns
+    // {error, einval} immediately rather than silently building a partial chain.
+    // Matches the key-load path: one bad entry = reject the whole file.
     let cert_file =
         std::fs::File::open(cert_path).map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
     let mut cert_reader = BufReader::new(cert_file);
-    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut cert_reader)
-            .filter_map(|c| c.ok())
-            .collect();
+    let mut certs: Vec<rustls::pki_types::CertificateDer<'static>> = Vec::new();
+    for entry in rustls_pemfile::certs(&mut cert_reader) {
+        match entry {
+            Ok(cert) => certs.push(cert),
+            Err(_) => return Err(error_tuple(Term::atom(atom_einval()))),
+        }
+    }
     if certs.is_empty() {
         return Err(error_tuple(Term::atom(atom_einval())));
     }
@@ -1103,6 +1109,53 @@ mod tests {
     // -----------------------------------------------------------------------
     // listen tests (no TLS client needed)
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn listen_with_malformed_cert_pem_returns_einval() {
+        // Build a PEM file with one valid cert followed by a malformed PEM block.
+        // `load_server_config` must fail loud rather than silently building a
+        // partial chain from the valid entry.
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+
+        // Append garbage that looks like a PEM header but has invalid base64.
+        let mut bad_cert_pem = cert_pem.clone();
+        bad_cert_pem.extend_from_slice(
+            b"\n-----BEGIN CERTIFICATE-----\nTHIS IS NOT VALID BASE64!!!\n-----END CERTIFICATE-----\n",
+        );
+
+        let cert_path = write_temp_pem("bad-cert", &bad_cert_pem);
+        let key_path = write_temp_pem("bad-cert-key", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let result = bif_listen_2_inner(int(0), opts);
+        assert!(result.is_ok(), "must not raise");
+        let t = result.unwrap();
+        // Must be {error, einval}, not {ok, _}.
+        match &t.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                match &elems[0].0 {
+                    Repr::Atom(a) => assert_eq!(
+                        a.atom().as_str(),
+                        "error",
+                        "malformed PEM must return {{error, _}}, got {t:?}"
+                    ),
+                    other => panic!("expected error atom, got {other:?}"),
+                }
+                match &elems[1].0 {
+                    Repr::Atom(a) => assert_eq!(
+                        a.atom().as_str(),
+                        "einval",
+                        "malformed PEM must return {{error, einval}}, got {t:?}"
+                    ),
+                    other => panic!("expected einval atom, got {other:?}"),
+                }
+            }
+            other => panic!("expected 2-tuple, got {other:?}"),
+        }
+    }
 
     #[test]
     fn listen_without_certfile_returns_einval() {
