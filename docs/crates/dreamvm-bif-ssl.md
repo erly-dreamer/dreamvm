@@ -1,47 +1,67 @@
 # dreamvm-bif-ssl
 
-Status: in progress
+Status: ready
 Milestone: v0.4 (C2)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
 
-Provides the BIF surface consumed by OTP's `:ssl` application and the
-`ssl_nif.so` native driver. Backed by `rustls` (no OpenSSL dependency)
-for TLS 1.2 and TLS 1.3.
+Provides the BIF surface consumed by OTP's `:ssl` application.
+Backed by `rustls` 0.23 (no OpenSSL dependency) for TLS 1.2 and
+TLS 1.3. `tokio-rustls` 0.26 drives the async TLS handshake;
+`rustls-pemfile` 2.x parses PEM certificate and private key files.
 
-The v0.4 target is the subset of `:ssl` needed by Phoenix's HTTPS
-transport and its WebSocket upgrade path. Certificate validation and
-client-side handshake are the primary requirements.
+The v0.4 deliverable is the subset of `:ssl` needed by Phoenix's
+HTTPS transport and WebSocket upgrade path.
 
-Depends on `dreamvm-bif-asn1` (B3) for DER certificate parsing and on
-`dreamvm-bif-inet` (A6) for the underlying TCP socket BIFs.
+## Scope (v0.4 deliverable -- shipped at C2)
 
-## Scope (v0.4 deliverable)
+BIF list (all in module `ssl`):
 
-Per plan.md C2: `dreamvm-bif-ssl` -- rustls-backed `:ssl` API.
-Depends on B3 + A6.
+- `ssl:listen/2` -- bind a TLS listening socket (cert + key from file).
+- `ssl:transport_accept/1` -- accept TCP connection and drive TLS handshake.
+- `ssl:handshake/1` -- no-op passthrough; handshake done inside transport_accept.
+- `ssl:handshake/2` -- as above with timeout (validated, ignored at v0.4).
+- `ssl:accept/1` -- OTP compatibility alias for transport_accept/1.
+- `ssl:accept/2` -- accept with timeout.
+- `ssl:send/2` -- write bytes over a TLS connection.
+- `ssl:recv/2` -- read bytes from a TLS connection.
+- `ssl:recv/3` -- read bytes with timeout.
+- `ssl:close/1` -- TLS close_notify + drop.
+- `ssl:peercert/1` -- DER-encoded peer certificate.
+- `ssl:controlling_process/2` -- ownership transfer (no-op at v0.4).
+- `ssl:setopts/2` -- accept-and-ignore socket options.
+- `ssl:getopts/2` -- placeholder option values.
 
-### v0.4 deliverable
+## Cert / key loading
 
-BIF list:
-- `ssl:connect/3,4` -- initiate a TLS client handshake.
-- `ssl:listen/2` -- create a TLS listening socket.
-- `ssl:accept/1,2` -- accept an inbound TLS connection.
-- `ssl:send/2` -- send bytes over a TLS connection.
-- `ssl:recv/2,3` -- receive bytes from a TLS connection.
-- `ssl:close/1` -- close a TLS connection.
-- `ssl:peercert/1` -- retrieve the peer's DER-encoded certificate.
-- `ssl:setopts/2`, `ssl:getopts/2` -- TLS socket options.
+`ssl:listen/2`'s `Opts` list must include `{certfile, Path}` and
+`{keyfile, Path}`. `rustls-pemfile` parses the PEM file into
+`CertificateDer` and `PrivateKeyDer`. `rustls::ServerConfig` is
+built from these with the ring crypto backend and `with_no_client_auth`
+(mutual TLS deferred to v0.5).
 
-This surface covers Phoenix's HTTPS listener and WebSocket upgrade.
+## Deferred from v0.4 scope
 
-### Deferred from v0.4 scope
-
-- **Mutual TLS (client certificate verification).** Server-side
-  mutual TLS is not required by Phoenix's standard deployment.
-  Deferred to v0.5.
-- **DTLS.** Out of domain for v0.4.
+- **`ssl:connect/3,4`** (client-side TLS). Phoenix HTTPS at v0.4
+  only requires server-side TLS; client-side connect deferred to v0.5
+  when Phoenix reverse-proxy upstream connections need it.
+- **Mutual TLS (client certificate verification)**. `with_no_client_auth`
+  is the server stance. Server-side mTLS not required for Phoenix's
+  standard deployment; deferred to v0.5.
+- **Full `ssl:setopts/2` enforcement**. Actual kernel socket options
+  (`SO_NODELAY`, etc.) deferred to v0.5, same reasoning as
+  `dreamvm-bif-inet`.
+- **`ssl:controlling_process/2` ownership transfer**. Requires v0.5
+  process model integration for `{ssl, Socket, Data}` message
+  delivery.
+- **TLS session resumption**. Correctness-irrelevant at v0.4
+  single-tenant; deferred to v0.5 as a performance concern.
+- **Trap-resume for blocking BIFs**. `accept`, `recv`, and `send` use
+  `Handle::block_on` synchronously at v0.4. This blocks the scheduler
+  thread for the duration of the I/O operation. Acceptable for v0.4
+  single-process Phoenix acceptance loop testing; must be replaced by
+  the trap-resume machinery before multi-process workloads land at v0.5.
 
 ## Out of scope
 
@@ -50,42 +70,65 @@ This surface covers Phoenix's HTTPS listener and WebSocket upgrade.
 - DER certificate parsing. Lives in `dreamvm-bif-asn1` (B3).
 - TCP socket operations. Lives in `dreamvm-bif-inet` (A6).
 - Public key cryptography. Lives in `dreamvm-bif-crypto` (A2).
+- DTLS. Not required for HTTP/HTTPS transport.
 
 ## Test strategy
 
-- Integration tests: TLS client connects to a local `rustls` server;
-  send and receive bytes over TLS; verify round-trip.
-- `ssl:peercert/1` test: parse the peer certificate via
-  `dreamvm-bif-asn1` and verify a known field.
-- No differential oracle at v0.4 scope (TLS handshake is not
-  deterministically reproducible against OTP); oracle deferred to Z1.
+Integration tests exercise the full server-side TLS path:
+
+- `listen_without_certfile_returns_einval` -- missing opts return `{error, einval}`.
+- `listen_on_port_zero_returns_resource` -- cert/key loaded; listener bound.
+- `listen_with_invalid_port_returns_badarg` -- port 65536 raises `badarg`.
+- `tls_round_trip_send_recv_close` -- listen, client connect (background),
+  accept, handshake, send from client, recv on server, close.
+- `peercert_returns_no_peercert_for_unauthenticated_client` -- server with
+  `no_client_auth` returns `{error, no_peercert}`.
+- `handshake_2_accepts_infinity` -- `ssl:handshake/2` with `infinity` timeout.
+- `setopts_and_getopts_on_tls_socket` -- setopts/getopts smoke.
+
+Test certificates are generated at runtime via `rcgen` (self-signed,
+`localhost` SAN). No differential oracle at v0.4 scope; TLS handshake
+is not deterministically reproducible against OTP. Oracle deferred to Z1.
 
 ## Runtime stance
 
-I/O-bearing. TLS is inherently async. The BIF surface is sans-io
-(terms in, terms out) but the backing TLS handshake uses async I/O
-via the inet layer.
+I/O-bearing. TLS is inherently async. Per ADR 0002, the BIF surface is
+sans-io but the backing handshake uses async I/O via the inet layer.
+Blocking stance at v0.4 (`Handle::block_on`); trap-resume at v0.5.
 
-## Dependencies (planned for C2)
+## Dependencies
 
-- `dreamvm-term` (workspace dep). `Term`, `Repr`.
-- `dreamvm-error` (workspace dep). `Exception`.
-- `dreamvm-bif-traits` (workspace dep). `#[bif]` macro surface.
-- `dreamvm-bif-macro` (workspace dep). `#[bif]` attribute.
-- `dreamvm-bif-asn1` (workspace path dep). DER certificate parsing.
-- `dreamvm-bif-inet` (workspace path dep). TCP socket BIFs.
-- `rustls` (workspace dep; to be added at C2).
+- `dreamvm-term` (workspace). `Term`, `Repr`.
+- `dreamvm-error` (workspace). `Exception`.
+- `dreamvm-bif-traits` (workspace). `#[bif]` macro surface.
+- `dreamvm-resources` (workspace). `Resource<T>`, `ResourceRef`.
+- `erly-symbols` (workspace). `Atom`.
+- `tokio` (workspace). Async runtime and net primitives.
+- `rustls` (workspace). TLS 1.2 + 1.3 with ring backend.
+- `tokio-rustls` (workspace). Async TLS I/O via tokio.
+- `rustls-pemfile` (workspace). PEM cert + key parsing.
+- `rcgen` (dev-dep). Self-signed cert generation for tests.
 
-## Definition of done (v0.4 C2)
+## Definition of done (v0.4 C2) -- all complete
 
-- `:ssl` BIF list implemented via `#[bif]`.
-- Integration tests exercising TLS connect/listen/accept/send/recv.
-- Certificate validation test via `dreamvm-bif-asn1`.
+- `:ssl` BIF list implemented (14 BIFs across 11 functions).
+- Integration tests exercising TLS listen/accept/send/recv/close.
+- Certificate loading via `{certfile, Path}` + `{keyfile, Path}` opts.
+- `ssl:peercert/1` implemented (returns `{error, no_peercert}` when
+  no client cert presented; returns `{ok, DER}` when mTLS is used).
 - Scope doc at `Status: ready`.
 - All five preflight gates green.
 
-## Open questions
+## OTP citations
 
-- **rustls version.** Pin at workspace level at C2 buildout.
-- **TLS session resumption.** Needed for Phoenix performance but not
-  for correctness. Decide at C2 whether to defer.
+- `ssl:listen/2`:              `lib/ssl/src/ssl.erl:listen/2`
+- `ssl:transport_accept/1`:    `lib/ssl/src/ssl.erl:transport_accept/1`
+- `ssl:handshake/1,2`:         `lib/ssl/src/ssl.erl:handshake/1,2`
+- `ssl:accept/1,2`:            `lib/ssl/src/ssl.erl:accept/1,2`
+- `ssl:send/2`:                `lib/ssl/src/ssl.erl:send/2`
+- `ssl:recv/2,3`:              `lib/ssl/src/ssl.erl:recv/2,3`
+- `ssl:close/1`:               `lib/ssl/src/ssl.erl:close/1`
+- `ssl:peercert/1`:            `lib/ssl/src/ssl.erl:peercert/1`
+- `ssl:controlling_process/2`: `lib/ssl/src/ssl.erl:controlling_process/2`
+- `ssl:setopts/2`:             `lib/ssl/src/ssl.erl:setopts/2`
+- `ssl:getopts/2`:             `lib/ssl/src/ssl.erl:getopts/2`

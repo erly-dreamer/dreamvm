@@ -104,6 +104,15 @@ ripemd = "0.1"
 sm3 = "0.4"
 hmac = "0.12"
 digest = "0.10"
+# v0.4 C2 TLS crates (dreamvm-bif-ssl).
+# rustls 0.23 + tokio-rustls 0.26 are the current stable pair.
+# rustls-pemfile 2.x is the companion PEM parser; API-stable with rustls 0.23.
+# rcgen 0.13 is used in dev-tests to generate self-signed certs without
+# depending on an external CA or committing raw DER bytes.
+rustls = { version = "0.23", features = ["ring"] }
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
+rcgen = "0.13"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

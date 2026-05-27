@@ -10,6 +10,16 @@ description = "rustls-backed :ssl API surface for TLS in DREAM (v0.4 C2)"
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-resources = { path = "../dreamvm-resources" }
+erly-symbols = { workspace = true }
+tokio = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+rcgen = { workspace = true }
 
 [lints]
 workspace = true

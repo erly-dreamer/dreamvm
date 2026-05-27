@@ -1,0 +1,1340 @@
+//! BIF bodies for `ssl:*`.
+//!
+//! Each function implements the OTP-canonical semantics for its BIF.
+//! All I/O calls use `tokio::runtime::Handle::current().block_on(...)` at
+//! v0.4 (synchronous blocking stance); see crate-level documentation for the
+//! v0.5 trap-resume upgrade path.
+//!
+//! ## Return-value conventions
+//!
+//! All BIFs follow OTP's `{ok, Value} | {error, Reason}` convention.
+//! Successful results return `Term(Repr::Tuple([atom_ok, ...]))`.
+//! Failures return `Term(Repr::Tuple([atom_error, ReasonAtom]))`.
+//! Hard type errors (wrong term shape for a required argument) raise
+//! `Exception::error(badarg)` matching OTP behaviour.
+//!
+//! ## Cert / key loading
+//!
+//! `ssl:listen/2` accepts `{certfile, Path}` and `{keyfile, Path}` in its
+//! options list.  `rustls-pemfile` parses the PEM file; `rustls` builds the
+//! `ServerConfig` from the resulting `CertificateDer` and `PrivateKeyDer`.
+//! OTP cites: `lib/ssl/src/ssl.erl:listen/2`.
+//!
+//! ## Arc-clone bridging pattern (v0.4)
+//!
+//! `Resource<T>::with_value` gives a `&T` inside a closure boundary. Async
+//! methods on `&T` produce futures that borrow `T`, which cannot escape the
+//! closure. The fix: `TlsListenerState` and `TlsSocketState` expose a sync
+//! `clone_inner()` method that clones the inner `Arc<Mutex<...>>`. BIF callers
+//! call `clone_inner()` inside `with_value`, then drive async I/O via
+//! `block_on` on the cloned arc outside the closure.
+//!
+//! ## Blocking stance (v0.4)
+//!
+//! TLS handshake, accept, send, and recv all block the scheduler thread via
+//! `Handle::block_on`. The engineering reason is that `dreamvm-interp`'s
+//! trap-resume machinery is not wired at v0.4.  This is acceptable for single-
+//! process Phoenix acceptance loop testing; must be replaced by trap-resume
+//! before multi-process workloads land at v0.5.  See `docs/crates/dreamvm-bif-ssl.md`.
+//!
+//! ## OTP citations
+//!
+//! - `ssl:listen/2`:            `lib/ssl/src/ssl.erl:listen/2`
+//! - `ssl:transport_accept/1`:  `lib/ssl/src/ssl.erl:transport_accept/1`
+//! - `ssl:handshake/1,2`:       `lib/ssl/src/ssl.erl:handshake/1,2`
+//! - `ssl:accept/1,2`:          `lib/ssl/src/ssl.erl:accept/1,2`
+//! - `ssl:send/2`:              `lib/ssl/src/ssl.erl:send/2`
+//! - `ssl:recv/2,3`:            `lib/ssl/src/ssl.erl:recv/2,3`
+//! - `ssl:close/1`:             `lib/ssl/src/ssl.erl:close/1`
+//! - `ssl:peercert/1`:          `lib/ssl/src/ssl.erl:peercert/1`
+//! - `ssl:controlling_process/2`: `lib/ssl/src/ssl.erl:controlling_process/2`
+//! - `ssl:setopts/2`:           `lib/ssl/src/ssl.erl:setopts/2`
+//! - `ssl:getopts/2`:           `lib/ssl/src/ssl.erl:getopts/2`
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::BufReader;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use dreamvm_error::Exception;
+use dreamvm_resources::Resource;
+use dreamvm_term::{Repr, Term};
+use rustls::ServerConfig;
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use tokio_rustls::TlsAcceptor;
+
+use crate::atoms::{
+    atom_badarg, atom_closed, atom_einval, atom_enoent, atom_error, atom_ok, atom_timeout,
+};
+use crate::resource::{
+    TlsListenerState, TlsSocketState, tls_listener_accept, tls_listener_close, tls_socket_close,
+    tls_socket_peercert, tls_socket_recv, tls_socket_send,
+};
+
+// ---------------------------------------------------------------------------
+// Resource tables (v0.4 bridging pattern)
+// ---------------------------------------------------------------------------
+//
+// Mirrors the thread-local table pattern from `dreamvm-bif-inet::tcp`.
+// At v0.5 a proper typed-downcast API in `dreamvm-resources` will replace this.
+
+thread_local! {
+    static TLS_LISTENER_TABLE: RefCell<HashMap<usize, Resource<TlsListenerState>>> =
+        RefCell::new(HashMap::new());
+    static TLS_SOCKET_TABLE: RefCell<HashMap<usize, Resource<TlsSocketState>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn register_tls_listener(res: Resource<TlsListenerState>) -> (usize, dreamvm_term::ResourceRef) {
+    let rref = res.as_resource_ref();
+    let key = rref.as_ptr() as usize;
+    TLS_LISTENER_TABLE.with(|t| t.borrow_mut().insert(key, res));
+    (key, rref)
+}
+
+fn register_tls_socket(res: Resource<TlsSocketState>) -> (usize, dreamvm_term::ResourceRef) {
+    let rref = res.as_resource_ref();
+    let key = rref.as_ptr() as usize;
+    TLS_SOCKET_TABLE.with(|t| t.borrow_mut().insert(key, res));
+    (key, rref)
+}
+
+fn lookup_tls_listener(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsListenerState>> {
+    let key = rref.as_ptr() as usize;
+    TLS_LISTENER_TABLE.with(|t| t.borrow().get(&key).cloned())
+}
+
+fn lookup_tls_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsSocketState>> {
+    let key = rref.as_ptr() as usize;
+    TLS_SOCKET_TABLE.with(|t| t.borrow().get(&key).cloned())
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Build `{ok, Term}`.
+fn ok_tuple(inner: Term) -> Term {
+    Term(Repr::Tuple(vec![Term::atom(atom_ok()), inner]))
+}
+
+/// Build `{error, Atom}`.
+fn error_tuple(reason: Term) -> Term {
+    Term(Repr::Tuple(vec![Term::atom(atom_error()), reason]))
+}
+
+/// Build `error:badarg` exception.
+fn badarg() -> Exception {
+    Exception::error(Term::atom(atom_badarg()))
+}
+
+/// Map an `std::io::Error` to an OTP-style error atom term.
+fn io_error_term(e: &std::io::Error) -> Term {
+    let atom = match e.kind() {
+        std::io::ErrorKind::TimedOut => atom_timeout(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::NotConnected => atom_closed(),
+        _ => atom_closed(),
+    };
+    Term::atom(atom)
+}
+
+/// Get the tokio handle; panics if called outside a tokio runtime context.
+fn tokio_handle() -> tokio::runtime::Handle {
+    tokio::runtime::Handle::current()
+}
+
+/// Extract a binary or character-list as `Vec<u8>`.
+fn extract_binary_or_list(t: &Term) -> Result<Vec<u8>, Exception> {
+    match &t.0 {
+        Repr::Binary(b) => Ok(b.clone()),
+        Repr::Cons(_) | Repr::Nil => collect_list_bytes(t),
+        _ => Err(badarg()),
+    }
+}
+
+/// Flatten a proper Erlang list of integers 0..=255 to a `Vec<u8>`.
+fn collect_list_bytes(list: &Term) -> Result<Vec<u8>, Exception> {
+    let mut bytes = Vec::new();
+    let mut current = list;
+    loop {
+        match &current.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                match &cell.0.0 {
+                    Repr::Int(n) if (0..=255).contains(n) => bytes.push(*n as u8),
+                    _ => return Err(badarg()),
+                }
+                current = &cell.1;
+            }
+            _ => return Err(badarg()),
+        }
+    }
+    Ok(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Cert / key loading helpers
+// ---------------------------------------------------------------------------
+
+/// Parse options list and extract `certfile` and `keyfile` paths.
+///
+/// Returns `(cert_path, key_path)`.  If either is missing, returns
+/// `{error, einval}` as a `Result::Err(Term)`.
+fn extract_certkey_paths(opts: &Term) -> Result<(String, String), Term> {
+    let mut cert_path: Option<String> = None;
+    let mut key_path: Option<String> = None;
+
+    let mut current = opts;
+    loop {
+        match &current.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                if let Repr::Tuple(elems) = &cell.0.0
+                    && elems.len() == 2
+                    && let Repr::Atom(k) = &elems[0].0
+                {
+                    let key_str = k.atom().as_str().to_string();
+                    let val_bytes = extract_path_bytes(&elems[1]).ok();
+                    match (key_str.as_str(), val_bytes) {
+                        ("certfile", Some(b)) => {
+                            cert_path = Some(String::from_utf8(b).unwrap_or_default());
+                        }
+                        ("keyfile", Some(b)) => {
+                            key_path = Some(String::from_utf8(b).unwrap_or_default());
+                        }
+                        _ => {}
+                    }
+                }
+                current = &cell.1;
+            }
+            _ => break,
+        }
+    }
+
+    match (cert_path, key_path) {
+        (Some(c), Some(k)) => Ok((c, k)),
+        _ => Err(error_tuple(Term::atom(atom_einval()))),
+    }
+}
+
+/// Extract a file path from a term (`Repr::Binary` or char list).
+fn extract_path_bytes(t: &Term) -> Result<Vec<u8>, ()> {
+    match &t.0 {
+        Repr::Binary(b) => Ok(b.clone()),
+        Repr::Cons(_) | Repr::Nil => collect_list_bytes(t).map_err(|_| ()),
+        _ => Err(()),
+    }
+}
+
+/// Load a `rustls::ServerConfig` from PEM cert + key files.
+///
+/// Uses `rustls-pemfile` to parse the PEM files into `CertificateDer` and
+/// `PrivateKeyDer`.  Builds a `ServerConfig` with rustls's default cipher
+/// suites (TLS 1.2 + 1.3) and the ring cryptographic backend.
+///
+/// OTP: `ssl:listen/2` `{certfile, Path}` + `{keyfile, Path}` options.
+/// `lib/ssl/src/ssl.erl:listen/2`.
+fn load_server_config(cert_path: &str, key_path: &str) -> Result<ServerConfig, Term> {
+    // Ensure the ring CryptoProvider is installed.  In a normal DREAM process
+    // the BIF table init would have done this; in tests (and direct cargo test
+    // runs) it may not have been called yet.  `install_default` is idempotent.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    // Load certificate chain.
+    let cert_file =
+        std::fs::File::open(cert_path).map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
+    let mut cert_reader = BufReader::new(cert_file);
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut cert_reader)
+            .filter_map(|c| c.ok())
+            .collect();
+    if certs.is_empty() {
+        return Err(error_tuple(Term::atom(atom_einval())));
+    }
+
+    // Load private key.
+    let key_file =
+        std::fs::File::open(key_path).map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
+    let mut key_reader = BufReader::new(key_file);
+    let private_key = rustls_pemfile::private_key(&mut key_reader)
+        .ok()
+        .flatten()
+        .ok_or_else(|| error_tuple(Term::atom(atom_einval())))?;
+
+    // Build ServerConfig with ring crypto backend.
+    // OTP uses openssl under the hood; we use ring (rustls default) which
+    // supports the same cipher suites via the TLS standard.
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, private_key)
+        .map_err(|_| error_tuple(Term::atom(atom_einval())))?;
+
+    Ok(config)
+}
+
+// ---------------------------------------------------------------------------
+// ssl:listen/2
+// ---------------------------------------------------------------------------
+
+/// `ssl:listen(Port, Opts) -> {ok, ListenSocket} | {error, Reason}`
+///
+/// Bind a TLS listener on `Port`.  `Opts` must include `{certfile, Path}`
+/// and `{keyfile, Path}`.  Returns an opaque `Repr::Resource(TlsListenerState)`
+/// as the TLS listen socket handle.
+///
+/// At v0.4, all other opts are accepted and ignored.  Full option support
+/// (verify, cacerts, versions, ciphers) deferred to v0.5.
+///
+/// OTP: `lib/ssl/src/ssl.erl:listen/2`.
+pub(crate) fn bif_listen_2_inner(port_term: Term, opts_term: Term) -> Result<Term, Exception> {
+    let port: u16 = match &port_term.0 {
+        Repr::Int(n) if (0..=65535).contains(n) => *n as u16,
+        _ => return Err(badarg()),
+    };
+
+    // Extract cert/key paths.  Missing paths return {error, einval} (not badarg).
+    let (cert_path, key_path) = match extract_certkey_paths(&opts_term) {
+        Ok(pair) => pair,
+        Err(err_term) => return Ok(err_term),
+    };
+
+    let server_config = match load_server_config(&cert_path, &key_path) {
+        Ok(cfg) => cfg,
+        Err(err_term) => return Ok(err_term),
+    };
+
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+    let handle = tokio_handle();
+    let listener_result = handle.block_on(async { TcpListener::bind(addr).await });
+
+    match listener_result {
+        Ok(listener) => {
+            let state = Resource::new(TlsListenerState::new(listener, acceptor));
+            let (_key, rref) = register_tls_listener(state);
+            Ok(ok_tuple(Term::resource(rref)))
+        }
+        Err(e) => Ok(error_tuple(io_error_term(&e))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:transport_accept/1
+// ---------------------------------------------------------------------------
+
+/// `ssl:transport_accept(ListenSocket) -> {ok, SslSocket} | {error, Reason}`
+///
+/// Accept the TCP connection and drive the TLS handshake.
+///
+/// OTP splits this into `transport_accept/1` (TCP accept) followed by
+/// `handshake/1` (TLS handshake). DREAM collapses both into a single call at
+/// v0.4 for simplicity; the distinction matters for process scheduling which
+/// is not wired at v0.4.
+///
+/// OTP: `lib/ssl/src/ssl.erl:transport_accept/1`.
+pub(crate) fn bif_transport_accept_1_inner(listener_term: Term) -> Result<Term, Exception> {
+    let rref = match &listener_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
+    let inner_arc: Arc<Mutex<_>> = listener_res
+        .with_value(|ls| ls.clone_inner())
+        .map_err(|_| badarg())?;
+
+    let handle = tokio_handle();
+    let result = handle.block_on(tls_listener_accept(&inner_arc));
+
+    match result {
+        Ok((tls_stream, peer_addr)) => {
+            // Extract the peer certificate DER bytes from the handshake state.
+            let peer_cert_der = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|cert| cert.to_vec());
+
+            let state = Resource::new(TlsSocketState::new(tls_stream, peer_addr, peer_cert_der));
+            let (_key, rref) = register_tls_socket(state);
+            Ok(ok_tuple(Term::resource(rref)))
+        }
+        Err(e) => Ok(error_tuple(io_error_term(&e))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:handshake/1,2
+// ---------------------------------------------------------------------------
+
+/// `ssl:handshake(Socket) -> {ok, SslSocket} | {error, Reason}`
+///
+/// At v0.4 the handshake is already completed inside `transport_accept/1`.
+/// This BIF is a no-op passthrough that returns `{ok, Socket}` unchanged,
+/// matching the shape OTP programs expect.
+///
+/// OTP: `lib/ssl/src/ssl.erl:handshake/1`.
+pub(crate) fn bif_handshake_1_inner(socket_term: Term) -> Result<Term, Exception> {
+    match &socket_term.0 {
+        Repr::Resource(_) => Ok(ok_tuple(socket_term)),
+        _ => Err(badarg()),
+    }
+}
+
+/// `ssl:handshake(Socket, Timeout) -> {ok, SslSocket} | {error, Reason}`
+///
+/// Same as `handshake/1` at v0.4; timeout parameter is validated but ignored.
+///
+/// OTP: `lib/ssl/src/ssl.erl:handshake/2`.
+pub(crate) fn bif_handshake_2_inner(
+    socket_term: Term,
+    timeout_term: Term,
+) -> Result<Term, Exception> {
+    // Validate the timeout shape.
+    match &timeout_term.0 {
+        Repr::Int(n) if *n >= 0 => {}
+        Repr::Atom(a) if a.atom().as_str() == "infinity" => {}
+        _ => return Err(badarg()),
+    }
+    match &socket_term.0 {
+        Repr::Resource(_) => Ok(ok_tuple(socket_term)),
+        _ => Err(badarg()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:accept/1,2
+// ---------------------------------------------------------------------------
+
+/// `ssl:accept(ListenSocket) -> {ok, SslSocket} | {error, Reason}`
+///
+/// Deprecated in OTP >= 21 (replaced by `transport_accept/1` + `handshake/1`),
+/// but still widely called in older Phoenix versions.  Delegates to
+/// `transport_accept/1` for compatibility.
+///
+/// OTP: `lib/ssl/src/ssl.erl:accept/1`.
+pub(crate) fn bif_accept_1_inner(listener_term: Term) -> Result<Term, Exception> {
+    bif_transport_accept_1_inner(listener_term)
+}
+
+/// `ssl:accept(ListenSocket, Timeout) -> {ok, SslSocket} | {error, Reason}`
+///
+/// Accept with timeout.  At v0.4 the timeout is respected at the TCP layer
+/// via tokio's `timeout` wrapper; the TLS handshake is not separately bounded.
+///
+/// OTP: `lib/ssl/src/ssl.erl:accept/2`.
+pub(crate) fn bif_accept_2_inner(
+    listener_term: Term,
+    timeout_term: Term,
+) -> Result<Term, Exception> {
+    let timeout_ms: Option<u64> = match &timeout_term.0 {
+        Repr::Int(n) if *n >= 0 => Some(*n as u64),
+        Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
+        _ => return Err(badarg()),
+    };
+
+    let rref = match &listener_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
+    let inner_arc: Arc<Mutex<_>> = listener_res
+        .with_value(|ls| ls.clone_inner())
+        .map_err(|_| badarg())?;
+
+    let handle = tokio_handle();
+    let result = match timeout_ms {
+        None => handle.block_on(tls_listener_accept(&inner_arc)),
+        Some(ms) => {
+            let duration = std::time::Duration::from_millis(ms);
+            handle.block_on(async {
+                match tokio::time::timeout(duration, tls_listener_accept(&inner_arc)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+                }
+            })
+        }
+    };
+
+    match result {
+        Ok((tls_stream, peer_addr)) => {
+            let peer_cert_der = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|cert| cert.to_vec());
+            let state = Resource::new(TlsSocketState::new(tls_stream, peer_addr, peer_cert_der));
+            let (_key, rref) = register_tls_socket(state);
+            Ok(ok_tuple(Term::resource(rref)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            Ok(error_tuple(Term::atom(atom_timeout())))
+        }
+        Err(e) => Ok(error_tuple(io_error_term(&e))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:send/2
+// ---------------------------------------------------------------------------
+
+/// `ssl:send(Socket, Data) -> ok | {error, Reason}`
+///
+/// Send bytes over a TLS connection.  `Data` must be a binary.
+///
+/// OTP: `lib/ssl/src/ssl.erl:send/2`.
+pub(crate) fn bif_send_2_inner(socket_term: Term, data_term: Term) -> Result<Term, Exception> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    let data = extract_binary_or_list(&data_term)?;
+
+    let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
+    let inner_arc: Arc<Mutex<_>> = socket_res
+        .with_value(|ss| ss.clone_inner())
+        .map_err(|_| badarg())?;
+
+    let handle = tokio_handle();
+    let result = handle.block_on(tls_socket_send(&inner_arc, data));
+
+    match result {
+        Ok(()) => Ok(Term::atom(atom_ok())),
+        Err(e) => Ok(error_tuple(io_error_term(&e))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:recv/2,3
+// ---------------------------------------------------------------------------
+
+/// `ssl:recv(Socket, Length) -> {ok, Data} | {error, Reason}`
+///
+/// Receive bytes from a TLS connection.
+///
+/// - `Length == 0`: return available bytes (up to 4096).
+/// - `Length > 0`: block until exactly `Length` bytes received.
+///
+/// OTP: `lib/ssl/src/ssl.erl:recv/2`.
+pub(crate) fn bif_recv_2_inner(socket_term: Term, length_term: Term) -> Result<Term, Exception> {
+    let length: usize = match &length_term.0 {
+        Repr::Int(n) if *n >= 0 => *n as usize,
+        _ => return Err(badarg()),
+    };
+
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
+    let inner_arc: Arc<Mutex<_>> = socket_res
+        .with_value(|ss| ss.clone_inner())
+        .map_err(|_| badarg())?;
+
+    let handle = tokio_handle();
+    let result = handle.block_on(tls_socket_recv(&inner_arc, length));
+
+    match result {
+        Ok(data) => Ok(ok_tuple(Term(Repr::Binary(data)))),
+        Err(e) => Ok(error_tuple(io_error_term(&e))),
+    }
+}
+
+/// `ssl:recv(Socket, Length, Timeout) -> {ok, Data} | {error, Reason}`
+///
+/// Receive bytes with a timeout in milliseconds.
+///
+/// OTP: `lib/ssl/src/ssl.erl:recv/3`.
+pub(crate) fn bif_recv_3_inner(
+    socket_term: Term,
+    length_term: Term,
+    timeout_term: Term,
+) -> Result<Term, Exception> {
+    let length: usize = match &length_term.0 {
+        Repr::Int(n) if *n >= 0 => *n as usize,
+        _ => return Err(badarg()),
+    };
+
+    let timeout_ms: Option<u64> = match &timeout_term.0 {
+        Repr::Int(n) if *n >= 0 => Some(*n as u64),
+        Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
+        _ => return Err(badarg()),
+    };
+
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
+    let inner_arc: Arc<Mutex<_>> = socket_res
+        .with_value(|ss| ss.clone_inner())
+        .map_err(|_| badarg())?;
+
+    let handle = tokio_handle();
+    let result = match timeout_ms {
+        None => handle.block_on(tls_socket_recv(&inner_arc, length)),
+        Some(ms) => {
+            let duration = std::time::Duration::from_millis(ms);
+            handle.block_on(async {
+                match tokio::time::timeout(duration, tls_socket_recv(&inner_arc, length)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+                }
+            })
+        }
+    };
+
+    match result {
+        Ok(data) => Ok(ok_tuple(Term(Repr::Binary(data)))),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            Ok(error_tuple(Term::atom(atom_timeout())))
+        }
+        Err(e) => Ok(error_tuple(io_error_term(&e))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:close/1
+// ---------------------------------------------------------------------------
+
+/// `ssl:close(Socket) -> ok`
+///
+/// Close a TLS socket or a TLS listening socket.  Always returns `ok`,
+/// matching OTP's `ssl:close/1` which returns `ok` even if the socket was
+/// already closed.
+///
+/// Sends a TLS `close_notify` alert before dropping the socket.
+///
+/// OTP: `lib/ssl/src/ssl.erl:close/1`.
+pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    let key = rref.as_ptr() as usize;
+    let handle = tokio_handle();
+
+    // Try as a TLS socket first, then as a TLS listener.
+    let socket_arc = TLS_SOCKET_TABLE.with(|t| {
+        t.borrow()
+            .get(&key)
+            .and_then(|res| res.with_value(|ss| ss.clone_inner()).ok())
+    });
+
+    if let Some(arc) = socket_arc {
+        handle.block_on(tls_socket_close(&arc));
+        TLS_SOCKET_TABLE.with(|t| t.borrow_mut().remove(&key));
+        return Ok(Term::atom(atom_ok()));
+    }
+
+    let listener_arc = TLS_LISTENER_TABLE.with(|t| {
+        t.borrow()
+            .get(&key)
+            .and_then(|res| res.with_value(|ls| ls.clone_inner()).ok())
+    });
+
+    if let Some(arc) = listener_arc {
+        handle.block_on(tls_listener_close(&arc));
+        TLS_LISTENER_TABLE.with(|t| t.borrow_mut().remove(&key));
+    }
+
+    // OTP always returns ok, even for unknown / already-closed handles.
+    Ok(Term::atom(atom_ok()))
+}
+
+// ---------------------------------------------------------------------------
+// ssl:peercert/1
+// ---------------------------------------------------------------------------
+
+/// `ssl:peercert(Socket) -> {ok, Cert} | {error, no_peercert}`
+///
+/// Return the DER-encoded peer certificate.  `Cert` is a `Repr::Binary`.
+///
+/// At v0.4 the peer certificate is extracted from the rustls handshake
+/// state immediately after `transport_accept/1` completes.  Server-side
+/// TLS connections will typically not have a peer cert unless mutual TLS
+/// is configured (deferred to v0.5).
+///
+/// OTP: `lib/ssl/src/ssl.erl:peercert/1`.
+pub(crate) fn bif_peercert_1_inner(socket_term: Term) -> Result<Term, Exception> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
+    let inner_arc: Arc<Mutex<_>> = socket_res
+        .with_value(|ss| ss.clone_inner())
+        .map_err(|_| badarg())?;
+
+    let handle = tokio_handle();
+    let cert_opt = handle.block_on(tls_socket_peercert(&inner_arc));
+
+    match cert_opt {
+        Some(der) => Ok(ok_tuple(Term(Repr::Binary(der)))),
+        None => {
+            let no_peercert =
+                erly_symbols::Atom::from_utf8(b"no_peercert").expect("valid ASCII atom");
+            Ok(error_tuple(Term::atom(no_peercert)))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:controlling_process/2
+// ---------------------------------------------------------------------------
+
+/// `ssl:controlling_process(Socket, Pid) -> ok | {error, Reason}`
+///
+/// Register a PID as the controlling process for a TLS socket.  At v0.4 the
+/// process model is not wired to TLS sockets (pid-to-socket notification
+/// requires the scheduler integration that lands at v0.5).  This BIF accepts
+/// any `Repr::Resource` socket and any `Repr::Pid` argument and returns `ok`
+/// without actually transferring ownership.  The correct v0.5 behaviour is:
+/// transfer socket control so that `{ssl, Socket, Data}` messages are
+/// delivered to the new owner.
+///
+/// OTP: `lib/ssl/src/ssl.erl:controlling_process/2`.
+pub(crate) fn bif_controlling_process_2_inner(
+    socket_term: Term,
+    pid_term: Term,
+) -> Result<Term, Exception> {
+    match (&socket_term.0, &pid_term.0) {
+        (Repr::Resource(_), Repr::Pid(_)) => Ok(Term::atom(atom_ok())),
+        _ => Err(badarg()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:setopts/2
+// ---------------------------------------------------------------------------
+
+/// `ssl:setopts(Socket, Opts) -> ok | {error, Reason}`
+///
+/// Set options on a TLS socket.  At v0.4 recognised options are accepted and
+/// ignored (no kernel-level application).  Deferred to v0.5.
+///
+/// OTP: `lib/ssl/src/ssl.erl:setopts/2`.
+pub(crate) fn bif_setopts_2_inner(socket_term: Term, opts_term: Term) -> Result<Term, Exception> {
+    match &socket_term.0 {
+        Repr::Resource(_) => {}
+        _ => return Err(badarg()),
+    }
+
+    let mut current = &opts_term;
+    loop {
+        match &current.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                validate_opt_entry(&cell.0)?;
+                current = &cell.1;
+            }
+            _ => return Err(badarg()),
+        }
+    }
+
+    Ok(Term::atom(atom_ok()))
+}
+
+fn validate_opt_entry(opt: &Term) -> Result<(), Exception> {
+    match &opt.0 {
+        Repr::Atom(_) => Ok(()),
+        Repr::Tuple(elems) if elems.len() == 2 => Ok(()),
+        _ => Err(badarg()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:getopts/2
+// ---------------------------------------------------------------------------
+
+/// `ssl:getopts(Socket, OptNames) -> {ok, OptList} | {error, Reason}`
+///
+/// Get TLS socket options.  At v0.4 recognised option names return placeholder
+/// default values; the actual state is not read.
+///
+/// OTP: `lib/ssl/src/ssl.erl:getopts/2`.
+pub(crate) fn bif_getopts_2_inner(socket_term: Term, names_term: Term) -> Result<Term, Exception> {
+    match &socket_term.0 {
+        Repr::Resource(_) => {}
+        _ => return Err(badarg()),
+    }
+
+    let mut pairs: Vec<Term> = Vec::new();
+    let mut current = &names_term;
+    loop {
+        match &current.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                if let Some(pair) = getopts_pair(&cell.0) {
+                    pairs.push(pair);
+                }
+                current = &cell.1;
+            }
+            _ => return Err(badarg()),
+        }
+    }
+
+    let list = pairs.into_iter().rev().fold(Term(Repr::Nil), |tail, head| {
+        Term(Repr::Cons(Box::new((head, tail))))
+    });
+    Ok(ok_tuple(list))
+}
+
+fn getopts_pair(name: &Term) -> Option<Term> {
+    let name_str = match &name.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return None,
+    };
+
+    let value: Term = match name_str.as_str() {
+        "active" => Term::atom(atom_false()),
+        "binary" => Term::atom(atom_true()),
+        "packet" => Term::from(0i64),
+        _ => return None,
+    };
+
+    Some(Term(Repr::Tuple(vec![name.clone(), value])))
+}
+
+fn atom_true() -> erly_symbols::Atom {
+    crate::atoms::atom_true()
+}
+
+fn atom_false() -> erly_symbols::Atom {
+    crate::atoms::atom_false()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    //! Integration tests for `dreamvm-bif-ssl`.
+    //!
+    //! ## Test certificate
+    //!
+    //! Tests generate a self-signed certificate + private key pair at runtime
+    //! using `rcgen`.  Both are written to temporary files so that `ssl:listen/2`
+    //! can load them via its `{certfile, Path}` / `{keyfile, Path}` opts.
+    //! Using `rcgen` avoids committing raw DER/PEM bytes to the repository and
+    //! keeps the generated cert fresh (avoids stale `NotBefore`/`NotAfter`).
+    //!
+    //! ## Thread-local resource table and test design
+    //!
+    //! `TLS_LISTENER_TABLE` and `TLS_SOCKET_TABLE` are thread-local.  All
+    //! resource registrations and BIF calls must happen on the same OS thread.
+    //!
+    //! The TLS client in each test lives entirely in a background thread: it
+    //! connects, completes the TLS handshake, and communicates with the test
+    //! thread via `std::sync::mpsc` channels.  The server side (DREAM's
+    //! `TlsSocketState`) is registered only on the test thread.  This avoids
+    //! the type mismatch between `tokio_rustls::client::TlsStream` (used by
+    //! the background TLS client) and `tokio_rustls::server::TlsStream` (used
+    //! by `TlsSocketState`).
+    //!
+    //! ## Runtime
+    //!
+    //! Shared `OnceLock<tokio::runtime::Runtime>` identical to the bif-inet
+    //! pattern.
+
+    use std::io::Write;
+    use std::sync::OnceLock;
+
+    use dreamvm_term::Repr;
+    use rcgen::generate_simple_self_signed;
+
+    use super::*;
+
+    fn rt() -> &'static tokio::runtime::Runtime {
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(|| {
+            // rustls 0.23 requires a process-level CryptoProvider to be
+            // installed before any TLS operations.  We use the `ring` backend
+            // (same as production code).  `install_default` is idempotent if
+            // called more than once; it is a no-op if a provider is already set.
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            tokio::runtime::Runtime::new().expect("test tokio multi-thread runtime")
+        })
+    }
+
+    fn int(n: i64) -> Term {
+        Term::from(n)
+    }
+
+    fn atom_term(s: &str) -> Term {
+        let a: erly_symbols::Atom = s.parse().expect("valid atom");
+        Term::atom(a)
+    }
+
+    fn binary(b: &[u8]) -> Term {
+        Term(Repr::Binary(b.to_vec()))
+    }
+
+    fn nil() -> Term {
+        Term(Repr::Nil)
+    }
+
+    fn list(items: Vec<Term>) -> Term {
+        items
+            .into_iter()
+            .rev()
+            .fold(nil(), |t, h| Term(Repr::Cons(Box::new((h, t)))))
+    }
+
+    fn is_ok_atom(t: &Term) -> bool {
+        match &t.0 {
+            Repr::Atom(a) => a.atom().as_str() == "ok",
+            _ => false,
+        }
+    }
+
+    fn rref_term(t: &Term) -> Term {
+        match &t.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("expected 2-tuple, got {t:?}"),
+        }
+    }
+
+    fn is_ok_tuple(t: &Term) -> bool {
+        match &t.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => match &elems[0].0 {
+                Repr::Atom(a) => a.atom().as_str() == "ok",
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn expect_ok_binary(t: Term) -> Vec<u8> {
+        match t.0 {
+            Repr::Tuple(ref elems) if elems.len() == 2 => match &elems[1].0 {
+                Repr::Binary(b) => b.clone(),
+                _ => panic!("expected Binary in ok tuple, got {t:?}"),
+            },
+            _ => panic!("expected {{ok, Binary}}, got {t:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Cert generation helpers
+    // -----------------------------------------------------------------------
+
+    /// Generate a self-signed certificate + PKCS#8 private key.
+    /// Returns `(cert_pem, key_pem)` as byte vectors.
+    fn gen_self_signed() -> (Vec<u8>, Vec<u8>) {
+        let cert = generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("rcgen must generate a self-signed cert");
+        let cert_pem = cert.cert.pem().into_bytes();
+        let key_pem = cert.key_pair.serialize_pem().into_bytes();
+        (cert_pem, key_pem)
+    }
+
+    /// Write PEM bytes to a named temp file; return the path string.
+    fn write_temp_pem(prefix: &str, pem: &[u8]) -> String {
+        let path = format!("/tmp/dreamvm-ssl-test-{prefix}-{}.pem", std::process::id());
+        let mut f = std::fs::File::create(&path).expect("create temp pem file");
+        f.write_all(pem).expect("write pem");
+        path
+    }
+
+    /// Build an `ssl:listen/2` opts list with certfile + keyfile paths.
+    fn listen_opts(cert_path: &str, key_path: &str) -> Term {
+        let certfile_opt = Term(Repr::Tuple(vec![
+            atom_term("certfile"),
+            binary(cert_path.as_bytes()),
+        ]));
+        let keyfile_opt = Term(Repr::Tuple(vec![
+            atom_term("keyfile"),
+            binary(key_path.as_bytes()),
+        ]));
+        list(vec![certfile_opt, keyfile_opt])
+    }
+
+    /// Build a `rustls::ClientConfig` that skips server cert verification.
+    ///
+    /// DANGER: test-only. Accepts any certificate.
+    fn insecure_client_config() -> std::sync::Arc<rustls::ClientConfig> {
+        use rustls::client::danger::{
+            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+        };
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+        use rustls::{DigitallySignedStruct, Error, SignatureScheme};
+
+        #[derive(Debug)]
+        struct NoVerifier;
+
+        impl ServerCertVerifier for NoVerifier {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &CertificateDer<'_>,
+                _intermediates: &[CertificateDer<'_>],
+                _server_name: &ServerName<'_>,
+                _ocsp: &[u8],
+                _now: UnixTime,
+            ) -> Result<ServerCertVerified, Error> {
+                Ok(ServerCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                rustls::crypto::ring::default_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+
+        std::sync::Arc::new(
+            rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(std::sync::Arc::new(NoVerifier))
+                .with_no_client_auth(),
+        )
+    }
+
+    /// Spawn a TLS client on a background thread.
+    ///
+    /// The background thread:
+    /// 1. Connects to `port` via a TLS client (insecure cert verification).
+    /// 2. Signals readiness by sending `()` on `ready_tx`.
+    /// 3. Sends whatever bytes arrive on `data_to_send_rx`.
+    /// 4. After receiving all bytes-to-send, signals `done_tx`.
+    ///
+    /// Returns `(ready_rx, data_to_send_tx, done_rx)` so the test thread can
+    /// coordinate.  The background thread stays alive until `data_to_send_tx`
+    /// is dropped (channel closed).
+    fn spawn_tls_client(
+        port: u16,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<Vec<u8>>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        use tokio_rustls::TlsConnector;
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (data_tx, data_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let client_config = insecure_client_config();
+
+        std::thread::spawn(move || {
+            // Ensure the ring provider is set in this thread's context too;
+            // install_default is idempotent once set globally.
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("client thread runtime");
+            rt.block_on(async move {
+                let addr = std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    port,
+                );
+                let tcp = tokio::net::TcpStream::connect(addr)
+                    .await
+                    .expect("client tcp connect");
+                let connector = TlsConnector::from(client_config);
+                let server_name = rustls::pki_types::ServerName::try_from("localhost")
+                    .expect("valid server name");
+                let mut tls_stream = connector
+                    .connect(server_name, tcp)
+                    .await
+                    .expect("client tls handshake");
+                // Signal handshake complete.
+                ready_tx.send(()).expect("ready send");
+                // Send any bytes the test wants us to send.
+                while let Ok(data) = data_rx.recv() {
+                    tls_stream.write_all(&data).await.expect("client write");
+                }
+                // Flush and shutdown.
+                let _ = tls_stream.shutdown().await;
+                done_tx.send(()).ok();
+            });
+        });
+
+        (ready_rx, data_tx, done_rx)
+    }
+
+    /// Extract the local port from a `{ok, ListenSocket}` term.
+    fn listener_port(listener_rref_t: &Term) -> u16 {
+        let listener_rref = match &listener_rref_t.0 {
+            Repr::Resource(r) => r.clone(),
+            _ => panic!("expected Resource"),
+        };
+        TLS_LISTENER_TABLE
+            .with(|t| {
+                t.borrow()
+                    .get(&(listener_rref.as_ptr() as usize))
+                    .and_then(|res| res.with_value(|ls| ls.local_addr()).ok())
+                    .map(|addr| addr.port())
+            })
+            .expect("port from listener")
+    }
+
+    // -----------------------------------------------------------------------
+    // listen tests (no TLS client needed)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn listen_without_certfile_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+        let result = bif_listen_2_inner(int(0), nil());
+        assert!(result.is_ok());
+        let t = result.unwrap();
+        // Should be {error, einval} since no certfile/keyfile opts given.
+        match &t.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => match &elems[0].0 {
+                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "error"),
+                other => panic!("expected error atom, got {other:?}"),
+            },
+            other => panic!("expected 2-tuple, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn listen_on_port_zero_returns_resource() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert", &cert_pem);
+        let key_path = write_temp_pem("key", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let result = bif_listen_2_inner(int(0), opts);
+        assert!(result.is_ok(), "listen must not raise");
+        let t = result.unwrap();
+        assert!(
+            is_ok_tuple(&t),
+            "listen must return {{ok, ListenSocket}}: {t:?}"
+        );
+    }
+
+    #[test]
+    fn listen_with_invalid_port_returns_badarg() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-inv", &cert_pem);
+        let key_path = write_temp_pem("key-inv", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let result = bif_listen_2_inner(int(65536), opts);
+        assert!(result.is_err(), "port 65536 must raise badarg");
+    }
+
+    // -----------------------------------------------------------------------
+    // TLS round-trip: listen + connect + handshake + send + recv + close
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn tls_round_trip_send_recv_close() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-rt", &cert_pem);
+        let key_path = write_temp_pem("key-rt", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        // 1. Listen on an OS-assigned port.
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        assert!(
+            is_ok_tuple(&listen_result),
+            "listen must return {{ok, ListenSocket}}"
+        );
+        let listener_rref_t = rref_term(&listen_result);
+        let port = listener_port(&listener_rref_t);
+        assert!(port > 0, "OS-assigned port must be > 0");
+
+        // 2. Spawn TLS client on background thread; wait for handshake.
+        let (ready_rx, data_tx, _done_rx) = spawn_tls_client(port);
+
+        // 3. Accept on the server side (TLS handshake included).
+        let accept_result =
+            bif_accept_1_inner(listener_rref_t.clone()).expect("accept must not raise");
+        assert!(
+            is_ok_tuple(&accept_result),
+            "accept must return {{ok, SslSocket}}: {accept_result:?}"
+        );
+        let server_rref_t = rref_term(&accept_result);
+
+        // 4. Wait for client to signal handshake done.
+        ready_rx.recv().expect("client must signal ready");
+
+        // 5. Handshake passthrough (already complete inside accept).
+        let hs_result =
+            bif_handshake_1_inner(server_rref_t.clone()).expect("handshake must not raise");
+        assert!(
+            is_ok_tuple(&hs_result),
+            "handshake must return {{ok, SslSocket}}"
+        );
+
+        // 6. Send "hello_tls" from the background client to the server.
+        data_tx.send(b"hello_tls".to_vec()).expect("data send");
+
+        // 7. Recv 9 bytes on the server side.
+        let recv_result =
+            bif_recv_2_inner(server_rref_t.clone(), int(9)).expect("recv must not raise");
+        let data = expect_ok_binary(recv_result);
+        assert_eq!(data, b"hello_tls", "recv must return sent bytes");
+
+        // 8. Close the server socket and listener.
+        let close_server = bif_close_1_inner(server_rref_t).expect("close server must not raise");
+        assert!(is_ok_atom(&close_server), "close server must return ok");
+        let close_listener =
+            bif_close_1_inner(listener_rref_t).expect("close listener must not raise");
+        assert!(is_ok_atom(&close_listener), "close listener must return ok");
+    }
+
+    // -----------------------------------------------------------------------
+    // ssl:peercert/1 -- no peercert for unauthenticated client
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn peercert_returns_no_peercert_for_unauthenticated_client() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-pc", &cert_pem);
+        let key_path = write_temp_pem("key-pc", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listener_rref_t = rref_term(&listen_result);
+        let port = listener_port(&listener_rref_t);
+
+        let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
+
+        let accept_result =
+            bif_accept_1_inner(listener_rref_t.clone()).expect("accept must not raise");
+        let server_rref_t = rref_term(&accept_result);
+        ready_rx.recv().expect("client must signal ready");
+
+        // The client did not present a certificate.  peercert must return
+        // {error, no_peercert}.
+        let peercert_result =
+            bif_peercert_1_inner(server_rref_t.clone()).expect("peercert must not raise");
+        match &peercert_result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => match &elems[0].0 {
+                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "error", "expected error"),
+                other => panic!("expected error atom, got {other:?}"),
+            },
+            other => panic!("expected 2-tuple, got {other:?}"),
+        }
+
+        let _ = bif_close_1_inner(server_rref_t);
+        let _ = bif_close_1_inner(listener_rref_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // ssl:handshake/2 -- timeout parameter validation
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn handshake_2_accepts_infinity() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-hs2", &cert_pem);
+        let key_path = write_temp_pem("key-hs2", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listener_rref_t = rref_term(&listen_result);
+        let port = listener_port(&listener_rref_t);
+
+        let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
+
+        let accept_result =
+            bif_accept_1_inner(listener_rref_t.clone()).expect("accept must not raise");
+        let server_rref_t = rref_term(&accept_result);
+        ready_rx.recv().expect("client must signal ready");
+
+        let hs = bif_handshake_2_inner(server_rref_t.clone(), atom_term("infinity"))
+            .expect("handshake/2 must not raise");
+        assert!(
+            is_ok_tuple(&hs),
+            "handshake/2 with infinity must return {{ok, _}}"
+        );
+
+        let _ = bif_close_1_inner(server_rref_t);
+        let _ = bif_close_1_inner(listener_rref_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // ssl:setopts/2 + ssl:getopts/2 smoke
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn setopts_and_getopts_on_tls_socket() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-opts", &cert_pem);
+        let key_path = write_temp_pem("key-opts", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listener_rref_t = rref_term(&listen_result);
+        let port = listener_port(&listener_rref_t);
+
+        let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
+
+        let accept_result =
+            bif_accept_1_inner(listener_rref_t.clone()).expect("accept must not raise");
+        let server_rref_t = rref_term(&accept_result);
+        ready_rx.recv().expect("client must signal ready");
+
+        // setopts: [{active, false}, binary]
+        let active_opt = Term(Repr::Tuple(vec![atom_term("active"), atom_term("false")]));
+        let binary_opt = atom_term("binary");
+        let set_opts = list(vec![active_opt, binary_opt]);
+        let set_result =
+            bif_setopts_2_inner(server_rref_t.clone(), set_opts).expect("setopts must not raise");
+        assert!(is_ok_atom(&set_result), "setopts must return ok");
+
+        // getopts: [active, packet]
+        let get_names = list(vec![atom_term("active"), atom_term("packet")]);
+        let get_result =
+            bif_getopts_2_inner(server_rref_t.clone(), get_names).expect("getopts must not raise");
+        assert!(is_ok_tuple(&get_result), "getopts must return {{ok, List}}");
+
+        let _ = bif_close_1_inner(server_rref_t);
+        let _ = bif_close_1_inner(listener_rref_t);
+    }
+}
