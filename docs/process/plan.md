@@ -22,11 +22,29 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**A2 / A6 in-flight** (parallel worktrees); B1 (`08e8e8c`) and
-B3 (`9583bc5`) landed. After A2 + A6 close, dispatch A3 + A4 + A5
-+ B2 in the next parallel wave.
+**A3 / A4 / B2 in-flight** (parallel worktrees). After they close,
+dispatch A5 (sequential, depends on the BIF crates A3/A4 just touched)
+and C1/C2/C3 (C2 unblocked since B3 + A6 landed).
 
 ## Last completed
+
+**A6 landed at `10139be`** (2026-05-27, worktree cherry-pick).
+`dreamvm-bif-inet` ships 13 BIFs (`gen_tcp:listen/2`, `accept/1,2`,
+`connect/3`, `send/2`, `recv/2,3`, `close/1`, plus 6 `inet:*` BIFs).
+Erly-consumption decision: no `erly-inet-tokio` exists, so consume
+`tokio::net` directly. v0.4 blocking stance: `Handle::block_on`
+synchronous; trap-resume deferred to v0.5. 9 integration tests.
+Recovered cleanly after a worktree-isolation leak (files were
+written into main instead of the worktree; coordinator relocated
+them, agent rebased + finished).
+
+**A2 landed at `5b33025`** (2026-05-27, worktree cherry-pick).
+`dreamvm-bif-crypto` algorithm sweep: 14 hash algorithms total
+(adds sha224/384/512_224/512_256, sha3_224/384, ripemd160, sm3)
++ `crypto:hash_xof/3` for shake128/256 + `crypto:mac/4` HMAC across
+all 14 algos + streaming hash (`hash_init/update/final`) via
+`Repr::Resource`. Adds `ErasedResource::as_any()` to enable typed
+downcast from the term. 30 new oracle entries (44 total).
 
 **B3 landed at `9583bc5`** (2026-05-27, worktree cherry-pick).
 `dreamvm-bif-asn1` ships 3 BIFs (`decode_ber_tlv/1`, `encode_ber_tlv/1`,
