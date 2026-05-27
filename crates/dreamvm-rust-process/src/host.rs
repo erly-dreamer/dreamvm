@@ -1,7 +1,7 @@
 //! `RustProcessHost` -- the runtime wrapper that drives a `RustProcess` impl.
 
 use dreamvm_mailbox::RecvResult;
-use dreamvm_process::{ProcessStatus, ProcessTable};
+use dreamvm_process::{ExitReason, ProcessTable};
 use dreamvm_resources::Resource;
 use dreamvm_term::{ResourceRef, Term};
 use erly_symbols::Pid as ErlPid;
@@ -49,6 +49,26 @@ pub struct RustProcessHost<T: RustProcess> {
     /// impl; the resource is used purely for GC-hook coverage per post-mortem
     /// #9).
     resource: Resource<T>,
+}
+
+impl<T: RustProcess> Drop for RustProcessHost<T> {
+    /// Safety-net close: if the host is dropped without an explicit `exit()`
+    /// call (e.g. during exception-unwind), force-close the underlying
+    /// `Resource<T>` so that any held NIF resources release and `T::drop`
+    /// runs.
+    ///
+    /// The process-table entry is NOT cleaned up here -- that requires a
+    /// `&mut ProcessTable` which is unavailable in a `Drop` impl. Callers must
+    /// call `host.exit(&mut table)` for a clean BEAM-faithful exit (link
+    /// propagation, monitor DOWN delivery, table removal). This `Drop` is a
+    /// last-resort safety net for unwind paths only.
+    fn drop(&mut self) {
+        // `Resource::as_resource_ref()` produces a `ResourceRef` that shares
+        // the same `Arc`. `ResourceRef::close(&self)` calls `force_close` on
+        // the erased inner, which is idempotent: if `exit()` already closed it,
+        // this is a no-op.
+        self.resource.as_resource_ref().close();
+    }
 }
 
 impl<T: RustProcess> RustProcessHost<T> {
@@ -109,26 +129,34 @@ impl<T: RustProcess> RustProcessHost<T> {
         replies
     }
 
-    /// Mark the process as exited, force-close the resource, and consume
-    /// the host.
+    /// Exit the process: propagate exit signals to links, deliver DOWN to
+    /// monitors, remove the process from the table, and force-close the
+    /// resource.
+    ///
+    /// Delegates to `ProcessTable::exit_process` for the BEAM-faithful exit
+    /// sequence (link propagation, monitor DOWN delivery, table removal), then
+    /// closes the underlying `Resource<T>` so that `T::drop` runs immediately.
     ///
     /// After this call:
+    /// - Linked processes have received the exit signal.
+    /// - Monitor observers have received `{'DOWN', Ref, process, Pid, normal}`.
+    /// - The process entry has been removed from the table.
     /// - The resource is force-closed (`T::drop` runs immediately).
-    /// - The process status in the table is set to `Exited`.
     ///
     /// This satisfies the drop-hook test requirement (post-mortem #5 / #9):
     /// the resource closes at a well-defined point, exercising the same
     /// explicit-close path that `ForceCloseResourceDropHook::on_term_dropped`
     /// calls when the GC collects a `Repr::Resource` term.
     pub fn exit(self, table: &mut ProcessTable) {
-        // Mark the process exited in the table (if still present).
-        if let Some(proc) = table.get_mut(&self.pid) {
-            proc.status = ProcessStatus::Exited;
-        }
+        // Full BEAM-faithful exit: propagates to links, delivers DOWN to
+        // monitors, and removes the process from the table.
+        table.exit_process(&self.pid, ExitReason::Normal);
 
-        // Force-close the resource: T::drop runs immediately (idempotent).
-        // This is the same path ForceCloseResourceDropHook takes.
-        self.resource.close();
+        // Force-close the resource via ResourceRef::close (takes &self) so we
+        // avoid moving self.resource out of a type that has a Drop impl.
+        // Idempotent: the Drop impl will call this again when self drops, but
+        // force_close is a no-op once the Option<T> is already None.
+        self.resource.as_resource_ref().close();
     }
 
     /// Returns `true` if the wrapped resource has been closed.

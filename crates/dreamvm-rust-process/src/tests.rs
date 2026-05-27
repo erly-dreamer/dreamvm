@@ -146,17 +146,14 @@ fn drive_on_empty_mailbox_returns_empty() {
 }
 
 #[test]
-fn exit_sets_status_to_exited() {
+fn exit_removes_process_from_table() {
     let mut table = make_table();
     let (pid, host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
+    assert!(table.contains(&pid), "process must be in table before exit");
     host.exit(&mut table);
-    let proc = table
-        .get(&pid)
-        .expect("process must still be in table after exit");
-    assert_eq!(
-        proc.status,
-        ProcessStatus::Exited,
-        "exit() must set status to Exited"
+    assert!(
+        !table.contains(&pid),
+        "exit() must remove the process from the table (BEAM-faithful exit_process)"
     );
 }
 
@@ -265,4 +262,41 @@ fn pid_is_unique_per_spawn() {
     let (pid1, _h1) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
     let (pid2, _h2) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
     assert_ne!(pid1, pid2, "each spawn must produce a distinct pid");
+}
+
+#[test]
+fn drop_without_exit_closes_resource() {
+    // Verifies the Drop safety-net: constructing a host and dropping it without
+    // calling exit() must force-close the resource so T::drop runs. This covers
+    // exception-unwind paths where the caller never reaches the explicit exit
+    // call.
+    let dropped = Arc::new(AtomicBool::new(false));
+    let notifier = DropNotifier {
+        dropped: Arc::clone(&dropped),
+    };
+    let mut table = make_table();
+    let (_, host) = spawn_rust_process(notifier, SpawnOpts::default(), &mut table);
+    let resource_ref = host.as_resource_ref();
+
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "DropNotifier must not fire before host is dropped"
+    );
+
+    // Drop the host without calling exit(). The Drop impl must force-close
+    // the resource, which drops the inner Option<T>. The DropNotifier fires
+    // when the last Arc holding the value is released.
+    drop(host);
+
+    assert!(
+        resource_ref.is_closed(),
+        "resource must be closed after host is dropped without exit()"
+    );
+    // The Arc inside Resource<T> still holds a reference (via resource_ref's
+    // cloned Arc), but the value (Option<T>) was taken out by force_close,
+    // so T::drop has already fired.
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "DropNotifier must fire when host is dropped without exit() -- Drop safety-net"
+    );
 }
