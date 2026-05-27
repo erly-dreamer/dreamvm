@@ -50,9 +50,6 @@
 //!
 //! See `docs/crates/dreamvm-persistent-term.md` for the canonical scope doc.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 mod bifs;
 mod dispatch;
 mod helpers;

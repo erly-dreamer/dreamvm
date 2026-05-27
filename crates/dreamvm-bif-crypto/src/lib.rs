@@ -36,9 +36,6 @@
 //! `dreamvm-error` (layer 5). No async, no I/O beyond `ring::rand::SystemRandom`.
 //! Per ADR 0002.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 mod dispatch;
 mod hash;
 mod rand;

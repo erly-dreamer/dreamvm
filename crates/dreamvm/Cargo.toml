@@ -20,3 +20,6 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+
+[lints]
+workspace = true

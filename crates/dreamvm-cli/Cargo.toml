@@ -25,3 +25,6 @@ clap = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
+
+[lints]
+workspace = true

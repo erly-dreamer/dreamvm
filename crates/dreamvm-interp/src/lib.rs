@@ -10,9 +10,6 @@
 //!
 //! See `docs/crates/dreamvm-interp.md` for scope and design rationale.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_error::Exception;
@@ -296,8 +293,16 @@ pub enum InterpError {
     },
 
     /// The interpreter encountered an opcode it does not implement.
-    #[error("unsupported instruction: {0}")]
-    UnsupportedInstruction(String),
+    ///
+    /// `name` is the opcode variant name as a static string, making it
+    /// machine-readable for downstream tooling (e.g. the A1 opcode-coverage
+    /// chunk). The v0.3 `String` form was not programmatically inspectable
+    /// and could change between Rust versions. (Post-mortem V.)
+    #[error("unsupported instruction: {name}")]
+    UnsupportedInstruction {
+        /// The opcode variant name.
+        name: &'static str,
+    },
 
     /// A branch or call targeted a label not present in the module.
     #[error("invalid label: {0:?}")]
@@ -805,16 +810,12 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 // `erts_proc_notify_new_sig` called post-enqueue.
                                 ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
                             } else {
-                                return Err(InterpError::UnsupportedInstruction(format!(
-                                    "{:?}",
-                                    instr
-                                )));
+                                return Err(InterpError::UnsupportedInstruction {
+                                    name: "call_ext",
+                                });
                             }
                         } else {
-                            return Err(InterpError::UnsupportedInstruction(format!(
-                                "{:?}",
-                                instr
-                            )));
+                            return Err(InterpError::UnsupportedInstruction { name: "call_ext" });
                         }
                     }
                 }
@@ -886,16 +887,14 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 // into the ctx-level vec (tail-call path).
                                 ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
                             } else {
-                                return Err(InterpError::UnsupportedInstruction(format!(
-                                    "{:?}",
-                                    instr
-                                )));
+                                return Err(InterpError::UnsupportedInstruction {
+                                    name: "call_ext_only",
+                                });
                             }
                         } else {
-                            return Err(InterpError::UnsupportedInstruction(format!(
-                                "{:?}",
-                                instr
-                            )));
+                            return Err(InterpError::UnsupportedInstruction {
+                                name: "call_ext_only",
+                            });
                         }
                     }
                 }
@@ -1119,16 +1118,10 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         store_register(*dst, result, process)?;
                         process.ip += 1;
                     } else {
-                        return Err(InterpError::UnsupportedInstruction(format!(
-                            "bif0: unknown 0-arity BIF {}:{}/0",
-                            module_name, func_name
-                        )));
+                        return Err(InterpError::UnsupportedInstruction { name: "bif0" });
                     }
                 } else {
-                    return Err(InterpError::UnsupportedInstruction(format!(
-                        "bif0: {}:{}/0 requires process context (proc_ctx is None)",
-                        module_name, func_name
-                    )));
+                    return Err(InterpError::UnsupportedInstruction { name: "bif0" });
                 }
             }
 
@@ -1177,18 +1170,17 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 let elem = match &tuple_term.0 {
                     Repr::Tuple(elems) => {
                         let idx = *index as usize;
-                        elems.get(idx).cloned().ok_or_else(|| {
-                            InterpError::UnsupportedInstruction(format!(
-                                "get_tuple_element: index {idx} out of bounds (tuple len {})",
-                                elems.len()
-                            ))
-                        })?
+                        elems
+                            .get(idx)
+                            .cloned()
+                            .ok_or(InterpError::UnsupportedInstruction {
+                                name: "get_tuple_element",
+                            })?
                     }
-                    other => {
-                        return Err(InterpError::UnsupportedInstruction(format!(
-                            "get_tuple_element: src is not a tuple: {:?}",
-                            std::mem::discriminant(other)
-                        )));
+                    _other => {
+                        return Err(InterpError::UnsupportedInstruction {
+                            name: "get_tuple_element",
+                        });
                     }
                 };
                 store_register(*dst, elem, process)?;
@@ -2644,7 +2636,7 @@ mod tests {
         let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
         let inner_pid = erly_symbols::Pid::new(node, 0, 0, 0);
         let pid = Pid::new(inner_pid);
-        let mut process = ProcessImpl::<LatencyPolicy>::new(pid);
+        let mut process = Process::new(pid);
         process.set_args(&[Term::from(20i64)]);
         process.ip = entry_ip;
 
@@ -2935,7 +2927,7 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
 
         // Build the Process with the caller's Pid and set IP to the entry label.
-        let mut process = ProcessImpl::<LatencyPolicy>::new(caller_pid.clone());
+        let mut process = Process::new(caller_pid.clone());
         process.ip = 0; // Label(1) is at ip 0
 
         let mut ctx = ProcessBifCtx {

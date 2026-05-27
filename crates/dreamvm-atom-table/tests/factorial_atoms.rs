@@ -1,3 +1,5 @@
+#![allow(missing_docs)]
+
 use dreamvm_atom_table::AtomTable;
 
 /// Interns all atoms from `factorial.beam` and verifies round-trip consistency.

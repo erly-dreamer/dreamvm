@@ -23,3 +23,6 @@ dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 serde = { workspace = true }
 toml = { workspace = true }
+
+[lints]
+workspace = true

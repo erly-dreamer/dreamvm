@@ -17,3 +17,6 @@ erly-node-tokio = { workspace = true }
 erly-symbols = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
+
+[lints]
+workspace = true

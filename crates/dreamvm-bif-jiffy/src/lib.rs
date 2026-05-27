@@ -44,9 +44,6 @@
 //!
 //! Sans-io. Pure function calls; no I/O, no async, no `tokio`. Per ADR 0002.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 mod decode;
 mod encode;
 

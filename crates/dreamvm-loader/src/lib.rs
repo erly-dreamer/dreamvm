@@ -25,9 +25,6 @@
 //! dependencies. Sans-io per ADR 0002: `load_beam` performs one synchronous
 //! `std::fs::read` then pure in-memory transformation.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 mod registry;
 
 pub use registry::ModuleRegistry;

@@ -26,9 +26,6 @@
 //!     .then_returns(Term::from(3628800i64));
 //! ```
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 use std::path::Path;
 
 pub use dreamvm::Term;

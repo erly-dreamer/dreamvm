@@ -41,9 +41,6 @@
 //!
 //! `docs/crates/dreamvm-ets.md`.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 mod error;
 mod match_spec;
 mod owner_exit;

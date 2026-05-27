@@ -13,16 +13,19 @@ dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 erly-symbols = { workspace = true }
 ring = { workspace = true }
 # SHA3 (sha3_256, sha3_512) -- ring 0.17 does not expose SHA-3; tiny-keccak is
-# the idiomatic pure-Rust alternative. Features "sha3" enables Sha3::v256/v512.
-# OTP source: lib/crypto/c_src/crypto.c uses OpenSSL's EVP_sha3_256/EVP_sha3_512.
-tiny-keccak = { version = "2.0", features = ["sha3"] }
+# the idiomatic pure-Rust alternative. OTP source: lib/crypto/c_src/crypto.c
+# uses OpenSSL's EVP_sha3_256/EVP_sha3_512.
+tiny-keccak = { workspace = true }
 # MD5 -- ring 0.17 does not expose MD5 (dropped as too-weak-for-ring's threat model).
-# md-5 is the RustCrypto crate used by the wider ecosystem. Feature "oid" not needed.
+# md-5 is the RustCrypto crate used by the wider ecosystem.
 # OTP source: lib/crypto/c_src/crypto.c uses OpenSSL's EVP_md5.
-md-5 = "0.10"
+md-5 = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 serde = { workspace = true }
 toml = { workspace = true }
+
+[lints]
+workspace = true

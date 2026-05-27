@@ -65,9 +65,6 @@
 //!
 //! See `docs/crates/dreamvm-node.md` for the canonical scope doc.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 pub mod error;
 pub mod node;
 pub mod reg_names;

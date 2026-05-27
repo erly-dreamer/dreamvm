@@ -32,9 +32,6 @@
 //!
 //! See `docs/crates/dreamvm.md` for scope and design rationale.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 use std::collections::HashMap;
 use std::path::Path;
 

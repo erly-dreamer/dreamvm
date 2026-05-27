@@ -32,9 +32,6 @@
 //! Layer 5. Depends on `dreamvm-term` (layer 4) and `erly-symbols`.
 //! Pure data and algorithms; no async, no I/O (ADR 0002).
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 mod catch_frame;
 mod class;
 mod exception;

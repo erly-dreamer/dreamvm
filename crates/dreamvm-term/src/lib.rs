@@ -44,9 +44,6 @@
 //! Fun and binary are absent in v0.1; the rank slots are reserved in
 //! the ordering code. See `term::term_rank` for the mapping.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 mod atom_index;
 mod bif_ref;
 mod identity;

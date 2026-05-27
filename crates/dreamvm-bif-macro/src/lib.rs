@@ -147,9 +147,6 @@
 //! etc.) are referenced only in generated token streams, not as Cargo
 //! dependencies of this crate.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 extern crate proc_macro;
 
 use proc_macro::TokenStream;

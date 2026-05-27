@@ -9,3 +9,6 @@ description = "Traits the #[bif] macro emits against, decoupling generated wrapp
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
+
+[lints]
+workspace = true

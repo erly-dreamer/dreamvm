@@ -53,9 +53,6 @@
 //!
 //! `docs/crates/dreamvm-process.md`.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 mod pid_gen;
 mod process;
 pub mod signal_queue;

@@ -23,6 +23,7 @@
 //                    optimisation per ADR 0009 if this exceeds 1 ms.
 
 #![forbid(unsafe_code)]
+#![allow(missing_docs)]
 
 use std::hint::black_box;
 

@@ -36,9 +36,6 @@
 //!
 //! `docs/crates/dreamvm-gc.md`.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 mod heap;
 mod hook;
 mod stats;

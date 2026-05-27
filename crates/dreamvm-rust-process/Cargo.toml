@@ -1,0 +1,13 @@
+[package]
+name = "dreamvm-rust-process"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Rust-as-BEAM-process host: first real consumer of dreamvm-resources (v0.4 B2)"
+
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
+
+[lints]
+workspace = true

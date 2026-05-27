@@ -32,9 +32,6 @@
 //! Regenerate the committed `.beam` files (and update `fixtures/.provenance.toml`)
 //! with `cargo xtask gen-fixtures`.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------

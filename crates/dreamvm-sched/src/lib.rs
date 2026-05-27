@@ -42,9 +42,6 @@
 //!
 //! Scope doc: `docs/crates/dreamvm-sched.md`.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 mod pool;
 mod queue;
 mod task;
@@ -588,12 +585,10 @@ impl Scheduler {
             match self.run_one() {
                 RunResult::Drained => {
                     // Pool exhausted. Return the entry process's result if it exited.
-                    return entry_result.ok_or_else(|| {
-                        // This indicates a scheduler invariant violation: the pool
-                        // drained without the entry process having exited. Fail fast.
-                        InterpError::UnsupportedInstruction(
-                            "scheduler drained before entry process exited".to_string(),
-                        )
+                    // This indicates a scheduler invariant violation: the pool
+                    // drained without the entry process having exited. Fail fast.
+                    return entry_result.ok_or(InterpError::UnsupportedInstruction {
+                        name: "scheduler_drain_without_entry_exit",
                     });
                 }
                 RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry_pid => {

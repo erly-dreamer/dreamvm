@@ -46,9 +46,6 @@
 //! Layer 5. Depends on `dreamvm-term` (layer 4). No async, no I/O.
 //! Per ADR 0002 (sans-io).
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 use std::collections::VecDeque;
 
 use dreamvm_term::Term;

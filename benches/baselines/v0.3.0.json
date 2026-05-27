@@ -1,0 +1,119 @@
+{
+  "tag": "v0.3.0",
+  "captured_at": "2026-05-27",
+  "note": "Captured from criterion estimates.json files in target/criterion after running cargo bench --workspace against the v0.3.0 tag. All measurements are nanoseconds (mean +/- std_dev). Used for v0.4 regression detection.",
+  "benches": {
+    "bif_dispatch/add_x1000": {
+      "mean_ns": 9606.091358361253,
+      "std_dev_ns": 553.2483634156001
+    },
+    "bif_dispatch/lookup_add": {
+      "mean_ns": 26.02119633423678,
+      "std_dev_ns": 2.378286486862412
+    },
+    "bif_dispatch/mul_x1000": {
+      "mean_ns": 9547.900063304358,
+      "std_dev_ns": 516.5503935590208
+    },
+    "gc_major/size_100/0pct": {
+      "mean_ns": 360.05492819657195,
+      "std_dev_ns": 3.4831416612135135
+    },
+    "gc_major/size_100/100pct": {
+      "mean_ns": 24988.185493484245,
+      "std_dev_ns": 2340.4835787575425
+    },
+    "gc_major/size_100/50pct": {
+      "mean_ns": 10335.212079073233,
+      "std_dev_ns": 178.12826301255086
+    },
+    "gc_major/size_1000/0pct": {
+      "mean_ns": 2575.2109200383325,
+      "std_dev_ns": 51.00729997735593
+    },
+    "gc_major/size_1000/100pct": {
+      "mean_ns": 2359070.1559999995,
+      "std_dev_ns": 268609.83787129505
+    },
+    "gc_major/size_1000/50pct": {
+      "mean_ns": 927573.0636641422,
+      "std_dev_ns": 68779.5809430659
+    },
+    "gc_major/size_10000/0pct": {
+      "mean_ns": 25942.15650539177,
+      "std_dev_ns": 479.88478663805415
+    },
+    "gc_major/size_10000/100pct": {
+      "mean_ns": 227021836.8,
+      "std_dev_ns": 16794503.09719525
+    },
+    "gc_major/size_10000/50pct": {
+      "mean_ns": 92982176.78,
+      "std_dev_ns": 8562095.245963177
+    },
+    "gc_minor/size_100/0pct": {
+      "mean_ns": 535.5459609857804,
+      "std_dev_ns": 194.84442342203727
+    },
+    "gc_minor/size_100/100pct": {
+      "mean_ns": 9020.002237806684,
+      "std_dev_ns": 264.4298124755381
+    },
+    "gc_minor/size_100/50pct": {
+      "mean_ns": 7482.825379739635,
+      "std_dev_ns": 418.54420002569293
+    },
+    "gc_minor/size_1000/0pct": {
+      "mean_ns": 4593.704312688069,
+      "std_dev_ns": 1905.5829238947742
+    },
+    "gc_minor/size_1000/100pct": {
+      "mean_ns": 795429.5593890409,
+      "std_dev_ns": 9126.174662374962
+    },
+    "gc_minor/size_1000/50pct": {
+      "mean_ns": 612846.6059342672,
+      "std_dev_ns": 31026.587031425013
+    },
+    "gc_minor/size_10000/0pct": {
+      "mean_ns": 45907.43842611135,
+      "std_dev_ns": 18383.3017046143
+    },
+    "gc_minor/size_10000/100pct": {
+      "mean_ns": 82211302.56,
+      "std_dev_ns": 6691749.102489784
+    },
+    "gc_minor/size_10000/50pct": {
+      "mean_ns": 59742640.41,
+      "std_dev_ns": 2585789.5666667987
+    },
+    "interp/factorial20_latency_policy": {
+      "mean_ns": 4258.007225832909,
+      "std_dev_ns": 140.22211394374048
+    },
+    "interp/factorial5_latency_policy": {
+      "mean_ns": 2440.8868263448326,
+      "std_dev_ns": 89.96582915663552
+    },
+    "mailbox/back_match/10": {
+      "mean_ns": 29.333761657908536,
+      "std_dev_ns": 2.4264751593960634
+    },
+    "mailbox/back_match/100": {
+      "mean_ns": 183.35343100886345,
+      "std_dev_ns": 8.906148995789174
+    },
+    "mailbox/back_match/1000": {
+      "mean_ns": 1554.4986879889696,
+      "std_dev_ns": 80.01705697840889
+    },
+    "mailbox/front_match": {
+      "mean_ns": 13.73496929673728,
+      "std_dev_ns": 1.7862514775250748
+    },
+    "mailbox/interleaved_10_receives_5_nonmatch": {
+      "mean_ns": 299.4205027140483,
+      "std_dev_ns": 31.48352345081856
+    }
+  }
+}

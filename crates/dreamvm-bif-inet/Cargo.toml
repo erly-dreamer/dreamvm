@@ -1,0 +1,15 @@
+[package]
+name = "dreamvm-bif-inet"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "gen_tcp / inet / socket BIFs for HTTP/HTTPS transport in DREAM (v0.4 A6)"
+
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+
+[lints]
+workspace = true

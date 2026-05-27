@@ -34,8 +34,6 @@
 //!   are attempted regardless of earlier failures. Useful for pre-tag
 //!   verification (Z4) and CI.
 
-#![forbid(unsafe_code)]
-
 use std::collections::{HashMap, HashSet};
 use std::process::{self, Command};
 use std::time::Instant;
@@ -190,10 +188,20 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-ets", 7),
         ("dreamvm-code-server", 7),
         ("dreamvm-port", 7),
-        // Layer 8: CLI binary; v0.3 distribution layer.
+        // Layer 8: CLI binary; v0.3 distribution layer; v0.4 JIT + pg.
         ("dreamvm-cli", 8),
         ("dreamvm-distribution", 8),
         ("dreamvm-node", 8),
+        ("dreamvm-jit-cranelift", 8),
+        ("dreamvm-bif-pg", 8),
+        // v0.4 new crates (W0 stub burst).
+        // Layer 6: pure BIF crates + type adapter.
+        ("dreamvm-types", 6),
+        ("dreamvm-bif-asn1", 6),
+        ("dreamvm-bif-inet", 6),
+        // Layer 7: BIF crates that compose layer-6 BIFs.
+        ("dreamvm-rust-process", 7),
+        ("dreamvm-bif-ssl", 7),
     ];
     entries.iter().copied().collect()
 }

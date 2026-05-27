@@ -50,9 +50,6 @@
 //!
 //! See `docs/crates/dreamvm-distribution.md` for the canonical scope doc.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 pub mod client;
 pub mod error;
 pub mod router;

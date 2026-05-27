@@ -21,9 +21,6 @@
 //!
 //! `docs/crates/dreamvm-port.md`.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 mod dispatch;
 pub mod ops;
 mod port;

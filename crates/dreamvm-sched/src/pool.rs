@@ -164,7 +164,7 @@ impl<P: SchedulingPolicy> Default for Pool<P> {
 mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_interp::{LatencyPolicy, ProcessImpl};
+    use dreamvm_interp::{LatencyPolicy, Process};
     use dreamvm_ir::{DreamModule, Instruction, Label};
     use dreamvm_term::{AtomIndex, Pid};
     use erly_symbols::Atom;
@@ -185,8 +185,8 @@ mod tests {
         atom_table.intern(name).expect("intern must succeed")
     }
 
-    fn make_interp(id: u32) -> ProcessImpl<LatencyPolicy> {
-        ProcessImpl::<LatencyPolicy>::new(make_term_pid(id))
+    fn make_interp(id: u32) -> Process {
+        Process::new(make_term_pid(id))
     }
 
     fn empty_module(atom_table: &AtomTable) -> DreamModule {

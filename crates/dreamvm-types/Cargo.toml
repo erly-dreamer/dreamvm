@@ -1,0 +1,13 @@
+[package]
+name = "dreamvm-types"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "erly-types adapter for JIT type-guarded entries in DREAM (v0.4 B1)"
+
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
+
+[lints]
+workspace = true

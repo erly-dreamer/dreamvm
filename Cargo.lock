@@ -448,6 +448,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-bif-asn1"
+version = "0.3.0"
+dependencies = [
+ "dreamvm-bif-traits",
+ "dreamvm-error",
+ "dreamvm-term",
+]
+
+[[package]]
 name = "dreamvm-bif-crypto"
 version = "0.3.0"
 dependencies = [
@@ -479,6 +488,15 @@ dependencies = [
  "erly-symbols",
  "serde",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "dreamvm-bif-inet"
+version = "0.3.0"
+dependencies = [
+ "dreamvm-bif-traits",
+ "dreamvm-error",
+ "dreamvm-term",
 ]
 
 [[package]]
@@ -537,6 +555,24 @@ dependencies = [
  "erly-symbols",
  "serde",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "dreamvm-bif-pg"
+version = "0.3.0"
+dependencies = [
+ "dreamvm-bif-traits",
+ "dreamvm-error",
+ "dreamvm-term",
+]
+
+[[package]]
+name = "dreamvm-bif-ssl"
+version = "0.3.0"
+dependencies = [
+ "dreamvm-bif-traits",
+ "dreamvm-error",
+ "dreamvm-term",
 ]
 
 [[package]]
@@ -669,6 +705,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-jit-cranelift"
+version = "0.3.0"
+dependencies = [
+ "dreamvm-ir",
+ "dreamvm-term",
+]
+
+[[package]]
 name = "dreamvm-loader"
 version = "0.3.0"
 dependencies = [
@@ -756,6 +800,13 @@ name = "dreamvm-resources"
 version = "0.3.0"
 
 [[package]]
+name = "dreamvm-rust-process"
+version = "0.3.0"
+dependencies = [
+ "dreamvm-term",
+]
+
+[[package]]
 name = "dreamvm-sched"
 version = "0.3.0"
 dependencies = [
@@ -798,6 +849,13 @@ dependencies = [
  "serde",
  "thiserror",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "dreamvm-types"
+version = "0.3.0"
+dependencies = [
+ "dreamvm-term",
 ]
 
 [[package]]

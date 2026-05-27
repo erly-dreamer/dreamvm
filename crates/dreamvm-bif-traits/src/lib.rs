@@ -9,9 +9,6 @@
 //!
 //! Scope doc: `docs/crates/dreamvm-bif-traits.md`.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 use dreamvm_error::Exception;
 
 /// Hooks the `#[bif]`-generated wrapper invokes on the per-process

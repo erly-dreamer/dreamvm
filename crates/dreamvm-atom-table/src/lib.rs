@@ -29,9 +29,6 @@
 //! occupies the low 20 bits. 20 bits gives 1M slots per shard; with 16
 //! shards that exceeds the configurable cap ceiling.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};

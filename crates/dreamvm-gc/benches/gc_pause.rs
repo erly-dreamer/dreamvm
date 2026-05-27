@@ -25,6 +25,7 @@
 // feature flag path can be evaluated against this baseline.
 
 #![forbid(unsafe_code)]
+#![allow(missing_docs)]
 
 use std::hint::black_box;
 

@@ -43,9 +43,6 @@
 //!
 //! `docs/crates/dreamvm-resources.md`.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 mod erased;
 mod error;
 mod resource;

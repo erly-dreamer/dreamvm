@@ -12,7 +12,6 @@ members = [
     "crates/dreamvm-ir",
     "crates/dreamvm-interp",
     "crates/dreamvm-bif-erlang",
-    "crates/dreamvm-bif-jiffy",
     "crates/dreamvm",
     "crates/dreamvm-cli",
     "crates/dreamvm-test-harness",
@@ -34,6 +33,14 @@ members = [
     "crates/dreamvm-bif-jiffy",
     "crates/dreamvm-distribution",
     "crates/dreamvm-node",
+    # v0.4 new crates (W0 stub burst; implementations land in A6/B1/B2/B3/C1/C2/C3).
+    "crates/dreamvm-types",
+    "crates/dreamvm-rust-process",
+    "crates/dreamvm-bif-asn1",
+    "crates/dreamvm-bif-inet",
+    "crates/dreamvm-jit-cranelift",
+    "crates/dreamvm-bif-ssl",
+    "crates/dreamvm-bif-pg",
     # All crates -- runtime, binary, test infra, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time
@@ -83,3 +90,10 @@ erly-epmd-tokio = { path = "../erly/crates/erly-epmd-tokio" }
 erly-rpc-tokio = { path = "../erly/crates/erly-rpc-tokio" }
 erly-node-tokio = { path = "../erly/crates/erly-node-tokio" }
 tokio = { version = "1", features = ["net", "rt", "io-util", "time", "sync", "macros", "rt-multi-thread"] }
+# Lifted from per-crate pins at v0.4 W0 (#14).
+tiny-keccak = { version = "2.0", features = ["sha3"] }
+md-5 = "0.10"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

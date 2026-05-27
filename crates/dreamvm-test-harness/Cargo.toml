@@ -16,3 +16,6 @@ erly-symbols = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }
+
+[lints]
+workspace = true

@@ -17,3 +17,6 @@ toml = { workspace = true }
 [[bench]]
 name = "mailbox"
 harness = false
+
+[lints]
+workspace = true

@@ -21,9 +21,6 @@
 //! Layer 6. Depends on layer-4 crates (`dreamvm-loader`, `dreamvm-term`)
 //! and erly foundation crates.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 mod lower;
 
 pub use lower::lower;

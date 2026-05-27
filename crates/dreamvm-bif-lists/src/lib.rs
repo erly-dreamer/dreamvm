@@ -34,9 +34,6 @@
 //! `erts/emulator/beam/erl_bif_lists.c` (C BIFs). The OTP source is
 //! pinned at the version in `mise.toml`; do not fabricate from memory.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 mod construction;
 mod dispatch;
 mod key;

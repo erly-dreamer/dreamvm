@@ -24,3 +24,6 @@ toml = { workspace = true }
 [[bench]]
 name = "bif_dispatch"
 harness = false
+
+[lints]
+workspace = true

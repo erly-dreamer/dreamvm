@@ -61,9 +61,6 @@
 //!
 //! See `docs/crates/dreamvm-code-server.md` for the canonical scope doc.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 pub mod boot;
 pub mod purger;
 pub mod registry;
