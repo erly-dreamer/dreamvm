@@ -22,15 +22,44 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-(empty -- v0.3 shipped at tag `v0.3.0`. The next *Now* item is
-whatever v0.4's bootstrap pass picks as the first chunk per
-`~/projects/dreamvm-docs/bootstrap-next-release-plan.md` +
-`project_v0_4_substrate_gaps` memory. Likely candidates:
-W0-equivalent stub burst for v0.4 new crates; then a substrate
-pre-foundation chunk adding `Repr::Resource(ResourceRef)` to
-`dreamvm-term`; then either the ~30-opcode interp coverage chunk
-unblocking gen_server / supervisor end-to-end OR the ETS
-robustness chunk -- whichever the v0.4 bootstrap agent decides.)
+**W0** -- workspace-wide foundation chunk for v0.4. Lands the stub
+burst for the 7 new v0.4 crates + a bundle of cheap, coordinated
+post-mortem cleanups that benefit from a single workspace touch.
+
+Stub burst (new crate skeletons + `[workspace.members]` + workspace
+deps; scope docs declare deliverables but not yet implemented):
+`dreamvm-types`, `dreamvm-rust-process`, `dreamvm-jit-cranelift`,
+`dreamvm-bif-asn1`, `dreamvm-bif-ssl`, `dreamvm-bif-pg`,
+`dreamvm-bif-inet`.
+
+Coordinated cleanups (per `project_v0_3_post_mortem_v0_4_pickup`,
+sequencing G + L + N + V + P + T + S + #14):
+- `Process` alias replaces explicit `ProcessImpl<LatencyPolicy>` at
+  every test + BIF call site (unblocks v0.4 ThroughputPolicy).
+- `impl Display for Term` in `dreamvm-term`; `dreamvm-cli` switches
+  to it.
+- `#[bif]` macro marks generated inner / shim fns `#[doc(hidden)]`.
+- `InterpError::UnsupportedInstruction { name: &'static str }`
+  replaces the `String` Debug-format.
+- Workspace lints (`[workspace.lints]` in root + `[lints]
+  workspace = true` in all 28+7 crate manifests; lifts
+  `#![forbid(unsafe_code)]` + `#![warn(missing_docs)]` to the
+  workspace).
+- `.provenance.toml` adds `sha256` of every `.erl` next to its
+  `.beam`; `gen-fixtures` idempotency tightened to only touch the
+  file when bytes change.
+- Workspace-dep audit lift: every external dep declared once at
+  `[workspace.dependencies]`; per-crate version pins removed
+  (`tiny-keccak`, `md-5`, any tokio-version drift).
+- **S (time-sensitive):** capture criterion baselines against the
+  `v0.3.0` tag; commit `benches/baselines/v0.3.0.json`. Must land
+  before any v0.4 perf-affecting change touches a benchmarked path.
+
+DoD: workspace builds clean, `just preflight` green, the 7 new
+crates registered (empty lib.rs stubs are fine), baseline JSON
+committed, scope docs for new crates exist at `Status: in progress`
+with a deliverable section. Per loop's review-post-commit pattern,
+fresh-eyes review follows the buildout commit.
 
 ## Last completed
 
@@ -56,133 +85,111 @@ See `CHANGELOG.md` for the full v0.3.0 entry.
 
 ## Up next
 
-v0.4 -- per `docs/design/02-roadmap.md`: JIT (Cranelift Tier 1),
-`dreamvm-rust-process`, `dreamvm-types`, `dreamvm-bif-ssl`,
-`dreamvm-bif-asn1`, `dreamvm-bif-public-key`, pg integration,
-ETS production-robustness, hot-reload polish. Plus the v0.3-
-deferred items consolidated via project memory
-[[project_v0_4_substrate_gaps]]: ~30 BEAM opcodes,
-`Repr::Resource` extension, TCP listener BIFs, HMAC,
-fun-invocation surface, ETS `update_element`, `#[bif]` dispatch
-shims for v0.3 crates. The v0.4 bootstrap agent reads memory +
-`bootstrap-next-release-plan.md` to assemble the plan.
+v0.4 chunk list, in dependency order. Synthesised from
+`docs/design/02-roadmap.md` v0.4 section + project memory
+[[project_v0_4_substrate_gaps]] + [[project_v0_3_post_mortem_v0_4_pickup]]
++ `~/projects/dreamvm-docs/roadmap/discussion.md` v0.4 section.
+Per-crate detail belongs in `docs/crates/<name>.md`; this names
+work units and points at canonical detail.
 
-**Pre-foundation (carry-forward from v0.2):**
-- **D1** (done): ring.beam debug -- see *Last completed*.
-- **D2** (this *Now*): GC trigger wireup -- see above.
+**Pre-foundation** (sequence on `dreamvm-term` match-arm sweeps;
+not parallelizable across each other):
+- **P1**: `Repr::Resource(ResourceRef)` extension to
+  `dreamvm-term`; workspace-wide match-arm sweep; audit every
+  `gc_minor(.., None)` call site for the `ResourceDropHook` (per
+  post-mortem #5). See `docs/crates/dreamvm-term.md` +
+  `~/projects/dreamvm-docs/c-nif-compat/`.
+- **P2**: `Repr::BigInt(num_bigint::BigInt)` extension; arith
+  BIFs auto-promote on `i64` overflow. See
+  `~/projects/dreamvm-docs/term-representation/`.
+- **P3**: `Dispatcher::apply_fun` surface (layer-7-callable-from-
+  layer-6 trait indirection in `dreamvm-bif-traits`). See
+  `docs/crates/dreamvm-bif-traits.md` + `dreamvm-interp.md`.
 
-**Foundation extensions:**
-- **E1**: `#[bif(wants_process = true)]` macro extension in
-  `dreamvm-bif-macro` -- generates wrappers that pass
-  `&mut Process<P>` to the inner fn alongside normal args.
-  Unblocks F1.
-- **E2**: signal queue separation in `dreamvm-mailbox` +
-  `dreamvm-process` -- distinct signal queue (Exit / Down /
-  Monitor / Link variants) checked preemptively at dispatch
-  boundaries, separate from FIFO message mailbox. Unblocks
-  gen_server / supervisor correctness. See
-  `~/projects/dreamvm-docs/mailbox-shape/wakeup-interface.md` Q4.
-- **F1**: process BIF expansion in `dreamvm-bif-erlang` --
-  `process_flag/2`, `monitor/2-3` (incl. `{alias, demonitor}`),
-  `demonitor/1-2`, `exit/2`, `link/1`, `unlink/1`,
-  `spawn_link/3`, `send/3` with `[noconnect]`, `cancel_timer/2`
-  with options, `process_info/2` (selected keys),
-  `function_exported/3`. Migrate the 3 v0.2 hand-written process
-  BIFs (`spawn/3`, `send/2`, `self/0`) onto
-  `#[bif(wants_process = true)]`. Closes the v0.2 partial-ADR-0003
-  exception.
+**Opcode coverage** (independent; can run parallel to later
+P chunks via worktree isolation):
+- **A1**: ~30 BEAM opcodes for gen_server / supervisor /
+  proc_lib / gen.beam; per-opcode `.beam` fixture + oracle
+  entry. Per `docs/crates/dreamvm-interp.md` v0.4 opcode-
+  coverage section + post-mortem #13 (full disassembly walk to
+  enumerate the guard-BIF surface beyond the current floor).
 
-**New crates (foundation BIFs; parallelizable after E1):**
-- **A1**: `dreamvm-bif-lists` -- ~80 `lists:*` BIFs on
-  `#[bif]`. Scope per `~/projects/dreamvm-docs/bif-integration/`
-  + the OTP-stdlib BIF survey in `phoenix-readiness-survey/`.
-- **A2**: `dreamvm-bif-maps` -- ~30 `maps:*` BIFs on `#[bif]`.
-- **A3**: `dreamvm-persistent-term` -- global key-value with
-  heap-scan-on-write; BIFs `persistent_term:get/1-2`,
-  `put/2`, `erase/1`. Surfaced as load-bearing by the BIF survey
-  (`code_server` depends on it at runtime).
+**Foundation BIF + ETS hardening** (parallelizable after
+P-chunks; worktree-isolated per
+[[feedback_parallel_agents_share_build_state]]):
+- **A2**: `dreamvm-bif-crypto` algorithm sweep + HMAC
+  (`crypto:mac/4`) + streaming hash via P1. Per
+  `docs/crates/dreamvm-bif-crypto.md`.
+- **A3**: `dreamvm-ets` production hardening --
+  `update_element/3`, `update_counter/3-4`, `lookup_element/4`,
+  `foldl/3`, `foldr/3`, higher-order via P3, CATree backend.
+  Per `docs/crates/dreamvm-ets.md` Deferred list.
+- **A4**: higher-order `lists:*` + `maps:*` BIFs via P3; switch
+  `==` vs `=:=` flagged sites to `Term::cmp_equiv_eq` per
+  post-mortem #3. See `docs/crates/dreamvm-bif-lists.md` +
+  `dreamvm-bif-maps.md`.
+- **A5**: `#[bif]` dispatch shim sweep -- `ets:*`,
+  `persistent_term:*`, `code:*` MFA entries callable from
+  bytecode. May extend `dreamvm-bif-macro` with
+  `wants_context = true`.
+- **A6**: `dreamvm-bif-inet` (new crate) -- `gen_tcp`, `inet`,
+  `socket` BIFs for HTTP/HTTPS transport. See open question
+  below re erly-consumption shape.
 
-**Mid-stack subsystems + NIF demos (parallelizable after A-chunks):**
-- **B1**: `dreamvm-ets` -- four logical table types (set, bag,
-  duplicate_bag, ordered_set) over Hash + AVL backends with
-  table-level rwlock; match-spec compiler + interpreter;
-  heir / give_away protocol; owner-exit signaling via
-  `dreamvm-process`. CATree backend deferred to v0.4. See
-  `~/projects/dreamvm-docs/ets-internals/`.
-- **B2**: `dreamvm-code-server` -- two-version module model
-  (curr + old); soft / hard purge with process-stack scanning;
-  on_load hook; boot-script interpreter (`.boot` / `.app` /
-  `sys.config` / `vm.args`); `erts_code_purger` equivalent as
-  sub-module. Depends on `dreamvm-persistent-term`. See
-  `~/projects/dreamvm-docs/code-server/` +
-  `application-controller-bootstrap/`.
-- **B3**: `dreamvm-port` -- Erlang Port driver mechanism;
-  OS-process + pipe wrapper with tokio async I/O. No linked-in
-  drivers (deprecated upstream).
-- **B4**: `dreamvm-bif-crypto` -- binary I/O + bignum + Resource
-  handle. `crypto:hash/2` (one-shot); `crypto:hash_init/1` /
-  `hash_update/2` / `hash_final/1` (streaming via
-  `Resource<HashState>` from `dreamvm-resources`). Depends on
-  `ring` + `num-bigint`. Demonstrates the Resource integration
-  shape from `~/projects/dreamvm-docs/c-nif-compat/`.
-- **B5**: `dreamvm-bif-jiffy` -- nested term conversion via
-  `serde_json`; `jiffy:encode/1`, `jiffy:decode/1`. Demonstrates
-  nested term construction.
+**Mid-stack new crates** (depend on P-chunks):
+- **B1**: `dreamvm-types` -- erly-types adapter for JIT type-
+  guarded entries. Consumed by C1.
+- **B2**: `dreamvm-rust-process` -- Rust-as-process; first real
+  consumer of `dreamvm-resources` per post-mortem #9.
+- **B3**: `dreamvm-bif-asn1` -- DER encode/decode for
+  `:public_key`. Depends on P2.
 
-**Distribution (depends on erly Wave 2; already present):**
-- **C1**: `dreamvm-distribution` -- initiator-only client mode.
-  Consumes `erly-erldist-tokio` (codec + handshake + atom cache),
-  `erly-epmd-tokio` (registration lookup), `erly-rpc-tokio`
-  (RPC client). Bridges incoming dist control messages to
-  in-VM process model. Visible-node mode deferred to v0.5. See
-  `~/projects/dreamvm-docs/distribution/`.
-- **C2**: `dreamvm-node` -- per-node coordinator. Wraps
-  `erly-node-tokio`; owns per-peer dist connection pool; routes
-  incoming dist signals to `dreamvm-mailbox` (incl. EXIT / DOWN
-  signals which take the signal-queue path from E2).
-  Distinct from `erly-node-tokio` (peer-connection layer) and
-  `dreamvm-distribution` (cluster client). Multi-peer pooling
-  deferred to v0.5.
+**Hard new crates** (sequence carefully; each may split):
+- **C1**: `dreamvm-jit-cranelift` (Tier 1, non-specialized).
+  See `~/projects/dreamvm-docs/jit-cranelift/`. JIT pre-
+  foundation sequence ([[project_v0_4_substrate_gaps]] #8)
+  lands here if not earlier.
+- **C2**: `dreamvm-bif-ssl` -- rustls-backed `:ssl` API.
+  Depends on B3 + A6.
+- **C3**: `dreamvm-bif-pg` -- client-side pg membership
+  consuming `erly-pg-tokio`. pg-host defers to v0.5.
 
-**OTP behaviour acceptance:**
-- **G1**: gen_server / supervisor / gen_statem / application
-  acceptance via the standard OTP modules running on the v0.3
-  substrate. Adds `.beam` fixtures + differential oracle entries
-  for each. Discovers and expands `dreamvm-interp` opcode coverage
-  as needed. The v0.3 success criteria from
-  `docs/design/02-roadmap.md` ("gen_server starts / handles
-  calls / terminates", "supervisor restarts crashing child",
-  "application boots supervisor tree") are met here.
+**OTP behaviour + cross-node end-to-end + post-mortem**:
+- **G1**: full gen_server / supervisor / gen_statem /
+  application end-to-end via standard OTP modules; sibling-
+  `erl`-spawn cross-node acceptance. Closes v0.3 G1 callback-
+  body-only result with full behaviour loop. Depends on A1.
+- **G2**: consolidated post-mortem follow-ups -- stacktrace
+  machinery (#I), exception class audit (#J), port owner-EOL
+  scheduler hook (#4), on_load `repr` restoration (#2),
+  `pending_wakeups` rename (#6), same-layer DAG acyclicity
+  check (#8), layer-8 fragility restructure (#7).
+- **G3**: hot reload polish -- cluster-wide 2PC behaviour
+  reload per `~/projects/dreamvm-docs/hot-reload-protocol/`;
+  async module loading (replace `std::fs` per post-mortem #X);
+  `code_change/3` callback wiring.
 
-**Cross-cutting + release (Z-chunks):**
+**Cross-cutting + release (Z-chunks)**:
 - **Z1**: differential oracle coverage pass per ADR 0008 --
-  consolidated oracles for the v0.3 BEAM-observable crates
-  (`dreamvm-bif-lists`, `-bif-maps`, `-persistent-term`, `-ets`,
-  `-code-server`, `-distribution`, `-node`, `-bif-crypto`,
-  `-bif-jiffy`) + F1's process BIF expansion. Per-crate oracle
-  work in A/B/C chunks defers to here; ahead-of-shared-
-  infrastructure per-crate oracles are throwaway (v0.1/v0.2
-  pattern).
-- **Z2**: smoke-test discipline pass -- 2 personas:
-  day-1 v0.4 implementor (JIT + ssl + pg) and Phoenix-readiness
-  evaluator (gen_server through to a minimal Phoenix app boot
-  attempt on DREAM). Verdicts route per
-  `docs/process/smoke-test-discipline.md`.
-- **Z3**: release-readiness walks per ADR 0005 -- per-crate
-  7-item checklist for all v0.3-shipping + v0.3-grown crates;
-  flip `Status: ready`; update the at-a-glance table in
-  `docs/design/02-roadmap.md`.
-- **Z4**: tag `v0.3.0` -- workspace version bump, CHANGELOG
-  entry, README refresh, reflection + memory capture, tag.
+  consolidated for all v0.4 BEAM-observable additions.
+- **Z2**: smoke-test discipline -- 2 personas (day-1 v0.5
+  Phoenix-LiveView-clustered implementor + Phoenix-on-DREAM
+  evaluator). Findings -> project memory for v0.5 bootstrap.
+- **Z3**: release-readiness walks per ADR 0005; update at-a-
+  glance table in `docs/design/02-roadmap.md`.
+- **Z4**: tag `v0.4.0` -- version bump, CHANGELOG, README,
+  reflection + memory capture.
 
 ## Soon
 
-After v0.3 ships, v0.4 begins: Cranelift JIT (Tier 1),
-`dreamvm-rust-process`, `dreamvm-types`, `dreamvm-bif-ssl`,
-`dreamvm-bif-asn1`, `dreamvm-bif-public-key`, pg integration,
-ETS production-robustness, hot-reload polish. Depends on
-erly-concurrency Wave 4 (capability `-tokio` clients) + Wave 5/7
-(host-tier 1 blocking + tokio crates).
+After v0.4 ships, v0.5 begins: the headline acceptance test --
+3-node DREAM cluster running Phoenix LiveView with Phoenix.PubSub
++ Phoenix.Presence cross-node, TLS, hot code reload. Crates:
+`dreamvm-config`, `dreamvm-logging`, expanded pg host-side,
+ThroughputPolicy (the second `SchedulingPolicy`), visible-real-
+node distribution, Tier 2 JIT specialization. Depends on
+erly-concurrency Wave 6 (`erly-node-tokio`) + Wave 8 (full host
+crates for pg, erpc, code).
 
 ## Eventually
 
@@ -192,23 +199,45 @@ headline goal). 1.0 sweep triggers post-v0.5 per ADR 0007.
 
 ## Recent discoveries
 
-(empty -- v0.2 reflection items routed to scope-doc Open
-Questions / v0.3 chunks at C7 tag time)
+(empty -- v0.3 reflection items routed to scope-doc Open Questions
++ project memory at Z4 tag time; v0.4 plan synthesised from those
+durable destinations.)
 
 ## Open questions
 
-- **G1 opcode discovery shape**: running standard OTP gen_server
-  / supervisor / gen_statem / application modules will surface
-  opcodes `dreamvm-interp` doesn't yet handle. Decide at G1:
-  expand interp inline as opcodes appear, or batch the
-  expansion as a separate sub-chunk if the surface is large.
-  Bias toward inline expansion to keep the acceptance chunk
-  cohesive.
+- **pg host-side scope at v0.4 vs v0.5**: roadmap defers
+  multi-node pg host (DREAM-scheduler hosting groups for
+  visible-node membership) to v0.5. v0.4 C3 ships client-side
+  membership only (DREAM joins/leaves a pg group hosted on a C
+  BEAM peer). Confirm during C3 buildout that
+  client-only-against-C-BEAM-host is the correct scope.
 
-- **C2 multi-peer pooling scope at v0.3 vs v0.5**: roadmap
-  defers multi-peer pooling to v0.5 (the Phoenix-LiveView
-  cluster acceptance). v0.3 ships single-peer connection per
-  acceptance criterion ("DREAM connects to a C BEAM node, sends
-  a message, receives a reply"). Confirm during C2 buildout
-  that single-peer is the correct scope; the test of "connects
-  to a node" is satisfied without pooling.
+- **JIT register pinning + stack-map granularity**: v0.4 roadmap
+  open questions per `~/projects/dreamvm-docs/jit-cranelift/
+  open-questions.md`. Decide during C1 spike: does Cranelift
+  pin a register for the reduction counter, or is it threaded
+  via the call ABI? What stack-map granularity (per-call-site
+  vs per-basic-block) gives an acceptable GC pause? Both
+  reversible at v0.5 Tier 2 if measurements force a revisit.
+
+- **A6 (`-bif-inet`) layer + erly-consumption shape**: decide
+  at chunk start whether to consume an erly host-tier-1 crate
+  (which?) or `tokio::net` directly. `tokio::net` directly is
+  simpler but means DREAM owns more of the surface; an erly
+  crate (if one exists in the right shape) keeps the toolbox
+  model intact per `~/projects/erly/CLAUDE.md`. If no fitting
+  erly crate exists, this is a "Working on erly directly"
+  trigger per `bootstrap-next-release-plan.md` -- build it
+  there first.
+
+- **Hot reload of behaviour modules cluster-wide (G3)**:
+  v0.4 roadmap open question. `code_change/3` semantics across
+  nodes; how 2PC interacts with active gen_server calls
+  mid-flight; rollback on partial cluster acknowledgement.
+  Resolve at G3.
+
+- **Tier 2 timing**: roadmap defers Tier 2 (type-specialized
+  JIT) to v0.5+. Confirm at C1 buildout that Tier 1 alone meets
+  the v0.4 success criterion (JIT compiles a hot function and
+  benchmarks show <=2x C BEAM `beam_asm` performance) -- if
+  Tier 1 alone misses 2x, Tier 2 surfaces earlier.
