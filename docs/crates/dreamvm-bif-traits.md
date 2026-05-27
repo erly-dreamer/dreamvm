@@ -48,6 +48,8 @@ concrete types.
 pub trait BifProcess {
     fn set_exception(&mut self, exc: Exception);
     fn charge_reductions(&mut self, cost: u32);
+    /// v0.4 P3: stub at P3; real impl lands at A1 (make_fun3 / call_fun).
+    fn apply_fun(&mut self, fun_term: &Term, args: &[Term]) -> Result<Term, Exception>;
 }
 
 pub trait SchedulingPolicy: Send + Sync + 'static {
@@ -61,6 +63,17 @@ wrapper calls after the user body returns. `SchedulingPolicy`
 mirrors the same-named trait in `dreamvm-interp` (which provides a
 blanket impl); the duplication exists so the macro doesn't need to
 reach into `dreamvm-interp`.
+
+`apply_fun` (added at v0.4 P3) is the trait indirection that lets
+layer-6 higher-order BIFs (`lists:map/2`, `maps:fold/3`, ETS
+match-spec body funs) invoke user-supplied fun values without
+depending on `dreamvm-interp` (which would be a layer-6 -> layer-7
+inversion). `dreamvm-interp::ProcessImpl<P>` provides the concrete
+implementation. At P3 the impl is a stub that raises
+`apply_fun_not_yet_implemented`; A1's opcode-coverage chunk (which
+lands `make_fun3` / `call_fun` / `call_fun2`) replaces the stub
+with a real dispatcher entry. A4 (higher-order `lists:*` / `maps:*`)
+writes against this surface today.
 
 ### Out of scope
 

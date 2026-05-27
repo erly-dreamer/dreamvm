@@ -513,6 +513,45 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 }
 
 // ---------------------------------------------------------------------------
+// BifProcess impl for ProcessImpl<P>
+//
+// Exposes the BIF callback surface (`set_exception`, `charge_reductions`,
+// `apply_fun`) via the `dreamvm-bif-traits::BifProcess` trait so that
+// higher-order BIF crates (layer 6: lists, maps, ETS match-spec body funs)
+// can invoke user-supplied fun values through this trait without depending on
+// `dreamvm-interp` (layer 7 -> layer 6 inversion would be a cycle).
+// ---------------------------------------------------------------------------
+
+impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
+    fn set_exception(&mut self, exc: Exception) {
+        self.set_exception(exc);
+    }
+
+    fn charge_reductions(&mut self, cost: u32) {
+        self.charge_reductions(cost);
+    }
+
+    /// Invoke a fun term with the given args, returning its result or the
+    /// exception it raised.
+    ///
+    /// # Stub at v0.4 P3
+    ///
+    /// A1 (BEAM opcode coverage) lands `make_fun3` / `call_fun` /
+    /// `call_fun2` and replaces this stub with a real call into the
+    /// dispatcher. Until then, higher-order BIFs that route through
+    /// `apply_fun` raise a `not_yet_implemented` exception at runtime.
+    ///
+    /// Non-fun arguments would raise `error:badarg` in the real
+    /// implementation per BEAM `erlang:apply/2` semantics (OTP source:
+    /// `erts/emulator/beam/bif.c` `apply_2`).
+    fn apply_fun(&mut self, _fun_term: &Term, _args: &[Term]) -> Result<Term, Exception> {
+        let atom = erly_symbols::Atom::from_utf8(b"apply_fun_not_yet_implemented")
+            .expect("valid ASCII atom");
+        Err(Exception::error(Term::atom(atom)))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Dispatcher<P>
 // ---------------------------------------------------------------------------
 
@@ -2948,6 +2987,48 @@ mod tests {
             matches!(&result.0, Repr::Pid(p) if p == &caller_pid),
             "dispatch_loop ProcessBifTable fallback for erlang:self/0 must return the caller Pid; \
              got: {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // BifProcess::apply_fun stub: ProcessImpl<LatencyPolicy>
+    //
+    // Verifies that the v0.4 P3 stub raises a well-formed
+    // `apply_fun_not_yet_implemented` error exception when invoked on a
+    // real `ProcessImpl<LatencyPolicy>`. A1 (opcode coverage) replaces the
+    // stub with a real dispatcher entry once make_fun3 / call_fun /
+    // call_fun2 are implemented.
+    // -----------------------------------------------------------------------
+
+    /// Calling `apply_fun` on a `ProcessImpl<LatencyPolicy>` returns
+    /// `Err(Exception)` with class `Error` and reason atom
+    /// `apply_fun_not_yet_implemented`.
+    ///
+    /// This pins the stub contract: A4 (higher-order BIFs) can write against
+    /// the trait surface today; runtime callers receive a typed exception
+    /// until A1 lands the real implementation.
+    #[test]
+    fn apply_fun_stub_returns_not_yet_implemented_exception() {
+        use dreamvm_bif_traits::BifProcess;
+        use dreamvm_error::Class;
+
+        let mut process = make_process();
+        let fun_term = Term::from(42i64); // non-fun; stub ignores the value
+        let result = process.apply_fun(&fun_term, &[]);
+
+        let exc = result.expect_err("apply_fun stub must return Err");
+        assert_eq!(
+            exc.class,
+            Class::Error,
+            "apply_fun stub exception class must be Error"
+        );
+        // Reason (value field) must be the atom `apply_fun_not_yet_implemented`.
+        let expected_atom = erly_symbols::Atom::from_utf8(b"apply_fun_not_yet_implemented")
+            .expect("valid ASCII atom");
+        assert!(
+            matches!(&exc.value.0, Repr::Atom(a) if a.atom() == &expected_atom),
+            "apply_fun stub reason must be atom `apply_fun_not_yet_implemented`; got: {:?}",
+            exc.value
         );
     }
 }

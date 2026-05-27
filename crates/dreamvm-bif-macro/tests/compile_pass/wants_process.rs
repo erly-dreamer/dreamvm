@@ -53,6 +53,11 @@ impl BifProcess for TestProcess {
     fn charge_reductions(&mut self, cost: u32) {
         self.fcalls -= cost as i32;
     }
+
+    fn apply_fun(&mut self, _fun_term: &Term, _args: &[Term]) -> Result<Term, Exception> {
+        // Stub: satisfies the trait bound for compile-pass testing.
+        Err(Exception::error(Term(Repr::Int(0))))
+    }
 }
 
 /// Unconstrained table stub -- the `ProcTable` type parameter in the

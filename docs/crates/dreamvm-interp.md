@@ -455,6 +455,12 @@ Total: 31 opcodes.  Landing all 31 unblocks C1, C2, and C6 end-to-end.
 Each opcode should arrive with a real `.beam` fixture entry and a
 differential oracle entry.
 
+**Note (v0.4 P3):** when A1 lands `make_fun3`, `call_fun`, and `call_fun2`,
+it must also replace the stub body of
+`BifProcess::apply_fun` on `ProcessImpl<P>` with a real dispatcher call.
+The P3 stub raises `apply_fun_not_yet_implemented` until then; the A1 commit
+owns the replacement in a single focused change.
+
 ## Open questions
 
 - **Call stack representation.** v0.1 uses `Vec<ReturnFrame>` where `ReturnFrame`
