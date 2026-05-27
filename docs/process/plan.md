@@ -22,59 +22,40 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**A3 / A4 / B2 in-flight** (parallel worktrees). After they close,
-dispatch A5 (sequential, depends on the BIF crates A3/A4 just touched)
-and C1/C2/C3 (C2 unblocked since B3 + A6 landed).
+**C1 (jit-cranelift) + A5 (BIF dispatch shim sweep) in-flight**.
+All A/B/C implementation chunks except A5 and C1 have landed; G1/G2/G3
++ Z1-Z4 follow.
 
 ## Last completed
 
-**A6 landed at `10139be`** (2026-05-27, worktree cherry-pick).
-`dreamvm-bif-inet` ships 13 BIFs (`gen_tcp:listen/2`, `accept/1,2`,
-`connect/3`, `send/2`, `recv/2,3`, `close/1`, plus 6 `inet:*` BIFs).
-Erly-consumption decision: no `erly-inet-tokio` exists, so consume
-`tokio::net` directly. v0.4 blocking stance: `Handle::block_on`
-synchronous; trap-resume deferred to v0.5. 9 integration tests.
-Recovered cleanly after a worktree-isolation leak (files were
-written into main instead of the worktree; coordinator relocated
-them, agent rebased + finished).
+**C3 landed at `6829ee1`** (2026-05-27). `dreamvm-bif-pg` client-side:
+3 BIFs (`which_groups`, `get_members`, `get_local_members`) via
+`erly-pg-tokio`. `join`/`leave`/`monitor_*` correctly deferred to v0.5
+-- OTP's `pg:join/3` calls `ensure_local` against the local
+`data_publisher` (`pg.erl:236`), so client-side support requires DREAM
+to host a local scope server (v0.5 pg host-side). 21 unit tests via
+`erly-otp-harness::MockAsyncAdapter`.
 
-**A2 landed at `5b33025`** (2026-05-27, worktree cherry-pick).
-`dreamvm-bif-crypto` algorithm sweep: 14 hash algorithms total
-(adds sha224/384/512_224/512_256, sha3_224/384, ripemd160, sm3)
-+ `crypto:hash_xof/3` for shake128/256 + `crypto:mac/4` HMAC across
-all 14 algos + streaming hash (`hash_init/update/final`) via
-`Repr::Resource`. Adds `ErasedResource::as_any()` to enable typed
-downcast from the term. 30 new oracle entries (44 total).
+**Other v0.4 implementation chunks landed since the last consolidated
+sync** (see `git log --oneline` for the canonical list):
+- C2 (`46de429`): bif-ssl rustls-backed, 14 BIFs.
+- A4 (`a1dd752`): higher-order lists/maps (16 BIFs) + `Term::cmp_equiv_eq`
+  for BEAM `==` numeric coercion + post-mortem #3 cleanup.
+- A3 (`b7371b8`): ets hardening (`update_element`, `update_counter`,
+  `lookup_element`, `foldl`, `foldr`); CATree backend deferred to v0.5.
+- B2 (`36899df`): rust-process trait + `RustProcessHost<T>` + replaces
+  `NoopResourceDropHook` -> `ForceCloseResourceDropHook` at sched+process
+  (closes post-mortem #5 / #9).
+- A6 (`10139be`): bif-inet, 13 TCP/socket BIFs via `tokio::net`.
+- A2 (`5b33025`): bif-crypto algorithm sweep, 14 hashes + HMAC + streaming.
+- B3 (`9583bc5`): bif-asn1, BER TLV codec for `:public_key`.
+- B1 (`08e8e8c`): dreamvm-types lattice for JIT type-guarded entries.
+- A1c follow-up (`af51d57`): apply opcodes raise catchable `error:undef`
+  + reject cross-module dispatch (post-A1c opus-review NEEDS-FIX).
+- A1 (a/b/c/d) -- 31-opcode v0.4 floor in IR + interp; bs_* arms
+  runtime-stub pending `BinaryMatchContext` term.
 
-**B3 landed at `9583bc5`** (2026-05-27, worktree cherry-pick).
-`dreamvm-bif-asn1` ships 3 BIFs (`decode_ber_tlv/1`, `encode_ber_tlv/1`,
-`encode_per_complete/1`) via hand-rolled BER TLV codec transcribed
-from OTP 28.3 `asn1_erl_nif.c`. 22 unit tests + 8-entry oracle.
-Backing-crate decision: hand-roll over `asn1-rs` (less code, more
-auditable than a shim).
-
-**B1 landed at `08e8e8c`** (2026-05-27, worktree merge).
-`dreamvm-types` ships `Type` lattice + `classify`/`meet`/`join`/
-`satisfies` operations for JIT type-guarded entries. Open question
-resolved: defines `Type` from scratch against `dreamvm-term::Repr`
-rather than adapting erly-types' arena BDD lattice (erly-types is
-the right tool for full set-theoretic inference but too heavy for
-the flat `Copy` descriptors a JIT guard table needs). 31 unit
-tests + 4 doctests.
-
-**A1c follow-up at `af51d57`** (2026-05-27). Per the opus A1c+A1d
-review (verdict NEEDS-FIX), the `Apply`/`ApplyLast` dispatch arms
-now check the module operand against the loaded module and raise
-catchable `error:undef` instead of the non-catchable
-`InterpError::FunctionNotFound`. Adds `Exception::undef_no_interner()`.
-Two constructed-IR regression tests pin the contract.
-
-**A1 (a/b/c/d) done end-to-end** -- see prior plan-sync commits.
-The 31-opcode v0.4 floor from `docs/crates/dreamvm-interp.md` is
-landed in the IR + interp (some `bs_*` arms runtime-stub pending
-`BinaryMatchContext` term type).
-
-Gates: fmt + clippy + check-layers all green; 1130 passed / 0
+Gates: fmt + clippy + check-layers all green; 1250 passed / 0
 failed / 2 ignored (pre-existing `dreamvm-bif-macro` doctests).
 
 ## Up next
