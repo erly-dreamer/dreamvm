@@ -276,10 +276,15 @@ no catch point and the exception propagates. At v0.1 there is no
   the factorial and test-fixture path. Remaining BEAM core opcodes land
   incrementally with `dreamvm-ir` lowering. *Engineering reason:* each opcode
   needs an IR variant, a fixture, and a differential oracle.
-- **`Try`/`TryCaseEnd`/`Catch` opcodes** (v0.2) -- catch blocks require the
-  stack-frame layout to carry a catch index and the GC to trace it. *Engineering
-  reason:* implementing catch unwinding ahead of `dreamvm-gc` integration produces
-  untestable code.
+- **Y-stack snapshot in `CatchFrame`** (v0.4 A1c or G2) -- A1b landed the
+  try/catch unwind machinery with `CatchFrame { label, stack_depth, heap_top }`
+  snapshotting only `call_stack` depth. If an exception is raised from inside a
+  callee that grew the Y-stack between the `try` and the raise, the unwind to
+  `frame.stack_depth` truncates `call_stack` but leaves the callee's Y frames
+  intact. None of the A1b fixtures exercise cross-call raise; fix is a small
+  `y_stack_depth: u32` field added to `CatchFrame` plus a `y_stack.truncate`
+  call in `raise_exception`. *Engineering reason:* latent until cross-call
+  fixtures exist.
 - **`ThroughputPolicy` and additional concrete policies** (v0.2+) -- the generic
   substrate is in place. `ThroughputPolicy`, `CooperativePolicy`, and
   `OsThreadPolicy` land when there is a real pool consumer to validate them.
@@ -416,6 +421,21 @@ C6 (application boot) are deferred to v0.4.
 
 Each opcode needs: an `Instruction` variant in `dreamvm-ir`, a lowering arm
 in `dreamvm-ir::lower`, and a dispatch arm in the `dispatch_loop`.
+
+**Landed status (v0.4 sub-chunks):**
+- **A1a** (commit `2a09b77`, 12 opcodes): `jump`, `case_end`, `get_hd`,
+  `get_tl`, `get_list`, `get_map_elements`, `put_map_assoc`, `put_map_exact`,
+  `is_map`, `is_tuple`, `select_tuple_arity`, `trim`, `update_record`,
+  `wait_timeout`.
+- **A1b** (commit `173348c`, 7 + bonus): `catch`, `catch_end`, `try`,
+  `try_case`, `try_end`, `is_nonempty_list`, `is_tagged_tuple` (via the
+  `badrecord` opcode + tuple guards); bonus `raise/2` and corrected
+  `func_info` raising `function_clause` on fall-through.
+- **A1c** (pending, 5 opcodes): `apply`, `apply_last`, `call_fun`,
+  `call_fun2`, `make_fun3` + real `apply_fun` impl replacing P3's stub.
+- **A1d** (pending, 7 opcodes): `recv_marker_bind`, `recv_marker_clear`,
+  `recv_marker_reserve`, `recv_marker_use`, `bs_get_tail`, `bs_match`,
+  `bs_start_match4`.
 
 | Opcode                | What it does                                                   | OTP module that needs it           |
 | --------------------- | -------------------------------------------------------------- | ---------------------------------- |

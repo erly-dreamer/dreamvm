@@ -22,52 +22,64 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**A1b** -- continue A1 opcode coverage: try/catch family (`catch`,
-`catch_end`, `try`, `try_case`, `try_end`) + cons/record guards
-(`is_nonempty_list`, `is_tagged_tuple`) to unblock the 3
-`#[ignore]`'d fixture tests A1a left behind.
+**A1c** -- continue A1 opcode coverage: fun-call family (`apply`,
+`apply_last`, `call_fun`, `call_fun2`, `make_fun3`) + real
+`apply_fun` impl on `ProcessImpl<P>` replacing P3's stub. Includes
+the trap-based dispatch mechanism (BIF-returns-trap-with-
+continuation; dispatcher re-enters BIF after fun returns) that
+A4's higher-order BIFs depend on.
 
-A1 was split into sub-chunks after the first agent context-
-exhausted. A1a (commit `2a09b77`) landed 12 structural opcodes;
-A1b/c/d continue:
-- **A1b** (this *Now*): try/catch + cons/record guards.
-- **A1c**: fun-call family + real `apply_fun` impl on
-  `ProcessImpl<P>` (replaces P3's stub).
+A1 sub-chunks remaining:
+- **A1c** (this *Now*): fun-call family + real `apply_fun`.
 - **A1d**: recv_marker_* + binary-match family.
 
-A1b's specific opcodes (try/catch + record/cons guards) per
-`docs/crates/dreamvm-interp.md`'s v0.4 opcode-coverage section.
-Each opcode lands with an `Instruction` variant in `dreamvm-ir`,
-a lowering arm in `dreamvm-ir::lower`, a dispatch arm in
-`dispatch_loop`, a real `.beam` fixture if not already present,
-and a differential oracle entry (consolidated at Z1).
+A1c's opcodes per `docs/crates/dreamvm-interp.md`'s v0.4 opcode-
+coverage section. Each opcode lands with an `Instruction` variant
+in `dreamvm-ir`, a lowering arm in `dreamvm-ir::lower`, a dispatch
+arm in `dispatch_loop`, a real `.beam` fixture, unit tests, and
+an oracle entry (consolidated at Z1). A1c also folds in the
+A1b-flagged Y-stack catch-frame snapshot (add `y_stack_depth` to
+`CatchFrame` + truncate on raise) since cross-call fun invocations
+will exercise the bug.
 
-DoD for A1b: the 3 A1a-ignored fixture tests pass; try/catch
-machinery has unit + fixture tests; `just preflight` green.
+DoD for A1c: fun construction + invocation + apply work end-to-end
+through interpreted bytecode; P3 stub `apply_fun_not_yet_implemented`
+no longer fires; `just preflight` green.
 
 ## Last completed
 
-**A1a landed at `2a09b77`** (2026-05-27). One-commit sub-chunk
-(no formal opus review -- agent context-exhausted; coordinator
-salvaged via direct triage + #[ignore] on 3 fixture tests that
-hit opcodes outside the A1a set).
+**A1b landed at `173348c`** (2026-05-27). One buildout commit
++ no separate fix-pass (review verdict READY; substantive items
+routed forward).
 
 Surface:
-- 12 BEAM opcodes shipped with IR variant + lowering + dispatch
-  arm + unit tests: jump, case_end, get_hd, get_tl, get_list,
-  get_map_elements, put_map_assoc, put_map_exact, is_map,
-  is_tuple, select_tuple_arity, trim, update_record, wait_timeout.
-- 8 new `.erl` + `.beam` fixture pairs under
-  crates/dreamvm-test-fixtures/sources/.
-- 3 fixture tests `#[ignore]`'d because OTP's compiler emitted
-  guard opcodes (`is_nonempty_list`, `is_tagged_tuple`) that
-  A1a's set doesn't cover. Lands at A1b.
+- 7 target opcodes + 1 bonus shipped with IR variant + lowering +
+  dispatch arm + unit tests: `catch`, `catch_end`, `try`, `try_case`,
+  `try_end`, `is_nonempty_list`, `is_tagged_tuple` (via `badrecord`
+  tuple-guard chain), plus bonus `raise/2` and corrected `func_info`
+  raising `function_clause` on fall-through.
+- New `catch_stack: Vec<CatchFrame>` on `ProcessImpl<P>`;
+  `raise_exc!` macro + `raise_exception()` helper.
+- New `function_clause_no_interner()` + `badrecord_no_interner()`
+  in `dreamvm-error`.
+- New `try_catch_test.erl` + `.beam` fixture.
+- 3 previously-ignored fixture tests (`fixture_cons_ops_head`,
+  `fixture_cons_ops_tail`, `fixture_update_record_shift_x`) now
+  pass; total tests 1031 -> 1063 (32 net new).
+- Corrected/renamed `fixture_case_end_test_raises_function_clause_for_unknown`
+  (was hanging under stale expectation; OTP raises `function_clause`
+  not `case_clause` for multi-clause function dispatch).
 
-Open questions: timer-wheel for `wait_timeout` real timeout-
-firing (deferred to G2 alongside timer machinery).
+Open questions routed forward to A1c:
+- `CatchFrame` does not snapshot Y-stack depth; cross-call raise
+  leaks Y frames. Latent until A1c fun-invocation fixtures.
+- Catch handler infinite-loop risk under malformed bytecode (no
+  reductions yielded between repeated raise-into-self); v0.5+
+  multi-tenant concern, tracked.
 
-Gates: fmt + clippy + check-layers all green; cargo test passes
-with 3 #[ignore]'d (blocked-on documented).
+Gates: fmt + clippy + check-layers all green; 1063 passed / 0
+failed / 2 ignored (pre-existing `dreamvm-bif-macro` doctests,
+unrelated).
 
 ## Up next
 
@@ -86,14 +98,9 @@ not parallelizable across each other):
 
 **Opcode coverage** (split into A1a-d sub-chunks during execution
 after the first A1 agent context-exhausted):
-- **A1a** (done): see *Last completed*.
-- **A1b**: this *Now* item -- see above.
-- **A1c**: fun-call family (`apply`, `apply_last`, `call_fun`,
-  `call_fun2`, `make_fun3`) + real `apply_fun` impl in
-  `ProcessImpl<P>` (replaces P3's stub). The trap-based dispatch
-  mechanism (BIF-returns-trap-with-continuation, dispatcher
-  re-enters BIF after fun returns) is part of this chunk -- A4's
-  higher-order BIFs depend on it.
+- **A1a** (done): commit `2a09b77`.
+- **A1b** (done): commit `173348c` -- see *Last completed*.
+- **A1c**: this *Now* item -- see above.
 - **A1d**: receive-marker family (`recv_marker_bind`,
   `recv_marker_clear`, `recv_marker_reserve`, `recv_marker_use`)
   + binary-match family (`bs_get_tail`, `bs_match`,
