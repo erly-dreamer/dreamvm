@@ -1,11 +1,11 @@
 //! Tests for `BifTable`: lookup by MFA, entry retrieval, and dispatch.
 //!
 //! Coverage:
-//! - `BifTable::lookup` returns the correct `BifRef` for each of the 18 BIFs.
+//! - `BifTable::lookup` returns the correct `BifRef` for each of the core BIFs.
 //! - `BifTable::entry` resolves a `BifRef` to the correct `BifEntry`.
 //! - `BifTable::dispatch` invokes the right BIF body.
 //! - `BifTable::lookup` returns `None` for an unregistered MFA.
-//! - All 18 registry entries are reachable.
+//! - All registry entries are reachable.
 
 mod mock_interner;
 
@@ -26,7 +26,7 @@ fn int(n: i64) -> Term {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn lookup_all_18_bifs_returns_some() {
+fn lookup_core_bifs_returns_some() {
     let table = BifTable::new();
     let expected_mfas: &[(&str, &str, u32)] = &[
         ("erlang", "+", 2),
@@ -159,11 +159,13 @@ fn dispatch_throw_raises_throw_class() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn registry_has_exactly_18_entries() {
+fn registry_has_expected_entry_count() {
+    // Count is updated as BIFs are added; this anchors the value so unintentional
+    // additions or removals are caught.  Update deliberately when adding new BIFs.
     assert_eq!(
         BIF_REGISTRY.len(),
-        18,
-        "v0.2 registry must have exactly 18 BIFs"
+        33,
+        "registry entry count changed; update this assertion if the change was intentional"
     );
 }
 

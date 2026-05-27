@@ -28,6 +28,11 @@ use crate::cmp::{
     bif_lt_inner, bif_lte_inner, bif_ne_inner,
 };
 use crate::exc::{EXC_COST, bif_error_inner, bif_exit_inner, bif_throw_inner};
+use crate::stdlib::{
+    STDLIB_COST, bif_and_inner, bif_element_inner, bif_get_1_inner, bif_hd_inner,
+    bif_is_map_key_inner, bif_length_inner, bif_map_get_inner, bif_map_size_inner, bif_max_inner,
+    bif_min_inner, bif_node_1_inner, bif_or_inner, bif_put_2_inner, bif_raise_inner, bif_tl_inner,
+};
 use crate::type_tests::{TYPE_TEST_COST, bif_is_atom_inner, bif_is_integer_inner};
 
 // ---------------------------------------------------------------------------
@@ -141,6 +146,83 @@ fn shim_throw(args: &[Term]) -> Result<Term, Exception> {
 fn shim_exit(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_exit_inner(args[0].clone())
+}
+
+// --- stdlib BIFs ---
+
+fn shim_hd(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_hd_inner(args[0].clone())
+}
+
+fn shim_tl(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_tl_inner(args[0].clone())
+}
+
+fn shim_length(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_length_inner(args[0].clone())
+}
+
+fn shim_map_size(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_map_size_inner(args[0].clone())
+}
+
+fn shim_element(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_element_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_map_get(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_map_get_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_is_map_key(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_is_map_key_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_max(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_max_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_min(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_min_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_and(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_and_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_or(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_or_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_raise(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_raise_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_node_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_node_1_inner(args[0].clone())
+}
+
+fn shim_get_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_get_1_inner(args[0].clone())
+}
+
+fn shim_put_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_put_2_inner(args[0].clone(), args[1].clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +392,116 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: EXC_COST,
         func: shim_exit,
+    },
+    // --- stdlib BIFs needed by OTP gen_server / gen / proc_lib / supervisor ---
+    BifEntry {
+        module: "erlang",
+        function: "hd",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_hd,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "tl",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_tl,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "length",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_length,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "map_size",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_map_size,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "element",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_element,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "map_get",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_map_get,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "is_map_key",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_is_map_key,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "max",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_max,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "min",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_min,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "and",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_and,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "or",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_or,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "raise",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_raise,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "node",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_node_1,
+    },
+    // --- Process-dictionary BIFs (v0.4 stubs for IR lowering) ---
+    // Real dispatch is overridden by the interpreter's Bif1/Bif2 arms when
+    // proc_ctx is available. These stubs exist only to satisfy the BIF
+    // resolver during IR lowering.
+    BifEntry {
+        module: "erlang",
+        function: "get",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_get_1,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "put",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_put_2,
     },
 ];
 
@@ -578,8 +770,8 @@ mod tests {
     #[test]
     fn entry_for_out_of_range_bif_ref_returns_none() {
         let table = BifTable::new();
-        // Index 19 is past the static registry (18 entries, indices 0-17).
-        let out_of_range = BifRef::new(19);
+        // Use an index well past the end of BIF_REGISTRY.
+        let out_of_range = BifRef::new(BIF_REGISTRY.len() as u32 + 100);
         assert!(
             table.entry(out_of_range).is_none(),
             "entry() must return None for out-of-range BifRef"

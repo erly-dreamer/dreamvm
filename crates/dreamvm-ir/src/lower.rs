@@ -618,10 +618,34 @@ fn lower_instruction_into(
         // test_heap/2 -- heap pre-allocation hint; no-op at IR level.
         //
         // Operands: heap_need, live
+        //
+        // In OTP 28+ the first operand may be an AllocList instead of a
+        // plain U(n). An AllocList encodes typed allocations (words, floats,
+        // funs). For our no-op implementation, sum all word-kind entries to
+        // get the total heap_need; DREAM's GC does not pre-allocate so the
+        // value is informational only.
         // ------------------------------------------------------------------
         "test_heap" => {
             expect_arg_count(op, args, 2)?;
-            let heap_need = require_u(op, args, 0, "heap_need")?;
+            let heap_need = match get_arg(op, args, 0, "heap_need")? {
+                DisasmOperand::U(n) => u32::try_from(*n)
+                    .map_err(|_| mismatch(op, "heap_need", "U value exceeds u32"))?,
+                DisasmOperand::AllocList(allocs) => {
+                    // Sum all word-kind allocations. AllocKind::Words = heap words;
+                    // floats and funs also consume heap but we sum all for the hint.
+                    allocs.iter().map(|a| a.value as u32).sum()
+                }
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "heap_need",
+                        &format!(
+                            "expected U or AllocList, got {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    ));
+                }
+            };
             let live = require_u(op, args, 1, "live")?;
             out.push(Instruction::TestHeap { heap_need, live });
         }
@@ -842,11 +866,44 @@ fn lower_instruction_into(
             }
             let mut pairs = Vec::with_capacity(items.len() / 2);
             for chunk in items.chunks_exact(2) {
-                let key = lower_to_term(op, &chunk[0], "key", atom_table)?;
+                // Key may be a literal atom/integer or a register (dynamic key).
+                let key = lower_operand_val(op, &chunk[0], "key", atom_table)?;
                 let dst = operand_to_register(op, &chunk[1], "dst")?;
                 pairs.push((key, dst));
             }
             out.push(Instruction::GetMapElements { fail, src, pairs });
+        }
+
+        // ------------------------------------------------------------------
+        // has_map_fields/3 -- check map has all specified keys.
+        //
+        // Operands: fail_label, src, {list, [key1, key2, ...]}
+        //
+        // OTP source: opcode 157.
+        // ------------------------------------------------------------------
+        "has_map_fields" => {
+            expect_arg_count(op, args, 3)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            let raw_list = get_arg(op, args, 2, "keys")?;
+            let items = match raw_list {
+                DisasmOperand::List(items) => items,
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "keys",
+                        &format!(
+                            "expected List for has_map_fields, got {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    ));
+                }
+            };
+            let mut keys = Vec::with_capacity(items.len());
+            for item in items {
+                keys.push(lower_operand_val(op, item, "key", atom_table)?);
+            }
+            out.push(Instruction::HasMapFields { fail, src, keys });
         }
 
         // ------------------------------------------------------------------
@@ -1519,6 +1576,160 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // G1 opcodes: type-test extensions needed by OTP stdlib modules.
+        // ------------------------------------------------------------------
+
+        // is_ne_exact/3 -- branches to fail if a =:= b.
+        // OTP source: opcode 44.
+        "is_ne_exact" => {
+            expect_arg_count(op, args, 3)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let a = lower_operand(op, args, 1, "a", atom_table)?;
+            let b = lower_operand(op, args, 2, "b", atom_table)?;
+            out.push(Instruction::IsNeExact { fail, a, b });
+        }
+
+        // is_eq/3 -- structural equality (==, with numeric coercion).
+        // OTP source: opcode 41.
+        "is_eq" => {
+            expect_arg_count(op, args, 3)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let a = lower_operand(op, args, 1, "a", atom_table)?;
+            let b = lower_operand(op, args, 2, "b", atom_table)?;
+            out.push(Instruction::IsEq { fail, a, b });
+        }
+
+        // is_ne/3 -- structural inequality (/=).
+        // OTP source: opcode 42.
+        "is_ne" => {
+            expect_arg_count(op, args, 3)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let a = lower_operand(op, args, 1, "a", atom_table)?;
+            let b = lower_operand(op, args, 2, "b", atom_table)?;
+            out.push(Instruction::IsNe { fail, a, b });
+        }
+
+        // is_float/2
+        // OTP source: opcode 46.
+        "is_float" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsFloat { fail, src });
+        }
+
+        // is_number/2 -- integer or float.
+        // OTP source: opcode 47.
+        "is_number" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsNumber { fail, src });
+        }
+
+        // is_reference/2
+        // OTP source: opcode 50.
+        "is_reference" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsReference { fail, src });
+        }
+
+        // is_port/2
+        // OTP source: opcode 51.
+        "is_port" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsPort { fail, src });
+        }
+
+        // is_binary/2
+        // OTP source: opcode 53.
+        "is_binary" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsBinary { fail, src });
+        }
+
+        // is_function/2 -- any-arity fun test.
+        // OTP source: opcode 77.
+        "is_function" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsFunction { fail, src });
+        }
+
+        // is_function2/3 -- fun test with arity check.
+        // OTP source: opcode 132.
+        "is_function2" => {
+            expect_arg_count(op, args, 3)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            let arity = lower_operand(op, args, 2, "arity", atom_table)?;
+            out.push(Instruction::IsFunction2 { fail, src, arity });
+        }
+
+        // is_boolean/2 -- atom true or false.
+        // OTP source: opcode 114.
+        "is_boolean" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsBoolean { fail, src });
+        }
+
+        // is_bitstring/2 -- bitstring (binary or sub-binary).
+        // At v0.4, treated as equivalent to is_binary.
+        // OTP source: opcode 122.
+        "is_bitstring" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsBitstring { fail, src });
+        }
+
+        // badmatch/1 -- raise error:{badmatch, Src}.
+        // OTP source: opcode 72.
+        "badmatch" => {
+            expect_arg_count(op, args, 1)?;
+            let src = lower_operand(op, args, 0, "src", atom_table)?;
+            out.push(Instruction::Badmatch { src });
+        }
+
+        // raw_raise/0 -- re-raise current exception from X[0]/X[1]/X[2].
+        // OTP source: opcode 161.
+        "raw_raise" => {
+            expect_arg_count(op, args, 0)?;
+            out.push(Instruction::RawRaise);
+        }
+
+        // build_stacktrace/0 -- build a proper stacktrace list from X[0].
+        // OTP source: opcode 153.
+        "build_stacktrace" => {
+            expect_arg_count(op, args, 0)?;
+            out.push(Instruction::BuildStacktrace);
+        }
+
+        // try_case_end/1 -- raise error:{try_clause, Src} when no try-of clause matches.
+        // OTP source: opcode 107.
+        "try_case_end" => {
+            expect_arg_count(op, args, 1)?;
+            let src = lower_operand(op, args, 0, "src", atom_table)?;
+            out.push(Instruction::TryCaseEnd { src });
+        }
+
+        // if_end/0 -- raise error:if_clause when no if clause matches.
+        // OTP source: opcode 73.
+        "if_end" => {
+            expect_arg_count(op, args, 0)?;
+            out.push(Instruction::IfEnd);
+        }
+
+        // ------------------------------------------------------------------
         // All other opcodes: unsupported.
         // ------------------------------------------------------------------
         _ => return Err(IrError::UnsupportedOpcode(op)),
@@ -1591,6 +1802,27 @@ fn lower_operand_val(
             // Character codepoint: represent as integer (BEAM uses small-int).
             let n = i64::from(*cp);
             Ok(Operand::Literal(Term::from(n)))
+        }
+        DisasmOperand::String(bytes) => {
+            // Inline binary string (from bs_put_string / move of a binary literal).
+            // Represented as a Binary term.
+            Ok(Operand::Literal(Term(Repr::Binary(bytes.clone()))))
+        }
+        DisasmOperand::Lambda(lambda) => {
+            // Fun/lambda reference. Lowered to a FunClosure literal so it
+            // can be stored in registers and passed around; actual apply goes
+            // through Apply/CallFun dispatch which already handles Fun terms.
+            let module = atom_table.lower_atom(&lambda.module);
+            let function = atom_table.lower_atom(&lambda.function);
+            Ok(Operand::Literal(Term::fun(dreamvm_term::FunClosure {
+                module,
+                function,
+                arity: lambda.arity,
+                fun_label: lambda.label,
+                env: Vec::new(),
+                index: lambda.index,
+                old_uniq: lambda.old_uniq,
+            })))
         }
         other => Err(mismatch(
             op,
@@ -1994,6 +2226,43 @@ fn erly_etf_term_to_dream_term(
             let mut sorted = dream_pairs?;
             sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
             Ok(Term(Repr::Map(sorted)))
+        }
+        E::Export(export) => {
+            // `fun M:F/A` literal -- a reference to an external function.
+            // Represent as a FunClosure with fun_label=0 and empty env.
+            // The interpreter dispatches external funs via ExtFunc resolution.
+            let module = atom_table.lower_atom(&export.module);
+            let function = atom_table.lower_atom(&export.function);
+            Ok(Term::fun(dreamvm_term::FunClosure {
+                module,
+                function,
+                arity: u32::from(export.arity),
+                fun_label: 0,
+                env: Vec::new(),
+                index: 0,
+                old_uniq: 0,
+            }))
+        }
+        E::NewFun(new_fun) => {
+            // Compiled closure literal (embedded in LitT chunk).
+            // Represent as a FunClosure with the lambda's entry label.
+            let module = atom_table.lower_atom(&new_fun.module);
+            // NewFun doesn't carry a function name atom -- use module as placeholder.
+            let function = module.clone();
+            let env: Result<Vec<Term>, IrError> = new_fun
+                .free_vars
+                .iter()
+                .map(|v| erly_etf_term_to_dream_term(op, v, name, atom_table))
+                .collect();
+            Ok(Term::fun(dreamvm_term::FunClosure {
+                module,
+                function,
+                arity: u32::from(new_fun.arity),
+                fun_label: 0, // entry label not known from literal; resolved at call time
+                env: env?,
+                index: new_fun.index,
+                old_uniq: u32::try_from(new_fun.old_uniq).unwrap_or(0),
+            }))
         }
         other => Err(mismatch(
             op,

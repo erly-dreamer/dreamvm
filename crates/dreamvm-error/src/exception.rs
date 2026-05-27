@@ -358,6 +358,49 @@ impl Exception {
         Self::error_with_code(value, 7)
     }
 
+    /// `error:{try_clause, V}` -- no try-of clause matched value `V`.
+    ///
+    /// Raised by `try_case_end/1` when none of the `of` branches in a `try`
+    /// expression match the caught value.
+    ///
+    /// OTP source: `erts/emulator/beam/beam_common.c`, opcode 107 handler.
+    pub fn try_clause_no_interner(v: Term) -> Self {
+        use std::sync::OnceLock;
+        static TRY_CLAUSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = TRY_CLAUSE_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"try_clause").expect("valid ASCII atom"))
+            .clone();
+        let tag = dreamvm_term::Term::atom(atom);
+        let value = Term(Repr::Tuple(vec![tag, v]));
+        // Use EXC_ERROR generic flags (no dedicated error code).
+        let flags = crate::flags::ExceptionFlags::new().with_bits(
+            crate::flags::ExceptionFlags::FLAG_SAVETRACE | crate::flags::ExceptionFlags::FLAG_LOG,
+        );
+        Self {
+            class: crate::class::Class::Error,
+            flags,
+            value,
+            stack_trace: crate::stack_trace::StackTrace::empty(),
+        }
+    }
+
+    /// `error:if_clause` -- no `if` clause matched.
+    ///
+    /// Raised by `if_end/0` when none of the guards in an `if` expression
+    /// are true.
+    ///
+    /// OTP source: `erts/emulator/beam/beam_common.c`, opcode 73 handler.
+    pub fn if_clause_no_interner() -> Self {
+        use std::sync::OnceLock;
+        static IF_CLAUSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = IF_CLAUSE_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"if_clause").expect("valid ASCII atom"))
+            .clone();
+        let value = dreamvm_term::Term::atom(atom);
+        // Use EXC_IF_CLAUSE (index 8 in OTP error table).
+        Self::error_with_code(value, 8)
+    }
+
     /// `error:{badfun, V}` -- attempted to call a non-fun value `V`.
     ///
     /// Interner-free variant for dispatch arms that do not have access to an

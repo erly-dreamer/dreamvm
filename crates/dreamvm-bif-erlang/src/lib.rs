@@ -41,6 +41,7 @@ mod cmp;
 mod dispatch;
 mod exc;
 pub mod process;
+pub(crate) mod stdlib;
 mod type_tests;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry};

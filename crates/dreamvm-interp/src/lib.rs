@@ -2066,12 +2066,14 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 let map_val = eval_operand(src, process)?;
                 match map_val.0 {
                     Repr::Map(ref entries) => {
-                        // Resolve all values first to detect missing keys before writing.
+                        // Eval keys (may be literals or registers) and resolve values.
+                        // Check all keys first to avoid partial writes on failure.
                         let mut resolved = Vec::with_capacity(pairs.len());
                         let mut all_found = true;
-                        for (key, _dst) in pairs {
+                        for (key_op, _dst) in pairs {
+                            let key = eval_operand(key_op, process)?;
                             // Binary search on sorted-Vec map (Repr::Map invariant).
-                            match entries.binary_search_by(|(k, _)| k.cmp(key)) {
+                            match entries.binary_search_by(|(k, _)| k.cmp(&key)) {
                                 Ok(idx) => resolved.push(entries[idx].1.clone()),
                                 Err(_) => {
                                     all_found = false;
@@ -2094,6 +2096,40 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     }
                     _ => {
                         // src is not a map -- branch to fail or raise badmatch.
+                        if *fail == Label::NO_FAIL {
+                            return Err(InterpError::Exception(
+                                dreamvm_error::Exception::badmatch_no_interner(map_val),
+                            ));
+                        } else {
+                            process.ip = resolve_label(module, *fail)?;
+                        }
+                    }
+                }
+            }
+
+            Instruction::HasMapFields { fail, src, keys } => {
+                let map_val = eval_operand(src, process)?;
+                match map_val.0 {
+                    Repr::Map(ref entries) => {
+                        let mut all_found = true;
+                        for key_op in keys {
+                            let key = eval_operand(key_op, process)?;
+                            if entries.binary_search_by(|(k, _)| k.cmp(&key)).is_err() {
+                                all_found = false;
+                                break;
+                            }
+                        }
+                        if all_found {
+                            process.ip += 1;
+                        } else if *fail == Label::NO_FAIL {
+                            return Err(InterpError::Exception(
+                                dreamvm_error::Exception::badmatch_no_interner(map_val),
+                            ));
+                        } else {
+                            process.ip = resolve_label(module, *fail)?;
+                        }
+                    }
+                    _ => {
                         if *fail == Label::NO_FAIL {
                             return Err(InterpError::Exception(
                                 dreamvm_error::Exception::badmatch_no_interner(map_val),
@@ -2969,6 +3005,245 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // ------------------------------------------------------------------
             Instruction::BsMatch { .. } => {
                 return Err(InterpError::UnsupportedInstruction { name: "bs_match" });
+            }
+
+            // ------------------------------------------------------------------
+            // G1 type-test extensions
+            // ------------------------------------------------------------------
+
+            // is_ne_exact {fail, a, b} -- branch to fail if a =:= b.
+            // OTP opcode 44. Inverse of is_eq_exact.
+            Instruction::IsNeExact { fail, a, b } => {
+                let av = eval_operand(a, process)?;
+                let bv = eval_operand(b, process)?;
+                // av != bv is BEAM =/= (exact inequality). Branch to fail when equal.
+                if av != bv {
+                    // Not equal: guard passes.
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // is_eq {fail, a, b} -- branch to fail if a /= b (structural ==).
+            // OTP opcode 41. Uses Term::cmp_equiv_eq (numeric coercion).
+            Instruction::IsEq { fail, a, b } => {
+                let av = eval_operand(a, process)?;
+                let bv = eval_operand(b, process)?;
+                let equal = dreamvm_term::Term::cmp_equiv_eq(&av, &bv);
+                if equal {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // is_ne {fail, a, b} -- branch to fail if a == b (structural /=).
+            // OTP opcode 42.
+            Instruction::IsNe { fail, a, b } => {
+                let av = eval_operand(a, process)?;
+                let bv = eval_operand(b, process)?;
+                let equal = dreamvm_term::Term::cmp_equiv_eq(&av, &bv);
+                if !equal {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // is_float {fail, src} -- branch to fail if src is not a float.
+            // OTP opcode 46.
+            Instruction::IsFloat { fail, src } => {
+                let v = eval_operand(src, process)?;
+                if matches!(v.0, Repr::Float(_)) {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // is_number {fail, src} -- branch to fail if src is neither int nor float.
+            // OTP opcode 47.
+            Instruction::IsNumber { fail, src } => {
+                let v = eval_operand(src, process)?;
+                if matches!(v.0, Repr::Int(_) | Repr::BigInt(_) | Repr::Float(_)) {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // is_reference {fail, src} -- branch to fail if src is not a reference.
+            // OTP opcode 50.
+            Instruction::IsReference { fail, src } => {
+                let v = eval_operand(src, process)?;
+                if matches!(v.0, Repr::Ref(_)) {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // is_port {fail, src} -- branch to fail if src is not a port.
+            // OTP opcode 51.
+            Instruction::IsPort { fail, src } => {
+                let v = eval_operand(src, process)?;
+                if matches!(v.0, Repr::Port(_)) {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // is_binary {fail, src} -- branch to fail if src is not a binary.
+            // OTP opcode 53.
+            Instruction::IsBinary { fail, src } => {
+                let v = eval_operand(src, process)?;
+                if matches!(v.0, Repr::Binary(_)) {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // is_function {fail, src} -- branch to fail if src is not a fun.
+            // OTP opcode 77.
+            Instruction::IsFunction { fail, src } => {
+                let v = eval_operand(src, process)?;
+                if matches!(v.0, Repr::Fun(_)) {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // is_function2 {fail, src, arity} -- fun test with arity check.
+            // OTP opcode 132.
+            Instruction::IsFunction2 { fail, src, arity } => {
+                let v = eval_operand(src, process)?;
+                let req_arity = match eval_operand(arity, process)?.0 {
+                    Repr::Int(n) => n as u32,
+                    _ => {
+                        raise_exc!(dreamvm_error::Exception::badarg_no_interner());
+                    }
+                };
+                let is_fun_of_arity = match &v.0 {
+                    Repr::Fun(f) => f.arity == req_arity,
+                    _ => false,
+                };
+                if is_fun_of_arity {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // is_boolean {fail, src} -- branch to fail if src is not true or false.
+            // OTP opcode 114.
+            Instruction::IsBoolean { fail, src } => {
+                let v = eval_operand(src, process)?;
+                let is_bool = match &v.0 {
+                    Repr::Atom(idx) => {
+                        let name = idx.atom().as_str();
+                        name == "true" || name == "false"
+                    }
+                    _ => false,
+                };
+                if is_bool {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // is_bitstring {fail, src} -- bitstring test (treated as is_binary at v0.4).
+            // OTP opcode 122.
+            Instruction::IsBitstring { fail, src } => {
+                let v = eval_operand(src, process)?;
+                if matches!(v.0, Repr::Binary(_)) {
+                    process.ip += 1;
+                } else if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                } else {
+                    process.ip = resolve_label(module, *fail)?;
+                }
+            }
+
+            // badmatch {src} -- raise error:{badmatch, Src}.
+            // OTP opcode 72.
+            Instruction::Badmatch { src } => {
+                let v = eval_operand(src, process)?;
+                let exc = dreamvm_error::Exception::badmatch_no_interner(v);
+                raise_exc!(exc);
+            }
+
+            // raw_raise -- re-raise exception from X[0]=class, X[1]=reason, X[2]=trace.
+            // OTP opcode 161.
+            Instruction::RawRaise => {
+                // X[0] = class atom (error/exit/throw), X[1] = reason, X[2] = stacktrace.
+                // Re-raise as an exception. At v0.4, we use the reason from X[1]
+                // and derive the class from X[0].
+                let class_term = process.x_regs[0].clone();
+                let reason = process.x_regs[1].clone();
+                let class = match &class_term.0 {
+                    Repr::Atom(idx) => match idx.atom().as_str() {
+                        "exit" => dreamvm_error::Class::Exit,
+                        "throw" => dreamvm_error::Class::Throw,
+                        _ => dreamvm_error::Class::Error,
+                    },
+                    _ => dreamvm_error::Class::Error,
+                };
+                // Construct the exception using the appropriate class constructor.
+                // Stacktrace (X[2]) is dropped at v0.4 (no real trace support).
+                let exc = match class {
+                    dreamvm_error::Class::Exit => dreamvm_error::Exception::exit(reason),
+                    dreamvm_error::Class::Throw => dreamvm_error::Exception::throw(reason),
+                    dreamvm_error::Class::Error => dreamvm_error::Exception::error(reason),
+                };
+                raise_exc!(exc);
+            }
+
+            // build_stacktrace -- build proper stacktrace list from X[0].
+            // OTP opcode 153. At v0.4, replaces X[0] with [] (no real trace support).
+            Instruction::BuildStacktrace => {
+                // Minimal implementation: return empty stacktrace.
+                process.x_regs[0] = Term(Repr::Nil);
+                process.ip += 1;
+            }
+
+            Instruction::TryCaseEnd { src } => {
+                // raise error:{try_clause, Src}
+                let v = eval_operand(src, process)?;
+                let exc = dreamvm_error::Exception::try_clause_no_interner(v);
+                raise_exc!(exc);
+            }
+
+            Instruction::IfEnd => {
+                // raise error:if_clause
+                let exc = dreamvm_error::Exception::if_clause_no_interner();
+                raise_exc!(exc);
             }
         }
     }
@@ -4909,7 +5184,7 @@ mod tests {
             Instruction::GetMapElements {
                 fail: Label(1),
                 src: Operand::Register(Register::X(0)),
-                pairs: vec![(key_term, Register::X(1))],
+                pairs: vec![(Operand::Literal(key_term), Register::X(1))],
             },
             Instruction::Return,
             Instruction::Label { n: 1 },

@@ -1033,14 +1033,89 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // G1: OTP stdlib IR lowering (v0.4 G1 deliverable).
+    //
+    // All 6 core OTP behaviour modules (gen_server, gen, proc_lib, supervisor,
+    // gen_statem, application) must lower to DREAM IR without error.  This
+    // required adding the following opcode/literal support in this G1 chunk:
+    //   - try_case_end (opcode 107), if_end (opcode 73)
+    //   - has_map_fields (opcode 157), get_map_elements with register keys
+    //   - DisasmOperand::String -> Repr::Binary literal
+    //   - DisasmOperand::Lambda -> FunClosure literal
+    //   - erly_etf::Term::Export + NewFun -> FunClosure literal
+    //   - 15 stdlib BIFs: hd, tl, length, element, map_size, map_get,
+    //     is_map_key, max, min, and, or, raise, node/1, get/1, put/2
+    //
+    // OTP citation: gen_server.erl, gen.erl, proc_lib.erl, supervisor.erl,
+    //   gen_statem.erl, application.erl from ~/github/erlang/otp/lib/stdlib/.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn otp_gen_server_lowers_to_ir() {
+        // G1 core: gen_server.beam must lower to DREAM IR without error.
+        let mut vm = Vm::new();
+        let bytes = dreamvm_test_fixtures::otp_fixture_bytes("gen_server")
+            .expect("gen_server fixture must be registered");
+        vm.load_bytes(bytes)
+            .expect("otp/gen_server.beam must lower to IR without error");
+    }
+
+    #[test]
+    fn otp_gen_lowers_to_ir() {
+        // G1 core: gen.beam must lower to DREAM IR without error.
+        let mut vm = Vm::new();
+        let bytes = dreamvm_test_fixtures::otp_fixture_bytes("gen")
+            .expect("gen fixture must be registered");
+        vm.load_bytes(bytes)
+            .expect("otp/gen.beam must lower to IR without error");
+    }
+
+    #[test]
+    fn otp_proc_lib_lowers_to_ir() {
+        // G1 core: proc_lib.beam must lower to DREAM IR without error.
+        let mut vm = Vm::new();
+        let bytes = dreamvm_test_fixtures::otp_fixture_bytes("proc_lib")
+            .expect("proc_lib fixture must be registered");
+        vm.load_bytes(bytes)
+            .expect("otp/proc_lib.beam must lower to IR without error");
+    }
+
+    #[test]
+    fn otp_supervisor_lowers_to_ir() {
+        // G1 core: supervisor.beam must lower to DREAM IR without error.
+        let mut vm = Vm::new();
+        let bytes = dreamvm_test_fixtures::otp_fixture_bytes("supervisor")
+            .expect("supervisor fixture must be registered");
+        vm.load_bytes(bytes)
+            .expect("otp/supervisor.beam must lower to IR without error");
+    }
+
+    #[test]
+    fn otp_gen_statem_lowers_to_ir() {
+        // G1 core: gen_statem.beam must lower to DREAM IR without error.
+        let mut vm = Vm::new();
+        let bytes = dreamvm_test_fixtures::otp_fixture_bytes("gen_statem")
+            .expect("gen_statem fixture must be registered");
+        vm.load_bytes(bytes)
+            .expect("otp/gen_statem.beam must lower to IR without error");
+    }
+
+    #[test]
+    fn otp_application_lowers_to_ir() {
+        // G1 core: application.beam must lower to DREAM IR without error.
+        let mut vm = Vm::new();
+        let bytes = dreamvm_test_fixtures::otp_fixture_bytes("application")
+            .expect("application fixture must be registered");
+        vm.load_bytes(bytes)
+            .expect("otp/application.beam must lower to IR without error");
+    }
+
+    // -----------------------------------------------------------------------
     // OTP fixture loading: verify all OTP .beam files parse without error.
     //
-    // Note: IR lowering of OTP modules is NOT tested here because it will
-    // fail for all of them (they use 30+ opcodes not yet in dreamvm-ir).
-    // The goal of this test is to confirm that the committed fixture bytes
-    // are valid BEAM format and correctly reflect OTP 28.3 stdlib.
-    //
-    // IR lowering of OTP modules is tracked as a v0.4 work item.
+    // Note: some of the wider OTP modules (code, lists, maps, io, io_lib, etc.)
+    // are not yet fully lowerable (pending additional opcode coverage); these
+    // tests check parse-only (format validity) for the full 13-module set.
     // -----------------------------------------------------------------------
 
     #[test]

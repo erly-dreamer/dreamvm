@@ -612,8 +612,23 @@ pub enum Instruction {
         fail: Label,
         /// Source map operand.
         src: Operand,
-        /// `(key_term, dst_register)` pairs resolved at lowering time.
-        pairs: Vec<(Term, Register)>,
+        /// `(key_operand, dst_register)` pairs. Key may be a literal or a register.
+        pairs: Vec<(Operand, Register)>,
+    },
+
+    /// `has_map_fields {fail, src, {list, [key1, key2, ...]}}` -- check map has all keys.
+    ///
+    /// If any key is absent from the map `src`, branches to `fail`.
+    /// If `fail == NO_FAIL`, raises `badmatch`.
+    ///
+    /// OTP source: opcode 157.
+    HasMapFields {
+        /// Branch label when any key is absent.
+        fail: Label,
+        /// Source map operand.
+        src: Operand,
+        /// Keys to check for presence (literals or register operands).
+        keys: Vec<Operand>,
     },
 
     /// `put_map_assoc {fail, src, dst, live, {list, [key, val, ...]}}` -- insert/update map keys.
@@ -1121,6 +1136,218 @@ pub enum Instruction {
         /// The match context register.
         ctx: Operand,
     },
+
+    // -----------------------------------------------------------------------
+    // v0.4 G1 opcodes: missing type-tests + error raises needed by OTP stdlib
+    // -----------------------------------------------------------------------
+    /// `is_ne_exact {fail, a, b}` -- not-equal-exact guard (BEAM `=/=`).
+    ///
+    /// Branches to `fail` if `a =:= b` (i.e. they are exactly equal).
+    /// The inverse of `is_eq_exact`.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/bif_instrs.tab` opcode 44.
+    IsNeExact {
+        /// Branch target when `a =:= b`.
+        fail: Label,
+        /// Left operand.
+        a: Operand,
+        /// Right operand.
+        b: Operand,
+    },
+
+    /// `is_eq {fail, a, b}` -- structural equality guard (BEAM `==`).
+    ///
+    /// Branches to `fail` if `a /= b` under BEAM's `==` semantics (numeric
+    /// coercion: `1 == 1.0`).  Distinct from `is_eq_exact` (`=:=`).
+    ///
+    /// OTP source: opcode 41.
+    IsEq {
+        /// Branch target on failure.
+        fail: Label,
+        /// Left operand.
+        a: Operand,
+        /// Right operand.
+        b: Operand,
+    },
+
+    /// `is_ne {fail, a, b}` -- structural inequality guard (BEAM `/=`).
+    ///
+    /// Branches to `fail` if `a == b` under BEAM `==` semantics.
+    ///
+    /// OTP source: opcode 42.
+    IsNe {
+        /// Branch target on failure.
+        fail: Label,
+        /// Left operand.
+        a: Operand,
+        /// Right operand.
+        b: Operand,
+    },
+
+    /// `is_float {fail, src}` -- float type-test guard.
+    ///
+    /// Branches to `fail` if `src` is not a float.
+    ///
+    /// OTP source: opcode 46.
+    IsFloat {
+        /// Branch target on failure.
+        fail: Label,
+        /// The value to test.
+        src: Operand,
+    },
+
+    /// `is_number {fail, src}` -- number type-test guard (integer or float).
+    ///
+    /// Branches to `fail` if `src` is neither an integer nor a float.
+    ///
+    /// OTP source: opcode 47.
+    IsNumber {
+        /// Branch target on failure.
+        fail: Label,
+        /// The value to test.
+        src: Operand,
+    },
+
+    /// `is_reference {fail, src}` -- reference type-test guard.
+    ///
+    /// Branches to `fail` if `src` is not a reference.
+    ///
+    /// OTP source: opcode 50.
+    IsReference {
+        /// Branch target on failure.
+        fail: Label,
+        /// The value to test.
+        src: Operand,
+    },
+
+    /// `is_port {fail, src}` -- port type-test guard.
+    ///
+    /// Branches to `fail` if `src` is not a port.
+    ///
+    /// OTP source: opcode 51.
+    IsPort {
+        /// Branch target on failure.
+        fail: Label,
+        /// The value to test.
+        src: Operand,
+    },
+
+    /// `is_binary {fail, src}` -- binary type-test guard.
+    ///
+    /// Branches to `fail` if `src` is not a binary.
+    ///
+    /// OTP source: opcode 53.
+    IsBinary {
+        /// Branch target on failure.
+        fail: Label,
+        /// The value to test.
+        src: Operand,
+    },
+
+    /// `is_function {fail, src}` -- function type-test guard (any arity).
+    ///
+    /// Branches to `fail` if `src` is not a fun.
+    ///
+    /// OTP source: opcode 77.
+    IsFunction {
+        /// Branch target on failure.
+        fail: Label,
+        /// The value to test.
+        src: Operand,
+    },
+
+    /// `is_function2 {fail, src, arity}` -- function type-test guard with arity check.
+    ///
+    /// Branches to `fail` if `src` is not a fun of exactly `arity` arguments.
+    ///
+    /// OTP source: opcode 132.
+    IsFunction2 {
+        /// Branch target on failure.
+        fail: Label,
+        /// The value to test.
+        src: Operand,
+        /// Required arity.
+        arity: Operand,
+    },
+
+    /// `is_boolean {fail, src}` -- boolean atom type-test guard.
+    ///
+    /// Branches to `fail` if `src` is not the atom `true` or `false`.
+    ///
+    /// OTP source: opcode 114.
+    IsBoolean {
+        /// Branch target on failure.
+        fail: Label,
+        /// The value to test.
+        src: Operand,
+    },
+
+    /// `badmatch {src}` -- raise `error:{badmatch, Src}`.
+    ///
+    /// Emitted when a pattern match fails in a function body (not a guard).
+    /// Raises an uncatchable-at-try-level `error:{badmatch, Src}`.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `badmatch/1`.
+    /// Semantics: `c_p->fvalue = $Src; c_p->freason = BADMATCH;`
+    Badmatch {
+        /// The value that failed the match.
+        src: Operand,
+    },
+
+    /// `raw_raise` -- re-raise the current exception from X[0]/X[1]/X[2].
+    ///
+    /// Used in `gen_statem` and other OTP modules to re-raise exceptions
+    /// from within `try...catch` handlers.
+    ///
+    /// X[0] = class atom (error/exit/throw), X[1] = reason, X[2] = stacktrace.
+    ///
+    /// OTP source: opcode 161.
+    RawRaise,
+
+    /// `build_stacktrace` -- replace X[0] with a proper stacktrace list.
+    ///
+    /// Takes the saved raw stacktrace from X[0] and builds a proper
+    /// `[{Mod,Fun,Arity,Loc}]` list from it.
+    ///
+    /// At v0.4, returns nil `[]` (no real stacktrace support).
+    ///
+    /// OTP source: opcode 153.
+    BuildStacktrace,
+
+    /// `get_hd {src, dst}` -- extract the head of a cons cell (already present
+    /// as `GetHd` but this records the alias for `is_bitstring`).
+    ///
+    /// `is_bitstring {fail, src}` -- bitstring (binary or sub-binary) test.
+    ///
+    /// Branches to `fail` if `src` is not a bitstring. At v0.4, treated as
+    /// equivalent to `is_binary` (no sub-binary support).
+    ///
+    /// OTP source: opcode 122.
+    IsBitstring {
+        /// Branch target on failure.
+        fail: Label,
+        /// The value to test.
+        src: Operand,
+    },
+
+    /// `try_case_end {src}` -- raise `error:{try_clause, Src}`.
+    ///
+    /// Emitted when a `try` expression's `of` clauses all fail to match.
+    /// Equivalent to `erlang:error({try_clause, Src})`.
+    ///
+    /// OTP source: opcode 107 (`try_case_end/1`).
+    TryCaseEnd {
+        /// The value that failed to match any try-of clause.
+        src: Operand,
+    },
+
+    /// `if_end` -- raise `error:if_clause`.
+    ///
+    /// Emitted when no `if` clause matches. Equivalent to
+    /// `erlang:error(if_clause)`.
+    ///
+    /// OTP source: opcode 73 (`if_end/0`).
+    IfEnd,
 }
 
 // ---------------------------------------------------------------------------
