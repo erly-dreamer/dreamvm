@@ -293,9 +293,17 @@ fn resource_ref_type_name_round_trips() {
 
 #[test]
 fn resource_ref_type_mismatch_error_shape() {
+    // type_mismatch_error was removed from ResourceRef at v0.4 P1 when
+    // ResourceRef moved to dreamvm-term (which cannot depend on ResourceError
+    // from dreamvm-resources). Construct the error directly; this tests the
+    // same shape. The real BIF-level convenience helper will live in a
+    // BIF-facing crate at B2 when typed-downcast BIFs land.
     let r = Resource::new(PlainValue(0));
     let rref = r.as_resource_ref();
-    let err = rref.type_mismatch_error("SomeOtherType");
+    let err = ResourceError::TypeMismatch {
+        expected: "SomeOtherType",
+        actual: rref.type_name(),
+    };
     match err {
         ResourceError::TypeMismatch { expected, actual } => {
             assert_eq!(expected, "SomeOtherType");

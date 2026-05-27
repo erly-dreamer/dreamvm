@@ -798,6 +798,9 @@ dependencies = [
 [[package]]
 name = "dreamvm-resources"
 version = "0.3.0"
+dependencies = [
+ "dreamvm-term",
+]
 
 [[package]]
 name = "dreamvm-rust-process"
@@ -812,6 +815,7 @@ version = "0.3.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
+ "dreamvm-gc",
  "dreamvm-interp",
  "dreamvm-ir",
  "dreamvm-loader",

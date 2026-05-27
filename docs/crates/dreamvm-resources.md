@@ -1,7 +1,7 @@
 # dreamvm-resources
 
 Status: ready
-Milestone: v0.2
+Milestone: v0.2 (ErasedResource + ResourceRef relocated to dreamvm-term at v0.4 P1)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -10,8 +10,8 @@ The resource-handle subsystem for DREAM. Owns `Resource<T>`, the
 typed wrapper that allows Rust values to be handed into the BEAM
 term universe as opaque handles, and the explicit-close BIF pattern
 that lets Erlang code release a resource before GC collects it.
-Provides the Drop coordination hook (`ResourceRef`) that `dreamvm-gc`
-calls when a resource-bearing term is collected.
+Provides the Drop coordination hook (`ResourceRef`, now in `dreamvm-term`)
+that `dreamvm-gc` calls when a resource-bearing term is collected.
 
 ## Design background
 
@@ -46,9 +46,11 @@ becomes a priority.
 - `ResourceState`: marker trait (blanket impl for all `Send + Sync +
   'static`). May gain associated types at v0.4+ for the `#[resource]`
   macro surface.
-- `ResourceRef`: type-erased handle that `dreamvm-gc` stores in
-  `Term::Resource` (the Repr variant is added by `dreamvm-gc` at
-  chunk A6). Backed by `Arc<dyn ErasedResource>` (private trait).
+- `ResourceRef`: type-erased handle stored in `Repr::Resource(ResourceRef)` (the
+  Repr variant was added to `dreamvm-term` at v0.4 P1; `ResourceRef` itself now
+  lives in `dreamvm-term::resource` and is re-exported from `dreamvm-resources`).
+  Backed by `Arc<dyn ErasedResource>` where `ErasedResource` also lives in
+  `dreamvm-term` and is implemented by `ResourceInner<T>` here.
 - Explicit-close operation: `Resource::close(self)` and
   `ResourceRef::close(&self)` drop the wrapped value immediately
   (idempotent; `Option`-take pattern so `T::Drop` runs at most once).
@@ -83,15 +85,20 @@ impl<T: ResourceState> Resource<T> {
 impl<T: ResourceState> Clone for Resource<T> { /* manual; no T: Clone bound */ }
 impl<T: ResourceState> Debug for Resource<T> { /* shows type/closed/count */ }
 
-// Type-erased handle for Term storage (used by dreamvm-gc).
-pub struct ResourceRef { /* priv */ }
+// Type-erased handle for Term storage. Defined in dreamvm-term; re-exported here.
+pub struct ResourceRef { /* priv; defined in dreamvm_term::resource */ }
 
 impl ResourceRef {
     pub fn is_closed(&self) -> bool;
     pub fn close(&self);  // idempotent
     pub fn strong_count(&self) -> usize;
     pub fn type_name(&self) -> &'static str;
-    pub fn type_mismatch_error(&self, expected: &'static str) -> ResourceError;
+    pub fn ptr_eq(&self, other: &Self) -> bool;  // Arc identity check
+    // Note: type_mismatch_error removed at v0.4 P1 (ResourceError is in
+    // dreamvm-resources; ResourceRef is now in dreamvm-term which cannot
+    // depend on ResourceError). Construct ResourceError::TypeMismatch directly
+    // at BIF call sites; a convenience helper will land in a BIF-facing crate
+    // at B2.
 }
 
 impl Clone for ResourceRef { /* via Arc clone */ }
@@ -108,11 +115,11 @@ impl Display + Error for ResourceError {}
 
 ## Dependencies
 
-None at v0.2. `Resource<T>` uses only `std::sync::{Arc, Mutex}`.
-`dreamvm-term` is NOT a dependency: the `Term::Resource(ResourceRef)`
-Repr variant is added by `dreamvm-gc` (chunk A6). `dreamvm-resources`
-owns the ref-count and drop logic; `dreamvm-gc` owns the Repr
-integration.
+At v0.4 P1: `dreamvm-term` (path dep). `ErasedResource` and `ResourceRef`
+moved to `dreamvm-term` at P1 so that `Repr::Resource(ResourceRef)` can
+live at layer 4 without inverting the dependency graph. `dreamvm-resources`
+implements `ErasedResource` on its `ResourceInner<T>` and re-exports both
+types for backwards-compat. No other DREAM-crate dependencies.
 
 ## Out of scope
 
@@ -159,7 +166,8 @@ integration.
 - [x] `Resource<T>` defined with `new`, `clone`, `close`, `is_closed`,
   `with_value`, `as_resource_ref`, `strong_count`, `type_name`.
 - [x] `ResourceRef` defined with `is_closed`, `close`, `strong_count`,
-  `type_name`, `type_mismatch_error`.
+  `type_name`, `ptr_eq`. (`type_mismatch_error` removed at v0.4 P1;
+  see Public API section note.)
 - [x] `ResourceState` marker trait with blanket impl.
 - [x] `ResourceError::AlreadyClosed` and `ResourceError::TypeMismatch`.
 - [x] Explicit-close idempotent (Option-take; T::drop runs at most once).

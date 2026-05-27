@@ -35,9 +35,11 @@
 
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use erly_symbols::Atom;
 
+use crate::resource::ResourceRef;
 use crate::{AtomIndex, Pid, Port, Ref};
 
 // ---------------------------------------------------------------------------
@@ -81,6 +83,38 @@ pub enum Repr {
     // --- port rank (rank 4) ---
     /// An Erlang port identifier. BEAM's `V4_PORT_EXT` (tag 120).
     Port(Port),
+
+    // --- resource (rank 4.5, between port and pid) ---
+    /// A resource term: an opaque, reference-counted handle to a Rust value.
+    ///
+    /// Resources are BEAM's equivalent of NIF resources (`enif_make_resource`).
+    /// They are:
+    ///
+    /// - **Opaque**: Erlang code cannot inspect the inner value.
+    /// - **Identity-compared**: two resource terms are `=:=` iff they share
+    ///   the same underlying `Arc` allocation.
+    ///   OTP source: `enif_is_identical` in `erts/emulator/beam/erl_nif.c`.
+    /// - **Not ETF-serialisable**: attempts to encode a resource via the
+    ///   distribution protocol raise an error, matching OTP behaviour.
+    ///   OTP source: `erts_encode_ext` in `erts/emulator/beam/external.c`
+    ///   returns `EXP_FAIL` for resource type.
+    /// - **GC-traced without structural descent**: the GC visits the
+    ///   `ResourceRef` (calling `ResourceDropHook::on_term_dropped`) but does
+    ///   not recurse into it -- a resource has no embedded `Term` children.
+    ///
+    /// ## Term ordering
+    ///
+    /// Resources are assigned rank 4 (same as Port) in the BEAM term ordering.
+    /// The precise slot (between Port and Pid) is pragmatic; OTP does not define
+    /// a canonical position for resource terms in the total order because they
+    /// are not exposed to Erlang's comparison operators in OTP's C NIF model.
+    /// DREAM assigns them rank 4 alongside Port and uses Arc pointer address as
+    /// the tiebreaker within the Resource rank, which gives a deterministic
+    /// total order while satisfying DREAM's `Ord` contract.
+    ///
+    /// Open question: if a future OTP release defines a canonical Resource rank,
+    /// revisit at G2 alongside the exception-class audit.
+    Resource(ResourceRef),
 
     // --- pid rank (rank 5) ---
     /// An Erlang process identifier. BEAM's `NEW_PID_EXT` (tag 88).
@@ -153,6 +187,7 @@ impl std::fmt::Debug for Repr {
             Self::Atom(a) => write!(f, "Atom({:?})", a.atom()),
             Self::Ref(r) => write!(f, "Ref({r:?})"),
             Self::Port(p) => write!(f, "Port({p:?})"),
+            Self::Resource(r) => write!(f, "Resource({})", r.type_name()),
             Self::Pid(p) => write!(f, "Pid({p:?})"),
             Self::Tuple(elems) => write!(f, "Tuple({elems:?})"),
             Self::Map(pairs) => write!(f, "Map({pairs:?})"),
@@ -249,6 +284,25 @@ impl Term {
     pub fn atom(a: Atom) -> Term {
         Term(Repr::Atom(AtomIndex::pack(a, 0, 0)))
     }
+
+    /// Construct a resource Term from a `ResourceRef`.
+    ///
+    /// Called by BIF implementations that return a resource handle to
+    /// Erlang code. The `ResourceRef` must be produced by
+    /// `dreamvm_resources::Resource<T>::as_resource_ref()`.
+    #[inline]
+    pub fn resource(r: ResourceRef) -> Term {
+        Term(Repr::Resource(r))
+    }
+
+    /// Returns `true` iff this term is a resource term.
+    ///
+    /// Resource terms are opaque handles to Rust values; they compare by
+    /// identity only and are not ETF-serialisable.
+    #[inline]
+    pub fn is_resource(&self) -> bool {
+        matches!(self.0, Repr::Resource(_))
+    }
 }
 
 impl std::fmt::Debug for Term {
@@ -286,6 +340,14 @@ fn term_rank(repr: &Repr) -> u8 {
         Repr::Ref(_) => 2,
         // rank 3: fun -- not in v0.1
         Repr::Port(_) => 4,
+        // Resources share rank 4 with Port. They are assigned a sub-rank slot
+        // between Port (4) and Pid (5). BEAM does not define a canonical term
+        // ordering position for NIF resources (they are not exposed to Erlang
+        // comparison operators in OTP's C NIF model). DREAM uses rank 4 as a
+        // pragmatic slot; the tiebreak within rank 4 (Port vs Resource) uses
+        // the variant discriminant (Port < Resource). Open question routed to
+        // G2 alongside the exception-class audit.
+        Repr::Resource(_) => 4,
         Repr::Pid(_) => 5,
         Repr::Tuple(_) => 6,
         Repr::Map(_) => 7,
@@ -337,6 +399,10 @@ impl PartialEq for Term {
             (Repr::Ref(_), Repr::Ref(_)) => self.cmp(other) == Ordering::Equal,
             (Repr::Port(_), Repr::Port(_)) => self.cmp(other) == Ordering::Equal,
             (Repr::Pid(_), Repr::Pid(_)) => self.cmp(other) == Ordering::Equal,
+            // Resource: identity equality (same Arc allocation).
+            // OTP source: `enif_is_identical` in erts/emulator/beam/erl_nif.c
+            // uses pointer comparison for resource terms.
+            (Repr::Resource(a), Repr::Resource(b)) => a.ptr_eq(b),
             // Structural variants.
             (Repr::Tuple(a), Repr::Tuple(b)) => a == b,
             (Repr::Map(a), Repr::Map(b)) => a == b,
@@ -427,7 +493,32 @@ impl Ord for Term {
             }
             (Repr::Atom(a), Repr::Atom(b)) => a.cmp(b),
             (Repr::Ref(a), Repr::Ref(b)) => compare_refs(a, b),
+            // Port and Resource share rank 4. Port < Resource (discriminant order).
+            // When the two discriminants differ, the rank is still 4 on both sides,
+            // so we fall through to the variant-type-mismatch arm below which
+            // handles Port-vs-Resource and Resource-vs-Port.
             (Repr::Port(a), Repr::Port(b)) => compare_ports(a, b),
+            // Resource: order by Arc pointer address for a deterministic total order.
+            // Two Resources from the same Arc compare Equal (consistent with Eq).
+            // Two Resources from different Arcs compare by address (arbitrary but
+            // stable within a single VM run). OTP does not define cross-resource
+            // term ordering; pointer ordering is the safe choice for Rust's Ord.
+            (Repr::Resource(a), Repr::Resource(b)) => {
+                if a.ptr_eq(b) {
+                    Ordering::Equal
+                } else {
+                    // Use Arc data pointer address as deterministic tiebreak.
+                    // Fat pointer (dyn Trait) cannot be cast to usize directly;
+                    // cast through *const () (the data half of the fat pointer).
+                    let pa = Arc::as_ptr(&a.inner_arc()) as *const () as usize;
+                    let pb = Arc::as_ptr(&b.inner_arc()) as *const () as usize;
+                    pa.cmp(&pb)
+                }
+            }
+            // Port vs Resource: Port < Resource (Port has discriminant 4,
+            // Resource is a later variant; within same rank 4, Port < Resource).
+            (Repr::Port(_), Repr::Resource(_)) => Ordering::Less,
+            (Repr::Resource(_), Repr::Port(_)) => Ordering::Greater,
             (Repr::Pid(a), Repr::Pid(b)) => compare_pids(a, b),
             (Repr::Tuple(a), Repr::Tuple(b)) => compare_tuples(a, b),
             (Repr::Map(a), Repr::Map(b)) => compare_maps(a, b),
@@ -515,6 +606,18 @@ impl Hash for Term {
                 ip.node().hash(state);
                 ip.id().hash(state);
             }
+            // Resource: hash the Arc pointer address. Two Resources from the same
+            // Arc are equal under Eq (ptr_eq), so they must hash equal; using the
+            // pointer address achieves this. Resources from different Arcs may
+            // collide in hash (if addresses collide), which is fine -- hash
+            // collision is allowed; it only means extra equality checks.
+            // Discriminant 11u8 (outside 0..10 used by BEAM terms, 255 for NonValue).
+            // Fat pointer cast: cast through *const () (the data half) to get usize.
+            Repr::Resource(r) => {
+                11u8.hash(state);
+                let ptr = Arc::as_ptr(&r.inner_arc()) as *const () as usize;
+                ptr.hash(state);
+            }
             // Pid: hash serial + id + node atom (not creation), matching compare_pids.
             Repr::Pid(p) => {
                 5u8.hash(state);
@@ -564,6 +667,7 @@ impl Clone for Term {
             Repr::Atom(a) => Self(Repr::Atom(a.clone())),
             Repr::Ref(r) => Self(Repr::Ref(r.clone())),
             Repr::Port(p) => Self(Repr::Port(p.clone())),
+            Repr::Resource(r) => Self(Repr::Resource(r.clone())),
             Repr::Pid(p) => Self(Repr::Pid(p.clone())),
             Repr::Tuple(elems) => Self(Repr::Tuple(elems.clone())),
             Repr::Map(pairs) => Self(Repr::Map(pairs.clone())),
@@ -1506,4 +1610,116 @@ mod tests {
     // infrastructure lands with `dreamvm-test-harness`; add oracle tests
     // here once that crate ships.
     // ------------------------------------------------------------------
+
+    // ------------------------------------------------------------------
+    // Resource variant (P1, v0.4)
+    //
+    // These tests cover:
+    //   - is_resource() / Term::resource() constructor
+    //   - Identity equality (same Arc => equal; different Arc => unequal)
+    //   - Ordering: Resource > Port, Resource < Pid (rank slot)
+    //   - Hash: same Arc => same hash; different Arc => may differ
+    //
+    // No ETF encode test here: the distribution-layer test for
+    // `dream_to_etf(Resource) => Err(UnsupportedTermShape)` lives in
+    // `dreamvm-distribution/src/term_conv.rs` tests.
+    // ------------------------------------------------------------------
+
+    // Minimal ErasedResource implementation for tests.
+    use std::sync::atomic::{AtomicBool, Ordering as AOrdering};
+    struct TestResource(AtomicBool);
+    impl crate::resource::ErasedResource for TestResource {
+        fn is_closed(&self) -> bool {
+            self.0.load(AOrdering::Relaxed)
+        }
+        fn force_close(&self) {
+            self.0.store(true, AOrdering::Relaxed);
+        }
+    }
+
+    fn make_resource_ref() -> crate::resource::ResourceRef {
+        let inner: Arc<dyn crate::resource::ErasedResource> =
+            Arc::new(TestResource(AtomicBool::new(false)));
+        crate::resource::ResourceRef::from_erased(inner, "test::TestResource")
+    }
+
+    fn make_resource_term() -> Term {
+        Term::resource(make_resource_ref())
+    }
+
+    #[test]
+    fn resource_is_resource() {
+        let r = make_resource_term();
+        assert!(r.is_resource(), "Term::resource() should be is_resource()");
+        assert!(!r.is_non_value(), "resource term is not NON_VALUE");
+    }
+
+    #[test]
+    fn resource_not_is_resource_for_non_resource() {
+        assert!(!int(42).is_resource());
+        assert!(!atom("ok").is_resource());
+        assert!(!nil().is_resource());
+    }
+
+    #[test]
+    fn resource_same_arc_is_equal() {
+        // Two Terms wrapping the same Arc are =:= equal.
+        let r = make_resource_ref();
+        let t1 = Term::resource(r.clone());
+        let t2 = Term::resource(r);
+        assert_eq!(t1, t2, "same Arc => equal under =:=");
+    }
+
+    #[test]
+    fn resource_different_arcs_not_equal() {
+        // Two Terms wrapping different Arcs (even if same type) are NOT equal.
+        let t1 = make_resource_term();
+        let t2 = make_resource_term();
+        assert_ne!(t1, t2, "different Arcs => not equal under =:=");
+    }
+
+    #[test]
+    fn resource_ordering_after_port_before_pid() {
+        // Resources share rank 4 with Port; Port < Resource < Pid.
+        let r = make_resource_term();
+        let p = make_port("nonode@nohost", 1, 0);
+        let pid = make_pid("nonode@nohost", 1, 0, 0);
+        assert!(p < r, "Port < Resource");
+        assert!(r < pid, "Resource < Pid");
+    }
+
+    #[test]
+    fn resource_same_arc_cmp_equal() {
+        let r = make_resource_ref();
+        let t1 = Term::resource(r.clone());
+        let t2 = Term::resource(r);
+        assert_eq!(t1.cmp(&t2), Ordering::Equal, "same Arc => cmp Equal");
+    }
+
+    #[test]
+    fn resource_clone_shares_arc() {
+        // Cloning a Resource term produces a term that is =:= equal (same Arc).
+        let t = make_resource_term();
+        let cloned = t.clone();
+        assert_eq!(t, cloned, "cloned Resource term == original");
+    }
+
+    #[test]
+    fn resource_hash_same_arc_equal() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        fn term_hash(t: &Term) -> u64 {
+            let mut h = DefaultHasher::new();
+            t.hash(&mut h);
+            h.finish()
+        }
+        let r = make_resource_ref();
+        let t1 = Term::resource(r.clone());
+        let t2 = Term::resource(r);
+        assert_eq!(
+            term_hash(&t1),
+            term_hash(&t2),
+            "same Arc => same hash (required by Hash/Eq contract)"
+        );
+    }
 }

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::erased::ErasedResource;
 use crate::error::ResourceError;
+// ResourceRef re-exported from dreamvm-term; used in as_resource_ref() below.
 use crate::resource_ref::ResourceRef;
 
 // ---------------------------------------------------------------------------

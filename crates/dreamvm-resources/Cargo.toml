@@ -6,11 +6,12 @@ publish.workspace = true
 license.workspace = true
 description = "Resource<T> wrappers, explicit-close BIF pattern, and Drop coordination with GC"
 
-# No workspace dependencies at A5. Resource<T> uses only std (Arc, Mutex).
-# dreamvm-term is NOT a dependency: the Term::Resource(ResourceRef) variant is
-# added to dreamvm-term's Repr by dreamvm-gc (chunk A6). dreamvm-resources
-# owns the ref-count and drop logic; GC owns the Repr integration.
+# dreamvm-term is a dependency since P1 (v0.4): ErasedResource + ResourceRef
+# were moved there so Repr::Resource(ResourceRef) can live at layer 4 without
+# inverting the dependency graph. dreamvm-resources re-exports both types for
+# backwards-compat and implements ErasedResource on ResourceInner<T> here.
 [dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
 
 [lints]
 workspace = true

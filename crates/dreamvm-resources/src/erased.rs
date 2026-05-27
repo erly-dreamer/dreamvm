@@ -1,23 +1,12 @@
-//! `ErasedResource` -- the type-erased trait backing `ResourceRef`.
+//! `ErasedResource` re-export.
 //!
-//! This is a private implementation detail. `ResourceRef` holds an
-//! `Arc<dyn ErasedResource>` so that `dreamvm-gc` can interact with resources
-//! without knowing the concrete type `T`.
+//! The trait moved to `dreamvm-term` at v0.4 P1 so that `Repr::Resource(ResourceRef)`
+//! can live at layer 4 without the layer inversion that would result from
+//! dreamvm-term (layer 4) depending on dreamvm-resources (layer 5).
 //!
-//! The GC interacts through `ResourceRef`'s public interface (`is_closed`,
-//! `force_close`); this trait is not part of the public API.
+//! This module re-exports the trait from `dreamvm-term` for use within this crate.
+//! External consumers should import from `dreamvm-term` directly if they need
+//! `ErasedResource`; the re-export here is for `ResourceInner<T>`'s `impl` block
+//! which lives in `resource.rs`.
 
-/// Internal, type-erased view of a resource.
-///
-/// Implemented by `ResourceInner<T>` for all `T: ResourceState`. Not part of
-/// the public API; callers go through `Resource<T>` and `ResourceRef`.
-pub(crate) trait ErasedResource: Send + Sync {
-    /// Returns `true` if the resource has been closed (the inner value was
-    /// taken out and dropped).
-    fn is_closed(&self) -> bool;
-
-    /// Close the resource, dropping the inner value immediately.
-    ///
-    /// Idempotent: calling on an already-closed resource is a no-op.
-    fn force_close(&self);
-}
+pub(crate) use dreamvm_term::ErasedResource;

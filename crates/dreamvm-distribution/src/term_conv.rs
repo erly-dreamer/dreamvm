@@ -187,6 +187,14 @@ pub fn dream_to_etf(term: &Term, atom_table: &AtomTable) -> Result<EtfTerm, Dist
             reason: "Port encoding not supported at v0.3",
         }),
 
+        // Resources are not ETF-serialisable. OTP raises an error if Erlang code
+        // attempts to pass a resource through the distribution protocol.
+        // OTP source: erts_encode_ext in erts/emulator/beam/external.c returns
+        // EXP_FAIL for the resource type (not a distributable BEAM term shape).
+        Repr::Resource(_) => Err(DistError::UnsupportedTermShape {
+            reason: "Resource terms are not ETF-serialisable (OTP: not distributable)",
+        }),
+
         Repr::NonValue => Err(DistError::UnsupportedTermShape {
             reason: "NonValue sentinel must never appear in an outbound dist message",
         }),

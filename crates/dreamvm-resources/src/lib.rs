@@ -50,6 +50,8 @@ mod resource_ref;
 
 pub use error::ResourceError;
 pub use resource::{Resource, ResourceState};
+// ResourceRef lives in dreamvm-term since v0.4 P1; re-exported here for
+// backwards-compat of any code that imports it from dreamvm-resources.
 pub use resource_ref::ResourceRef;
 
 #[cfg(test)]

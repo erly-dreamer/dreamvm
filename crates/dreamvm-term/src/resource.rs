@@ -1,0 +1,170 @@
+//! `ErasedResource` and `ResourceRef` -- the term-layer resource types.
+//!
+//! These types live here (layer 4, `dreamvm-term`) so that `Repr::Resource(ResourceRef)`
+//! can be added to the `Repr` enum without inverting the crate layering. The alternative
+//! -- leaving `ResourceRef` in `dreamvm-resources` (layer 5) and depending on it from
+//! `dreamvm-term` (layer 4) -- would create an upward dependency that violates ADR 0001.
+//!
+//! ## Architecture decision (P1, v0.4)
+//!
+//! `ErasedResource` is the minimal type-erased view that the term layer needs to
+//! GC-trace resources: two methods (`is_closed` / `force_close`). Implementors live
+//! in `dreamvm-resources`; that crate adds `dreamvm-term` as a dependency and
+//! implements `ErasedResource` on its `ResourceInner<T>` from outside this crate.
+//!
+//! `ResourceRef` wraps an `Arc<dyn ErasedResource>` and is the handle stored in
+//! `Repr::Resource`. The `from_erased` constructor is `pub` so `dreamvm-resources`
+//! can call it from `Resource<T>::as_resource_ref()`.
+//!
+//! ## Implementors
+//!
+//! `ErasedResource` is implemented by `dreamvm_resources::ResourceInner<T>` for all
+//! `T: ResourceState`. Callers that need the typed `T` hold a `Resource<T>` directly;
+//! `ResourceRef` is for term-level storage only.
+
+use std::sync::Arc;
+
+// ---------------------------------------------------------------------------
+// ErasedResource
+// ---------------------------------------------------------------------------
+
+/// Type-erased trait backing `ResourceRef`.
+///
+/// Implemented by `ResourceInner<T>` in `dreamvm-resources` for all
+/// `T: ResourceState`. Not intended for use outside `dreamvm-resources`
+/// and `dreamvm-term`; callers go through `Resource<T>` and `ResourceRef`.
+///
+/// ## Why public
+///
+/// The trait must be `pub` so `dreamvm-resources` can implement it on its
+/// `ResourceInner<T>` from an external crate. The type is re-exported from
+/// `dreamvm-resources` for that crate's internal use; direct downstream
+/// consumers should not implement this trait themselves.
+///
+/// Implementors live in `dreamvm-resources`; this trait is the minimal
+/// type-erased view DREAM's term layer needs to GC-trace resources without
+/// depending on the typed-wrapper crate.
+pub trait ErasedResource: Send + Sync {
+    /// Returns `true` if the resource has been closed (the inner value was
+    /// taken out and dropped).
+    fn is_closed(&self) -> bool;
+
+    /// Close the resource, dropping the inner value immediately.
+    ///
+    /// Idempotent: calling on an already-closed resource is a no-op.
+    fn force_close(&self);
+}
+
+// ---------------------------------------------------------------------------
+// ResourceRef
+// ---------------------------------------------------------------------------
+
+/// A type-erased, reference-counted resource handle stored in `Repr::Resource`.
+///
+/// `ResourceRef` is the handle stored in `dreamvm_term::Repr::Resource`. It
+/// erases the type `T` so that term-layer code (GC, distribution, BIF dispatch)
+/// can interact with resources without depending on `dreamvm-resources` or the
+/// concrete resource type.
+///
+/// ## Construction
+///
+/// Constructed exclusively by `dreamvm_resources::Resource<T>::as_resource_ref()`.
+/// The `from_erased` constructor is `pub` for that crate's use only; direct
+/// construction outside `dreamvm-resources` is an anti-pattern and will not work
+/// correctly (the `Arc` must point to a correctly initialised `ResourceInner<T>`).
+///
+/// ## GC interaction
+///
+/// When the GC collects a `Term::Resource(ref)`:
+///
+/// 1. It calls the `ResourceDropHook::on_term_dropped` callback (if any),
+///    which should call `ref.close()` to run the explicit-close path.
+/// 2. It drops the `ResourceRef`, decrementing the `Arc` strong count.
+/// 3. When the count reaches zero, `ResourceInner<T>`'s `Drop` runs.
+///
+/// ## Thread safety
+///
+/// `ResourceRef` is `Send + Sync` because `ErasedResource: Send + Sync`.
+/// It can be cloned and sent across process boundaries.
+///
+/// ## BEAM semantics
+///
+/// Resources are opaque in BEAM: they compare by identity only (`=:=` is
+/// pointer-equality on the underlying `Arc`). They are never serialised
+/// through ETF; attempts to encode a `Resource` term raise an error.
+/// OTP source: `enif_is_identical` in `erl_nif.c`.
+#[derive(Clone)]
+pub struct ResourceRef {
+    /// The type-erased `Arc` pointing to the shared `ResourceInner<T>`.
+    inner: Arc<dyn ErasedResource>,
+    /// Rust type name of `T`, stored for diagnostics and error messages.
+    type_name: &'static str,
+}
+
+impl ResourceRef {
+    /// Construct a `ResourceRef` from an erased `Arc`.
+    ///
+    /// This is `pub` for `dreamvm-resources::Resource<T>::as_resource_ref()`
+    /// use only. Direct construction outside that crate is an anti-pattern;
+    /// the `Arc` must point to a correctly initialised `ResourceInner<T>`.
+    pub fn from_erased(inner: Arc<dyn ErasedResource>, type_name: &'static str) -> Self {
+        Self { inner, type_name }
+    }
+
+    /// Returns `true` if the resource has been closed.
+    ///
+    /// A resource is closed when `Resource::close` (or `ResourceRef::close`)
+    /// has been called on any clone that shares this allocation.
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    /// Explicitly close the resource, dropping the wrapped value immediately.
+    ///
+    /// Idempotent: if the resource is already closed, this is a no-op.
+    pub fn close(&self) {
+        self.inner.force_close();
+    }
+
+    /// Return the number of strong (`Arc`) references to the underlying
+    /// resource allocation.
+    ///
+    /// Useful for debugging and tracing; not intended for synchronization.
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
+
+    /// Return the Rust type name of the wrapped `T`.
+    pub fn type_name(&self) -> &'static str {
+        self.type_name
+    }
+
+    /// Arc pointer equality -- two `ResourceRef`s are identity-equal iff
+    /// they point to the same `Arc` allocation.
+    ///
+    /// Used by `Term`'s `Eq` impl for `Repr::Resource`: BEAM resources
+    /// compare equal iff they are the same resource instance.
+    /// OTP source: `enif_is_identical` in `erl_nif.c` (pointer comparison).
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Return the inner `Arc<dyn ErasedResource>` for address-based ordering.
+    ///
+    /// Used by `Term`'s `Ord` impl to give resources a deterministic total order
+    /// (pointer address). Not intended for other uses.
+    #[doc(hidden)]
+    pub fn inner_arc(&self) -> Arc<dyn ErasedResource> {
+        Arc::clone(&self.inner)
+    }
+}
+
+impl std::fmt::Debug for ResourceRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResourceRef")
+            .field("type", &self.type_name)
+            .field("closed", &self.is_closed())
+            .field("strong_count", &self.strong_count())
+            .finish()
+    }
+}

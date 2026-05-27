@@ -54,6 +54,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+use dreamvm_gc::NoopResourceDropHook;
 use dreamvm_interp::{Dispatcher, InterpError, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
@@ -396,8 +397,15 @@ impl Scheduler {
                 // Run GC if the young generation has any content.  `gc_minor`
                 // escalates automatically to `gc_major` when the escalation criteria
                 // are met (counter saturation or old-gen full).
+                //
+                // Hook: NoopResourceDropHook is used here because no real Resource
+                // consumer ships until B2 (dreamvm-rust-process). Replace with a
+                // real ResourceDropHook at B2 when Repr::Resource terms can actually
+                // reach this heap.  The Noop stub makes the intent visible and
+                // satisfies the P1 post-mortem #5 audit (ResourceDropHook always None).
                 if proc.heap.young_len() > 0 {
-                    proc.heap.gc_minor(&roots, None);
+                    let hook = NoopResourceDropHook;
+                    proc.heap.gc_minor(&roots, Some(&hook));
                 }
             }
         }

@@ -10,6 +10,7 @@ description = "Single LatencyPolicy pool and top-level Scheduler coordinator; sa
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-ir = { path = "../dreamvm-ir" }

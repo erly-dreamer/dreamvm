@@ -41,5 +41,5 @@ mod hook;
 mod stats;
 
 pub use heap::{DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap};
-pub use hook::ResourceDropHook;
+pub use hook::{NoopResourceDropHook, ResourceDropHook};
 pub use stats::GcStats;

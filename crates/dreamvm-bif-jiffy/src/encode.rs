@@ -71,8 +71,8 @@ fn term_to_json(term: Term) -> Result<serde_json::Value, Exception> {
             Err(Exception::badarg_no_interner())
         }
         Repr::Map(pairs) => map_to_json(pairs),
-        // Ref, Port, Pid, NonValue: no JSON representation.
-        Repr::Ref(_) | Repr::Port(_) | Repr::Pid(_) | Repr::NonValue => {
+        // Ref, Port, Pid, Resource, NonValue: no JSON representation.
+        Repr::Ref(_) | Repr::Port(_) | Repr::Resource(_) | Repr::Pid(_) | Repr::NonValue => {
             Err(Exception::badarg_no_interner())
         }
     }

@@ -1,7 +1,7 @@
 # dreamvm-term
 
 Status: ready
-Milestone: v0.2 (NonValue / Term::NON_VALUE / Term::atom added at B3a)
+Milestone: v0.4 (Repr::Resource(ResourceRef) + ErasedResource + ResourceRef moved here at P1)
 Layer: 4 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -21,13 +21,14 @@ canonical identity remains in erly.
 - **`pub struct Term(Repr)`** with `#[repr(transparent)]`. The
   universal currency type across the BEAM-facing surface (BIFs,
   interpreter, mailbox, distribution).
-- **`Repr` enum** -- the v0.1 representation. Boxed-tagged variant
-  per `~/projects/dreamvm-docs/term-representation/discussion.md`.
-  Variants cover the BEAM term universe:
+- **`Repr` enum** -- the v0.1 representation extended through v0.4. Boxed-tagged
+  variant per the term-representation design. Variants cover the BEAM term universe:
   - `Atom(AtomIndex)`
   - `Int(i64)` (small integers; bigints are boxed)
   - `Float(f64)`
   - `Pid(Pid)`, `Ref(Ref)`, `Port(Port)`
+  - `Resource(ResourceRef)` -- opaque resource handle (v0.4 P1). Identity-compared;
+    not ETF-serialisable. Lives at layer 4 alongside `Port` in the term ordering.
   - `Cons(Box<(Term, Term)>)` -- list cell
   - `Nil`
   - `Tuple(Vec<Term>)`
@@ -209,6 +210,23 @@ foundation tier.
 
 No DREAM-crate dependencies; this is the foundation.
 
+## v0.4 P1 architecture: ErasedResource + ResourceRef relocation
+
+`ErasedResource` and `ResourceRef` moved from `dreamvm-resources` (layer 5) to
+`dreamvm-term` (layer 4) at v0.4 P1. The move enables `Repr::Resource(ResourceRef)`
+to exist at layer 4 without creating an upward dependency (dreamvm-term depending on
+layer-5 dreamvm-resources). Key decisions:
+
+- `ErasedResource` is now `pub` (was `pub(crate)`) so `dreamvm-resources` can
+  implement it on its `ResourceInner<T>` from outside this crate.
+- `ResourceRef::from_erased` is `pub` (was `pub(crate)`) so
+  `Resource<T>::as_resource_ref()` can call it from dreamvm-resources.
+- `dreamvm-resources` re-exports both types for backwards-compat.
+- `type_mismatch_error` was removed from `ResourceRef` (it returns `ResourceError`
+  which lives in dreamvm-resources, creating a circular dep). BIF-facing crates
+  construct `ResourceError::TypeMismatch` directly; a convenience helper will land
+  in a BIF-facing crate at B2.
+
 ## Open questions
 
 - **`Term::atom(Atom)` index-0 collision.** The constructor packs
@@ -263,3 +281,19 @@ release but need v0.4 attention.
   any other (BIF return, dist receive, hand-construction) could
   violate. Fix: add `Term::map_sorted(pairs) -> Term` constructor
   + deprecate raw `Repr::Map(unsorted_vec)` construction outside it.
+
+### v0.4 P1 open questions
+
+- **Resource term ordering position.** DREAM assigns `Repr::Resource`
+  rank 4 (shared with Port; Port < Resource within the rank). OTP does
+  not define a canonical term ordering slot for NIF resources (they are
+  not exposed to Erlang's `<`/`>` operators in the C NIF model). The
+  pointer-address tiebreak within rank 4 gives a deterministic total
+  order. If a future OTP release defines a canonical resource rank,
+  revisit at G2 alongside the exception-class audit.
+
+- **Resource `Display` format.** The current placeholder is
+  `#Ref<resource:type_name>`. The real BEAM-compat format is determined
+  by `io_lib:format("~p", [Res])` on OTP; an audit against OTP source
+  is required before finalising. Queued for G2 with `impl Display for
+  Term`.

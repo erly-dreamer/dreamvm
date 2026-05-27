@@ -72,6 +72,7 @@ fn make_heap_for_major_gc(size: usize, live_fraction: f64) -> (ProcessHeap, Vec<
 
     // Prime old generation: run a minor GC to promote survivors.
     // This gives the major GC both a non-empty young and old gen.
+    // no Resource terms in scope at this site (bench inserts Int/Float only).
     let _ = heap.gc_minor(&roots, None);
 
     // Allocate another batch into young.
@@ -97,6 +98,7 @@ fn bench_gc_minor(c: &mut Criterion) {
                 b.iter_batched(
                     || make_heap_with_roots(size, live_frac),
                     |(mut heap, roots)| {
+                        // no Resource terms in scope at this site (bench inserts Int only).
                         let stats = heap.gc_minor(black_box(&roots), None);
                         black_box(stats);
                     },
@@ -124,6 +126,7 @@ fn bench_gc_major(c: &mut Criterion) {
                 b.iter_batched(
                     || make_heap_for_major_gc(size, live_frac),
                     |(mut heap, roots)| {
+                        // no Resource terms in scope at this site (bench inserts Int only).
                         let stats = heap.gc_major(black_box(&roots), None);
                         black_box(stats);
                     },

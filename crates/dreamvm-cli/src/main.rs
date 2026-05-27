@@ -280,6 +280,9 @@ fn format_term(term: &dreamvm::Term, atom_table: &dreamvm_atom_table::AtomTable)
         Repr::Pid(_) => "#Pid<...>".to_string(),
         Repr::Ref(_) => "#Ref<...>".to_string(),
         Repr::Port(_) => "#Port<...>".to_string(),
+        // Resources print as a placeholder. The full Display format (#Ref<resource:type>)
+        // awaits the impl Display for Term work routed to G2.
+        Repr::Resource(r) => format!("#Ref<resource:{}>", r.type_name()),
         Repr::Map(_) => "#{...}".to_string(),
         Repr::Binary(bytes) => format!("<<{bytes:?}>>"),
         Repr::NonValue => "#NonValue<sentinel>".to_string(),

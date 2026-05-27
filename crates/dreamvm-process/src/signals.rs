@@ -40,6 +40,7 @@
 use std::sync::OnceLock;
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_gc::NoopResourceDropHook;
 use dreamvm_mailbox::Mailbox;
 use dreamvm_term::{AtomIndex, Pid, Ref, Repr, Term};
 use erly_symbols::Ref as ErlRef;
@@ -434,7 +435,11 @@ impl SignalDispatch {
         // values; the MFA to resume at is passed via the interpreter's
         // X-registers before hibernate, and the interpreter will have
         // already handed those off to the scheduler before calling this.
-        process.heap.hibernate(&[], None);
+        //
+        // Hook: NoopResourceDropHook -- no real Resource consumer until B2.
+        // Replace with a real ResourceDropHook at B2. (P1 post-mortem #5 audit.)
+        let hook = NoopResourceDropHook;
+        process.heap.hibernate(&[], Some(&hook));
         process.status = ProcessStatus::Hibernated;
     }
 }
