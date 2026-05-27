@@ -22,11 +22,40 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**C1 (jit-cranelift) + A5 (BIF dispatch shim sweep) in-flight**.
-All A/B/C implementation chunks except A5 and C1 have landed; G1/G2/G3
-+ Z1-Z4 follow.
+**G1** -- full gen_server / supervisor / gen_statem / application
+end-to-end via standard OTP modules; sibling-`erl`-spawn cross-node
+integration test. Closes v0.3 G1's callback-body-only result with the
+full mailbox round-trip through `gen:do_call`. Per
+`docs/crates/dreamvm-interp.md`'s v0.4 opcode coverage table (now
+fully landed) + `docs/process/smoke-test-discipline.md`'s personas.
+
+All v0.4 A/B/C implementation chunks (P1-P3, A1a-d, A2-A6, B1-B3,
+C1-C3) have landed; gates green at 1285 tests. G2 (post-mortem
+consolidation) and G3 (hot reload polish) follow after G1; then
+Z1-Z4 for release.
 
 ## Last completed
+
+**C1 landed at `f53497e`** (2026-05-27). `dreamvm-jit-cranelift`
+Tier 1 (non-specialized) JIT: compiles leaf functions to native via
+Cranelift; `Call`/`CallOnly` opcodes deopt to the interpreter
+(by design at Tier 1). Reduction counter threaded via call ABI;
+stack-map granularity per-basic-block. Native execution is gated
+behind the `unsafe-jit` Cargo feature (default off) per ADR 0009;
+the Tier 1 `arith:add/2` leaf path verified runnable. Bench harness
+ready for `<=2x C BEAM` measurement once `unsafe-jit` runs in CI.
+5 integration tests + criterion bench.
+
+**A5 landed at `6ace429`** (2026-05-27). `#[bif]` dispatch shim
+sweep: extends `BifTable` with `ExtBifEntry`/`extend()` and merges
+38 `lists:*` + 16 `maps:*` + 7 `crypto:*` + 7 `persistent_term:*` +
+3 `asn1rt_nif:*` + 13 `gen_tcp:*/inet:*` MFAs into the static
+`BifTable`. New `EtsBifTable` (context-bearing analogue of
+`ProcessBifTable`; needs `&mut EtsRegistry`) wired into
+`ProcessBifCtx` and the interp `CallExt`/`CallExtOnly` fallback
+chain. `code:*` deferred (needs `CodeBifCtx` with `Arc<DreamModule>`
++ IR pipeline). `dreamvm-bif-ssl` deferred at A5 because its
+`BIF_REGISTRY` shipped on C2's branch concurrently; route to G2.
 
 **C3 landed at `6829ee1`** (2026-05-27). `dreamvm-bif-pg` client-side:
 3 BIFs (`which_groups`, `get_members`, `get_local_members`) via
