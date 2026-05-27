@@ -262,11 +262,10 @@ layer-5 dreamvm-resources). Key decisions:
   Defer to v0.2 with the heap layout work.
 - **Binary representation choice for v0.2.** Heap-binary vs
   refc-binary threshold. Defer to v0.2 with the GC work.
-- **Should `Term` impl `Display`?** Useful for debugging; the
-  default `Debug` derive is verbose. v0.1 defers; v0.3 confirmed
-  the need (every downstream tool reinvents one --
-  `dreamvm-cli::format_term` is hand-rolled). Queued for v0.4
-  W0-style cleanup.
+- **`Term` `Display` impl.** LANDED at v0.4 W0. Implements
+  `io_lib:format("~p", [T])` output shape for all `Repr` variants.
+  Atom quoting and control-char escaping match OTP's
+  `erl_printf_term.c` `write_string1` loop (G2-prep fix-pass).
 - **ETF round-trip real-fixture tests** (`binary_to_term/1` on
   pinned OTP, decode via `erly-etf`, encode back, compare bytes).
   v0.1 has no `erly-etf` dependency in `dreamvm-term` (the conversion
@@ -311,8 +310,8 @@ release but need v0.4 attention.
   order. If a future OTP release defines a canonical resource rank,
   revisit at G2 alongside the exception-class audit.
 
-- **Resource `Display` format.** The current placeholder is
-  `#Ref<resource:type_name>`. The real BEAM-compat format is determined
-  by `io_lib:format("~p", [Res])` on OTP; an audit against OTP source
-  is required before finalising. Queued for G2 with `impl Display for
-  Term`.
+- **Resource `Display` format.** LANDED at G2-prep. DREAM prints
+  `#Resource<type_name>`. OTP stores NIF resources as magic references
+  and prints them as `#Ref<...>`; DREAM uses an unambiguous DREAM-specific
+  form because `ResourceRef` carries no numeric identifiers. This is an
+  additive extension; pure-BEAM code does not inspect resource printing.

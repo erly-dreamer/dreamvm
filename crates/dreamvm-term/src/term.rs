@@ -845,17 +845,44 @@ fn is_erlang_reserved_word(s: &str) -> bool {
 }
 
 /// Format an atom name, quoting with single-quotes if required.
+///
+/// Escape table for characters inside single-quoted atoms matches the OTP C
+/// implementation's `write_string1` loop:
+///
+/// - `'` → `\'`
+/// - `\\` → `\\\\`
+/// - `\n` (LF, 10) → `\\n`
+/// - `\r` (CR, 13) → `\\r`
+/// - `\t` (TAB, 9) → `\\t`
+/// - `\v` (VT, 11) → `\\v`
+/// - `\f` (FF, 12) → `\\f`
+/// - `\b` (BS, 8) → `\\b`
+/// - Any other byte `< 32` (other ASCII control) or `128..=159`
+///   (extended ASCII control) → `\<3-digit-octal>`.
+///
+/// OTP source: `erts/emulator/beam/erl_printf_term.c`
+/// `write_string1` loop, lines 307-322 (OTP 28.x).
 fn display_atom(name: &str, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     if atom_needs_quoting(name) {
-        // Single-quoted. We escape any embedded single-quote or backslash.
-        // OTP source: `lib/stdlib/src/io_lib.erl` `write_string1/3`:
-        // escapes `'` as `\'` and `\\` as `\\\\`.
         write!(f, "'")?;
         for c in name.chars() {
+            let cp = c as u32;
             match c {
                 '\'' => write!(f, "\\'")?,
                 '\\' => write!(f, "\\\\")?,
-                other => write!(f, "{other}")?,
+                '\n' => write!(f, "\\n")?,
+                '\r' => write!(f, "\\r")?,
+                '\t' => write!(f, "\\t")?,
+                '\x0B' => write!(f, "\\v")?, // VT
+                '\x0C' => write!(f, "\\f")?, // FF
+                '\x08' => write!(f, "\\b")?, // BS
+                _ if cp < 32 || (128..=159).contains(&cp) => {
+                    // Other ASCII control chars (0-31) or extended control (128-159).
+                    // OTP source: erl_printf_term.c line 315-318: PRINT_UWORD 'o' 1 3
+                    // emits a zero-padded 3-digit octal number.
+                    write!(f, "\\{:03o}", cp)?
+                }
+                _ => write!(f, "{c}")?,
             }
         }
         write!(f, "'")
@@ -1224,6 +1251,150 @@ mod display_tests {
         // math constant, avoiding clippy::approx_constant.
         assert_eq!(display(&float(1.5)), "1.5");
         assert_eq!(display(&float(-2.25)), "-2.25");
+    }
+
+    // --- atom control-char escaping ---
+    // Fix 1: OTP's write_string1 loop (erl_printf_term.c lines 307-322) escapes
+    // named control chars and emits 3-digit octal for remaining control bytes.
+
+    /// Newline (LF, 10) inside an atom: OTP emits `'\n'`.
+    #[test]
+    fn display_atom_with_newline_escaped() {
+        // '\n' is not a valid unquoted atom; it must be single-quoted with \n.
+        // OTP source: erl_printf_term.c write_string1 line 307: case '\n' -> "\\n".
+        assert_eq!(display(&atom("\n")), "'\\n'");
+    }
+
+    /// An atom containing multiple named control chars.
+    #[test]
+    fn display_atom_mixed_control_chars_escaped() {
+        // atom with \r \t \v \f \b -- each must be escaped.
+        // OTP source: erl_printf_term.c write_string1 lines 308-312.
+        let t = atom("\r\t\x0B\x0C\x08");
+        assert_eq!(display(&t), "'\\r\\t\\v\\f\\b'");
+    }
+
+    /// DEL (0x7F = 127) is NOT in the 128-159 extended control range and is
+    /// NOT in the named-escape set; it falls through as a regular printable-ish
+    /// char in OTP's C code (only `< 32` OR `128..=159` get octal). DREAM
+    /// matches that behaviour: 0x7F prints as the DEL character literal.
+    ///
+    /// OTP source: erl_printf_term.c write_string1 default branch -- the guard
+    /// is `codepoint < 32 || (codepoint >= 128 && codepoint <= 159)`. 127
+    /// satisfies neither, so it is printed as-is (via PRINT_BUF).
+    #[test]
+    fn display_atom_del_prints_as_is() {
+        // DEL (127) is not in the octal range (< 32 or 128-159).
+        // OTP emits it as the literal DEL byte, not as an octal escape.
+        let del_char = '\x7F';
+        let name = format!("a{}b", del_char);
+        let t = atom(&name);
+        // Needs quoting (DEL is not a name_char); DEL is not escaped.
+        let expected = format!("'a{}b'", del_char);
+        assert_eq!(display(&t), expected);
+    }
+
+    /// NUL (0x00) and other ASCII control chars below 32: 3-digit octal.
+    #[test]
+    fn display_atom_nul_octal_escaped() {
+        // NUL = 0x00 -> \000. BEL = 0x07 -> \007. ESC = 0x1B -> \033.
+        // OTP source: erl_printf_term.c write_string1 default branch:
+        // `if (codepoint < 32) PRINT_UWORD(..., 'o', 1, 3, codepoint)`.
+        assert_eq!(display(&atom("\x00")), "'\\000'");
+        assert_eq!(display(&atom("\x07")), "'\\007'"); // BEL
+        assert_eq!(display(&atom("\x1B")), "'\\033'"); // ESC
+    }
+
+    // --- missing-variant Display tests (Fix 2) ---
+
+    /// Float NaN: Repr::Float(f64::NAN). No separate Repr::NaN variant exists.
+    /// OTP prints NaN as `nan` via io_lib_format:fwrite_g/1; DREAM defers full
+    /// fwrite_g fidelity to v0.5. Rust's default f64 Display formats NaN as
+    /// "NaN". We document this as a known deviation, not a panic.
+    #[test]
+    fn display_float_nan_does_not_panic() {
+        let t = float(f64::NAN);
+        let s = display(&t);
+        // Must not panic. OTP would print `nan`; DREAM currently prints `NaN`
+        // (Rust default). Full fwrite_g fidelity deferred to v0.5.
+        assert!(!s.is_empty(), "NaN display must not be empty, got: {:?}", s);
+    }
+
+    /// Repr::Fun (FunClosure) Display: OTP prints `#Fun<module.old_index.old_uniq>`.
+    /// OTP source: erl_printf_term.c FUN_DEF case (line ~682).
+    #[test]
+    fn display_fun_closure() {
+        use crate::FunClosure;
+        let mod_idx = atom_idx("mymod");
+        let fun_idx = atom_idx("-anon-");
+        let c = FunClosure {
+            module: mod_idx,
+            function: fun_idx,
+            arity: 2,
+            fun_label: 0,
+            env: vec![],
+            index: 3,
+            old_uniq: 99,
+        };
+        let t = Term::fun(c);
+        // Expected: #Fun<mymod.3.99>
+        assert_eq!(display(&t), "#Fun<mymod.3.99>");
+    }
+
+    /// Repr::Resource Display: DREAM-specific form `#Resource<type_name>`.
+    /// An additive extension; pure-BEAM code does not produce Resource terms.
+    /// See Display doc-comment on Display for Term (resource section).
+    #[test]
+    fn display_resource() {
+        use crate::resource::{ErasedResource, ResourceRef};
+        use std::any::Any;
+        use std::sync::Arc;
+
+        struct DummyResource;
+        impl ErasedResource for DummyResource {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn force_close(&self) {}
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let r = ResourceRef::from_erased(Arc::new(DummyResource), "test_resource");
+        let t = Term::resource(r);
+        assert_eq!(display(&t), "#Resource<test_resource>");
+    }
+
+    /// Repr::NonValue Display: prints `#NonValue<sentinel>`.
+    /// Internal sentinel -- never a valid BEAM term. Must not panic.
+    #[test]
+    fn display_non_value_sentinel() {
+        let t = Term(Repr::NonValue);
+        assert_eq!(display(&t), "#NonValue<sentinel>");
+    }
+
+    /// Deeply nested 5-level tuple: `{1,{2,{3,{4,{5}}}}}`.
+    /// Verifies recursive Display doesn't blow up and produces correct output.
+    #[test]
+    fn display_deeply_nested_tuple() {
+        // Build from inside out: {5}, {4,{5}}, {3,{4,{5}}}, ...
+        let inner = tuple(vec![int(5)]);
+        let l4 = tuple(vec![int(4), inner]);
+        let l3 = tuple(vec![int(3), l4]);
+        let l2 = tuple(vec![int(2), l3]);
+        let t = tuple(vec![int(1), l2]);
+        assert_eq!(display(&t), "{1,{2,{3,{4,{5}}}}}");
+    }
+
+    /// Negative Repr::BigInt.
+    #[test]
+    fn display_bigint_negative() {
+        use num_bigint::BigInt as NumBigInt;
+        // -(2^64 + 1): larger than i64 minimum so it stays as BigInt.
+        let n: NumBigInt = -(NumBigInt::from(1u64) << 64u32) - NumBigInt::from(1u64);
+        let t = Term::bigint(n.clone());
+        assert_eq!(display(&t), n.to_string());
     }
 }
 
