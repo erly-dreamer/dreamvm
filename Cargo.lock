@@ -520,7 +520,10 @@ version = "0.3.0"
 dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
+ "dreamvm-resources",
  "dreamvm-term",
+ "erly-symbols",
+ "tokio",
 ]
 
 [[package]]

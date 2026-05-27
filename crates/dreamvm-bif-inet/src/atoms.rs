@@ -1,0 +1,29 @@
+//! Cached `erly_symbols::Atom` values for `dreamvm-bif-inet`.
+//!
+//! All atoms used as term values are constructed once via `OnceLock` and
+//! reused for the lifetime of the process. This avoids repeated heap
+//! allocations on hot BIF paths and matches the pattern used throughout
+//! the sibling BIF crates.
+
+use std::sync::OnceLock;
+
+use erly_symbols::Atom;
+
+macro_rules! cached_atom {
+    ($name:ident, $s:expr) => {
+        pub(crate) fn $name() -> Atom {
+            static ATOM: OnceLock<Atom> = OnceLock::new();
+            ATOM.get_or_init(|| Atom::from_utf8($s.as_bytes()).expect("valid ASCII atom"))
+                .clone()
+        }
+    };
+}
+
+cached_atom!(atom_ok, "ok");
+cached_atom!(atom_error, "error");
+cached_atom!(atom_badarg, "badarg");
+cached_atom!(atom_closed, "closed");
+cached_atom!(atom_eaddrinuse, "eaddrinuse");
+cached_atom!(atom_econnrefused, "econnrefused");
+cached_atom!(atom_true, "true");
+cached_atom!(atom_false, "false");

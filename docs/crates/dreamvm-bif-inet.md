@@ -1,6 +1,6 @@
 # dreamvm-bif-inet
 
-Status: in progress
+Status: ready
 Milestone: v0.4 (A6)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -11,9 +11,12 @@ Provides the TCP listener and socket BIFs consumed by OTP's `:gen_tcp`,
 subset needed for inbound HTTP/HTTPS connections as exercised by
 Phoenix's HTTP transport (Cowboy or Bandit listener loop).
 
-The erly-consumption shape (whether to consume an erly host-tier-1
-crate or `tokio::net` directly) is an open question resolved at A6
-buildout. See plan.md Open questions.
+## erly-consumption decision (resolved at A6)
+
+Scanned `~/projects/erly/crates/` -- no `erly-tcp-tokio` or
+`erly-inet-tokio` crate exists. A6 uses `tokio::net` directly.
+If an erly adapter emerges at v0.5, `tcp.rs` is the only file that
+changes.
 
 ## Scope (v0.4 deliverable)
 
@@ -62,29 +65,35 @@ I/O-bearing. TCP sockets require async I/O. Per ADR 0002, the BIF
 surface is sans-io (terms in, terms out) but the backing implementation
 uses `tokio::net` or an erly adapter.
 
-## Dependencies (planned for A6)
+## Dependencies
 
 - `dreamvm-term` (workspace dep). `Term`, `Repr`.
 - `dreamvm-error` (workspace dep). `Exception`.
-- `dreamvm-bif-traits` (workspace dep). `#[bif]` macro surface.
-- `dreamvm-bif-macro` (workspace dep). `#[bif]` attribute.
-- `tokio` (workspace dep) or an erly host-tier-1 crate (TBD).
+- `dreamvm-bif-traits` (workspace dep). BIF surface traits.
+- `dreamvm-resources` (workspace dep). `Resource<T>`, `ResourceRef`.
+- `erly-symbols` (workspace dep). `Atom`.
+- `tokio` (workspace dep). `TcpListener`, `TcpStream`.
 
-## Definition of done (v0.4 A6)
+## Implementation notes (A6)
 
-- `gen_tcp` + `inet` BIF list implemented via `#[bif]`.
-- Integration tests exercising listen/accept/connect/send/recv/close.
-- Layer assignment confirmed (may adjust to 7 if tokio dep is direct).
+- **Blocking stance.** All async I/O uses `Handle::current().block_on(...)`.
+  Full trap-resume (yielding back to the scheduler) is deferred to v0.5.
+- **Arc-clone bridging.** `Resource<T>::with_value` gives `&T` inside a
+  closure. Futures borrowing `&T` cannot escape. `ListenerState` and
+  `SocketState` expose `clone_inner()` which clones the inner
+  `Arc<Mutex<...>>`, allowing async I/O to be driven outside the closure.
+- **Thread-local resource tables.** `LISTENER_TABLE` and `SOCKET_TABLE`
+  are `thread_local!` `HashMap<usize, Resource<T>>` keyed by
+  `ResourceRef::as_ptr()`. At v0.5 these become a typed `ResourceTable`
+  API in `dreamvm-resources`.
+- **BIF dispatch.** `BIF_REGISTRY: &[BifEntry]` + `BifTable` +
+  `BifResolver` trait in `dispatch.rs`. 13 shim functions, one per BIF.
+
+## Definition of done (v0.4 A6) -- complete
+
+- `gen_tcp` + `inet` BIF list implemented (13 BIFs).
+- 9 integration tests exercising listen/accept/connect/send/recv/close,
+  peername/sockname, setopts/getopts, port query.
+- Layer 6 confirmed; check-layers green.
 - Scope doc at `Status: ready`.
 - All five preflight gates green.
-
-## Open questions
-
-- **erly-consumption shape.** Does an erly crate (e.g. an
-  `erly-inet-tokio`) exist in the right shape, or does A6 depend on
-  `tokio::net` directly? Resolve at A6 buildout by reading
-  `~/projects/erly/crates/`. If no fitting crate exists, build it
-  in erly first per the "Working on erly directly" pattern.
-- **Layer adjustment.** If the tokio runtime dependency is direct
-  (not mediated by an erly crate), the layer may need to move to 7.
-  Confirm at A6.
