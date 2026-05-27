@@ -868,6 +868,8 @@ name = "dreamvm-types"
 version = "0.3.0"
 dependencies = [
  "dreamvm-term",
+ "num-bigint",
+ "num-traits",
 ]
 
 [[package]]

@@ -283,6 +283,27 @@ impl Exception {
         Self::error_with_code(value, 4)
     }
 
+    /// `error:undef` -- undefined function.
+    ///
+    /// Interner-free variant. Raised when bytecode calls a function that
+    /// is not exported by the loaded module (or, at v0.4, when a cross-
+    /// module call is attempted -- inter-module dispatch lands when the
+    /// module registry is wired).
+    ///
+    /// OTP: `EXC_UNDEF` (index 9), `error_atom[9] = am_undef`.
+    /// `erts/emulator/beam/error.h` line 147; `beam_common.c:392`.
+    pub fn undef_no_interner() -> Self {
+        use std::sync::OnceLock;
+        static UNDEF_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = UNDEF_ATOM
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"undef").expect("undef is a valid ASCII atom")
+            })
+            .clone();
+        let value = dreamvm_term::Term::atom(atom);
+        Self::error_with_code(value, 9)
+    }
+
     /// `error:badarg` -- argument failed a type or shape check.
     ///
     /// Interner-free variant for `#[bif]`-generated wrappers that do not have

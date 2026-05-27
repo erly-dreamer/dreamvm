@@ -2600,12 +2600,18 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 let mod_term = process.x_regs[arity_usize].clone();
                 let fun_term_arg = process.x_regs[arity_usize + 1].clone();
                 // Both M and F must be atoms.
-                let (_mod_idx, fun_idx) = match (&mod_term.0, &fun_term_arg.0) {
+                let (mod_idx, fun_idx) = match (&mod_term.0, &fun_term_arg.0) {
                     (Repr::Atom(m), Repr::Atom(f)) => (m.clone(), f.clone()),
                     _ => {
                         raise_exc!(dreamvm_error::Exception::badarg_no_interner());
                     }
                 };
+                // v0.4: cross-module dispatch deferred; module operand must
+                // match the currently loaded module, else raise catchable
+                // error:undef.  OTP: erts/emulator/beam/beam_common.c:392.
+                if mod_idx != module.name {
+                    raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                }
                 // Look up F/arity in the current module's function table.
                 let func_ir = module
                     .functions
@@ -2621,12 +2627,10 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         process.ip = entry_ip;
                     }
                     None => {
-                        // Function not found in this module at v0.4.
-                        // OTP raises undef for missing function; DREAM follows suit.
-                        return Err(InterpError::FunctionNotFound {
-                            name: fun_idx,
-                            arity: *arity,
-                        });
+                        // F/arity not exported -- BEAM raises catchable
+                        // error:undef so `try ... catch error:undef -> ...`
+                        // works.  OTP: beam_common.c:392.
+                        raise_exc!(dreamvm_error::Exception::undef_no_interner());
                     }
                 }
             }
@@ -2643,12 +2647,18 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 let arity_usize = *arity as usize;
                 let mod_term = process.x_regs[arity_usize].clone();
                 let fun_term_arg = process.x_regs[arity_usize + 1].clone();
-                let (_mod_idx, fun_idx) = match (&mod_term.0, &fun_term_arg.0) {
+                let (mod_idx, fun_idx) = match (&mod_term.0, &fun_term_arg.0) {
                     (Repr::Atom(m), Repr::Atom(f)) => (m.clone(), f.clone()),
                     _ => {
                         raise_exc!(dreamvm_error::Exception::badarg_no_interner());
                     }
                 };
+                // v0.4: cross-module dispatch deferred; module operand must
+                // match the currently loaded module, else raise catchable
+                // error:undef.  OTP: erts/emulator/beam/beam_common.c:392.
+                if mod_idx != module.name {
+                    raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                }
                 // Deallocate Y-slots before the tail call.
                 let dealloc_n = *dealloc as usize;
                 let stack_len = process.y_stack.len();
@@ -2669,10 +2679,8 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         process.ip = entry_ip;
                     }
                     None => {
-                        return Err(InterpError::FunctionNotFound {
-                            name: fun_idx,
-                            arity: *arity,
-                        });
+                        // F/arity not exported -- raise catchable error:undef.
+                        raise_exc!(dreamvm_error::Exception::undef_no_interner());
                     }
                 }
             }
@@ -4269,7 +4277,7 @@ mod tests {
     /// The stub that raised `apply_fun_not_yet_implemented` was replaced at A1c;
     /// this test pins the new contract.
     #[test]
-    fn apply_fun_stub_returns_not_yet_implemented_exception() {
+    fn apply_fun_with_non_fun_raises_badfun() {
         use dreamvm_bif_traits::BifProcess;
         use dreamvm_error::Class;
 
@@ -4299,6 +4307,76 @@ mod tests {
                 );
             }
             other => panic!("expected {{badfun, 42}}, got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.4 A1c follow-up: `apply` opcode raises catchable error:undef rather
+    // than the non-catchable InterpError::FunctionNotFound, and rejects
+    // cross-module dispatch with the same error per BEAM Principle 4.
+    // -----------------------------------------------------------------------
+
+    /// `apply/3` with a module operand that does not match the loaded module
+    /// raises a catchable `error:undef`.
+    ///
+    /// Pre-fix: silently routed to the current module if a matching F/arity
+    /// existed locally, otherwise returned the non-catchable
+    /// `InterpError::FunctionNotFound`.  Both are BEAM-compat divergences.
+    #[test]
+    fn apply_with_foreign_module_raises_catchable_undef() {
+        use dreamvm_error::Class;
+        let atom_table = make_atom_table();
+        let other_mod = atom_table.intern("other_mod").unwrap();
+        let f = atom_table.intern("f").unwrap();
+        let bif_table = BifTable::new();
+        let module = minimal_module(vec![Instruction::Apply { arity: 0 }]);
+        let mut process = make_process();
+        // X[0] = Module (different from the loaded module's name "test");
+        // X[1] = Function.
+        process.x_regs[0] = Term(Repr::Atom(other_mod));
+        process.x_regs[1] = Term(Repr::Atom(f));
+        process.ip = 0;
+
+        let err = run(&mut process, &module, &bif_table, None).unwrap_err();
+        match err {
+            InterpError::Exception(exc) => {
+                assert_eq!(exc.class, Class::Error, "expected error class");
+                assert!(
+                    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "undef"),
+                    "expected error:undef, got {:?}",
+                    exc.value
+                );
+            }
+            other => panic!("expected catchable Exception(error:undef), got {other:?}"),
+        }
+    }
+
+    /// `apply/3` to an unknown F/arity in the loaded module raises a catchable
+    /// `error:undef` (not the non-catchable `InterpError::FunctionNotFound`).
+    #[test]
+    fn apply_to_unknown_function_raises_catchable_undef() {
+        use dreamvm_error::Class;
+        let atom_table = make_atom_table();
+        let this_mod = atom_table.intern("test").unwrap();
+        let missing = atom_table.intern("does_not_exist").unwrap();
+        let bif_table = BifTable::new();
+        let module = minimal_module(vec![Instruction::Apply { arity: 0 }]);
+        let mut process = make_process();
+        process.x_regs[0] = Term(Repr::Atom(this_mod));
+        process.x_regs[1] = Term(Repr::Atom(missing));
+        process.ip = 0;
+
+        let err = run(&mut process, &module, &bif_table, None).unwrap_err();
+        match err {
+            InterpError::Exception(exc) => {
+                assert_eq!(exc.class, Class::Error);
+                assert!(
+                    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "undef"),
+                    "expected error:undef, got {:?}",
+                    exc.value
+                );
+            }
+            other => panic!("expected catchable Exception(error:undef), got {other:?}"),
         }
     }
 
