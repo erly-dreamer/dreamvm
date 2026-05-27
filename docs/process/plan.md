@@ -199,92 +199,36 @@ headline goal). 1.0 sweep triggers post-v0.5 per ADR 0007.
 
 ## Recent discoveries
 
-Items surfaced from in-flight v0.4 opus reviews. Each routes to a
-specific chunk; clear this section before the next plan sync.
+All v0.4 opus review fix-passes have landed.  Remaining items below
+route to specific chunks; clear them as each chunk lands.
 
-- **G1 + G1b shipped substrate + 6-ignored partial.** G1b (commit
-  `65d7417`) added ~1500 LoC of real-process-dictionary + scheduler-
-  integration + 4 stdlib BIFs + new fixture (`g1b_driver`), but the
-  headline `g1b_gen_server_full_lifecycle` test fails (gen_server's
+- **G1c**: G1b shipped substrate (commit `65d7417`) but the headline
+  `g1b_gen_server_full_lifecycle` test is `#[ignore]`'d -- gen_server
   bytecode hits a `get_tuple_element` opcode on `Nil` at ip=1475
-  during `gen_server:call`). Test is `#[ignore]`'d with the concrete
-  blocker pointer; 3 diagnostic-only tests also `#[ignore]`'d as
-  debug scaffolding for G1c. Original G1b agent crashed on
-  "API Error: Overloaded" after 698 tool uses; the substrate was
-  salvaged from the worktree by the coordinator (per the
-  context-exhaustion protocol).  Routes to **G1c**: trace the
-  register flow into ip=1475, identify the off-by-one or unhandled
-  case, then finish supervisor / gen_statem / application / cross-
-  node coverage.
-- **B2 opus review NEEDS-FIX** (3 items):
-  1. `SignalDispatch::hibernate` passes `&[]` as GC roots to
-     `heap.hibernate(...)`; OTP's `garbage_collect_hibernate` uses
-     `arg_reg + arity` so the resume MFA's argument terms survive.
-     Latent (no `hibernate/3` caller yet) -> route to G2-main.
-  2. `RustProcessHost<T>` has no `Drop` impl -> dropping without
-     calling `host.exit(&mut table)` leaks the process-table entry.
-     ~15 LoC fix -> B2-fixup chunk after G1b lands.
-  3. `RustProcessHost::exit()` doc claims "removes the process from
-     the table" but only flips status to Exited. Doc-vs-code drift
-     -> same B2-fixup.
-- **B1 opus review READY** but DoD gap: scope doc promises
-  "round-trip TypeTag -> Repr -> TypeTag is identity" property test
-  not actually shipped. ~10 LoC -> fold into Z1 oracle pass.
-- **JIT wildcard arm** (`ac6d404`): C1's `unsupported_name` match
-  enumerated all known IR variants and broke when G1 added
-  TryCaseEnd/IfEnd/HasMapFields. Fixed with a wildcard `_ =>
-  Some("OtherUnsupported")` arm so future IR additions land
-  without forcing a lockstep JIT update.
-- **C1 opus review NEEDS-FIX** (7 items): Y-register silent mis-
-  compile via `encode_cmp_operand`/`materialize_*`/Swap arms;
-  `Exception` box leak on guarded-BIF non-fail-label path;
-  `--features unsafe-jit` clippy failures (`unused_variable: arity`,
-  `clippy::box_default`); ADR 0009 §4 violation (default build is
-  not `forbid(unsafe_code)` -- shims.rs has unsafe always-compiled);
-  ADR 0009 §5 (bench evidence) deferred but unsafe path landed;
-  `fcalls` reduction counter is dead code (scope doc lies);
-  rust-toolchain.toml pin 1.85 vs cranelift-jit's required 1.92.
-  Fix-pass in flight; touches JIT crate + Cargo.toml + toolchain only.
-- **A4 + A5 opus review NEEDS-FIX** (5 items, sequencing-blocked
-  on G1b):
-  1. `apply_fun` passes `proc_ctx=None` to the recursive
-     dispatch_loop, so funs called from `lists:map`/`foldl` can't
-     reach `self()/spawn/send/ets:*/lists:*/maps:*`. BEAM-compat
-     divergence. Threading ProcessBifCtx through the trait is a
-     refactor; defer to A4-fixup after G1b.
-  2. HO `lists:*`/`maps:*` BIFs don't `charge_reductions` per
-     fun-call invocation -> scheduler can't preempt a 10k-element
-     `lists:foldl`. One-line fix per loop body.
-  3. `EtsBifTable` is never constructed at the top-level Vm site;
-     `ets:*` calls from interpreted bytecode silently
-     `UnsupportedInstruction`. A5 commit-message claim is wrong;
-     wiring needed.
-  4. `bif-ssl::BIF_REGISTRY` not wired into `build_bif_table`
-     (A5 deferred this because C2 hadn't merged yet; C2 has now,
-     so the deferral reason is stale). ~6 LoC.
-  5. `ets:foldl/3` / `ets:foldr/3` not in `ETS_BIF_REGISTRY`
-     (A3 shipped them at the EtsRegistry API but the BIF-dispatch
-     shim is missing); needs an HO-bif shape since they take a fun.
-  Plus scope-doc drift in `dreamvm-ets.md` (still claims no
-  ets:* BIF dispatch exists; A5 shipped 22 entries).
-- **A2 + A3 + G2-prep opus review** (verdicts: A2 READY,
-  A3 NEEDS-FIX, G2-prep NEEDS-FIX):
-  - **A3**: `update_counter` uses `wrapping_add` on `i64` -> values
-    above `i64::MAX/2` silently wrap. Rejects `Repr::BigInt`
-    counter fields and bigint `Incr` args with `badarg`. OTP
-    accepts both small and big integers. Real BEAM-compat
-    divergence (Principle 4) with no oracle coverage. ~80 LoC
-    fix + new oracle vectors for overflow + bigint.
-  - **G2-prep**: atom-control-char escaping gap (DREAM only
-    escapes `'` and `\\`; OTP also escapes `\n \r \t` via
-    `write_string1` in quoted atoms). `dreamvm-term.md` scope
-    doc still lists Display + Resource-Display-format as
-    queued. Test gaps (NaN float, Fun, Resource, NonValue,
-    deeply-nested tuples). ~60 LoC fix.
-- **B2-fixup retry needed.** First B2-fixup agent crashed on
-  "API Error: Overloaded" after 3 tool uses (didn't write
-  anything). Re-dispatch the same brief (3 items: Drop impl,
-  exit() doc reconciliation, hibernate-roots routes to G2-main).
+  during `gen_server:call`.  G1c must trace the register flow, fix
+  the root cause, then finish supervisor / gen_statem / application
+  / cross-node coverage.  Three diagnostic-only tests also ignored.
+- **A4-fixup**: `apply_fun` passes `proc_ctx=None` to the recursive
+  dispatch_loop, so funs called from HO BIFs can't reach
+  `self()/spawn/send/ets:*/lists:*/maps:*`.  BEAM-compat divergence.
+  Threading ProcessBifCtx through the trait is a refactor.
+- **A5-fixup**: 3 items: (i) `EtsBifTable` never constructed at the
+  top-level Vm site -- ets:* from bytecode silently fails (A5 commit
+  claim was wrong); (ii) `bif-ssl::BIF_REGISTRY` not wired into
+  `build_bif_table` (post-C2 the deferral is stale); (iii)
+  `ets:foldl/3` / `foldr/3` not in `ETS_BIF_REGISTRY` (need HO-bif
+  shape).  Plus dreamvm-ets.md scope-doc drift.  All mechanical.
+- **G2-main**: hibernate-roots semantics (`SignalDispatch::hibernate`
+  passes `&[]` to GC roots; OTP uses `arg_reg + arity`).  Latent
+  until a `hibernate/3` BIF caller lands.  Bundle with the
+  consolidated post-mortem items (stacktrace, exception class, port
+  owner-EOL, on_load repr, `pending_wakeups` rename, layer-8
+  fragility) when G2-main runs.
+- **Z1 fold-in**: B1 missing round-trip property test (`TypeTag ->
+  Repr -> TypeTag`).  ~10 LoC -- fold into Z1 oracle pass.
+- **HO BIFs and reductions**: A4 HO BIFs don't `charge_reductions`
+  per fun-call invocation -- scheduler can't preempt a 10k-element
+  `lists:foldl`.  Defer to A4-fixup or v0.5 scheduler hardening.
 
 ## Open questions
 
