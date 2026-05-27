@@ -163,7 +163,12 @@ P-chunks; worktree-isolated per
   machinery (#I), exception class audit (#J), port owner-EOL
   scheduler hook (#4), on_load `repr` restoration (#2),
   `pending_wakeups` rename (#6), same-layer DAG acyclicity
-  check (#8), layer-8 fragility restructure (#7).
+  check (#8), layer-8 fragility restructure (#7),
+  `impl Display for Term` (#L; routed from W0 with audit-against-
+  OTP `io_lib:format("~p", _)` semantics required), and
+  `.provenance.toml` sha256 source hashes + `gen-fixtures`
+  idempotency tightening (#T + #16; routed from W0 to bundle with
+  the `gen-fixtures` machinery touched here).
 - **G3**: hot reload polish -- cluster-wide 2PC behaviour
   reload per `~/projects/dreamvm-docs/hot-reload-protocol/`;
   async module loading (replace `std::fs` per post-mortem #X);

@@ -22,7 +22,6 @@
 //   back_match/1000: baseline; candidate for unsafe-arena or indexed deque
 //                    optimisation per ADR 0009 if this exceeds 1 ms.
 
-#![forbid(unsafe_code)]
 #![allow(missing_docs)]
 
 use std::hint::black_box;

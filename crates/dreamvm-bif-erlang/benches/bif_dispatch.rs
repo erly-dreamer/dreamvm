@@ -22,7 +22,6 @@
 //   Lookup: O(100 ns) per call (HashMap with owned-String keys; acceptable
 //   at v0.1; B3 rewrite to static str keys may improve this).
 
-#![forbid(unsafe_code)]
 #![allow(missing_docs)]
 
 use std::hint::black_box;

@@ -511,8 +511,12 @@ fn build_inner_fn(user_fn: &ItemFn, inner_name: &Ident) -> TokenStream2 {
     let asyncness = &user_fn.sig.asyncness;
     let block = &user_fn.block;
 
+    // The inner fn is an implementation detail of the macro; mark it
+    // doc-hidden so it doesn't surface as part of the crate's public API
+    // even when the user wrote `pub fn`. The wrapper is the public entry.
     quote! {
         #(#attrs)*
+        #[doc(hidden)]
         #vis #asyncness fn #inner_name #generics (#inputs) #ret
         #block
     }
@@ -647,6 +651,7 @@ fn build_wrapper_fn(
         /// `P` must implement `::dreamvm_bif_traits::SchedulingPolicy`;
         /// `Proc` must implement `::dreamvm_bif_traits::BifProcess`.
         /// `dreamvm-interp::ProcessImpl<P>` satisfies both via blanket impls.
+        #[doc(hidden)]
         #[inline]
         pub fn #wrapper_name<P, Proc>(
             process: &mut Proc,
@@ -812,6 +817,7 @@ fn build_process_wrapper_fn(
         /// The `table` parameter type matches the user's declared last-parameter
         /// type exactly (concrete, not generic), so the call to the inner function
         /// type-checks without a generic `ProcTable` parameter on the wrapper.
+        #[doc(hidden)]
         #[inline]
         pub fn #wrapper_name<P, Proc>(
             process: &mut Proc,

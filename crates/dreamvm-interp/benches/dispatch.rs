@@ -17,7 +17,6 @@
 //   B3 (bif-macro rewrite) must not regress this by more than 5%.
 //   v0.3+ comparisons should exceed the v0.2 baseline after any unsafe-arena work.
 
-#![forbid(unsafe_code)]
 #![allow(missing_docs)]
 
 use std::hint::black_box;
