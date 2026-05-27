@@ -22,47 +22,26 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**A1d** -- final A1 opcode coverage: receive-marker family
-(`recv_marker_bind`, `recv_marker_clear`, `recv_marker_reserve`,
-`recv_marker_use`) + binary-match family stubs (`bs_get_tail`,
-`bs_match`, `bs_start_match4`).
-
-recv_marker_* semantics: the selective-receive marker optimization
-is a JIT-only performance feature.  The interpreter implements the
-4 opcodes as near-no-ops: `recv_marker_reserve` writes nil into its
-dst register (so the slot is initialised); the other three are pure
-no-ops (correctness is unaffected; the receive loop still works via
-`loop_rec`/`wait`).
-
-bs_* opcodes: binary pattern matching requires a `BinaryMatchContext`
-term type not yet present in `dreamvm-term`.  A1d adds IR variants +
-lowering arms so modules containing these opcodes (io_lib, code) load
-cleanly; the dispatch arms return `UnsupportedInstruction` at runtime.
-Full binary matching is deferred to a later chunk with its own scope.
-
-DoD for A1d: proc_lib + gen_server load and dispatch without hitting
-`UnsupportedOpcode` at load time for recv_marker_*; `just preflight`
-green; new `recv_marker_test` fixture + 4 unit tests.
+**A2** -- `dreamvm-bif-crypto` algorithm sweep + HMAC
+(`crypto:mac/4`) + streaming hash via P1.  Per
+`docs/crates/dreamvm-bif-crypto.md`.
 
 ## Last completed
 
-**A1c landed at `47c5aba`** (2026-05-27). One buildout commit.
+**A1d landed at `cbf52da`** (2026-05-27). One buildout commit.
 
 Surface:
-- 5 target opcodes shipped: `apply`, `apply_last`, `call_fun`,
-  `call_fun2`, `make_fun3`; each with IR variant, lowering arm,
-  dispatch arm, fixture entries, unit tests.
-- Real `apply_fun` implementation replacing P3's stub; recursive
-  synchronous dispatch via stored `Arc<DreamModule>` + `Arc<BifTable>`.
-- A1b-flagged Y-stack catch-frame fix folded in: `y_stack_depth` field
-  on `CatchFrame`; `raise_exception` truncates `y_stack` on unwind.
-- New `fun_call_test.erl` + `.beam` fixture (6 exported functions).
-- Fixed non-exhaustive `Repr::Fun(_)` match arms in `dreamvm-bif-jiffy`,
-  `dreamvm-distribution`, `dreamvm-cli`.
-- `BifTable` gained `#[derive(Clone)]` for `Arc` wrapping.
-- Total tests: 1063 -> 1069 (6 net new).
+- 8 opcodes (5 net-new dispatch arms + 3 stubs): `recv_marker_reserve`,
+  `recv_marker_bind`, `recv_marker_clear`, `recv_marker_use` (no-ops;
+  selective-receive marker optimisation deferred), `test_arity` (tuple
+  arity guard with branch-to-fail semantics), `bs_start_match4`,
+  `bs_get_tail`, `bs_match` (load cleanly; runtime stubs return
+  `UnsupportedInstruction` pending `BinaryMatchContext` term).
+- New `recv_marker_test.erl` + `.beam` fixture exercising all 4 marker
+  opcodes.
+- Total tests: 1069 -> 1071 (2 net new).
 
-Gates: fmt + clippy + check-layers all green; 1069 passed / 0
+Gates: fmt + clippy + check-layers all green; 1071 passed / 0
 failed / 2 ignored.
 
 Gates: fmt + clippy + check-layers all green; 1063 passed / 0
@@ -89,7 +68,7 @@ after the first A1 agent context-exhausted):
 - **A1a** (done): commit `2a09b77`.
 - **A1b** (done): commit `173348c`.
 - **A1c** (done): commit `47c5aba` -- see *Last completed*.
-- **A1d**: this *Now* item -- see above.
+- **A1d** (done): commit `cbf52da` -- see *Last completed*.
   `recv_marker_clear`, `recv_marker_reserve`, `recv_marker_use`)
   + binary-match family (`bs_get_tail`, `bs_match`,
   `bs_start_match4`).
