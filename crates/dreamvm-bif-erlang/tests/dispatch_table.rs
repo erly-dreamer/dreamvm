@@ -164,7 +164,7 @@ fn registry_has_expected_entry_count() {
     // additions or removals are caught.  Update deliberately when adding new BIFs.
     assert_eq!(
         BIF_REGISTRY.len(),
-        33,
+        37,
         "registry entry count changed; update this assertion if the change was intentional"
     );
 }

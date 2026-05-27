@@ -25,6 +25,7 @@
 //! support lands at v0.5.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -349,6 +350,69 @@ pub fn bif_node_1(_pid_or_ref: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:node/0 -- node name for the current (non-distributed) VM.
+// ---------------------------------------------------------------------------
+
+/// `erlang:node/0` -- return the node name of the current VM.
+///
+/// v0.4: returns `nonode@nohost` (OTP's default for non-distributed nodes).
+/// Real distribution support (v0.5) will return the configured node name.
+///
+/// OTP source: `bif.c` `node_0` / `erts_this_node`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "node", arity = 0, cost = 1)]
+pub fn bif_node_0() -> Result<Term, Exception> {
+    Ok(atom_nonode())
+}
+
+// ---------------------------------------------------------------------------
+// erlang:make_ref/0 -- create a unique reference.
+// ---------------------------------------------------------------------------
+
+/// Global monotonic counter for `make_ref/0`.
+///
+/// OTP uses a per-scheduler counter incremented under a lock; DREAM uses a
+/// global `AtomicU32` for simplicity at v0.4 single-scheduler. The three-word
+/// ref format (`{id0, id1, id2}`) is required by OTP's `NEWER_REFERENCE_EXT`
+/// wire format (REF_MAX_IDS = 5 since OTP 24; we use 3 words and zero-pad).
+///
+/// Counter word layout: lower 32 bits of the 64-bit counter are `ids[0]`,
+/// upper 32 bits are `ids[1]`. `ids[2]` stays 0. This gives 2^64 unique refs,
+/// which is more than sufficient for v0.4 single-VM use.
+static MAKE_REF_COUNTER_LO: AtomicU32 = AtomicU32::new(1);
+static MAKE_REF_COUNTER_HI: AtomicU32 = AtomicU32::new(0);
+
+/// `erlang:make_ref/0` -- create a globally unique reference.
+///
+/// Returns a `Ref` with node=`nonode@nohost`, creation=0, and a monotonically
+/// increasing 64-bit counter split across two 32-bit ID words.
+///
+/// OTP source: `bif.c` `make_ref_0` / `erts_make_ref_inplace`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "make_ref", arity = 0, cost = 1)]
+pub fn bif_make_ref_0() -> Result<Term, Exception> {
+    // Increment the 64-bit counter (lo word wraps around with carry into hi).
+    let lo = MAKE_REF_COUNTER_LO.fetch_add(1, Ordering::Relaxed);
+    let hi = if lo == u32::MAX {
+        MAKE_REF_COUNTER_HI.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        MAKE_REF_COUNTER_HI.load(Ordering::Relaxed)
+    };
+
+    static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    let node = NONODE
+        .get_or_init(|| {
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is valid atom")
+        })
+        .clone();
+
+    // 3-word ref: [lo+1, hi, 0]. OTP's `NEWER_REFERENCE_EXT` uses 3 words
+    // for regular refs since OTP 24 (5 words are for alias-pid-refs only).
+    let ids = [lo.wrapping_add(1), hi, 0u32];
+    let r = erly_symbols::Ref::new(node, 0, &ids)
+        .expect("3-element ids array is valid ref (1 <= 3 <= REF_MAX_IDS)");
+    Ok(Term(Repr::Ref(dreamvm_term::Ref::new(r))))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:get/1 (process-dictionary stub)
 // ---------------------------------------------------------------------------
 
@@ -381,4 +445,71 @@ pub fn bif_get_1(_key: Term) -> Result<Term, Exception> {
 pub fn bif_put_2(_key: Term, _val: Term) -> Result<Term, Exception> {
     // v0.4: overridden by the interpreter when proc_ctx is available.
     Ok(atom_undefined())
+}
+
+// ---------------------------------------------------------------------------
+// erlang:make_fun/3
+// ---------------------------------------------------------------------------
+
+/// `erlang:make_fun/3` -- create an external fun from `(Module, Function, Arity)`.
+///
+/// Produces a `Repr::Fun` term representing `fun Module:Function/Arity`.
+/// This fun can be called with `call_fun`/`call_fun2`. The dispatch loop
+/// handles it via cross-module dispatch when the fun_label sentinel value
+/// (`u32::MAX`) is set.
+///
+/// OTP source: `bif.c` `make_fun_3` / `erts_make_export_sub_binary`.
+///
+/// OTP semantics: `erlang:make_fun(M, F, A)` where `M` and `F` are atoms
+/// and `A` is a non-negative integer returns a fun term equivalent to writing
+/// `fun M:F/A` in Erlang source code.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "make_fun", arity = 3, cost = 1)]
+pub fn bif_make_fun_3(module: Term, function: Term, arity: Term) -> Result<Term, Exception> {
+    let mod_idx = match &module.0 {
+        dreamvm_term::Repr::Atom(idx) => idx.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let fun_idx = match &function.0 {
+        dreamvm_term::Repr::Atom(idx) => idx.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let arity_u32 = match &arity.0 {
+        dreamvm_term::Repr::Int(n) if *n >= 0 && *n <= 255 => *n as u32,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    // Use u32::MAX as a sentinel label value meaning "external fun: dispatch
+    // via module_table at call time". The interpreter's CallFun/CallFun2 arms
+    // check for this sentinel and perform cross-module dispatch.
+    Ok(Term::fun(dreamvm_term::FunClosure {
+        module: mod_idx,
+        function: fun_idx,
+        arity: arity_u32,
+        fun_label: u32::MAX,
+        env: Vec::new(),
+        index: 0,
+        old_uniq: 0,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:fun_info_mfa/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:fun_info_mfa/1` -- return `{Module, Function, Arity}` for a fun.
+///
+/// Used by `proc_lib:init_p/5` to record the initial call in the process
+/// dictionary (`$initial_call`).
+///
+/// OTP source: `erl_bif_info.c` `fun_info_mfa_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "fun_info_mfa", arity = 1, cost = 1)]
+pub fn bif_fun_info_mfa_1(fun_term: Term) -> Result<Term, Exception> {
+    match &fun_term.0 {
+        dreamvm_term::Repr::Fun(closure) => {
+            let m = Term(dreamvm_term::Repr::Atom(closure.module.clone()));
+            let f = Term(dreamvm_term::Repr::Atom(closure.function.clone()));
+            let a = Term(dreamvm_term::Repr::Int(closure.arity as i64));
+            Ok(Term(dreamvm_term::Repr::Tuple(vec![m, f, a])))
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
 }

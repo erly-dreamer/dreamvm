@@ -124,6 +124,24 @@ pub struct ProcessBifCtx<'a> {
     /// via `call_function` that do not need ETS). Must be `Some` when
     /// `ets_bif_table` is `Some`.
     pub ets_registry: Option<&'a mut EtsRegistry>,
+    /// Module table for cross-module `call_ext`/`call_ext_only` dispatch.
+    ///
+    /// When `Some`, the dispatch loop resolves non-BIF external calls by
+    /// looking up the target module in this table and calling into it
+    /// directly (same `ProcessImpl`, switching execution to the target
+    /// module's instruction stream via a `ReturnFrame` save/restore).
+    ///
+    /// When `None`, cross-module user-code calls return
+    /// `UnsupportedInstruction` (same as the v0.1-v0.3 behaviour).
+    ///
+    /// The `Arc` is cloned by the scheduler when constructing `ProcessBifCtx`
+    /// so all processes on the same scheduler share the same module table
+    /// (same as the atom table sharing pattern).
+    ///
+    /// OTP: the BEAM emulator has `code_ix` (current/old generation) plus
+    /// a per-module export table. DREAM's `Arc<HashMap>` is the single-
+    /// generation equivalent for v0.4.
+    pub module_table: Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -404,6 +422,17 @@ pub enum InterpError {
 pub struct ReturnFrame {
     /// Instruction-pointer offset to resume at after `Return`.
     pub return_ip: usize,
+    /// Cross-module return: the module that owns `return_ip`.
+    ///
+    /// `None` for intra-module calls (the common case; zero overhead).
+    /// `Some(module)` for cross-module calls: after `Return`, the dispatch
+    /// loop switches the active module to this before continuing.
+    ///
+    /// OTP: in the C BEAM every return address is a machine-code pointer that
+    /// implicitly refers to the correct module. DREAM's IP is a slot offset
+    /// within a `DreamModule::instructions` Vec, so cross-module returns need
+    /// an explicit module tag.
+    pub return_module: Option<Arc<DreamModule>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -473,6 +502,21 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// register slot; `c_p->catches` tracks the count. DREAM uses an explicit
     /// side-stack so the dispatch loop can scan it without walking Y registers.
     pub catch_stack: Vec<dreamvm_error::CatchFrame>,
+    /// Parallel stack: the `Arc<DreamModule>` that was active when each catch/try
+    /// frame was pushed. Entries map 1:1 to `catch_stack` entries.
+    ///
+    /// Cross-module exception unwinding: when an exception is raised inside a
+    /// callee that was entered via a cross-module call (e.g. `gen:init_it2` calls
+    /// `ApplyLast` targeting `gen_server`), the handler lives in the caller's
+    /// module (e.g. `proc_lib`). Without this stack, `raise_exception` would use
+    /// the *current* module to resolve the handler label -- which is wrong and
+    /// produces spurious `function_clause` errors when Label N maps to a different
+    /// function in the foreign module.
+    ///
+    /// OTP: the C BEAM carries the handler IP as an absolute pointer so
+    /// module-switching is transparent. DREAM uses module-relative label offsets,
+    /// so the module must be captured at frame-push time.
+    pub module_catch_stack: Vec<Arc<DreamModule>>,
     /// Shared reference to the current module, set by `dispatch_loop` at entry.
     ///
     /// Needed by `BifProcess::apply_fun` which is called from BIF code (e.g.
@@ -489,6 +533,17 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// recursive dispatch from BIF code needs the BIF table. Set alongside
     /// `module` at `dispatch_loop` entry.
     pub bif_table: Option<Arc<dreamvm_bif_erlang::BifTable>>,
+    /// Process dictionary (OTP: `erlang:get/1`, `erlang:put/2`, `erlang:erase/*`).
+    ///
+    /// A `Vec<(Term, Term)>` keyed by arbitrary terms. Lookup uses
+    /// `Term::cmp_equiv_eq` for BEAM-correct key equality (numeric coercion
+    /// per `==`). The dict is deliberately not a `HashMap`: the BEAM process
+    /// dict is typically small (< 20 entries in gen_server internals), so the
+    /// linear scan is faster than hash overhead.
+    ///
+    /// OTP: `erts/emulator/beam/bif.c` -- `put_2`, `get_1`, `erase_1`,
+    /// `get_keys_0`, `get_keys_1`.
+    pub pdict: Vec<(Term, Term)>,
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
 }
@@ -513,14 +568,89 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             y_stack: Vec::new(),
             call_stack: Vec::new(),
             catch_stack: Vec::new(),
+            module_catch_stack: Vec::new(),
             fcalls: P::SLOT_BUDGET,
             ip: 0,
             pid,
             exception: None,
             module: None,
             bif_table: None,
+            pdict: Vec::new(),
             _policy: std::marker::PhantomData,
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Process-dictionary operations
+    // -----------------------------------------------------------------------
+
+    /// Look up `key` in the process dictionary.
+    ///
+    /// Returns the associated value if found, or the atom `undefined` if the
+    /// key is absent.
+    ///
+    /// Key equality uses `==` (not `=:=`): numeric coercion applies, so
+    /// `1` and `1.0` are the same key.
+    ///
+    /// OTP: `erts/emulator/beam/bif.c` `get_1`.
+    pub fn pdict_get(&self, key: &Term) -> Term {
+        for (k, v) in &self.pdict {
+            if k.cmp_equiv_eq(key) {
+                return v.clone();
+            }
+        }
+        // No match: return the atom 'undefined'.
+        static UNDEFINED: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+        let a = UNDEFINED
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"undefined").expect("undefined is a valid atom")
+            })
+            .clone();
+        Term::atom(a)
+    }
+
+    /// Store `(key, value)` in the process dictionary.
+    ///
+    /// Returns the old value for `key`, or the atom `undefined` if the key
+    /// was not previously set.
+    ///
+    /// OTP: `erts/emulator/beam/bif.c` `put_2`.
+    pub fn pdict_put(&mut self, key: Term, value: Term) -> Term {
+        for (k, v) in &mut self.pdict {
+            if k.cmp_equiv_eq(&key) {
+                let old = v.clone();
+                *v = value;
+                return old;
+            }
+        }
+        // Key absent: insert and return 'undefined'.
+        self.pdict.push((key, value));
+        static UNDEFINED: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+        let a = UNDEFINED
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"undefined").expect("undefined is a valid atom")
+            })
+            .clone();
+        Term::atom(a)
+    }
+
+    /// Erase `key` from the process dictionary.
+    ///
+    /// Returns the old value, or `undefined` if absent.
+    ///
+    /// OTP: `erts/emulator/beam/bif.c` `erase_1`.
+    pub fn pdict_erase(&mut self, key: &Term) -> Term {
+        if let Some(pos) = self.pdict.iter().position(|(k, _)| k.cmp_equiv_eq(key)) {
+            let (_, v) = self.pdict.remove(pos);
+            return v;
+        }
+        static UNDEFINED: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+        let a = UNDEFINED
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"undefined").expect("undefined is a valid atom")
+            })
+            .clone();
+        Term::atom(a)
     }
 
     /// Load argument terms into `X[0..args.len()]`.
@@ -874,13 +1004,23 @@ fn dispatch_loop<P: SchedulingPolicy>(
     bif_table: &dreamvm_bif_erlang::BifTable,
     mut proc_ctx: Option<&mut ProcessBifCtx<'_>>,
 ) -> Result<Term, InterpError> {
+    // Current module Arc -- mutable to support cross-module CallExt dispatch.
+    //
+    // Starts as the entry module. `CallExt` to a known user module updates
+    // this to the target module. `Return` restores it from the ReturnFrame's
+    // `return_module` field if present.
+    //
+    // `module` (the parameter) is kept as a fallback for the `process.module`
+    // lazy-init below; `cur_module` is the live binding used inside the loop.
+    let mut cur_module: Arc<DreamModule> = Arc::new(module.clone());
+
     // Lazily populate the module and BIF table references on the process.
     // These are used by BifProcess::apply_fun which needs to re-enter the
     // dispatch loop from BIF code (e.g. lists:map/2 calling a user fun).
     // Arc::clone is O(1); module.clone() only happens once per process lifetime.
     process
         .module
-        .get_or_insert_with(|| Arc::new(module.clone()));
+        .get_or_insert_with(|| Arc::clone(&cur_module));
     process
         .bif_table
         .get_or_insert_with(|| Arc::new(bif_table.clone()));
@@ -891,21 +1031,46 @@ fn dispatch_loop<P: SchedulingPolicy>(
     // setting up X[0..=3] and jumping to the handler IP (continuing the loop).
     // If empty, propagates as Err(InterpError::Exception(exc)).
     //
-    // This must only be used inside the dispatch loop body (it expands to
-    // `continue` which targets the `loop` label).
+    // raise_exc!(exc) -- raise an exception through the catch/try frame stack.
+    //
+    // Must be used only inside the dispatch loop body (it expands to `continue`).
+    // Uses `module` which is the per-iteration rebind of `&*cur_module`.
+    //
+    // Cross-module exception unwinding: raise_exception returns the module that
+    // owns the handler. raise_exc! restores cur_module to that module before
+    // continuing. The next iteration resolves `module = &*cur_module` correctly.
+    //
+    // IMPORTANT: this macro is defined OUTSIDE the loop but uses `cur_module`
+    // which is a loop-local variable. In Rust, macros are hygiene-checked at the
+    // call site, so `cur_module` resolves to the loop-body's binding at each site.
     macro_rules! raise_exc {
-        ($exc:expr) => {
-            match raise_exception(process, module, $exc) {
-                Ok(handler_ip) => {
+        ($exc:expr) => {{
+            // Capture the current module reference at the call site (per-iteration binding).
+            let cur = &*cur_module;
+            match raise_exception(process, cur, $exc) {
+                Ok((handler_ip, handler_mod)) => {
+                    // Restore cur_module to the module that owns the handler.
+                    // For cross-module exception unwinding (e.g. exception in gen
+                    // but try frame was pushed in proc_lib), handler_mod is proc_lib.
+                    // The next loop iteration resolves `module = &*cur_module` from
+                    // the restored Arc so subsequent instructions run in the right module.
+                    cur_module = handler_mod;
                     process.ip = handler_ip;
                     continue;
                 }
                 Err(e) => return Err(e),
             }
-        };
+        }};
     }
 
     loop {
+        // Rebind `module` to the current active module for this iteration.
+        // Derefs Arc<DreamModule> -> &DreamModule; all existing `module.*` and
+        // `resolve_label(module, ...)` calls in the iteration body work unchanged.
+        // Cross-module CallExt/CallExtOnly updates `cur_module` then `continue`s
+        // so the next iteration picks up the new binding automatically.
+        let module: &DreamModule = &cur_module;
+
         let instr = module
             .instructions
             .get(process.ip)
@@ -973,7 +1138,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // return
             // ------------------------------------------------------------------
             Instruction::Return => match process.call_stack.pop() {
-                Some(frame) => process.ip = frame.return_ip,
+                Some(frame) => {
+                    process.ip = frame.return_ip;
+                    // Cross-module return: switch cur_module back to the caller's module.
+                    if let Some(caller_module) = frame.return_module {
+                        cur_module = caller_module;
+                    }
+                }
                 None => return Ok(process.x_regs[0].clone()),
             },
 
@@ -983,6 +1154,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
             Instruction::Call { arity, label } => {
                 process.call_stack.push(ReturnFrame {
                     return_ip: process.ip + 1,
+                    return_module: None,
                 });
                 process.ip = resolve_label(module, *label)?;
                 let _ = arity;
@@ -1009,109 +1181,236 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 let module_name = dest.module.atom().as_str();
                 let func_name = dest.function.atom().as_str();
                 let arg_count = *arity as usize;
-                match bif_table.lookup(module_name, func_name, dest.arity) {
-                    Some(bif_ref) => {
-                        let args: Vec<Term> =
-                            (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
-                        match bif_table.dispatch(bif_ref, &args) {
-                            Ok(result) => {
-                                process.x_regs[0] = result;
-                                // BIF dispatch is synchronous: no call frame was
-                                // pushed, so advance past the call_ext like any
-                                // other expression-yielding opcode.
-                                process.ip += 1;
-                            }
-                            Err(exc) => {
-                                raise_exc!(exc);
+                // Owned snapshots for debug prints (same as CallExtOnly).
+                let dbg_ce_mod = module_name.to_owned();
+                let dbg_ce_fn = func_name.to_owned();
+
+                // Pdict intercept: erlang:get/1, erlang:put/2, erlang:erase/1.
+                //
+                // The static BIF registry carries stub bodies for these that return
+                // `undefined` unconditionally (they were placeholders until the
+                // process dictionary was implemented). Intercept here so the real
+                // per-process pdict is used instead.
+                if module_name == "erlang"
+                    && ((func_name == "get" && dest.arity == 1)
+                        || (func_name == "put" && dest.arity == 2)
+                        || (func_name == "erase" && dest.arity == 1))
+                {
+                    match func_name {
+                        "get" => {
+                            let key = process.x_regs[0].clone();
+                            process.x_regs[0] = process.pdict_get(&key);
+                        }
+                        "put" => {
+                            let key = process.x_regs[0].clone();
+                            let val = process.x_regs[1].clone();
+                            process.x_regs[0] = process.pdict_put(key, val);
+                        }
+                        "erase" => {
+                            let key = process.x_regs[0].clone();
+                            process.x_regs[0] = process.pdict_erase(&key);
+                        }
+                        _ => unreachable!(),
+                    }
+                    process.ip += 1;
+                } else if module_name == "erlang" && func_name == "apply" && dest.arity == 3 {
+                    // erlang:apply/3 intercept (call path, non-tail).
+                    //
+                    // OTP: `erlang:apply/3` is not a regular BIF -- the emulator
+                    // special-cases it in `beam_emu.c` `call_ext*` to expand the
+                    // arg list into registers and jump directly to the target.
+                    // DREAM mirrors this via module_table cross-module dispatch.
+                    //
+                    // x0 = Module (atom), x1 = Function (atom), x2 = Args (list).
+                    let apply_m = process.x_regs[0].clone();
+                    let apply_f = process.x_regs[1].clone();
+                    let apply_a = process.x_regs[2].clone();
+                    // Validate M, F are atoms.
+                    let m_idx = match &apply_m.0 {
+                        Repr::Atom(idx) => idx.clone(),
+                        _ => {
+                            let exc = Exception::badarg_no_interner();
+                            raise_exc!(exc);
+                        }
+                    };
+                    let f_idx = match &apply_f.0 {
+                        Repr::Atom(idx) => idx.clone(),
+                        _ => {
+                            let exc = Exception::badarg_no_interner();
+                            raise_exc!(exc);
+                        }
+                    };
+                    // Expand args list into x_regs.
+                    let mut expanded: Vec<Term> = Vec::new();
+                    {
+                        let mut cur_arg = &apply_a;
+                        loop {
+                            match &cur_arg.0 {
+                                Repr::Nil => break,
+                                Repr::Cons(pair) => {
+                                    expanded.push(pair.0.clone());
+                                    cur_arg = &pair.1;
+                                }
+                                _ => {
+                                    let exc = Exception::badarg_no_interner();
+                                    raise_exc!(exc);
+                                }
                             }
                         }
                     }
-                    None => {
-                        // Fallback 1: process-aware BIF table (spawn, send, self, ...).
-                        if let Some(ctx) = proc_ctx.as_mut() {
-                            if let Some(idx) =
-                                ctx.process_bif_table
-                                    .lookup(module_name, func_name, dest.arity)
-                            {
-                                let args: Vec<Term> =
-                                    (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
-                                match ctx.process_bif_table.dispatch(
-                                    idx,
-                                    &process.pid,
-                                    &args,
-                                    ctx.table,
-                                ) {
-                                    Ok(result) => {
-                                        process.x_regs[0] = result;
-                                        process.ip += 1;
+                    let eff_arity = expanded.len() as u32;
+                    for (i, arg) in expanded.into_iter().enumerate() {
+                        if i >= process.x_regs.len() {
+                            process.x_regs.resize(i + 1, Term(Repr::Nil));
+                        }
+                        process.x_regs[i] = arg;
+                    }
+                    // Look up M:F/eff_arity in the module table.
+                    let dispatched = if let Some(ctx) = proc_ctx.as_mut() {
+                        if let Some(ref mt) = ctx.module_table {
+                            if let Some(target_mod) = mt.get(&m_idx) {
+                                let entry_lbl = target_mod
+                                    .functions
+                                    .iter()
+                                    .find(|f| f.name == f_idx && f.arity == eff_arity)
+                                    .map(|f| f.entry);
+                                if let Some(lbl) = entry_lbl {
+                                    if let Some(&entry_ip) = target_mod.label_offsets.get(&lbl) {
+                                        process.call_stack.push(ReturnFrame {
+                                            return_ip: process.ip + 1,
+                                            return_module: Some(Arc::clone(&cur_module)),
+                                        });
+                                        cur_module = Arc::clone(target_mod);
+                                        process.ip = entry_ip;
+                                        true
+                                    } else {
+                                        false
                                     }
-                                    Err(exc) => {
-                                        raise_exc!(exc);
-                                    }
+                                } else {
+                                    false
                                 }
-                                // Drain signal wakeups stashed by BIF shims
-                                // (e.g. exit/2) into the ctx-level vec so the
-                                // scheduler sees them. OTP equivalent:
-                                // `erts_proc_notify_new_sig` called post-enqueue.
-                                ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
-                            } else if let Some(idx) = ctx
-                                .lists_ho_bif_table
-                                .and_then(|t| t.lookup(module_name, func_name, dest.arity))
-                            {
-                                // Fallback 2a: higher-order lists BIF (A4).
-                                let args: Vec<Term> =
-                                    (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
-                                let table = ctx.lists_ho_bif_table.unwrap();
-                                match table.dispatch(idx, process, &args) {
-                                    Ok(result) => {
-                                        process.x_regs[0] = result;
-                                        process.ip += 1;
-                                    }
-                                    Err(exc) => {
-                                        raise_exc!(exc);
-                                    }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !dispatched {
+                        let exc = Exception::badarg_no_interner();
+                        raise_exc!(exc);
+                    }
+                } else {
+                    match bif_table.lookup(module_name, func_name, dest.arity) {
+                        Some(bif_ref) => {
+                            let args: Vec<Term> =
+                                (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                            match bif_table.dispatch(bif_ref, &args) {
+                                Ok(result) => {
+                                    process.x_regs[0] = result;
+                                    // BIF dispatch is synchronous: no call frame was
+                                    // pushed, so advance past the call_ext like any
+                                    // other expression-yielding opcode.
+                                    process.ip += 1;
                                 }
-                            } else if let Some(idx) = ctx
-                                .maps_ho_bif_table
-                                .and_then(|t| t.lookup(module_name, func_name, dest.arity))
-                            {
-                                // Fallback 2b: higher-order maps BIF (A4).
-                                let args: Vec<Term> =
-                                    (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
-                                let table = ctx.maps_ho_bif_table.unwrap();
-                                match table.dispatch(idx, process, &args) {
-                                    Ok(result) => {
-                                        process.x_regs[0] = result;
-                                        process.ip += 1;
-                                    }
-                                    Err(exc) => {
-                                        raise_exc!(exc);
-                                    }
+                                Err(exc) => {
+                                    raise_exc!(exc);
                                 }
-                            } else if module_name == "ets" {
-                                // Fallback 2c: ETS BIF table (A5; ets:new, ets:insert, ...).
-                                let ets_idx = ctx
-                                    .ets_bif_table
-                                    .and_then(|t| t.lookup(func_name, dest.arity));
-                                if let Some(ets_idx) = ets_idx {
-                                    if let Some(ets) = ctx.ets_registry.as_mut() {
-                                        let args: Vec<Term> = (0..arg_count)
-                                            .map(|i| process.x_regs[i].clone())
-                                            .collect();
-                                        let caller_erl = process.pid.inner().clone();
-                                        match ctx.ets_bif_table.unwrap().dispatch(
-                                            ets_idx,
-                                            &caller_erl,
-                                            &args,
-                                            ets,
-                                        ) {
-                                            Ok(result) => {
-                                                process.x_regs[0] = result;
-                                                process.ip += 1;
+                            }
+                        }
+                        None => {
+                            // Fallback 1: process-aware BIF table (spawn, send, self, ...).
+                            if let Some(ctx) = proc_ctx.as_mut() {
+                                if let Some(idx) =
+                                    ctx.process_bif_table
+                                        .lookup(module_name, func_name, dest.arity)
+                                {
+                                    let args: Vec<Term> =
+                                        (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                                    match ctx.process_bif_table.dispatch(
+                                        idx,
+                                        &process.pid,
+                                        &args,
+                                        ctx.table,
+                                    ) {
+                                        Ok(result) => {
+                                            process.x_regs[0] = result;
+                                            process.ip += 1;
+                                        }
+                                        Err(exc) => {
+                                            raise_exc!(exc);
+                                        }
+                                    }
+                                    // Drain signal wakeups stashed by BIF shims
+                                    // (e.g. exit/2) into the ctx-level vec so the
+                                    // scheduler sees them. OTP equivalent:
+                                    // `erts_proc_notify_new_sig` called post-enqueue.
+                                    ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+                                } else if let Some(idx) = ctx
+                                    .lists_ho_bif_table
+                                    .and_then(|t| t.lookup(module_name, func_name, dest.arity))
+                                {
+                                    // Fallback 2a: higher-order lists BIF (A4).
+                                    let args: Vec<Term> =
+                                        (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                                    let table = ctx.lists_ho_bif_table.unwrap();
+                                    match table.dispatch(idx, process, &args) {
+                                        Ok(result) => {
+                                            process.x_regs[0] = result;
+                                            process.ip += 1;
+                                        }
+                                        Err(exc) => {
+                                            raise_exc!(exc);
+                                        }
+                                    }
+                                } else if let Some(idx) = ctx
+                                    .maps_ho_bif_table
+                                    .and_then(|t| t.lookup(module_name, func_name, dest.arity))
+                                {
+                                    // Fallback 2b: higher-order maps BIF (A4).
+                                    let args: Vec<Term> =
+                                        (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                                    let table = ctx.maps_ho_bif_table.unwrap();
+                                    match table.dispatch(idx, process, &args) {
+                                        Ok(result) => {
+                                            process.x_regs[0] = result;
+                                            process.ip += 1;
+                                        }
+                                        Err(exc) => {
+                                            raise_exc!(exc);
+                                        }
+                                    }
+                                } else if module_name == "ets" {
+                                    // Fallback 2c: ETS BIF table (A5; ets:new, ets:insert, ...).
+                                    let ets_idx = ctx
+                                        .ets_bif_table
+                                        .and_then(|t| t.lookup(func_name, dest.arity));
+                                    if let Some(ets_idx) = ets_idx {
+                                        if let Some(ets) = ctx.ets_registry.as_mut() {
+                                            let args: Vec<Term> = (0..arg_count)
+                                                .map(|i| process.x_regs[i].clone())
+                                                .collect();
+                                            let caller_erl = process.pid.inner().clone();
+                                            match ctx.ets_bif_table.unwrap().dispatch(
+                                                ets_idx,
+                                                &caller_erl,
+                                                &args,
+                                                ets,
+                                            ) {
+                                                Ok(result) => {
+                                                    process.x_regs[0] = result;
+                                                    process.ip += 1;
+                                                }
+                                                Err(exc) => {
+                                                    raise_exc!(exc);
+                                                }
                                             }
-                                            Err(exc) => {
-                                                raise_exc!(exc);
-                                            }
+                                        } else {
+                                            return Err(InterpError::UnsupportedInstruction {
+                                                name: "call_ext",
+                                            });
                                         }
                                     } else {
                                         return Err(InterpError::UnsupportedInstruction {
@@ -1119,20 +1418,85 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         });
                                     }
                                 } else {
-                                    return Err(InterpError::UnsupportedInstruction {
-                                        name: "call_ext",
-                                    });
+                                    // Fallback 3: cross-module user-code dispatch via
+                                    // module_table (G1b).
+                                    //
+                                    // When the target module is loaded in the VM, push a
+                                    // cross-module ReturnFrame and switch cur_module to
+                                    // the target. The dispatch loop continues inside the
+                                    // new module until it hits a Return that restores
+                                    // cur_module back here.
+                                    //
+                                    // OTP: the C BEAM makes direct inter-module calls via
+                                    // the export table pointer. DREAM's IP is module-local
+                                    // so cross-module calls need an explicit save/restore.
+                                    let dispatched = if let Some(ref mt) = ctx.module_table {
+                                        if let Some(target_mod) = mt.get(&dest.module) {
+                                            // Find the exported function.
+                                            let entry_label = target_mod
+                                                .functions
+                                                .iter()
+                                                .find(|f| {
+                                                    f.name == dest.function && f.arity == dest.arity
+                                                })
+                                                .map(|f| f.entry);
+                                            if let Some(lbl) = entry_label {
+                                                match target_mod.label_offsets.get(&lbl) {
+                                                    Some(&entry_ip) => {
+                                                        // Push cross-module return frame.
+                                                        process.call_stack.push(ReturnFrame {
+                                                            return_ip: process.ip + 1,
+                                                            return_module: Some(Arc::clone(
+                                                                &cur_module,
+                                                            )),
+                                                        });
+                                                        cur_module = Arc::clone(target_mod);
+                                                        process.ip = entry_ip;
+                                                        true
+                                                    }
+                                                    None => false,
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if !dispatched {
+                                        eprintln!(
+                                            "[DREAM debug] call_ext: no dispatch for \
+                                         {}:{}/{} at ip {} in module {}",
+                                            dbg_ce_mod,
+                                            dbg_ce_fn,
+                                            arg_count,
+                                            process.ip,
+                                            cur_module.name.atom().as_str()
+                                        );
+                                        return Err(InterpError::UnsupportedInstruction {
+                                            name: "call_ext",
+                                        });
+                                    }
                                 }
                             } else {
+                                eprintln!(
+                                    "[DREAM debug] call_ext (no ctx): no dispatch for \
+                                 {}:{}/{} at ip {} in module {}",
+                                    dbg_ce_mod,
+                                    dbg_ce_fn,
+                                    arg_count,
+                                    process.ip,
+                                    cur_module.name.atom().as_str()
+                                );
                                 return Err(InterpError::UnsupportedInstruction {
                                     name: "call_ext",
                                 });
                             }
-                        } else {
-                            return Err(InterpError::UnsupportedInstruction { name: "call_ext" });
                         }
                     }
-                }
+                } // close pdict-intercept else block
             }
 
             // ------------------------------------------------------------------
@@ -1146,151 +1510,354 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 let module_name = dest.module.atom().as_str();
                 let func_name = dest.function.atom().as_str();
                 let arg_count = *arity as usize;
-                match bif_table.lookup(module_name, func_name, dest.arity) {
-                    Some(bif_ref) => {
-                        let args: Vec<Term> =
-                            (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
-                        match bif_table.dispatch(bif_ref, &args) {
-                            Ok(result) => {
-                                process.x_regs[0] = result;
-                                // Tail call: do not push a return frame; pop the
-                                // current one (same as Return).
-                                match process.call_stack.pop() {
-                                    Some(frame) => process.ip = frame.return_ip,
-                                    None => return Ok(process.x_regs[0].clone()),
-                                }
+                // Owned snapshots for debug prints: `module_name` / `func_name`
+                // borrow transitively from `cur_module` (via `instr`), and
+                // `cur_module` may be reassigned by cross-module dispatch before
+                // the error paths execute. Cloning upfront ends the chain.
+                let dbg_mod = module_name.to_owned();
+                let dbg_fn = func_name.to_owned();
+                let dbg_caller = cur_module.name.atom().as_str().to_owned();
+
+                // Pdict intercept (tail-call path): same as CallExt but acts
+                // as a tail call (pop call stack / return if empty).
+                if module_name == "erlang"
+                    && ((func_name == "get" && dest.arity == 1)
+                        || (func_name == "put" && dest.arity == 2)
+                        || (func_name == "erase" && dest.arity == 1))
+                {
+                    match func_name {
+                        "get" => {
+                            let key = process.x_regs[0].clone();
+                            process.x_regs[0] = process.pdict_get(&key);
+                        }
+                        "put" => {
+                            let key = process.x_regs[0].clone();
+                            let val = process.x_regs[1].clone();
+                            process.x_regs[0] = process.pdict_put(key, val);
+                        }
+                        "erase" => {
+                            let key = process.x_regs[0].clone();
+                            process.x_regs[0] = process.pdict_erase(&key);
+                        }
+                        _ => unreachable!(),
+                    }
+                    // Tail: pop same as Return.
+                    match process.call_stack.pop() {
+                        Some(frame) => {
+                            process.ip = frame.return_ip;
+                            if let Some(caller_module) = frame.return_module {
+                                cur_module = caller_module;
                             }
-                            Err(exc) => {
-                                raise_exc!(exc);
+                        }
+                        None => return Ok(process.x_regs[0].clone()),
+                    }
+                } else if module_name == "erlang" && func_name == "apply" && dest.arity == 3 {
+                    // erlang:apply/3 intercept (tail-call path).
+                    // Same as the CallExt version but uses the tail-call return mechanism.
+                    let apply_m = process.x_regs[0].clone();
+                    let apply_f = process.x_regs[1].clone();
+                    let apply_a = process.x_regs[2].clone();
+                    let m_idx = match &apply_m.0 {
+                        Repr::Atom(idx) => idx.clone(),
+                        _ => {
+                            let exc = Exception::badarg_no_interner();
+                            raise_exc!(exc);
+                        }
+                    };
+                    let f_idx = match &apply_f.0 {
+                        Repr::Atom(idx) => idx.clone(),
+                        _ => {
+                            let exc = Exception::badarg_no_interner();
+                            raise_exc!(exc);
+                        }
+                    };
+                    let mut expanded: Vec<Term> = Vec::new();
+                    {
+                        let mut cur_arg = &apply_a;
+                        loop {
+                            match &cur_arg.0 {
+                                Repr::Nil => break,
+                                Repr::Cons(pair) => {
+                                    expanded.push(pair.0.clone());
+                                    cur_arg = &pair.1;
+                                }
+                                _ => {
+                                    let exc = Exception::badarg_no_interner();
+                                    raise_exc!(exc);
+                                }
                             }
                         }
                     }
-                    None => {
-                        // Fallback 1: process-aware BIF table (spawn, send, self, ...).
-                        if let Some(ctx) = proc_ctx.as_mut() {
-                            if let Some(idx) =
-                                ctx.process_bif_table
-                                    .lookup(module_name, func_name, dest.arity)
-                            {
-                                let args: Vec<Term> =
-                                    (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
-                                match ctx.process_bif_table.dispatch(
-                                    idx,
-                                    &process.pid,
-                                    &args,
-                                    ctx.table,
-                                ) {
-                                    Ok(result) => {
-                                        process.x_regs[0] = result;
-                                        // Tail: pop same as Return.
-                                        match process.call_stack.pop() {
-                                            Some(frame) => process.ip = frame.return_ip,
-                                            None => {
-                                                // Drain before returning.
-                                                ctx.signal_wakeups
-                                                    .extend(ctx.table.take_pending_wakeups());
-                                                return Ok(process.x_regs[0].clone());
+                    let eff_arity = expanded.len() as u32;
+                    for (i, arg) in expanded.into_iter().enumerate() {
+                        if i >= process.x_regs.len() {
+                            process.x_regs.resize(i + 1, Term(Repr::Nil));
+                        }
+                        process.x_regs[i] = arg;
+                    }
+                    // Tail-call dispatch: swap cur_module; no new frame pushed.
+                    let dispatched = if let Some(ctx) = proc_ctx.as_mut() {
+                        if let Some(ref mt) = ctx.module_table {
+                            if let Some(target_mod) = mt.get(&m_idx) {
+                                let entry_lbl = target_mod
+                                    .functions
+                                    .iter()
+                                    .find(|f| f.name == f_idx && f.arity == eff_arity)
+                                    .map(|f| f.entry);
+                                if let Some(lbl) = entry_lbl {
+                                    if let Some(&entry_ip) = target_mod.label_offsets.get(&lbl) {
+                                        cur_module = Arc::clone(target_mod);
+                                        process.ip = entry_ip;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !dispatched {
+                        let exc = Exception::badarg_no_interner();
+                        raise_exc!(exc);
+                    }
+                } else {
+                    match bif_table.lookup(module_name, func_name, dest.arity) {
+                        Some(bif_ref) => {
+                            let args: Vec<Term> =
+                                (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                            match bif_table.dispatch(bif_ref, &args) {
+                                Ok(result) => {
+                                    process.x_regs[0] = result;
+                                    // Tail call: do not push a return frame; pop the
+                                    // current one (same as Return).
+                                    match process.call_stack.pop() {
+                                        Some(frame) => {
+                                            process.ip = frame.return_ip;
+                                            if let Some(cm) = frame.return_module {
+                                                cur_module = cm;
                                             }
                                         }
-                                    }
-                                    Err(exc) => {
-                                        raise_exc!(exc);
+                                        None => return Ok(process.x_regs[0].clone()),
                                     }
                                 }
-                                // Drain signal wakeups stashed by BIF shims
-                                // into the ctx-level vec (tail-call path).
-                                ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
-                            } else if let Some(idx) = ctx
-                                .lists_ho_bif_table
-                                .and_then(|t| t.lookup(module_name, func_name, dest.arity))
-                            {
-                                // Fallback 2a: higher-order lists BIF (tail, A4).
-                                let args: Vec<Term> =
-                                    (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
-                                let table = ctx.lists_ho_bif_table.unwrap();
-                                match table.dispatch(idx, process, &args) {
-                                    Ok(result) => {
-                                        process.x_regs[0] = result;
-                                        match process.call_stack.pop() {
-                                            Some(frame) => process.ip = frame.return_ip,
-                                            None => return Ok(process.x_regs[0].clone()),
-                                        }
-                                    }
-                                    Err(exc) => {
-                                        raise_exc!(exc);
-                                    }
+                                Err(exc) => {
+                                    raise_exc!(exc);
                                 }
-                            } else if let Some(idx) = ctx
-                                .maps_ho_bif_table
-                                .and_then(|t| t.lookup(module_name, func_name, dest.arity))
-                            {
-                                // Fallback 2b: higher-order maps BIF (tail, A4).
-                                let args: Vec<Term> =
-                                    (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
-                                let table = ctx.maps_ho_bif_table.unwrap();
-                                match table.dispatch(idx, process, &args) {
-                                    Ok(result) => {
-                                        process.x_regs[0] = result;
-                                        match process.call_stack.pop() {
-                                            Some(frame) => process.ip = frame.return_ip,
-                                            None => return Ok(process.x_regs[0].clone()),
-                                        }
-                                    }
-                                    Err(exc) => {
-                                        raise_exc!(exc);
-                                    }
-                                }
-                            } else if module_name == "ets" {
-                                // Fallback 2c: ETS BIF table (tail, A5).
-                                let ets_idx = ctx
-                                    .ets_bif_table
-                                    .and_then(|t| t.lookup(func_name, dest.arity));
-                                if let Some(ets_idx) = ets_idx {
-                                    if let Some(ets) = ctx.ets_registry.as_mut() {
-                                        let args: Vec<Term> = (0..arg_count)
-                                            .map(|i| process.x_regs[i].clone())
-                                            .collect();
-                                        let caller_erl = process.pid.inner().clone();
-                                        match ctx.ets_bif_table.unwrap().dispatch(
-                                            ets_idx,
-                                            &caller_erl,
-                                            &args,
-                                            ets,
-                                        ) {
-                                            Ok(result) => {
-                                                process.x_regs[0] = result;
-                                                // Tail: pop same as Return.
-                                                match process.call_stack.pop() {
-                                                    Some(frame) => process.ip = frame.return_ip,
-                                                    None => return Ok(process.x_regs[0].clone()),
+                            }
+                        }
+                        None => {
+                            // Fallback 1: process-aware BIF table (spawn, send, self, ...).
+                            if let Some(ctx) = proc_ctx.as_mut() {
+                                if let Some(idx) =
+                                    ctx.process_bif_table
+                                        .lookup(module_name, func_name, dest.arity)
+                                {
+                                    let args: Vec<Term> =
+                                        (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                                    match ctx.process_bif_table.dispatch(
+                                        idx,
+                                        &process.pid,
+                                        &args,
+                                        ctx.table,
+                                    ) {
+                                        Ok(result) => {
+                                            process.x_regs[0] = result;
+                                            // Tail: pop same as Return.
+                                            match process.call_stack.pop() {
+                                                Some(frame) => {
+                                                    process.ip = frame.return_ip;
+                                                    if let Some(cm) = frame.return_module {
+                                                        cur_module = cm;
+                                                    }
+                                                }
+                                                None => {
+                                                    // Drain before returning.
+                                                    ctx.signal_wakeups
+                                                        .extend(ctx.table.take_pending_wakeups());
+                                                    return Ok(process.x_regs[0].clone());
                                                 }
                                             }
-                                            Err(exc) => {
-                                                raise_exc!(exc);
+                                        }
+                                        Err(exc) => {
+                                            raise_exc!(exc);
+                                        }
+                                    }
+                                    // Drain signal wakeups stashed by BIF shims
+                                    // into the ctx-level vec (tail-call path).
+                                    ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+                                } else if let Some(idx) = ctx
+                                    .lists_ho_bif_table
+                                    .and_then(|t| t.lookup(module_name, func_name, dest.arity))
+                                {
+                                    // Fallback 2a: higher-order lists BIF (tail, A4).
+                                    let args: Vec<Term> =
+                                        (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                                    let table = ctx.lists_ho_bif_table.unwrap();
+                                    match table.dispatch(idx, process, &args) {
+                                        Ok(result) => {
+                                            process.x_regs[0] = result;
+                                            match process.call_stack.pop() {
+                                                Some(frame) => {
+                                                    process.ip = frame.return_ip;
+                                                    if let Some(cm) = frame.return_module {
+                                                        cur_module = cm;
+                                                    }
+                                                }
+                                                None => return Ok(process.x_regs[0].clone()),
                                             }
                                         }
+                                        Err(exc) => {
+                                            raise_exc!(exc);
+                                        }
+                                    }
+                                } else if let Some(idx) = ctx
+                                    .maps_ho_bif_table
+                                    .and_then(|t| t.lookup(module_name, func_name, dest.arity))
+                                {
+                                    // Fallback 2b: higher-order maps BIF (tail, A4).
+                                    let args: Vec<Term> =
+                                        (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                                    let table = ctx.maps_ho_bif_table.unwrap();
+                                    match table.dispatch(idx, process, &args) {
+                                        Ok(result) => {
+                                            process.x_regs[0] = result;
+                                            match process.call_stack.pop() {
+                                                Some(frame) => {
+                                                    process.ip = frame.return_ip;
+                                                    if let Some(cm) = frame.return_module {
+                                                        cur_module = cm;
+                                                    }
+                                                }
+                                                None => return Ok(process.x_regs[0].clone()),
+                                            }
+                                        }
+                                        Err(exc) => {
+                                            raise_exc!(exc);
+                                        }
+                                    }
+                                } else if module_name == "ets" {
+                                    // Fallback 2c: ETS BIF table (tail, A5).
+                                    let ets_idx = ctx
+                                        .ets_bif_table
+                                        .and_then(|t| t.lookup(func_name, dest.arity));
+                                    if let Some(ets_idx) = ets_idx {
+                                        if let Some(ets) = ctx.ets_registry.as_mut() {
+                                            let args: Vec<Term> = (0..arg_count)
+                                                .map(|i| process.x_regs[i].clone())
+                                                .collect();
+                                            let caller_erl = process.pid.inner().clone();
+                                            match ctx.ets_bif_table.unwrap().dispatch(
+                                                ets_idx,
+                                                &caller_erl,
+                                                &args,
+                                                ets,
+                                            ) {
+                                                Ok(result) => {
+                                                    process.x_regs[0] = result;
+                                                    // Tail: pop same as Return.
+                                                    match process.call_stack.pop() {
+                                                        Some(frame) => {
+                                                            process.ip = frame.return_ip;
+                                                            if let Some(cm) = frame.return_module {
+                                                                cur_module = cm;
+                                                            }
+                                                        }
+                                                        None => {
+                                                            return Ok(process.x_regs[0].clone());
+                                                        }
+                                                    }
+                                                }
+                                                Err(exc) => {
+                                                    raise_exc!(exc);
+                                                }
+                                            }
+                                        } else {
+                                            eprintln!(
+                                                "[DREAM debug] call_ext_only (ets, no registry): \
+                                             {}:{}/{} ip {} mod {}",
+                                                dbg_mod, dbg_fn, arg_count, process.ip, dbg_caller
+                                            );
+                                            return Err(InterpError::UnsupportedInstruction {
+                                                name: "call_ext_only",
+                                            });
+                                        }
                                     } else {
+                                        eprintln!(
+                                            "[DREAM debug] call_ext_only (ets, no idx): \
+                                         {}:{}/{} ip {} mod {}",
+                                            dbg_mod, dbg_fn, arg_count, process.ip, dbg_caller
+                                        );
                                         return Err(InterpError::UnsupportedInstruction {
                                             name: "call_ext_only",
                                         });
                                     }
                                 } else {
-                                    return Err(InterpError::UnsupportedInstruction {
-                                        name: "call_ext_only",
-                                    });
+                                    // Fallback 3: cross-module user-code dispatch via
+                                    // module_table (G1b). Tail-call variant: no new
+                                    // return frame is pushed; just switch cur_module.
+                                    let dispatched = if let Some(ref mt) = ctx.module_table {
+                                        if let Some(target_mod) = mt.get(&dest.module) {
+                                            let entry_label = target_mod
+                                                .functions
+                                                .iter()
+                                                .find(|f| {
+                                                    f.name == dest.function && f.arity == dest.arity
+                                                })
+                                                .map(|f| f.entry);
+                                            if let Some(lbl) = entry_label {
+                                                match target_mod.label_offsets.get(&lbl) {
+                                                    Some(&entry_ip) => {
+                                                        // Tail call: swap cur_module without
+                                                        // touching the call stack (the existing
+                                                        // return frame already points back to the
+                                                        // right place).
+                                                        cur_module = Arc::clone(target_mod);
+                                                        process.ip = entry_ip;
+                                                        true
+                                                    }
+                                                    None => false,
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if !dispatched {
+                                        eprintln!(
+                                            "[DREAM debug] call_ext_only: no dispatch for \
+                                         {}:{}/{} at ip {} in module {}",
+                                            dbg_mod, dbg_fn, arg_count, process.ip, dbg_caller
+                                        );
+                                        return Err(InterpError::UnsupportedInstruction {
+                                            name: "call_ext_only",
+                                        });
+                                    }
                                 }
                             } else {
+                                eprintln!(
+                                    "[DREAM debug] call_ext_only (no ctx): no dispatch for \
+                                 {}:{}/{} at ip {} in module {}",
+                                    dbg_mod, dbg_fn, arg_count, process.ip, dbg_caller
+                                );
                                 return Err(InterpError::UnsupportedInstruction {
                                     name: "call_ext_only",
                                 });
                             }
-                        } else {
-                            return Err(InterpError::UnsupportedInstruction {
-                                name: "call_ext_only",
-                            });
                         }
                     }
-                }
+                } // close pdict-intercept else block
             }
 
             // ------------------------------------------------------------------
@@ -1571,6 +2138,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             })?
                     }
                     _other => {
+                        eprintln!(
+                            "[DREAM debug] get_tuple_element: src={:?} index={} in module {} ip={}",
+                            tuple_term,
+                            index,
+                            cur_module.name.atom().as_str(),
+                            process.ip
+                        );
                         return Err(InterpError::UnsupportedInstruction {
                             name: "get_tuple_element",
                         });
@@ -1696,22 +2270,41 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 let to_term = process.x_regs[0].clone();
                 let msg_term = process.x_regs[1].clone();
 
-                let erl_pid = match &to_term.0 {
-                    Repr::Pid(p) => p.inner().clone(),
-                    _ => {
-                        return Err(InterpError::Exception(
-                            dreamvm_error::Exception::badarg_no_interner(),
-                        ));
-                    }
-                };
-
                 if let Some(ctx) = proc_ctx.as_mut() {
-                    // Wake the target if it was waiting (ProcessTable::send
-                    // sets its status back to Runnable; the scheduler's wake
-                    // path re-enqueues it when it drains the wakeup list).
-                    ctx.table.send(&erl_pid, msg_term.clone());
-                    // Record any wakeup that needs to happen at scheduler level.
-                    ctx.wakeups.push(erl_pid);
+                    match &to_term.0 {
+                        Repr::Pid(p) => {
+                            let erl_pid = p.inner().clone();
+                            // Wake the target if it was waiting.
+                            ctx.table.send(&erl_pid, msg_term.clone());
+                            ctx.wakeups.push(erl_pid);
+                        }
+                        Repr::Ref(r) => {
+                            // Alias send: look up the ref in alias_table and
+                            // deliver to the registered owner. Used by
+                            // gen_server:call in OTP 24+ (gen.erl do_call/4).
+                            let inner = r.inner().clone();
+                            if let Some(owner_pid) = ctx.table.alias_table.get(&inner).cloned() {
+                                ctx.table.send(&owner_pid, msg_term.clone());
+                                ctx.wakeups.push(owner_pid);
+                            }
+                            // Alias not found: silently drop (already demonitored).
+                        }
+                        _ => {
+                            return Err(InterpError::Exception(
+                                dreamvm_error::Exception::badarg_no_interner(),
+                            ));
+                        }
+                    }
+                } else {
+                    // No process context: only Pid sends are supported.
+                    match &to_term.0 {
+                        Repr::Pid(_) => {}
+                        _ => {
+                            return Err(InterpError::Exception(
+                                dreamvm_error::Exception::badarg_no_interner(),
+                            ));
+                        }
+                    }
                 }
                 // Return the message per BEAM send/! semantics.
                 process.x_regs[0] = msg_term;
@@ -2498,6 +3091,9 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     y_stack_depth,
                     heap_top: 0, // GC heap tracking deferred to dreamvm-gc.
                 });
+                // Record the current module so cross-module unwinding resolves
+                // the handler label in the correct module (G1b).
+                process.module_catch_stack.push(Arc::clone(&cur_module));
                 // Store the label number in Y[y] as a sentinel (matches OTP's
                 // "Y = Fail" which stores the handler address in the stack slot).
                 let stack_len = process.y_stack.len();
@@ -2523,8 +3119,9 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // }
             // ------------------------------------------------------------------
             Instruction::CatchEnd { y } => {
-                // Pop the catch frame (the Y slot is blanked by try_end logic).
+                // Pop both the catch frame and its module snapshot.
                 process.catch_stack.pop();
+                process.module_catch_stack.pop();
                 let y_idx = *y as usize;
                 let stack_len = process.y_stack.len();
                 if y_idx < stack_len {
@@ -2584,6 +3181,8 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     y_stack_depth,
                     heap_top: 0,
                 });
+                // Record the current module for cross-module unwind (G1b).
+                process.module_catch_stack.push(Arc::clone(&cur_module));
                 let stack_len = process.y_stack.len();
                 if y_idx < stack_len {
                     process.y_stack[stack_len - 1 - y_idx] =
@@ -2603,8 +3202,9 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // Semantics: $try_end($Y); ASSERT(is_non_value(x(0))); x(0) = x(3);
             // ------------------------------------------------------------------
             Instruction::TryCase { y } => {
-                // Pop the try frame.
+                // Pop both the try frame and its module snapshot.
                 process.catch_stack.pop();
+                process.module_catch_stack.pop();
                 let y_idx = *y as usize;
                 let stack_len = process.y_stack.len();
                 if y_idx < stack_len {
@@ -2627,6 +3227,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // ------------------------------------------------------------------
             Instruction::TryEnd { y } => {
                 process.catch_stack.pop();
+                process.module_catch_stack.pop();
                 let y_idx = *y as usize;
                 let stack_len = process.y_stack.len();
                 if y_idx < stack_len {
@@ -2751,12 +3352,51 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 for (i, env_t) in closure.env.iter().enumerate() {
                     process.x_regs[arity_usize + i] = env_t.clone();
                 }
-                // Non-tail call: push a return frame then jump to the closure entry.
-                process.call_stack.push(ReturnFrame {
-                    return_ip: process.ip + 1,
-                });
-                let entry_ip = resolve_label(module, Label(closure.fun_label))?;
-                process.ip = entry_ip;
+                // Sentinel fun_label = u32::MAX means external fun (from make_fun/3).
+                // Dispatch cross-module via module_table (G1b).
+                if closure.fun_label == u32::MAX {
+                    // External fun: closure.module:closure.function/arity
+                    let dispatched = if let Some(ctx) = proc_ctx.as_mut() {
+                        if let Some(ref mt) = ctx.module_table {
+                            if let Some(target_mod) = mt.get(&closure.module) {
+                                let entry = target_mod
+                                    .functions
+                                    .iter()
+                                    .find(|f| f.name == closure.function && f.arity == *arity)
+                                    .and_then(|f| target_mod.label_offsets.get(&f.entry).copied());
+                                if let Some(ip) = entry {
+                                    process.call_stack.push(ReturnFrame {
+                                        return_ip: process.ip + 1,
+                                        return_module: Some(Arc::clone(&cur_module)),
+                                    });
+                                    cur_module = Arc::clone(target_mod);
+                                    process.ip = ip;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !dispatched {
+                        let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
+                        raise_exc!(exc);
+                    }
+                } else {
+                    // Regular closure: intra-module dispatch.
+                    process.call_stack.push(ReturnFrame {
+                        return_ip: process.ip + 1,
+                        return_module: None,
+                    });
+                    let entry_ip = resolve_label(module, Label(closure.fun_label))?;
+                    process.ip = entry_ip;
+                }
             }
 
             // ------------------------------------------------------------------
@@ -2788,12 +3428,51 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 for (i, env_t) in closure.env.iter().enumerate() {
                     process.x_regs[arity_usize + i] = env_t.clone();
                 }
-                // Non-tail call: push return frame then jump to entry label.
-                process.call_stack.push(ReturnFrame {
-                    return_ip: process.ip + 1,
-                });
-                let entry_ip = resolve_label(module, Label(closure.fun_label))?;
-                process.ip = entry_ip;
+                // Sentinel fun_label = u32::MAX means external fun (from make_fun/3).
+                // Dispatch cross-module via module_table (G1b).
+                if closure.fun_label == u32::MAX {
+                    // External fun: closure.module:closure.function/arity
+                    let dispatched = if let Some(ctx) = proc_ctx.as_mut() {
+                        if let Some(ref mt) = ctx.module_table {
+                            if let Some(target_mod) = mt.get(&closure.module) {
+                                let entry = target_mod
+                                    .functions
+                                    .iter()
+                                    .find(|f| f.name == closure.function && f.arity == *arity)
+                                    .and_then(|f| target_mod.label_offsets.get(&f.entry).copied());
+                                if let Some(ip) = entry {
+                                    process.call_stack.push(ReturnFrame {
+                                        return_ip: process.ip + 1,
+                                        return_module: Some(Arc::clone(&cur_module)),
+                                    });
+                                    cur_module = Arc::clone(target_mod);
+                                    process.ip = ip;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !dispatched {
+                        let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
+                        raise_exc!(exc);
+                    }
+                } else {
+                    // Regular closure: intra-module dispatch.
+                    process.call_stack.push(ReturnFrame {
+                        return_ip: process.ip + 1,
+                        return_module: None,
+                    });
+                    let entry_ip = resolve_label(module, Label(closure.fun_label))?;
+                    process.ip = entry_ip;
+                }
             }
 
             // ------------------------------------------------------------------
@@ -2822,30 +3501,52 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         raise_exc!(dreamvm_error::Exception::badarg_no_interner());
                     }
                 };
-                // v0.4: cross-module dispatch deferred; module operand must
-                // match the currently loaded module, else raise catchable
-                // error:undef.  OTP: erts/emulator/beam/beam_common.c:392.
-                if mod_idx != module.name {
+                // Cross-module dispatch via module_table (G1b), mirrors the
+                // CallExt cross-module path. When M == current module, dispatch
+                // intra-module; when M is in the module_table, push a cross-module
+                // ReturnFrame and switch cur_module. Raises catchable error:undef
+                // when M is unknown.
+                //
+                // OTP source: erts/emulator/beam/beam_common.c i_apply.
+                let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
+                    Arc::clone(&cur_module)
+                } else if let Some(ctx) = proc_ctx.as_ref() {
+                    if let Some(ref mt) = ctx.module_table {
+                        if let Some(m) = mt.get(&mod_idx) {
+                            Arc::clone(m)
+                        } else {
+                            raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                        }
+                    } else {
+                        raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                    }
+                } else {
                     raise_exc!(dreamvm_error::Exception::undef_no_interner());
-                }
-                // Look up F/arity in the current module's function table.
-                let func_ir = module
+                };
+                let target_mod: &DreamModule = &target_mod_arc;
+                let func_ir = target_mod
                     .functions
                     .iter()
                     .find(|fi| fi.name == fun_idx && fi.arity == *arity);
                 match func_ir {
                     Some(fi) => {
                         let entry_label = fi.entry;
+                        let entry_ip = resolve_label(target_mod, entry_label)?;
+                        let cross_module = mod_idx != module.name;
                         process.call_stack.push(ReturnFrame {
                             return_ip: process.ip + 1,
+                            return_module: if cross_module {
+                                Some(Arc::clone(&cur_module))
+                            } else {
+                                None
+                            },
                         });
-                        let entry_ip = resolve_label(module, entry_label)?;
+                        if cross_module {
+                            cur_module = target_mod_arc;
+                        }
                         process.ip = entry_ip;
                     }
                     None => {
-                        // F/arity not exported -- BEAM raises catchable
-                        // error:undef so `try ... catch error:undef -> ...`
-                        // works.  OTP: beam_common.c:392.
                         raise_exc!(dreamvm_error::Exception::undef_no_interner());
                     }
                 }
@@ -2869,33 +3570,53 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         raise_exc!(dreamvm_error::Exception::badarg_no_interner());
                     }
                 };
-                // v0.4: cross-module dispatch deferred; module operand must
-                // match the currently loaded module, else raise catchable
-                // error:undef.  OTP: erts/emulator/beam/beam_common.c:392.
-                if mod_idx != module.name {
+                // Cross-module tail-call dispatch via module_table (G1b).
+                // ApplyLast is a tail call so we do NOT push a new return frame;
+                // instead swap cur_module (if cross-module) and the existing
+                // continuation is inherited from the callee's stack.
+                //
+                // OTP source: erts/emulator/beam/emu/instrs.tab i_apply_last.
+                let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
+                    Arc::clone(&cur_module)
+                } else if let Some(ctx) = proc_ctx.as_ref() {
+                    if let Some(ref mt) = ctx.module_table {
+                        if let Some(m) = mt.get(&mod_idx) {
+                            Arc::clone(m)
+                        } else {
+                            raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                        }
+                    } else {
+                        raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                    }
+                } else {
                     raise_exc!(dreamvm_error::Exception::undef_no_interner());
-                }
+                };
+                let target_mod: &DreamModule = &target_mod_arc;
                 // Deallocate Y-slots before the tail call.
                 let dealloc_n = *dealloc as usize;
                 let stack_len = process.y_stack.len();
                 if dealloc_n <= stack_len {
                     process.y_stack.truncate(stack_len - dealloc_n);
                 }
-                // Tail call: pop our own return frame (already in call_stack).
-                // A tail call does not push a new return frame; instead, it
-                // reuses the existing continuation. Pop our frame first.
-                process.call_stack.pop();
-                let func_ir = module
+                // Tail call: no new return frame is pushed. The callee inherits
+                // the current call_stack entry. For cross-module: swap cur_module.
+                let func_ir = target_mod
                     .functions
                     .iter()
                     .find(|fi| fi.name == fun_idx && fi.arity == *arity);
                 match func_ir {
                     Some(fi) => {
-                        let entry_ip = resolve_label(module, fi.entry)?;
+                        let entry_ip = resolve_label(target_mod, fi.entry)?;
+                        if mod_idx != module.name {
+                            // Cross-module tail call: swap cur_module.
+                            // The existing return frame (if any) points back to
+                            // the caller's module which was already recorded when
+                            // that frame was pushed.
+                            cur_module = target_mod_arc;
+                        }
                         process.ip = entry_ip;
                     }
                     None => {
-                        // F/arity not exported -- raise catchable error:undef.
                         raise_exc!(dreamvm_error::Exception::undef_no_interner());
                     }
                 }
@@ -3364,8 +4085,15 @@ fn resolve_label(module: &DreamModule, label: Label) -> Result<usize, InterpErro
 ///
 /// If `process.catch_stack` is non-empty, pops the topmost frame, sets up
 /// X[0..=3] with the exception information, unwinds the call stack to the
-/// depth it was when the frame was pushed, and returns `Ok(handler_ip)` so
-/// the dispatch loop can resume there.
+/// depth it was when the frame was pushed, and returns `Ok((handler_ip, module))`
+/// so the dispatch loop can resume there.
+///
+/// The returned `module` is the one that was active when the catch/try frame
+/// was pushed. For cross-module exception unwinding (e.g. exception raised in
+/// `gen` while a `try` frame was pushed in `proc_lib`), the handler label
+/// belongs to `proc_lib` so execution must resume in that module. The caller
+/// (`raise_exc!` macro) must restore `cur_module` to the returned value before
+/// continuing.
 ///
 /// If no catch frame exists, returns `Err(InterpError::Exception(exc))` so
 /// the exception propagates to the caller (the scheduler or `call_function`).
@@ -3387,8 +4115,10 @@ fn raise_exception<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
     exc: dreamvm_error::Exception,
-) -> Result<usize, InterpError> {
+) -> Result<(usize, Arc<DreamModule>), InterpError> {
     if let Some(frame) = process.catch_stack.pop() {
+        // Pop the parallel module entry in sync with the catch frame.
+        let handler_module_arc = process.module_catch_stack.pop();
         // Unwind the call stack to the depth it was at the catch/try entry.
         let target_depth = frame.stack_depth as usize;
         if process.call_stack.len() > target_depth {
@@ -3431,10 +4161,25 @@ fn raise_exception<P: SchedulingPolicy>(
         };
         process.x_regs[3] = dreamvm_term::Term::atom(class_atom);
 
-        // Resolve the handler label to an IP offset.
-        let handler_ip = resolve_label(module, Label(frame.label))?;
-        Ok(handler_ip)
+        // The handler module: use the one stored at catch-push time if available.
+        // For cross-module unwinding (exception in `gen`, handler in `proc_lib`),
+        // handler_module_arc is Some(proc_lib). The handler label belongs to
+        // proc_lib so we must resolve it there.
+        //
+        // Fallback: if module_catch_stack was somehow empty (should not happen in
+        // correct code), clone the current module reference as a graceful degradation.
+        let handler_mod = handler_module_arc.unwrap_or_else(|| Arc::new(module.clone()));
+
+        // Resolve the handler label using the handler's module.
+        let handler_ip = resolve_label(&handler_mod, Label(frame.label))?;
+        Ok((handler_ip, handler_mod))
     } else {
+        eprintln!(
+            "[DREAM debug] uncaught exception in module {} at ip {}: {:?}",
+            module.name.atom().as_str(),
+            process.ip,
+            exc.value
+        );
         Err(InterpError::Exception(exc))
     }
 }
@@ -4709,6 +5454,7 @@ mod tests {
             maps_ho_bif_table: None,
             ets_bif_table: None,
             ets_registry: None,
+            module_table: None,
         };
 
         let result =
@@ -5929,14 +6675,29 @@ mod tests {
         // Load must succeed (no IrError::UnsupportedOpcode for recv_marker_*).
         let module = load_module(bytes, &atom_table, &bif_table);
         let func_name = atom_table.intern("recv_with_timeout").unwrap();
-        // Execution reaches the call_ext for erlang:make_ref/0 (not in BIF
-        // table) -> UnsupportedInstruction.  That is the expected failure:
-        // the recv_marker_reserve arm ran without error.
+        // Execution drives the recv_marker_reserve/_bind/_use sequence
+        // followed by a `receive ... after 0 -> timeout end` over an empty
+        // mailbox -- the receive falls through to the `after 0` arm and
+        // returns the atom `timeout`. Confirms the recv_marker_* opcodes
+        // are no-ops (do not crash, do not corrupt the receive path).
+        //
+        // Pre-G1b this test asserted UnsupportedInstruction because
+        // erlang:make_ref/0 was not in the BIF table; G1b's stdlib BIF
+        // sweep made make_ref/0 callable, so the function now runs to
+        // completion -- a stronger proof of the same invariant.
         let result = call_function(&module, func_name, &[], &bif_table);
-        assert!(
-            matches!(result, Err(InterpError::UnsupportedInstruction { .. })),
-            "recv_with_timeout/0 must fail with UnsupportedInstruction (make_ref not in BIF table); got {result:?}"
-        );
+        match result {
+            Ok(term) => {
+                let is_timeout = matches!(&term.0, Repr::Atom(a) if a.atom().as_str() == "timeout");
+                assert!(
+                    is_timeout,
+                    "recv_with_timeout/0 must return the atom `timeout`; got {term:?}"
+                );
+            }
+            other => panic!(
+                "recv_with_timeout/0 must complete successfully with the timeout atom; got {other:?}"
+            ),
+        }
     }
 
     // Verify all four recv_marker_* opcodes lower without error.

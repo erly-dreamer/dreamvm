@@ -50,6 +50,7 @@ pub use pool::Pool;
 pub use queue::Priority;
 pub use task::Task;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -154,6 +155,16 @@ pub struct Scheduler {
     lists_ho_bif_table: ListsHoBifTable,
     /// Higher-order `maps:*` BIF dispatch table (v0.4 A4).
     maps_ho_bif_table: MapsHoBifTable,
+    /// Cross-module dispatch table (G1b).
+    ///
+    /// Maps module-name `AtomIndex` -> lowered `DreamModule`. Used by
+    /// `CallExt`/`CallExtOnly` to dispatch non-BIF inter-module calls
+    /// (e.g. `gen_server` -> `gen` -> `proc_lib`).
+    ///
+    /// Populated by `register_module`; read by `run_one` via `ProcessBifCtx`.
+    /// The `Arc<HashMap>` is cloned into each `ProcessBifCtx` slot so all
+    /// processes on this scheduler share the same module table.
+    module_table: Arc<HashMap<AtomIndex, Arc<DreamModule>>>,
 }
 
 impl Scheduler {
@@ -173,7 +184,22 @@ impl Scheduler {
             process_bif_table: ProcessBifTable::new(),
             lists_ho_bif_table: ListsHoBifTable::new(),
             maps_ho_bif_table: MapsHoBifTable::new(),
+            module_table: Arc::new(HashMap::new()),
         }
+    }
+
+    /// Register a loaded module in the cross-module dispatch table.
+    ///
+    /// Must be called after `Scheduler::new` for every module that should be
+    /// reachable via `CallExt`/`CallExtOnly`. The typical caller is `Vm::run_scheduled`
+    /// after lowering each loaded `.beam` file.
+    ///
+    /// Replaces the entire `Arc` with a new one containing the added entry so
+    /// that in-flight `ProcessBifCtx` copies (if any) keep the old snapshot.
+    pub fn register_module(&mut self, module: Arc<DreamModule>) {
+        let mut map: HashMap<AtomIndex, Arc<DreamModule>> = (*self.module_table).clone();
+        map.insert(module.name.clone(), module);
+        self.module_table = Arc::new(map);
     }
 
     /// Spawn a new process that will execute `entry` against `module`.
@@ -295,6 +321,7 @@ impl Scheduler {
                 maps_ho_bif_table: Some(&self.maps_ho_bif_table),
                 ets_bif_table: None,
                 ets_registry: None,
+                module_table: Some(Arc::clone(&self.module_table)),
             };
             let dispatcher = Dispatcher::<LatencyPolicy>::new();
             let outcome = dispatcher.run(
@@ -502,15 +529,20 @@ impl Scheduler {
                 None => continue,
             };
 
-            // Get the module from the first existing task (all tasks share the
-            // same module at v0.2 single-module limitation).
-            let module = match self.pool.any_module() {
-                Some(m) => m.clone(),
-                None => continue, // No tasks yet; will retry next slot.
+            // Resolve the target module from the module_table using the
+            // intent's module atom. Fall back to pool.any_module() for
+            // single-module cases where the module table is empty.
+            let arity = intent.args.len() as u32;
+            let module: Arc<DreamModule> = if let Some(m) = self.module_table.get(&intent.module) {
+                Arc::clone(m)
+            } else {
+                match self.pool.any_module() {
+                    Some(m) => Arc::new(m.clone()),
+                    None => continue, // No tasks yet; will retry next slot.
+                }
             };
 
             // Resolve the entry IP by function name + arity in the module.
-            let arity = intent.args.len() as u32;
             let entry_ip = module
                 .functions
                 .iter()
@@ -546,7 +578,15 @@ impl Scheduler {
             interp.ip = entry_ip;
 
             // Build the Task and enqueue at Normal priority.
-            let task = Task::new(pid_term, interp, module, intent.function, Priority::Normal);
+            // Task::new takes a DreamModule by value; the Arc is only for the
+            // module_table lookup, so we clone the inner value here.
+            let task = Task::new(
+                pid_term,
+                interp,
+                (*module).clone(),
+                intent.function,
+                Priority::Normal,
+            );
 
             if let Some(proc) = self.table.get_mut(&pid) {
                 proc.status = ProcessStatus::Runnable;

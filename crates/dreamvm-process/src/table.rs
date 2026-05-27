@@ -64,6 +64,20 @@ pub struct ProcessTable {
     /// wake a Waiting process. We approximate this by stashing the PID here so
     /// the scheduler can call `pool.wake(pid)` at the end of the time-slot.
     pub pending_signal_wakeups: Vec<ErlPid>,
+
+    /// Process alias table.
+    ///
+    /// Maps an alias `ErlRef` to the owning `ErlPid`. Aliases are created by
+    /// `erlang:monitor/3` with the `{alias, ...}` option (OTP 24+). When a
+    /// message is sent to an alias ref (via `erlang:send` or `!`), it is
+    /// delivered to the corresponding process's mailbox.
+    ///
+    /// OTP citation: `erts/emulator/beam/erl_proc_sig_queue.c` alias handling;
+    /// `ERTS_ML_FLG_SPAWN_LINK` / `alias` flag in `ErtsMonLnkNode`.
+    ///
+    /// Entries are removed when the alias is explicitly unaliased
+    /// (`erlang:unalias/1`) or when the monitor is demonitored with flush.
+    pub alias_table: HashMap<ErlRef, ErlPid>,
 }
 
 impl ProcessTable {
@@ -78,6 +92,7 @@ impl ProcessTable {
             pid_gen: PidGenerator::local(),
             atom_table,
             pending_signal_wakeups: Vec::new(),
+            alias_table: HashMap::new(),
         }
     }
 
@@ -88,6 +103,7 @@ impl ProcessTable {
             pid_gen,
             atom_table,
             pending_signal_wakeups: Vec::new(),
+            alias_table: HashMap::new(),
         }
     }
 

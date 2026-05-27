@@ -262,12 +262,24 @@ fn bif_send(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let _ = caller;
-    let erl_pid: ErlPid = match &to.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    match &to.0 {
+        Repr::Pid(p) => {
+            // Dead PID: silently drop per BEAM semantics; still return msg.
+            table.send(p.inner(), msg.clone());
+        }
+        Repr::Ref(r) => {
+            // Alias send: look up the ref in the alias table and deliver to
+            // the registered owner process. Used by gen_server:call in OTP 24+
+            // where `do_call/4` uses `erlang:monitor/3` with `{alias,demonitor}`.
+            // OTP: `erts_proc_sig_send_to_alias` in `erl_proc_sig_queue.c`.
+            let inner = r.inner().clone();
+            if let Some(owner_pid) = table.alias_table.get(&inner).cloned() {
+                table.send(&owner_pid, msg.clone());
+            }
+            // Alias not found (already demonitored): silently drop.
+        }
         _ => return Err(Exception::badarg_no_interner()),
-    };
-    // Dead PID: silently drop per BEAM semantics; still return msg.
-    table.send(&erl_pid, msg.clone());
+    }
     Ok(msg)
 }
 
@@ -354,12 +366,21 @@ fn bif_send_3(
         }
     }
 
-    // Perform the send.
-    let erl_pid: ErlPid = match &to.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    // Perform the send (mirrors bif_send/2 alias logic).
+    match &to.0 {
+        Repr::Pid(p) => {
+            table.send(p.inner(), msg);
+        }
+        Repr::Ref(r) => {
+            // Alias send: same as send/2 -- look up alias_table.
+            let inner = r.inner().clone();
+            if let Some(owner_pid) = table.alias_table.get(&inner).cloned() {
+                table.send(&owner_pid, msg);
+            }
+            // Alias not found: silently drop.
+        }
         _ => return Err(Exception::badarg_no_interner()),
-    };
-    table.send(&erl_pid, msg);
+    }
 
     // At v0.3 (single node, no distribution), always return ok.
     Ok(cached_atom!("ok"))
@@ -489,6 +510,136 @@ fn spawn_mfa(
 
     let term_pid = Pid::new(erl_pid);
     Ok(Term(Repr::Pid(term_pid)))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:spawn_opt/4
+// ---------------------------------------------------------------------------
+
+/// `erlang:spawn_opt/4` -- spawn a process with options.
+///
+/// Parses the `SpawnOpts` list for the `link` and `monitor` atoms. Returns
+/// `{Pid, Ref}` when `monitor` is present, `Pid` otherwise.
+///
+/// Supported options at v0.4:
+/// - `link` -- atomically link the caller to the new process.
+/// - `monitor` -- place a monitor on the new process from the caller.
+///
+/// Unsupported options (accepted silently to avoid crashing OTP lib calls):
+/// `fullsweep_after`, `min_heap_size`, `min_bin_vheap_size`, `priority`,
+/// `message_queue_data`.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `spawn_opt_4`. Returns
+/// `{Pid, MonitorRef}` when `SPO_MONITOR` is set, `Pid` otherwise.
+///
+/// OTP: `bif.c:1017` `spawn_opt_4`:
+///   ```c
+///   if (so.flags & SPO_MONITOR) {
+///       res = TUPLE2(hp, pid, so.mref);
+///   } else {
+///       res = pid;
+///   }
+///   ```
+const SPAWN_OPT4_COST: u32 = 5;
+
+fn bif_spawn_opt_4_inner(
+    caller: &Pid,
+    module: Term,
+    function: Term,
+    args_term: Term,
+    opts_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Validate M, F, A.
+    if !matches!(&module.0, Repr::Atom(_)) {
+        return Err(Exception::badarg_no_interner());
+    }
+    if !matches!(&function.0, Repr::Atom(_)) {
+        return Err(Exception::badarg_no_interner());
+    }
+    if !is_list_or_nil(&args_term) {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    // Parse SpawnOpts list.
+    let mut do_link = false;
+    let mut do_monitor = false;
+    let mut cur = &opts_term;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(pair) => {
+                let head = &pair.0;
+                if is_atom_named(head, "link") {
+                    do_link = true;
+                } else if is_atom_named(head, "monitor") {
+                    do_monitor = true;
+                }
+                // Other options silently accepted for OTP-lib compatibility.
+                cur = &pair.1;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+
+    // Spawn the child.
+    let caller_erl = caller.inner().clone();
+    let child_erl = if do_link {
+        match table.spawn_link(&caller_erl, SpawnOpts::default()) {
+            Some(pid) => pid,
+            None => return Err(Exception::badarg_no_interner()),
+        }
+    } else {
+        table.spawn(SpawnOpts::default())
+    };
+
+    // Record the spawn intent (MFA to execute).
+    let module_idx = match &module.0 {
+        Repr::Atom(idx) => idx.clone(),
+        _ => unreachable!("validated above"),
+    };
+    let func_idx = match &function.0 {
+        Repr::Atom(idx) => idx.clone(),
+        _ => unreachable!("validated above"),
+    };
+    let spawn_args = collect_list(&args_term);
+
+    if let Some(proc) = table.get_mut(&child_erl) {
+        proc.spawn_intent = Some(SpawnIntent {
+            module: module_idx,
+            function: func_idx,
+            args: spawn_args,
+        });
+    }
+
+    let child_pid_term = Term(Repr::Pid(Pid::new(child_erl.clone())));
+
+    if do_monitor {
+        // Place a monitor from caller onto the child.
+        let mref = fresh_ref();
+        let mref_term = Term(Repr::Ref(Ref::new(mref.clone())));
+        table.monitor(&caller_erl, &child_erl, mref);
+        // Return {Pid, Ref}.
+        Ok(Term(Repr::Tuple(vec![child_pid_term, mref_term])))
+    } else {
+        Ok(child_pid_term)
+    }
+}
+
+fn shim_spawn_opt_4(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 4);
+    bif_spawn_opt_4_inner(
+        caller,
+        args[0].clone(),
+        args[1].clone(),
+        args[2].clone(),
+        args[3].clone(),
+        table,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -798,12 +949,25 @@ fn bif_monitor_3(
     opts: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    // Parse options: reject alias options (deferred), accept tag (no-op).
-    let _options = parse_monitor_opts(&opts)?;
+    // Parse options.
+    let options = parse_monitor_opts(&opts)?;
 
-    // Delegate to the 2-arg body (opts ignored at v0.3).
-    // Call the inner function directly to avoid BIF dispatch overhead.
-    bif_monitor_2_inner(caller, monitor_type, target, table)
+    // Delegate to the 2-arg body (shared monitor setup).
+    let result = bif_monitor_2_inner(caller, monitor_type, target, table)?;
+
+    if options.has_alias {
+        // Register the returned ref as an alias pointing to the caller.
+        // Sending to this ref (via erlang:send or !) will deliver to the
+        // caller's mailbox. This is how gen_server:call works in OTP 24+
+        // (`do_call/4` uses `{alias, demonitor}` and sends `[alias|Mref]`
+        // as the reply tag; the actual message is delivered to `Mref` alias).
+        if let Repr::Ref(r) = &result.0 {
+            let caller_erl = caller.inner().clone();
+            table.alias_table.insert(r.inner().clone(), caller_erl);
+        }
+    }
+
+    Ok(result)
 }
 
 /// Parsed monitor options (v0.3 subset).
@@ -838,10 +1002,14 @@ fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
-    if result.has_alias {
-        // Alias support deferred to v0.5+; raise badarg for now.
-        return Err(Exception::badarg_no_interner());
-    }
+    // Alias support is deferred to v0.5+ (no alias table on Process yet).
+    // However, raising badarg here breaks gen_server:call in OTP 24+ which
+    // unconditionally uses `erlang:monitor(process, Pid, [{alias,demonitor}])`.
+    // For single-threaded DREAM where there is no race between reply delivery
+    // and DOWN, ignoring the alias option is behaviourally equivalent for all
+    // local calls. The demonitor-on-reply suppression the alias normally provides
+    // is irrelevant when replies arrive synchronously before DOWN can be queued.
+    let _ = result.has_alias;
     Ok(result)
 }
 
@@ -949,6 +1117,9 @@ fn demonitor_impl(
         // Ref not found: monitor was already cancelled.
         false
     };
+
+    // Clean up any alias registration for this ref.
+    table.alias_table.remove(&erl_ref);
 
     if info {
         if was_active {
@@ -1149,6 +1320,24 @@ fn bif_process_info(
             cached_atom!("false")
         };
         Ok(Term(Repr::Tuple(vec![key, val])))
+    } else if is_atom_named(&key, "registered_name") {
+        // OTP: returns `[]` for unregistered processes (process_info_aux in
+        // erl_bif_info.c: when rp->common.u.alive.reg is NULL and the
+        // ALWAYS_WRAP flag is not set, returns NIL which becomes `[]` in Erlang).
+        // proc_lib:get_my_name/0 pattern-matches `{registered_name, Name}`
+        // and falls through to `self()` for any other result, so `[]` is correct.
+        Ok(Term(Repr::Nil))
+    } else if is_atom_named(&key, "status") {
+        // OTP: returns `{status, running | waiting | suspended | garbage_collecting}`
+        // per erts/emulator/beam/erl_bif_info.c process_info_aux, ERTS_PI_IX_STATUS.
+        // DREAM has no per-process suspension at v0.4; all live processes are
+        // effectively `running` from the scheduler's perspective.
+        Ok(Term(Repr::Tuple(vec![key, cached_atom!("running")])))
+    } else if is_atom_named(&key, "message_queue_len") {
+        // OTP: returns `{message_queue_len, N}` -- count of messages in the
+        // mailbox. Used by OTP introspection and system_monitor.
+        let count = proc.mailbox.len() as i64;
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(count))])))
     } else {
         // Unknown key: raise badarg per OTP semantics.
         Err(Exception::badarg_no_interner())
@@ -1643,6 +1832,13 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 3,
         cost: SPAWN_LINK_COST,
         func: shim_spawn_link_3,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "spawn_opt",
+        arity: 4,
+        cost: SPAWN_OPT4_COST,
+        func: shim_spawn_opt_4,
     },
     ProcessBifEntry {
         module: "erlang",

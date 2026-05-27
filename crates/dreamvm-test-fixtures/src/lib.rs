@@ -55,6 +55,8 @@ static G1_COUNTER_BEAM: &[u8] = include_bytes!("../fixtures/g1_counter.beam");
 static G1_CRASHER_BEAM: &[u8] = include_bytes!("../fixtures/g1_crasher.beam");
 static G1_SUPERVISOR_BEAM: &[u8] = include_bytes!("../fixtures/g1_supervisor.beam");
 static G1_APP_BEAM: &[u8] = include_bytes!("../fixtures/g1_app.beam");
+// G1b end-to-end driver: exercises gen_server start_link/call/cast/stop.
+static G1B_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g1b_driver.beam");
 
 // ---------------------------------------------------------------------------
 // v0.4 A1a opcode-coverage fixtures.
@@ -130,6 +132,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g1_crasher" => G1_CRASHER_BEAM,
         "g1_supervisor" => G1_SUPERVISOR_BEAM,
         "g1_app" => G1_APP_BEAM,
+        // G1b end-to-end driver fixture.
+        "g1b_driver" => G1B_DRIVER_BEAM,
         // v0.4 A1a opcode-coverage fixtures.
         "jump_test" => JUMP_TEST_BEAM,
         "case_end_test" => CASE_END_TEST_BEAM,
