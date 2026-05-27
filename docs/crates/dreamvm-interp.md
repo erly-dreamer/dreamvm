@@ -431,11 +431,14 @@ in `dreamvm-ir::lower`, and a dispatch arm in the `dispatch_loop`.
   `try_case`, `try_end`, `is_nonempty_list`, `is_tagged_tuple` (via the
   `badrecord` opcode + tuple guards); bonus `raise/2` and corrected
   `func_info` raising `function_clause` on fall-through.
-- **A1c** (pending, 5 opcodes): `apply`, `apply_last`, `call_fun`,
+- **A1c** (commit `47c5aba`, 5 opcodes): `apply`, `apply_last`, `call_fun`,
   `call_fun2`, `make_fun3` + real `apply_fun` impl replacing P3's stub.
-- **A1d** (pending, 7 opcodes): `recv_marker_bind`, `recv_marker_clear`,
-  `recv_marker_reserve`, `recv_marker_use`, `bs_get_tail`, `bs_match`,
-  `bs_start_match4`.
+- **A1d** (pending commit, 8 opcodes): `recv_marker_bind`,
+  `recv_marker_clear`, `recv_marker_reserve`, `recv_marker_use` (all
+  no-ops; selective-receive marker optimisation deferred), `test_arity`
+  (tuple arity guard), `bs_get_tail`, `bs_match`, `bs_start_match4`
+  (binary match stubs: load cleanly, return `UnsupportedInstruction` at
+  runtime; full binary matching deferred pending `BinaryMatchContext` term).
 
 | Opcode                | What it does                                                   | OTP module that needs it           |
 | --------------------- | -------------------------------------------------------------- | ---------------------------------- |

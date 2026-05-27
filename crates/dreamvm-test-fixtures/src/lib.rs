@@ -75,6 +75,14 @@ static UPDATE_RECORD_TEST_BEAM: &[u8] = include_bytes!("../fixtures/update_recor
 static WAIT_TIMEOUT_TEST_BEAM: &[u8] = include_bytes!("../fixtures/wait_timeout_test.beam");
 
 // ---------------------------------------------------------------------------
+// v0.4 A1d opcode-coverage fixture.
+// Exercises recv_marker_reserve, recv_marker_bind, recv_marker_use,
+// recv_marker_clear (all four selective-receive marker opcodes).
+// ---------------------------------------------------------------------------
+
+static RECV_MARKER_TEST_BEAM: &[u8] = include_bytes!("../fixtures/recv_marker_test.beam");
+
+// ---------------------------------------------------------------------------
 // OTP behaviour modules from the pinned OTP installation.
 // Source: OTP 28.3, stdlib-7.2, kernel-10.5.
 // These are the canonical .beam files DREAM must be compatible with.
@@ -128,6 +136,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "cons_ops_test" => CONS_OPS_TEST_BEAM,
         // v0.4 A1c fun-call opcode-coverage fixture.
         "fun_call_test" => FUN_CALL_TEST_BEAM,
+        // v0.4 A1d receive-marker opcode-coverage fixture.
+        "recv_marker_test" => RECV_MARKER_TEST_BEAM,
         "map_ops_test" => MAP_OPS_TEST_BEAM,
         "select_arity_test" => SELECT_ARITY_TEST_BEAM,
         "trim_test" => TRIM_TEST_BEAM,
@@ -212,6 +222,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/maps",
         "otp/proc_lib",
         "otp/supervisor",
+        "recv_marker_test",
         "ring",
         "select_arity_test",
         "trim_test",
@@ -278,8 +289,9 @@ mod tests {
     #[test]
     fn list_fixtures_returns_expected_names_in_sorted_order() {
         let names = list_fixtures();
-        // 7 original + 4 G1 user + 13 OTP + 8 A1a + 1 A1b (try_catch_test) + 1 A1c (fun_call_test) = 34.
-        assert_eq!(names.len(), 34, "expected 34 fixtures; got {names:?}");
+        // 7 original + 4 G1 user + 13 OTP + 8 A1a + 1 A1b (try_catch_test) + 1 A1c (fun_call_test)
+        // + 1 A1d (recv_marker_test) = 35.
+        assert_eq!(names.len(), 35, "expected 35 fixtures; got {names:?}");
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
@@ -370,6 +382,7 @@ mod tests {
             "guards",
             "jump_test",
             "map_ops_test",
+            "recv_marker_test",
             "ring",
             "select_arity_test",
             "trim_test",

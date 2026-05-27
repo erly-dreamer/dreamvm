@@ -2676,6 +2676,112 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     }
                 }
             }
+
+            // ==================================================================
+            // v0.4 A1d -- test_arity guard + receive-marker no-ops + binary-match stubs
+            // ==================================================================
+
+            // ------------------------------------------------------------------
+            // test_arity {fail, src, arity} -- tuple arity guard.
+            //
+            // Branches to `fail` if the tuple in `src` does not have exactly
+            // `arity` elements.  Always preceded by `is_tuple`; behaviour is
+            // undefined for non-tuples.
+            //
+            // OTP source: erts/emulator/beam/emu/instrs.tab test_arity/3.
+            // Semantics: if (*tuple_val($Src) != MakeArityVal($Arity)) FAIL.
+            // ------------------------------------------------------------------
+            Instruction::TestArity { fail, src, arity } => {
+                let val = eval_operand(src, process)?;
+                match &val.0 {
+                    Repr::Tuple(elems) if elems.len() == *arity as usize => {
+                        process.ip += 1;
+                    }
+                    _ => {
+                        if *fail == Label::NO_FAIL {
+                            return Err(InterpError::GuardFailedNoBranch);
+                        }
+                        process.ip = resolve_label(module, *fail)?;
+                    }
+                }
+            }
+
+            // ------------------------------------------------------------------
+            // recv_marker_reserve {dst} -- reserve a receive marker slot.
+            //
+            // At v0.4 DREAM does not implement the selective-receive marker
+            // optimisation. We write nil into `dst` so the register is
+            // initialised; `recv_marker_bind`, `recv_marker_use`, and
+            // `recv_marker_clear` can then read it without seeing garbage.
+            // The receive loop via `loop_rec`/`wait` is unaffected.
+            //
+            // OTP source: erts/emulator/beam/emu/msg_instrs.tab
+            // recv_marker_reserve(Dst) { $Dst = erts_msgq_recv_marker_insert(c_p); }
+            // ------------------------------------------------------------------
+            Instruction::RecvMarkerReserve { dst } => {
+                store_register(*dst, Term(Repr::Nil), process)?;
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // recv_marker_bind {marker, reference} -- bind marker to reference.
+            //
+            // No-op at v0.4; the marker optimisation is not implemented.
+            // ------------------------------------------------------------------
+            Instruction::RecvMarkerBind { .. } => {
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // recv_marker_clear {reference} -- release a receive marker.
+            //
+            // No-op at v0.4.
+            // ------------------------------------------------------------------
+            Instruction::RecvMarkerClear { .. } => {
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // recv_marker_use {reference} -- activate a reserved marker.
+            //
+            // No-op at v0.4; every receive starts a full queue scan.
+            // ------------------------------------------------------------------
+            Instruction::RecvMarkerUse { .. } => {
+                process.ip += 1;
+            }
+
+            // ------------------------------------------------------------------
+            // bs_start_match4 {fail, live, src, dst}
+            //
+            // Binary match contexts are not yet implemented in dreamvm-term.
+            // Return UnsupportedInstruction so callers can detect the gap;
+            // full binary matching is a separate chunk.
+            // ------------------------------------------------------------------
+            Instruction::BsStartMatch4 { .. } => {
+                return Err(InterpError::UnsupportedInstruction {
+                    name: "bs_start_match4",
+                });
+            }
+
+            // ------------------------------------------------------------------
+            // bs_get_tail {src, dst, live}
+            //
+            // Binary match contexts not yet implemented; deferred.
+            // ------------------------------------------------------------------
+            Instruction::BsGetTail { .. } => {
+                return Err(InterpError::UnsupportedInstruction {
+                    name: "bs_get_tail",
+                });
+            }
+
+            // ------------------------------------------------------------------
+            // bs_match {fail, ctx, commands}
+            //
+            // Binary match contexts not yet implemented; deferred.
+            // ------------------------------------------------------------------
+            Instruction::BsMatch { .. } => {
+                return Err(InterpError::UnsupportedInstruction { name: "bs_match" });
+            }
         }
     }
 }
@@ -5266,6 +5372,49 @@ mod tests {
             ),
             "apply_local(42, []) must fail (exception or unsupported); got {result:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.4 A1d -- recv_marker_test fixture exercises
+    // -----------------------------------------------------------------------
+
+    // recv_with_timeout/0 -- loads and executes without a recv_marker opcode
+    // error.  The function calls erlang:make_ref/0 (not yet in the BIF table
+    // at v0.4), so it fails with UnsupportedInstruction{name:"call_ext"} --
+    // proof that the recv_marker_reserve no-op ran successfully before the
+    // call_ext hit the unimplemented BIF.  If recv_marker_reserve were still
+    // an unsupported opcode, we would see IrError during load instead.
+    #[test]
+    fn fixture_recv_marker_reserve_is_a_noop_and_module_loads() {
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let bytes = dreamvm_test_fixtures::fixture_bytes("recv_marker_test");
+        // Load must succeed (no IrError::UnsupportedOpcode for recv_marker_*).
+        let module = load_module(bytes, &atom_table, &bif_table);
+        let func_name = atom_table.intern("recv_with_timeout").unwrap();
+        // Execution reaches the call_ext for erlang:make_ref/0 (not in BIF
+        // table) -> UnsupportedInstruction.  That is the expected failure:
+        // the recv_marker_reserve arm ran without error.
+        let result = call_function(&module, func_name, &[], &bif_table);
+        assert!(
+            matches!(result, Err(InterpError::UnsupportedInstruction { .. })),
+            "recv_with_timeout/0 must fail with UnsupportedInstruction (make_ref not in BIF table); got {result:?}"
+        );
+    }
+
+    // Verify all four recv_marker_* opcodes lower without error.
+    // This exercises recv_marker_bind, recv_marker_use, and recv_marker_clear
+    // in addition to reserve -- they all appear in recv_marker_test.beam.
+    // We confirm at the IR level that the module lowers cleanly.
+    #[test]
+    fn fixture_recv_marker_test_lowers_all_four_opcodes() {
+        let bytes = dreamvm_test_fixtures::fixture_bytes("recv_marker_test");
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        // If any recv_marker_* opcode were unsupported the load would panic
+        // or return an error.  A clean load proves all four opcodes lower.
+        let _module = load_module(bytes, &atom_table, &bif_table);
+        // Reaching here without panic = all four recv_marker_* opcodes handled.
     }
 
     // badfun_raises/0: `try NotAFun() catch error:{badfun,_} -> badfun_caught end`

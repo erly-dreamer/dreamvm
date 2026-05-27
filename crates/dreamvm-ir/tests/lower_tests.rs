@@ -889,8 +889,11 @@ fn unsupported_opcode_produces_unsupported_error() {
     let table = make_table();
     let lowerer = make_lowerer(&table);
 
-    // `bs_start_match4` (opcode 174, arity 4) is in the A1d set, not yet supported.
-    // (make_fun3 was previously used here but is now a supported A1c opcode.)
+    // `executable_line` (opcode 183, arity 2) is a source-location hint that
+    // DREAM does not implement at v0.4 and has no reason to.  It reliably
+    // produces UnsupportedOpcode regardless of which A-chunk is in progress.
+    // (make_fun3 was previously used here but became a supported A1c opcode;
+    // bs_start_match4 was used next but became a supported A1d opcode.)
     let module = one_function_module(
         "m",
         "f",
@@ -908,13 +911,8 @@ fn unsupported_opcode_produces_unsupported_error() {
             ),
             instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
             instr(
-                opcode("bs_start_match4", 174, 4),
-                vec![
-                    DisasmOperand::U(0),
-                    DisasmOperand::U(1),
-                    DisasmOperand::XReg(0),
-                    DisasmOperand::XReg(1),
-                ],
+                opcode("executable_line", 183, 2),
+                vec![DisasmOperand::U(0), DisasmOperand::U(0)],
             ),
             instr(opcode("return", 19, 0), vec![]),
         ],

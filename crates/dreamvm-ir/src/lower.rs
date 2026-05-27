@@ -129,7 +129,10 @@ fn check_label_refs(
             | Instruction::PutMapAssoc { fail, .. }
             | Instruction::PutMapExact { fail, .. }
             | Instruction::Catch { fail, .. }
-            | Instruction::Try { fail, .. } => std::slice::from_ref(fail),
+            | Instruction::Try { fail, .. }
+            | Instruction::BsStartMatch4 { fail, .. }
+            | Instruction::BsMatch { fail, .. }
+            | Instruction::TestArity { fail, .. } => std::slice::from_ref(fail),
             Instruction::SelectVal { fail, cases, .. } => {
                 // Check fail and each case label.
                 if *fail != Label::NO_FAIL && !label_offsets.contains_key(fail) {
@@ -1347,6 +1350,172 @@ fn lower_instruction_into(
             let arity = require_u(op, args, 0, "arity")?;
             let dealloc = require_u_as_u16(op, args, 1, "dealloc")?;
             out.push(Instruction::ApplyLast { arity, dealloc });
+        }
+
+        // ==================================================================
+        // v0.4 A1d opcodes
+        // ==================================================================
+
+        // ------------------------------------------------------------------
+        // test_arity/3 -- tuple arity guard.
+        //
+        // Operands: [Fail, Src, U(arity)].
+        //
+        // Always follows an `is_tuple` test.  Branches to `fail` if the
+        // tuple in `src` does not have exactly `arity` elements.
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab test_arity/3.
+        // ------------------------------------------------------------------
+        "test_arity" => {
+            expect_arg_count(op, args, 3)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            let arity = require_u(op, args, 2, "arity")?;
+            out.push(Instruction::TestArity { fail, src, arity });
+        }
+
+        // ------------------------------------------------------------------
+        // recv_marker_reserve/1 -- reserve a receive marker slot.
+        //
+        // Operand: Dst register (X or Y).
+        //
+        // OTP source: erts/emulator/beam/emu/msg_instrs.tab
+        // recv_marker_reserve(Dst) { $Dst = erts_msgq_recv_marker_insert(c_p); }
+        //
+        // At v0.4 the marker optimisation is not implemented; this is a no-op
+        // that writes nil into Dst so the slot is initialised.
+        // ------------------------------------------------------------------
+        "recv_marker_reserve" => {
+            expect_arg_count(op, args, 1)?;
+            let dst = require_dst_reg(op, args, 0, "dst")?;
+            out.push(Instruction::RecvMarkerReserve { dst });
+        }
+
+        // ------------------------------------------------------------------
+        // recv_marker_bind/2 -- bind marker to a reference.
+        //
+        // Operands: [MarkerReg, ReferenceReg].
+        //
+        // OTP source: erts/emulator/beam/emu/msg_instrs.tab
+        // recv_marker_bind(Marker, Reference) { erts_msgq_recv_marker_bind(...); }
+        //
+        // At v0.4 this is a no-op.
+        // ------------------------------------------------------------------
+        "recv_marker_bind" => {
+            expect_arg_count(op, args, 2)?;
+            let marker = require_dst_reg(op, args, 0, "marker")?;
+            let reference = require_dst_reg(op, args, 1, "reference")?;
+            out.push(Instruction::RecvMarkerBind { marker, reference });
+        }
+
+        // ------------------------------------------------------------------
+        // recv_marker_clear/1 -- release a receive marker.
+        //
+        // Operand: ReferenceReg.
+        //
+        // OTP source: erts/emulator/beam/emu/msg_instrs.tab
+        // recv_marker_clear(Reference) { erts_msgq_recv_marker_clear(...); }
+        //
+        // At v0.4 this is a no-op.
+        // ------------------------------------------------------------------
+        "recv_marker_clear" => {
+            expect_arg_count(op, args, 1)?;
+            let reference = require_dst_reg(op, args, 0, "reference")?;
+            out.push(Instruction::RecvMarkerClear { reference });
+        }
+
+        // ------------------------------------------------------------------
+        // recv_marker_use/1 -- activate a reserved marker.
+        //
+        // Operand: ReferenceReg.
+        //
+        // OTP source: erts/emulator/beam/emu/msg_instrs.tab
+        // recv_marker_use(Reference) { erts_msgq_recv_marker_set_save(...); }
+        //
+        // At v0.4 this is a no-op.
+        // ------------------------------------------------------------------
+        "recv_marker_use" => {
+            expect_arg_count(op, args, 1)?;
+            let reference = require_dst_reg(op, args, 0, "reference")?;
+            out.push(Instruction::RecvMarkerUse { reference });
+        }
+
+        // ------------------------------------------------------------------
+        // bs_start_match4/4 -- begin a binary match context.
+        //
+        // Operands: [Fail, U(live), Src, Dst].
+        //   - Fail: label to branch to on type mismatch, or an atom
+        //     `no_fail` (Atom(Some("no_fail"))) / `resume` (Atom(Some("resume")))
+        //     as a hint that no branch is needed.
+        //   - Live: live X-register count (GC hint; ignored at v0.4).
+        //   - Src: source binary or existing match context.
+        //   - Dst: destination register for the new match context.
+        //
+        // OTP source: erts/emulator/beam/emu/ops.tab bs_start_match4.
+        // At v0.4 dispatch returns UnsupportedInstruction (no BinaryMatchContext).
+        // ------------------------------------------------------------------
+        "bs_start_match4" => {
+            expect_arg_count(op, args, 4)?;
+            // Arg 0 is either a Label(n) or an Atom (no_fail / resume hint).
+            // Both are valid; treat atoms as Label::NO_FAIL.
+            let fail = match get_arg(op, args, 0, "fail")? {
+                DisasmOperand::Label(n) => Label(*n),
+                DisasmOperand::Atom(_) => Label::NO_FAIL,
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "fail",
+                        &format!(
+                            "expected Label or Atom for bs_start_match4 fail, got {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    ));
+                }
+            };
+            let live = require_u(op, args, 1, "live")?;
+            let src = lower_operand(op, args, 2, "src", atom_table)?;
+            let dst = require_dst_reg(op, args, 3, "dst")?;
+            out.push(Instruction::BsStartMatch4 {
+                fail,
+                live,
+                src,
+                dst,
+            });
+        }
+
+        // ------------------------------------------------------------------
+        // bs_get_tail/3 -- extract remaining binary tail from a match context.
+        //
+        // Operands: [Src, Dst, U(live)].
+        //
+        // OTP source: erts/emulator/beam/emu/bs_instrs.tab i_bs_get_tail.
+        // At v0.4 dispatch returns UnsupportedInstruction.
+        // ------------------------------------------------------------------
+        "bs_get_tail" => {
+            expect_arg_count(op, args, 3)?;
+            let src = lower_operand(op, args, 0, "src", atom_table)?;
+            let dst = require_dst_reg(op, args, 1, "dst")?;
+            let live = require_u(op, args, 2, "live")?;
+            out.push(Instruction::BsGetTail { src, dst, live });
+        }
+
+        // ------------------------------------------------------------------
+        // bs_match/3 -- multi-command binary pattern match (OTP 25+ opcode).
+        //
+        // Operands: [Fail, Ctx, List(commands)].
+        //   - Fail: failure label.
+        //   - Ctx: match context register.
+        //   - Commands: z=1 list of match sub-commands (ignored at v0.4).
+        //
+        // At v0.4 dispatch returns UnsupportedInstruction.
+        // ------------------------------------------------------------------
+        "bs_match" => {
+            expect_arg_count(op, args, 3)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let ctx = lower_operand(op, args, 1, "ctx", atom_table)?;
+            // Arg 2 is the command list; consumed to complete the parse but not
+            // represented in the IR (dispatch is stubbed out at v0.4).
+            out.push(Instruction::BsMatch { fail, ctx });
         }
 
         // ------------------------------------------------------------------

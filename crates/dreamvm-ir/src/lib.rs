@@ -973,6 +973,154 @@ pub enum Instruction {
         /// Number of Y-register slots to release (deallocate) before the call.
         dealloc: u16,
     },
+
+    // -----------------------------------------------------------------------
+    // v0.4 A1d opcodes
+    // -----------------------------------------------------------------------
+    /// `test_arity {fail, src, arity}` -- tuple arity test guard.
+    ///
+    /// Branches to `fail` if the tuple in `src` does not have exactly `arity`
+    /// elements.  Always preceded by an `is_tuple` test; undefined if `src` is
+    /// not a tuple.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `test_arity/3`.
+    /// Semantics: `if (*tuple_val($Src) != MakeArityVal($Arity)) { $FAIL($Fail); }`
+    TestArity {
+        /// Branch target on failure.
+        fail: Label,
+        /// Source tuple operand.
+        src: Operand,
+        /// Expected tuple arity.
+        arity: u32,
+    },
+
+    /// `recv_marker_reserve {dst}` -- reserve a receive marker slot.
+    ///
+    /// Allocates a receive marker in the process message-queue and stores an
+    /// opaque handle in `dst`. The marker is used by the selective-receive
+    /// optimisation to avoid re-scanning already-seen messages.
+    ///
+    /// At v0.4 DREAM does not implement the marker optimisation; this
+    /// instruction writes nil into `dst` and is otherwise a no-op.  The
+    /// receive loop still works correctly via `loop_rec`/`wait`.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/msg_instrs.tab`
+    /// `recv_marker_reserve(Dst)`.
+    RecvMarkerReserve {
+        /// Destination register for the (opaque) marker handle.
+        dst: Register,
+    },
+
+    /// `recv_marker_bind {marker, ref}` -- bind a marker to a reference.
+    ///
+    /// Associates the marker handle in `marker` with the reference term in
+    /// `ref` so that future `recv_marker_use` calls can position the
+    /// message-queue save-pointer at the slot that was reserved before the
+    /// reference was created.
+    ///
+    /// At v0.4 this is a no-op.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/msg_instrs.tab`
+    /// `recv_marker_bind(Marker, Reference)`.
+    RecvMarkerBind {
+        /// Register holding the marker handle (from `recv_marker_reserve`).
+        marker: Register,
+        /// Register holding the reference term.
+        reference: Register,
+    },
+
+    /// `recv_marker_clear {ref}` -- release a receive marker.
+    ///
+    /// Clears the receive marker associated with the reference in `ref`,
+    /// allowing the slot to be reclaimed.
+    ///
+    /// At v0.4 this is a no-op.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/msg_instrs.tab`
+    /// `recv_marker_clear(Reference)`.
+    RecvMarkerClear {
+        /// Register holding the reference term whose marker to release.
+        reference: Register,
+    },
+
+    /// `recv_marker_use {ref}` -- activate a reserved marker.
+    ///
+    /// Sets the message-queue save-pointer to the position recorded when
+    /// `recv_marker_reserve` was called before `ref` was created.  This
+    /// makes the next `loop_rec` start scanning from that position, skipping
+    /// messages that arrived before the reference and cannot match `{ref, _}`.
+    ///
+    /// At v0.4 this is a no-op (full queue scan at every `loop_rec`).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/msg_instrs.tab`
+    /// `recv_marker_use(Reference)`.
+    RecvMarkerUse {
+        /// Register holding the reference term.
+        reference: Register,
+    },
+
+    /// `bs_start_match4 {fail, live, src, dst}` -- begin a binary match.
+    ///
+    /// Initialises a binary match context from `src` and stores it in `dst`.
+    /// Branches to `fail` if `src` is not a binary.  `live` is the number of
+    /// live X-registers at this point (GC hint).
+    ///
+    /// `fail` may be the special atoms `no_fail` or `resume`:
+    /// - `no_fail`: the compiler guarantees `src` is a binary; no branch.
+    /// - `resume`: reuse the existing match context (nop if context == dst).
+    ///
+    /// At v0.4 binary match contexts are not yet implemented in
+    /// `dreamvm-term`; the dispatch arm returns
+    /// `InterpError::UnsupportedInstruction`.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab` `bs_start_match4`.
+    BsStartMatch4 {
+        /// Failure label (or `Label::NO_FAIL` for `no_fail`/`resume` hints).
+        fail: Label,
+        /// Number of live X-registers (GC hint; unused at v0.4).
+        live: u32,
+        /// Source operand (the binary or existing match context).
+        src: Operand,
+        /// Destination register for the match context.
+        dst: Register,
+    },
+
+    /// `bs_get_tail {src, dst, live}` -- extract the remaining binary tail.
+    ///
+    /// Constructs a binary from the unconsumed bytes of the match context
+    /// in `src` and stores it in `dst`.  `live` is a GC live-register hint.
+    ///
+    /// At v0.4 binary match contexts are not yet implemented; the dispatch
+    /// arm returns `InterpError::UnsupportedInstruction`.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/bs_instrs.tab`
+    /// `i_bs_get_tail.execute(Dst)`.
+    BsGetTail {
+        /// Source match-context register.
+        src: Operand,
+        /// Destination register for the tail binary.
+        dst: Register,
+        /// Live X-register count (GC hint; unused at v0.4).
+        live: u32,
+    },
+
+    /// `bs_match {fail, ctx, commands}` -- multi-command binary pattern match.
+    ///
+    /// Executes a list of match commands against the binary match context in
+    /// `ctx`.  Each command is a sub-operation (e.g. `ensure_at_least`,
+    /// `=:=`, integer extraction).  Branches to `fail` on any mismatch.
+    ///
+    /// At v0.4 binary match contexts are not yet implemented; the dispatch
+    /// arm returns `InterpError::UnsupportedInstruction`.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/` -- `bs_match` is the OTP 25+
+    /// combined binary-match opcode (opcode 182).
+    BsMatch {
+        /// Failure label.
+        fail: Label,
+        /// The match context register.
+        ctx: Operand,
+    },
 }
 
 // ---------------------------------------------------------------------------
