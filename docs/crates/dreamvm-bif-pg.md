@@ -1,44 +1,100 @@
 # dreamvm-bif-pg
 
-Status: in progress
+Status: ready
 Milestone: v0.4 (C3)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
 
 Provides the BIF surface for OTP's `:pg` (process groups) module,
-consuming `erly-pg-tokio` for the pg protocol. At v0.4 the scope is
-client-side membership only: DREAM joins and leaves pg groups hosted
-on a C BEAM peer.
+consuming `erly-pg-tokio` for the pg query protocol. At v0.4 the scope is
+client-side, read-only: DREAM queries pg groups hosted on a C BEAM peer.
 
-pg host-side (DREAM hosting groups for visible-node membership) defers
-to v0.5 alongside the `ThroughputPolicy` and full visible-node
-distribution per plan.md.
+## Scope confirmation (C3 buildout)
 
-## Scope (v0.4 deliverable)
+**Client-only against a C BEAM pg host is the correct v0.4 scope.**
 
-Per plan.md C3: `dreamvm-bif-pg` -- client-side pg membership
-consuming `erly-pg-tokio`. pg-host defers to v0.5.
+The read-only BIFs (`which_groups`, `get_members`, `get_local_members`) map
+directly to `erly-pg-tokio`'s `PgClient` RPC surface.
 
-The open question from plan.md: confirm during C3 buildout that
-client-only-against-C-BEAM-host is the correct v0.4 scope.
+`pg:join`, `pg:leave`, `pg:monitor`, `pg:demonitor` **require a local pg
+scope process** on the DREAM node. OTP's `pg:join/3` calls
+`ensure_local(PidOrPids)` (which rejects non-local pids with `badarg`) and
+then dispatches to `data_publisher:update/2` on the local scope server
+(`pg.erl` lines 236-238). This is a local operation -- NOT an RPC to the
+remote host. DREAM cannot implement these without hosting a local pg scope
+process, which is the v0.5 host-side scope work. The deferral is principled,
+not a "we'll get to it later" deferral.
 
-### v0.4 deliverable
+## Scope (v0.4 deliverable -- shipped at C3)
 
-BIF list:
-- `pg:start_link/0,1` -- start a pg scope.
-- `pg:join/2,3` -- join a pg group.
-- `pg:leave/2,3` -- leave a pg group.
-- `pg:get_members/2,3` -- list members of a group.
-- `pg:get_local_members/2,3` -- list local members.
+### BIFs shipped
 
-This surface covers Phoenix.PubSub's pg-based broadcast mechanism.
+- `pg:which_groups/1` -- list non-empty groups in a scope (RPC to C BEAM).
+- `pg:get_members/2` -- list all pids in a group across the cluster (RPC).
+- `pg:get_local_members/2` -- list pids on the peer node in a group (RPC).
 
-### Deferred from v0.4 scope
+These cover Phoenix.PubSub's pg-based broadcast membership query surface.
 
-- **pg host-side.** DREAM hosting pg groups for visible-node
-  membership defers to v0.5 per the roadmap. The v0.4 acceptance
-  criterion is client-only against a C BEAM pg host.
+### Architecture
+
+- `PgScope` -- wraps `PgClient<DistConnection>` via `Arc<tokio::sync::Mutex>`
+  with a `Handle`. Exposes async query methods. `block_on` bridges from the
+  sync BIF dispatch layer to the async pg client.
+- `PgBifDispatch` -- stateful dispatch table holding `Arc<PgScope>` and
+  `Arc<AtomTable>`. Exposes `lookup(module, fn, arity) -> Option<PgBifId>`
+  and `dispatch(id, args) -> Result<Term, Exception>`.
+- `term_conv` -- minimal DREAM<->ETF converter for pg BIF arguments and
+  results. Covers atoms, integers, binaries, tuples, lists, pids.
+- `error` -- `PgBifError` type; arg-shape errors map to `badarg`, client
+  errors map to `error:{pg_error, Msg}`.
+
+### Design note: why not `BIF_REGISTRY` / `BifFn`
+
+The `BifFn = fn(&[Term]) -> Result<Term, Exception>` function-pointer
+pattern used by `dreamvm-bif-erlang`, `dreamvm-bif-crypto`, and
+`dreamvm-bif-lists` is for **stateless** BIFs. The pg BIFs are backed by a
+live network connection and require state (`PgScope` holds the
+`PgClient`). `PgBifDispatch` is a struct-based dispatch table that holds
+the connection state. Stateless BIFs use `BifFn` pointers; stateful /
+network BIFs use struct-dispatch.
+
+### Test approach: Option B (mock adapter, smoke deferred)
+
+Tests use `MockAsyncAdapter` from `erly-otp-harness` to drive `PgClient`
+through the BIF term-conversion wiring without a live C BEAM peer. 21
+tests cover:
+- `extract_scope_atom` arg extraction
+- `dream_to_etf_group` DREAM -> ETF conversion (happy paths + unsupported shapes)
+- `etf_pids_to_dream_list` pid-list result conversion
+- `etf_groups_to_dream_list` group-name list conversion
+- `PgClient` async round-trip through mock adapter (which_groups, get_members,
+  get_local_members)
+- `PgBifError` -> `Exception` mapping
+
+Real integration (Option A: live C BEAM peer) defers to Z2. Engineering
+reason: the `erly-pg-tokio` client is already tested against the real OTP
+wire in its own integration tests; `dreamvm-bif-pg`'s responsibility is
+the DREAM term-conversion and dispatch wiring.
+
+## Deferred from v0.4 scope
+
+- **`pg:join/3`, `pg:leave/3`**: require local pg scope process
+  (`data_publisher` server on the DREAM node). OTP's `pg:join/3` calls
+  `ensure_local(PidOrPids)` -- local pids only -- and dispatches to
+  `data_publisher:update/2` (`pg.erl` lines 236-238). Cannot be done
+  without v0.5 host-side pg. Engineering reason: local operation, not RPC.
+- **`pg:monitor_scope/1`, `pg:monitor/2`, `pg:demonitor/2`**: require local
+  `data_publisher` subscription. The `{Ref, join|leave, Group, Pids}`
+  notifications arrive via the local process mailbox -- no remote mechanism.
+  Engineering reason: same local scope dependency.
+- **pg host-side**: DREAM hosting pg groups for visible-node membership.
+  Defers to v0.5 alongside the `ThroughputPolicy` and full visible-node
+  distribution. Engineering reason: requires dist acceptor + EPMD
+  registration, not yet in scope.
+- **Differential oracle (Z2)**: live C BEAM pg node round-trip. The
+  `erly-pg-tokio` oracle covers the wire behaviour; `dreamvm-bif-pg`'s
+  oracle is the DREAM term output matching the C BEAM `pg:*` return values.
 
 ## Out of scope
 
@@ -46,45 +102,39 @@ This surface covers Phoenix.PubSub's pg-based broadcast mechanism.
 
 - Distribution wire protocol. Lives in `dreamvm-distribution`.
 - Process lifecycle. Lives in `dreamvm-process`.
+- Atom table. Lives in `dreamvm-atom-table`.
 
-## Test strategy
+## Dependencies (v0.4 C3)
 
-- Integration test: DREAM process joins a pg group; a second process
-  joins; `get_members` returns both. Verifies the join/leave/query
-  lifecycle without a real C BEAM peer.
-- Differential oracle: deferred to Z1; requires a live OTP node for
-  cross-node membership verification.
+- `dreamvm-term` (workspace, layer 4). `Term`, `Repr`, `AtomIndex`.
+- `dreamvm-error` (workspace, layer 5). `Exception`.
+- `dreamvm-atom-table` (workspace, layer 5). `AtomTable` for atom interning.
+- `dreamvm-distribution` (workspace, layer 8). Term conversion helpers.
+- `erly-symbols` (workspace). `Atom`, `Pid` identity types.
+- `erly-etf` (workspace). `Term` (wire-level ETF term).
+- `erly-pg-tokio` (workspace). `PgClient` async query surface.
+- `erly-erldist-tokio` (workspace). `DistConnection` type for `PgScope`.
+- `num-bigint` (workspace). BigInt conversion in group arg encoding.
+- `thiserror` (workspace). `PgBifError` derive.
+- `tokio` (workspace). `Handle`, `Mutex` for async bridge.
 
-## Runtime stance
+## OTP citations
 
-Async. pg membership events arrive via the distribution channel.
-The BIF surface is sans-io but the backing membership protocol is async.
+- `pg:which_groups/1`: `lib/kernel/src/pg.erl` lines 406-413.
+- `pg:get_members/2`: `lib/kernel/src/pg.erl` lines 357-375.
+- `pg:get_local_members/2`: `lib/kernel/src/pg.erl` lines 380-398.
+- `pg:join/3` local-only semantics (`ensure_local` + `data_publisher:update`):
+  `lib/kernel/src/pg.erl` lines 235-238 and 657-668.
+- `pg:which_groups/1` unknown-scope asymmetry (no `try`/`catch` around
+  `ets:match`): `lib/kernel/src/pg.erl` lines 412-413.
 
-## Dependencies (planned for C3)
+## Definition of done (v0.4 C3 -- complete)
 
-- `dreamvm-term` (workspace dep). `Term`, `Repr`.
-- `dreamvm-error` (workspace dep). `Exception`.
-- `dreamvm-bif-traits` (workspace dep). `#[bif]` macro surface.
-- `dreamvm-bif-macro` (workspace dep). `#[bif]` attribute.
-- `erly-pg-tokio` (workspace dep). pg protocol host.
-- `dreamvm-distribution` (workspace path dep). Distribution layer.
-
-## Definition of done (v0.4 C3)
-
-- `pg:*` BIF list implemented via `#[bif]`.
-- Integration tests exercising join/leave/get_members lifecycle.
-- Scope confirmation: client-only-against-C-BEAM-host is the
-  correct v0.4 scope (documented here after C3 decision).
-- Scope doc at `Status: ready`.
-- All five preflight gates green.
-
-## Open questions
-
-- **pg host-side scope.** Confirm at C3 buildout that
-  client-only-against-C-BEAM-host is correct for v0.4. If the
-  acceptance criterion for v0.4 requires DREAM to host pg groups
-  (not just join C BEAM-hosted groups), this crate moves to layer 9
-  and the scope expands.
-- **`erly-pg-tokio` existence.** Verify the crate exists in
-  `~/projects/erly/crates/` before C3 starts. If missing, follow the
-  "Working on erly directly" pattern.
+- [x] `pg:which_groups/1`, `pg:get_members/2`, `pg:get_local_members/2`
+      implemented via `PgBifDispatch`.
+- [x] 21 integration tests covering term conversion, arg extraction, async
+      round-trip, and error mapping.
+- [x] Scope confirmation: client-only is correct; join/leave/monitor defer
+      to v0.5 with principled engineering reasons documented above.
+- [x] Scope doc at `Status: ready`.
+- [x] All five preflight gates green (fmt, clippy, check-layers, test, build).

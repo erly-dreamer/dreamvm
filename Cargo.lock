@@ -265,6 +265,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
+name = "cfg_aliases"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
+
+[[package]]
 name = "ciborium"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -638,9 +644,18 @@ dependencies = [
 name = "dreamvm-bif-pg"
 version = "0.3.0"
 dependencies = [
- "dreamvm-bif-traits",
+ "dreamvm-atom-table",
+ "dreamvm-distribution",
  "dreamvm-error",
  "dreamvm-term",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-pg-tokio",
+ "erly-symbols",
+ "num-bigint",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -993,6 +1008,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-app-runtime"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-app-runtime-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-app-runtime",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "erly-beam-disasm"
 version = "0.0.0"
 dependencies = [
@@ -1016,6 +1055,13 @@ name = "erly-epmd"
 version = "0.0.0"
 
 [[package]]
+name = "erly-epmd-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd",
+]
+
+[[package]]
 name = "erly-epmd-tokio"
 version = "0.0.0"
 dependencies = [
@@ -1033,6 +1079,19 @@ dependencies = [
  "md-5",
  "rand",
  "trait-variant",
+]
+
+[[package]]
+name = "erly-erldist-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-etf",
+ "erly-symbols",
+ "if-addrs",
+ "md-5",
+ "nix",
 ]
 
 [[package]]
@@ -1063,6 +1122,79 @@ dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
  "erly-etf",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-otp-harness"
+version = "0.0.0"
+dependencies = [
+ "erly-app-runtime-blocking",
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "tokio",
+]
+
+[[package]]
+name = "erly-pg"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-pg-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-pg",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-rpc"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-etf",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-rpc-blocking"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-rpc-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-etf",
+ "erly-rpc",
  "erly-symbols",
  "thiserror",
  "tokio",
@@ -1367,6 +1499,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1477,6 +1619,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1495,6 +1646,19 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nix"
+version = "0.31.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
 ]
 
 [[package]]

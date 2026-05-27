@@ -6,10 +6,26 @@ publish.workspace = true
 license.workspace = true
 description = "Client-side pg group membership BIFs consuming erly-pg-tokio (v0.4 C3)"
 
+# Layer 8 per crates/xtask/src/main.rs::layer_map. Depends on dreamvm-distribution
+# (layer 8) for term conversion helpers. See docs/crates/dreamvm-bif-pg.md.
+
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-distribution = { path = "../dreamvm-distribution" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
+erly-pg-tokio = { workspace = true }
+erly-erldist-tokio = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+num-bigint = { workspace = true }
+
+[dev-dependencies]
+erly-otp-harness = { workspace = true, features = ["mock-tokio"] }
+erly-pg-tokio = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true
