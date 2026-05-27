@@ -3317,6 +3317,8 @@ name = "xtask"
 version = "0.3.0"
 dependencies = [
  "cargo_metadata",
+ "digest",
+ "sha2",
  "toml 0.8.23",
 ]
 

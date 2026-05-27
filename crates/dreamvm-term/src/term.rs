@@ -523,6 +523,711 @@ impl std::fmt::Debug for Term {
 }
 
 // ---------------------------------------------------------------------------
+// Display -- OTP `io_lib:format("~p", [T])` output shape
+// ---------------------------------------------------------------------------
+
+impl std::fmt::Display for Term {
+    /// Format a `Term` as OTP's `io_lib:format("~p", [T])` would.
+    ///
+    /// This is the canonical user-visible printer. It matches the output
+    /// of OTP's `~p` (pretty-print) format for each term variant.
+    ///
+    /// ## Atom quoting
+    ///
+    /// Atoms that start with a lowercase letter (or a latin-1 lowercase
+    /// letter >= 0xDF other than 0xF7 ÷) and contain only alphanumeric,
+    /// `_`, or `@` characters are printed unquoted. All others are
+    /// single-quoted, matching `io_lib:write_atom/1`:
+    /// OTP source: `lib/stdlib/src/io_lib.erl` `quote_atom/2` (line ~977).
+    ///
+    /// ## List-as-string detection
+    ///
+    /// A proper list whose every element is a printable character code
+    /// (32..=126 or `\n \r \t \v \b \f \e`) is printed as a
+    /// double-quoted string, matching OTP's `is_printable_string` check:
+    /// OTP source: `erts/emulator/beam/erl_printf_term.c`
+    /// `is_printable_string` (line ~540).
+    ///
+    /// ## Pid format
+    ///
+    /// `<creation.id.serial>`, where `creation` = the node creation counter
+    /// (channel number), `id` = pid number, `serial` = pid serial.
+    /// OTP source: `erts/emulator/beam/erl_printf_term.c` PID_DEF case
+    /// (line ~509): `<channel_no.pid_number.pid_serial>`.
+    ///
+    /// ## Ref format
+    ///
+    /// `#Ref<creation.ids[n-1]...ids[0]>` -- creation first, then ids in
+    /// high-to-low order.
+    /// OTP source: `erts/emulator/beam/erl_printf_term.c` REF_DEF case
+    /// (line ~498).
+    ///
+    /// ## Port format
+    ///
+    /// `#Port<creation.id>`.
+    /// OTP source: `erts/emulator/beam/erl_printf_term.c` PORT_DEF case
+    /// (line ~521).
+    ///
+    /// ## Fun format
+    ///
+    /// Local funs: `#Fun<module.old_index.old_uniq>`.
+    /// OTP source: `erts/emulator/beam/erl_printf_term.c` FUN_DEF case
+    /// (line ~682): `#Fun<module_atom.old_index.old_uniq>`.
+    ///
+    /// ## Map format
+    ///
+    /// `#{key => value, ...}` with pairs in sorted key order
+    /// (BEAM map ordering). OTP source: `lib/stdlib/src/io_lib.erl`
+    /// `write_map/4` (line ~882).
+    ///
+    /// ## Binary format
+    ///
+    /// `<<b0,b1,...>>` (decimal byte values comma-separated).
+    /// OTP source: `erts/emulator/beam/erl_printf_term.c`
+    /// `write_binary_body` (line ~916).
+    ///
+    /// ## Resource format
+    ///
+    /// Resources are opaque NIF handles. OTP stores them as magic
+    /// references and prints them as `#Ref<...>`. DREAM prints them as
+    /// `#Resource<type_name>` which is unambiguous and informative.
+    /// This is an additive extension; pure-BEAM code does not inspect
+    /// resource printing.
+    ///
+    /// ## NonValue
+    ///
+    /// Internal sentinel -- not a valid BEAM term. Prints as
+    /// `#NonValue<sentinel>` to aid debugging; this form is never
+    /// produced by OTP.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        display_term(self, f)
+    }
+}
+
+/// Recursive Display helper for `Term`.
+///
+/// Separated from the `Display` impl to allow a clean recursive call without
+/// re-entrant trait dispatch overhead. All internal formatting decisions are
+/// documented on the `Display` impl above.
+fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match &t.0 {
+        // --- integers ---
+        // OTP source: `erts/emulator/beam/erl_printf_term.c` SMALL_DEF case:
+        // `integer_to_list(Term)`.
+        Repr::Int(n) => write!(f, "{n}"),
+        // BigInt: decimal representation.
+        // OTP source: `erts/emulator/beam/erl_printf_term.c` BIG_DEF case:
+        // `erts_big_to_string(wobj, 10, ...)`.
+        Repr::BigInt(n) => write!(f, "{n}"),
+        // Float: OTP uses `io_lib_format:fwrite_g/1` which formats as
+        // Erlang-style float. We use Rust's default float formatting here;
+        // full `fwrite_g` fidelity deferred to v0.5 (no float BIFs at v0.4).
+        // OTP source: `lib/stdlib/src/io_lib.erl` `write1` float case (line ~817).
+        Repr::Float(v) => write!(f, "{v}"),
+
+        // --- atom ---
+        Repr::Atom(a) => display_atom(a.atom().as_str(), f),
+
+        // --- nil ---
+        // OTP source: `erts/emulator/beam/erl_printf_term.c` NIL_DEF: `"[]"`.
+        Repr::Nil => write!(f, "[]"),
+
+        // --- list (cons) ---
+        // OTP source: `erts/emulator/beam/erl_printf_term.c` LIST_DEF case (~line 540):
+        // detects printable strings first, then falls through to `[H|T]` notation.
+        Repr::Cons(cell) => display_list(&cell.0, &cell.1, f),
+
+        // --- tuple ---
+        // OTP source: `lib/stdlib/src/io_lib.erl` `write1` tuple case (line ~828):
+        // `{e1,e2,...}`.
+        Repr::Tuple(elems) => {
+            write!(f, "{{")?;
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ",")?;
+                }
+                display_term(e, f)?;
+            }
+            write!(f, "}}")
+        }
+
+        // --- map ---
+        // OTP source: `lib/stdlib/src/io_lib.erl` `write_map/4` (line ~882):
+        // `#{k => v, ...}` with keys in sorted map order.
+        Repr::Map(pairs) => {
+            write!(f, "#{{")?;
+            // Sort pairs by key (BEAM term order) for deterministic output.
+            // OTP maps are always stored sorted; we sort here in case the vec
+            // was built out of order (defensive).
+            let mut sorted: Vec<_> = pairs.iter().collect();
+            sorted.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+            for (i, (k, v)) in sorted.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ",")?;
+                }
+                display_term(k, f)?;
+                write!(f, " => ")?;
+                display_term(v, f)?;
+            }
+            write!(f, "}}")
+        }
+
+        // --- binary ---
+        // OTP source: `erts/emulator/beam/erl_printf_term.c` `write_binary_body`
+        // (line ~916): `<<b0,b1,...>>` decimal bytes comma-separated.
+        Repr::Binary(bytes) => {
+            write!(f, "<<")?;
+            for (i, b) in bytes.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ",")?;
+                }
+                write!(f, "{b}")?;
+            }
+            write!(f, ">>")
+        }
+
+        // --- pid ---
+        // OTP source: `erts/emulator/beam/erl_printf_term.c` PID_DEF case (line ~509):
+        // `<channel_no.pid_number.pid_serial>` where channel_no = creation.
+        Repr::Pid(p) => {
+            let ip = p.inner();
+            write!(f, "<{}.{}.{}>", ip.creation(), ip.id(), ip.serial())
+        }
+
+        // --- ref ---
+        // OTP source: `erts/emulator/beam/erl_printf_term.c` REF_DEF case (line ~498):
+        // `#Ref<channel_no.ids[n-1]...ids[0]>` (creation first, then ids high-to-low).
+        Repr::Ref(r) => {
+            let ir = r.inner();
+            write!(f, "#Ref<{}", ir.creation())?;
+            // ids() returns the significant slice; OTP prints from highest index
+            // to lowest (high-to-low order per erl_printf_term.c line 503:
+            // `for (i = ref_no_numbers-1; i >= 0; i--)`).
+            for id_word in ir.ids().iter().rev() {
+                write!(f, ".{id_word}")?;
+            }
+            write!(f, ">")
+        }
+
+        // --- port ---
+        // OTP source: `erts/emulator/beam/erl_printf_term.c` PORT_DEF case (line ~521):
+        // `#Port<channel_no.id>` where channel_no = creation.
+        Repr::Port(p) => {
+            let ip = p.inner();
+            write!(f, "#Port<{}.{}>", ip.creation(), ip.id())
+        }
+
+        // --- fun ---
+        // OTP source: `erts/emulator/beam/erl_printf_term.c` FUN_DEF case (line ~682):
+        // local fun: `#Fun<module_atom.old_index.old_uniq>`.
+        Repr::Fun(c) => {
+            let mod_str = c.module.atom().as_str();
+            write!(f, "#Fun<")?;
+            display_atom(mod_str, f)?;
+            write!(f, ".{}.{}>", c.index, c.old_uniq)
+        }
+
+        // --- resource ---
+        // OTP stores NIF resources as magic references and prints them as `#Ref<...>`.
+        // DREAM's Resource variant has no equivalent numeric identifiers, so we use
+        // a DREAM-specific form that is unambiguous and informative. This is an
+        // additive extension (pure-BEAM code does not produce Resource terms from
+        // Erlang source). Any downstream tool that parses DREAM output must handle
+        // this form.
+        Repr::Resource(r) => write!(f, "#Resource<{}>", r.type_name()),
+
+        // --- NonValue ---
+        // Internal sentinel. Printed in a distinct form that is clearly not a BEAM
+        // term, to aid debugging of call sites that incorrectly propagate NonValue
+        // beyond the BIF-dispatch boundary.
+        Repr::NonValue => write!(f, "#NonValue<sentinel>"),
+    }
+}
+
+/// Determine whether an atom name needs single-quoting per OTP rules.
+///
+/// An atom is printed unquoted iff:
+/// 1. It is not a reserved word (`true`, `false`, `not`, `and`, `or`, etc.).
+/// 2. It starts with a lowercase ASCII letter or a latin-1 lowercase letter
+///    in `0xDF..=0xFF` (excluding `0xF7` = `÷`).
+/// 3. All remaining characters are alphanumeric, `_`, or `@`.
+///
+/// OTP source: `lib/stdlib/src/io_lib.erl` `quote_atom/2` (line ~977):
+/// `case erl_scan:reserved_word(Atom) of true -> true; false -> [C|Cs] when
+/// C >= $a, C =< $z -> not name_chars(Cs)`.
+///
+/// `name_char/1` (line ~991): `C >= $a, C =< $z | C >= $ß, C =< $ÿ, C =/=
+/// $÷ | C >= $A, C =< $Z | C >= $À, C =< $Þ, C =/= $× | C >= $0, C =< $9 |
+/// $_ | $@`.
+fn atom_needs_quoting(name: &str) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    // Check for Erlang reserved words that must be quoted.
+    // OTP source: `lib/stdlib/src/erl_scan.erl` `reserved_word/1`.
+    if is_erlang_reserved_word(name) {
+        return true;
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap();
+    // First char: must be lowercase ASCII or latin-1 lowercase (0xDF..=0xFF
+    // except 0xF7). OTP source: io_lib.erl `quote_atom/2` line ~982.
+    if !is_atom_start_char(first) {
+        return true;
+    }
+    // Remaining chars: alphanumeric, _, @, or latin-1 name char.
+    // OTP source: io_lib.erl `name_char/1` line ~991.
+    for c in chars {
+        if !is_atom_name_char(c) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true iff `c` is a valid atom-starting character.
+///
+/// OTP: `[C|Cs] when is_integer(C), C >= $a, C =< $z` OR
+/// `[C|Cs] when is_integer(C), C >= $ß, C =< $ÿ, C =/= $÷`.
+/// Source: `lib/stdlib/src/io_lib.erl` `quote_atom/2` lines 982-985.
+#[inline]
+fn is_atom_start_char(c: char) -> bool {
+    c.is_ascii_lowercase() || (c as u32 >= 0xDF && c as u32 <= 0xFF && c != '\u{00F7}')
+}
+
+/// Returns true iff `c` is a valid non-first atom character.
+///
+/// OTP source: `lib/stdlib/src/io_lib.erl` `name_char/1` lines 991-998.
+#[inline]
+fn is_atom_name_char(c: char) -> bool {
+    matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '@')
+        || (c as u32 >= 0xDF && c as u32 <= 0xFF && c != '\u{00F7}')
+        || (c as u32 >= 0xC0 && c as u32 <= 0xDE && c != '\u{00D7}')
+}
+
+/// Erlang reserved words that must always be quoted.
+///
+/// OTP source: `lib/stdlib/src/erl_scan.erl` `f_reserved_word/1`
+/// (lines 2288-2316, OTP 28.3). These are the statically reserved words;
+/// `erl_features:keywords()` may add more at runtime, but we use the
+/// static set for portability.
+fn is_erlang_reserved_word(s: &str) -> bool {
+    matches!(
+        s,
+        "after"
+            | "and"
+            | "andalso"
+            | "band"
+            | "begin"
+            | "bnot"
+            | "bor"
+            | "bsl"
+            | "bsr"
+            | "bxor"
+            | "case"
+            | "catch"
+            | "cond"
+            | "div"
+            | "end"
+            | "fun"
+            | "if"
+            | "let"
+            | "not"
+            | "of"
+            | "or"
+            | "orelse"
+            | "receive"
+            | "rem"
+            | "try"
+            | "when"
+            | "xor"
+    )
+}
+
+/// Format an atom name, quoting with single-quotes if required.
+fn display_atom(name: &str, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    if atom_needs_quoting(name) {
+        // Single-quoted. We escape any embedded single-quote or backslash.
+        // OTP source: `lib/stdlib/src/io_lib.erl` `write_string1/3`:
+        // escapes `'` as `\'` and `\\` as `\\\\`.
+        write!(f, "'")?;
+        for c in name.chars() {
+            match c {
+                '\'' => write!(f, "\\'")?,
+                '\\' => write!(f, "\\\\")?,
+                other => write!(f, "{other}")?,
+            }
+        }
+        write!(f, "'")
+    } else {
+        write!(f, "{name}")
+    }
+}
+
+/// Returns true iff every element of a proper list is a "printable" char code
+/// (an integer in the ASCII printable range or common escape codes).
+///
+/// Only checks the subset needed for safe v0.4 output: ASCII printable (32..=126)
+/// plus `\n` (10), `\r` (13), `\t` (9), `\v` (11), `\b` (8), `\f` (12),
+/// `\e` (27). Higher codepoints require runtime locale context (OTP's `+pc`
+/// flag); we conservatively treat them as non-printable here to avoid
+/// misidentifying binary data as a string.
+///
+/// OTP source: `erts/emulator/beam/erl_printf_term.c` `is_printable_string`
+/// (line ~540) and `lib/stdlib/src/io_lib.erl` `printable_latin1_list/1`
+/// (line ~1370).
+fn is_printable_char_code(n: i64) -> bool {
+    (32..=126).contains(&n) || matches!(n, 8 | 9 | 10 | 11 | 12 | 13 | 27)
+}
+
+/// Collect the elements of a proper list into a Vec, returning None if it
+/// is not a proper list (improper tail or element not a term).
+fn collect_proper_list<'a>(head: &'a Term, tail: &'a Term) -> Option<Vec<&'a Term>> {
+    let mut elems = Vec::new();
+    let mut h = head;
+    let mut t = tail;
+    loop {
+        elems.push(h);
+        match &t.0 {
+            Repr::Nil => return Some(elems),
+            Repr::Cons(cell) => {
+                h = &cell.0;
+                t = &cell.1;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Format a cons cell (list or printable string).
+///
+/// If the list is proper and every element is a printable character code,
+/// print as `"string"`. Otherwise print as `[e1,e2,...|tail]`.
+fn display_list(head: &Term, tail: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    // Try the printable-string fast path first.
+    if let Some(elems) = collect_proper_list(head, tail) {
+        // Check every element is an Int in the printable range.
+        let all_printable = elems.iter().all(|e| {
+            if let Repr::Int(n) = &e.0 {
+                is_printable_char_code(*n)
+            } else {
+                false
+            }
+        });
+        if all_printable && !elems.is_empty() {
+            // Print as a double-quoted string.
+            // OTP source: `erts/emulator/beam/erl_printf_term.c` LIST_DEF case
+            // (~line 541): `is_printable_string` branch emits `"..."`.
+            write!(f, "\"")?;
+            for e in &elems {
+                if let Repr::Int(n) = &e.0 {
+                    let c = *n as u8;
+                    match c {
+                        b'\n' => write!(f, "\\n")?,
+                        b'\r' => write!(f, "\\r")?,
+                        b'\t' => write!(f, "\\t")?,
+                        b'\\' => write!(f, "\\\\")?,
+                        b'"' => write!(f, "\\\"")?,
+                        other => write!(f, "{}", other as char)?,
+                    }
+                }
+            }
+            return write!(f, "\"");
+        }
+    }
+
+    // General list: `[e1,e2,...|tail]` or `[e1,e2,...]` for proper lists.
+    write!(f, "[")?;
+    display_term(head, f)?;
+    let mut cur = tail;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                write!(f, ",")?;
+                display_term(&cell.0, f)?;
+                cur = &cell.1;
+            }
+            _ => {
+                // Improper list tail.
+                write!(f, "|")?;
+                display_term(cur, f)?;
+                break;
+            }
+        }
+    }
+    write!(f, "]")
+}
+
+// ---------------------------------------------------------------------------
+// Display tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    use crate::atom_index::AtomIndex;
+
+    fn atom_idx(s: &str) -> AtomIndex {
+        AtomIndex::pack(s.parse().expect("valid atom"), 0, 0)
+    }
+    fn int(n: i64) -> Term {
+        Term::from(n)
+    }
+    fn float(v: f64) -> Term {
+        Term::from(v)
+    }
+    fn atom(s: &str) -> Term {
+        Term::from(atom_idx(s))
+    }
+    fn nil() -> Term {
+        Term(Repr::Nil)
+    }
+    fn cons(h: Term, t: Term) -> Term {
+        Term(Repr::Cons(Box::new((h, t))))
+    }
+    fn tuple(elems: Vec<Term>) -> Term {
+        Term(Repr::Tuple(elems))
+    }
+    fn binary(bytes: Vec<u8>) -> Term {
+        Term(Repr::Binary(bytes))
+    }
+
+    fn display(t: &Term) -> String {
+        format!("{t}")
+    }
+
+    // --- integers ---
+    // OTP: integer_to_list(5) -> "5".
+    #[test]
+    fn display_int_positive() {
+        assert_eq!(display(&int(5)), "5");
+    }
+
+    #[test]
+    fn display_int_negative() {
+        assert_eq!(display(&int(-42)), "-42");
+    }
+
+    #[test]
+    fn display_int_zero() {
+        assert_eq!(display(&int(0)), "0");
+    }
+
+    // --- bigint ---
+    // OTP: erts/emulator/beam/erl_printf_term.c BIG_DEF: erts_big_to_string decimal.
+    #[test]
+    fn display_bigint_decimal() {
+        use num_bigint::BigInt as NumBigInt;
+        let n: NumBigInt = NumBigInt::from(1u64) << 64u32; // 2^64
+        let t = Term::bigint(n.clone());
+        assert_eq!(display(&t), n.to_string());
+    }
+
+    // --- atoms ---
+    // OTP: io_lib:write_atom(hello) -> "hello" (unquoted simple atom).
+    // OTP source: lib/stdlib/src/io_lib.erl `quote_atom/2` line ~977.
+    #[test]
+    fn display_atom_simple_unquoted() {
+        assert_eq!(display(&atom("hello")), "hello");
+    }
+
+    #[test]
+    fn display_atom_underscore_name() {
+        assert_eq!(display(&atom("my_atom")), "my_atom");
+    }
+
+    #[test]
+    fn display_atom_with_at() {
+        assert_eq!(display(&atom("nonode@nohost")), "nonode@nohost");
+    }
+
+    #[test]
+    fn display_atom_empty_is_quoted() {
+        let a = AtomIndex::pack("".parse().expect("empty atom"), 0, 0);
+        let t = Term::from(a);
+        assert_eq!(display(&t), "''");
+    }
+
+    #[test]
+    fn display_atom_starts_uppercase_is_quoted() {
+        assert_eq!(display(&atom("Hello")), "'Hello'");
+    }
+
+    #[test]
+    fn display_atom_true_false_unquoted() {
+        // `true` and `false` are NOT reserved words in OTP (checked against
+        // lib/stdlib/src/erl_scan.erl `f_reserved_word/1` -- they are absent
+        // from the list). They are ordinary atoms that start with a lowercase
+        // letter and contain only alphanumeric characters, so they print
+        // unquoted.
+        // OTP source: lib/stdlib/src/io_lib.erl `quote_atom/2` line ~977.
+        assert_eq!(display(&atom("true")), "true");
+        assert_eq!(display(&atom("false")), "false");
+    }
+
+    #[test]
+    fn display_atom_reserved_word_quoted() {
+        // `if` is a reserved word.
+        assert_eq!(display(&atom("if")), "'if'");
+    }
+
+    #[test]
+    fn display_atom_with_space_quoted() {
+        assert_eq!(display(&atom("hello world")), "'hello world'");
+    }
+
+    // --- nil ---
+    // OTP: erl_printf_term.c NIL_DEF: "[]".
+    #[test]
+    fn display_nil() {
+        assert_eq!(display(&nil()), "[]");
+    }
+
+    // --- tuples ---
+    // OTP: io_lib.erl write1 tuple case: "{e1,e2,...}".
+    #[test]
+    fn display_empty_tuple() {
+        assert_eq!(display(&tuple(vec![])), "{}");
+    }
+
+    #[test]
+    fn display_tuple_integers() {
+        let t = tuple(vec![int(1), int(2), int(3)]);
+        assert_eq!(display(&t), "{1,2,3}");
+    }
+
+    #[test]
+    fn display_tuple_mixed() {
+        let t = tuple(vec![atom("ok"), int(42)]);
+        assert_eq!(display(&t), "{ok,42}");
+    }
+
+    // --- maps ---
+    // OTP: io_lib.erl write_map/4: "#{k => v, ...}".
+    #[test]
+    fn display_empty_map() {
+        let t = Term(Repr::Map(vec![]));
+        assert_eq!(display(&t), "#{}");
+    }
+
+    #[test]
+    fn display_map_single_pair() {
+        let t = Term(Repr::Map(vec![(atom("a"), int(1))]));
+        assert_eq!(display(&t), "#{a => 1}");
+    }
+
+    #[test]
+    fn display_map_sorted_by_key() {
+        // Keys: atom "b" > atom "a" in BEAM order; output should be sorted.
+        let t = Term(Repr::Map(vec![(atom("b"), int(2)), (atom("a"), int(1))]));
+        assert_eq!(display(&t), "#{a => 1,b => 2}");
+    }
+
+    // --- binaries ---
+    // OTP: erl_printf_term.c write_binary_body: "<<b0,b1,...>>".
+    #[test]
+    fn display_empty_binary() {
+        assert_eq!(display(&binary(vec![])), "<<>>");
+    }
+
+    #[test]
+    fn display_binary_bytes() {
+        assert_eq!(display(&binary(vec![1, 2, 255])), "<<1,2,255>>");
+    }
+
+    // --- lists ---
+    #[test]
+    fn display_proper_list_integers() {
+        let t = cons(int(1), cons(int(2), cons(int(3), nil())));
+        assert_eq!(display(&t), "[1,2,3]");
+    }
+
+    #[test]
+    fn display_improper_list() {
+        let t = cons(int(1), int(2));
+        assert_eq!(display(&t), "[1|2]");
+    }
+
+    // --- printable string detection ---
+    // OTP source: erts/emulator/beam/erl_printf_term.c `is_printable_string` (~line 540).
+    #[test]
+    fn display_list_of_printable_chars_as_string() {
+        // [104, 101, 108, 108, 111] = "hello"
+        let t = cons(
+            int(104),
+            cons(
+                int(101),
+                cons(int(108), cons(int(108), cons(int(111), nil()))),
+            ),
+        );
+        assert_eq!(display(&t), "\"hello\"");
+    }
+
+    #[test]
+    fn display_list_with_non_printable_char_as_list() {
+        // [0] -- not printable
+        let t = cons(int(0), nil());
+        assert_eq!(display(&t), "[0]");
+    }
+
+    #[test]
+    fn display_empty_list_is_nil_not_string() {
+        // [] is printed as "[]", not as an empty string.
+        // OTP: write1([], _D, _E, _O) -> "[]".
+        assert_eq!(display(&nil()), "[]");
+    }
+
+    // --- pid ---
+    // OTP source: erl_printf_term.c PID_DEF: "<creation.id.serial>".
+    #[test]
+    fn display_pid_format() {
+        let node_atom = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("valid atom");
+        let inner = erly_symbols::Pid::new(node_atom, 42, 7, 0);
+        let t = Term::from(crate::Pid::new(inner));
+        // creation=0, id=42, serial=7
+        assert_eq!(display(&t), "<0.42.7>");
+    }
+
+    // --- ref ---
+    // OTP source: erl_printf_term.c REF_DEF: "#Ref<creation.ids[n-1]...ids[0]>".
+    #[test]
+    fn display_ref_format() {
+        let node_atom = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("valid atom");
+        let inner = erly_symbols::Ref::new(node_atom, 0, &[1, 2, 3]).expect("valid ref");
+        let t = Term::from(crate::Ref::new(inner));
+        // creation=0, ids=[1,2,3] printed high-to-low: 3.2.1
+        assert_eq!(display(&t), "#Ref<0.3.2.1>");
+    }
+
+    // --- port ---
+    // OTP source: erl_printf_term.c PORT_DEF: "#Port<creation.id>".
+    #[test]
+    fn display_port_format() {
+        let node_atom = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("valid atom");
+        let inner = erly_symbols::Port::new(node_atom, 5, 0);
+        let t = Term::from(crate::Port::new(inner));
+        // creation=0, id=5
+        assert_eq!(display(&t), "#Port<0.5>");
+    }
+
+    // --- float ---
+    #[test]
+    fn display_float() {
+        // 1.5 is exactly representable as f64 and is not close to any
+        // math constant, avoiding clippy::approx_constant.
+        assert_eq!(display(&float(1.5)), "1.5");
+        assert_eq!(display(&float(-2.25)), "-2.25");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // BEAM term rank (for cross-type ordering)
 // ---------------------------------------------------------------------------
 

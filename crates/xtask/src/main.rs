@@ -160,6 +160,31 @@ fn cmd_preflight() -> Result<(), String> {
 /// Layer 6: IR + BIF surface that consume layer-5 subsystems; v0.3 BIF crates.
 /// Layer 7: interpreter + top-level VM facade; v0.3 ETS, code-server, port.
 /// Layer 8: CLI binary; v0.3 distribution layer (dreamvm-distribution, dreamvm-node).
+///
+/// ## Layer-8 fragility (post-mortem #7)
+///
+/// Three crates currently sit at layer 8: `dreamvm-cli`, `dreamvm-distribution`,
+/// and `dreamvm-node`. They form a valid DAG today (cli depends on
+/// distribution and node; distribution and node do not depend on cli or each
+/// other). However, as soon as `dreamvm` (layer 7) needs to embed a live node
+/// -- which the v0.4 G1-equivalent live-node integration test will require --
+/// the current assignment breaks: `dreamvm` (7) cannot depend on `dreamvm-node`
+/// (8) without an upward-layer violation.
+///
+/// The right long-term fix is to split the layer-8 cluster:
+///   - `dreamvm-distribution` stays at 8 (pure wire-format; no exec loop).
+///   - `dreamvm-node` bumps to 9 (has the execution loop; depends on sched).
+///   - `dreamvm-cli` bumps to 9 (top-level binary; depends on node).
+///   - `dreamvm` stays at 7 (or bumps to 8 if it needs distribution APIs).
+///
+/// This restructure touches per-crate scope docs and the `docs/design/`
+/// architecture doc in addition to this map, so it is deferred until the
+/// v0.4 G1-equivalent work adds the first real consumer that triggers the
+/// violation. At that point, the layer promotion is a prerequisite and can
+/// be done atomically.
+///
+/// TODO(v0.5): restructure layer-8 cluster when the live-node integration
+/// test lands. See post-mortem #7 in the v0.4 memory file.
 fn layer_map() -> HashMap<&'static str, u32> {
     let entries: &[(&str, u32)] = &[
         // Layer 4: foundation crates above erly.
@@ -189,6 +214,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-code-server", 7),
         ("dreamvm-port", 7),
         // Layer 8: CLI binary; v0.3 distribution layer; v0.4 JIT + pg.
+        // NOTE: see the layer-8 fragility comment on this function above.
         ("dreamvm-cli", 8),
         ("dreamvm-distribution", 8),
         ("dreamvm-node", 8),
@@ -281,6 +307,23 @@ fn cmd_check_layers() -> Result<(), String> {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Same-layer DAG acyclicity check (post-mortem #8).
+    //
+    // ADR 0001 permits same-layer edges (crates at the same layer can
+    // depend on each other), but that permission only applies to DAGs.
+    // A cycle between same-layer crates would mean neither can be built
+    // before the other; cargo would fail, but `check-layers` would
+    // silently pass without this second check.
+    //
+    // Algorithm: Kahn's topological sort on the subgraph of same-layer
+    // edges. If the sort consumes all nodes, the subgraph is a DAG; if
+    // any nodes remain (they are part of a cycle), emit an error.
+    // ------------------------------------------------------------------
+    if let Err(cycle_err) = check_same_layer_dag(&metadata, &layers, &excluded) {
+        errors.push(cycle_err);
+    }
+
     if errors.is_empty() {
         eprintln!("check-layers: ok");
         Ok(())
@@ -289,5 +332,147 @@ fn cmd_check_layers() -> Result<(), String> {
             eprintln!("{err}");
         }
         Err(format!("{} layer violation(s)", errors.len()))
+    }
+}
+
+/// Check that same-layer edges form a DAG (no cycles).
+///
+/// Builds a directed graph of edges (A -> B) where layer(A) == layer(B) and
+/// A depends on B. Runs Kahn's algorithm to detect cycles.
+///
+/// Returns `Ok(())` if the same-layer subgraph is acyclic, or `Err(msg)`
+/// describing the cycle.
+///
+/// Post-mortem #8: "No `cargo xtask check-layers` enforcement of same-layer
+/// DAG acyclicity."
+fn check_same_layer_dag(
+    metadata: &cargo_metadata::Metadata,
+    layers: &HashMap<&str, u32>,
+    excluded: &HashSet<&str>,
+) -> Result<(), String> {
+    // Build the same-layer adjacency lists.
+    // `adj[a]` = set of packages that `a` depends on at the same layer.
+    let mut adj: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut in_degree: HashMap<String, usize> = HashMap::new();
+
+    // Initialise every in-scope package with in_degree 0.
+    for package in metadata.workspace_packages() {
+        let name = package.name.as_str();
+        if excluded.contains(name) || !layers.contains_key(name) {
+            continue;
+        }
+        adj.entry(name.to_string()).or_default();
+        in_degree.entry(name.to_string()).or_insert(0);
+    }
+
+    let workspace_names: HashSet<String> = metadata
+        .workspace_packages()
+        .iter()
+        .map(|p| p.name.to_string())
+        .collect();
+
+    for package in metadata.workspace_packages() {
+        let name = package.name.as_str();
+        if excluded.contains(name) || !layers.contains_key(name) {
+            continue;
+        }
+        let pkg_layer = layers[name];
+
+        for dep in &package.dependencies {
+            if dep.kind == cargo_metadata::DependencyKind::Development
+                || dep.kind == cargo_metadata::DependencyKind::Build
+            {
+                continue;
+            }
+            let dep_name = dep.name.as_str();
+            if !workspace_names.contains(dep_name)
+                || excluded.contains(dep_name)
+                || !layers.contains_key(dep_name)
+            {
+                continue;
+            }
+            let dep_layer = layers[dep_name];
+            if dep_layer == pkg_layer {
+                // Same-layer edge: `name` depends on `dep_name`.
+                adj.entry(name.to_string())
+                    .or_default()
+                    .insert(dep_name.to_string());
+                *in_degree.entry(dep_name.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    // Kahn's algorithm: process nodes with in_degree == 0.
+    let mut queue: std::collections::VecDeque<String> = in_degree
+        .iter()
+        .filter(|(_, d)| **d == 0)
+        .map(|(n, _)| n.clone())
+        .collect();
+    let mut processed = 0usize;
+    let total = in_degree.len();
+
+    while let Some(node) = queue.pop_front() {
+        processed += 1;
+        for neighbor in adj.get(&node).cloned().unwrap_or_default() {
+            let deg = in_degree.entry(neighbor.clone()).or_insert(0);
+            if *deg > 0 {
+                *deg -= 1;
+                if *deg == 0 {
+                    queue.push_back(neighbor);
+                }
+            }
+        }
+    }
+
+    if processed == total {
+        Ok(())
+    } else {
+        // Nodes remaining in in_degree with degree > 0 are part of a cycle.
+        let cycle_nodes: Vec<String> = in_degree
+            .into_iter()
+            .filter(|(_, d)| *d > 0)
+            .map(|(n, _)| n)
+            .collect();
+        let mut sorted_nodes = cycle_nodes;
+        sorted_nodes.sort();
+        Err(format!(
+            "same-layer cycle detected among: {}. \
+             Same-layer edges must form a DAG (ADR 0001).",
+            sorted_nodes.join(", ")
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verify the workspace has no same-layer cycles.
+    ///
+    /// This test runs `cargo metadata` and checks the actual workspace. It
+    /// documents the post-mortem #8 requirement and will fail loudly if a
+    /// cycle is introduced.
+    #[test]
+    fn workspace_same_layer_edges_are_acyclic() {
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .exec()
+            .expect("cargo metadata must succeed in the workspace");
+        let layers = layer_map();
+        let excluded: HashSet<&str> = [
+            "xtask",
+            "dreamvm-test-harness",
+            "dreamvm-test-fixtures",
+            "dreamvm-bif-macro",
+        ]
+        .iter()
+        .copied()
+        .collect();
+
+        let result = check_same_layer_dag(&metadata, &layers, &excluded);
+        assert!(
+            result.is_ok(),
+            "same-layer cycle detected in workspace: {:?}",
+            result.err()
+        );
     }
 }

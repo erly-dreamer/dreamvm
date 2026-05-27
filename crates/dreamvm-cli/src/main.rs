@@ -251,96 +251,13 @@ fn parse_tuple(inner: &str) -> Result<dreamvm::Term, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Term display
+// Term display (now handled by `impl Display for Term` in dreamvm-term)
 // ---------------------------------------------------------------------------
 
-/// Format a `Term` for human-readable output.
-///
-/// Integers print as decimal. Atoms print as their name (quoted if they
-/// contain non-identifier characters). Nil prints as `[]`. Lists and tuples
-/// use Erlang notation.
-fn format_term(term: &dreamvm::Term, atom_table: &dreamvm_atom_table::AtomTable) -> String {
-    match &term.0 {
-        Repr::Int(n) => n.to_string(),
-        // BigInt: print in decimal, matching BEAM's integer printing.
-        // OTP: io_lib:format("~p", [BigInt]) prints the decimal representation.
-        Repr::BigInt(n) => n.to_string(),
-        Repr::Float(v) => format!("{v}"),
-        Repr::Atom(idx) => {
-            if let Some(name) = atom_table.by_index(idx.clone()) {
-                format_atom_name(&name)
-            } else {
-                // Fallback: use the canonical atom string from the AtomIndex.
-                format_atom_name(idx.atom().as_str())
-            }
-        }
-        Repr::Nil => "[]".to_string(),
-        Repr::Cons(cell) => format_list(&cell.0, &cell.1, atom_table),
-        Repr::Tuple(elems) => {
-            let formatted: Vec<String> = elems.iter().map(|e| format_term(e, atom_table)).collect();
-            format!("{{{}}}", formatted.join(","))
-        }
-        Repr::Pid(_) => "#Pid<...>".to_string(),
-        Repr::Ref(_) => "#Ref<...>".to_string(),
-        Repr::Port(_) => "#Port<...>".to_string(),
-        // Resources print as a placeholder. The full Display format (#Ref<resource:type>)
-        // awaits the impl Display for Term work routed to G2.
-        Repr::Resource(r) => format!("#Ref<resource:{}>", r.type_name()),
-        Repr::Map(_) => "#{...}".to_string(),
-        Repr::Binary(bytes) => format!("<<{bytes:?}>>"),
-        // Fun terms: print in a recognisable but non-parseable form.
-        // Full Display (matching OTP's #Fun<M.I.U>) awaits G2 impl Display for Term.
-        Repr::Fun(f) => format!("#Fun<{}.{}.{}>", f.index, f.old_uniq, f.arity),
-        Repr::NonValue => "#NonValue<sentinel>".to_string(),
-    }
-}
-
-/// Format an atom name, quoting if needed.
-fn format_atom_name(name: &str) -> String {
-    let needs_quote = name.is_empty()
-        || !name
-            .chars()
-            .next()
-            .map(|c| c.is_lowercase())
-            .unwrap_or(false)
-        || name
-            .chars()
-            .any(|c| !c.is_alphanumeric() && c != '_' && c != '@');
-    if needs_quote {
-        format!("'{name}'")
-    } else {
-        name.to_string()
-    }
-}
-
-/// Format a list term (cons cell head + tail).
-fn format_list(
-    head: &dreamvm::Term,
-    tail: &dreamvm::Term,
-    atom_table: &dreamvm_atom_table::AtomTable,
-) -> String {
-    let mut elems = Vec::new();
-    let mut cells: Vec<(dreamvm::Term, dreamvm::Term)> = Vec::new();
-    cells.push((head.clone(), tail.clone()));
-
-    loop {
-        let idx = cells.len() - 1;
-        let (h, t) = &cells[idx];
-        elems.push(format_term(h, atom_table));
-        match &t.0 {
-            Repr::Nil => {
-                return format!("[{}]", elems.join(","));
-            }
-            Repr::Cons(cell) => {
-                let next = (cell.0.clone(), cell.1.clone());
-                cells.push(next);
-            }
-            _ => {
-                return format!("[{}|{}]", elems.join(","), format_term(t, atom_table));
-            }
-        }
-    }
-}
+// The hand-rolled `format_term` / `format_atom_name` / `format_list` trio
+// was removed at v0.4 G2-prep when `impl Display for Term` landed in
+// `dreamvm-term`. `dreamvm::Term` now directly implements `Display` using
+// OTP's `io_lib:format("~p", [T])` semantics; callers use `{result}`.
 
 // ---------------------------------------------------------------------------
 // cmd_run
@@ -398,10 +315,10 @@ fn cmd_run(beam_file: PathBuf, mfa: &str, raw_args: &[String]) -> ExitCode {
     // run subcommand, which must support process-bearing modules.
     match vm.run_scheduled(&module, &function, &args) {
         Ok(result) => {
-            // Use a fresh atom table to resolve atom names in the result.
-            // For integer results (the primary path) no resolution needed.
-            let display_table = dreamvm_atom_table::AtomTable::default();
-            println!("{}", format_term(&result, &display_table));
+            // Term::Display matches OTP's io_lib:format("~p", [T]) output.
+            // The atom name is embedded in each AtomIndex directly, so no
+            // atom table lookup is needed at display time.
+            println!("{result}");
             ExitCode::from(EXIT_SUCCESS)
         }
         Err(dreamvm::VmError::UnknownModule(name)) => {
