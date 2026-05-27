@@ -54,7 +54,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
-use dreamvm_gc::NoopResourceDropHook;
+use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_interp::{Dispatcher, InterpError, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
@@ -398,13 +398,13 @@ impl Scheduler {
                 // escalates automatically to `gc_major` when the escalation criteria
                 // are met (counter saturation or old-gen full).
                 //
-                // Hook: NoopResourceDropHook is used here because no real Resource
-                // consumer ships until B2 (dreamvm-rust-process). Replace with a
-                // real ResourceDropHook at B2 when Repr::Resource terms can actually
-                // reach this heap.  The Noop stub makes the intent visible and
-                // satisfies the P1 post-mortem #5 audit (ResourceDropHook always None).
+                // Hook: ForceCloseResourceDropHook -- wired at B2 (dreamvm-rust-process).
+                // Calls `ResourceRef::close()` on any `Repr::Resource` term the GC
+                // collects, ensuring the wrapped Rust value is dropped deterministically
+                // rather than waiting for the Arc refcount to reach zero. Replaces the
+                // P1-installed NoopResourceDropHook stub (post-mortem #5 / #9).
                 if proc.heap.young_len() > 0 {
-                    let hook = NoopResourceDropHook;
+                    let hook = ForceCloseResourceDropHook;
                     proc.heap.gc_minor(&roots, Some(&hook));
                 }
             }

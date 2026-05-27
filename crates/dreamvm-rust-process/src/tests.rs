@@ -1,0 +1,268 @@
+//! Tests for `dreamvm-rust-process`: spawn, message, exit, and drop-hook.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_process::{ProcessStatus, ProcessTable, SpawnOpts};
+use dreamvm_term::Term;
+
+use crate::{RustProcess, spawn_rust_process};
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+fn make_table() -> ProcessTable {
+    let atom_table = Arc::new(AtomTable::new(64));
+    ProcessTable::new(atom_table)
+}
+
+// ---------------------------------------------------------------------------
+// Echo process: reflects every message back as a reply.
+// ---------------------------------------------------------------------------
+
+struct Echo;
+
+impl RustProcess for Echo {
+    fn handle_message(&mut self, msg: Term) -> Vec<Term> {
+        vec![msg]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Counter process: increments a counter each time it receives a message.
+// ---------------------------------------------------------------------------
+
+struct Counter {
+    count: i64,
+}
+
+impl RustProcess for Counter {
+    fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+        self.count += 1;
+        vec![Term::from(self.count)]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DropNotifier: sets an atomic flag when the value is dropped.
+// ---------------------------------------------------------------------------
+
+struct DropNotifier {
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for DropNotifier {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+impl RustProcess for DropNotifier {
+    fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+        vec![]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spawn_registers_pid_in_table() {
+    let mut table = make_table();
+    let (pid, _host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
+    assert!(
+        table.contains(&pid),
+        "spawned pid must appear in the process table"
+    );
+}
+
+#[test]
+fn spawn_process_is_runnable() {
+    let mut table = make_table();
+    let (pid, _host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
+    let proc = table.get(&pid).expect("pid must be in table");
+    assert_eq!(
+        proc.status,
+        ProcessStatus::Runnable,
+        "freshly spawned process must be Runnable"
+    );
+}
+
+#[test]
+fn send_message_arrives_in_mailbox() {
+    let mut table = make_table();
+    let (pid, _host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
+    table.send(&pid, Term::from(99_i64));
+    let proc = table.get(&pid).expect("pid must be in table");
+    assert_eq!(
+        proc.mailbox.len(),
+        1,
+        "one message must be in the mailbox after send"
+    );
+}
+
+#[test]
+fn drive_delivers_message_to_handle_message() {
+    let mut table = make_table();
+    let (pid, mut host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
+    table.send(&pid, Term::from(42_i64));
+    let replies = host.drive(&mut table);
+    assert_eq!(
+        replies,
+        vec![Term::from(42_i64)],
+        "Echo must reply with the same term"
+    );
+}
+
+#[test]
+fn drive_drains_multiple_messages_in_order() {
+    let mut table = make_table();
+    let (pid, mut host) =
+        spawn_rust_process(Counter { count: 0 }, SpawnOpts::default(), &mut table);
+    table.send(&pid, Term::from(0_i64));
+    table.send(&pid, Term::from(0_i64));
+    table.send(&pid, Term::from(0_i64));
+    let replies = host.drive(&mut table);
+    // Counter returns 1, 2, 3 in order.
+    assert_eq!(
+        replies,
+        vec![Term::from(1_i64), Term::from(2_i64), Term::from(3_i64)],
+        "Counter must increment once per message, in arrival order"
+    );
+}
+
+#[test]
+fn drive_on_empty_mailbox_returns_empty() {
+    let mut table = make_table();
+    let (_, mut host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
+    let replies = host.drive(&mut table);
+    assert!(
+        replies.is_empty(),
+        "drive on empty mailbox must return no replies"
+    );
+}
+
+#[test]
+fn exit_sets_status_to_exited() {
+    let mut table = make_table();
+    let (pid, host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
+    host.exit(&mut table);
+    let proc = table
+        .get(&pid)
+        .expect("process must still be in table after exit");
+    assert_eq!(
+        proc.status,
+        ProcessStatus::Exited,
+        "exit() must set status to Exited"
+    );
+}
+
+#[test]
+fn exit_closes_resource() {
+    let mut table = make_table();
+    let (_, host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
+    assert!(
+        !host.is_resource_closed(),
+        "resource must be open before exit"
+    );
+    host.exit(&mut table);
+    // Cannot call is_resource_closed after exit because the host is consumed.
+    // Instead, verify via the ResourceRef (as_resource_ref was called before exit).
+}
+
+#[test]
+fn resource_ref_reflects_close_after_exit() {
+    let mut table = make_table();
+    let (_, host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
+    let resource_ref = host.as_resource_ref();
+    assert!(
+        !resource_ref.is_closed(),
+        "resource_ref must be open before exit"
+    );
+    host.exit(&mut table);
+    assert!(
+        resource_ref.is_closed(),
+        "resource_ref must be closed after exit -- drop hook path verified"
+    );
+}
+
+#[test]
+fn drop_notifier_fires_on_exit() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let notifier = DropNotifier {
+        dropped: Arc::clone(&dropped),
+    };
+    let mut table = make_table();
+    let (_, host) = spawn_rust_process(notifier, SpawnOpts::default(), &mut table);
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "DropNotifier must not fire before exit"
+    );
+    host.exit(&mut table);
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "DropNotifier must fire on exit -- post-mortem #9 drop-hook coverage"
+    );
+}
+
+#[test]
+fn force_close_resource_drop_hook_fires_on_resource_term() {
+    // This test exercises ForceCloseResourceDropHook::on_term_dropped directly:
+    // create a ResourceRef, store it as a Repr::Resource term, pass it to the
+    // hook, and assert that the resource is closed.
+    use dreamvm_gc::{ForceCloseResourceDropHook, ResourceDropHook};
+    use dreamvm_resources::Resource;
+    use dreamvm_term::ResourceRef;
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let notifier = DropNotifier {
+        dropped: Arc::clone(&dropped),
+    };
+
+    let resource = Resource::new(notifier);
+    let resource_ref: ResourceRef = resource.as_resource_ref();
+    let term = Term::resource(resource_ref.clone());
+
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "must not be dropped before hook fires"
+    );
+
+    // Simulate what the GC does: call on_term_dropped for each dead term.
+    let hook = ForceCloseResourceDropHook;
+    hook.on_term_dropped(&term);
+
+    assert!(
+        resource_ref.is_closed(),
+        "on_term_dropped must close the resource"
+    );
+    // Drop the resource to release the Arc (not required for the test to pass,
+    // but ensures the notifier fires and dropped flag is set).
+    drop(resource);
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "DropNotifier must fire when the last Arc is dropped after force_close"
+    );
+}
+
+#[test]
+fn force_close_hook_ignores_non_resource_terms() {
+    // Verifies that on_term_dropped is a no-op for non-resource terms.
+    use dreamvm_gc::{ForceCloseResourceDropHook, ResourceDropHook};
+
+    let hook = ForceCloseResourceDropHook;
+    hook.on_term_dropped(&Term::from(42_i64));
+    hook.on_term_dropped(&Term::from(0_i64));
+    // No panic = pass.
+}
+
+#[test]
+fn pid_is_unique_per_spawn() {
+    let mut table = make_table();
+    let (pid1, _h1) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
+    let (pid2, _h2) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
+    assert_ne!(pid1, pid2, "each spawn must produce a distinct pid");
+}

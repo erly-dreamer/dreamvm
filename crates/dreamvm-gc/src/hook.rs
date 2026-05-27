@@ -18,7 +18,7 @@
 //! accepts `None` for the hook slot, which is the correct value until
 //! `dreamvm-resources` is wired up.
 
-use dreamvm_term::Term;
+use dreamvm_term::{Repr, Term};
 
 // ---------------------------------------------------------------------------
 // ResourceDropHook
@@ -92,5 +92,54 @@ impl ResourceDropHook for NoopResourceDropHook {
     /// no leak can occur.
     fn on_term_dropped(&self, _term: &Term) {
         // No-op. Replace with a real hook at B2.
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ForceCloseResourceDropHook
+// ---------------------------------------------------------------------------
+
+/// A `ResourceDropHook` that calls `force_close()` on every `Repr::Resource`
+/// term the GC is about to collect.
+///
+/// This is the production hook installed at B2 (`dreamvm-rust-process`).
+/// It replaces `NoopResourceDropHook` at the two P1-stubbed call sites:
+/// - `dreamvm-sched`: `gc_minor` in the per-slot GC trigger.
+/// - `dreamvm-process::SignalDispatch::hibernate`.
+///
+/// ## Contract
+///
+/// For each dead term:
+/// - If the term is `Repr::Resource(ref)`: call `ref.close()`, which calls
+///   `ErasedResource::force_close()` on the underlying `ResourceInner<T>`,
+///   running `T::drop` immediately (idempotent if already closed).
+/// - For all other term variants: no-op; the term's own `Drop` impl runs
+///   when the GC drops the `Term` value normally.
+///
+/// ## OTP analogy
+///
+/// OTP's `enif_release_resource` / `enif_make_resource` lifecycle: when the
+/// last term reference to a NIF resource is collected, `driver_data_term_io`
+/// drops the resource handle and calls the resource type's destructor. DREAM's
+/// hook achieves the same semantics for `Repr::Resource` terms.
+/// OTP source: `erts/emulator/beam/erl_nif.c` -- `erts_nif_resource_dtor`.
+///
+/// ## Thread safety
+///
+/// `ForceCloseResourceDropHook` is `Send + 'static`. It has no state;
+/// `force_close` is thread-safe because `ResourceInner<T>` uses a `Mutex`.
+pub struct ForceCloseResourceDropHook;
+
+impl ResourceDropHook for ForceCloseResourceDropHook {
+    /// Close any resource term that the GC is about to collect.
+    ///
+    /// If `term` is `Repr::Resource(ref)`, calls `ref.close()` to run the
+    /// explicit-close path (drops the wrapped `T` immediately, idempotent).
+    /// All other term variants are silently ignored; their `Drop` impls run
+    /// normally when the GC drops the `Term` value.
+    fn on_term_dropped(&self, term: &Term) {
+        if let Repr::Resource(ref resource_ref) = term.0 {
+            resource_ref.close();
+        }
     }
 }

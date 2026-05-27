@@ -209,6 +209,35 @@ impl<T: ResourceState> Resource<T> {
         }
     }
 
+    /// Borrow the wrapped value mutably, applying `f` to it.
+    ///
+    /// Same contract as `with_value` but provides a `&mut T` borrow.
+    /// Required by consumers that need to mutate the wrapped value (for
+    /// example, `dreamvm-rust-process::RustProcessHost::drive` calls
+    /// `RustProcess::handle_message(&mut self, ...)` through this method).
+    ///
+    /// The lock is held only for the duration of `f`; the same re-entrance
+    /// and blocking-I/O warnings from `with_value` apply.
+    ///
+    /// # Errors
+    ///
+    /// - `ResourceError::AlreadyClosed`: the resource was closed before or
+    ///   during this call.
+    pub fn with_value_mut<F, R>(&self, f: F) -> Result<R, ResourceError>
+    where
+        F: FnOnce(&mut T) -> R,
+    {
+        let mut guard = self
+            .inner
+            .value
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_mut() {
+            Some(value) => Ok(f(value)),
+            None => Err(ResourceError::AlreadyClosed),
+        }
+    }
+
     /// Produce a type-erased `ResourceRef` pointing to the same allocation.
     ///
     /// `ResourceRef` is the handle stored in `Term::Resource` (added to

@@ -8,6 +8,12 @@ description = "Rust-as-BEAM-process host: first real consumer of dreamvm-resourc
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-gc = { path = "../dreamvm-gc" }
+dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-mailbox = { path = "../dreamvm-mailbox" }
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+erly-symbols = { workspace = true }
 
 [lints]
 workspace = true

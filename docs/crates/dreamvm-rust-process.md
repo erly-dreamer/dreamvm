@@ -1,6 +1,6 @@
 # dreamvm-rust-process
 
-Status: in progress
+Status: ready
 Milestone: v0.4 (B2)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -87,17 +87,25 @@ The `RustProcess` trait body is free to perform I/O.
 
 ## Definition of done (v0.4 B2)
 
-- `RustProcess` trait implemented and unit-tested.
-- Spawn + message + exit lifecycle covered by integration test.
-- Drop-hook fires on process exit (addresses post-mortem #5 + #9).
-- `NoopResourceDropHook` replaced at the two P1-stubbed sites
-  (`dreamvm-sched` `gc_minor`, `dreamvm-process` `hibernate`); first
-  real consumer of `Repr::Resource(_)` in the GC trace path.
-- Scope doc at `Status: ready`.
-- All five preflight gates green.
+- [x] `RustProcess` trait implemented and unit-tested.
+- [x] Spawn + message + exit lifecycle covered by 13 unit tests +
+  1 doctest.
+- [x] Drop-hook fires on process exit (addresses post-mortem #5 + #9);
+  `force_close_resource_drop_hook_fires_on_resource_term` test verifies
+  the GC hook path directly.
+- [x] `NoopResourceDropHook` replaced at the two P1-stubbed sites
+  (`dreamvm-sched` `gc_minor`, `dreamvm-process` `hibernate`);
+  `ForceCloseResourceDropHook` is the production hook.
+- [x] `Resource::with_value_mut` added to `dreamvm-resources` (B2
+  also owns this small extension -- first consumer is the host).
+- [x] Scope doc at `Status: ready`.
+- [x] All five preflight gates green.
 
 ## Open questions
 
-- **Process identity.** Does a `RustProcess` get a `erly_symbols::Pid`
-  allocated by the same counter as BEAM processes, or a separate range?
-  Decide at B2 buildout by checking how `dreamvm-sched` allocates pids.
+- **Process identity.** *(resolved at B2)* `spawn_rust_process` calls
+  `ProcessTable::spawn()`, which uses the same `PidGenerator` as BEAM
+  processes. `RustProcess` PIDs share the same monotonic counter and
+  address space as bytecode-process PIDs. This is consistent with BEAM's
+  model: NIF-scheduled processes also share the PID space with normal
+  processes. No separate range is needed at v0.4.

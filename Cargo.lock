@@ -837,7 +837,13 @@ dependencies = [
 name = "dreamvm-rust-process"
 version = "0.3.0"
 dependencies = [
+ "dreamvm-atom-table",
+ "dreamvm-gc",
+ "dreamvm-mailbox",
+ "dreamvm-process",
+ "dreamvm-resources",
  "dreamvm-term",
+ "erly-symbols",
 ]
 
 [[package]]
