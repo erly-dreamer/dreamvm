@@ -1266,6 +1266,13 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         Instruction::RecvMarkerClear { .. } => Some("RecvMarkerClear"),
         Instruction::RecvMarkerUse { .. } => Some("RecvMarkerUse"),
         Instruction::Bif0 { .. } => Some("Bif0"),
+
+        // Any IR variant not explicitly enumerated above is unsupported
+        // at Tier 1 and deopts to the interpreter. Keeping a wildcard arm
+        // means the JIT compiles cleanly when new IR variants land in
+        // other chunks (G1's TryCaseEnd / IfEnd / HasMapFields, additional
+        // type-test opcodes, etc.) without forcing a JIT update in lockstep.
+        _ => Some("OtherUnsupported"),
     }
 }
 
