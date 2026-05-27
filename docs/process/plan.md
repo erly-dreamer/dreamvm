@@ -202,15 +202,20 @@ headline goal). 1.0 sweep triggers post-v0.5 per ADR 0007.
 Items surfaced from in-flight v0.4 opus reviews. Each routes to a
 specific chunk; clear this section before the next plan sync.
 
-- **G1 scope-shortfall** (review-equivalent triage of G1's report):
-  G1 (`4333ce9`) shipped IR-lowering substrate + 15 BIFs + 3 opcodes
-  so the OTP behaviour `.beam` files load, but the test names
-  (`otp_*_lowers_to_ir`) reveal the headline acceptance
-  (`gen_server:start_link` + `call` + state evolution) was NOT
-  delivered. G1b dispatched (in-flight worktree) to actually exercise
-  the behaviours end-to-end. Process-dictionary `erlang:get/1`/`put/2`
-  stubs from G1 must become real per-process `Vec<(Term, Term)>` for
-  proc_lib to work; flagged for G1b.
+- **G1 + G1b shipped substrate + 6-ignored partial.** G1b (commit
+  `65d7417`) added ~1500 LoC of real-process-dictionary + scheduler-
+  integration + 4 stdlib BIFs + new fixture (`g1b_driver`), but the
+  headline `g1b_gen_server_full_lifecycle` test fails (gen_server's
+  bytecode hits a `get_tuple_element` opcode on `Nil` at ip=1475
+  during `gen_server:call`). Test is `#[ignore]`'d with the concrete
+  blocker pointer; 3 diagnostic-only tests also `#[ignore]`'d as
+  debug scaffolding for G1c. Original G1b agent crashed on
+  "API Error: Overloaded" after 698 tool uses; the substrate was
+  salvaged from the worktree by the coordinator (per the
+  context-exhaustion protocol).  Routes to **G1c**: trace the
+  register flow into ip=1475, identify the off-by-one or unhandled
+  case, then finish supervisor / gen_statem / application / cross-
+  node coverage.
 - **B2 opus review NEEDS-FIX** (3 items):
   1. `SignalDispatch::hibernate` passes `&[]` as GC roots to
      `heap.hibernate(...)`; OTP's `garbage_collect_hibernate` uses
@@ -262,6 +267,24 @@ specific chunk; clear this section before the next plan sync.
      shim is missing); needs an HO-bif shape since they take a fun.
   Plus scope-doc drift in `dreamvm-ets.md` (still claims no
   ets:* BIF dispatch exists; A5 shipped 22 entries).
+- **A2 + A3 + G2-prep opus review** (verdicts: A2 READY,
+  A3 NEEDS-FIX, G2-prep NEEDS-FIX):
+  - **A3**: `update_counter` uses `wrapping_add` on `i64` -> values
+    above `i64::MAX/2` silently wrap. Rejects `Repr::BigInt`
+    counter fields and bigint `Incr` args with `badarg`. OTP
+    accepts both small and big integers. Real BEAM-compat
+    divergence (Principle 4) with no oracle coverage. ~80 LoC
+    fix + new oracle vectors for overflow + bigint.
+  - **G2-prep**: atom-control-char escaping gap (DREAM only
+    escapes `'` and `\\`; OTP also escapes `\n \r \t` via
+    `write_string1` in quoted atoms). `dreamvm-term.md` scope
+    doc still lists Display + Resource-Display-format as
+    queued. Test gaps (NaN float, Fun, Resource, NonValue,
+    deeply-nested tuples). ~60 LoC fix.
+- **B2-fixup retry needed.** First B2-fixup agent crashed on
+  "API Error: Overloaded" after 3 tool uses (didn't write
+  anything). Re-dispatch the same brief (3 items: Drop impl,
+  exit() doc reconciliation, hibernate-roots routes to G2-main).
 
 ## Open questions
 
