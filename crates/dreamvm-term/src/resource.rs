@@ -22,6 +22,7 @@
 //! `T: ResourceState`. Callers that need the typed `T` hold a `Resource<T>` directly;
 //! `ResourceRef` is for term-level storage only.
 
+use std::any::Any;
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
@@ -53,6 +54,24 @@ pub trait ErasedResource: Send + Sync {
     ///
     /// Idempotent: calling on an already-closed resource is a no-op.
     fn force_close(&self);
+
+    /// Return `self` as `&dyn Any` for typed downcast.
+    ///
+    /// BIF implementations that store typed state in a `Repr::Resource` term
+    /// need to downcast back to their concrete type after receiving the term as
+    /// an argument. This method provides the `Any` view required by
+    /// `Any::downcast_ref`.
+    ///
+    /// OTP analog: `enif_get_resource` in `erl_nif.c` -- typed downcast from
+    /// an opaque NIF resource term to the concrete resource type.
+    ///
+    /// ## Implementor note
+    ///
+    /// Every implementor should return `self`. The blanket impl on
+    /// `ResourceInner<T>` in `dreamvm-resources` delegates to the inner value's
+    /// `Any` impl. Custom implementors (like the streaming hash BIF) return
+    /// `self` directly.
+    fn as_any(&self) -> &dyn Any;
 }
 
 // ---------------------------------------------------------------------------
@@ -159,6 +178,16 @@ impl ResourceRef {
     #[doc(hidden)]
     pub fn as_ptr(&self) -> *const () {
         Arc::as_ptr(&self.inner) as *const ()
+    }
+
+    /// Return the inner `ErasedResource` as `&dyn Any` for typed downcast.
+    ///
+    /// Delegates to `ErasedResource::as_any`. BIF implementations use this to
+    /// downcast a `Repr::Resource` term back to their concrete state type.
+    ///
+    /// OTP analog: `enif_get_resource` in `erl_nif.c`.
+    pub fn as_erased_any(&self) -> &dyn Any {
+        self.inner.as_any()
     }
 }
 

@@ -4,12 +4,13 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "crypto:hash/2 + crypto:strong_rand_bytes/1 BIFs via ring + tiny-keccak + md-5"
+description = "crypto:hash/2, crypto:hash_xof/3, crypto:mac/4, crypto:hash_init/1 + update/2 + final/1 BIFs"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-resources = { path = "../dreamvm-resources" }
 erly-symbols = { workspace = true }
 ring = { workspace = true }
 # SHA3 (sha3_256, sha3_512) -- ring 0.17 does not expose SHA-3; tiny-keccak is
@@ -20,6 +21,21 @@ tiny-keccak = { workspace = true }
 # md-5 is the RustCrypto crate used by the wider ecosystem.
 # OTP source: lib/crypto/c_src/crypto.c uses OpenSSL's EVP_md5.
 md-5 = { workspace = true }
+# v0.4 A2 algorithm sweep: RustCrypto ecosystem crates sharing digest 0.10.
+# sha2: SHA-224, SHA-384, SHA-512/224, SHA-512/256 (ring exposes 256/512 only).
+# sha3: SHA3-224, SHA3-384 (plus sha3_256/sha3_512 and SHAKE128/256).
+#       Replaces tiny-keccak for the full SHA-3 family; tiny-keccak is kept for
+#       sha3_256/sha3_512 compat (same bytes; using sha3 crate going forward).
+# ripemd: RIPEMD-160. OTP: lib/crypto/c_src/hash.c EVP_ripemd160 path.
+# sm3: Chinese national standard SM3. OTP 25+: lib/crypto/c_src/hash.c EVP_sm3 path.
+# hmac: HMAC over any digest 0.10 hash. OTP: lib/crypto/c_src/mac.c HMAC path.
+# digest: DynDigest trait for type-erased streaming hash state in hash_init/update/final.
+sha2 = { workspace = true }
+sha3 = { workspace = true }
+ripemd = { workspace = true }
+sm3 = { workspace = true }
+hmac = { workspace = true }
+digest = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }

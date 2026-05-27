@@ -79,6 +79,15 @@ impl<T: ResourceState> ErasedResource for ResourceInner<T> {
             let _ = guard.take(); // T::drop runs here if Some
         }
     }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        // Returns the `ResourceInner<T>` itself as `&dyn Any`.
+        // BIF callers that stored state via `Resource<T>` downcast to
+        // `ResourceInner<T>` and then use `with_value` to get `&T`.
+        // Alternatively, custom `ErasedResource` implementors (like the
+        // streaming hash BIF's `HashStateResource`) return `self` directly.
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------

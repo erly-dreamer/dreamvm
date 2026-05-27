@@ -1883,6 +1883,9 @@ mod tests {
         fn force_close(&self) {
             self.0.store(true, AOrdering::Relaxed);
         }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
     }
 
     fn make_resource_ref() -> crate::resource::ResourceRef {

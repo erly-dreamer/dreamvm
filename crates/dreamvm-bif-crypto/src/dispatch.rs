@@ -1,6 +1,6 @@
 //! BIF registry and runtime dispatch table for `dreamvm-bif-crypto`.
 //!
-//! [`BIF_REGISTRY`] is a static array of all `crypto:*` BIFs shipped at v0.3.
+//! [`BIF_REGISTRY`] is a static array of all `crypto:*` BIFs shipped at v0.4 A2.
 //! [`BifTable`] is built once at VM startup by walking the registry and
 //! indexing entries by MFA (`(module, function, arity)`).
 //!
@@ -13,23 +13,39 @@ use dreamvm_error::Exception;
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
-use crate::hash::bif_hash_2_inner;
+use crate::hash::{bif_hash_2_inner, bif_hash_xof_3_inner};
+use crate::mac::bif_mac_4_inner;
 use crate::rand::bif_strong_rand_bytes_1_inner;
+use crate::streaming::{bif_hash_final_1_inner, bif_hash_init_1_inner, bif_hash_update_2_inner};
 
 // ---------------------------------------------------------------------------
 // BifFn
 // ---------------------------------------------------------------------------
 
-/// The v0.3 BIF function pointer type (matches `dreamvm-bif-erlang`'s shape).
+/// The v0.4 BIF function pointer type (matches `dreamvm-bif-erlang`'s shape).
 pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
 
 // ---------------------------------------------------------------------------
 // Reduction costs
 // ---------------------------------------------------------------------------
 
-/// Baseline cost for a one-shot hash BIF. Dominated by ring/keccak internals;
-/// this accounts for dispatch overhead on top.
+/// Baseline cost for a one-shot hash BIF.
 const CRYPTO_HASH_COST: u32 = 10;
+
+/// Baseline cost for `hash_xof/3` (same as hash/2 for now).
+const CRYPTO_HASH_XOF_COST: u32 = 10;
+
+/// Baseline cost for HMAC (two hash passes over the data).
+const CRYPTO_MAC_COST: u32 = 20;
+
+/// Baseline cost for `hash_init` (allocates resource).
+const CRYPTO_HASH_INIT_COST: u32 = 5;
+
+/// Baseline cost for `hash_update` (clone + hash chunk).
+const CRYPTO_HASH_UPDATE_COST: u32 = 10;
+
+/// Baseline cost for `hash_final` (clone + finalize).
+const CRYPTO_HASH_FINAL_COST: u32 = 8;
 
 /// Baseline cost for `strong_rand_bytes`. OS syscall-backed; higher cost.
 const CRYPTO_RAND_COST: u32 = 15;
@@ -41,6 +57,36 @@ const CRYPTO_RAND_COST: u32 = 15;
 fn shim_hash_2(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_hash_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_hash_xof_3(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_hash_xof_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
+}
+
+fn shim_mac_4(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 4);
+    bif_mac_4_inner(
+        args[0].clone(),
+        args[1].clone(),
+        args[2].clone(),
+        args[3].clone(),
+    )
+}
+
+fn shim_hash_init_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_hash_init_1_inner(args[0].clone())
+}
+
+fn shim_hash_update_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_hash_update_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_hash_final_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_hash_final_1_inner(args[0].clone())
 }
 
 fn shim_strong_rand_bytes_1(args: &[Term]) -> Result<Term, Exception> {
@@ -70,14 +116,16 @@ pub struct BifEntry {
 // BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// The v0.3 static BIF registry for `crypto:*`.
+/// The v0.4 A2 static BIF registry for `crypto:*`.
 ///
-/// Two BIFs shipped:
-/// - `crypto:hash/2` (one-shot hash, six algorithms).
-/// - `crypto:strong_rand_bytes/1` (CSPRNG bytes).
-///
-/// Streaming hash (`hash_init/1`, `hash_update/2`, `hash_final/1`) is deferred;
-/// see crate-level documentation for the engineering reason.
+/// BIFs shipped:
+/// - `crypto:hash/2` -- one-shot hash; 14 algorithms.
+/// - `crypto:hash_xof/3` -- XOF hash (shake128, shake256); variable output.
+/// - `crypto:mac/4` -- HMAC over any supported hash algorithm.
+/// - `crypto:hash_init/1` -- start a streaming hash accumulator.
+/// - `crypto:hash_update/2` -- feed data into a streaming hash.
+/// - `crypto:hash_final/1` -- finalize a streaming hash and return the digest.
+/// - `crypto:strong_rand_bytes/1` -- CSPRNG bytes.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {
         module: "crypto",
@@ -85,6 +133,41 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: CRYPTO_HASH_COST,
         func: shim_hash_2,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "hash_xof",
+        arity: 3,
+        cost: CRYPTO_HASH_XOF_COST,
+        func: shim_hash_xof_3,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "mac",
+        arity: 4,
+        cost: CRYPTO_MAC_COST,
+        func: shim_mac_4,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "hash_init",
+        arity: 1,
+        cost: CRYPTO_HASH_INIT_COST,
+        func: shim_hash_init_1,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "hash_update",
+        arity: 2,
+        cost: CRYPTO_HASH_UPDATE_COST,
+        func: shim_hash_update_2,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "hash_final",
+        arity: 1,
+        cost: CRYPTO_HASH_FINAL_COST,
+        func: shim_hash_final_1,
     },
     BifEntry {
         module: "crypto",

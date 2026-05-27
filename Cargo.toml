@@ -94,6 +94,16 @@ tokio = { version = "1", features = ["net", "rt", "io-util", "time", "sync", "ma
 # Lifted from per-crate pins at v0.4 W0 (#14).
 tiny-keccak = { version = "2.0", features = ["sha3"] }
 md-5 = "0.10"
+# v0.4 A2 crypto sweep: RustCrypto digest ecosystem (sha2, sha3, ripemd, sm3, hmac).
+# All crates are from the RustCrypto project and use the shared digest 0.10 trait.
+# OTP citation: lib/crypto/c_src/hash.c (EVP_sha224/384/512_224/512_256 paths),
+#               lib/crypto/c_src/mac.c (HMAC via EVP_MAC_CTX).
+sha2 = "0.10"
+sha3 = "0.10"
+ripemd = "0.1"
+sm3 = "0.4"
+hmac = "0.12"
+digest = "0.10"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

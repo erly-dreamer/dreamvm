@@ -186,13 +186,197 @@ input_hex = ""
 expected_hex = "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26"
 
 # ---------------------------------------------------------------------------
+# crypto:hash/2 -- sha224 (SHA-2 family; ring exposes 256/512 only)
+#
+# Verified against OTP 28.3:
+#   1> crypto:hash(sha224, <<"abc">>).
+#   hex: 23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7
+#   2> crypto:hash(sha224, <<>>).
+#   hex: d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f
+# Reference: NIST FIPS 180-4.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "hash_sha224_abc"
+function = "hash"
+algo = "sha224"
+input_hex = "616263"
+expected_hex = "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+
+[[entries]]
+name = "hash_sha224_empty"
+function = "hash"
+algo = "sha224"
+input_hex = ""
+expected_hex = "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"
+
+# ---------------------------------------------------------------------------
+# crypto:hash/2 -- sha384
+#
+# Verified against OTP 28.3:
+#   1> crypto:hash(sha384, <<"abc">>).
+#   hex: cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7
+# Reference: NIST FIPS 180-4.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "hash_sha384_abc"
+function = "hash"
+algo = "sha384"
+input_hex = "616263"
+expected_hex = "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+
+[[entries]]
+name = "hash_sha384_empty"
+function = "hash"
+algo = "sha384"
+input_hex = ""
+expected_hex = "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+
+# ---------------------------------------------------------------------------
+# crypto:hash/2 -- sha512_224 (SHA-512/224 truncation; OTP 24+)
+#
+# Verified against OTP 28.3:
+#   1> crypto:hash(sha512_224, <<"abc">>).
+#   hex: 4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa
+# Reference: NIST FIPS 180-4, Section 5.3.6.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "hash_sha512_224_abc"
+function = "hash"
+algo = "sha512_224"
+input_hex = "616263"
+expected_hex = "4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa"
+
+[[entries]]
+name = "hash_sha512_224_empty"
+function = "hash"
+algo = "sha512_224"
+input_hex = ""
+expected_hex = "6ed0dd02806fa89e25de060c19d3ac86cabb87d6a0ddd05c333b84f4"
+
+# ---------------------------------------------------------------------------
+# crypto:hash/2 -- sha512_256 (SHA-512/256 truncation; OTP 24+)
+#
+# Verified against OTP 28.3:
+#   1> crypto:hash(sha512_256, <<"abc">>).
+#   hex: 53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23
+# Reference: NIST FIPS 180-4, Section 5.3.7.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "hash_sha512_256_abc"
+function = "hash"
+algo = "sha512_256"
+input_hex = "616263"
+expected_hex = "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23"
+
+[[entries]]
+name = "hash_sha512_256_empty"
+function = "hash"
+algo = "sha512_256"
+input_hex = ""
+expected_hex = "c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a"
+
+# ---------------------------------------------------------------------------
+# crypto:hash/2 -- sha3_224 (NIST FIPS 202; OTP 26+)
+#
+# Verified against OTP 28.3:
+#   1> crypto:hash(sha3_224, <<"abc">>).
+#   hex: e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "hash_sha3_224_abc"
+function = "hash"
+algo = "sha3_224"
+input_hex = "616263"
+expected_hex = "e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf"
+
+[[entries]]
+name = "hash_sha3_224_empty"
+function = "hash"
+algo = "sha3_224"
+input_hex = ""
+expected_hex = "6b4e03423667dbb73b6e15454f0eb1abd4597f9a1b078e3f5b5a6bc7"
+
+# ---------------------------------------------------------------------------
+# crypto:hash/2 -- sha3_384 (NIST FIPS 202; OTP 26+)
+#
+# Verified against OTP 28.3:
+#   1> crypto:hash(sha3_384, <<"abc">>).
+#   hex: ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "hash_sha3_384_abc"
+function = "hash"
+algo = "sha3_384"
+input_hex = "616263"
+expected_hex = "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25"
+
+[[entries]]
+name = "hash_sha3_384_empty"
+function = "hash"
+algo = "sha3_384"
+input_hex = ""
+expected_hex = "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004"
+
+# ---------------------------------------------------------------------------
+# crypto:hash/2 -- ripemd160 (shipped at v0.4; was deferred at v0.3)
+#
+# Verified against OTP 28.3:
+#   1> crypto:hash(ripemd160, <<"abc">>).
+#   hex: 8eb208f7e05d987a9b044a8e98c6b087f15a0bfc
+# Reference: ISO/IEC 10118-3 standard test vector.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "hash_ripemd160_abc"
+function = "hash"
+algo = "ripemd160"
+input_hex = "616263"
+expected_hex = "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"
+
+[[entries]]
+name = "hash_ripemd160_empty"
+function = "hash"
+algo = "ripemd160"
+input_hex = ""
+expected_hex = "9c1185a5c5e9fc54612808977ee8f548b2258d31"
+
+# ---------------------------------------------------------------------------
+# crypto:hash/2 -- sm3 (Chinese national standard GM/T 0004-2012; OTP 25+)
+#
+# Verified against OTP 28.3:
+#   1> crypto:hash(sm3, <<"abc">>).
+#   hex: 66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0
+# Reference: GM/T 0004-2012 standard.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "hash_sm3_abc"
+function = "hash"
+algo = "sm3"
+input_hex = "616263"
+expected_hex = "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0"
+
+[[entries]]
+name = "hash_sm3_empty"
+function = "hash"
+algo = "sm3"
+input_hex = ""
+expected_hex = "1ab21d8355cfa17f8e61194831e81a8f22bec8c728fefb747ed035eb5082aa2b"
+
+# ---------------------------------------------------------------------------
 # crypto:hash/2 -- error cases
 # ---------------------------------------------------------------------------
 
 [[entries]]
-name = "hash_notsup_unsupported_atom"
+name = "hash_notsup_unknown_atom"
 function = "hash"
-algo = "ripemd160"
+algo = "blake3"
 input_hex = "616263"
 expected_exception = "error:notsup"
 
@@ -202,3 +386,102 @@ function = "hash"
 algo = "blake2b"
 input_hex = "616263"
 expected_exception = "error:notsup"
+
+# ---------------------------------------------------------------------------
+# crypto:hash_xof/3 -- shake128 and shake256
+#
+# OTP API: crypto:hash_xof(Type, Data, LengthInBits) -> binary().
+# Length is in BITS (verified against OTP 28.3).
+#   1> byte_size(crypto:hash_xof(shake128, <<"abc">>, 256)).
+#   32
+#   So 256 bits -> 32 bytes.
+#
+# Verified against OTP 28.3:
+#   crypto:hash_xof(shake128, <<"abc">>, 256) =
+#     5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8
+#   crypto:hash_xof(shake256, <<"abc">>, 512) =
+#     483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "hash_xof_shake128_abc_256bits"
+function = "hash_xof"
+algo = "shake128"
+input_hex = "616263"
+output_bits = 256
+expected_hex = "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8"
+
+[[entries]]
+name = "hash_xof_shake128_empty_256bits"
+function = "hash_xof"
+algo = "shake128"
+input_hex = ""
+output_bits = 256
+expected_hex = "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26"
+
+[[entries]]
+name = "hash_xof_shake256_abc_512bits"
+function = "hash_xof"
+algo = "shake256"
+input_hex = "616263"
+output_bits = 512
+expected_hex = "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4"
+
+[[entries]]
+name = "hash_xof_shake256_empty_512bits"
+function = "hash_xof"
+algo = "shake256"
+input_hex = ""
+output_bits = 512
+expected_hex = "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be"
+
+# ---------------------------------------------------------------------------
+# crypto:mac/4 -- HMAC
+#
+# OTP API: crypto:mac(hmac, Hash, Key, Data) -> binary().
+# Verified against OTP 28.3 with Key = <<"testkey">>, Data = <<"hello world">>.
+#   crypto:mac(hmac, sha256, <<"testkey">>, <<"hello world">>) =
+#     15c20fd44861395effc1d2ea3190fb7e56717be406e3de0b080443853e17c877
+#   crypto:mac(hmac, sha512, <<"testkey">>, <<"hello world">>) =
+#     0d972437df5de4db914f050aa65e72439ea7508ee0a5009d02958a19ebc0bcc7603522c7a0b219c98d6d90bd4de6aff4a9b6840a7a416a5e0f45bc83ae488d3e
+#   crypto:mac(hmac, sha, <<"testkey">>, <<"hello world">>) =
+#     797375555a55548b946f1fe98a4a8bb21bf29bdd
+#   crypto:mac(hmac, md5, <<"testkey">>, <<"hello world">>) =
+#     977efc65d93981f343ff875c708b414c
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "mac_hmac_sha256"
+function = "mac"
+mac_type = "hmac"
+algo = "sha256"
+key_hex = "746573746b6579"
+input_hex = "68656c6c6f20776f726c64"
+expected_hex = "15c20fd44861395effc1d2ea3190fb7e56717be406e3de0b080443853e17c877"
+
+[[entries]]
+name = "mac_hmac_sha512"
+function = "mac"
+mac_type = "hmac"
+algo = "sha512"
+key_hex = "746573746b6579"
+input_hex = "68656c6c6f20776f726c64"
+expected_hex = "0d972437df5de4db914f050aa65e72439ea7508ee0a5009d02958a19ebc0bcc7603522c7a0b219c98d6d90bd4de6aff4a9b6840a7a416a5e0f45bc83ae488d3e"
+
+[[entries]]
+name = "mac_hmac_sha1"
+function = "mac"
+mac_type = "hmac"
+algo = "sha"
+key_hex = "746573746b6579"
+input_hex = "68656c6c6f20776f726c64"
+expected_hex = "797375555a55548b946f1fe98a4a8bb21bf29bdd"
+
+[[entries]]
+name = "mac_hmac_md5"
+function = "mac"
+mac_type = "hmac"
+algo = "md5"
+key_hex = "746573746b6579"
+input_hex = "68656c6c6f20776f726c64"
+expected_hex = "977efc65d93981f343ff875c708b414c"
