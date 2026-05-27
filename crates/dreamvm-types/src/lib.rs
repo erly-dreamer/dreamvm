@@ -4,29 +4,700 @@
 //!
 //! Bridges `dreamvm-term`'s runtime `Repr` variants to the static type
 //! information consumed by `dreamvm-jit-cranelift` (v0.4 C1). Provides
-//! the type-tag enumeration and the guard-entry table that lets the JIT
+//! the [`Type`] enumeration and the lattice operations that let the JIT
 //! emit specialised code paths for known-typed values without runtime
 //! dispatch overhead.
 //!
-//! At v0.4 this is the erly-types adapter layer: DREAM's type information
-//! surface maps erly's canonical type descriptors to the JIT's expected
-//! operand types.
+//! The type lattice is flat and `Copy`-friendly by design: a JIT guard
+//! table stores [`Type`] entries directly and compares them without an
+//! arena. This is the key difference from erly-types' BDD-based lattice
+//! (which uses an arena index): erly-types is right for a full
+//! set-theoretic type inference pass; this crate is right for per-call
+//! JIT specialisation guards.
 //!
-//! ## Status (v0.4)
+//! ## Lattice summary
 //!
-//! Stub. Implementation lands in chunk B1. This crate exists to register
-//! the workspace member and layer assignment ahead of the implementation
-//! burst so stub crates do not cause `check-layers` failures in later
-//! A/B chunks that declare a dependency on it.
+//! ```text
+//!   Any
+//!    |
+//!   (concrete types: Integer, BigInt, Atom, Float, Tuple, ...)
+//!    |
+//!   None  (bottom -- the empty type; no value inhabits it)
+//! ```
+//!
+//! - [`meet`] (intersection): `meet(Any, X) = X`;
+//!   `meet(None, X) = None`; overlapping integer ranges merge;
+//!   disjoint integer ranges yield `None`.
+//! - [`join`] (union): `join(None, X) = X`; `join(Any, X) = Any`;
+//!   integer ranges cover; incompatible concrete types widen to `Any`.
+//! - [`satisfies`]: `satisfies(term, Any) = true`;
+//!   `satisfies(term, None) = false`.
 //!
 //! ## Layer
 //!
 //! Layer 6. Depends on `dreamvm-term` (layer 4). Does not depend on
-//! `dreamvm-interp` or any runtime crate above layer 6.
+//! `dreamvm-interp`, `dreamvm-sched`, or any crate above layer 6.
 //!
 //! ## Runtime stance
 //!
 //! Pure data adapter; no I/O, no async. Per ADR 0002.
 
-#[doc(hidden)]
-pub fn stub_marker() {}
+#![forbid(unsafe_code)]
+
+use dreamvm_term::{Repr, Term};
+
+// ---------------------------------------------------------------------------
+// Type
+// ---------------------------------------------------------------------------
+
+/// A flat, `Copy` type descriptor for the DREAM JIT's type-guard machinery.
+///
+/// Each variant covers one shape in the BEAM term universe, at the
+/// granularity the JIT needs to emit specialised code paths. The enum is
+/// `Copy` so it can be stored directly in guard tables without boxing.
+///
+/// ## Design note
+///
+/// This enum is NOT a re-export of erly-types' `Type`/`TypeCtx`. Those
+/// are arena-indexed BDD nodes designed for set-theoretic type inference.
+/// This enum is designed for JIT guard tables -- flat, `Copy`, cheaply
+/// comparable -- at the cost of not representing arbitrary union types
+/// (a failed narrowing falls back to `Any` and the generic code path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Type {
+    /// Top of the lattice. Every BEAM value satisfies `Any`.
+    Any,
+    /// Bottom of the lattice. No BEAM value satisfies `None`.
+    None,
+    /// An integer in the range `[min, max]` (both inclusive).
+    ///
+    /// `i64::MIN` / `i64::MAX` represent the open ends for values that
+    /// fit in `i64`. Bignum integers (outside i64 range) are classified
+    /// as [`Type::BigInt`], not `Integer`.
+    Integer {
+        /// Inclusive lower bound.
+        min: i64,
+        /// Inclusive upper bound.
+        max: i64,
+    },
+    /// A bignum integer (outside the `i64` range). BEAM's `Repr::BigInt`.
+    ///
+    /// The JIT does not currently specialise on bignum ranges; this tag
+    /// is present so [`classify`] is total and
+    /// `satisfies(bignum, Type::Integer{...})` correctly returns `false`.
+    BigInt,
+    /// An IEEE 754 double. BEAM's `Repr::Float`.
+    Float,
+    /// An atom, with an optional specific atom table index.
+    ///
+    /// `Atom { specific: None }` means "any atom".
+    /// `Atom { specific: Some(idx) }` means exactly the atom at that VM
+    /// table index.
+    Atom {
+        /// `Some(index)` for a specific atom; `None` for any atom.
+        specific: Option<u32>,
+    },
+    /// A tuple. `arity` is known when `Some`.
+    Tuple {
+        /// `Some(n)` for a known-arity tuple; `None` for any tuple.
+        arity: Option<u32>,
+    },
+    /// A list (cons cell or the empty list `[]`).
+    List,
+    /// A map.
+    Map,
+    /// A binary (byte string).
+    Binary,
+    /// A process identifier.
+    Pid,
+    /// An Erlang reference.
+    Reference,
+    /// A port identifier.
+    Port,
+    /// A function (fun term / closure). `arity` is known when `Some`.
+    Fun {
+        /// `Some(n)` for a known-arity fun; `None` for any fun.
+        arity: Option<u32>,
+    },
+    /// An opaque resource handle (`Repr::Resource`).
+    Resource,
+}
+
+impl Type {
+    /// The singleton integer type for `n`: `Integer { min: n, max: n }`.
+    #[inline]
+    pub fn integer_singleton(n: i64) -> Self {
+        Type::Integer { min: n, max: n }
+    }
+
+    /// All small integers (those that fit in `i64`). Does not include bignums.
+    #[inline]
+    pub fn integer_any() -> Self {
+        Type::Integer {
+            min: i64::MIN,
+            max: i64::MAX,
+        }
+    }
+
+    /// Any atom (no specific atom pinned).
+    #[inline]
+    pub fn atom_any() -> Self {
+        Type::Atom { specific: None }
+    }
+
+    /// Any tuple, regardless of arity.
+    #[inline]
+    pub fn tuple_any() -> Self {
+        Type::Tuple { arity: None }
+    }
+
+    /// Any fun, regardless of arity.
+    #[inline]
+    pub fn fun_any() -> Self {
+        Type::Fun { arity: None }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// classify
+// ---------------------------------------------------------------------------
+
+/// Classify a runtime `Term` to the most precise `Type` this lattice can
+/// express.
+///
+/// The result is always a concrete type (never `Any` or `None`), except
+/// for `Term::NON_VALUE` which maps to `Type::None` (it is not a valid
+/// BEAM value). Callers that need to distinguish `NON_VALUE` from real
+/// terms should check `Term::is_non_value()` before calling `classify`.
+///
+/// # Example
+///
+/// ```
+/// # use dreamvm_types::{Type, classify};
+/// # use dreamvm_term::Term;
+/// let t = Term::from(42i64);
+/// assert_eq!(classify(&t), Type::Integer { min: 42, max: 42 });
+/// ```
+pub fn classify(term: &Term) -> Type {
+    match &term.0 {
+        Repr::Int(n) => Type::Integer { min: *n, max: *n },
+        Repr::BigInt(_) => Type::BigInt,
+        Repr::Float(_) => Type::Float,
+        Repr::Atom(a) => Type::Atom {
+            specific: Some(a.index()),
+        },
+        Repr::Ref(_) => Type::Reference,
+        Repr::Fun(c) => Type::Fun {
+            arity: Some(c.arity),
+        },
+        Repr::Port(_) => Type::Port,
+        Repr::Resource(_) => Type::Resource,
+        Repr::Pid(_) => Type::Pid,
+        Repr::Tuple(elems) => Type::Tuple {
+            arity: Some(elems.len() as u32),
+        },
+        Repr::Map(_) => Type::Map,
+        Repr::Nil => Type::List,
+        Repr::Cons(_) => Type::List,
+        Repr::Binary(_) => Type::Binary,
+        // NonValue is not a BEAM value; map to None (the empty type).
+        Repr::NonValue => Type::None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// meet (intersection)
+// ---------------------------------------------------------------------------
+
+/// Compute the type intersection `a & b`.
+///
+/// The result is the most precise type whose members inhabit both `a` and `b`.
+///
+/// - `meet(Any, X) = X`
+/// - `meet(None, X) = None`
+/// - `meet(Integer{lo_a..hi_a}, Integer{lo_b..hi_b})` =
+///   `Integer{max(lo_a,lo_b)..min(hi_a,hi_b)}` or `None` if disjoint.
+/// - Same-kind types with compatible constraints: the more specific wins.
+/// - Same-kind types with conflicting constraints: `None`.
+/// - Different-kind types: `None` (a term cannot be both an integer and an atom).
+///
+/// # Example
+///
+/// ```
+/// # use dreamvm_types::{Type, meet};
+/// let a = Type::Integer { min: 0, max: 100 };
+/// let b = Type::Integer { min: 50, max: 150 };
+/// assert_eq!(meet(&a, &b), Type::Integer { min: 50, max: 100 });
+/// ```
+pub fn meet(a: &Type, b: &Type) -> Type {
+    match (a, b) {
+        // Identity rules.
+        (Type::Any, x) | (x, Type::Any) => *x,
+        (Type::None, _) | (_, Type::None) => Type::None,
+
+        // Integer ranges.
+        (
+            Type::Integer {
+                min: a_min,
+                max: a_max,
+            },
+            Type::Integer {
+                min: b_min,
+                max: b_max,
+            },
+        ) => {
+            let lo = (*a_min).max(*b_min);
+            let hi = (*a_max).min(*b_max);
+            if lo <= hi {
+                Type::Integer { min: lo, max: hi }
+            } else {
+                Type::None
+            }
+        }
+
+        // Scalar singletons.
+        (Type::BigInt, Type::BigInt) => Type::BigInt,
+        (Type::Float, Type::Float) => Type::Float,
+        (Type::List, Type::List) => Type::List,
+        (Type::Map, Type::Map) => Type::Map,
+        (Type::Binary, Type::Binary) => Type::Binary,
+        (Type::Pid, Type::Pid) => Type::Pid,
+        (Type::Reference, Type::Reference) => Type::Reference,
+        (Type::Port, Type::Port) => Type::Port,
+        (Type::Resource, Type::Resource) => Type::Resource,
+
+        // Atom: None is "any atom".
+        (Type::Atom { specific: sa }, Type::Atom { specific: sb }) => match (sa, sb) {
+            (None, None) => Type::atom_any(),
+            (Some(a), None) | (None, Some(a)) => Type::Atom { specific: Some(*a) },
+            (Some(a), Some(b)) => {
+                if a == b {
+                    Type::Atom { specific: Some(*a) }
+                } else {
+                    Type::None
+                }
+            }
+        },
+
+        // Tuple: None arity is "any tuple".
+        (Type::Tuple { arity: aa }, Type::Tuple { arity: ba }) => match (aa, ba) {
+            (None, None) => Type::tuple_any(),
+            (Some(a), None) | (None, Some(a)) => Type::Tuple { arity: Some(*a) },
+            (Some(a), Some(b)) => {
+                if a == b {
+                    Type::Tuple { arity: Some(*a) }
+                } else {
+                    Type::None
+                }
+            }
+        },
+
+        // Fun: None arity is "any fun".
+        (Type::Fun { arity: aa }, Type::Fun { arity: ba }) => match (aa, ba) {
+            (None, None) => Type::fun_any(),
+            (Some(a), None) | (None, Some(a)) => Type::Fun { arity: Some(*a) },
+            (Some(a), Some(b)) => {
+                if a == b {
+                    Type::Fun { arity: Some(*a) }
+                } else {
+                    Type::None
+                }
+            }
+        },
+
+        // Different base types: empty intersection.
+        _ => Type::None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// join (union)
+// ---------------------------------------------------------------------------
+
+/// Compute the type union `a | b`.
+///
+/// The result is the smallest type in this lattice that covers both `a` and `b`.
+///
+/// This lattice does NOT represent arbitrary union types. When two concrete
+/// types are joined and neither subsumes the other, the result widens to
+/// `Any` (or the covering supertype for integer ranges and same-kind
+/// generalisations). This is intentionally conservative for the JIT use
+/// case: a failed type guard falls back to the generic code path.
+///
+/// - `join(None, X) = X`
+/// - `join(Any, X) = Any`
+/// - `join(Integer{lo_a..hi_a}, Integer{lo_b..hi_b})` =
+///   `Integer{min(lo_a,lo_b)..max(hi_a,hi_b)}` (covering range).
+/// - Different-kind types widen to `Any`.
+///
+/// # Example
+///
+/// ```
+/// # use dreamvm_types::{Type, join};
+/// let a = Type::Integer { min: 0, max: 10 };
+/// let b = Type::Integer { min: 5, max: 20 };
+/// assert_eq!(join(&a, &b), Type::Integer { min: 0, max: 20 });
+/// ```
+pub fn join(a: &Type, b: &Type) -> Type {
+    match (a, b) {
+        // Identity rules.
+        (Type::None, x) | (x, Type::None) => *x,
+        (Type::Any, _) | (_, Type::Any) => Type::Any,
+
+        // Integer ranges: covering range.
+        (
+            Type::Integer {
+                min: a_min,
+                max: a_max,
+            },
+            Type::Integer {
+                min: b_min,
+                max: b_max,
+            },
+        ) => Type::Integer {
+            min: (*a_min).min(*b_min),
+            max: (*a_max).max(*b_max),
+        },
+
+        // Scalar singletons.
+        (Type::BigInt, Type::BigInt) => Type::BigInt,
+        (Type::Float, Type::Float) => Type::Float,
+        (Type::List, Type::List) => Type::List,
+        (Type::Map, Type::Map) => Type::Map,
+        (Type::Binary, Type::Binary) => Type::Binary,
+        (Type::Pid, Type::Pid) => Type::Pid,
+        (Type::Reference, Type::Reference) => Type::Reference,
+        (Type::Port, Type::Port) => Type::Port,
+        (Type::Resource, Type::Resource) => Type::Resource,
+
+        // Atom: widen to "any atom" unless both are the same specific atom.
+        (Type::Atom { specific: sa }, Type::Atom { specific: sb }) => match (sa, sb) {
+            (None, _) | (_, None) => Type::atom_any(),
+            (Some(a), Some(b)) if a == b => Type::Atom { specific: Some(*a) },
+            (Some(_), Some(_)) => Type::atom_any(),
+        },
+
+        // Tuple: widen to "any tuple" unless both have the same arity.
+        (Type::Tuple { arity: aa }, Type::Tuple { arity: ba }) => match (aa, ba) {
+            (None, _) | (_, None) => Type::tuple_any(),
+            (Some(a), Some(b)) if a == b => Type::Tuple { arity: Some(*a) },
+            (Some(_), Some(_)) => Type::tuple_any(),
+        },
+
+        // Fun: widen to "any fun" unless both have the same arity.
+        (Type::Fun { arity: aa }, Type::Fun { arity: ba }) => match (aa, ba) {
+            (None, _) | (_, None) => Type::fun_any(),
+            (Some(a), Some(b)) if a == b => Type::Fun { arity: Some(*a) },
+            (Some(_), Some(_)) => Type::fun_any(),
+        },
+
+        // Different base types: widen to Any.
+        _ => Type::Any,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// satisfies
+// ---------------------------------------------------------------------------
+
+/// Returns `true` iff `term` is a member of the type `ty`.
+///
+/// - `satisfies(_, Any)` is always `true`.
+/// - `satisfies(_, None)` is always `false`.
+/// - For concrete types, the runtime `Repr` is checked against the
+///   type's constraints.
+///
+/// # Example
+///
+/// ```
+/// # use dreamvm_types::{Type, satisfies};
+/// # use dreamvm_term::Term;
+/// assert!(satisfies(&Term::from(42i64), &Type::Integer { min: 0, max: 100 }));
+/// assert!(!satisfies(&Term::from(42i64), &Type::Integer { min: 50, max: 100 }));
+/// assert!(satisfies(&Term::from(42i64), &Type::Any));
+/// assert!(!satisfies(&Term::from(42i64), &Type::None));
+/// ```
+pub fn satisfies(term: &Term, ty: &Type) -> bool {
+    match ty {
+        Type::Any => true,
+        Type::None => false,
+        Type::Integer { min, max } => match &term.0 {
+            Repr::Int(n) => n >= min && n <= max,
+            _ => false,
+        },
+        Type::BigInt => matches!(&term.0, Repr::BigInt(_)),
+        Type::Float => matches!(&term.0, Repr::Float(_)),
+        Type::Atom { specific } => match &term.0 {
+            Repr::Atom(a) => match specific {
+                None => true,
+                Some(idx) => a.index() == *idx,
+            },
+            _ => false,
+        },
+        Type::Tuple { arity } => match &term.0 {
+            Repr::Tuple(elems) => match arity {
+                None => true,
+                Some(n) => elems.len() == *n as usize,
+            },
+            _ => false,
+        },
+        Type::List => matches!(&term.0, Repr::Nil | Repr::Cons(_)),
+        Type::Map => matches!(&term.0, Repr::Map(_)),
+        Type::Binary => matches!(&term.0, Repr::Binary(_)),
+        Type::Pid => matches!(&term.0, Repr::Pid(_)),
+        Type::Reference => matches!(&term.0, Repr::Ref(_)),
+        Type::Port => matches!(&term.0, Repr::Port(_)),
+        Type::Resource => matches!(&term.0, Repr::Resource(_)),
+        Type::Fun { arity } => match &term.0 {
+            Repr::Fun(c) => match arity {
+                None => true,
+                Some(n) => c.arity == *n,
+            },
+            _ => false,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_term::Term;
+
+    // -- classify --
+
+    #[test]
+    fn classify_integer_singleton() {
+        let t = Term::from(5i64);
+        assert_eq!(classify(&t), Type::Integer { min: 5, max: 5 });
+    }
+
+    #[test]
+    fn classify_negative_integer() {
+        let t = Term::from(-10i64);
+        assert_eq!(classify(&t), Type::Integer { min: -10, max: -10 });
+    }
+
+    #[test]
+    fn classify_float() {
+        let t = Term::from(1.5_f64);
+        assert_eq!(classify(&t), Type::Float);
+    }
+
+    #[test]
+    fn classify_tuple_arity() {
+        let t = Term(Repr::Tuple(vec![Term::from(1i64), Term::from(2i64)]));
+        assert_eq!(classify(&t), Type::Tuple { arity: Some(2) });
+    }
+
+    #[test]
+    fn classify_nil_is_list() {
+        let t = Term(Repr::Nil);
+        assert_eq!(classify(&t), Type::List);
+    }
+
+    #[test]
+    fn classify_cons_is_list() {
+        let head = Term::from(1i64);
+        let tail = Term(Repr::Nil);
+        let t = Term(Repr::Cons(Box::new((head, tail))));
+        assert_eq!(classify(&t), Type::List);
+    }
+
+    #[test]
+    fn classify_map() {
+        let t = Term(Repr::Map(vec![]));
+        assert_eq!(classify(&t), Type::Map);
+    }
+
+    #[test]
+    fn classify_binary() {
+        let t = Term(Repr::Binary(vec![0xDE, 0xAD]));
+        assert_eq!(classify(&t), Type::Binary);
+    }
+
+    #[test]
+    fn classify_bigint() {
+        use num_bigint::BigInt;
+        let n = BigInt::parse_bytes(b"99999999999999999999", 10).unwrap();
+        let t = Term::bigint(n);
+        assert_eq!(classify(&t), Type::BigInt);
+    }
+
+    #[test]
+    fn classify_nonvalue_is_none_type() {
+        assert_eq!(classify(&Term::NON_VALUE), Type::None);
+    }
+
+    // -- meet --
+
+    #[test]
+    fn meet_any_is_identity() {
+        let x = Type::Integer { min: 0, max: 100 };
+        assert_eq!(meet(&Type::Any, &x), x);
+        assert_eq!(meet(&x, &Type::Any), x);
+    }
+
+    #[test]
+    fn meet_none_absorbs() {
+        let x = Type::Integer { min: 0, max: 100 };
+        assert_eq!(meet(&Type::None, &x), Type::None);
+        assert_eq!(meet(&x, &Type::None), Type::None);
+    }
+
+    #[test]
+    fn meet_integer_overlap() {
+        let a = Type::Integer { min: 0, max: 100 };
+        let b = Type::Integer { min: 50, max: 150 };
+        assert_eq!(meet(&a, &b), Type::Integer { min: 50, max: 100 });
+    }
+
+    #[test]
+    fn meet_integer_disjoint_is_none() {
+        let a = Type::Integer { min: 0, max: 10 };
+        let b = Type::Integer { min: 20, max: 30 };
+        assert_eq!(meet(&a, &b), Type::None);
+    }
+
+    #[test]
+    fn meet_integer_singleton_in_range() {
+        let a = Type::Integer { min: 0, max: 100 };
+        let b = Type::integer_singleton(42);
+        assert_eq!(meet(&a, &b), Type::integer_singleton(42));
+    }
+
+    #[test]
+    fn meet_different_base_types_is_none() {
+        assert_eq!(
+            meet(&Type::Integer { min: 0, max: 10 }, &Type::Float),
+            Type::None
+        );
+        assert_eq!(meet(&Type::Pid, &Type::Reference), Type::None);
+    }
+
+    #[test]
+    fn meet_tuple_arity_conflict_is_none() {
+        let a = Type::Tuple { arity: Some(2) };
+        let b = Type::Tuple { arity: Some(3) };
+        assert_eq!(meet(&a, &b), Type::None);
+    }
+
+    #[test]
+    fn meet_tuple_any_narrows_to_specific() {
+        let a = Type::tuple_any();
+        let b = Type::Tuple { arity: Some(3) };
+        assert_eq!(meet(&a, &b), Type::Tuple { arity: Some(3) });
+    }
+
+    // -- join --
+
+    #[test]
+    fn join_none_is_identity() {
+        let x = Type::Integer { min: 0, max: 10 };
+        assert_eq!(join(&Type::None, &x), x);
+        assert_eq!(join(&x, &Type::None), x);
+    }
+
+    #[test]
+    fn join_any_absorbs() {
+        let x = Type::Integer { min: 0, max: 10 };
+        assert_eq!(join(&Type::Any, &x), Type::Any);
+        assert_eq!(join(&x, &Type::Any), Type::Any);
+    }
+
+    #[test]
+    fn join_integer_ranges_cover() {
+        let a = Type::Integer { min: 0, max: 10 };
+        let b = Type::Integer { min: 5, max: 20 };
+        assert_eq!(join(&a, &b), Type::Integer { min: 0, max: 20 });
+    }
+
+    #[test]
+    fn join_different_types_widens_to_any() {
+        assert_eq!(
+            join(&Type::Integer { min: 0, max: 5 }, &Type::Float),
+            Type::Any
+        );
+    }
+
+    #[test]
+    fn join_tuple_different_arities_widens_to_any_tuple() {
+        let a = Type::Tuple { arity: Some(2) };
+        let b = Type::Tuple { arity: Some(3) };
+        assert_eq!(join(&a, &b), Type::Tuple { arity: None });
+    }
+
+    // -- satisfies --
+
+    #[test]
+    fn satisfies_any_always_true() {
+        assert!(satisfies(&Term::from(42i64), &Type::Any));
+        assert!(satisfies(&Term(Repr::Nil), &Type::Any));
+    }
+
+    #[test]
+    fn satisfies_none_always_false() {
+        assert!(!satisfies(&Term::from(42i64), &Type::None));
+    }
+
+    #[test]
+    fn satisfies_integer_in_range() {
+        let ty = Type::Integer { min: 0, max: 100 };
+        assert!(satisfies(&Term::from(42i64), &ty));
+        assert!(satisfies(&Term::from(0i64), &ty));
+        assert!(satisfies(&Term::from(100i64), &ty));
+    }
+
+    #[test]
+    fn satisfies_integer_out_of_range() {
+        let ty = Type::Integer { min: 50, max: 100 };
+        assert!(!satisfies(&Term::from(42i64), &ty));
+        assert!(!satisfies(&Term::from(101i64), &ty));
+    }
+
+    #[test]
+    fn satisfies_float_not_integer() {
+        assert!(!satisfies(
+            &Term::from(1.0_f64),
+            &Type::Integer { min: 1, max: 1 }
+        ));
+    }
+
+    #[test]
+    fn satisfies_bigint_not_integer_range() {
+        use num_bigint::BigInt;
+        let n = BigInt::parse_bytes(b"999999999999999999999999", 10).unwrap();
+        let t = Term::bigint(n);
+        // BigInt is classified separately from Integer{..i64_range..}.
+        assert!(!satisfies(
+            &t,
+            &Type::Integer {
+                min: i64::MIN,
+                max: i64::MAX
+            }
+        ));
+        assert!(satisfies(&t, &Type::BigInt));
+        assert!(satisfies(&t, &Type::Any));
+    }
+
+    #[test]
+    fn satisfies_tuple_arity() {
+        let t = Term(Repr::Tuple(vec![Term::from(1i64)]));
+        assert!(satisfies(&t, &Type::Tuple { arity: Some(1) }));
+        assert!(!satisfies(&t, &Type::Tuple { arity: Some(2) }));
+        assert!(satisfies(&t, &Type::tuple_any()));
+    }
+
+    #[test]
+    fn satisfies_list_for_nil_and_cons() {
+        assert!(satisfies(&Term(Repr::Nil), &Type::List));
+        let head = Term::from(1i64);
+        let tail = Term(Repr::Nil);
+        let cons = Term(Repr::Cons(Box::new((head, tail))));
+        assert!(satisfies(&cons, &Type::List));
+        assert!(!satisfies(&Term::from(42i64), &Type::List));
+    }
+}

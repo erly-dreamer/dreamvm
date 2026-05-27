@@ -1,6 +1,6 @@
 # dreamvm-types
 
-Status: in progress
+Status: ready
 Milestone: v0.4 (B1)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -54,20 +54,30 @@ Consumed by `dreamvm-jit-cranelift` (C1).
 
 Pure data adapter; no I/O, no async. Per ADR 0002.
 
-## Dependencies (planned for B1)
+## Dependencies
 
-- `dreamvm-term` (workspace dep). `Repr`, `Term`.
+- `dreamvm-term` (path dep). `Repr`, `Term`.
+- `num-bigint` (workspace dep, dev-dependency only, for bignum test fixtures).
 
 ## Definition of done (v0.4 B1)
 
-- `TypeTag` enum + guard-entry table implemented.
-- Adapter from `Repr` to `TypeTag` unit-tested.
-- Scope doc at `Status: ready`.
-- All five preflight gates green.
+- `Type` enum + lattice operations implemented. DONE.
+- `classify`, `meet`, `join`, `satisfies` unit-tested (31 tests + 4 doctests). DONE.
+- Scope doc at `Status: ready`. DONE.
+- `cargo fmt --check`, `cargo clippy -p dreamvm-types`, `check-layers`,
+  `cargo test -p dreamvm-types` all green. DONE.
+- Full-workspace clippy: blocked by pre-existing errors in
+  `dreamvm-bif-inet` (untracked in-progress work from another chunk;
+  not caused by B1 changes).
 
-## Open questions
+## Resolved questions
 
-- **erly-types consumption shape.** Does an erly crate expose type
-  descriptors in the right shape, or does B1 define `TypeTag`
-  from scratch against `dreamvm-term::Repr`? Resolve at B1 start by
-  reading `~/projects/erly/crates/` for any type-descriptor crate.
+- **erly-types consumption shape (resolved at B1).** erly-types exposes
+  a BDD-based arena lattice (`TypeCtx` + `Type` as a `u32` arena index).
+  That shape is right for set-theoretic type inference but not for a JIT
+  guard table, which needs flat `Copy` descriptors storable without an
+  arena. B1 defines `Type` from scratch against `dreamvm-term::Repr`.
+  The `Type` enum is `Copy + Eq + Hash` and does not depend on erly-types
+  at compile time. The erly-types lattice is referenced conceptually
+  (integer range bounds, the any/none top/bottom discipline) but not as
+  a runtime dependency.
