@@ -230,6 +230,38 @@ specific chunk; clear this section before the next plan sync.
   TryCaseEnd/IfEnd/HasMapFields. Fixed with a wildcard `_ =>
   Some("OtherUnsupported")` arm so future IR additions land
   without forcing a lockstep JIT update.
+- **C1 opus review NEEDS-FIX** (7 items): Y-register silent mis-
+  compile via `encode_cmp_operand`/`materialize_*`/Swap arms;
+  `Exception` box leak on guarded-BIF non-fail-label path;
+  `--features unsafe-jit` clippy failures (`unused_variable: arity`,
+  `clippy::box_default`); ADR 0009 §4 violation (default build is
+  not `forbid(unsafe_code)` -- shims.rs has unsafe always-compiled);
+  ADR 0009 §5 (bench evidence) deferred but unsafe path landed;
+  `fcalls` reduction counter is dead code (scope doc lies);
+  rust-toolchain.toml pin 1.85 vs cranelift-jit's required 1.92.
+  Fix-pass in flight; touches JIT crate + Cargo.toml + toolchain only.
+- **A4 + A5 opus review NEEDS-FIX** (5 items, sequencing-blocked
+  on G1b):
+  1. `apply_fun` passes `proc_ctx=None` to the recursive
+     dispatch_loop, so funs called from `lists:map`/`foldl` can't
+     reach `self()/spawn/send/ets:*/lists:*/maps:*`. BEAM-compat
+     divergence. Threading ProcessBifCtx through the trait is a
+     refactor; defer to A4-fixup after G1b.
+  2. HO `lists:*`/`maps:*` BIFs don't `charge_reductions` per
+     fun-call invocation -> scheduler can't preempt a 10k-element
+     `lists:foldl`. One-line fix per loop body.
+  3. `EtsBifTable` is never constructed at the top-level Vm site;
+     `ets:*` calls from interpreted bytecode silently
+     `UnsupportedInstruction`. A5 commit-message claim is wrong;
+     wiring needed.
+  4. `bif-ssl::BIF_REGISTRY` not wired into `build_bif_table`
+     (A5 deferred this because C2 hadn't merged yet; C2 has now,
+     so the deferral reason is stale). ~6 LoC.
+  5. `ets:foldl/3` / `ets:foldr/3` not in `ETS_BIF_REGISTRY`
+     (A3 shipped them at the EtsRegistry API but the BIF-dispatch
+     shim is missing); needs an HO-bif shape since they take a fun.
+  Plus scope-doc drift in `dreamvm-ets.md` (still claims no
+  ets:* BIF dispatch exists; A5 shipped 22 entries).
 
 ## Open questions
 
