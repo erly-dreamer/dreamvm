@@ -17,9 +17,23 @@
 pub struct CatchFrame {
     /// The bytecode label to jump to when an exception matches this frame.
     pub label: u32,
-    /// Process virtual-stack depth at the `try` entry, used to unwind
-    /// stack slots allocated inside the `try` body.
+    /// Process call-stack depth at the `try` entry, used to unwind the call
+    /// stack when an exception is raised inside a callee that was entered
+    /// after the `try`/`catch` frame was pushed.
     pub stack_depth: u32,
+    /// Process Y-stack depth at the `try` entry.
+    ///
+    /// When an exception is raised from inside a callee that grew the Y-stack
+    /// (via `Allocate`) after the `try` frame was pushed, the unwind must also
+    /// truncate `y_stack` back to this depth. Without this snapshot, the callee's
+    /// Y-frame slots are left alive on the stack after the unwind, corrupting
+    /// subsequent Y-register accesses in the handler body.
+    ///
+    /// OTP mirrors this via its stack pointer (E) unwinding in
+    /// `erts/emulator/beam/beam_common.c:468-558` (`handle_error`): the C BEAM
+    /// restores E to the continuation pointer's frame base, discarding all
+    /// Y-register slots pushed inside the catch body.
+    pub y_stack_depth: u32,
     /// Process heap top at the `try` entry, used to recover heap
     /// allocations made for binary terms inside the `try` body.
     pub heap_top: u32,

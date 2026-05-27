@@ -337,6 +337,41 @@ impl Exception {
         Self::error_with_code(value, 7)
     }
 
+    /// `error:{badfun, V}` -- attempted to call a non-fun value `V`.
+    ///
+    /// Interner-free variant for dispatch arms that do not have access to an
+    /// `AtomInterner`. Uses a `OnceLock`-cached atom.
+    ///
+    /// OTP: `EXC_BADFUN` (index 10); `beam_common.c:1617-1621`.
+    pub fn badfun_no_interner(v: Term) -> Self {
+        use std::sync::OnceLock;
+        static BADFUN_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = BADFUN_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"badfun").expect("valid ASCII atom"))
+            .clone();
+        let tag = dreamvm_term::Term::atom(atom);
+        let value = Term(Repr::Tuple(vec![tag, v]));
+        Self::error_with_code(value, 10)
+    }
+
+    /// `error:{badarity, {Fun, Args}}` -- fun called with wrong arity.
+    ///
+    /// Interner-free variant for dispatch arms that do not have access to an
+    /// `AtomInterner`. Uses a `OnceLock`-cached atom.
+    ///
+    /// OTP: `EXC_BADARITY` (index 11); `beam_common.c:1669-1674`.
+    pub fn badarity_no_interner(fun: Term, args: Term) -> Self {
+        use std::sync::OnceLock;
+        static BADARITY_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = BADARITY_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"badarity").expect("valid ASCII atom"))
+            .clone();
+        let tag = dreamvm_term::Term::atom(atom);
+        let inner = Term(Repr::Tuple(vec![fun, args]));
+        let value = Term(Repr::Tuple(vec![tag, inner]));
+        Self::error_with_code(value, 11)
+    }
+
     /// `error:{badkey, V}` -- map key absent in `put_map_exact` or map match.
     ///
     /// OTP: maps with a missing key in `:=` update raise `{badkey, Key}`.

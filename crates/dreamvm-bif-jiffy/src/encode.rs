@@ -78,6 +78,9 @@ fn term_to_json(term: Term) -> Result<serde_json::Value, Exception> {
         // DREAM's safe default is badarg; string-encoding support lands with the
         // jiffy options surface in a future chunk.
         Repr::BigInt(_) => Err(Exception::badarg_no_interner()),
+        // Fun: not JSON-serialisable. jiffy's upstream raises badarg for fun
+        // terms (no JSON representation exists for a closure).
+        Repr::Fun(_) => Err(Exception::badarg_no_interner()),
         // Ref, Port, Pid, Resource, NonValue: no JSON representation.
         Repr::Ref(_) | Repr::Port(_) | Repr::Resource(_) | Repr::Pid(_) | Repr::NonValue => {
             Err(Exception::badarg_no_interner())

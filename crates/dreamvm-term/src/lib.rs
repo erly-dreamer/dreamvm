@@ -54,4 +54,4 @@ pub use atom_index::AtomIndex;
 pub use bif_ref::{BifRef, BifResolver};
 pub use identity::{NodeName, Pid, Port, Ref};
 pub use resource::{ErasedResource, ResourceRef};
-pub use term::{Repr, Term};
+pub use term::{FunClosure, Repr, Term};

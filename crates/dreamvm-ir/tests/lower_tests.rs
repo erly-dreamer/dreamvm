@@ -889,8 +889,8 @@ fn unsupported_opcode_produces_unsupported_error() {
     let table = make_table();
     let lowerer = make_lowerer(&table);
 
-    // `make_fun3` (opcode 171, arity 3) is in the A1b set, not yet supported.
-    // (get_list was previously used here but is now a supported A1a opcode.)
+    // `bs_start_match4` (opcode 174, arity 4) is in the A1d set, not yet supported.
+    // (make_fun3 was previously used here but is now a supported A1c opcode.)
     let module = one_function_module(
         "m",
         "f",
@@ -908,10 +908,11 @@ fn unsupported_opcode_produces_unsupported_error() {
             ),
             instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
             instr(
-                opcode("make_fun3", 171, 3),
+                opcode("bs_start_match4", 174, 4),
                 vec![
-                    DisasmOperand::XReg(0),
                     DisasmOperand::U(0),
+                    DisasmOperand::U(1),
+                    DisasmOperand::XReg(0),
                     DisasmOperand::XReg(1),
                 ],
             ),

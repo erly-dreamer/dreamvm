@@ -885,6 +885,94 @@ pub enum Instruction {
         /// Source for the exception value/reason (typically X[1]).
         reason: Operand,
     },
+
+    // -----------------------------------------------------------------------
+    // v0.4 A1c opcodes
+    // -----------------------------------------------------------------------
+    /// `make_fun3 {lambda, dst, {list, env_operands}}` -- construct a closure.
+    ///
+    /// Allocates a new `FunClosure` capturing the current values of the listed
+    /// environment registers (`env_operands`) and stores it in `dst`.
+    ///
+    /// The lambda metadata (module, function, arity, entry label, FunT index,
+    /// old_uniq, num_free) comes from the `FunT` table resolved at load time.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `i_make_fun3`.
+    /// Semantics: allocate `ErlFunThing` with `num_free` env slots from X[0..].
+    MakeFun3 {
+        /// The defining module atom index.
+        module: AtomIndex,
+        /// The compiler-generated function name atom index.
+        function: AtomIndex,
+        /// The fun's arity (arguments visible to the caller, not counting env).
+        arity: u32,
+        /// Entry label in the module's `label_offsets` table.
+        fun_label: u32,
+        /// Number of free variables to capture.
+        num_free: u32,
+        /// Destination register for the resulting closure.
+        dst: Register,
+        /// Operands for the captured environment (length == `num_free`).
+        env: Vec<Operand>,
+        /// FunT index (mirrors `ErlFunEntry.index`).
+        index: u32,
+        /// Compiler uniqueness tag (`OldUniq`).
+        old_uniq: u32,
+    },
+
+    /// `call_fun {arity}` -- call the fun in X[arity] with X[0..arity-1] as args.
+    ///
+    /// The fun term is in X[arity]. Arguments are in X[0..arity-1].
+    /// Raises `error:badfun` if X[arity] is not a fun, `error:badarity` if the
+    /// fun's arity does not match.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `i_call_fun`.
+    /// Semantics: `reg(arity)` holds the fun; calls with `arity` args.
+    CallFun {
+        /// Arity of the call (also the X-register index holding the fun).
+        arity: u32,
+    },
+
+    /// `call_fun2 {tag, arity, fun_reg}` -- call a fun with static type annotation.
+    ///
+    /// Like `call_fun` but with an explicit source register for the fun term
+    /// (the `tag` operand carries a type annotation or Lambda from FunT).
+    /// Used by the JIT compiler for better type-specialised dispatch; DREAM
+    /// treats it identically to `call_fun` at the interpreted level.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `i_call_fun2`.
+    CallFun2 {
+        /// Arity of the call.
+        arity: u32,
+        /// Register holding the fun term.
+        fun_reg: Register,
+    },
+
+    /// `apply {arity}` -- apply M:F(args) where M=X[arity], F=X[arity+1].
+    ///
+    /// X[0..arity-1] are the arguments; X[arity] is the module atom; X[arity+1]
+    /// is the function name atom. Dispatches via the interpreter's function
+    /// resolution path. Raises `error:badarg` if M or F are not atoms.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `i_apply`.
+    /// Semantics: M = reg(arity), F = reg(arity+1), call M:F(X[0..arity-1]).
+    Apply {
+        /// Number of arguments (also the X-register offset for M and F).
+        arity: u32,
+    },
+
+    /// `apply_last {arity, dealloc}` -- tail-call M:F(args).
+    ///
+    /// Like `apply` but performs a tail call: deallocates `dealloc` Y-slots
+    /// before dispatching.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `i_apply_last`.
+    ApplyLast {
+        /// Number of arguments.
+        arity: u32,
+        /// Number of Y-register slots to release (deallocate) before the call.
+        dealloc: u16,
+    },
 }
 
 // ---------------------------------------------------------------------------

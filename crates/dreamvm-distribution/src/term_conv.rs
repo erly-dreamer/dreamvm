@@ -212,6 +212,15 @@ pub fn dream_to_etf(term: &Term, atom_table: &AtomTable) -> Result<EtfTerm, Dist
             reason: "Port encoding not supported at v0.3",
         }),
 
+        // Fun terms are not distribution-serialisable at v0.4.
+        // OTP encodes local funs as NEW_FUN_EXT and external funs as EXPORT_EXT;
+        // DREAM defers fun-distribution encoding to a future chunk (the dist
+        // codec for fun terms requires FunT metadata not carried in the term
+        // representation at this layer).
+        // OTP source: erts/emulator/beam/external.c `enc_term` NEW_FUN_EXT path.
+        Repr::Fun(_) => Err(DistError::UnsupportedTermShape {
+            reason: "Fun terms are not ETF-serialisable at v0.4; deferred",
+        }),
         // Resources are not ETF-serialisable. OTP raises an error if Erlang code
         // attempts to pass a resource through the distribution protocol.
         // OTP source: erts_encode_ext in erts/emulator/beam/external.c returns

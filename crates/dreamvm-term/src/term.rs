@@ -45,6 +45,54 @@ use crate::resource::ResourceRef;
 use crate::{AtomIndex, Pid, Port, Ref};
 
 // ---------------------------------------------------------------------------
+// FunClosure
+// ---------------------------------------------------------------------------
+
+/// A BEAM closure term, produced by `make_fun3` and called by `call_fun` /
+/// `call_fun2`.
+///
+/// `FunClosure` carries the minimum data the interpreter needs to:
+/// 1. Locate the function body via `fun_label` (entry label in the module).
+/// 2. Check arity on call (`arity`).
+/// 3. Bind captured free variables (`env`) into the callee's X-register file
+///    above the call arguments at the time of the call.
+///
+/// The identity fields (`module`, `function`, `index`, `old_uniq`) are
+/// carried for `erlang:fun_info/1-2` introspection and future ETF
+/// serialisation; they do not affect execution.
+///
+/// OTP source: `erts/emulator/beam/erl_fun.h` `ErlFunThing` / `ErlFunEntry`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunClosure {
+    /// Module that defines this fun.
+    pub module: AtomIndex,
+    /// Compiler-generated function name (e.g. `'-make_adder/1-fun-0-'`).
+    pub function: AtomIndex,
+    /// The number of arguments the fun accepts (does NOT include free vars).
+    ///
+    /// OTP: `fun_arity(funp)` in `beam_common.c:1630` -- the arity stored
+    /// in the `ErlFunThing` header, which equals the user-visible arity.
+    pub arity: u32,
+    /// Entry label in the owning `DreamModule::label_offsets` table.
+    ///
+    /// The interpreter resolves this label to an instruction-pointer offset
+    /// at call time via `resolve_label`. A `None` value means the module
+    /// was unloaded after the closure was created; calls raise `badfun`.
+    pub fun_label: u32,
+    /// Captured free variables (the environment vector).
+    ///
+    /// Bound into X-registers starting at X[arity] on call entry, following
+    /// OTP's `call_fun` convention (`beam_common.c:1631-1633`):
+    /// `for i in 0..num_free: reg[i + arity] = funp->env[i]`.
+    pub env: Vec<Term>,
+    /// Per-module index in the lambda table (`FunT` chunk). Carried for
+    /// `fun_info` introspection; not used for execution.
+    pub index: u32,
+    /// Compiler-assigned uniqueness tag (`OldUniq`). Carried for `fun_info`.
+    pub old_uniq: u32,
+}
+
+// ---------------------------------------------------------------------------
 // Repr
 // ---------------------------------------------------------------------------
 
@@ -96,6 +144,19 @@ pub enum Repr {
     // --- ref rank (rank 2) ---
     /// An Erlang reference. BEAM's `NEWER_REFERENCE_EXT` (tag 90).
     Ref(Ref),
+
+    // --- fun rank (rank 3) ---
+    /// A closure (fun term). Created by `make_fun3`; called by `call_fun` /
+    /// `call_fun2`. The `FunClosure` carries the closure's identity (module,
+    /// function name, arity), the captured free variables (`env`), and the
+    /// module-level label used to locate the entry point.
+    ///
+    /// ## BEAM term ordering
+    ///
+    /// Funs occupy rank 3 in the BEAM total order:
+    /// `number < atom < ref < fun < port < pid < tuple < map < nil < list < binary`
+    /// OTP source: `erts/emulator/beam/utils.c` `compare_terms` (rank table).
+    Fun(Box<FunClosure>),
 
     // --- port rank (rank 4) ---
     /// An Erlang port identifier. BEAM's `V4_PORT_EXT` (tag 120).
@@ -204,6 +265,13 @@ impl std::fmt::Debug for Repr {
             Self::Float(v) => write!(f, "Float({v})"),
             Self::Atom(a) => write!(f, "Atom({:?})", a.atom()),
             Self::Ref(r) => write!(f, "Ref({r:?})"),
+            Self::Fun(c) => write!(
+                f,
+                "Fun({:?}/{}/env_len={})",
+                c.function.atom(),
+                c.arity,
+                c.env.len()
+            ),
             Self::Port(p) => write!(f, "Port({p:?})"),
             Self::Resource(r) => write!(f, "Resource({})", r.type_name()),
             Self::Pid(p) => write!(f, "Pid({p:?})"),
@@ -370,6 +438,20 @@ impl Term {
     pub fn is_resource(&self) -> bool {
         matches!(self.0, Repr::Resource(_))
     }
+
+    /// Construct a fun (closure) `Term` from a `FunClosure`.
+    ///
+    /// Called by the `make_fun3` opcode dispatch arm in `dreamvm-interp`.
+    #[inline]
+    pub fn fun(closure: FunClosure) -> Term {
+        Term(Repr::Fun(Box::new(closure)))
+    }
+
+    /// Returns `true` iff this term is a fun (closure).
+    #[inline]
+    pub fn is_fun(&self) -> bool {
+        matches!(self.0, Repr::Fun(_))
+    }
 }
 
 impl std::fmt::Debug for Term {
@@ -405,7 +487,7 @@ fn term_rank(repr: &Repr) -> u8 {
         Repr::Int(_) | Repr::BigInt(_) | Repr::Float(_) => 0,
         Repr::Atom(_) => 1,
         Repr::Ref(_) => 2,
-        // rank 3: fun -- not in v0.1
+        Repr::Fun(_) => 3,
         Repr::Port(_) => 4,
         // Resources share rank 4 with Port. They are assigned a sub-rank slot
         // between Port (4) and Pid (5). BEAM does not define a canonical term
@@ -473,6 +555,12 @@ impl PartialEq for Term {
             // Identity types: use cmp() == Equal (normalised comparison
             // matching BEAM =:= for refs/pids/ports).
             (Repr::Ref(_), Repr::Ref(_)) => self.cmp(other) == Ordering::Equal,
+            // Fun: structural equality on all fields.
+            // OTP: two fun values are =:= iff they are the same closure object.
+            // DREAM uses structural field equality as a proxy for same-object
+            // identity (closures with identical module/function/arity/env/index
+            // are treated as equal, which is sound for single-module programs).
+            (Repr::Fun(a), Repr::Fun(b)) => a == b,
             (Repr::Port(_), Repr::Port(_)) => self.cmp(other) == Ordering::Equal,
             (Repr::Pid(_), Repr::Pid(_)) => self.cmp(other) == Ordering::Equal,
             // Resource: identity equality (same Arc allocation).
@@ -611,6 +699,19 @@ impl Ord for Term {
             }
             (Repr::Atom(a), Repr::Atom(b)) => a.cmp(b),
             (Repr::Ref(a), Repr::Ref(b)) => compare_refs(a, b),
+            // Fun: compare by module atom, then function atom, then arity, then
+            // env length, then env elements. This gives a deterministic total
+            // order consistent with Eq.
+            // OTP: fun ordering uses the `ErlFunEntry` address for local funs
+            // (utils.c ~line 2300: comparing fun objects structurally). DREAM
+            // uses structural field comparison as the portable equivalent.
+            (Repr::Fun(a), Repr::Fun(b)) => a
+                .module
+                .cmp(&b.module)
+                .then_with(|| a.function.cmp(&b.function))
+                .then_with(|| a.arity.cmp(&b.arity))
+                .then_with(|| a.env.len().cmp(&b.env.len()))
+                .then_with(|| a.env.iter().cmp(b.env.iter())),
             // Port and Resource share rank 4. Port < Resource (discriminant order).
             // When the two discriminants differ, the rank is still 4 on both sides,
             // so we fall through to the variant-type-mismatch arm below which
@@ -712,6 +813,16 @@ impl Hash for Term {
                 2u8.hash(state);
                 a.hash(state);
             }
+            // Fun: hash module + function + arity + env (the fields that define
+            // structural equality). Discriminant 13u8 (outside 0..12 used above).
+            Repr::Fun(c) => {
+                13u8.hash(state);
+                c.module.hash(state);
+                c.function.hash(state);
+                c.arity.hash(state);
+                c.env.hash(state);
+                c.index.hash(state);
+            }
             // Ref: hash only the fields that define equality: node atom and
             // the significant id words (trailing zeros stripped), matching
             // compare_refs. creation is NOT hashed.
@@ -791,6 +902,7 @@ impl Clone for Term {
             Repr::Float(v) => Self(Repr::Float(*v)),
             Repr::Atom(a) => Self(Repr::Atom(a.clone())),
             Repr::Ref(r) => Self(Repr::Ref(r.clone())),
+            Repr::Fun(c) => Self(Repr::Fun(c.clone())),
             Repr::Port(p) => Self(Repr::Port(p.clone())),
             Repr::Resource(r) => Self(Repr::Resource(r.clone())),
             Repr::Pid(p) => Self(Repr::Pid(p.clone())),

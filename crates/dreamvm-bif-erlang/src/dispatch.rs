@@ -322,6 +322,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
 /// Built once at VM startup from [`BIF_REGISTRY`]. Maps `(module, function,
 /// arity)` MFA triples to [`BifRef`] handles; resolves handles back to
 /// [`BifEntry`] references and dispatches function calls.
+#[derive(Clone)]
 pub struct BifTable {
     by_mfa: HashMap<(String, String, u32), BifRef>,
 }

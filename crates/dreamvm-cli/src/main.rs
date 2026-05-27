@@ -288,6 +288,9 @@ fn format_term(term: &dreamvm::Term, atom_table: &dreamvm_atom_table::AtomTable)
         Repr::Resource(r) => format!("#Ref<resource:{}>", r.type_name()),
         Repr::Map(_) => "#{...}".to_string(),
         Repr::Binary(bytes) => format!("<<{bytes:?}>>"),
+        // Fun terms: print in a recognisable but non-parseable form.
+        // Full Display (matching OTP's #Fun<M.I.U>) awaits G2 impl Display for Term.
+        Repr::Fun(f) => format!("#Fun<{}.{}.{}>", f.index, f.old_uniq, f.arity),
         Repr::NonValue => "#NonValue<sentinel>".to_string(),
     }
 }

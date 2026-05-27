@@ -1226,6 +1226,130 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // make_fun3 {Lambda, Dst, {list, EnvOperands}} -- build a closure.
+        //
+        // Operands: [Lambda, Dst, List(env_operands)].
+        //   - Lambda: resolved from FunT; carries module/function/arity/
+        //     label/index/num_free/old_uniq.
+        //   - Dst: destination register for the closure.
+        //   - EnvList: List of env operands (length == Lambda.num_free).
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab i_make_fun3.
+        // Semantics: allocate ErlFunThing with num_free env slots from regs.
+        // ------------------------------------------------------------------
+        "make_fun3" => {
+            expect_arg_count(op, args, 3)?;
+            // Arg 0: Lambda from FunT.
+            let lambda = match get_arg(op, args, 0, "lambda")? {
+                DisasmOperand::Lambda(lam) => lam.clone(),
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "lambda",
+                        &format!("expected Lambda, got {:?}", std::mem::discriminant(other)),
+                    ));
+                }
+            };
+            // Arg 1: destination register.
+            let dst = require_dst_reg(op, args, 1, "dst")?;
+            // Arg 2: List of environment operands (num_free items).
+            let env_list = match get_arg(op, args, 2, "env")? {
+                DisasmOperand::List(items) => items.clone(),
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "env",
+                        &format!(
+                            "expected List for env operands, got {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    ));
+                }
+            };
+            let mut env = Vec::with_capacity(env_list.len());
+            for item in &env_list {
+                env.push(lower_operand_val(op, item, "env_item", atom_table)?);
+            }
+            let module_idx = atom_table.lower_atom(&lambda.module);
+            let function_idx = atom_table.lower_atom(&lambda.function);
+            out.push(Instruction::MakeFun3 {
+                module: module_idx,
+                function: function_idx,
+                arity: lambda.arity,
+                fun_label: lambda.label,
+                num_free: lambda.num_free,
+                dst,
+                env,
+                index: lambda.index,
+                old_uniq: lambda.old_uniq,
+            });
+        }
+
+        // ------------------------------------------------------------------
+        // call_fun/1 -- call fun in X[arity] with X[0..arity-1] as args.
+        //
+        // Operand: U(arity).
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab i_call_fun.
+        // Semantics: fun term is in X[arity]; args in X[0..arity-1].
+        // ------------------------------------------------------------------
+        "call_fun" => {
+            expect_arg_count(op, args, 1)?;
+            let arity = require_u(op, args, 0, "arity")?;
+            out.push(Instruction::CallFun { arity });
+        }
+
+        // ------------------------------------------------------------------
+        // call_fun2 {Tag, Arity, FunReg} -- call fun with type annotation.
+        //
+        // Operands: [Tag, U(arity), FunReg].
+        //   - Tag: Lambda or Atom annotation (used by JIT; ignored here).
+        //   - Arity: call arity (U).
+        //   - FunReg: register holding the fun term.
+        //
+        // DREAM treats call_fun2 identically to call_fun at the interpreted
+        // level; the type annotation is a JIT hint only.
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab i_call_fun2.
+        // ------------------------------------------------------------------
+        "call_fun2" => {
+            expect_arg_count(op, args, 3)?;
+            // Arg 0: tag (Lambda or Atom annotation -- skip at IR level).
+            let arity = require_u(op, args, 1, "arity")?;
+            let fun_reg = require_dst_reg(op, args, 2, "fun_reg")?;
+            out.push(Instruction::CallFun2 { arity, fun_reg });
+        }
+
+        // ------------------------------------------------------------------
+        // apply/1 -- apply M:F(args) where M=X[arity], F=X[arity+1].
+        //
+        // Operand: U(arity) -- the argument count; M and F are in X[arity]
+        // and X[arity+1] respectively.
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab i_apply.
+        // Semantics: M = reg(arity); F = reg(arity+1); call M:F(X[0..arity-1]).
+        // ------------------------------------------------------------------
+        "apply" => {
+            expect_arg_count(op, args, 1)?;
+            let arity = require_u(op, args, 0, "arity")?;
+            out.push(Instruction::Apply { arity });
+        }
+
+        // ------------------------------------------------------------------
+        // apply_last/2 -- tail-call M:F(args) then deallocate.
+        //
+        // Operands: [U(arity), U(dealloc)].
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab i_apply_last.
+        // ------------------------------------------------------------------
+        "apply_last" => {
+            expect_arg_count(op, args, 2)?;
+            let arity = require_u(op, args, 0, "arity")?;
+            let dealloc = require_u_as_u16(op, args, 1, "dealloc")?;
+            out.push(Instruction::ApplyLast { arity, dealloc });
+        }
+
+        // ------------------------------------------------------------------
         // All other opcodes: unsupported.
         // ------------------------------------------------------------------
         _ => return Err(IrError::UnsupportedOpcode(op)),

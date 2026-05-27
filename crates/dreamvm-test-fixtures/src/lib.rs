@@ -66,6 +66,7 @@ static G1_APP_BEAM: &[u8] = include_bytes!("../fixtures/g1_app.beam");
 static JUMP_TEST_BEAM: &[u8] = include_bytes!("../fixtures/jump_test.beam");
 static CASE_END_TEST_BEAM: &[u8] = include_bytes!("../fixtures/case_end_test.beam");
 static CONS_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/cons_ops_test.beam");
+static FUN_CALL_TEST_BEAM: &[u8] = include_bytes!("../fixtures/fun_call_test.beam");
 static MAP_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/map_ops_test.beam");
 static SELECT_ARITY_TEST_BEAM: &[u8] = include_bytes!("../fixtures/select_arity_test.beam");
 static TRIM_TEST_BEAM: &[u8] = include_bytes!("../fixtures/trim_test.beam");
@@ -125,6 +126,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "jump_test" => JUMP_TEST_BEAM,
         "case_end_test" => CASE_END_TEST_BEAM,
         "cons_ops_test" => CONS_OPS_TEST_BEAM,
+        // v0.4 A1c fun-call opcode-coverage fixture.
+        "fun_call_test" => FUN_CALL_TEST_BEAM,
         "map_ops_test" => MAP_OPS_TEST_BEAM,
         "select_arity_test" => SELECT_ARITY_TEST_BEAM,
         "trim_test" => TRIM_TEST_BEAM,
@@ -187,6 +190,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cons_ops_test",
         "exceptions",
         "factorial",
+        "fun_call_test",
         "g1_app",
         "g1_counter",
         "g1_crasher",
@@ -274,8 +278,8 @@ mod tests {
     #[test]
     fn list_fixtures_returns_expected_names_in_sorted_order() {
         let names = list_fixtures();
-        // 7 original + 4 G1 user + 13 OTP + 8 A1a + 1 A1b (try_catch_test) = 33.
-        assert_eq!(names.len(), 33, "expected 33 fixtures; got {names:?}");
+        // 7 original + 4 G1 user + 13 OTP + 8 A1a + 1 A1b (try_catch_test) + 1 A1c (fun_call_test) = 34.
+        assert_eq!(names.len(), 34, "expected 34 fixtures; got {names:?}");
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
@@ -357,6 +361,7 @@ mod tests {
             "cons_ops_test",
             "exceptions",
             "factorial",
+            "fun_call_test",
             "g1_app",
             "g1_counter",
             "g1_crasher",

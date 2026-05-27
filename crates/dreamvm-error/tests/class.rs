@@ -52,10 +52,12 @@ fn catch_frame_fields_roundtrip() {
     let cf = CatchFrame {
         label: 42,
         stack_depth: 7,
+        y_stack_depth: 3,
         heap_top: 1024,
     };
     assert_eq!(cf.label, 42);
     assert_eq!(cf.stack_depth, 7);
+    assert_eq!(cf.y_stack_depth, 3);
     assert_eq!(cf.heap_top, 1024);
 }
 
@@ -64,6 +66,7 @@ fn catch_frame_clone_equals_original() {
     let cf = CatchFrame {
         label: 1,
         stack_depth: 2,
+        y_stack_depth: 0,
         heap_top: 3,
     };
     assert_eq!(cf.clone(), cf);
