@@ -104,6 +104,7 @@ fn check_label_refs(
         let labels: &[Label] = match instr {
             Instruction::Call { label, .. } => std::slice::from_ref(label),
             Instruction::CallOnly { label, .. } => std::slice::from_ref(label),
+            Instruction::Jump { label } => std::slice::from_ref(label),
             Instruction::IsEqExact { fail, .. }
             | Instruction::IsGe { fail, .. }
             | Instruction::IsLt { fail, .. }
@@ -113,15 +114,33 @@ fn check_label_refs(
             | Instruction::IsList { fail, .. }
             | Instruction::IsNil { fail, .. }
             | Instruction::IsTaggedTuple { fail, .. }
+            | Instruction::IsMap { fail, .. }
+            | Instruction::IsTuple { fail, .. }
             | Instruction::GcBif2 { fail, .. }
             | Instruction::GcBif1 { fail, .. }
             | Instruction::Bif2 { fail, .. }
             | Instruction::Bif1 { fail, .. }
             | Instruction::LoopRec { fail, .. }
             | Instruction::Wait { start: fail }
-            | Instruction::LoopRecEnd { start: fail } => std::slice::from_ref(fail),
+            | Instruction::WaitTimeout { start: fail, .. }
+            | Instruction::LoopRecEnd { start: fail }
+            | Instruction::GetMapElements { fail, .. }
+            | Instruction::PutMapAssoc { fail, .. }
+            | Instruction::PutMapExact { fail, .. } => std::slice::from_ref(fail),
             Instruction::SelectVal { fail, cases, .. } => {
                 // Check fail and each case label.
+                if *fail != Label::NO_FAIL && !label_offsets.contains_key(fail) {
+                    return Err(IrError::LabelOutOfRange { label: fail.0 });
+                }
+                for (_, lbl) in cases {
+                    if *lbl != Label::NO_FAIL && !label_offsets.contains_key(lbl) {
+                        return Err(IrError::LabelOutOfRange { label: lbl.0 });
+                    }
+                }
+                continue;
+            }
+            Instruction::SelectTupleArity { fail, cases, .. } => {
+                // Check fail and each arity-case label.
                 if *fail != Label::NO_FAIL && !label_offsets.contains_key(fail) {
                     return Err(IrError::LabelOutOfRange { label: fail.0 });
                 }
@@ -719,8 +738,366 @@ fn lower_instruction_into(
             // Emit nothing.
         }
 
+        // ==================================================================
+        // v0.4 A1a opcodes
+        // ==================================================================
+
         // ------------------------------------------------------------------
-        // All other opcodes: unsupported in v0.1.
+        // jump/1 -- unconditional branch to label.
+        //
+        // OTP source: beam_opcodes opcode 3; instrs.tab jump/1.
+        // ------------------------------------------------------------------
+        "jump" => {
+            expect_arg_count(op, args, 1)?;
+            let label = require_label(op, args, 0, "label")?;
+            out.push(Instruction::Jump { label });
+        }
+
+        // ------------------------------------------------------------------
+        // case_end/1 -- raise {case_clause, Src}.
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab case_end/1.
+        // ------------------------------------------------------------------
+        "case_end" => {
+            expect_arg_count(op, args, 1)?;
+            let src = lower_operand(op, args, 0, "src", atom_table)?;
+            out.push(Instruction::CaseEnd { src });
+        }
+
+        // ------------------------------------------------------------------
+        // get_hd/2 -- extract head of a cons cell.
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab get_hd/2.
+        // ------------------------------------------------------------------
+        "get_hd" => {
+            expect_arg_count(op, args, 2)?;
+            let src = lower_operand(op, args, 0, "src", atom_table)?;
+            let dst = require_dst_reg(op, args, 1, "dst")?;
+            out.push(Instruction::GetHd { src, dst });
+        }
+
+        // ------------------------------------------------------------------
+        // get_tl/2 -- extract tail of a cons cell.
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab get_tl/2.
+        // ------------------------------------------------------------------
+        "get_tl" => {
+            expect_arg_count(op, args, 2)?;
+            let src = lower_operand(op, args, 0, "src", atom_table)?;
+            let dst = require_dst_reg(op, args, 1, "dst")?;
+            out.push(Instruction::GetTl { src, dst });
+        }
+
+        // ------------------------------------------------------------------
+        // get_list/3 -- split cons into head and tail.
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab get_list/3.
+        // ------------------------------------------------------------------
+        "get_list" => {
+            expect_arg_count(op, args, 3)?;
+            let src = lower_operand(op, args, 0, "src", atom_table)?;
+            let hd = require_dst_reg(op, args, 1, "hd")?;
+            let tl = require_dst_reg(op, args, 2, "tl")?;
+            out.push(Instruction::GetList { src, hd, tl });
+        }
+
+        // ------------------------------------------------------------------
+        // get_map_elements/3 -- destructure a map by key list.
+        //
+        // Operands: fail_label, src_reg, {list, [key, dst, key, dst, ...]}
+        //
+        // OTP source: erts/emulator/beam/jit/x86/instr_map.cpp
+        // emit_i_get_map_elements (line 422).
+        // ------------------------------------------------------------------
+        "get_map_elements" => {
+            expect_arg_count(op, args, 3)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            let raw_list = get_arg(op, args, 2, "pairs")?;
+            let items = match raw_list {
+                DisasmOperand::List(items) => items,
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "pairs",
+                        &format!(
+                            "expected List for get_map_elements, got {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    ));
+                }
+            };
+            if items.len() % 2 != 0 {
+                return Err(mismatch(
+                    op,
+                    "pairs",
+                    "get_map_elements list must have even count",
+                ));
+            }
+            let mut pairs = Vec::with_capacity(items.len() / 2);
+            for chunk in items.chunks_exact(2) {
+                let key = lower_to_term(op, &chunk[0], "key", atom_table)?;
+                let dst = operand_to_register(op, &chunk[1], "dst")?;
+                pairs.push((key, dst));
+            }
+            out.push(Instruction::GetMapElements { fail, src, pairs });
+        }
+
+        // ------------------------------------------------------------------
+        // put_map_assoc/5 -- build new map by inserting/updating keys.
+        //
+        // Operands: fail_label, src, dst, live, {list, [key, val, ...]}
+        //
+        // OTP source: erts/emulator/beam/emu/ops.tab put_map_assoc -> i_put_map_assoc.
+        // ------------------------------------------------------------------
+        "put_map_assoc" => {
+            // arity 5: fail, src, dst, live, list
+            if args.len() != 5 {
+                return Err(IrError::OperandMismatch {
+                    opcode: op,
+                    reason: format!("expected 5 operands for put_map_assoc, got {}", args.len()),
+                });
+            }
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            let dst = require_dst_reg(op, args, 2, "dst")?;
+            // arg 3 is `live` (GC hint; unused at v0.4)
+            let pairs = lower_map_pair_list(op, args, 4, atom_table)?;
+            out.push(Instruction::PutMapAssoc {
+                fail,
+                src,
+                dst,
+                pairs,
+            });
+        }
+
+        // ------------------------------------------------------------------
+        // put_map_exact/5 -- update existing keys only; fail if absent.
+        //
+        // Operands: fail_label, src, dst, live, {list, [key, val, ...]}
+        //
+        // OTP source: erts/emulator/beam/emu/ops.tab put_map_exact -> sorted_put_map_exact.
+        // ------------------------------------------------------------------
+        "put_map_exact" => {
+            if args.len() != 5 {
+                return Err(IrError::OperandMismatch {
+                    opcode: op,
+                    reason: format!("expected 5 operands for put_map_exact, got {}", args.len()),
+                });
+            }
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            let dst = require_dst_reg(op, args, 2, "dst")?;
+            // arg 3 is `live` (GC hint; unused at v0.4)
+            let pairs = lower_map_pair_list(op, args, 4, atom_table)?;
+            out.push(Instruction::PutMapExact {
+                fail,
+                src,
+                dst,
+                pairs,
+            });
+        }
+
+        // ------------------------------------------------------------------
+        // is_map/2 -- type-test guard; branch to fail if not a map.
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab is_map/2.
+        // ------------------------------------------------------------------
+        "is_map" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsMap { fail, src });
+        }
+
+        // ------------------------------------------------------------------
+        // is_tuple/2 -- type-test guard; branch to fail if not a tuple.
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab is_tuple/2.
+        // ------------------------------------------------------------------
+        "is_tuple" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsTuple { fail, src });
+        }
+
+        // ------------------------------------------------------------------
+        // select_tuple_arity/3 -- dispatch on tuple arity.
+        //
+        // Operands: src, fail_label, {list, [arity, label, ...]}
+        //
+        // OTP source: erts/emulator/beam/emu/select_instrs.tab
+        // i_select_tuple_arity / i_select_tuple_arity2.
+        // ------------------------------------------------------------------
+        "select_tuple_arity" => {
+            expect_arg_count(op, args, 3)?;
+            let src = lower_operand(op, args, 0, "src", atom_table)?;
+            let fail = require_label(op, args, 1, "fail")?;
+            // arg 2 is {list, [arity_u, label, arity_u, label, ...]}
+            let raw_list = get_arg(op, args, 2, "cases")?;
+            let items = match raw_list {
+                DisasmOperand::List(items) => items,
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "cases",
+                        &format!(
+                            "expected List for select_tuple_arity, got {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    ));
+                }
+            };
+            if items.len() % 2 != 0 {
+                return Err(mismatch(
+                    op,
+                    "cases",
+                    "select_tuple_arity list must have even count",
+                ));
+            }
+            let mut cases = Vec::with_capacity(items.len() / 2);
+            for chunk in items.chunks_exact(2) {
+                let arity = match &chunk[0] {
+                    DisasmOperand::U(n) => u32::try_from(*n)
+                        .map_err(|_| mismatch(op, "arity", "arity value overflows u32"))?,
+                    other => {
+                        return Err(mismatch(
+                            op,
+                            "arity",
+                            &format!(
+                                "expected U for arity in select_tuple_arity, got {:?}",
+                                std::mem::discriminant(other)
+                            ),
+                        ));
+                    }
+                };
+                let label = match &chunk[1] {
+                    DisasmOperand::Label(n) => Label(*n),
+                    other => {
+                        return Err(mismatch(
+                            op,
+                            "label",
+                            &format!(
+                                "expected Label in select_tuple_arity list, got {:?}",
+                                std::mem::discriminant(other)
+                            ),
+                        ));
+                    }
+                };
+                cases.push((arity, label));
+            }
+            out.push(Instruction::SelectTupleArity { src, fail, cases });
+        }
+
+        // ------------------------------------------------------------------
+        // trim/2 -- shrink Y-register frame by `words` slots.
+        //
+        // Operands: words (to discard), remaining (still live).
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab i_trim/1.
+        // ------------------------------------------------------------------
+        "trim" => {
+            expect_arg_count(op, args, 2)?;
+            let words = require_u_as_u16(op, args, 0, "words")?;
+            let remaining = require_u_as_u16(op, args, 1, "remaining")?;
+            out.push(Instruction::Trim { words, remaining });
+        }
+
+        // ------------------------------------------------------------------
+        // update_record/5 -- copy-update tuple with selected fields.
+        //
+        // Operands: hint_atom, size_u, src, dst, {list, [offset_u, val, ...]}
+        //
+        // OTP source: erts/emulator/beam/emu/instrs.tab i_update_record_copy/5.
+        // ------------------------------------------------------------------
+        "update_record" => {
+            // Arity 5: hint, size, src, dst, {list, [offset, val, ...]}
+            if args.len() != 5 {
+                return Err(IrError::OperandMismatch {
+                    opcode: op,
+                    reason: format!("expected 5 operands for update_record, got {}", args.len()),
+                });
+            }
+            // arg 0: hint atom (copy | reuse) -- ignored at v0.4, always copy.
+            let size = require_u(op, args, 1, "size")?;
+            let src = lower_operand(op, args, 2, "src", atom_table)?;
+            let dst = require_dst_reg(op, args, 3, "dst")?;
+            // arg 4: {list, [offset_u, val, offset_u, val, ...]}
+            let raw_list = get_arg(op, args, 4, "updates")?;
+            let items = match raw_list {
+                DisasmOperand::List(items) => items,
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "updates",
+                        &format!(
+                            "expected List for update_record updates, got {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    ));
+                }
+            };
+            if items.len() % 2 != 0 {
+                return Err(mismatch(
+                    op,
+                    "updates",
+                    "update_record list must have even count",
+                ));
+            }
+            let mut updates = Vec::with_capacity(items.len() / 2);
+            for chunk in items.chunks_exact(2) {
+                let offset = match &chunk[0] {
+                    DisasmOperand::U(n) => u32::try_from(*n)
+                        .map_err(|_| mismatch(op, "offset", "offset overflows u32"))?,
+                    other => {
+                        return Err(mismatch(
+                            op,
+                            "offset",
+                            &format!(
+                                "expected U for update_record offset, got {:?}",
+                                std::mem::discriminant(other)
+                            ),
+                        ));
+                    }
+                };
+                let val = lower_operand_val(op, &chunk[1], "val", atom_table)?;
+                updates.push((offset, val));
+            }
+            out.push(Instruction::UpdateRecord {
+                size,
+                src,
+                dst,
+                updates,
+            });
+        }
+
+        // ------------------------------------------------------------------
+        // wait_timeout/2 -- block until message or timeout.
+        //
+        // Operands: start_label, timeout_value (integer ms or atom 'infinity').
+        //
+        // OTP source: erts/emulator/beam/emu/msg_instrs.tab wait_timeout_*.
+        // ------------------------------------------------------------------
+        "wait_timeout" => {
+            expect_arg_count(op, args, 2)?;
+            let start = require_label(op, args, 0, "start")?;
+            let timeout = lower_operand(op, args, 1, "timeout", atom_table)?;
+            out.push(Instruction::WaitTimeout { start, timeout });
+        }
+
+        // ------------------------------------------------------------------
+        // timeout/0 -- receive-timeout expiry marker; no-op at v0.4.
+        //
+        // OTP source: erts/emulator/beam/emu/msg_instrs.tab timeout/0.
+        // ------------------------------------------------------------------
+        "timeout" => {
+            expect_arg_count(op, args, 0)?;
+            out.push(Instruction::Timeout);
+        }
+
+        // ------------------------------------------------------------------
+        // All other opcodes: unsupported.
         // ------------------------------------------------------------------
         _ => return Err(IrError::UnsupportedOpcode(op)),
     }
@@ -969,6 +1346,42 @@ fn require_bif(
             ),
         )),
     }
+}
+
+/// Lower a `{list, [key_operand, val_operand, ...]}` pair list for
+/// `put_map_assoc` / `put_map_exact`.
+///
+/// Returns a `Vec<(Operand, Operand)>` with one pair per map update.
+fn lower_map_pair_list(
+    op: Opcode,
+    args: &[DisasmOperand],
+    pos: usize,
+    atom_table: &impl AtomLowerer,
+) -> Result<Vec<(Operand, Operand)>, IrError> {
+    let raw = get_arg(op, args, pos, "pairs")?;
+    let items = match raw {
+        DisasmOperand::List(items) => items,
+        other => {
+            return Err(mismatch(
+                op,
+                "pairs",
+                &format!(
+                    "expected List for map pair list, got {:?}",
+                    std::mem::discriminant(other)
+                ),
+            ));
+        }
+    };
+    if items.len() % 2 != 0 {
+        return Err(mismatch(op, "pairs", "map pair list must have even count"));
+    }
+    let mut pairs = Vec::with_capacity(items.len() / 2);
+    for chunk in items.chunks_exact(2) {
+        let key = lower_operand_val(op, &chunk[0], "key", atom_table)?;
+        let val = lower_operand_val(op, &chunk[1], "val", atom_table)?;
+        pairs.push((key, val));
+    }
+    Ok(pairs)
 }
 
 /// Lower the case list for `select_val`.

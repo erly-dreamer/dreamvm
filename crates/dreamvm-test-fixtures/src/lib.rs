@@ -57,6 +57,22 @@ static G1_SUPERVISOR_BEAM: &[u8] = include_bytes!("../fixtures/g1_supervisor.bea
 static G1_APP_BEAM: &[u8] = include_bytes!("../fixtures/g1_app.beam");
 
 // ---------------------------------------------------------------------------
+// v0.4 A1a opcode-coverage fixtures.
+// Exercises the 14 structural opcodes: jump, case_end, get_hd/tl/list,
+// get_map_elements, put_map_assoc/exact, is_map/is_tuple, select_tuple_arity,
+// trim, update_record, wait_timeout.
+// ---------------------------------------------------------------------------
+
+static JUMP_TEST_BEAM: &[u8] = include_bytes!("../fixtures/jump_test.beam");
+static CASE_END_TEST_BEAM: &[u8] = include_bytes!("../fixtures/case_end_test.beam");
+static CONS_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/cons_ops_test.beam");
+static MAP_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/map_ops_test.beam");
+static SELECT_ARITY_TEST_BEAM: &[u8] = include_bytes!("../fixtures/select_arity_test.beam");
+static TRIM_TEST_BEAM: &[u8] = include_bytes!("../fixtures/trim_test.beam");
+static UPDATE_RECORD_TEST_BEAM: &[u8] = include_bytes!("../fixtures/update_record_test.beam");
+static WAIT_TIMEOUT_TEST_BEAM: &[u8] = include_bytes!("../fixtures/wait_timeout_test.beam");
+
+// ---------------------------------------------------------------------------
 // OTP behaviour modules from the pinned OTP installation.
 // Source: OTP 28.3, stdlib-7.2, kernel-10.5.
 // These are the canonical .beam files DREAM must be compatible with.
@@ -104,6 +120,15 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g1_crasher" => G1_CRASHER_BEAM,
         "g1_supervisor" => G1_SUPERVISOR_BEAM,
         "g1_app" => G1_APP_BEAM,
+        // v0.4 A1a opcode-coverage fixtures.
+        "jump_test" => JUMP_TEST_BEAM,
+        "case_end_test" => CASE_END_TEST_BEAM,
+        "cons_ops_test" => CONS_OPS_TEST_BEAM,
+        "map_ops_test" => MAP_OPS_TEST_BEAM,
+        "select_arity_test" => SELECT_ARITY_TEST_BEAM,
+        "trim_test" => TRIM_TEST_BEAM,
+        "update_record_test" => UPDATE_RECORD_TEST_BEAM,
+        "wait_timeout_test" => WAIT_TIMEOUT_TEST_BEAM,
         // OTP behaviour modules (OTP 28.3, stdlib-7.2, kernel-10.5).
         "otp/gen_server" => OTP_GEN_SERVER_BEAM,
         "otp/gen" => OTP_GEN_BEAM,
@@ -155,7 +180,9 @@ pub fn fixture_path(name: &str) -> PathBuf {
 pub fn list_fixtures() -> &'static [&'static str] {
     &[
         "arith",
+        "case_end_test",
         "compare",
+        "cons_ops_test",
         "exceptions",
         "factorial",
         "g1_app",
@@ -164,6 +191,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g1_supervisor",
         "gc_stress",
         "guards",
+        "jump_test",
+        "map_ops_test",
         "otp/application",
         "otp/code",
         "otp/error_logger",
@@ -178,6 +207,10 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/proc_lib",
         "otp/supervisor",
         "ring",
+        "select_arity_test",
+        "trim_test",
+        "update_record_test",
+        "wait_timeout_test",
     ]
 }
 
@@ -238,8 +271,8 @@ mod tests {
     #[test]
     fn list_fixtures_returns_expected_names_in_sorted_order() {
         let names = list_fixtures();
-        // 7 original + 4 G1 user fixtures + 13 OTP fixtures = 24.
-        assert_eq!(names.len(), 24, "expected 24 fixtures; got {names:?}");
+        // 7 original + 4 G1 user fixtures + 13 OTP fixtures + 8 A1a fixtures = 32.
+        assert_eq!(names.len(), 32, "expected 32 fixtures; got {names:?}");
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
@@ -316,7 +349,9 @@ mod tests {
         // OTP fixtures are accessed via otp_fixture_bytes() directly.
         for &name in &[
             "arith",
+            "case_end_test",
             "compare",
+            "cons_ops_test",
             "exceptions",
             "factorial",
             "g1_app",
@@ -325,7 +360,13 @@ mod tests {
             "g1_supervisor",
             "gc_stress",
             "guards",
+            "jump_test",
+            "map_ops_test",
             "ring",
+            "select_arity_test",
+            "trim_test",
+            "update_record_test",
+            "wait_timeout_test",
         ] {
             let path = fixture_path(name);
             assert!(

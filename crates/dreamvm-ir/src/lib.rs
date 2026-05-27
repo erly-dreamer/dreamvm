@@ -538,6 +538,233 @@ pub enum Instruction {
         /// Jump target when a message arrives (the `LoopRec` instruction).
         start: Label,
     },
+
+    // -----------------------------------------------------------------------
+    // v0.4 A1a opcodes
+    // -----------------------------------------------------------------------
+    /// `jump {label}` -- unconditional branch.
+    ///
+    /// Sets the instruction pointer to the resolved offset of `label`.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `jump/1`
+    /// Semantics: `goto $Fail;`  (i.e. branch to the label).
+    Jump {
+        /// Branch target.
+        label: Label,
+    },
+
+    /// `case_end {src}` -- raise `{case_clause, Src}`.
+    ///
+    /// Emitted when no clause of a `case` matches the subject.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `case_end/1`
+    /// Semantics: `c_p->fvalue = Src; c_p->freason = EXC_CASE_CLAUSE; goto find_func_info;`
+    CaseEnd {
+        /// The unmatched subject term.
+        src: Operand,
+    },
+
+    /// `get_hd {src, dst}` -- extract the head of a cons cell.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `get_hd/2`
+    /// Semantics: `$Hd = CAR(list_val($Src));`
+    GetHd {
+        /// Source cons cell.
+        src: Operand,
+        /// Destination register for the head.
+        dst: Register,
+    },
+
+    /// `get_tl {src, dst}` -- extract the tail of a cons cell.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `get_tl/2`
+    /// Semantics: `$Tl = CDR(list_val($Src));`
+    GetTl {
+        /// Source cons cell.
+        src: Operand,
+        /// Destination register for the tail.
+        dst: Register,
+    },
+
+    /// `get_list {src, hd, tl}` -- split a cons cell into head and tail.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `get_list/3`
+    /// Semantics: `$Hd = CAR(list_val($Src)); $Tl = CDR(list_val($Src));`
+    GetList {
+        /// Source cons cell.
+        src: Operand,
+        /// Destination register for the head.
+        hd: Register,
+        /// Destination register for the tail.
+        tl: Register,
+    },
+
+    /// `get_map_elements {fail, src, {list, [key, dst, ...]}}` -- destructure a map.
+    ///
+    /// For each `(key, dst)` pair in `pairs`, looks up `key` in the source
+    /// map and stores the value in `dst`. If any key is absent, branches to
+    /// `fail`. If `fail == Label::NO_FAIL`, raises `badmatch`.
+    ///
+    /// OTP source: `erts/emulator/beam/jit/x86/instr_map.cpp`
+    /// `emit_i_get_map_elements` (line 422).
+    GetMapElements {
+        /// Branch target when a key is absent.
+        fail: Label,
+        /// Source map operand.
+        src: Operand,
+        /// `(key_term, dst_register)` pairs resolved at lowering time.
+        pairs: Vec<(Term, Register)>,
+    },
+
+    /// `put_map_assoc {fail, src, dst, live, {list, [key, val, ...]}}` -- insert/update map keys.
+    ///
+    /// Builds a new map from `src` with the given `(key, value)` pairs
+    /// merged in (inserted or updated). `fail` is the label to branch to
+    /// if `src` is not a map; the compiler usually guards with `is_map`
+    /// first, so `fail == Label::NO_FAIL` in practice.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab` `put_map_assoc` -> `i_put_map_assoc`
+    PutMapAssoc {
+        /// Branch label when src is not a map (typically NO_FAIL after is_map guard).
+        fail: Label,
+        /// Source map operand.
+        src: Operand,
+        /// Destination register for the new map.
+        dst: Register,
+        /// `(key_operand, value_operand)` pairs to insert/update.
+        pairs: Vec<(Operand, Operand)>,
+    },
+
+    /// `put_map_exact {fail, src, dst, live, {list, [key, val, ...]}}` -- update existing keys.
+    ///
+    /// Like `put_map_assoc` but each key *must* exist in `src`; if any key
+    /// is absent, branches to `fail` (which is required to be non-zero by
+    /// the compiler). Raises `badkey` if a key is absent and `fail ==
+    /// Label::NO_FAIL` (should not occur in well-formed bytecode).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab` `put_map_exact` -> `sorted_put_map_exact`
+    PutMapExact {
+        /// Branch label when a key is absent in src.
+        fail: Label,
+        /// Source map operand.
+        src: Operand,
+        /// Destination register for the new map.
+        dst: Register,
+        /// `(key_operand, value_operand)` pairs -- all keys must exist in src.
+        pairs: Vec<(Operand, Operand)>,
+    },
+
+    /// `is_map {fail, src}` -- type-test guard.
+    ///
+    /// Branches to `fail` if `src` is not a map (`Repr::Map`).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `is_map/2`
+    IsMap {
+        /// Branch target on failure.
+        fail: Label,
+        /// The value to test.
+        src: Operand,
+    },
+
+    /// `is_tuple {fail, src}` -- type-test guard.
+    ///
+    /// Branches to `fail` if `src` is not a tuple (`Repr::Tuple`).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `is_tuple/2`
+    IsTuple {
+        /// Branch target on failure.
+        fail: Label,
+        /// The value to test.
+        src: Operand,
+    },
+
+    /// `select_tuple_arity {src, fail, {list, [arity, label, ...]}}` -- branch on tuple arity.
+    ///
+    /// Reads the arity of the tuple in `src` and jumps to the label matching
+    /// that arity in the dispatch table. Falls through to `fail` if no arity
+    /// matches.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/select_instrs.tab`
+    /// `i_select_tuple_arity` / `i_select_tuple_arity2`.
+    SelectTupleArity {
+        /// Source tuple operand.
+        src: Operand,
+        /// Default (no-match) branch target.
+        fail: Label,
+        /// `(arity, label)` dispatch table.
+        cases: Vec<(u32, Label)>,
+    },
+
+    /// `trim {words, remaining}` -- shrink the Y-register frame by `words` slots.
+    ///
+    /// Advances the stack pointer by `words` Y-register slots, discarding
+    /// the `words` topmost slots. `remaining` is the number of slots still
+    /// live (carried for documentation / future GC integration; not used at
+    /// runtime by DREAM).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `i_trim/1`
+    /// Semantics: `E += Words; E[0] = NIL;` (clears the continuation-pointer slot).
+    Trim {
+        /// Number of Y-register slots to discard.
+        words: u16,
+        /// Remaining live Y-register count (GC hint; unused at v0.4).
+        remaining: u16,
+    },
+
+    /// `update_record {hint, size, src, dst, {list, [offset, val, ...]}}` -- copy-update tuple.
+    ///
+    /// Copies the tuple `src` (of `size` elements) to a new heap allocation,
+    /// then overwrites the fields at the given 1-based `offsets` with the
+    /// corresponding values. The result is stored in `dst`.
+    ///
+    /// `hint` is the compiler's copy-vs-reuse hint (`copy` or `reuse`); DREAM
+    /// always copies (GC handles the allocation; no in-place mutation at v0.4).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab`
+    /// `i_update_record_copy/5` and `i_update_record_in_place/5`.
+    UpdateRecord {
+        /// Number of elements in the source (and result) tuple.
+        size: u32,
+        /// Source tuple operand.
+        src: Operand,
+        /// Destination register for the new tuple.
+        dst: Register,
+        /// `(1-based offset, value_operand)` pairs to overwrite.
+        updates: Vec<(u32, Operand)>,
+    },
+
+    /// `wait_timeout {start, timeout}` -- block until message or timeout.
+    ///
+    /// If a message is available, falls through to `start` (the LoopRec
+    /// instruction). If no message arrives within `timeout` milliseconds,
+    /// the `timeout` opcode that follows fires and execution continues past
+    /// the receive block.
+    ///
+    /// At v0.4 the timer-wheel is not yet wired. DREAM returns
+    /// `InterpError::WaitingForMessage` if the mailbox is empty (same as
+    /// `wait`); the actual timeout path fires when the scheduler eventually
+    /// delivers a tick. The `timeout` opcode that follows is handled as a
+    /// no-op (fall-through) once execution resumes.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/msg_instrs.tab`
+    /// `wait_timeout_unlocked_int/2`, `wait_timeout_locked_src/2`.
+    WaitTimeout {
+        /// Jump target when a message arrives (the `LoopRec` instruction).
+        start: Label,
+        /// Timeout value operand (integer milliseconds or atom `infinity`).
+        timeout: Operand,
+    },
+
+    /// `timeout` -- fired when wait_timeout expires; fall through.
+    ///
+    /// The BEAM `timeout` opcode (opcode 22, arity 0) marks the point
+    /// immediately after a `wait_timeout` block where execution resumes if
+    /// the timeout fires. DREAM treats it as a no-op (increment IP); the
+    /// scheduler's timer delivery is responsible for resuming at this point
+    /// after a real timeout.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/msg_instrs.tab` `timeout/0`.
+    Timeout,
 }
 
 // ---------------------------------------------------------------------------

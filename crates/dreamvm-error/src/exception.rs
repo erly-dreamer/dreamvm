@@ -265,6 +265,64 @@ impl Exception {
         Self::error_with_code(value, 3)
     }
 
+    /// `error:{badmatch, V}` -- interner-free variant.
+    ///
+    /// OTP: `EXC_BADMATCH` (index 5); `expand_error_value` wraps in
+    /// `TUPLE2(am_badmatch, Value)`.
+    /// `erts/emulator/beam/beam_common.c:754`.
+    pub fn badmatch_no_interner(v: Term) -> Self {
+        use std::sync::OnceLock;
+        static BADMATCH_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = BADMATCH_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"badmatch").expect("valid ASCII atom"))
+            .clone();
+        let tag = dreamvm_term::Term::atom(atom);
+        let value = Term(Repr::Tuple(vec![tag, v]));
+        Self::error_with_code(value, 5)
+    }
+
+    /// `error:{case_clause, V}` -- interner-free variant.
+    ///
+    /// OTP: `EXC_CASE_CLAUSE` (index 7); `expand_error_value` wraps in
+    /// `TUPLE2(am_case_clause, Value)`.
+    /// `erts/emulator/beam/beam_common.c:755`.
+    pub fn case_clause_no_interner(v: Term) -> Self {
+        use std::sync::OnceLock;
+        static CASE_CLAUSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = CASE_CLAUSE_ATOM
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"case_clause").expect("valid ASCII atom")
+            })
+            .clone();
+        let tag = dreamvm_term::Term::atom(atom);
+        let value = Term(Repr::Tuple(vec![tag, v]));
+        Self::error_with_code(value, 7)
+    }
+
+    /// `error:{badkey, V}` -- map key absent in `put_map_exact` or map match.
+    ///
+    /// OTP: maps with a missing key in `:=` update raise `{badkey, Key}`.
+    /// `erts/emulator/beam/erl_map.c`: `erts_maps_update` returns `BADKEY`.
+    pub fn badkey_no_interner(key: Term) -> Self {
+        use std::sync::OnceLock;
+        static BADKEY_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = BADKEY_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"badkey").expect("valid ASCII atom"))
+            .clone();
+        let tag = dreamvm_term::Term::atom(atom);
+        let value = Term(Repr::Tuple(vec![tag, key]));
+        // Use EXC_ERROR generic flags (no dedicated error code for badkey in BEAM).
+        let flags = crate::flags::ExceptionFlags::new().with_bits(
+            crate::flags::ExceptionFlags::FLAG_SAVETRACE | crate::flags::ExceptionFlags::FLAG_LOG,
+        );
+        Self {
+            class: crate::class::Class::Error,
+            flags,
+            value,
+            stack_trace: crate::stack_trace::StackTrace::empty(),
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Generic constructors
     // -----------------------------------------------------------------------
