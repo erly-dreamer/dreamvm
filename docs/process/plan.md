@@ -22,54 +22,68 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**P3** -- `Dispatcher::apply_fun` surface for higher-order BIFs.
-Third v0.4 pre-foundation chunk; last sequence-required item
-before A-burst can run in parallel.
+**A1** -- ~30 BEAM opcode coverage for gen_server / supervisor /
+proc_lib / gen.beam in `dreamvm-interp` + `dreamvm-ir`. First
+A-chunk; unblocks G1 (full OTP behaviour end-to-end) and also
+wires the real `apply_fun` implementation that P3's stub deferred.
 
-Trait indirection in `dreamvm-bif-traits` that lets layer-6 BIF
-crates (lists, maps, ETS match-spec body funs) invoke a fun
-callback at layer 7 without inverting layers. Implementation in
-`dreamvm-interp::Dispatcher::apply_fun`.
+Per `docs/crates/dreamvm-interp.md`'s v0.4 opcode-coverage section:
+~30 opcodes (apply, apply_last, call_fun, call_fun2, case_end,
+catch, catch_end, get_hd/get_list/get_tl, get_map_elements, jump,
+make_fun3, put_map_assoc, put_map_exact, recv_marker_*,
+select_tuple_arity, trim, try, try_case, try_end, update_record,
+wait_timeout, bs_get_tail / bs_match / bs_start_match4, is_map,
+is_tuple). Each opcode lands with an `Instruction` variant in
+`dreamvm-ir`, a lowering arm in `dreamvm-ir::lower`, a dispatch
+arm in `dispatch_loop`, a real `.beam` fixture, and a differential
+oracle entry.
 
-Unblocks: A4 (higher-order `lists:map/2`, `filter/2`, `foldl/3`,
-`foreach/2`, plus `maps:map/2`, `filter/2`, `fold/3`), A3 (ETS
-match-spec body funs in `dreamvm-ets`), and any future BIF that
-needs to invoke user-supplied funs.
+Also includes post-mortem #13: a disassembly walk of the standard
+OTP behaviour modules (gen.beam, gen_server.beam, supervisor.beam,
+proc_lib.beam, application.beam) to enumerate the full guard-BIF
+surface beyond the current floor; the existing list is the v0.3
+G1 starting point, not a ceiling.
 
-Canonical detail: `docs/crates/dreamvm-bif-traits.md` +
-`dreamvm-interp.md`.
+Also wires the real `BifProcess::apply_fun` impl in
+`dreamvm-interp::ProcessImpl<P>`, replacing the P3 stub that
+returns `apply_fun_not_yet_implemented`. The trap-based dispatch
+mechanism (BIF-returns-trap-with-continuation, dispatcher
+re-enters BIF after fun returns) is part of this chunk -- A4's
+higher-order BIFs depend on it.
 
-DoD: `BifProcess` (or a new trait) gains an `apply_fun(&mut self,
-fun: &Term, args: &[Term]) -> Result<Term, Exception>` method;
-`dreamvm-interp::ProcessImpl<P>` implements it by calling the
-dispatcher's `call_fun` path; a unit test in `dreamvm-bif-traits`
-exercises a trivial fun (e.g., `fn(X) -> X + 1`) via the trait
-surface; `just preflight` green. Closes the `Dispatcher::apply_fun`
-deferral cited in lists/maps higher-order BIF deferrals from v0.3.
+Canonical detail: `docs/crates/dreamvm-interp.md` v0.4 section +
+`docs/crates/dreamvm-ir.md`.
+
+DoD: all enumerated opcodes have IR variant + lowering + dispatch
+arm + real .beam fixture + oracle entry; full OTP behaviour
+module disassembly walk complete; `BifProcess::apply_fun` returns
+real results (not stub error); a small smoke test that
+`gen:do_call` runs end-to-end (without yet wiring the full
+gen_server boot loop -- that's G1); `just preflight` green; all
+oracle entries pass against pinned OTP.
 
 ## Last completed
 
-**P2 landed at `329411a`** (2026-05-27). Buildout `46793ed` +
-fix-pass `329411a`. Per loop's review-post-commit pattern.
+**P3 landed at `ac83c7e`** (2026-05-27). One-commit chunk
+(intentionally narrow; review skipped per loop Q10 -- trait
+surface addition + stub impl + 2 tests).
 
 Surface:
-- `Repr::BigInt(num_bigint::BigInt)` variant in `dreamvm-term`.
-- `Term::bigint(n)` eager-demotes to `Repr::Int(i64)` when value
-  fits (invariant: `Repr::BigInt` only ever holds values outside
-  i64 range -- closes a latent Ord/Eq contract violation).
-- Arith BIFs (`+`, `-`, `*`, `div`, `rem`) in `dreamvm-bif-erlang`
-  use checked-i64-ops with BigInt fallback. `i64::MIN / -1` and
-  `i64::MIN % -1` correctly promote (no panic-on-overflow).
-- ETF SMALL_BIG_EXT (tag 110) + LARGE_BIG_EXT (tag 111) encode +
-  decode in `dreamvm-distribution`; i64 outside i32 range now
-  promotes to SMALL_BIG_EXT on encode.
-- jiffy decode: JSON integers outside i64 range decode to BigInt
-  (closes post-mortem #C); fractional/exp keeps Float path.
-- Tests: 1002 -> 1029 (+27).
+- `BifProcess::apply_fun(&mut self, fun_term: &Term, args: &[Term])
+  -> Result<Term, Exception>` method added to the trait surface in
+  `dreamvm-bif-traits`.
+- `dreamvm-interp::ProcessImpl<P>` impl returns `error:
+  apply_fun_not_yet_implemented` until A1 lands `make_fun3` /
+  `call_fun` / `call_fun2` opcodes and the trap-based dispatch
+  mechanism.
+- A4 (higher-order lists/maps) can write against
+  `process.apply_fun(...)?` today; the BIFs will runtime-error
+  until A1 replaces the stub.
+- Tests: 1029 -> 1031 (+2: trait contract + stub behaviour).
 
-Open questions: none; all P2 deliverables shipped.
+Open questions: trap mechanism shape (deferred to A1 design).
 
-Gates: fmt + clippy + check-layers + 1029/0 all green.
+Gates: fmt + clippy + check-layers + 1031/0 all green.
 
 ## Up next
 
@@ -84,15 +98,10 @@ work units and points at canonical detail.
 not parallelizable across each other):
 - **P1** (done): see *Last completed*.
 - **P2** (done): see *Last completed*.
-- **P3**: this *Now* item -- see above.
+- **P3** (done): see *Last completed*.
 
-**Opcode coverage** (independent; can run parallel to later
-P chunks via worktree isolation):
-- **A1**: ~30 BEAM opcodes for gen_server / supervisor /
-  proc_lib / gen.beam; per-opcode `.beam` fixture + oracle
-  entry. Per `docs/crates/dreamvm-interp.md` v0.4 opcode-
-  coverage section + post-mortem #13 (full disassembly walk to
-  enumerate the guard-BIF surface beyond the current floor).
+**Opcode coverage**:
+- **A1**: this *Now* item -- see above.
 
 **Foundation BIF + ETS hardening** (parallelizable after
 P-chunks; worktree-isolated per
