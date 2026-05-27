@@ -22,60 +22,66 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**P1** -- `Repr::Resource(ResourceRef)` extension to `dreamvm-term`.
-First v0.4 pre-foundation chunk; sequence on `dreamvm-term`
-match-arm sweeps (not parallelizable with P2 / P3 for that
-reason).
+**P2** -- `Repr::BigInt(num_bigint::BigInt)` extension to
+`dreamvm-term`. Second v0.4 pre-foundation chunk; sequences on
+`dreamvm-term` match-arm sweeps after P1.
 
-Workspace-wide match-arm sweep across every crate that
-pattern-matches on `Repr`. Audit every `gc_minor(.., None)` call
-site for the `ResourceDropHook` (post-mortem #5) and either thread
-`Some(&hook)` or document why None remains correct at that site.
+Add the variant + arith BIFs in `dreamvm-bif-erlang` auto-promote
+on `i64` overflow (+, -, *, abs, neg; `div` and `rem` per BEAM
+semantics). Workspace-wide match-arm sweep across crates that
+exhaustively destructure `Repr` (the same shape P1 did for
+`Resource`).
 
-Unblocks: streaming hash (A2), `dreamvm-bif-ssl` (C2),
-`dreamvm-bif-asn1` (B3), any future stateful NIF (B2's first real
-consumer of `dreamvm-resources` per post-mortem #9).
+Unblocks: `crypto:mod_pow/3` (A2), `factorial(>=21)`, jiffy decode
+of large JSON numbers (post-mortem #C cross-ref in
+`docs/crates/dreamvm-bif-jiffy.md`), `dreamvm-bif-asn1` (B3 needs
+arbitrary-precision integer DER).
 
-Canonical detail: `docs/crates/dreamvm-term.md` +
-`~/projects/dreamvm-docs/c-nif-compat/`.
+Canonical detail: `docs/crates/dreamvm-term.md` Open Question on
+BigInt + scope-doc Repr listing. Inline term-representation
+context as needed (workspace self-contained).
 
-DoD: `Repr::Resource(ResourceRef)` variant exists in
-`dreamvm_term::Repr`; every consumer of `Repr` (interp dispatch,
-GC trace, ETS, distribution ETF encode/decode, jiffy, term
-comparison, term ordering, `Display` if landed) handles the new
-variant correctly; `ResourceDropHook` audit complete with each
-`gc_minor` call site annotated; `just preflight` green; no
-constructed-input tests for `Resource` (the real B2 consumer
-exercises Drop under GC, per post-mortem #9 routing).
+DoD: `Repr::BigInt(BigInt)` exists; arith BIFs in
+`dreamvm-bif-erlang` auto-promote on overflow with OTP-faithful
+semantics (cite `~/github/erlang/otp/erts/emulator/beam/erl_arith.c`
+for promotion rules); term comparison + ordering handle BigInt
+correctly (BigInts sort within the Number rank per BEAM ordering);
+ETF encode/decode handles `SMALL_BIG_EXT` / `LARGE_BIG_EXT`
+(`erts/emulator/beam/external.c`); jiffy decode of out-of-range
+JSON numbers returns BigInt instead of silently falling back to
+Float; `just preflight` green; unit tests in `dreamvm-term`
+cover ordering + equality + ETF round-trip + arith promotion.
 
 ## Last completed
 
-**W0 landed at `190205d`** (2026-05-27). Buildout commit
-`4d808f9` + fix-pass `190205d`. Per the loop's review-post-commit
-pattern: buildout -> opus review -> sonnet fix-pass.
+**P1 landed at `5222a9b`** (2026-05-27). Buildout `40ddd0b` +
+fix-pass `5222a9b`. Per loop's review-post-commit pattern.
 
 Surface:
-- 7 v0.4 new-crate stubs (`dreamvm-types`, `-rust-process`,
-  `-jit-cranelift`, `-bif-asn1`, `-bif-ssl`, `-bif-pg`,
-  `-bif-inet`) with scope docs at `Status: in progress`.
-- Workspace lints (`[workspace.lints]` in root; `[lints]
-  workspace = true` in all 35 manifests); per-file forbid /
-  warn-missing-docs removed from lib.rs + bench files.
-- `#[bif]` macro emits `#[doc(hidden)]` on inner_fn + wrapper_fn
-  + process_wrapper_fn (#N).
-- `InterpError::UnsupportedInstruction { name: &'static str }`
-  (#V).
-- `Process` alias scrub at test + call sites (#G).
-- `tiny-keccak` + `md-5` lifted to `[workspace.dependencies]`
-  (#14).
-- Criterion baselines vs v0.3.0 at `benches/baselines/v0.3.0.json`
-  (time-sensitive #S).
+- `Repr::Resource(ResourceRef)` variant in `dreamvm-term`.
+- `ErasedResource` trait + `ResourceRef` relocated from
+  `dreamvm-resources` (layer 5) to `dreamvm-term` (layer 4) so
+  `Repr` can hold the type without inverting layers.
+  `dreamvm-resources` re-exports + retains `Resource<T>` typed
+  wrapper.
+- Workspace-wide match-arm sweep: 2 non-exhaustive errors caught
+  (`bif-jiffy::encode`, `distribution::term_conv::dream_to_etf`),
+  both fixed.
+- `dreamvm_gc::NoopResourceDropHook` stub installed at the two
+  production hook-passing sites (`dreamvm-sched` `gc_minor`,
+  `dreamvm-process` `hibernate`); replaced with a real impl at B2.
+- 8 new unit tests; total 994 -> 1002.
+- `ResourceRef::as_ptr()` thin-pointer accessor (fix-pass perf
+  fix: no `Arc::clone` on Ord / Hash hot path).
+- B2 scope doc updated with the `NoopResourceDropHook` contract
+  + dependency on `dreamvm-gc`.
 
-Deferred to G2: `impl Display for Term` (#L) + `.provenance.toml`
-sha256 source hashes + `gen-fixtures` idempotency tightening
-(#T + #16). Routing recorded in G2's *Up next* entry.
+Open questions routed to G2: Resource term ordering canonical
+slot (vs OTP), `Display for Term` shape, cross-rank equality test
+coverage. Pre-existing `dreamvm-term.md` `dreamvm-docs/` cross-ref
+flagged for the future scope-doc polish.
 
-Gates: fmt + clippy + check-layers + 994/0 test results all green.
+Gates: fmt + clippy + check-layers + 1002/0 test results all green.
 
 ## Up next
 
@@ -88,10 +94,8 @@ work units and points at canonical detail.
 
 **Pre-foundation** (sequence on `dreamvm-term` match-arm sweeps;
 not parallelizable across each other):
-- **P1**: this *Now* item -- see above.
-- **P2**: `Repr::BigInt(num_bigint::BigInt)` extension; arith
-  BIFs auto-promote on `i64` overflow. See
-  `~/projects/dreamvm-docs/term-representation/`.
+- **P1** (done): see *Last completed*.
+- **P2**: this *Now* item -- see above.
 - **P3**: `Dispatcher::apply_fun` surface (layer-7-callable-from-
   layer-6 trait indirection in `dreamvm-bif-traits`). See
   `docs/crates/dreamvm-bif-traits.md` + `dreamvm-interp.md`.
