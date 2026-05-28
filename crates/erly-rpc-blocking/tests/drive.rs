@@ -179,6 +179,75 @@ fn node_down_short_circuits_outbound_drain_after_close() {
 }
 
 #[test]
+fn reply_wins_over_close_in_same_batch() {
+    // A reply that arrived must be delivered even when DistEvent::Closed is
+    // in the SAME poll batch. OTP's gen:call selects the reply arm before the
+    // noconnection DOWN and demonitor(flush) purges the DOWN (gen.erl do_call),
+    // so a reply the remote computed and sent is never lost to a simultaneous
+    // nodedown. Pre-fix, on_event(Closed) -> on_disconnect drained the just-set
+    // Ready entry and the close short-circuit returned NodeDown, silently
+    // discarding the reply.
+    #[derive(Debug, thiserror::Error)]
+    #[error("send must not be called after close")]
+    struct SendAfterClose;
+
+    struct ReplyThenCloseSameBatch {
+        reply: Term,
+        alias: Option<(erly_symbols::Ref, erly_symbols::Pid)>,
+        emitted: bool,
+    }
+    impl Adapter for ReplyThenCloseSameBatch {
+        type Error = SendAfterClose;
+        type Waker = MockWaker;
+        fn waker(&self) -> MockWaker {
+            MockWaker
+        }
+        fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+            // Capture the alias from the outgoing $gen_call so we can address
+            // the synthetic reply back to it (same plumbing as MockAdapter).
+            self.alias = erly_otp_harness::mock::extract_alias(&msg);
+            Ok(())
+        }
+        fn poll(&mut self, _: Duration) -> Result<Vec<DistEvent>, Self::Error> {
+            if self.emitted {
+                return Ok(vec![]);
+            }
+            self.emitted = true;
+            let (alias, from) = self.alias.clone().expect("alias captured on send");
+            let tag = Term::List {
+                elements: vec![Term::Atom(atom("alias"))],
+                tail: Box::new(Term::Reference(alias.clone())),
+            };
+            let message = Term::Tuple(vec![tag, self.reply.clone()]);
+            Ok(vec![
+                DistEvent::Message(Box::new(DistMessage::AliasSend {
+                    from,
+                    alias,
+                    message,
+                    trace_token: None,
+                })),
+                DistEvent::Closed {
+                    reason: erly_erldist::NodeDownReason::ConnectionClosed,
+                },
+            ])
+        }
+    }
+
+    let reply = atom_term("pong");
+    let mut rpc = mock_rpc();
+    let mut adapter = ReplyThenCloseSameBatch {
+        reply: reply.clone(),
+        alias: None,
+        emitted: false,
+    };
+    let pending_id = start_call(&mut adapter, &mut rpc);
+
+    let got = drive(&mut adapter, &mut rpc, pending_id, Duration::from_secs(1))
+        .expect("a reply that arrived must be delivered despite a same-batch close");
+    assert_eq!(got, reply);
+}
+
+#[test]
 fn surfaces_adapter_poll_error() {
     // The shared harness has no poll-failing mode; a local adapter that fails
     // poll is the documented exception (a failure shape the harness does not

@@ -1114,30 +1114,35 @@ fn on_disconnect_returns_all_pending_ids_and_empties_state() {
 }
 
 #[test]
-fn on_disconnect_drains_both_awaiting_and_ready_entries() {
+fn on_disconnect_drains_awaiting_but_preserves_ready_replies() {
     let mut r = rpc();
     let (id_awaiting, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
     let (id_ready, msg_ready) = r.call(atom("erlang"), atom("nodes"), Term::Nil);
 
-    // Deliver a reply for id_ready to transition it to Ready before disconnect.
+    // Deliver a reply for id_ready so it transitions to Ready before the
+    // disconnect, WITHOUT polling it (polling would consume it).
     let alias = extract_alias(&msg_ready).clone();
     let pid = r.self_pid().clone();
     r.on_event(&reply_event(&pid, &alias, Term::Nil));
-    // Confirm id_ready is Ready (do not poll it to clear it).
-    assert!(matches!(r.poll(id_ready), Status::Ready(_)));
-    // poll consumed it, re-register via a fresh call to have both states.
-    let (id_ready2, msg_ready2) = r.call(atom("erlang"), atom("nodes"), Term::Nil);
-    let alias2 = extract_alias(&msg_ready2).clone();
-    r.on_event(&reply_event(&pid, &alias2, Term::Nil));
-    // Now: id_awaiting is Awaiting, id_ready2 is Ready (not yet polled).
+    // Now: id_awaiting is Awaiting, id_ready is Ready (reply already arrived).
 
     let drained = r.on_disconnect();
-    assert_eq!(drained.len(), 2, "both awaiting and ready entries drained");
-    assert!(drained.contains(&id_awaiting));
-    assert!(drained.contains(&id_ready2));
+    // Only the still-awaiting entry is drained (resolved to NodeDown). The
+    // Ready entry is preserved -- a reply that already arrived is still
+    // delivered, mirroring OTP's gen:call reply-arm-before-noconnection-DOWN.
+    assert_eq!(
+        drained,
+        vec![id_awaiting],
+        "only the awaiting entry is drained"
+    );
 
+    // The awaiting call becomes NodeDown (Unknown on poll).
     assert_eq!(r.poll(id_awaiting), Status::Unknown);
-    assert_eq!(r.poll(id_ready2), Status::Unknown);
+    // The reply that arrived is still delivered, not lost to the disconnect.
+    assert!(
+        matches!(r.poll(id_ready), Status::Ready(_)),
+        "a reply that arrived before disconnect must still be delivered"
+    );
 }
 
 #[test]

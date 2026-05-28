@@ -67,27 +67,33 @@ pub fn drive<A: Adapter>(
         for ev in &events {
             rpc.on_event(ev);
         }
+        // A reply that arrived wins over a connection close in the same event
+        // batch. OTP's `gen:call` selects the reply arm before the
+        // `noconnection` DOWN and `demonitor(flush)` purges the DOWN
+        // (`gen.erl` do_call), so a reply the remote computed and sent is
+        // delivered even when the link drops simultaneously. `on_disconnect`
+        // preserves `Ready` entries for exactly this reason, so poll our
+        // pending id BEFORE the close short-circuit below.
+        match rpc.poll(pending_id) {
+            Status::Ready(reply) => return Ok(reply),
+            // Drained by `on_event(Closed) -> on_disconnect`: no reply arrived.
+            Status::Unknown => return Err(DriveError::NodeDown),
+            Status::Pending => {}
+        }
         // Short-circuit if the channel closed: the adapter's `send` will
         // reject any queued auto-reply with its own closed error type,
         // which would surface as `Adapter(_)` instead of `NodeDown`,
         // breaking the consistent post-close shape the cluster/-live
-        // wrappers rely on. The pending we are waiting for has already
-        // been drained by `on_event(Closed) -> on_disconnect`.
+        // wrappers rely on.
         if rpc.close_reason().is_some() {
             return Err(DriveError::NodeDown);
         }
         while let Some(out) = rpc.take_outbound() {
             adapter.send(out).map_err(DriveError::Adapter)?;
         }
-        match rpc.poll(pending_id) {
-            Status::Ready(reply) => return Ok(reply),
-            Status::Pending => {
-                if Instant::now() >= deadline {
-                    rpc.cancel(pending_id);
-                    return Err(DriveError::Timeout);
-                }
-            }
-            Status::Unknown => return Err(DriveError::NodeDown),
+        if Instant::now() >= deadline {
+            rpc.cancel(pending_id);
+            return Err(DriveError::Timeout);
         }
     }
 }

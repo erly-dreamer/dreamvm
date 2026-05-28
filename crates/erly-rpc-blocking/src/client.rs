@@ -138,9 +138,24 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
             return Err(E::from_node_down(label));
         }
         let (pending_id, msg) = self.rpc.call(module, function, args);
-        self.adapter
-            .send(msg)
-            .map_err(|e| E::from_adapter(Box::new(e)))?;
+        if self.adapter.send(msg).is_err() {
+            // A send failure means the dist channel can no longer carry this
+            // call: the connection is broken (peer RST, broken pipe, already
+            // closed). OTP's gen:call sends with `[noconnect]` and never
+            // surfaces a transport error -- the breakage arrives as
+            // `{nodedown, Node}` via the process monitor (gen.erl). Mirror
+            // that: surface `NodeDown`, the same shape the close
+            // short-circuit above and the driver's poll-side flush-failure
+            // path produce, rather than a transport-flavoured `Adapter(_)`
+            // that a consumer matching on `NodeDown` to reconnect would miss.
+            //
+            // `rpc.call` inserted a pending entry (into `pending` +
+            // `alias_index`); cancel it so it does not orphan-leak, matching
+            // the timeout path's cleanup. The Cancelled tombstone also drops
+            // any late reply that races the close.
+            self.rpc.cancel(pending_id);
+            return Err(E::from_node_down(label));
+        }
         drive(&mut self.adapter, &mut self.rpc, pending_id, timeout).map_err(|e| match e {
             DriveError::Timeout => E::from_rpc_timeout(label),
             DriveError::NodeDown => E::from_node_down(label),

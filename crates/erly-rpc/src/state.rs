@@ -1186,21 +1186,42 @@ impl Rpc {
         self.close_reason.as_ref()
     }
 
-    /// Drain all pending entries on connection close.
+    /// Resolve still-awaiting pending entries on connection close.
     ///
     /// When the adapter detects that the underlying connection has closed
     /// (nodedown), it calls this method to flush outstanding pendings.
     /// Returns the drained [`PendingId`]s in ascending order so the caller
     /// can iterate them and clean up application-side state.
     ///
-    /// All entries (Awaiting, ServerCallAwaiting, AwaitingSpawn,
-    /// AwaitingExecute, Ready, and Cancelled tombstones) are drained.
-    /// After this call both indices are empty.
+    /// Entries still awaiting a reply (Awaiting, ServerCallAwaiting,
+    /// AwaitingSpawn, AwaitingExecute) and Cancelled tombstones are drained:
+    /// a call with no reply becomes `NodeDown`. **`Ready` entries are
+    /// preserved**, however -- a reply that has already arrived is still
+    /// delivered to its caller even though the connection then closed in the
+    /// same event batch. This mirrors OTP's `gen:call`: the `do_call` receive
+    /// selects the reply arm before the `{'DOWN', _, _, _, noconnection}`
+    /// arm, and `demonitor(Mref, [flush])` purges the latent DOWN, so a reply
+    /// the remote computed and sent is never lost to a simultaneous nodedown
+    /// (`gen.erl` do_call). Draining a `Ready` entry here would silently
+    /// discard such a reply.
+    ///
+    /// After this call both indices are empty (a `Ready` entry was already
+    /// removed from `alias_index` / `spawn_index` when it matched, so
+    /// clearing the indices does not orphan it -- it remains pollable in
+    /// `pending` by id).
     pub fn on_disconnect(&mut self) -> Vec<PendingId> {
         self.alias_index.clear();
         self.spawn_index.clear();
         self.outbound.clear();
-        let mut ids: Vec<PendingId> = self.pending.drain().map(|(id, _)| id).collect();
+        let mut ids: Vec<PendingId> = Vec::new();
+        self.pending.retain(|id, entry| match entry {
+            // A reply that already arrived survives the disconnect.
+            PendingEntry::Ready { .. } => true,
+            _ => {
+                ids.push(*id);
+                false
+            }
+        });
         ids.sort_unstable_by_key(|id| id.0);
         ids
     }

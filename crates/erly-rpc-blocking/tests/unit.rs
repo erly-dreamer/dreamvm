@@ -74,13 +74,28 @@ fn peer_is_exposed() {
 }
 
 #[test]
-fn adapter_send_failure_maps_to_from_adapter() {
+fn adapter_send_failure_maps_to_node_down() {
+    // A failed initial send means the dist channel is broken. OTP surfaces
+    // connection breakage as {nodedown} (gen.erl's [noconnect] send never
+    // errors; the monitor delivers nodedown), and erly's other two
+    // broken-connection detection points -- the close short-circuit and the
+    // driver's poll-side flush-failure path -- already produce NodeDown. The
+    // send path must match rather than leaking a transport-flavoured
+    // Adapter(_) that a NodeDown-matching reconnect would miss. A second call
+    // on the same client must also stay NodeDown (the failing send marked the
+    // channel broken via the cancelled pending), never resurrect a reply.
     let (adapter, _sent) = MockAdapter::failing();
     let mut client: BlockingClient<MockAdapter, TestError> =
         BlockingClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     assert!(matches!(
         client.run_rpc(call("erlang:node")),
-        Err(TestError::Adapter(_))
+        Err(TestError::NodeDown("erlang:node"))
+    ));
+    // The orphaned pending entry was cancelled, so a second call behaves
+    // identically (no leaked Awaiting entry, no resurrected reply).
+    assert!(matches!(
+        client.run_rpc(call("erlang:nodes")),
+        Err(TestError::NodeDown("erlang:nodes"))
     ));
 }
 
