@@ -27,14 +27,24 @@ assertions).
 - `IoHost::pid() -> &Pid` -- the registered group_leader pid.
 - `IoHost::handle_mailbox_event(MailboxEvent, &mut Node) -> Result<(), IoHostError>`
   -- decodes `{io_request, From, MRef, Request}`, calls the sink, and sends
-  `{io_reply, MRef, ok}` back to the sender.
+  `{io_reply, MRef, ok}` for supported requests or
+  `{io_reply, MRef, {error, request}}` for unsupported request shapes.
 - `IoSink` trait: `fn handle(&mut self, req: &IoRequest)`.
 - `IoRequest` enum: `PutChars { encoding, text }`, `Requests { requests }`,
   `Other(Term)`.
 - Wire encoding: charlist (list of codepoint integers) or binary; both decoded
   to Rust `String` via UTF-8 lossless conversion.
+- Formatted output shape: `{put_chars, unicode, io_lib, format | fwrite |
+  write, Args}` is treated as supported output. The host preserves the
+  supported reply semantics and provides a best-effort rendered string for the
+  sink.
 - `{requests, [...]}` batch: decoded recursively; sink receives one `Requests`
-  event.
+  event. If any nested request is unsupported, the batch receives
+  `{error, request}`.
+- Unsupported top-level requests, including OTP 29's `{put_ansi, ...}`, are
+  preserved as `IoRequest::Other(Term)`, dispatched to the sink for
+  observability, and replied to with `{error, request}` so OTP can fall back
+  when it has a fallback path.
 - `IoHostError`: `Node`, `AlreadyRegistered`.
 
 ### Out of scope
@@ -52,8 +62,11 @@ assertions).
   strings; it decodes the final rendered output that OTP's io library already
   computed. Structured format-argument access is not available here.
 - **Thread ownership** (out-of-domain): the host does not own or spawn threads.
-- **`{setopts, ...}` / `{getopts, ...}`** (deferred): terminal option queries;
-  not exercised in logging-redirect workflows.
+- **Terminal option semantics for `{setopts, ...}` / `{getopts, ...}`**
+  (deferred): terminal option queries are not implemented. The host returns
+  `{error, request}` for these unsupported requests today, which is the
+  honest io_protocol response for an unsupported operation. Trigger: a
+  consumer needs terminal option state.
 
 ---
 
@@ -61,7 +74,7 @@ assertions).
 
 The `{io_request, From, MRef, Request}` wire shape is defined at
 `stdlib/src/io.erl:1668`. The `Request` field carries the typed request; the
-`MRef` is used as the reply correlation tag in `{io_reply, MRef, ok}`
+`MRef` is used as the reply correlation tag in `{io_reply, MRef, Reply}`
 (`io.erl:1671`).
 
 The host registers as `group_leader` because OTP's `group.erl` drive loop uses
@@ -77,7 +90,10 @@ while it does, which is acceptable for logging-redirect.
 ## OTP compatibility
 
 The `io_protocol` wire shape is stable since OTP R12. The `put_chars` request
-shape (`{put_chars, unicode, Chars}`) is unchanged across OTP 23-29.
+shape (`{put_chars, unicode, Chars}`) is unchanged across OTP 23-29. OTP 29
+adds ANSI-oriented requests such as `{put_ansi, ...}`; v0.1 does not render
+ANSI directly, but replying `{error, request}` lets OTP fall back to ordinary
+character output where the OTP caller implements that fallback.
 
 ---
 

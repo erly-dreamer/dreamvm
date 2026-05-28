@@ -8,7 +8,9 @@
 //!
 //! OTP's io protocol sends: `{io_request, FromPid, MRef, Request}` to the
 //! group-leader pid. The host decodes the `Request` field, dispatches to the
-//! consumer's sink, and sends `{io_reply, MRef, ok}` back to `FromPid`.
+//! consumer's sink, and sends `{io_reply, MRef, ok}` back to `FromPid` for
+//! supported requests. Unsupported request shapes reply
+//! `{io_reply, MRef, {error, request}}`.
 //!
 //! Reference: `stdlib/src/io.erl:1668-1671` (`execute_request`).
 //!
@@ -19,7 +21,7 @@
 //!
 //! struct StderrSink;
 //! impl IoSink for StderrSink {
-//!     async fn handle(&mut self, req: &IoRequest) {
+//!     fn handle(&mut self, req: &IoRequest) {
 //!         if let IoRequest::PutChars { text, .. } = req {
 //!             eprint!("{text}");
 //!         }

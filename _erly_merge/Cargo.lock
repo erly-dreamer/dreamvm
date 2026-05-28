@@ -1561,8 +1561,11 @@ name = "erly-io-host-blocking"
 version = "0.0.0"
 dependencies = [
  "erly-epmd-blocking",
+ "erly-erldist",
  "erly-etf",
  "erly-node-blocking",
+ "erly-otp-harness",
+ "erly-rpc",
  "erly-symbols",
  "thiserror",
 ]

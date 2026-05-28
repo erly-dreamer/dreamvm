@@ -107,28 +107,6 @@ alone.
 native-record parser / fixture chunk and route each finding to a
 real implementation, a corrected decline, or a scope-doc residual.
 
----
-
-### OTP 29 IO-host ANSI fallback
-
-**Where:**
-- `crates/erly-io-host-blocking/`.
-- `crates/erly-io-host-tokio/`.
-
-**Residual reason:** OTP 29's `io_ansi:fwrite/*` sends
-`{put_ansi, ...}` requests and expects `{error, request}` before
-falling back to ordinary characters. The host protocol currently keeps
-unknown requests observable as `IoRequest::Other`, but both hosts reply
-`ok`. The fix is localized but needs blocking and tokio parity plus a
-real OTP regression, so it should land as its own self-contained chunk.
-
-**Next action:** reply `{error, request}` for unsupported top-level and
-nested requests while still passing the decoded request to the sink for
-observability. Add unit coverage in both runtimes and a hosted OTP 29
-regression for `io_ansi:fwrite`.
-
----
-
 ### OTP 29 BEAM disassembler opcode tail
 
 **Where:**

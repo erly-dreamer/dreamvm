@@ -18,4 +18,7 @@ erly-etf = { path = "../erly-etf" }
 thiserror.workspace = true
 
 [dev-dependencies]
+erly-erldist = { path = "../erly-erldist" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+erly-otp-harness = { path = "../erly-otp-harness" }
+erly-rpc = { path = "../erly-rpc" }

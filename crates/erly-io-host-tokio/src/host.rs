@@ -9,13 +9,14 @@ use crate::protocol::{IoEnvelope, IoRequest, try_decode_envelope};
 
 /// Consumer-supplied async sink for decoded io_protocol requests.
 ///
-/// The host calls [`IoSink::handle`] for each recognised io request before
-/// sending the `{io_reply, MRef, ok}` acknowledgement back to the sender.
+/// The host calls [`IoSink::handle`] for each decoded io request before
+/// replying to the sender. Unsupported request shapes are still observable by
+/// the sink as [`IoRequest::Other`] and receive `{error, request}`.
 pub trait IoSink: Send {
     /// Handle one decoded io request.
     ///
-    /// The host always replies `ok` regardless. This is a synchronous call
-    /// on the host's task context; do not perform slow blocking I/O here.
+    /// This is a synchronous call on the host's task context; do not perform
+    /// slow blocking I/O here.
     fn handle(&mut self, req: &IoRequest);
 }
 
@@ -29,7 +30,7 @@ pub trait IoSink: Send {
 /// # Wire protocol
 ///
 /// Inbound: `{io_request, FromPid, MRef, Request}`
-/// Outbound reply: `{io_reply, MRef, ok}`
+/// Outbound reply: `{io_reply, MRef, ok | {error, request}}`
 ///
 /// Reference: `stdlib/src/io.erl:1668-1671`.
 ///
@@ -92,8 +93,8 @@ impl<S: IoSink> IoHost<S> {
     /// Process a single mailbox event asynchronously.
     ///
     /// Handles `MailboxEvent::Message(term)` shaped as `{io_request, ...}`.
-    /// Decodes the request, calls the sink, and sends `{io_reply, MRef, ok}`
-    /// back to the sender.
+    /// Decodes the request, calls the sink, and sends an io reply back to the
+    /// sender.
     ///
     /// All other event types are silently ignored.
     pub async fn handle_mailbox_event(
@@ -114,8 +115,10 @@ impl<S: IoSink> IoHost<S> {
     // -----------------------------------------------------------------------
 
     async fn dispatch(&mut self, env: IoEnvelope, node: &Node) -> Result<(), IoHostError> {
+        let reply = IoReply::for_request(&env.request);
         self.sink.handle(&env.request);
-        self.send_io_reply(node, &env.from, &env.mref).await?;
+        self.send_io_reply(node, &env.from, &env.mref, reply)
+            .await?;
         Ok(())
     }
 
@@ -124,13 +127,13 @@ impl<S: IoSink> IoHost<S> {
         node: &Node,
         from: &Pid,
         mref: &Ref,
+        io_reply: IoReply,
     ) -> Result<(), IoHostError> {
         let io_reply_atom = Atom::from_utf8(b"io_reply").expect("static atom");
-        let ok_atom = Atom::from_utf8(b"ok").expect("static atom");
         let reply = Term::Tuple(vec![
             Term::Atom(io_reply_atom),
             Term::Reference(mref.clone()),
-            Term::Atom(ok_atom),
+            io_reply.into_term(),
         ]);
 
         let target = if from.node().as_str() == node.name().as_str() {
@@ -140,6 +143,32 @@ impl<S: IoSink> IoHost<S> {
         };
         node.send(target, reply).await?;
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IoReply {
+    Ok,
+    ErrorRequest,
+}
+
+impl IoReply {
+    fn for_request(request: &IoRequest) -> Self {
+        if request.is_supported() {
+            IoReply::Ok
+        } else {
+            IoReply::ErrorRequest
+        }
+    }
+
+    fn into_term(self) -> Term {
+        match self {
+            IoReply::Ok => Term::Atom(Atom::from_utf8(b"ok").expect("static atom")),
+            IoReply::ErrorRequest => Term::Tuple(vec![
+                Term::Atom(Atom::from_utf8(b"error").expect("static atom")),
+                Term::Atom(Atom::from_utf8(b"request").expect("static atom")),
+            ]),
+        }
     }
 }
 

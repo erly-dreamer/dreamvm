@@ -26,10 +26,18 @@ consumer-chosen sink.
 - `IoHost::pid() -> &Pid` -- the registered group_leader pid.
 - `IoHost::handle_mailbox_event(MailboxEvent, &Node) -> Result<(), IoHostError>` (async)
   -- decodes `{io_request, From, MRef, Request}`, calls the sink synchronously,
-  and sends `{io_reply, MRef, ok}` back to the sender.
+  and sends `{io_reply, MRef, ok}` for supported requests or
+  `{io_reply, MRef, {error, request}}` for unsupported request shapes.
 - `IoSink` trait: `fn handle(&mut self, req: &IoRequest)`.
 - `IoRequest` enum: `PutChars { encoding, text }`, `Requests { requests }`,
   `Other(Term)`.
+- Formatted output shape: `{put_chars, unicode, io_lib, format | fwrite |
+  write, Args}` is treated as supported output. The host preserves the
+  supported reply semantics and provides a best-effort rendered string for the
+  sink.
+- Unsupported top-level and nested requests, including OTP 29's
+  `{put_ansi, ...}`, are preserved for sink observability and replied to with
+  `{error, request}`.
 - `IoHostError`: `Node`, `AlreadyRegistered`.
 
 ### Out of scope
@@ -41,7 +49,10 @@ consumer-chosen sink.
 - **Async `IoSink`** (deferred): the `handle` method is synchronous to avoid
   executor coupling. A future `AsyncIoSink` variant would be `async fn handle`.
   Trigger: a consumer with a slow async sink that blocks the host task.
-- **`{setopts, ...}` / `{getopts, ...}`** (deferred): terminal option queries.
+- **Terminal option semantics for `{setopts, ...}` / `{getopts, ...}`**
+  (deferred): terminal option queries are not implemented. The host returns
+  `{error, request}` for these unsupported requests today. Trigger: a consumer
+  needs terminal option state.
 - **Thread ownership** (out-of-domain): the host does not own tokio tasks.
 
 ---
@@ -58,7 +69,8 @@ is easy to add.
 ## OTP compatibility
 
 Same as `erly-io-host-blocking`. The `io_protocol` wire shape is stable
-since OTP R12.
+since OTP R12. OTP 29 ANSI-oriented requests are handled by the same
+unsupported-request fallback as the blocking crate.
 
 ---
 

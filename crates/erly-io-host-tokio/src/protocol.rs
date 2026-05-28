@@ -6,7 +6,7 @@
 //!
 //! Reference: `stdlib/src/io.erl:1668` and `kernel/src/group.erl`.
 
-use erly_etf::Term;
+use erly_etf::{Term, decode_string};
 use erly_symbols::{Pid, Ref};
 
 /// A decoded io_protocol request.
@@ -20,7 +20,8 @@ use erly_symbols::{Pid, Ref};
 /// - `{requests, RequestList}`: `io.erl:1695-1731` (batch)
 #[derive(Debug, Clone)]
 pub enum IoRequest {
-    /// `{put_chars, Encoding, Chars}` or `{put_chars, Chars}`.
+    /// `{put_chars, Encoding, Chars}`, `{put_chars, Chars}`, or
+    /// `{put_chars, Encoding, Module, Function, Args}`.
     ///
     /// The most common io request; produced by `io:format/2`, `io:write/2`,
     /// `io:put_chars/2`, and `io:nl/1`.
@@ -37,6 +38,16 @@ pub enum IoRequest {
     },
     /// An io request shape not recognised by this v0.1 decoder.
     Other(Term),
+}
+
+impl IoRequest {
+    pub(crate) fn is_supported(&self) -> bool {
+        match self {
+            IoRequest::PutChars { .. } => true,
+            IoRequest::Requests { requests } => requests.iter().all(IoRequest::is_supported),
+            IoRequest::Other(_) => false,
+        }
+    }
 }
 
 /// Decoded outer io_protocol envelope.
@@ -99,64 +110,90 @@ fn decode_put_chars(els: &[Term]) -> IoRequest {
             encoding: None,
             text: charlist_or_binary_to_string(&els[1]),
         },
+        5 => decode_put_chars_mfa(els),
         _ => IoRequest::Other(Term::Tuple(els.to_vec())),
     }
+}
+
+fn decode_put_chars_mfa(els: &[Term]) -> IoRequest {
+    let Term::Atom(module) = &els[2] else {
+        return IoRequest::Other(Term::Tuple(els.to_vec()));
+    };
+    let Term::Atom(function) = &els[3] else {
+        return IoRequest::Other(Term::Tuple(els.to_vec()));
+    };
+    if module.as_str() != "io_lib" {
+        return IoRequest::Other(Term::Tuple(els.to_vec()));
+    }
+
+    let args = match collect_proper_list(&els[4]) {
+        Some(args) => args,
+        None => return IoRequest::Other(Term::Tuple(els.to_vec())),
+    };
+
+    let text = match function.as_str() {
+        "format" | "fwrite" if args.len() == 2 => {
+            format_io_text(&args[0], &args[1]).unwrap_or_default()
+        }
+        "write" if args.len() == 1 => format!("{:?}", args[0]),
+        _ => return IoRequest::Other(Term::Tuple(els.to_vec())),
+    };
+
+    IoRequest::PutChars {
+        encoding: Some(els[1].clone()),
+        text,
+    }
+}
+
+fn format_io_text(format: &Term, args: &Term) -> Option<String> {
+    let format = charlist_or_binary_to_string_checked(format)?;
+    if format == "~s" || format == "~s~n" {
+        let args = collect_proper_list(args)?;
+        if args.len() == 1 {
+            let mut text = charlist_or_binary_to_string_checked(&args[0])?;
+            if format.ends_with("~n") {
+                text.push('\n');
+            }
+            return Some(text);
+        }
+    }
+    Some(format!("{format}{args:?}"))
 }
 
 fn decode_requests(els: &[Term]) -> IoRequest {
     if els.len() != 2 {
         return IoRequest::Other(Term::Tuple(els.to_vec()));
     }
-    let requests = collect_list(&els[1])
-        .into_iter()
-        .map(|t| decode_request(&t))
-        .collect();
-    IoRequest::Requests { requests }
+    let Some(requests) = collect_proper_list(&els[1]) else {
+        return IoRequest::Other(Term::Tuple(els.to_vec()));
+    };
+    IoRequest::Requests {
+        requests: requests.into_iter().map(|t| decode_request(&t)).collect(),
+    }
 }
 
-fn collect_list(term: &Term) -> Vec<Term> {
+fn collect_proper_list(term: &Term) -> Option<Vec<Term>> {
     let mut result = Vec::new();
     let mut cur = term;
     loop {
         match cur {
-            Term::Nil => break,
+            Term::Nil => return Some(result),
             Term::List { elements, tail } => {
                 result.extend(elements.iter().cloned());
                 cur = tail;
             }
-            _ => break,
+            _ => return None,
         }
     }
-    result
 }
 
 pub(crate) fn charlist_or_binary_to_string(term: &Term) -> String {
+    charlist_or_binary_to_string_checked(term).unwrap_or_default()
+}
+
+fn charlist_or_binary_to_string_checked(term: &Term) -> Option<String> {
     match term {
-        Term::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        Term::Nil => String::new(),
-        Term::List { .. } => {
-            let items = collect_list(term);
-            let mut s = String::with_capacity(items.len());
-            for item in &items {
-                let cp = match item {
-                    Term::SmallInteger(n) => *n as u32,
-                    Term::Integer(n) => {
-                        if *n >= 0 {
-                            *n as u32
-                        } else {
-                            0xFFFD
-                        }
-                    }
-                    _ => 0xFFFD,
-                };
-                if let Some(c) = char::from_u32(cp) {
-                    s.push(c);
-                } else {
-                    s.push('\u{FFFD}');
-                }
-            }
-            s
-        }
-        _ => String::new(),
+        Term::Binary(_) | Term::Nil | Term::List { .. } => decode_string(term).ok(),
+        _ => None,
     }
 }

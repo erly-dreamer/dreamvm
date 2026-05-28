@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use erly_etf::Term;
 use erly_node_blocking::{
-    GlobalStrategy, MailboxEvent, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig,
-    NodeMode,
+    GlobalStrategy, Mailbox, MailboxEvent, MailboxOptions, MailboxOverflowPolicy,
+    NetKernelStrategy, Node, NodeConfig, NodeMode,
 };
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -67,10 +67,7 @@ fn fake_ref(node_atom: Atom) -> Ref {
     Ref::new(node_atom, 1, &[42, 0, 0]).expect("valid ref")
 }
 
-fn io_request_msg(request: Term) -> MailboxEvent {
-    let from = fake_pid();
-    let node_atom = atom("iohost_test@127.0.0.1");
-    let mref = fake_ref(node_atom);
+fn io_request_msg_from(from: Pid, mref: Ref, request: Term) -> MailboxEvent {
     let envelope = Term::Tuple(vec![
         Term::Atom(atom("io_request")),
         Term::Pid(from),
@@ -78,6 +75,28 @@ fn io_request_msg(request: Term) -> MailboxEvent {
         request,
     ]);
     MailboxEvent::Message(envelope)
+}
+
+fn io_request_msg(request: Term) -> MailboxEvent {
+    let from = fake_pid();
+    let node_atom = atom("iohost_test@127.0.0.1");
+    let mref = fake_ref(node_atom);
+    io_request_msg_from(from, mref, request)
+}
+
+fn reply_mailbox(node: &mut Node) -> (Pid, Ref, Mailbox) {
+    let pid = node.local_pid();
+    let mref = node.local_ref();
+    let mailbox = node
+        .subscribe_with_options(
+            pid.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        )
+        .expect("fresh pid should subscribe");
+    (pid, mref, mailbox)
 }
 
 fn put_chars_request_unicode(text: &str) -> Term {
@@ -105,6 +124,72 @@ fn put_chars_request_binary(text: &str) -> Term {
     ])
 }
 
+fn put_chars_request_format(text: &str) -> Term {
+    Term::Tuple(vec![
+        Term::Atom(atom("put_chars")),
+        Term::Atom(atom("unicode")),
+        Term::Atom(atom("io_lib")),
+        Term::Atom(atom("format")),
+        Term::List {
+            elements: vec![
+                Term::Binary(b"~s".to_vec()),
+                Term::List {
+                    elements: vec![Term::Binary(text.as_bytes().to_vec())],
+                    tail: Box::new(Term::Nil),
+                },
+            ],
+            tail: Box::new(Term::Nil),
+        },
+    ])
+}
+
+fn put_ansi_request() -> Term {
+    Term::Tuple(vec![
+        Term::Atom(atom("put_ansi")),
+        Term::Nil,
+        Term::Atom(atom("red")),
+    ])
+}
+
+fn requests_batch(requests: Vec<Term>) -> Term {
+    Term::Tuple(vec![
+        Term::Atom(atom("requests")),
+        Term::List {
+            elements: requests,
+            tail: Box::new(Term::Nil),
+        },
+    ])
+}
+
+fn malformed_requests_batch() -> Term {
+    Term::Tuple(vec![
+        Term::Atom(atom("requests")),
+        Term::Atom(atom("not_a_list")),
+    ])
+}
+
+fn ok_term() -> Term {
+    Term::Atom(atom("ok"))
+}
+
+fn error_request_term() -> Term {
+    Term::Tuple(vec![Term::Atom(atom("error")), Term::Atom(atom("request"))])
+}
+
+fn assert_reply(mailbox: &mut Mailbox, mref: &Ref, expected: Term) {
+    let event = mailbox
+        .try_recv()
+        .expect("mailbox alive")
+        .expect("io reply message");
+    let MailboxEvent::Message(Term::Tuple(elements)) = event else {
+        panic!("expected io_reply tuple, got {event:?}");
+    };
+    assert_eq!(elements.len(), 3);
+    assert!(matches!(&elements[0], Term::Atom(a) if a.as_str() == "io_reply"));
+    assert_eq!(&elements[1], &Term::Reference(mref.clone()));
+    assert_eq!(elements[2], expected);
+}
+
 // A sink that collects all received texts.
 #[derive(Default, Clone)]
 struct CollectSink {
@@ -116,6 +201,22 @@ impl IoSink for CollectSink {
         if let IoRequest::PutChars { text, .. } = req {
             self.texts.lock().unwrap().push(text.clone());
         }
+    }
+}
+
+#[derive(Default, Clone)]
+struct SeenSink {
+    seen: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl IoSink for SeenSink {
+    fn handle(&mut self, req: &IoRequest) {
+        let kind = match req {
+            IoRequest::PutChars { .. } => "put_chars",
+            IoRequest::Requests { .. } => "requests",
+            IoRequest::Other(_) => "other",
+        };
+        self.seen.lock().unwrap().push(kind);
     }
 }
 
@@ -159,6 +260,80 @@ fn put_chars_binary_decoded_and_dispatched() {
 
     let received = texts.lock().unwrap();
     assert_eq!(received.as_slice(), &["world"]);
+}
+
+#[test]
+fn supported_put_chars_replies_ok() {
+    let mut node = test_node();
+    let sink = CollectSink::default();
+    let mut io = IoHost::with_node(&mut node, sink).expect("host start");
+    let (from, mref, mut mailbox) = reply_mailbox(&mut node);
+
+    let event = io_request_msg_from(from, mref.clone(), put_chars_request_binary("ok"));
+    io.handle_mailbox_event(event, &mut node).expect("handle");
+
+    assert_reply(&mut mailbox, &mref, ok_term());
+}
+
+#[test]
+fn supported_formatted_put_chars_replies_ok() {
+    let mut node = test_node();
+    let sink = CollectSink::default();
+    let texts = Arc::clone(&sink.texts);
+    let mut io = IoHost::with_node(&mut node, sink).expect("host start");
+    let (from, mref, mut mailbox) = reply_mailbox(&mut node);
+
+    let event = io_request_msg_from(from, mref.clone(), put_chars_request_format("formatted"));
+    io.handle_mailbox_event(event, &mut node).expect("handle");
+
+    assert_reply(&mut mailbox, &mref, ok_term());
+    assert_eq!(texts.lock().unwrap().as_slice(), &["formatted"]);
+}
+
+#[test]
+fn unsupported_top_level_request_replies_error_request() {
+    let mut node = test_node();
+    let sink = SeenSink::default();
+    let seen = Arc::clone(&sink.seen);
+    let mut io = IoHost::with_node(&mut node, sink).expect("host start");
+    let (from, mref, mut mailbox) = reply_mailbox(&mut node);
+
+    let event = io_request_msg_from(from, mref.clone(), put_ansi_request());
+    io.handle_mailbox_event(event, &mut node).expect("handle");
+
+    assert_reply(&mut mailbox, &mref, error_request_term());
+    assert_eq!(seen.lock().unwrap().as_slice(), &["other"]);
+}
+
+#[test]
+fn unsupported_nested_request_replies_error_request() {
+    let mut node = test_node();
+    let sink = SeenSink::default();
+    let seen = Arc::clone(&sink.seen);
+    let mut io = IoHost::with_node(&mut node, sink).expect("host start");
+    let (from, mref, mut mailbox) = reply_mailbox(&mut node);
+
+    let batch = requests_batch(vec![put_chars_request_binary("x"), put_ansi_request()]);
+    let event = io_request_msg_from(from, mref.clone(), batch);
+    io.handle_mailbox_event(event, &mut node).expect("handle");
+
+    assert_reply(&mut mailbox, &mref, error_request_term());
+    assert_eq!(seen.lock().unwrap().as_slice(), &["requests"]);
+}
+
+#[test]
+fn malformed_requests_batch_replies_error_request() {
+    let mut node = test_node();
+    let sink = SeenSink::default();
+    let seen = Arc::clone(&sink.seen);
+    let mut io = IoHost::with_node(&mut node, sink).expect("host start");
+    let (from, mref, mut mailbox) = reply_mailbox(&mut node);
+
+    let event = io_request_msg_from(from, mref.clone(), malformed_requests_batch());
+    io.handle_mailbox_event(event, &mut node).expect("handle");
+
+    assert_reply(&mut mailbox, &mref, error_request_term());
+    assert_eq!(seen.lock().unwrap().as_slice(), &["other"]);
 }
 
 #[test]

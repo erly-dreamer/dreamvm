@@ -34,28 +34,24 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**OTP 29 adoption (deliberate pin bump; supported range 26-29)** is
-the top of the queue. The release matrix infrastructure has landed,
-including OTP 29 companion beams and `just preflight-matrix`. The
-current pass makes OTP 29 the canonical reference and burns down the
-work that move unlocks. Remaining OTP 29 items should either land or
-be rewritten as explicit residual follow-ups with engineering reasons.
+**OTP 29 IO-host fallback.** The canonical OTP 29 pin and matrix
+infrastructure have landed. This chunk handles OTP 29's
+`io_ansi:fwrite/*` fallback path by making unsupported IO requests reply
+`{error, request}` instead of `ok`, while preserving sink observability.
 
 Definition of done for this chunk:
-- `mise.toml` pins Erlang 29.x and the matching Elixir build.
-- Every `OTP 29` entry in `docs/process/otp-pin-bump.md` is either
-  landed or rewritten as a narrower residual follow-up with an
-  explicit engineering reason.
-- Affected fixtures, oracles, and generated corpora are regenerated
-  against the new pin, with any surfaced OTP-29 drift either fixed in
-  the same pass or routed into scope docs / *Open questions*.
-- `plan.md` is synced to name the next post-bump blocker.
+- Blocking and tokio IO hosts reply `{error, request}` for unsupported
+  top-level and nested requests.
+- Supported `put_chars` requests still reply `ok`.
+- A real OTP 29 regression proves `io_ansi:fwrite/*` falls back through
+  the hosted group leader.
+- Scope docs and `otp-pin-bump.md` no longer list IO-host ANSI fallback
+  as residual work.
 
-Immediately next once the pin-bump chunk lands: OTP 29 IO-host fallback
-for unsupported ANSI requests, then native-record ETF / dist / AST
-fixture support, then the OTP 29 `erly-beam-disasm` opcode-tail pass.
-The async acceptor-path handshake fix resumes after those OTP 29
-blockers are closed.
+Immediately next once this chunk lands: native-record ETF / dist /
+`erly-erl-ast` fixture support, then the OTP 29 `erly-beam-disasm`
+opcode-tail pass. The async acceptor-path handshake fix resumes after
+those OTP 29 blockers are closed.
 
 ### Carried-forward follow-ups (gated, with engineering reasons)
 - **Async acceptor-path handshake bug** in `erly-erldist-tokio`
