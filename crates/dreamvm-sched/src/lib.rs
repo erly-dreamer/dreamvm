@@ -1116,9 +1116,7 @@ mod tests {
 
         // The timer target: a process we park in Waiting so it stays in the
         // table and does not run/exit before the timer fires.
-        let target_pid = sched
-            .process_table_mut()
-            .spawn(SpawnOpts::default());
+        let target_pid = sched.process_table_mut().spawn(SpawnOpts::default());
         sched
             .process_table_mut()
             .get_mut(&target_pid)

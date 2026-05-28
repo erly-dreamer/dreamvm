@@ -3552,9 +3552,14 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let before = pt.timers_mut().len();
-        let r =
-            bif_start_timer_3_inner(&caller, Term::from(10_000i64), dest_pid_term(), Term::from(7i64), &mut pt)
-                .unwrap();
+        let r = bif_start_timer_3_inner(
+            &caller,
+            Term::from(10_000i64),
+            dest_pid_term(),
+            Term::from(7i64),
+            &mut pt,
+        )
+        .unwrap();
         assert!(matches!(&r.0, Repr::Ref(_)), "must return a fresh ref");
         assert_eq!(
             pt.timers_mut().len(),
@@ -3604,7 +3609,10 @@ mod tests {
 
         // cancel_timer/1: returns remaining ms and removes the timer.
         let cancelled = bif_cancel_timer_1_inner(&caller, r.clone(), &mut pt).unwrap();
-        assert!(matches!(&cancelled.0, Repr::Int(_)), "cancel returns remaining ms");
+        assert!(
+            matches!(&cancelled.0, Repr::Int(_)),
+            "cancel returns remaining ms"
+        );
 
         // A second read after cancel: `false` (timer gone).
         let after = bif_read_timer_1_inner(&caller, r, &mut pt).unwrap();
@@ -3632,7 +3640,10 @@ mod tests {
         let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
 
         let result = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap();
-        assert!(is_atom_named(&result, "ok"), "async returns ok synchronously");
+        assert!(
+            is_atom_named(&result, "ok"),
+            "async returns ok synchronously"
+        );
 
         // The caller's mailbox must hold {cancel_timer, Ref, false}.
         let proc = pt.get(&caller_pid).expect("caller live");
