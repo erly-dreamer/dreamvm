@@ -36,6 +36,7 @@ use crate::logger_stub::{
     bif_error_logger_get_format_depth_0_inner, bif_logger_allow_2_inner,
     bif_logger_macro_log_3_inner, bif_logger_macro_log_4_inner, bif_logger_macro_log_5_inner,
 };
+use crate::phash2::{PHASH2_COST, bif_phash2_1_inner, bif_phash2_2_inner};
 use crate::stdlib::{
     STDLIB_COST, bif_and_inner, bif_append_op_inner, bif_bit_size_inner, bif_byte_size_inner,
     bif_element_inner, bif_fun_info_mfa_1_inner, bif_get_1_inner, bif_hd_inner,
@@ -394,6 +395,20 @@ fn shim_byte_size(args: &[Term]) -> Result<Term, Exception> {
 fn shim_bit_size(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_bit_size_inner(args[0].clone())
+}
+
+// --- phash2 (B.6) ---------------------------------------------------------
+// The canonical OTP portable hash. Maps, ETS partitioning, and user code
+// depend on its exact values. See `crate::phash2`.
+
+fn shim_phash2_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_phash2_1_inner(args[0].clone())
+}
+
+fn shim_phash2_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_phash2_2_inner(args[0].clone(), args[1].clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -821,6 +836,22 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: STDLIB_COST,
         func: shim_bit_size,
+    },
+    // --- phash2 (B.6) ---
+    // BEAM-exact portable term hash. See `crate::phash2`.
+    BifEntry {
+        module: "erlang",
+        function: "phash2",
+        arity: 1,
+        cost: PHASH2_COST,
+        func: shim_phash2_1,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "phash2",
+        arity: 2,
+        cost: PHASH2_COST,
+        func: shim_phash2_2,
     },
     // --- io:format / io:fwrite (B.7) ---
     // The whole `io:` module was undef before v0.4. These cover the formatting

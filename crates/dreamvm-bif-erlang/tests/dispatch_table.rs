@@ -169,9 +169,10 @@ fn registry_has_expected_entry_count() {
     // post-v0.4 data BIFs (+5): erlang:tuple_to_list/1, list_to_tuple/1,
     // size/1, byte_size/1, bit_size/1.
     // B.7 io BIFs (+6): io:format/1,2,3, io:fwrite/1,2,3.
+    // B.6 phash2 BIFs (+2): erlang:phash2/1, erlang:phash2/2.
     assert_eq!(
         BIF_REGISTRY.len(),
-        59,
+        61,
         "registry entry count changed; update this assertion if the change was intentional"
     );
 }
