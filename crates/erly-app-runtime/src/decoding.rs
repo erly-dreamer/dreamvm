@@ -8,7 +8,7 @@
 //! - [`parse_get_key_reply`]: decodes `get_key(App, Key)` -- `undefined | {ok, Value}`
 
 use erly_etf::{
-    Term, decode_string, describe_term, expect_atom, expect_list_ref, expect_tuple_ref,
+    Term, decode_string, describe_term, expect_atom, expect_list_ref, expect_tuple_ref, term_to_u64,
 };
 use erly_rpc::is_badrpc;
 use erly_symbols::Atom;
@@ -59,6 +59,26 @@ pub fn parse_which_applications_reply(
         });
     }
     Ok(entries)
+}
+
+// ---------------------------------------------------------------------------
+// loaded_applications
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `application:loaded_applications/0`.
+///
+/// Wire shape is identical to `which_applications()`: a list of
+/// `{Name, Description, Vsn}` 3-tuples. This wrapper exists so consumers
+/// get the correct call label in error messages without having to pass the
+/// right string by hand.
+///
+/// Reference: `lib/kernel/src/application.erl::loaded_applications/0`,
+/// which delegates to `application_controller:which_applications/1`
+/// (the same underlying data path as `which_applications/0`).
+pub fn parse_loaded_applications_reply(
+    term: Term,
+) -> Result<Vec<ApplicationEntry>, AppRuntimeError> {
+    parse_which_applications_reply(term, "application:loaded_applications")
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +476,21 @@ fn decode_integer_or_infinity(
         Term::Atom(a) if a.as_str() == "infinity" => Ok(IntegerOrInfinity::Infinity),
         Term::SmallInteger(n) => Ok(IntegerOrInfinity::Integer(*n as i64)),
         Term::Integer(n) => Ok(IntegerOrInfinity::Integer(*n as i64)),
+        Term::BigInt(_) => {
+            // A positive BigInt that fits in i64 is a valid pos_integer()
+            // for maxP / maxT (e.g. 3_000_000_000 arrives as BigInt since it
+            // exceeds i32::MAX). term_to_u64 returns None for negative values
+            // or values exceeding u64::MAX; i64::try_from guards the upper
+            // half of the u64 range that i64 cannot represent.
+            let n = term_to_u64(t)
+                .and_then(|u| i64::try_from(u).ok())
+                .ok_or_else(|| AppRuntimeError::DecodeKey {
+                    call,
+                    key: key.clone(),
+                    got: describe_term(t),
+                })?;
+            Ok(IntegerOrInfinity::Integer(n))
+        }
         other => Err(AppRuntimeError::DecodeKey {
             call,
             key,
@@ -721,5 +756,74 @@ mod tests {
             panic!("expected BadRpc");
         };
         assert_eq!(*got, reason);
+    }
+
+    // ---- decode_integer_or_infinity BigInt arm (F-0003) ----
+
+    #[test]
+    fn decode_integer_or_infinity_bigint_3_billion_decodes() {
+        // 3_000_000_000 > i32::MAX; OTP encodes maxP / maxT values in this
+        // range as SMALL_BIG_EXT / LARGE_BIG_EXT (BigInt on our side).
+        use erly_etf::{BigInt, Sign};
+        let n: u32 = 3_000_000_000;
+        let mut digits: Vec<u8> = n.to_le_bytes().to_vec();
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        let term = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits,
+        });
+        let list = Term::List {
+            elements: vec![Term::Tuple(vec![atom_term("maxP"), term])],
+            tail: Box::new(Term::Nil),
+        };
+        let reply = Term::Tuple(vec![atom_term("ok"), list]);
+        let keys = parse_get_all_key_reply(reply, "application:get_all_key")
+            .expect("expected Ok")
+            .expect("expected Some");
+        assert_eq!(
+            keys.max_p,
+            Some(IntegerOrInfinity::Integer(3_000_000_000_i64))
+        );
+    }
+
+    // ---- parse_loaded_applications_reply (F-0004) ----
+
+    #[test]
+    fn loaded_applications_decodes_entry() {
+        // Wire shape is [{name, "desc", "1.0"}] -- identical to
+        // which_applications.
+        use erly_etf::Term;
+        let name = atom("myapp");
+        let desc = Term::Binary(b"My application".to_vec());
+        let vsn = Term::Binary(b"1.0.0".to_vec());
+        let entry = Term::Tuple(vec![Term::Atom(name.clone()), desc, vsn]);
+        let list = Term::List {
+            elements: vec![entry],
+            tail: Box::new(Term::Nil),
+        };
+        let result = parse_loaded_applications_reply(list).expect("expected Ok");
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].name, name);
+        assert_eq!(result[0].description, "My application");
+        assert_eq!(result[0].version, "1.0.0");
+    }
+
+    #[test]
+    fn loaded_applications_error_label_is_loaded_applications() {
+        // A decode error must carry the loaded_applications call label, not
+        // which_applications -- mislabelling makes debugging harder.
+        let bad = Term::Atom(atom("not_a_list"));
+        let err = parse_loaded_applications_reply(bad).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("loaded_applications"),
+            "error label missing 'loaded_applications': {msg}"
+        );
+        assert!(
+            !msg.contains("which_applications"),
+            "error label should not contain 'which_applications': {msg}"
+        );
     }
 }

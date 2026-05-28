@@ -247,22 +247,21 @@ pub fn expect_nonneg_integer(t: &Term) -> Result<u64, TermDescription> {
     term_to_u64(t).ok_or_else(|| describe_term(t))
 }
 
-/// Expect a list term; return a slice of its elements.
+/// Expect a proper list term; return a slice of its elements.
 ///
-/// Both `Term::Nil` (empty list) and `Term::List` are accepted, and the
-/// element slice is returned without inspecting the list tail: an improper
-/// list yields its proper prefix here. This is a low-level shape accessor;
-/// BIF decoders that consume the slice do their own per-element validation.
-/// (Decoders that require a proper list -- e.g. string decoding -- enforce
-/// the `Nil` tail themselves; see [`decode_string`].)
+/// Both `Term::Nil` (empty list) and `Term::List` with a `Nil` tail are
+/// accepted. An improper list (non-`Nil` tail) is a shape mismatch and
+/// fails loud: BIF replies that carry an improper list where a proper one
+/// is expected are malformed data, not silently decodable.
 ///
 /// # Errors
 ///
-/// Returns `Err(describe_term(t))` when `t` is neither `Nil` nor `List`.
+/// Returns `Err(describe_term(t))` when `t` is neither `Nil` nor a proper
+/// `List` (a `List` whose tail is `Term::Nil`).
 pub fn expect_list_ref(t: &Term) -> Result<&[Term], TermDescription> {
     match t {
         Term::Nil => Ok(&[]),
-        Term::List { elements, .. } => Ok(elements.as_slice()),
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => Ok(elements.as_slice()),
         other => Err(describe_term(other)),
     }
 }
@@ -296,7 +295,9 @@ pub fn expect_pid(t: &Term) -> Result<Pid, TermDescription> {
 ///
 /// OTP BIF replies carry strings in three shapes:
 ///
-/// - `Term::Binary` -- UTF-8 bytes; decoded via `from_utf8_lossy`.
+/// - `Term::Binary` -- must be valid UTF-8; invalid bytes surface as
+///   `Err(describe_term(t))` rather than silently replacing them with
+///   U+FFFD replacement characters.
 /// - `Term::List` -- a charlist (list of Unicode codepoint integers).
 ///   Each element must be a `SmallInteger` or a non-negative `Integer`
 ///   whose value is a valid Unicode scalar value. Any element that fails
@@ -305,22 +306,23 @@ pub fn expect_pid(t: &Term) -> Result<Pid, TermDescription> {
 /// - `Term::Nil` -- the empty charlist; returns `Ok(String::new())`.
 ///
 /// This is the canonical "string from BIF reply" decoder for the
-/// phase-9.5 codec crates. The strict codepoint validation follows the
+/// phase-9.5 codec crates. The strict validation follows the
 /// no-fabrication discipline in `docs/stewardship/resilience.md`: a
-/// charlist containing an out-of-range codepoint is a wire-shape mismatch
-/// that must surface as a typed error, not produce a silently truncated
-/// string.
+/// binary with invalid UTF-8 bytes, or a charlist containing an
+/// out-of-range codepoint, is a wire-shape mismatch that must surface
+/// as a typed error rather than produce silently-substituted output.
 ///
 /// # Errors
 ///
 /// Returns `Err(TermDescription)` on any shape mismatch -- wrong outer
-/// term type, non-integer list element, out-of-range Unicode codepoint, or
-/// an improper charlist (a non-`Nil` list tail): a string must be a proper
-/// charlist, so an improper one is malformed input and fails loud rather
-/// than silently decoding its proper prefix.
+/// term type, a `Binary` with invalid UTF-8, non-integer list element,
+/// out-of-range Unicode codepoint, or an improper charlist (a non-`Nil`
+/// list tail): a string must be a proper charlist, so an improper one is
+/// malformed input and fails loud rather than silently decoding its
+/// proper prefix.
 pub fn decode_string(t: &Term) -> Result<String, TermDescription> {
     match t {
-        Term::Binary(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
+        Term::Binary(bytes) => String::from_utf8(bytes.clone()).map_err(|_| describe_term(t)),
         Term::List { elements, tail } => {
             // A string must be a proper charlist; an improper list (non-Nil
             // tail) is malformed string data -- fail loud rather than decode
@@ -732,6 +734,19 @@ mod tests {
     }
 
     #[test]
+    fn expect_list_ref_improper_list_is_err() {
+        // [1 | 2] -- non-Nil tail is malformed where a proper list is expected.
+        let t = Term::List {
+            elements: vec![Term::SmallInteger(1)],
+            tail: Box::new(Term::SmallInteger(2)),
+        };
+        assert!(
+            expect_list_ref(&t).is_err(),
+            "expected Err for improper list, got Ok"
+        );
+    }
+
+    #[test]
     fn expect_list_ref_tuple_is_err() {
         let t = Term::Tuple(vec![Term::SmallInteger(1)]);
         assert_eq!(expect_list_ref(&t), Err(TermDescription::Tuple(1)));
@@ -786,12 +801,14 @@ mod tests {
     }
 
     #[test]
-    fn decode_string_binary_lossy_non_utf8() {
-        // Invalid UTF-8 is preserved via from_utf8_lossy (replacement char).
+    fn decode_string_binary_invalid_utf8_is_err() {
+        // Invalid UTF-8 bytes must surface as a typed error, not be silently
+        // replaced with U+FFFD replacement characters (no-fabrication rule).
         let t = Term::Binary(vec![0xFF, 0xFE]);
-        // Each invalid byte becomes U+FFFD; assert the lossy substitution
-        // rather than merely is_ok (which would pass even on an empty string).
-        assert_eq!(decode_string(&t).unwrap(), "\u{FFFD}\u{FFFD}");
+        assert!(
+            decode_string(&t).is_err(),
+            "expected Err for invalid UTF-8 binary, got Ok"
+        );
     }
 
     #[test]

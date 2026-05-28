@@ -4,7 +4,7 @@
 //! (all fields are `Option` or `Vec`, so the default is meaningful -- a fully
 //! absent key set).
 
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::{Atom, Pid};
 
 // ---------------------------------------------------------------------------
@@ -29,9 +29,30 @@ pub enum AppTimeout {
 
 impl AppTimeout {
     /// Convert to the ETF `Term` expected by the BIF argument list.
+    ///
+    /// Values that fit in `i32` encode as `Term::Integer`; values above
+    /// `i32::MAX` (i.e. > ~24.9 days in milliseconds) encode as
+    /// `Term::BigInt` so the unsigned value is preserved without wrapping
+    /// to a negative integer that OTP's gen_server would reject.
     pub fn to_term(self) -> Term {
         match self {
-            AppTimeout::Millis(n) => Term::Integer(n as i32),
+            AppTimeout::Millis(n) => {
+                if n <= i32::MAX as u32 {
+                    Term::Integer(n as i32)
+                } else {
+                    // Encode as a little-endian base-256 positive BigInt.
+                    // u32 fits in at most 4 bytes; trailing zero bytes are
+                    // not emitted (OTP canonical form).
+                    let mut digits: Vec<u8> = n.to_le_bytes().to_vec();
+                    while digits.last() == Some(&0) {
+                        digits.pop();
+                    }
+                    Term::BigInt(BigInt {
+                        sign: Sign::Positive,
+                        digits,
+                    })
+                }
+            }
             AppTimeout::Infinity => Term::Atom(crate::keys::known_atom("infinity")),
         }
     }
@@ -190,7 +211,7 @@ pub struct AppKeys {
     pub registered: Option<Vec<Atom>>,
     /// `included_applications` -- `[atom()]`.
     pub included_applications: Option<Vec<Atom>>,
-    /// `optional_applications` -- `[atom()]` (OTP-26+).
+    /// `optional_applications` -- `[atom()]` (OTP-24+).
     pub optional_applications: Option<Vec<Atom>>,
     /// `applications` -- `[atom()]`.
     pub applications: Option<Vec<Atom>>,
@@ -203,4 +224,63 @@ pub struct AppKeys {
     /// Keys not in the typed set (vendor-specific, OTP-version drift,
     /// `runtime_dependencies`, etc.). Order preserved.
     pub other: Vec<(Atom, Term)>,
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_etf::{BigInt, Sign};
+
+    // ---- AppTimeout::to_term large-value encoding (F-0001) ----
+
+    #[test]
+    fn app_timeout_millis_large_value_is_positive_bigint() {
+        // 3_000_000_000 ms > i32::MAX (~2_147_483_647); `n as i32` wraps
+        // negative, which OTP's gen_server would reject as an invalid timeout.
+        // The fix encodes values above i32::MAX as BigInt.
+        let term = AppTimeout::Millis(3_000_000_000).to_term();
+        match term {
+            Term::BigInt(BigInt {
+                sign: Sign::Positive,
+                ref digits,
+            }) => {
+                // Reconstruct value from little-endian digits.
+                let mut val: u64 = 0;
+                for (i, &b) in digits.iter().enumerate() {
+                    val |= u64::from(b) << (i * 8);
+                }
+                assert_eq!(val, 3_000_000_000_u64);
+            }
+            other => panic!("expected BigInt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn app_timeout_millis_fits_i32_encodes_as_integer() {
+        // Values <= i32::MAX stay as Term::Integer; no regression.
+        assert_eq!(AppTimeout::Millis(5000).to_term(), Term::Integer(5000));
+    }
+
+    #[test]
+    fn app_timeout_millis_i32_max_boundary() {
+        // i32::MAX itself must encode as Term::Integer (still fits).
+        assert_eq!(
+            AppTimeout::Millis(i32::MAX as u32).to_term(),
+            Term::Integer(i32::MAX)
+        );
+    }
+
+    #[test]
+    fn app_timeout_millis_i32_max_plus_one_is_bigint() {
+        // i32::MAX + 1 is the first value that would wrap negative; must be BigInt.
+        let term = AppTimeout::Millis(i32::MAX as u32 + 1).to_term();
+        assert!(
+            matches!(term, Term::BigInt(_)),
+            "expected BigInt, got {term:?}"
+        );
+    }
 }

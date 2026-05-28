@@ -6,7 +6,7 @@ Layer: 4 (direct deps: `erly-symbols`, `erly-etf`, `erly-rpc`;
 `erly-erldist` is pulled transitively via `erly-rpc` and is not
 named in this crate's `Cargo.toml`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
-`optional_applications` is OTP-26+ but absence on older peers
+`optional_applications` is OTP-24+ but absence on older peers
 surfaces as a missing key, not an error)
 
 ## What this crate is
@@ -274,13 +274,14 @@ path cannot fail.
 3. **Unknown spec-keys are preserved.** `parse_get_all_key_reply`
    walks the reply's proplist; keys not in the typed enum flow
    into `AppKeys::other` so the source is faithfully preserved.
-4. **String decoding accepts valid Unicode scalar values (no surrogates).**
+4. **String decoding rejects invalid Unicode scalar values (no surrogates).**
    Erlang `string() :: [char()]` is not restricted to Latin-1, but OTP's
    `char()` type permits surrogates (0xD800-0xDFFF) while Rust's
    `char::from_u32` rejects them. Charlist elements outside the valid
-   scalar-value range are dropped; the Rust pipeline does not round-trip
-   surrogate codepoints. Binary strings are decoded via
-   `String::from_utf8_lossy`; malformed UTF-8 bytes round-trip as U+FFFD.
+   scalar-value range surface a typed decode error; the Rust pipeline does
+   not silently drop or substitute surrogate codepoints. Binary strings
+   must be valid UTF-8; malformed bytes surface a typed decode error rather
+   than being substituted with U+FFFD replacement characters.
 
 ## Out of scope
 

@@ -36,7 +36,7 @@ mod types;
 
 pub use decoding::{
     parse_get_all_env_reply, parse_get_all_key_reply, parse_get_application_reply,
-    parse_get_key_reply, parse_which_applications_reply,
+    parse_get_key_reply, parse_loaded_applications_reply, parse_which_applications_reply,
 };
 pub use encoding::{
     RpcEnvelope, encode_get_all_env_call, encode_get_all_key_call, encode_get_application_call,
