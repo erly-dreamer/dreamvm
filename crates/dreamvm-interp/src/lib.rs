@@ -3708,10 +3708,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // crashing the VM (OTP's erts_sanitize_freason coerces an
                     // unknown class to error similarly).
                     other => {
-                        debug_assert!(
-                            false,
-                            "raise: X[0] holds non-class term {other:?}"
-                        );
+                        debug_assert!(false, "raise: X[0] holds non-class term {other:?}");
                         dreamvm_error::Exception::error(reason_val)
                     }
                 };
