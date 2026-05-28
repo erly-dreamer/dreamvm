@@ -15,8 +15,9 @@
 //!
 //! ## Multi-app detection heuristic
 //!
-//! Either `apps_dirs` or `libs_dirs` appearing in `rebar.config`, OR
-//! an `apps/` subdirectory existing at the project root.
+//! `project_app_dirs` appearing in `rebar.config` (the canonical rebar3 key;
+//! see `rebar_dir:project_app_dirs/2`), OR an `apps/` subdirectory existing
+//! at the project root.
 //!
 //! ## Source and BEAM dirs
 //!
@@ -60,10 +61,13 @@ pub fn detect_rebar3(root: &Path) -> Result<Option<Project>, ProjectError> {
 
 // -- internal helpers ---------------------------------------------------------
 
-/// Multi-app if `apps_dirs` or `libs_dirs` appears in `rebar.config` OR an
-/// `apps/` subdirectory exists at the project root.
+/// Multi-app if `project_app_dirs` appears in `rebar.config` OR an `apps/`
+/// subdirectory exists at the project root.
+///
+/// `project_app_dirs` is the canonical rebar3 multi-app config key
+/// (`rebar_dir:project_app_dirs/2`; default `["apps/*", "lib/*", "."]`).
 fn sniff_multi_app(root: &Path, content: &str) -> bool {
-    content.contains("apps_dirs") || content.contains("libs_dirs") || root.join("apps").is_dir()
+    content.contains("project_app_dirs") || root.join("apps").is_dir()
 }
 
 /// Scan `src/*.app.src` for the application name in
@@ -407,12 +411,12 @@ mod tests {
     }
 
     #[test]
-    fn detect_rebar3_multi_app_via_apps_dirs_key_no_dir() {
-        // apps_dirs key present, no apps/ dir -- multi-app but no children.
+    fn detect_rebar3_multi_app_via_project_app_dirs_key_no_dir() {
+        // project_app_dirs key present, no apps/ dir -- multi-app but no children.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("rebar.config"),
-            "{apps_dirs, [\"apps/*\"]}.\n",
+            "{project_app_dirs, [\"apps/*\"]}.\n",
         )
         .unwrap();
 

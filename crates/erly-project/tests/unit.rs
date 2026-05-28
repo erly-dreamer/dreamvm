@@ -128,14 +128,14 @@ fn rebar3_fallback_to_dir_name() {
 }
 
 #[test]
-fn rebar3_multi_app_detection_via_apps_dirs_key() {
+fn rebar3_multi_app_detection_via_project_app_dirs_key() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("rebar.config"),
-        "{apps_dirs, [\"apps/*\"]}.\n",
+        "{project_app_dirs, [\"apps/*\"]}.\n",
     )
     .unwrap();
-    // No apps/ dir.
+    // No apps/ dir -- multi-app is detected via the config key alone.
     let project = detect_rebar3(dir.path()).unwrap().unwrap();
     assert_eq!(project.build_tool, BuildTool::Rebar3);
     assert!(project.apps.is_empty());
