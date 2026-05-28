@@ -35,15 +35,12 @@ earlier "rizer" reference was a mistake -- it's `~/audits/dreamvm/`.
 end-to-end first (Part 1 letter + the completed-list + the "Surfaced
 during the cleanup pass (queued)" section + remaining A-G items).
 
-**ONE AGENT IN FLIGHT at compaction:** `a45627c...` (worktree-agent-
-a45627cac07521ff7) -- interp+sched, doing A.3 (yield-preempt: dispatch
-loop honors reduction budget + returns a Yielded outcome; yield/0
-zeroes fcalls) and A.15-completeness (signal-queue check at reduction
-boundaries so non-receiving linked procs die). When it completes:
-cherry-pick its commit(s) onto main (interp/sched, disjoint from
-everything landed), `just preflight`, then remove its worktree +
-branch. If it reports a backed-out change (it was told to back out
-anything risking the scheduler invariant), queue the remainder.
+**No agents in flight** -- A.3 + A.15-completeness landed (faf95c3):
+real reduction-boundary preemption (`InterpError::Yielded{resume_ip}` +
+scheduler re-enqueue), `yield/0` zeroes fcalls, signal drain at
+reduction boundaries. 1555 tests / 0 failures, preflight green. All
+Phase-1 *implementation* items are now done; only the tail + Phase 2
+remain.
 
 **LANDED this pass (all gated; preflight green; ~27 commits):** erly
 DistEvent drift fix; A.6 exact int/float compare + C.6/C.7/B.1
