@@ -201,7 +201,7 @@ impl Node {
     /// OTP `!` semantics). `LocalName` returns `Err` if the name is not
     /// registered.
     pub async fn send(&self, target: SendTarget, message: Term) -> Result<(), NodeError> {
-        let mut core = self.core.lock().await;
+        let core = self.core.lock().await;
         match target {
             SendTarget::LocalPid(pid) => {
                 core.deliver_local(&pid, MailboxEvent::Message(message));
@@ -228,7 +228,7 @@ impl Node {
                 Ok(())
             }
             SendTarget::RemoteName { node, name } => {
-                let self_pid = core.process_registry.allocate_pid();
+                let self_pid = core.process_registry.peek_or_synthetic_pid(&core.name);
                 let msg = erly_erldist::DistMessage::RegSend {
                     from: self_pid,
                     to_name: name,

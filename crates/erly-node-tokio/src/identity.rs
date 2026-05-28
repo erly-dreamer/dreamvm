@@ -63,4 +63,19 @@ impl ProcessRegistry {
     pub fn node_atom(&self) -> &Atom {
         &self.node
     }
+
+    /// A stable pid representing this node itself, using id=0 serial=0.
+    ///
+    /// Used as the `from` field for node-originated dist messages (RegSend,
+    /// AliasSend, Exit2) where a sender pid is required by the wire format.
+    /// The pid is consistently id=0, serial=0 for the node atom + creation,
+    /// so it is stable across calls -- unlike `allocate_pid()` which
+    /// advances the counter on every invocation.
+    ///
+    /// Mirrors `ProcessRegistry::peek_or_synthetic_pid` in `erly-node-blocking`.
+    pub fn peek_or_synthetic_pid(&self, name: &erly_symbols::NodeName) -> Pid {
+        let node =
+            Atom::from_utf8(name.as_str().as_bytes()).expect("NodeName already validated UTF-8");
+        Pid::new(node, 0, 0, self.creation)
+    }
 }

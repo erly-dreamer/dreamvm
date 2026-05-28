@@ -62,7 +62,7 @@ pub(crate) async fn run_peer_task<A>(
                     }
                     Some(msg) => {
                         if let Err(e) = adapter.send(msg).await {
-                            let reason = NodeDownReason::Error(Arc::new(PeerConnError(e.to_string())));
+                            let reason = NodeDownReason::Error(Arc::new(e));
                             let mut core = core.lock().await;
                             core.deregister_peer(&peer_name, reason);
                             return;
@@ -75,7 +75,7 @@ pub(crate) async fn run_peer_task<A>(
             result = adapter.poll() => {
                 match result {
                     Err(e) => {
-                        let reason = NodeDownReason::Error(Arc::new(PeerConnError(e.to_string())));
+                        let reason = NodeDownReason::Error(Arc::new(e));
                         let mut core = core.lock().await;
                         core.deregister_peer(&peer_name, reason);
                         return;

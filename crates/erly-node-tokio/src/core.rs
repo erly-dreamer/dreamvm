@@ -118,9 +118,15 @@ impl NodeCore {
     }
 
     /// Whether `pid` was allocated by this node.
+    ///
+    /// Matches OTP's `dec_is_this_node` check (external.c:3107-3113, used at
+    /// external.c:3159 in `dec_pid`): both the node sysname AND the creation
+    /// counter must match. A pid with the right name but a stale creation
+    /// belongs to a previous incarnation of this node and must not be treated
+    /// as local.
     pub(crate) fn is_local_pid(&self, pid: &Pid) -> bool {
         NodeName::parse(pid.node().as_str())
-            .map(|n| n == self.name)
+            .map(|n| n == self.name && pid.creation() == self.creation)
             .unwrap_or(false)
     }
 
@@ -318,7 +324,7 @@ impl NodeCore {
                     tail: Box::new(Term::Reference(alias_ref.clone())),
                 };
                 let reply_msg = Term::Tuple(vec![alias_term, reply]);
-                let self_pid = self.process_registry.allocate_pid();
+                let self_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
                 let msg = DistMessage::AliasSend {
                     from: self_pid,
                     alias: alias_ref.clone(),
@@ -377,7 +383,7 @@ impl NodeCore {
                 self.mailbox_manager.enqueue(
                     &to,
                     crate::mailbox::MailboxEvent::Exit {
-                        from: self.process_registry.allocate_pid(),
+                        from: self.process_registry.peek_or_synthetic_pid(&self.name),
                         reason: reason.clone(),
                     },
                 );
@@ -394,7 +400,7 @@ impl NodeCore {
         } else if let Ok(node) = NodeName::parse(to.node().as_str()) {
             // Outbound Exit2: silently drop if not connected (Mode A).
             if self.peer_senders.contains_key(&node) {
-                let from_pid = self.process_registry.allocate_pid();
+                let from_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
                 let msg = DistMessage::Exit2 {
                     from: from_pid,
                     to,
@@ -428,10 +434,18 @@ impl NodeCore {
                         // Unreachable per the filter above, but be defensive
                         // so future Mode B/C wiring that fires named-target
                         // DOWNs through this helper does not silently produce
-                        // the wrong term shape -- node tuple is required by
-                        // OTP `erlang.erl:4546-4560`.
+                        // the wrong term shape.
+                        //
+                        // OTP builds a `{Name, Node}` 2-tuple for the `Object`
+                        // field of the 'DOWN' 5-tuple when monitoring a
+                        // registered name (erl_proc_sig_queue.c:2866-2884,
+                        // `TUPLE2(name, node)`). A bare atom is wrong.
                         debug_assert!(false, "fire_monitor_down_for_pid invoked with Name target",);
-                        Term::Atom(name)
+                        let node_atom = Term::Atom(
+                            Atom::from_utf8(self.name.as_str().as_bytes())
+                                .expect("NodeName is always valid UTF-8"),
+                        );
+                        Term::Tuple(vec![Term::Atom(name), node_atom])
                     }
                 };
                 self.mailbox_manager.enqueue(
