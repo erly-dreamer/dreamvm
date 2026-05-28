@@ -1,7 +1,6 @@
 # erly-dist-pool-blocking
 
-Status: anticipated (replaces `erly-dist-pool` after ADR 0028
-+ ADR 0030 + ADR 0032 land)
+Status: anticipated (ADR 0030 re-architecture pending)
 Release: v0.1
 Layer: 6
 Peer-OTP: not directly applicable (pool tier does not call

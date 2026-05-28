@@ -79,7 +79,7 @@ scope doc for the design contract.
 | `erly-anchor`                 | 6    | 2    | ready (v0.1)                 | `docs/crates/erly-anchor.md` |
 | `erly-companion-beams`        | 2    | 2    | ready (v0.1)                 | `docs/crates/erly-companion-beams.md` |
 | `erly_companion` (Erlang lib) | --   | 2    | ready (v0.1)                 | (peer-side `.erl` source shipped via `erly-companion-beams`) |
-| `erly-dist-pool-blocking`     | 6    | 2    | ready (v0.1)                 | `docs/crates/erly-dist-pool-blocking.md` |
+| `erly-dist-pool-blocking`     | 6    | 2    | anticipated (ADR 0030 re-architecture pending) | `docs/crates/erly-dist-pool-blocking.md` |
 | `erly-cluster-strategy`       | 6    | 2    | ready (v0.1)                 | `docs/crates/erly-cluster-strategy.md` |
 | `erly-cluster` (widened)      | 6    | 2    | ready (v0.1)                 | `docs/crates/erly-cluster.md` |
 | `erly-cluster-blocking`       | 7    | 3    | ready (v0.1)                 | `docs/crates/erly-cluster-blocking.md` |
@@ -465,7 +465,7 @@ when the crate actually lands. Scope docs at
 | `erly-erldist-tls-blocking`   | 5    | 4     | ready (v0.1) |
 | `erly-cluster`                | 6    | 5     | ready (v0.1) |
 | `erly-cluster-strategy`       | 6    | 5     | ready (v0.1) |
-| `erly-dist-pool-blocking`     | 6    | 5     | ready (v0.1) |
+| `erly-dist-pool-blocking`     | 6    | 5     | anticipated (ADR 0030 re-architecture pending) |
 | `erly-anchor`                 | 6    | 5     | ready (v0.1) |
 | `erly_companion` (Erlang lib) | --   | 5     | anticipated |
 | `erly-cluster-blocking`       | 7    | 5     | ready (v0.1) |

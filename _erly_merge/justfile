@@ -11,6 +11,8 @@
 # `just fmt`       -- format the workspace.
 # `just fmt-check` -- fmt-check only (subset of `just gate`).
 # `just lint`      -- clippy `-D warnings` only (subset of `just gate`).
+# `just test-deps` -- prime external dependency caches used by tests that
+#                     exercise real toolchains or live fixture projects.
 
 # Default recipe -- list recipes when `just` is invoked with no args.
 default:
@@ -30,6 +32,15 @@ gate:
 # Full local CI sweep: fmt-check, build, clippy, test, check-layers.
 preflight:
     cargo xtask preflight
+
+# Prime external dependency caches required by test suites.
+#
+# Today this covers the erly-project-probe live smoke fixtures. Extend this
+# recipe as more crates earn explicit test-dependency prep steps.
+test-deps:
+    cd crates/erly-project-probe/tests/fixtures/projects/mix_demo && mix deps.get
+    cd crates/erly-project-probe/tests/fixtures/projects/rebar3_demo && rebar3 get-deps
+    cd crates/erly-project-probe/tests/fixtures/projects/gleam_demo && gleam deps download
 
 # Layer rule only.
 check-layers:

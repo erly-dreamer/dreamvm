@@ -412,8 +412,6 @@ here, not below.
 
 - `erly-erldist` (`AsyncAdapter` trait)
 - `erly-rpc` (`Rpc` state machine, `LocalCaller`)
-- `erly-rpc-tokio` (the async driver consumed inside per-peer
-  actors)
 - `erly-symbols` (`NodeName`)
 - `erly-dist-pool-types` (shared `PoolConfig`, `PoolEvent`,
   `PeerDownReason`, `PoolError`, `ReconnectPolicy`, ...)

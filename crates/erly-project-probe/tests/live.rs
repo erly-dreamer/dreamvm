@@ -9,10 +9,12 @@
 //! Requirements when tools are available:
 //!
 //! - `mise install` has been run (fetches pinned mix/rebar3/gleam).
-//! - Fixture deps have been fetched:
-//!   - `mix deps.get` (in tests/fixtures/projects/mix_demo/)
-//!   - `rebar3 get-deps` (in tests/fixtures/projects/rebar3_demo/)
-//!   - `gleam deps download` (in tests/fixtures/projects/gleam_demo/)
+//! - Fixture dependency caches have been primed once via
+//!   `just test-deps`.
+//!
+//! The tests self-skip when the tool is missing or the corresponding fixture
+//! cache has not been primed yet. They do not perform networked resolution
+//! themselves.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -43,6 +45,19 @@ fn tool_available(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn fixture_cache_ready(root: &std::path::Path, relative: &str, hint: &str) -> bool {
+    let marker = root.join(relative);
+    if marker.exists() {
+        true
+    } else {
+        eprintln!(
+            "fixture cache not primed at {} -- skipping ({hint})",
+            marker.display()
+        );
+        false
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Mix live smoke
 // ---------------------------------------------------------------------------
@@ -54,6 +69,9 @@ fn live_mix() {
         return;
     }
     let root = fixture_path("mix_demo");
+    if !fixture_cache_ready(&root, "deps/plug", "run `just test-deps`") {
+        return;
+    }
     let tree = mix_deps_tree(&root).expect("mix deps.tree should succeed");
 
     assert_eq!(tree.root.name, "mix_demo");
@@ -86,6 +104,9 @@ fn live_rebar3() {
         return;
     }
     let root = fixture_path("rebar3_demo");
+    if !fixture_cache_ready(&root, "_build/default/lib/cowboy", "run `just test-deps`") {
+        return;
+    }
     let tree = rebar3_tree(&root).expect("rebar3 tree should succeed");
 
     assert_eq!(tree.root.name, "probe_demo");
@@ -116,6 +137,9 @@ fn live_gleam_tree() {
         return;
     }
     let root = fixture_path("gleam_demo");
+    if !fixture_cache_ready(&root, "build/packages/wisp", "run `just test-deps`") {
+        return;
+    }
     let tree = gleam_deps_tree(&root).expect("gleam deps tree should succeed");
 
     assert_eq!(tree.root.name, "probe_demo");
@@ -131,6 +155,9 @@ fn live_gleam_list() {
         return;
     }
     let root = fixture_path("gleam_demo");
+    if !fixture_cache_ready(&root, "build/packages/wisp", "run `just test-deps`") {
+        return;
+    }
     let deps = gleam_deps_list(&root).expect("gleam deps list should succeed");
 
     let names: Vec<&str> = deps.iter().map(|d| d.name.as_str()).collect();

@@ -20,7 +20,6 @@ console = ["dep:console-subscriber"]
 erly-dist-pool-types = { path = "../erly-dist-pool-types" }
 erly-erldist = { path = "../erly-erldist" }
 erly-rpc = { path = "../erly-rpc" }
-erly-rpc-tokio = { path = "../erly-rpc-tokio" }
 erly-symbols = { path = "../erly-symbols" }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
