@@ -784,44 +784,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 // `dreamvm-interp` (layer 7 -> layer 6 inversion would be a cycle).
 // ---------------------------------------------------------------------------
 
-/// Layer-5-opaque adapter holding a raw pointer to a `ProcessBifCtx<'_>`.
-///
-/// Constructed in `dispatch_loop` immediately before invoking a higher-order
-/// BIF, passed through layer-6 HO BIF crates as `&mut dyn BifCtx`, and
-/// consumed by `ProcessImpl<P>::apply_fun` which recovers the live borrow
-/// via `unsafe`.
-///
-/// ## Safety
-///
-/// `proc_ctx` is a `*mut ProcessBifCtx<'ctx>` cast to `*mut ()`. The handle
-/// is constructed and consumed entirely within the stack frame of
-/// `dispatch_loop`, where the borrowed `ProcessBifCtx<'ctx>` is live. The
-/// HO BIF call chain (dispatch -> HO BIF body -> `process.apply_fun(...)`
-/// -> recursive `dispatch_loop` -> return) ends before the borrow expires.
-/// No code path stores the pointer beyond the HO BIF call.
-pub(crate) struct BifCtxHandle {
-    proc_ctx: *mut (),
-}
-
-impl BifCtxHandle {
-    /// Construct a handle wrapping a live `&mut ProcessBifCtx<'_>`.
-    ///
-    /// The lifetime is erased at the type system level; safety is upheld
-    /// by the invariant that the handle does not outlive the borrow.
-    pub(crate) fn new(ctx: &mut ProcessBifCtx<'_>) -> Self {
-        Self {
-            proc_ctx: ctx as *mut ProcessBifCtx<'_> as *mut (),
-        }
-    }
-}
-
-impl dreamvm_bif_traits::BifCtx for BifCtxHandle {
-    fn proc_ctx_raw(&mut self) -> *mut () {
-        self.proc_ctx
-    }
-}
-
 impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
+    type Ctx<'a> = ProcessBifCtx<'a>;
+
     fn set_exception(&mut self, exc: Exception) {
         self.set_exception(exc);
     }
@@ -856,7 +821,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         &mut self,
         fun_term: &Term,
         args: &[Term],
-        ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
+        ctx: Option<&mut ProcessBifCtx<'_>>,
     ) -> Result<Term, Exception> {
         let closure = match &fun_term.0 {
             Repr::Fun(f) => f.as_ref().clone(),
@@ -974,29 +939,15 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             }
         };
 
-        // Recover the `&mut ProcessBifCtx<'_>` from the layer-5-opaque
-        // `BifCtx` handle, if one was provided. This lets funs invoked from
-        // HO BIFs (`lists:foreach/2`, `ets:foldl/3`, `maps:fold/3`, etc.)
-        // reach `spawn/send/monitor/ets:*/lists:*/maps:*` via the same ctx
-        // the caller is holding.
-        //
-        // SAFETY: `proc_ctx_raw()` returns a pointer constructed inside the
-        // calling `dispatch_loop` stack frame (via `BifCtxHandle::new(ctx)`),
-        // where the borrowed `ProcessBifCtx` is live. We reborrow it for the
-        // duration of the recursive `dispatch_loop` call, then drop the
-        // borrow before returning to the HO BIF, which returns to the outer
-        // dispatch_loop where the original `&mut ProcessBifCtx` is still
-        // valid. The pointer never escapes this function; no code path
-        // stores it beyond this call.
-        let result = match ctx {
-            Some(handle) => {
-                let raw = handle.proc_ctx_raw() as *mut ProcessBifCtx<'_>;
-                // SAFETY: see comment above.
-                let proc_ctx: &mut ProcessBifCtx<'_> = unsafe { &mut *raw };
-                dispatch_loop::<P>(self, &module, &bif_table, Some(proc_ctx))
-            }
-            None => dispatch_loop::<P>(self, &module, &bif_table, None),
-        };
+        // The `ctx` arrives as a concrete `&mut ProcessBifCtx<'_>` (the
+        // `BifProcess::Ctx<'_>` GAT), threaded down from the calling HO BIF.
+        // It is passed straight into the recursive dispatch loop so funs
+        // invoked from HO BIFs (`lists:foreach/2`, `ets:foldl/3`,
+        // `maps:fold/3`, etc.) reach `spawn/send/monitor/ets:*/lists:*/maps:*`
+        // via the same ctx the caller is holding. No type erasure or raw
+        // pointer is needed: the GAT lets layer-5 name the layer-7 context
+        // type without spelling it.
+        let result = dispatch_loop::<P>(self, &module, &bif_table, ctx);
 
         // Restore interpreter state after the recursive call.
         self.ip = saved_ip;
@@ -1570,18 +1521,23 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     .and_then(|t| t.lookup(module_name, func_name, dest.arity))
                                 {
                                     // Fallback 2a: higher-order lists BIF (A4).
-                                    // A4-fixup: wrap `ctx` in a `BifCtxHandle` so funs
-                                    // invoked from the HO BIF can re-enter dispatch_loop
-                                    // with the same proc_ctx (re: spawn/send/ets/etc.).
+                                    // The HO BIF dispatch threads the full
+                                    // `&mut ProcessBifCtx` (the `BifProcess::Ctx`
+                                    // GAT) so funs invoked from the HO BIF can
+                                    // re-enter dispatch_loop with the same proc_ctx
+                                    // (re: spawn/send/ets/etc.).
                                     let args: Vec<Term> =
                                         (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
                                     // Copy the &'a ListsHoBifTable reference out so we can
                                     // re-borrow `ctx` mutably below.
                                     let table: &ListsHoBifTable =
                                         ctx.lists_ho_bif_table.expect("lookup matched");
-                                    let mut handle = BifCtxHandle::new(ctx);
-                                    let result =
-                                        table.dispatch(idx, process, Some(&mut handle), &args);
+                                    let result = table.dispatch::<ProcessImpl<P>>(
+                                        idx,
+                                        process,
+                                        Some(ctx),
+                                        &args,
+                                    );
                                     match result {
                                         Ok(result) => {
                                             process.x_regs[0] = result;
@@ -1600,9 +1556,12 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
                                     let table: &MapsHoBifTable =
                                         ctx.maps_ho_bif_table.expect("lookup matched");
-                                    let mut handle = BifCtxHandle::new(ctx);
-                                    let result =
-                                        table.dispatch(idx, process, Some(&mut handle), &args);
+                                    let result = table.dispatch::<ProcessImpl<P>>(
+                                        idx,
+                                        process,
+                                        Some(ctx),
+                                        &args,
+                                    );
                                     match result {
                                         Ok(result) => {
                                             process.x_regs[0] = result;
@@ -1643,50 +1602,68 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             });
                                         }
                                     } else {
-                                        // Fallback 2d: ETS HO-BIF table (A5 fix-pass:
+                                        // Fallback 2d: ETS HO-BIF table (A5:
                                         // ets:foldl/3, ets:foldr/3).
                                         //
-                                        // A4-fixup limitation: the ETS HO dispatch path
-                                        // needs simultaneous access to `ctx.ets_registry`
-                                        // (`&mut`), `ctx.ets_ho_bif_table` (`&`), and the
-                                        // full `&mut ctx` (to build a `BifCtxHandle`).
-                                        // These borrows partially conflict via the
-                                        // `ProcessBifCtx` struct; splitting them cleanly
-                                        // requires a refactor beyond the A4-fixup scope.
-                                        // We pass `None` for the BifCtx here, matching the
-                                        // pre-fixup behaviour for ETS HO funs. The lists
-                                        // and maps HO paths (the ones G1d supervisor
-                                        // depends on) thread `Some(handle)` and pick up
-                                        // the proc_ctx correctly.
+                                        // The table is snapshotted up front while we
+                                        // hold the `ctx.ets_registry` borrow; that
+                                        // borrow is then released so the fold fun can
+                                        // re-enter dispatch with the full `&mut ctx`
+                                        // (the `BifProcess::Ctx` GAT) and reach
+                                        // spawn/send/self/other ETS ops. OTP treats
+                                        // concurrent modification during an ets:foldl
+                                        // traversal as unspecified (erl_db.c ets_foldl
+                                        // + safe_fixtable docs), so a fold-start
+                                        // snapshot is a valid realization.
                                         let ho_idx = ctx
                                             .ets_ho_bif_table
                                             .and_then(|t| t.lookup(func_name, dest.arity));
                                         if let Some(ho_idx) = ho_idx {
-                                            if let Some(ets) = ctx.ets_registry.as_mut() {
-                                                let args: Vec<Term> = (0..arg_count)
-                                                    .map(|i| process.x_regs[i].clone())
-                                                    .collect();
-                                                let caller_erl = process.pid.inner().clone();
-                                                match ctx.ets_ho_bif_table.unwrap().dispatch(
-                                                    ho_idx,
-                                                    process,
-                                                    None,
-                                                    &caller_erl,
-                                                    &args,
-                                                    ets,
-                                                ) {
-                                                    Ok(result) => {
-                                                        process.x_regs[0] = result;
-                                                        process.ip += 1;
-                                                    }
-                                                    Err(exc) => {
-                                                        raise_exc!(exc);
+                                            let ho_table = ctx.ets_ho_bif_table.unwrap();
+                                            let args: Vec<Term> = (0..arg_count)
+                                                .map(|i| process.x_regs[i].clone())
+                                                .collect();
+                                            let caller_erl = process.pid.inner().clone();
+                                            let snapshot = match ctx.ets_registry.as_mut() {
+                                                Some(ets) => {
+                                                    let kind = ho_table.kind(ho_idx);
+                                                    let tid = &args[2];
+                                                    match kind {
+                                                        dreamvm_ets::FoldKind::Left => {
+                                                            ets.snapshot_foldl(tid, &caller_erl)
+                                                        }
+                                                        dreamvm_ets::FoldKind::Right => {
+                                                            ets.snapshot_foldr(tid, &caller_erl)
+                                                        }
                                                     }
                                                 }
-                                            } else {
-                                                return Err(InterpError::UnsupportedInstruction {
-                                                    name: "call_ext",
-                                                });
+                                                None => {
+                                                    return Err(
+                                                        InterpError::UnsupportedInstruction {
+                                                            name: "call_ext",
+                                                        },
+                                                    );
+                                                }
+                                            };
+                                            // Registry borrow released; fold with the
+                                            // full ctx so the fun can reach ETS/spawn/send.
+                                            let result = match snapshot {
+                                                Ok(objects) => ho_table.fold::<ProcessImpl<P>>(
+                                                    process,
+                                                    Some(ctx),
+                                                    &args,
+                                                    objects,
+                                                ),
+                                                Err(e) => Err(e.into_exception()),
+                                            };
+                                            match result {
+                                                Ok(result) => {
+                                                    process.x_regs[0] = result;
+                                                    process.ip += 1;
+                                                }
+                                                Err(exc) => {
+                                                    raise_exc!(exc);
+                                                }
                                             }
                                         } else {
                                             return Err(InterpError::UnsupportedInstruction {
@@ -2026,9 +2003,12 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
                                     let table: &ListsHoBifTable =
                                         ctx.lists_ho_bif_table.expect("lookup matched");
-                                    let mut handle = BifCtxHandle::new(ctx);
-                                    let result =
-                                        table.dispatch(idx, process, Some(&mut handle), &args);
+                                    let result = table.dispatch::<ProcessImpl<P>>(
+                                        idx,
+                                        process,
+                                        Some(ctx),
+                                        &args,
+                                    );
                                     match result {
                                         Ok(result) => {
                                             process.x_regs[0] = result;
@@ -2055,9 +2035,12 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
                                     let table: &MapsHoBifTable =
                                         ctx.maps_ho_bif_table.expect("lookup matched");
-                                    let mut handle = BifCtxHandle::new(ctx);
-                                    let result =
-                                        table.dispatch(idx, process, Some(&mut handle), &args);
+                                    let result = table.dispatch::<ProcessImpl<P>>(
+                                        idx,
+                                        process,
+                                        Some(ctx),
+                                        &args,
+                                    );
                                     match result {
                                         Ok(result) => {
                                             process.x_regs[0] = result;
@@ -2122,64 +2105,79 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             });
                                         }
                                     } else {
-                                        // Fallback 2d: ETS HO-BIF table (tail, A5 fix-pass:
-                                        // ets:foldl/3, ets:foldr/3).
+                                        // Fallback 2d: ETS HO-BIF table (tail, A5:
+                                        // ets:foldl/3, ets:foldr/3). Snapshot the table
+                                        // while holding the registry borrow, release it,
+                                        // then fold with the full ctx so the fun can
+                                        // reach ETS/spawn/send. See the CallExt arm for
+                                        // the OTP snapshot-semantics rationale.
                                         let ho_idx = ctx
                                             .ets_ho_bif_table
                                             .and_then(|t| t.lookup(func_name, dest.arity));
                                         if let Some(ho_idx) = ho_idx {
-                                            if let Some(ets) = ctx.ets_registry.as_mut() {
-                                                let args: Vec<Term> = (0..arg_count)
-                                                    .map(|i| process.x_regs[i].clone())
-                                                    .collect();
-                                                let caller_erl = process.pid.inner().clone();
-                                                // A4-fixup: ETS HO tail dispatch passes
-                                                // `None` for the BifCtx (see CallExt arm
-                                                // comment; borrow conflict deferred).
-                                                match ctx.ets_ho_bif_table.unwrap().dispatch(
-                                                    ho_idx,
-                                                    process,
-                                                    None,
-                                                    &caller_erl,
-                                                    &args,
-                                                    ets,
-                                                ) {
-                                                    Ok(result) => {
-                                                        process.x_regs[0] = result;
-                                                        // Tail: pop same as Return.
-                                                        match process.call_stack.pop() {
-                                                            Some(frame) => {
-                                                                process.ip = frame.return_ip;
-                                                                if let Some(cm) =
-                                                                    frame.return_module
-                                                                {
-                                                                    cur_module = cm;
-                                                                }
-                                                            }
-                                                            None => {
-                                                                return Ok(
-                                                                    process.x_regs[0].clone()
-                                                                );
-                                                            }
+                                            let ho_table = ctx.ets_ho_bif_table.unwrap();
+                                            let args: Vec<Term> = (0..arg_count)
+                                                .map(|i| process.x_regs[i].clone())
+                                                .collect();
+                                            let caller_erl = process.pid.inner().clone();
+                                            let snapshot = match ctx.ets_registry.as_mut() {
+                                                Some(ets) => {
+                                                    let kind = ho_table.kind(ho_idx);
+                                                    let tid = &args[2];
+                                                    match kind {
+                                                        dreamvm_ets::FoldKind::Left => {
+                                                            ets.snapshot_foldl(tid, &caller_erl)
+                                                        }
+                                                        dreamvm_ets::FoldKind::Right => {
+                                                            ets.snapshot_foldr(tid, &caller_erl)
                                                         }
                                                     }
-                                                    Err(exc) => {
-                                                        raise_exc!(exc);
+                                                }
+                                                None => {
+                                                    eprintln!(
+                                                        "[DREAM debug] call_ext_only (ets ho, no \
+                                                     registry): {}:{}/{} ip {} mod {}",
+                                                        dbg_mod,
+                                                        dbg_fn,
+                                                        arg_count,
+                                                        process.ip,
+                                                        dbg_caller
+                                                    );
+                                                    return Err(
+                                                        InterpError::UnsupportedInstruction {
+                                                            name: "call_ext_only",
+                                                        },
+                                                    );
+                                                }
+                                            };
+                                            let result = match snapshot {
+                                                Ok(objects) => ho_table.fold::<ProcessImpl<P>>(
+                                                    process,
+                                                    Some(ctx),
+                                                    &args,
+                                                    objects,
+                                                ),
+                                                Err(e) => Err(e.into_exception()),
+                                            };
+                                            match result {
+                                                Ok(result) => {
+                                                    process.x_regs[0] = result;
+                                                    // Tail: pop same as Return.
+                                                    match process.call_stack.pop() {
+                                                        Some(frame) => {
+                                                            process.ip = frame.return_ip;
+                                                            if let Some(cm) = frame.return_module {
+                                                                cur_module = cm;
+                                                            }
+                                                        }
+                                                        None => {
+                                                            return Ok(process.x_regs[0].clone());
+                                                        }
                                                     }
                                                 }
-                                            } else {
-                                                eprintln!(
-                                                    "[DREAM debug] call_ext_only (ets ho, no \
-                                                 registry): {}:{}/{} ip {} mod {}",
-                                                    dbg_mod,
-                                                    dbg_fn,
-                                                    arg_count,
-                                                    process.ip,
-                                                    dbg_caller
-                                                );
-                                                return Err(InterpError::UnsupportedInstruction {
-                                                    name: "call_ext_only",
-                                                });
+                                                Err(exc) => {
+                                                    raise_exc!(exc);
+                                                }
                                             }
                                         } else {
                                             eprintln!(

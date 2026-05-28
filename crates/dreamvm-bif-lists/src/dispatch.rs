@@ -2,11 +2,13 @@
 //!
 //! [`BIF_REGISTRY`] is a static array of all pure `lists:*` BIFs (v0.3 set).
 //! [`HO_BIF_REGISTRY`] is the v0.4 higher-order BIF set: BIFs that take a
-//! `Fun` argument and need `&mut dyn BifProcess` to call it via `apply_fun`.
+//! `Fun` argument and call it via `BifProcess::apply_fun`.
 //!
-//! Two separate registries because the function pointer types differ:
-//! - `BifFn = fn(&[Term]) -> Result<Term, Exception>` -- pure BIFs.
-//! - `HoBifFn = fn(&mut dyn BifProcess, &[Term]) -> Result<Term, Exception>` -- HO BIFs.
+//! Two separate registries: `BIF_REGISTRY` stores `BifFn` pure-BIF function
+//! pointers; `HO_BIF_REGISTRY` stores metadata only (HO BIF bodies are
+//! generic over `P: BifProcess` so they can name `P::Ctx<'_>`, and `fn`
+//! pointers cannot be generic). `HoBifTable::dispatch::<P>` maps the registry
+//! index to the matching generic function.
 //!
 //! The interpreter's `dispatch_loop` checks `HoBifTable` as a third fallback
 //! after `BifTable` (erlang BIFs) and `ProcessBifTable` (process BIFs).
@@ -54,26 +56,6 @@ use crate::higher_order::{
 
 /// The v0.3 BIF function pointer type (matches `dreamvm-bif-erlang`'s shape).
 pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
-
-// ---------------------------------------------------------------------------
-// HoBifFn -- higher-order BIF function pointer type (v0.4 A4)
-// ---------------------------------------------------------------------------
-
-/// Higher-order BIF function pointer type.
-///
-/// Takes `&mut dyn BifProcess` so the body can call `process.apply_fun()`
-/// to invoke user-supplied fun values, plus `Option<&mut dyn BifCtx>`
-/// which the body forwards to `apply_fun`. The `BifCtx` is the opaque
-/// handle to the calling slot's `ProcessBifCtx` -- threading it through
-/// lets funs invoked from HO BIFs reach `spawn/send/ets/maps/lists`.
-///
-/// The `dyn BifProcess` + `dyn BifCtx` erasure avoids generic parameters
-/// on `HoBifEntry` and `HO_BIF_REGISTRY`, keeping them `'static`.
-pub type HoBifFn = fn(
-    &mut dyn BifProcess,
-    Option<&mut dyn dreamvm_bif_traits::BifCtx>,
-    args: &[Term],
-) -> Result<Term, Exception>;
 
 // ---------------------------------------------------------------------------
 // Per-arity shims (one per BIF; extracts args and calls _inner)
@@ -630,8 +612,10 @@ impl BifResolver for BifTable {
 
 /// A single higher-order BIF registration entry (v0.4 A4).
 ///
-/// Mirrors `BifEntry` but uses `HoBifFn` (which takes `&mut dyn BifProcess`)
-/// instead of `BifFn`.
+/// Mirrors `BifEntry` but carries only metadata: the actual HO BIF bodies
+/// are generic over `P: BifProcess` (so they can name `P::Ctx<'_>` without
+/// type erasure) and Rust `fn` pointers cannot be generic. `HoBifTable::dispatch`
+/// matches the registry index to the corresponding generic function.
 pub struct HoBifEntry {
     /// The Erlang module (`"lists"`).
     pub module: &'static str,
@@ -641,8 +625,6 @@ pub struct HoBifEntry {
     pub arity: u32,
     /// Reduction cost (per-element cost is accounted internally by each BIF).
     pub cost: u32,
-    /// The HO BIF function pointer.
-    pub func: HoBifFn,
 }
 
 // ---------------------------------------------------------------------------
@@ -659,77 +641,66 @@ pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
         function: "map",
         arity: 2,
         cost: LISTS_LINEAR_COST,
-        func: lists_map,
     },
     HoBifEntry {
         module: "lists",
         function: "filter",
         arity: 2,
         cost: LISTS_LINEAR_COST,
-        func: lists_filter,
     },
     HoBifEntry {
         module: "lists",
         function: "foldl",
         arity: 3,
         cost: LISTS_LINEAR_COST,
-        func: lists_foldl,
     },
     HoBifEntry {
         module: "lists",
         function: "foldr",
         arity: 3,
         cost: LISTS_LINEAR_COST,
-        func: lists_foldr,
     },
     HoBifEntry {
         module: "lists",
         function: "foreach",
         arity: 2,
         cost: LISTS_LINEAR_COST,
-        func: lists_foreach,
     },
     HoBifEntry {
         module: "lists",
         function: "any",
         arity: 2,
         cost: LISTS_LINEAR_COST,
-        func: lists_any,
     },
     HoBifEntry {
         module: "lists",
         function: "all",
         arity: 2,
         cost: LISTS_LINEAR_COST,
-        func: lists_all,
     },
     HoBifEntry {
         module: "lists",
         function: "takewhile",
         arity: 2,
         cost: LISTS_LINEAR_COST,
-        func: lists_takewhile,
     },
     HoBifEntry {
         module: "lists",
         function: "dropwhile",
         arity: 2,
         cost: LISTS_LINEAR_COST,
-        func: lists_dropwhile,
     },
     HoBifEntry {
         module: "lists",
         function: "partition",
         arity: 2,
         cost: LISTS_LINEAR_COST,
-        func: lists_partition,
     },
     HoBifEntry {
         module: "lists",
         function: "flatmap",
         arity: 2,
         cost: LISTS_LINEAR_COST,
-        func: lists_flatmap,
     },
 ];
 
@@ -739,9 +710,9 @@ pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
 
 /// Runtime dispatch table for higher-order `lists:*` BIFs.
 ///
-/// Built once at VM startup from [`HO_BIF_REGISTRY`]. Maps MFA triples
-/// to index handles. Dispatch passes `&mut dyn BifProcess` so the BIF body
-/// can call `apply_fun`.
+/// Built once at VM startup from [`HO_BIF_REGISTRY`]. Maps MFA triples to
+/// registry indices. Dispatch is generic over `P: BifProcess` so the BIF
+/// body can call `apply_fun` with the `P::Ctx<'_>` context.
 #[derive(Clone)]
 pub struct HoBifTable {
     /// Maps `(module, function, arity)` -> index into `HO_BIF_REGISTRY`.
@@ -779,14 +750,19 @@ impl HoBifTable {
     /// Dispatch a higher-order BIF call.
     ///
     /// `process` provides `apply_fun` for the BIF body to invoke the
-    /// user-supplied fun. `ctx` is the calling slot's `BifCtx` handle;
-    /// forwarded to `apply_fun` so the fun body can reach process-aware
-    /// BIFs.
-    pub fn dispatch(
+    /// user-supplied fun. `ctx` is the calling slot's process context (the
+    /// `BifProcess::Ctx` GAT), forwarded to `apply_fun` so the fun body can
+    /// reach process-aware BIFs.
+    ///
+    /// Generic over `P` (not `dyn`) because the HO BIF bodies must name
+    /// `P::Ctx<'_>`; the interp monomorphizes this at the call site. The
+    /// registry index is mapped to the corresponding generic function via
+    /// the entry's `(function, arity)` -- robust against registry reordering.
+    pub fn dispatch<P: BifProcess + ?Sized>(
         &self,
         idx: usize,
-        process: &mut dyn BifProcess,
-        ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
+        process: &mut P,
+        ctx: Option<&mut P::Ctx<'_>>,
         args: &[Term],
     ) -> Result<Term, Exception> {
         let entry = HO_BIF_REGISTRY.get(idx).unwrap_or_else(|| {
@@ -796,7 +772,20 @@ impl HoBifTable {
                 HO_BIF_REGISTRY.len()
             )
         });
-        (entry.func)(process, ctx, args)
+        match (entry.function, entry.arity) {
+            ("map", 2) => lists_map(process, ctx, args),
+            ("filter", 2) => lists_filter(process, ctx, args),
+            ("foldl", 3) => lists_foldl(process, ctx, args),
+            ("foldr", 3) => lists_foldr(process, ctx, args),
+            ("foreach", 2) => lists_foreach(process, ctx, args),
+            ("any", 2) => lists_any(process, ctx, args),
+            ("all", 2) => lists_all(process, ctx, args),
+            ("takewhile", 2) => lists_takewhile(process, ctx, args),
+            ("dropwhile", 2) => lists_dropwhile(process, ctx, args),
+            ("partition", 2) => lists_partition(process, ctx, args),
+            ("flatmap", 2) => lists_flatmap(process, ctx, args),
+            (f, a) => panic!("unregistered lists HO BIF dispatch: {f}/{a}"),
+        }
     }
 }
 

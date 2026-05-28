@@ -737,37 +737,24 @@ impl EtsRegistry {
     ///
     /// OTP source: `lib/stdlib/src/ets.erl::foldl/3` (lines 2487-2508).
     /// OTP's `foldl` iterates via `ets:first/1` + `ets:next_lookup/2`;
-    /// DREAM collects all objects up front (safe because ETS tables are
-    /// not coroutine-resumed across the fold in our single-threaded v0.4
-    /// model) and folds the resulting Vec.
+    /// concurrent modification of the table during a traversal is
+    /// explicitly unspecified (`erts/emulator/beam/erl_db.c` `ets_foldl` +
+    /// `safe_fixtable` docs), so DREAM snapshots all objects up front
+    /// (releasing the registry/table borrow) and then folds the owned Vec.
+    /// That snapshot is what lets the fold fun re-enter the dispatch loop
+    /// with the full `ProcessBifCtx` -- it can call other ETS ops, `send`,
+    /// `self`, etc. without aliasing the table borrow.
     pub fn foldl<P: BifProcess + ?Sized>(
         &self,
         proc: &mut P,
-        mut ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
+        ctx: Option<&mut P::Ctx<'_>>,
         tid: &Term,
         caller: &ErlPid,
         fun_term: &Term,
         initial_acc: Term,
     ) -> Result<Term, EtsError> {
-        let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
-        t.check_read(caller)?;
-        let objects = t.all_objects_foldl();
-        drop(t);
-
-        let mut acc = initial_acc;
-        for obj in objects {
-            proc.charge_reductions(1);
-            let args = [obj, acc];
-            let ctx_ref: Option<&mut dyn dreamvm_bif_traits::BifCtx> = match ctx {
-                Some(ref mut c) => Some(&mut **c),
-                None => None,
-            };
-            acc = proc
-                .apply_fun(fun_term, &args, ctx_ref)
-                .map_err(|_| EtsError::BadArg)?;
-        }
-        Ok(acc)
+        let objects = self.snapshot_foldl(tid, caller)?;
+        fold_objects(proc, ctx, fun_term, initial_acc, objects)
     }
 
     // -----------------------------------------------------------------------
@@ -781,34 +768,43 @@ impl EtsRegistry {
     /// descending key order.
     ///
     /// OTP source: `lib/stdlib/src/ets.erl::foldr/3` (lines 2529-2550).
+    /// As with `foldl`, the table is snapshotted up front (concurrent
+    /// modification during traversal is unspecified per OTP), so the fold
+    /// fun can re-enter the dispatch loop with the full `ProcessBifCtx`.
     pub fn foldr<P: BifProcess + ?Sized>(
         &self,
         proc: &mut P,
-        mut ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
+        ctx: Option<&mut P::Ctx<'_>>,
         tid: &Term,
         caller: &ErlPid,
         fun_term: &Term,
         initial_acc: Term,
     ) -> Result<Term, EtsError> {
+        let objects = self.snapshot_foldr(tid, caller)?;
+        fold_objects(proc, ctx, fun_term, initial_acc, objects)
+    }
+
+    /// Snapshot the table's objects in `foldl` (forward) iteration order.
+    ///
+    /// Performs the read-access check, then collects every object into an
+    /// owned `Vec<Term>` and releases the table borrow. Separated from the
+    /// fold loop so the caller can drop the `&EtsRegistry` borrow before
+    /// invoking the fold fun (which may re-enter and touch ETS again).
+    pub fn snapshot_foldl(&self, tid: &Term, caller: &ErlPid) -> Result<Vec<Term>, EtsError> {
         let arc = self.resolve(tid)?;
         let t = arc.read().unwrap();
         t.check_read(caller)?;
-        let objects = t.all_objects_foldr();
-        drop(t);
+        Ok(t.all_objects_foldl())
+    }
 
-        let mut acc = initial_acc;
-        for obj in objects {
-            proc.charge_reductions(1);
-            let args = [obj, acc];
-            let ctx_ref: Option<&mut dyn dreamvm_bif_traits::BifCtx> = match ctx {
-                Some(ref mut c) => Some(&mut **c),
-                None => None,
-            };
-            acc = proc
-                .apply_fun(fun_term, &args, ctx_ref)
-                .map_err(|_| EtsError::BadArg)?;
-        }
-        Ok(acc)
+    /// Snapshot the table's objects in `foldr` (reverse) iteration order.
+    ///
+    /// See [`EtsRegistry::snapshot_foldl`].
+    pub fn snapshot_foldr(&self, tid: &Term, caller: &ErlPid) -> Result<Vec<Term>, EtsError> {
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_read(caller)?;
+        Ok(t.all_objects_foldr())
     }
 
     // -----------------------------------------------------------------------
@@ -833,6 +829,32 @@ impl Default for EtsRegistry {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Fold `objects` (already snapshotted in iteration order) calling
+/// `fun_term` as `Fun(Object, Acc)` for each, threading the accumulator.
+///
+/// The `ctx` carries the real `ProcessBifCtx` so the fold fun can re-enter
+/// the dispatch loop and reach process-aware BIFs (`spawn`/`send`/`self`,
+/// other ETS ops, `lists:*`/`maps:*`). Shared by `foldl` and `foldr`; the
+/// only difference between them is the order `objects` arrives in.
+pub(crate) fn fold_objects<P: BifProcess + ?Sized>(
+    proc: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
+    fun_term: &Term,
+    initial_acc: Term,
+    objects: Vec<Term>,
+) -> Result<Term, EtsError> {
+    let mut acc = initial_acc;
+    for obj in objects {
+        proc.charge_reductions(1);
+        let args = [obj, acc];
+        let ctx_ref: Option<&mut P::Ctx<'_>> = ctx.as_deref_mut();
+        acc = proc
+            .apply_fun(fun_term, &args, ctx_ref)
+            .map_err(|_| EtsError::BadArg)?;
+    }
+    Ok(acc)
+}
 
 fn end_of_table() -> Term {
     atom_term("$end_of_table")
@@ -1875,13 +1897,14 @@ mod tests {
     }
 
     impl dreamvm_bif_traits::BifProcess for SumProcess {
+        type Ctx<'a> = ();
         fn set_exception(&mut self, _exc: dreamvm_error::Exception) {}
         fn charge_reductions(&mut self, _cost: u32) {}
         fn apply_fun(
             &mut self,
             fun_term: &Term,
             args: &[Term],
-            _ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
+            _ctx: Option<&mut ()>,
         ) -> Result<Term, dreamvm_error::Exception> {
             self.calls.push((fun_term.clone(), args.to_vec()));
             // Accumulator is args[1]; object is args[0].  Sum integers.
@@ -1928,6 +1951,62 @@ mod tests {
         assert_eq!(result, int(60));
         // Three calls made.
         assert_eq!(proc.calls.len(), 3);
+    }
+
+    #[test]
+    fn foldl_threads_real_ctx_to_fold_fun() {
+        // A.2 regression: the ETS HO fold path must thread the *real* process
+        // context into apply_fun, not None. Before F.3/A.2 the interp dispatch
+        // arm could only pass None (borrow conflict), so a fold fun could not
+        // reach spawn/send/self/other-ETS. Here the process's Ctx is a counter
+        // standing in for "the fund touched the process context"; the fold fun
+        // bumps it once per object, proving the context arrived live.
+        struct CtxAwareProcess;
+        struct Recorder {
+            touches: u32,
+        }
+        impl dreamvm_bif_traits::BifProcess for CtxAwareProcess {
+            type Ctx<'a> = Recorder;
+            fn set_exception(&mut self, _exc: dreamvm_error::Exception) {}
+            fn charge_reductions(&mut self, _cost: u32) {}
+            fn apply_fun(
+                &mut self,
+                _fun_term: &Term,
+                args: &[Term],
+                ctx: Option<&mut Recorder>,
+            ) -> Result<Term, dreamvm_error::Exception> {
+                // The fund "reaches a process BIF" by touching the ctx.
+                let rec = ctx.expect("fold fun must receive the real ctx, not None");
+                rec.touches += 1;
+                Ok(args[1].clone()) // pass acc through
+            }
+        }
+
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
+            .unwrap();
+        reg.insert(&tid, &owner, tuple(vec![int(2), int(20)]))
+            .unwrap();
+        let mut proc = CtxAwareProcess;
+        let mut recorder = Recorder { touches: 0 };
+        reg.foldl(
+            &mut proc,
+            Some(&mut recorder),
+            &tid,
+            &owner,
+            &atom("f"),
+            atom("seed"),
+        )
+        .unwrap();
+        assert_eq!(
+            recorder.touches, 2,
+            "fold fun must reach the threaded ctx once per object"
+        );
     }
 
     #[test]
@@ -1979,13 +2058,14 @@ mod tests {
             visited_keys: Vec<i64>,
         }
         impl dreamvm_bif_traits::BifProcess for TrackingProcess {
+            type Ctx<'a> = ();
             fn set_exception(&mut self, _exc: dreamvm_error::Exception) {}
             fn charge_reductions(&mut self, _cost: u32) {}
             fn apply_fun(
                 &mut self,
                 _fun_term: &Term,
                 args: &[Term],
-                _ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
+                _ctx: Option<&mut ()>,
             ) -> Result<Term, dreamvm_error::Exception> {
                 if let Repr::Tuple(elems) = &args[0].0
                     && let Repr::Int(k) = &elems[0].0

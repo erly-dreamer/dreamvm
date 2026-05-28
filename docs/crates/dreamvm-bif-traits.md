@@ -1,7 +1,7 @@
 # dreamvm-bif-traits
 
 Status: ready
-Milestone: v0.2; v0.4 (P3 apply_fun added to BifProcess trait; A4-fixup BifCtx wiring)
+Milestone: v0.2; v0.4 (P3 apply_fun added to BifProcess trait; F.3 Ctx GAT replaces the BifCtx raw-pointer hatch)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -46,10 +46,17 @@ concrete types.
 
 ```rust
 pub trait BifProcess {
+    /// The per-call process context an implementor threads into apply_fun.
+    /// The interpreter sets this to `ProcessBifCtx<'a>` (a layer-7 type).
+    type Ctx<'a>;
     fn set_exception(&mut self, exc: Exception);
     fn charge_reductions(&mut self, cost: u32);
-    /// v0.4 P3: stub at P3; real impl lands at A1 (make_fun3 / call_fun).
-    fn apply_fun(&mut self, fun_term: &Term, args: &[Term]) -> Result<Term, Exception>;
+    fn apply_fun(
+        &mut self,
+        fun_term: &Term,
+        args: &[Term],
+        ctx: Option<&mut Self::Ctx<'_>>,
+    ) -> Result<Term, Exception>;
 }
 
 pub trait SchedulingPolicy: Send + Sync + 'static {
@@ -66,14 +73,35 @@ reach into `dreamvm-interp`.
 
 `apply_fun` (added at v0.4 P3) is the trait indirection that lets
 layer-6 higher-order BIFs (`lists:map/2`, `maps:fold/3`, ETS
-match-spec body funs) invoke user-supplied fun values without
+`foldl/3`/`foldr/3`) invoke user-supplied fun values without
 depending on `dreamvm-interp` (which would be a layer-6 -> layer-7
 inversion). `dreamvm-interp::ProcessImpl<P>` provides the concrete
-implementation. At P3 the impl is a stub that raises
-`apply_fun_not_yet_implemented`; A1's opcode-coverage chunk (which
-lands `make_fun3` / `call_fun` / `call_fun2`) replaces the stub
-with a real dispatcher entry. A4 (higher-order `lists:*` / `maps:*`)
-writes against this surface today.
+implementation.
+
+### The `Ctx` generic associated type (F.3)
+
+`apply_fun` carries an `Option<&mut Self::Ctx<'_>>`. The interpreter
+sets `type Ctx<'a> = ProcessBifCtx<'a>`, the per-process context that
+funs invoked from HO BIFs need so they can re-enter the dispatch loop
+and reach `spawn`/`send`/`self`/ETS/HO `lists:*`/`maps:*`.
+
+This was previously a separate `BifCtx` trait whose one method
+returned a type-erased `*mut ()` raw pointer; `ProcessImpl<P>::apply_fun`
+recovered the `&mut ProcessBifCtx<'_>` from it inside an `unsafe` block.
+The erasure existed only because layer 5 could not name the layer-7
+`ProcessBifCtx<'a>` and `Any` requires `'static` (the `'a` ruled it
+out). That was the ADR 0009 feature-gated-unsafe deviation for this
+crate's consumers. F.3 replaces it with the `Ctx<'a>` generic
+associated type: layer 5 names the layer-7 context through the GAT, the
+HO BIF crates thread `Option<&mut P::Ctx<'_>>` generically, and the
+interpreter's `dreamvm-interp` crate is back to `#![forbid(unsafe_code)]`.
+The `BifCtx` trait and the raw-pointer hatch are deleted.
+
+HO BIF dispatch tables (`dreamvm-bif-lists`, `dreamvm-bif-maps`,
+`dreamvm-ets`) consequently expose a *generic* `dispatch<P: BifProcess>`
+rather than a `dyn BifProcess` + `fn`-pointer registry: a GAT makes
+`BifProcess` non-object-safe, and the interp monomorphizes the dispatch
+at its single call site where the concrete `P` is known.
 
 ### Out of scope
 

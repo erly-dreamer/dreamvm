@@ -3,12 +3,13 @@
 //! These BIFs take a `Fun` term as an argument and call it via
 //! `BifProcess::apply_fun`. They cannot be registered in the normal
 //! `BIF_REGISTRY` (which uses `BifFn = fn(&[Term]) -> Result<Term, Exception>`)
-//! because they need access to `&mut dyn BifProcess`.
+//! because they need access to a `&mut P: BifProcess` to invoke the fun.
 //!
-//! Instead they are registered in `HO_BIF_REGISTRY` with type
-//! `HoBifFn = fn(&mut dyn BifProcess, &[Term]) -> Result<Term, Exception>`.
-//! The interpreter's `dispatch_loop` checks this table as a third fallback
-//! after `BifTable` and `ProcessBifTable`.
+//! Each is generic over `P: BifProcess` so it can name `P::Ctx<'_>` (the
+//! per-call process context threaded into `apply_fun`); they are registered
+//! by metadata in `HO_BIF_REGISTRY` and dispatched via the generic
+//! `HoBifTable::dispatch::<P>`. The interpreter's `dispatch_loop` checks this
+//! table as a third fallback after `BifTable` and `ProcessBifTable`.
 //!
 //! ## OTP sources (all in `lib/stdlib/src/lists.erl`)
 //!
@@ -26,22 +27,19 @@
 
 #![forbid(unsafe_code)]
 
-use dreamvm_bif_traits::{BifCtx, BifProcess};
+use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
 use crate::construction::{false_term, term_to_vec, true_term, vec_to_list};
 
-/// Reborrow `Option<&mut dyn BifCtx>` for one more iteration of a HO BIF loop.
+/// Reborrow `Option<&mut C>` for one more iteration of a HO BIF loop.
 ///
 /// `Option<&mut T>` is not `Copy`; we need to hand a fresh `&mut` to
 /// `apply_fun` on every iteration without giving up our outer borrow.
 #[inline]
-fn reborrow_ctx<'a>(ctx: &'a mut Option<&mut dyn BifCtx>) -> Option<&'a mut dyn BifCtx> {
-    match ctx {
-        Some(c) => Some(&mut **c),
-        None => None,
-    }
+fn reborrow_ctx<'a, C: ?Sized>(ctx: &'a mut Option<&mut C>) -> Option<&'a mut C> {
+    ctx.as_deref_mut()
 }
 
 // ---------------------------------------------------------------------------
@@ -54,9 +52,9 @@ fn reborrow_ctx<'a>(ctx: &'a mut Option<&mut dyn BifCtx>) -> Option<&'a mut dyn 
 /// `map(F, [H|T]) -> [F(H)|map(F, T)]; map(F, []) -> [].`
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Fun`.
-pub fn lists_map(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn lists_map<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
@@ -82,9 +80,9 @@ pub fn lists_map(
 /// `filter(Pred, List) -> [X || X <- List, Pred(X)]`.
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Pred`.
-pub fn lists_filter(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn lists_filter<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
@@ -117,9 +115,9 @@ pub fn lists_filter(
 /// `foldl(F, Acc, []) -> Acc.`
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Fun`.
-pub fn lists_foldl(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn lists_foldl<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
@@ -145,9 +143,9 @@ pub fn lists_foldl(
 /// `foldr(F, Acc, []) -> Acc.`
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Fun`.
-pub fn lists_foldr(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn lists_foldr<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
@@ -174,9 +172,9 @@ pub fn lists_foldr(
 /// `foreach(F, [H|T]) -> F(H), foreach(F, T); foreach(F, []) -> ok.`
 /// Returns `ok`. Raises `badarg` if `List` is not a proper list.
 /// Propagates exceptions raised by `Fun`.
-pub fn lists_foreach(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn lists_foreach<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
@@ -201,9 +199,9 @@ pub fn lists_foreach(
 /// `any(Pred, []) -> false.`
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Pred`.
-pub fn lists_any(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn lists_any<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
@@ -231,9 +229,9 @@ pub fn lists_any(
 /// `all(Pred, []) -> true.`
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Pred`.
-pub fn lists_all(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn lists_all<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
@@ -261,9 +259,9 @@ pub fn lists_all(
 ///  false -> [] end; takewhile(Pred, []) -> [].`
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Pred`.
-pub fn lists_takewhile(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn lists_takewhile<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
@@ -297,9 +295,9 @@ pub fn lists_takewhile(
 ///  false -> [Hd|Tail] end; dropwhile(Pred, []) -> [].`
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Pred`.
-pub fn lists_dropwhile(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn lists_dropwhile<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
@@ -341,9 +339,9 @@ pub fn lists_dropwhile(
 /// Returns `{Satisfying, NonSatisfying}` where `Satisfying` contains elements
 /// for which `Pred` returned `true`, in original order. Raises `badarg` if
 /// `List` is not a proper list. Propagates exceptions raised by `Pred`.
-pub fn lists_partition(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn lists_partition<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
@@ -381,9 +379,9 @@ pub fn lists_partition(
 /// Each application of `Fun` must return a list; those lists are concatenated.
 /// Raises `badarg` if `List` is not a proper list or if `Fun` returns a
 /// non-list. Propagates exceptions raised by `Fun`.
-pub fn lists_flatmap(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn lists_flatmap<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
@@ -452,6 +450,7 @@ mod tests {
     struct StubProcess;
 
     impl BifProcess for StubProcess {
+        type Ctx<'a> = ();
         fn set_exception(&mut self, _exc: Exception) {}
         fn charge_reductions(&mut self, _cost: u32) {}
 
@@ -466,7 +465,7 @@ mod tests {
             &mut self,
             fun_term: &Term,
             args: &[Term],
-            _ctx: Option<&mut dyn BifCtx>,
+            _ctx: Option<&mut ()>,
         ) -> Result<Term, Exception> {
             match &fun_term.0 {
                 Repr::Int(0) => Ok(args[0].clone()),

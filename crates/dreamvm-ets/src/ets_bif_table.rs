@@ -494,43 +494,46 @@ impl Default for EtsBifTable {
 }
 
 // ---------------------------------------------------------------------------
-// EtsHoBifFn / EtsHoBifEntry / EtsHoBifTable
+// EtsHoBifEntry / EtsHoBifTable
 //
 // Higher-order ETS BIFs: ets:foldl/3 and ets:foldr/3.
 //
-// These BIFs take a fun argument and must call it via `BifProcess::apply_fun`.
-// They cannot use the regular `EtsBifFn` type because that does not carry a
-// `&mut dyn BifProcess` parameter.
-//
-// The dispatch signature carries both `&mut dyn BifProcess` (for fun
-// application) and `&mut EtsRegistry` (for table access).  The caller PID is
-// derived from the args slice (`args[1]` is the table id; the ETS registry
-// does the owner check) but the *calling process* PID for ownership purposes
-// is passed separately as `caller`.
+// These BIFs take a fun argument and call it via `BifProcess::apply_fun`. The
+// fold is split in two: the caller snapshots the table's objects (holding the
+// `&EtsRegistry` borrow) via `EtsRegistry::snapshot_foldl`/`snapshot_foldr`,
+// releases that borrow, then calls `EtsHoBifTable::fold::<P>` with the full
+// process context (the `BifProcess::Ctx` GAT) so the fold fun can re-enter the
+// dispatch loop and reach other ETS ops, spawn/send/self, etc. `dispatch` is
+// generic over `P` (not `dyn`) so it can name `P::Ctx<'_>`; the registry holds
+// metadata + a `FoldKind` tag rather than `fn` pointers (which cannot be
+// generic).
 //
 // OTP citations:
 // - ets:foldl/3: lib/stdlib/src/ets.erl lines 2487-2508.
 // - ets:foldr/3: lib/stdlib/src/ets.erl lines 2529-2550.
 // ---------------------------------------------------------------------------
 
-use dreamvm_bif_traits::{BifCtx, BifProcess};
+use dreamvm_bif_traits::BifProcess;
 
-/// Function pointer type for higher-order ETS BIFs.
+/// Which fold direction an ETS HO BIF entry performs.
 ///
-/// Carries `&mut dyn BifProcess` for fun application, an
-/// `Option<&mut dyn BifCtx>` (the calling slot's process-BIF context,
-/// threaded through to `apply_fun` so the fun body can reach
-/// `spawn/send/ets/lists/maps`), the caller's `ErlPid` for ownership
-/// checks, the argument slice, and `&mut EtsRegistry` for table access.
-pub type EtsHoBifFn = fn(
-    proc: &mut dyn BifProcess,
-    ctx: Option<&mut dyn BifCtx>,
-    caller: &ErlPid,
-    args: &[Term],
-    ets: &mut EtsRegistry,
-) -> Result<Term, Exception>;
+/// The two HO ETS BIFs (`foldl/3`, `foldr/3`) differ only in iteration
+/// order; both snapshot the table up front and then fold the owned Vec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoldKind {
+    /// `ets:foldl/3` -- forward iteration order.
+    Left,
+    /// `ets:foldr/3` -- reverse iteration order.
+    Right,
+}
 
 /// A single higher-order ETS BIF registration entry.
+///
+/// HO ETS BIFs cannot be stored as plain `fn` pointers: the dispatch is
+/// generic over the concrete `P: BifProcess` (so it can name `P::Ctx<'_>`
+/// without type erasure), and Rust function pointers cannot be generic.
+/// Each entry instead carries the metadata plus a [`FoldKind`] tag the
+/// generic dispatch matches on.
 pub struct EtsHoBifEntry {
     /// Always `"ets"`.
     pub module: &'static str,
@@ -540,44 +543,8 @@ pub struct EtsHoBifEntry {
     pub arity: u32,
     /// Reduction cost.
     pub cost: u32,
-    /// The BIF function pointer.
-    pub func: EtsHoBifFn,
-}
-
-// ---------------------------------------------------------------------------
-// Shims for ets:foldl/3 and ets:foldr/3
-// ---------------------------------------------------------------------------
-
-/// ets:foldl(Fun, Acc0, Table) -> Acc1.
-///
-/// OTP: lib/stdlib/src/ets.erl::foldl/3.
-/// Args: [Fun, Acc0, TableId].
-fn shim_foldl_3(
-    proc: &mut dyn BifProcess,
-    ctx: Option<&mut dyn BifCtx>,
-    caller: &ErlPid,
-    args: &[Term],
-    ets: &mut EtsRegistry,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    ets.foldl(proc, ctx, &args[2], caller, &args[0], args[1].clone())
-        .map_err(|e| e.into_exception())
-}
-
-/// ets:foldr(Fun, Acc0, Table) -> Acc1.
-///
-/// OTP: lib/stdlib/src/ets.erl::foldr/3.
-/// Args: [Fun, Acc0, TableId].
-fn shim_foldr_3(
-    proc: &mut dyn BifProcess,
-    ctx: Option<&mut dyn BifCtx>,
-    caller: &ErlPid,
-    args: &[Term],
-    ets: &mut EtsRegistry,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    ets.foldr(proc, ctx, &args[2], caller, &args[0], args[1].clone())
-        .map_err(|e| e.into_exception())
+    /// Which fold direction this entry performs.
+    pub kind: FoldKind,
 }
 
 // ---------------------------------------------------------------------------
@@ -594,14 +561,14 @@ pub static ETS_HO_BIF_REGISTRY: &[EtsHoBifEntry] = &[
         function: "foldl",
         arity: 3,
         cost: 20,
-        func: shim_foldl_3,
+        kind: FoldKind::Left,
     },
     EtsHoBifEntry {
         module: "ets",
         function: "foldr",
         arity: 3,
         cost: 20,
-        func: shim_foldr_3,
+        kind: FoldKind::Right,
     },
 ];
 
@@ -646,27 +613,47 @@ impl EtsHoBifTable {
         self.by_fa.get(&(function.to_string(), arity)).copied()
     }
 
-    /// Dispatch an ETS HO-BIF call.
+    /// The [`FoldKind`] for a resolved registry index.
     ///
-    /// Invokes `ETS_HO_BIF_REGISTRY[idx].func` with the process handle,
-    /// opaque `BifCtx`, caller PID, args, and mutable `EtsRegistry`.
+    /// Callers use this to take the correctly-ordered snapshot from the
+    /// `EtsRegistry` *before* invoking [`EtsHoBifTable::fold`], so the
+    /// registry borrow is released before the fold fun re-enters dispatch.
     /// Panics if `idx` is out of range (a programming error).
-    pub fn dispatch(
+    pub fn kind(&self, idx: usize) -> FoldKind {
+        ETS_HO_BIF_REGISTRY
+            .get(idx)
+            .unwrap_or_else(|| {
+                panic!(
+                    "EtsHoBifTable index {idx} out of range (registry len {})",
+                    ETS_HO_BIF_REGISTRY.len()
+                )
+            })
+            .kind
+    }
+
+    /// Fold a pre-computed object snapshot, calling `Fun(Object, Acc)`.
+    ///
+    /// `args` is the original `[Fun, Acc0, TableId]` slice; `objects` is the
+    /// snapshot the caller took via `EtsRegistry::snapshot_foldl` /
+    /// `snapshot_foldr` (matching the entry's [`FoldKind`]). Splitting the
+    /// snapshot from the fold lets the caller drop its `&EtsRegistry` borrow
+    /// before the fold fun runs, so the fun can re-enter the dispatch loop
+    /// with the full `ProcessBifCtx` (the `BifProcess::Ctx` GAT) and reach
+    /// `spawn`/`send`/`self`/other ETS ops without aliasing the table.
+    ///
+    /// Generic over `P` (not `dyn`) because naming `P::Ctx<'_>` requires the
+    /// concrete process type; the `#[bif]` dispatch path monomorphizes this
+    /// at the interp call site where `P` is known.
+    pub fn fold<P: BifProcess + ?Sized>(
         &self,
-        idx: usize,
-        proc: &mut dyn BifProcess,
-        ctx: Option<&mut dyn BifCtx>,
-        caller: &ErlPid,
+        proc: &mut P,
+        ctx: Option<&mut P::Ctx<'_>>,
         args: &[Term],
-        ets: &mut EtsRegistry,
+        objects: Vec<Term>,
     ) -> Result<Term, Exception> {
-        let entry = ETS_HO_BIF_REGISTRY.get(idx).unwrap_or_else(|| {
-            panic!(
-                "EtsHoBifTable index {idx} out of range (registry len {})",
-                ETS_HO_BIF_REGISTRY.len()
-            )
-        });
-        (entry.func)(proc, ctx, caller, args, ets)
+        debug_assert_eq!(args.len(), 3);
+        crate::registry::fold_objects(proc, ctx, &args[0], args[1].clone(), objects)
+            .map_err(|e| e.into_exception())
     }
 }
 

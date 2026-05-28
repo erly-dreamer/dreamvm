@@ -46,6 +46,8 @@ impl TestProcess {
 }
 
 impl BifProcess for TestProcess {
+    type Ctx<'a> = ();
+
     fn set_exception(&mut self, exc: Exception) {
         self.exception = Some(exc);
     }
@@ -58,7 +60,7 @@ impl BifProcess for TestProcess {
         &mut self,
         _fun_term: &Term,
         _args: &[Term],
-        _ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
+        _ctx: Option<&mut ()>,
     ) -> Result<Term, Exception> {
         // Stub: satisfies the trait bound for compile-pass testing.
         Err(Exception::error(Term(Repr::Int(0))))

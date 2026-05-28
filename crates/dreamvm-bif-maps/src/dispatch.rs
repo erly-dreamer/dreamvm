@@ -2,11 +2,13 @@
 //!
 //! [`BIF_REGISTRY`] is a static array of all v0.3 maps: BIFs.
 //! [`HO_BIF_REGISTRY`] is the v0.4 higher-order BIF set: BIFs that take a
-//! `Fun` argument and need `&mut dyn BifProcess` to call it via `apply_fun`.
+//! `Fun` argument and call it via `BifProcess::apply_fun`.
 //!
-//! Two separate registries because the function pointer types differ:
-//! - `BifFn = fn(&[Term]) -> Result<Term, Exception>` -- pure BIFs.
-//! - `HoBifFn = fn(&mut dyn BifProcess, &[Term]) -> Result<Term, Exception>` -- HO BIFs.
+//! Two separate registries: `BIF_REGISTRY` stores `BifFn` pure-BIF function
+//! pointers; `HO_BIF_REGISTRY` stores metadata only (HO BIF bodies are
+//! generic over `P: BifProcess` so they can name `P::Ctx<'_>`, and `fn`
+//! pointers cannot be generic). `HoBifTable::dispatch::<P>` maps the registry
+//! index to the matching generic function.
 //!
 //! The interpreter's `dispatch_loop` checks `HoBifTable` as a third fallback
 //! after `BifTable` (erlang BIFs) and `ProcessBifTable` (process BIFs).
@@ -366,26 +368,15 @@ impl BifResolver for BifTable {
 }
 
 // ---------------------------------------------------------------------------
-// HoBifFn -- higher-order BIF function pointer type (v0.4 A4)
-// ---------------------------------------------------------------------------
-
-/// Higher-order BIF function pointer type.
-///
-/// Takes `&mut dyn BifProcess` so the body can call `process.apply_fun()`
-/// to invoke user-supplied fun values, plus an `Option<&mut dyn BifCtx>`
-/// that the body forwards to `apply_fun` so the fun body can reach
-/// process-aware BIFs (`spawn`, `send`, `ets:*`, etc.).
-pub type HoBifFn = fn(
-    &mut dyn BifProcess,
-    Option<&mut dyn dreamvm_bif_traits::BifCtx>,
-    args: &[Term],
-) -> Result<Term, Exception>;
-
-// ---------------------------------------------------------------------------
 // HoBifEntry
 // ---------------------------------------------------------------------------
 
 /// A single higher-order BIF registration entry (v0.4 A4).
+///
+/// Carries metadata only: the HO BIF bodies are generic over `P: BifProcess`
+/// (so they can name `P::Ctx<'_>` without type erasure) and Rust `fn`
+/// pointers cannot be generic. `HoBifTable::dispatch` matches the registry
+/// index to the corresponding generic function via `(function, arity)`.
 pub struct HoBifEntry {
     /// The Erlang module (`"maps"`).
     pub module: &'static str,
@@ -395,8 +386,6 @@ pub struct HoBifEntry {
     pub arity: u32,
     /// Reduction cost.
     pub cost: u32,
-    /// The HO BIF function pointer.
-    pub func: HoBifFn,
 }
 
 // ---------------------------------------------------------------------------
@@ -414,49 +403,42 @@ pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
         function: "map",
         arity: 2,
         cost: 3,
-        func: maps_map_ho,
     },
     HoBifEntry {
         module: "maps",
         function: "filter",
         arity: 2,
         cost: 3,
-        func: maps_filter_ho,
     },
     HoBifEntry {
         module: "maps",
         function: "fold",
         arity: 3,
         cost: 3,
-        func: maps_fold_ho,
     },
     HoBifEntry {
         module: "maps",
         function: "foreach",
         arity: 2,
         cost: 3,
-        func: maps_foreach_ho,
     },
     HoBifEntry {
         module: "maps",
         function: "filtermap",
         arity: 2,
         cost: 3,
-        func: maps_filtermap_ho,
     },
     HoBifEntry {
         module: "maps",
         function: "update_with",
         arity: 3,
         cost: 3,
-        func: maps_update_with_3_ho,
     },
     HoBifEntry {
         module: "maps",
         function: "update_with",
         arity: 4,
         cost: 3,
-        func: maps_update_with_4_ho,
     },
 ];
 
@@ -466,9 +448,9 @@ pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
 
 /// Runtime dispatch table for higher-order `maps:*` BIFs.
 ///
-/// Built once at VM startup from [`HO_BIF_REGISTRY`]. Maps MFA triples
-/// to index handles. Dispatch passes `&mut dyn BifProcess` so the BIF body
-/// can call `apply_fun`.
+/// Built once at VM startup from [`HO_BIF_REGISTRY`]. Maps MFA triples to
+/// registry indices. Dispatch is generic over `P: BifProcess` so the BIF
+/// body can call `apply_fun` with the `P::Ctx<'_>` context.
 #[derive(Clone)]
 pub struct HoBifTable {
     /// Maps `(module, function, arity)` -> index into `HO_BIF_REGISTRY`.
@@ -504,11 +486,16 @@ impl HoBifTable {
     }
 
     /// Dispatch a higher-order BIF call.
-    pub fn dispatch(
+    ///
+    /// Generic over `P` (not `dyn`) so the HO BIF bodies can name
+    /// `P::Ctx<'_>`; the interp monomorphizes at the call site. The registry
+    /// index is mapped to the corresponding generic function via the entry's
+    /// `(function, arity)` -- robust against registry reordering.
+    pub fn dispatch<P: BifProcess + ?Sized>(
         &self,
         idx: usize,
-        process: &mut dyn BifProcess,
-        ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
+        process: &mut P,
+        ctx: Option<&mut P::Ctx<'_>>,
         args: &[Term],
     ) -> Result<Term, Exception> {
         let entry = HO_BIF_REGISTRY.get(idx).unwrap_or_else(|| {
@@ -518,7 +505,16 @@ impl HoBifTable {
                 HO_BIF_REGISTRY.len()
             )
         });
-        (entry.func)(process, ctx, args)
+        match (entry.function, entry.arity) {
+            ("map", 2) => maps_map_ho(process, ctx, args),
+            ("filter", 2) => maps_filter_ho(process, ctx, args),
+            ("fold", 3) => maps_fold_ho(process, ctx, args),
+            ("foreach", 2) => maps_foreach_ho(process, ctx, args),
+            ("filtermap", 2) => maps_filtermap_ho(process, ctx, args),
+            ("update_with", 3) => maps_update_with_3_ho(process, ctx, args),
+            ("update_with", 4) => maps_update_with_4_ho(process, ctx, args),
+            (f, a) => panic!("unregistered maps HO BIF dispatch: {f}/{a}"),
+        }
     }
 }
 

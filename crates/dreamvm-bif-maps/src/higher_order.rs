@@ -1,8 +1,9 @@
 //! Higher-order `maps:*` BIFs (v0.4 A4).
 //!
 //! These BIFs take a `Fun` term as an argument and call it via
-//! `BifProcess::apply_fun`. They are registered in `HO_BIF_REGISTRY`
-//! with type `HoBifFn = fn(&mut dyn BifProcess, &[Term]) -> Result<Term, Exception>`.
+//! `BifProcess::apply_fun`. Each is generic over `P: BifProcess` (so it can
+//! name `P::Ctx<'_>`) and registered by metadata in `HO_BIF_REGISTRY`;
+//! `HoBifTable::dispatch::<P>` maps the index to the matching function.
 //!
 //! ## OTP sources (`lib/stdlib/src/maps.erl`)
 //!
@@ -24,19 +25,16 @@
 
 use std::sync::OnceLock;
 
-use dreamvm_bif_traits::{BifCtx, BifProcess};
+use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
 use crate::helpers::{as_map, badkey, badmap, make_map_sorted, map_put};
 
-/// Reborrow `Option<&mut dyn BifCtx>` for one more iteration of a HO BIF loop.
+/// Reborrow `Option<&mut C>` for one more iteration of a HO BIF loop.
 #[inline]
-fn reborrow_ctx<'a>(ctx: &'a mut Option<&mut dyn BifCtx>) -> Option<&'a mut dyn BifCtx> {
-    match ctx {
-        Some(c) => Some(&mut **c),
-        None => None,
-    }
+fn reborrow_ctx<'a, C: ?Sized>(ctx: &'a mut Option<&mut C>) -> Option<&'a mut C> {
+    ctx.as_deref_mut()
 }
 
 // ---------------------------------------------------------------------------
@@ -51,9 +49,9 @@ fn reborrow_ctx<'a>(ctx: &'a mut Option<&mut dyn BifCtx>) -> Option<&'a mut dyn 
 /// Returns a new map with the same keys but transformed values.
 /// Raises `error:{badmap, Map}` if `Map` is not a map.
 /// Propagates exceptions raised by `Fun`.
-pub fn maps_map_ho(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn maps_map_ho<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
@@ -81,9 +79,9 @@ pub fn maps_map_ho(
 /// `Pred(Key, Value)` and must return a boolean.
 /// Raises `error:{badmap, Map}` if `Map` is not a map.
 /// Propagates exceptions raised by `Pred`.
-pub fn maps_filter_ho(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn maps_filter_ho<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
@@ -114,9 +112,9 @@ pub fn maps_filter_ho(
 /// Returns the final accumulator.
 /// Raises `error:{badmap, Map}` if `Map` is not a map.
 /// Propagates exceptions raised by `Fun`.
-pub fn maps_fold_ho(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn maps_fold_ho<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
@@ -145,9 +143,9 @@ pub fn maps_fold_ho(
 /// `foreach(Fun, Map) when is_map(Map), is_function(Fun, 2) -> foreach_1(...)`.
 /// Returns `ok`. Raises `error:{badmap, Map}` if `Map` is not a map.
 /// Propagates exceptions raised by `Fun`.
-pub fn maps_foreach_ho(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn maps_foreach_ho<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
@@ -176,9 +174,9 @@ pub fn maps_foreach_ho(
 ///
 /// Raises `error:{badmap, Map}` if `Map` is not a map.
 /// Propagates exceptions raised by `Fun`.
-pub fn maps_filtermap_ho(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn maps_filtermap_ho<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
@@ -241,9 +239,9 @@ pub fn maps_filtermap_ho(
 ///
 /// (Supervisor's `set_pid/3` uses this BIF on each restart to update the
 /// child's pid in the children map; G1f surfaced its absence.)
-pub fn maps_update_with_3_ho(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
@@ -279,9 +277,9 @@ pub fn maps_update_with_3_ho(
 ///
 /// Raises `error:{badmap, Map}` if `Map` is not a map.
 /// Propagates exceptions raised by `Fun`.
-pub fn maps_update_with_4_ho(
-    process: &mut dyn BifProcess,
-    mut ctx: Option<&mut dyn BifCtx>,
+pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 4);
@@ -358,6 +356,7 @@ mod tests {
     struct StubProcess;
 
     impl BifProcess for StubProcess {
+        type Ctx<'a> = ();
         fn set_exception(&mut self, _exc: Exception) {}
         fn charge_reductions(&mut self, _cost: u32) {}
 
@@ -365,7 +364,7 @@ mod tests {
             &mut self,
             fun_term: &Term,
             args: &[Term],
-            _ctx: Option<&mut dyn BifCtx>,
+            _ctx: Option<&mut ()>,
         ) -> Result<Term, Exception> {
             match &fun_term.0 {
                 // identity on value (returns second arg)

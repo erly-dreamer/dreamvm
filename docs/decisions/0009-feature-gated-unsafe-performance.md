@@ -209,3 +209,21 @@ unsafe pattern, in priority order based on expected impact:
 Each lands as a separate chunk with its own measurement evidence
 and the per-crate feature gate. Until then, the safe path is
 canonical.
+
+## Resolved deviations
+
+- **`dreamvm-interp` unconditional `unsafe_code = "allow"` (closed by
+  F.3).** The A4-fixup HO-BIF wiring carried an unconditional
+  `unsafe_code = "allow"` in `dreamvm-interp/Cargo.toml` to permit a
+  single `unsafe` deref in `ProcessImpl<P>::apply_fun`: it recovered a
+  `&mut ProcessBifCtx<'_>` from a type-erased `*mut ()` carried through
+  a layer-5 `BifCtx` trait. This violated item 4 of this ADR (unsafe
+  must live behind a per-crate feature gate, not an unconditional
+  allow) and carried no measurement evidence (item 5) because it was a
+  *correctness/layering* workaround, not a perf path. F.3 removed it:
+  `BifProcess` gained a `Ctx<'a>` generic associated type so layer 5
+  names the layer-7 `ProcessBifCtx<'a>` directly, the `BifCtx` trait
+  and raw-pointer hatch are deleted, and `dreamvm-interp` is back to
+  `unsafe_code = "forbid"`. The lesson reinforced: a lifetime-carrying
+  layer-7 type crossing a layer-5 trait boundary is a GAT problem, not
+  an unsafe problem.

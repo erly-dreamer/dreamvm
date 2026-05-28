@@ -12,42 +12,20 @@
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
 
-/// Opaque, type-erased handle to a `dreamvm-interp::ProcessBifCtx`.
-///
-/// Carried through `BifProcess::apply_fun` so that funs invoked from
-/// higher-order BIFs (`lists:foreach/2`, `lists:all/2`, `ets:foldl/3`,
-/// `maps:fold/3`, etc.) regain access to process-aware BIFs
-/// (`spawn/3`, `send/2`, `self/0`, ETS, HO lists/maps tables) when the
-/// fun body re-enters the dispatch loop.
-///
-/// The trait is intentionally empty: layer 5 cannot name the concrete
-/// context type (it lives at layer 7). The interpreter crate provides
-/// a single impl that wraps `&mut ProcessBifCtx<'_>`; the implementation
-/// of `BifProcess::apply_fun` in layer 7 downcasts via a method that
-/// returns a raw pointer (the only viable safe-Rust escape hatch given
-/// the lifetime parameter on `ProcessBifCtx<'a>`, which makes `Any`
-/// unusable here).
-///
-/// HO BIF crates (layers 6/7) forward whatever `BifCtx` they received
-/// through `process.apply_fun(fun, args, ctx)`. They never look inside.
-pub trait BifCtx {
-    /// Return a raw pointer to the underlying `ProcessBifCtx<'_>`, type-
-    /// erased to `*mut ()`.
-    ///
-    /// The interpreter's `BifProcess::apply_fun` impl casts this back to
-    /// `*mut ProcessBifCtx<'_>` and reborrows it within a tightly-scoped
-    /// `unsafe` block. The `BifCtxHandle` struct that provides this method
-    /// is constructed only in `dispatch_loop`, where the borrow is live;
-    /// the handle is consumed before the borrow expires.
-    ///
-    /// Layer-5 cannot name `ProcessBifCtx<'_>`; the alternative -- using
-    /// `Any` -- requires `'static`, which the lifetime parameter prevents.
-    fn proc_ctx_raw(&mut self) -> *mut ();
-}
-
 /// Hooks the `#[bif]`-generated wrapper invokes on the per-process
 /// state to record exceptions and account for reductions.
 pub trait BifProcess {
+    /// The concrete per-call process context an implementor threads into
+    /// `apply_fun`. The interpreter sets this to `ProcessBifCtx<'a>` (a
+    /// layer-7 type carrying a borrowed lifetime); layer 5 names it only
+    /// through this associated type, so it never has to spell the concrete
+    /// type or erase it through a raw pointer.
+    ///
+    /// The lifetime parameter lets the context borrow from the calling
+    /// scheduler slot. HO BIF crates forward `Option<&mut Self::Ctx<'_>>`
+    /// down to `apply_fun` without naming or inspecting it.
+    type Ctx<'a>;
+
     /// Record the exception raised by the BIF body. The dispatch
     /// loop checks `is_non_value(result)` after each BIF call and
     /// consumes this exception.
@@ -69,7 +47,7 @@ pub trait BifProcess {
     /// non-fun value raises `error:badarg` per BEAM `erlang:apply/2`
     /// semantics (OTP source: `erts/emulator/beam/bif.c` `apply_2`).
     ///
-    /// `ctx` is the opaque `BifCtx` handle threaded down from the calling
+    /// `ctx` is the per-call process context threaded down from the calling
     /// HO BIF. When `Some`, the fun body executes via a recursive dispatch
     /// loop entry that carries the same `ProcessBifCtx` -- so funs called
     /// from inside `lists:foreach/2`, `ets:foldl/3`, etc., can reach
@@ -81,7 +59,7 @@ pub trait BifProcess {
         &mut self,
         fun_term: &Term,
         args: &[Term],
-        ctx: Option<&mut dyn BifCtx>,
+        ctx: Option<&mut Self::Ctx<'_>>,
     ) -> Result<Term, Exception>;
 }
 
@@ -130,6 +108,8 @@ mod tests {
     }
 
     impl BifProcess for MockProcess {
+        type Ctx<'a> = ();
+
         fn set_exception(&mut self, exc: Exception) {
             self.exception = Some(exc);
         }
@@ -140,7 +120,7 @@ mod tests {
             &mut self,
             fun_term: &Term,
             args: &[Term],
-            _ctx: Option<&mut dyn BifCtx>,
+            _ctx: Option<&mut ()>,
         ) -> Result<Term, Exception> {
             self.apply_fun_called = true;
             self.last_fun_term = Some(fun_term.clone());

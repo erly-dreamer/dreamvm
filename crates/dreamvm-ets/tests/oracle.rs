@@ -556,13 +556,14 @@ fn oracle_give_away_transfer_message_shape() {
 struct SumFoldProcess;
 
 impl BifProcess for SumFoldProcess {
+    type Ctx<'a> = ();
     fn set_exception(&mut self, _exc: dreamvm_error::Exception) {}
     fn charge_reductions(&mut self, _cost: u32) {}
     fn apply_fun(
         &mut self,
         _fun_term: &Term,
         args: &[Term],
-        _ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
+        _ctx: Option<&mut ()>,
     ) -> Result<Term, dreamvm_error::Exception> {
         // args[0] = {Key, Value}; args[1] = Acc (Int).
         let val = match &args[0].0 {

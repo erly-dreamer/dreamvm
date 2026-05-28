@@ -34,15 +34,10 @@ name = "dispatch"
 harness = false
 
 [lints.rust]
-# A4-fixup: dreamvm-interp uses a tightly-scoped unsafe block in
-# `apply_fun` to recover the `&mut ProcessBifCtx<'_>` from a
-# layer-5-opaque `BifCtx` handle. The lifetime parameter on
-# `ProcessBifCtx<'a>` makes `Any` downcasting impossible (it requires
-# `'static`), and the alternatives (full refactor to `Arc<Mutex<_>>`
-# borrows, callback-state-machine HO BIFs) are an order of magnitude
-# more invasive than the substrate-completing fix we need here. The
-# unsafe is bounded to a single deref of a pointer constructed and
-# consumed inside `dispatch_loop`; the borrow rules are upheld by
-# construction (the pointer never outlives the live borrow).
-unsafe_code = "allow"
+# dreamvm-interp is safe Rust. The ADR 0009 unsafe deviation (the
+# `apply_fun` raw-pointer recovery of a layer-5-opaque `BifCtx` handle)
+# was closed by F.3: `BifProcess` gained a `Ctx<'a>` generic associated
+# type, so layer 5 names the layer-7 `ProcessBifCtx<'a>` directly and the
+# unsafe escape hatch is gone.
+unsafe_code = "forbid"
 missing_docs = "warn"

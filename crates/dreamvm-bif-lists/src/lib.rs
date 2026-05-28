@@ -15,11 +15,11 @@
 //! ## Higher-order functions
 //!
 //! The 11 HO BIFs live in `higher_order.rs` and are exported via
-//! `HO_BIF_REGISTRY` / `HoBifTable`. They use a separate function pointer
-//! type `HoBifFn = fn(&mut dyn BifProcess, &[Term]) -> Result<Term, Exception>`
-//! so the BIF body can call `process.apply_fun()` to invoke the fun.
-//! The interpreter's `dispatch_loop` checks `HoBifTable` as a third
-//! fallback after `BifTable` (erlang BIFs) and `ProcessBifTable`.
+//! `HO_BIF_REGISTRY` / `HoBifTable`. Each is generic over `P: BifProcess`
+//! so the body can call `process.apply_fun()` with the `P::Ctx<'_>` context;
+//! `HoBifTable::dispatch::<P>` maps the registry index to the matching
+//! generic function. The interpreter's `dispatch_loop` checks `HoBifTable`
+//! as a third fallback after `BifTable` (erlang BIFs) and `ProcessBifTable`.
 //!
 //! Note: `sort/2`, `usort/2`, `merge/3`, `umerge/3`, `filtermap/2`,
 //! `zipwith/3`, `zipwith3/4` remain deferred to a later chunk (require
@@ -49,5 +49,5 @@ mod sequence;
 mod sort;
 
 pub use dispatch::{
-    BIF_REGISTRY, BifEntry, BifFn, BifTable, HO_BIF_REGISTRY, HoBifEntry, HoBifFn, HoBifTable,
+    BIF_REGISTRY, BifEntry, BifFn, BifTable, HO_BIF_REGISTRY, HoBifEntry, HoBifTable,
 };
