@@ -47,7 +47,20 @@ the protocol history. This crate implements local-node semantics only.
 - `which_groups() -> Vec<Term>` -- non-empty groups.
 - Multi-join: same pid may join same group multiple times.
 - `handle_mailbox_event(MailboxEvent, &Node) -> Result<(), PgHostError>` (async)
-  -- handles `MonitorDown` for automatic pid removal.
+  -- handles `MonitorDown` for automatic pid removal. The removal path also
+  notifies matching subscribers with a `leave`.
+- `monitor_scope(node, subscriber: Pid) -> (Ref, Vec<(Term, Vec<Pid>)>)` (async)
+  -- subscribe `subscriber` to membership changes across all groups in the
+  scope; returns a fresh `Ref` and the current per-group membership snapshot,
+  taken atomically with the subscription. OTP `pg:monitor_scope/1`
+  (OTP 25.1+; `pg.erl:298`).
+- `monitor(node, group: Term, subscriber: Pid) -> (Ref, Vec<Pid>)` (async)
+  -- subscribe to one group; returns a fresh `Ref` and that group's current
+  members (empty for an unknown group). OTP `pg:monitor/2` (`pg.erl:347`).
+- `demonitor(node, ref_: Ref) -> bool` (async) -- unsubscribe; returns
+  `true` if a subscription was removed, `false` for an unknown `Ref`
+  (mirrors OTP `pg:demonitor/2` returning `ok | false`). See the flush
+  contract below.
 - `PgHostError`: `Node`, `PidNotLocal`, `NotJoined { group: Term }`.
 
 ### Out of scope
@@ -60,9 +73,6 @@ Same axes as `erly-pg-host-blocking`:
   per-node remote membership view; disconnect handling. Trigger: a consumer
   that needs cross-node pg membership from a Rust-side scope server.
 - **`get_members` remote view** (deferred; follows from peer-broadcast).
-- **`monitor_scope` / `monitor` / `demonitor` subscriber notifications**
-  (deferred; OTP 25.1+; see Design notes below for the engineering
-  assessment).
 - **`which_local_groups`** (deferred; equivalent to `which_groups` in
   local-only mode).
 - **Scope process registration under the scope atom** (deferred; depends on
@@ -101,49 +111,54 @@ The Rust implementation mirrors this: locality is validated for all pids
 before the monitor/membership mutation loop, so a non-local pid anywhere
 in the list leaves no partial state.
 
-### monitor_scope / monitor / demonitor subscriber API (F-0003 assessment)
+### monitor_scope / monitor / demonitor subscriber API
 
 OTP 25.1+ adds a subscription API (`pg:monitor_scope/1`,
 `pg:monitor/2`, `pg:demonitor/2`) that delivers
 `{Ref, join|leave, Group, Pids}` messages to subscribers
-(`pg.erl:272-352`, `notify/4` at lines 631-645). The deferral here
-rests on a concrete engineering blocker:
+(`pg.erl:298-355`, `notify/4`/`notify/5` at lines 631-645).
+Implemented here against the local-node membership state:
 
-The OTP implementation routes notifications through `data_publisher`
-(an OTP 29-era gen_server process) or directly via `gen_server:cast` to
-the scope server on OTP 25-28. Either way, the delivery vehicle is a
-message-send to a subscriber pid. In our local-only `PgHost` there is no
-subscriber table (no `data_publisher` equivalent, no `notify` call on
-join/leave) and no message-delivery path to external pids. Building the
-subscription API requires:
+- **Subscriber table.** `HashMap<Ref, Subscription>` where `Subscription`
+  carries `{ kind: Scope | Group(Term), subscriber: Pid }`. Scope
+  subscriptions match every group; group subscriptions match only their
+  own key. This mirrors OTP `data_publisher`'s `scope` and
+  `{group, Group}` subscription kinds (`pg.erl::notify/4`).
+- **Ref allocation.** `monitor_scope` / `monitor` mint the subscription
+  handle via the public `Node::local_ref()` -- the same node ref counter
+  used for monitors, so handles never collide with monitor refs.
+- **Snapshot atomicity.** `&mut self` on `monitor_scope` / `monitor`
+  serialises the snapshot and the subscription insertion against any
+  concurrent membership mutation (all mutators also take `&mut self`).
+  No join/leave can slip between the returned snapshot and the first
+  notification.
+- **Notify.** A private `notify(node, group, add, remove)` is wired into
+  every membership mutation: `join`, `join_many` (single notification
+  carrying the full add set, matching OTP's single `data_publisher:update`
+  for a list join), `leave` (`leave_many` delegates to it per-pid), and
+  the `on_monitor_down` cleanup path (one `leave` per affected group with
+  the removed occurrences). It sends `{Ref, join, Group, Add}` and/or
+  `{Ref, leave, Group, Remove}` to each matching subscriber's mailbox via
+  `Node::send(SendTarget::LocalPid(..), msg)`, firing only for non-empty
+  add/remove sets -- exactly OTP `pg.erl::notify/5` lines 644-645.
 
-1. A subscriber table: `HashMap<Ref, (Term /* scope or group key */, Pid)>`
-   keyed on a locally-allocated `Ref`.
-2. `Ref` allocation for subscription handles -- requires a call into
-   `node.local_ref()` (already available on `Node`).
-3. A notify step wired into every `join`, `leave`, and the
-   `on_monitor_down` cleanup path, sending
-   `{Ref, join|leave, Group, Pids}` messages to each matching
-   subscriber's pid mailbox.
-4. A `flush` step on `demonitor` to drain in-flight messages, which
-   requires access to the subscriber's mailbox from the host (or
-   cooperative draining by the subscriber).
+#### demonitor / flush contract
 
-The subscriber table and Ref allocation are straightforward additions.
-The notify step is also mechanical. The flush step for `demonitor` is
-the non-trivial piece: OTP's `pg:demonitor/2` calls `flush(Ref)` which
-drains the *calling process's* message queue, not the scope server's
-state. In the Rust model, that means the subscriber owns the drain loop;
-we can omit flush-on-demonitor from the host and document that the
-caller must drain its own mailbox after demonitor (or we expose a
-`flush` helper that takes the subscriber's mailbox).
+OTP's `pg:demonitor/2` does two things: it unsubscribes, and it flushes
+any already-queued `{Ref, join|leave, Group, Pids}` messages from the
+*calling process's* mailbox (`pg.erl::demonitor/2`, `flush/1`).
 
-Net: the blocker is "no notify call on join/leave and no subscriber
-table" -- missing plumbing, not a fundamental obstacle. The work is
-substantial (subscriber table, Ref allocation, notify on every mutation,
-flush semantics) but well-defined. Deferred pending a decision from the
-maintainer on whether to include it in this crate's v0.1 scope or track
-it as a do-before-ready item.
+`PgHost::demonitor(node, ref_)` removes the subscription (returning
+`true` / `false` like OTP's `ok | false`) and stops all future
+notifications. It does **not** flush the subscriber's mailbox: in this
+crate the subscriber owns its own `AsyncMailbox`, which is an MPSC
+channel the host neither holds nor can selectively rewrite. The faithful
+split given that ownership model is: `demonitor` stops future
+notifications; the subscriber drains any in-flight `{Ref, ...}` messages
+from its own mailbox (it already drives a `recv`/`handle` loop, so the
+drain is a `try_recv`-and-discard for the demonitored `Ref`). This keeps
+the host free of the subscriber's mailbox rather than fabricating a
+peek-and-requeue mechanism the channel does not support.
 
 ### Drive loop integration
 
@@ -179,7 +194,7 @@ pre-v0.1, all paths `O(n)` over group or member count.
 
 ## Test coverage
 
-`tests/membership.rs` -- 18 async unit tests:
+`tests/membership.rs` -- async unit tests:
 
 - `join_adds_pid_to_group`
 - `which_groups_lists_non_empty_groups`
@@ -199,3 +214,9 @@ pre-v0.1, all paths `O(n)` over group or member count.
 - `stale_monitor_down_ref_is_silently_ignored`
 - `join_rejects_non_local_pid`
 - `scope_name_accessor`
+- `monitor_scope_returns_current_snapshot` -- snapshot reflects current membership
+- `monitor_scope_notifies_on_join_and_leave` -- scope sub sees join then leave
+- `monitor_group_only_notifies_for_its_group` -- group sub ignores other groups
+- `join_many_notifies_with_full_add_set` -- single notification for a batch join
+- `monitor_down_notifies_subscribers` -- exit fires a `leave` to subscribers
+- `demonitor_stops_notifications` -- unsubscribe halts notifications; `true`/`false` return

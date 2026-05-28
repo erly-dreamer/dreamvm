@@ -21,6 +21,12 @@
 //! - `join_many` is atomic: non-local pid in list leaves no members added.
 //! - `leave_many` is atomic: non-local pid in list leaves no members removed.
 //! - Tuple term as group key (OTP `group() :: term()`).
+//! - `monitor_scope` returns the current membership snapshot.
+//! - `monitor_scope` notifies subscribers on join and leave.
+//! - `monitor` (group) notifies only for its own group.
+//! - `join_many` produces a single notification with the full add set.
+//! - Monitor-down fires `leave` notifications to subscribers.
+//! - `demonitor` stops notifications and returns `true`/`false`.
 
 use std::net::SocketAddr;
 
@@ -451,4 +457,223 @@ async fn scope_name_accessor() {
     let node = test_node();
     let pg = PgHost::with_node(&node, atom("my_scope")).await;
     assert_eq!(pg.scope().as_str(), "my_scope");
+}
+
+// ---------------------------------------------------------------------------
+// Tests: monitor_scope / monitor / demonitor subscription API (OTP 25.1+)
+// ---------------------------------------------------------------------------
+
+/// Decode a `{Ref, join|leave, Group, [Pid...]}` notification term into its
+/// parts, asserting the shape OTP `pg.erl::notify/5` produces.
+fn decode_notification(term: &Term) -> (erly_symbols::Ref, String, Term, Vec<Pid>) {
+    let elems = match term {
+        Term::Tuple(elems) => elems,
+        other => panic!("expected 4-tuple notification, got {other:?}"),
+    };
+    assert_eq!(elems.len(), 4, "notification must be a 4-tuple: {elems:?}");
+    let ref_ = match &elems[0] {
+        Term::Reference(r) => r.clone(),
+        other => panic!("element 0 must be a Reference, got {other:?}"),
+    };
+    let action = match &elems[1] {
+        Term::Atom(a) => a.as_str().to_string(),
+        other => panic!("element 1 must be an Atom, got {other:?}"),
+    };
+    let group = elems[2].clone();
+    let pids = match &elems[3] {
+        Term::Nil => vec![],
+        Term::List { elements, tail } => {
+            assert_eq!(**tail, Term::Nil, "pid list must be proper");
+            elements
+                .iter()
+                .map(|e| match e {
+                    Term::Pid(p) => p.clone(),
+                    other => panic!("pid list element must be a Pid, got {other:?}"),
+                })
+                .collect()
+        }
+        other => panic!("element 3 must be a list, got {other:?}"),
+    };
+    (ref_, action, group, pids)
+}
+
+/// Drain the next `Message` event off a mailbox, asserting one is present.
+fn next_notification(mb: &mut erly_node_tokio::AsyncMailbox) -> Term {
+    match mb.try_recv() {
+        Ok(Some(MailboxEvent::Message(term))) => term,
+        other => panic!("expected a Message notification, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn monitor_scope_returns_current_snapshot() {
+    let node = test_node();
+    let mut pg = PgHost::with_node(&node, scope()).await;
+
+    let (p1, _m1) = node.spawn_local(member_opts()).await;
+    let (p2, _m2) = node.spawn_local(member_opts()).await;
+    pg.join(&node, group("alpha"), p1.clone())
+        .await
+        .expect("join alpha");
+    pg.join(&node, group("beta"), p2.clone())
+        .await
+        .expect("join beta");
+
+    let (sub_pid, _sub_mb) = node.spawn_local(member_opts()).await;
+    let (_ref, snapshot) = pg.monitor_scope(&node, sub_pid).await;
+
+    let mut snapshot = snapshot;
+    snapshot.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
+    assert_eq!(
+        snapshot,
+        vec![(group("alpha"), vec![p1]), (group("beta"), vec![p2]),]
+    );
+}
+
+#[tokio::test]
+async fn monitor_scope_notifies_on_join_and_leave() {
+    let node = test_node();
+    let mut pg = PgHost::with_node(&node, scope()).await;
+
+    let (sub_pid, mut sub_mb) = node.spawn_local(member_opts()).await;
+    let (ref_, snapshot) = pg.monitor_scope(&node, sub_pid).await;
+    assert!(snapshot.is_empty(), "empty scope snapshot");
+
+    let (member, _m) = node.spawn_local(member_opts()).await;
+    pg.join(&node, group("workers"), member.clone())
+        .await
+        .expect("join");
+
+    let (got_ref, action, got_group, pids) = decode_notification(&next_notification(&mut sub_mb));
+    assert_eq!(got_ref, ref_);
+    assert_eq!(action, "join");
+    assert_eq!(got_group, group("workers"));
+    assert_eq!(pids, vec![member.clone()]);
+
+    pg.leave(&node, &group("workers"), &member)
+        .await
+        .expect("leave");
+
+    let (got_ref, action, got_group, pids) = decode_notification(&next_notification(&mut sub_mb));
+    assert_eq!(got_ref, ref_);
+    assert_eq!(action, "leave");
+    assert_eq!(got_group, group("workers"));
+    assert_eq!(pids, vec![member]);
+}
+
+#[tokio::test]
+async fn monitor_group_only_notifies_for_its_group() {
+    let node = test_node();
+    let mut pg = PgHost::with_node(&node, scope()).await;
+
+    let (member_a, _ma) = node.spawn_local(member_opts()).await;
+    pg.join(&node, group("alpha"), member_a.clone())
+        .await
+        .expect("seed alpha");
+
+    let (sub_pid, mut sub_mb) = node.spawn_local(member_opts()).await;
+    let (ref_, members) = pg.monitor(&node, group("alpha"), sub_pid).await;
+    assert_eq!(members, vec![member_a], "monitor returns current members");
+
+    // A join on a DIFFERENT group must not notify this group subscriber.
+    let (member_b, _mb) = node.spawn_local(member_opts()).await;
+    pg.join(&node, group("beta"), member_b)
+        .await
+        .expect("join beta");
+    assert!(
+        matches!(sub_mb.try_recv(), Ok(None)),
+        "group subscriber must not see other-group changes"
+    );
+
+    // A join on the watched group DOES notify.
+    let (member_a2, _ma2) = node.spawn_local(member_opts()).await;
+    pg.join(&node, group("alpha"), member_a2.clone())
+        .await
+        .expect("join alpha 2");
+    let (got_ref, action, got_group, pids) = decode_notification(&next_notification(&mut sub_mb));
+    assert_eq!(got_ref, ref_);
+    assert_eq!(action, "join");
+    assert_eq!(got_group, group("alpha"));
+    assert_eq!(pids, vec![member_a2]);
+}
+
+#[tokio::test]
+async fn join_many_notifies_with_full_add_set() {
+    let node = test_node();
+    let mut pg = PgHost::with_node(&node, scope()).await;
+
+    let (sub_pid, mut sub_mb) = node.spawn_local(member_opts()).await;
+    let (ref_, _snap) = pg.monitor_scope(&node, sub_pid).await;
+
+    let (p1, _m1) = node.spawn_local(member_opts()).await;
+    let (p2, _m2) = node.spawn_local(member_opts()).await;
+    pg.join_many(&node, group("workers"), vec![p1.clone(), p2.clone()])
+        .await
+        .expect("join_many");
+
+    // OTP issues a single notification carrying the full add set.
+    let (got_ref, action, got_group, pids) = decode_notification(&next_notification(&mut sub_mb));
+    assert_eq!(got_ref, ref_);
+    assert_eq!(action, "join");
+    assert_eq!(got_group, group("workers"));
+    assert_eq!(pids, vec![p1, p2]);
+    assert!(
+        matches!(sub_mb.try_recv(), Ok(None)),
+        "exactly one notification for the batch join"
+    );
+}
+
+#[tokio::test]
+async fn monitor_down_notifies_subscribers() {
+    let node = test_node();
+    let mut pg = PgHost::with_node(&node, scope()).await;
+
+    let (member, _mm) = node.spawn_local(member_opts()).await;
+    pg.join(&node, group("alpha"), member.clone())
+        .await
+        .expect("join");
+
+    let (sub_pid, mut sub_mb) = node.spawn_local(member_opts()).await;
+    let (ref_, _members) = pg.monitor(&node, group("alpha"), sub_pid).await;
+
+    node.exit(member.clone(), Term::Atom(atom("crash")))
+        .await
+        .expect("exit");
+    while let Ok(Some(event)) = pg.mailbox().try_recv() {
+        pg.handle_mailbox_event(event, &node).await.expect("handle");
+    }
+
+    let (got_ref, action, got_group, pids) = decode_notification(&next_notification(&mut sub_mb));
+    assert_eq!(got_ref, ref_);
+    assert_eq!(action, "leave");
+    assert_eq!(got_group, group("alpha"));
+    assert_eq!(pids, vec![member]);
+}
+
+#[tokio::test]
+async fn demonitor_stops_notifications() {
+    let node = test_node();
+    let mut pg = PgHost::with_node(&node, scope()).await;
+
+    let (sub_pid, mut sub_mb) = node.spawn_local(member_opts()).await;
+    let (ref_, _snap) = pg.monitor_scope(&node, sub_pid).await;
+
+    // Unsubscribe, then a join must produce nothing.
+    assert!(
+        pg.demonitor(&node, ref_.clone()).await,
+        "demonitor returns true for a known ref"
+    );
+    assert!(
+        !pg.demonitor(&node, ref_).await,
+        "demonitor returns false for an unknown ref"
+    );
+
+    let (member, _m) = node.spawn_local(member_opts()).await;
+    pg.join(&node, group("workers"), member)
+        .await
+        .expect("join");
+    assert!(
+        matches!(sub_mb.try_recv(), Ok(None)),
+        "no notification after demonitor"
+    );
 }
