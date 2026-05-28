@@ -15,15 +15,20 @@
 //!   `Expr` in every `Form::Function`'s clause patterns and bodies, but leaves
 //!   guard contexts intact: rewriting there would turn a silent guard failure
 //!   into a raised exception, changing observable semantics. Clause guard
-//!   sequences (`Clause.guards`) and comprehension filter qualifier expressions
-//!   are passed through unchanged. This matches OTP
-//!   `sys_coverage.erl::expand/3` (lines 122-187).
+//!   sequences (`Clause.guards`) are always passed through. Comprehension
+//!   filter qualifier expressions are passed through only when they ARE guard
+//!   tests (`crate::guard::is_guard_test`, mirroring `erl_lint:is_guard_test/1`);
+//!   non-guard-test filters (calls, record ops, `f(X) andalso g(X)`) ARE
+//!   descended into. This matches OTP `sys_coverage.erl::expand_qualifiers`
+//!   (lines 166-187), which skips only filters for which
+//!   `erl_lint:is_guard_test/1` returns true.
 
 use erly_erl_ast::{
     Clause, Expr, Form, MapEntry, Module, Qualifier, ReceiveAfter, RecordFieldInit,
 };
 
 use crate::error::RewriteError;
+use crate::guard::is_guard_test;
 
 /// How the walker treats comprehension `Qualifier::Filter` expressions.
 ///
@@ -47,15 +52,16 @@ enum FilterMode {
 // ---------------------------------------------------------------------------
 
 /// Walk every `Expr` in every `Form::Function` in `module`, applying `f`
-/// bottom-up to body and pattern positions. Guard contexts are left alone:
-/// clause guard sequences (`Clause.guards`) and comprehension filter
-/// qualifier expressions (`Qualifier::Filter`) are passed through unchanged.
+/// bottom-up to body and pattern positions ([`FilterMode::SkipGuardTests`]).
+/// Clause guard sequences (`Clause.guards`) are always left alone. Comprehension
+/// filter qualifier expressions are left alone only when they ARE guard tests;
+/// non-guard-test filters are descended into.
 ///
-/// Per OTP's `sys_coverage.erl::expand/3` (lines 122-187): desugaring
-/// guard boolean-ops into body `case` expressions would change observable
-/// behaviour (silent guard-failure becomes a raised exception). v0.1 has no
-/// consumer for a "walk guards too" variant; one earns its place if a
-/// pass surfaces the need.
+/// Per OTP's `sys_coverage.erl::expand_qualifiers` (lines 166-187): expanding
+/// `andalso`/`orelse` in a guard-test position would change observable
+/// behaviour (silent guard-failure becomes a raised exception), so guard tests
+/// are skipped; non-guard-test filters are ordinary body expressions and are
+/// expanded.
 pub fn walk_module_bodies_no_guards(
     module: Module,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
@@ -532,14 +538,21 @@ fn walk_qualifier(
                 // Exhaustive walk: descend into the filter expression, matching
                 // OTP munge_qs (filter munged via munge_expr).
                 FilterMode::Descend => Box::new(walk_expr(*expr, f, mode)?),
-                // Boolean-op desugaring: the filter expression is left intact.
-                // Desugaring `andalso`/`orelse` in a guard-test filter would
-                // turn a silent guard failure (element excluded from the
-                // comprehension) into a raised exception, changing observable
-                // semantics. Per OTP sys_coverage.erl:122-187. (The guard-test-
-                // aware refinement -- descend into non-guard-test filters -- is
-                // a separate change.)
-                FilterMode::SkipGuardTests => expr,
+                // Boolean-op desugaring: a filter that IS a guard test stays a
+                // guard test -- desugaring `andalso`/`orelse` there would turn a
+                // silent guard failure (element excluded from the comprehension)
+                // into a raised exception, changing observable semantics. A
+                // filter that is NOT a guard test is an ordinary body expression
+                // and is descended into. Per OTP `expand_qualifiers` (lines
+                // 166-187), which skips only filters where
+                // `erl_lint:is_guard_test/1` returns true.
+                FilterMode::SkipGuardTests => {
+                    if is_guard_test(&expr) {
+                        expr
+                    } else {
+                        Box::new(walk_expr(*expr, f, mode)?)
+                    }
+                }
             };
             Ok(Qualifier::Filter { expr, anno })
         }

@@ -16,6 +16,7 @@
 mod branch;
 mod desugar;
 mod error;
+mod guard;
 mod instrument;
 mod pass;
 mod uninstrument;

@@ -421,3 +421,119 @@ fn filter_qualifier_andalso_not_desugared() {
         _ => panic!("expected Function"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// F-0001: guard-test-aware filter skip
+//
+// OTP `sys_coverage.erl::expand_qualifiers` (lines 166-187) skips a filter
+// only when `erl_lint:is_guard_test/1` returns true. A filter that is NOT a
+// guard test (a local call, a record op, `f(X) andalso g(X)`, ...) is an
+// ordinary body expression and its `andalso`/`orelse` ARE expanded.
+// ---------------------------------------------------------------------------
+
+/// `f(X)` -- a local (non-guard-BIF) call. Not a guard expression.
+fn local_call(name: &str, arg: Expr) -> Expr {
+    Expr::Call {
+        callee: Box::new(atom(name)),
+        args: vec![arg],
+        anno: Anno::new(1),
+    }
+}
+
+/// Build `g(L) -> [X || X <- L, <filter>].` and return its filter expression
+/// after running `DesugarBooleanOps`.
+fn desugar_filter(filter: Expr) -> Expr {
+    let module = Module {
+        name: "test".parse::<Atom>().unwrap(),
+        forms: vec![Form::Function {
+            name: "g".parse::<Atom>().unwrap(),
+            arity: 1,
+            clauses: vec![Clause {
+                patterns: vec![var("L")],
+                guards: vec![],
+                body: vec![Expr::Lc {
+                    elements: vec![var("X")],
+                    qualifiers: vec![
+                        Qualifier::Generate {
+                            strict: false,
+                            pattern: Box::new(var("X")),
+                            expr: Box::new(var("L")),
+                            anno: Anno::new(1),
+                        },
+                        Qualifier::Filter {
+                            expr: Box::new(filter),
+                            anno: Anno::new(1),
+                        },
+                    ],
+                    anno: Anno::new(1),
+                }],
+                anno: Anno::new(1),
+            }],
+            anno: Anno::new(1),
+        }],
+    };
+    let result = DesugarBooleanOps::default().run(module).unwrap();
+    match &result.forms[0] {
+        Form::Function { clauses, .. } => match &clauses[0].body[0] {
+            Expr::Lc { qualifiers, .. } => qualifiers
+                .iter()
+                .find_map(|q| match q {
+                    Qualifier::Filter { expr, .. } => Some((**expr).clone()),
+                    _ => None,
+                })
+                .expect("expected a Filter qualifier"),
+            other => panic!("expected Lc, got {other:?}"),
+        },
+        _ => panic!("expected Function"),
+    }
+}
+
+#[test]
+fn non_guard_test_filter_andalso_is_desugared() {
+    // `[X || X <- L, f(X) andalso g(X)]` -- the filter is NOT a guard test
+    // (local calls are not guard BIFs), so it is an ordinary body expression
+    // and its `andalso` must be expanded to a `case`.
+    let filter = binop(
+        BinOpKind::AndAlso,
+        local_call("f", var("X")),
+        local_call("g", var("X")),
+    );
+    let result = desugar_filter(filter);
+    assert!(
+        matches!(result, Expr::Case { .. }),
+        "non-guard-test filter andalso must be desugared to a case, got {result:?}"
+    );
+    assert_eq!(
+        count_bool_ops(std::slice::from_ref(&result)),
+        0,
+        "no andalso/orelse should remain in a desugared non-guard-test filter"
+    );
+}
+
+#[test]
+fn guard_test_filter_andalso_is_not_desugared() {
+    // `[X || X <- L, is_integer(X) andalso is_atom(X)]` -- the filter IS a
+    // guard test (type tests joined by andalso), so it must be left intact:
+    // desugaring would turn a silent guard failure into a raised exception.
+    let filter = binop(
+        BinOpKind::AndAlso,
+        local_call("is_integer", var("X")),
+        local_call("is_atom", var("X")),
+    );
+    let expected = filter.clone();
+    let result = desugar_filter(filter);
+    assert_eq!(
+        result, expected,
+        "guard-test filter andalso must be left intact"
+    );
+}
+
+#[test]
+fn type_test_filter_is_not_touched() {
+    // `[X || X <- L, is_integer(X)]` -- a bare type-test filter is a guard
+    // test and contains no andalso/orelse; it must pass through unchanged.
+    let filter = local_call("is_integer", var("X"));
+    let expected = filter.clone();
+    let result = desugar_filter(filter);
+    assert_eq!(result, expected, "type-test filter must pass through");
+}
