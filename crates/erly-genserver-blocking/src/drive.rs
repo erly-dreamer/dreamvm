@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use erly_etf::Term;
 use erly_node_blocking::{
-    GenCallEnvelope, GenCallTag, Mailbox, MailboxEvent, MailboxOptions, MailboxOverflowPolicy,
-    Node, SystemMessage,
+    GenCallEnvelope, GenCallTag, Mailbox, MailboxError, MailboxEvent, MailboxOptions,
+    MailboxOverflowPolicy, Node, SystemMessage,
 };
 use erly_symbols::{Atom, Pid};
 
@@ -17,10 +17,6 @@ const RECV_TIMEOUT: Duration = Duration::from_millis(10);
 
 fn gen_cast_atom() -> Atom {
     Atom::from_utf8(b"$gen_cast").expect("static atom")
-}
-
-fn normal_atom() -> Term {
-    Term::Atom(Atom::from_utf8(b"normal").expect("static atom"))
 }
 
 /// Attempt to decode a `{'$gen_cast', Msg}` envelope.
@@ -117,8 +113,14 @@ pub fn spawn_genserver<G: GenServer>(
 pub fn run_drive_loop<G: GenServer>(node: &mut Node, mailbox: &mut Mailbox, mut state: G::State) {
     loop {
         match mailbox.recv(RECV_TIMEOUT) {
-            Err(_killed) => {
-                G::terminate(normal_atom(), state);
+            Err(MailboxError::Killed { reason }) => {
+                // OTP's gen_server passes the parent EXIT signal's actual
+                // reason verbatim to `terminate` (gen_server.erl:2377-2379:
+                // `{'EXIT',Parent,Reason} -> terminate(..., Reason, ...)`).
+                // `MailboxError::Killed` carries the real exit reason
+                // (`shutdown`, `killed`, or a crash term); forward it rather
+                // than synthesising `normal`.
+                G::terminate(reason, state);
                 return;
             }
             Ok(None) => continue,

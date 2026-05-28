@@ -20,3 +20,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
+erly-erldist = { path = "../erly-erldist" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking" }

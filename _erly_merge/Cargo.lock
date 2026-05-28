@@ -1429,6 +1429,9 @@ dependencies = [
 name = "erly-genserver-blocking"
 version = "0.0.0"
 dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
  "erly-etf",
  "erly-node-blocking",
  "erly-otp-harness",
