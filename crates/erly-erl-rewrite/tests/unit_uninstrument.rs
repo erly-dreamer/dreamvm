@@ -267,3 +267,123 @@ fn round_trip_instrument_uninstrument_maybe_expr() {
         "Uninstrument(Instrument(m)) must equal original for maybe expressions"
     );
 }
+
+// ---------------------------------------------------------------------------
+// F-0002: Uninstrument descends into comprehension qualifiers (Lc/Bc/Mc)
+// ---------------------------------------------------------------------------
+
+/// A list comprehension whose filter qualifier is a `begin ... end` block
+/// containing a `case`. Both EveryLine (per-line bumps inside the block) and
+/// EveryBranch (branch counters inside the case arm) place bump calls *inside*
+/// the comprehension. Uninstrument must descend into the qualifier expression
+/// to strip them, or the round-trip contract breaks.
+fn comprehension_module() -> Module {
+    // f(L) ->
+    //   [ X || X <- L,
+    //          begin                  % line 3: block
+    //            case X of            % line 4: case (branch node)
+    //              _ -> true          % line 4
+    //            end
+    //          end ].
+    let case_in_filter = Expr::Case {
+        subject: Box::new(Expr::Var {
+            name: "X".parse::<Atom>().unwrap(),
+            anno: Anno::new(4),
+        }),
+        clauses: vec![Clause {
+            patterns: vec![Expr::Var {
+                name: "_".parse::<Atom>().unwrap(),
+                anno: Anno::new(4),
+            }],
+            guards: vec![],
+            body: vec![Expr::Atom {
+                value: "true".parse::<Atom>().unwrap(),
+                anno: Anno::new(4),
+            }],
+            anno: Anno::new(4),
+        }],
+        anno: Anno::new(4),
+    };
+    let lc = Expr::Lc {
+        elements: vec![Expr::Var {
+            name: "X".parse::<Atom>().unwrap(),
+            anno: Anno::new(2),
+        }],
+        qualifiers: vec![
+            erly_erl_ast::Qualifier::Generate {
+                strict: false,
+                pattern: Box::new(Expr::Var {
+                    name: "X".parse::<Atom>().unwrap(),
+                    anno: Anno::new(2),
+                }),
+                expr: Box::new(Expr::Var {
+                    name: "L".parse::<Atom>().unwrap(),
+                    anno: Anno::new(2),
+                }),
+                anno: Anno::new(2),
+            },
+            erly_erl_ast::Qualifier::Filter {
+                expr: Box::new(Expr::Block {
+                    body: vec![case_in_filter],
+                    anno: Anno::new(3),
+                }),
+                anno: Anno::new(3),
+            },
+        ],
+        anno: Anno::new(2),
+    };
+    Module {
+        name: "test".parse::<Atom>().unwrap(),
+        forms: vec![Form::Function {
+            name: "f".parse::<Atom>().unwrap(),
+            arity: 1,
+            clauses: vec![Clause {
+                patterns: vec![Expr::Var {
+                    name: "L".parse::<Atom>().unwrap(),
+                    anno: Anno::new(1),
+                }],
+                guards: vec![],
+                body: vec![lc],
+                anno: Anno::new(1),
+            }],
+            anno: Anno::new(1),
+        }],
+    }
+}
+
+fn round_trip_with(module: Module, site: InstrumentSite) -> Module {
+    let instr = Instrument {
+        bump_call: BumpCall {
+            module: "cov".parse::<Atom>().unwrap(),
+            function: "bump".parse::<Atom>().unwrap(),
+            args_template: BumpArgsTemplate::CounterAdd,
+        },
+        sites: vec![site],
+    };
+    let uninstr = Uninstrument {
+        bump_call_module: "cov".parse::<Atom>().unwrap(),
+        bump_call_function: "bump".parse::<Atom>().unwrap(),
+    };
+    let instrumented = instr.run(module).unwrap();
+    uninstr.run(instrumented).unwrap()
+}
+
+#[test]
+fn round_trip_comprehension_every_line() {
+    let module = comprehension_module();
+    let restored = round_trip_with(module.clone(), InstrumentSite::EveryLine);
+    assert_eq!(
+        module, restored,
+        "Uninstrument(Instrument(m)) must equal original for comprehensions (EveryLine)"
+    );
+}
+
+#[test]
+fn round_trip_comprehension_every_branch() {
+    let module = comprehension_module();
+    let restored = round_trip_with(module.clone(), InstrumentSite::EveryBranch);
+    assert_eq!(
+        module, restored,
+        "Uninstrument(Instrument(m)) must equal original for comprehensions (EveryBranch)"
+    );
+}

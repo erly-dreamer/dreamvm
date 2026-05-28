@@ -218,8 +218,131 @@ impl Uninstrument {
                 expr: Box::new(self.uninstrument_expr(*expr, func)?),
                 anno,
             }),
+            // Comprehensions: Instrument descends into the head element(s) and
+            // into each qualifier's source / filter expression (EveryLine via
+            // `instrument_expr_every_line`, EveryBranch via the bottom-up walk).
+            // A bump lands inside a comprehension when a qualifier or head
+            // expression carries a nested body-bearing construct (a `begin`
+            // block, a `case`, ...). Uninstrument must mirror that descent or
+            // the round-trip contract breaks (see the matching `instrument.rs`
+            // Lc/Bc/Mc arms and OTP `sys_coverage.erl` munge_qualifiers).
+            Expr::Lc {
+                elements,
+                qualifiers,
+                anno,
+            } => Ok(Expr::Lc {
+                elements: self.uninstrument_exprs(elements, func)?,
+                qualifiers: self.uninstrument_qualifiers(qualifiers, func)?,
+                anno,
+            }),
+            Expr::Bc {
+                element,
+                qualifiers,
+                anno,
+            } => Ok(Expr::Bc {
+                element: Box::new(self.uninstrument_expr(*element, func)?),
+                qualifiers: self.uninstrument_qualifiers(qualifiers, func)?,
+                anno,
+            }),
+            Expr::Mc {
+                entries,
+                qualifiers,
+                anno,
+            } => {
+                let entries = entries
+                    .into_iter()
+                    .map(|e| {
+                        Ok(erly_erl_ast::MapEntry {
+                            kind: e.kind,
+                            key: self.uninstrument_expr(e.key, func)?,
+                            value: self.uninstrument_expr(e.value, func)?,
+                            anno: e.anno,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, RewriteError>>()?;
+                Ok(Expr::Mc {
+                    entries,
+                    qualifiers: self.uninstrument_qualifiers(qualifiers, func)?,
+                    anno,
+                })
+            }
             // Pass through all other variants unchanged.
             other => Ok(other),
+        }
+    }
+
+    fn uninstrument_exprs(
+        &self,
+        exprs: Vec<Expr>,
+        func: &FunctionRef,
+    ) -> Result<Vec<Expr>, RewriteError> {
+        exprs
+            .into_iter()
+            .map(|e| self.uninstrument_expr(e, func))
+            .collect()
+    }
+
+    fn uninstrument_qualifiers(
+        &self,
+        qualifiers: Vec<erly_erl_ast::Qualifier>,
+        func: &FunctionRef,
+    ) -> Result<Vec<erly_erl_ast::Qualifier>, RewriteError> {
+        qualifiers
+            .into_iter()
+            .map(|q| self.uninstrument_qualifier(q, func))
+            .collect()
+    }
+
+    fn uninstrument_qualifier(
+        &self,
+        q: erly_erl_ast::Qualifier,
+        func: &FunctionRef,
+    ) -> Result<erly_erl_ast::Qualifier, RewriteError> {
+        use erly_erl_ast::Qualifier;
+        match q {
+            Qualifier::Generate {
+                strict,
+                pattern,
+                expr,
+                anno,
+            } => Ok(Qualifier::Generate {
+                strict,
+                pattern,
+                expr: Box::new(self.uninstrument_expr(*expr, func)?),
+                anno,
+            }),
+            Qualifier::BinGenerate {
+                strict,
+                pattern,
+                expr,
+                anno,
+            } => Ok(Qualifier::BinGenerate {
+                strict,
+                pattern,
+                expr: Box::new(self.uninstrument_expr(*expr, func)?),
+                anno,
+            }),
+            Qualifier::MapGenerate {
+                strict,
+                key_pattern,
+                value_pattern,
+                expr,
+                anno,
+            } => Ok(Qualifier::MapGenerate {
+                strict,
+                key_pattern,
+                value_pattern,
+                expr: Box::new(self.uninstrument_expr(*expr, func)?),
+                anno,
+            }),
+            Qualifier::Zip { qualifiers, anno } => Ok(Qualifier::Zip {
+                qualifiers: self.uninstrument_qualifiers(qualifiers, func)?,
+                anno,
+            }),
+            Qualifier::Filter { expr, anno } => Ok(Qualifier::Filter {
+                expr: Box::new(self.uninstrument_expr(*expr, func)?),
+                anno,
+            }),
         }
     }
 
