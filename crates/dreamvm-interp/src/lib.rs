@@ -8026,4 +8026,385 @@ mod tests {
             other => panic!("expected Exception(error:badarg), got {other:?}"),
         }
     }
+
+    // -----------------------------------------------------------------------
+    // B.9 -- signal-queue drain order at LoopRec (receive entry point)
+    //
+    // OTP invariant (erl_proc_sig_queue.c:7716, msg_instrs.tab:88):
+    //   At `loop_rec__`, drain the middle signal queue BEFORE scanning the
+    //   message mailbox. Signal-induced state changes (kill, EXIT-message
+    //   injection, DOWN-message injection) must be visible before the first
+    //   mailbox peek.
+    //
+    // DREAM mirrors this: `drain_signals` is called unconditionally at the top
+    // of `Instruction::LoopRec` dispatch before the mailbox `peek_current`.
+    //
+    // These tests lock the ordering. The bytecode layout used by
+    // `single_receive_module`:
+    //
+    //   ip=0  Label(1)                               -- no-op (loop top)
+    //   ip=1  LoopRec { fail: Label(2), dst: X(0) }  -- drain, then peek
+    //   ip=2  RemoveMessage                           -- consume current msg
+    //   ip=3  Return                                  -- return X(0)
+    //   ip=4  Label(2)                                -- no-op
+    //   ip=5  Wait { start: Label(1) }                -- park (WaitingForMessage)
+    // -----------------------------------------------------------------------
+
+    fn single_receive_module() -> DreamModule {
+        let atom_table = make_atom_table();
+        let name = atom_table.intern("recv_test").unwrap();
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize); // loop top
+        label_offsets.insert(Label(2), 4usize); // wait label
+        DreamModule {
+            name,
+            functions: Vec::new(),
+            instructions: vec![
+                Instruction::Label { n: 1 }, // ip 0
+                Instruction::LoopRec {
+                    // ip 1
+                    fail: Label(2),
+                    dst: Register::X(0),
+                },
+                Instruction::RemoveMessage,            // ip 2
+                Instruction::Return,                   // ip 3
+                Instruction::Label { n: 2 },           // ip 4
+                Instruction::Wait { start: Label(1) }, // ip 5
+            ],
+            label_offsets,
+        }
+    }
+
+    /// Construct a synthetic Pid for use as a signal sender in B.9 tests.
+    fn make_signal_sender_pid() -> dreamvm_term::Pid {
+        let node = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("valid atom");
+        dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 42, 0, 0))
+    }
+
+    /// Construct a synthetic monitor reference for use in B.9 tests.
+    fn make_monitor_ref() -> erly_symbols::Ref {
+        let node = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("valid atom");
+        erly_symbols::Ref::new(node, 0, &[1]).expect("valid ref")
+    }
+
+    /// A Kill signal in the signal queue kills the process at `LoopRec` BEFORE
+    /// it can observe a waiting user message.
+    ///
+    /// OTP: `kill` bypasses `trap_exit`; the process terminates as soon as
+    /// signals are drained at the `loop_rec__` entry point.
+    ///
+    /// If the drain happened AFTER the mailbox scan the process would match the
+    /// user message and return it. The Kill-induced Exception proves drain came
+    /// first.
+    #[test]
+    fn signal_kill_preempts_mailbox_at_loop_rec() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_error::Class;
+        use dreamvm_process::{ExitReason, ProcessTable, Signal, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let module = single_receive_module();
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        // trap_exit remains false (default): kill bypasses it regardless.
+
+        // Pre-load a user message into the mailbox.
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            proc.mailbox.push(Term::from(99i64));
+        }
+
+        // Pre-load a Kill signal into the signal queue.
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            proc.push_signal(Signal::Exit {
+                from: make_signal_sender_pid(),
+                reason: ExitReason::Kill,
+                link_exit: false,
+            });
+        }
+
+        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
+        process.ip = 0;
+
+        let mut ctx = ProcessBifCtx {
+            table: &mut process_table,
+            process_bif_table: &process_bif_table,
+            atom_table: &atom_table,
+            spawn_requests: Vec::new(),
+            wakeups: Vec::new(),
+            signal_wakeups: Vec::new(),
+            lists_ho_bif_table: None,
+            maps_ho_bif_table: None,
+            ets_bif_table: None,
+            ets_registry: None,
+            ets_ho_bif_table: None,
+            module_table: None,
+        };
+
+        let result = dispatch_loop::<LatencyPolicy>(
+            &mut process,
+            &module,
+            &bif_table,
+            Some(&mut ctx),
+            false,
+        );
+
+        // Kill must terminate the process as an Exception, NOT return user msg 99.
+        match result {
+            Err(InterpError::Exception(exc)) => {
+                assert_eq!(
+                    exc.class,
+                    Class::Exit,
+                    "Kill signal must surface as an exit-class exception; got {:?}",
+                    exc.class
+                );
+            }
+            Ok(term) => panic!(
+                "Kill signal must preempt the mailbox message; \
+                 got Ok({term:?}) instead of an Exception"
+            ),
+            Err(other) => panic!("Kill signal must surface as Exception(exit), not {other:?}"),
+        }
+    }
+
+    /// A `Signal::Down` with an empty mailbox: `LoopRec` drains the signal
+    /// FIRST, injecting `{'DOWN', Ref, process, Pid, Reason}` into the
+    /// mailbox, THEN the scan finds it and returns it.
+    ///
+    /// Without drain-before-scan the empty mailbox scan would yield
+    /// `WaitingForMessage`. A successful return proves the drain happened first.
+    ///
+    /// OTP: `erts_proc_sig_receive_helper` (erl_proc_sig_queue.c:7716) is
+    /// called unconditionally at `loop_rec__` before the inner-queue scan.
+    #[test]
+    fn signal_down_drained_before_mailbox_scan_at_loop_rec() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, Signal, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let module = single_receive_module();
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+
+        let sender_pid = make_signal_sender_pid();
+        let mon_ref = make_monitor_ref();
+        let reason = Term::from(42i64);
+
+        // Mailbox is EMPTY. Only a Down signal is pending.
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            proc.push_signal(Signal::Down {
+                ref_id: mon_ref.clone(),
+                pid: sender_pid.clone(),
+                reason: reason.clone(),
+            });
+        }
+
+        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
+        process.ip = 0;
+
+        let mut ctx = ProcessBifCtx {
+            table: &mut process_table,
+            process_bif_table: &process_bif_table,
+            atom_table: &atom_table,
+            spawn_requests: Vec::new(),
+            wakeups: Vec::new(),
+            signal_wakeups: Vec::new(),
+            lists_ho_bif_table: None,
+            maps_ho_bif_table: None,
+            ets_bif_table: None,
+            ets_registry: None,
+            ets_ho_bif_table: None,
+            module_table: None,
+        };
+
+        let result = dispatch_loop::<LatencyPolicy>(
+            &mut process,
+            &module,
+            &bif_table,
+            Some(&mut ctx),
+            false,
+        )
+        .expect("DOWN signal drained at LoopRec must inject a mailbox message and return it");
+
+        // Result must be {'DOWN', Ref, process, Pid, 42}.
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 5 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "DOWN"),
+                    "element 0 must be 'DOWN'; got {:?}",
+                    elems[0]
+                );
+                assert!(
+                    matches!(&elems[1].0, Repr::Ref(_)),
+                    "element 1 must be a Ref; got {:?}",
+                    elems[1]
+                );
+                assert!(
+                    matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "process"),
+                    "element 2 must be 'process'; got {:?}",
+                    elems[2]
+                );
+                assert!(
+                    matches!(&elems[3].0, Repr::Pid(p) if p == &sender_pid),
+                    "element 3 must be the sender Pid; got {:?}",
+                    elems[3]
+                );
+                assert_eq!(elems[4], reason, "element 4 must be the reason 42");
+            }
+            other => panic!("expected 5-tuple {{'DOWN', Ref, process, Pid, 42}}; got {other:?}"),
+        }
+    }
+
+    /// With `trap_exit = true`, an Exit signal (abnormal reason 99) and a prior
+    /// user message (1) both pending: `LoopRec` drains the Exit signal, which
+    /// appends `{'EXIT', From, 99}` to the mailbox BEFORE the scan. The scan
+    /// starts from the save point (beginning), so the original user message (1)
+    /// comes out first and the EXIT message second.
+    ///
+    /// This verifies both:
+    ///   (a) drain ran before the scan, and
+    ///   (b) signal messages are appended, not prepended.
+    ///
+    /// The module collects two messages: first into X(0) (returned), second
+    /// into X(1) (inspected after the call).
+    #[test]
+    fn signal_exit_trap_appended_after_existing_mailbox_message() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ExitReason, ProcessTable, Signal, SignalDispatch, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+
+        // Two-receive module:
+        //   ip=0  Label(1)
+        //   ip=1  LoopRec { fail: Label(2), dst: X(0) }  -- first receive
+        //   ip=2  RemoveMessage
+        //   ip=3  Label(3)
+        //   ip=4  LoopRec { fail: Label(4), dst: X(1) }  -- second receive
+        //   ip=5  RemoveMessage
+        //   ip=6  Return                                  -- returns X(0)
+        //   ip=7  Label(2)
+        //   ip=8  Wait { start: Label(1) }                -- park on first
+        //   ip=9  Label(4)
+        //   ip=10 Wait { start: Label(3) }                -- park on second
+        let mod_name = atom_table.intern("two_recv_test").unwrap();
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize);
+        label_offsets.insert(Label(2), 7usize);
+        label_offsets.insert(Label(3), 3usize);
+        label_offsets.insert(Label(4), 9usize);
+        let module = DreamModule {
+            name: mod_name,
+            functions: Vec::new(),
+            instructions: vec![
+                Instruction::Label { n: 1 }, // ip 0
+                Instruction::LoopRec {
+                    fail: Label(2),
+                    dst: Register::X(0),
+                }, // ip 1
+                Instruction::RemoveMessage,  // ip 2
+                Instruction::Label { n: 3 }, // ip 3
+                Instruction::LoopRec {
+                    fail: Label(4),
+                    dst: Register::X(1),
+                }, // ip 4
+                Instruction::RemoveMessage,  // ip 5
+                Instruction::Return,         // ip 6
+                Instruction::Label { n: 2 }, // ip 7
+                Instruction::Wait { start: Label(1) }, // ip 8
+                Instruction::Label { n: 4 }, // ip 9
+                Instruction::Wait { start: Label(3) }, // ip 10
+            ],
+            label_offsets,
+        };
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+
+        // Enable trap_exit so the Exit signal becomes a mailbox message.
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            SignalDispatch::process_flag_trap_exit(proc, true);
+        }
+
+        // Push a user message first (already in mailbox before LoopRec).
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            proc.mailbox.push(Term::from(1i64));
+        }
+
+        // Queue an Exit signal with abnormal reason 99.
+        let sender = make_signal_sender_pid();
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            proc.push_signal(Signal::Exit {
+                from: sender.clone(),
+                reason: ExitReason::Abnormal(Term::from(99i64)),
+                link_exit: false,
+            });
+        }
+
+        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
+        process.ip = 0;
+
+        let mut ctx = ProcessBifCtx {
+            table: &mut process_table,
+            process_bif_table: &process_bif_table,
+            atom_table: &atom_table,
+            spawn_requests: Vec::new(),
+            wakeups: Vec::new(),
+            signal_wakeups: Vec::new(),
+            lists_ho_bif_table: None,
+            maps_ho_bif_table: None,
+            ets_bif_table: None,
+            ets_registry: None,
+            ets_ho_bif_table: None,
+            module_table: None,
+        };
+
+        // Return value is X(0) -- the first message received.
+        let first = dispatch_loop::<LatencyPolicy>(
+            &mut process,
+            &module,
+            &bif_table,
+            Some(&mut ctx),
+            false,
+        )
+        .expect("two-receive module must succeed");
+
+        assert_eq!(
+            first,
+            Term::from(1i64),
+            "user message must be received before the EXIT message; got {first:?}"
+        );
+
+        // X(1) holds the second message -- {'EXIT', Pid, 99}.
+        let second = process.x_regs[1].clone();
+        match &second.0 {
+            Repr::Tuple(elems) if elems.len() == 3 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "EXIT"),
+                    "second message tag must be 'EXIT'; got {:?}",
+                    elems[0]
+                );
+                assert!(
+                    matches!(&elems[1].0, Repr::Pid(p) if p == &sender),
+                    "EXIT From must match sender; got {:?}",
+                    elems[1]
+                );
+                assert_eq!(elems[2], Term::from(99i64), "EXIT reason must be 99");
+            }
+            other => panic!("expected {{'EXIT', Pid, 99}}; got {other:?}"),
+        }
+    }
 }
