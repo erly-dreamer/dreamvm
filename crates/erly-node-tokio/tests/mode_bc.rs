@@ -316,6 +316,78 @@ async fn mode_b_fires_noconnection_down_on_peer_disconnect() {
 }
 
 #[tokio::test]
+async fn mode_b_fires_named_remote_down_with_name_node_tuple_on_disconnect() {
+    // A local pid monitors a registered name on the client peer via
+    // `monitor_named` (the outbound `erlang:monitor(process, {Name, Node})`
+    // form). When the client disconnects, the server must deliver a
+    // MonitorDown whose Object is the `{Name, ClientNode}` 2-tuple -- NOT
+    // `{Name, ServerNode}` and NOT a bare atom -- with reason `noconnection`.
+    //
+    // OTP delivers `am_noconnection` from `monitor_connection_down`
+    // (dist.c) and builds the `{Name, Node}` object for a named monitor's
+    // DOWN (erlang.erl). Mirrors `erly-node-blocking`'s
+    // `disconnect_fires_monitor_down_for_remote_named_process`.
+    let server = Node::start_no_epmd(test_config("erly-named-down-server@127.0.0.1"))
+        .await
+        .expect("server start_no_epmd");
+    let client_name = "erly-named-down-client@127.0.0.1";
+    let client = Node::new(test_config(client_name)).expect("client new");
+    let server_name = server.name().clone();
+
+    let client_handle = client
+        .connect_to_addr(
+            server_name,
+            server.listen_addr().expect("server listen addr"),
+        )
+        .await
+        .expect("client connect_to_addr");
+    wait_for_peer(&server, client.name()).await;
+
+    let (watcher, mut mailbox) = server
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+    let target_name = atom("some_service");
+    let client_node = NodeName::parse(client_name).expect("valid client node");
+    let mref = server
+        .monitor_named(watcher, target_name.clone(), client_node.clone())
+        .await
+        .expect("monitor_named remote name");
+
+    drop(client_handle);
+    drop(client);
+
+    let event = tokio::time::timeout(Duration::from_secs(5), mailbox.recv())
+        .await
+        .expect("mailbox recv timeout")
+        .expect("mailbox recv");
+    match event {
+        MailboxEvent::MonitorDown {
+            ref_,
+            target,
+            reason,
+        } => {
+            assert_eq!(ref_, mref, "DOWN ref must match the monitor ref");
+            let expected = erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(target_name),
+                erly_etf::Term::Atom(atom(client_name)),
+            ]);
+            assert_eq!(
+                target, expected,
+                "DOWN object must be the {{Name, ClientNode}} 2-tuple, not the local node"
+            );
+            assert!(
+                matches!(&reason, erly_etf::Term::Atom(a) if a.as_str() == "noconnection"),
+                "DOWN reason must be noconnection; got {reason:?}"
+            );
+        }
+        other => panic!("expected MonitorDown, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn mode_c_registers_with_epmd_and_accepts_lookup_connect() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("node_tokio_mode_c")) {
         Some(fixture) => fixture,

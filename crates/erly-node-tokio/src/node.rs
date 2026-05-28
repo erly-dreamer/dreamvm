@@ -297,6 +297,31 @@ impl Node {
         self.core.lock().await.monitor(from, target)
     }
 
+    /// Establish a monitor from `from` (a local pid) to the registered name
+    /// `name` on the peer node `target_node`.
+    ///
+    /// Equivalent to `erlang:monitor(process, {Name, TargetNode})`. The target
+    /// node is recorded alongside the monitor so a `DOWN` with reason
+    /// `noconnection` and object `{Name, TargetNode}` fires to `from` when
+    /// `target_node` disconnects.
+    ///
+    /// At v0.1 (Mode A) the wire-send of `DistMessage::MonitorP` to the peer is
+    /// deferred -- consistent with [`Node::monitor`] -- so the monitor is
+    /// recorded locally and the `noconnection` DOWN fires on nodedown. If
+    /// `target_node` is not currently connected, the monitor is still recorded;
+    /// a DOWN fires if that peer later connects and disconnects.
+    pub async fn monitor_named(
+        &self,
+        from: Pid,
+        name: Atom,
+        target_node: NodeName,
+    ) -> Result<Ref, NodeError> {
+        self.core
+            .lock()
+            .await
+            .monitor_named(from, name, target_node)
+    }
+
     /// Remove a monitor by reference.
     ///
     /// Suppresses future `MonitorDown` for the given ref. At v0.1 (Mode A)
