@@ -4468,3 +4468,81 @@ fn error_peer_status_nok() {
         "expected PeerStatusNok, got: {err}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Test: initiator accumulates ALL missing mandatory flags
+//
+// Regression guard for the "return on the first MissingMandatoryFlag,
+// discarding the rest" bug. OTP's dist_util.erl check_mandatory/3 collects
+// the full Missing list before reporting; the sans-io machine mirrors that by
+// emitting one MissingMandatoryFlag event per named missing flag followed by a
+// single terminal FlagNegotiationFailed. The adapter must accumulate across
+// the per-flag events and report the full set, not just the first.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn initiator_accumulates_all_missing_mandatory_flags() {
+    // Strip two mandatory flags from the peer's send_challenge. UnlinkId and
+    // V4Nc are not in the OTP-25 expand_mandatory_25_flag expansion set, so
+    // they stay absent even though Mandatory25Digest is set; both must appear
+    // in the reported missing set.
+    let peer_flags = DFlags::default()
+        .clear(DFlag::UnlinkId)
+        .clear(DFlag::V4Nc)
+        .bits();
+
+    let (addr, _handle) = spawn_harness(move |mut stream| {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+        // Drain the initiator's send_name frame.
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).expect("read len");
+        let frame_len = u16::from_be_bytes(len_buf) as usize;
+        let mut _frame = vec![0u8; frame_len];
+        stream.read_exact(&mut _frame).expect("read frame");
+
+        // status "ok" + send_challenge with the stripped flags.
+        stream
+            .write_all(&build_status(b"ok"))
+            .expect("write status");
+        stream
+            .write_all(&build_send_challenge(
+                peer_flags,
+                HARNESS_CHALLENGE,
+                HARNESS_CREATION,
+                "peer@127.0.0.1",
+            ))
+            .expect("write send_challenge");
+
+        // Hold open so the initiator reads the whole challenge.
+        thread::sleep(Duration::from_millis(200));
+        Vec::new()
+    });
+
+    let opts = ConnectOptions {
+        address: Some(addr.ip()),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+
+    let err = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts)
+        .expect_err("peer missing mandatory flags must be rejected");
+
+    let missing = match err {
+        DistBlockingError::MissingMandatoryFlags { missing } => missing,
+        other => panic!("expected MissingMandatoryFlags, got: {other}"),
+    };
+
+    assert!(
+        missing.bits() & DFlag::UnlinkId.bits() != 0,
+        "UnlinkId must be in the missing set; got missing={:#x}",
+        missing.bits()
+    );
+    assert!(
+        missing.bits() & DFlag::V4Nc.bits() != 0,
+        "V4Nc must be in the missing set; got missing={:#x}",
+        missing.bits()
+    );
+}

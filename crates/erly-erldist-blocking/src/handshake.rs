@@ -207,6 +207,9 @@ fn run_handshake(
 
         let events = handshake.feed_bytes(&read_buf[..n]);
 
+        // Accumulate every MissingMandatoryFlag in this batch; report the full
+        // set on the terminal FlagNegotiationFailed (OTP check_mandatory/3).
+        let mut missing_flags = DFlags::from_bits(0);
         for event in events {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
@@ -225,9 +228,7 @@ fn run_handshake(
                     return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    return Err(DistBlockingError::MissingMandatoryFlags {
-                        missing: DFlags::from_bits(flag.bits()),
-                    });
+                    missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
                 }
                 HandshakeEvent::Closed { reason } => {
                     return Err(map_close_reason(reason));
@@ -279,8 +280,13 @@ fn run_handshake(
                 HandshakeEvent::EarlyStatus { .. } => {}
                 // ChallengeReplyMismatch: extra diagnostics; AuthFailed follows.
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
-                // FlagNegotiationFailed: extra diagnostics; MissingMandatoryFlag follows.
-                HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                // FlagNegotiationFailed: terminal event after the per-flag
+                // MissingMandatoryFlag sequence; report the full accumulated set.
+                HandshakeEvent::FlagNegotiationFailed { .. } => {
+                    return Err(DistBlockingError::MissingMandatoryFlags {
+                        missing: missing_flags,
+                    });
+                }
                 // AcceptorUpPending: only emitted on the acceptor path; not
                 // expected in the initiator loop.
                 HandshakeEvent::AcceptorUpPending { .. } => {}
@@ -472,6 +478,9 @@ pub(crate) fn run_acceptor_state_machine_inner(
 
     // Feed already-read send_name bytes.
     let events = handshake.feed_bytes(initial_bytes);
+    // Accumulate every MissingMandatoryFlag in this batch; report the full set
+    // on the terminal FlagNegotiationFailed (OTP check_mandatory/3).
+    let mut missing_flags = DFlags::from_bits(0);
     for event in events {
         match event {
             HandshakeEvent::WriteBytes(bytes) => {
@@ -492,17 +501,18 @@ pub(crate) fn run_acceptor_state_machine_inner(
                 return Err(DistBlockingError::AuthFailed { stage });
             }
             HandshakeEvent::MissingMandatoryFlag { flag } => {
-                return Err(DistBlockingError::MissingMandatoryFlags {
-                    missing: DFlags::from_bits(flag.bits()),
-                });
+                missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
             }
             HandshakeEvent::UnsupportedVersion { peer_supports } => {
                 return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
             }
-            // FlagNegotiationFailed: diagnostic companion to MissingMandatoryFlag;
-            // the blocking adapter already returns on the first MissingMandatoryFlag
-            // arm above.  This event is informational only at this site.
-            HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            // FlagNegotiationFailed: terminal event after the per-flag
+            // MissingMandatoryFlag sequence; report the full accumulated set.
+            HandshakeEvent::FlagNegotiationFailed { .. } => {
+                return Err(DistBlockingError::MissingMandatoryFlags {
+                    missing: missing_flags,
+                });
+            }
             // The following variants cannot fire from AwaitingName (the only
             // state active when this initial feed_bytes call processes the
             // send_name frame).  The state machine never transitions to Complete
@@ -560,6 +570,9 @@ pub(crate) fn run_acceptor_state_machine_inner(
         };
 
         let events = handshake.feed_bytes(&read_buf[..n]);
+        // Accumulate every MissingMandatoryFlag in this batch; report the full
+        // set on the terminal FlagNegotiationFailed (OTP check_mandatory/3).
+        let mut missing_flags = DFlags::from_bits(0);
         for event in events {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
@@ -586,9 +599,7 @@ pub(crate) fn run_acceptor_state_machine_inner(
                     return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    return Err(DistBlockingError::MissingMandatoryFlags {
-                        missing: DFlags::from_bits(flag.bits()),
-                    });
+                    missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
                 }
                 HandshakeEvent::Closed { reason } => {
                     return Err(map_close_reason(reason));
@@ -597,7 +608,11 @@ pub(crate) fn run_acceptor_state_machine_inner(
                 HandshakeEvent::DynamicNameAssigned { .. } => {}
                 HandshakeEvent::EarlyStatus { .. } => {}
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
-                HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                HandshakeEvent::FlagNegotiationFailed { .. } => {
+                    return Err(DistBlockingError::MissingMandatoryFlags {
+                        missing: missing_flags,
+                    });
+                }
                 // AcceptorUpPending: not expected on the normal acceptor path.
                 HandshakeEvent::AcceptorUpPending { .. } => {}
                 // WaitPending: only emitted on the up_pending path; not
@@ -715,6 +730,9 @@ fn run_up_pending_state_machine_inner(
     // Write timeout already set by the caller (run_acceptor_handshake_inner).
     // Write any output from the initial send_name frame (i.e. "salive").
     let events = handshake.feed_bytes(initial_bytes);
+    // Accumulate every MissingMandatoryFlag in this batch; report the full set
+    // on the terminal FlagNegotiationFailed (OTP check_mandatory/3).
+    let mut missing_flags = DFlags::from_bits(0);
     for event in events {
         match event {
             HandshakeEvent::WriteBytes(bytes) => {
@@ -735,9 +753,7 @@ fn run_up_pending_state_machine_inner(
                 return Err(DistBlockingError::AuthFailed { stage });
             }
             HandshakeEvent::MissingMandatoryFlag { flag } => {
-                return Err(DistBlockingError::MissingMandatoryFlags {
-                    missing: DFlags::from_bits(flag.bits()),
-                });
+                missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
             }
             HandshakeEvent::UnsupportedVersion { peer_supports } => {
                 return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
@@ -746,10 +762,13 @@ fn run_up_pending_state_machine_inner(
             // already dispatched above.  Emitted alongside WriteBytes when
             // up_pending is set and recv_name succeeds.
             HandshakeEvent::AcceptorUpPending { .. } => {}
-            // FlagNegotiationFailed: diagnostic companion to MissingMandatoryFlag;
-            // the blocking adapter already returns on the first MissingMandatoryFlag
-            // arm above.  Informational only at this site.
-            HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            // FlagNegotiationFailed: terminal event after the per-flag
+            // MissingMandatoryFlag sequence; report the full accumulated set.
+            HandshakeEvent::FlagNegotiationFailed { .. } => {
+                return Err(DistBlockingError::MissingMandatoryFlags {
+                    missing: missing_flags,
+                });
+            }
             // The following variants cannot fire from AwaitingName on the up_pending
             // acceptor path.  The state machine processes only the send_name frame
             // in this call; Complete and initiator-side events are impossible here.
@@ -816,6 +835,9 @@ fn run_up_pending_state_machine_inner(
         };
 
         let events = handshake.feed_bytes(&read_buf[..n]);
+        // Accumulate every MissingMandatoryFlag in this batch; report the full
+        // set on the terminal FlagNegotiationFailed (OTP check_mandatory/3).
+        let mut missing_flags = DFlags::from_bits(0);
         for event in events {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
@@ -842,9 +864,7 @@ fn run_up_pending_state_machine_inner(
                     return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    return Err(DistBlockingError::MissingMandatoryFlags {
-                        missing: DFlags::from_bits(flag.bits()),
-                    });
+                    missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
                 }
                 HandshakeEvent::Closed { reason } => {
                     return Err(map_close_reason(reason));
@@ -854,7 +874,11 @@ fn run_up_pending_state_machine_inner(
                 HandshakeEvent::DynamicNameAssigned { .. } => {}
                 HandshakeEvent::EarlyStatus { .. } => {}
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
-                HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                HandshakeEvent::FlagNegotiationFailed { .. } => {
+                    return Err(DistBlockingError::MissingMandatoryFlags {
+                        missing: missing_flags,
+                    });
+                }
                 HandshakeEvent::DynamicPeerName { host, .. } => {
                     handle_dynamic_peer_name(
                         &mut stream,
@@ -1198,6 +1222,11 @@ pub(crate) fn handle_dynamic_peer_name(
         });
     }
 
+    // Accumulate every MissingMandatoryFlag event in this batch; the sans-io
+    // machine emits one per named missing flag followed by a single terminal
+    // FlagNegotiationFailed, mirroring OTP's check_mandatory/3 full-list report
+    // (dist_util.erl). Reporting on the first event would discard the rest.
+    let mut missing_flags = DFlags::from_bits(0);
     for event in handshake.assign_dynamic_peer(name, creation) {
         match event {
             HandshakeEvent::WriteBytes(bytes) => {
@@ -1216,14 +1245,16 @@ pub(crate) fn handle_dynamic_peer_name(
                 return Err(DistBlockingError::AuthFailed { stage });
             }
             HandshakeEvent::MissingMandatoryFlag { flag } => {
-                return Err(DistBlockingError::MissingMandatoryFlags {
-                    missing: DFlags::from_bits(flag.bits()),
-                });
+                missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
             }
             HandshakeEvent::UnsupportedVersion { peer_supports } => {
                 return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
             }
-            HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            HandshakeEvent::FlagNegotiationFailed { .. } => {
+                return Err(DistBlockingError::MissingMandatoryFlags {
+                    missing: missing_flags,
+                });
+            }
             other => unreachable!(
                 "assign_dynamic_peer cannot emit {other:?}; \
                  sans-io contract: only WriteBytes or terminal errors"
