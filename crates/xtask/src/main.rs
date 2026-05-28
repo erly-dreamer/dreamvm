@@ -33,6 +33,9 @@
 //!   aggregate results into a single pass/fail report. All OTP-backed oracles
 //!   are attempted regardless of earlier failures. Useful for pre-tag
 //!   verification (Z4) and CI.
+//! - `verify-fixtures`    -- verify that every committed `.erl` source matches
+//!   its recorded sha256 in `.provenance.toml`. Read-only; safe for CI.
+//!   Reports mismatches (source edited without re-running gen-fixtures).
 
 use std::collections::{HashMap, HashSet};
 use std::process::{self, Command};
@@ -49,6 +52,7 @@ fn main() {
         Some("preflight") => exit_on_err(cmd_preflight()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("gen-fixtures") => exit_on_err(fixtures::cmd_gen_fixtures()),
+        Some("verify-fixtures") => exit_on_err(fixtures::cmd_verify_fixtures()),
         Some("gen-bif-oracle") => exit_on_err(oracle::gen_bif_oracle()),
         Some("gen-interp-oracle") => exit_on_err(oracle::gen_interp_oracle()),
         Some("gen-process-oracle") => exit_on_err(oracle::gen_process_oracle()),
@@ -101,6 +105,7 @@ fn usage() {
     eprintln!("  gen-ets-oracle     spot-check the ETS oracle against pinned OTP");
     eprintln!("  gen-crypto-oracle  spot-check the crypto:hash oracle against pinned OTP");
     eprintln!("  gen-all-oracles    run every gen-X-oracle and aggregate results");
+    eprintln!("  verify-fixtures    verify .erl sha256 matches provenance (read-only; CI-safe)");
 }
 
 fn cmd_preflight() -> Result<(), String> {

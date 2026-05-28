@@ -6,7 +6,7 @@
 //!
 //! ## Usage
 //!
-//! ```rust,ignore
+//! ```text
 //! #[dreamvm_bif_macro::bif(module = "erlang", name = "+", arity = 2, cost = 1)]
 //! fn bif_add(a: Term, b: Term) -> Result<Term, Exception> {
 //!     // body
@@ -64,7 +64,7 @@
 //! `caller: &Pid` as the first parameter and `table: &mut ConcreteType` as the
 //! last, sandwiching the normal Erlang-arity arguments:
 //!
-//! ```rust,ignore
+//! ```text
 //! #[bif(module = "erlang", name = "self", arity = 0, cost = 1, wants_process = true)]
 //! fn bif_self(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
 //!     Ok(Term(Repr::Pid(caller.clone())))
