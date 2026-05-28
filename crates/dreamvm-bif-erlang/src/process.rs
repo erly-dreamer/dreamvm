@@ -97,8 +97,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
 use dreamvm_process::{
-    ExitReason, MonitorRef, ProcessPriority, ProcessStatus, ProcessTable, Signal, SignalDispatch,
-    SpawnIntent, SpawnOpts,
+    ExitReason, MonitorRef, NameRegError, ProcessPriority, ProcessStatus, ProcessTable, Signal,
+    SignalDispatch, SpawnIntent, SpawnOpts,
 };
 use dreamvm_term::{Pid, Ref, Repr, Term};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
@@ -244,12 +244,20 @@ fn bif_self(caller: &Pid, _table: &mut ProcessTable) -> Result<Term, Exception> 
 /// `erlang:send/2` -- enqueue `msg` into `to`'s mailbox.
 ///
 /// Returns `msg` (the second argument) per BEAM semantics. If `to` is a dead
-/// or unknown PID, the message is silently dropped.
+/// or unknown PID, the message is silently dropped. If `to` is a registered
+/// atom name that is not currently registered, the message is silently dropped
+/// (OTP: `erl_message.c::erl_send` -- the internal `send_message` with a
+/// name that has no registered pid returns `SEND_BADARG` for `noconnect` mode
+/// but for direct send drops silently when the name is not found locally and
+/// there is no distribution. At v0.4 single-node, we match the local-drop
+/// behaviour.)
 ///
-/// Raises `error:badarg` if `to` is not a Pid (at v0.3 atom-named targets
-/// are out of scope; v0.3 has no process registry).
+/// Raises `error:badarg` if `to` is not a Pid, Atom (registered name), or
+/// monitor alias Ref.
 ///
 /// OTP source: `erl_message.c` `erl_send` -- on dead PID returns BIF_ARG_2.
+/// Atom target: `bif.c::ebif_bang_2` -> `erl_send` resolves name via
+/// `erts_whereis_name` before delivering.
 #[bif(
     module = "erlang",
     name = "send",
@@ -275,6 +283,20 @@ fn bif_send(
                 // each process-BIF dispatch (see dreamvm-interp `CallExt` arm).
                 table.pending_wakeups.push(p.inner().clone());
             }
+        }
+        Repr::Atom(name_idx) => {
+            // Send-by-registered-name: resolve the name via the local registry.
+            //
+            // OTP: `bif.c::ebif_bang_2` -> `erl_message.c::erl_send` ->
+            // `erts_whereis_name` to get the target PID, then delivers
+            // to the mailbox. Unregistered names silently drop (no error)
+            // on a single node with no distribution.
+            if let Some(target_pid) = table.whereis_name(name_idx)
+                && table.send(&target_pid, msg.clone())
+            {
+                table.pending_wakeups.push(target_pid);
+            }
+            // Unregistered: silently drop per BEAM single-node semantics.
         }
         Repr::Ref(r) => {
             // Alias send: look up the ref in the alias table and deliver to
@@ -377,12 +399,20 @@ fn bif_send_3(
         }
     }
 
-    // Perform the send (mirrors bif_send/2 alias logic).
+    // Perform the send (mirrors bif_send/2 resolution logic).
     match &to.0 {
         Repr::Pid(p) => {
             if table.send(p.inner(), msg) {
                 // Wake a parked receiver, same as bif_send/2.
                 table.pending_wakeups.push(p.inner().clone());
+            }
+        }
+        Repr::Atom(name_idx) => {
+            // Send-by-registered-name: same resolution as send/2.
+            if let Some(target_pid) = table.whereis_name(name_idx)
+                && table.send(&target_pid, msg)
+            {
+                table.pending_wakeups.push(target_pid);
             }
         }
         Repr::Ref(r) => {
@@ -1290,6 +1320,29 @@ fn bif_process_info(
         _ => return Err(Exception::badarg_no_interner()),
     };
 
+    // `registered_name` uses the name registry (on the table), not the
+    // per-process struct. Handle it before acquiring the `proc` borrow so
+    // there is no simultaneous shared borrow of both `table.processes` and
+    // `table.name_to_pid` through different borrows of `table`.
+    if is_atom_named(&key, "registered_name") {
+        // OTP erl_bif_info.c::process_info_aux ERTS_PI_IX_REGISTERED_NAME:
+        // - If `rp->common.u.alive.reg` is set: return `{registered_name, Name}`.
+        // - Otherwise: return `[]` (NIL -- not a tuple, just the empty list).
+        //   `proc_lib:get_my_name/0` pattern-matches `{registered_name, Name}`
+        //   and falls back to `self()` for any other result, so `[]` is correct.
+        //   Process must still be alive for a non-undefined result.
+        if !table.contains(&target_erl) {
+            return Ok(cached_atom!("undefined"));
+        }
+        return match table.name_of_pid(&target_erl) {
+            Some(name_idx) => {
+                let name_term = Term(Repr::Atom(name_idx));
+                Ok(Term(Repr::Tuple(vec![key, name_term])))
+            }
+            None => Ok(Term(Repr::Nil)),
+        };
+    }
+
     let proc = match table.get(&target_erl) {
         Some(p) => p,
         None => return Ok(cached_atom!("undefined")),
@@ -1336,13 +1389,6 @@ fn bif_process_info(
             cached_atom!("false")
         };
         Ok(Term(Repr::Tuple(vec![key, val])))
-    } else if is_atom_named(&key, "registered_name") {
-        // OTP: returns `[]` for unregistered processes (process_info_aux in
-        // erl_bif_info.c: when rp->common.u.alive.reg is NULL and the
-        // ALWAYS_WRAP flag is not set, returns NIL which becomes `[]` in Erlang).
-        // proc_lib:get_my_name/0 pattern-matches `{registered_name, Name}`
-        // and falls through to `self()` for any other result, so `[]` is correct.
-        Ok(Term(Repr::Nil))
     } else if is_atom_named(&key, "status") {
         // OTP: returns `{status, running | waiting | suspended | garbage_collecting}`
         // per erts/emulator/beam/erl_bif_info.c process_info_aux, ERTS_PI_IX_STATUS.
@@ -1715,6 +1761,164 @@ fn is_abs_true(opts: &Term) -> Result<bool, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:register/2
+// ---------------------------------------------------------------------------
+
+/// Reduction cost for `erlang:register/2`.
+pub const REGISTER_COST: u32 = 1;
+/// Reduction cost for `erlang:unregister/1`.
+pub const UNREGISTER_COST: u32 = 1;
+/// Reduction cost for `erlang:whereis/1`.
+pub const WHEREIS_COST: u32 = 1;
+/// Reduction cost for `erlang:registered/0`.
+pub const REGISTERED_COST: u32 = 2;
+
+/// `erlang:register/2` -- register a local name for a process.
+///
+/// Arguments: `Name` (atom), `Pid`.
+/// Returns `true` on success.
+///
+/// Raises `error:badarg` if:
+/// - `Name` is not an atom.
+/// - `Name` is the atom `undefined`.
+/// - `Name` is already registered.
+/// - `Pid` is not a live local process.
+/// - The process identified by `Pid` already has a registered name.
+///
+/// OTP source: `erts/emulator/beam/bif.c::register_2` -- calls
+/// `erts_register_name`; raises `BADARG | EXF_HAS_EXT_INFO` on failure.
+/// `erts/emulator/beam/register.c::erts_register_name` -- validates
+/// `is_not_atom(name) || name == am_undefined` and checks
+/// `proc->common.u.alive.reg` for the already-named guard.
+#[bif(
+    module = "erlang",
+    name = "register",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_register(
+    _caller: &Pid,
+    name: Term,
+    pid_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Name must be an atom.
+    let name_idx = match &name.0 {
+        Repr::Atom(a) => a.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    // Name must not be the atom `undefined`.
+    // OTP register.c::erts_register_name: `name == am_undefined` -> return 0.
+    if is_atom_named(&name, "undefined") {
+        return Err(Exception::badarg_no_interner());
+    }
+    // Pid must be a local Pid.
+    let target_erl: ErlPid = match &pid_term.0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    match table.register_name(name_idx, target_erl) {
+        Ok(()) => Ok(cached_atom!("true")),
+        Err(NameRegError::NameAlreadyRegistered)
+        | Err(NameRegError::PidAlreadyNamed)
+        | Err(NameRegError::ProcessNotAlive) => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:unregister/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:unregister/1` -- remove the registration for `Name`.
+///
+/// Returns `true`. Raises `error:badarg` if:
+/// - `Name` is not an atom.
+/// - `Name` is not currently registered.
+///
+/// OTP source: `erts/emulator/beam/bif.c::unregister_1` -- `is_not_atom`
+/// check then `erts_unregister_name`; if the function returns 0 (not
+/// registered), raises `BADARG`.
+#[bif(
+    module = "erlang",
+    name = "unregister",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_unregister_name(
+    _caller: &Pid,
+    name: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let name_idx = match &name.0 {
+        Repr::Atom(a) => a.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    if table.unregister_name(&name_idx) {
+        Ok(cached_atom!("true"))
+    } else {
+        // Name was not registered: OTP raises badarg.
+        Err(Exception::badarg_no_interner())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:whereis/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:whereis/1` -- return the Pid registered under `Name`.
+///
+/// Returns the `Pid` if registered, or the atom `undefined` if not.
+/// Does NOT raise `badarg` for an unregistered name; only for a non-atom arg.
+///
+/// OTP source: `erts/emulator/beam/bif.c::whereis_1` -- `is_not_atom` check
+/// then `erts_whereis_name_to_id`; returns `am_undefined` when not found
+/// (`register.c::erts_whereis_name_to_id` initialises `res = am_undefined`).
+#[bif(
+    module = "erlang",
+    name = "whereis",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_whereis(_caller: &Pid, name: Term, table: &mut ProcessTable) -> Result<Term, Exception> {
+    let name_idx = match &name.0 {
+        Repr::Atom(a) => a.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    match table.whereis_name(&name_idx) {
+        Some(erl_pid) => Ok(Term(Repr::Pid(Pid::new(erl_pid)))),
+        None => Ok(cached_atom!("undefined")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:registered/0
+// ---------------------------------------------------------------------------
+
+/// `erlang:registered/0` -- return a list of all registered names.
+///
+/// Returns a proper list of atoms; order is unspecified (matching OTP,
+/// which iterates a hash table without ordering guarantees).
+///
+/// OTP source: `erts/emulator/beam/register.c::registered_0` -- walks
+/// the `process_reg` hash table and collects all atom names.
+#[bif(
+    module = "erlang",
+    name = "registered",
+    arity = 0,
+    cost = 2,
+    wants_process = true
+)]
+fn bif_registered(_caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+    let names = table.registered_names();
+    let terms: Vec<Term> = names.into_iter().map(|idx| Term(Repr::Atom(idx))).collect();
+    Ok(terms_to_list(terms))
+}
+
+// ---------------------------------------------------------------------------
 // Atom comparison helpers
 // ---------------------------------------------------------------------------
 
@@ -1997,6 +2201,42 @@ fn shim_start_timer_4(
     )
 }
 
+fn shim_register_2(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_register_inner(caller, args[0].clone(), args[1].clone(), table)
+}
+
+fn shim_unregister_1(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_unregister_name_inner(caller, args[0].clone(), table)
+}
+
+fn shim_whereis_1(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_whereis_inner(caller, args[0].clone(), table)
+}
+
+fn shim_registered_0(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    bif_registered_inner(caller, table)
+}
+
 // ---------------------------------------------------------------------------
 // ProcessBifEntry / ProcessBifTable
 // ---------------------------------------------------------------------------
@@ -2155,6 +2395,35 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 4,
         cost: START_TIMER_COST,
         func: shim_start_timer_4,
+    },
+    // v0.4 name registry BIFs (B.4)
+    ProcessBifEntry {
+        module: "erlang",
+        function: "register",
+        arity: 2,
+        cost: REGISTER_COST,
+        func: shim_register_2,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "unregister",
+        arity: 1,
+        cost: UNREGISTER_COST,
+        func: shim_unregister_1,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "whereis",
+        arity: 1,
+        cost: WHEREIS_COST,
+        func: shim_whereis_1,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "registered",
+        arity: 0,
+        cost: REGISTERED_COST,
+        func: shim_registered_0,
     },
 ];
 
@@ -3003,5 +3272,333 @@ mod tests {
     fn process_bif_table_lookup_unknown_returns_none() {
         let t = ProcessBifTable::new();
         assert!(t.lookup("erlang", "nonexistent", 0).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // erlang:register/2, erlang:whereis/1, erlang:unregister/1,
+    // erlang:registered/0  (B.4)
+    // -----------------------------------------------------------------------
+
+    /// Register a live process, then look it up via whereis.
+    #[test]
+    fn register_whereis_roundtrip() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let name = Term(Repr::Atom(at.intern("my_server").unwrap()));
+
+        // register/2 returns true.
+        let reg_result = bif_register_inner(&caller, name.clone(), target_term, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&reg_result, "true"),
+            "register/2 must return true"
+        );
+
+        // whereis/1 returns the pid.
+        let where_result = bif_whereis_inner(&caller, name, &mut pt).unwrap();
+        assert!(
+            matches!(&where_result.0, Repr::Pid(p) if p.inner() == &target_erl),
+            "whereis/1 must return the registered pid"
+        );
+    }
+
+    /// Unregister, then whereis returns undefined.
+    #[test]
+    fn unregister_then_whereis_returns_undefined() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let name_atom = at.intern("my_server").unwrap();
+        let name = Term(Repr::Atom(name_atom.clone()));
+
+        bif_register_inner(&caller, name.clone(), target_term, &mut pt).unwrap();
+        let unreg = bif_unregister_name_inner(&caller, name.clone(), &mut pt).unwrap();
+        assert!(
+            is_atom_named(&unreg, "true"),
+            "unregister/1 must return true"
+        );
+
+        let where_result = bif_whereis_inner(&caller, name, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&where_result, "undefined"),
+            "whereis after unregister must return undefined"
+        );
+    }
+
+    /// Registering the same name twice raises badarg.
+    #[test]
+    fn register_duplicate_name_raises_badarg() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let p1_erl = pt.spawn(SpawnOpts::default());
+        let p2_erl = pt.spawn(SpawnOpts::default());
+        let name = Term(Repr::Atom(at.intern("foo").unwrap()));
+
+        bif_register_inner(
+            &caller,
+            name.clone(),
+            Term(Repr::Pid(Pid::new(p1_erl.clone()))),
+            &mut pt,
+        )
+        .unwrap();
+
+        let err = bif_register_inner(&caller, name, Term(Repr::Pid(Pid::new(p2_erl))), &mut pt)
+            .unwrap_err();
+        assert!(
+            matches!(err.class, dreamvm_error::Class::Error),
+            "double-register must raise badarg"
+        );
+    }
+
+    /// A pid that already has a name cannot be registered again.
+    #[test]
+    fn register_pid_already_named_raises_badarg() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = || Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let name1 = Term(Repr::Atom(at.intern("name_one").unwrap()));
+        let name2 = Term(Repr::Atom(at.intern("name_two").unwrap()));
+
+        bif_register_inner(&caller, name1, target_term(), &mut pt).unwrap();
+
+        let err = bif_register_inner(&caller, name2, target_term(), &mut pt).unwrap_err();
+        assert!(
+            matches!(err.class, dreamvm_error::Class::Error),
+            "registering an already-named pid must raise badarg"
+        );
+    }
+
+    /// Registering the atom `undefined` is rejected.
+    ///
+    /// OTP register.c::erts_register_name: `name == am_undefined -> return 0`.
+    #[test]
+    fn register_undefined_atom_raises_badarg() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let undef = Term(Repr::Atom(at.intern("undefined").unwrap()));
+
+        let err = bif_register_inner(&caller, undef, target_term, &mut pt).unwrap_err();
+        assert!(
+            matches!(err.class, dreamvm_error::Class::Error),
+            "register of atom `undefined` must raise badarg"
+        );
+    }
+
+    /// Registering a non-atom name raises badarg.
+    #[test]
+    fn register_non_atom_name_raises_badarg() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        let err = bif_register_inner(&caller, Term::from(42i64), target_term, &mut pt).unwrap_err();
+        assert!(matches!(err.class, dreamvm_error::Class::Error));
+    }
+
+    /// Registering a non-pid raises badarg.
+    #[test]
+    fn register_non_pid_raises_badarg() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let name = Term(Repr::Atom(at.intern("foo").unwrap()));
+
+        let err = bif_register_inner(&caller, name, Term::from(42i64), &mut pt).unwrap_err();
+        assert!(matches!(err.class, dreamvm_error::Class::Error));
+    }
+
+    /// Register a dead pid (not in the table) raises badarg.
+    ///
+    /// OTP register.c::erts_register_name: `c_p->fvalue = am_notalive` when
+    /// the target pid is not found.
+    #[test]
+    fn register_dead_pid_raises_badarg() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let dead_erl = PidGenerator::local().next();
+        let dead_term = Term(Repr::Pid(Pid::new(dead_erl)));
+        let name = Term(Repr::Atom(at.intern("ghost").unwrap()));
+
+        let err = bif_register_inner(&caller, name, dead_term, &mut pt).unwrap_err();
+        assert!(
+            matches!(err.class, dreamvm_error::Class::Error),
+            "registering a dead pid must raise badarg"
+        );
+    }
+
+    /// whereis of an unregistered name returns the atom `undefined`.
+    ///
+    /// OTP bif.c::whereis_1: `erts_whereis_name_to_id` returns `am_undefined`
+    /// when the name is not found.
+    #[test]
+    fn whereis_unregistered_returns_undefined() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let name = Term(Repr::Atom(at.intern("nobody_home").unwrap()));
+
+        let result = bif_whereis_inner(&caller, name, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&result, "undefined"),
+            "whereis of unregistered name must return the atom `undefined`"
+        );
+    }
+
+    /// whereis of a non-atom raises badarg.
+    #[test]
+    fn whereis_non_atom_raises_badarg() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let err = bif_whereis_inner(&caller, Term::from(1i64), &mut pt).unwrap_err();
+        assert!(matches!(err.class, dreamvm_error::Class::Error));
+    }
+
+    /// unregister of an unregistered name raises badarg.
+    ///
+    /// OTP bif.c::unregister_1: `res == 0 -> BIF_ERROR(BADARG)`.
+    #[test]
+    fn unregister_unknown_name_raises_badarg() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let name = Term(Repr::Atom(at.intern("nobody").unwrap()));
+
+        let err = bif_unregister_name_inner(&caller, name, &mut pt).unwrap_err();
+        assert!(
+            matches!(err.class, dreamvm_error::Class::Error),
+            "unregister of unknown name must raise badarg"
+        );
+    }
+
+    /// unregister of a non-atom raises badarg.
+    #[test]
+    fn unregister_non_atom_raises_badarg() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let err = bif_unregister_name_inner(&caller, Term::from(99i64), &mut pt).unwrap_err();
+        assert!(matches!(err.class, dreamvm_error::Class::Error));
+    }
+
+    /// registered/0 returns all registered names as a list.
+    #[test]
+    fn registered_0_lists_names() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let p1 = pt.spawn(SpawnOpts::default());
+        let p2 = pt.spawn(SpawnOpts::default());
+        let name1 = Term(Repr::Atom(at.intern("alpha").unwrap()));
+        let name2 = Term(Repr::Atom(at.intern("beta").unwrap()));
+
+        bif_register_inner(&caller, name1, Term(Repr::Pid(Pid::new(p1))), &mut pt).unwrap();
+        bif_register_inner(&caller, name2, Term(Repr::Pid(Pid::new(p2))), &mut pt).unwrap();
+
+        let result = bif_registered_inner(&caller, &mut pt).unwrap();
+        // Collect the list elements.
+        let mut names: Vec<String> = Vec::new();
+        let mut cur = &result;
+        loop {
+            match &cur.0 {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    if let Repr::Atom(a) = &cell.0.0 {
+                        names.push(a.atom().as_str().to_owned());
+                    }
+                    cur = &cell.1;
+                }
+                _ => break,
+            }
+        }
+        names.sort();
+        assert_eq!(names, vec!["alpha", "beta"]);
+    }
+
+    /// A registered name is freed when its process exits.
+    ///
+    /// OTP: `erl_process.c::erts_continue_exit_process` calls
+    /// `unregister_process` which clears `proc->common.u.alive.reg`.
+    #[test]
+    fn name_freed_on_process_exit() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let name = Term(Repr::Atom(at.intern("dying_server").unwrap()));
+
+        bif_register_inner(&caller, name.clone(), target_term, &mut pt).unwrap();
+
+        // Verify it is registered.
+        let w1 = bif_whereis_inner(&caller, name.clone(), &mut pt).unwrap();
+        assert!(
+            matches!(&w1.0, Repr::Pid(_)),
+            "name must be visible before process exits"
+        );
+
+        // Exit the registered process.
+        use dreamvm_process::ExitReason;
+        pt.exit_process(&target_erl, ExitReason::Normal);
+
+        // After exit, whereis must return undefined.
+        let w2 = bif_whereis_inner(&caller, name, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&w2, "undefined"),
+            "whereis must return undefined after the registered process exits"
+        );
+    }
+
+    /// process_info/2 with key `registered_name` returns `{registered_name, Name}`
+    /// when registered and `[]` when not.
+    #[test]
+    fn process_info_registered_name_key() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = || Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let key = Term(Repr::Atom(at.intern("registered_name").unwrap()));
+
+        // Before registration: returns `[]`.
+        let before = bif_process_info_inner(&caller, target_term(), key.clone(), &mut pt).unwrap();
+        assert!(
+            matches!(&before.0, Repr::Nil),
+            "registered_name must return [] when process has no name"
+        );
+
+        // Register the process.
+        let name = Term(Repr::Atom(at.intern("my_named_proc").unwrap()));
+        bif_register_inner(&caller, name, target_term(), &mut pt).unwrap();
+
+        // After registration: returns `{registered_name, my_named_proc}`.
+        let after = bif_process_info_inner(&caller, target_term(), key, &mut pt).unwrap();
+        if let Repr::Tuple(elems) = &after.0 {
+            assert_eq!(elems.len(), 2);
+            assert!(is_atom_named(&elems[0], "registered_name"));
+            assert!(is_atom_named(&elems[1], "my_named_proc"));
+        } else {
+            panic!("process_info registered_name must return a 2-tuple when name is set");
+        }
+    }
+
+    // B.4 registry BIFs registered in PROCESS_BIF_REGISTRY.
+    #[test]
+    fn process_bif_table_lookup_finds_registry_bifs() {
+        let t = ProcessBifTable::new();
+        assert!(t.lookup("erlang", "register", 2).is_some());
+        assert!(t.lookup("erlang", "unregister", 1).is_some());
+        assert!(t.lookup("erlang", "whereis", 1).is_some());
+        assert!(t.lookup("erlang", "registered", 0).is_some());
     }
 }

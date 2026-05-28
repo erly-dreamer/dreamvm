@@ -61,6 +61,9 @@ pub use process::{
     ProcessBifEntry,
     ProcessBifFn,
     ProcessBifTable,
+    // v0.4 name registry BIF costs.
+    REGISTER_COST,
+    REGISTERED_COST,
     // Reduction costs for the migrated v0.2 BIFs (preserved for backward compat).
     SELF_COST,
     SEND_COST,
@@ -69,6 +72,8 @@ pub use process::{
     SPAWN_COST,
     SPAWN_LINK_COST,
     UNLINK_COST,
+    UNREGISTER_COST,
+    WHEREIS_COST,
     // Public helper for exit/2 signal dispatch (used by the signal-queue integration).
     do_exit_2,
 };
