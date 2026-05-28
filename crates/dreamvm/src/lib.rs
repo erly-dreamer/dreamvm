@@ -253,6 +253,17 @@ pub struct Vm {
     atom_table: dreamvm_atom_table::AtomTable,
     bif_table: dreamvm_bif_erlang::BifTable,
     modules: ModuleStore,
+    /// Multi-thread tokio runtime kept alive for the VM's lifetime.
+    ///
+    /// The async BIFs (`gen_tcp:*`, `ssl:*`) resolve the ambient runtime via
+    /// `tokio::runtime::Handle::current()` and `block_on` their futures. The
+    /// scheduler loop runs synchronously on the calling thread (not as a
+    /// runtime worker task), so we enter this runtime's handle around the
+    /// execution paths (`call`, `run_scheduled`) with `handle().enter()`.
+    /// That makes `Handle::current()` resolve while keeping the executing
+    /// thread a non-worker thread, where `block_on` is valid. Entering the
+    /// handle on a worker thread instead would make `block_on` panic.
+    runtime: tokio::runtime::Runtime,
 }
 
 impl Vm {
@@ -266,10 +277,18 @@ impl Vm {
     /// Performance: under 100us cold (atom-table init + BIF inventory walk
     /// + empty registry allocation).
     pub fn new() -> Self {
+        // Build the runtime once at construction. A failure here is an
+        // unrecoverable init fault (no OS threads / fd exhaustion), so
+        // fail-fast is correct: there is no VM to run without it.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime for DREAM VM");
         Self {
             atom_table: dreamvm_atom_table::AtomTable::default(),
             bif_table: build_bif_table(),
             modules: ModuleStore::new(),
+            runtime,
         }
     }
 
@@ -358,6 +377,12 @@ impl Vm {
     /// Covers: two atom interns, one `HashMap` lookup, one
     /// `call_function` entry.
     pub fn call(&self, module: &str, function: &str, args: &[Term]) -> Result<Term, VmError> {
+        // Enter the VM runtime handle so async BIFs (gen_tcp/ssl) can resolve
+        // `Handle::current()` and `block_on`. The interpreter runs on this
+        // (non-worker) thread, so `block_on` is valid here. The guard is held
+        // for the duration of the call.
+        let _guard = self.runtime.handle().enter();
+
         let module_idx = self
             .atom_table
             .intern(module)
@@ -415,6 +440,12 @@ impl Vm {
         function: &str,
         args: &[Term],
     ) -> Result<Term, VmError> {
+        // Enter the VM runtime handle so async BIFs (gen_tcp/ssl) invoked by
+        // scheduled processes can resolve `Handle::current()` and `block_on`.
+        // The scheduler drives processes synchronously on this (non-worker)
+        // thread, so `block_on` is valid. The guard is held for the run.
+        let _guard = self.runtime.handle().enter();
+
         let module_idx = self
             .atom_table
             .intern(module)
@@ -514,6 +545,28 @@ mod tests {
             matches!(err, VmError::UnknownModule(_)),
             "expected UnknownModule before any load, got: {err:?}"
         );
+    }
+
+    /// The VM owns a live tokio runtime, and entering its handle (as the
+    /// `call`/`run_scheduled` paths do) makes `Handle::current()` resolve on
+    /// the executing thread without making that thread a runtime worker. This
+    /// is the exact invariant the async `gen_tcp:*`/`ssl:*` BIFs rely on:
+    /// `Handle::current().block_on(..)` is valid on a non-worker thread with
+    /// an entered handle, and panics inside a worker task.
+    #[test]
+    fn vm_runtime_handle_resolves_when_entered() {
+        let vm = Vm::new();
+        // Before entering, this thread has no ambient runtime.
+        assert!(tokio::runtime::Handle::try_current().is_err());
+
+        let _guard = vm.runtime.handle().enter();
+        let handle = tokio::runtime::Handle::try_current()
+            .expect("entering the VM runtime handle must make Handle::current() resolve");
+
+        // block_on is valid here: non-worker thread, entered handle. If the
+        // entered thread were a worker task, this would panic.
+        let sum = handle.block_on(async { 2 + 2 });
+        assert_eq!(sum, 4);
     }
 
     #[test]

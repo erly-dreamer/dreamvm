@@ -66,7 +66,8 @@ use tokio::sync::Mutex;
 use tokio_rustls::TlsAcceptor;
 
 use crate::atoms::{
-    atom_badarg, atom_closed, atom_einval, atom_enoent, atom_error, atom_ok, atom_timeout,
+    atom_badarg, atom_closed, atom_einval, atom_enoent, atom_error, atom_no_runtime, atom_ok,
+    atom_timeout,
 };
 use crate::resource::{
     TlsListenerState, TlsSocketState, tls_listener_accept, tls_listener_close, tls_socket_close,
@@ -140,9 +141,16 @@ fn io_error_term(e: &std::io::Error) -> Term {
     Term::atom(atom)
 }
 
-/// Get the tokio handle; panics if called outside a tokio runtime context.
-fn tokio_handle() -> tokio::runtime::Handle {
-    tokio::runtime::Handle::current()
+/// Get the tokio runtime handle for the current thread.
+///
+/// The VM enters a runtime handle on the scheduler thread at startup
+/// (`dreamvm::Vm::run`), so under normal operation this resolves. When no
+/// runtime is present, degrade gracefully to a catchable `error:no_runtime`
+/// rather than panicking and tearing down the scheduler thread: a crashing
+/// VM is worse than a typed error (resilience model).
+fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
+    tokio::runtime::Handle::try_current()
+        .map_err(|_| Exception::error(Term::atom(atom_no_runtime())))
 }
 
 /// Extract a binary or character-list as `Vec<u8>`.
@@ -314,7 +322,7 @@ pub(crate) fn bif_listen_2_inner(port_term: Term, opts_term: Term) -> Result<Ter
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-    let handle = tokio_handle();
+    let handle = tokio_handle()?;
     let listener_result = handle.block_on(async { TcpListener::bind(addr).await });
 
     match listener_result {
@@ -352,7 +360,7 @@ pub(crate) fn bif_transport_accept_1_inner(listener_term: Term) -> Result<Term, 
         .with_value(|ls| ls.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle();
+    let handle = tokio_handle()?;
     let result = handle.block_on(tls_listener_accept(&inner_arc));
 
     match result {
@@ -453,7 +461,7 @@ pub(crate) fn bif_accept_2_inner(
         .with_value(|ls| ls.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle();
+    let handle = tokio_handle()?;
     let result = match timeout_ms {
         None => handle.block_on(tls_listener_accept(&inner_arc)),
         Some(ms) => {
@@ -508,7 +516,7 @@ pub(crate) fn bif_send_2_inner(socket_term: Term, data_term: Term) -> Result<Ter
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle();
+    let handle = tokio_handle()?;
     let result = handle.block_on(tls_socket_send(&inner_arc, data));
 
     match result {
@@ -545,7 +553,7 @@ pub(crate) fn bif_recv_2_inner(socket_term: Term, length_term: Term) -> Result<T
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle();
+    let handle = tokio_handle()?;
     let result = handle.block_on(tls_socket_recv(&inner_arc, length));
 
     match result {
@@ -585,7 +593,7 @@ pub(crate) fn bif_recv_3_inner(
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle();
+    let handle = tokio_handle()?;
     let result = match timeout_ms {
         None => handle.block_on(tls_socket_recv(&inner_arc, length)),
         Some(ms) => {
@@ -628,7 +636,7 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
     };
 
     let key = rref.as_ptr() as usize;
-    let handle = tokio_handle();
+    let handle = tokio_handle()?;
 
     // Try as a TLS socket first, then as a TLS listener.
     let socket_arc = TLS_SOCKET_TABLE.with(|t| {
@@ -683,7 +691,7 @@ pub(crate) fn bif_peercert_1_inner(socket_term: Term) -> Result<Term, Exception>
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle();
+    let handle = tokio_handle()?;
     let cert_opt = handle.block_on(tls_socket_peercert(&inner_arc));
 
     match cert_opt {
@@ -1389,5 +1397,39 @@ mod tests {
 
         let _ = bif_close_1_inner(server_rref_t);
         let _ = bif_close_1_inner(listener_rref_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // Graceful degradation: no runtime present
+    // -----------------------------------------------------------------------
+
+    /// With no tokio runtime entered on the current thread, `tokio_handle()`
+    /// (the shared gate every `ssl:*` BIF passes through before `block_on`)
+    /// must return a catchable `error:no_runtime` exception rather than
+    /// panicking and tearing down the scheduler thread (resilience model).
+    ///
+    /// Runs on a fresh OS thread with no `EnterGuard` so the absence of a
+    /// runtime is deterministic regardless of what sibling tests entered.
+    #[test]
+    fn tokio_handle_without_runtime_returns_no_runtime_error() {
+        let outcome = std::thread::spawn(|| {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "test thread must have no entered runtime"
+            );
+            tokio_handle().map(|_| ())
+        })
+        .join()
+        .expect("worker thread must not panic");
+
+        let exc = outcome.expect_err("tokio_handle with no runtime must return an exception");
+        match &exc.value.0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "no_runtime",
+                "expected error:no_runtime, got {exc:?}"
+            ),
+            other => panic!("expected no_runtime atom reason, got {other:?}"),
+        }
     }
 }

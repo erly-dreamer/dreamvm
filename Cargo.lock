@@ -694,6 +694,7 @@ dependencies = [
  "dreamvm-test-fixtures",
  "erly-symbols",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
