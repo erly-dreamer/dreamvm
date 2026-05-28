@@ -19,6 +19,7 @@ use erly_etf::Term;
 use erly_symbols::Atom;
 
 use crate::error::DisasmError;
+use crate::types::BeamType;
 
 /// One decoded BEAM operand.
 ///
@@ -56,14 +57,15 @@ pub enum Operand {
     AllocList(Vec<Alloc>),
     /// `z=4`: literal-table reference, resolved to its [`Term`].
     Literal(Term),
-    /// `z=5`: type-annotated register. The annotation index into the
-    /// `Type` chunk is carried raw; the `Type`-chunk decode is the
-    /// documented v0.1 deferral (see scope doc).
+    /// `z=5`: type-annotated register. The annotation is resolved
+    /// through the `Type` chunk while retaining the raw table index.
     TypedReg {
         /// The annotated register (an `x`/`y`/`fr` operand).
         reg: Box<Operand>,
         /// Raw index into the `Type` chunk.
         type_index: u32,
+        /// Resolved external type-table entry.
+        typ: BeamType,
     },
     /// Resolve-pass upgrade of a `u` operand in an external-call / bif
     /// position, via `ImpT`.
@@ -133,15 +135,22 @@ pub(crate) struct Cursor<'a> {
     pos: usize,
     atoms: &'a [Atom],
     literals: &'a [Term],
+    types: &'a [BeamType],
 }
 
 impl<'a> Cursor<'a> {
-    pub(crate) fn new(bytes: &'a [u8], atoms: &'a [Atom], literals: &'a [Term]) -> Self {
+    pub(crate) fn new(
+        bytes: &'a [u8],
+        atoms: &'a [Atom],
+        literals: &'a [Term],
+        types: &'a [BeamType],
+    ) -> Self {
         Cursor {
             bytes,
             pos: 0,
             atoms,
             literals,
+            types,
         }
     }
 
@@ -287,7 +296,7 @@ impl<'a> Cursor<'a> {
                 self.resolve_literal(index)
             }
             // z=5: type-annotated register. decode_tr: a nested register
-            // operand, then a nested `u` type index carried raw.
+            // operand, then a nested `u` type index resolved via Type.
             5 => {
                 let reg = self.decode_operand()?;
                 let raw = self.decode_nested_u()?;
@@ -295,9 +304,15 @@ impl<'a> Cursor<'a> {
                     byte_len: 8,
                     offset: start,
                 })?;
+                let typ = self
+                    .types
+                    .get(type_index as usize)
+                    .cloned()
+                    .ok_or(DisasmError::TypeIndexOutOfRange { index: type_index })?;
                 Ok(Operand::TypedReg {
                     reg: Box::new(reg),
                     type_index,
+                    typ,
                 })
             }
             other => Err(DisasmError::InvalidExtendedTag {
@@ -509,7 +524,15 @@ mod tests {
     use std::str::FromStr;
 
     fn cursor<'a>(bytes: &'a [u8], atoms: &'a [Atom], lits: &'a [Term]) -> Cursor<'a> {
-        Cursor::new(bytes, atoms, lits)
+        Cursor::new(bytes, atoms, lits, &[])
+    }
+
+    fn integer_type() -> BeamType {
+        BeamType {
+            kinds: vec![crate::types::BeamTypeKind::Integer],
+            numeric_range: None,
+            bitstring_unit: None,
+        }
     }
 
     fn decode_one(bytes: &[u8]) -> Operand {
@@ -674,16 +697,30 @@ mod tests {
     #[test]
     fn extended_typed_register_carries_raw_index() {
         // z sub=5 (typed reg): 0b0101_0_111. Nested register (x,0) then
-        // nested u type index 3.
+        // nested u type index 0.
         let b0 = 0b0101_0_111;
-        let bytes = [b0, tag4(3, 0), tag4(0, 3)];
+        let bytes = [b0, tag4(3, 0), tag4(0, 0)];
+        let types = vec![integer_type()];
+        let mut c = Cursor::new(&bytes, &[], &[], &types);
         assert_eq!(
-            decode_one(&bytes),
+            c.decode_operand().unwrap(),
             Operand::TypedReg {
                 reg: Box::new(Operand::XReg(0)),
-                type_index: 3,
+                type_index: 0,
+                typ: integer_type(),
             }
         );
+    }
+
+    #[test]
+    fn extended_typed_register_index_out_of_range_is_typed_error() {
+        let b0 = 0b0101_0_111;
+        let bytes = [b0, tag4(3, 0), tag4(0, 0)];
+        let mut c = cursor(&bytes, &[], &[]);
+        assert!(matches!(
+            c.decode_operand(),
+            Err(DisasmError::TypeIndexOutOfRange { index: 0 })
+        ));
     }
 
     #[test]

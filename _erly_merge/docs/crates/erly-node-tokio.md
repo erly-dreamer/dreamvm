@@ -64,7 +64,7 @@ intake and `AsyncAdapter::poll().await`.
 
 **Out-of-domain**:
 
-- TLS distribution (deferred until Mode B/C acceptor is unblocked
+- TLS distribution (deferred until Mode B/C acceptor wiring lands
   and `erly-erldist-tls-tokio` adds a production-grade async
   acceptor path).
 - Node-hosted capability clients (`Node::start_X`, ADR 0025) --
@@ -73,12 +73,11 @@ intake and `AsyncAdapter::poll().await`.
 
 **Deferred**:
 
-- **Mode B (inbound acceptor)**: blocked on the async acceptor-path
-  handshake bug in `erly-erldist-tokio` (tracked under
-  `#[ignore]`'d test `listener_accept_no_epmd` in that crate). Once
-  fixed: bind a `tokio::net::TcpListener`, run an accept loop, spawn
-  a drive task per accepted connection exactly as the outbound path
-  does.
+- **Mode B (inbound acceptor)**: deferred until this crate grows the
+  inbound wiring. `erly-erldist-tokio` now has a green listener
+  accept smoke test; this crate still needs to bind a
+  `tokio::net::TcpListener`, run an accept loop, and spawn a drive
+  task per accepted connection exactly as the outbound path does.
 - **Mode C (EPMD registration + visible cluster member)**: requires
   Mode B plus `erly_epmd_tokio::register()` after the listener
   binds. Unblocked at the same time as Mode B.

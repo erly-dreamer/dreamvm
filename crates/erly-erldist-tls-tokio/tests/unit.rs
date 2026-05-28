@@ -235,16 +235,3 @@ async fn peer_info_is_correct() {
     // From the acceptor's perspective, the peer is the client.
     assert_eq!(server_conn.peer().name.host(), "127.0.0.1");
 }
-
-#[tokio::test]
-async fn acceptor_handshake_test() {
-    // TODO (Wave 6 blocker): the acceptor-path dist handshake state machine has
-    // a known issue mirrored from erly-erldist-tokio (see
-    // crates/erly-erldist-tokio/tests/realotp.rs for the acceptor-path ignore).
-    // The TLS layer does not change the handshake state machine; the same root
-    // cause applies. This test is #[ignore]d until Wave 6 fixes the underlying
-    // handshake state machine bug.
-    //
-    // The initiator path (tested in insecure_mode_connect_accept and
-    // server_auth_mode_connect_accept above) works correctly.
-}

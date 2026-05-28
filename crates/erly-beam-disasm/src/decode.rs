@@ -12,6 +12,7 @@ use crate::error::DisasmError;
 use crate::opcodes::{self, Opcode};
 use crate::operand::{Cursor, Operand};
 use crate::resolve::{self, FunctionTable};
+use crate::types;
 
 /// A fully decoded and resolved module disassembly.
 #[derive(Debug, Clone, PartialEq)]
@@ -116,9 +117,10 @@ pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
         Some(Err(e)) => return Err(DisasmError::chunk_decode("LitT", e)),
         None => Vec::new(),
     };
+    let type_table = types::decode_type_table(beam.chunk(b"Type").map(|c| c.data))?;
 
     // --- Flat instruction decode -----------------------------------------
-    let raw = decode_stream(stream, atoms, &literals)?;
+    let raw = decode_stream(stream, atoms, &literals, &type_table)?;
 
     // --- Function chunking -----------------------------------------------
     let chunks = chunk_functions(raw)?;
@@ -225,8 +227,9 @@ fn decode_stream(
     stream: &[u8],
     atoms: &[Atom],
     literals: &[Term],
+    types: &[types::BeamType],
 ) -> Result<Vec<RawInstruction>, DisasmError> {
-    let mut cursor = Cursor::new(stream, atoms, literals);
+    let mut cursor = Cursor::new(stream, atoms, literals, types);
     let mut out = Vec::new();
     while !cursor.is_empty() {
         let (num, offset) = cursor.read_opcode()?;

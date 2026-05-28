@@ -35,14 +35,10 @@
 //! reverses (line numbers are for the `~/github/erlang/otp` checkout,
 //! `lib/compiler/src/beam_disasm.erl`, OTP 29).
 //!
-//! One model difference is tolerated by design (a documented deferral,
-//! NOT a papered-over bug):
-//!
-//!   - **`z=5` typed registers.** `beam_disasm` resolves the type via
-//!     the Type chunk and emits `{tr,Reg,TypeTerm}`; erly carries the
-//!     raw type index in `TypedReg { reg, type_index }` (documented
-//!     deferral). The adapter compares the underlying register and
-//!     tolerates the type detail. See `resolve_arg(#tr{r=Reg})` ~1426.
+//! For `z=5` typed registers, both sides resolve the Type-table summary:
+//! `beam_disasm` emits `{tr,Reg,TypeTerm}`, while erly keeps the raw type
+//! index and the decoded summary in `TypedReg`. The adapter compares both.
+//! See `resolve_arg(#tr{r=Reg})` ~1426.
 //!
 //! Note on `line` instructions: OTP 29 `beam_disasm:file/1` emits
 //! `{line,[{location,File,Line}]}` for real locations and `{line,[]}`
@@ -51,7 +47,8 @@
 //! adapter compares that side channel for `line`.
 
 use erly_beam_disasm::{
-    Alloc, AllocKind, Instruction, Lambda, Operand, SourceLocation, disassemble,
+    Alloc, AllocKind, BeamType, BeamTypeBound, BeamTypeKind, BeamTypeRange, Instruction, Lambda,
+    Operand, SourceLocation, disassemble,
 };
 use erly_beam_format::ParsedBeam;
 use erly_etf::{Term, decode_with_prefix};
@@ -133,6 +130,8 @@ enum Cmp {
     Lambda(String, String, u32, u32),
     /// A character (`h` tag). Rare; kept for completeness.
     Char(u32),
+    /// A typed register: resolved register plus decoded Type-table summary.
+    TypedReg(Box<Cmp>, BeamType),
 }
 
 // ---------------------------------------------------------------------
@@ -160,10 +159,9 @@ fn our_operand(op: &Operand) -> Cmp {
         // every other literal compares by ETF encoding.
         Operand::Literal(Term::Float(f)) => Cmp::Float(f.value().to_bits()),
         Operand::Literal(t) => Cmp::Literal(encode_term(t)),
-        // z=5: compare the underlying register, tolerate the raw type
-        // index (documented deferral). beam_disasm resolves the type;
-        // we carry the index. resolve_arg(#tr{}) ~1426.
-        Operand::TypedReg { reg, .. } => our_operand(reg),
+        Operand::TypedReg { reg, typ, .. } => {
+            Cmp::TypedReg(Box::new(our_operand(reg)), typ.clone())
+        }
         Operand::ExtFunc {
             module,
             function,
@@ -294,9 +292,7 @@ fn ref_tuple_operand(elems: &[Term]) -> Cmp {
             Cmp::List(elements.iter().map(ref_operand).collect())
         }
         ("list", [Term::Nil]) => Cmp::List(Vec::new()),
-        // {tr,Reg,Type}: typed register. Compare the underlying
-        // register; tolerate the resolved type. resolve_arg(#tr{}) ~1426.
-        ("tr", [reg, _ty]) => ref_operand(reg),
+        ("tr", [reg, ty]) => Cmp::TypedReg(Box::new(ref_operand(reg)), ref_beam_type(ty)),
         // {alloc,[{words,W},{floats,F},{funs,Fu}]}: z=3 alloc-list as it
         // appears in test_heap / allocate_heap.
         ("alloc", [Term::List { elements, tail }]) => {
@@ -340,7 +336,155 @@ fn normalise_nil(c: Cmp) -> Cmp {
     match c {
         Cmp::Atom(Some(s)) if s == "nil" => Cmp::Atom(None),
         Cmp::List(items) => Cmp::List(items.into_iter().map(normalise_nil).collect()),
+        Cmp::TypedReg(reg, typ) => Cmp::TypedReg(Box::new(normalise_nil(*reg)), typ),
         other => other,
+    }
+}
+
+fn ref_beam_type(t: &Term) -> BeamType {
+    match t {
+        Term::Atom(a) if a.as_str() == "any" => BeamType {
+            kinds: vec![
+                BeamTypeKind::Atom,
+                BeamTypeKind::Bitstring,
+                BeamTypeKind::Cons,
+                BeamTypeKind::Float,
+                BeamTypeKind::Fun,
+                BeamTypeKind::Integer,
+                BeamTypeKind::Map,
+                BeamTypeKind::Nil,
+                BeamTypeKind::Pid,
+                BeamTypeKind::Port,
+                BeamTypeKind::Reference,
+                BeamTypeKind::Tuple,
+                BeamTypeKind::NativeRecord,
+            ],
+            numeric_range: None,
+            bitstring_unit: Some(1),
+        },
+        Term::Atom(a) => match a.as_str() {
+            "pid" => beam_type(vec![BeamTypeKind::Pid], None, None),
+            "port" => beam_type(vec![BeamTypeKind::Port], None, None),
+            "reference" => beam_type(vec![BeamTypeKind::Reference], None, None),
+            "nil" => beam_type(vec![BeamTypeKind::Nil], None, None),
+            other => panic!("unsupported bare type atom {other}"),
+        },
+        Term::Tuple(elems) => ref_beam_type_tuple(elems),
+        other => panic!("unexpected beam_disasm type term: {other:?}"),
+    }
+}
+
+fn ref_beam_type_tuple(elems: &[Term]) -> BeamType {
+    let tag = match elems.first() {
+        Some(Term::Atom(a)) => a.as_str(),
+        _ => panic!("type tuple without an atom tag: {elems:?}"),
+    };
+    match (tag, &elems[1..]) {
+        ("t_atom", [_]) => beam_type(vec![BeamTypeKind::Atom], None, None),
+        ("t_bs_matchable" | "t_bitstring", [unit]) => beam_type(
+            vec![BeamTypeKind::Bitstring],
+            None,
+            Some(int_of(unit) as u16),
+        ),
+        ("t_cons", [_, _]) => beam_type(vec![BeamTypeKind::Cons], None, None),
+        ("t_float", [_]) => beam_type(vec![BeamTypeKind::Float], None, None),
+        ("t_fun", [_, _, _]) => beam_type(vec![BeamTypeKind::Fun], None, None),
+        ("t_integer", [range]) => {
+            beam_type(vec![BeamTypeKind::Integer], ref_numeric_range(range), None)
+        }
+        ("t_number", [range]) => beam_type(
+            vec![BeamTypeKind::Float, BeamTypeKind::Integer],
+            ref_numeric_range(range),
+            None,
+        ),
+        ("t_map", [_, _]) => beam_type(vec![BeamTypeKind::Map], None, None),
+        ("t_tuple", [_, _, _]) => beam_type(vec![BeamTypeKind::Tuple], None, None),
+        ("t_record", [_, _]) => beam_type(vec![BeamTypeKind::NativeRecord], None, None),
+        ("t_union", [atom, list, number, tuple_set, native_record_set, other]) => {
+            ref_union_type([atom, list, number, tuple_set, native_record_set, other])
+        }
+        other => panic!("unrecognised beam_disasm type tuple {tag:?}: {other:?}"),
+    }
+}
+
+fn ref_union_type(parts: [&Term; 6]) -> BeamType {
+    let mut kinds = Vec::new();
+    let mut numeric_range = None;
+    let mut bitstring_unit = None;
+    for part in parts {
+        if is_none_type(part) {
+            continue;
+        }
+        let part_type = ref_beam_type(part);
+        for kind in part_type.kinds {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        if part_type.numeric_range.is_some() {
+            numeric_range = part_type.numeric_range;
+        }
+        if part_type.bitstring_unit.is_some() {
+            bitstring_unit = part_type.bitstring_unit;
+        }
+    }
+    kinds.sort_by_key(type_kind_order);
+    beam_type(kinds, numeric_range, bitstring_unit)
+}
+
+fn is_none_type(t: &Term) -> bool {
+    matches!(t, Term::Atom(a) if a.as_str() == "none")
+}
+
+fn type_kind_order(kind: &BeamTypeKind) -> u8 {
+    match kind {
+        BeamTypeKind::Atom => 0,
+        BeamTypeKind::Bitstring => 1,
+        BeamTypeKind::Cons => 2,
+        BeamTypeKind::Float => 3,
+        BeamTypeKind::Fun => 4,
+        BeamTypeKind::Integer => 5,
+        BeamTypeKind::Map => 6,
+        BeamTypeKind::Nil => 7,
+        BeamTypeKind::Pid => 8,
+        BeamTypeKind::Port => 9,
+        BeamTypeKind::Reference => 10,
+        BeamTypeKind::Tuple => 11,
+        BeamTypeKind::NativeRecord => 12,
+    }
+}
+
+fn ref_numeric_range(t: &Term) -> Option<BeamTypeRange> {
+    match t {
+        Term::Atom(a) if a.as_str() == "any" => None,
+        Term::Tuple(bounds) if bounds.len() == 2 => Some(BeamTypeRange {
+            low: ref_bound(&bounds[0]),
+            high: ref_bound(&bounds[1]),
+        }),
+        other => panic!("unexpected numeric range term: {other:?}"),
+    }
+}
+
+fn ref_bound(t: &Term) -> BeamTypeBound {
+    match t {
+        Term::Atom(a) if a.as_str() == "-inf" => BeamTypeBound::NegInf,
+        Term::Atom(a) if a.as_str() == "+inf" => BeamTypeBound::PosInf,
+        Term::SmallInteger(n) => BeamTypeBound::Value(i64::from(*n)),
+        Term::Integer(n) => BeamTypeBound::Value(i64::from(*n)),
+        Term::BigInt(b) => BeamTypeBound::Value(bigint_to_i64(b)),
+        other => panic!("unexpected type bound term: {other:?}"),
+    }
+}
+
+fn beam_type(
+    kinds: Vec<BeamTypeKind>,
+    numeric_range: Option<BeamTypeRange>,
+    bitstring_unit: Option<u16>,
+) -> BeamType {
+    BeamType {
+        kinds,
+        numeric_range,
+        bitstring_unit,
     }
 }
 

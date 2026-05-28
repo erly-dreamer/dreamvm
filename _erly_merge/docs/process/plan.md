@@ -36,21 +36,13 @@ See `loop.md` for how to update this file.
 
 **Post-OTP-29 handoff.** OTP 29 release-readiness is complete.
 The next active work is to choose the next planned buildout item
-from the carried-forward follow-ups below or the roadmap. Do not
-start the ignored async acceptor-path handshake bug casually; its
-trigger remains Wave 6 `erly-node-tokio`.
+from the carried-forward follow-ups below or the roadmap.
 
 Definition of done for this chunk:
 - A new item is selected deliberately and moved into *Now* with
   its crate scope doc(s) named.
 
 ### Carried-forward follow-ups (gated, with engineering reasons)
-- **Async acceptor-path handshake bug.** The ignored
-  `erly-erldist-tokio::realotp::listener_accept_no_epmd` test
-  captures a loopback acceptor handshake regression. The
-  initiator path works and is covered by sibling-equivalence
-  tests. **Trigger:** before Wave 6 `erly-node-tokio`, where
-  the acceptor path becomes load-bearing.
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
   per ADR 0030: adapter `waker()` + per-peer thread + remove
   `tick` + add `with_peer` / `fan_out` / `poll_events` /
@@ -61,8 +53,8 @@ Definition of done for this chunk:
 - **Host-tokio Mode A scaffolding** (one crate today):
   `erly-erpc-host-tokio` ships a `SpawnHandler` that returns
   `Reply(default_refused())` with `#[allow(dead_code)]`
-  `PendingEntry` / `results_tx` plumbing. **Unblocked by:** the
-  async-acceptor fix above. Handler then flips to
+  `PendingEntry` / `results_tx` plumbing. **Trigger:** Mode B/C
+  inbound wiring in `erly-node-tokio`. Handler then flips to
   `Defer(handle)` mirroring `erly-erpc-host-blocking`.
 - **Wave 4 remaining (2 crates):**
   - `erly-eprof-tokio` -- gleader-discipline async wrapper. An

@@ -10,8 +10,8 @@ description = "Mode-A (initiator-only) tokio async BEAM node: identity allocatio
 # erly-erldist-tokio (layer 5, same-layer DAG with erly-epmd-tokio L5).
 # Rewrite of erly-node-blocking with Arc<tokio::sync::Mutex<NodeCore>> per
 # ADR 0028 ("erly-node-tokio is a rewrite, not a port"). Mode A (initiator-
-# only) ships in v0.1; Mode B/C deferred until the async acceptor handshake
-# bug in erly-erldist-tokio is fixed.
+# only) ships in v0.1; Mode B/C deferred until this crate grows inbound
+# accept-loop wiring.
 # Surface declared in docs/crates/erly-node-tokio.md.
 
 [dependencies]

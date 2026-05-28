@@ -8,8 +8,8 @@
 //!
 //! **v0.1 scope: Mode A only.** The node does not bind a TCP listener or
 //! register with EPMD. Mode B/C (inbound acceptor + EPMD registration) are
-//! deferred until the async acceptor-path handshake bug in
-//! `erly-erldist-tokio` is fixed. See `docs/crates/erly-node-tokio.md`.
+//! deferred until this crate grows inbound accept-loop wiring. See
+//! `docs/crates/erly-node-tokio.md`.
 //!
 //! Layer 7 per `crates/xtask/src/main.rs::layer_map`.
 

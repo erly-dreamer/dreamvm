@@ -124,8 +124,8 @@ fn non_erpc_mfa_is_refused() {
 #[test]
 fn erpc_execute_call_is_refused_until_mode_b_lands() {
     // At v0.1 Mode A, the handler stubs Refused (no inbound connections anyway).
-    // Gated on the async acceptor-path handshake bug in `erly-erldist-tokio`;
-    // once that lands, Mode B/C enables real `Defer(handle)` dispatch here.
+    // Once Mode B/C lands in `erly-node-tokio`, real inbound spawn requests
+    // enable `Defer(handle)` dispatch here.
     let (handler, _host) = ErpcHost::build(|_call: ErpcCall| async { Term::Nil });
     let decision = handler.handle(erpc_spawn_request());
     assert!(

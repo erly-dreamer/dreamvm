@@ -27,6 +27,24 @@ fn make_local_identity(name: &str, creation: u32) -> HandshakeIdentity {
     )
 }
 
+fn make_acceptor_identity(name: &str, creation: u32) -> HandshakeIdentity {
+    HandshakeIdentity::new(
+        NodeName::parse(name).expect("static valid"),
+        creation,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    )
+}
+
+fn make_static_initiator_identity(name: &str, creation: u32) -> HandshakeIdentity {
+    HandshakeIdentity::new(
+        NodeName::parse(name).expect("static valid"),
+        creation,
+        HandshakeRole::Initiator,
+        DFlags::default(),
+    )
+}
+
 fn fixture_connect_options(fixture: &OtpFixture) -> ConnectOptions {
     let epmd_opts = fixture.connect_options();
     ConnectOptions {
@@ -145,20 +163,12 @@ async fn sibling_equivalence_oracle() {
 // initiator on loopback. No real OTP node required.
 // ---------------------------------------------------------------------------
 
-// TODO (Wave 6 blocker, not Wave 2): the async acceptor-path handshake
-// returns `ClosedDuringHandshake { reason: Eof }` against the tokio
-// initiator in this loopback pairing. The initiator path works (see the
-// sibling-equivalence test above). The acceptor path needs the same
-// handshake-state-machine ordering review the blocking variant settled
-// during its buildout. Re-enable once acceptor flow is correct;
-// erly-node-tokio in Wave 6 will need this.
 #[tokio::test]
-#[ignore = "async acceptor handshake bug; fix before Wave 6 erly-node-tokio"]
 async fn listener_accept_no_epmd() {
     use erly_erldist_tokio::{AcceptOptions, bind_without_epmd, connect_at};
 
-    let local_acceptor = make_local_identity("erly_acceptor@127.0.0.1", 10);
-    let local_initiator = make_local_identity("erly_initiator@127.0.0.1", 11);
+    let local_acceptor = make_acceptor_identity("erly_acceptor@127.0.0.1", 10);
+    let local_initiator = make_static_initiator_identity("erly_initiator@127.0.0.1", 11);
 
     let listen_addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
     let accept_opts = AcceptOptions::default();
@@ -183,8 +193,14 @@ async fn listener_accept_no_epmd() {
         ),
     );
 
-    let server_conn = accepted.expect("accept should succeed");
-    let client_conn = initiated.expect("initiate should succeed");
+    let (server_conn, client_conn) = match (accepted, initiated) {
+        (Ok(server_conn), Ok(client_conn)) => (server_conn, client_conn),
+        (accepted, initiated) => panic!(
+            "loopback accept/connect failed: accept={:?}, initiate={:?}",
+            accepted.as_ref().err(),
+            initiated.as_ref().err()
+        ),
+    };
 
     // Both ends should agree on the peer identity.
     assert_eq!(

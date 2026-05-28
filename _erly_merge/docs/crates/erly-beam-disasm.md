@@ -130,9 +130,9 @@ pub enum Operand {
     AllocList(Vec<Alloc>),
     /// `z=4`: literal-table reference, resolved to its term.
     Literal(Term),
-    /// `z=5`: type-annotated register. The annotation index into the
-    /// `Type` chunk is carried raw; see the Type-chunk deferral.
-    TypedReg { reg: Box<Operand>, type_index: u32 },
+    /// `z=5`: type-annotated register. The raw Type-table index is
+    /// preserved and the external Type-table summary is resolved.
+    TypedReg { reg: Box<Operand>, type_index: u32, typ: BeamType },
     /// Resolve-pass upgrade of a `u` operand in an external-call /
     /// bif position, via `ImpT`.
     ExtFunc { module: Atom, function: Atom, arity: u32 },
@@ -148,6 +148,12 @@ pub struct Alloc { pub kind: AllocKind, pub value: u64 }   // Words|Floats|Funs
 pub struct Lambda {
     pub module: Atom, pub function: Atom, pub arity: u32,
     pub label: u32, pub index: u32, pub num_free: u32, pub old_uniq: u32,
+}
+
+pub struct BeamType {
+    pub kinds: Vec<BeamTypeKind>,
+    pub numeric_range: Option<BeamTypeRange>,
+    pub bitstring_unit: Option<u16>,
 }
 ```
 
@@ -219,17 +225,14 @@ NumFree:32, OldUniq:32>>]>>` (`beam_dict.erl`).
 
 ### Deferred (with engineering reason)
 
-- **`Type` chunk resolution for `z=5` operands.** Type-annotated
-  registers carry an index into the `Type` chunk; the chunk's format is
-  internal, versioned (v3 on OTP 28, v4 on OTP 29), and decoding it
-  pulls in `beam_types` lattice semantics that are a crate's worth of
-  work on their own. v0.1 carries the index raw in `TypedReg`. Trigger:
-  a consumer needs the resolved type. (`erly-types` has since landed, so
-  the lattice it could decode into now exists; the `beam_types` chunk
-  decode itself remains the crate's-worth-of-work blocker, awaiting
-  consumer demand.) This is in-domain-deferred, not
-  out-of-domain: the operand is decoded and located; only the index ->
-  type lattice step is held back.
+- **Full `beam_types` lattice lowering.** `z=5` operands now resolve
+  the `Type` chunk's external table summary (primary type bits plus
+  numeric bounds) and keep the raw table index. What remains deferred is
+  lowering that summary into the full OTP `beam_types` semantic lattice
+  or an `erly-types` equivalent. That is larger than disassembly: it
+  touches native-record, tuple-field, map-field, and compiler-internal
+  type semantics and may earn a focused crate once a second consumer
+  appears. This is in-domain-deferred, not out-of-domain.
 
 ## Definition of done for v0.1
 
@@ -311,10 +314,10 @@ already-parsed bytes. No logging (foundation tier returns data).
   is the lossless primitive and the regrouped view is derivable from
   it. Not a v0.1 gap -- speculative ergonomics per the
   scope-and-completeness bar.
-- **`Type`-chunk decode crate.** If `z=5` resolution, the `Dbgi` type
-  info, and `erly-types` all want the `beam_types` lattice decode, it
-  may earn its own focused crate rather than living here. Revisit when
-  the second consumer appears.
+- **`Type`-chunk lattice crate.** If `Dbgi` type info and
+  `erly-types` both want full `beam_types` lowering, it may earn its own
+  focused crate rather than living here. Revisit when the second
+  consumer appears.
 
 ## Notes on design choices
 

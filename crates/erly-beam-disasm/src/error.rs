@@ -115,10 +115,27 @@ pub enum DisasmError {
         /// The lambda index referenced.
         index: u64,
     },
+    /// A `z=5` typed-register operand named a Type-table index past
+    /// the end of the `Type` chunk.
+    TypeIndexOutOfRange {
+        /// The Type-table index referenced.
+        index: u32,
+    },
     /// The `FunT` chunk was present but its byte layout was malformed
     /// (short count word, or a body length not a multiple of the
     /// 24-byte entry stride).
     MalformedFunT {
+        /// Human-readable description of the layout fault.
+        what: &'static str,
+    },
+    /// The `Type` chunk was present with a version this decoder does
+    /// not understand.
+    UnsupportedTypeChunkVersion {
+        /// Version word from the `Type` chunk.
+        version: u32,
+    },
+    /// The `Type` chunk was present but malformed.
+    MalformedTypeChunk {
         /// Human-readable description of the layout fault.
         what: &'static str,
     },
@@ -199,7 +216,16 @@ impl fmt::Display for DisasmError {
             DisasmError::LambdaIndexOutOfRange { index } => {
                 write!(f, "lambda index {index} out of range")
             }
+            DisasmError::TypeIndexOutOfRange { index } => {
+                write!(f, "type index {index} out of range")
+            }
             DisasmError::MalformedFunT { what } => write!(f, "malformed FunT chunk: {what}"),
+            DisasmError::UnsupportedTypeChunkVersion { version } => {
+                write!(f, "unsupported Type chunk version {version}")
+            }
+            DisasmError::MalformedTypeChunk { what } => {
+                write!(f, "malformed Type chunk: {what}")
+            }
             DisasmError::ChunkDecode { table, detail } => {
                 write!(f, "{table} chunk decode failed: {detail}")
             }

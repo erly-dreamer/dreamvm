@@ -4,7 +4,7 @@
 //! into typed, resolved instructions: `move {atom, undef} {x,0}`
 //! rather than a wall of tagged bytes. See
 //! `docs/crates/erly-beam-disasm.md` for scope, the trust model, the
-//! performance budget, and the deferred `Type`-chunk decode.
+//! performance budget, and the deferred full `beam_types` lattice lowering.
 //!
 //! Reference: OTP `lib/compiler/src/beam_disasm.erl` (the decode) and
 //! `lib/compiler/src/genop.tab` (the opcode table). We follow them; we
@@ -23,8 +23,10 @@ mod error;
 mod opcodes;
 mod operand;
 mod resolve;
+mod types;
 
 pub use decode::{Disassembly, Function, Instruction, SourceLocation, disassemble};
 pub use error::DisasmError;
 pub use opcodes::Opcode;
 pub use operand::{Alloc, AllocKind, Lambda, Operand};
+pub use types::{BeamType, BeamTypeBound, BeamTypeKind, BeamTypeRange};

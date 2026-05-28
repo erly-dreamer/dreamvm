@@ -5,9 +5,9 @@
 //! them in per-peer tokio tasks, and exposes async mailboxes per local pid.
 //!
 //! Mode B (accept inbound connections from a listener) and Mode C (visible
-//! cluster member with EPMD registration) are deferred until the async
-//! acceptor-path handshake bug in `erly-erldist-tokio` is fixed. See
-//! `docs/crates/erly-node-tokio.md` Out-of-scope section.
+//! cluster member with EPMD registration) are deferred until this crate grows
+//! inbound accept-loop wiring. See `docs/crates/erly-node-tokio.md`
+//! Out-of-scope section.
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -18,7 +18,7 @@ pub struct NodeConfig {
     /// Address to bind the dist TCP listener on. Port 0 = OS-assigned.
     ///
     /// At v0.1 (Mode A only) this field is unused; Mode B/C will use it when
-    /// the async acceptor handshake bug in erly-erldist-tokio is fixed.
+    /// inbound accept-loop wiring lands in this crate.
     pub bind: SocketAddr,
     /// Node creation counter. Must not be zero (ADR 0012).
     pub creation: u32,
