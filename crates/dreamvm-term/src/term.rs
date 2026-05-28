@@ -498,6 +498,16 @@ impl Term {
         matches!(self.0, Repr::Fun(_))
     }
 
+    /// Construct the empty-list (`[]`) `Term`.
+    ///
+    /// Corresponds to BEAM's `NIL_EXT` (tag 106) and the Erlang literal `[]`.
+    /// Every proper list terminates with `nil()`; use this constructor instead
+    /// of `Term(Repr::Nil)` so nil construction has a single named site.
+    #[inline]
+    pub fn nil() -> Term {
+        Term(Repr::Nil)
+    }
+
     /// BEAM `==` (loose equality, with numeric coercion).
     ///
     /// Returns `true` iff `self` and `other` are equal under BEAM's `==`
@@ -1063,7 +1073,7 @@ mod display_tests {
         Term::from(atom_idx(s))
     }
     fn nil() -> Term {
-        Term(Repr::Nil)
+        Term::nil()
     }
     fn cons(h: Term, t: Term) -> Term {
         Term(Repr::Cons(Box::new((h, t))))
@@ -1363,16 +1373,15 @@ mod display_tests {
     // --- missing-variant Display tests (Fix 2) ---
 
     /// Float NaN: Repr::Float(f64::NAN). No separate Repr::NaN variant exists.
-    /// OTP prints NaN as `nan` via io_lib_format:fwrite_g/1; DREAM defers full
-    /// fwrite_g fidelity to v0.5. Rust's default f64 Display formats NaN as
-    /// "NaN". We document this as a known deviation, not a panic.
+    /// format_float handles NaN deterministically as "nan" (cannot occur in a
+    /// BEAM-produced float, but must not crash a Display).
     #[test]
     fn display_float_nan_does_not_panic() {
         let t = float(f64::NAN);
         let s = display(&t);
-        // Must not panic. OTP would print `nan`; DREAM currently prints `NaN`
-        // (Rust default). Full fwrite_g fidelity deferred to v0.5.
-        assert!(!s.is_empty(), "NaN display must not be empty, got: {:?}", s);
+        // format_float returns "nan" for NaN; pinned here alongside the
+        // float_fmt::non_finite_is_deterministic_not_panicking test.
+        assert_eq!(s, "nan", "NaN display must be 'nan', got: {:?}", s);
     }
 
     /// Repr::Fun (FunClosure) Display: OTP prints `#Fun<module.old_index.old_uniq>`.
@@ -2432,7 +2441,7 @@ mod tests {
     }
 
     fn nil() -> Term {
-        Term(Repr::Nil)
+        Term::nil()
     }
 
     fn tuple(elems: Vec<Term>) -> Term {
