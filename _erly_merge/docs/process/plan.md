@@ -34,27 +34,36 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`erly-node-tokio` Mode B/C buildout.** OTP 29 release-readiness
-is complete, and the async dist listener smoke test is green. The
-next active work is the tokio node rewrite's inbound side: bind a
-listener, accept inbound dist connections, drive each accepted peer,
-and add Mode C EPMD registration once the listener port is known.
+**Async deferred spawn replies and refusal cleanup.** The tokio
+node now has Mode B/C listener and EPMD registration support. The
+next active work is the spawn-request layer that was deliberately
+left blocked: add async deferred spawn replies to
+`erly-node-tokio`, then flip `erly-erpc-host-tokio` from its
+refusal scaffold to live `SpawnDecision::Defer` dispatch. In a
+separate small fix, clean up the remaining
+`erly-erldist-blocking` `unknown@unknown` accept-refusal
+fabrication so blocking matches the tokio refusal shape.
 Scope docs: `docs/crates/erly-node-tokio.md`,
-`docs/crates/erly-erldist-tokio.md`, and
-`docs/crates/erly-erpc-host-tokio.md`.
+`docs/crates/erly-erpc-host-tokio.md`, and
+`docs/crates/erly-erldist-blocking.md`.
 
 Definition of done for this chunk:
-- `erly-erldist-tokio` acceptor parity stays green for
-  `AllowSimultaneous`, `UpPending`, split accept / handshake
-  driving, and dynamic-name inbound assignment before the node
-  depends on it.
-- `erly-node-tokio` can run Mode B inbound acceptor flow against
-  real OTP peers.
-- `erly-node-tokio` can run Mode C EPMD registration and is visible
-  to real OTP peers.
-- The `erly-erpc-host-tokio` Mode A refusal scaffold is revisited:
-  either flip it to `SpawnDecision::Defer` with real async result
-  delivery, or document the remaining blocker in its scope doc.
+- `erly-node-tokio` has blocking-parity async deferred spawn
+  reply machinery: `SpawnDecision::Defer`, a spawn request handle,
+  a node reply handle, and `SPAWN_REPLY` send with link / monitor
+  flags.
+- `erly-node-tokio` routes inbound `SPAWN_REQUEST` messages to the
+  configured `SpawnHandler` and emits a deferred-spawn event for
+  host crates.
+- `erly-erpc-host-tokio` valid `erpc:execute_call/4` requests
+  return `SpawnDecision::Defer`; handler futures run on tokio tasks,
+  and `drain_results` delivers `{Ref, return | error, Result}` via
+  the node.
+- Real OTP `erpc:call/4` into a visible tokio node returns the
+  handler result.
+- `erly-erldist-blocking` no longer fabricates `unknown@unknown`
+  on accept-refusal paths where the peer name is unavailable, or
+  the remaining API blocker is documented in its scope doc.
 - `just preflight` is green. Run `just preflight-matrix` before
   release, since it is the release-readiness gate.
 
@@ -66,12 +75,12 @@ Definition of done for this chunk:
   `erly-cover-blocking`, `erly-anchor`, possibly
   `erly-node-blocking`. **Trigger:** before promoting the
   blocking pool to `Status: ready`.
-- **Host-tokio Mode A scaffolding** (one crate today):
+- **Host-tokio deferred-spawn scaffolding** (one crate today):
   `erly-erpc-host-tokio` ships a `SpawnHandler` that returns
   `Reply(default_refused())` with `#[allow(dead_code)]`
-  `PendingEntry` / `results_tx` plumbing. **Trigger:** Mode B/C
-  inbound wiring in `erly-node-tokio`. Handler then flips to
-  `Defer(handle)` mirroring `erly-erpc-host-blocking`.
+  `PendingEntry` / `results_tx` plumbing. **Trigger:** async
+  deferred spawn replies in `erly-node-tokio`. Handler then flips
+  to `Defer(handle)` mirroring `erly-erpc-host-blocking`.
 - **Wave 4 remaining (2 crates):**
   - `erly-eprof-tokio` -- gleader-discipline async wrapper. An
     earlier attempt left borrow-checker errors on the
@@ -96,25 +105,19 @@ Definition of done for this chunk:
 
 ## Last completed
 
-**OTP 29 release-readiness.** The canonical OTP pin is
-`29.0.1`; release matrix infrastructure is wired through
-`just preflight-matrix`; OTP 29 fixture/oracle drift has been
-regenerated; ETF / distribution native records are supported;
-Erlang AST supports native-record forms, `-export_record(...)`,
-and OTP 29 multi-valued comprehensions; `erly-beam-disasm`
-decodes OTP 29 opcodes 185-191 with oracle coverage for every
-new tail opcode; the slow `erly-erldist-tokio`
-`connect_poll_close` smoke now uses a short local tick cadence;
-the async listener accept smoke test is unignored and green; the
-matrix fail-closes row-selected OTP fixture failures; and Elixir
-form-patch canaries cover OTP 26 through 29. `erly-beam-disasm`
-now resolves `z=5` operands through a local `Type` chunk summary
-matching OTP `beam_disasm`; only full `beam_types` semantic lattice
-lowering remains deferred in the beam-disasm scope doc. A holistic
-fresh-eyes review of `origin/main..HEAD` against `~/erly-otp-29/`
-is complete, and `just preflight` is green at the current tip.
-`just preflight-matrix` was green during the OTP 29 release-readiness
-chunk and should be rerun immediately before a release tag.
+**`erly-node-tokio` Mode B/C connection substrate.** The async node
+now has `Node::start` for EPMD-registered Mode C nodes,
+`Node::start_no_epmd` for Mode B tests / external registration,
+and `Node::listen_addr` for discovering the bound listener port.
+The accept loop owns the tokio dist listener, keeps EPMD
+registration alive, splits TCP accept from handshake completion,
+and registers accepted peers as inbound before reusing the same
+per-peer drive task as outbound connections. Mode B loopback tests
+cover inbound peer registration and remote-name mailbox delivery;
+the Mode C test proves EPMD lookup can connect to the registered
+tokio node. `erly-erpc-host-tokio` is updated to document the real
+remaining blocker: async deferred spawn replies are not implemented
+yet, so the host stays on `Reply(default_refused())`.
 
 ### Other active threads (parked behind the buildout)
 

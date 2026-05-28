@@ -1,4 +1,4 @@
-//! Mode-A (initiator-only) tokio async BEAM distribution node.
+//! Tokio async BEAM distribution node.
 //!
 //! `erly-node-tokio` is the async counterpart to `erly-node-blocking`. Per
 //! ADR 0028 it is a rewrite, not a port: ownership is `Arc<tokio::sync::Mutex<
@@ -6,10 +6,9 @@
 //! Per-peer state machines run in task-per-peer drive loops interleaved via
 //! `tokio::select!`.
 //!
-//! **v0.1 scope: Mode A only.** The node does not bind a TCP listener or
-//! register with EPMD. Mode B/C (inbound acceptor + EPMD registration) are
-//! deferred until this crate grows inbound accept-loop wiring. See
-//! `docs/crates/erly-node-tokio.md`.
+//! The node supports Mode A (initiator-only), Mode B (inbound acceptor
+//! without EPMD), and Mode C (EPMD-registered visible or hidden cluster
+//! member). See `docs/crates/erly-node-tokio.md`.
 //!
 //! Layer 7 per `crates/xtask/src/main.rs::layer_map`.
 

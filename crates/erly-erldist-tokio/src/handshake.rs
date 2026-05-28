@@ -466,7 +466,7 @@ async fn run_acceptor_state_machine(
     options: &AcceptOptions,
     initial_bytes: &[u8],
     mode: AcceptorMode,
-    accept_predicate: &dyn Fn(&NodeName) -> AcceptDecision,
+    accept_predicate: &(dyn Fn(&NodeName) -> AcceptDecision + Send + Sync),
 ) -> Result<DistConnection, DistTokioError> {
     let hs_timeout = options.handshake_timeout;
     let mut handshake = Handshake::accept(local.clone(), cookie, Framing::Packet2);
@@ -543,7 +543,7 @@ async fn dispatch_acceptor_events(
     stream: &mut TcpStream,
     handshake: &mut Handshake,
     options: &AcceptOptions,
-    accept_predicate: &dyn Fn(&NodeName) -> AcceptDecision,
+    accept_predicate: &(dyn Fn(&NodeName) -> AcceptDecision + Send + Sync),
     events: Vec<HandshakeEvent>,
     missing_flags: &mut DFlags,
 ) -> Result<Option<(PeerInfo, DFlags)>, DistTokioError> {

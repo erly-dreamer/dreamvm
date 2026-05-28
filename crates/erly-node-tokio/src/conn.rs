@@ -6,13 +6,12 @@
 //! channel whose sender is held by `NodeCore::peer_senders`.
 //!
 //! Task lifecycle:
-//! 1. Caller (Node::connect_to) performs the async handshake, obtains a
-//!    `DistConnection`, registers the peer in `NodeCore`, and spawns a
-//!    `PeerTask`.
+//! 1. Caller performs the async handshake, obtains a `DistConnection`,
+//!    registers the peer in `NodeCore`, and spawns a `PeerTask`.
 //! 2. The task loops: `tokio::select!` between the outbound command channel
 //!    and `adapter.poll()`. On `Closed` or error it deregisters the peer.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use erly_erldist::{AsyncAdapter, DistEvent, DistMessage};
 use erly_symbols::NodeName;
@@ -41,9 +40,10 @@ impl std::error::Error for PeerConnError {}
 /// deregistered from `core`.
 pub(crate) async fn run_peer_task<A>(
     peer_name: NodeName,
+    peer_token: u64,
     mut adapter: A,
     mut cmd_rx: mpsc::UnboundedReceiver<DistMessage>,
-    core: Arc<Mutex<NodeCore>>,
+    core: Weak<Mutex<NodeCore>>,
 ) where
     A: AsyncAdapter + Send + 'static,
 {
@@ -56,15 +56,22 @@ pub(crate) async fn run_peer_task<A>(
                 match cmd {
                     None => {
                         // Sender dropped: node is shutting down. Close cleanly.
-                        let mut core = core.lock().await;
-                        core.deregister_peer(&peer_name, NodeDownReason::Closed);
+                        deregister_peer(
+                            &core,
+                            &peer_name,
+                            peer_token,
+                            NodeDownReason::Closed,
+                        )
+                        .await;
                         return;
                     }
                     Some(msg) => {
+                        if !is_current_peer(&core, &peer_name, peer_token).await {
+                            return;
+                        }
                         if let Err(e) = adapter.send(msg).await {
                             let reason = NodeDownReason::Error(Arc::new(e));
-                            let mut core = core.lock().await;
-                            core.deregister_peer(&peer_name, reason);
+                            deregister_peer(&core, &peer_name, peer_token, reason).await;
                             return;
                         }
                     }
@@ -76,25 +83,54 @@ pub(crate) async fn run_peer_task<A>(
                 match result {
                     Err(e) => {
                         let reason = NodeDownReason::Error(Arc::new(e));
-                        let mut core = core.lock().await;
-                        core.deregister_peer(&peer_name, reason);
+                        deregister_peer(&core, &peer_name, peer_token, reason).await;
                         return;
                     }
                     Ok(events) => {
                         if should_stop(&events) {
                             let reason = extract_close_reason(&events);
-                            let mut core = core.lock().await;
-                            core.deregister_peer(&peer_name, reason);
+                            deregister_peer(&core, &peer_name, peer_token, reason).await;
                             return;
                         }
                         // Route inbound events into NodeCore.
+                        let Some(core) = core.upgrade() else {
+                            return;
+                        };
                         let mut core = core.lock().await;
+                        if !core.is_peer_current(&peer_name, peer_token) {
+                            return;
+                        }
                         route_events(&peer_name, events, &mut core);
                     }
                 }
             }
         }
     }
+}
+
+async fn is_current_peer(
+    core: &Weak<Mutex<NodeCore>>,
+    peer_name: &NodeName,
+    peer_token: u64,
+) -> bool {
+    let Some(core) = core.upgrade() else {
+        return false;
+    };
+    let core = core.lock().await;
+    core.is_peer_current(peer_name, peer_token)
+}
+
+async fn deregister_peer(
+    core: &Weak<Mutex<NodeCore>>,
+    peer_name: &NodeName,
+    peer_token: u64,
+    reason: NodeDownReason,
+) {
+    let Some(core) = core.upgrade() else {
+        return;
+    };
+    let mut core = core.lock().await;
+    core.deregister_peer(peer_name, peer_token, reason);
 }
 
 /// Whether the event batch contains a `Closed` event.
@@ -113,10 +149,10 @@ fn extract_close_reason(events: &[DistEvent]) -> NodeDownReason {
 
 /// Route a batch of inbound dist events into `NodeCore`.
 ///
-/// At v0.1 (Mode A, initiator-only): only `Send` / `AliasSend` messages
-/// destined to local pids are delivered to mailboxes. All other events
-/// (tick, SpawnRequest, links, monitors) are acknowledged or silently ignored
-/// pending Mode B/C support.
+/// Only `Send` / `RegSend` messages destined to local pids or names are
+/// delivered to mailboxes. All other events (tick, SpawnRequest, links,
+/// monitors) are acknowledged or silently ignored pending their specific
+/// support.
 fn route_events(peer_name: &NodeName, events: Vec<DistEvent>, core: &mut NodeCore) {
     for event in events {
         match event {
@@ -153,7 +189,7 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
             let _ = (peer_name, message, alias);
         }
         // All other message types (SpawnRequest, Link, Unlink, MonitorP, etc.)
-        // are out of scope for Mode A. They would require inbound connections.
+        // are deferred until their registries / reply paths are implemented.
         _ => {}
     }
 }

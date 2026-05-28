@@ -16,9 +16,6 @@ pub struct NodeConfig {
     /// Whether the node is visible or hidden to `nodes()`.
     pub mode: NodeMode,
     /// Address to bind the dist TCP listener on. Port 0 = OS-assigned.
-    ///
-    /// At v0.1 (Mode A only) this field is unused; Mode B/C will use it when
-    /// inbound accept-loop wiring lands in this crate.
     pub bind: SocketAddr,
     /// Node creation counter. Must not be zero (ADR 0012).
     pub creation: u32,
@@ -28,8 +25,8 @@ pub struct NodeConfig {
     pub epmd_address: std::net::SocketAddr,
     /// Optional consumer-supplied handler for inbound `SPAWN_REQUEST` messages.
     ///
-    /// At v0.1 (Mode A only) this is unused; spawn requests only arrive on
-    /// inbound connections (Mode B/C).
+    /// Deferred-spawn dispatch is not implemented yet; inbound spawn requests
+    /// are still ignored by the drive loop.
     pub spawn_handler: Option<Box<dyn SpawnHandler>>,
     /// Default mailbox overflow policy used by `subscribe`.
     pub mailbox_overflow_default: MailboxOverflowPolicy,

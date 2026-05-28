@@ -16,13 +16,21 @@ Clone`. Per-peer state machines run in dedicated tokio tasks;
 the core mutex is held briefly for routing and registration, never
 across `poll().await`.
 
-### v0.1: Mode A (initiator-only)
+### v0.1: Mode A/B/C connection substrate
 
-v0.1 ships Mode A only: no TCP listener, no EPMD registration.
+v0.1 ships the async node connection substrate: Mode A outbound,
+Mode B inbound without EPMD (test / externally-managed
+registration), and Mode C EPMD registration with an inbound accept
+loop.
 
 **In scope for v0.1**:
 
 - `Node::new(NodeConfig)` -- builds a Mode-A async node.
+- `Node::start(NodeConfig)`: builds a Mode-C node, binds a
+  listener, registers with EPMD, and accepts inbound peers in a
+  background task.
+- `Node::start_no_epmd(NodeConfig)`: hidden test helper for Mode B,
+  binds a listener and accepts inbound peers without EPMD.
 - `Node::connect_to(peer)` -- EPMD lookup + async dist handshake +
   spawned per-peer drive task. Returns a `NodePeerHandle`.
 - `Node::connect_to_addr(peer, addr)` -- direct address variant
@@ -41,11 +49,14 @@ v0.1 ships Mode A only: no TCP listener, no EPMD registration.
   local name, remote pid, or remote registered name.
 - `Node::reply_gen_call(envelope, reply)` -- reply to a decoded
   `'$gen_call'` message.
-- `Node::monitor(from, target)` -- allocates ref; wire-send deferred
-  to Mode B/C.
+- `Node::monitor(from, target)`: allocates ref; remote wire-send
+  remains deferred to the monitor-registry work.
 - `Node::take_pending_events()` -- drain consumer-facing lifecycle
-  events (`PeerConnected`, `PeerDisconnected`).
+  events (`PeerConnected`, `PeerDisconnected`,
+  `InboundHandshakeFailed`).
 - `Node::peers()` / `Node::peer_count()` -- connected peer info.
+- `Node::listen_addr()`: bound listener address for Mode B/C
+  nodes.
 - `NodePeerHandle` -- handle to a connected peer; `send_raw()`,
   `is_connected()`.
 - `AsyncMailbox` -- per-pid async receive handle; `recv().await`,
@@ -56,7 +67,9 @@ v0.1 ships Mode A only: no TCP listener, no EPMD registration.
   `SpawnRequest`, `SpawnDecision`, `SpawnResponse`.
 
 **Route from sans-io**: uses `erly_erldist_tokio::connect` /
-`connect_at` for handshakes; drives connections with a
+`connect_at` for outbound handshakes and
+`erly_erldist_tokio::bind` / `bind_without_epmd` for inbound
+listeners. Every established connection is driven by the same
 `tokio::select!` loop per peer that interleaves outbound MPSC
 intake and `AsyncAdapter::poll().await`.
 
@@ -64,27 +77,24 @@ intake and `AsyncAdapter::poll().await`.
 
 **Out-of-domain**:
 
-- TLS distribution (deferred until Mode B/C acceptor wiring lands
-  and `erly-erldist-tls-tokio` adds a production-grade async
-  acceptor path).
+- TLS distribution (deferred until `erly-erldist-tls-tokio` adds
+  a production-grade async acceptor path).
 - Node-hosted capability clients (`Node::start_X`, ADR 0025) --
   these land in the genserver-tokio / supervisor-host-tokio
   buildout (Wave 7).
 
 **Deferred**:
 
-- **Mode B (inbound acceptor)**: deferred until this crate grows the
-  inbound wiring. `erly-erldist-tokio` now has a green listener
-  accept smoke test; this crate still needs to bind a
-  `tokio::net::TcpListener`, run an accept loop, and spawn a drive
-  task per accepted connection exactly as the outbound path does.
-- **Mode C (EPMD registration + visible cluster member)**: requires
-  Mode B plus `erly_epmd_tokio::register()` after the listener
-  binds. Unblocked at the same time as Mode B.
+- **Deferred spawn replies / ERPC hosting**: inbound connections are
+  accepted, but `SPAWN_REQUEST` dispatch is still ignored. This
+  requires the blocking sibling's deferred-reply shape in async
+  form: `SpawnDecision::Defer`, an async-safe spawn request handle,
+  a node reply handle, and remote monitor / result delivery. Trigger:
+  `erly-erpc-host-tokio` moves from scaffold to live host.
 - **Link / monitor registries** (full OTP semantics): wire-level
   `MonitorP`, `DemonitorP`, `Link`, `UnlinkId` handling. The
-  `Node::monitor` stub allocates a ref; the registry and `DOWN`
-  delivery land with Mode B/C.
+  `Node::monitor` stub allocates a ref; the registry and remote
+  `DOWN` delivery land with the deferred spawn / monitor work.
 - **Backpressure-aware mailbox policy** (`MailboxOverflowPolicy::
   DropNewest` is present; TCP-level backpressure analogous to the
   blocking node's `Backpressure` variant requires a per-task
@@ -126,17 +136,32 @@ On `DistEvent::Closed` or adapter error, the task calls
 `core.deregister_peer()` (under the mutex), emits a
 `PeerDisconnected` event, and exits.
 
+### Accept loop
+
+Mode B/C nodes own a background accept task. The task holds the
+`DistListener`, so the EPMD registration owned by
+`erly-erldist-tokio::DistListener` stays alive for the node
+lifetime. Each accepted TCP socket is split into an
+`AcceptedDistHandshake` and completed in its own task; successful
+handshakes register the peer as `PeerDirection::Inbound` and reuse
+the same per-peer drive loop as outbound connections.
+
+Dropping the last `Node` clone aborts the accept loop and drops the
+core registry, which aborts established peer tasks. Replacing a peer
+entry aborts the displaced task and stale tasks verify their
+connection token before sending or routing messages.
+
 ### `SpawnHandler` at v0.1
 
 The `SpawnHandler` trait is present for API symmetry with
-`erly-node-blocking` so future host-tier consumers can use the
-same shape. At v0.1 (Mode A, no inbound connections) spawn requests
-never arrive; the handler is never called.
+`erly-node-blocking` so host-tier consumers can use the same shape.
+Inbound `SPAWN_REQUEST` dispatch remains deferred; current routing
+ignores spawn requests until the async deferred-reply shape lands.
 
 ## Performance
 
-**Workload**: long-running initiator-only node with N outbound peers,
-continuous RPC traffic.
+**Workload**: long-running async node with N outbound and inbound
+peers, continuous RPC traffic.
 
 **Budget** (informal, not yet benchmarked):
 
@@ -144,6 +169,9 @@ continuous RPC traffic.
   acquire, one channel send.
 - Per-peer drive task: idle CPU proportional to tick rate only
   (tokio's scheduler parks the task between ticks).
+- Accept loop: idle CPU near zero; each accepted socket gets a
+  handshake-completion task so slow handshakes do not block TCP
+  accept.
 
 Benchmarks deferred to v0.1 release prep per ADR 0015.
 

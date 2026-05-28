@@ -41,9 +41,10 @@ pub struct SpawnRequest {
 
 /// Consumer-supplied handler for inbound `SPAWN_REQUEST` messages.
 ///
-/// At v0.1 (Mode A only) spawn requests do not arrive (they come on inbound
-/// connections). This trait is present for API symmetry with
-/// `erly-node-blocking` so host-tier consumers can use the same handler type.
+/// Inbound `SPAWN_REQUEST` routing is deferred at v0.1, so the async node
+/// does not call this handler yet. This trait is present for API symmetry
+/// with `erly-node-blocking` so host-tier consumers can use the same handler
+/// type once deferred spawn replies land.
 pub trait SpawnHandler: Send + Sync {
     /// Decide what to do with the incoming spawn request.
     fn handle(&self, request: SpawnRequest) -> SpawnDecision;

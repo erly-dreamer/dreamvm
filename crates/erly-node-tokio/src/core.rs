@@ -6,6 +6,7 @@
 //! `.await` points in the drive loop.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use erly_erldist::{DFlags, DistMessage, MonitorTarget};
 use erly_etf::Term;
@@ -23,6 +24,7 @@ struct MonitorEntry {
 
 use crate::config::NodeMode;
 use crate::error::NodeError;
+use crate::events::{NodeDownReason, PeerDirection};
 use crate::identity::ProcessRegistry;
 use crate::mailbox::{
     AsyncMailbox, MailboxEvent, MailboxManager, MailboxOptions, MailboxOverflowPolicy,
@@ -39,7 +41,9 @@ use crate::names::NamedProcessRegistry;
 /// outbound MPSC sender so it can push messages without requiring the drive
 /// task to yield its connection.
 pub(crate) struct PeerSender {
+    pub(crate) token: u64,
     pub(crate) tx: tokio::sync::mpsc::UnboundedSender<DistMessage>,
+    pub(crate) task_abort: Option<tokio::task::AbortHandle>,
     /// Negotiated capability flags. Retained for Mode B/C when we need to
     /// inspect dflags for conditional protocol message encoding.
     #[allow(dead_code)]
@@ -47,7 +51,26 @@ pub(crate) struct PeerSender {
     /// Peer creation counter from the handshake.
     #[allow(dead_code)]
     pub(crate) creation: u32,
-    pub(crate) direction: crate::events::PeerDirection,
+    pub(crate) direction: PeerDirection,
+}
+
+impl PeerSender {
+    fn abort_task(&self) {
+        if let Some(handle) = &self.task_abort {
+            handle.abort();
+        }
+    }
+}
+
+pub(crate) enum RegisterPeer {
+    Inserted,
+    Existing(tokio::sync::mpsc::UnboundedSender<DistMessage>),
+}
+
+static NEXT_PEER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_peer_token() -> u64 {
+    NEXT_PEER_TOKEN.fetch_add(1, Ordering::Relaxed)
 }
 
 // ---------------------------------------------------------------------------
@@ -166,10 +189,17 @@ impl NodeCore {
 
     /// Register a newly-established peer connection. Called by the drive task
     /// after handshake completes.
-    pub(crate) fn register_peer(&mut self, name: NodeName, sender: PeerSender) {
-        // If a slot already exists (e.g. a stale connection), clean up first.
-        if self.peer_senders.contains_key(&name) {
-            self.push_peer_disconnected(name.clone(), crate::events::NodeDownReason::Closed);
+    pub(crate) fn register_peer(&mut self, name: NodeName, sender: PeerSender) -> RegisterPeer {
+        if sender.direction == PeerDirection::Outbound
+            && let Some(current) = self.peer_senders.get(&name)
+        {
+            return RegisterPeer::Existing(current.tx.clone());
+        }
+
+        if let Some(old) = self.peer_senders.remove(&name) {
+            old.abort_task();
+            self.push_peer_disconnected(name.clone(), NodeDownReason::Closed);
+            self.on_peer_disconnect(&name);
         }
         let direction = sender.direction;
         self.peer_senders.insert(name.clone(), sender);
@@ -178,14 +208,39 @@ impl NodeCore {
                 node: name,
                 direction,
             });
+        RegisterPeer::Inserted
+    }
+
+    pub(crate) fn attach_peer_task(
+        &mut self,
+        name: &NodeName,
+        token: u64,
+        abort: tokio::task::AbortHandle,
+    ) -> bool {
+        let Some(current) = self.peer_senders.get_mut(name) else {
+            return false;
+        };
+        if current.token != token {
+            return false;
+        }
+        current.task_abort = Some(abort);
+        true
+    }
+
+    pub(crate) fn is_peer_current(&self, name: &NodeName, token: u64) -> bool {
+        self.peer_senders
+            .get(name)
+            .is_some_and(|current| current.token == token)
     }
 
     /// Deregister a peer that closed or errored. Called by the drive task.
-    pub(crate) fn deregister_peer(
-        &mut self,
-        name: &NodeName,
-        reason: crate::events::NodeDownReason,
-    ) {
+    pub(crate) fn deregister_peer(&mut self, name: &NodeName, token: u64, reason: NodeDownReason) {
+        let Some(current) = self.peer_senders.get(name) else {
+            return;
+        };
+        if current.token != token {
+            return;
+        }
         if self.peer_senders.remove(name).is_some() {
             self.push_peer_disconnected(name.clone(), reason);
             self.on_peer_disconnect(name);
@@ -466,5 +521,82 @@ impl NodeCore {
 
     pub(crate) fn take_pending_events(&mut self) -> Vec<crate::events::NodeEvent> {
         self.pending_events.drain(..).collect()
+    }
+}
+
+impl Drop for NodeCore {
+    fn drop(&mut self) {
+        for sender in self.peer_senders.values() {
+            sender.abort_task();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node_name(name: &str) -> NodeName {
+        NodeName::parse(name).expect("valid node name")
+    }
+
+    fn core() -> NodeCore {
+        NodeCore::new(
+            node_name("local@127.0.0.1"),
+            1,
+            NodeMode::Hidden,
+            MailboxOverflowPolicy::Unbounded,
+        )
+    }
+
+    fn sender(token: u64, direction: PeerDirection) -> PeerSender {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        PeerSender {
+            token,
+            tx,
+            task_abort: None,
+            dflags: DFlags::default(),
+            creation: 1,
+            direction,
+        }
+    }
+
+    #[test]
+    fn outbound_register_reuses_existing_peer_slot() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender(1, PeerDirection::Inbound)),
+            RegisterPeer::Inserted
+        ));
+
+        let existing = match core.register_peer(peer.clone(), sender(2, PeerDirection::Outbound)) {
+            RegisterPeer::Existing(tx) => tx,
+            RegisterPeer::Inserted => panic!("outbound registration should reuse existing peer"),
+        };
+
+        assert!(core.is_peer_current(&peer, 1));
+        assert!(!core.is_peer_current(&peer, 2));
+        assert_eq!(core.peer_count(), 1);
+        assert!(existing.same_channel(&core.peer_senders[&peer].tx));
+    }
+
+    #[test]
+    fn inbound_register_replaces_existing_peer_slot() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender(1, PeerDirection::Outbound)),
+            RegisterPeer::Inserted
+        ));
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender(2, PeerDirection::Inbound)),
+            RegisterPeer::Inserted
+        ));
+
+        assert!(!core.is_peer_current(&peer, 1));
+        assert!(core.is_peer_current(&peer, 2));
+        assert_eq!(core.peer_count(), 1);
+        assert_eq!(core.peer_senders[&peer].direction, PeerDirection::Inbound);
     }
 }

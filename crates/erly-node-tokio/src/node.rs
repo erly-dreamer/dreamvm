@@ -1,26 +1,29 @@
 //! [`Node`] -- the tokio async BEAM distribution node.
 //!
-//! At v0.1 this is **Mode A only**: initiator-only. The node does not bind a
-//! TCP listener or register with EPMD. It connects outbound to peers, drives
-//! them in per-peer tokio tasks, and exposes async mailboxes per local pid.
-//!
-//! Mode B (accept inbound connections from a listener) and Mode C (visible
-//! cluster member with EPMD registration) are deferred until this crate grows
-//! inbound accept-loop wiring. See `docs/crates/erly-node-tokio.md`
-//! Out-of-scope section.
+//! The node can run initiator-only (Mode A), accept inbound connections
+//! without EPMD (Mode B), or register with EPMD and accept inbound peers
+//! (Mode C). It drives every peer in a dedicated tokio task and exposes async
+//! mailboxes per local pid.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
 use erly_erldist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole, MonitorTarget};
-use erly_erldist_tokio::{ConnectOptions, connect, connect_at};
+use erly_erldist_tokio::{
+    AcceptDecision, AcceptOptions, ConnectOptions, DistConnection, DistListener,
+    DistListenerNoEpmd, bind, bind_without_epmd, connect, connect_at,
+};
 use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use tokio::time;
 
 use crate::config::{NodeConfig, NodeMode};
 use crate::conn::{PeerConnError, run_peer_task};
-use crate::core::{NodeCore, PeerSender};
+use crate::core::{NodeCore, PeerSender, RegisterPeer, next_peer_token};
 use crate::error::NodeError;
 use crate::events::{NodeEvent, PeerDirection};
 use crate::gen_call::GenCallEnvelope;
@@ -31,7 +34,7 @@ use crate::send_target::SendTarget;
 // Node
 // ---------------------------------------------------------------------------
 
-/// A tokio async Rust-side BEAM distribution node (Mode A, initiator-only).
+/// A tokio async Rust-side BEAM distribution node.
 ///
 /// `Node` is `Clone`: each clone refers to the same shared `NodeCore`. Clone
 /// to share the node handle between tasks without `Arc`-wrapping at the call
@@ -56,8 +59,14 @@ pub struct Node {
     net_ticktime: Duration,
     /// EPMD socket address for outbound lookups.
     epmd_address: std::net::SocketAddr,
+    /// Bound listener address for Mode B/C nodes.
+    listen_addr: Option<SocketAddr>,
+    /// Peers we have an outbound handshake in flight to.
+    pending_outbounds: Arc<StdMutex<std::collections::HashMap<NodeName, usize>>>,
     /// Shared routing + registry state.
     core: Arc<Mutex<NodeCore>>,
+    /// Aborts the accept loop when the last `Node` clone drops.
+    _accept_task: Option<Arc<AcceptTaskAbort>>,
 }
 
 impl std::fmt::Debug for Node {
@@ -90,8 +99,23 @@ impl Node {
             cookie: config.cookie,
             net_ticktime: config.net_ticktime,
             epmd_address: config.epmd_address,
+            listen_addr: None,
+            pending_outbounds: Arc::new(StdMutex::new(std::collections::HashMap::new())),
             core: Arc::new(Mutex::new(core)),
+            _accept_task: None,
         })
+    }
+
+    /// Start a Mode-C node: bind a dist listener, register with EPMD, and
+    /// accept inbound peers in the background.
+    pub async fn start(config: NodeConfig) -> Result<Self, NodeError> {
+        Self::start_with_listener(config, true).await
+    }
+
+    /// Test helper: start a Mode-B node without EPMD registration.
+    #[doc(hidden)]
+    pub async fn start_no_epmd(config: NodeConfig) -> Result<Self, NodeError> {
+        Self::start_with_listener(config, false).await
     }
 
     /// The fully-qualified node name.
@@ -102,6 +126,11 @@ impl Node {
     /// The creation counter.
     pub fn creation(&self) -> u32 {
         self.creation
+    }
+
+    /// Bound listener address for Mode B/C nodes.
+    pub fn listen_addr(&self) -> Option<SocketAddr> {
+        self.listen_addr
     }
 
     // -----------------------------------------------------------------------
@@ -308,6 +337,7 @@ impl Node {
     pub async fn connect_to(&self, peer: NodeName) -> Result<NodePeerHandle, NodeError> {
         let identity = self.handshake_identity();
         let opts = self.connect_options();
+        let _guard = PendingOutboundGuard::insert(&self.pending_outbounds, peer.clone());
         let conn = connect(&identity, &peer, &self.cookie, &opts)
             .await
             .map_err(|e| NodeError::ConnectFailed {
@@ -328,6 +358,7 @@ impl Node {
     ) -> Result<NodePeerHandle, NodeError> {
         let identity = self.handshake_identity();
         let opts = self.connect_options();
+        let _guard = PendingOutboundGuard::insert(&self.pending_outbounds, peer.clone());
         let conn = connect_at(addr, &identity, &peer, &self.cookie, &opts)
             .await
             .map_err(|e| NodeError::ConnectFailed {
@@ -362,28 +393,84 @@ impl Node {
     async fn register_and_spawn_peer(
         &self,
         peer_name: NodeName,
-        conn: erly_erldist_tokio::DistConnection,
+        conn: DistConnection,
     ) -> Result<NodePeerHandle, NodeError> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let sender = PeerSender {
-            tx: tx.clone(),
-            dflags: conn.negotiated_flags(),
-            creation: conn.peer().creation,
-            direction: PeerDirection::Outbound,
-        };
-
-        {
-            let mut core = self.core.lock().await;
-            core.register_peer(peer_name.clone(), sender);
-        }
-
-        let core = Arc::clone(&self.core);
-        let peer_name_task = peer_name.clone();
-        tokio::spawn(async move {
-            run_peer_task(peer_name_task, conn, rx, core).await;
-        });
+        let tx = register_and_spawn_peer(
+            Arc::clone(&self.core),
+            peer_name.clone(),
+            conn,
+            PeerDirection::Outbound,
+        )
+        .await;
 
         Ok(NodePeerHandle { peer_name, tx })
+    }
+
+    async fn start_with_listener(
+        config: NodeConfig,
+        register_epmd: bool,
+    ) -> Result<Self, NodeError> {
+        config.validate()?;
+        let dflags = mode_dflags(config.mode);
+        let core = Arc::new(Mutex::new(NodeCore::new(
+            config.name.clone(),
+            config.creation,
+            config.mode,
+            config.mailbox_overflow_default,
+        )));
+        let pending_outbounds = Arc::new(StdMutex::new(std::collections::HashMap::new()));
+        let identity = HandshakeIdentity::new(
+            config.name.clone(),
+            config.creation,
+            HandshakeRole::Acceptor,
+            dflags,
+        );
+        let accept_options = AcceptOptions {
+            epmd_address: config.epmd_address,
+            net_ticktime: config.net_ticktime,
+            ..AcceptOptions::default()
+        };
+        let listener = if register_epmd {
+            let mut listener = bind(&identity, &config.cookie, config.bind, accept_options)
+                .await
+                .map_err(|source| NodeError::BindFailed {
+                    addr: config.bind,
+                    source: Box::new(source),
+                })?;
+            listener.set_accept_predicate(make_accept_predicate(
+                config.name.clone(),
+                Arc::clone(&pending_outbounds),
+            ));
+            AsyncNodeListener::Epmd(listener)
+        } else {
+            let mut listener =
+                bind_without_epmd(&identity, &config.cookie, config.bind, accept_options)
+                    .await
+                    .map_err(|source| NodeError::BindFailed {
+                        addr: config.bind,
+                        source: Box::new(source),
+                    })?;
+            listener.set_accept_predicate(make_accept_predicate(
+                config.name.clone(),
+                Arc::clone(&pending_outbounds),
+            ));
+            AsyncNodeListener::NoEpmd(listener)
+        };
+        let listen_addr = listener.local_addr();
+        let accept_task = spawn_accept_loop(listener, Arc::clone(&core));
+
+        Ok(Self {
+            name: config.name,
+            creation: config.creation,
+            dflags,
+            cookie: config.cookie,
+            net_ticktime: config.net_ticktime,
+            epmd_address: config.epmd_address,
+            listen_addr: Some(listen_addr),
+            pending_outbounds,
+            core,
+            _accept_task: Some(Arc::new(AcceptTaskAbort { task: accept_task })),
+        })
     }
 }
 
@@ -429,6 +516,187 @@ fn mode_dflags(mode: NodeMode) -> DFlags {
         return flags.set(DFlag::Published);
     }
     flags
+}
+
+enum AsyncNodeListener {
+    Epmd(DistListener),
+    NoEpmd(DistListenerNoEpmd),
+}
+
+impl AsyncNodeListener {
+    fn local_addr(&self) -> SocketAddr {
+        match self {
+            Self::Epmd(listener) => listener.local_addr(),
+            Self::NoEpmd(listener) => listener.local_addr(),
+        }
+    }
+
+    async fn accept_handshake(
+        &mut self,
+    ) -> Result<erly_erldist_tokio::AcceptedDistHandshake, erly_erldist_tokio::DistTokioError> {
+        match self {
+            Self::Epmd(listener) => listener.accept_handshake().await,
+            Self::NoEpmd(listener) => listener.accept_handshake().await,
+        }
+    }
+}
+
+struct AcceptTaskAbort {
+    task: JoinHandle<()>,
+}
+
+impl Drop for AcceptTaskAbort {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn spawn_accept_loop(
+    mut listener: AsyncNodeListener,
+    core: Arc<Mutex<NodeCore>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match listener.accept_handshake().await {
+                Ok(handshake) => {
+                    let core = Arc::downgrade(&core);
+                    tokio::spawn(async move {
+                        match handshake.complete().await {
+                            Ok(conn) => {
+                                let Some(core) = core.upgrade() else {
+                                    return;
+                                };
+                                let peer_name = conn.peer().name.clone();
+                                register_and_spawn_peer(
+                                    core,
+                                    peer_name,
+                                    conn,
+                                    PeerDirection::Inbound,
+                                )
+                                .await;
+                            }
+                            Err(error) => {
+                                let Some(core) = core.upgrade() else {
+                                    return;
+                                };
+                                let mut core = core.lock().await;
+                                core.pending_events
+                                    .push_back(NodeEvent::InboundHandshakeFailed {
+                                        peer: None,
+                                        error: error.to_string(),
+                                    });
+                            }
+                        }
+                    });
+                }
+                Err(erly_erldist_tokio::DistTokioError::TooManyPendingHandshakes { .. }) => {
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => {
+                    {
+                        let mut core = core.lock().await;
+                        core.pending_events
+                            .push_back(NodeEvent::InboundHandshakeFailed {
+                                peer: None,
+                                error: error.to_string(),
+                            });
+                    }
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    })
+}
+
+async fn register_and_spawn_peer(
+    core: Arc<Mutex<NodeCore>>,
+    peer_name: NodeName,
+    conn: DistConnection,
+    direction: PeerDirection,
+) -> tokio::sync::mpsc::UnboundedSender<erly_erldist::DistMessage> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let token = next_peer_token();
+    let sender = PeerSender {
+        token,
+        tx: tx.clone(),
+        task_abort: None,
+        dflags: conn.negotiated_flags(),
+        creation: conn.peer().creation,
+        direction,
+    };
+
+    {
+        let mut core = core.lock().await;
+        if let RegisterPeer::Existing(existing) = core.register_peer(peer_name.clone(), sender) {
+            return existing;
+        }
+    }
+
+    let task_core = Arc::downgrade(&core);
+    let task_peer_name = peer_name.clone();
+    let task = tokio::spawn(async move {
+        run_peer_task(task_peer_name, token, conn, rx, task_core).await;
+    });
+    let abort = task.abort_handle();
+    {
+        let mut core = core.lock().await;
+        if !core.attach_peer_task(&peer_name, token, abort) {
+            task.abort();
+        }
+    }
+
+    tx
+}
+
+fn make_accept_predicate(
+    my_name: NodeName,
+    pending_outbounds: Arc<StdMutex<std::collections::HashMap<NodeName, usize>>>,
+) -> Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync> {
+    Box::new(move |peer: &NodeName| {
+        let pending = match pending_outbounds.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if pending.get(peer).copied().unwrap_or(0) > 0 {
+            if my_name > *peer {
+                AcceptDecision::Refuse
+            } else {
+                AcceptDecision::AllowSimultaneous
+            }
+        } else {
+            AcceptDecision::Accept
+        }
+    })
+}
+
+struct PendingOutboundGuard<'a> {
+    set: &'a Arc<StdMutex<std::collections::HashMap<NodeName, usize>>>,
+    peer: NodeName,
+}
+
+impl<'a> PendingOutboundGuard<'a> {
+    fn insert(
+        set: &'a Arc<StdMutex<std::collections::HashMap<NodeName, usize>>>,
+        peer: NodeName,
+    ) -> Self {
+        if let Ok(mut guard) = set.lock() {
+            *guard.entry(peer.clone()).or_insert(0) += 1;
+        }
+        Self { set, peer }
+    }
+}
+
+impl Drop for PendingOutboundGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock()
+            && let Some(count) = guard.get_mut(&self.peer)
+        {
+            *count -= 1;
+            if *count == 0 {
+                guard.remove(&self.peer);
+            }
+        }
+    }
 }
 
 /// Parse the node atom of a `Pid` as a `NodeName`.

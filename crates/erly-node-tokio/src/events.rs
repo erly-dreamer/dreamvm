@@ -3,7 +3,7 @@ use std::sync::Arc;
 use erly_symbols::{NodeName, Pid, Ref};
 
 /// Direction of a dist connection.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerDirection {
     /// Peer dialled us.
     Inbound,
@@ -64,7 +64,7 @@ pub enum NodeEvent {
     },
     /// An inbound handshake failed.
     ///
-    /// Mode B/C only; at v0.1 (Mode A) this event does not fire.
+    /// Fired by Mode B/C accept loops.
     InboundHandshakeFailed {
         /// Peer name if known at handshake-failure time.
         peer: Option<NodeName>,
@@ -73,7 +73,7 @@ pub enum NodeEvent {
     },
     /// A `SPAWN_REQUEST` arrived from a remote peer.
     ///
-    /// Mode B/C only; at v0.1 (Mode A) this event does not fire.
+    /// Deferred until spawn-request dispatch is implemented.
     SpawnRequested {
         /// The requesting process.
         from: Pid,

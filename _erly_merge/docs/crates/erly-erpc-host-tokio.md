@@ -5,20 +5,19 @@
 **Layer:** 8 (depends on `erly-node-tokio` at layer 7; ADR 0031)
 
 **Purpose:** Local `erpc` participant hosted by `erly-node-tokio`. Async
-sibling of `erly-erpc-host-blocking`. An `ErpcHost` intercepts inbound
-`SPAWN_REQUEST` dist messages whose MFA is `erpc:execute_call/4` and is
-designed to dispatch each call to a consumer-supplied async handler on a
-tokio task, replying with `SPAWN_REPLY { Accepted { pid } }` and delivering
-the result via `Node::exit(pid, {Ref, return | error, ...})`.
+sibling of `erly-erpc-host-blocking`. The crate currently provides the
+decode / refusal scaffold for `SPAWN_REQUEST` messages whose MFA is
+`erpc:execute_call/4`; live dispatch waits on async deferred spawn replies
+in `erly-node-tokio`.
 
-**Mode A only:** `erly-node-tokio` at v0.1 ships Mode A (initiator-only).
-Inbound `SPAWN_REQUEST` messages do not arrive at the tokio node yet, so
-the spawn handler installed here only ever sees test-injected requests.
-The handler decodes them, populates the pending map, and returns
-`SpawnDecision::Reply(default_refused())` (the Mode A no-op reply path).
-The full deferred dispatch / Accepted-reply / result-drain pattern lands
-when Mode B/C arrives in `erly-node-tokio`; the public surface and shared-
-state shape are sized for that future today.
+**Deferred-spawn blocker:** `erly-node-tokio` can now accept inbound
+connections, but it does not yet dispatch `SPAWN_REQUEST` messages
+or expose the blocking sibling's deferred-reply machinery. The spawn
+handler installed here only sees test-injected requests. The handler
+decodes them, populates the pending map, and returns
+`SpawnDecision::Reply(default_refused())` until the node grows
+`SpawnDecision::Defer`, spawn request handles, node reply handles,
+and remote result delivery.
 
 **Peer-OTP range:** OTP 23+. See `docs/crates/erly-erpc-host-blocking.md`
 for the protocol contract.
@@ -39,13 +38,13 @@ for the protocol contract.
     `SpawnDecision::Reply(SpawnResponse::default_refused())`.
   - Decodes `[Ref, M, F, ArgList]`; malformed args refused.
   - Populates `SharedState::pending` keyed by the erpc correlation ref so
-    the Mode B/C wiring can pivot to `SpawnDecision::Defer` without
+    the deferred-spawn wiring can pivot to `SpawnDecision::Defer` without
     breaking consumers.
-  - At v0.1 returns `SpawnDecision::Reply(default_refused())` (Mode A
-    placeholder).
+  - Returns `SpawnDecision::Reply(default_refused())` until
+    `erly-node-tokio` implements deferred spawn replies.
 - `ErpcHost::handle_node_events(&[NodeEvent], &Node) -> Result<Vec<ErpcEvent>, ErpcHostError>`
-  (async) -- no-op at v0.1 (Mode A surfaces no `SpawnRequested` events);
-  present for drive-loop symmetry and Mode B/C readiness.
+  (async): no-op until `erly-node-tokio` surfaces deferred spawn
+  events; present for drive-loop symmetry.
 - `ErpcHost::drain_results(&Node) -> Result<usize, ErpcHostError>` (async)
   -- no-op at v0.1; returns 0. Present for drive-loop symmetry.
 - `ErpcCall` (public struct): identical shape to the blocking sibling's
@@ -58,11 +57,12 @@ for the protocol contract.
 
 ### Out of scope
 
-Same axes as `erly-erpc-host-blocking`, with the Mode A note below:
+Same axes as `erly-erpc-host-blocking`, with the deferred-spawn note below:
 
 - **Inbound `SPAWN_REQUEST` from remote peers** (deferred-with-engineering-
-  reason): `erly-node-tokio` at v0.1 is Mode A; remote-peer spawn requests
-  do not flow. When Mode B/C lands, the host will:
+  reason): `erly-node-tokio` accepts inbound peers but still ignores
+  `SPAWN_REQUEST` messages and has no async deferred-reply handle. When that
+  node machinery lands, the host will:
   1. Pivot the handler from `Reply(default_refused())` to `Defer(handle)`
      (mirroring the blocking sibling's sentinel-handle pattern).
   2. Use `NodeReplyHandle::reply_spawn_request` to send `Accepted { pid }`
@@ -71,7 +71,8 @@ Same axes as `erly-erpc-host-blocking`, with the Mode A note below:
      `(pid, result_term)` into the mpsc results channel.
   4. Wire `handle_node_events` and `drain_results` to the real paths.
   The shared-state shape (`PendingEntry`, mpsc results channel) is
-  pre-built for this pivot. Trigger: Mode B/C in `erly-node-tokio`.
+  pre-built for this pivot. Trigger: async deferred-spawn machinery in
+  `erly-node-tokio`.
 - **Alias-reply pattern (OTP 24+)** (deferred-with-engineering-reason; same
   as blocking sibling).
 - **Reply-mode flags (`no_reply`, `error_only`)** (deferred-with-engineering-
@@ -95,21 +96,21 @@ Same axes as `erly-erpc-host-blocking`, with the Mode A note below:
 
 ## Design notes
 
-### Mode A scaffolding
+### Deferred-spawn scaffolding
 
-The Mode A handler walks the same decode path as the blocking sibling and
+The handler walks the same decode path as the blocking sibling and
 populates the pending map; only the `SpawnDecision` return value differs
 (`Reply(default_refused())` instead of `Defer`). This keeps the dead-code
 warnings localised (the `PendingEntry` fields and `results_tx` are
-`#[allow(dead_code)]` until Mode B/C lands) and lets the test suite exercise
-the decode and refuse-on-malformed paths today.
+`#[allow(dead_code)]` until deferred-spawn support lands) and lets the test
+suite exercise the decode and refuse-on-malformed paths today.
 
 ### Public surface mirrors the blocking sibling
 
 `ErpcHost::build`, `handle_node_events`, `drain_results`, `ErpcCall`,
 `ErpcEvent`, `ErpcHostError` all match the blocking sibling's shape
-(adapted for `async fn`). When Mode B/C lands, the bodies fill in; the
-signatures do not change.
+(adapted for `async fn`). When deferred-spawn support lands, the bodies fill
+in; the signatures do not change.
 
 ### Async handler signature
 
@@ -117,15 +118,15 @@ signatures do not change.
 `Fut: Future<Output = Term> + Send + 'static`. This lets the consumer hold
 async state (e.g., a tokio mutex on a shared dispatch table, an async
 database client) without bouncing off the dispatch thread. The future is
-captured for Mode B/C dispatch; at v0.1 it is stored but not invoked.
+captured for deferred-spawn dispatch; at v0.1 it is stored but not invoked.
 
 ---
 
 ## Performance budget
 
 Same as the blocking sibling: moderate request rate, dispatch dominated by
-user code. At v0.1 (Mode A), there is no dispatch path. Deferred benchmarks
-per ADR 0015.
+user code. At v0.1, there is no dispatch path. Deferred benchmarks per
+ADR 0015.
 
 ---
 
@@ -133,7 +134,7 @@ per ADR 0015.
 
 | Crate | Layer | Role |
 |-------|-------|------|
-| `erly-node-tokio` | 7 | Async node substrate: spawn handler, deferred reply (future), exit signal |
+| `erly-node-tokio` | 7 | Async node substrate: spawn handler now; deferred reply and exit signal when live dispatch lands |
 | `erly-symbols` | 1 | `Atom`, `Ref`, `Pid` |
 | `erly-etf` | 2 | `Term` (args decoding, exit-reason construction) |
 | `thiserror` | -- | error derive |
@@ -150,14 +151,14 @@ Dev: `tokio` (`rt-multi-thread`, `macros`) for `#[tokio::test]`.
 - `non_erpc_mfa_is_refused` -- handler rejects non-erpc MFAs.
 - `erpc_execute_call_is_refused_at_mode_a` -- valid `erpc:execute_call/4`
   is decoded, populates the pending map, but returns
-  `SpawnDecision::Reply(default_refused())` per the Mode A note. This test
-  will be updated to `..._is_deferred` when Mode B/C lands and the
-  decision pivots to `Defer`.
+  `SpawnDecision::Reply(default_refused())` per the deferred-spawn note. This
+  test will be updated to `..._is_deferred` when the decision pivots to
+  `Defer`.
 - `wrong_arity_is_refused` -- arity mismatch rejected.
 - `handle_node_events_is_noop_at_mode_a` -- async no-op returns empty
   event list.
 - `drain_results_is_noop_at_mode_a` -- async no-op returns 0.
 
 Live differential testing against a real OTP `erpc:call/4` caller arrives
-once Mode B/C lands; the test plan composes with `erly-otp-harness` and
-mirrors the blocking sibling's integration-test shape.
+once deferred-spawn support lands; the test plan composes with
+`erly-otp-harness` and mirrors the blocking sibling's integration-test shape.

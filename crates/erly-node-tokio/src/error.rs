@@ -4,14 +4,14 @@ use thiserror::Error;
 /// Errors returned by [`crate::Node`] operations.
 #[derive(Debug, Error)]
 pub enum NodeError {
-    /// TCP listener bind failed (Mode B/C -- not used at v0.1 Mode-A scope).
-    #[error("bind failed on {addr}: {io}")]
+    /// Listener startup failed.
+    #[error("listener startup failed on {addr}: {source}")]
     BindFailed {
         /// Address that was attempted.
         addr: std::net::SocketAddr,
-        /// Underlying I/O error.
+        /// Underlying listener error.
         #[source]
-        io: std::io::Error,
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
 
     /// A `NodeConfig` field violated an invariant.
