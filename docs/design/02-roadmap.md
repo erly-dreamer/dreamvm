@@ -21,9 +21,9 @@ microcontroller) are post-headline.
 | Crate                  | Layer | v0.1   | v0.2   | v0.3   | v0.4   | v0.5   |
 | ---------------------- | ----- | ------ | ------ | ------ | ------ | ------ |
 | dreamvm-term           | 4     | ready  | ready  | grow   | grow   | stable |
-| dreamvm-loader         | 4     | ready  | stable | grow   | stable | stable |
+| dreamvm-loader         | 4     | ready  | stable | grow   | grow   | stable |
 | dreamvm-atom-table     | 5     | ready  | stable | stable | stable | grow   |
-| dreamvm-error          | 5     | ready  | ready  | stable | stable | stable |
+| dreamvm-error          | 5     | ready  | ready  | stable | grow   | stable |
 | dreamvm-ir             | 6     | ready  | ready  | grow   | grow   | stable |
 | dreamvm-bif-erlang     | 6     | ready  | ready  | grow   | grow   | stable |
 | dreamvm-interp         | 7     | ready  | ready  | grow   | grow   | grow   |
@@ -32,14 +32,14 @@ microcontroller) are post-headline.
 | dreamvm-test-harness   | n/a   | ready  | ready  | grow   | grow   | grow   |
 | dreamvm-test-fixtures  | n/a   | ready  | ready  | grow   | grow   | grow   |
 | dreamvm-bif-macro      | n/a   | --     | ready  | stable | stable | stable |
-| dreamvm-bif-traits     | 5     | --     | ready  | stable | stable | stable |
+| dreamvm-bif-traits     | 5     | --     | ready  | stable | grow   | stable |
 | dreamvm-mailbox        | 5     | --     | ready  | grow   | grow   | grow   |
 | dreamvm-process        | 6     | --     | ready  | grow   | grow   | grow   |
 | dreamvm-sched          | 7     | --     | ready  | grow   | grow   | grow   |
 | dreamvm-gc             | 6     | --     | ready  | grow   | grow   | grow   |
 | dreamvm-resources      | 5     | --     | ready  | stable | grow   | stable |
-| dreamvm-bif-lists      | 6     | --     | --     | ready  | stable | stable |
-| dreamvm-bif-maps       | 6     | --     | --     | ready  | stable | stable |
+| dreamvm-bif-lists      | 6     | --     | --     | ready  | grow   | stable |
+| dreamvm-bif-maps       | 6     | --     | --     | ready  | grow   | stable |
 | dreamvm-ets            | 9     | --     | --     | ready  | grow   | stable |
 | dreamvm-persistent-term| 9     | --     | --     | ready  | stable | stable |
 | dreamvm-code-server    | 9     | --     | --     | ready  | grow   | grow   |
@@ -48,11 +48,13 @@ microcontroller) are post-headline.
 | dreamvm-port           | 10    | --     | --     | ready  | grow   | stable |
 | dreamvm-bif-crypto     | 10    | --     | --     | ready  | grow   | stable |
 | dreamvm-bif-jiffy      | 10    | --     | --     | ready  | stable | stable |
-| dreamvm-bif-ssl        | 10    | --     | --     | --     | new    | stable |
-| dreamvm-bif-asn1       | 10    | --     | --     | --     | new    | stable |
-| dreamvm-jit-cranelift  | 11    | --     | --     | --     | new    | grow   |
-| dreamvm-rust-process   | 7     | --     | --     | --     | new    | grow   |
-| dreamvm-types          | 6     | --     | --     | --     | new    | stable |
+| dreamvm-bif-inet       | 6     | --     | --     | --     | ready  | grow   |
+| dreamvm-bif-ssl        | 10    | --     | --     | --     | ready  | stable |
+| dreamvm-bif-asn1       | 10    | --     | --     | --     | ready  | stable |
+| dreamvm-bif-pg         | 8     | --     | --     | --     | ready  | grow   |
+| dreamvm-jit-cranelift  | 11    | --     | --     | --     | ready  | grow   |
+| dreamvm-rust-process   | 7     | --     | --     | --     | ready  | grow   |
+| dreamvm-types          | 6     | --     | --     | --     | ready  | stable |
 | dreamvm-config         | 7     | --     | --     | --     | --     | new    |
 | dreamvm-logging        | 7     | --     | --     | --     | --     | new    |
 

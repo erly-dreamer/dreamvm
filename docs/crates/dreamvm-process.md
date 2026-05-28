@@ -1,7 +1,7 @@
 # dreamvm-process
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 E2: signal queue separation)
+Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -323,10 +323,9 @@ crates.
   duplication. Pick one shape with rationale, or document the layered
   intent, before B2 adds more call sites.
 
-### v0.3 post-mortem follow-ups (v0.4 pickup)
+### Post-mortem follow-ups (v0.5 pickup)
 
-Items surfaced during the v0.3 buildout that don't block v0.3
-release but need v0.4 attention.
+Items deferred from v0.3/v0.4 that need v0.5 attention.
 
 - **Unbounded signal queue** (post-mortem D). `VecDeque<Signal>` --
   malicious peer or buggy supervisor can flood -> OOM. OTP has

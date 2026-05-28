@@ -1,7 +1,7 @@
 # dreamvm-port
 
 Status: ready
-Milestone: v0.3
+Milestone: v0.3; v0.4 (G2-main port-EOL scheduler wiring)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

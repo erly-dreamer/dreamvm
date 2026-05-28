@@ -1,7 +1,7 @@
 # dreamvm-distribution
 
 Status: ready (C1+C2 shipped; C3 RPC deferred to v0.4 with engineering reason)
-Milestone: v0.3
+Milestone: v0.3; v0.4 (P2 bignum wire format SMALL_BIG_EXT/LARGE_BIG_EXT; term_conv NativeRecord follow-ups)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

@@ -1,7 +1,7 @@
 # dreamvm-code-server
 
 Status: ready
-Milestone: v0.4
+Milestone: v0.3; v0.4 (G3 async loader)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

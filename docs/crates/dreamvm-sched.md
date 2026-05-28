@@ -1,7 +1,7 @@
 # dreamvm-sched
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path)
+Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

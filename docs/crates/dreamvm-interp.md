@@ -1,7 +1,7 @@
 # dreamvm-interp
 
 Status: ready
-Milestone: v0.2 (A1 substrate landed; grew at v0.3 D1 ring.beam fix, E2 signal queue drain)
+Milestone: v0.2 (A1 substrate landed; grew at v0.3 D1 ring.beam fix, E2 signal queue drain); v0.4 (A1a-d 31 opcodes, A1c apply_fun real impl, G1c-f BIFs/fixes, G2-main stacktrace, A4-fixup BifCtx)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -523,33 +523,32 @@ owns the replacement in a single focused change.
   forcing-function discipline: the right time to extract is when the
   second consumer exists.
 
-### v0.3 post-mortem follow-ups (v0.4 pickup)
+### Post-mortem follow-ups (v0.5 pickup)
 
-Items surfaced during the v0.3 buildout that don't block v0.3
-release but need v0.4 attention.
+Items deferred from v0.3/v0.4 that need v0.5 attention.
 
 - **`ProcessImpl<P>` generic leakage in tests** (post-mortem G). The
-  public alias `Process = ProcessImpl<LatencyPolicy>` works at v0.3
+  public alias `Process = ProcessImpl<LatencyPolicy>` works at v0.3-v0.4
   because only LatencyPolicy exists. Many test sites + some BIF
-  call sites write `ProcessImpl<LatencyPolicy>` explicitly. v0.4
+  call sites write `ProcessImpl<LatencyPolicy>` explicitly. v0.5
   ThroughputPolicy lands -> wide update unless cleaned up. Cheap
-  find/replace; do as v0.4 W0-style cleanup.
+  find/replace; do as v0.5 W0-style cleanup.
 - **`InterpError::UnsupportedInstruction(String)` carries Debug-
   formatted opcode name** (post-mortem V). Debug format may change
-  between Rust versions; downstream tools (the v0.4 G1-equivalent
-  opcode-coverage chunk specifically) can't programmatically inspect
+  between Rust versions; downstream tools can't programmatically inspect
   "which opcode is missing". Fix: change to
   `UnsupportedInstruction { name: &'static str }` -- mechanical edit
   across the dispatch loop and every test that matches on the
-  variant.
+  variant. Deferred to v0.5.
 - **X-register file scale** (cross-ref post-mortem A). `x_regs:
   Vec<Term>` length 1024 per process. At Phoenix-LiveView scale
   (10k procs) that's ~320MB just for register files. NaN-boxing /
   tagged-pointer rep narrows this dramatically. Owned by
   `dreamvm-term` Open Questions; the storage allocation happens
   here.
-- **v0.4 opcode coverage**: see the "v0.4 opcode coverage" section
-  above (the 31-opcode list G1's enumeration produced). The list
-  is a floor not a ceiling; v0.4 G1-equivalent must do a proper
-  disassembly walk of OTP behaviour modules to enumerate every
-  opcode + guard-BIF combination.
+- **v0.4 opcode coverage**: RESOLVED at v0.4 A1a-d. All 31 opcodes
+  enumerated from OTP behaviour modules landed (A1a: 14 opcodes;
+  A1b: 7 + bonus; A1c: 5 opcodes + apply_fun; A1d: 8 opcodes).
+  Binary matching stubs (`bs_match`, `bs_start_match4`, `bs_get_tail`)
+  load cleanly but return `UnsupportedInstruction` at runtime; full
+  binary matching defers to v0.5 pending `BinaryMatchContext` term.

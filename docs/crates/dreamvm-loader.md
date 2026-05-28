@@ -1,7 +1,7 @@
 # dreamvm-loader
 
 Status: ready
-Milestone: v0.1
+Milestone: v0.1; v0.4 (G2-main on_load repr restore)
 Layer: 4 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

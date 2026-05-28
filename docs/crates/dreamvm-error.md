@@ -1,7 +1,7 @@
 # dreamvm-error
 
 Status: ready
-Milestone: v0.2 (badarg_no_interner / badarith_no_interner added at B3b)
+Milestone: v0.2 (badarg_no_interner / badarith_no_interner added at B3b); v0.4 (BigInt exception, undef_no_interner, flag-mask fix, stacktrace plumbing)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -307,24 +307,21 @@ foundation tier.
   in `dreamvm-error` (exception-shape rule) or `dreamvm-interp`
   (loop mechanic).
 
-### v0.3 post-mortem follow-ups (v0.4 pickup)
+### Post-mortem follow-ups (v0.5 pickup)
 
-Items surfaced during the v0.3 buildout that don't block v0.3
-release but need v0.4 attention.
+Items deferred from v0.3/v0.4 that need v0.5 attention.
 
-- **No stacktrace machinery** (post-mortem I). `try/catch` works at
-  the value level but `erlang:get_stacktrace/0` returns `[]`.
-  gen_server crash reports print `{module, function, arity, []}` --
-  diagnostic information is missing. Required by OTP error_logger
-  / SASL once they actually run. v0.4 work: stack-frame format for
-  Rust frames (Open Question already above) + materialisation
-  contract with `dreamvm-interp` + integration test against OTP
-  error_logger.
+- **Stacktrace machinery** (post-mortem I). PARTIALLY resolved at
+  v0.4 G2-main: stacktrace plumbing landed; `dreamvm-ir` has
+  `function_at_ip` for frame resolution; `ExceptionFlags` flag-mask
+  fix shipped. `erlang:get_stacktrace/0` still returns `[]` at
+  runtime -- the materialisation integration with OTP error_logger /
+  SASL is a v0.5 item.
 - **Exception class shape audit** (post-mortem J). `Exception::class`
   covers error / exit / throw, but the `freason` bit layout match
-  against OTP's `EXC_PRIMARY_BITS` is unaudited. Differential
-  oracle tests cover BIF result values but not the class atom in
-  differential. v0.4 audit: walk OTP's `error.h`, confirm each
+  against OTP's `EXC_PRIMARY_BITS` is unaudited for the full flag set.
+  Differential oracle tests cover BIF result values but not the class
+  atom in differential. v0.5: walk OTP's `error.h`, confirm each
   freason flag DREAM uses maps to the right semantics; add
   differential entries for class+reason where they currently
   silent-pass.

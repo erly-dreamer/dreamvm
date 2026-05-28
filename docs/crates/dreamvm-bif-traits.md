@@ -1,7 +1,7 @@
 # dreamvm-bif-traits
 
 Status: ready
-Milestone: v0.2
+Milestone: v0.2; v0.4 (P3 apply_fun added to BifProcess trait; A4-fixup BifCtx wiring)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

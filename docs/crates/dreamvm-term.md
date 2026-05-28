@@ -1,7 +1,7 @@
 # dreamvm-term
 
 Status: ready
-Milestone: v0.4 (Repr::Resource + Repr::BigInt + ErasedResource + ResourceRef; P1+P2)
+Milestone: v0.4 (Repr::Resource + Repr::BigInt + ErasedResource + ResourceRef; P1+P2; Repr::Fun A1c; Display G2-prep)
 Layer: 4 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -257,8 +257,8 @@ layer-5 dreamvm-resources). Key decisions:
   first, usually the module name or `nonode@nohost`).
 
 - **Map representation choice for v0.2.** Small-map (sorted
-  array) vs hash-array-mapped-trie threshold. Per
-  `~/projects/dreamvm-docs/term-representation/discussion.md`.
+  array) vs hash-array-mapped-trie threshold. The design trade-offs
+  are captured in `docs/design/00-overview.md` and `docs/crates/dreamvm-bif-maps.md`.
   Defer to v0.2 with the heap layout work.
 - **Binary representation choice for v0.2.** Heap-binary vs
   refc-binary threshold. Defer to v0.2 with the GC work.
@@ -274,21 +274,21 @@ layer-5 dreamvm-resources). Key decisions:
   `Term <-> erly_etf::Term` conversion, wire it up and add the
   round-trip fixture under `dreamvm-test-fixtures`.
 
-### v0.3 post-mortem follow-ups (v0.4 pickup)
+### Post-mortem follow-ups (v0.5 pickup)
 
-Items surfaced during the v0.3 buildout that don't block v0.3
-release but need v0.4 attention.
+Items deferred from v0.3/v0.4 that need v0.5 attention.
 
 - **Per-process memory floor: 32KB/process for X-register file
   alone** (post-mortem A). `Vec<Term>` length 1024 × ~32-byte Term.
   At 10k procs that's 320MB just for register files. OTP packs
   far tighter via NaN-boxing / tagged-pointer rep. Forcing
-  consumer: v0.5 LiveView cluster acceptance. Tied to the
-  term-representation revisit; lands at v0.4 JIT-pre-foundation.
+  consumer: v0.5 LiveView cluster acceptance. The Tier 1 JIT
+  landed at v0.4 but NaN-boxing / tagged-pointer term representation
+  did not; deferred to v0.5 term-representation revisit.
 - **Binary cloning on send** (post-mortem B). `Repr::Binary(Vec<u8>)`
   is owned; send-to-N = N copies. OTP uses refc-binaries (atomic
   refcount, shared bytes) for binaries > 64 bytes. Phoenix HTML
-  broadcast = 10MB+ churn per send. v0.4-5 perf-hardening item.
+  broadcast = 10MB+ churn per send. v0.5 perf-hardening item.
 - **No bigint** (post-mortem C). RESOLVED at v0.4 P2. `Repr::BigInt(BigInt)`
   added; arith BIFs auto-promote on `i64` overflow and demote back when result
   fits. `factorial(21+)` now works. `dreamvm-bif-jiffy` decode of out-of-range

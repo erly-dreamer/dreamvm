@@ -1,7 +1,7 @@
 # dreamvm-bif-erlang
 
 Status: ready
-Milestone: v0.3 (F1: process BIF expansion landed)
+Milestone: v0.3 (F1: process BIF expansion landed); v0.4 (A5 sweep, G1b-G1f new BIFs)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
