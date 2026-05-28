@@ -13,6 +13,7 @@
 //! - `is_loaded` returns `false` for an unknown module.
 //! - `handle_mailbox_event` dispatches `{code_call, Pid, {get_object_code, Mod}}`.
 //! - `handle_mailbox_event` silently ignores unrecognised messages.
+//! - `handle_mailbox_event` sends no reply for unrecognised `{code_call, Pid, Req}`.
 //! - `with_node` returns `AlreadyRegistered` when called twice.
 
 use std::net::SocketAddr;
@@ -192,6 +193,47 @@ async fn handle_mailbox_event_ignores_non_code_call() {
     let event = MailboxEvent::Message(Term::Atom(atom("other")));
     let result = host.handle_mailbox_event(event, &node).await;
     assert!(result.is_ok(), "non-code-call message should not error");
+}
+
+/// Unrecognised `{code_call, Pid, Req}` messages produce no outbound send.
+///
+/// OTP's `code_server` returns `{noreply, S}` for unrecognised calls
+/// (code_server.erl:373-375). The host must not reply to the caller.
+#[tokio::test]
+async fn handle_mailbox_event_unrecognised_request_sends_no_reply() {
+    let node = test_node();
+    let mut host = CodeHost::with_node(&node, vec![])
+        .await
+        .expect("creates ok");
+
+    // Spawn a caller pid so we can check its mailbox for stray replies.
+    let (caller_pid, mut caller_mailbox) = node
+        .spawn_local(erly_node_tokio::MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+
+    let request = Term::Tuple(vec![
+        Term::Atom(atom("unknown_op")),
+        Term::Atom(atom("mymod")),
+    ]);
+    let msg = Term::Tuple(vec![
+        Term::Atom(atom("code_call")),
+        Term::Pid(caller_pid),
+        request,
+    ]);
+    let event = MailboxEvent::Message(msg);
+    host.handle_mailbox_event(event, &node)
+        .await
+        .expect("dispatch should not error");
+
+    // No reply should have been delivered to the caller's mailbox.
+    let received = caller_mailbox.try_recv().expect("mailbox channel open");
+    assert!(
+        received.is_none(),
+        "expected no reply for unrecognised request; got {received:?}"
+    );
 }
 
 #[tokio::test]

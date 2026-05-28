@@ -161,7 +161,12 @@ impl CodeHost {
             _ => return Ok(None),
         };
         let request = elements[2].clone();
-        let reply = self.dispatch_request(&request);
+        let Some(reply) = self.dispatch_request(&request) else {
+            // Unrecognized request: OTP's code_server returns {noreply, S}
+            // (handle_call(Other,_From,S) at code_server.erl:373-375).
+            // No reply is sent; the caller receives nothing.
+            return Ok(None);
+        };
 
         // Reply: {code_server, Reply}
         let reply_term = Term::Tuple(vec![Term::Atom(code_server_atom()), reply]);
@@ -175,24 +180,29 @@ impl CodeHost {
     }
 
     /// Dispatch a single code-server request to the module table.
-    fn dispatch_request(&self, request: &Term) -> Term {
+    ///
+    /// Returns `Some(reply)` for recognised requests; `None` for unrecognised
+    /// ones. OTP's code_server answers unrecognised calls with `{noreply, S}`
+    /// (code_server.erl:373-375), so callers must not send when `None` is
+    /// returned.
+    fn dispatch_request(&self, request: &Term) -> Option<Term> {
         let elements = match request {
             Term::Tuple(e) if e.len() == 2 => e,
-            _ => return error_atom(),
+            _ => return None,
         };
         let op = match &elements[0] {
             Term::Atom(a) => a.as_str().to_owned(),
-            _ => return error_atom(),
+            _ => return None,
         };
         let module = match &elements[1] {
             Term::Atom(a) => a.clone(),
-            _ => return error_atom(),
+            _ => return None,
         };
 
         match op.as_str() {
-            "get_object_code" => self.get_object_code(&module),
-            "is_loaded" => self.is_loaded(&module),
-            _ => error_atom(),
+            "get_object_code" => Some(self.get_object_code(&module)),
+            "is_loaded" => Some(self.is_loaded(&module)),
+            _ => None,
         }
     }
 
