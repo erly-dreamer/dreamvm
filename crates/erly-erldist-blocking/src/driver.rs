@@ -1031,12 +1031,19 @@ pub fn health_check<T: BlockingTransport>(
                     // traffic, and even a crashed-worker `badrpc` reply,
                     // masquerade as success. Unrelated messages are ignored;
                     // keep polling for the matching reply.
-                    if health_reply_matches(
-                        &msg,
-                        &expected_alias,
-                        &probe_self_pid,
-                        &alias_atom_match,
-                    ) {
+                    if let Some(reply) =
+                        health_reply_term(&msg, &expected_alias, &probe_self_pid, &alias_atom_match)
+                    {
+                        // rex replied to *our* probe, but with `{badrpc, Reason}`
+                        // -- the rex worker failed (system_limit on spawn,
+                        // code_server crash, node going down mid-call). The
+                        // round trip completed, but the probe did not get a
+                        // clean `erlang:node/0` result; surfacing this as health
+                        // success is the exact masquerade the alias filter was
+                        // meant to prevent. Treat it as a mismatch.
+                        if erly_rpc::is_badrpc(reply).is_some() {
+                            return Err(DriverError::HealthCheckMismatch);
+                        }
                         return Ok(start.elapsed());
                     }
                 }
@@ -1055,66 +1062,86 @@ pub fn health_check<T: BlockingTransport>(
     }
 }
 
-/// Does `msg` look like the rex reply to a health-check probe tagged with
-/// `[alias | expected_alias]`?
+/// If `msg` is the rex reply to a health-check probe tagged with
+/// `[alias | expected_alias]`, return the inner `Reply` term; otherwise `None`.
 ///
 /// Recognises the reply the same ways `erly-rpc`'s `on_event` does: the
 /// modern `DOP_ALTACT_SIG_SEND` (op 37) alias reply a `DFLAG_ALTACT_SIG`-aware
 /// peer sends, the canonical `DOP_ALIAS_SEND` (op 33) a pre-ALTACT alias-aware
-/// peer sends, and the legacy pid-addressed `{[alias|Mref], Reply}` shape a
-/// pre-alias peer would use. (The alias arms are intentionally simpler than
-/// `erly-rpc`'s -- they match on the alias alone, no body validation or index
-/// lookup, because a liveness probe has exactly one outstanding alias and only
-/// needs "did rex reply to *this* probe.") The point is to verify the probe got
-/// *its own* reply rather than any inbound message -- which is how a
-/// crashed-worker `badrpc` reply previously read as success.
+/// peer sends, and the legacy pid-addressed shape a pre-alias peer would use.
+/// In every case the reply payload is the canonical `{[alias|Mref], Reply}`
+/// 2-tuple (mirroring `erly-rpc`'s `correlate_alias_reply`); the returned term
+/// is the inner `Reply`, which the caller inspects (e.g. via `is_badrpc`) to
+/// distinguish a clean `erlang:node/0` result from a `{badrpc, _}` failure.
+/// Returning the body -- rather than a bare bool -- is what lets the probe
+/// reject a `badrpc` reply that is correctly addressed to our alias but
+/// reports a crashed rex worker.
 ///
 /// Which alias op the peer uses depends on the negotiated flags: OTP 28+ with
 /// `DFLAG_ALTACT_SIG` (the modern default) routes the alias reply via op 37;
 /// an OTP 24-27 alias-aware peer uses op 33. The legacy `Send` / `SendSender`
 /// arm only matters for peers older than OTP 24.
-fn health_reply_matches(
-    msg: &DistMessage,
+fn health_reply_term<'a>(
+    msg: &'a DistMessage,
     expected_alias: &erly_symbols::Ref,
     self_pid: &erly_symbols::Pid,
     alias_atom: &erly_symbols::Atom,
-) -> bool {
+) -> Option<&'a erly_etf::Term> {
     use erly_erldist::AltactTarget;
-    use erly_etf::Term;
 
     match msg {
         // Modern OTP-28+ alias reply: ALTACT_SIG_SEND (op 37) to our alias.
         DistMessage::AltactSigSend {
             to: AltactTarget::Alias(alias),
             is_exit: false,
+            payload,
             ..
-        } => alias == expected_alias,
+        } if alias == expected_alias => alias_mref_reply(payload, expected_alias, alias_atom),
         // OTP-24+ alias reply: ALIAS_SEND addressed to our alias.
-        DistMessage::AliasSend { alias, .. } => alias == expected_alias,
+        DistMessage::AliasSend { alias, message, .. } if alias == expected_alias => {
+            alias_mref_reply(message, expected_alias, alias_atom)
+        }
         // Legacy pre-alias peer: a pid-addressed Send / SendSender carrying
         // `{[alias|Mref], Reply}`.
-        DistMessage::Send { to, message, .. } | DistMessage::SendSender { to, message, .. } => {
-            if to != self_pid {
-                return false;
-            }
-            let Term::Tuple(elements) = message else {
-                return false;
-            };
-            if elements.len() != 2 {
-                return false;
-            }
-            let Term::List {
-                elements: head,
-                tail,
-            } = &elements[0]
-            else {
-                return false;
-            };
-            head.len() == 1
-                && matches!(&head[0], Term::Atom(a) if a == alias_atom)
-                && matches!(tail.as_ref(), Term::Reference(r) if r == expected_alias)
+        DistMessage::Send { to, message, .. } | DistMessage::SendSender { to, message, .. }
+            if to == self_pid =>
+        {
+            alias_mref_reply(message, expected_alias, alias_atom)
         }
-        _ => false,
+        _ => None,
+    }
+}
+
+/// Extract the inner `Reply` from a canonical `{[alias|Mref], Reply}` payload,
+/// confirming the `[alias|Mref]` tag references `expected_alias`. Mirrors
+/// `erly-rpc`'s `correlate_alias_reply` body check.
+fn alias_mref_reply<'a>(
+    message: &'a erly_etf::Term,
+    expected_alias: &erly_symbols::Ref,
+    alias_atom: &erly_symbols::Atom,
+) -> Option<&'a erly_etf::Term> {
+    use erly_etf::Term;
+
+    let Term::Tuple(elements) = message else {
+        return None;
+    };
+    if elements.len() != 2 {
+        return None;
+    }
+    let Term::List {
+        elements: head,
+        tail,
+    } = &elements[0]
+    else {
+        return None;
+    };
+    if head.len() == 1
+        && matches!(&head[0], Term::Atom(a) if a == alias_atom)
+        && matches!(tail.as_ref(), Term::Reference(r) if r == expected_alias)
+    {
+        Some(&elements[1])
+    } else {
+        None
     }
 }
 
@@ -1144,7 +1171,7 @@ pub fn close<T: BlockingTransport>(
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockingDistState, health_reply_matches, poll, probe_identity, send_blocking};
+    use super::{BlockingDistState, health_reply_term, poll, probe_identity, send_blocking};
     use crate::clock::ClockSource;
     use crate::tick::TickConfig;
     use crate::transport::BlockingTransport;
@@ -1555,18 +1582,40 @@ mod tests {
         Pid::new(local(), id, 0, 1)
     }
 
+    /// Build the canonical `{[alias|Mref], Reply}` gen:reply payload OTP sends
+    /// to an alias (gen.erl:549-550 `Alias ! {Tag, Reply}`).
+    fn alias_reply_payload(alias: &Ref, alias_atom: &Atom, reply: Term) -> Term {
+        let tag = Term::List {
+            elements: vec![Term::Atom(alias_atom.clone())],
+            tail: Box::new(Term::Reference(alias.clone())),
+        };
+        Term::Tuple(vec![tag, reply])
+    }
+
+    /// A `{badrpc, Reason}` reply Reason term.
+    fn badrpc(reason: &str) -> Term {
+        Term::Tuple(vec![
+            Term::Atom("badrpc".parse().unwrap()),
+            Term::Atom(reason.parse().unwrap()),
+        ])
+    }
+
     #[test]
     fn reply_matcher_accepts_alias_send_to_our_alias() {
         let alias = a_ref(1);
         let me = a_pid(1);
         let alias_atom: Atom = "alias".parse().unwrap();
+        let node = Term::Atom("peer@host".parse().unwrap());
         let reply = DistMessage::AliasSend {
             from: a_pid(99),
             alias: alias.clone(),
-            message: Term::Atom("peer@host".parse().unwrap()),
+            message: alias_reply_payload(&alias, &alias_atom, node.clone()),
             trace_token: None,
         };
-        assert!(health_reply_matches(&reply, &alias, &me, &alias_atom));
+        assert_eq!(
+            health_reply_term(&reply, &alias, &me, &alias_atom),
+            Some(&node)
+        );
     }
 
     #[test]
@@ -1576,15 +1625,43 @@ mod tests {
         let alias = a_ref(1);
         let me = a_pid(1);
         let alias_atom: Atom = "alias".parse().unwrap();
+        let node = Term::Atom("peer@host".parse().unwrap());
         let reply = DistMessage::AltactSigSend {
             from: a_pid(99),
             to: AltactTarget::Alias(alias.clone()),
             is_exit: false,
             prio: false,
-            payload: Term::Atom("peer@host".parse().unwrap()),
+            payload: alias_reply_payload(&alias, &alias_atom, node.clone()),
             trace_token: None,
         };
-        assert!(health_reply_matches(&reply, &alias, &me, &alias_atom));
+        assert_eq!(
+            health_reply_term(&reply, &alias, &me, &alias_atom),
+            Some(&node)
+        );
+    }
+
+    #[test]
+    fn reply_matcher_rejects_badrpc_addressed_to_our_alias() {
+        // A crashed rex worker replies `{badrpc, Reason}` to *our* alias. The
+        // round trip completed, but it is not a clean `erlang:node/0` result;
+        // health_check must treat it as a mismatch, not success. The matcher
+        // returns the body and the caller runs is_badrpc on it.
+        let alias = a_ref(1);
+        let me = a_pid(1);
+        let alias_atom: Atom = "alias".parse().unwrap();
+        let body = badrpc("nodedown");
+        let reply = DistMessage::AliasSend {
+            from: a_pid(99),
+            alias: alias.clone(),
+            message: alias_reply_payload(&alias, &alias_atom, body.clone()),
+            trace_token: None,
+        };
+        let got = health_reply_term(&reply, &alias, &me, &alias_atom);
+        assert_eq!(got, Some(&body));
+        assert!(
+            erly_rpc::is_badrpc(got.unwrap()).is_some(),
+            "the matched body must be recognised as a badrpc envelope"
+        );
     }
 
     #[test]
@@ -1602,7 +1679,7 @@ mod tests {
             payload: Term::Atom("killed".parse().unwrap()),
             trace_token: None,
         };
-        assert!(!health_reply_matches(&exit, &alias, &me, &alias_atom));
+        assert_eq!(health_reply_term(&exit, &alias, &me, &alias_atom), None);
     }
 
     #[test]
@@ -1611,13 +1688,18 @@ mod tests {
         let me = a_pid(1);
         let alias_atom: Atom = "alias".parse().unwrap();
         // Same shape, different alias -- not our probe's reply.
+        let other_alias = a_ref(2);
         let other = DistMessage::AliasSend {
             from: a_pid(99),
-            alias: a_ref(2),
-            message: Term::Atom("peer@host".parse().unwrap()),
+            alias: other_alias.clone(),
+            message: alias_reply_payload(
+                &other_alias,
+                &alias_atom,
+                Term::Atom("peer@host".parse().unwrap()),
+            ),
             trace_token: None,
         };
-        assert!(!health_reply_matches(&other, &alias, &me, &alias_atom));
+        assert_eq!(health_reply_term(&other, &alias, &me, &alias_atom), None);
     }
 
     #[test]
@@ -1633,14 +1715,17 @@ mod tests {
             message: Term::Atom("noise".parse().unwrap()),
             trace_token: None,
         };
-        assert!(!health_reply_matches(&unrelated, &alias, &me, &alias_atom));
+        assert_eq!(
+            health_reply_term(&unrelated, &alias, &me, &alias_atom),
+            None
+        );
         // A Send addressed to a *different* pid is also not ours.
         let to_other = DistMessage::Send {
             to: a_pid(2),
             message: Term::Atom("noise".parse().unwrap()),
             trace_token: None,
         };
-        assert!(!health_reply_matches(&to_other, &alias, &me, &alias_atom));
+        assert_eq!(health_reply_term(&to_other, &alias, &me, &alias_atom), None);
     }
 
     #[test]
@@ -1648,30 +1733,28 @@ mod tests {
         let alias = a_ref(1);
         let me = a_pid(1);
         let alias_atom: Atom = "alias".parse().unwrap();
+        let node = Term::Atom("peer@host".parse().unwrap());
         // Legacy pre-alias reply: `{[alias|Mref], Reply}` to our pid.
-        let tag = Term::List {
-            elements: vec![Term::Atom(alias_atom.clone())],
-            tail: Box::new(Term::Reference(alias.clone())),
-        };
-        let payload = Term::Tuple(vec![tag, Term::Atom("peer@host".parse().unwrap())]);
+        let payload = alias_reply_payload(&alias, &alias_atom, node.clone());
         let legacy_send = DistMessage::Send {
             to: me.clone(),
             message: payload.clone(),
             trace_token: None,
         };
-        assert!(health_reply_matches(&legacy_send, &alias, &me, &alias_atom));
+        assert_eq!(
+            health_reply_term(&legacy_send, &alias, &me, &alias_atom),
+            Some(&node)
+        );
         let legacy_send_sender = DistMessage::SendSender {
             from: a_pid(99),
             to: me.clone(),
             message: payload,
             trace_token: None,
         };
-        assert!(health_reply_matches(
-            &legacy_send_sender,
-            &alias,
-            &me,
-            &alias_atom
-        ));
+        assert_eq!(
+            health_reply_term(&legacy_send_sender, &alias, &me, &alias_atom),
+            Some(&node)
+        );
     }
 
     #[test]

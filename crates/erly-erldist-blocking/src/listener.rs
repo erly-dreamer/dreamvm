@@ -51,6 +51,22 @@ impl fmt::Debug for DistListener {
     }
 }
 
+/// Map an error from the acceptor's pre-read of the `send_name` frame.
+///
+/// The socket carries the `handshake_timeout` read deadline, so a read
+/// timeout is expected here and must surface as
+/// `Timeout { AcceptHandshakeRead }` rather than a generic `Read` error --
+/// the same distinction the acceptor state machine's read loop makes.
+fn map_pre_read_err(source: std::io::Error) -> DistBlockingError {
+    if is_timeout_error(&source) {
+        DistBlockingError::Timeout {
+            stage: TimeoutStage::AcceptHandshakeRead,
+        }
+    } else {
+        DistBlockingError::Read { source }
+    }
+}
+
 impl DistListener {
     /// The local address the listener is bound to.
     pub fn local_addr(&self) -> SocketAddr {
@@ -157,16 +173,18 @@ impl DistListener {
             .set_write_timeout(Some(self.options.handshake_timeout))
             .ok();
 
-        // Read the send_name frame: 2-byte length prefix + body.
+        // Read the send_name frame: 2-byte length prefix + body. The read
+        // timeout set above (handshake_timeout) can fire here, so a timeout
+        // must surface as Timeout { AcceptHandshakeRead }, not a generic Read
+        // error -- matching the acceptor state machine's read loop and OTP's
+        // gen_tcp:recv timeout handling (dist_util.erl handshake_other_started).
         let mut len_buf = [0u8; 2];
-        stream
-            .read_exact(&mut len_buf)
-            .map_err(|source| DistBlockingError::Read { source })?;
+        stream.read_exact(&mut len_buf).map_err(map_pre_read_err)?;
         let frame_len = u16::from_be_bytes(len_buf) as usize;
         let mut frame_body = vec![0u8; frame_len];
         stream
             .read_exact(&mut frame_body)
-            .map_err(|source| DistBlockingError::Read { source })?;
+            .map_err(map_pre_read_err)?;
 
         // Parse peer NodeName for the accept predicate.
         // Frame body layout (after the 2-byte length prefix):
@@ -567,7 +585,11 @@ impl DistListener {
                 .map_err(|_| DistBlockingError::AuthFailed {
                     stage: erly_erldist::AuthStage::ChallengeReply,
                 })?;
-        let expected_digest = compute_digest(&self.cookie, challenge)?;
+        let expected_digest = compute_digest(
+            &self.cookie,
+            challenge,
+            erly_erldist::AuthStage::ChallengeReply,
+        )?;
         if received_digest != expected_digest {
             return Err(DistBlockingError::AuthFailed {
                 stage: erly_erldist::AuthStage::ChallengeReply,
@@ -579,7 +601,11 @@ impl DistListener {
             u32::from_be_bytes(reply_body[1..5].try_into().unwrap_or([0u8; 4]));
 
         // Send challenge_ack.
-        let ack_digest = compute_digest(&self.cookie, initiator_challenge)?;
+        let ack_digest = compute_digest(
+            &self.cookie,
+            initiator_challenge,
+            erly_erldist::AuthStage::ChallengeAck,
+        )?;
         let ack_frame = build_challenge_ack_frame(&ack_digest);
         stream.write_all(&ack_frame).map_err(|e| {
             if is_timeout_error(&e) {

@@ -16,12 +16,12 @@ erly-symbols = { path = "../erly-symbols" }
 erly-erldist = { path = "../erly-erldist" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
 erly-etf = { path = "../erly-etf" }
+# erly-rpc (same-layer DAG, layer 4, per ADR 0009) supplies the canonical
+# `is_badrpc` envelope detector used by the rex-probe health check.
+erly-rpc = { path = "../erly-rpc" }
 md-5 = "0.10"
 if-addrs = { workspace = true }
 # nix provides POSIX eventfd / socketpair / select for the PipeWaker
 # (ADR 0030). eventfd is the Linux fast path; socketpair + MSG_NOSIGNAL
 # is the POSIX fallback. select watches two fds per connection.
 nix = { workspace = true }
-
-[dev-dependencies]
-erly-rpc = { path = "../erly-rpc" }

@@ -91,24 +91,29 @@ pub(crate) fn build_challenge_ack_frame(digest: &[u8; 16]) -> Vec<u8> {
 /// OTP feeds one byte per codepoint. Using `cookie.as_bytes()` (UTF-8) produces
 /// a wrong digest for such cookies.
 ///
-/// Returns `Err(AuthFailed { ChallengeReply })` if the cookie contains a codepoint
+/// Returns `Err(AuthFailed { stage })` if the cookie contains a codepoint
 /// above U+00FF; such a cookie cannot be represented as a single Latin-1 byte and
 /// would produce a different digest than OTP. Mirrors `erly-erldist`'s
 /// `gen_digest` (`handshake.rs`) which returns `Err(DistError::BadCookieDigest)`.
+///
+/// The bad-cookie condition is stage-agnostic, so the failing handshake stage
+/// is supplied by the caller: the challenge-reply verification reports
+/// `ChallengeReply`, the challenge-ack computation reports `ChallengeAck`.
+/// OTP makes the same distinction (`recv_challenge_reply_failed` at
+/// `dist_util.erl:1004` vs `recv_challenge_ack_failed` at `dist_util.erl:1026`).
 ///
 /// Reference: `dist_util.erl:gen_digest/2` lines 546-547.
 pub(crate) fn compute_digest(
     cookie: &str,
     challenge: u32,
+    stage: erly_erldist::AuthStage,
 ) -> Result<[u8; 16], crate::error::DistBlockingError> {
     use md5::{Digest, Md5};
     let mut h = Md5::new();
     for ch in cookie.chars() {
         let cp = ch as u32;
         if cp > 0xFF {
-            return Err(crate::error::DistBlockingError::AuthFailed {
-                stage: erly_erldist::AuthStage::ChallengeReply,
-            });
+            return Err(crate::error::DistBlockingError::AuthFailed { stage });
         }
         h.update([cp as u8]);
     }

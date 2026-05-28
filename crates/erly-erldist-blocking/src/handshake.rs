@@ -1071,7 +1071,8 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
             .map_err(|_| DistBlockingError::AuthFailed {
                 stage: erly_erldist::AuthStage::ChallengeReply,
             })?;
-    let expected_digest = compute_digest(cookie, challenge)?;
+    let expected_digest =
+        compute_digest(cookie, challenge, erly_erldist::AuthStage::ChallengeReply)?;
     if received_digest != expected_digest {
         return Err(DistBlockingError::AuthFailed {
             stage: erly_erldist::AuthStage::ChallengeReply,
@@ -1080,7 +1081,11 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
 
     let initiator_challenge = u32::from_be_bytes(reply_body[1..5].try_into().unwrap_or([0u8; 4]));
 
-    let ack_digest = compute_digest(cookie, initiator_challenge)?;
+    let ack_digest = compute_digest(
+        cookie,
+        initiator_challenge,
+        erly_erldist::AuthStage::ChallengeAck,
+    )?;
     let ack_frame = build_challenge_ack_frame(&ack_digest);
     stream.write_all(&ack_frame).map_err(|e| {
         if is_timeout_error(&e) {
