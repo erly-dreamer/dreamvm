@@ -14,7 +14,7 @@ use erly_rpc::{Rpc, RpcEnvelope, Status};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::driver::{AsyncRpcDriver, DriverCmd, drive_loop};
+use crate::driver::{AsyncRpcDriver, CallOutcome, DriverCmd, drive_loop};
 use crate::error::{ClosedReason, DriveError};
 
 /// The default per-call RPC round-trip deadline a freshly-built [`AsyncClient`]
@@ -100,10 +100,10 @@ where
             module,
             function,
             args,
-            ..
+            label,
         } = envelope;
 
-        let (reply_tx, reply_rx) = oneshot::channel::<Status>();
+        let (reply_tx, reply_rx) = oneshot::channel::<CallOutcome>();
         let (id_tx, id_rx) = oneshot::channel();
 
         // Send the IssueCall command to the driver task.
@@ -116,37 +116,48 @@ where
                 id_tx,
             })
             .await
-            .map_err(|_| E::from(DriveError::DriverGone))?;
+            .map_err(|_| E::from(DriveError::DriverGone { label }))?;
 
         // Retrieve the allocated pending id (for cancellation on timeout).
-        let pending_id = id_rx.await.map_err(|_| E::from(DriveError::DriverGone))?;
+        let pending_id = id_rx
+            .await
+            .map_err(|_| E::from(DriveError::DriverGone { label }))?;
 
-        // Await the reply with a timeout guard.
+        // Await the outcome with a timeout guard.
         let result = tokio::time::timeout(timeout, reply_rx).await;
 
         match result {
-            Ok(Ok(Status::Ready(term))) => Ok(term),
-            Ok(Ok(Status::Unknown)) => {
-                // The peer went down; determine the ClosedReason from context.
-                // We don't have direct access to close_reason from here; surface
-                // as ConnectionClosed (the most common reason).
-                Err(E::from(DriveError::NodeDown(
-                    ClosedReason::ConnectionClosed,
-                )))
+            // Reply-wins: a reply that resolved (even racing a close) is
+            // delivered as CallOutcome::Reply(Ready). See driver's
+            // drain_wakers_closed.
+            Ok(Ok(CallOutcome::Reply(Status::Ready(term)))) => Ok(term),
+            Ok(Ok(CallOutcome::Closed(reason))) => {
+                // The peer went down before the reply arrived; the driver
+                // resolved the real OTP nodedown reason and forwarded it here.
+                Err(E::from(DriveError::NodeDown { label, reason }))
             }
-            Ok(Ok(Status::Pending)) => {
+            Ok(Ok(CallOutcome::Reply(Status::Unknown))) => {
+                // The pending id resolved to Unknown without a Closed having
+                // been forwarded (e.g. the entry was cancelled out from under
+                // us). Surface as NodeDown with the most common reason.
+                Err(E::from(DriveError::NodeDown {
+                    label,
+                    reason: ClosedReason::ConnectionClosed,
+                }))
+            }
+            Ok(Ok(CallOutcome::Reply(Status::Pending))) => {
                 // Should not happen (the driver fires wakers only on Ready or close).
                 // Treat as DriverGone defensively.
-                Err(E::from(DriveError::DriverGone))
+                Err(E::from(DriveError::DriverGone { label }))
             }
             Ok(Err(_)) => {
                 // Oneshot sender dropped = driver task died.
-                Err(E::from(DriveError::DriverGone))
+                Err(E::from(DriveError::DriverGone { label }))
             }
             Err(_elapsed) => {
                 // Timeout: cancel the pending call and return Timeout.
                 let _ = self.cmd_tx.try_send(DriverCmd::Cancel { pending_id });
-                Err(E::from(DriveError::Timeout(timeout)))
+                Err(E::from(DriveError::Timeout { label, timeout }))
             }
         }
     }

@@ -86,10 +86,10 @@ where
 {
     fn from(e: DriveError<E>) -> Self {
         match e {
-            DriveError::Timeout(_) => Self::RpcTimeout { call: "<unknown>" },
-            DriveError::NodeDown(_) => Self::NodeDown { call: "<unknown>" },
+            DriveError::Timeout { label, .. } => Self::RpcTimeout { call: label },
+            DriveError::NodeDown { label, .. } => Self::NodeDown { call: label },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
-            DriveError::DriverGone => Self::DriverGone { call: "<unknown>" },
+            DriveError::DriverGone { label } => Self::DriverGone { call: label },
         }
     }
 }
@@ -181,8 +181,11 @@ mod tests {
     #[test]
     fn from_drive_error_timeout_maps_to_rpc_timeout() {
         use std::time::Duration;
-        let err: CodeTokioClientError =
-            DriveError::<MockAsyncError>::Timeout(Duration::from_secs(1)).into();
+        let err: CodeTokioClientError = DriveError::<MockAsyncError>::Timeout {
+            label: "test",
+            timeout: Duration::from_secs(1),
+        }
+        .into();
         assert!(
             matches!(err, CodeTokioClientError::RpcTimeout { .. }),
             "expected RpcTimeout, got {err:?}"
@@ -191,8 +194,11 @@ mod tests {
 
     #[test]
     fn from_drive_error_node_down_maps_to_node_down() {
-        let err: CodeTokioClientError =
-            DriveError::<MockAsyncError>::NodeDown(ClosedReason::ConnectionClosed).into();
+        let err: CodeTokioClientError = DriveError::<MockAsyncError>::NodeDown {
+            label: "test",
+            reason: ClosedReason::ConnectionClosed,
+        }
+        .into();
         assert!(
             matches!(err, CodeTokioClientError::NodeDown { .. }),
             "expected NodeDown, got {err:?}"

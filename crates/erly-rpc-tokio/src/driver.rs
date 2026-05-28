@@ -67,6 +67,30 @@ pub enum ProactiveCancel {
     Off,
 }
 
+/// How a pending RPC call resolved, delivered to the caller's waker oneshot.
+///
+/// The driver routes one of these to each registered waker. The normal path
+/// delivers [`CallOutcome::Reply`]; a connection close before the reply
+/// arrives delivers [`CallOutcome::Closed`] carrying the real OTP nodedown
+/// reason.
+///
+/// `Status` alone cannot carry the close reason -- it is the sans-io
+/// `erly-rpc` correlation result, with no notion of *why* the channel went
+/// down. The driver wraps it so the per-call client
+/// ([`AsyncClient::run_rpc`](crate::AsyncClient::run_rpc)) can surface the
+/// granular reason (`NetTickTimeout` / `Graceful` / `SendNetTickFailed`)
+/// instead of always assuming `ConnectionClosed`.
+#[derive(Debug)]
+pub enum CallOutcome {
+    /// The correlation state machine resolved the call. Normally
+    /// [`Status::Ready`]; a reply that raced a connection close is still
+    /// delivered here (reply-wins).
+    Reply(Status),
+    /// The connection closed before a reply arrived, carrying the resolved
+    /// nodedown reason.
+    Closed(ClosedReason),
+}
+
 /// Command sent to the [`AsyncRpcDriver`] via the command channel.
 ///
 /// The driver task owns the [`Rpc`] state machine and allocates pending ids
@@ -83,8 +107,8 @@ pub enum DriverCmd {
         function: Atom,
         /// Argument list term.
         args: Term,
-        /// Where to deliver the reply status when the call resolves.
-        reply_tx: oneshot::Sender<Status>,
+        /// Where to deliver the call outcome when the call resolves.
+        reply_tx: oneshot::Sender<CallOutcome>,
         /// Where to deliver the allocated pending id for cancellation.
         id_tx: oneshot::Sender<PendingId>,
     },
@@ -120,7 +144,7 @@ pub enum DriverEvent {
 pub struct AsyncRpcDriver<A: AsyncAdapter> {
     adapter: A,
     rpc: Rpc,
-    wakers: HashMap<PendingId, oneshot::Sender<Status>>,
+    wakers: HashMap<PendingId, oneshot::Sender<CallOutcome>>,
     /// Outbound messages produced by `issue_call` and waiting to be sent.
     pending_sends: VecDeque<DistMessage>,
     config: DriverConfig,
@@ -150,7 +174,7 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     ///
     /// The driver routes the matching reply to `reply_tx` when
     /// `Rpc::on_event` resolves the [`PendingId`].
-    pub fn register(&mut self, pending_id: PendingId, reply_tx: oneshot::Sender<Status>) {
+    pub fn register(&mut self, pending_id: PendingId, reply_tx: oneshot::Sender<CallOutcome>) {
         self.wakers.insert(pending_id, reply_tx);
     }
 
@@ -173,7 +197,7 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         module: Atom,
         function: Atom,
         args: Term,
-        reply_tx: oneshot::Sender<Status>,
+        reply_tx: oneshot::Sender<CallOutcome>,
     ) -> PendingId {
         let (pending_id, msg) = self.rpc.call(module, function, args);
         self.wakers.insert(pending_id, reply_tx);
@@ -194,9 +218,14 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     /// 4. Drains up to `max_outbound_per_step` caller-enqueued outbound
     ///    messages via the adapter's `send()` (shared budget with step 3).
     ///
-    /// On a `Closed` event all pending wakers are notified with
-    /// [`Status::Unknown`] and the driver returns [`StepResult::Closed`]. On
-    /// an adapter error the driver returns [`StepResult::AdapterError`].
+    /// On a `Closed` event (or an adapter `poll` / `send` error) the driver
+    /// resolves the `Rpc` state machine via `Rpc::on_disconnect` and notifies
+    /// all still-pending wakers with [`CallOutcome::Closed`] carrying the
+    /// resolved nodedown reason. A reply that already arrived and raced the
+    /// close is still delivered as [`CallOutcome::Reply`] (reply-wins,
+    /// mirroring OTP `gen:call`'s reply-arm-before-`noconnection`-DOWN and
+    /// `erly-rpc-blocking`'s drive loop). The driver then returns
+    /// [`StepResult::Closed`] or [`StepResult::AdapterError`].
     ///
     /// Cancellation propagation: when [`ProactiveCancel::EveryNthStep`] is
     /// configured, this method sweeps all wakers for closed receivers on the
@@ -215,7 +244,7 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         let events = match self.adapter.poll().await {
             Ok(evs) => evs,
             Err(e) => {
-                self.drain_wakers_closed();
+                self.close_and_drain_wakers();
                 return StepResult::AdapterError(Box::new(e));
             }
         };
@@ -231,6 +260,18 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
             }
         }
 
+        // Honour a close before draining outbound: once the channel is gone,
+        // a queued `send` would only fail with the adapter's own closed error,
+        // surfacing as a misleading `AdapterError` instead of `Closed`. The
+        // blocking sibling short-circuits the same way (`erly-rpc-blocking`
+        // drive loop checks `close_reason()` before sending queued outbound).
+        // `on_event(Closed)` already ran `Rpc::on_disconnect`, so the surviving
+        // wakers (including any preserved reply) drain with the event's reason.
+        if let Some(reason) = closed_reason {
+            self.drain_wakers_closed(reason);
+            return StepResult::Closed { reason };
+        }
+
         // 3 + 4. Drain outbound queues (bounded, shared budget).
         let mut sent = 0;
 
@@ -240,7 +281,7 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
                 break;
             };
             if let Err(e) = self.adapter.send(msg).await {
-                self.drain_wakers_closed();
+                self.close_and_drain_wakers();
                 return StepResult::AdapterError(Box::new(e));
             }
             sent += 1;
@@ -252,24 +293,20 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
                 break;
             };
             if let Err(e) = self.adapter.send(msg).await {
-                self.drain_wakers_closed();
+                self.close_and_drain_wakers();
                 return StepResult::AdapterError(Box::new(e));
             }
             sent += 1;
         }
 
-        if let Some(reason) = closed_reason {
-            self.drain_wakers_closed();
-            return StepResult::Closed { reason };
-        }
-
         StepResult::Continue
     }
 
-    /// Cleanly shut down the driver, notifying all pending wakers with
-    /// [`Status::Unknown`].
+    /// Cleanly shut down the driver, notifying all pending wakers that the
+    /// connection is gone ([`CallOutcome::Closed`] with
+    /// [`ClosedReason::Graceful`]).
     pub async fn shutdown(mut self) {
-        self.drain_wakers_closed();
+        self.drain_wakers_closed(ClosedReason::Graceful);
     }
 
     // Dispatch a waker for a resolved pending id.
@@ -285,13 +322,41 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
             return;
         }
         let status = self.rpc.poll(pending_id);
-        let _ = tx.send(status);
+        let _ = tx.send(CallOutcome::Reply(status));
     }
 
-    // Drain all pending wakers with Status::Unknown (NodeDown semantics).
-    fn drain_wakers_closed(&mut self) {
-        for (_id, tx) in self.wakers.drain() {
-            let _ = tx.send(Status::Unknown);
+    // Resolve the `Rpc` state machine on a transport failure, then drain
+    // surviving wakers. Used on the adapter `poll` / `send` error paths
+    // where -- unlike a `DistEvent::Closed` -- the state machine has not yet
+    // observed a close. `Rpc::on_disconnect` flushes the in-flight pendings
+    // (preserving any already-`Ready` reply) and records the close reason so
+    // the drain can surface it; the adapter error itself remains the typed
+    // `StepResult::AdapterError` source.
+    fn close_and_drain_wakers(&mut self) {
+        let reason = self
+            .rpc
+            .close_reason()
+            .map(|r| ClosedReason::from(*r))
+            .unwrap_or(ClosedReason::ConnectionClosed);
+        let _ = self.rpc.on_disconnect();
+        self.drain_wakers_closed(reason);
+    }
+
+    // Drain all pending wakers on a connection close.
+    //
+    // Reply-wins: a reply that already resolved to `Status::Ready` (preserved
+    // across `Rpc::on_disconnect`) is delivered as [`CallOutcome::Reply`];
+    // every other waker receives [`CallOutcome::Closed`] carrying `reason`.
+    // This mirrors `erly-rpc-blocking`'s drive loop, where a reply that raced
+    // the close still wins (OTP `gen:call` selects the reply arm before the
+    // `noconnection` DOWN).
+    fn drain_wakers_closed(&mut self, reason: ClosedReason) {
+        for (id, tx) in self.wakers.drain() {
+            let outcome = match self.rpc.poll(id) {
+                Status::Ready(reply) => CallOutcome::Reply(Status::Ready(reply)),
+                _ => CallOutcome::Closed(reason),
+            };
+            let _ = tx.send(outcome);
         }
     }
 
@@ -345,7 +410,7 @@ pub async fn drive_loop<A: AsyncAdapter>(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     None | Some(DriverCmd::Shutdown) => {
-                        driver.drain_wakers_closed();
+                        driver.drain_wakers_closed(ClosedReason::Graceful);
                         emit_closed(&events_tx, ClosedReason::Graceful);
                         return;
                     }

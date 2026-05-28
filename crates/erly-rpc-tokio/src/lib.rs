@@ -27,7 +27,8 @@ pub mod error;
 
 pub use client::{AsyncClient, DEFAULT_RPC_TIMEOUT, ShutdownResult};
 pub use driver::{
-    AsyncRpcDriver, DriverCmd, DriverConfig, DriverEvent, ProactiveCancel, StepResult, drive_loop,
+    AsyncRpcDriver, CallOutcome, DriverCmd, DriverConfig, DriverEvent, ProactiveCancel, StepResult,
+    drive_loop,
 };
 pub use error::{ClosedReason, DriveError};
 

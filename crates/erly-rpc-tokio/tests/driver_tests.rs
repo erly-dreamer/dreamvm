@@ -14,7 +14,8 @@ use erly_etf::Term;
 use erly_otp_harness::mock::atom;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_rpc};
 use erly_rpc_tokio::{
-    AsyncRpcDriver, DriveError, DriverCmd, DriverConfig, ProactiveCancel, StepResult, drive_loop,
+    AsyncRpcDriver, CallOutcome, DriveError, DriverCmd, DriverConfig, ProactiveCancel, StepResult,
+    drive_loop,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -55,7 +56,7 @@ async fn multi_pending_resolves_independently() {
     // reply_a should be delivered.
     let status_a = rx_a.await.expect("reply_a delivered");
     assert!(
-        matches!(status_a, erly_rpc::Status::Ready(ref t) if t == &reply_a),
+        matches!(status_a, CallOutcome::Reply(erly_rpc::Status::Ready(ref t)) if t == &reply_a),
         "pending_id_a got wrong reply: {status_a:?}"
     );
 
@@ -73,7 +74,7 @@ async fn multi_pending_resolves_independently() {
 
     let status_b = rx_b.await.expect("reply_b delivered");
     assert!(
-        matches!(status_b, erly_rpc::Status::Ready(ref t) if t == &reply_b),
+        matches!(status_b, CallOutcome::Reply(erly_rpc::Status::Ready(ref t)) if t == &reply_b),
         "pending_id_b got wrong reply: {status_b:?}"
     );
 
@@ -192,17 +193,88 @@ async fn closed_event_drains_all_wakers() {
     let r1 = driver.step().await;
     assert!(matches!(r1, StepResult::Continue), "step 1: {r1:?}");
 
-    // Step 2: poll returns Closed. All wakers should receive Status::Unknown.
+    // Step 2: poll returns Closed. All wakers should receive CallOutcome::Closed.
     let r2 = driver.step().await;
     assert!(
         matches!(r2, StepResult::Closed { .. }),
         "step 2 should be Closed: {r2:?}"
     );
 
-    let status = rx.await.expect("waker notified");
+    let outcome = rx.await.expect("waker notified");
     assert!(
-        matches!(status, erly_rpc::Status::Unknown),
-        "waker should receive Unknown on close: {status:?}"
+        matches!(outcome, CallOutcome::Closed(_)),
+        "waker should receive Closed on close: {outcome:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Close carries the real nodedown reason through to the waker
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn closed_event_carries_real_reason() {
+    use erly_erldist::NodeDownReason;
+    use erly_otp_harness::mock_async::MockAsyncAdapter;
+    use erly_rpc_tokio::ClosedReason;
+
+    // The peer closes on the first poll with NetTickTimeout; the waker should
+    // receive that reason, not the ConnectionClosed default.
+    let (adapter, _sent) = MockAsyncAdapter::closing_with_reason(NodeDownReason::NetTickTimeout);
+    let rpc = mock_rpc();
+    let mut driver = AsyncRpcDriver::new(adapter, rpc);
+
+    let (tx, rx) = oneshot::channel();
+    let _ = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx);
+
+    let r1 = driver.step().await;
+    assert!(
+        matches!(
+            r1,
+            StepResult::Closed {
+                reason: ClosedReason::NetTickTimeout
+            }
+        ),
+        "step should be Closed(NetTickTimeout): {r1:?}"
+    );
+
+    let outcome = rx.await.expect("waker notified");
+    assert!(
+        matches!(outcome, CallOutcome::Closed(ClosedReason::NetTickTimeout)),
+        "waker should carry NetTickTimeout, not the ConnectionClosed default: {outcome:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Reply-wins: a reply that resolved is delivered even when the connection
+// closes in the same poll batch (mirrors erly-rpc-blocking's drive loop).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reply_wins_over_simultaneous_close() {
+    use erly_otp_harness::mock_async::MockAsyncAdapter;
+
+    // replies_then_drop: the call's reply is delivered, then the next poll
+    // emits Closed. The reply must win.
+    let reply = Term::Atom(atom("won"));
+    let (adapter, _sent) = MockAsyncAdapter::replies_then_drop(vec![reply.clone()]);
+    let rpc = mock_rpc();
+    let mut driver = AsyncRpcDriver::new(adapter, rpc);
+
+    let (tx, rx) = oneshot::channel();
+    let _ = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx);
+
+    // Step 1: send the call (alias captured).
+    let r1 = driver.step().await;
+    assert!(matches!(r1, StepResult::Continue), "step 1: {r1:?}");
+
+    // Step 2: poll synthesises the reply; on_event resolves + fires the waker.
+    let r2 = driver.step().await;
+    assert!(matches!(r2, StepResult::Continue), "step 2: {r2:?}");
+
+    let outcome = rx.await.expect("waker notified");
+    assert!(
+        matches!(outcome, CallOutcome::Reply(erly_rpc::Status::Ready(ref t)) if t == &reply),
+        "reply should win over the subsequent close: {outcome:?}"
     );
 }
 
@@ -234,14 +306,14 @@ async fn drive_loop_issue_call_and_reply() {
         .await
         .expect("cmd_tx send ok");
 
-    let status = tokio::time::timeout(Duration::from_secs(2), reply_rx)
+    let outcome = tokio::time::timeout(Duration::from_secs(2), reply_rx)
         .await
         .expect("reply within 2s")
         .expect("oneshot not dropped");
 
     assert!(
-        matches!(status, erly_rpc::Status::Ready(ref t) if t == &reply),
-        "expected Ready(hello), got {status:?}"
+        matches!(outcome, CallOutcome::Reply(erly_rpc::Status::Ready(ref t)) if t == &reply),
+        "expected Reply(Ready(hello)), got {outcome:?}"
     );
 }
 
@@ -284,11 +356,14 @@ async fn drive_loop_shutdown_drains_pending_wakers() {
         .expect("task exits within 2s")
         .expect("task completed cleanly");
 
-    // The in-flight waker should receive Status::Unknown (NodeDown semantics).
-    let status = reply_rx.await.expect("waker notified on shutdown");
+    // The in-flight waker should be told the connection is gone (graceful).
+    let outcome = reply_rx.await.expect("waker notified on shutdown");
     assert!(
-        matches!(status, erly_rpc::Status::Unknown),
-        "expected Unknown on shutdown, got {status:?}"
+        matches!(
+            outcome,
+            CallOutcome::Closed(erly_rpc_tokio::ClosedReason::Graceful)
+        ),
+        "expected Closed(Graceful) on shutdown, got {outcome:?}"
     );
 }
 
