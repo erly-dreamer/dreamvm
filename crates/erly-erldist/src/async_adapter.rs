@@ -46,6 +46,20 @@ pub trait LocalAsyncAdapter {
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// Encode and send a distribution message asynchronously.
+    ///
+    /// # Error contract
+    ///
+    /// A returned error is treated as **fatal**: driver loops
+    /// (`erly-rpc-tokio`, the dist pool) tear the connection down and resolve
+    /// in-flight calls as node-down when `send` fails. The distribution
+    /// transport is a single ordered byte stream, so a failed `send` means the
+    /// stream is no longer usable.
+    ///
+    /// An adapter whose underlying transport reports transient,
+    /// non-connection-fatal conditions (e.g. a non-blocking socket returning
+    /// `EAGAIN`/`WouldBlock`) MUST handle the retry internally and only
+    /// surface an error once the connection is genuinely lost. Surfacing a
+    /// transient send failure would tear down a healthy connection.
     async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
 
     /// Receive available events, waiting until at least one event arrives or

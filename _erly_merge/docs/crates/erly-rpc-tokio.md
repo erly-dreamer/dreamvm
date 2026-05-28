@@ -50,12 +50,20 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     pub fn register(
         &mut self,
         pending_id: PendingId,
-        reply_tx: tokio::sync::oneshot::Sender<Status>,
+        reply_tx: tokio::sync::oneshot::Sender<CallOutcome>,
     );
 
-    /// Enqueue an outbound message. The driver drains the
-    /// queue (bounded per step) and forwards via the adapter.
-    pub fn enqueue_outbound(&mut self, envelope: RpcEnvelope);
+    /// Issue an `rpc:call`: allocate a PendingId from the Rpc,
+    /// register the waker, and enqueue the outbound message
+    /// (drained, bounded per step, by the next `step()`).
+    /// Returns the allocated PendingId for later cancellation.
+    pub fn issue_call(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        args: erly_etf::Term,
+        reply_tx: tokio::sync::oneshot::Sender<CallOutcome>,
+    ) -> PendingId;
 
     /// Cancel a pending call: drop the waker and call
     /// Rpc::cancel(id). Idempotent.
@@ -86,28 +94,41 @@ pub enum ClosedReason {
     SendNetTickFailed,
 }
 
+/// What a registered waker receives. `Status` alone cannot
+/// carry the close reason (it is the sans-io correlation
+/// result), so the driver wraps it: a resolved reply (even one
+/// that raced a close -- reply-wins) arrives as `Reply`, and a
+/// close before the reply arrives as `Closed` carrying the
+/// real OTP nodedown reason.
+pub enum CallOutcome {
+    Reply(Status),
+    Closed(ClosedReason),
+}
+
 /// The shared driver-loop function. Both `AsyncClient` and
 /// `erly-dist-pool-tokio`'s per-peer task call this; defining
 /// it once here prevents two copies of the select! loop.
+/// `events_tx` is optional: pass `None` when the host does not
+/// need lifecycle events (a standalone `AsyncClient` that only
+/// cares about per-call oneshot results).
 pub async fn drive_loop<A: AsyncAdapter>(
     mut driver: AsyncRpcDriver<A>,
     mut cmd_rx: tokio::sync::mpsc::Receiver<DriverCmd>,
-    events_tx: tokio::sync::mpsc::Sender<DriverEvent>,
+    events_tx: Option<tokio::sync::mpsc::Sender<DriverEvent>>,
 );
 
 pub enum DriverCmd {
-    Call {
-        envelope: RpcEnvelope,
-        pending_id: PendingId,
-        reply_tx: tokio::sync::oneshot::Sender<Status>,
+    // The driver allocates the PendingId internally and returns
+    // it on `id_tx` so the caller can issue a Cancel on timeout.
+    IssueCall {
+        module: Atom,
+        function: Atom,
+        args: erly_etf::Term,
+        reply_tx: tokio::sync::oneshot::Sender<CallOutcome>,
+        id_tx: tokio::sync::oneshot::Sender<PendingId>,
     },
     Cancel { pending_id: PendingId },
     Shutdown,
-    // WithAdapter is for the pool's with_peer pattern: the
-    // closure runs INLINE on the driver task between steps,
-    // accessing adapter and rpc directly. The boxed closure
-    // includes its own reply channel.
-    WithAdapter(Box<dyn FnOnce(&mut dyn AsyncAdapter, &mut Rpc) + Send>),
 }
 
 pub enum DriverEvent {
@@ -143,11 +164,18 @@ where E: std::error::Error + Send + Sync + 'static
     /// cleanly shut down.
     pub fn spawn(adapter: A, rpc: Rpc) -> Self;
 
-    /// Run one RPC round trip with a per-call timeout.
+    /// Run one RPC round trip with the client's configured
+    /// timeout. The driver allocates the PendingId internally
+    /// (via DriverCmd::IssueCall), so the caller passes only the
+    /// envelope. `run_rpc_with_timeout` overrides the deadline.
     pub async fn run_rpc(
         &self,
         envelope: RpcEnvelope,
-        pending_id: PendingId,
+    ) -> Result<erly_etf::Term, E>;
+
+    pub async fn run_rpc_with_timeout(
+        &self,
+        envelope: RpcEnvelope,
         timeout: Duration,
     ) -> Result<erly_etf::Term, E>;
 
@@ -155,16 +183,21 @@ where E: std::error::Error + Send + Sync + 'static
     pub async fn shutdown(self) -> ShutdownResult;
 }
 
+// The label on Timeout / NodeDown / DriverGone is the
+// RpcEnvelope's diagnostic call label, threaded through so a
+// wrapping error type's From<DriveError<_>> impl can name the
+// failed call (mirrors erly-rpc-blocking's from_node_down(label)
+// threading). Adapter carries the typed transport source.
 #[derive(Debug, thiserror::Error)]
 pub enum DriveError<E: std::error::Error + 'static> {
-    #[error("rpc timed out after {0:?}")]
-    Timeout(Duration),
-    #[error("peer node went down: {0:?}")]
-    NodeDown(ClosedReason),
+    #[error("rpc {label} timed out after {timeout:?}")]
+    Timeout { label: &'static str, timeout: Duration },
+    #[error("peer node went down during {label}: {reason:?}")]
+    NodeDown { label: &'static str, reason: ClosedReason },
     #[error("adapter error")]
     Adapter(#[source] E),
-    #[error("driver task ended unexpectedly")]
-    DriverGone,
+    #[error("driver task ended unexpectedly during {label}")]
+    DriverGone { label: &'static str },
 }
 ```
 
@@ -179,9 +212,6 @@ pub struct DriverConfig {
     /// hundreds of envelopes; 64 drains those without
     /// excessive yielding while keeping cmd intake responsive.)
     pub max_outbound_per_step: usize,
-    /// How long step() waits on adapter.poll() before yielding.
-    /// Default: 100ms (matches blocking).
-    pub poll_slice: Duration,
     /// How proactively step() cleans up pending entries whose
     /// oneshot::Receiver has been dropped. Scanning every step
     /// is O(pending); a peer with many in-flight calls
@@ -215,17 +245,16 @@ pub enum ProactiveCancel {
 - Bounded outbound drain per step (configurable).
 - Proactive cancellation on dropped oneshot receivers.
 - `AsyncClient<A, E>` standalone wrapper (spawns own task).
-- Tracing instrumentation per ADR 0028.
 - Cancel-on-timeout pattern (matches `erly-rpc-blocking`).
-- `Rpc::take_status(id)` added to `erly-rpc` (the sans-io
-  state-machine crate) as a read-and-remove helper distinct
-  from the existing `Rpc::poll(id)`:
-  - `Rpc::poll(id) -> Status` peeks the status without
-    removing the pending entry.
-  - `Rpc::take_status(id) -> Status` reads the status AND
-    removes the entry. The async driver uses this on reply
-    dispatch ("waker fired, entry can be cleaned up");
-    blocking consumers continue to use `poll(id)`.
+- Reply correlation via `erly-rpc`'s existing
+  `Rpc::poll(id) -> Status`, which reads-and-removes the pending
+  entry: a `Ready` entry is consumed on read, so a second `poll`
+  of the same id returns `Unknown`. The async driver dispatches
+  the waker on the same read; no separate `take_status` helper
+  is needed (the blocking driver uses the same `poll(id)`).
+
+Tracing is intentionally absent: ADR 0028 permits tracing only
+at the pool tier and above, and `erly-rpc-tokio` is below it.
 
 ### Out of scope
 
@@ -290,9 +319,7 @@ Tokio multi-thread. `AsyncAdapter` is `Send`-bounded;
 - `erly-erldist` (AsyncAdapter trait)
 - `erly-etf` (Term)
 - `erly-symbols` (identity)
-- `tokio` (`sync`, `time`, `task`)
-- `tokio-util` (CancellationToken if needed)
-- `tracing`
+- `tokio` (`sync`, `time`, `rt`, `macros`)
 - `thiserror`
 
 ## Open questions
