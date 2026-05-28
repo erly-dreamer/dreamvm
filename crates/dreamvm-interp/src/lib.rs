@@ -23,6 +23,8 @@ use dreamvm_process::{ProcessTable, Signal, SignalDispatch};
 use dreamvm_term::{AtomIndex, FunClosure, Pid, Repr, Term};
 use thiserror::Error;
 
+mod dispatch;
+
 // ---------------------------------------------------------------------------
 // ProcessBifCtx
 // ---------------------------------------------------------------------------
@@ -2517,73 +2519,35 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // is_eq_exact {fail, a, b}
             // ------------------------------------------------------------------
             Instruction::IsEqExact { fail, a, b } => {
-                let av = eval_operand(a, process)?;
-                let bv = eval_operand(b, process)?;
-                if av == bv {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_eq_exact(process, &cur_module, *fail, a, b)?;
             }
 
             // ------------------------------------------------------------------
             // is_ge {fail, a, b}
             // ------------------------------------------------------------------
             Instruction::IsGe { fail, a, b } => {
-                let av = eval_operand(a, process)?;
-                let bv = eval_operand(b, process)?;
-                if av >= bv {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_ge(process, &cur_module, *fail, a, b)?;
             }
 
             // ------------------------------------------------------------------
             // is_lt {fail, a, b} -- branch to fail if a >= b.
             // ------------------------------------------------------------------
             Instruction::IsLt { fail, a, b } => {
-                let av = eval_operand(a, process)?;
-                let bv = eval_operand(b, process)?;
-                if av < bv {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_lt(process, &cur_module, *fail, a, b)?;
             }
 
             // ------------------------------------------------------------------
             // is_integer {fail, src}
             // ------------------------------------------------------------------
             Instruction::IsInteger { fail, src } => {
-                let v = eval_operand(src, process)?;
-                if matches!(v.0, Repr::Int(_)) {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_integer(process, &cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
             // is_atom {fail, src}
             // ------------------------------------------------------------------
             Instruction::IsAtom { fail, src } => {
-                let v = eval_operand(src, process)?;
-                if matches!(v.0, Repr::Atom(_)) {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_atom(process, &cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
@@ -2786,66 +2750,28 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 arity,
                 tag,
             } => {
-                let v = eval_operand(src, process)?;
-                let matches = match &v.0 {
-                    Repr::Tuple(elems) => {
-                        elems.len() == *arity as usize
-                            && elems
-                                .first()
-                                .map(|t| matches!(&t.0, Repr::Atom(a) if a == tag))
-                                .unwrap_or(false)
-                    }
-                    _ => false,
-                };
-                if matches {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_tagged_tuple(process, &cur_module, *fail, src, *arity, tag)?;
             }
 
             // ------------------------------------------------------------------
             // is_pid {fail, src}
             // ------------------------------------------------------------------
             Instruction::IsPid { fail, src } => {
-                let v = eval_operand(src, process)?;
-                if matches!(v.0, Repr::Pid(_)) {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_pid(process, &cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
             // is_list {fail, src}
             // ------------------------------------------------------------------
             Instruction::IsList { fail, src } => {
-                let v = eval_operand(src, process)?;
-                if matches!(v.0, Repr::Nil | Repr::Cons(_)) {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_list(process, &cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
             // is_nil {fail, src}
             // ------------------------------------------------------------------
             Instruction::IsNil { fail, src } => {
-                let v = eval_operand(src, process)?;
-                if matches!(v.0, Repr::Nil) {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_nil(process, &cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
@@ -3505,14 +3431,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // OTP source: erts/emulator/beam/emu/instrs.tab is_map/2.
             // ------------------------------------------------------------------
             Instruction::IsMap { fail, src } => {
-                let v = eval_operand(src, process)?;
-                if matches!(v.0, Repr::Map(_)) {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_map(process, &cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
@@ -3521,14 +3440,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // OTP source: erts/emulator/beam/emu/instrs.tab is_tuple/2.
             // ------------------------------------------------------------------
             Instruction::IsTuple { fail, src } => {
-                let v = eval_operand(src, process)?;
-                if matches!(v.0, Repr::Tuple(_)) {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_tuple(process, &cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
@@ -3703,14 +3615,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // (`is_not_list` tests the list tag, rejecting nil.)
             // ------------------------------------------------------------------
             Instruction::IsNonemptyList { fail, src } => {
-                let v = eval_operand(src, process)?;
-                if matches!(v.0, Repr::Cons(_)) {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_nonempty_list(process, &cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
@@ -4399,18 +4304,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // Semantics: if (*tuple_val($Src) != MakeArityVal($Arity)) FAIL.
             // ------------------------------------------------------------------
             Instruction::TestArity { fail, src, arity } => {
-                let val = eval_operand(src, process)?;
-                match &val.0 {
-                    Repr::Tuple(elems) if elems.len() == *arity as usize => {
-                        process.ip += 1;
-                    }
-                    _ => {
-                        if *fail == Label::NO_FAIL {
-                            return Err(InterpError::GuardFailedNoBranch);
-                        }
-                        process.ip = resolve_label(&cur_module, *fail)?;
-                    }
-                }
+                dispatch::guards::test_arity(process, &cur_module, *fail, src, *arity)?;
             }
 
             // ------------------------------------------------------------------
@@ -4509,125 +4403,55 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // is_ne_exact {fail, a, b} -- branch to fail if a =:= b.
             // OTP opcode 44. Inverse of is_eq_exact.
             Instruction::IsNeExact { fail, a, b } => {
-                let av = eval_operand(a, process)?;
-                let bv = eval_operand(b, process)?;
-                // av != bv is BEAM =/= (exact inequality). Branch to fail when equal.
-                if av != bv {
-                    // Not equal: guard passes.
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_ne_exact(process, &cur_module, *fail, a, b)?;
             }
 
             // is_eq {fail, a, b} -- branch to fail if a /= b (structural ==).
             // OTP opcode 41. Uses Term::cmp_equiv_eq (numeric coercion).
             Instruction::IsEq { fail, a, b } => {
-                let av = eval_operand(a, process)?;
-                let bv = eval_operand(b, process)?;
-                let equal = dreamvm_term::Term::cmp_equiv_eq(&av, &bv);
-                if equal {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_eq(process, &cur_module, *fail, a, b)?;
             }
 
             // is_ne {fail, a, b} -- branch to fail if a == b (structural /=).
             // OTP opcode 42.
             Instruction::IsNe { fail, a, b } => {
-                let av = eval_operand(a, process)?;
-                let bv = eval_operand(b, process)?;
-                let equal = dreamvm_term::Term::cmp_equiv_eq(&av, &bv);
-                if !equal {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_ne(process, &cur_module, *fail, a, b)?;
             }
 
             // is_float {fail, src} -- branch to fail if src is not a float.
             // OTP opcode 46.
             Instruction::IsFloat { fail, src } => {
-                let v = eval_operand(src, process)?;
-                if matches!(v.0, Repr::Float(_)) {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_float(process, &cur_module, *fail, src)?;
             }
 
             // is_number {fail, src} -- branch to fail if src is neither int nor float.
             // OTP opcode 47.
             Instruction::IsNumber { fail, src } => {
-                let v = eval_operand(src, process)?;
-                if matches!(v.0, Repr::Int(_) | Repr::BigInt(_) | Repr::Float(_)) {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_number(process, &cur_module, *fail, src)?;
             }
 
             // is_reference {fail, src} -- branch to fail if src is not a reference.
             // OTP opcode 50.
             Instruction::IsReference { fail, src } => {
-                let v = eval_operand(src, process)?;
-                if matches!(v.0, Repr::Ref(_)) {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_reference(process, &cur_module, *fail, src)?;
             }
 
             // is_port {fail, src} -- branch to fail if src is not a port.
             // OTP opcode 51.
             Instruction::IsPort { fail, src } => {
-                let v = eval_operand(src, process)?;
-                if matches!(v.0, Repr::Port(_)) {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_port(process, &cur_module, *fail, src)?;
             }
 
             // is_binary {fail, src} -- branch to fail if src is not a binary.
             // OTP opcode 53.
             Instruction::IsBinary { fail, src } => {
-                let v = eval_operand(src, process)?;
-                if matches!(v.0, Repr::Binary(_)) {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_binary(process, &cur_module, *fail, src)?;
             }
 
             // is_function {fail, src} -- branch to fail if src is not a fun.
             // OTP opcode 77.
             Instruction::IsFunction { fail, src } => {
-                let v = eval_operand(src, process)?;
-                if matches!(v.0, Repr::Fun(_)) {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_function(process, &cur_module, *fail, src)?;
             }
 
             // is_function2 {fail, src, arity} -- fun test with arity check.
@@ -4656,34 +4480,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // is_boolean {fail, src} -- branch to fail if src is not true or false.
             // OTP opcode 114.
             Instruction::IsBoolean { fail, src } => {
-                let v = eval_operand(src, process)?;
-                let is_bool = match &v.0 {
-                    Repr::Atom(idx) => {
-                        let name = idx.atom().as_str();
-                        name == "true" || name == "false"
-                    }
-                    _ => false,
-                };
-                if is_bool {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_boolean(process, &cur_module, *fail, src)?;
             }
 
             // is_bitstring {fail, src} -- bitstring test (treated as is_binary at v0.4).
             // OTP opcode 122.
             Instruction::IsBitstring { fail, src } => {
-                let v = eval_operand(src, process)?;
-                if matches!(v.0, Repr::Binary(_)) {
-                    process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
-                }
+                dispatch::guards::is_bitstring(process, &cur_module, *fail, src)?;
             }
 
             // badmatch {src} -- raise error:{badmatch, Src}.

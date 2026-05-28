@@ -1,0 +1,20 @@
+//! Per-group opcode handlers extracted from the monolithic `dispatch_loop`.
+//!
+//! The dispatch loop in `lib.rs` is a single giant `match instruction { ... }`
+//! with one arm per BEAM opcode. Cohesive, self-contained opcode groups are
+//! pulled out into submodules here so the main match stays readable as the
+//! opcode set grows.
+//!
+//! ## Contract
+//!
+//! Each handler is a free function taking `&mut ProcessImpl<P>` plus whatever
+//! operands the opcode carries. A handler is responsible for advancing
+//! `process.ip` exactly as the original arm did: the main loop simply calls the
+//! handler with `?` and falls through to the next iteration. Handlers in this
+//! module never touch `cur_module` (the loop-local active-module binding) other
+//! than reading it for label resolution, and never raise through the
+//! `raise_exc!` catch/try machinery -- opcodes that need either of those stay
+//! in the main match. This keeps the extracted surface free of the loop's
+//! control-flow plumbing.
+
+pub(crate) mod guards;

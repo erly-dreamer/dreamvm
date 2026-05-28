@@ -1,0 +1,370 @@
+//! Type-test and comparison guard opcodes.
+//!
+//! These are the cleanest, most uniform arms in the dispatch loop. Every one of
+//! them follows the same shape: evaluate one or two source operands, compute a
+//! boolean predicate, and then either advance to the next instruction (predicate
+//! passed) or branch to the `fail` label (predicate failed). When the `fail`
+//! label is [`Label::NO_FAIL`] -- the marker for a guard used in a boolean
+//! context with no branch target -- a failing guard surfaces
+//! [`InterpError::GuardFailedNoBranch`] instead of branching.
+//!
+//! The single [`branch_on`] helper captures that shared advance/branch/no-branch
+//! decision so each per-opcode function reduces to "compute the predicate."
+//! These handlers never raise through the catch/try machinery and never mutate
+//! the loop's active-module binding, so they live cleanly outside the main match.
+//!
+//! `is_function2` and `select_tuple_arity` deliberately stay in the main match:
+//! the former can raise `badarg` through `raise_exc!` on a non-integer arity
+//! operand, and the latter has its own multi-way branch shape.
+
+use dreamvm_ir::{DreamModule, Label, Operand};
+use dreamvm_term::Repr;
+
+use crate::{InterpError, ProcessImpl, SchedulingPolicy, eval_operand, resolve_label};
+
+/// Apply the shared guard advance/branch decision.
+///
+/// `passed` is the opcode's already-computed predicate. On success the
+/// instruction pointer advances by one; on failure it branches to `fail`, or --
+/// when `fail` is [`Label::NO_FAIL`] -- yields [`InterpError::GuardFailedNoBranch`].
+///
+/// This mirrors the `if passed { ip += 1 } else if fail == NO_FAIL { Err } else
+/// { ip = resolve_label(fail) }` shape that every guard arm repeated verbatim.
+#[inline]
+fn branch_on<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    passed: bool,
+) -> Result<(), InterpError> {
+    if passed {
+        process.ip += 1;
+    } else if fail == Label::NO_FAIL {
+        return Err(InterpError::GuardFailedNoBranch);
+    } else {
+        process.ip = resolve_label(module, fail)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Comparison guards
+// ---------------------------------------------------------------------------
+
+/// is_eq_exact {fail, a, b} -- exact equality (BEAM `=:=`); branch if a =/= b.
+pub(crate) fn is_eq_exact<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    a: &Operand,
+    b: &Operand,
+) -> Result<(), InterpError> {
+    let av = eval_operand(a, process)?;
+    let bv = eval_operand(b, process)?;
+    branch_on(process, module, fail, av == bv)
+}
+
+/// is_ne_exact {fail, a, b} -- exact inequality (BEAM `=/=`); branch if equal.
+pub(crate) fn is_ne_exact<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    a: &Operand,
+    b: &Operand,
+) -> Result<(), InterpError> {
+    let av = eval_operand(a, process)?;
+    let bv = eval_operand(b, process)?;
+    branch_on(process, module, fail, av != bv)
+}
+
+/// is_eq {fail, a, b} -- structural equality (BEAM `==`, numeric coercion);
+/// branch to fail if a /= b. OTP opcode 41. Uses `Term::cmp_equiv_eq`.
+pub(crate) fn is_eq<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    a: &Operand,
+    b: &Operand,
+) -> Result<(), InterpError> {
+    let av = eval_operand(a, process)?;
+    let bv = eval_operand(b, process)?;
+    let equal = dreamvm_term::Term::cmp_equiv_eq(&av, &bv);
+    branch_on(process, module, fail, equal)
+}
+
+/// is_ne {fail, a, b} -- structural inequality (BEAM `/=`); branch if a == b.
+/// OTP opcode 42.
+pub(crate) fn is_ne<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    a: &Operand,
+    b: &Operand,
+) -> Result<(), InterpError> {
+    let av = eval_operand(a, process)?;
+    let bv = eval_operand(b, process)?;
+    let equal = dreamvm_term::Term::cmp_equiv_eq(&av, &bv);
+    branch_on(process, module, fail, !equal)
+}
+
+/// is_ge {fail, a, b} -- branch to fail if a < b.
+pub(crate) fn is_ge<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    a: &Operand,
+    b: &Operand,
+) -> Result<(), InterpError> {
+    let av = eval_operand(a, process)?;
+    let bv = eval_operand(b, process)?;
+    branch_on(process, module, fail, av >= bv)
+}
+
+/// is_lt {fail, a, b} -- branch to fail if a >= b.
+pub(crate) fn is_lt<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    a: &Operand,
+    b: &Operand,
+) -> Result<(), InterpError> {
+    let av = eval_operand(a, process)?;
+    let bv = eval_operand(b, process)?;
+    branch_on(process, module, fail, av < bv)
+}
+
+// ---------------------------------------------------------------------------
+// Single-operand type-test guards
+// ---------------------------------------------------------------------------
+
+/// is_integer {fail, src}
+pub(crate) fn is_integer<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    branch_on(process, module, fail, matches!(v.0, Repr::Int(_)))
+}
+
+/// is_atom {fail, src}
+pub(crate) fn is_atom<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    branch_on(process, module, fail, matches!(v.0, Repr::Atom(_)))
+}
+
+/// is_pid {fail, src}
+pub(crate) fn is_pid<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    branch_on(process, module, fail, matches!(v.0, Repr::Pid(_)))
+}
+
+/// is_list {fail, src} -- nil or cons.
+pub(crate) fn is_list<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    branch_on(process, module, fail, matches!(v.0, Repr::Nil | Repr::Cons(_)))
+}
+
+/// is_nil {fail, src}
+pub(crate) fn is_nil<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    branch_on(process, module, fail, matches!(v.0, Repr::Nil))
+}
+
+/// is_nonempty_list {fail, src} -- cons only.
+pub(crate) fn is_nonempty_list<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    branch_on(process, module, fail, matches!(v.0, Repr::Cons(_)))
+}
+
+/// is_map {fail, src}
+pub(crate) fn is_map<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    branch_on(process, module, fail, matches!(v.0, Repr::Map(_)))
+}
+
+/// is_tuple {fail, src}.
+///
+/// OTP source: erts/emulator/beam/emu/instrs.tab is_tuple/2.
+pub(crate) fn is_tuple<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    branch_on(process, module, fail, matches!(v.0, Repr::Tuple(_)))
+}
+
+/// is_float {fail, src}. OTP opcode 46.
+pub(crate) fn is_float<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    branch_on(process, module, fail, matches!(v.0, Repr::Float(_)))
+}
+
+/// is_number {fail, src} -- int, bigint, or float. OTP opcode 47.
+pub(crate) fn is_number<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    branch_on(
+        process,
+        module,
+        fail,
+        matches!(v.0, Repr::Int(_) | Repr::BigInt(_) | Repr::Float(_)),
+    )
+}
+
+/// is_reference {fail, src}. OTP opcode 50.
+pub(crate) fn is_reference<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    branch_on(process, module, fail, matches!(v.0, Repr::Ref(_)))
+}
+
+/// is_port {fail, src}. OTP opcode 51.
+pub(crate) fn is_port<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    branch_on(process, module, fail, matches!(v.0, Repr::Port(_)))
+}
+
+/// is_binary {fail, src}. OTP opcode 53.
+pub(crate) fn is_binary<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    branch_on(process, module, fail, matches!(v.0, Repr::Binary(_)))
+}
+
+/// is_bitstring {fail, src} -- treated as is_binary at v0.4. OTP opcode 122.
+pub(crate) fn is_bitstring<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    branch_on(process, module, fail, matches!(v.0, Repr::Binary(_)))
+}
+
+/// is_function {fail, src} -- arity-agnostic fun test. OTP opcode 77.
+pub(crate) fn is_function<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    branch_on(process, module, fail, matches!(v.0, Repr::Fun(_)))
+}
+
+/// is_boolean {fail, src} -- branch to fail if src is not `true`/`false`.
+/// OTP opcode 114.
+pub(crate) fn is_boolean<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    let is_bool = match &v.0 {
+        Repr::Atom(idx) => {
+            let name = idx.atom().as_str();
+            name == "true" || name == "false"
+        }
+        _ => false,
+    };
+    branch_on(process, module, fail, is_bool)
+}
+
+// ---------------------------------------------------------------------------
+// Tuple-shape guards
+// ---------------------------------------------------------------------------
+
+/// is_tagged_tuple {fail, src, arity, tag} -- tuple of the given arity whose
+/// first element is the tag atom.
+pub(crate) fn is_tagged_tuple<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+    arity: u32,
+    tag: &dreamvm_term::AtomIndex,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    let passed = match &v.0 {
+        Repr::Tuple(elems) => {
+            elems.len() == arity as usize
+                && elems
+                    .first()
+                    .map(|t| matches!(&t.0, Repr::Atom(a) if a == tag))
+                    .unwrap_or(false)
+        }
+        _ => false,
+    };
+    branch_on(process, module, fail, passed)
+}
+
+/// test_arity {fail, src, arity} -- tuple of exactly the given arity.
+pub(crate) fn test_arity<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    src: &Operand,
+    arity: u32,
+) -> Result<(), InterpError> {
+    let val = eval_operand(src, process)?;
+    let passed = matches!(&val.0, Repr::Tuple(elems) if elems.len() == arity as usize);
+    branch_on(process, module, fail, passed)
+}
