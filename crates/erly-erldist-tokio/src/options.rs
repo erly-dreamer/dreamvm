@@ -111,7 +111,8 @@ impl ConnectOptions {
 
 /// Decision returned by the accept predicate.
 ///
-/// Mirrors `erly_erldist_blocking::AcceptDecision`.
+/// Async subset of `erly_erldist_blocking::AcceptDecision`; simultaneous
+/// connect policy is audited at the node-tokio Mode B/C boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcceptDecision {
     /// Accept the incoming connection normally.

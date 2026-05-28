@@ -34,13 +34,30 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Post-OTP-29 handoff.** OTP 29 release-readiness is complete.
-The next active work is to choose the next planned buildout item
-from the carried-forward follow-ups below or the roadmap.
+**`erly-node-tokio` Mode B/C buildout.** OTP 29 release-readiness
+is complete, and the async dist listener smoke test is green. The
+next active work is the tokio node rewrite's inbound side: bind a
+listener, accept inbound dist connections, drive each accepted peer,
+and add Mode C EPMD registration once the listener port is known.
+Scope docs: `docs/crates/erly-node-tokio.md`,
+`docs/crates/erly-erldist-tokio.md`, and
+`docs/crates/erly-erpc-host-tokio.md`.
 
 Definition of done for this chunk:
-- A new item is selected deliberately and moved into *Now* with
-  its crate scope doc(s) named.
+- `erly-erldist-tokio` acceptor parity is audited against
+  `erly-erldist-blocking` before depending on it from the node.
+  In particular, decide whether Mode B/C needs
+  `AllowSimultaneous` / `UpPending` support now or can document a
+  narrower v0.1 acceptor policy.
+- `erly-node-tokio` can run Mode B inbound acceptor flow against
+  real OTP peers.
+- `erly-node-tokio` can run Mode C EPMD registration and is visible
+  to real OTP peers.
+- The `erly-erpc-host-tokio` Mode A refusal scaffold is revisited:
+  either flip it to `SpawnDecision::Defer` with real async result
+  delivery, or document the remaining blocker in its scope doc.
+- `just preflight` is green. Run `just preflight-matrix` before
+  release, since it is the release-readiness gate.
 
 ### Carried-forward follow-ups (gated, with engineering reasons)
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
@@ -89,12 +106,16 @@ and OTP 29 multi-valued comprehensions; `erly-beam-disasm`
 decodes OTP 29 opcodes 185-191 with oracle coverage for every
 new tail opcode; the slow `erly-erldist-tokio`
 `connect_poll_close` smoke now uses a short local tick cadence;
-the matrix fail-closes row-selected OTP fixture failures; and
-Elixir form-patch canaries cover OTP 26 through 29. A holistic
+the async listener accept smoke test is unignored and green; the
+matrix fail-closes row-selected OTP fixture failures; and Elixir
+form-patch canaries cover OTP 26 through 29. `erly-beam-disasm`
+now resolves `z=5` operands through a local `Type` chunk summary
+matching OTP `beam_disasm`; only full `beam_types` semantic lattice
+lowering remains deferred in the beam-disasm scope doc. A holistic
 fresh-eyes review of `origin/main..HEAD` against `~/erly-otp-29/`
-is complete, and final `just preflight` plus `just
-preflight-matrix` are green. Remaining `Type` chunk resolution
-stays an honest `z=5` deferred item in the beam-disasm scope doc.
+is complete, and `just preflight` is green at the current tip.
+`just preflight-matrix` was green during the OTP 29 release-readiness
+chunk and should be rerun immediately before a release tag.
 
 ### Other active threads (parked behind the buildout)
 
@@ -138,8 +159,9 @@ stays an honest `z=5` deferred item in the beam-disasm scope doc.
   `erly-types-stdlib` are ready. The tier above (`erly-ir`,
   IR-callgraph, signature inference) is shaped-now / built-at-
   wiring per design doc 04; unscheduled, awaits forcing function.
-  `erly-beam-disasm` Type-chunk: lattice exists,
-  beam_types decode is its own work-unit.
+  `erly-beam-disasm` resolves the external `Type` chunk summary;
+  lowering into full `beam_types` semantics remains its own
+  work-unit.
 
 ## Recent discoveries
 

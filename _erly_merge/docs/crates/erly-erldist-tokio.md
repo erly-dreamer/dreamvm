@@ -79,7 +79,7 @@ pub struct AcceptOptions {
     pub net_ticktime: Duration,
     pub tick_intensity: u32,
     pub handshake_timeout: Duration,
-    // ... mirrors erly-erldist-blocking::AcceptOptions ...
+    // ... async subset of erly-erldist-blocking::AcceptOptions ...
 }
 
 pub async fn bind(
@@ -154,8 +154,15 @@ pub enum DistTokioError {
   core / `LocalSet` consumers.
 
 #### Deferred
-- None at v0.1. The crate ships as a complete I/O adapter for
-  the dist protocol over tokio.
+- **Simultaneous-connect accept policy parity.** The async
+  `AcceptDecision` currently supports normal accept / refuse /
+  not-allowed outcomes. The blocking sibling also exposes
+  `AllowSimultaneous` and `UpPending` for OTP's simultaneous
+  connect race path. Before `erly-node-tokio` ships Mode B/C,
+  audit whether those paths are required for the node's v0.1
+  semantics or whether the node can document a narrower policy
+  that refuses racing inbound handshakes. Trigger:
+  `erly-node-tokio` Mode B/C inbound wiring.
 
 ## Definition of done for v0.1
 
@@ -233,6 +240,7 @@ MSRV per the workspace pin (1.75+ per ADR 0028).
 ## Notes on shape
 
 Direct sibling of `erly-erldist-blocking`. Public API
-mirrors as closely as the sync/async distinction allows.
+mirrors as closely as the sync/async distinction and current
+acceptor policy allow.
 Consumers switching between blocking and async typically
 need only `use` path changes plus `.await` insertion.
