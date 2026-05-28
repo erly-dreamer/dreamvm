@@ -736,9 +736,29 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         func: shim_make_ref_0,
     },
     // --- Process-dictionary BIFs (v0.4 stubs for IR lowering) ---
-    // Real dispatch is overridden by the interpreter's Bif1/Bif2 arms when
-    // proc_ctx is available. These stubs exist only to satisfy the BIF
-    // resolver during IR lowering.
+    //
+    // WHY both here AND in the interpreter:
+    //
+    // `erlang:get/1` and `erlang:put/2` need a `ProcessTable` reference to
+    // access the calling process's dictionary. `BifFn` (= `fn(&[Term]) ->
+    // Result<Term, Exception>`) carries no process context, so the stubs here
+    // always return `undefined` / `undefined`.
+    //
+    // These entries ARE load-bearing for IR lowering: `dreamvm-loader` and
+    // `dreamvm-ir` resolve every `call_ext` target against `BifTable` at
+    // load time, and `get/1` / `put/2` appear in OTP stdlib modules. Without
+    // these entries, loading those modules would fail with an unresolved BIF.
+    //
+    // The interpreter's `Bif1`/`Bif2` dispatch arms check `proc_ctx` and
+    // *override* the resolved `BifRef` with a direct call to the real
+    // process-dict accessor when a `ProcessBifCtx` is available. On the real
+    // execution path the stubs never fire; they only fire if `get/1` or
+    // `put/2` is somehow invoked without a process context (a misconfigured
+    // test or a no-proc_ctx interpreter path). In that narrow case returning
+    // `undefined` is the safest graceful degradation.
+    //
+    // Conclusion: do NOT remove these entries. See `crate::stdlib::bif_get_1`
+    // and `bif_put_2` for the stub bodies with the same explanation.
     BifEntry {
         module: "erlang",
         function: "get",

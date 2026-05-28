@@ -1,12 +1,14 @@
 //! Deadline-ordered timer wheel backing `erlang:start_timer/3,4`,
-//! `erlang:cancel_timer/1,2`, and `erlang:read_timer/1,2`.
+//! `erlang:send_after/3,4`, `erlang:cancel_timer/1,2`, and
+//! `erlang:read_timer/1,2`.
 //!
 //! # What this crate owns
 //!
 //! A single [`TimerWheel`] type: a deadline-ordered set of one-shot timers,
-//! each carrying a target [`ErlPid`], a payload [`Term`], and a deadline in
-//! monotonic milliseconds. The wheel allocates a fresh [`ErlRef`] per timer
-//! and supports start / cancel / read / bulk-expire.
+//! each carrying a target [`ErlPid`], a payload [`Term`], a deadline in
+//! monotonic milliseconds, and a [`DeliveryKind`] that controls the message
+//! shape on expiry. The wheel allocates a fresh [`ErlRef`] per timer and
+//! supports start / cancel / read / bulk-expire.
 //!
 //! # Time-source-agnostic by construction
 //!
@@ -21,7 +23,7 @@
 //!
 //! The wheel is the *data structure*; it does not fire timers on its own. The
 //! scheduler drives expiry by calling [`TimerWheel::expire`] each slot with a
-//! fresh `now` and delivering the returned `{timeout, Ref, Msg}` tuples. See
+//! fresh `now` and delivering the returned fired entries. See
 //! `docs/crates/dreamvm-timer.md` for why scheduler-polled (option A) is the
 //! shipped mechanism and what the idle-wakeup follow-up requires.
 //!
@@ -39,6 +41,10 @@
 //! - `start_timer(Time, Dest, Msg)` returns a fresh ref immediately; after
 //!   `Time` ms, sends `{timeout, Ref, Msg}` to `Dest`
 //!   (`erl_hl_timer.c` `setup_bif_timer` / `tmr->btm.message`).
+//! - `send_after(Time, Dest, Msg)` returns a fresh ref; after `Time` ms,
+//!   sends the bare `Msg` to `Dest` (no `{timeout, Ref, Msg}` wrapper).
+//!   OTP: `erl_hl_timer.c send_after_3/4` calls `setup_bif_timer` with
+//!   the `wrap` flag cleared; DREAM uses [`DeliveryKind`] to distinguish.
 //! - `cancel_timer(Ref)` / `read_timer(Ref)` return the remaining ms if the
 //!   timer is still active, or `false` if it already fired or was cancelled
 //!   (`erl_hl_timer.c` `return_info`: `time_left < 0 -> am_false`).
@@ -53,23 +59,39 @@ use erly_symbols::{Atom, Ref as ErlRef};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+/// Delivery kind: controls the message shape that the scheduler sends on expiry.
+///
+/// OTP uses a single `setup_bif_timer` helper for both `start_timer` and
+/// `send_after`; the difference is the `wrap` flag in the BIF timer struct
+/// (`erl_hl_timer.c` `setup_bif_timer`: `is_head_in_value` for `start_timer`,
+/// cleared for `send_after`). DREAM mirrors this with a two-variant enum kept
+/// inside `TimerEntry` so the wheel itself remains I/O-free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryKind {
+    /// Deliver `{timeout, Ref, Msg}` (the `start_timer` shape).
+    Wrapped,
+    /// Deliver the bare `Msg` directly (the `send_after` shape).
+    Bare,
+}
+
 /// A single registered timer.
 ///
-/// `msg` is the user payload delivered as the third element of
-/// `{timeout, Ref, Msg}`. `dest` is the destination as the caller supplied it:
-/// a pid `Term` or a registered-name atom `Term`. The wheel deliberately does
-/// not resolve names -- name resolution belongs to the process table and
+/// `msg` is the user payload. `dest` is the destination as the caller supplied
+/// it: a pid `Term` or a registered-name atom `Term`. The wheel deliberately
+/// does not resolve names -- name resolution belongs to the process table and
 /// happens at *fire* time (matching OTP `erl_hl_timer.c:1168` which calls
 /// `erts_whereis_name_to_id` when the timer expires, not when it is set).
 #[derive(Debug, Clone)]
 pub struct TimerEntry {
     /// Destination (pid `Term` or registered-name atom `Term`) that receives
-    /// `{timeout, Ref, Msg}` on expiry.
+    /// the message on expiry.
     pub dest: Term,
-    /// User payload (`Msg` in `{timeout, Ref, Msg}`).
+    /// User payload (`Msg`).
     pub msg: Term,
     /// Absolute deadline in monotonic milliseconds.
     pub deadline: u64,
+    /// How to deliver the message on expiry.
+    pub kind: DeliveryKind,
 }
 
 /// A heap entry: orders on `(deadline, seq)` only.
@@ -156,21 +178,36 @@ impl TimerWheel {
     /// Register a one-shot timer firing `delay_ms` after `now`.
     ///
     /// Returns the freshly-minted [`ErlRef`] that identifies the timer for
-    /// later cancel / read and that appears in the delivered
-    /// `{timeout, Ref, Msg}`. A `delay_ms` of 0 is valid: the timer is due at
-    /// `now` and fires on the next [`TimerWheel::expire`] (matching OTP, where
-    /// `start_timer(0, ...)` fires "immediately").
-    pub fn start(&mut self, now: u64, delay_ms: u64, dest: Term, msg: Term) -> ErlRef {
+    /// later cancel / read. `kind` controls the message shape on expiry:
+    /// [`DeliveryKind::Wrapped`] delivers `{timeout, Ref, Msg}` (`start_timer`
+    /// shape); [`DeliveryKind::Bare`] delivers the raw `Msg` (`send_after`
+    /// shape). A `delay_ms` of 0 is valid: the timer is due at `now` and fires
+    /// on the next [`TimerWheel::expire`] (matching OTP, where
+    /// `start_timer(0, ...)` / `send_after(0, ...)` fires "immediately").
+    pub fn start(
+        &mut self,
+        now: u64,
+        delay_ms: u64,
+        dest: Term,
+        msg: Term,
+        kind: DeliveryKind,
+    ) -> ErlRef {
         let deadline = now.saturating_add(delay_ms);
-        self.start_abs(deadline, dest, msg)
+        self.start_abs(deadline, dest, msg, kind)
     }
 
     /// Register a one-shot timer with an absolute monotonic deadline.
     ///
-    /// Backs `start_timer/4` with `{abs, true}`: the caller supplies the
-    /// absolute deadline directly. A deadline already in the past fires on the
-    /// next [`TimerWheel::expire`].
-    pub fn start_abs(&mut self, deadline: u64, dest: Term, msg: Term) -> ErlRef {
+    /// Backs `start_timer/4` and `send_after/4` with `{abs, true}`: the caller
+    /// supplies the absolute deadline directly. A deadline already in the past
+    /// fires on the next [`TimerWheel::expire`].
+    pub fn start_abs(
+        &mut self,
+        deadline: u64,
+        dest: Term,
+        msg: Term,
+        kind: DeliveryKind,
+    ) -> ErlRef {
         let r = fresh_timer_ref();
         self.entries.insert(
             r.clone(),
@@ -178,6 +215,7 @@ impl TimerWheel {
                 dest,
                 msg,
                 deadline,
+                kind,
             },
         );
         let seq = self.seq;
@@ -213,13 +251,16 @@ impl TimerWheel {
 
     /// Drain every timer whose deadline is `<= now`, in deadline order.
     ///
-    /// Returns `(dest, msg, ref)` triples for the caller (process table) to
-    /// resolve `dest` (pid or registered name), deliver `{timeout, ref, msg}`,
-    /// and wake the destination. Stale heap tombstones (refs no longer in
-    /// `entries` because they were cancelled or read) are skipped. Stops at the
-    /// first heap entry whose deadline is in the future, since the heap is
-    /// deadline-ordered.
-    pub fn expire(&mut self, now: u64) -> Vec<(Term, Term, ErlRef)> {
+    /// Returns `(dest, msg, ref, kind)` quads for the caller (process table) to
+    /// resolve `dest` (pid or registered name), build and deliver the message,
+    /// and wake the destination. The `kind` field controls the message shape:
+    /// [`DeliveryKind::Wrapped`] -> `{timeout, Ref, Msg}`;
+    /// [`DeliveryKind::Bare`] -> `Msg` directly.
+    ///
+    /// Stale heap tombstones (refs no longer in `entries` because they were
+    /// cancelled or read) are skipped. Stops at the first heap entry whose
+    /// deadline is in the future, since the heap is deadline-ordered.
+    pub fn expire(&mut self, now: u64) -> Vec<(Term, Term, ErlRef, DeliveryKind)> {
         let mut fired = Vec::new();
         while let Some(Reverse(slot)) = self.heap.peek() {
             if slot.deadline > now {
@@ -229,7 +270,7 @@ impl TimerWheel {
             let Reverse(slot) = self.heap.pop().expect("peek succeeded");
             // Skip tombstones: refs cancelled (or otherwise removed) since push.
             if let Some(entry) = self.entries.remove(&slot.timer_ref) {
-                fired.push((entry.dest, entry.msg, slot.timer_ref));
+                fired.push((entry.dest, entry.msg, slot.timer_ref, entry.kind));
             }
         }
         fired
@@ -298,10 +339,20 @@ mod tests {
         Term(Repr::Int(n))
     }
 
+    /// Convenience: start a wrapped (start_timer-style) timer.
+    fn start_wrapped(w: &mut TimerWheel, now: u64, delay: u64, dest: Term, msg: Term) -> ErlRef {
+        w.start(now, delay, dest, msg, DeliveryKind::Wrapped)
+    }
+
+    /// Convenience: start a bare (send_after-style) timer.
+    fn start_bare(w: &mut TimerWheel, now: u64, delay: u64, dest: Term, msg: Term) -> ErlRef {
+        w.start(now, delay, dest, msg, DeliveryKind::Bare)
+    }
+
     #[test]
     fn start_then_expire_delivers_the_entry() {
         let mut w = TimerWheel::new();
-        let r = w.start(1_000, 500, pid(7), int_msg(42));
+        let r = start_wrapped(&mut w, 1_000, 500, pid(7), int_msg(42));
         assert_eq!(w.len(), 1);
 
         // Not due yet at now=1499.
@@ -311,10 +362,11 @@ mod tests {
         // Due at the deadline (1500).
         let fired = w.expire(1_500);
         assert_eq!(fired.len(), 1);
-        let (dest, msg, fired_ref) = &fired[0];
+        let (dest, msg, fired_ref, kind) = &fired[0];
         assert!(matches!(&dest.0, Repr::Pid(_)));
         assert!(matches!(&msg.0, Repr::Int(42)));
         assert_eq!(*fired_ref, r);
+        assert_eq!(*kind, DeliveryKind::Wrapped);
         assert!(w.is_empty(), "fired timer must leave the wheel");
     }
 
@@ -322,16 +374,16 @@ mod tests {
     fn expire_drains_all_due_in_deadline_order() {
         let mut w = TimerWheel::new();
         // Register out of deadline order.
-        let _r_late = w.start(0, 300, pid(1), int_msg(3));
-        let _r_early = w.start(0, 100, pid(1), int_msg(1));
-        let _r_mid = w.start(0, 200, pid(1), int_msg(2));
+        let _r_late = start_wrapped(&mut w, 0, 300, pid(1), int_msg(3));
+        let _r_early = start_wrapped(&mut w, 0, 100, pid(1), int_msg(1));
+        let _r_mid = start_wrapped(&mut w, 0, 200, pid(1), int_msg(2));
 
         let fired = w.expire(250);
         // Two due (100, 200), one not (300).
         assert_eq!(fired.len(), 2);
         let payloads: Vec<i64> = fired
             .iter()
-            .map(|(_, m, _)| match &m.0 {
+            .map(|(_, m, _, _)| match &m.0 {
                 Repr::Int(n) => *n,
                 _ => panic!("expected int"),
             })
@@ -343,7 +395,7 @@ mod tests {
     #[test]
     fn read_is_non_destructive_and_returns_remaining() {
         let mut w = TimerWheel::new();
-        let r = w.start(1_000, 500, pid(1), int_msg(0));
+        let r = start_wrapped(&mut w, 1_000, 500, pid(1), int_msg(0));
 
         assert_eq!(w.read(&r, 1_000), Some(500));
         assert_eq!(w.read(&r, 1_200), Some(300));
@@ -356,7 +408,7 @@ mod tests {
     #[test]
     fn cancel_returns_remaining_and_removes() {
         let mut w = TimerWheel::new();
-        let r = w.start(1_000, 500, pid(1), int_msg(0));
+        let r = start_wrapped(&mut w, 1_000, 500, pid(1), int_msg(0));
 
         assert_eq!(w.cancel(&r, 1_200), Some(300));
         assert!(w.is_empty());
@@ -367,7 +419,7 @@ mod tests {
     #[test]
     fn cancel_after_fire_returns_none() {
         let mut w = TimerWheel::new();
-        let r = w.start(0, 100, pid(1), int_msg(0));
+        let r = start_wrapped(&mut w, 0, 100, pid(1), int_msg(0));
         let fired = w.expire(100);
         assert_eq!(fired.len(), 1);
         // OTP: cancel_timer on an already-fired ref returns `false` -> None here.
@@ -386,7 +438,7 @@ mod tests {
     #[test]
     fn cancelled_timer_is_not_redelivered_by_expire() {
         let mut w = TimerWheel::new();
-        let r = w.start(0, 100, pid(1), int_msg(0));
+        let r = start_wrapped(&mut w, 0, 100, pid(1), int_msg(0));
         assert_eq!(w.cancel(&r, 50), Some(50));
         // The heap still holds a tombstone; expire must skip it.
         let fired = w.expire(200);
@@ -396,8 +448,8 @@ mod tests {
     #[test]
     fn next_deadline_skips_tombstones_and_reports_soonest() {
         let mut w = TimerWheel::new();
-        let r_soon = w.start(0, 100, pid(1), int_msg(0));
-        let _r_later = w.start(0, 500, pid(1), int_msg(1));
+        let r_soon = start_wrapped(&mut w, 0, 100, pid(1), int_msg(0));
+        let _r_later = start_wrapped(&mut w, 0, 500, pid(1), int_msg(1));
         assert_eq!(w.next_deadline(), Some(100));
 
         // Cancel the soonest; next_deadline must skip its tombstone.
@@ -408,7 +460,7 @@ mod tests {
     #[test]
     fn zero_delay_fires_on_next_expire() {
         let mut w = TimerWheel::new();
-        let _r = w.start(1_000, 0, pid(1), int_msg(9));
+        let _r = start_wrapped(&mut w, 1_000, 0, pid(1), int_msg(9));
         let fired = w.expire(1_000);
         assert_eq!(fired.len(), 1, "delay_ms=0 is due immediately");
     }
@@ -416,8 +468,52 @@ mod tests {
     #[test]
     fn start_abs_uses_absolute_deadline() {
         let mut w = TimerWheel::new();
-        let _r = w.start_abs(1_500, pid(1), int_msg(0));
+        let _r = w.start_abs(1_500, pid(1), int_msg(0), DeliveryKind::Wrapped);
         assert!(w.expire(1_499).is_empty());
         assert_eq!(w.expire(1_500).len(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // send_after: bare delivery kind
+    // -----------------------------------------------------------------------
+
+    /// `send_after` timers must carry `DeliveryKind::Bare` and fire the raw
+    /// message (not wrapped in `{timeout, Ref, Msg}`). The distinction is
+    /// recorded in the fired tuple; the caller (scheduler/process table)
+    /// uses it to decide the message shape.
+    ///
+    /// OTP source: `erl_hl_timer.c send_after_3` -- `setup_bif_timer` with
+    /// the `is_head_in_value` flag cleared (bare delivery).
+    #[test]
+    fn send_after_bare_delivery_kind_is_preserved() {
+        let mut w = TimerWheel::new();
+        let r = start_bare(&mut w, 0, 100, pid(3), int_msg(99));
+        let fired = w.expire(100);
+        assert_eq!(fired.len(), 1);
+        let (dest, msg, fired_ref, kind) = &fired[0];
+        assert!(matches!(&dest.0, Repr::Pid(_)));
+        assert!(matches!(&msg.0, Repr::Int(99)));
+        assert_eq!(*fired_ref, r);
+        assert_eq!(*kind, DeliveryKind::Bare, "send_after must yield Bare kind");
+    }
+
+    #[test]
+    fn send_after_cancel_works_same_as_start_timer() {
+        let mut w = TimerWheel::new();
+        let r = start_bare(&mut w, 1_000, 500, pid(4), int_msg(0));
+        assert_eq!(w.cancel(&r, 1_200), Some(300));
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn wrapped_and_bare_timers_can_coexist() {
+        let mut w = TimerWheel::new();
+        let _rw = start_wrapped(&mut w, 0, 100, pid(1), int_msg(1));
+        let _rb = start_bare(&mut w, 0, 100, pid(2), int_msg(2));
+        let fired = w.expire(100);
+        assert_eq!(fired.len(), 2);
+        let kinds: Vec<_> = fired.iter().map(|(_, _, _, k)| *k).collect();
+        assert!(kinds.contains(&DeliveryKind::Wrapped));
+        assert!(kinds.contains(&DeliveryKind::Bare));
     }
 }

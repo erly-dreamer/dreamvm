@@ -168,9 +168,15 @@ pub fn bif_binary_to_term_2(bin: Term, opts: Term) -> Result<Term, Exception> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_term::{Pid, Port, Ref};
+    use erly_symbols::{Atom, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
     fn atom(name: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    }
+
+    fn nonode() -> Atom {
+        Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is a valid atom")
     }
 
     fn list(elems: Vec<Term>) -> Term {
@@ -314,5 +320,95 @@ mod tests {
     fn b2t_2_rejects_unknown_option() {
         let bin = bif_term_to_binary_1_inner(atom("ok")).unwrap();
         assert!(bif_binary_to_term_2_inner(bin, list(vec![atom("unsafe_opt")])).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Pid / Ref / Port roundtrip
+    //
+    // OTP's ETF spec (erl_ext_dist) defines wire tags for all three identity
+    // types. DREAM's dreamvm-etf crate supports Pid and Ref encode/decode;
+    // Port encoding is explicitly deferred (see `dreamvm-etf/src/conv.rs`
+    // `Repr::Port => Err(UnsupportedTermShape { reason: ... })`).
+    //
+    // These tests lock the current behaviour: Pid and Ref round-trip cleanly;
+    // Port is ignored with a documented reason so the PM can route a fix.
+    // -----------------------------------------------------------------------
+
+    /// A test `Pid` term (`nonode@nohost`, id=1, serial=0, creation=0).
+    fn test_pid() -> Term {
+        let erl_pid = ErlPid::new(nonode(), 1, 0, 0);
+        Term(Repr::Pid(Pid::new(erl_pid)))
+    }
+
+    /// A test `Ref` term (`nonode@nohost`, creation=0, ids=[42, 0, 0]).
+    fn test_ref() -> Term {
+        let erl_ref = ErlRef::new(nonode(), 0, &[42, 0, 0]).expect("valid ref construction");
+        Term(Repr::Ref(Ref::new(erl_ref)))
+    }
+
+    /// A test `Port` term (`nonode@nohost`, id=7, creation=0).
+    fn test_port() -> Term {
+        let erl_port = ErlPort::new(nonode(), 7, 0);
+        Term(Repr::Port(Port::new(erl_port)))
+    }
+
+    #[test]
+    fn round_trip_pid() {
+        // A Pid (e.g. from `self()`) must survive term_to_binary -> binary_to_term
+        // unchanged. OTP: `NEW_PID_EXT` tag (88) in erl_ext_dist.
+        let pid = test_pid();
+        let bin = bif_term_to_binary_1_inner(pid.clone()).unwrap();
+        let Repr::Binary(ref bytes) = bin.0 else {
+            panic!("term_to_binary must return a binary");
+        };
+        assert_eq!(bytes[0], 131, "must carry the ETF version prefix");
+        let out = bif_binary_to_term_1_inner(bin).unwrap();
+        assert_eq!(
+            out, pid,
+            "Pid must survive term_to_binary -> binary_to_term"
+        );
+    }
+
+    #[test]
+    fn round_trip_ref() {
+        // A Ref (e.g. from `make_ref()` or a monitor) must survive the roundtrip.
+        // OTP: `NEWER_REFERENCE_EXT` tag (90) in erl_ext_dist.
+        let r = test_ref();
+        let bin = bif_term_to_binary_1_inner(r.clone()).unwrap();
+        let Repr::Binary(ref bytes) = bin.0 else {
+            panic!("term_to_binary must return a binary");
+        };
+        assert_eq!(bytes[0], 131, "must carry the ETF version prefix");
+        let out = bif_binary_to_term_1_inner(bin).unwrap();
+        assert_eq!(out, r, "Ref must survive term_to_binary -> binary_to_term");
+    }
+
+    #[test]
+    #[ignore = "Port encoding is not yet supported by dreamvm-etf (conv.rs: \
+                Repr::Port -> Err(UnsupportedTermShape)); deferred until \
+                dreamvm-port wire integration lands. OTP: V4_PORT_EXT (120) \
+                in erl_ext_dist."]
+    fn round_trip_port() {
+        // Port encode/decode deferred: dreamvm-etf conv.rs returns
+        // `UnsupportedTermShape` for `Repr::Port`. When this is fixed, the
+        // test should just pass -- remove the `#[ignore]` at that point.
+        let port = test_port();
+        let bin = bif_term_to_binary_1_inner(port.clone()).unwrap();
+        let out = bif_binary_to_term_1_inner(bin).unwrap();
+        assert_eq!(
+            out, port,
+            "Port must survive term_to_binary -> binary_to_term"
+        );
+    }
+
+    #[test]
+    fn round_trip_pid_inside_tuple() {
+        // A Pid embedded in a tuple also round-trips: locks that the ETF codec
+        // handles Pids recursively (important for monitor DOWN messages etc.).
+        let pid = test_pid();
+        let tup = Term(Repr::Tuple(vec![atom("ok"), pid]));
+        let bin = bif_term_to_binary_1_inner(tup.clone()).unwrap();
+        let out = bif_binary_to_term_1_inner(bin).unwrap();
+        assert_eq!(out, tup);
     }
 }

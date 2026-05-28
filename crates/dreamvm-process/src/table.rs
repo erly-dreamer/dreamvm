@@ -713,7 +713,7 @@ impl ProcessTable {
     pub fn expire_timers(&mut self, now: u64) -> usize {
         let fired = self.timers.expire(now);
         let count = fired.len();
-        for (dest, msg, timer_ref) in fired {
+        for (dest, msg, timer_ref, kind) in fired {
             // Resolve the destination at FIRE time (matching OTP
             // `erl_hl_timer.c:1168` `erts_whereis_name_to_id`): a pid Term
             // targets that pid directly; an atom Term is a registered name
@@ -725,8 +725,14 @@ impl ProcessTable {
                 _ => None,
             };
             let Some(target) = target else { continue };
-            let tuple = self.timeout_tuple(timer_ref, msg);
-            if self.send(&target, tuple) {
+            // `start_timer` wraps as `{timeout, Ref, Msg}`; `send_after`
+            // delivers the bare `Msg`. OTP: `erl_hl_timer.c setup_bif_timer`
+            // `is_head_in_value` flag controls wrapping at fire time.
+            let delivered = match kind {
+                dreamvm_timer::DeliveryKind::Wrapped => self.timeout_tuple(timer_ref, msg),
+                dreamvm_timer::DeliveryKind::Bare => msg,
+            };
+            if self.send(&target, delivered) {
                 // A timeout message just landed. If the target is parked on a
                 // `receive ... after`, flip it Waiting -> Runnable (mirroring
                 // the message-arrival wakeup the scheduler performs for `!`)

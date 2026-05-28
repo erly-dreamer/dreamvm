@@ -175,6 +175,8 @@ pub const FUNCTION_EXPORTED_COST: u32 = 1;
 pub const CANCEL_TIMER_COST: u32 = 1;
 /// Reduction cost for `erlang:start_timer/3` and `/4`.
 pub const START_TIMER_COST: u32 = 1;
+/// Reduction cost for `erlang:send_after/3` and `/4`.
+pub const SEND_AFTER_COST: u32 = 1;
 /// Reduction cost for `erlang:read_timer/1,2`.
 pub const READ_TIMER_COST: u32 = 1;
 
@@ -1823,7 +1825,13 @@ fn bif_start_timer_3(
     // Register the timer relative to the shared monotonic clock. The wheel
     // stores `dest` as-is; name resolution happens at fire time (OTP-faithful).
     let now = dreamvm_timer::now_ms();
-    let r = table.timers_mut().start(now, delay_ms, dest, msg);
+    let r = table.timers_mut().start(
+        now,
+        delay_ms,
+        dest,
+        msg,
+        dreamvm_timer::DeliveryKind::Wrapped,
+    );
     Ok(Term(Repr::Ref(Ref::new(r))))
 }
 
@@ -1874,13 +1882,114 @@ fn bif_start_timer_4(
             }
             _ => return Err(Exception::badarg_no_interner()),
         };
-        table.timers_mut().start_abs(deadline, dest, msg)
+        table
+            .timers_mut()
+            .start_abs(deadline, dest, msg, dreamvm_timer::DeliveryKind::Wrapped)
     } else {
         // {abs, false} / absent: Time is a non-negative relative delay.
         let Some(delay_ms) = non_neg_delay_ms(&time, false) else {
             return Err(Exception::badarg_no_interner());
         };
-        table.timers_mut().start(now, delay_ms, dest, msg)
+        table.timers_mut().start(
+            now,
+            delay_ms,
+            dest,
+            msg,
+            dreamvm_timer::DeliveryKind::Wrapped,
+        )
+    };
+    Ok(Term(Repr::Ref(Ref::new(r))))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:send_after/3 and /4
+// ---------------------------------------------------------------------------
+
+/// `erlang:send_after/3` -- start a one-shot timer that sends the bare `Msg`
+/// to `Dest` after `Time` milliseconds (no `{timeout, ...}` wrapper).
+///
+/// Like `start_timer/3` but delivers `Msg` directly rather than
+/// `{timeout, Ref, Msg}`. Returns a fresh `Ref` immediately.
+///
+/// OTP source: `erts/emulator/beam/erl_hl_timer.c` `send_after_3`.
+/// Calls `setup_bif_timer` with the wrap flag cleared (bare delivery).
+/// Signature: `send_after(Time :: non_neg_integer(),
+///                        Dest :: pid() | atom(),
+///                        Msg :: term()) -> reference()`.
+#[bif(
+    module = "erlang",
+    name = "send_after",
+    arity = 3,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_send_after_3(
+    _caller: &Pid,
+    time: Term,
+    dest: Term,
+    msg: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let Some(delay_ms) = non_neg_delay_ms(&time, false) else {
+        return Err(Exception::badarg_no_interner());
+    };
+    if !matches!(&dest.0, Repr::Pid(_) | Repr::Atom(_)) {
+        return Err(Exception::badarg_no_interner());
+    }
+    let now = dreamvm_timer::now_ms();
+    let r = table
+        .timers_mut()
+        .start(now, delay_ms, dest, msg, dreamvm_timer::DeliveryKind::Bare);
+    Ok(Term(Repr::Ref(Ref::new(r))))
+}
+
+/// `erlang:send_after/4` -- start a bare-delivery timer with options.
+///
+/// Only `{abs, Bool}` is recognised; all other options raise `badarg`.
+///
+/// OTP source: `erts/emulator/beam/erl_hl_timer.c` `send_after_4`.
+#[bif(
+    module = "erlang",
+    name = "send_after",
+    arity = 4,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_send_after_4(
+    _caller: &Pid,
+    time: Term,
+    dest: Term,
+    msg: Term,
+    opts: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let abs_opt = is_abs_true(&opts)?;
+    if !matches!(&dest.0, Repr::Pid(_) | Repr::Atom(_)) {
+        return Err(Exception::badarg_no_interner());
+    }
+    let now = dreamvm_timer::now_ms();
+    let r = if abs_opt {
+        let deadline = match &time.0 {
+            Repr::Int(n) => (*n).max(0) as u64,
+            Repr::BigInt(b) => {
+                if b.sign() == num_bigint::Sign::Minus {
+                    0
+                } else {
+                    bigint_to_u64_saturating(b)
+                }
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        table
+            .timers_mut()
+            .start_abs(deadline, dest, msg, dreamvm_timer::DeliveryKind::Bare)
+    } else {
+        let Some(delay_ms) = non_neg_delay_ms(&time, false) else {
+            return Err(Exception::badarg_no_interner());
+        };
+        table
+            .timers_mut()
+            .start(now, delay_ms, dest, msg, dreamvm_timer::DeliveryKind::Bare)
     };
     Ok(Term(Repr::Ref(Ref::new(r))))
 }
@@ -2420,6 +2529,37 @@ fn shim_start_timer_4(
     )
 }
 
+fn shim_send_after_3(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_send_after_3_inner(
+        caller,
+        args[0].clone(),
+        args[1].clone(),
+        args[2].clone(),
+        table,
+    )
+}
+
+fn shim_send_after_4(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 4);
+    bif_send_after_4_inner(
+        caller,
+        args[0].clone(),
+        args[1].clone(),
+        args[2].clone(),
+        args[3].clone(),
+        table,
+    )
+}
+
 fn shim_register_2(
     caller: &Pid,
     args: &[Term],
@@ -2635,6 +2775,22 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 4,
         cost: START_TIMER_COST,
         func: shim_start_timer_4,
+    },
+    // v0.4 send_after BIFs -- bare-delivery timers (no {timeout,...} wrapper).
+    // OTP source: erl_hl_timer.c send_after_3/4 (setup_bif_timer with wrap=0).
+    ProcessBifEntry {
+        module: "erlang",
+        function: "send_after",
+        arity: 3,
+        cost: SEND_AFTER_COST,
+        func: shim_send_after_3,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "send_after",
+        arity: 4,
+        cost: SEND_AFTER_COST,
+        func: shim_send_after_4,
     },
     // v0.4 name registry BIFs (B.4)
     ProcessBifEntry {
@@ -3718,6 +3874,144 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // erlang:send_after/3,4
+    // -----------------------------------------------------------------------
+
+    /// `send_after/3` registers a bare-delivery timer and returns a fresh Ref.
+    ///
+    /// OTP source: `erl_hl_timer.c send_after_3` -- calls `setup_bif_timer`
+    /// with the wrap flag cleared. The wheel entry carries `DeliveryKind::Bare`.
+    #[test]
+    fn send_after_3_registers_timer_and_returns_ref() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let before = pt.timers_mut().len();
+        let r = bif_send_after_3_inner(
+            &caller,
+            Term::from(10_000i64),
+            dest_pid_term(),
+            Term::from(99i64),
+            &mut pt,
+        )
+        .unwrap();
+        assert!(
+            matches!(&r.0, Repr::Ref(_)),
+            "send_after/3 must return a fresh Ref"
+        );
+        assert_eq!(
+            pt.timers_mut().len(),
+            before + 1,
+            "send_after must install one live timer"
+        );
+    }
+
+    #[test]
+    fn send_after_3_negative_time_raises_badarg() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let err = bif_send_after_3_inner(
+            &caller,
+            Term::from(-1i64),
+            dest_pid_term(),
+            Term::from(0i64),
+            &mut pt,
+        )
+        .unwrap_err();
+        assert!(matches!(err.class, dreamvm_error::Class::Error));
+    }
+
+    #[test]
+    fn send_after_3_non_pid_atom_dest_raises_badarg() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        // An integer Dest is not a valid send_after target.
+        let err = bif_send_after_3_inner(
+            &caller,
+            Term::from(100i64),
+            Term::from(0i64), // not pid/atom
+            Term::from(0i64),
+            &mut pt,
+        )
+        .unwrap_err();
+        assert!(matches!(err.class, dreamvm_error::Class::Error));
+    }
+
+    #[test]
+    fn send_after_4_abs_true_registers_timer() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let at = AtomTable::default();
+        let abs_opt = Term(Repr::Tuple(vec![
+            Term(Repr::Atom(at.intern("abs").unwrap())),
+            Term(Repr::Atom(at.intern("true").unwrap())),
+        ]));
+        let opts = Term(Repr::Cons(Box::new((abs_opt, Term(Repr::Nil)))));
+        let before = pt.timers_mut().len();
+        let r = bif_send_after_4_inner(
+            &caller,
+            Term::from(9_999_999i64), // absolute deadline far in the future
+            dest_pid_term(),
+            Term::from(1i64),
+            opts,
+            &mut pt,
+        )
+        .unwrap();
+        assert!(matches!(&r.0, Repr::Ref(_)));
+        assert_eq!(pt.timers_mut().len(), before + 1);
+    }
+
+    #[test]
+    fn send_after_cancel_works() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let r = bif_send_after_3_inner(
+            &caller,
+            Term::from(3_600_000i64),
+            dest_pid_term(),
+            Term::from(0i64),
+            &mut pt,
+        )
+        .unwrap();
+        // cancel_timer/1 must see the timer and return remaining ms.
+        let cancelled = bif_cancel_timer_1_inner(&caller, r, &mut pt).unwrap();
+        assert!(
+            matches!(&cancelled.0, Repr::Int(_)),
+            "cancel after send_after must return remaining ms"
+        );
+        assert!(
+            pt.timers_mut().is_empty(),
+            "timer must be removed after cancel"
+        );
+    }
+
+    #[test]
+    fn send_after_timer_kind_is_bare() {
+        // Verify the wheel stores DeliveryKind::Bare for send_after timers.
+        // Expiry with Bare kind delivers the raw message (no {timeout,...} wrap);
+        // the wheel records the kind and expire returns it in the fired quad.
+        let mut pt = make_table();
+        let caller = make_pid();
+        // Zero delay so it fires immediately on expire.
+        let _r = bif_send_after_3_inner(
+            &caller,
+            Term::from(0i64),
+            dest_pid_term(),
+            Term::from(42i64),
+            &mut pt,
+        )
+        .unwrap();
+        let now = dreamvm_timer::now_ms();
+        let fired = pt.timers_mut().expire(now);
+        assert_eq!(fired.len(), 1);
+        let (_, _, _, kind) = &fired[0];
+        assert_eq!(
+            *kind,
+            dreamvm_timer::DeliveryKind::Bare,
+            "send_after must yield DeliveryKind::Bare on expiry"
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // ProcessBifTable
     // -----------------------------------------------------------------------
 
@@ -3745,6 +4039,9 @@ mod tests {
         assert!(t.lookup("erlang", "function_exported", 3).is_some());
         assert!(t.lookup("erlang", "cancel_timer", 2).is_some());
         assert!(t.lookup("erlang", "send", 3).is_some());
+        // v0.4 send_after BIFs.
+        assert!(t.lookup("erlang", "send_after", 3).is_some());
+        assert!(t.lookup("erlang", "send_after", 4).is_some());
     }
 
     #[test]

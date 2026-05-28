@@ -19,6 +19,15 @@
 //! - `~e` / `~f` / `~g` -- floats (scientific / fixed / shortest).
 //! - `~n` -- newline.
 //! - `~~` -- a literal tilde.
+//! - `~i` -- ignore: consume one arg and produce no output.
+//!   OTP: `io_lib_format.erl:529` `control_small($i, [_A], ...)`.
+//! - `~t` modifier -- unicode-translation prefix (`~ts`, `~tp`, `~tw`). For
+//!   DREAM's current term model `~t` sets the encoding to unicode; `~ts`
+//!   accepts unicode strings and UTF-8 binaries (behaves like `~s` on the
+//!   current term representation), `~tp`/`~tw` behave like `~p`/`~w`. The
+//!   modifier is consumed by the spec parser and has no additional effect
+//!   beyond what the underlying directive already does. OTP:
+//!   `io_lib_format.erl:241` `modifiers([$t|Fmt], Args, Spec)`.
 //!
 //! Field width and precision modifiers are honoured where they apply
 //! (`~5w`, `~-10s`, `~.2f`, `~.3e`, `~10.2f`). The `*` field/precision form
@@ -596,6 +605,16 @@ pub fn format_to_string(format: &Term, args: &Term) -> Result<String, Exception>
                 let a = args_iter.next().ok_or_else(Exception::badarg_no_interner)?;
                 out.push_str(&adjust(render_g(float_arg(&a)?, &spec), &spec));
             }
+            b'i' => {
+                // Ignore: consume one argument, produce no output.
+                //
+                // OTP source: `io_lib_format.erl:529`
+                //   `control_small($i, [_A], _F, _Adj, _P, _Pad, _Enc) -> []`
+                // Consumes the arg but emits nothing. Used in format strings
+                // like `"~w~i~n"` to discard a value while keeping arg order.
+                let _ = args_iter.next().ok_or_else(Exception::badarg_no_interner)?;
+                // No output; field width is irrelevant.
+            }
             _ => {
                 // Unknown / unsupported directive.
                 return Err(Exception::badarg_no_interner());
@@ -975,5 +994,77 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "info [req] 200\n");
+    }
+
+    // --- ~i (ignore) ----------------------------------------------------------
+
+    /// `~i` consumes its argument and emits nothing.
+    ///
+    /// OTP source: `io_lib_format.erl:529`
+    ///   `control_small($i, [_A], _F, _Adj, _P, _Pad, _Enc) -> []`
+    #[test]
+    fn tilde_i_consumes_arg_produces_no_output() {
+        // The arg is consumed (no leftover error), nothing is emitted.
+        assert_eq!(fmt("~i", vec![Term::from(42i64)]).unwrap(), "");
+    }
+
+    #[test]
+    fn tilde_i_in_the_middle_skips_correctly() {
+        // "~w~i~w": first and third args appear; second is discarded.
+        assert_eq!(
+            fmt(
+                "~w~i~w",
+                vec![Term::from(1i64), Term::from(2i64), Term::from(3i64)]
+            )
+            .unwrap(),
+            "13"
+        );
+    }
+
+    #[test]
+    fn tilde_i_with_atom_arg_ok() {
+        assert_eq!(fmt("~i", vec![atom("foo")]).unwrap(), "");
+    }
+
+    #[test]
+    fn tilde_i_with_no_arg_is_badarg() {
+        // No argument available -> badarg.
+        assert!(fmt("~i", vec![]).is_err());
+    }
+
+    // --- ~t modifier ----------------------------------------------------------
+
+    /// `~t` (unicode translation) modifier is consumed by the spec parser.
+    /// For DREAM's term model, `~tp` / `~tw` behave identically to `~p` / `~w`.
+    /// `~ts` accepts the same inputs as `~s` (char-code list or binary).
+    ///
+    /// OTP source: `io_lib_format.erl:241`
+    ///   `modifiers([$t|Fmt], Args, Spec) -> modifiers(Fmt, Args, Spec#{encoding => unicode})`
+    #[test]
+    fn tilde_tp_same_as_p() {
+        // ~tp over an integer is the same as ~p.
+        let out_p = fmt("~p", vec![Term::from(7i64)]).unwrap();
+        let out_tp = fmt("~tp", vec![Term::from(7i64)]).unwrap();
+        assert_eq!(out_tp, out_p);
+    }
+
+    #[test]
+    fn tilde_tw_same_as_w() {
+        let out_w = fmt("~w", vec![atom("hello")]).unwrap();
+        let out_tw = fmt("~tw", vec![atom("hello")]).unwrap();
+        assert_eq!(out_tw, out_w);
+    }
+
+    #[test]
+    fn tilde_ts_binary_treated_as_string() {
+        // ~ts on a binary should yield the same text as ~s.
+        let bin = Term(Repr::Binary(b"world".to_vec()));
+        assert_eq!(fmt("~ts", vec![bin.clone()]).unwrap(), "world");
+        assert_eq!(fmt("~s", vec![bin]).unwrap(), "world");
+    }
+
+    #[test]
+    fn tilde_ts_atom_yields_atom_name() {
+        assert_eq!(fmt("~ts", vec![atom("abc")]).unwrap(), "abc");
     }
 }

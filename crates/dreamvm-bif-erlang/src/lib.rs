@@ -69,6 +69,7 @@ pub use process::{
     REGISTERED_COST,
     // Reduction costs for the migrated v0.2 BIFs (preserved for backward compat).
     SELF_COST,
+    SEND_AFTER_COST,
     SEND_COST,
     // v0.3 BIF costs.
     SEND3_COST,

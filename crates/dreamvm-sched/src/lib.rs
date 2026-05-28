@@ -318,12 +318,13 @@ impl Scheduler {
     ///   `Waiting` process is woken by re-enqueueing it on the run queue.
     pub fn run_one(&mut self) -> RunResult {
         // Fire any timers due as of now (scheduler-polled expiry, option A).
-        // `expire_timers` delivers `{timeout, Ref, Msg}` into each fired
-        // timer's target mailbox and pushes the target into `pending_wakeups`;
-        // the `drain_table_signal_wakeups` call below then transitions those
-        // targets Waiting -> Runnable before `pool.dequeue`. This runs every
-        // slot, so a `start_timer` fires on the first slot at or after its
-        // deadline while there is concurrent scheduler activity.
+        // `expire_timers` delivers the timer message into each fired timer's
+        // target mailbox: `{timeout, Ref, Msg}` for `start_timer` timers,
+        // bare `Msg` for `send_after` timers. Pushes the target into
+        // `pending_wakeups`; the `drain_table_signal_wakeups` call below
+        // then transitions those targets Waiting -> Runnable before
+        // `pool.dequeue`. This runs every slot, so a timer fires on the
+        // first slot at or after its deadline.
         //
         // Limitation (documented in docs/crates/dreamvm-timer.md): when the
         // pool is fully idle the scheduler returns `Drained` and stops calling
@@ -1208,6 +1209,7 @@ mod tests {
             0,
             Term(Repr::Pid(Pid::new(target_pid.clone()))),
             Term::from(99i64),
+            dreamvm_timer::DeliveryKind::Wrapped,
         );
 
         // Concurrent activity: a worker that runs and exits. Driving it calls
