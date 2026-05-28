@@ -1299,9 +1299,13 @@ fn priority_to_term(p: ProcessPriority) -> Term {
 /// Keys deferred (with engineering reason):
 /// - `memory`, `heap_size`, `stack_size` -- require GC heap accounting API
 ///   not yet exposed by `dreamvm-gc` at v0.3.
-/// - `current_function`, `current_location`, `current_stacktrace` -- require
-///   interpreter execution state (`ProcessImpl`), which is layer 7 and not
-///   accessible from `dreamvm-bif-erlang` (layer 6).
+/// - `current_function`, `current_location`, `current_stacktrace` for a
+///   *cross-process* target -- require the target's saved interpreter
+///   execution state (`ProcessImpl`, layer 7), which is not accessible from
+///   `dreamvm-bif-erlang` (layer 6). The common `self()` case is served by the
+///   interpreter intercept (`process_info_self_exec_state` in `dreamvm-interp`)
+///   where the running call stack is in hand; only the cross-process case
+///   falls through to the stubs below. A.9.
 /// - `registered_name` -- requires process registry (v0.4+ `dreamvm-process`
 ///   or a name-server crate).
 #[bif(
@@ -1403,26 +1407,28 @@ fn bif_process_info(
         let count = proc.mailbox.len() as i64;
         Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(count))])))
     } else if is_atom_named(&key, "current_stacktrace") {
-        // OTP: returns `{current_stacktrace, [{M, F, A, [{file, F}, {line, L}]}...]}`.
-        // The full stacktrace requires interpreter execution state (`ProcessImpl`),
-        // which is layer 7 and not accessible from `dreamvm-bif-erlang` (layer 6).
-        // Return an empty-list stacktrace: callers (gen_server error_info) treat
-        // the value as an opaque term for logging; an empty list is well-formed and
-        // does not crash downstream pattern-matches. Matches OTP semantics for a
-        // newly-started process where no frames have executed yet.
+        // Reached only for a *cross-process* target -- the `self()` case is
+        // served by the interpreter intercept (see the module doc comment).
         //
-        // OTP source: `erts/emulator/beam/erl_bif_info.c` `process_info_aux`,
-        // `ERTS_PI_IX_CURRENT_STACKTRACE`: calls `erts_get_stacktrace_from_map`
-        // with the current BEAM thread; DREAM defers the interpreter-side wiring.
+        // OTP: returns `{current_stacktrace, [{M, F, A, [{file, F}, {line, L}]}...]}`.
+        // The target's saved stacktrace requires its `ProcessImpl` execution
+        // state (layer 7), not reachable from here. Return an empty-list
+        // stacktrace: callers (gen_server error_info) treat the value as an
+        // opaque term for logging; an empty list is well-formed and does not
+        // crash downstream pattern-matches. Matches OTP semantics for a process
+        // with no frames executed yet.
+        //
+        // OTP source: `erts/emulator/beam/erl_bif_info.c` `current_stacktrace`.
         Ok(Term(Repr::Tuple(vec![key, Term(Repr::Nil)])))
     } else if is_atom_named(&key, "current_function") || is_atom_named(&key, "current_location") {
-        // OTP: returns `{current_function, {M, F, A}}` / `{current_location, {File, Line}}`.
-        // Both require interpreter execution state (layer 7); stub returns the
-        // atom `undefined` as the value, matching the OTP fallback for a newly-
-        // spawned process that has not yet entered user code.
+        // Reached only for a *cross-process* target (self served by interp).
         //
-        // Deferred: full wiring requires `ProcessImpl` pointer access, which
-        // violates the layer boundary. Tracked in v0.4 substrate gaps.
+        // OTP: returns `{current_function, {M, F, A}}` /
+        // `{current_location, {M, F, A, Loc}}`. The target's saved execution
+        // state is layer 7; stub returns `undefined`, matching the OTP fallback
+        // for a process that has not yet entered identifiable user code.
+        //
+        // OTP source: `erts/emulator/beam/erl_bif_info.c` `current_function`.
         Ok(Term(Repr::Tuple(vec![key, cached_atom!("undefined")])))
     } else {
         // Unknown key: raise badarg per OTP semantics.

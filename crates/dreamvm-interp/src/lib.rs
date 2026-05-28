@@ -1651,6 +1651,26 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         _ => unreachable!(),
                     }
                     process.ip += 1;
+                } else if module_name == "erlang"
+                    && func_name == "process_info"
+                    && dest.arity == 2
+                    && process_info_targets_self(&process.x_regs[0], &process.pid)
+                    && let Some(reply) = process_info_self_exec_state(
+                        &process.x_regs[1],
+                        &cur_module,
+                        process.ip,
+                        &process.call_stack,
+                    )
+                {
+                    // erlang:process_info(self(), Key) intercept (call path).
+                    //
+                    // The execution-state keys (current_stacktrace /
+                    // current_function / current_location) read the running
+                    // process's live call stack, which only the interpreter
+                    // holds. Other keys (and cross-process targets) fall through
+                    // to the generic process-BIF below. A.9.
+                    process.x_regs[0] = reply;
+                    process.ip += 1;
                 } else if module_name == "erlang" && func_name == "apply" && dest.arity == 2 {
                     // erlang:apply/2 intercept (call path, non-tail).
                     //
@@ -2237,6 +2257,30 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         }
                         _ => unreachable!(),
                     }
+                    // Tail: pop same as Return.
+                    match process.call_stack.pop() {
+                        Some(frame) => {
+                            process.ip = frame.return_ip;
+                            if let Some(caller_module) = frame.return_module {
+                                cur_module = caller_module;
+                            }
+                        }
+                        None => return Ok(process.x_regs[0].clone()),
+                    }
+                } else if module_name == "erlang"
+                    && func_name == "process_info"
+                    && dest.arity == 2
+                    && process_info_targets_self(&process.x_regs[0], &process.pid)
+                    && let Some(reply) = process_info_self_exec_state(
+                        &process.x_regs[1],
+                        &cur_module,
+                        process.ip,
+                        &process.call_stack,
+                    )
+                {
+                    // erlang:process_info(self(), Key) intercept (tail-call path).
+                    // See the CallExt arm for rationale. A.9.
+                    process.x_regs[0] = reply;
                     // Tail: pop same as Return.
                     match process.call_stack.pop() {
                         Some(frame) => {
@@ -3613,14 +3657,18 @@ fn dispatch_loop<P: SchedulingPolicy>(
             //
             // If X[0] is NON_VALUE (exception unwound to this handler):
             //   - throw class: X[0] = X[1] (the thrown value)
-            //   - error/exit:  X[0] = {'EXIT', X[1]}
+            //   - error class: X[0] = {'EXIT', {X[1], X[2]}} (reason + stacktrace)
+            //   - exit  class: X[0] = {'EXIT', X[1]} (bare reason)
             // If X[0] is a normal value (no exception), just pop the frame.
             //
-            // OTP source: erts/emulator/beam/emu/instrs.tab catch_end/1.
-            // Semantics: $try_end($Y); if (is_non_value(x(0))) {
-            //   if (x(3) == am_throw) { x(0) = x(1); }
-            //   else { x(0) = TUPLE2(am_EXIT, x(1)); }
-            // }
+            // OTP source: erts/emulator/beam/jit/x86/instr_common.cpp
+            // `emit_catch_end_shared`: throw -> x0 = x1; error ->
+            // ARG2 = add_stacktrace(c_p, x1, x2), then fall through to
+            // build TUPLE2(am_EXIT, ARG2); exit -> skip add_stacktrace so
+            // ARG2 = x1, build TUPLE2(am_EXIT, x1). `add_stacktrace`
+            // (beam_common.c:730) = TUPLE2(Value, Where) = {Reason, Stack}.
+            // X[2] already holds the symbolic stacktrace, set by
+            // raise_exception (mirrors reg[2] = c_p->ftrace, beam_common.c:543).
             // ------------------------------------------------------------------
             Instruction::CatchEnd { y } => {
                 // Pop both the catch frame and its module snapshot.
@@ -3639,13 +3687,18 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         Repr::Atom(idx) => idx.atom().as_str() == "throw",
                         _ => false,
                     };
+                    let is_error = match &class_atom.0 {
+                        Repr::Atom(idx) => idx.atom().as_str() == "error",
+                        _ => false,
+                    };
                     if is_throw {
                         // throw: expose the thrown value directly.
-                        // OTP catch_end: if (x(3) == am_throw) { x(0) = x(1); }
+                        // OTP catch_end: x0 = x1.
                         process.x_regs[0] = process.x_regs[1].clone();
                     } else {
-                        // error or exit: wrap as {'EXIT', Reason}.
-                        // OTP catch_end: x(0) = TUPLE2(am_EXIT, x(1));
+                        // error or exit: wrap as {'EXIT', Inner}.
+                        // For the error class, Inner = {Reason, Stacktrace}
+                        // (add_stacktrace); for exit, Inner = Reason (bare).
                         use std::sync::OnceLock;
                         static EXIT_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
                         let exit_atom = EXIT_ATOM
@@ -3655,9 +3708,15 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             })
                             .clone();
                         let reason = process.x_regs[1].clone();
+                        let inner = if is_error {
+                            // {Reason, Stacktrace} -- X[2] holds the trace.
+                            Term(Repr::Tuple(vec![reason, process.x_regs[2].clone()]))
+                        } else {
+                            reason
+                        };
                         process.x_regs[0] = Term(Repr::Tuple(vec![
                             dreamvm_term::Term::atom(exit_atom),
-                            reason,
+                            inner,
                         ]));
                     }
                 }
@@ -4675,6 +4734,94 @@ fn build_stacktrace_term(
         list = Term(Repr::Cons(Box::new((entry, list))));
     }
     list
+}
+
+/// Build the `{Key, Value}` reply for `erlang:process_info(self(), Key)` for
+/// the three execution-state keys (`current_stacktrace`, `current_function`,
+/// `current_location`), reading the *running* process's live call stack.
+///
+/// These keys cannot be served from `dreamvm-bif-erlang` because the call
+/// stack lives in `ProcessImpl` (interp, layer 7), not in the `ProcessTable`
+/// (layer 6). The interpreter intercepts the self case here, where the stack
+/// is in hand, and lets the generic BIF handle the cross-process case.
+///
+/// `cur_module` / `cur_ip` is the running position: the function that *called*
+/// `process_info`. OTP's `current_function`/`current_stacktrace` deliberately
+/// report the caller, not `process_info` itself, because process_info is a
+/// "heavy" BIF reached only through its export entry, so the continuation
+/// pointer at the top of the stack is the calling function.
+/// OTP source: `erl_bif_info.c` `current_function` (uses
+/// `erts_printable_return_address(rp, STACK_TOP(rp))` when `c_p == rp`) and
+/// `current_stacktrace` (`include_i = 0` for self -- skips the current pc
+/// since it would point at process_info/1,2).
+///
+/// Returns `None` when `key` is not one of the three execution-state keys, so
+/// the caller falls through to ordinary process-BIF dispatch.
+fn process_info_self_exec_state(
+    key: &Term,
+    cur_module: &DreamModule,
+    cur_ip: usize,
+    call_stack: &[ReturnFrame],
+) -> Option<Term> {
+    let key_name = match &key.0 {
+        Repr::Atom(idx) => idx.atom(),
+        _ => return None,
+    };
+    let key_str = key_name.as_str();
+
+    match key_str {
+        "current_stacktrace" => {
+            // {current_stacktrace, [{M,F,A,[]}, ...]}. The running ip is the
+            // caller of process_info, which is exactly where OTP starts the
+            // trace for the self case (it skips the process_info pc).
+            let trace = build_stacktrace_term(cur_module, cur_ip, call_stack);
+            Some(Term(Repr::Tuple(vec![key.clone(), trace])))
+        }
+        "current_function" | "current_location" => {
+            // Derive the top frame's MFA from the running position.
+            //
+            // current_function: {current_function, {M, F, A}}.
+            // current_location: OTP returns the MFA item with location info
+            //   (`full_info`), i.e. {M, F, A, Loc}. DREAM has no source
+            //   location at v0.4, so Loc = [] (matching build_stacktrace_term).
+            let value = match cur_module.function_at_ip(cur_ip) {
+                Some(func) => {
+                    let m_term = Term(Repr::Atom(cur_module.name.clone()));
+                    let f_term = Term(Repr::Atom(func.name.clone()));
+                    let a_term = Term(Repr::Int(func.arity as i64));
+                    if key_str == "current_function" {
+                        Term(Repr::Tuple(vec![m_term, f_term, a_term]))
+                    } else {
+                        // current_location: {M, F, A, []}.
+                        Term(Repr::Tuple(vec![m_term, f_term, a_term, Term(Repr::Nil)]))
+                    }
+                }
+                // No identifiable frame: OTP returns `undefined`.
+                None => {
+                    use std::sync::OnceLock;
+                    static UNDEFINED_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+                    let undef = UNDEFINED_ATOM
+                        .get_or_init(|| {
+                            erly_symbols::Atom::from_utf8(b"undefined")
+                                .expect("undefined is a valid ASCII atom")
+                        })
+                        .clone();
+                    dreamvm_term::Term::atom(undef)
+                }
+            };
+            Some(Term(Repr::Tuple(vec![key.clone(), value])))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `pid_term` refers to the running process `self_pid` -- the gate for
+/// serving the execution-state `process_info` keys from the interpreter.
+fn process_info_targets_self(pid_term: &Term, self_pid: &Pid) -> bool {
+    match &pid_term.0 {
+        Repr::Pid(p) => p == self_pid,
+        _ => false,
+    }
 }
 
 /// Handle a raised exception, routing it to the nearest catch/try frame.
@@ -6104,6 +6251,256 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // D.7: backtrace depth cap.
+    //
+    // build_stacktrace_term caps the number of emitted frames. OTP's default
+    // backtrace depth (erts_backtrace_depth, initialised to DEFAULT_BACKTRACE_SIZE
+    // in erl_init.c:805) is 8 -- error.h:207 `#define DEFAULT_BACKTRACE_SIZE 8`.
+    // Empirically confirmed against the mise-pinned OTP 28.3: a deep `error`
+    // raise yields exactly 8 stacktrace frames, and
+    // `erlang:system_flag(backtrace_depth, _)` reports a previous value of 8.
+    //
+    // The task brief suggested OTP's default is 7; OTP source and a live OTP
+    // run both say 8, so DREAM keeps 8 to preserve BEAM-compat (a cap of 7
+    // would *introduce* a divergence). This test pins the OTP-matched cap.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn build_stacktrace_term_caps_at_otp_default_depth() {
+        use dreamvm_ir::FunctionIr;
+        let atom_table = make_atom_table();
+        let mod_name = atom_table.intern("deep_mod").unwrap();
+        let fn_name = atom_table.intern("f").unwrap();
+
+        // One function at offset 0 so function_at_ip resolves for every frame.
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize);
+        let module = DreamModule {
+            name: mod_name,
+            functions: vec![FunctionIr {
+                name: fn_name,
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions: vec![Instruction::Label { n: 1 }, Instruction::Return],
+            label_offsets,
+        };
+
+        // A call stack far deeper than the cap. Each frame resolves to f/0.
+        let call_stack: Vec<ReturnFrame> = (0..50)
+            .map(|_| ReturnFrame {
+                return_ip: 0,
+                return_module: None,
+            })
+            .collect();
+
+        let trace = build_stacktrace_term(&module, 0, &call_stack);
+
+        // Count list elements.
+        let mut count = 0usize;
+        let mut cur = &trace;
+        loop {
+            match &cur.0 {
+                Repr::Nil => break,
+                Repr::Cons(pair) => {
+                    count += 1;
+                    cur = &pair.1;
+                }
+                other => panic!("malformed stacktrace list tail: {other:?}"),
+            }
+        }
+        assert_eq!(
+            count,
+            dreamvm_error::DEFAULT_BACKTRACE_SIZE,
+            "stacktrace must be capped at OTP's default backtrace depth (8)"
+        );
+        assert_eq!(
+            dreamvm_error::DEFAULT_BACKTRACE_SIZE,
+            8,
+            "OTP DEFAULT_BACKTRACE_SIZE is 8 (error.h:207); verified live on OTP 28.3"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // A.9: erlang:process_info(self(), Key) -- execution-state keys served
+    // from the running call stack by the interpreter intercept.
+    //
+    // The generic process-BIF cannot reach the call stack (it lives in
+    // ProcessImpl, layer 7), so the self() case is intercepted in the CallExt
+    // dispatch where `process.call_stack` and `cur_module`/`cur_ip` are live.
+    // These tests build a module with an identifiable calling function and
+    // assert the three keys derive their values from that frame.
+    // -----------------------------------------------------------------------
+
+    /// Build a module whose function `caller/0` (entry Label 1) calls
+    /// `erlang:process_info(self(), Key)` then returns. X[0]/X[1] are
+    /// pre-loaded by the caller, so the body is a single CallExt + Return:
+    ///   ip 0: Label(1)
+    ///   ip 1: CallExt(2, erlang:process_info/2)
+    ///   ip 2: Return
+    /// `function_at_ip(1)` resolves to `caller/0`, so the intercept reports it.
+    fn process_info_caller_module(atom_table: &AtomTable) -> DreamModule {
+        use dreamvm_ir::{ExtFunc, FunctionIr};
+        let mod_name = atom_table.intern("pi_test").unwrap();
+        let fn_name = atom_table.intern("caller").unwrap();
+        let erlang_atom = atom_table.intern("erlang").unwrap();
+        let pi_atom = atom_table.intern("process_info").unwrap();
+        let dest = ExtFunc {
+            module: erlang_atom,
+            function: pi_atom,
+            arity: 2,
+        };
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::CallExt { arity: 2, dest },
+            Instruction::Return,
+        ];
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize);
+        DreamModule {
+            name: mod_name,
+            functions: vec![FunctionIr {
+                name: fn_name,
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions,
+            label_offsets,
+        }
+    }
+
+    /// `process_info(self(), current_function)` returns
+    /// `{current_function, {pi_test, caller, 0}}` -- the MFA of the function
+    /// that called process_info, matching OTP's "calling function" semantics.
+    #[test]
+    fn process_info_self_current_function_reports_caller_mfa() {
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let module = process_info_caller_module(&atom_table);
+        let key = Term(Repr::Atom(atom_table.intern("current_function").unwrap()));
+
+        let mut process = make_process();
+        process.x_regs[0] = Term(Repr::Pid(process.pid.clone()));
+        process.x_regs[1] = key;
+        process.ip = 0;
+
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        match &result.0 {
+            Repr::Tuple(kv) if kv.len() == 2 => {
+                assert!(
+                    matches!(&kv[0].0, Repr::Atom(a) if a.atom().as_str() == "current_function"),
+                    "key tag must be current_function; got {:?}",
+                    kv[0]
+                );
+                match &kv[1].0 {
+                    Repr::Tuple(mfa) if mfa.len() == 3 => {
+                        assert!(
+                            matches!(&mfa[0].0, Repr::Atom(a) if a.atom().as_str() == "pi_test"),
+                            "module must be pi_test; got {:?}",
+                            mfa[0]
+                        );
+                        assert!(
+                            matches!(&mfa[1].0, Repr::Atom(a) if a.atom().as_str() == "caller"),
+                            "function must be caller; got {:?}",
+                            mfa[1]
+                        );
+                        assert_eq!(mfa[2], Term(Repr::Int(0)), "arity must be 0");
+                    }
+                    other => panic!("expected {{M, F, A}} tuple, got {other:?}"),
+                }
+            }
+            other => panic!("expected {{current_function, _}}, got {other:?}"),
+        }
+    }
+
+    /// `process_info(self(), current_location)` returns the MFA item with a
+    /// (v0.4-empty) location list: `{current_location, {pi_test, caller, 0, []}}`.
+    #[test]
+    fn process_info_self_current_location_reports_caller_mfa_with_loc() {
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let module = process_info_caller_module(&atom_table);
+        let key = Term(Repr::Atom(atom_table.intern("current_location").unwrap()));
+
+        let mut process = make_process();
+        process.x_regs[0] = Term(Repr::Pid(process.pid.clone()));
+        process.x_regs[1] = key;
+        process.ip = 0;
+
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        match &result.0 {
+            Repr::Tuple(kv) if kv.len() == 2 => {
+                assert!(
+                    matches!(&kv[0].0, Repr::Atom(a) if a.atom().as_str() == "current_location"),
+                    "key tag must be current_location; got {:?}",
+                    kv[0]
+                );
+                match &kv[1].0 {
+                    Repr::Tuple(mfa) if mfa.len() == 4 => {
+                        assert!(
+                            matches!(&mfa[1].0, Repr::Atom(a) if a.atom().as_str() == "caller"),
+                            "function must be caller; got {:?}",
+                            mfa[1]
+                        );
+                        assert_eq!(mfa[3], Term(Repr::Nil), "v0.4 location must be []");
+                    }
+                    other => panic!("expected {{M, F, A, Loc}} tuple, got {other:?}"),
+                }
+            }
+            other => panic!("expected {{current_location, _}}, got {other:?}"),
+        }
+    }
+
+    /// `process_info(self(), current_stacktrace)` returns
+    /// `{current_stacktrace, [{pi_test, caller, 0, []} | _]}` -- the live trace
+    /// built from the running call stack, head frame = the calling function.
+    #[test]
+    fn process_info_self_current_stacktrace_builds_live_trace() {
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let module = process_info_caller_module(&atom_table);
+        let key = Term(Repr::Atom(atom_table.intern("current_stacktrace").unwrap()));
+
+        let mut process = make_process();
+        process.x_regs[0] = Term(Repr::Pid(process.pid.clone()));
+        process.x_regs[1] = key;
+        process.ip = 0;
+
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        match &result.0 {
+            Repr::Tuple(kv) if kv.len() == 2 => {
+                assert!(
+                    matches!(&kv[0].0, Repr::Atom(a) if a.atom().as_str() == "current_stacktrace"),
+                    "key tag must be current_stacktrace; got {:?}",
+                    kv[0]
+                );
+                // Head of the trace is the calling frame: {pi_test, caller, 0, []}.
+                match &kv[1].0 {
+                    Repr::Cons(pair) => match &pair.0.0 {
+                        Repr::Tuple(frame) if frame.len() == 4 => {
+                            assert!(
+                                matches!(&frame[0].0, Repr::Atom(a) if a.atom().as_str() == "pi_test"),
+                                "head frame module must be pi_test; got {:?}",
+                                frame[0]
+                            );
+                            assert!(
+                                matches!(&frame[1].0, Repr::Atom(a) if a.atom().as_str() == "caller"),
+                                "head frame function must be caller; got {:?}",
+                                frame[1]
+                            );
+                            assert_eq!(frame[2], Term(Repr::Int(0)), "head frame arity must be 0");
+                            assert_eq!(frame[3], Term(Repr::Nil), "head frame loc must be []");
+                        }
+                        other => panic!("expected {{M,F,A,Loc}} head frame, got {other:?}"),
+                    },
+                    other => panic!("expected non-empty stacktrace list, got {other:?}"),
+                }
+            }
+            other => panic!("expected {{current_stacktrace, _}}, got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // BifProcess::apply_fun stub: ProcessImpl<LatencyPolicy>
     //
     // Verifies that the A1c real `apply_fun` implementation raises a typed
@@ -7274,7 +7671,8 @@ mod tests {
             },
             Instruction::Return,
             Instruction::Label { n: 1 },
-            // Handler: CatchEnd converts error class to {'EXIT', Reason}.
+            // Handler: CatchEnd converts error class to
+            // {'EXIT', {Reason, Stacktrace}}.
             Instruction::CatchEnd { y: 0 },
             Instruction::Return,
         ]);
@@ -7283,19 +7681,34 @@ mod tests {
         process.x_regs[0] = bad_val.clone();
         process.ip = 0;
         let result = run(&mut process, &module, &bif_table, None).unwrap();
-        // CatchEnd on error class: X[0] = {'EXIT', {badrecord, 7}}
+        // CatchEnd on error class:
+        //   X[0] = {'EXIT', {{badrecord, 7}, Stacktrace}}
+        // OTP wraps the error class reason with its stacktrace via
+        // add_stacktrace before the {'EXIT', _} wrap. Per
+        // erts/emulator/beam/jit/x86/instr_common.cpp emit_catch_end_shared.
         match &result.0 {
             Repr::Tuple(elems) if elems.len() == 2 => {
                 match &elems[0].0 {
                     Repr::Atom(a) => assert_eq!(a.atom().as_str(), "EXIT"),
                     other => panic!("expected 'EXIT' atom, got {other:?}"),
                 }
-                // elems[1] = {badrecord, 7}
+                // elems[1] = {Reason, Stacktrace} = {{badrecord, 7}, Stack}
                 match &elems[1].0 {
                     Repr::Tuple(inner) if inner.len() == 2 => {
-                        assert_eq!(inner[1], bad_val, "badrecord payload must be 7");
+                        // inner[0] = {badrecord, 7}
+                        match &inner[0].0 {
+                            Repr::Tuple(reason) if reason.len() == 2 => {
+                                assert_eq!(reason[1], bad_val, "badrecord payload must be 7");
+                            }
+                            other => panic!("expected {{badrecord, 7}}, got {other:?}"),
+                        }
+                        // inner[1] = stacktrace -- a (possibly empty) list.
+                        match &inner[1].0 {
+                            Repr::Nil | Repr::Cons(_) => {}
+                            other => panic!("expected stacktrace list, got {other:?}"),
+                        }
                     }
-                    other => panic!("expected {{badrecord, 7}}, got {other:?}"),
+                    other => panic!("expected {{Reason, Stacktrace}}, got {other:?}"),
                 }
             }
             other => panic!("expected {{'EXIT', ...}} tuple, got {other:?}"),

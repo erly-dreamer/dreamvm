@@ -1789,14 +1789,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "substrate gap: DREAM's `catch` expression for error:E returns \
-                {'EXIT', E} but OTP returns {'EXIT', {E, Stacktrace}}. The \
-                gen_server:system_code_change/4 uses `case catch Mod:code_change(...)`, \
-                so the exception reaches do_change_code wrapped as {'EXIT', badarg} \
-                instead of {'EXIT', {badarg, Stack}}. The fixture correctly matches \
-                the OTP shape {error, {'EXIT', {badarg, _Stack}}} which DREAM \
-                cannot satisfy yet. Fix: update the `catch` opcode handler to \
-                include the stacktrace in the {E, Stack} inner tuple."]
     fn c3_code_change_exception() {
         // C.3 path 2: code_change/3 raises error:badarg.
         //
@@ -1837,14 +1829,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "substrate gap: DREAM's `catch` expression for error:E returns \
-                {'EXIT', E} but OTP returns {'EXIT', {E, Stacktrace}}. When \
-                code_change/3 is not exported, `catch Mod:code_change(...)` \
-                raises undef; DREAM wraps it as {'EXIT', undef} instead of \
-                the OTP shape {'EXIT', {undef, Stack}}. The fixture correctly \
-                matches {error, {'EXIT', {undef, _Stack}}} which DREAM \
-                cannot satisfy yet. Fix: same `catch` stacktrace fix as \
-                c3_code_change_exception."]
     fn c3_code_change_undef() {
         // C.3 path 3: code_change/3 not exported (undef).
         //
