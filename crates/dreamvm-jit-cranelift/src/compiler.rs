@@ -348,6 +348,29 @@ impl State {
 /// LIT_FLAG: high bit set means the u64 is a pointer to a `Term`.
 const LIT_FLAG: u64 = 1 << 63;
 
+// ---------------------------------------------------------------------------
+// Scratch X-register slot allocation
+//
+// The high end of the X-register array (X_REG_COUNT = 1024) is reserved for
+// internal JIT temporaries. Normal BEAM code never generates X-register
+// references above ~255; these slots are invisible to user bytecode.
+//
+// Allocated slots:
+//   1008..=1017 -- BIF Y-dst per-call-site scratch (BIF_Y_SCRATCH_BASE, 10 slots)
+//   1019        -- Swap X<->X temp
+//   1021        -- materialize_two second literal
+//   1022        -- materialize_two/one first literal; emit_move Y->Y second step
+//   1023        -- emit_move Y->Y scratch
+//
+// Slot 1020 was previously shared by all Bif2/GcBif2/Bif1/GcBif1 Y-dst
+// operations. Using a per-call-site counter (A.10 fix) eliminates any
+// possibility of two consecutive BIF-with-Y-dst instructions aliasing the
+// same scratch slot -- e.g. if a future pass reads X[scratch] between the
+// shim call and the copy-to-Y, or if the fail-label path observes a stale
+// value from a prior BIF.
+const BIF_Y_SCRATCH_BASE: usize = 1008;
+const BIF_Y_SCRATCH_SLOTS: usize = 10; // 1008..=1017
+
 /// Encode an operand for the comparison shims.
 ///
 /// X-register: just the index as u64.
@@ -452,6 +475,13 @@ fn compile_one(
     // `block_terminated`: true when the current block has a terminator
     // (return, jump, brif). New instructions should not be added.
     let mut block_terminated = false;
+
+    // Per-call-site scratch slot allocator for BIF Y-dst temporaries (A.10 fix).
+    // Each Bif2/GcBif2/Bif1/GcBif1 instruction with a Y-register destination
+    // gets a unique scratch X-slot from BIF_Y_SCRATCH_BASE..BIF_Y_SCRATCH_BASE+BIF_Y_SCRATCH_SLOTS.
+    // This prevents two consecutive BIF-with-Y-dst operations from sharing a slot
+    // and potentially aliasing each other's intermediate result in X-register space.
+    let mut bif_scratch_count: usize = 0;
 
     for instr in instrs {
         match instr {
@@ -595,7 +625,12 @@ fn compile_one(
                 );
                 let bif_v = builder.ins().iconst(I64, bif.0 as i64);
                 let ab_packed = builder.ins().iconst(I64, ((ai as i64) << 16) | (bi as i64));
-                let di = x_or_scratch(*dst, 1020);
+                // Allocate a per-call-site scratch slot (A.10 fix): consecutive
+                // Bif2/GcBif2 instructions with Y destinations each get a distinct
+                // slot so they cannot alias each other's intermediate X-register value.
+                let scratch = BIF_Y_SCRATCH_BASE + (bif_scratch_count % BIF_Y_SCRATCH_SLOTS);
+                bif_scratch_count += 1;
+                let di = x_or_scratch(*dst, scratch);
                 // Pack guarded flag into bits 16+ of dst.
                 // guarded = fail.0 != 0 (fail label of 0 means unguarded/always-raises).
                 let guarded_bit: i64 = if fail.0 != 0 { 1 << 16 } else { 0 };
@@ -617,7 +652,7 @@ fn compile_one(
                 builder.switch_to_block(cont);
                 block_terminated = false;
                 if let Register::Y(yi) = dst {
-                    let s = builder.ins().iconst(I64, 1020i64);
+                    let s = builder.ins().iconst(I64, scratch as i64);
                     let d = builder.ins().iconst(I64, *yi as i64);
                     call_shim!(
                         builder,
@@ -651,7 +686,11 @@ fn compile_one(
                 );
                 let bif_v = builder.ins().iconst(I64, bif.0 as i64);
                 let av = builder.ins().iconst(I64, ai as i64);
-                let di = x_or_scratch(*dst, 1020);
+                // Allocate a per-call-site scratch slot (A.10 fix): same counter
+                // as Bif2 to keep all BIF-with-Y-dst operations from sharing a slot.
+                let scratch = BIF_Y_SCRATCH_BASE + (bif_scratch_count % BIF_Y_SCRATCH_SLOTS);
+                bif_scratch_count += 1;
+                let di = x_or_scratch(*dst, scratch);
                 let guarded_bit: i64 = if fail.0 != 0 { 1 << 16 } else { 0 };
                 let dst_v = builder.ins().iconst(I64, (di as i64) | guarded_bit);
                 let ret = call_shim!(
@@ -671,7 +710,7 @@ fn compile_one(
                 builder.switch_to_block(cont);
                 block_terminated = false;
                 if let Register::Y(yi) = dst {
-                    let s = builder.ins().iconst(I64, 1020i64);
+                    let s = builder.ins().iconst(I64, scratch as i64);
                     let d = builder.ins().iconst(I64, *yi as i64);
                     call_shim!(
                         builder,

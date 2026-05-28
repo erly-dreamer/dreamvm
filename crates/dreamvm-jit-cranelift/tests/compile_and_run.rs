@@ -41,7 +41,7 @@ use dreamvm_ir::{
 };
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, JitError, run_or_interpret};
 use dreamvm_loader::parse_beam;
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, BifRef, Repr, Term};
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -685,5 +685,266 @@ fn unguarded_bif_failure_propagates_exception() {
     assert!(
         result.is_err(),
         "10 div 0 must return Err (badarith), got Ok({result:?})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A.10: scratch register collision regression test
+//
+// Two consecutive GcBif2 instructions with Y-register destinations both used
+// scratch slot X[1020] in the old code. The A.10 fix assigns a distinct per-
+// call-site slot from the reserved BIF_Y_SCRATCH_BASE range so that the two
+// instructions cannot alias each other's intermediate X-register value.
+//
+// Scenario: compute X[0]+X[1] -> Y[0], then X[2]+X[3] -> Y[1], then
+// return Y[0]. If X[1020] were shared and the second GcBif2 somehow read
+// Y[0] through X[1020] before the copy-to-Y completed, Y[0] would hold the
+// second result (7) instead of the first (3). The per-call-site fix makes the
+// invariant structural: each BIF-with-Y-dst owns a distinct scratch slot.
+//
+// Note: the JIT emits the copy-to-Y immediately (in the continuation block)
+// before the next instruction, so the sequential path was incidentally safe
+// under the old code. The fix makes the isolation explicit and prevents
+// any future pass from observing a stale scratch value.
+// ---------------------------------------------------------------------------
+
+/// Two consecutive GcBif2 instructions with Y-register destinations must each
+/// produce the correct result. The first GcBif2 computes X[0]+X[1] -> Y[0]
+/// and the second computes X[2]+X[3] -> Y[1]. The function returns Y[0], which
+/// must be 3 (= 1+2), not 7 (= 3+4), confirming the scratch slots are isolated.
+///
+/// Without `unsafe-jit`: verifies the JIT compiles the function (Y-dst is
+/// allowed at Tier 1) and the interpreter produces the reference result.
+/// With `unsafe-jit`: runs JIT'd native code and compares against the
+/// interpreter to confirm scratch-slot isolation under execution.
+#[test]
+fn consecutive_gcbif2_with_y_dst_scratch_isolation() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let module_atom = atom_table.intern("scratch_test").expect("intern module");
+    let func_atom = atom_table.intern("two_adds").expect("intern func");
+
+    // BifRef(0) is erlang:+/2 (index 0 in BIF_REGISTRY).
+    let plus_bif = BifRef::new(0);
+
+    // Function IR:
+    //   Label(1) FuncInfo Label(2)
+    //   Allocate { stack_need: 2, live: 4 }
+    //   GcBif2 { fail: 0, live: 4, bif: +, a: X[0], b: X[1], dst: Y[0] }
+    //   GcBif2 { fail: 0, live: 4, bif: +, a: X[2], b: X[3], dst: Y[1] }
+    //   Move { src: Y[0], dst: X[0] }
+    //   Deallocate { n: 2 }
+    //   Return
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 4,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Allocate {
+            stack_need: 2,
+            live: 4,
+        },
+        Instruction::GcBif2 {
+            fail: Label(0),
+            live: 4,
+            bif: plus_bif,
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Register(Register::X(1)),
+            dst: Register::Y(0),
+        },
+        Instruction::GcBif2 {
+            fail: Label(0),
+            live: 4,
+            bif: plus_bif,
+            a: Operand::Register(Register::X(2)),
+            b: Operand::Register(Register::X(3)),
+            dst: Register::Y(1),
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::Y(0)),
+            dst: Register::X(0),
+        },
+        Instruction::Deallocate { n: 2 },
+        Instruction::Return,
+    ];
+
+    let mut label_offsets = HashMap::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+
+    let module = DreamModule {
+        name: module_atom,
+        functions: vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 4,
+            // Entry is the label AFTER FuncInfo (BEAM convention): Label(2).
+            entry: Label(2),
+        }],
+        instructions: instrs,
+        label_offsets,
+    };
+
+    let args = [
+        Term(Repr::Int(1)),
+        Term(Repr::Int(2)),
+        Term(Repr::Int(3)),
+        Term(Repr::Int(4)),
+    ];
+
+    // Reference: interpreter result.
+    let interp_result =
+        dreamvm_interp::call_function(&module, func_atom.clone(), &args, bif_table.as_ref())
+            .expect("interpreter must compute two_adds(1, 2, 3, 4)");
+
+    // Y[0] = 1+2 = 3; Y[1] = 3+4 = 7; return Y[0] = 3.
+    assert_eq!(
+        interp_result,
+        Term(Repr::Int(3)),
+        "interpreter: two_adds(1,2,3,4) must return 3 (Y[0]=1+2)"
+    );
+
+    // JIT path: compile and run (or fall back to interpreter).
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+
+    let jit_result = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        func_atom,
+        4,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("run_or_interpret must compute two_adds(1, 2, 3, 4)");
+
+    assert_eq!(
+        jit_result,
+        Term(Repr::Int(3)),
+        "JIT: two_adds(1,2,3,4) must return 3 (Y[0]=1+2), not 7 (would indicate scratch collision)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A.11: select_val float-vs-int exact equality
+//
+// BEAM's select_val uses =:= (exact equality). Term's PartialEq/Eq implements
+// =:= semantics: Int(1) != Float(1.0) because they have different types.
+// shim_select_val uses `*case_val == v` (Term's ==), which is already =:=.
+//
+// This test constructs a select_val with a Float(1.0) case key and an Int(1)
+// scrutinee. Under =:= semantics the case must NOT match; the function must
+// branch to the fail label and return the fail-path value (99), not the
+// match-path value (42). A spurious numeric coercion would return 42.
+// ---------------------------------------------------------------------------
+
+/// `select_val` with a Float case key and an Int scrutinee of the same
+/// numeric value must NOT match (=:= semantics: `1 /= 1.0`).
+///
+/// Function IR:
+///   X[0] = Int(1)  (supplied as argument)
+///   select_val X[0], fail=L_fail, cases=[(Float(1.0), L_match)]
+///   L_match: Move Literal(42) -> X[0], Return
+///   L_fail:  Move Literal(99) -> X[0], Return
+///
+/// Expected result: 99 (fail path -- Int(1) does not =:= Float(1.0)).
+///
+/// Without `unsafe-jit`: JIT compiles; execution falls back to interpreter
+/// (same result). With `unsafe-jit`: runs JIT'd native code.
+#[test]
+fn select_val_float_key_does_not_match_int_scrutinee() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let module_atom = atom_table.intern("sv_float_test").expect("intern module");
+    let func_atom = atom_table.intern("sv_float_fn").expect("intern func");
+
+    // Labels:
+    //   1: function entry (FuncInfo)
+    //   2: function body (select_val)
+    //   3: L_match -- case matched Float(1.0) -- should NOT be reached
+    //   4: L_fail  -- no case matched -- should be reached
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::SelectVal {
+            src: Operand::Register(Register::X(0)),
+            fail: Label(4),
+            cases: vec![(Term(Repr::Float(1.0)), Label(3))],
+        },
+        Instruction::Label { n: 3 },
+        // Reached only if Int(1) matched Float(1.0) -- wrong; result 42 flags the bug.
+        Instruction::Move {
+            src: Operand::Literal(Term(Repr::Int(42))),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+        Instruction::Label { n: 4 },
+        // Reached when no case matched -- correct =:= behaviour; result 99.
+        Instruction::Move {
+            src: Operand::Literal(Term(Repr::Int(99))),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+
+    let mut label_offsets = HashMap::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    label_offsets.insert(Label(3), 4);
+    label_offsets.insert(Label(4), 7);
+
+    let module = DreamModule {
+        name: module_atom,
+        functions: vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            // Entry is the label AFTER FuncInfo (BEAM convention): Label(2).
+            entry: Label(2),
+        }],
+        instructions: instrs,
+        label_offsets,
+    };
+
+    let args = [Term(Repr::Int(1))];
+
+    // Reference: interpreter.
+    let interp_result =
+        dreamvm_interp::call_function(&module, func_atom.clone(), &args, bif_table.as_ref())
+            .expect("interpreter must handle select_val float-vs-int");
+
+    assert_eq!(
+        interp_result,
+        Term(Repr::Int(99)),
+        "interpreter: Int(1) must not match Float(1.0) in select_val (=:= semantics)"
+    );
+
+    // JIT path.
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+
+    let jit_result = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        func_atom,
+        1,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("run_or_interpret must handle select_val float-vs-int");
+
+    assert_eq!(
+        jit_result,
+        Term(Repr::Int(99)),
+        "JIT: Int(1) must not match Float(1.0) in select_val (=:= semantics); \
+         result 42 would indicate numeric coercion bug"
     );
 }
