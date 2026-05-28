@@ -149,8 +149,12 @@ impl SupervisorHost {
 
     /// Terminate a child by id.
     ///
-    /// Sends an exit signal to the child and removes its entry. The child's
-    /// monitor is demonitored before removal to suppress spurious `MonitorDown`.
+    /// Sends an exit signal to the child and clears its monitor. Mirrors OTP's
+    /// `del_child/2` (supervisor.erl): a `temporary` child's spec is fully
+    /// removed, while `permanent` / `transient` children keep their spec with
+    /// `pid = None` so they remain in [`SupervisorHost::which_children`] and can
+    /// be restarted later. The child's monitor is dropped first to suppress a
+    /// spurious `MonitorDown`.
     pub async fn terminate_child(
         &mut self,
         node: &Node,
@@ -163,7 +167,11 @@ impl SupervisorHost {
             .ok_or_else(|| SupervisorHostError::ChildNotFound { id: id.clone() })?;
 
         self.do_terminate_one(node, idx).await?;
-        self.remove_child_at(node, idx).await;
+        if self.children[idx].spec.restart_type == RestartType::Temporary {
+            self.remove_child_at(node, idx).await;
+        } else {
+            self.drop_monitor_at(node, idx).await;
+        }
         Ok(())
     }
 
@@ -259,8 +267,10 @@ impl SupervisorHost {
         Ok(())
     }
 
-    async fn remove_child_at(&mut self, node: &Node, idx: usize) {
-        // Demonitor first.
+    /// Demonitor the child at `idx` and drop its `monitor_map` entry, leaving
+    /// the child entry in place. Used when a non-temporary child is terminated
+    /// but its spec is retained for a later restart.
+    async fn drop_monitor_at(&mut self, node: &Node, idx: usize) {
         let demonitor_ref = self
             .monitor_map
             .iter()
@@ -270,6 +280,11 @@ impl SupervisorHost {
             self.monitor_map.remove(&ref_);
             let _ = node.demonitor(self.self_pid.clone(), ref_).await;
         }
+    }
+
+    async fn remove_child_at(&mut self, node: &Node, idx: usize) {
+        // Demonitor first.
+        self.drop_monitor_at(node, idx).await;
         self.children.remove(idx);
         // Shift monitor_map indices for entries after `idx`.
         for v in self.monitor_map.values_mut() {

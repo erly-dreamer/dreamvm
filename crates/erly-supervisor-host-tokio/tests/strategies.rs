@@ -370,22 +370,56 @@ async fn transient_child_restarted_on_abnormal_exit() {
 }
 
 #[tokio::test]
-async fn terminate_child_removes_spec() {
+async fn terminate_child_keeps_permanent_spec_with_no_pid() {
+    // OTP's del_child/2 keeps non-temporary specs (pid set to undefined) so
+    // they remain in which_children and can be restarted. Only temporary
+    // children are fully removed.
     let node = test_node();
+    let counter = Arc::new(Mutex::new(0u32));
     let mut sup = SupervisorHost::with_node(&node, RestartStrategy::OneForOne, 3, 60).await;
 
     sup.start_child(
         &node,
-        child_spec("w", simple_start_fn(), RestartType::Permanent),
+        child_spec(
+            "w",
+            counting_start_fn(Arc::clone(&counter)),
+            RestartType::Permanent,
+        ),
     )
     .await
     .expect("start w");
+    assert_eq!(*counter.lock().unwrap(), 1);
 
     sup.terminate_child(&node, &atom("w"))
         .await
         .expect("terminate_child succeeds");
 
-    assert_eq!(sup.which_children().len(), 0);
+    // Spec retained, pid cleared.
+    let children = sup.which_children();
+    assert_eq!(children.len(), 1, "permanent spec retained");
+    assert_eq!(children[0].id, atom("w"));
+    assert_eq!(children[0].pid, None, "pid cleared after terminate");
+    assert_eq!(sup.count_children().specs, 1);
+    assert_eq!(sup.count_children().active, 0, "no live pid");
+}
+
+#[tokio::test]
+async fn terminate_child_removes_temporary_spec() {
+    let node = test_node();
+    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::OneForOne, 3, 60).await;
+
+    sup.start_child(
+        &node,
+        child_spec("tmp", simple_start_fn(), RestartType::Temporary),
+    )
+    .await
+    .expect("start tmp");
+
+    sup.terminate_child(&node, &atom("tmp"))
+        .await
+        .expect("terminate_child succeeds");
+
+    assert_eq!(sup.which_children().len(), 0, "temporary spec removed");
     assert_eq!(sup.count_children().specs, 0);
 }
 
