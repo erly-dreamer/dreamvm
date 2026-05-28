@@ -442,10 +442,8 @@ pub(crate) fn run_acceptor_handshake_inner(
         AcceptDecision::Refuse => {
             let status_frame = encode_status_frame(b"nok");
             let status_write_error = stream.write_all(&status_frame).err();
-            let peer = peer_name_parsed
-                .unwrap_or_else(|| NodeName::parse("unknown@unknown").expect("static valid"));
             Err(DistBlockingError::AcceptRefused {
-                peer,
+                peer: peer_name_parsed,
                 decision: AcceptDecision::Refuse,
                 status_write_error,
             })
@@ -453,10 +451,8 @@ pub(crate) fn run_acceptor_handshake_inner(
         AcceptDecision::NotAllowed => {
             let status_frame = encode_status_frame(b"not_allowed");
             let status_write_error = stream.write_all(&status_frame).err();
-            let peer = peer_name_parsed
-                .unwrap_or_else(|| NodeName::parse("unknown@unknown").expect("static valid"));
             Err(DistBlockingError::AcceptRefused {
-                peer,
+                peer: peer_name_parsed,
                 decision: AcceptDecision::NotAllowed,
                 status_write_error,
             })
@@ -1196,7 +1192,7 @@ pub(crate) fn handle_dynamic_peer_name(
         let status_frame = encode_status_frame(b"not_allowed");
         let status_write_error = stream.write_all(&status_frame).err();
         return Err(DistBlockingError::AcceptRefused {
-            peer: name,
+            peer: Some(name),
             decision,
             status_write_error,
         });

@@ -141,7 +141,7 @@ pub enum DistBlockingError {
     /// The accept predicate refused the incoming connection.
     AcceptRefused {
         /// The peer node name (best-effort parsed from the wire frame).
-        peer: NodeName,
+        peer: Option<NodeName>,
         /// The decision that caused the refusal.
         decision: AcceptDecision,
         /// The I/O error from writing the status frame to the peer, if any.
@@ -327,10 +327,16 @@ impl fmt::Display for DistBlockingError {
                 decision,
                 status_write_error,
             } => {
-                write!(
-                    f,
-                    "accept predicate refused connection from {peer} ({decision:?})"
-                )?;
+                match peer {
+                    Some(peer) => write!(
+                        f,
+                        "accept predicate refused connection from {peer} ({decision:?})"
+                    )?,
+                    None => write!(
+                        f,
+                        "accept predicate refused connection from unknown peer ({decision:?})"
+                    )?,
+                }
                 if let Some(e) = status_write_error {
                     write!(f, "; status frame write failed: {e}")?;
                 }

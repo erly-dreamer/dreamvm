@@ -752,7 +752,11 @@ pub enum DistBlockingError {
     InvalidTickConfig { reason: &'static str },
     TooManyPendingHandshakes { limit: u32 },
     HealthCheckMismatch,
-    AcceptRefused { peer: NodeName, decision: AcceptDecision },
+    AcceptRefused {
+        peer: Option<NodeName>,
+        decision: AcceptDecision,
+        status_write_error: Option<io::Error>,
+    },
     Closed,
     PeerOutsideLocalSubnet { peer: IpAddr },
 }
@@ -776,9 +780,10 @@ shape.
 `TooManyPendingHandshakes`, `Bind`, `Accept`, `EpmdRegister`,
 and `AcceptRefused` are acceptor-side variants. `AcceptRefused`
 fires when the consumer's accept-predicate returns `Refuse`
-(or `NotAllowed`) for an inbound peer; the adapter still drives
-the protocol-level `send_status` exchange before surfacing the
-error, so the peer learns of the refusal cleanly.
+(or `NotAllowed`) for an inbound peer; `peer` is populated only
+when the peer node name was parsed before refusal. The adapter
+still drives the protocol-level `send_status` exchange before
+surfacing the error, so the peer learns of the refusal cleanly.
 `HealthCheckMismatch` is retained defensively for a malformed
 frame on the probe's reply slot; in practice `poll` converts
 that to `Closed` first, and `health_check` ignores non-matching
@@ -980,7 +985,7 @@ deferred for concrete engineering reasons.
   - Accept predicate: harness initiates with a `NodeName`
     the consumer's predicate refuses; the adapter sends
     `status = nok` and surfaces
-    `AcceptRefused { peer, decision: Refuse }` without
+    `AcceptRefused { peer: Some(peer), decision: Refuse }` without
     establishing the connection. Repeat for `NotAllowed`
     and `AllowSimultaneous`.
   - `TooManyPendingHandshakes`: harness opens

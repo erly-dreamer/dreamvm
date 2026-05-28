@@ -1299,7 +1299,7 @@ fn acceptor_handshake_applies_predicate_to_dynamic_name() {
             peer,
             decision: AcceptDecision::NotAllowed,
             ..
-        } => assert_eq!(peer, assigned_name),
+        } => assert_eq!(peer.as_ref(), Some(&assigned_name)),
         other => panic!("expected dynamic AcceptRefused, got {other:?}"),
     }
 
@@ -3733,7 +3733,7 @@ fn allow_simultaneous_unnamed_mandatory_flag_surfaces_bitmask_error() {
 fn accept_refused_has_status_write_error_field() {
     let peer = NodeName::parse("peer@127.0.0.1").expect("valid");
     let err = DistBlockingError::AcceptRefused {
-        peer: peer.clone(),
+        peer: Some(peer.clone()),
         decision: AcceptDecision::Refuse,
         status_write_error: Some(std::io::Error::other("test write failure")),
     };
@@ -3747,7 +3747,7 @@ fn accept_refused_has_status_write_error_field() {
 
     // Also verify None is accepted (the normal non-error case).
     let err_none = DistBlockingError::AcceptRefused {
-        peer,
+        peer: None,
         decision: AcceptDecision::NotAllowed,
         status_write_error: None,
     };
