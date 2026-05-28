@@ -261,6 +261,12 @@ impl TlsDistState {
     pub(crate) fn enqueue_tick(&mut self) -> Result<(), TlsDistTokioError> {
         let conn = self.connection.as_mut().ok_or(TlsDistTokioError::Closed)?;
         let tick_bytes = conn.send_tick();
+        let new_len = self.write_buf.len() + tick_bytes.len();
+        if new_len > self.max_pending_writes_bytes {
+            return Err(TlsDistTokioError::WriteBufferFull {
+                pending_bytes: new_len,
+            });
+        }
         self.write_buf.extend_from_slice(&tick_bytes);
         self.last_write_at = Instant::now();
         self.ticks_sent += 1;
@@ -397,27 +403,31 @@ impl TlsDistConnection {
         }
     }
 
-    /// Check that the connection is still alive.
+    /// Check that the connection is still alive by sending a tick frame.
     ///
-    /// Sends a tick and waits up to 5 s for any inbound event.
+    /// Enqueues a tick and flushes the write buffer to the TLS stream.
+    /// A live connection accepts the write without error; a dead or
+    /// half-closed connection surfaces a write error.
+    ///
+    /// This method does NOT read inbound data and therefore does NOT
+    /// consume or discard application messages (monitor DOWN, RPC
+    /// replies, gen_server calls, etc.) that the peer may have
+    /// pipelined.  Those messages remain available from the next
+    /// [`AsyncAdapter::poll`] call.
+    ///
+    /// OTP's `net_tick` mechanism (`dist_util.erl:con_loop`) works the
+    /// same way: ticks are sent unconditionally on the write path; the
+    /// read path (driven by the `poll` loop) is the only place where
+    /// inbound tick replies and the net_ticktime deadline are checked.
+    /// Merging both into a single method that then discards inbound
+    /// application frames is not OTP-faithful.
     pub async fn health_check(&mut self) -> Result<(), TlsDistTokioError> {
         if self.state.closed_signaled {
             return Err(TlsDistTokioError::Closed);
         }
         self.state.enqueue_tick()?;
         let stream = self.tls_stream.as_mut().ok_or(TlsDistTokioError::Closed)?;
-        flush_tls_write_buf(stream, &mut self.state).await?;
-
-        let events = time::timeout(Duration::from_secs(5), self.poll())
-            .await
-            .map_err(|_| TlsDistTokioError::HealthCheckMismatch)?
-            .map_err(|_| TlsDistTokioError::HealthCheckMismatch)?;
-
-        if events.is_empty() {
-            Err(TlsDistTokioError::HealthCheckMismatch)
-        } else {
-            Ok(())
-        }
+        flush_tls_write_buf(stream, &mut self.state).await
     }
 
     /// Flush pending writes and close the TLS connection gracefully.

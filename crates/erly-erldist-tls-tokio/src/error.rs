@@ -1,5 +1,7 @@
 //! Error type for the tokio TLS distribution adapter.
 
+use std::net::IpAddr;
+
 use thiserror::Error;
 
 use erly_erldist::{AuthStage, CloseReason, DFlags, DistError};
@@ -151,6 +153,16 @@ pub enum TlsDistTokioError {
     AcceptRefused {
         /// The peer node name (best-effort parsed from the wire frame).
         peer: NodeName,
+    },
+
+    /// The peer IP is outside the listener's local subnet.
+    ///
+    /// Only produced when [`crate::TlsAcceptOptions::check_ip`] is `true`.
+    /// Mirrors OTP's `check_ip/2` in `inet_tcp_dist.erl:559-589`.
+    #[error("peer IP {peer} is outside the listener's local subnet (check_ip)")]
+    PeerOutsideLocalSubnet {
+        /// The peer's IP address that was rejected.
+        peer: IpAddr,
     },
 
     /// The acceptor reported `nok`.

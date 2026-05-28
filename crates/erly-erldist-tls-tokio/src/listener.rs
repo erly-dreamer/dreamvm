@@ -15,6 +15,10 @@ use tokio_rustls::TlsStream;
 use erly_epmd_tokio::{EpmdClient, EpmdRegistration, RegisterRequest};
 use erly_erldist::HandshakeIdentity;
 
+use erly_erldist_blocking::{
+    SharedIfaceProvider, check_ip_for_peer_with_provider, system_iface_provider,
+};
+
 use crate::config::{TlsServerConfig, build_server_config};
 use crate::connection::TlsDistConnection;
 use crate::error::TlsDistTokioError;
@@ -25,7 +29,6 @@ use crate::handshake::{accept_opts_as_connect_opts, run_acceptor_dist_handshake}
 // ---------------------------------------------------------------------------
 
 /// Options for [`bind`] and [`TlsDistListener::accept`].
-#[derive(Debug)]
 pub struct TlsAcceptOptions {
     /// Address of the EPMD daemon for registration. Default: `127.0.0.1:4369`.
     pub epmd_address: SocketAddr,
@@ -44,6 +47,41 @@ pub struct TlsAcceptOptions {
     pub backpressure_recover_pct: u8,
     /// TLS server configuration.
     pub tls: TlsServerConfig,
+    /// Reject inbound connections whose peer IP is outside the listener's
+    /// local subnet.
+    ///
+    /// Mirrors OTP's `check_ip/2` in `inet_tcp_dist.erl:559-589` (the
+    /// plaintext and TLS adapters share the same check).  When `true`, the
+    /// acceptor compares the peer's IP against the local interface's netmask
+    /// using `if_addrs::get_if_addrs()`, mirroring OTP's bitwise
+    /// `PeerIp band Netmask =:= ListenIp band Netmask` test.
+    ///
+    /// Default: `false` (matching OTP's default when the `check_ip`
+    /// environment variable is unset).
+    pub check_ip: bool,
+    /// Source of the local-interface list the `check_ip` filter scans.
+    ///
+    /// Defaults to `erly_erldist_blocking::system_iface_provider()`, which
+    /// calls `if_addrs::get_if_addrs()`.  Integration tests substitute a
+    /// scripted fake provider to exercise the rejection path without having
+    /// to spoof the kernel's peer IP.  Ignored when `check_ip == false`.
+    pub iface_provider: SharedIfaceProvider,
+}
+
+impl fmt::Debug for TlsAcceptOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsAcceptOptions")
+            .field("epmd_address", &self.epmd_address)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("net_ticktime", &self.net_ticktime)
+            .field("tick_intensity", &self.tick_intensity)
+            .field("max_pending_writes_bytes", &self.max_pending_writes_bytes)
+            .field("backpressure_warn_pct", &self.backpressure_warn_pct)
+            .field("backpressure_recover_pct", &self.backpressure_recover_pct)
+            .field("tls", &self.tls)
+            .field("check_ip", &self.check_ip)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for TlsAcceptOptions {
@@ -65,6 +103,8 @@ impl Default for TlsAcceptOptions {
                 allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
                 ocsp_response: None,
             },
+            check_ip: false,
+            iface_provider: system_iface_provider(),
         }
     }
 }
@@ -117,11 +157,22 @@ impl TlsDistListener {
     /// Completes the TLS handshake (server side), then runs the dist acceptor
     /// handshake, and returns a fully-established [`TlsDistConnection`].
     pub async fn accept(&mut self) -> Result<TlsDistConnection, TlsDistTokioError> {
-        let (tcp, _peer_addr) = self
+        let (tcp, peer_addr) = self
             .listener
             .accept()
             .await
             .map_err(TlsDistTokioError::Accept)?;
+
+        if self.options.check_ip
+            && !check_ip_for_peer_with_provider(
+                peer_addr.ip(),
+                self.options.iface_provider.as_ref(),
+            )
+        {
+            return Err(TlsDistTokioError::PeerOutsideLocalSubnet {
+                peer: peer_addr.ip(),
+            });
+        }
 
         tcp.set_nodelay(true).ok();
 
@@ -208,11 +259,22 @@ impl TlsDistListenerNoEpmd {
 
     /// Accept the next incoming TLS distribution connection.
     pub async fn accept(&mut self) -> Result<TlsDistConnection, TlsDistTokioError> {
-        let (tcp, _peer_addr) = self
+        let (tcp, peer_addr) = self
             .listener
             .accept()
             .await
             .map_err(TlsDistTokioError::Accept)?;
+
+        if self.options.check_ip
+            && !check_ip_for_peer_with_provider(
+                peer_addr.ip(),
+                self.options.iface_provider.as_ref(),
+            )
+        {
+            return Err(TlsDistTokioError::PeerOutsideLocalSubnet {
+                peer: peer_addr.ip(),
+            });
+        }
 
         tcp.set_nodelay(true).ok();
 

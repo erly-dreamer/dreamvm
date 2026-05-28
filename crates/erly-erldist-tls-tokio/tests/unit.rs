@@ -14,10 +14,10 @@ use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
-use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_erldist_tls_tokio::{
-    ClientCertVerifier, TlsAcceptOptions, TlsClientMode, TlsConfig, TlsServerConfig, TlsServerMode,
-    VerifyError, bind_without_epmd, connect_at,
+    ClientCertVerifier, TlsAcceptOptions, TlsClientMode, TlsConfig, TlsDistTokioError,
+    TlsServerConfig, TlsServerMode, VerifyError, bind_without_epmd, connect_at,
 };
 use erly_symbols::NodeName;
 
@@ -121,6 +121,8 @@ fn accept_opts(tls: TlsServerConfig) -> TlsAcceptOptions {
         backpressure_warn_pct: 50,
         backpressure_recover_pct: 25,
         tls,
+        check_ip: false,
+        iface_provider: erly_erldist_tls_tokio::system_iface_provider(),
     }
 }
 
@@ -234,4 +236,212 @@ async fn peer_info_is_correct() {
     assert_eq!(client_conn.peer().name.host(), "127.0.0.1");
     // From the acceptor's perspective, the peer is the client.
     assert_eq!(server_conn.peer().name.host(), "127.0.0.1");
+}
+
+// ---------------------------------------------------------------------------
+// F-0002: enqueue_tick respects write-buffer cap
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn enqueue_tick_rejected_when_buffer_full() {
+    // Use a tiny write-buffer cap so that even a tick frame fills it.
+    // The tick wire encoding is 4 bytes (Packet4 prefix 0x00000000); set cap
+    // to 3 so there is no room for any tick at all.
+    let certs = generate_test_certs();
+    let port = free_port().await;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = TlsAcceptOptions {
+        epmd_address: addr,
+        handshake_timeout: Duration::from_secs(10),
+        net_ticktime: Duration::from_secs(60),
+        tick_intensity: 4,
+        max_pending_writes_bytes: 3, // tiny cap: ticks won't fit
+        backpressure_warn_pct: 2,
+        backpressure_recover_pct: 1,
+        tls: insecure_server_config(&certs),
+        check_ip: false,
+        iface_provider: erly_erldist_tls_tokio::system_iface_provider(),
+    };
+    let mut listener = bind_without_epmd(&acceptor_id, COOKIE, addr, opts)
+        .await
+        .expect("bind_without_epmd");
+
+    let server_handle = tokio::spawn(async move { listener.accept().await.expect("accept") });
+
+    let local_id = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid");
+    let connect_opts = erly_erldist_tls_tokio::TlsConnectOptions {
+        epmd_address: addr,
+        connect_timeout: Duration::from_secs(10),
+        handshake_timeout: Duration::from_secs(10),
+        net_ticktime: Duration::from_secs(60),
+        tick_intensity: 4,
+        max_pending_writes_bytes: 3,
+        backpressure_warn_pct: 2,
+        backpressure_recover_pct: 1,
+        tls: insecure_tls_config(),
+    };
+    let mut client_conn = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
+        .await
+        .expect("connect_at");
+
+    let _server_conn = server_handle.await.expect("server task panicked");
+
+    // The tick frame (4-byte Packet4 all-zeros) exceeds the 3-byte cap.
+    // enqueue_tick is called inside poll/health_check; health_check calls it
+    // directly, so we drive it through health_check.
+    let result = client_conn.health_check().await;
+    assert!(
+        matches!(result, Err(TlsDistTokioError::WriteBufferFull { .. })),
+        "expected WriteBufferFull, got {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0003: health_check does not consume or discard application messages
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn health_check_does_not_lose_application_messages() {
+    // Send a message from server to client, then call health_check on the
+    // client side. The message must still be available via poll() after
+    // health_check returns.
+    //
+    // health_check now only sends a tick and flushes; it does NOT read
+    // inbound data. Application messages stay in the TLS read buffer and
+    // are returned by the next poll() call.
+    use erly_erldist::DistMessage;
+    use erly_etf::Term;
+    use erly_symbols::{Atom, Pid};
+
+    let certs = generate_test_certs();
+    let (mut client_conn, mut server_conn) =
+        connect_and_accept(insecure_tls_config(), insecure_server_config(&certs)).await;
+
+    // Send a RegSend from the server to the client -- a real application
+    // message.  The destination name does not need to exist; we only care
+    // that the message frame is delivered, not that it is dispatched.
+    let from_pid = Pid::new(
+        Atom::from_latin1(b"server@127.0.0.1").expect("valid atom"),
+        1,
+        0,
+        server_conn.local_creation(),
+    );
+    let msg = DistMessage::RegSend {
+        from: from_pid,
+        to_name: Atom::from_latin1(b"test_target").expect("valid atom"),
+        message: Term::Atom(Atom::from_latin1(b"hello").expect("valid atom")),
+        trace_token: None,
+    };
+    server_conn.send(msg).await.expect("send");
+
+    // Give the frame time to arrive at the client side.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // health_check on the client: sends a tick + flushes write buffer.
+    // Must NOT read or discard the RegSend that is waiting.
+    client_conn.health_check().await.expect("health_check");
+
+    // The RegSend must still surface from the next poll.
+    let events = client_conn.poll().await.expect("poll after health_check");
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            erly_erldist::DistEvent::Message(msg) if matches!(
+                msg.as_ref(), DistMessage::RegSend { .. }
+            )
+        )),
+        "RegSend was lost by health_check; events: {events:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0005: check_ip rejects peers outside the local subnet
+// ---------------------------------------------------------------------------
+
+/// A test IfaceProvider that reports a single interface: 10.0.0.1/24.
+/// The loopback peer (127.0.0.1) is outside this subnet, so it should be
+/// rejected when check_ip is enabled.
+struct SubnetOnlyProvider;
+
+impl erly_erldist_tls_tokio::IfaceProvider for SubnetOnlyProvider {
+    fn get_ifaces(&self) -> std::io::Result<Vec<if_addrs::Interface>> {
+        Ok(vec![if_addrs::Interface {
+            name: "test0".to_owned(),
+            addr: if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+                ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
+                netmask: std::net::Ipv4Addr::new(255, 255, 255, 0),
+                prefixlen: 24,
+                broadcast: None,
+            }),
+            index: None,
+            oper_status: if_addrs::IfOperStatus::Up,
+            is_p2p: false,
+        }])
+    }
+}
+
+#[tokio::test]
+async fn check_ip_rejects_peer_outside_local_subnet() {
+    use std::sync::Arc;
+
+    let certs = generate_test_certs();
+    let port = free_port().await;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = TlsAcceptOptions {
+        epmd_address: addr,
+        handshake_timeout: Duration::from_secs(10),
+        net_ticktime: Duration::from_secs(60),
+        tick_intensity: 4,
+        max_pending_writes_bytes: 16 * 1024 * 1024,
+        backpressure_warn_pct: 50,
+        backpressure_recover_pct: 25,
+        tls: insecure_server_config(&certs),
+        // Enabled; provider reports only 10.0.0.0/24 interface.
+        check_ip: true,
+        iface_provider: Arc::new(SubnetOnlyProvider),
+    };
+
+    let mut listener = bind_without_epmd(&acceptor_id, COOKIE, addr, opts)
+        .await
+        .expect("bind_without_epmd");
+
+    // Initiate a TCP connection from loopback (127.0.0.1).
+    // The listener should reject it with PeerOutsideLocalSubnet BEFORE
+    // the TLS handshake.
+    let accept_task = tokio::spawn(async move { listener.accept().await });
+
+    // Give the listener a moment to start, then connect.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let local_id = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid");
+    let connect_opts = erly_erldist_tls_tokio::TlsConnectOptions {
+        epmd_address: addr,
+        connect_timeout: Duration::from_secs(5),
+        handshake_timeout: Duration::from_secs(5),
+        net_ticktime: Duration::from_secs(60),
+        tick_intensity: 4,
+        max_pending_writes_bytes: 16 * 1024 * 1024,
+        backpressure_warn_pct: 50,
+        backpressure_recover_pct: 25,
+        tls: insecure_tls_config(),
+    };
+
+    // The connect side will see a connection drop / TLS error since the
+    // listener rejects before TLS. We don't care about the initiator result.
+    let _ = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts).await;
+
+    let accept_result = accept_task.await.expect("accept task panicked");
+    assert!(
+        matches!(
+            accept_result,
+            Err(TlsDistTokioError::PeerOutsideLocalSubnet { .. })
+        ),
+        "expected PeerOutsideLocalSubnet, got {accept_result:?}"
+    );
 }

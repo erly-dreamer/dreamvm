@@ -311,9 +311,9 @@ async fn run_initiator_dist_handshake(
         }
     };
 
-    let connection = handshake
-        .into_connection()
-        .expect("Handshake::into_connection invariant: HandshakeComplete observed in loop");
+    let (connection, remainder) = handshake
+        .into_connection_with_remainder()
+        .expect("HandshakeComplete was observed in loop");
 
     let now = Instant::now();
     build_tls_connection(
@@ -325,7 +325,7 @@ async fn run_initiator_dist_handshake(
         now,
         local.node_name.clone(),
         local.creation(),
-        vec![],
+        remainder,
     )
 }
 
@@ -495,9 +495,9 @@ pub(crate) async fn run_acceptor_dist_handshake(
         }
     };
 
-    let connection = handshake
-        .into_connection()
-        .expect("Handshake::into_connection invariant: HandshakeComplete observed in loop");
+    let (connection, remainder) = handshake
+        .into_connection_with_remainder()
+        .expect("HandshakeComplete was observed in loop");
 
     let now = Instant::now();
     build_tls_connection(
@@ -509,7 +509,7 @@ pub(crate) async fn run_acceptor_dist_handshake(
         now,
         local.node_name.clone(),
         local.creation(),
-        vec![],
+        remainder,
     )
 }
 

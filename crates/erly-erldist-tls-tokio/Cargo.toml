@@ -17,6 +17,7 @@ description = "TLS adapter for the erly-erldist distribution state machine (toki
 [dependencies]
 erly-symbols = { path = "../erly-symbols" }
 erly-erldist = { path = "../erly-erldist" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking" }
 erly-erldist-tokio = { path = "../erly-erldist-tokio" }
 erly-epmd-tokio = { path = "../erly-epmd-tokio" }
 # Pure-Rust TLS. `ring` feature chosen over the default `aws-lc-rs` to avoid
@@ -32,7 +33,9 @@ thiserror = { workspace = true }
 [dev-dependencies]
 erly-otp-harness = { path = "../erly-otp-harness" }
 erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking" }
+erly-etf = { path = "../erly-etf" }
 erly-rpc = { path = "../erly-rpc" }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+if-addrs = { workspace = true }
 # rcgen for in-memory cert generation in unit tests.
 rcgen = "0.13"

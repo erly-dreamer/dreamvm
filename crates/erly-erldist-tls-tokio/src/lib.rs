@@ -49,3 +49,5 @@ pub use handshake::{connect, connect_at};
 pub use listener::{
     TlsAcceptOptions, TlsDistListener, TlsDistListenerNoEpmd, bind, bind_without_epmd,
 };
+// Re-export check_ip helpers so consumers can customise the iface provider.
+pub use erly_erldist_blocking::{IfaceProvider, SharedIfaceProvider, system_iface_provider};
