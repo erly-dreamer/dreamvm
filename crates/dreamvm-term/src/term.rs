@@ -666,11 +666,13 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // OTP source: `erts/emulator/beam/erl_printf_term.c` BIG_DEF case:
         // `erts_big_to_string(wobj, 10, ...)`.
         Repr::BigInt(n) => write!(f, "{n}"),
-        // Float: OTP uses `io_lib_format:fwrite_g/1` which formats as
-        // Erlang-style float. We use Rust's default float formatting here;
-        // full `fwrite_g` fidelity deferred to v0.5 (no float BIFs at v0.4).
+        // Float: OTP routes `~w`/`~p` through `io_lib_format:fwrite_g/1` ->
+        // `float_to_list(F, [short])` -> Ryu shortest digits laid out by
+        // `erts/emulator/ryu/to_chars.h`. `crate::float_fmt::format_float`
+        // is a faithful port of that layout. See that module for the algorithm
+        // and the OTP-28 golden values pinning it.
         // OTP source: `lib/stdlib/src/io_lib.erl` `write1` float case (line ~817).
-        Repr::Float(v) => write!(f, "{v}"),
+        Repr::Float(v) => write!(f, "{}", crate::float_fmt::format_float(*v)),
 
         // --- atom ---
         Repr::Atom(a) => display_atom(a.atom().as_str(), f),

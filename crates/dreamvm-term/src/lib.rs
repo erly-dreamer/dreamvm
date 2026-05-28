@@ -46,6 +46,7 @@
 
 mod atom_index;
 mod bif_ref;
+mod float_fmt;
 mod identity;
 pub mod resource;
 mod term;
