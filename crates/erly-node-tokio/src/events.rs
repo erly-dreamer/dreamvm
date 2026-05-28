@@ -70,8 +70,9 @@ pub enum NodeEvent {
     InboundHandshakeFailed {
         /// Peer name if known at handshake-failure time.
         peer: Option<NodeName>,
-        /// Description of the failure.
-        error: String,
+        /// The typed handshake failure, preserved as a source-chainable error
+        /// (mirrors `NodeDownReason::Error`; never a stringified copy).
+        error: Arc<dyn std::error::Error + Send + Sync + 'static>,
     },
     /// An inbound `SPAWN_REQUEST` arrived and no `SpawnHandler` is installed.
     SpawnRequest {

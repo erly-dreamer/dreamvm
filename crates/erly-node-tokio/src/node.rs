@@ -590,7 +590,7 @@ fn spawn_accept_loop(
                                 core.pending_events
                                     .push_back(NodeEvent::InboundHandshakeFailed {
                                         peer: None,
-                                        error: error.to_string(),
+                                        error: Arc::new(error),
                                     });
                             }
                         }
@@ -605,7 +605,7 @@ fn spawn_accept_loop(
                         core.pending_events
                             .push_back(NodeEvent::InboundHandshakeFailed {
                                 peer: None,
-                                error: error.to_string(),
+                                error: Arc::new(error),
                             });
                     }
                     time::sleep(Duration::from_millis(10)).await;
