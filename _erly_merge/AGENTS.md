@@ -629,3 +629,25 @@ permission. The project expects autonomous decisions backed by
 evidence. Escalate to the maintainer only when a decision has
 material consequences beyond the current crate's scope and cannot
 be reasonably reversed later.
+
+## Commit messages
+
+Conventional-commit format: `type[(scope)]: imperative
+description`. Types: `feat`, `fix`, `docs`, `chore`, `refactor`.
+Scope is the crate name with `erly-` prefix; brace-expand
+siblings: `fix(erly-{erpc,code}-host-{blocking,tokio}): ...`.
+Workspace-wide changes use `(workspace)` or omit the scope.
+Imperative mood ("deliver", "expose", "wire", "drop"), no
+trailing period. Subject lines to try to stay within 72 chars.
+
+Body is present-tense narrative explaining what changed and
+why. Non-trivial commits are expected to have one. Bug fixes
+trace the root cause and reference OTP source or ADRs; new
+features explain design rationale and OTP precedent. Multi-topic
+commits use `##` headings to separate concerns. Bullet lists
+for enumerations (new types, new functions, new tests). Wrap
+body at 72 characters.
+
+Do not include counts (if the content is listed, the reader
+can count), or ephemeral tracking IDs that aren't part of an
+issue tracking system or owned by the repo itself.
