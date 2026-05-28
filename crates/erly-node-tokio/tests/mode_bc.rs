@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use erly_erldist::MonitorTarget;
 use erly_erldist::{DFlags, DistMessage, HandshakeIdentity, HandshakeRole, SpawnOption};
 use erly_erldist_tokio::{ConnectOptions, connect};
 use erly_node_tokio::{
@@ -246,6 +247,71 @@ async fn mode_b_surfaces_deferred_spawn_request_with_handler() {
     match event {
         NodeEvent::SpawnRequestDeferred { ref_, .. } => assert_eq!(ref_, request_id),
         _ => panic!("expected SpawnRequestDeferred event, got unexpected event"),
+    }
+}
+
+#[tokio::test]
+async fn mode_b_fires_noconnection_down_on_peer_disconnect() {
+    // A local pid on the server monitors a remote pid on the client. When the
+    // client connection goes away, the server must deliver a MonitorDown with
+    // reason `noconnection` and the monitored pid as the object -- OTP
+    // dist.c:304-324 monitor_connection_down -> am_noconnection.
+    let server = Node::start_no_epmd(test_config("erly-mode-b-down-server@127.0.0.1"))
+        .await
+        .expect("server start_no_epmd");
+    let client_name = "erly-mode-b-down-client@127.0.0.1";
+    let client = Node::new(test_config(client_name)).expect("client new");
+    let server_name = server.name().clone();
+
+    let client_handle = client
+        .connect_to_addr(
+            server_name,
+            server.listen_addr().expect("server listen addr"),
+        )
+        .await
+        .expect("client connect_to_addr");
+    wait_for_peer(&server, client.name()).await;
+
+    // Local watcher with a mailbox, monitoring a remote pid on the client.
+    let (watcher, mut mailbox) = server
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+    let remote_pid = test_pid(client_name, 99);
+    let mref = server
+        .monitor(watcher, MonitorTarget::Pid(remote_pid.clone()))
+        .await
+        .expect("monitor remote pid");
+
+    // Tear down the client side; the server's drive task observes the close
+    // and runs on_peer_disconnect.
+    drop(client_handle);
+    drop(client);
+
+    let event = tokio::time::timeout(Duration::from_secs(5), mailbox.recv())
+        .await
+        .expect("mailbox recv timeout")
+        .expect("mailbox recv");
+    match event {
+        MailboxEvent::MonitorDown {
+            ref_,
+            target,
+            reason,
+        } => {
+            assert_eq!(ref_, mref, "DOWN ref must match the monitor ref");
+            assert_eq!(
+                target,
+                erly_etf::Term::Pid(remote_pid),
+                "DOWN object must be the monitored pid"
+            );
+            assert!(
+                matches!(&reason, erly_etf::Term::Atom(a) if a.as_str() == "noconnection"),
+                "DOWN reason must be noconnection; got {reason:?}"
+            );
+        }
+        other => panic!("expected MonitorDown, got {other:?}"),
     }
 }
 
