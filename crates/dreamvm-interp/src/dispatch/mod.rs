@@ -18,3 +18,4 @@
 //! control-flow plumbing.
 
 pub(crate) mod guards;
+pub(crate) mod maps;
