@@ -26,3 +26,21 @@ version = "28.5"
 [[erlang]]
 major = 29
 version = "29.0.1"
+
+# Elixir form-patch canaries. These deliberately cover Elixir minor-version
+# drift without multiplying the whole OTP live-test matrix.
+[[elixir]]
+erlang = "26.2.5.21"
+elixir = "1.17.3-otp-26"
+
+[[elixir]]
+erlang = "27.3.4.12"
+elixir = "1.18.4-otp-27"
+
+[[elixir]]
+erlang = "28.5"
+elixir = "1.19.5-otp-28"
+
+[[elixir]]
+erlang = "29.0.1"
+elixir = "1.20.0-rc.6-otp-29"

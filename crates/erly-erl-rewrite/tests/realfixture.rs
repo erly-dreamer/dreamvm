@@ -172,12 +172,26 @@ fn probe_path() -> PathBuf {
 /// realfixture differential (rewrite -> print -> escript-compile -> run) in the
 /// standard gate when the toolchain is present, per test-discipline.md.
 fn escript_available() -> bool {
-    Command::new("escript")
+    otp_command("escript")
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok()
+}
+
+fn otp_command(program: &str) -> Command {
+    match std::env::var("ERLY_OTP_VERSION") {
+        Ok(version) if !version.trim().is_empty() => {
+            let mut cmd = Command::new("mise");
+            cmd.arg("exec")
+                .arg(format!("erlang@{}", version.trim()))
+                .arg("--")
+                .arg(program);
+            cmd
+        }
+        _ => Command::new(program),
+    }
 }
 
 fn run_realfixture(beam: &[u8], original_source: &str, entry_fn: &str, arity: u32, args: &str) {
@@ -218,7 +232,7 @@ fn run_realfixture_with(
 /// Invoke the escript probe with a single block and return the result string.
 fn probe_call(source: &str, entry_fn: &str, arity: u32, args: &str, desc: &str) -> String {
     let probe = probe_path();
-    let mut child = Command::new("escript")
+    let mut child = otp_command("escript")
         .arg(&probe)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

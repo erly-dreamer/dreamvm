@@ -39,8 +39,8 @@ use erly_cover_blocking::{
 use erly_erldist_blocking::DistConnection;
 use erly_etf::Term;
 use erly_otp_harness::{
-    OtpFixture, OtpNodeSpec, elixir_ebin_path, elixirc_available, epmd_available, erl_available,
-    expected_otp_release, otp_command, selected_otp_version, try_with_retry,
+    OtpFixture, OtpNodeSpec, elixir_command, elixir_ebin_path, elixirc_available, epmd_available,
+    erl_available, expected_otp_release, otp_command, selected_otp_version, try_with_retry,
 };
 use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::Atom;
@@ -926,14 +926,13 @@ const ELIXIR_CALC_SRC: &str = concat!(
 /// Returns `Err` if `elixirc` is unavailable or fails.
 fn prepare_elixir_calc(tmpdir: &str) -> Result<(), String> {
     use std::fs;
-    use std::process::Command;
 
     fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
 
     let src = format!("{tmpdir}/elixir_calc.ex");
     fs::write(&src, ELIXIR_CALC_SRC).map_err(|e| format!("write {src}: {e}"))?;
 
-    let status = Command::new("elixirc")
+    let status = elixir_command("elixirc")
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .args(["-o", tmpdir, &src])
         .status()
@@ -1493,14 +1492,13 @@ const ELIXIR_BRANCHY_SRC: &str = concat!(
 /// Compile `ELIXIR_BRANCHY_SRC` with `elixirc` into `tmpdir`.
 fn prepare_elixir_branchy(tmpdir: &str) -> Result<(), String> {
     use std::fs;
-    use std::process::Command;
 
     fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
 
     let src = format!("{tmpdir}/elixir_branchy.ex");
     fs::write(&src, ELIXIR_BRANCHY_SRC).map_err(|e| format!("write {src}: {e}"))?;
 
-    let status = Command::new("elixirc")
+    let status = elixir_command("elixirc")
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .args(["-o", tmpdir, &src])
         .status()

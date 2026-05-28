@@ -13,6 +13,8 @@ pub(crate) struct OtpMatrix {
     pub(crate) canonical: Canonical,
     #[serde(rename = "erlang")]
     pub(crate) erlang_rows: Vec<ErlangRow>,
+    #[serde(rename = "elixir", default)]
+    pub(crate) elixir_rows: Vec<ElixirRow>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -32,6 +34,23 @@ pub(crate) struct ErlangRow {
 impl ErlangRow {
     pub(crate) fn tool(&self) -> String {
         format!("erlang@{}", self.version)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ElixirRow {
+    pub(crate) erlang: String,
+    pub(crate) elixir: String,
+}
+
+impl ElixirRow {
+    pub(crate) fn erlang_tool(&self) -> String {
+        format!("erlang@{}", self.erlang)
+    }
+
+    pub(crate) fn elixir_tool(&self) -> String {
+        format!("elixir@{}", self.elixir)
     }
 }
 
@@ -94,6 +113,37 @@ fn validate_matrix_shape(matrix: &OtpMatrix) -> Result<(), String> {
         ));
     }
 
+    validate_elixir_rows(matrix)?;
+
+    Ok(())
+}
+
+fn validate_elixir_rows(matrix: &OtpMatrix) -> Result<(), String> {
+    for row in &matrix.elixir_rows {
+        let Some(erlang_row) = matrix
+            .erlang_rows
+            .iter()
+            .find(|erlang| erlang.version == row.erlang)
+        else {
+            return Err(format!(
+                "Elixir matrix row uses Erlang {}, but no [[erlang]] row has that exact version",
+                row.erlang
+            ));
+        };
+        let suffix = format!("-otp-{}", erlang_row.major);
+        if !row.elixir.ends_with(&suffix) {
+            return Err(format!(
+                "Elixir version {} must be compiled for OTP {} and end with {suffix}",
+                row.elixir, erlang_row.major
+            ));
+        }
+        if row.elixir.contains('@') || row.elixir.contains(char::is_whitespace) {
+            return Err(format!(
+                "Elixir version {:?} must be an exact version, not a tool alias",
+                row.elixir
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -203,6 +253,50 @@ fn validate_installed_erlangs(matrix: &OtpMatrix) -> Result<(), String> {
                 "{} reported otp_release {actual:?}, expected {:?}",
                 row.tool(),
                 row.major.to_string()
+            ));
+        }
+    }
+
+    for row in &matrix.elixir_rows {
+        let erlang_major = major_from_version(&row.erlang)?;
+        let output = Command::new("mise")
+            .args([
+                "exec",
+                &row.erlang_tool(),
+                &row.elixir_tool(),
+                "--",
+                "elixirc",
+                "--version",
+            ])
+            .output()
+            .map_err(|e| format!("spawning mise for Elixir {}: {e}", row.elixir))?;
+
+        if !output.status.success() {
+            return Err(format!(
+                "mise exec {} {} failed; install with `mise install {} {}`\nstderr:\n{}",
+                row.erlang_tool(),
+                row.elixir_tool(),
+                row.erlang_tool(),
+                row.elixir_tool(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+
+        let stdout = String::from_utf8(output.stdout)
+            .map_err(|e| format!("Elixir {} version output was not UTF-8: {e}", row.elixir))?;
+        let elixir_display_version = row.elixir.trim_end_matches(&format!("-otp-{erlang_major}"));
+        if !stdout.contains(&format!("Elixir {elixir_display_version}")) {
+            return Err(format!(
+                "{} reported unexpected version output:\n{}",
+                row.elixir_tool(),
+                stdout.trim()
+            ));
+        }
+        if !stdout.contains(&format!("compiled with Erlang/OTP {erlang_major}")) {
+            return Err(format!(
+                "{} is not compiled for OTP {erlang_major}:\n{}",
+                row.elixir_tool(),
+                stdout.trim()
             ));
         }
     }

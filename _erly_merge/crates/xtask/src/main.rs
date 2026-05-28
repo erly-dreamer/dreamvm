@@ -598,6 +598,7 @@ fn cmd_preflight() -> Result<(), String> {
             .args(["exec", "--", "cargo"])
             .args(*args)
             .env_remove("ERLY_OTP_VERSION")
+            .env_remove("ERLY_ELIXIR_VERSION")
             .status()
             .map_err(|e| format!("failed to spawn cargo for stage `{label}`: {e}"))?;
         if !status.success() {
@@ -618,11 +619,11 @@ fn cmd_preflight() -> Result<(), String> {
     Ok(())
 }
 
-// Elixir coverage tests stay in canonical preflight until the matrix also names
-// an Elixir toolchain per Erlang row. Running PATH elixirc against a row-pinned
-// peer would be a mixed-toolchain check, not a valid OTP matrix result.
-const LIVE_OTP_NEXTEST_FILTER: &str = "(binary(realotp) | binary(cluster_realotp) | \
-binary(round_trip_realotp) | binary(realepmd) | binary(realdns)) and not test(/fp_elixir_/)";
+const LIVE_OTP_NEXTEST_FILTER: &str = "((binary(realotp) | binary(cluster_realotp) | \
+binary(round_trip_realotp) | binary(realepmd) | binary(realdns)) and not test(/fp_elixir_/)) | \
+(package(erly-erl-rewrite) and binary(realfixture))";
+
+const LIVE_ELIXIR_NEXTEST_FILTER: &str = "test(/fp_elixir_/)";
 
 /// Release-readiness gate for the supported peer-OTP matrix.
 ///
@@ -649,6 +650,7 @@ fn cmd_preflight_matrix() -> Result<(), String> {
 
         let status = Command::new("cargo")
             .env("ERLY_OTP_VERSION", &row.version)
+            .env_remove("ERLY_ELIXIR_VERSION")
             .args([
                 "nextest",
                 "run",
@@ -657,6 +659,42 @@ fn cmd_preflight_matrix() -> Result<(), String> {
                 "ci",
                 "-E",
                 LIVE_OTP_NEXTEST_FILTER,
+            ])
+            .status()
+            .map_err(|e| format!("failed to spawn cargo nextest for {label}: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "{label} failed (exit {})",
+                status.code().unwrap_or(-1)
+            ));
+        }
+
+        eprintln!(
+            "preflight-matrix: {label} ok ({:.1}s)",
+            stage_start.elapsed().as_secs_f32()
+        );
+    }
+
+    for row in &matrix.elixir_rows {
+        let label = format!(
+            "Elixir form-patch tests on {} + {}",
+            row.erlang_tool(),
+            row.elixir_tool()
+        );
+        let stage_start = Instant::now();
+        eprintln!("preflight-matrix: {label} ...");
+
+        let status = Command::new("cargo")
+            .env("ERLY_OTP_VERSION", &row.erlang)
+            .env("ERLY_ELIXIR_VERSION", &row.elixir)
+            .args([
+                "nextest",
+                "run",
+                "--workspace",
+                "--profile",
+                "ci",
+                "-E",
+                LIVE_ELIXIR_NEXTEST_FILTER,
             ])
             .status()
             .map_err(|e| format!("failed to spawn cargo nextest for {label}: {e}"))?;

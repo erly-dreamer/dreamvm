@@ -61,6 +61,10 @@ pub mod mock_async;
 /// Erlang toolchain for `epmd`, `erl`, and `erlc` subprocesses.
 pub const OTP_VERSION_ENV: &str = "ERLY_OTP_VERSION";
 
+/// Environment variable used by release-matrix tests to select the Elixir
+/// toolchain paired with [`OTP_VERSION_ENV`].
+pub const ELIXIR_VERSION_ENV: &str = "ERLY_ELIXIR_VERSION";
+
 /// The OTP major-release prefix the mise.toml-pinned toolchain
 /// reports via `erlang:system_info(otp_release)`.
 ///
@@ -93,6 +97,14 @@ pub fn selected_otp_version() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Return the selected Elixir version from [`ELIXIR_VERSION_ENV`], if set.
+pub fn selected_elixir_version() -> Option<String> {
+    std::env::var(ELIXIR_VERSION_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 /// Construct a command for an OTP tool, honoring [`OTP_VERSION_ENV`].
 ///
 /// With no matrix version selected, this preserves the historical PATH
@@ -113,6 +125,41 @@ pub fn otp_command_for(otp_version: Option<&str>, program: &str) -> Command {
             .arg(format!("erlang@{version}"))
             .arg("--")
             .arg(program);
+        cmd
+    } else {
+        Command::new(program)
+    }
+}
+
+/// Construct a command for an Elixir tool, honoring
+/// [`ELIXIR_VERSION_ENV`] and [`OTP_VERSION_ENV`].
+pub fn elixir_command(program: &str) -> Command {
+    let otp = selected_otp_version();
+    let elixir = selected_elixir_version();
+    elixir_command_for(otp.as_deref(), elixir.as_deref(), program)
+}
+
+/// Construct a command for an Elixir tool with explicit OTP and Elixir
+/// overrides. `None` for both preserves the historical PATH lookup.
+pub fn elixir_command_for(
+    otp_version: Option<&str>,
+    elixir_version: Option<&str>,
+    program: &str,
+) -> Command {
+    let otp = otp_version.map(str::trim).filter(|value| !value.is_empty());
+    let elixir = elixir_version
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if otp.is_some() || elixir.is_some() {
+        let mut cmd = Command::new("mise");
+        cmd.arg("exec");
+        if let Some(otp) = otp {
+            cmd.arg(format!("erlang@{otp}"));
+        }
+        if let Some(elixir) = elixir {
+            cmd.arg(format!("elixir@{elixir}"));
+        }
+        cmd.arg("--").arg(program);
         cmd
     } else {
         Command::new(program)
@@ -196,7 +243,7 @@ fn erl_available_for(otp_version: Option<&str>) -> bool {
 /// [`epmd_available`] and [`erl_available`] to skip gracefully when the
 /// Elixir toolchain is absent.
 pub fn elixirc_available() -> bool {
-    match Command::new("elixirc").arg("--version").output() {
+    match elixir_command("elixirc").arg("--version").output() {
         Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
         Err(_) => {
             eprintln!("hint: `elixirc` not found on PATH; install Elixir via `mise install`");
@@ -213,26 +260,20 @@ pub fn elixirc_available() -> bool {
 /// `None` when `elixirc` is not on PATH or the ebin directory cannot
 /// be located relative to the binary.
 pub fn elixir_ebin_path() -> Option<String> {
-    // `elixirc` lives at <install>/bin/elixirc; the ebin is at
-    // <install>/lib/elixir/ebin relative to the bin's parent.
-    let output = Command::new("elixirc").arg("--version").output().ok()?;
-    // We don't parse the version output; instead we resolve the binary
-    // path via `which` and walk up the tree.
-    let which_out = Command::new("which").arg("elixirc").output().ok()?;
-    let path_str = String::from_utf8_lossy(&which_out.stdout)
-        .trim()
-        .to_string();
-    if path_str.is_empty() {
+    let output = elixir_command("elixir")
+        .args(["-e", "IO.puts(:code.lib_dir(:elixir, :ebin))"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
         return None;
     }
-    // path: <install>/bin/elixirc  -> <install>/lib/elixir/ebin
-    let bin_path = std::path::Path::new(&path_str);
-    let install = bin_path.parent()?.parent()?;
-    let ebin = install.join("lib").join("elixir").join("ebin");
-    if ebin.is_dir() {
-        // Consume `output` to silence unused-variable warning.
-        let _ = output;
-        Some(ebin.to_string_lossy().into_owned())
+    let path = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?
+        .to_owned();
+    if std::path::Path::new(&path).is_dir() {
+        Some(path)
     } else {
         None
     }

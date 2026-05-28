@@ -9,6 +9,32 @@
 use erly_beam_format::ParsedBeam;
 use erly_companion_beams::{COMPANION_PROTOCOL_VSN, all, for_otp_major};
 
+fn matrix_erlang_majors() -> Vec<u32> {
+    let matrix = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("crate lives under <workspace>/crates")
+        .join("otp-matrix.toml");
+    let text = std::fs::read_to_string(&matrix).expect("read otp-matrix.toml");
+    let mut majors = Vec::new();
+    let mut in_erlang_row = false;
+    for line in text.lines().map(str::trim) {
+        match line {
+            "[[erlang]]" => in_erlang_row = true,
+            "[[elixir]]" | "[canonical]" => in_erlang_row = false,
+            _ if in_erlang_row && line.starts_with("major = ") => {
+                let major = line
+                    .trim_start_matches("major = ")
+                    .parse::<u32>()
+                    .expect("matrix major is integer");
+                majors.push(major);
+            }
+            _ => {}
+        }
+    }
+    majors
+}
+
 #[test]
 fn all_nonempty() {
     assert!(all().len() >= 3, "expected at least three bundled .beams");
@@ -28,11 +54,13 @@ fn all_sorted_ascending() {
 }
 
 #[test]
-fn entries_have_expected_majors() {
-    let majors: Vec<u32> = all().iter().map(|b| b.otp_major).collect();
-    assert!(majors.contains(&26), "missing OTP 26");
-    assert!(majors.contains(&27), "missing OTP 27");
-    assert!(majors.contains(&28), "missing OTP 28");
+fn entries_match_otp_matrix_erlang_rows() {
+    let expected = matrix_erlang_majors();
+    let actual: Vec<u32> = all().iter().map(|b| b.otp_major).collect();
+    assert_eq!(
+        actual, expected,
+        "bundled companion beams must match otp-matrix.toml [[erlang]] rows"
+    );
 }
 
 #[test]
@@ -72,9 +100,12 @@ fn vsn_matches_protocol() {
 
 #[test]
 fn for_otp_major_hits() {
-    assert!(for_otp_major(26).is_some(), "expected Some for OTP 26");
-    assert!(for_otp_major(27).is_some(), "expected Some for OTP 27");
-    assert!(for_otp_major(28).is_some(), "expected Some for OTP 28");
+    for major in matrix_erlang_majors() {
+        assert!(
+            for_otp_major(major).is_some(),
+            "expected Some for OTP {major}"
+        );
+    }
     assert!(for_otp_major(99).is_none(), "expected None for OTP 99");
 }
 
