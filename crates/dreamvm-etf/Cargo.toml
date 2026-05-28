@@ -1,0 +1,18 @@
+[package]
+name = "dreamvm-etf"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "DREAM-Term <-> erly-etf-Term conversion plus the term_to_binary / binary_to_term external-format codec"
+
+[dependencies]
+dreamvm-term       = { path = "../dreamvm-term" }
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+erly-etf           = { workspace = true }
+erly-symbols       = { workspace = true }
+num-bigint         = { workspace = true }
+thiserror          = { workspace = true }
+
+[lints]
+workspace = true

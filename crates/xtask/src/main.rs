@@ -196,6 +196,12 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-error", 5),
         ("dreamvm-mailbox", 5),
         ("dreamvm-resources", 5),
+        // ETF conversion + term_to_binary/binary_to_term codec. Deps:
+        // erly-etf (L2), dreamvm-term (L4), dreamvm-atom-table (L5, same-layer
+        // DAG). Sits below both consumers: dreamvm-bif-erlang (L6) for the
+        // term_to_binary / binary_to_term BIFs, and dreamvm-distribution (L8)
+        // which delegates its term_conv to this crate. B.5.
+        ("dreamvm-etf", 5),
         // Timer wheel: deps dreamvm-term (L4) + erly-symbols only. Consumed by
         // dreamvm-process (L6), which owns the per-node wheel.
         ("dreamvm-timer", 5),

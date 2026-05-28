@@ -32,6 +32,7 @@ members = [
     "crates/dreamvm-bif-crypto",
     "crates/dreamvm-bif-jiffy",
     "crates/dreamvm-distribution",
+    "crates/dreamvm-etf",
     "crates/dreamvm-node",
     # v0.4 new crates (W0 stub burst; implementations land in A6/B1/B2/B3/C1/C2/C3).
     "crates/dreamvm-types",
