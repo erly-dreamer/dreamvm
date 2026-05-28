@@ -4546,3 +4546,123 @@ fn initiator_accumulates_all_missing_mandatory_flags() {
         missing.bits()
     );
 }
+
+// ---------------------------------------------------------------------------
+// F-0003 (blocking): health_check preserves application messages received
+// during the probe window
+// ---------------------------------------------------------------------------
+
+/// Application messages arriving while `health_check` is polling for the probe
+/// reply are re-injected into the connection's inbound queue and delivered by
+/// the next `poll()` call.
+///
+/// Setup: the server sends a RegSend to the client, then holds the connection
+/// open without replying to the rex probe.  `health_check` times out (the probe
+/// never gets a reply), but the RegSend must survive in the queue and surface
+/// from the subsequent `poll()`.
+///
+/// Fail-when-reverted: the pre-fix loop dropped non-matching `DistEvent::Message`
+/// events silently; the subsequent poll returns an empty vec instead of the
+/// RegSend.
+#[test]
+fn health_check_preserves_application_messages_during_probe_window() {
+    use erly_etf::Term;
+    use erly_symbols::{Atom, Pid};
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let accept_opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        tick: TickConfig {
+            net_ticktime: Duration::from_secs(5),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(10),
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut listener =
+        bind_without_epmd(bind_addr, local, COOKIE.to_owned(), accept_opts).expect("bind");
+    let listen_addr = listener.local_addr();
+
+    // Server thread: accept the connection, send an application message to the
+    // client, then hold the connection open so the client's probe times out
+    // rather than seeing a Closed event.
+    let from_pid_for_send = Pid::new(
+        "acceptor@127.0.0.1".parse::<Atom>().expect("atom"),
+        1,
+        0,
+        HARNESS_CREATION,
+    );
+    let server_handle = thread::spawn(move || {
+        let mut server_conn = listener
+            .accept_with_timeout(Duration::from_secs(5))
+            .expect("accept");
+
+        let msg = DistMessage::RegSend {
+            from: from_pid_for_send,
+            to_name: "test_target".parse::<Atom>().expect("atom"),
+            message: Term::Atom("hello_from_server".parse::<Atom>().expect("atom")),
+            trace_token: None,
+        };
+        server_conn.send(msg).expect("send application message");
+
+        // Hold the connection open while the client's health_check is in
+        // flight (200 ms probe + some slack).  Do NOT reply to the rex probe;
+        // the client's health_check should time out.
+        thread::sleep(Duration::from_millis(800));
+    });
+
+    let client_opts = ConnectOptions {
+        address: Some(listen_addr.ip()),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(5),
+        tick: TickConfig {
+            // Long net_ticktime so dead-peer detection cannot race the probe.
+            net_ticktime: Duration::from_secs(5),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(10),
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let peer = NodeName::parse("acceptor@127.0.0.1").expect("valid");
+    let mut client_conn =
+        connect_at(listen_addr, &local_identity(), &peer, COOKIE, &client_opts).expect("connect");
+
+    // Wait for the server's RegSend to arrive at the client.
+    thread::sleep(Duration::from_millis(50));
+
+    // health_check: sends the rex probe and polls for the reply.  The server
+    // never replies, so it times out.  The RegSend that arrived first must be
+    // buffered and re-injected, NOT discarded.
+    let hc_result = client_conn.health_check(Duration::from_millis(200));
+    assert!(
+        matches!(
+            hc_result,
+            Err(DistBlockingError::Timeout {
+                stage: TimeoutStage::HealthCheck
+            })
+        ),
+        "expected HealthCheck timeout; got: {hc_result:?}"
+    );
+
+    // The RegSend must surface from the next poll.
+    let events = client_conn
+        .poll(Duration::from_millis(100))
+        .expect("poll after health_check");
+    assert!(
+        events.iter().any(|e| matches!(e, DistEvent::Message(_))),
+        "RegSend was lost by health_check; events after poll: {events:?}"
+    );
+
+    server_handle.join().expect("server thread");
+}

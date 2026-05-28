@@ -1043,26 +1043,44 @@ pub fn health_check<T: BlockingTransport>(
 
     send(state, transport, msg)?;
 
+    // Buffer for application messages that arrive during the probe window
+    // but are NOT the probe reply.  These are re-injected into the
+    // connection's inbound queue before every return so the consumer's
+    // next `poll()` delivers them in original FIFO order.
+    let mut non_probe_buf: Vec<DistEvent> = Vec::new();
+
+    // Prepend `non_probe_buf` into `state.event_queue` in FIFO order.
+    // After this call `non_probe_buf` should be considered consumed.
+    let reinject = |state: &mut BlockingDistState, buf: Vec<DistEvent>| {
+        for e in buf.into_iter().rev() {
+            state.event_queue.push_front(e);
+        }
+    };
+
     // Poll for the reply.
     loop {
         if Instant::now() >= deadline {
+            reinject(state, non_probe_buf);
             return Err(DriverError::Timeout {
                 stage: TimeoutStage::HealthCheck,
             });
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let poll_dur = state.tick.poll_interval.min(remaining);
+        // `?` propagates transport / closed errors; `non_probe_buf` is
+        // dropped on that path (the connection is dead, re-injection is moot).
         let events = poll(state, transport, poll_dur)?;
 
-        for event in events {
+        let mut events_iter = events.into_iter();
+        while let Some(event) = events_iter.next() {
             match event {
                 DistEvent::Message(msg) => {
                     // Only *our* probe's reply counts as health evidence -- a
                     // reply addressed to this probe's alias. Accepting any
                     // inbound message (the prior behaviour) let unrelated
                     // traffic, and even a crashed-worker `badrpc` reply,
-                    // masquerade as success. Unrelated messages are ignored;
-                    // keep polling for the matching reply.
+                    // masquerade as success. Unrelated messages are buffered;
+                    // we keep polling for the matching reply.
                     if let Some(reply) =
                         health_reply_term(&msg, &expected_alias, &probe_self_pid, &alias_atom_match)
                     {
@@ -1073,20 +1091,33 @@ pub fn health_check<T: BlockingTransport>(
                         // clean `erlang:node/0` result; surfacing this as health
                         // success is the exact masquerade the alias filter was
                         // meant to prevent. Treat it as a mismatch.
-                        if erly_rpc::is_badrpc(reply).is_some() {
-                            return Err(DriverError::HealthCheckMismatch);
+                        let result = if erly_rpc::is_badrpc(reply).is_some() {
+                            Err(DriverError::HealthCheckMismatch)
+                        } else {
+                            Ok(start.elapsed())
+                        };
+                        // Preserve any events in the current batch that follow
+                        // the probe reply, then re-inject everything in order.
+                        for e in events_iter {
+                            non_probe_buf.push(e);
                         }
-                        return Ok(start.elapsed());
+                        reinject(state, non_probe_buf);
+                        return result;
+                    } else {
+                        // Not our probe reply -- preserve for the caller.
+                        non_probe_buf.push(DistEvent::Message(msg));
                     }
                 }
-                DistEvent::Tick => continue,
+                DistEvent::Tick => {} // ticks are not application messages
                 DistEvent::BadFrame { .. } => {
                     // `poll` intercepts BadFrame via signal_closed_or_err and
                     // converts it to DistEvent::Closed before this arm is
                     // reached. Unreachable in practice; retained defensively.
+                    // Connection is dead; non_probe_buf dropped.
                     return Err(DriverError::HealthCheckMismatch);
                 }
                 DistEvent::Closed { .. } => {
+                    // Connection is dead; non_probe_buf dropped.
                     return Err(DriverError::Closed);
                 }
             }
