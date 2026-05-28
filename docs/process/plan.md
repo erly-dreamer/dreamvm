@@ -52,17 +52,22 @@ recv_marker sentinel); A.6 + map/fun proptests (term); A.10/A.11
 (jit); 5 data BIFs (tuple_to_list, list_to_tuple, size, byte_size,
 bit_size); Section G erly investigation. Full suite green.
 
-In flight (worktree subagents): F.3+A.2 (BifProcess generic-over-Ctx
-removes the apply_fun unsafe + ETS foldl/foldr snapshot threads real
-ctx -- locks the interp cluster) and the local process name registry
-(register/whereis/unregister/registered + dead-proc cleanup).
+LANDED: F.3+A.2 (BifProcess Ctx GAT -- apply_fun unsafe + BifCtx
+deleted, interp now forbid(unsafe_code); ETS foldl/foldr thread real
+ctx) and B.4 process name registry. Preflight green.
 
-Sequenced AFTER F.3 lands (interp cluster frees): A.18 trampoline,
-apply/2, A.16 (Display Fun fields), A.3 (yield preempt), F.1
-(dispatch_loop modularization), and the interp-touching parts of the
-signal/link/monitor cluster (B.9 drain order, etc.). Parallel-safe
-now: F.2 layer-8, phash2, io:format, term_to_binary (layering Q),
-hygiene/verify batch.
+In flight (worktree subagents, rebase-onto-main-first to dodge the
+stale-base tax): interp/term batch (A.16 Fun display+fields, apply/2
+as interp intercept, send-by-name Send opcode) and the signal/
+link/monitor cluster (A.1 monitors_out rekey, A.13 spawn_link
+atomicity, A.14 exit-normal, A.15 trap_exit race, B.10 link/unlink,
+A.3 yield-preempt, E.8/E.9 signal audits).
+
+Still queued: A.18 trampoline + F.1 dispatch modularization (both
+interp, sequence after the interp batch); timer wheel (A.4/A.5/F.4,
+new crate); remaining BIFs (phash2 exact, io:format, term_to_binary
+layering); F.2 layer-8; B.9 drain-order; A.12 hibernate (latent);
+hygiene/verify batch (C/D/E). Then Phase 2: rizer audit.
 
 Process note: the harness worktree machinery left a stale-base /
 stash-pop conflict in `dreamvm-port` Cargo.toml+lib.rs once (resolved
