@@ -1280,6 +1280,7 @@ dependencies = [
  "erly-epmd-tokio",
  "erly-erldist",
  "erly-erldist-blocking",
+ "erly-etf",
  "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",

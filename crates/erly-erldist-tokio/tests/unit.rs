@@ -13,8 +13,10 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use erly_erldist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
-use erly_erldist_tokio::{AcceptOptions, DistTokioError, bind_without_epmd, connect_at};
+use erly_erldist::{AsyncAdapter, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
+use erly_erldist_tokio::{
+    AcceptOptions, ConnectOptions, DistTokioError, bind_without_epmd, connect_at,
+};
 use erly_symbols::NodeName;
 
 // ---------------------------------------------------------------------------
@@ -238,5 +240,118 @@ async fn acceptor_accumulates_all_missing_mandatory_flags() {
         missing.bits() & DFlag::V4Nc.bits() != 0,
         "V4Nc must be in the missing set; got missing={:#x}",
         missing.bits()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Helpers for full connect/accept tests (two real DistConnections)
+// ---------------------------------------------------------------------------
+
+async fn connect_and_accept() -> (
+    erly_erldist_tokio::DistConnection,
+    erly_erldist_tokio::DistConnection,
+) {
+    let acceptor_id = HandshakeIdentity::new(
+        NodeName::parse("server@127.0.0.1").expect("valid"),
+        1,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let accept_opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(10),
+        net_ticktime: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+
+    let mut listener = bind_without_epmd(&acceptor_id, COOKIE, bind_addr, accept_opts)
+        .await
+        .expect("bind_without_epmd");
+    let listen_addr = listener.local_addr();
+
+    // Spawn the initiator-side connect as a task (DistConnection is Send);
+    // run the acceptor-side accept() inline to avoid the listener's
+    // non-Send accept_predicate leaking into a tokio::spawn future.
+    let local_id = HandshakeIdentity::new(
+        NodeName::parse("client@127.0.0.1").expect("valid"),
+        1,
+        HandshakeRole::Initiator,
+        DFlags::default(),
+    );
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid");
+    let connect_opts = ConnectOptions {
+        connect_timeout: Duration::from_secs(10),
+        handshake_timeout: Duration::from_secs(10),
+        net_ticktime: Duration::from_secs(60),
+        ..Default::default()
+    };
+
+    let client_handle = tokio::spawn(async move {
+        connect_at(listen_addr, &local_id, &peer, COOKIE, &connect_opts)
+            .await
+            .expect("connect_at")
+    });
+
+    let server_conn = listener.accept().await.expect("accept");
+    let client_conn = client_handle.await.expect("client task panicked");
+
+    (client_conn, server_conn)
+}
+
+// ---------------------------------------------------------------------------
+// F-0003 (plaintext): health_check does not consume or discard application
+// messages
+// ---------------------------------------------------------------------------
+
+/// `health_check` sends a tick and flushes the write buffer but does NOT read
+/// inbound data.  An application message that arrived before the health_check
+/// call must still be delivered by the next `poll()` call.
+///
+/// Fail-when-reverted: the pre-fix implementation polled for 5 s and drained
+/// all inbound events into a local vec that was then discarded.  Any
+/// application message (RegSend, monitor DOWN, etc.) arriving during that
+/// window was silently lost.
+#[tokio::test]
+async fn health_check_does_not_lose_application_messages() {
+    use erly_erldist::DistMessage;
+    use erly_etf::Term;
+    use erly_symbols::{Atom, Pid};
+
+    let (mut client_conn, mut server_conn) = connect_and_accept().await;
+
+    // Send a RegSend from the server to the client -- a real application
+    // message.  The destination name does not need to exist; we only care
+    // that the message frame is delivered, not that it is dispatched.
+    let from_pid = Pid::new(
+        Atom::from_latin1(b"server@127.0.0.1").expect("valid atom"),
+        1,
+        0,
+        server_conn.local_creation(),
+    );
+    let msg = DistMessage::RegSend {
+        from: from_pid,
+        to_name: Atom::from_latin1(b"test_target").expect("valid atom"),
+        message: Term::Atom(Atom::from_latin1(b"hello").expect("valid atom")),
+        trace_token: None,
+    };
+    server_conn.send(msg).await.expect("send");
+
+    // Give the frame time to arrive at the client side.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // health_check on the client: sends a tick + flushes write buffer.
+    // Must NOT read or discard the RegSend that is waiting in the TCP buffer.
+    client_conn.health_check().await.expect("health_check");
+
+    // The RegSend must still surface from the next poll.
+    let events = client_conn.poll().await.expect("poll after health_check");
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            erly_erldist::DistEvent::Message(msg) if matches!(
+                msg.as_ref(), DistMessage::RegSend { .. }
+            )
+        )),
+        "RegSend was lost by health_check; events: {events:?}"
     );
 }

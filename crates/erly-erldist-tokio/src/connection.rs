@@ -8,7 +8,6 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::io::AsyncWriteExt;
@@ -121,37 +120,31 @@ impl DistConnection {
         self.state.stats()
     }
 
-    /// Check that the connection is still alive by verifying the peer is
-    /// responsive.
+    /// Check that the connection is still alive by sending a tick frame.
     ///
-    /// Sends an OTP tick frame and polls for any inbound event within
-    /// `timeout`. A response (including a tick echo) confirms the peer is
-    /// alive. Returns `Ok(())` if alive, `Err(HealthCheckMismatch)` on
-    /// timeout, `Err(Closed)` if already closed.
+    /// Enqueues a tick and flushes the write buffer to the TCP stream.
+    /// A live connection accepts the write without error; a dead or
+    /// half-closed connection surfaces a write error.
     ///
-    /// For a full round-trip RPC health check, use [`erly_rpc_blocking`] or
-    /// compose your own probe via [`AsyncAdapter::send`].
+    /// This method does NOT read inbound data and therefore does NOT
+    /// consume or discard application messages (monitor DOWN, RPC
+    /// replies, gen_server calls, etc.) that the peer may have
+    /// pipelined.  Those messages remain available from the next
+    /// [`AsyncAdapter::poll`] call.
+    ///
+    /// OTP's `net_tick` mechanism (`dist_util.erl:con_loop`) works the
+    /// same way: ticks are sent unconditionally on the write path; the
+    /// read path (driven by the `poll` loop) is the only place where
+    /// inbound tick replies and the net_ticktime deadline are checked.
+    /// Merging both into a single method that then discards inbound
+    /// application frames is not OTP-faithful.
     pub async fn health_check(&mut self) -> Result<(), DistTokioError> {
         if self.state.closed_signaled {
             return Err(DistTokioError::Closed);
         }
-        // Send a tick to prompt a reply.
         self.state.enqueue_tick()?;
         let stream = self.socket.as_mut().ok_or(DistTokioError::Closed)?;
-        flush_write_buf(stream, &mut self.state).await?;
-
-        // Poll for up to 5 s; any response confirms liveness.
-        let events = time::timeout(Duration::from_secs(5), self.poll())
-            .await
-            .map_err(|_| DistTokioError::HealthCheckMismatch)?
-            .map_err(|_| DistTokioError::HealthCheckMismatch)?;
-
-        // An empty vec means a clean timeout slice -- the peer did not reply.
-        if events.is_empty() {
-            Err(DistTokioError::HealthCheckMismatch)
-        } else {
-            Ok(())
-        }
+        flush_write_buf(stream, &mut self.state).await
     }
 
     /// Flush pending writes and close the connection gracefully.
