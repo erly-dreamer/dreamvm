@@ -299,6 +299,20 @@ disassembles a whole release tree in a latency-sensitive loop.
   acceptable). In the interim the operand decoder's reject cases are
   covered by named corrupt-input unit tests and the decode is pinned by
   the differential oracle. Lands with the workspace fuzz infra.
+- **Pre-OTP-25 binary-match opcode coverage.** The oracle reshape
+  handlers for `bs_get_integer2`, `bs_get_binary2`, `bs_skip_bits2`,
+  `bs_test_tail2`, `bs_test_unit`, and `bs_match_string` are
+  verified against `beam_disasm.erl` but are not exercised by any
+  oracle fixture: the mise-pinned OTP (29) compiles all
+  binary-match patterns to the newer `bs_match` instruction
+  (introduced in OTP 25), so no fixture in the corpus exercises
+  the older opcodes. Those handlers exist to disassemble pre-OTP-25
+  `.beam` files correctly. By contrast, `raise`, `call_fun2`, and
+  the bs UTF opcodes (`bs_get_utf8`, `bs_skip_utf8`,
+  `bs_get_utf16`, `bs_skip_utf16`, `bs_get_utf32`, `bs_skip_utf32`,
+  `bs_utf8_size`, `bs_utf16_size`, `bs_put_utf8`, `bs_put_utf16`,
+  `bs_put_utf32`) do appear in the oracle corpus and are pinned by
+  real fixtures.
 
 ## Runtime stance
 

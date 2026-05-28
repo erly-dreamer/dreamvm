@@ -1449,3 +1449,37 @@ config in the same shape as the oracle inputs.toml (typed against a
 erly data-model type) and a typo'd field would silently change
 behaviour. Then add the gate, either workspace-wide on that family or
 at the consumer's adapter layer.
+
+## Why does `erly-rpc-blocking`'s initial send failure look different from `erly-rpc-tokio`'s?
+
+`BlockingClient::run_rpc` surfaces an initial `adapter.send()` failure
+as the typed `Adapter` variant (`BlockingRpcError::Adapter(...)`).
+`AsyncClient`'s `run_rpc` surfaces the same situation as `NodeDown`.
+The two shapes are both correct and tested; this asymmetry is by
+design.
+
+**Answer.** The difference follows from where the send happens relative
+to the caller's stack.
+
+In the blocking client, `adapter.send()` runs inline on the caller's
+thread before the RPC state machine parks waiting for a reply. A
+broken-pipe or connection-reset failure is returned directly as the
+typed transport error, preserving the full error identity. This is the
+`resilience.md` preference: typed source is kept, not stringified or
+collapsed.
+
+In the async client, the send runs on the driver task, which is off
+the caller's stack. A send failure there tears the connection down; the
+driver signals this as a nodedown event, and the caller's `run_rpc`
+future observes `NodeDown`. This matches OTP's `gen:call` model when
+called with `[noconnect]`-mode semantics: a send failure collapses to
+nodedown from the caller's perspective, and reconnection logic sits
+outside the call itself. The typed transport error is not lost -- it
+lands on the driver's `DistEvent::Closed` -- but it is not threaded
+back to the individual call site.
+
+A consumer driving reconnection on send failure should handle both
+shapes: `BlockingRpcError::Adapter` on the blocking side and
+`BlockingRpcError::NodeDown` (or `AsyncRpcError::NodeDown`) on the
+async side. Both are covered by mock-adapter sequencing tests in their
+respective crates.
