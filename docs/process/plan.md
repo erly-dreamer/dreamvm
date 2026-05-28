@@ -202,6 +202,17 @@ headline goal). 1.0 sweep triggers post-v0.5 per ADR 0007.
 All v0.4 opus review fix-passes have landed.  Remaining items below
 route to specific chunks; clear them as each chunk lands.
 
+- **G1d landed at `14f553d` (partial)**: supervisor `#[ignore]`'d
+  (badarg in start_children pre-A4-fixup), gen_statem partial,
+  application deferred to v0.5 (needs `application_controller`),
+  cross-node deferred. Substrate landed: `erlang:++/2`, `erlang:--/2`,
+  `logger:*` stubs, `error_logger:get_format_depth/0`, `apply_fun`
+  closure-module resolution fix.
+- **G1e**: supervisor's `do_start_child_i` raises `badarg` somewhere
+  inside `start_children` AFTER A4-fixup unblocked the proc_ctx
+  threading. Root-cause + fix needed to flip the supervisor test
+  from `#[ignore]` to `#[test]`. Likely a single missing BIF or
+  opcode arm given the depth.
 - **G1c landed at `c8a12a2`**: gen_server `start_link/call/cast/stop`
   round-trip PASSES end-to-end on DREAM. Real root cause:
   `monitors_in: HashMap<ErlPid, ErlRef>` silently overwrote when
@@ -213,10 +224,18 @@ route to specific chunks; clear them as each chunk lands.
   stubs, `Apply`/`ApplyLast` BIF fallback. **G1d** picks up the rest:
   supervisor restart, gen_statem transitions, application boot,
   cross-node integration.
-- **A4-fixup**: `apply_fun` passes `proc_ctx=None` to the recursive
-  dispatch_loop, so funs called from HO BIFs can't reach
-  `self()/spawn/send/ets:*/lists:*/maps:*`.  BEAM-compat divergence.
-  Threading ProcessBifCtx through the trait is a refactor.
+- **A4-fixup landed at `ba4ecec`**: apply_fun now threads
+  `&mut dyn BifCtx` through to the recursive dispatch_loop. HO BIFs
+  in `lists:*`, `maps:*`, and `ets:foldl/r` all forward the ctx.
+  All 11 lists + 5 maps + 2 ets HO BIFs now `charge_reductions(1)`
+  per fun-call iteration. Carries one ADR 0009 deviation:
+  `dreamvm-interp/Cargo.toml` sets `unsafe_code = "allow"` (not behind
+  a Cargo feature gate per ADR 0009) for a single-line raw-pointer
+  deref recovering `&mut ProcessBifCtx<'_>` from the layer-5-opaque
+  `BifCtx` handle. The lifetime parameter on `ProcessBifCtx<'a>`
+  blocks `Any` downcast. Routed to **v0.5**: either redesign
+  `BifProcess::apply_fun` to be generic over the ctx type, or land
+  a proper feature-gated unsafe path with benchmark evidence.
 - **A5-fixup**: 3 items: (i) `EtsBifTable` never constructed at the
   top-level Vm site -- ets:* from bytecode silently fails (A5 commit
   claim was wrong); (ii) `bif-ssl::BIF_REGISTRY` not wired into
