@@ -40,11 +40,12 @@ per ADR 0017); this crate owns the connection-driving wrapper:
   `which_applications`, `loaded_applications`, `supervision_tree`,
   `application_master`, `ets_all`, `ets_info`, `ets_first_keys`,
   `system_info_one`, `system_info`, `memory`, `statistics`,
-  `schedulers_online`, `nodes`, `net_kernel_state`, `peer_node_name`,
-  `net_ticktime`, `globally_registered_names`, `whereis_globally`.
+  `schedulers_online`, `nodes`, `nodes_connected`, `nodes_filtered`,
+  `net_kernel_state`, `peer_node_name`, `net_ticktime`,
+  `globally_registered_names`, `whereis_globally`.
 - `ClusterClientError` -- the blocking error type, wrapping the sans-io
   `SessionError` via `From` plus adding the standard blocking-only
-  variants (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
+  variants (`Connect`, `Adapter`, `ZeroCreation`, `RpcTimeout`, `NodeDown`).
 
 Per ADR 0017, the sans-io codec / aggregator is `erly-cluster`. Tool
 builders that want only the encoders + decoders + borrow-based
@@ -158,8 +159,9 @@ pub enum ClusterClientError {
     Connect(erly_erldist_blocking::DistBlockingError),
     Cluster(SessionError<erly_erldist_blocking::DistBlockingError>),
     Adapter(Box<dyn std::error::Error + Send + Sync + 'static>),
+    ZeroCreation(erly_rpc::ZeroCreation),
     RpcTimeout { call: &'static str },
-    NodeDown { call: &'static str },
+    NodeDown { call: &'static str, reason: Option<NodeDownReason> },
 }
 ```
 
@@ -167,7 +169,12 @@ pub enum ClusterClientError {
 through `Cluster(SessionError::BadRpc/BadReply)` unchanged. The
 explicit `Adapter` arm exists for parity with other `-blocking` crates
 even though `Session` already wraps adapter errors via
-`SessionError::Adapter`.
+`SessionError::Adapter`. `ZeroCreation` is returned by `connect` when
+the caller-supplied `HandshakeIdentity` has `creation == 0`; the check
+runs before the network attempt so no live peer is required to trigger
+it. `NodeDown` carries the OTP-`nodedown_reason`-faithful coarse cause
+from `DistEvent::Closed` (ADR 0026), or `None` if no `Closed` was
+observed in the same poll batch.
 
 ## Out of scope
 
@@ -202,14 +209,15 @@ even though `Session` already wraps adapter errors via
 
 - `ClusterClient::connect`, `with_adapter`, `peer`, `close`, `probe`,
   `set_timeout` implemented per the surface above.
-- One typed method per `erly-cluster::Session` verb (25 methods: the
-  original 23 plus `ets_fixed` / `ets_fixation`, which landed on
-  `Session` after this list was first written, spanning process / app /
-  ets / system / net_kernel / global domains). Each delegates by
-  constructing a local `Session` over `&mut self`'s adapter + rpc borrows.
+- One typed method per `erly-cluster::Session` verb (26 methods: the
+  original 23 plus `ets_fixed` / `ets_fixation` / `nodes_connected`,
+  spanning process / app / ets / system / net_kernel / global domains).
+  Each delegates by constructing a local `Session` over `&mut self`'s
+  adapter + rpc borrows.
 - `ClusterClientError` with `From<SessionError<DistBlockingError>>`,
-  `From<DistBlockingError>` (for `Connect`), and the blocking-only
-  `RpcTimeout` / `NodeDown` variants.
+  `From<DistBlockingError>` (for `Connect`), `From<ZeroCreation>`,
+  and the blocking-only `RpcTimeout` / `NodeDown` variants.
+  `NodeDown` carries `reason: Option<NodeDownReason>` per ADR 0026.
 - No `unsafe`, no `panic!` on user input, no `unwrap` outside tests.
 - Real-OTP integration test at
   `crates/erly-cluster-blocking/tests/realotp.rs`: not `#[ignore]`-gated
