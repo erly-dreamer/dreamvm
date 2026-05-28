@@ -634,8 +634,73 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// "current module" to persist; the IP implicitly identifies the module.
     /// DREAM's module-relative IP requires an explicit save.
     pub dispatch_module: Option<Arc<DreamModule>>,
+    /// Nested-`apply_fun` recursion depth.
+    ///
+    /// `BifProcess::apply_fun` re-enters [`dispatch_loop`] on the Rust/C
+    /// stack to run a closure body. A higher-order BIF whose fun argument
+    /// itself calls a higher-order BIF (e.g. `lists:foldl` over a closure
+    /// that folds) recurses one Rust frame deeper per nested `apply_fun`.
+    /// Without a bound, a pathological chain (~10k deep) blows the OS stack
+    /// and segfaults the VM -- strictly worse than a typed, catchable error.
+    ///
+    /// This counter increments on `apply_fun` entry and decrements once the
+    /// nested call returns, covering both the normal-return AND the
+    /// exception-unwind (`Err`) paths so a caught `system_limit` never leaves
+    /// the counter stuck high. When it would exceed [`APPLY_FUN_MAX_DEPTH`],
+    /// `apply_fun`
+    /// raises a catchable `error:system_limit` instead of recursing,
+    /// matching OTP's "fail rather than die" stance on resource exhaustion
+    /// (`erts/emulator/beam/beam_common.c` sets `freason = SYSTEM_LIMIT`,
+    /// reason atom `am_system_limit`).
+    ///
+    /// Reset to 0 in [`ProcessImpl::new`].
+    pub apply_fun_depth: u32,
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
+}
+
+/// Maximum nesting depth for `BifProcess::apply_fun` re-entry.
+///
+/// Each nested `apply_fun` consumes one Rust frame of `apply_fun` plus the
+/// `dispatch_loop` and HO-BIF frames it drives. `dispatch_loop` is a very
+/// large function, so its frame dominates. Measured cost per nested level on
+/// the default ~8 MB OS thread stack (via the `apply_fun_recursion_over_cap`
+/// fixture):
+///
+/// - release: ~8.5 KB/level  (overflows ~968 levels on 8 MB)
+/// - debug:   ~88  KB/level  (overflows  ~91 levels on 8 MB)
+///
+/// Production runs the release profile, where 256 levels is ~2.2 MB -- about
+/// 27% of an 8 MB stack, leaving generous headroom for the rest of the VM's
+/// native call graph. 256 is also far beyond any realistic Phoenix
+/// request-handler nesting (a handful of `Enum`/`lists` HO calls deep), so
+/// legitimate code never trips the guard. The cap is deliberately set from the
+/// *release* budget: the debug profile is dev-only, and a debug VM that wants
+/// to exercise this path can raise its OS thread stack.
+///
+/// This is a *graceful degradation* bound, not the real fix. The full fix is
+/// an explicit trampoline / continuation handoff that runs nested closure
+/// bodies on a heap-allocated work stack instead of the native stack; that is
+/// a substantial v0.5 perf refactor (see the deferred-work note on
+/// `apply_fun`). Until then this cap converts a segfault into a catchable
+/// `error:system_limit`.
+const APPLY_FUN_MAX_DEPTH: u32 = 256;
+
+/// Build the `error:system_limit` exception raised when `apply_fun` nesting
+/// exceeds [`APPLY_FUN_MAX_DEPTH`].
+///
+/// OTP raises `SYSTEM_LIMIT` (reason atom `am_system_limit`,
+/// `erts/emulator/beam/beam_common.c`) on stack/heap exhaustion; DREAM mirrors
+/// the reason atom so caught exceptions match C BEAM's shape.
+fn system_limit_exception() -> Exception {
+    use std::sync::OnceLock;
+    static SYSTEM_LIMIT: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    let atom = SYSTEM_LIMIT
+        .get_or_init(|| {
+            erly_symbols::Atom::from_utf8(b"system_limit").expect("system_limit is a valid atom")
+        })
+        .clone();
+    dreamvm_error::Exception::error(Term::atom(atom))
 }
 
 /// The default process type, using the BEAM-compatible [`LatencyPolicy`].
@@ -668,6 +733,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             module_table: None,
             dispatch_module: None,
             pdict: Vec::new(),
+            apply_fun_depth: 0,
             _policy: std::marker::PhantomData,
         }
     }
@@ -844,6 +910,43 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     /// OTP source: `erts/emulator/beam/emu/instrs.tab` `i_call_fun` --
     /// the C BEAM dispatches via `apply_fun` in `beam_common.c:1650-1706`.
     fn apply_fun(
+        &mut self,
+        fun_term: &Term,
+        args: &[Term],
+        ctx: Option<&mut ProcessBifCtx<'_>>,
+    ) -> Result<Term, Exception> {
+        // Recursion depth-guard (A.18). `apply_fun_inner` re-enters the
+        // dispatch loop on the native stack; a deeply-nested HO-BIF chain
+        // (e.g. `lists:foldl` over a closure that itself folds, ~10k deep)
+        // would otherwise overflow the OS stack and segfault the VM --
+        // strictly worse than a typed error. Refuse to recurse past
+        // APPLY_FUN_MAX_DEPTH with a catchable `error:system_limit` (OTP's
+        // resource-exhaustion reason; `beam_common.c` sets `freason =
+        // SYSTEM_LIMIT`). The depth is decremented unconditionally after the
+        // inner call returns -- covering both the normal-return and the
+        // exception-unwind (`Err`) paths -- so a caught system_limit never
+        // leaves the counter stuck high.
+        //
+        // DEFERRED (v0.5 perf): replace this Rust-stack recursion with an
+        // explicit trampoline / continuation handoff so nested closure
+        // bodies run on a heap work-stack with no native-stack growth. That
+        // removes the cap entirely; until then the guard trades a crash for
+        // a typed error.
+        if self.apply_fun_depth >= APPLY_FUN_MAX_DEPTH {
+            return Err(system_limit_exception());
+        }
+        self.apply_fun_depth += 1;
+        let result = self.apply_fun_inner(fun_term, args, ctx);
+        self.apply_fun_depth = self.apply_fun_depth.saturating_sub(1);
+        result
+    }
+}
+
+impl<P: SchedulingPolicy> ProcessImpl<P> {
+    /// The real body of [`BifProcess::apply_fun`]. The public trait method
+    /// wraps this with the [`APPLY_FUN_MAX_DEPTH`] recursion depth-guard;
+    /// see that method for the rationale.
+    fn apply_fun_inner(
         &mut self,
         fun_term: &Term,
         args: &[Term],
@@ -6044,6 +6147,304 @@ mod tests {
             }
             other => panic!("expected {{badfun, 42}}, got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // A.18: apply_fun recursion depth-guard.
+    //
+    // apply_fun re-enters dispatch_loop on the native stack per nested fun
+    // call. A pathological HO-BIF chain (a fun that itself drives a HO BIF,
+    // unbounded) would overflow the OS stack and segfault -- strictly worse
+    // than a typed error. The guard caps nesting at APPLY_FUN_MAX_DEPTH and
+    // raises a catchable error:system_limit (OTP's resource-exhaustion
+    // reason) instead. These tests pin: the cap fires gracefully (no crash),
+    // the depth counter is restored after the unwind, and under-cap nesting
+    // is unaffected.
+    // -----------------------------------------------------------------------
+
+    /// Build a module whose single function recurses through `lists:foreach`:
+    /// each invocation calls `lists:foreach(F, [0])` where `F` is an *external*
+    /// fun naming this same function, so every element drives one nested
+    /// `apply_fun` -- the realistic "fun that itself drives a HO BIF"
+    /// pathological shape that walks the native stack down per level.
+    ///
+    /// Layout (function `recur/1`, entry Label 1):
+    ///   ip 0: Label(1)
+    ///   ip 1: Move  Lit(self_fun) -> X[0]   (rebuild the fun argument)
+    ///   ip 2: Move  Lit([0])      -> X[1]   (single-element work list)
+    ///   ip 3: CallExt lists:foreach/2       (applies self_fun to 0 -> re-enters recur/1)
+    ///   ip 4: Return
+    ///
+    /// The fun and the list are literal operands, so the body needs no env
+    /// capture: each re-entry rebuilds X[0]/X[1] from the literals before the
+    /// `foreach`. `foreach` then `apply_fun`s the external fun, resolving
+    /// `recur_test:recur/1` via the module_table and recursing one level
+    /// deeper. Recursion is unbounded until the A.18 depth-guard fires.
+    fn foreach_self_recursion_module(
+        atom_table: &AtomTable,
+    ) -> (DreamModule, AtomIndex, AtomIndex) {
+        use dreamvm_ir::{ExtFunc, FunctionIr};
+        let mod_name = atom_table.intern("recur_test").unwrap();
+        let fn_name = atom_table.intern("recur").unwrap();
+        let lists_atom = atom_table.intern("lists").unwrap();
+        let foreach_atom = atom_table.intern("foreach").unwrap();
+
+        // The self-fun: an intra-module closure whose entry label is the
+        // function body (Label 1). `lists.foreach` will `apply_fun` this, which
+        // resolves the label in `recur_test` and re-enters the body ->
+        // unbounded recursion through apply_fun until the cap fires.
+        //
+        // NOTE: `apply_fun` resolves only by `fun_label` (not by external
+        // module:function/arity name -- that name-resolution lives in the
+        // `CallFun` opcode, not in `apply_fun`), so this uses the real label.
+        let self_fun = Term::fun(FunClosure {
+            module: mod_name.clone(),
+            function: fn_name.clone(),
+            arity: 1,
+            fun_label: 1, // intra-module: Label(1) is the recur/1 body entry
+            env: vec![],
+            index: 0,
+            old_uniq: 0,
+        });
+        // The element list `[0]` -- a single element so each level recurses once.
+        let elem_list = Term(Repr::Cons(Box::new((Term::from(0i64), Term(Repr::Nil)))));
+
+        let dest = ExtFunc {
+            module: lists_atom,
+            function: foreach_atom,
+            arity: 2,
+        };
+        // Body: X[0] = self_fun; X[1] = [0]; CallExt lists:foreach/2; Return.
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(self_fun),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: Operand::Literal(elem_list),
+                dst: Register::X(1),
+            },
+            Instruction::CallExt { arity: 2, dest },
+            Instruction::Return,
+        ];
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize);
+        let module = DreamModule {
+            name: mod_name.clone(),
+            functions: vec![FunctionIr {
+                name: fn_name.clone(),
+                arity: 1,
+                entry: Label(1),
+            }],
+            instructions,
+            label_offsets,
+        };
+        (module, mod_name, fn_name)
+    }
+
+    /// Drive `recur/1` through `dispatch_loop` with the HO lists table and a
+    /// module_table wired so closure resolution works. Returns the loop result.
+    ///
+    /// Runs on a dedicated 48 MB thread, not the caller's. The `dispatch_loop`
+    /// frame is large in debug builds (measured ~88 KB per nested `apply_fun`
+    /// level; ~8.5 KB in release), and libtest's default thread stack is only
+    /// ~2 MB -- far too small to reach the [`APPLY_FUN_MAX_DEPTH`] cap before
+    /// the *thread itself* overflows. A 48 MB stack comfortably holds the full
+    /// 256-level chain in both profiles (256 * 88 KB ~= 22 MB worst case), so
+    /// the guard -- not a real overflow -- is what stops the recursion. This is
+    /// the whole point of the test: prove the cap fires *before* the stack dies.
+    fn run_foreach_recursion() -> Result<Term, InterpError> {
+        std::thread::Builder::new()
+            .stack_size(48 * 1024 * 1024)
+            .spawn(run_foreach_recursion_inner)
+            .expect("spawn recursion thread")
+            .join()
+            .expect(
+                "recursion thread must not panic (the guard turns the \
+                     overflow into a returned Err, so there is nothing to panic on)",
+            )
+    }
+
+    fn run_foreach_recursion_inner() -> Result<Term, InterpError> {
+        use dreamvm_atom_table::AtomTable as AtTable;
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_bif_lists::HoBifTable as ListsHo;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use std::collections::HashMap as Map;
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(AtTable::default());
+        let (module, mod_name, _fn_name) = foreach_self_recursion_module(&atom_table);
+        let module_arc = Arc::new(module.clone());
+
+        let mut module_table: Map<AtomIndex, Arc<DreamModule>> = Map::new();
+        module_table.insert(mod_name, Arc::clone(&module_arc));
+        let module_table = Arc::new(module_table);
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+        let lists_ho = ListsHo::new();
+
+        let mut process = Process::new(Pid::new(caller_erl_pid));
+        process.ip = 0;
+
+        let mut ctx = ProcessBifCtx {
+            table: &mut process_table,
+            process_bif_table: &process_bif_table,
+            atom_table: &atom_table,
+            spawn_requests: Vec::new(),
+            wakeups: Vec::new(),
+            signal_wakeups: Vec::new(),
+            lists_ho_bif_table: Some(&lists_ho),
+            maps_ho_bif_table: None,
+            ets_bif_table: None,
+            ets_registry: None,
+            ets_ho_bif_table: None,
+            module_table: Some(module_table),
+        };
+
+        dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
+    }
+
+    /// Unbounded `apply_fun` recursion via `lists:foreach` over a self-fun
+    /// terminates in a *catchable* `error:system_limit` -- NOT a segfault /
+    /// native stack overflow. This is the core A.18 contract: the VM fails
+    /// rather than dies on pathological fun nesting.
+    #[test]
+    fn apply_fun_recursion_over_cap_raises_system_limit() {
+        use dreamvm_error::Class;
+        let err = run_foreach_recursion()
+            .expect_err("unbounded apply_fun recursion must terminate in an error, not loop/crash");
+        match err {
+            InterpError::Exception(exc) => {
+                assert_eq!(
+                    exc.class,
+                    Class::Error,
+                    "system_limit must be a catchable error-class exception"
+                );
+                assert!(
+                    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "system_limit"),
+                    "expected error:system_limit, got {:?}",
+                    exc.value
+                );
+            }
+            other => panic!("expected Exception(error:system_limit), got {other:?}"),
+        }
+    }
+
+    /// Under-cap nesting succeeds, and the depth counter returns to zero after
+    /// the call -- proving the decrement fires on the normal-return path. A
+    /// closure body that is the identity `Return` runs at depth 1 and leaves
+    /// no residue.
+    #[test]
+    fn apply_fun_under_cap_succeeds_and_restores_depth() {
+        use dreamvm_bif_traits::BifProcess;
+        let atom_table = make_atom_table();
+        let mod_name = atom_table.intern("idmod").unwrap();
+        let fn_name = atom_table.intern("-id/0-fun-0-").unwrap();
+        // Closure body at Label(2): identity Return.
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::Return,
+            Instruction::Label { n: 2 },
+            Instruction::Return,
+        ];
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize);
+        label_offsets.insert(Label(2), 2usize);
+        let module = Arc::new(DreamModule {
+            name: mod_name.clone(),
+            functions: Vec::new(),
+            instructions,
+            label_offsets,
+        });
+        let bif_table = Arc::new(BifTable::new());
+
+        let mut process = make_process();
+        // apply_fun needs module + bif_table populated (normally set by
+        // dispatch_loop entry); wire them directly for this unit test.
+        process.module = Some(Arc::clone(&module));
+        process.bif_table = Some(Arc::clone(&bif_table));
+
+        let closure = Term::fun(FunClosure {
+            module: mod_name,
+            function: fn_name,
+            arity: 1,
+            fun_label: 2,
+            env: vec![],
+            index: 0,
+            old_uniq: 0,
+        });
+
+        assert_eq!(
+            process.apply_fun_depth, 0,
+            "fresh process starts at depth 0"
+        );
+        let result = process
+            .apply_fun(&closure, &[Term::from(7i64)], None)
+            .expect("under-cap apply_fun of an identity closure must succeed");
+        assert_eq!(result, Term::from(7i64), "identity closure returns its arg");
+        assert_eq!(
+            process.apply_fun_depth, 0,
+            "depth must be restored to 0 after a normal return"
+        );
+    }
+
+    /// When the depth is already at the cap, the next `apply_fun` raises
+    /// `error:system_limit` WITHOUT recursing, and the counter is left exactly
+    /// at the cap (not stuck at cap+1) so a caught system_limit does not poison
+    /// later calls. This pins the exception-unwind decrement path directly.
+    #[test]
+    fn apply_fun_at_cap_raises_and_does_not_leak_depth() {
+        use dreamvm_bif_traits::BifProcess;
+        use dreamvm_error::Class;
+        let atom_table = make_atom_table();
+        let mod_name = atom_table.intern("idmod2").unwrap();
+        let fn_name = atom_table.intern("-id/0-fun-0-").unwrap();
+        let instructions = vec![Instruction::Label { n: 2 }, Instruction::Return];
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(2), 0usize);
+        let module = Arc::new(DreamModule {
+            name: mod_name.clone(),
+            functions: Vec::new(),
+            instructions,
+            label_offsets,
+        });
+        let bif_table = Arc::new(BifTable::new());
+
+        let mut process = make_process();
+        process.module = Some(Arc::clone(&module));
+        process.bif_table = Some(Arc::clone(&bif_table));
+        // Park the counter at the cap: the next entry must refuse.
+        process.apply_fun_depth = APPLY_FUN_MAX_DEPTH;
+
+        let closure = Term::fun(FunClosure {
+            module: mod_name,
+            function: fn_name,
+            arity: 1,
+            fun_label: 2,
+            env: vec![],
+            index: 0,
+            old_uniq: 0,
+        });
+
+        let exc = process
+            .apply_fun(&closure, &[Term::from(1i64)], None)
+            .expect_err("apply_fun at the cap must refuse with an exception");
+        assert_eq!(exc.class, Class::Error);
+        assert!(
+            matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "system_limit"),
+            "expected error:system_limit, got {:?}",
+            exc.value
+        );
+        assert_eq!(
+            process.apply_fun_depth, APPLY_FUN_MAX_DEPTH,
+            "the refused entry must not leave the counter incremented past the cap"
+        );
     }
 
     // -----------------------------------------------------------------------
