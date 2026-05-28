@@ -54,7 +54,12 @@ impl BifProcess for TestProcess {
         self.fcalls -= cost as i32;
     }
 
-    fn apply_fun(&mut self, _fun_term: &Term, _args: &[Term]) -> Result<Term, Exception> {
+    fn apply_fun(
+        &mut self,
+        _fun_term: &Term,
+        _args: &[Term],
+        _ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
+    ) -> Result<Term, Exception> {
         // Stub: satisfies the trait bound for compile-pass testing.
         Err(Exception::error(Term(Repr::Int(0))))
     }

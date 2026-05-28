@@ -12,6 +12,39 @@
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
 
+/// Opaque, type-erased handle to a `dreamvm-interp::ProcessBifCtx`.
+///
+/// Carried through `BifProcess::apply_fun` so that funs invoked from
+/// higher-order BIFs (`lists:foreach/2`, `lists:all/2`, `ets:foldl/3`,
+/// `maps:fold/3`, etc.) regain access to process-aware BIFs
+/// (`spawn/3`, `send/2`, `self/0`, ETS, HO lists/maps tables) when the
+/// fun body re-enters the dispatch loop.
+///
+/// The trait is intentionally empty: layer 5 cannot name the concrete
+/// context type (it lives at layer 7). The interpreter crate provides
+/// a single impl that wraps `&mut ProcessBifCtx<'_>`; the implementation
+/// of `BifProcess::apply_fun` in layer 7 downcasts via a method that
+/// returns a raw pointer (the only viable safe-Rust escape hatch given
+/// the lifetime parameter on `ProcessBifCtx<'a>`, which makes `Any`
+/// unusable here).
+///
+/// HO BIF crates (layers 6/7) forward whatever `BifCtx` they received
+/// through `process.apply_fun(fun, args, ctx)`. They never look inside.
+pub trait BifCtx {
+    /// Return a raw pointer to the underlying `ProcessBifCtx<'_>`, type-
+    /// erased to `*mut ()`.
+    ///
+    /// The interpreter's `BifProcess::apply_fun` impl casts this back to
+    /// `*mut ProcessBifCtx<'_>` and reborrows it within a tightly-scoped
+    /// `unsafe` block. The `BifCtxHandle` struct that provides this method
+    /// is constructed only in `dispatch_loop`, where the borrow is live;
+    /// the handle is consumed before the borrow expires.
+    ///
+    /// Layer-5 cannot name `ProcessBifCtx<'_>`; the alternative -- using
+    /// `Any` -- requires `'static`, which the lifetime parameter prevents.
+    fn proc_ctx_raw(&mut self) -> *mut ();
+}
+
 /// Hooks the `#[bif]`-generated wrapper invokes on the per-process
 /// state to record exceptions and account for reductions.
 pub trait BifProcess {
@@ -36,11 +69,20 @@ pub trait BifProcess {
     /// non-fun value raises `error:badarg` per BEAM `erlang:apply/2`
     /// semantics (OTP source: `erts/emulator/beam/bif.c` `apply_2`).
     ///
-    /// At v0.4 P3 the implementation is a stub that always returns an
-    /// `Exception` with reason `apply_fun_not_yet_implemented`; A1's
-    /// opcode-coverage chunk lands `make_fun3` / `call_fun` / `call_fun2`
-    /// and replaces the stub with a real call into the dispatcher.
-    fn apply_fun(&mut self, fun_term: &Term, args: &[Term]) -> Result<Term, Exception>;
+    /// `ctx` is the opaque `BifCtx` handle threaded down from the calling
+    /// HO BIF. When `Some`, the fun body executes via a recursive dispatch
+    /// loop entry that carries the same `ProcessBifCtx` -- so funs called
+    /// from inside `lists:foreach/2`, `ets:foldl/3`, etc., can reach
+    /// `spawn/send/monitor/ets:*/lists:*/maps:*` and other process-aware
+    /// BIFs. When `None`, the fun body runs without process-BIF access
+    /// (matching the v0.4 pre-fix-pass behaviour); this path is reserved
+    /// for unit tests and the rare HO BIF invoked outside a scheduler slot.
+    fn apply_fun(
+        &mut self,
+        fun_term: &Term,
+        args: &[Term],
+        ctx: Option<&mut dyn BifCtx>,
+    ) -> Result<Term, Exception>;
 }
 
 /// Per-pool monomorphization knobs the `#[bif]`-generated wrapper
@@ -94,7 +136,12 @@ mod tests {
 
         fn charge_reductions(&mut self, _cost: u32) {}
 
-        fn apply_fun(&mut self, fun_term: &Term, args: &[Term]) -> Result<Term, Exception> {
+        fn apply_fun(
+            &mut self,
+            fun_term: &Term,
+            args: &[Term],
+            _ctx: Option<&mut dyn BifCtx>,
+        ) -> Result<Term, Exception> {
             self.apply_fun_called = true;
             self.last_fun_term = Some(fun_term.clone());
             self.last_args = args.to_vec();
@@ -117,7 +164,7 @@ mod tests {
         let mut mock = MockProcess::new();
         let fun_term = Term(dreamvm_term::Repr::Int(1));
         let arg = Term(dreamvm_term::Repr::Int(2));
-        let result = mock.apply_fun(&fun_term, std::slice::from_ref(&arg));
+        let result = mock.apply_fun(&fun_term, std::slice::from_ref(&arg), None);
         assert!(
             mock.apply_fun_called,
             "apply_fun must be called through the BifProcess trait"

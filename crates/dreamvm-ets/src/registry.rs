@@ -743,6 +743,7 @@ impl EtsRegistry {
     pub fn foldl<P: BifProcess + ?Sized>(
         &self,
         proc: &mut P,
+        mut ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
         tid: &Term,
         caller: &ErlPid,
         fun_term: &Term,
@@ -756,9 +757,14 @@ impl EtsRegistry {
 
         let mut acc = initial_acc;
         for obj in objects {
+            proc.charge_reductions(1);
             let args = [obj, acc];
+            let ctx_ref: Option<&mut dyn dreamvm_bif_traits::BifCtx> = match ctx {
+                Some(ref mut c) => Some(&mut **c),
+                None => None,
+            };
             acc = proc
-                .apply_fun(fun_term, &args)
+                .apply_fun(fun_term, &args, ctx_ref)
                 .map_err(|_| EtsError::BadArg)?;
         }
         Ok(acc)
@@ -778,6 +784,7 @@ impl EtsRegistry {
     pub fn foldr<P: BifProcess + ?Sized>(
         &self,
         proc: &mut P,
+        mut ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
         tid: &Term,
         caller: &ErlPid,
         fun_term: &Term,
@@ -791,9 +798,14 @@ impl EtsRegistry {
 
         let mut acc = initial_acc;
         for obj in objects {
+            proc.charge_reductions(1);
             let args = [obj, acc];
+            let ctx_ref: Option<&mut dyn dreamvm_bif_traits::BifCtx> = match ctx {
+                Some(ref mut c) => Some(&mut **c),
+                None => None,
+            };
             acc = proc
-                .apply_fun(fun_term, &args)
+                .apply_fun(fun_term, &args, ctx_ref)
                 .map_err(|_| EtsError::BadArg)?;
         }
         Ok(acc)
@@ -1869,6 +1881,7 @@ mod tests {
             &mut self,
             fun_term: &Term,
             args: &[Term],
+            _ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
         ) -> Result<Term, dreamvm_error::Exception> {
             self.calls.push((fun_term.clone(), args.to_vec()));
             // Accumulator is args[1]; object is args[0].  Sum integers.
@@ -1909,7 +1922,7 @@ mod tests {
         let mut proc = SumProcess::new();
         let fun_term = atom("fake_fun"); // value is irrelevant; SumProcess ignores it
         let result = reg
-            .foldl(&mut proc, &tid, &owner, &fun_term, int(0))
+            .foldl(&mut proc, None, &tid, &owner, &fun_term, int(0))
             .unwrap();
         // Sum of values: 10 + 20 + 30 = 60.
         assert_eq!(result, int(60));
@@ -1928,7 +1941,7 @@ mod tests {
         let tid = id.to_term();
         let mut proc = SumProcess::new();
         let result = reg
-            .foldl(&mut proc, &tid, &owner, &atom("f"), int(42))
+            .foldl(&mut proc, None, &tid, &owner, &atom("f"), int(42))
             .unwrap();
         assert_eq!(result, int(42));
         assert!(proc.calls.is_empty());
@@ -1952,7 +1965,7 @@ mod tests {
             .unwrap();
         let mut proc = SumProcess::new();
         let result = reg
-            .foldr(&mut proc, &tid, &owner, &atom("f"), int(0))
+            .foldr(&mut proc, None, &tid, &owner, &atom("f"), int(0))
             .unwrap();
         assert_eq!(result, int(20));
         assert_eq!(proc.calls.len(), 2);
@@ -1972,6 +1985,7 @@ mod tests {
                 &mut self,
                 _fun_term: &Term,
                 args: &[Term],
+                _ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
             ) -> Result<Term, dreamvm_error::Exception> {
                 if let Repr::Tuple(elems) = &args[0].0
                     && let Repr::Int(k) = &elems[0].0
@@ -1995,7 +2009,7 @@ mod tests {
         let mut proc = TrackingProcess {
             visited_keys: Vec::new(),
         };
-        reg.foldr(&mut proc, &tid, &owner, &atom("f"), atom("nil"))
+        reg.foldr(&mut proc, None, &tid, &owner, &atom("f"), atom("nil"))
             .unwrap();
         // Ordered_set foldr must visit in descending key order.
         assert_eq!(proc.visited_keys, vec![3, 2, 1]);

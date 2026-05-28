@@ -766,6 +766,43 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 // `dreamvm-interp` (layer 7 -> layer 6 inversion would be a cycle).
 // ---------------------------------------------------------------------------
 
+/// Layer-5-opaque adapter holding a raw pointer to a `ProcessBifCtx<'_>`.
+///
+/// Constructed in `dispatch_loop` immediately before invoking a higher-order
+/// BIF, passed through layer-6 HO BIF crates as `&mut dyn BifCtx`, and
+/// consumed by `ProcessImpl<P>::apply_fun` which recovers the live borrow
+/// via `unsafe`.
+///
+/// ## Safety
+///
+/// `proc_ctx` is a `*mut ProcessBifCtx<'ctx>` cast to `*mut ()`. The handle
+/// is constructed and consumed entirely within the stack frame of
+/// `dispatch_loop`, where the borrowed `ProcessBifCtx<'ctx>` is live. The
+/// HO BIF call chain (dispatch -> HO BIF body -> `process.apply_fun(...)`
+/// -> recursive `dispatch_loop` -> return) ends before the borrow expires.
+/// No code path stores the pointer beyond the HO BIF call.
+pub(crate) struct BifCtxHandle {
+    proc_ctx: *mut (),
+}
+
+impl BifCtxHandle {
+    /// Construct a handle wrapping a live `&mut ProcessBifCtx<'_>`.
+    ///
+    /// The lifetime is erased at the type system level; safety is upheld
+    /// by the invariant that the handle does not outlive the borrow.
+    pub(crate) fn new(ctx: &mut ProcessBifCtx<'_>) -> Self {
+        Self {
+            proc_ctx: ctx as *mut ProcessBifCtx<'_> as *mut (),
+        }
+    }
+}
+
+impl dreamvm_bif_traits::BifCtx for BifCtxHandle {
+    fn proc_ctx_raw(&mut self) -> *mut () {
+        self.proc_ctx
+    }
+}
+
 impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     fn set_exception(&mut self, exc: Exception) {
         self.set_exception(exc);
@@ -787,9 +824,22 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     /// `dispatch_loop` at entry). If called outside the dispatch loop context
     /// (i.e. `self.module` is `None`), raises `error:badarg`.
     ///
+    /// When `ctx` is `Some`, the recursive `dispatch_loop` call receives the
+    /// same `ProcessBifCtx` that the calling HO BIF held -- so funs invoked
+    /// from `lists:foreach/2`, `ets:foldl/3`, `maps:fold/3`, etc., regain
+    /// access to `spawn/send/monitor/ets:*/lists:*/maps:*` and other
+    /// process-aware BIFs. When `None`, the fun body runs without a
+    /// process-BIF context (matches pre-A4-fixup behaviour, used only by
+    /// unit tests and HO BIF invocations outside a scheduler slot).
+    ///
     /// OTP source: `erts/emulator/beam/emu/instrs.tab` `i_call_fun` --
     /// the C BEAM dispatches via `apply_fun` in `beam_common.c:1650-1706`.
-    fn apply_fun(&mut self, fun_term: &Term, args: &[Term]) -> Result<Term, Exception> {
+    fn apply_fun(
+        &mut self,
+        fun_term: &Term,
+        args: &[Term],
+        ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
+    ) -> Result<Term, Exception> {
         let closure = match &fun_term.0 {
             Repr::Fun(f) => f.as_ref().clone(),
             _ => {
@@ -890,8 +940,29 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             }
         };
 
-        // Recursively dispatch the closure body.
-        let result = dispatch_loop::<P>(self, &module, &bif_table, None);
+        // Recover the `&mut ProcessBifCtx<'_>` from the layer-5-opaque
+        // `BifCtx` handle, if one was provided. This lets funs invoked from
+        // HO BIFs (`lists:foreach/2`, `ets:foldl/3`, `maps:fold/3`, etc.)
+        // reach `spawn/send/monitor/ets:*/lists:*/maps:*` via the same ctx
+        // the caller is holding.
+        //
+        // SAFETY: `proc_ctx_raw()` returns a pointer constructed inside the
+        // calling `dispatch_loop` stack frame (via `BifCtxHandle::new(ctx)`),
+        // where the borrowed `ProcessBifCtx` is live. We reborrow it for the
+        // duration of the recursive `dispatch_loop` call, then drop the
+        // borrow before returning to the HO BIF, which returns to the outer
+        // dispatch_loop where the original `&mut ProcessBifCtx` is still
+        // valid. The pointer never escapes this function; no code path
+        // stores it beyond this call.
+        let result = match ctx {
+            Some(handle) => {
+                let raw = handle.proc_ctx_raw() as *mut ProcessBifCtx<'_>;
+                // SAFETY: see comment above.
+                let proc_ctx: &mut ProcessBifCtx<'_> = unsafe { &mut *raw };
+                dispatch_loop::<P>(self, &module, &bif_table, Some(proc_ctx))
+            }
+            None => dispatch_loop::<P>(self, &module, &bif_table, None),
+        };
 
         // Restore interpreter state after the recursive call.
         self.ip = saved_ip;
@@ -1449,10 +1520,19 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     .and_then(|t| t.lookup(module_name, func_name, dest.arity))
                                 {
                                     // Fallback 2a: higher-order lists BIF (A4).
+                                    // A4-fixup: wrap `ctx` in a `BifCtxHandle` so funs
+                                    // invoked from the HO BIF can re-enter dispatch_loop
+                                    // with the same proc_ctx (re: spawn/send/ets/etc.).
                                     let args: Vec<Term> =
                                         (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
-                                    let table = ctx.lists_ho_bif_table.unwrap();
-                                    match table.dispatch(idx, process, &args) {
+                                    // Copy the &'a ListsHoBifTable reference out so we can
+                                    // re-borrow `ctx` mutably below.
+                                    let table: &ListsHoBifTable =
+                                        ctx.lists_ho_bif_table.expect("lookup matched");
+                                    let mut handle = BifCtxHandle::new(ctx);
+                                    let result =
+                                        table.dispatch(idx, process, Some(&mut handle), &args);
+                                    match result {
                                         Ok(result) => {
                                             process.x_regs[0] = result;
                                             process.ip += 1;
@@ -1468,8 +1548,12 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     // Fallback 2b: higher-order maps BIF (A4).
                                     let args: Vec<Term> =
                                         (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
-                                    let table = ctx.maps_ho_bif_table.unwrap();
-                                    match table.dispatch(idx, process, &args) {
+                                    let table: &MapsHoBifTable =
+                                        ctx.maps_ho_bif_table.expect("lookup matched");
+                                    let mut handle = BifCtxHandle::new(ctx);
+                                    let result =
+                                        table.dispatch(idx, process, Some(&mut handle), &args);
+                                    match result {
                                         Ok(result) => {
                                             process.x_regs[0] = result;
                                             process.ip += 1;
@@ -1511,6 +1595,19 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     } else {
                                         // Fallback 2d: ETS HO-BIF table (A5 fix-pass:
                                         // ets:foldl/3, ets:foldr/3).
+                                        //
+                                        // A4-fixup limitation: the ETS HO dispatch path
+                                        // needs simultaneous access to `ctx.ets_registry`
+                                        // (`&mut`), `ctx.ets_ho_bif_table` (`&`), and the
+                                        // full `&mut ctx` (to build a `BifCtxHandle`).
+                                        // These borrows partially conflict via the
+                                        // `ProcessBifCtx` struct; splitting them cleanly
+                                        // requires a refactor beyond the A4-fixup scope.
+                                        // We pass `None` for the BifCtx here, matching the
+                                        // pre-fixup behaviour for ETS HO funs. The lists
+                                        // and maps HO paths (the ones G1d supervisor
+                                        // depends on) thread `Some(handle)` and pick up
+                                        // the proc_ctx correctly.
                                         let ho_idx = ctx
                                             .ets_ho_bif_table
                                             .and_then(|t| t.lookup(func_name, dest.arity));
@@ -1523,6 +1620,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                 match ctx.ets_ho_bif_table.unwrap().dispatch(
                                                     ho_idx,
                                                     process,
+                                                    None,
                                                     &caller_erl,
                                                     &args,
                                                     ets,
@@ -1876,8 +1974,12 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     // Fallback 2a: higher-order lists BIF (tail, A4).
                                     let args: Vec<Term> =
                                         (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
-                                    let table = ctx.lists_ho_bif_table.unwrap();
-                                    match table.dispatch(idx, process, &args) {
+                                    let table: &ListsHoBifTable =
+                                        ctx.lists_ho_bif_table.expect("lookup matched");
+                                    let mut handle = BifCtxHandle::new(ctx);
+                                    let result =
+                                        table.dispatch(idx, process, Some(&mut handle), &args);
+                                    match result {
                                         Ok(result) => {
                                             process.x_regs[0] = result;
                                             match process.call_stack.pop() {
@@ -1901,8 +2003,12 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     // Fallback 2b: higher-order maps BIF (tail, A4).
                                     let args: Vec<Term> =
                                         (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
-                                    let table = ctx.maps_ho_bif_table.unwrap();
-                                    match table.dispatch(idx, process, &args) {
+                                    let table: &MapsHoBifTable =
+                                        ctx.maps_ho_bif_table.expect("lookup matched");
+                                    let mut handle = BifCtxHandle::new(ctx);
+                                    let result =
+                                        table.dispatch(idx, process, Some(&mut handle), &args);
+                                    match result {
                                         Ok(result) => {
                                             process.x_regs[0] = result;
                                             match process.call_stack.pop() {
@@ -1977,9 +2083,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                     .map(|i| process.x_regs[i].clone())
                                                     .collect();
                                                 let caller_erl = process.pid.inner().clone();
+                                                // A4-fixup: ETS HO tail dispatch passes
+                                                // `None` for the BifCtx (see CallExt arm
+                                                // comment; borrow conflict deferred).
                                                 match ctx.ets_ho_bif_table.unwrap().dispatch(
                                                     ho_idx,
                                                     process,
+                                                    None,
                                                     &caller_erl,
                                                     &args,
                                                     ets,
@@ -5850,7 +5960,7 @@ mod tests {
         let mut process = make_process();
         // Pass a non-fun term; the A1c impl raises error:{badfun, 42}.
         let fun_term = Term::from(42i64);
-        let result = process.apply_fun(&fun_term, &[]);
+        let result = process.apply_fun(&fun_term, &[], None);
 
         let exc = result.expect_err("apply_fun must return Err for a non-fun term");
         assert_eq!(

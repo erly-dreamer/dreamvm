@@ -62,12 +62,18 @@ pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
 /// Higher-order BIF function pointer type.
 ///
 /// Takes `&mut dyn BifProcess` so the body can call `process.apply_fun()`
-/// to invoke user-supplied fun values. This is a separate type from `BifFn`
-/// because the interpreter's dispatch needs to pass the process context.
+/// to invoke user-supplied fun values, plus `Option<&mut dyn BifCtx>`
+/// which the body forwards to `apply_fun`. The `BifCtx` is the opaque
+/// handle to the calling slot's `ProcessBifCtx` -- threading it through
+/// lets funs invoked from HO BIFs reach `spawn/send/ets/maps/lists`.
 ///
-/// The `dyn BifProcess` erasure avoids a generic parameter on `HoBifEntry`
-/// and `HO_BIF_REGISTRY`, keeping them `'static`.
-pub type HoBifFn = fn(&mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception>;
+/// The `dyn BifProcess` + `dyn BifCtx` erasure avoids generic parameters
+/// on `HoBifEntry` and `HO_BIF_REGISTRY`, keeping them `'static`.
+pub type HoBifFn = fn(
+    &mut dyn BifProcess,
+    Option<&mut dyn dreamvm_bif_traits::BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception>;
 
 // ---------------------------------------------------------------------------
 // Per-arity shims (one per BIF; extracts args and calls _inner)
@@ -773,11 +779,14 @@ impl HoBifTable {
     /// Dispatch a higher-order BIF call.
     ///
     /// `process` provides `apply_fun` for the BIF body to invoke the
-    /// user-supplied fun.
+    /// user-supplied fun. `ctx` is the calling slot's `BifCtx` handle;
+    /// forwarded to `apply_fun` so the fun body can reach process-aware
+    /// BIFs.
     pub fn dispatch(
         &self,
         idx: usize,
         process: &mut dyn BifProcess,
+        ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
         args: &[Term],
     ) -> Result<Term, Exception> {
         let entry = HO_BIF_REGISTRY.get(idx).unwrap_or_else(|| {
@@ -787,7 +796,7 @@ impl HoBifTable {
                 HO_BIF_REGISTRY.len()
             )
         });
-        (entry.func)(process, args)
+        (entry.func)(process, ctx, args)
     }
 }
 

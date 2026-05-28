@@ -562,6 +562,7 @@ impl BifProcess for SumFoldProcess {
         &mut self,
         _fun_term: &Term,
         args: &[Term],
+        _ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
     ) -> Result<Term, dreamvm_error::Exception> {
         // args[0] = {Key, Value}; args[1] = Acc (Int).
         let val = match &args[0].0 {
@@ -810,7 +811,7 @@ fn oracle_foldl_sums_values() {
     let mut proc = SumFoldProcess;
     let fun_term = nil();
     let result = reg
-        .foldl(&mut proc, &tid, &owner, &fun_term, int(0))
+        .foldl(&mut proc, None, &tid, &owner, &fun_term, int(0))
         .unwrap();
     assert_eq!(result, int(60));
 }
@@ -826,7 +827,7 @@ fn oracle_foldl_empty_table_returns_acc0() {
     let tid = id.to_term();
     let mut proc = SumFoldProcess;
     let result = reg
-        .foldl(&mut proc, &tid, &owner, &nil(), atom_term("seed"))
+        .foldl(&mut proc, None, &tid, &owner, &nil(), atom_term("seed"))
         .unwrap();
     assert_eq!(result, atom_term("seed"));
 }
@@ -850,7 +851,9 @@ fn oracle_foldr_sums_values() {
     reg.insert(&tid, &owner, tuple(vec![int(2), int(15)]))
         .unwrap();
     let mut proc = SumFoldProcess;
-    let result = reg.foldr(&mut proc, &tid, &owner, &nil(), int(0)).unwrap();
+    let result = reg
+        .foldr(&mut proc, None, &tid, &owner, &nil(), int(0))
+        .unwrap();
     assert_eq!(result, int(20));
 }
 

@@ -513,15 +513,18 @@ impl Default for EtsBifTable {
 // - ets:foldr/3: lib/stdlib/src/ets.erl lines 2529-2550.
 // ---------------------------------------------------------------------------
 
-use dreamvm_bif_traits::BifProcess;
+use dreamvm_bif_traits::{BifCtx, BifProcess};
 
 /// Function pointer type for higher-order ETS BIFs.
 ///
-/// Carries `&mut dyn BifProcess` for fun application, the caller's `ErlPid`
-/// for ownership checks, the argument slice, and `&mut EtsRegistry` for table
-/// access.
+/// Carries `&mut dyn BifProcess` for fun application, an
+/// `Option<&mut dyn BifCtx>` (the calling slot's process-BIF context,
+/// threaded through to `apply_fun` so the fun body can reach
+/// `spawn/send/ets/lists/maps`), the caller's `ErlPid` for ownership
+/// checks, the argument slice, and `&mut EtsRegistry` for table access.
 pub type EtsHoBifFn = fn(
     proc: &mut dyn BifProcess,
+    ctx: Option<&mut dyn BifCtx>,
     caller: &ErlPid,
     args: &[Term],
     ets: &mut EtsRegistry,
@@ -551,12 +554,13 @@ pub struct EtsHoBifEntry {
 /// Args: [Fun, Acc0, TableId].
 fn shim_foldl_3(
     proc: &mut dyn BifProcess,
+    ctx: Option<&mut dyn BifCtx>,
     caller: &ErlPid,
     args: &[Term],
     ets: &mut EtsRegistry,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
-    ets.foldl(proc, &args[2], caller, &args[0], args[1].clone())
+    ets.foldl(proc, ctx, &args[2], caller, &args[0], args[1].clone())
         .map_err(|e| e.into_exception())
 }
 
@@ -566,12 +570,13 @@ fn shim_foldl_3(
 /// Args: [Fun, Acc0, TableId].
 fn shim_foldr_3(
     proc: &mut dyn BifProcess,
+    ctx: Option<&mut dyn BifCtx>,
     caller: &ErlPid,
     args: &[Term],
     ets: &mut EtsRegistry,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
-    ets.foldr(proc, &args[2], caller, &args[0], args[1].clone())
+    ets.foldr(proc, ctx, &args[2], caller, &args[0], args[1].clone())
         .map_err(|e| e.into_exception())
 }
 
@@ -644,12 +649,13 @@ impl EtsHoBifTable {
     /// Dispatch an ETS HO-BIF call.
     ///
     /// Invokes `ETS_HO_BIF_REGISTRY[idx].func` with the process handle,
-    /// caller PID, args, and mutable `EtsRegistry`. Panics if `idx` is out
-    /// of range (a programming error).
+    /// opaque `BifCtx`, caller PID, args, and mutable `EtsRegistry`.
+    /// Panics if `idx` is out of range (a programming error).
     pub fn dispatch(
         &self,
         idx: usize,
         proc: &mut dyn BifProcess,
+        ctx: Option<&mut dyn BifCtx>,
         caller: &ErlPid,
         args: &[Term],
         ets: &mut EtsRegistry,
@@ -660,7 +666,7 @@ impl EtsHoBifTable {
                 ETS_HO_BIF_REGISTRY.len()
             )
         });
-        (entry.func)(proc, caller, args, ets)
+        (entry.func)(proc, ctx, caller, args, ets)
     }
 }
 

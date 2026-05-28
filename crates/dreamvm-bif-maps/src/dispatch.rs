@@ -371,8 +371,14 @@ impl BifResolver for BifTable {
 /// Higher-order BIF function pointer type.
 ///
 /// Takes `&mut dyn BifProcess` so the body can call `process.apply_fun()`
-/// to invoke user-supplied fun values.
-pub type HoBifFn = fn(&mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception>;
+/// to invoke user-supplied fun values, plus an `Option<&mut dyn BifCtx>`
+/// that the body forwards to `apply_fun` so the fun body can reach
+/// process-aware BIFs (`spawn`, `send`, `ets:*`, etc.).
+pub type HoBifFn = fn(
+    &mut dyn BifProcess,
+    Option<&mut dyn dreamvm_bif_traits::BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception>;
 
 // ---------------------------------------------------------------------------
 // HoBifEntry
@@ -487,6 +493,7 @@ impl HoBifTable {
         &self,
         idx: usize,
         process: &mut dyn BifProcess,
+        ctx: Option<&mut dyn dreamvm_bif_traits::BifCtx>,
         args: &[Term],
     ) -> Result<Term, Exception> {
         let entry = HO_BIF_REGISTRY.get(idx).unwrap_or_else(|| {
@@ -496,7 +503,7 @@ impl HoBifTable {
                 HO_BIF_REGISTRY.len()
             )
         });
-        (entry.func)(process, args)
+        (entry.func)(process, ctx, args)
     }
 }
 

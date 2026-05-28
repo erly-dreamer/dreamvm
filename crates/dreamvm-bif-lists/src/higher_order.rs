@@ -26,11 +26,23 @@
 
 #![forbid(unsafe_code)]
 
-use dreamvm_bif_traits::BifProcess;
+use dreamvm_bif_traits::{BifCtx, BifProcess};
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
 use crate::construction::{false_term, term_to_vec, true_term, vec_to_list};
+
+/// Reborrow `Option<&mut dyn BifCtx>` for one more iteration of a HO BIF loop.
+///
+/// `Option<&mut T>` is not `Copy`; we need to hand a fresh `&mut` to
+/// `apply_fun` on every iteration without giving up our outer borrow.
+#[inline]
+fn reborrow_ctx<'a>(ctx: &'a mut Option<&mut dyn BifCtx>) -> Option<&'a mut dyn BifCtx> {
+    match ctx {
+        Some(c) => Some(&mut **c),
+        None => None,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // lists:map/2
@@ -42,14 +54,19 @@ use crate::construction::{false_term, term_to_vec, true_term, vec_to_list};
 /// `map(F, [H|T]) -> [F(H)|map(F, T)]; map(F, []) -> [].`
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Fun`.
-pub fn lists_map(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn lists_map(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun_term = &args[0];
     let list = args[1].clone();
     let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     let mut out = Vec::with_capacity(elems.len());
     for elem in elems {
-        let result = process.apply_fun(fun_term, &[elem])?;
+        process.charge_reductions(1);
+        let result = process.apply_fun(fun_term, &[elem], reborrow_ctx(&mut ctx))?;
         out.push(result);
     }
     Ok(vec_to_list(out))
@@ -65,14 +82,23 @@ pub fn lists_map(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Ex
 /// `filter(Pred, List) -> [X || X <- List, Pred(X)]`.
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Pred`.
-pub fn lists_filter(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn lists_filter(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun_term = &args[0];
     let list = args[1].clone();
     let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     let mut out = Vec::new();
     for elem in elems {
-        let result = process.apply_fun(fun_term, std::slice::from_ref(&elem))?;
+        process.charge_reductions(1);
+        let result = process.apply_fun(
+            fun_term,
+            std::slice::from_ref(&elem),
+            reborrow_ctx(&mut ctx),
+        )?;
         if is_true(&result) {
             out.push(elem);
         }
@@ -91,14 +117,19 @@ pub fn lists_filter(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term,
 /// `foldl(F, Acc, []) -> Acc.`
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Fun`.
-pub fn lists_foldl(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn lists_foldl(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
     let fun_term = &args[0];
     let mut acc = args[1].clone();
     let list = args[2].clone();
     let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     for elem in elems {
-        acc = process.apply_fun(fun_term, &[elem, acc])?;
+        process.charge_reductions(1);
+        acc = process.apply_fun(fun_term, &[elem, acc], reborrow_ctx(&mut ctx))?;
     }
     Ok(acc)
 }
@@ -114,7 +145,11 @@ pub fn lists_foldl(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, 
 /// `foldr(F, Acc, []) -> Acc.`
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Fun`.
-pub fn lists_foldr(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn lists_foldr(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
     let fun_term = &args[0];
     let init_acc = args[1].clone();
@@ -123,7 +158,8 @@ pub fn lists_foldr(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, 
     // Iterate right-to-left.
     let mut acc = init_acc;
     for elem in elems.into_iter().rev() {
-        acc = process.apply_fun(fun_term, &[elem, acc])?;
+        process.charge_reductions(1);
+        acc = process.apply_fun(fun_term, &[elem, acc], reborrow_ctx(&mut ctx))?;
     }
     Ok(acc)
 }
@@ -138,13 +174,18 @@ pub fn lists_foldr(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, 
 /// `foreach(F, [H|T]) -> F(H), foreach(F, T); foreach(F, []) -> ok.`
 /// Returns `ok`. Raises `badarg` if `List` is not a proper list.
 /// Propagates exceptions raised by `Fun`.
-pub fn lists_foreach(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn lists_foreach(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun_term = &args[0];
     let list = args[1].clone();
     let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     for elem in elems {
-        process.apply_fun(fun_term, &[elem])?;
+        process.charge_reductions(1);
+        process.apply_fun(fun_term, &[elem], reborrow_ctx(&mut ctx))?;
     }
     Ok(ok_term())
 }
@@ -160,13 +201,18 @@ pub fn lists_foreach(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term
 /// `any(Pred, []) -> false.`
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Pred`.
-pub fn lists_any(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn lists_any(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun_term = &args[0];
     let list = args[1].clone();
     let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     for elem in elems {
-        let result = process.apply_fun(fun_term, &[elem])?;
+        process.charge_reductions(1);
+        let result = process.apply_fun(fun_term, &[elem], reborrow_ctx(&mut ctx))?;
         if is_true(&result) {
             return Ok(true_term());
         }
@@ -185,13 +231,18 @@ pub fn lists_any(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Ex
 /// `all(Pred, []) -> true.`
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Pred`.
-pub fn lists_all(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn lists_all(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun_term = &args[0];
     let list = args[1].clone();
     let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     for elem in elems {
-        let result = process.apply_fun(fun_term, &[elem])?;
+        process.charge_reductions(1);
+        let result = process.apply_fun(fun_term, &[elem], reborrow_ctx(&mut ctx))?;
         if !is_true(&result) {
             return Ok(false_term());
         }
@@ -210,14 +261,23 @@ pub fn lists_all(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Ex
 ///  false -> [] end; takewhile(Pred, []) -> [].`
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Pred`.
-pub fn lists_takewhile(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn lists_takewhile(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun_term = &args[0];
     let list = args[1].clone();
     let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     let mut out = Vec::new();
     for elem in elems {
-        let result = process.apply_fun(fun_term, std::slice::from_ref(&elem))?;
+        process.charge_reductions(1);
+        let result = process.apply_fun(
+            fun_term,
+            std::slice::from_ref(&elem),
+            reborrow_ctx(&mut ctx),
+        )?;
         if !is_true(&result) {
             break;
         }
@@ -237,7 +297,11 @@ pub fn lists_takewhile(process: &mut dyn BifProcess, args: &[Term]) -> Result<Te
 ///  false -> [Hd|Tail] end; dropwhile(Pred, []) -> [].`
 /// Raises `badarg` if `List` is not a proper list. Propagates exceptions
 /// raised by `Pred`.
-pub fn lists_dropwhile(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn lists_dropwhile(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun_term = &args[0];
     let list = args[1].clone();
@@ -246,7 +310,12 @@ pub fn lists_dropwhile(process: &mut dyn BifProcess, args: &[Term]) -> Result<Te
     let mut still_dropping = true;
     for elem in elems {
         if still_dropping {
-            let result = process.apply_fun(fun_term, std::slice::from_ref(&elem))?;
+            process.charge_reductions(1);
+            let result = process.apply_fun(
+                fun_term,
+                std::slice::from_ref(&elem),
+                reborrow_ctx(&mut ctx),
+            )?;
             if is_true(&result) {
                 // Still dropping -- skip this element.
                 continue;
@@ -272,7 +341,11 @@ pub fn lists_dropwhile(process: &mut dyn BifProcess, args: &[Term]) -> Result<Te
 /// Returns `{Satisfying, NonSatisfying}` where `Satisfying` contains elements
 /// for which `Pred` returned `true`, in original order. Raises `badarg` if
 /// `List` is not a proper list. Propagates exceptions raised by `Pred`.
-pub fn lists_partition(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn lists_partition(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun_term = &args[0];
     let list = args[1].clone();
@@ -280,7 +353,12 @@ pub fn lists_partition(process: &mut dyn BifProcess, args: &[Term]) -> Result<Te
     let mut yes = Vec::new();
     let mut no = Vec::new();
     for elem in elems {
-        let result = process.apply_fun(fun_term, std::slice::from_ref(&elem))?;
+        process.charge_reductions(1);
+        let result = process.apply_fun(
+            fun_term,
+            std::slice::from_ref(&elem),
+            reborrow_ctx(&mut ctx),
+        )?;
         if is_true(&result) {
             yes.push(elem);
         } else {
@@ -303,14 +381,19 @@ pub fn lists_partition(process: &mut dyn BifProcess, args: &[Term]) -> Result<Te
 /// Each application of `Fun` must return a list; those lists are concatenated.
 /// Raises `badarg` if `List` is not a proper list or if `Fun` returns a
 /// non-list. Propagates exceptions raised by `Fun`.
-pub fn lists_flatmap(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn lists_flatmap(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun_term = &args[0];
     let list = args[1].clone();
     let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     let mut out = Vec::new();
     for elem in elems {
-        let sub = process.apply_fun(fun_term, &[elem])?;
+        process.charge_reductions(1);
+        let sub = process.apply_fun(fun_term, &[elem], reborrow_ctx(&mut ctx))?;
         let sub_elems = term_to_vec(&sub).ok_or_else(Exception::badarg_no_interner)?;
         out.extend(sub_elems);
     }
@@ -379,7 +462,12 @@ mod tests {
         /// - fun_term = Int(3): add_one (Int arg -> Int + 1)
         /// - fun_term = Int(4): fold-add (first arg Int + second arg Int)
         /// - fun_term = Int(5): double-list (returns [X, X] for each X)
-        fn apply_fun(&mut self, fun_term: &Term, args: &[Term]) -> Result<Term, Exception> {
+        fn apply_fun(
+            &mut self,
+            fun_term: &Term,
+            args: &[Term],
+            _ctx: Option<&mut dyn BifCtx>,
+        ) -> Result<Term, Exception> {
             match &fun_term.0 {
                 Repr::Int(0) => Ok(args[0].clone()),
                 Repr::Int(1) => Ok(true_term()),
@@ -415,7 +503,7 @@ mod tests {
         let mut proc = StubProcess;
         let fun = int(3); // add_one stub
         let input = list(vec![int(1), int(2), int(3)]);
-        let result = lists_map(&mut proc, &[fun, input]).unwrap();
+        let result = lists_map(&mut proc, None, &[fun, input]).unwrap();
         assert_eq!(result, list(vec![int(2), int(3), int(4)]));
     }
 
@@ -423,7 +511,7 @@ mod tests {
     fn lists_map_empty_list_returns_empty() {
         let mut proc = StubProcess;
         let fun = int(3);
-        let result = lists_map(&mut proc, &[fun, list(vec![])]).unwrap();
+        let result = lists_map(&mut proc, None, &[fun, list(vec![])]).unwrap();
         assert_eq!(result, list(vec![]));
     }
 
@@ -433,7 +521,7 @@ mod tests {
         let mut proc = StubProcess;
         let always_true = int(1);
         let input = list(vec![int(1), int(2), int(3)]);
-        let result = lists_filter(&mut proc, &[always_true, input]).unwrap();
+        let result = lists_filter(&mut proc, None, &[always_true, input]).unwrap();
         assert_eq!(result, list(vec![int(1), int(2), int(3)]));
     }
 
@@ -443,7 +531,7 @@ mod tests {
         let mut proc = StubProcess;
         let always_false = int(2);
         let input = list(vec![int(1), int(2), int(3)]);
-        let result = lists_filter(&mut proc, &[always_false, input]).unwrap();
+        let result = lists_filter(&mut proc, None, &[always_false, input]).unwrap();
         assert_eq!(result, list(vec![]));
     }
 
@@ -453,7 +541,7 @@ mod tests {
         let mut proc = StubProcess;
         let add_fun = int(4);
         let input = list(vec![int(1), int(2), int(3)]);
-        let result = lists_foldl(&mut proc, &[add_fun, int(0), input]).unwrap();
+        let result = lists_foldl(&mut proc, None, &[add_fun, int(0), input]).unwrap();
         assert_eq!(result, int(6));
     }
 
@@ -463,7 +551,7 @@ mod tests {
         let mut proc = StubProcess;
         let add_fun = int(4);
         let input = list(vec![int(1), int(2), int(3)]);
-        let result = lists_foldr(&mut proc, &[add_fun, int(0), input]).unwrap();
+        let result = lists_foldr(&mut proc, None, &[add_fun, int(0), input]).unwrap();
         assert_eq!(result, int(6));
     }
 
@@ -473,7 +561,7 @@ mod tests {
         let mut proc = StubProcess;
         let noop = int(0); // identity; result ignored
         let input = list(vec![int(1), int(2), int(3)]);
-        let result = lists_foreach(&mut proc, &[noop, input]).unwrap();
+        let result = lists_foreach(&mut proc, None, &[noop, input]).unwrap();
         assert_eq!(result, ok_term());
     }
 
@@ -482,7 +570,7 @@ mod tests {
         let mut proc = StubProcess;
         let always_true = int(1);
         let input = list(vec![int(1)]);
-        let result = lists_any(&mut proc, &[always_true, input]).unwrap();
+        let result = lists_any(&mut proc, None, &[always_true, input]).unwrap();
         assert_eq!(result, true_term());
     }
 
@@ -491,7 +579,7 @@ mod tests {
         let mut proc = StubProcess;
         let always_false = int(2);
         let input = list(vec![int(1), int(2)]);
-        let result = lists_any(&mut proc, &[always_false, input]).unwrap();
+        let result = lists_any(&mut proc, None, &[always_false, input]).unwrap();
         assert_eq!(result, false_term());
     }
 
@@ -500,7 +588,7 @@ mod tests {
         let mut proc = StubProcess;
         let always_true = int(1);
         let input = list(vec![int(1), int(2)]);
-        let result = lists_all(&mut proc, &[always_true, input]).unwrap();
+        let result = lists_all(&mut proc, None, &[always_true, input]).unwrap();
         assert_eq!(result, true_term());
     }
 
@@ -509,7 +597,7 @@ mod tests {
         let mut proc = StubProcess;
         let always_false = int(2);
         let input = list(vec![int(1), int(2)]);
-        let result = lists_all(&mut proc, &[always_false, input]).unwrap();
+        let result = lists_all(&mut proc, None, &[always_false, input]).unwrap();
         assert_eq!(result, false_term());
     }
 
@@ -519,7 +607,7 @@ mod tests {
         let mut proc = StubProcess;
         let always_true = int(1);
         let input = list(vec![int(1), int(2), int(3)]);
-        let result = lists_takewhile(&mut proc, &[always_true, input]).unwrap();
+        let result = lists_takewhile(&mut proc, None, &[always_true, input]).unwrap();
         assert_eq!(result, list(vec![int(1), int(2), int(3)]));
     }
 
@@ -528,7 +616,7 @@ mod tests {
         let mut proc = StubProcess;
         let always_false = int(2);
         let input = list(vec![int(1), int(2)]);
-        let result = lists_takewhile(&mut proc, &[always_false, input]).unwrap();
+        let result = lists_takewhile(&mut proc, None, &[always_false, input]).unwrap();
         assert_eq!(result, list(vec![]));
     }
 
@@ -538,7 +626,7 @@ mod tests {
         let mut proc = StubProcess;
         let always_false = int(2);
         let input = list(vec![int(1), int(2), int(3)]);
-        let result = lists_dropwhile(&mut proc, &[always_false, input]).unwrap();
+        let result = lists_dropwhile(&mut proc, None, &[always_false, input]).unwrap();
         assert_eq!(result, list(vec![int(1), int(2), int(3)]));
     }
 
@@ -547,7 +635,7 @@ mod tests {
         let mut proc = StubProcess;
         let always_true = int(1);
         let input = list(vec![int(1), int(2)]);
-        let result = lists_dropwhile(&mut proc, &[always_true, input]).unwrap();
+        let result = lists_dropwhile(&mut proc, None, &[always_true, input]).unwrap();
         assert_eq!(result, list(vec![]));
     }
 
@@ -557,7 +645,7 @@ mod tests {
         let mut proc = StubProcess;
         let always_true = int(1);
         let input = list(vec![int(1), int(2)]);
-        let result = lists_partition(&mut proc, &[always_true, input]).unwrap();
+        let result = lists_partition(&mut proc, None, &[always_true, input]).unwrap();
         let expected = Term(Repr::Tuple(vec![list(vec![int(1), int(2)]), list(vec![])]));
         assert_eq!(result, expected);
     }
@@ -568,7 +656,7 @@ mod tests {
         let mut proc = StubProcess;
         let double = int(5); // stub: returns [X, X]
         let input = list(vec![int(1), int(2)]);
-        let result = lists_flatmap(&mut proc, &[double, input]).unwrap();
+        let result = lists_flatmap(&mut proc, None, &[double, input]).unwrap();
         assert_eq!(result, list(vec![int(1), int(1), int(2), int(2)]));
     }
 
@@ -577,7 +665,7 @@ mod tests {
         let mut proc = StubProcess;
         let fun = int(3);
         let not_a_list = int(42);
-        let result = lists_map(&mut proc, &[fun, not_a_list]);
+        let result = lists_map(&mut proc, None, &[fun, not_a_list]);
         assert!(result.is_err(), "must raise on non-list");
     }
 }

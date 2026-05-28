@@ -1460,7 +1460,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "G1d supervisor smoke: bring-up; routed to G1e if substrate-blocked"]
+    #[ignore = "G1d supervisor smoke: apply_fun ctx threading (A4-fixup) lands; \
+                worker still exits with exit:{badarg, []} from inside supervisor \
+                init -- next gap is downstream of HO BIF fun-from-ctx (a BIF \
+                raising badarg inside the supervisor:start_children path). \
+                Routed to G1e."]
     fn g1d_supervisor_start_link_returns_ok() {
         let vm = build_supervisor_smoke_vm();
         let result = vm

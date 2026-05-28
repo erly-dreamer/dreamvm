@@ -24,11 +24,20 @@
 
 use std::sync::OnceLock;
 
-use dreamvm_bif_traits::BifProcess;
+use dreamvm_bif_traits::{BifCtx, BifProcess};
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
 use crate::helpers::{as_map, badmap, make_map_sorted};
+
+/// Reborrow `Option<&mut dyn BifCtx>` for one more iteration of a HO BIF loop.
+#[inline]
+fn reborrow_ctx<'a>(ctx: &'a mut Option<&mut dyn BifCtx>) -> Option<&'a mut dyn BifCtx> {
+    match ctx {
+        Some(c) => Some(&mut **c),
+        None => None,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // maps:map/2
@@ -42,14 +51,19 @@ use crate::helpers::{as_map, badmap, make_map_sorted};
 /// Returns a new map with the same keys but transformed values.
 /// Raises `error:{badmap, Map}` if `Map` is not a map.
 /// Propagates exceptions raised by `Fun`.
-pub fn maps_map_ho(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn maps_map_ho(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun_term = &args[0];
     let map = &args[1];
     let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
     let mut new_pairs = Vec::with_capacity(pairs.len());
     for (k, v) in pairs {
-        let new_v = process.apply_fun(fun_term, &[k.clone(), v.clone()])?;
+        process.charge_reductions(1);
+        let new_v = process.apply_fun(fun_term, &[k.clone(), v.clone()], reborrow_ctx(&mut ctx))?;
         new_pairs.push((k.clone(), new_v));
     }
     // Keys are unchanged and already sorted; new_pairs is sorted.
@@ -67,14 +81,20 @@ pub fn maps_map_ho(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, 
 /// `Pred(Key, Value)` and must return a boolean.
 /// Raises `error:{badmap, Map}` if `Map` is not a map.
 /// Propagates exceptions raised by `Pred`.
-pub fn maps_filter_ho(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn maps_filter_ho(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun_term = &args[0];
     let map = &args[1];
     let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
     let mut new_pairs = Vec::new();
     for (k, v) in pairs {
-        let result = process.apply_fun(fun_term, &[k.clone(), v.clone()])?;
+        process.charge_reductions(1);
+        let result =
+            process.apply_fun(fun_term, &[k.clone(), v.clone()], reborrow_ctx(&mut ctx))?;
         if is_true(&result) {
             new_pairs.push((k.clone(), v.clone()));
         }
@@ -94,14 +114,23 @@ pub fn maps_filter_ho(process: &mut dyn BifProcess, args: &[Term]) -> Result<Ter
 /// Returns the final accumulator.
 /// Raises `error:{badmap, Map}` if `Map` is not a map.
 /// Propagates exceptions raised by `Fun`.
-pub fn maps_fold_ho(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn maps_fold_ho(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
     let fun_term = &args[0];
     let mut acc = args[1].clone();
     let map = &args[2];
     let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
     for (k, v) in pairs {
-        acc = process.apply_fun(fun_term, &[k.clone(), v.clone(), acc])?;
+        process.charge_reductions(1);
+        acc = process.apply_fun(
+            fun_term,
+            &[k.clone(), v.clone(), acc],
+            reborrow_ctx(&mut ctx),
+        )?;
     }
     Ok(acc)
 }
@@ -116,13 +145,18 @@ pub fn maps_fold_ho(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term,
 /// `foreach(Fun, Map) when is_map(Map), is_function(Fun, 2) -> foreach_1(...)`.
 /// Returns `ok`. Raises `error:{badmap, Map}` if `Map` is not a map.
 /// Propagates exceptions raised by `Fun`.
-pub fn maps_foreach_ho(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn maps_foreach_ho(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun_term = &args[0];
     let map = &args[1];
     let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
     for (k, v) in pairs {
-        process.apply_fun(fun_term, &[k.clone(), v.clone()])?;
+        process.charge_reductions(1);
+        process.apply_fun(fun_term, &[k.clone(), v.clone()], reborrow_ctx(&mut ctx))?;
     }
     Ok(ok_term())
 }
@@ -142,7 +176,11 @@ pub fn maps_foreach_ho(process: &mut dyn BifProcess, args: &[Term]) -> Result<Te
 ///
 /// Raises `error:{badmap, Map}` if `Map` is not a map.
 /// Propagates exceptions raised by `Fun`.
-pub fn maps_filtermap_ho(process: &mut dyn BifProcess, args: &[Term]) -> Result<Term, Exception> {
+pub fn maps_filtermap_ho(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun_term = &args[0];
     let map = &args[1];
@@ -150,7 +188,9 @@ pub fn maps_filtermap_ho(process: &mut dyn BifProcess, args: &[Term]) -> Result<
     let mut new_pairs = Vec::new();
     let true_atom = cached_true_atom();
     for (k, v) in pairs {
-        let result = process.apply_fun(fun_term, &[k.clone(), v.clone()])?;
+        process.charge_reductions(1);
+        let result =
+            process.apply_fun(fun_term, &[k.clone(), v.clone()], reborrow_ctx(&mut ctx))?;
         match &result.0 {
             // false: exclude
             Repr::Atom(idx) if idx.atom() != &true_atom => {
@@ -239,7 +279,12 @@ mod tests {
         fn set_exception(&mut self, _exc: Exception) {}
         fn charge_reductions(&mut self, _cost: u32) {}
 
-        fn apply_fun(&mut self, fun_term: &Term, args: &[Term]) -> Result<Term, Exception> {
+        fn apply_fun(
+            &mut self,
+            fun_term: &Term,
+            args: &[Term],
+            _ctx: Option<&mut dyn BifCtx>,
+        ) -> Result<Term, Exception> {
             match &fun_term.0 {
                 // identity on value (returns second arg)
                 Repr::Int(0) => Ok(args[1].clone()),
@@ -299,7 +344,7 @@ mod tests {
         let b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
         let input = make_map(vec![(a.clone(), int(1)), (b.clone(), int(2))]);
         let expected = make_map(vec![(a.clone(), int(2)), (b.clone(), int(4))]);
-        let result = maps_map_ho(&mut proc, &[int(3), input]).unwrap();
+        let result = maps_map_ho(&mut proc, None, &[int(3), input]).unwrap();
         assert_eq!(result, expected);
     }
 
@@ -307,7 +352,7 @@ mod tests {
     fn maps_map_empty_map_returns_empty() {
         let mut proc = StubProcess;
         let input = make_map(vec![]);
-        let result = maps_map_ho(&mut proc, &[int(3), input]).unwrap();
+        let result = maps_map_ho(&mut proc, None, &[int(3), input]).unwrap();
         assert_eq!(result, make_map(vec![]));
     }
 
@@ -316,7 +361,7 @@ mod tests {
         let mut proc = StubProcess;
         let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
         let input = make_map(vec![(a.clone(), int(1))]);
-        let result = maps_filter_ho(&mut proc, &[int(1), input.clone()]).unwrap();
+        let result = maps_filter_ho(&mut proc, None, &[int(1), input.clone()]).unwrap();
         assert_eq!(result, input);
     }
 
@@ -325,7 +370,7 @@ mod tests {
         let mut proc = StubProcess;
         let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
         let input = make_map(vec![(a.clone(), int(1))]);
-        let result = maps_filter_ho(&mut proc, &[int(2), input]).unwrap();
+        let result = maps_filter_ho(&mut proc, None, &[int(2), input]).unwrap();
         assert_eq!(result, make_map(vec![]));
     }
 
@@ -336,7 +381,7 @@ mod tests {
         let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
         let b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
         let input = make_map(vec![(a.clone(), int(1)), (b.clone(), int(2))]);
-        let result = maps_fold_ho(&mut proc, &[int(4), int(0), input]).unwrap();
+        let result = maps_fold_ho(&mut proc, None, &[int(4), int(0), input]).unwrap();
         assert_eq!(result, int(3));
     }
 
@@ -345,7 +390,7 @@ mod tests {
         let mut proc = StubProcess;
         let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
         let input = make_map(vec![(a.clone(), int(1))]);
-        let result = maps_foreach_ho(&mut proc, &[int(0), input]).unwrap();
+        let result = maps_foreach_ho(&mut proc, None, &[int(0), input]).unwrap();
         assert_eq!(result, ok_term());
     }
 
@@ -357,7 +402,7 @@ mod tests {
         let b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
         let input = make_map(vec![(a.clone(), int(1)), (b.clone(), int(2))]);
         let expected = make_map(vec![(a.clone(), int(2)), (b.clone(), int(4))]);
-        let result = maps_filtermap_ho(&mut proc, &[int(5), input]).unwrap();
+        let result = maps_filtermap_ho(&mut proc, None, &[int(5), input]).unwrap();
         assert_eq!(result, expected);
     }
 
@@ -366,7 +411,7 @@ mod tests {
         let mut proc = StubProcess;
         let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
         let input = make_map(vec![(a.clone(), int(1))]);
-        let result = maps_filtermap_ho(&mut proc, &[int(2), input]).unwrap();
+        let result = maps_filtermap_ho(&mut proc, None, &[int(2), input]).unwrap();
         assert_eq!(result, make_map(vec![]));
     }
 
@@ -374,7 +419,7 @@ mod tests {
     fn maps_map_raises_badmap_on_non_map() {
         let mut proc = StubProcess;
         let not_a_map = int(42);
-        let result = maps_map_ho(&mut proc, &[int(3), not_a_map]);
+        let result = maps_map_ho(&mut proc, None, &[int(3), not_a_map]);
         assert!(result.is_err(), "must raise on non-map");
     }
 }
