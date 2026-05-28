@@ -85,10 +85,38 @@ pub struct FunClosure {
     /// OTP's `call_fun` convention (`beam_common.c:1631-1633`):
     /// `for i in 0..num_free: reg[i + arity] = funp->env[i]`.
     pub env: Vec<Term>,
-    /// Per-module index in the lambda table (`FunT` chunk). Carried for
-    /// `fun_info` introspection; not used for execution.
+    /// Per-module index in the lambda table (`FunT` chunk) -- the
+    /// `fun_index` word of the entry (`beam_file.c:421`, stored as
+    /// `ErlFunEntry.index`). Carried for `fun_info` introspection and for
+    /// `Display`; not used for execution.
+    ///
+    /// ## `index` vs OTP's `old_index` (Display divergence)
+    ///
+    /// OTP's `#Fun<module.OldIndex.OldUniq>` Display
+    /// (`erl_printf_term.c:686`) prints `ErlFunEntry.old_index`, NOT
+    /// `ErlFunEntry.index`. In OTP the loader sets `old_index` to the
+    /// position `i` of the entry in the `FunT` table
+    /// (`emu_load.c:645-650`: the 3rd `erts_fun_entry_put` argument is the
+    /// loop counter `i`), while `index` is the chunk's `fun_index` word.
+    ///
+    /// DREAM does not carry the table position separately: `FunClosure`
+    /// keeps only the chunk `fun_index` here. For funs emitted by the
+    /// modern compiler these coincide (the compiler writes entries in
+    /// index order, so `fun_index == i`), and `Display` prints `index` in
+    /// the `old_index` slot. If a hand-rolled `.beam` ever sets a
+    /// `fun_index` that differs from the table position, DREAM's `#Fun<>`
+    /// would print `fun_index` where OTP prints the position. We accept
+    /// that divergence rather than thread the table position through the
+    /// IR for a print-only field; it is documented here and at the
+    /// `Repr::Fun` `Display` arm.
     pub index: u32,
-    /// Compiler-assigned uniqueness tag (`OldUniq`). Carried for `fun_info`.
+    /// Compiler-assigned uniqueness tag (`OldUniq`), the `old_uniq` word of
+    /// the `FunT` entry (`beam_file.c:423`). Carried for `fun_info` and
+    /// `Display`.
+    ///
+    /// OTP also computes a 16-byte MD5 `uniq` over the fun's bytecode
+    /// (`ErlFunEntry.uniq`), but `#Fun<>` Display uses `old_uniq`, not the
+    /// MD5, so DREAM does not need to compute the MD5 for faithful display.
     pub old_uniq: u32,
 }
 
@@ -584,9 +612,14 @@ impl std::fmt::Display for Term {
     ///
     /// ## Fun format
     ///
-    /// Local funs: `#Fun<module.old_index.old_uniq>`.
+    /// Local funs: `#Fun<module.OldIndex.OldUniq>`.
     /// OTP source: `erts/emulator/beam/erl_printf_term.c` FUN_DEF case
     /// (line ~682): `#Fun<module_atom.old_index.old_uniq>`.
+    ///
+    /// DREAM prints `FunClosure.index` (the chunk `fun_index`) in the
+    /// `OldIndex` slot. OTP's `old_index` is the entry's position in the
+    /// `FunT` table; for compiler-emitted funs the two coincide. See the
+    /// `FunClosure.index` doc for the full divergence note.
     ///
     /// ## Map format
     ///
@@ -734,6 +767,12 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // --- fun ---
         // OTP source: `erts/emulator/beam/erl_printf_term.c` FUN_DEF case (line ~682):
         // local fun: `#Fun<module_atom.old_index.old_uniq>`.
+        //
+        // OTP prints `ErlFunEntry.old_index` (the FunT table position `i`, set in
+        // `emu_load.c:645-650`). DREAM carries only the chunk `fun_index`
+        // (`FunClosure.index`); the two coincide for compiler-emitted funs. The
+        // divergence (and why we do not thread the table position through the IR
+        // for a print-only field) is documented on `FunClosure.index`.
         Repr::Fun(c) => {
             let mod_str = c.module.atom().as_str();
             write!(f, "#Fun<")?;

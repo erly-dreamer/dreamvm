@@ -1381,6 +1381,118 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         _ => unreachable!(),
                     }
                     process.ip += 1;
+                } else if module_name == "erlang" && func_name == "apply" && dest.arity == 2 {
+                    // erlang:apply/2 intercept (call path, non-tail).
+                    //
+                    // OTP: `erlang:apply/2` is special-cased by the emulator like
+                    // apply/3; it expands the arg list and dispatches to the fun
+                    // via the same `apply_fun` machinery the `call_fun` opcode uses
+                    // (bif.c `apply_2`; beam_common.c apply / call_fun handling).
+                    //
+                    // x0 = Fun, x1 = Args (proper list). The fun is invoked with
+                    // the expanded args; this is `call_fun` with a runtime arg list.
+                    let apply_fun = process.x_regs[0].clone();
+                    let apply_a = process.x_regs[1].clone();
+                    // x0 must be a fun -- otherwise error:badfun (OTP raises badfun
+                    // when the apply target is not callable as a fun).
+                    let closure = match &apply_fun.0 {
+                        Repr::Fun(f) => f.as_ref().clone(),
+                        _ => {
+                            let exc =
+                                dreamvm_error::Exception::badfun_no_interner(apply_fun.clone());
+                            raise_exc!(exc);
+                        }
+                    };
+                    // Expand the args list; a non-proper list is badarg.
+                    let mut expanded: Vec<Term> = Vec::new();
+                    {
+                        let mut cur_arg = &apply_a;
+                        loop {
+                            match &cur_arg.0 {
+                                Repr::Nil => break,
+                                Repr::Cons(pair) => {
+                                    expanded.push(pair.0.clone());
+                                    cur_arg = &pair.1;
+                                }
+                                _ => {
+                                    let exc = Exception::badarg_no_interner();
+                                    raise_exc!(exc);
+                                }
+                            }
+                        }
+                    }
+                    let eff_arity = expanded.len() as u32;
+                    // Arity mismatch is error:badarity, carrying {Fun, Args} per OTP.
+                    if closure.arity != eff_arity {
+                        let exc = dreamvm_error::Exception::badarity_no_interner(
+                            apply_fun.clone(),
+                            apply_a.clone(),
+                        );
+                        raise_exc!(exc);
+                    }
+                    let arity_usize = eff_arity as usize;
+                    // Lay the args into X[0..arity), then bind the captured env into
+                    // X[arity..arity+num_free) -- the `call_fun` calling convention.
+                    let needed = arity_usize + closure.env.len();
+                    if needed > process.x_regs.len() {
+                        process.x_regs.resize(needed, Term(Repr::Nil));
+                    }
+                    for (i, arg) in expanded.into_iter().enumerate() {
+                        process.x_regs[i] = arg;
+                    }
+                    for (i, env_t) in closure.env.iter().enumerate() {
+                        process.x_regs[arity_usize + i] = env_t.clone();
+                    }
+                    // Dispatch the closure body (mirrors the `call_fun` opcode).
+                    if closure.fun_label == u32::MAX {
+                        // External fun: closure.module:closure.function/arity.
+                        let dispatched = if let Some(ctx) = proc_ctx.as_mut() {
+                            if let Some(ref mt) = ctx.module_table {
+                                if let Some(target_mod) = mt.get(&closure.module) {
+                                    let entry = target_mod
+                                        .functions
+                                        .iter()
+                                        .find(|f| {
+                                            f.name == closure.function && f.arity == eff_arity
+                                        })
+                                        .and_then(|f| {
+                                            target_mod.label_offsets.get(&f.entry).copied()
+                                        });
+                                    if let Some(ip) = entry {
+                                        process.call_stack.push(ReturnFrame {
+                                            return_ip: process.ip + 1,
+                                            return_module: Some(Arc::clone(&cur_module)),
+                                        });
+                                        cur_module = Arc::clone(target_mod);
+                                        process.ip = ip;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !dispatched {
+                            let exc = dreamvm_error::Exception::badfun_no_interner(apply_fun);
+                            raise_exc!(exc);
+                        }
+                    } else {
+                        // Regular closure: intra-module dispatch. Save cur_module so
+                        // cross-module tail calls inside the closure do not corrupt
+                        // the caller's module context on return.
+                        process.call_stack.push(ReturnFrame {
+                            return_ip: process.ip + 1,
+                            return_module: Some(Arc::clone(&cur_module)),
+                        });
+                        let entry_ip = resolve_label(&cur_module, Label(closure.fun_label))?;
+                        process.ip = entry_ip;
+                    }
                 } else if module_name == "erlang" && func_name == "apply" && dest.arity == 3 {
                     // erlang:apply/3 intercept (call path, non-tail).
                     //
@@ -1851,6 +1963,96 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             }
                         }
                         None => return Ok(process.x_regs[0].clone()),
+                    }
+                } else if module_name == "erlang" && func_name == "apply" && dest.arity == 2 {
+                    // erlang:apply/2 intercept (tail-call path).
+                    // Same as the CallExt version but uses the tail-call return
+                    // mechanism: no return frame is pushed, so the dispatched
+                    // closure body returns through the caller's frame.
+                    let apply_fun = process.x_regs[0].clone();
+                    let apply_a = process.x_regs[1].clone();
+                    let closure = match &apply_fun.0 {
+                        Repr::Fun(f) => f.as_ref().clone(),
+                        _ => {
+                            let exc =
+                                dreamvm_error::Exception::badfun_no_interner(apply_fun.clone());
+                            raise_exc!(exc);
+                        }
+                    };
+                    let mut expanded: Vec<Term> = Vec::new();
+                    {
+                        let mut cur_arg = &apply_a;
+                        loop {
+                            match &cur_arg.0 {
+                                Repr::Nil => break,
+                                Repr::Cons(pair) => {
+                                    expanded.push(pair.0.clone());
+                                    cur_arg = &pair.1;
+                                }
+                                _ => {
+                                    let exc = Exception::badarg_no_interner();
+                                    raise_exc!(exc);
+                                }
+                            }
+                        }
+                    }
+                    let eff_arity = expanded.len() as u32;
+                    if closure.arity != eff_arity {
+                        let exc = dreamvm_error::Exception::badarity_no_interner(
+                            apply_fun.clone(),
+                            apply_a.clone(),
+                        );
+                        raise_exc!(exc);
+                    }
+                    let arity_usize = eff_arity as usize;
+                    let needed = arity_usize + closure.env.len();
+                    if needed > process.x_regs.len() {
+                        process.x_regs.resize(needed, Term(Repr::Nil));
+                    }
+                    for (i, arg) in expanded.into_iter().enumerate() {
+                        process.x_regs[i] = arg;
+                    }
+                    for (i, env_t) in closure.env.iter().enumerate() {
+                        process.x_regs[arity_usize + i] = env_t.clone();
+                    }
+                    if closure.fun_label == u32::MAX {
+                        // External fun: tail-call dispatch (swap cur_module, no frame).
+                        let dispatched = if let Some(ctx) = proc_ctx.as_mut() {
+                            if let Some(ref mt) = ctx.module_table {
+                                if let Some(target_mod) = mt.get(&closure.module) {
+                                    let entry = target_mod
+                                        .functions
+                                        .iter()
+                                        .find(|f| {
+                                            f.name == closure.function && f.arity == eff_arity
+                                        })
+                                        .and_then(|f| {
+                                            target_mod.label_offsets.get(&f.entry).copied()
+                                        });
+                                    if let Some(ip) = entry {
+                                        cur_module = Arc::clone(target_mod);
+                                        process.ip = ip;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !dispatched {
+                            let exc = dreamvm_error::Exception::badfun_no_interner(apply_fun);
+                            raise_exc!(exc);
+                        }
+                    } else {
+                        // Regular closure: intra-module tail jump (no frame pushed).
+                        let entry_ip = resolve_label(&cur_module, Label(closure.fun_label))?;
+                        process.ip = entry_ip;
                     }
                 } else if module_name == "erlang" && func_name == "apply" && dest.arity == 3 {
                     // erlang:apply/3 intercept (tail-call path).
@@ -2709,6 +2911,29 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 ctx.wakeups.push(owner_pid);
                             }
                             // Alias not found: silently drop (already demonitored).
+                        }
+                        Repr::Atom(name) => {
+                            // Send by registered name: `Name ! Msg`. Resolve the
+                            // atom against the local name registry; deliver to the
+                            // registered pid if present.
+                            //
+                            // OTP: `Dest ! Msg` and `erlang:send/2` share `do_send`
+                            // (bif.c). The atom branch (bif.c:2496) calls
+                            // `erts_whereis_name_to_id`; if no live process or port
+                            // is registered under the name, `do_send` returns
+                            // `SEND_BADARG` (bif.c:2526) -- sending to an
+                            // unregistered local name is a badarg, NOT a silent drop.
+                            match ctx.table.whereis_name(name) {
+                                Some(target_pid) => {
+                                    ctx.table.send(&target_pid, msg_term.clone());
+                                    ctx.wakeups.push(target_pid);
+                                }
+                                None => {
+                                    return Err(InterpError::Exception(
+                                        dreamvm_error::Exception::badarg_no_interner(),
+                                    ));
+                                }
+                            }
                         }
                         _ => {
                             return Err(InterpError::Exception(
@@ -4854,7 +5079,7 @@ mod tests {
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_ir::{AtomLowerer, DreamModule, Instruction, Label, Operand, Register, lower};
     use dreamvm_loader::parse_beam;
-    use dreamvm_term::{AtomIndex, Repr, Term};
+    use dreamvm_term::{AtomIndex, FunClosure, Repr, Term};
     use std::collections::HashMap;
 
     // -----------------------------------------------------------------------
@@ -7390,5 +7615,368 @@ mod tests {
             Term(Repr::Atom(expected_idx)),
             "badfun_raises/0 must return the atom 'badfun_caught'"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // B.8: erlang:apply/2 interpreter intercept
+    //
+    // `erlang:apply(Fun, Args)` expands the proper-list Args into registers
+    // and dispatches the fun -- the runtime-arg-list form of call_fun. These
+    // constructed-IR tests pin the happy path and the OTP error contracts:
+    //   - non-proper-list Args -> error:badarg
+    //   - first arg not a fun  -> error:badfun
+    //   - fun arity mismatch   -> error:badarity
+    //
+    // OTP source: erts/emulator/beam/bif.c apply_2; beam_common.c apply /
+    // call_fun handling.
+    // -----------------------------------------------------------------------
+
+    /// Build a module that exercises apply/2 against an intra-module closure.
+    ///
+    /// Layout:
+    ///   ip 0: Label(1)              -- driver entry (caller of apply/2)
+    ///   ip 1: CallExt erlang:apply/2 -- X[0]=Fun, X[1]=Args list
+    ///   ip 2: Return                 -- return apply/2's result (X[0])
+    ///   ip 3: Label(2)              -- closure body: identity, returns X[0]
+    ///   ip 4: Return
+    ///
+    /// The closure carries `fun_label = 2` so apply/2 dispatches it intra-module.
+    fn apply2_identity_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex, AtomIndex) {
+        use dreamvm_ir::{ExtFunc, FunctionIr};
+        let mod_name = atom_table.intern("apply2_test").unwrap();
+        let fn_name = atom_table.intern("driver").unwrap();
+        let erlang_atom = atom_table.intern("erlang").unwrap();
+        let apply_atom = atom_table.intern("apply").unwrap();
+        let closure_fn = atom_table.intern("-driver/0-fun-0-").unwrap();
+
+        let dest = ExtFunc {
+            module: erlang_atom,
+            function: apply_atom,
+            arity: 2,
+        };
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::CallExt { arity: 2, dest },
+            Instruction::Return,
+            Instruction::Label { n: 2 },
+            Instruction::Return,
+        ];
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize);
+        label_offsets.insert(Label(2), 3usize);
+        let module = DreamModule {
+            name: mod_name.clone(),
+            functions: vec![FunctionIr {
+                name: fn_name,
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions,
+            label_offsets,
+        };
+        (module, mod_name, closure_fn)
+    }
+
+    /// `erlang:apply(Fun, [Arg])` on a 1-arity intra-module closure expands the
+    /// list, binds X[0]=Arg, dispatches the closure body, and returns its result.
+    #[test]
+    fn apply2_dispatches_intra_module_closure() {
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let (module, mod_name, closure_fn) = apply2_identity_module(&atom_table);
+
+        // Build a 1-arity closure whose body is the identity Return at Label(2).
+        let closure = FunClosure {
+            module: mod_name,
+            function: closure_fn,
+            arity: 1,
+            fun_label: 2,
+            env: vec![],
+            index: 0,
+            old_uniq: 0,
+        };
+        let mut process = make_process();
+        // X[0] = Fun; X[1] = [99] (proper list).
+        process.x_regs[0] = Term::fun(closure);
+        process.x_regs[1] = Term(Repr::Cons(Box::new((Term::from(99i64), Term(Repr::Nil)))));
+        process.ip = 0;
+
+        let result = run(&mut process, &module, &bif_table, None)
+            .expect("apply/2 on a valid closure must succeed");
+        assert_eq!(
+            result,
+            Term::from(99i64),
+            "apply/2 must expand [99] and invoke the identity closure, yielding 99"
+        );
+    }
+
+    /// `erlang:apply(Fun, NotAList)` raises error:badarg when Args is not a
+    /// proper list (improper tail). OTP: bif.c apply_2 list-walk badarg.
+    #[test]
+    fn apply2_improper_args_list_raises_badarg() {
+        use dreamvm_error::Class;
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let (module, mod_name, closure_fn) = apply2_identity_module(&atom_table);
+
+        let closure = FunClosure {
+            module: mod_name,
+            function: closure_fn,
+            arity: 1,
+            fun_label: 2,
+            env: vec![],
+            index: 0,
+            old_uniq: 0,
+        };
+        let mut process = make_process();
+        process.x_regs[0] = Term::fun(closure);
+        // Improper list: [1 | 2] (tail is an integer, not nil).
+        process.x_regs[1] = Term(Repr::Cons(Box::new((Term::from(1i64), Term::from(2i64)))));
+        process.ip = 0;
+
+        let err = run(&mut process, &module, &bif_table, None).unwrap_err();
+        match err {
+            InterpError::Exception(exc) => {
+                assert_eq!(exc.class, Class::Error);
+                assert!(
+                    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+                    "expected error:badarg, got {:?}",
+                    exc.value
+                );
+            }
+            other => panic!("expected Exception(error:badarg), got {other:?}"),
+        }
+    }
+
+    /// `erlang:apply(NotAFun, Args)` raises error:badfun when the first arg is
+    /// not a fun. OTP raises badfun for a non-callable apply target.
+    #[test]
+    fn apply2_non_fun_raises_badfun() {
+        use dreamvm_error::Class;
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let (module, _mod_name, _closure_fn) = apply2_identity_module(&atom_table);
+
+        let mut process = make_process();
+        // X[0] = 42 (not a fun); X[1] = [] (proper empty list).
+        process.x_regs[0] = Term::from(42i64);
+        process.x_regs[1] = Term(Repr::Nil);
+        process.ip = 0;
+
+        let err = run(&mut process, &module, &bif_table, None).unwrap_err();
+        match err {
+            InterpError::Exception(exc) => {
+                assert_eq!(exc.class, Class::Error);
+                // Reason is {badfun, 42}.
+                match &exc.value.0 {
+                    Repr::Tuple(elems) if elems.len() == 2 => {
+                        assert!(
+                            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "badfun"),
+                            "reason tag must be 'badfun'; got {:?}",
+                            elems[0]
+                        );
+                        assert_eq!(elems[1], Term::from(42i64));
+                    }
+                    other => panic!("expected {{badfun, 42}}, got {other:?}"),
+                }
+            }
+            other => panic!("expected Exception(error:{{badfun,_}}), got {other:?}"),
+        }
+    }
+
+    /// `erlang:apply(Fun, Args)` raises error:badarity when the expanded arg
+    /// count does not match the fun's arity. OTP carries {Fun, Args}.
+    #[test]
+    fn apply2_arity_mismatch_raises_badarity() {
+        use dreamvm_error::Class;
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let (module, mod_name, closure_fn) = apply2_identity_module(&atom_table);
+
+        // Fun expects arity 1, but we apply it to zero args.
+        let closure = FunClosure {
+            module: mod_name,
+            function: closure_fn,
+            arity: 1,
+            fun_label: 2,
+            env: vec![],
+            index: 0,
+            old_uniq: 0,
+        };
+        let mut process = make_process();
+        process.x_regs[0] = Term::fun(closure);
+        process.x_regs[1] = Term(Repr::Nil); // [] -> arity 0
+        process.ip = 0;
+
+        let err = run(&mut process, &module, &bif_table, None).unwrap_err();
+        match err {
+            InterpError::Exception(exc) => {
+                assert_eq!(exc.class, Class::Error);
+                // Reason is {badarity, {Fun, Args}}.
+                match &exc.value.0 {
+                    Repr::Tuple(elems) if elems.len() == 2 => {
+                        assert!(
+                            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "badarity"),
+                            "reason tag must be 'badarity'; got {:?}",
+                            elems[0]
+                        );
+                    }
+                    other => panic!("expected {{badarity, _}}, got {other:?}"),
+                }
+            }
+            other => panic!("expected Exception(error:{{badarity,_}}), got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // B.4 follow-up: `Name ! Msg` (Instruction::Send) by registered name
+    //
+    // The raw send operator compiles to Instruction::Send. When the target is
+    // an atom, OTP resolves it through the local name registry (do_send /
+    // erts_whereis_name_to_id). A registered name delivers; an unregistered
+    // local name is error:badarg (bif.c do_send returns SEND_BADARG, bif.c:2526).
+    // -----------------------------------------------------------------------
+
+    /// Build a one-instruction module containing just `Send` at ip 0.
+    fn send_only_module(atom_table: &AtomTable) -> DreamModule {
+        use dreamvm_ir::FunctionIr;
+        let mod_name = atom_table.intern("send_test").unwrap();
+        let fn_name = atom_table.intern("do_send").unwrap();
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize);
+        DreamModule {
+            name: mod_name,
+            functions: vec![FunctionIr {
+                name: fn_name,
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions: vec![
+                Instruction::Label { n: 1 },
+                Instruction::Send,
+                Instruction::Return,
+            ],
+            label_offsets,
+        }
+    }
+
+    /// `Name ! Msg` to a registered name delivers the message to the registered
+    /// pid and returns the message (the value of `Dest ! Msg` is `Msg`).
+    #[test]
+    fn send_by_registered_name_delivers() {
+        use dreamvm_atom_table::AtomTable as AtTable;
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(AtTable::default());
+        let module = send_only_module(&atom_table);
+        let reg_name = atom_table.intern("worker").unwrap();
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        // The running process (sender) and a separate target process.
+        let sender_erl_pid = process_table.spawn(SpawnOpts::default());
+        let target_erl_pid = process_table.spawn(SpawnOpts::default());
+        process_table
+            .register_name(reg_name.clone(), target_erl_pid.clone())
+            .expect("register_name must succeed");
+
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+
+        let mut process = Process::new(Pid::new(sender_erl_pid));
+        // X[0] = registered name atom; X[1] = the message.
+        process.x_regs[0] = Term(Repr::Atom(reg_name));
+        process.x_regs[1] = Term::from(7i64);
+        process.ip = 0;
+
+        let mut ctx = ProcessBifCtx {
+            table: &mut process_table,
+            process_bif_table: &process_bif_table,
+            atom_table: &atom_table,
+            spawn_requests: Vec::new(),
+            wakeups: Vec::new(),
+            signal_wakeups: Vec::new(),
+            lists_ho_bif_table: None,
+            maps_ho_bif_table: None,
+            ets_bif_table: None,
+            ets_registry: None,
+            ets_ho_bif_table: None,
+            module_table: None,
+        };
+
+        let result = run(&mut process, &module, &bif_table, Some(&mut ctx))
+            .expect("Name ! Msg to a registered name must succeed");
+        assert_eq!(
+            result,
+            Term::from(7i64),
+            "the value of `Dest ! Msg` is the message"
+        );
+
+        // The target's mailbox must hold the message.
+        let target = process_table
+            .get(&target_erl_pid)
+            .expect("target process must exist");
+        let msgs: Vec<Term> = target.mailbox.peek_all();
+        assert_eq!(
+            msgs.len(),
+            1,
+            "target must have received exactly one message"
+        );
+        assert_eq!(msgs[0], Term::from(7i64), "delivered message must be 7");
+    }
+
+    /// `Name ! Msg` to an unregistered local name raises error:badarg, matching
+    /// OTP's SEND_BADARG (bif.c do_send, atom branch with no live process).
+    #[test]
+    fn send_by_unregistered_name_raises_badarg() {
+        use dreamvm_atom_table::AtomTable as AtTable;
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_error::Class;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(AtTable::default());
+        let module = send_only_module(&atom_table);
+        let unreg_name = atom_table.intern("nobody").unwrap();
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let sender_erl_pid = process_table.spawn(SpawnOpts::default());
+
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+
+        let mut process = Process::new(Pid::new(sender_erl_pid));
+        process.x_regs[0] = Term(Repr::Atom(unreg_name)); // never registered
+        process.x_regs[1] = Term::from(1i64);
+        process.ip = 0;
+
+        let mut ctx = ProcessBifCtx {
+            table: &mut process_table,
+            process_bif_table: &process_bif_table,
+            atom_table: &atom_table,
+            spawn_requests: Vec::new(),
+            wakeups: Vec::new(),
+            signal_wakeups: Vec::new(),
+            lists_ho_bif_table: None,
+            maps_ho_bif_table: None,
+            ets_bif_table: None,
+            ets_registry: None,
+            ets_ho_bif_table: None,
+            module_table: None,
+        };
+
+        let err = run(&mut process, &module, &bif_table, Some(&mut ctx)).unwrap_err();
+        match err {
+            InterpError::Exception(exc) => {
+                assert_eq!(exc.class, Class::Error);
+                assert!(
+                    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+                    "expected error:badarg, got {:?}",
+                    exc.value
+                );
+            }
+            other => panic!("expected Exception(error:badarg), got {other:?}"),
+        }
     }
 }
