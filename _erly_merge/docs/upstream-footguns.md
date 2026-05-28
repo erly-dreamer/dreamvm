@@ -478,6 +478,23 @@ lives in our code (or "N/A: documented only").
   body in order. Candidate `docs/upstream-issues.md` entry (arguably a
   cosmetic bug in `beam_disasm` itself).
 
+### `erl_internal:guard_bif/2` lists a phantom `is_integer/3`
+
+- **Audit:** why does OTP's guard-BIF table accept `is_integer` at arity 3?
+- **What bit us:** `erl_internal.erl:89` (OTP 29) literally has
+  `guard_bif(is_integer, 3) -> true;`. There is no `is_integer/3` BIF -- it
+  reads like a long-standing typo (probably meant `is_record/3` or a sibling).
+  A faithful port of guard-test classification (`erly-erl-rewrite`'s
+  `guard.rs`, mirroring `erl_lint:is_guard_test/1` via the `erl_internal`
+  tables) therefore carries the same phantom entry, which looks like a
+  transcription error on review but is correct against the source. (It cost a
+  round of "is this a bug in our port?" before checking `erl_internal.erl`.)
+- **Mitigation:** N/A: documented only. `crates/erly-erl-rewrite/src/guard.rs`
+  keeps the entry to stay byte-faithful to `erl_internal`; it is harmless (no
+  real call site produces `is_integer/3`, and over-classifying a filter as a
+  guard test only leaves it un-rewritten). Candidate `docs/upstream-issues.md`
+  entry (a one-line OTP typo fix).
+
 ---
 
 ## Elixir debug-info (`Dbgi`) shapes
