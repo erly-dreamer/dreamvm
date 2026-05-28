@@ -212,6 +212,12 @@ async fn run_handshake(
 
     let mut read_buf = vec![0u8; 4096];
     let mut assigned_identity: Option<(NodeName, u32)> = None;
+    // Accumulate per-flag MissingMandatoryFlag events; the terminal
+    // FlagNegotiationFailed event signals when the full set is known.
+    // OTP accumulates all missing flags before reporting (dist_util.erl
+    // check_mandatory/3); we mirror that by ORing each flag here and
+    // returning the full set at the terminal event.
+    let mut missing_flags = DFlags::from_bits(0);
 
     let (peer_info, negotiated_flags) = 'hs: loop {
         let n = time::timeout(hs_timeout, stream.read(&mut read_buf))
@@ -255,9 +261,7 @@ async fn run_handshake(
                     return Err(DistTokioError::PeerVersionTooOld { peer_supports });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    return Err(DistTokioError::MissingMandatoryFlags {
-                        missing: DFlags::from_bits(flag.bits()),
-                    });
+                    missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
                 }
                 HandshakeEvent::Closed { reason } => {
                     return Err(map_close_reason(reason));
@@ -296,7 +300,11 @@ async fn run_handshake(
                 }
                 HandshakeEvent::EarlyStatus { .. } => {}
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
-                HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                HandshakeEvent::FlagNegotiationFailed { .. } => {
+                    return Err(DistTokioError::MissingMandatoryFlags {
+                        missing: missing_flags,
+                    });
+                }
                 HandshakeEvent::AcceptorUpPending { .. } => {}
                 HandshakeEvent::WaitPending { .. } => {}
                 HandshakeEvent::DynamicPeerName { .. } => {}
@@ -469,12 +477,16 @@ async fn run_acceptor_state_machine(
     }
 
     let events = handshake.feed_bytes(initial_bytes);
+    // Accumulate per-flag MissingMandatoryFlag events; the terminal
+    // FlagNegotiationFailed event signals when the full set is known.
+    let mut missing_flags = DFlags::from_bits(0);
     if let Some(done) = dispatch_acceptor_events(
         &mut stream,
         &mut handshake,
         options,
         accept_predicate,
         events,
+        &mut missing_flags,
     )
     .await?
     {
@@ -482,6 +494,9 @@ async fn run_acceptor_state_machine(
     }
 
     let mut read_buf = vec![0u8; 4096];
+    // Accumulate per-flag MissingMandatoryFlag events across reads; the
+    // terminal FlagNegotiationFailed event signals when the full set is known.
+    let mut missing_flags = DFlags::from_bits(0);
     let (peer_info, negotiated_flags) = 'hs: loop {
         let n = time::timeout(hs_timeout, stream.read(&mut read_buf))
             .await
@@ -506,6 +521,7 @@ async fn run_acceptor_state_machine(
             options,
             accept_predicate,
             events,
+            &mut missing_flags,
         )
         .await?
         {
@@ -529,6 +545,7 @@ async fn dispatch_acceptor_events(
     options: &AcceptOptions,
     accept_predicate: &dyn Fn(&NodeName) -> AcceptDecision,
     events: Vec<HandshakeEvent>,
+    missing_flags: &mut DFlags,
 ) -> Result<Option<(PeerInfo, DFlags)>, DistTokioError> {
     let hs_timeout = options.handshake_timeout;
     let mut pending = VecDeque::from(events);
@@ -556,9 +573,7 @@ async fn dispatch_acceptor_events(
                 return Err(DistTokioError::PeerVersionTooOld { peer_supports });
             }
             HandshakeEvent::MissingMandatoryFlag { flag } => {
-                return Err(DistTokioError::MissingMandatoryFlags {
-                    missing: DFlags::from_bits(flag.bits()),
-                });
+                *missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
             }
             HandshakeEvent::Closed { reason } => return Err(map_close_reason(reason)),
             HandshakeEvent::DynamicPeerName { host, .. } => {
@@ -591,12 +606,16 @@ async fn dispatch_acceptor_events(
                 }
                 pending.extend(handshake.resolve_pending());
             }
+            HandshakeEvent::FlagNegotiationFailed { .. } => {
+                return Err(DistTokioError::MissingMandatoryFlags {
+                    missing: *missing_flags,
+                });
+            }
             HandshakeEvent::AcceptorUpPending { .. }
             | HandshakeEvent::StatusAlive { .. }
             | HandshakeEvent::DynamicNameAssigned { .. }
             | HandshakeEvent::EarlyStatus { .. }
-            | HandshakeEvent::ChallengeReplyMismatch { .. }
-            | HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            | HandshakeEvent::ChallengeReplyMismatch { .. } => {}
         }
     }
     Ok(None)
