@@ -26,51 +26,43 @@ use tokio::sync::{mpsc, oneshot};
 #[tokio::test]
 async fn multi_pending_resolves_independently() {
     // The MockAsyncAdapter has a single-slot alias capture (like the blocking
-    // mock). We test the multi-pending property by issuing two calls and
-    // stepping the driver to deliver each reply in turn: call A's outbound
-    // is sent on step 1, its reply arrives on step 2; call B's outbound is
-    // sent on step 3, its reply arrives on step 4. Each pending id wakes
-    // its own receiver independently.
+    // mock). `issue_call` now puts the request on the wire before returning
+    // (so the alias is captured immediately), and the next `step()` polls the
+    // synthesised reply. Issue A, step once -> reply A; issue B, step once ->
+    // reply B. Each pending id wakes its own receiver independently.
     let reply_a = Term::Atom(atom("reply_a"));
     let reply_b = Term::Atom(atom("reply_b"));
 
-    // Two separate adapters would be cleaner but the driver holds one adapter.
-    // Use replies_then_drop with 2 replies to handle the sequential delivery.
     let (adapter, _sent) = MockAsyncAdapter::new(vec![reply_a.clone(), reply_b.clone()]);
     let rpc = mock_rpc();
     let mut driver = AsyncRpcDriver::new(adapter, rpc);
 
-    // Issue call A and drive it to completion.
+    // Issue call A: the request is sent here (alias captured).
     let (tx_a, rx_a) = oneshot::channel();
-    let pending_id_a = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx_a);
+    let (pending_id_a, send) = driver
+        .issue_call(atom("m"), atom("f"), Term::Nil, tx_a)
+        .await;
+    send.expect("issue A");
 
-    // Step 1: poll (no alias yet, returns []), then send call A (alias captured).
+    // Step: poll synthesises AliasSend for reply_a; on_event resolves it.
     let r1 = driver.step().await;
-    assert!(matches!(r1, StepResult::Continue), "step 1: {r1:?}");
+    assert!(matches!(r1, StepResult::Continue), "step A: {r1:?}");
 
-    // Step 2: poll (alias captured -> synthesises AliasSend for reply_a), on_event
-    // resolves pending_id_a.
-    let r2 = driver.step().await;
-    assert!(matches!(r2, StepResult::Continue), "step 2: {r2:?}");
-
-    // reply_a should be delivered.
     let status_a = rx_a.await.expect("reply_a delivered");
     assert!(
         matches!(status_a, CallOutcome::Reply(erly_rpc::Status::Ready(ref t)) if t == &reply_a),
         "pending_id_a got wrong reply: {status_a:?}"
     );
 
-    // Issue call B.
+    // Issue call B: sent here (alias captured).
     let (tx_b, rx_b) = oneshot::channel();
-    let pending_id_b = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx_b);
+    let (pending_id_b, send) = driver
+        .issue_call(atom("m"), atom("f"), Term::Nil, tx_b)
+        .await;
+    send.expect("issue B");
 
-    // Step 3: poll (no alias for B yet), send call B (alias captured).
-    let r3 = driver.step().await;
-    assert!(matches!(r3, StepResult::Continue), "step 3: {r3:?}");
-
-    // Step 4: poll (alias B captured -> synthesises AliasSend for reply_b).
-    let r4 = driver.step().await;
-    assert!(matches!(r4, StepResult::Continue), "step 4: {r4:?}");
+    let r2 = driver.step().await;
+    assert!(matches!(r2, StepResult::Continue), "step B: {r2:?}");
 
     let status_b = rx_b.await.expect("reply_b delivered");
     assert!(
@@ -80,39 +72,6 @@ async fn multi_pending_resolves_independently() {
 
     // Keep pending_ids live.
     let _ = (pending_id_a, pending_id_b);
-}
-
-// ---------------------------------------------------------------------------
-// Bounded outbound drain
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn bounded_outbound_drains_over_two_steps() {
-    // Configure a driver with max_outbound_per_step = 2 and issue 3 calls.
-    // The first step should drain 2 outbound messages; the second should drain 1.
-    let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
-    let rpc = mock_rpc();
-    let config = DriverConfig {
-        max_outbound_per_step: 2,
-        proactive_cancel: ProactiveCancel::Off,
-    };
-    let mut driver = AsyncRpcDriver::with_config(adapter, rpc, config);
-
-    // Issue 3 calls. Each pushes 1 outbound message + registers a waker.
-    let (tx1, _rx1) = oneshot::channel();
-    let (tx2, _rx2) = oneshot::channel();
-    let (tx3, _rx3) = oneshot::channel();
-    let _ = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx1);
-    let _ = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx2);
-    let _ = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx3);
-
-    // Step 1: drains 2 outbound (budget exhausted), step returns Continue.
-    let r1 = driver.step().await;
-    assert!(matches!(r1, StepResult::Continue), "step 1: {r1:?}");
-
-    // Step 2: drains the remaining 1 outbound message.
-    let r2 = driver.step().await;
-    assert!(matches!(r2, StepResult::Continue), "step 2: {r2:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -131,7 +90,8 @@ async fn cancel_before_reply_keeps_driver_consistent() {
     let mut driver = AsyncRpcDriver::new(adapter, rpc);
 
     let (tx, rx) = oneshot::channel();
-    let pending_id = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx);
+    let (pending_id, send) = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx).await;
+    send.expect("issue ok");
 
     // Drop the receiver to simulate caller timeout.
     drop(rx);
@@ -162,7 +122,8 @@ async fn proactive_cancel_sweeps_dropped_receivers() {
     let mut driver = AsyncRpcDriver::with_config(adapter, rpc, config);
 
     let (tx, rx) = oneshot::channel();
-    let _ = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx);
+    let (_, send) = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx).await;
+    send.expect("issue ok");
 
     // Drop the receiver -- the driver should clean up on the 2nd step.
     drop(rx);
@@ -187,17 +148,17 @@ async fn closed_event_drains_all_wakers() {
     let mut driver = AsyncRpcDriver::new(adapter, rpc);
 
     let (tx, rx) = oneshot::channel();
-    let _ = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx);
+    // `issue_call` puts the request on the wire here (the mock records the
+    // send and arms its close-after-send).
+    let (_, send) = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx).await;
+    send.expect("issue ok");
 
-    // Step 1: drains outbound (the call). The adapter records the send.
+    // First poll returns Closed (the mock closes after the send). All wakers
+    // should receive CallOutcome::Closed.
     let r1 = driver.step().await;
-    assert!(matches!(r1, StepResult::Continue), "step 1: {r1:?}");
-
-    // Step 2: poll returns Closed. All wakers should receive CallOutcome::Closed.
-    let r2 = driver.step().await;
     assert!(
-        matches!(r2, StepResult::Closed { .. }),
-        "step 2 should be Closed: {r2:?}"
+        matches!(r1, StepResult::Closed { .. }),
+        "step should be Closed: {r1:?}"
     );
 
     let outcome = rx.await.expect("waker notified");
@@ -224,7 +185,8 @@ async fn closed_event_carries_real_reason() {
     let mut driver = AsyncRpcDriver::new(adapter, rpc);
 
     let (tx, rx) = oneshot::channel();
-    let _ = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx);
+    let (_, send) = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx).await;
+    send.expect("issue ok");
 
     let r1 = driver.step().await;
     assert!(
@@ -261,20 +223,48 @@ async fn reply_wins_over_simultaneous_close() {
     let mut driver = AsyncRpcDriver::new(adapter, rpc);
 
     let (tx, rx) = oneshot::channel();
-    let _ = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx);
+    // `issue_call` sends the request here (alias captured).
+    let (_, send) = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx).await;
+    send.expect("issue ok");
 
-    // Step 1: send the call (alias captured).
+    // Step: poll synthesises the reply; on_event resolves + fires the waker.
+    // The Closed the mock emits on the *next* poll never reaches this waker.
     let r1 = driver.step().await;
-    assert!(matches!(r1, StepResult::Continue), "step 1: {r1:?}");
-
-    // Step 2: poll synthesises the reply; on_event resolves + fires the waker.
-    let r2 = driver.step().await;
-    assert!(matches!(r2, StepResult::Continue), "step 2: {r2:?}");
+    assert!(matches!(r1, StepResult::Continue), "step: {r1:?}");
 
     let outcome = rx.await.expect("waker notified");
     assert!(
         matches!(outcome, CallOutcome::Reply(erly_rpc::Status::Ready(ref t)) if t == &reply),
         "reply should win over the subsequent close: {outcome:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0007: a freshly-issued call's request is on the wire before issue_call
+// returns, so a caller starting its timeout immediately does not false-time-
+// out while the request is still locally queued.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn issue_call_sends_before_returning() {
+    let reply = Term::Atom(atom("ok"));
+    let (adapter, sent) = MockAsyncAdapter::new(vec![reply]);
+    let rpc = mock_rpc();
+    let mut driver = AsyncRpcDriver::new(adapter, rpc);
+
+    // Before issue_call, nothing has been sent.
+    assert!(sent.lock().unwrap().is_empty(), "nothing sent yet");
+
+    let (tx, _rx) = oneshot::channel();
+    let (_, send) = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx).await;
+    send.expect("issue ok");
+
+    // The request is on the wire the instant issue_call returns -- no step()
+    // needed. A caller starting its timeout now sees the message already sent.
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        1,
+        "request must be sent before issue_call returns"
     );
 }
 

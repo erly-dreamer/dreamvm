@@ -5,10 +5,10 @@
 //! [`DriverCmd::IssueCall`]; the allocated id is returned on a side-channel
 //! oneshot so callers can issue a `Cancel` if the call times out.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
-use erly_erldist::{AsyncAdapter, DistEvent, DistMessage};
+use erly_erldist::{AsyncAdapter, DistEvent};
 use erly_etf::Term;
 use erly_rpc::{PendingId, Rpc, Status};
 use erly_symbols::Atom;
@@ -145,8 +145,6 @@ pub struct AsyncRpcDriver<A: AsyncAdapter> {
     adapter: A,
     rpc: Rpc,
     wakers: HashMap<PendingId, oneshot::Sender<CallOutcome>>,
-    /// Outbound messages produced by `issue_call` and waiting to be sent.
-    pending_sends: VecDeque<DistMessage>,
     config: DriverConfig,
     step_count: usize,
 }
@@ -164,18 +162,9 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
             adapter,
             rpc,
             wakers: HashMap::new(),
-            pending_sends: VecDeque::new(),
             config,
             step_count: 0,
         }
-    }
-
-    /// Register a pending-call waker.
-    ///
-    /// The driver routes the matching reply to `reply_tx` when
-    /// `Rpc::on_event` resolves the [`PendingId`].
-    pub fn register(&mut self, pending_id: PendingId, reply_tx: oneshot::Sender<CallOutcome>) {
-        self.wakers.insert(pending_id, reply_tx);
     }
 
     /// Cancel a pending call: drop the waker and call `Rpc::cancel(id)`.
@@ -186,23 +175,36 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         self.rpc.cancel(pending_id);
     }
 
-    /// Issue an `rpc:call`, register the waker, and enqueue the outbound
-    /// message.
+    /// Issue an `rpc:call`, register the waker, and put the request on the
+    /// wire **before** returning.
     ///
     /// Returns the allocated [`PendingId`] so the caller can later issue a
-    /// `cancel` if needed. The outbound message is drained by the next
-    /// `step()` call within the bounded-outbound budget.
-    pub fn issue_call(
+    /// `cancel` if needed. The request message is sent through the adapter
+    /// synchronously here rather than enqueued for a later `step()`: a
+    /// caller's per-call timeout starts the instant this returns, so OTP
+    /// faithfulness requires the message to already be on the wire (OTP starts
+    /// the `gen:call` deadline only after the request is sent). Deferring the
+    /// send behind the bounded-outbound budget could let the timer expire
+    /// while the request is still queued locally -- a false timeout.
+    ///
+    /// The allocated [`PendingId`] is always returned (so the loop can hand it
+    /// to the caller and let the registered waker carry the outcome). On a
+    /// send failure the second tuple element is `Err`: the loop resolves the
+    /// connection as node-down, which drains this call's waker with
+    /// [`CallOutcome::Closed`] -- mirroring `erly-rpc-blocking`'s issue path,
+    /// where a failed send surfaces as node-down rather than leaving an
+    /// orphaned pending entry a late reply could resurrect.
+    pub async fn issue_call(
         &mut self,
         module: Atom,
         function: Atom,
         args: Term,
         reply_tx: oneshot::Sender<CallOutcome>,
-    ) -> PendingId {
+    ) -> (PendingId, Result<(), A::Error>) {
         let (pending_id, msg) = self.rpc.call(module, function, args);
         self.wakers.insert(pending_id, reply_tx);
-        self.pending_sends.push_back(msg);
-        pending_id
+        let send_result = self.adapter.send(msg).await;
+        (pending_id, send_result)
     }
 
     /// Run one inbound-event cycle plus bounded outbound sends, then yield.
@@ -213,10 +215,10 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     /// 1. Awaits the adapter's `poll()` for inbound events.
     /// 2. Feeds each event through `Rpc::on_event`; for events that resolve a
     ///    pending id, fires the registered waker.
-    /// 3. Drains up to `max_outbound_per_step` auto-reply messages from the
-    ///    `Rpc` outbound queue via the adapter's `send()`.
-    /// 4. Drains up to `max_outbound_per_step` caller-enqueued outbound
-    ///    messages via the adapter's `send()` (shared budget with step 3).
+    /// 3. Drains up to `max_outbound_per_step` `Rpc` auto-reply messages
+    ///    (e.g. `noproc` MONITOR_P_EXIT) via the adapter's `send()`. Caller
+    ///    `rpc:call` requests are not drained here -- they go straight to the
+    ///    wire in [`issue_call`](Self::issue_call).
     ///
     /// On a `Closed` event (or an adapter `poll` / `send` error) the driver
     /// resolves the `Rpc` state machine via `Rpc::on_disconnect` and notifies
@@ -272,24 +274,16 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
             return StepResult::Closed { reason };
         }
 
-        // 3 + 4. Drain outbound queues (bounded, shared budget).
+        // 3. Drain the `Rpc` outbound queue (bounded).
+        //
+        // The only outbound shape here is `Rpc` auto-replies (a `noproc`
+        // MONITOR_P_EXIT answering a peer monitor against our synthesised
+        // `self_pid`). Caller `rpc:call` requests are NOT queued here -- they
+        // go straight to the wire in `issue_call` so the caller's timeout
+        // starts only after the request is sent (see `issue_call`).
         let mut sent = 0;
-
-        // Rpc auto-replies (noproc MONITOR_P_EXIT, etc.).
         while sent < self.config.max_outbound_per_step {
             let Some(msg) = self.rpc.take_outbound() else {
-                break;
-            };
-            if let Err(e) = self.adapter.send(msg).await {
-                self.close_and_drain_wakers();
-                return StepResult::AdapterError(Box::new(e));
-            }
-            sent += 1;
-        }
-
-        // Caller-enqueued outbound messages (from issue_call).
-        while sent < self.config.max_outbound_per_step {
-            let Some(msg) = self.pending_sends.pop_front() else {
                 break;
             };
             if let Err(e) = self.adapter.send(msg).await {
@@ -328,10 +322,12 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     // Resolve the `Rpc` state machine on a transport failure, then drain
     // surviving wakers. Used on the adapter `poll` / `send` error paths
     // where -- unlike a `DistEvent::Closed` -- the state machine has not yet
-    // observed a close. `Rpc::on_disconnect` flushes the in-flight pendings
-    // (preserving any already-`Ready` reply) and records the close reason so
-    // the drain can surface it; the adapter error itself remains the typed
-    // `StepResult::AdapterError` source.
+    // observed a close. The reason is read from `Rpc::close_reason()` if a
+    // prior `Closed` event set it; absent that (a bare send / poll failure),
+    // it falls back to `ConnectionClosed` (a failed transport op is a lost
+    // connection). `Rpc::on_disconnect` then flushes the in-flight pendings
+    // (preserving any already-`Ready` reply); the adapter error itself
+    // remains the typed `StepResult::AdapterError` source.
     fn close_and_drain_wakers(&mut self) {
         let reason = self
             .rpc
@@ -404,9 +400,15 @@ pub async fn drive_loop<A: AsyncAdapter>(
     };
 
     loop {
+        // No `biased;`: command intake and `step()` are polled in random
+        // order each iteration. A biased select drained `cmd_rx` first, so a
+        // sustained command stream could starve `step()` and delay inbound
+        // processing -- notably the `MONITOR_P_EXIT/noproc` auto-replies a
+        // peer waits on (a monitor against our synthesised `self_pid`), which
+        // would hang that peer. Fairness has no command-priority invariant to
+        // violate: `Shutdown` still drains wakers and returns, and `step()`
+        // parks rather than busy-looping when the adapter has no events.
         tokio::select! {
-            biased;
-
             cmd = cmd_rx.recv() => {
                 match cmd {
                     None | Some(DriverCmd::Shutdown) => {
@@ -415,8 +417,29 @@ pub async fn drive_loop<A: AsyncAdapter>(
                         return;
                     }
                     Some(DriverCmd::IssueCall { module, function, args, reply_tx, id_tx }) => {
-                        let pending_id = driver.issue_call(module, function, args, reply_tx);
+                        // Put the request on the wire before returning the id:
+                        // the caller starts its timeout the instant it has the
+                        // id, so the message must already be sent (OTP starts
+                        // the `gen:call` deadline only after the request is on
+                        // the wire). Hand the id back regardless of send
+                        // outcome so the caller proceeds to await its reply
+                        // oneshot; on a send failure the node-down drain below
+                        // delivers `CallOutcome::Closed` on that same oneshot.
+                        let (pending_id, send_result) =
+                            driver.issue_call(module, function, args, reply_tx).await;
                         let _ = id_tx.send(pending_id);
+                        if send_result.is_err() {
+                            // Resolve the connection as node-down (preserving
+                            // any already-Ready entry) and drain the waker, so
+                            // the caller sees `NodeDown` rather than a stuck
+                            // call, then tear the loop down with the reason.
+                            driver.close_and_drain_wakers();
+                            let reason = driver.rpc.close_reason()
+                                .map(|r| ClosedReason::from(*r))
+                                .unwrap_or(ClosedReason::ConnectionClosed);
+                            emit_closed(&events_tx, reason);
+                            return;
+                        }
                     }
                     Some(DriverCmd::Cancel { pending_id }) => {
                         driver.cancel(pending_id);
