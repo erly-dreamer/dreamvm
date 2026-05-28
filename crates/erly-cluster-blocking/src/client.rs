@@ -423,6 +423,19 @@ where
             .map_err(|e| map_session_error(e, "nodes_filtered"))
     }
 
+    /// Call `erlang:nodes(connected)` -- visible AND hidden peers.
+    ///
+    /// `nodes/0` returns only visible (published) peers. Hidden initiator-side
+    /// clients (no `DFLAG_PUBLISHED`) are invisible to `nodes/0`. Use this
+    /// method for partition detection and topology surveys that must account
+    /// for hidden peers.
+    pub fn nodes_connected(&mut self) -> Result<Vec<erly_symbols::NodeName>, ClusterClientError> {
+        let mut session = Session::new(&mut self.rpc, &mut self.adapter);
+        session
+            .nodes_connected(self.timeout)
+            .map_err(|e| map_session_error(e, "nodes_connected"))
+    }
+
     /// Call `erlang:system_flag(Flag, Value)`.
     pub fn system_flag(
         &mut self,
