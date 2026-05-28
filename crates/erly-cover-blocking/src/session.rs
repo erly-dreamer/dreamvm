@@ -259,9 +259,10 @@ pub struct CoverSession<'a, A: Adapter> {
 impl<'a, A: Adapter> CoverSession<'a, A> {
     /// Begin a single-peer coverage session.
     ///
-    /// Probes `code:coverage_support()` to resolve `Auto`; installs the anchor
-    /// per `AnchorPolicy`; instruments the filtered module set via the resolved
-    /// path.
+    /// Probes `code:coverage_support()` to resolve `Auto` or explicit
+    /// `Native`; skips that probe for explicit `FormPatch`; installs the
+    /// anchor per `AnchorPolicy`; instruments the filtered module set via the
+    /// resolved path.
     ///
     /// # Anchor composition
     ///
@@ -279,32 +280,32 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
     /// This prevents leaking the remote anchor process when `Self` is never
     /// constructed and `Drop` therefore never runs. Form-patch partial
     /// instrumentation cleanup is handled inside `begin_after_anchor`.
-    // erly-no-badrpc-check: the match arms here are on config.anchor_policy (an
-    // enum) and begin_after_anchor's Result, not on a raw RPC reply Term.  The
-    // reply from drive_pending is immediately passed to parse_coverage_support
-    // (same-crate native.rs) which handles the badrpc shape internally.
+    // erly-no-badrpc-check: the match arms here are on config.anchor_policy
+    // (an enum) and begin_after_anchor's Result, not on a raw RPC reply Term.
+    // When the coverage-support probe is needed, its reply is immediately
+    // passed to parse_coverage_support, which handles the badrpc shape.
     pub fn begin(
         rpc: &'a mut Rpc,
         adapter: &'a mut A,
         config: CoverConfig,
         timeout: Duration,
     ) -> Result<Self, CoverClientError> {
-        // Probe coverage_support for Auto path resolution.
-        let coverage_support = {
-            let (pending_id, msg) = rpc.call(
-                known_atom("code"),
-                known_atom("coverage_support"),
-                args_coverage_support(),
-            );
-            send_msg(adapter, msg)?;
-            let reply =
-                drive_pending(adapter, rpc, pending_id, timeout, "code:coverage_support/0")?;
-            parse_coverage_support(reply)?
+        let resolved_path = if config.path == CoverPath::FormPatch {
+            CoverPath::FormPatch
+        } else {
+            let coverage_support = {
+                let (pending_id, msg) = rpc.call(
+                    known_atom("code"),
+                    known_atom("coverage_support"),
+                    args_coverage_support(),
+                );
+                send_msg(adapter, msg)?;
+                let reply =
+                    drive_pending(adapter, rpc, pending_id, timeout, "code:coverage_support/0")?;
+                parse_coverage_support(reply)?
+            };
+            resolve_path(config.path, coverage_support, config.mode)?
         };
-
-        // Resolve the path. For form-patch this returns FormPatchDeferred in
-        // chunk A.
-        let resolved_path = resolve_path(config.path, coverage_support, config.mode)?;
 
         // Derive our local NodeName from the Rpc's synthesised self_pid node
         // atom. The self_pid node atom is set at Rpc::new time from the

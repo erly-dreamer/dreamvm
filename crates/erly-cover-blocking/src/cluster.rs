@@ -111,15 +111,14 @@ where
 {
     /// Begin a cluster-wide coverage session.
     ///
-    /// Fans out `begin_peer` over every `Up` peer. The first-contact RPC
-    /// (`code:coverage_support/0`) may hit a transient `DistEvent::Closed`
-    /// rex-readiness race on freshly-opened dist connections. A per-peer retry
-    /// loop (up to 5 attempts total, 100 ms backoff) absorbs the race: the pool
-    /// is ticked between attempts so it can process the `Closed` event,
-    /// transition the peer through `Reconnecting`, and re-establish the
-    /// connection before the next attempt. Once `coverage_support` answers, the
-    /// connection is ready and the rest of `begin_peer` proceeds without
-    /// retrying.
+    /// Fans out `begin_peer` over every `Up` peer. The first-contact RPC may
+    /// hit a transient `DistEvent::Closed` rex-readiness race on freshly-opened
+    /// dist connections. A per-peer retry loop (up to 5 attempts total, 100 ms
+    /// backoff) absorbs the race: the pool is ticked between attempts so it can
+    /// process the `Closed` event, transition the peer through `Reconnecting`,
+    /// and re-establish the connection before the next attempt. Once the first
+    /// call answers, the connection is ready and the rest of `begin_peer`
+    /// proceeds without retrying.
     pub fn begin(
         pool: &'a mut Pool<A>,
         local_caller: LocalCaller,
@@ -169,6 +168,12 @@ where
                 cover_state.insert(node, cs);
             }
             pending = still_failed;
+        }
+
+        if cover_state.is_empty() {
+            return Err(CoverClientError::Cluster(
+                "no peers initialized for cluster cover session".to_owned(),
+            ));
         }
 
         Ok(ClusterCoverSession {
@@ -344,17 +349,21 @@ fn begin_peer<A: Adapter>(
     config: &CoverConfig,
     timeout: Duration,
 ) -> Result<(), CoverClientError> {
-    // Step 1: probe coverage_support and resolve the path.
-    let (pending_id, msg) = rpc.call(
-        atom("code"),
-        atom("coverage_support"),
-        args_coverage_support(),
-    );
-    send_msg(adapter, msg)?;
-    let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:coverage_support/0")?;
-    let coverage_support = parse_coverage_support(reply)?;
-
-    let resolved_path = resolve_path(config.path, coverage_support, config.mode)?;
+    // Step 1: resolve the path. Explicit FormPatch does not need the native
+    // coverage probe, which is absent before OTP 27.
+    let resolved_path = if config.path == CoverPath::FormPatch {
+        CoverPath::FormPatch
+    } else {
+        let (pending_id, msg) = rpc.call(
+            atom("code"),
+            atom("coverage_support"),
+            args_coverage_support(),
+        );
+        send_msg(adapter, msg)?;
+        let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:coverage_support/0")?;
+        let coverage_support = parse_coverage_support(reply)?;
+        resolve_path(config.path, coverage_support, config.mode)?
+    };
 
     // Step 2: query loaded modules and apply filter (needed before anchor install
     // for UncoverModule action list, and before form-patch instrumentation).

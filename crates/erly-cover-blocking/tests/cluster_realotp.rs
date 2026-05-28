@@ -49,7 +49,10 @@ use erly_cover_blocking::{
 use erly_dist_pool_blocking::{ConnectError, Pool, PoolConfig, PoolEvent, ReconnectPolicy};
 use erly_erldist_blocking::{DFlags, DistConnection, HandshakeIdentity, HandshakeRole};
 use erly_etf::Term;
-use erly_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available, otp_command};
+use erly_otp_harness::{
+    OtpFixture, OtpNodeSpec, epmd_available, erl_available, expected_otp_release, otp_command,
+    selected_otp_version,
+};
 use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::{Atom, NodeName};
 
@@ -71,6 +74,18 @@ const COVWORKER_SRC: &str = concat!(
 
 fn a(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).unwrap()
+}
+
+fn selected_otp_major() -> u32 {
+    selected_otp_version()
+        .as_deref()
+        .and_then(|version| version.split('.').next())
+        .and_then(|major| major.parse::<u32>().ok())
+        .unwrap_or_else(|| expected_otp_release().parse::<u32>().unwrap_or(29))
+}
+
+fn native_coverage_available() -> bool {
+    selected_otp_major() >= 27
 }
 
 // ---------------------------------------------------------------------------
@@ -447,6 +462,9 @@ fn start_cover_node(name: &str, tmpdir: &str) -> Option<OtpFixture> {
 /// `covworker` coverage entry (confirming the module was instrumented and hit).
 #[test]
 fn three_node_survey_all_succeed() {
+    if !native_coverage_available() {
+        return;
+    }
     if !epmd_available() || !erl_available() {
         return;
     }
@@ -559,6 +577,9 @@ fn three_node_survey_all_succeed() {
 /// the other two remain in successes.
 #[test]
 fn one_node_down_mid_session_lands_in_non_successes() {
+    if !native_coverage_available() {
+        return;
+    }
     if !epmd_available() || !erl_available() {
         return;
     }

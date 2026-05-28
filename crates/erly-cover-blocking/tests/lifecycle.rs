@@ -3,7 +3,7 @@
 //! Exercises both native and form-patch lifecycle paths via `MockAdapter`.
 //!
 //! Native path RPC order in `CoverSession::begin`:
-//!  1. `code:coverage_support/0` (probe -- always first)
+//!  1. `code:coverage_support/0` (probe first)
 //!  2. `erlang:system_info(otp_release)` [RequireAnchor only]
 //!  3. `code:load_binary(erly_companion, _, Bytes)` [RequireAnchor only]
 //!  4. `erly_companion:version/0` [RequireAnchor only]
@@ -14,19 +14,19 @@
 //!
 //! Form-patch path RPC order in `CoverSession::begin` (NoAnchor,
 //! companion_required_for_form_patch=false, 1 module):
-//!  1. `code:coverage_support/0`
-//!  2. `erlang:loaded/0`
+//!  1. `erlang:loaded/0`
+//!  2. `persistent_term:get/2`
 //!  3. `code:get_object_code/1`
 //!  4. `erly_companion:cover_instrument/3`
 //!
 //! Form-patch path RPC order (RequireAnchor, companion_required_for_form_patch=true, 1 module):
-//!  1. `code:coverage_support/0`
-//!  2. `erlang:system_info(otp_release)`
-//!  3. `code:load_binary(erly_companion, _, Bytes)`
-//!  4. `erly_companion:version/0`
-//!  5. `erly_companion:install_anchor/2`
-//!  6. `erlang:loaded/0`
-//!  7. `erlang:function_exported/3` (companion probe)
+//!  1. `erlang:system_info(otp_release)`
+//!  2. `code:load_binary(erly_companion, _, Bytes)`
+//!  3. `erly_companion:version/0`
+//!  4. `erly_companion:install_anchor/2`
+//!  5. `erlang:loaded/0`
+//!  6. `erlang:function_exported/3` (companion probe)
+//!  7. `persistent_term:get/2`
 //!  8. `code:get_object_code/1`
 //!  9. `erly_companion:cover_instrument/3`
 //! 10. `erly_companion:update_anchor/2`
@@ -526,14 +526,12 @@ fn cover_uncover_ok() -> Term {
 }
 
 /// Build the NoAnchor FormPatch begin replies for one module (bool_ops):
-///  1. coverage_support -> false (FormPatch explicit, value doesn't matter)
-///  2. erlang:loaded -> [bool_ops]
-///  3. persistent_term:get({cover, bool_ops}, undefined) -> undefined (not yet covered)
-///  4. code:get_object_code -> {bool_ops, Beam, Path}
-///  5. erly_companion:cover_instrument -> {ok, bool_ops}
+///  1. erlang:loaded -> [bool_ops]
+///  2. persistent_term:get({cover, bool_ops}, undefined) -> undefined (not yet covered)
+///  3. code:get_object_code -> {bool_ops, Beam, Path}
+///  4. erly_companion:cover_instrument -> {ok, bool_ops}
 fn fp_no_anchor_begin_replies() -> Vec<Term> {
     vec![
-        atom_term("false"),
         proper_list(vec![atom_term("bool_ops")]),
         atom_term("undefined"),
         get_object_code_reply("bool_ops", BOOL_OPS_BEAM),
@@ -545,37 +543,34 @@ fn fp_no_anchor_begin_replies() -> Vec<Term> {
 /// Per F-0006 (probe-first ordering), the install path scripts the
 /// "companion already loaded" branch (3 anchor RPCs, no load_binary):
 ///
-///  1. coverage_support -> false
-///  2. system_info(otp_release) -> "27"
-///  3. erly_companion:version -> COMPANION_PROTOCOL_VSN
-///  4. erly_companion:install_anchor -> {ok, AnchorPid}
-///  5. erlang:loaded -> [bool_ops]
-///  6. erlang:function_exported -> true (companion probe)
-///  7. persistent_term:get({cover, bool_ops}, undefined) -> undefined (not yet covered)
-///  8. code:get_object_code -> {bool_ops, Beam, Path}
-///  9. erly_companion:cover_instrument -> {ok, bool_ops}
-/// 10. erly_companion:update_anchor -> ok
+///  1. system_info(otp_release) -> "27"
+///  2. erly_companion:version -> COMPANION_PROTOCOL_VSN
+///  3. erly_companion:install_anchor -> {ok, AnchorPid}
+///  4. erlang:loaded -> [bool_ops]
+///  5. erlang:function_exported -> true (companion probe)
+///  6. persistent_term:get({cover, bool_ops}, undefined) -> undefined (not yet covered)
+///  7. code:get_object_code -> {bool_ops, Beam, Path}
+///  8. erly_companion:cover_instrument -> {ok, bool_ops}
+///  9. erly_companion:update_anchor -> ok
 fn fp_require_anchor_begin_replies(anchor_pid: &Pid) -> Vec<Term> {
     vec![
-        // 1. code:coverage_support -> false
-        atom_term("false"),
-        // 2. erlang:system_info(otp_release) -> "27"
+        // 1. erlang:system_info(otp_release) -> "27"
         charlist("27"),
-        // 3. erly_companion:version -> COMPANION_PROTOCOL_VSN
+        // 2. erly_companion:version -> COMPANION_PROTOCOL_VSN
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
-        // 4. erly_companion:install_anchor -> {ok, AnchorPid}
+        // 3. erly_companion:install_anchor -> {ok, AnchorPid}
         ok_reply(Term::Pid(anchor_pid.clone())),
-        // 5. erlang:loaded -> [bool_ops]
+        // 4. erlang:loaded -> [bool_ops]
         proper_list(vec![atom_term("bool_ops")]),
-        // 6. erlang:function_exported(erly_companion, cover_instrument, 3) -> true
+        // 5. erlang:function_exported(erly_companion, cover_instrument, 3) -> true
         atom_term("true"),
-        // 7. persistent_term:get({cover, bool_ops}, undefined) -> undefined
+        // 6. persistent_term:get({cover, bool_ops}, undefined) -> undefined
         atom_term("undefined"),
-        // 8. code:get_object_code -> {bool_ops, Beam, Path}
+        // 7. code:get_object_code -> {bool_ops, Beam, Path}
         get_object_code_reply("bool_ops", BOOL_OPS_BEAM),
-        // 9. erly_companion:cover_instrument -> {ok, bool_ops}
+        // 8. erly_companion:cover_instrument -> {ok, bool_ops}
         cover_instrument_ok("bool_ops"),
-        // 10. erly_companion:update_anchor -> ok
+        // 9. erly_companion:update_anchor -> ok
         atom_term("ok"),
     ]
 }
@@ -604,29 +599,25 @@ fn fp_begin_no_anchor_sends_get_object_code_then_cover_instrument() {
         CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin should succeed");
 
     let msgs = sent.borrow();
-    // 1 coverage_support + 1 loaded + 1 persistent_term:get + 1 get_object_code
-    // + 1 cover_instrument = 5
-    assert_eq!(msgs.len(), 5, "expected 5 RPCs, got {}", msgs.len());
+    // 1 loaded + 1 persistent_term:get + 1 get_object_code
+    // + 1 cover_instrument = 4
+    assert_eq!(msgs.len(), 4, "expected 4 RPCs, got {}", msgs.len());
 
     let (m0, f0) = extract_mf(&msgs[0]);
-    assert_eq!(m0, "code");
-    assert_eq!(f0, "coverage_support");
+    assert_eq!(m0, "erlang");
+    assert_eq!(f0, "loaded");
 
     let (m1, f1) = extract_mf(&msgs[1]);
-    assert_eq!(m1, "erlang");
-    assert_eq!(f1, "loaded");
+    assert_eq!(m1, "persistent_term");
+    assert_eq!(f1, "get");
 
     let (m2, f2) = extract_mf(&msgs[2]);
-    assert_eq!(m2, "persistent_term");
-    assert_eq!(f2, "get");
+    assert_eq!(m2, "code");
+    assert_eq!(f2, "get_object_code");
 
     let (m3, f3) = extract_mf(&msgs[3]);
-    assert_eq!(m3, "code");
-    assert_eq!(f3, "get_object_code");
-
-    let (m4, f4) = extract_mf(&msgs[4]);
-    assert_eq!(m4, "erly_companion");
-    assert_eq!(f4, "cover_instrument");
+    assert_eq!(m3, "erly_companion");
+    assert_eq!(f3, "cover_instrument");
 
     assert!(matches!(session.path(), CoverPath::FormPatch));
 }
@@ -656,35 +647,35 @@ fn fp_begin_require_anchor_sends_probe_then_get_object_code() {
         CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin should succeed");
 
     let msgs = sent.borrow();
-    // 1 coverage_support + 3 anchor (probe-first, companion already loaded)
-    // + 1 loaded + 1 function_exported + 1 persistent_term:get
-    // + 1 get_object_code + 1 cover_instrument + 1 update_anchor = 10
-    assert_eq!(msgs.len(), 10, "expected 10 RPCs, got {}", msgs.len());
+    // 3 anchor RPCs (probe-first, companion already loaded) + 1 loaded
+    // + 1 function_exported + 1 persistent_term:get + 1 get_object_code
+    // + 1 cover_instrument + 1 update_anchor = 9
+    assert_eq!(msgs.len(), 9, "expected 9 RPCs, got {}", msgs.len());
 
-    // msg[5] = function_exported (companion probe)
+    // msg[4] = function_exported (companion probe)
+    let (m4, f4) = extract_mf(&msgs[4]);
+    assert_eq!(m4, "erlang");
+    assert_eq!(f4, "function_exported");
+
+    // msg[5] = persistent_term:get (already-covered check)
     let (m5, f5) = extract_mf(&msgs[5]);
-    assert_eq!(m5, "erlang");
-    assert_eq!(f5, "function_exported");
+    assert_eq!(m5, "persistent_term");
+    assert_eq!(f5, "get");
 
-    // msg[6] = persistent_term:get (already-covered check)
+    // msg[6] = get_object_code
     let (m6, f6) = extract_mf(&msgs[6]);
-    assert_eq!(m6, "persistent_term");
-    assert_eq!(f6, "get");
+    assert_eq!(m6, "code");
+    assert_eq!(f6, "get_object_code");
 
-    // msg[7] = get_object_code
+    // msg[7] = cover_instrument
     let (m7, f7) = extract_mf(&msgs[7]);
-    assert_eq!(m7, "code");
-    assert_eq!(f7, "get_object_code");
+    assert_eq!(m7, "erly_companion");
+    assert_eq!(f7, "cover_instrument");
 
-    // msg[8] = cover_instrument
+    // msg[8] = update_anchor
     let (m8, f8) = extract_mf(&msgs[8]);
     assert_eq!(m8, "erly_companion");
-    assert_eq!(f8, "cover_instrument");
-
-    // msg[9] = update_anchor
-    let (m9, f9) = extract_mf(&msgs[9]);
-    assert_eq!(m9, "erly_companion");
-    assert_eq!(f9, "update_anchor");
+    assert_eq!(f8, "update_anchor");
 
     assert!(matches!(session.path(), CoverPath::FormPatch));
 }
@@ -714,10 +705,10 @@ fn fp_snapshot_sends_cover_read_per_module() {
     let snap = session.snapshot(TIMEOUT).expect("snapshot");
 
     let msgs = sent.borrow();
-    // 5 begin + 1 cover_read
-    assert_eq!(msgs.len(), 6, "expected 6 RPCs, got {}", msgs.len());
+    // 4 begin + 1 cover_read
+    assert_eq!(msgs.len(), 5, "expected 5 RPCs, got {}", msgs.len());
 
-    let (ms, fs) = extract_mf(&msgs[5]);
+    let (ms, fs) = extract_mf(&msgs[4]);
     assert_eq!(ms, "erly_companion");
     assert_eq!(fs, "cover_read");
 
@@ -751,10 +742,10 @@ fn fp_reset_sends_cover_instrument_per_module() {
     session.reset(TIMEOUT).expect("reset");
 
     let msgs = sent.borrow();
-    // 5 begin + 1 cover_instrument (reset)
-    assert_eq!(msgs.len(), 6, "expected 6 RPCs, got {}", msgs.len());
+    // 4 begin + 1 cover_instrument (reset)
+    assert_eq!(msgs.len(), 5, "expected 5 RPCs, got {}", msgs.len());
 
-    let (mr, fr) = extract_mf(&msgs[5]);
+    let (mr, fr) = extract_mf(&msgs[4]);
     assert_eq!(mr, "erly_companion");
     assert_eq!(fr, "cover_instrument");
 }
@@ -785,16 +776,16 @@ fn fp_end_sends_cover_read_then_cover_uncover() {
     let _snap = session.end(TIMEOUT).expect("end");
 
     let msgs = sent.borrow();
-    // 5 begin + 1 cover_read + 1 cover_uncover
-    assert_eq!(msgs.len(), 7, "expected 7 RPCs, got {}", msgs.len());
+    // 4 begin + 1 cover_read + 1 cover_uncover
+    assert_eq!(msgs.len(), 6, "expected 6 RPCs, got {}", msgs.len());
+
+    let (m4, f4) = extract_mf(&msgs[4]);
+    assert_eq!(m4, "erly_companion");
+    assert_eq!(f4, "cover_read");
 
     let (m5, f5) = extract_mf(&msgs[5]);
     assert_eq!(m5, "erly_companion");
-    assert_eq!(f5, "cover_read");
-
-    let (m6, f6) = extract_mf(&msgs[6]);
-    assert_eq!(m6, "erly_companion");
-    assert_eq!(f6, "cover_uncover");
+    assert_eq!(f5, "cover_uncover");
 }
 
 // ---------------------------------------------------------------------------
@@ -823,13 +814,13 @@ fn fp_drop_without_end_fires_cover_uncover() {
     }
 
     let msgs = sent.borrow();
-    // 5 begin + 1 cover_uncover from Drop (fire-and-forget)
+    // 4 begin + 1 cover_uncover from Drop (fire-and-forget)
     assert!(
-        msgs.len() >= 6,
-        "expected at least 6 RPCs (5 begin + 1 drop cover_uncover), got {}",
+        msgs.len() >= 5,
+        "expected at least 5 RPCs (4 begin + 1 drop cover_uncover), got {}",
         msgs.len()
     );
-    let (mlast, flast) = extract_mf(&msgs[5]);
+    let (mlast, flast) = extract_mf(&msgs[4]);
     assert_eq!(mlast, "erly_companion");
     assert_eq!(flast, "cover_uncover");
 }
@@ -840,10 +831,9 @@ fn fp_drop_without_end_fires_cover_uncover() {
 
 #[test]
 fn fp_begin_already_covered_when_persistent_term_present() {
-    // coverage_support + loaded, then persistent_term:get returns a non-undefined
-    // value (some other session already owns {cover, bool_ops}).
+    // loaded, then persistent_term:get returns a non-undefined value
+    // (some other session already owns {cover, bool_ops}).
     let replies = vec![
-        atom_term("false"),
         proper_list(vec![atom_term("bool_ops")]),
         // persistent_term:get({cover, bool_ops}, undefined) -> a counter ref stand-in
         // (anything that is not the `undefined` atom signals already-instrumented).

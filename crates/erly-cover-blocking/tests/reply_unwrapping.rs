@@ -2,14 +2,14 @@
 //!
 //! Each test scripts a specific failure reply and verifies the typed error surfaces.
 //! Form-patch-only variants (`InstrumentationFailed`, `CompanionRequired`) are
-//! skipped -- chunk B covers those.
+//! skipped; chunk B covers those.
 //!
 //! Actual RPC order in `CoverSession::begin` (RequireAnchor):
 //!  1. `code:coverage_support/0`
-//!  2. `erlang:system_info(otp_release)`  -- anchor install start
+//!  2. `erlang:system_info(otp_release)` (anchor install start)
 //!  3. `code:load_binary`
 //!  4. `erly_companion:version/0`
-//!  5. `erly_companion:install_anchor/2` -- anchor install end
+//!  5. `erly_companion:install_anchor/2` (anchor install end)
 //!  6. `erlang:loaded/0`
 //!  7. `code:set_coverage_mode/1`
 //!  8. `erly_companion:update_anchor/2`
@@ -21,6 +21,7 @@ use erly_cover_blocking::{
     AnchorPolicy, CoverClientError, CoverConfig, CoverPath, CoverSession, CoverageMode,
     ModuleFilter,
 };
+use erly_erldist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom_term, charlist, mock_rpc, ok_reply, proper_list};
 use erly_symbols::{Atom, Pid};
@@ -43,8 +44,27 @@ fn make_pid() -> Pid {
     Pid::new(a("target@127.0.0.1"), 77, 0, 1)
 }
 
+fn extract_mf(msg: &DistMessage) -> (String, String) {
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    let Term::Tuple(envelope) = message else {
+        panic!("expected tuple envelope");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request element should be a tuple");
+    };
+    let Term::Atom(m) = &request[1] else {
+        panic!("M should be an atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F should be an atom");
+    };
+    (m.as_str().to_owned(), f.as_str().to_owned())
+}
+
 /// Per F-0006 (probe-first): scripts the "companion already loaded"
-/// branch -- 3 anchor RPCs (system_info -> version -> install_anchor).
+/// branch: 3 anchor RPCs (system_info -> version -> install_anchor).
 fn anchor_install_replies(pid: &Pid) -> Vec<Term> {
     vec![
         charlist("27"),
@@ -381,13 +401,8 @@ fn anchor_required_when_companion_absent() {
 /// transport/timeout error when the mock has no `loaded` reply).
 #[test]
 fn form_patch_explicit_path_proceeds_past_path_resolution() {
-    // Only one reply (coverage_support -> true). After path resolution,
-    // begin() calls erlang:loaded/0 which times out because no reply is
-    // queued. The error must NOT be FormPatchDeferred.
-    let replies = vec![
-        atom_term("true"), // coverage_support
-    ];
-    let (adapter, _sent) = MockAdapter::new(replies);
+    let replies = vec![];
+    let (adapter, sent) = MockAdapter::new(replies);
     let mut rpc = mock_rpc();
     let mut adapter = adapter;
 
@@ -405,6 +420,11 @@ fn form_patch_explicit_path_proceeds_past_path_resolution() {
         !matches!(err, CoverClientError::FormPatchDeferred { .. }),
         "FormPatch path must NOT return FormPatchDeferred (chunk B implemented): {err:?}"
     );
+    let msgs = sent.borrow();
+    assert_eq!(msgs.len(), 1, "expected only erlang:loaded/0");
+    let (module, function) = extract_mf(&msgs[0]);
+    assert_eq!(module, "erlang");
+    assert_eq!(function, "loaded");
 }
 
 /// Auto + Branch mode resolves to FormPatch (not deferred). Verify the path

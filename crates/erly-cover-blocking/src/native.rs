@@ -12,6 +12,7 @@
 //! `tests/unit.rs`.
 
 use erly_etf::{Term, term_to_u64};
+use erly_rpc::is_badrpc;
 use erly_symbols::Atom;
 
 use crate::error::CoverClientError;
@@ -90,9 +91,13 @@ pub fn args_coverage_support() -> Term {
 
 /// Parse the reply from `code:coverage_support/0`.
 ///
-/// Returns `true` when the peer replied `true`, `false` for `false`.
+/// Returns `true` when the peer replied `true`, `false` for `false` or an OTP
+/// release old enough that `code:coverage_support/0` is undefined.
 /// Any other reply shape is `CoverClientError::UnexpectedReply`.
 pub fn parse_coverage_support(reply: Term) -> Result<bool, CoverClientError> {
+    if is_badrpc_undef(&reply) {
+        return Ok(false);
+    }
     match &reply {
         Term::Atom(a) if a.as_str() == "true" => Ok(true),
         Term::Atom(a) if a.as_str() == "false" => Ok(false),
@@ -101,6 +106,29 @@ pub fn parse_coverage_support(reply: Term) -> Result<bool, CoverClientError> {
             term: erly_etf::describe_term(&reply),
         }),
     }
+}
+
+fn is_badrpc_undef(reply: &Term) -> bool {
+    is_badrpc(reply).is_some_and(is_exit_undef)
+}
+
+fn is_exit_undef(reason: &Term) -> bool {
+    let Term::Tuple(elems) = reason else {
+        return false;
+    };
+    if elems.len() != 2 {
+        return false;
+    }
+    let Term::Atom(tag) = &elems[0] else {
+        return false;
+    };
+    if tag.as_str() != "EXIT" {
+        return false;
+    }
+    let Term::Tuple(inner) = &elems[1] else {
+        return false;
+    };
+    matches!(inner.first(), Some(Term::Atom(reason)) if reason.as_str() == "undef")
 }
 
 // ---------------------------------------------------------------------------
@@ -568,6 +596,33 @@ mod tests {
     fn coverage_support_false() {
         let reply = Term::Atom(known_atom("false"));
         assert!(!parse_coverage_support(reply).unwrap());
+    }
+
+    #[test]
+    fn coverage_support_undef_means_no_native_coverage() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("badrpc")),
+            Term::Tuple(vec![
+                Term::Atom(known_atom("EXIT")),
+                Term::Tuple(vec![Term::Atom(known_atom("undef")), Term::Nil]),
+            ]),
+        ]);
+        assert!(!parse_coverage_support(reply).unwrap());
+    }
+
+    #[test]
+    fn coverage_support_other_badrpc_is_unexpected() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("badrpc")),
+            Term::Tuple(vec![
+                Term::Atom(known_atom("EXIT")),
+                Term::Atom(known_atom("badarg")),
+            ]),
+        ]);
+        assert!(matches!(
+            parse_coverage_support(reply),
+            Err(CoverClientError::UnexpectedReply { .. })
+        ));
     }
 
     #[test]

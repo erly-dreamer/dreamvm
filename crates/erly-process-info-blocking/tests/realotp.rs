@@ -12,17 +12,19 @@
 //! - Connect, call `list_processes()`, assert non-empty.
 //! - Pick a pid, call `info(pid)`, assert status / priority / message_queue_len
 //!   are populated.
-//! - Call `info_items(pid, &[Memory, Reductions, Label])`, assert memory and
-//!   reductions are populated (label may be None for an unlabeled process).
+//! - Call `info_items(pid, &[Memory, Reductions])`, assert both fields are
+//!   populated.
 //! - Construct a dead pid, call `info(dead)`, assert `Ok(None)`.
-//! - On OTP 28, `Item::Label` is supported; query it and assert no
+//! - On OTP 27.2+, `Item::Label` is supported; query it and assert no
 //!   `UnexpectedReply` (an unlabeled process returns `{label, undefined}`
 //!   which decodes to `label: Some(None)`).
 
 use std::time::Duration;
 
 use erly_etf::Term;
-use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
+use erly_otp_harness::{
+    OtpFixture, OtpNodeSpec, SentinelStep, expected_otp_release, selected_otp_version,
+};
 use erly_process_info::{ProcessPriority, ProcessStatus};
 use erly_process_info_blocking::{Item, MonitorTarget, ProcessInfoClient, ProcessInfoClientError};
 use erly_symbols::{Atom, Pid};
@@ -42,6 +44,28 @@ fn connect_to_fixture(fixture: &OtpFixture) -> ProcessInfoClient {
             },
         )
         .expect("warmed ProcessInfoClient within 10s")
+}
+
+fn selected_otp_version_pair() -> (u32, u32) {
+    if let Some(version) = selected_otp_version() {
+        let mut parts = version.split('.');
+        let major = parts
+            .next()
+            .and_then(|part| part.parse::<u32>().ok())
+            .unwrap_or(0);
+        let minor = parts
+            .next()
+            .and_then(|part| part.parse::<u32>().ok())
+            .unwrap_or(0);
+        (major, minor)
+    } else {
+        (expected_otp_release().parse::<u32>().unwrap_or(29), 0)
+    }
+}
+
+fn process_label_available() -> bool {
+    let (major, minor) = selected_otp_version_pair();
+    major > 27 || (major == 27 && minor >= 2)
 }
 
 /// Connect, exercise list_processes, info, info_items, and dead-pid handling.
@@ -113,10 +137,13 @@ fn process_info_live_against_real_otp() {
         info.message_queue_len
     );
 
-    // -- info_items: memory + reductions + label --
-    let items = &[Item::Memory, Item::Reductions, Item::Label];
+    // info_items: memory + reductions, plus label where OTP supports it.
+    let mut items = vec![Item::Memory, Item::Reductions];
+    if process_label_available() {
+        items.push(Item::Label);
+    }
     let info2 = live
-        .info_items(pid, items)
+        .info_items(pid, &items)
         .expect("info_items call")
         .expect("process should still be alive");
 
@@ -128,8 +155,12 @@ fn process_info_live_against_real_otp() {
         info2.reductions.is_some(),
         "reductions should be populated when explicitly requested"
     );
-    // Label may be None (unlabeled process returns {label, undefined} -> Some(None))
-    // or Some(None) for the undefined case. Either way the call should not error.
+    if process_label_available() {
+        assert!(
+            info2.label.is_some(),
+            "label should be populated when explicitly requested"
+        );
+    }
     eprintln!(
         "info_items: memory={:?}, reductions={:?}, label={:?}",
         info2.memory, info2.reductions, info2.label
