@@ -543,6 +543,29 @@ impl Scheduler {
                 self.pool.park(&erl_pid);
                 RunResult::Waiting(erl_pid)
             }
+            Err(InterpError::Yielded { resume_ip }) => {
+                // A.3: the process exhausted its reduction budget (or called
+                // `erlang:yield/0`) at a reduction boundary. Unlike a receive,
+                // it stays `Runnable`: re-enqueue it at the tail of its priority
+                // class so every other runnable process at that priority runs
+                // before it resumes. This is what prevents a tight loop in one
+                // process from starving another runnable process.
+                //
+                // `fcalls` is reset to `SLOT_BUDGET` at the top of the next
+                // `run_one` slot that dequeues this PID, so the budget is fresh
+                // on resume.
+                //
+                // OTP: `erts_schedule` re-adds the process to its run queue when
+                // `fcalls` goes non-positive (`erl_process.c`).
+                if let Some(proc) = self.table.get_mut(&erl_pid) {
+                    proc.status = ProcessStatus::Runnable;
+                }
+                if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                    task.interp.ip = resume_ip;
+                }
+                self.pool.reenqueue(erl_pid.clone());
+                RunResult::Yielded(erl_pid)
+            }
             Err(InterpError::Exception(exc)) => {
                 // Uncaught exception: extract the reason term and determine exit kind.
                 //
@@ -926,7 +949,7 @@ mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
-    use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+    use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
     use dreamvm_process::{ProcessPriority, SpawnOpts};
     use dreamvm_term::{AtomIndex, Term};
     use std::collections::HashMap;
@@ -987,6 +1010,60 @@ mod tests {
                 Instruction::Label { n: 1 },
                 Instruction::Move {
                     src: Operand::Literal(Term::from(value)),
+                    dst: Register::X(0),
+                },
+                Instruction::Return,
+            ],
+        )
+    }
+
+    /// Build a tight infinite-loop module: `Label(1); Jump Label(1)`.
+    ///
+    /// Each iteration is two instructions (Label + Jump), so the process burns
+    /// reductions without ever returning. Used to prove the reduction-budget
+    /// preemption yields the slot instead of looping to completion (A.3).
+    fn infinite_loop_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
+        make_module(
+            atom_table,
+            name,
+            "run",
+            0,
+            1,
+            vec![
+                Instruction::Label { n: 1 },
+                Instruction::Jump { label: Label(1) },
+            ],
+        )
+    }
+
+    /// Build a module that calls `erlang:yield/0` once, then returns `ok`.
+    ///
+    /// `Label(1); CallExt erlang:yield/0; Move ok X0; Return`. The `yield/0`
+    /// dispatch zeroes `fcalls`, so the following instruction trips the
+    /// reduction boundary and the process yields the slot -- proving the
+    /// `yield/0` interp-side hookup (A.3).
+    fn yield_once_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
+        let erlang = atom_table.intern("erlang").unwrap();
+        let yield_fn = atom_table.intern("yield").unwrap();
+        let ok = atom_table.intern("ok").unwrap();
+        make_module(
+            atom_table,
+            "yielder",
+            "run",
+            0,
+            1,
+            vec![
+                Instruction::Label { n: 1 },
+                Instruction::CallExt {
+                    arity: 0,
+                    dest: ExtFunc {
+                        module: erlang,
+                        function: yield_fn,
+                        arity: 0,
+                    },
+                },
+                Instruction::Move {
+                    src: Operand::Literal(Term(dreamvm_term::Repr::Atom(ok))),
                     dst: Register::X(0),
                 },
                 Instruction::Return,
@@ -1288,14 +1365,15 @@ mod tests {
     // Test: Reduction budget is reset to SLOT_BUDGET at the start of each slot
     // -----------------------------------------------------------------------
     //
-    // At v0.2 the dispatch_loop does not suspend mid-execution when fcalls
-    // reaches zero -- it continues to completion. The budget reset is still
-    // meaningful: it ensures each slot starts with a fresh budget, so a
-    // process that ran for a long time in a previous slot does not start the
-    // next slot with a negative counter.
+    // The dispatch_loop now suspends at the reduction boundary (A.3): when
+    // `fcalls` reaches zero it returns `Yielded` and the scheduler re-enqueues
+    // the process. The budget reset ensures each slot starts fresh, so a
+    // process that yielded last slot does not start the next slot with a
+    // non-positive counter and immediately re-yield.
     //
     // This test verifies:
-    // 1. A trivial process (< SLOT_BUDGET instructions) exits cleanly.
+    // 1. A trivial process (< SLOT_BUDGET instructions) exits cleanly in one
+    //    slot (it never reaches the reduction boundary).
     // 2. The scheduler correctly marks the process as exited.
 
     #[test]
@@ -1323,6 +1401,149 @@ mod tests {
             result
         );
         assert_eq!(sched.process_count(), 0, "pool must be empty after exit");
+    }
+
+    // -----------------------------------------------------------------------
+    // Test (A.3): a tight infinite loop yields the slot instead of running
+    // to completion -- it does NOT starve another runnable process.
+    // -----------------------------------------------------------------------
+    //
+    // Before A.3, the dispatch loop's yield check was a no-op: a process with
+    // a tight loop ran forever in its slot and `run_one` never returned, so a
+    // second runnable process could never make progress. With reduction-budget
+    // preemption, the looping process yields after SLOT_BUDGET reductions and
+    // the scheduler runs the other process, which exits cleanly.
+
+    #[test]
+    fn tight_loop_yields_and_does_not_starve_other_process() {
+        let atom_table = AtomTable::default();
+        let (loop_mod, loop_fn) = infinite_loop_module(&atom_table, "spinner");
+        let (done_mod, done_fn) = trivial_module(&atom_table, "worker", 42);
+
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // Spawn the spinner FIRST so it is dequeued first. If it ran to
+        // completion (no preemption) the worker would never run.
+        let spinner = sched.spawn(
+            loop_mod,
+            EntryPoint {
+                function: loop_fn,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        let worker = sched.spawn(
+            done_mod,
+            EntryPoint {
+                function: done_fn,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        // Drive a bounded number of slots. The spinner yields each slot; the
+        // worker must exit within a couple of slots. We cap iterations so a
+        // regression (no preemption) fails fast rather than hanging forever.
+        let mut spinner_yielded = false;
+        let mut worker_exited = false;
+        for _ in 0..16 {
+            match sched.run_one() {
+                RunResult::Yielded(pid) => {
+                    assert_eq!(pid, spinner, "only the spinner should yield");
+                    spinner_yielded = true;
+                }
+                RunResult::Exited(pid, ExitReason::Normal, _) => {
+                    assert_eq!(pid, worker, "only the worker should exit");
+                    worker_exited = true;
+                    break;
+                }
+                other => panic!("unexpected run result: {:?}", other),
+            }
+        }
+
+        assert!(
+            spinner_yielded,
+            "the tight-loop process must yield the slot (A.3 preemption)"
+        );
+        assert!(
+            worker_exited,
+            "the worker must make progress -- the spinner must not starve it"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test (A.3): a single tight-loop process yields rather than hanging.
+    // -----------------------------------------------------------------------
+    //
+    // Pins the mechanism directly: one slot of a tight loop returns Yielded
+    // (not Drained, not Exited), and the resume IP is set so the next slot
+    // continues the loop.
+
+    #[test]
+    fn tight_loop_single_process_yields_each_slot() {
+        let atom_table = AtomTable::default();
+        let (loop_mod, loop_fn) = infinite_loop_module(&atom_table, "spinner");
+
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        let spinner = sched.spawn(
+            loop_mod,
+            EntryPoint {
+                function: loop_fn,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        for _ in 0..4 {
+            match sched.run_one() {
+                RunResult::Yielded(pid) => assert_eq!(pid, spinner),
+                other => panic!("tight loop must yield, got: {:?}", other),
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Test (A.3): `erlang:yield/0` forces a yield, then the process resumes
+    // and exits.
+    // -----------------------------------------------------------------------
+    //
+    // `yield/0` zeroes `fcalls` at its dispatch site (mirroring OTP `bif.c`
+    // `yield_0`), so the next instruction trips the reduction boundary and the
+    // process surrenders the slot. On the following slot the budget is reset
+    // and the process runs `Move ok` / `Return` to completion.
+
+    #[test]
+    fn yield_bif_forces_a_yield_then_process_completes() {
+        let atom_table = AtomTable::default();
+        let (module, func_idx) = yield_once_module(&atom_table);
+
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        let pid = sched.spawn(
+            module,
+            EntryPoint {
+                function: func_idx,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        // Slot 1: the process calls yield/0 (well under SLOT_BUDGET), which
+        // zeroes fcalls; the next instruction yields the slot.
+        let slot1 = sched.run_one();
+        assert!(
+            matches!(slot1, RunResult::Yielded(ref p) if p == &pid),
+            "erlang:yield/0 must force a yield even though the budget was not \
+             naturally exhausted; got: {:?}",
+            slot1
+        );
+
+        // Slot 2: fresh budget; the process finishes and exits normally.
+        let slot2 = sched.run_one();
+        assert!(
+            matches!(slot2, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &pid),
+            "process must exit normally after resuming from yield/0; got: {:?}",
+            slot2
+        );
     }
 
     // -----------------------------------------------------------------------

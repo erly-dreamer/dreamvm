@@ -413,6 +413,30 @@ pub enum InterpError {
         /// resumes from the correct point.
         resume_ip: usize,
     },
+
+    /// The process exhausted its reduction budget (or called `erlang:yield/0`)
+    /// at a reduction boundary and surrendered the scheduler slot.
+    ///
+    /// This is not an error; it is BEAM's cooperative-preemption path. The
+    /// scheduler re-enqueues the process as `Runnable` (it is NOT parked, unlike
+    /// [`Self::WaitingForMessage`]) and resumes it at `resume_ip` on a later
+    /// slot, after running other runnable processes.
+    ///
+    /// `resume_ip` is the instruction that was about to execute when the budget
+    /// hit zero -- the yield check fires before the instruction body runs, so
+    /// the process resumes by re-fetching and executing that same instruction.
+    ///
+    /// OTP: the C BEAM checks `c_p->fcalls` at every function-call boundary; when
+    /// it goes non-positive the process is rescheduled (`erts_schedule` in
+    /// `erl_process.c`). `erlang:yield/0` forces this by setting `c_p->fcalls = 0`
+    /// (`bif.c` `yield_0`).
+    #[error("process yielded (resume ip: {resume_ip})")]
+    Yielded {
+        /// Instruction pointer to resume at when the scheduler reschedules the
+        /// process. Points at the not-yet-executed instruction at the moment of
+        /// the yield.
+        resume_ip: usize,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -949,7 +973,12 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // via the same ctx the caller is holding. No type erasure or raw
         // pointer is needed: the GAT lets layer-5 name the layer-7 context
         // type without spelling it.
-        let result = dispatch_loop::<P>(self, &module, &bif_table, ctx);
+        // `preemptible = false`: this nested loop drives a HO-BIF's fun
+        // argument. It must not yield mid-flight -- `apply_fun` cannot resume a
+        // yielded/parked closure body and would surface the `Yielded` as an
+        // interpreter fault. The fun runs to completion within the slot, then
+        // the top-level loop honours the reduction boundary at the next op.
+        let result = dispatch_loop::<P>(self, &module, &bif_table, ctx, false);
 
         // Restore interpreter state after the recursive call.
         self.ip = saved_ip;
@@ -1023,7 +1052,9 @@ impl<P: SchedulingPolicy> Dispatcher<P> {
         bif_table: &dreamvm_bif_erlang::BifTable,
         proc_ctx: Option<&mut ProcessBifCtx<'_>>,
     ) -> Result<Term, InterpError> {
-        dispatch_loop::<P>(process, module, bif_table, proc_ctx)
+        // Top-level slot entry: preemptible so the reduction boundary yields
+        // and handles signals (A.3 / A.15).
+        dispatch_loop::<P>(process, module, bif_table, proc_ctx, true)
     }
 }
 
@@ -1053,7 +1084,10 @@ pub fn run(
     bif_table: &dreamvm_bif_erlang::BifTable,
     proc_ctx: Option<&mut ProcessBifCtx<'_>>,
 ) -> Result<Term, InterpError> {
-    dispatch_loop::<LatencyPolicy>(process, module, bif_table, proc_ctx)
+    // `preemptible = false`: the free `run` surface runs to completion with no
+    // scheduler to yield into (v0.1 single-call semantics). The scheduler path
+    // drives processes via `Dispatcher::run`, which is preemptible.
+    dispatch_loop::<LatencyPolicy>(process, module, bif_table, proc_ctx, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1115,7 +1149,108 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
     process.set_args(args);
     process.ip = entry_ip;
 
-    dispatch_loop::<P>(&mut process, module, bif_table, None)
+    // `preemptible = false`: single-call convenience with no scheduler.
+    dispatch_loop::<P>(&mut process, module, bif_table, None, false)
+}
+
+// ---------------------------------------------------------------------------
+// drain_signals -- shared signal-queue drain (A.15)
+// ---------------------------------------------------------------------------
+
+/// Drain and handle all pending signals for `caller_erl_pid`.
+///
+/// Shared by two dispatch-loop sites:
+///
+///   1. `LoopRec` (receive): OTP drains the middle queue at the `loop_rec__`
+///      entry point before scanning the mailbox.
+///   2. The reduction boundary (A.15): OTP calls `erts_proc_sig_handle_incoming`
+///      from the scheduler's reduction accounting, not only at receive. A
+///      non-`trap_exit` process carrying a queued abnormal-`Exit` signal must
+///      therefore terminate even while running a long non-receiving loop, not
+///      just when it next reaches a `receive`.
+///
+/// Per-signal handling is identical at both sites because the semantics are
+/// the same -- only the *trigger point* differs:
+///
+///   - `Exit`: routed through [`SignalDispatch::deliver_exit_signal`], which
+///     honours `trap_exit` (abnormal exit becomes an `{'EXIT', From, Reason}`
+///     mailbox message for trap processes; a kill bypasses `trap_exit`; a
+///     `normal`-reason exit to a non-trap process is silently consumed). When
+///     it reports the process died, this returns `Err(Exception::exit(killed))`
+///     so the caller propagates the termination via the normal exception path
+///     (the scheduler reads the recorded exit reason from process status, not
+///     this sentinel term).
+///   - `Down`: converted to a `{'DOWN', Ref, process, Pid, Reason}` mailbox
+///     message regardless of `trap_exit`.
+///   - `Monitor` / `Link` / `Unlink`: update the process's monitor/link sets.
+///
+/// Returns `Ok(())` when the queue is drained and the process is still alive.
+///
+/// OTP source: `handle_exit_signal` / `convert_prepared_down_message` and the
+/// link/monitor signal handlers in `erl_proc_sig_queue.c`.
+fn drain_signals(
+    ctx: &mut ProcessBifCtx<'_>,
+    caller_erl_pid: &erly_symbols::Pid,
+) -> Result<(), InterpError> {
+    loop {
+        let signal = ctx
+            .table
+            .get_mut(caller_erl_pid)
+            .and_then(|p| p.next_signal());
+        match signal {
+            None => break,
+            Some(Signal::Exit { from, reason, .. }) => {
+                let died = if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                    SignalDispatch::deliver_exit_signal(proc, &from, reason, ctx.atom_table)
+                } else {
+                    false
+                };
+                if died {
+                    let killed_idx = ctx
+                        .atom_table
+                        .intern("killed")
+                        .expect("atom table cap exceeded");
+                    return Err(InterpError::Exception(dreamvm_error::Exception::exit(
+                        Term(Repr::Atom(killed_idx)),
+                    )));
+                }
+            }
+            Some(Signal::Down {
+                ref_id,
+                pid,
+                reason,
+            }) => {
+                let msg = dreamvm_process::signal_queue::down_message(
+                    &ref_id,
+                    &pid,
+                    reason,
+                    ctx.atom_table,
+                );
+                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                    proc.mailbox.push(msg);
+                }
+            }
+            Some(Signal::Monitor { ref_id, by }) => {
+                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                    let observer_erl_pid = by.inner().clone();
+                    proc.monitors_in.insert(ref_id, observer_erl_pid);
+                }
+            }
+            Some(Signal::Link { from }) => {
+                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                    let from_erl_pid = from.inner().clone();
+                    proc.links.insert(from_erl_pid);
+                }
+            }
+            Some(Signal::Unlink { from }) => {
+                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                    let from_erl_pid = from.inner().clone();
+                    proc.links.remove(&from_erl_pid);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1135,16 +1270,22 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
 /// the main `BifTable` has no match for an MFA. When `None`, an unmatched
 /// external call returns `UnsupportedInstruction` (same as v0.1 behaviour).
 ///
-/// v0.1 note: the yield path (`P::YieldStrategy::should_yield`) is present but
-/// there is no scheduler to yield into. When `ALLOW_PREEMPTION = true` and the
-/// budget hits zero, the counter saturates and execution continues; the
-/// scheduler integration (v0.2 `dreamvm-sched`) will wire the actual yield
-/// return here.
+/// Preemption (A.3 / A.15): the top-level invocation (the one the scheduler
+/// drives per slot) honours the reduction boundary -- it yields and handles
+/// signals when the budget is exhausted. Nested invocations (the recursive
+/// call from [`ProcessImpl::apply_fun`] driving a higher-order BIF's fun
+/// argument) pass `preemptible = false`: a BIF is not preempted mid-execution
+/// in OTP either (the yield happens at the next bytecode boundary, after the
+/// BIF returns), and `apply_fun` cannot resume a parked/yielded closure body --
+/// it would surface a `Yielded`/`WaitingForMessage` as an interpreter fault.
+/// So a long HO-BIF callback runs to completion within the slot, which is the
+/// BEAM-faithful behaviour (a BIF may overrun the reduction boundary).
 fn dispatch_loop<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
     bif_table: &dreamvm_bif_erlang::BifTable,
     mut proc_ctx: Option<&mut ProcessBifCtx<'_>>,
+    preemptible: bool,
 ) -> Result<Term, InterpError> {
     // Current module Arc -- mutable to support cross-module CallExt dispatch.
     //
@@ -1243,20 +1384,44 @@ fn dispatch_loop<P: SchedulingPolicy>(
         let cost = P::CostModel::cost(instr);
         process.fcalls = process.fcalls.saturating_sub(cost as i32);
 
-        // Yield check.
+        // Reduction boundary (A.3 preemption + A.15 signal check).
         //
         // When `P::ALLOW_PREEMPTION = false` (CooperativePolicy, OsThreadPolicy)
         // the compiler sees `if false { ... }` here and removes the block
-        // entirely. When true, `P::YieldStrategy::should_yield` is inlined; at
-        // v0.1 there is no scheduler so we continue regardless.
+        // entirely -- the hot path pays nothing. When `true`,
+        // `P::YieldStrategy::should_yield` is inlined; on the `LatencyPolicy`
+        // path it fires when `fcalls <= 0`, i.e. once per slot of `SLOT_BUDGET`
+        // reductions. This is DREAM's reduction boundary: the point where OTP's
+        // `erl_process.c` reschedules and runs `erts_proc_sig_handle_incoming`.
         //
-        // v0.2: replace this stub with the actual scheduler return.
-        if P::ALLOW_PREEMPTION && P::YieldStrategy::should_yield(process.fcalls) {
-            // Yield path: at v0.1 the scheduler does not exist; execution
-            // continues past this point.
-            // B2: when the scheduler return lands here, reset fcalls to
-            // P::SLOT_BUDGET on resume; otherwise the predicate fires every
-            // instruction past zero.
+        // We do BOTH things OTP does at this boundary, in OTP's order:
+        //
+        //   1. (A.15) Handle pending signals. A non-`trap_exit` process carrying
+        //      a queued abnormal `Exit` signal must terminate here even though it
+        //      is not in a `receive` -- otherwise a long non-receiving loop would
+        //      ignore a linked process's death until it happened to hit a
+        //      `LoopRec`. `drain_signals` returns `Err(Exception)` on a kill,
+        //      which propagates (bypassing catch frames, like the `LoopRec`
+        //      drain) so the scheduler observes the abnormal exit.
+        //
+        //   2. (A.3) Yield. Returning `Yielded { resume_ip }` surrenders the
+        //      slot to the scheduler, which re-enqueues this process as
+        //      `Runnable` and runs another runnable process before resuming it
+        //      here. `resume_ip` is the not-yet-executed instruction (the yield
+        //      check precedes the instruction body), so resume re-fetches it.
+        //      The scheduler resets `fcalls` to `P::SLOT_BUDGET` at the next
+        //      slot, so the predicate does not re-fire immediately on resume.
+        //
+        // `erlang:yield/0` forces this path by zeroing `fcalls` at its dispatch
+        // site (see the BIF-dispatch arms), matching `bif.c` `yield_0`.
+        if preemptible && P::ALLOW_PREEMPTION && P::YieldStrategy::should_yield(process.fcalls) {
+            if let Some(ctx) = proc_ctx.as_mut() {
+                let caller_erl_pid = process.pid.inner().clone();
+                drain_signals(ctx, &caller_erl_pid)?;
+            }
+            return Err(InterpError::Yielded {
+                resume_ip: process.ip,
+            });
         }
 
         match instr {
@@ -1596,6 +1761,19 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     // pushed, so advance past the call_ext like any
                                     // other expression-yielding opcode.
                                     process.ip += 1;
+                                    // A.3 yield/0 hookup: `erlang:yield/0` is a pure
+                                    // BIF that returns `true`; its scheduler effect
+                                    // (force a reschedule) cannot be expressed inside
+                                    // bif-erlang because `fcalls` lives here on
+                                    // `ProcessImpl`. Mirror OTP `bif.c` `yield_0` by
+                                    // zeroing the reduction counter so the next
+                                    // reduction-boundary check yields the slot.
+                                    if module_name == "erlang"
+                                        && func_name == "yield"
+                                        && dest.arity == 0
+                                    {
+                                        process.fcalls = 0;
+                                    }
                                 }
                                 Err(exc) => {
                                     raise_exc!(exc);
@@ -2141,6 +2319,16 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             match bif_table.dispatch(bif_ref, &args) {
                                 Ok(result) => {
                                     process.x_regs[0] = result;
+                                    // A.3 yield/0 hookup (tail-call form): zero the
+                                    // reduction counter so the next reduction-boundary
+                                    // check yields the slot. See the CallExt arm for
+                                    // the full rationale (OTP `bif.c` `yield_0`).
+                                    if module_name == "erlang"
+                                        && func_name == "yield"
+                                        && dest.arity == 0
+                                    {
+                                        process.fcalls = 0;
+                                    }
                                     // Tail call: do not push a return frame; pop the
                                     // current one (same as Return).
                                     match process.call_stack.pop() {
@@ -2877,145 +3065,16 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // ------------------------------------------------------------------
             Instruction::LoopRec { fail, dst } => {
                 // ---- Signal drain ----
+                //
+                // Before scanning the mailbox, drain the signal queue (Exit may
+                // kill the process; Down/Monitor/Link/Unlink update state or
+                // deliver a mailbox message). Shared with the reduction-boundary
+                // drain (A.15) via `drain_signals`. A kill propagates as an
+                // `Err(Exception)` here, bypassing any catch/try frames -- an
+                // exit-signal termination is not a catchable in-code exception.
                 if let Some(ctx) = proc_ctx.as_mut() {
                     let caller_erl_pid = process.pid.inner().clone();
-                    // Check for pending signals before touching the mailbox.
-                    // Use a loop: drain all signals in the queue before
-                    // proceeding to the message scan.
-                    loop {
-                        // Take the next signal from the process's signal queue.
-                        let signal = ctx
-                            .table
-                            .get_mut(&caller_erl_pid)
-                            .and_then(|p| p.next_signal());
-                        match signal {
-                            None => break, // Queue drained.
-                            Some(Signal::Exit { from, reason, .. }) => {
-                                // Deliver exit signal to this process.
-                                //
-                                // OTP: `handle_exit_signal` in
-                                // `erl_proc_sig_queue.c:4633`.
-                                //
-                                // kill bypasses trap_exit; the process dies
-                                // with reason `killed`.
-                                //
-                                // Normal exit with trap_exit=false: silently
-                                // consumed (no effect, no message).
-                                //
-                                // Normal exit with trap_exit=true: converted
-                                // to `{'EXIT', From, normal}` in the mailbox.
-                                //
-                                // Abnormal exit with trap_exit=false: process
-                                // transitions to `Exiting(reason)`.
-                                //
-                                // Abnormal exit with trap_exit=true: converted
-                                // to `{'EXIT', From, Reason}` in the mailbox.
-                                // TODO(F1): When F1 migrates the synchronous
-                                // `bif_exit_2` dispatch path to push Exit
-                                // signals via `push_signal` instead of calling
-                                // `deliver_exit_signal` directly, this arm will
-                                // be the sole kill path for all exits. Verify
-                                // then that `run_one`'s subsequent
-                                // `exit_process` call (triggered by the
-                                // Exception return below) does not double-
-                                // propagate to links already visited by
-                                // `deliver_exit_signal`'s link-set walk. The
-                                // double-propagation is benign today (both walks
-                                // are idempotent via `SignalDispatch`), but
-                                // fragile once `exit_process` gains side-effects.
-                                let died = if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
-                                    SignalDispatch::deliver_exit_signal(
-                                        proc,
-                                        &from,
-                                        reason,
-                                        ctx.atom_table,
-                                    )
-                                } else {
-                                    false
-                                };
-                                if died {
-                                    // Process is now Exiting -- stop executing.
-                                    // Return an exception so the scheduler sees
-                                    // the process as having exited abnormally.
-                                    // The exact reason is already recorded in
-                                    // the process's status; use `killed` as the
-                                    // sentinel (the scheduler reads status, not
-                                    // this term, for the actual reason).
-                                    let killed_idx = ctx
-                                        .atom_table
-                                        .intern("killed")
-                                        .expect("atom table cap exceeded");
-                                    return Err(InterpError::Exception(
-                                        dreamvm_error::Exception::exit(Term(Repr::Atom(
-                                            killed_idx,
-                                        ))),
-                                    ));
-                                }
-                            }
-                            Some(Signal::Down {
-                                ref_id,
-                                pid,
-                                reason,
-                            }) => {
-                                // Convert to `{'DOWN', Ref, process, Pid, Reason}`
-                                // and push into the regular mailbox.
-                                //
-                                // OTP: `convert_prepared_down_message` in
-                                // `erl_proc_sig_queue.c`. DOWN signals always
-                                // become mailbox messages regardless of
-                                // trap_exit.
-                                let msg = dreamvm_process::signal_queue::down_message(
-                                    &ref_id,
-                                    &pid,
-                                    reason,
-                                    ctx.atom_table,
-                                );
-                                if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
-                                    proc.mailbox.push(msg);
-                                    // Waking self: the message we just pushed
-                                    // will be visible to the upcoming LoopRec
-                                    // scan below, so no explicit self-wakeup
-                                    // is needed.
-                                }
-                            }
-                            Some(Signal::Monitor { ref_id, by }) => {
-                                // Record the incoming monitor in monitors_in.
-                                //
-                                // OTP: the monitor setup path in
-                                // `erts_proc_sig_send_monitor` -- after the
-                                // signal is received, the target process records
-                                // the observer in its `monitors_in` table so it
-                                // can deliver DOWN on exit.
-                                if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
-                                    // monitors_in is keyed by ref (value = observer PID).
-                                    let observer_erl_pid = by.inner().clone();
-                                    proc.monitors_in.insert(ref_id, observer_erl_pid);
-                                }
-                            }
-                            Some(Signal::Link { from }) => {
-                                // Insert the linker's pid into our links set.
-                                //
-                                // OTP: `erts_link_tree_insert` called on the
-                                // receiver's link tree when processing a
-                                // `ERTS_SIG_Q_OP_LINK` signal.
-                                if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
-                                    let from_erl_pid = from.inner().clone();
-                                    proc.links.insert(from_erl_pid);
-                                }
-                            }
-                            Some(Signal::Unlink { from }) => {
-                                // Remove the unlinker's pid from our links set.
-                                //
-                                // OTP: `erts_link_tree_delete` called on the
-                                // receiver's link tree when processing a
-                                // `ERTS_SIG_Q_OP_UNLINK` signal.
-                                if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
-                                    let from_erl_pid = from.inner().clone();
-                                    proc.links.remove(&from_erl_pid);
-                                }
-                            }
-                        }
-                    }
+                    drain_signals(ctx, &caller_erl_pid)?;
                 }
 
                 let has_msg = if let Some(ctx) = proc_ctx.as_mut() {
@@ -5924,9 +5983,14 @@ mod tests {
             module_table: None,
         };
 
-        let result =
-            dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx))
-                .expect("dispatch_loop must succeed");
+        let result = dispatch_loop::<LatencyPolicy>(
+            &mut process,
+            &module,
+            &bif_table,
+            Some(&mut ctx),
+            false,
+        )
+        .expect("dispatch_loop must succeed");
 
         // The result must be a Pid equal to the caller's Pid.
         assert!(

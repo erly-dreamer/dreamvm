@@ -108,6 +108,48 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
     (module, func_name)
 }
 
+/// Build a `DreamModule` that loops forever WITHOUT ever entering a receive.
+///
+/// Bytecode layout:
+/// ```
+/// Label(1)  <- function entry
+///   Jump Label(1)   <- tight loop; never reaches a LoopRec
+/// ```
+///
+/// This is the A.15 scenario: a process that never reaches `LoopRec` would,
+/// before A.15, ignore a queued abnormal Exit signal indefinitely. With the
+/// reduction-boundary signal check, the signal is handled at the slot boundary
+/// and a non-trap process dies.
+fn spin_forever_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
+    let mod_name = atom_table.intern("spin_test").expect("intern");
+    let func_name = atom_table.intern("run").expect("intern");
+
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::Jump { label: Label(1) },
+    ];
+
+    let mut label_offsets = HashMap::new();
+    for (i, instr) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            label_offsets.insert(Label(*n), i);
+        }
+    }
+
+    let module = DreamModule {
+        name: mod_name,
+        functions: vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    };
+
+    (module, func_name)
+}
+
 /// Make a fresh `ErlPid` from the nonode@nohost atom for use as a signal sender.
 fn dummy_sender_pid(n: u32) -> dreamvm_term::Pid {
     let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
@@ -288,5 +330,150 @@ fn signal_drain_exit_converts_to_message_when_trap_exit_true() {
     assert!(
         !sched.process_table().contains(&pid),
         "normally-exited process must be removed from the process table"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 3 (A.15): a non-trap process in a NON-RECEIVING loop dies on an Exit
+// signal handled at the reduction boundary -- not only at a receive.
+//
+// Scenario:
+//   1. Spawn a process running `loop -> loop end` (never reaches a receive).
+//   2. Run one slot: the process burns its reduction budget and yields
+//      (RunResult::Yielded) -- it never parks and never exits on its own.
+//   3. Push Signal::Exit { reason: Abnormal("die"), link_exit: false }.
+//   4. Run more slots: at the next reduction boundary the dispatch loop drains
+//      the signal queue (A.15) and, since trap_exit is false and the reason is
+//      abnormal, the process dies.
+//
+// Before A.15 the signal was only drained at LoopRec, so this loop would spin
+// forever and never observe the linked-exit. The bounded slot cap turns that
+// regression into a test failure rather than a hang.
+//
+// OTP: `erts_proc_sig_handle_incoming` is invoked from the scheduler's
+// reduction accounting (`erl_process.c`), not only from the receive path.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
+    let mut sched = make_scheduler();
+    let (module, func_idx) = spin_forever_module(sched.atom_table());
+
+    let pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: func_idx,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Slot 1: the tight loop exhausts its budget and yields -- it never parks.
+    let slot1 = sched.run_one();
+    assert!(
+        matches!(slot1, RunResult::Yielded(ref p) if p == &pid),
+        "non-receiving loop must yield at the reduction boundary; got: {:?}",
+        slot1
+    );
+
+    // Push an abnormal Exit signal, as a linked process's death would.
+    let from = dummy_sender_pid(997);
+    let die_reason = {
+        let die_idx = sched.atom_table().intern("die").expect("intern");
+        ExitReason::Abnormal(Term(Repr::Atom(die_idx)))
+    };
+    sched
+        .process_table_mut()
+        .get_mut(&pid)
+        .expect("target must be in table")
+        .push_signal(Signal::Exit {
+            from,
+            reason: die_reason,
+            link_exit: false,
+        });
+    // The process is already Runnable (it yielded), so no wake is needed.
+
+    // Drive bounded slots: the process must die at a reduction boundary.
+    let mut died = false;
+    for _ in 0..4 {
+        match sched.run_one() {
+            RunResult::Exception(ref p, _) if p == &pid => {
+                died = true;
+                break;
+            }
+            RunResult::Yielded(ref p) if p == &pid => continue,
+            other => panic!("unexpected run result: {:?}", other),
+        }
+    }
+
+    assert!(
+        died,
+        "a non-trap process in a non-receiving loop must die on a queued \
+         abnormal Exit signal (A.15 reduction-boundary signal check)"
+    );
+    assert!(
+        !sched.process_table().contains(&pid),
+        "exited process must be removed from the process table"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 4 (A.15): a NORMAL-reason exit to a non-trap process in a loop is a
+// no-op -- the loop keeps yielding, it does NOT die.
+//
+// This pins the semantics boundary: only abnormal exits kill a non-trap
+// process. A `normal`-reason exit signal is silently consumed (OTP
+// `handle_exit_signal` trap_exit gate). The process must therefore keep
+// yielding, not terminate.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn signal_drain_at_reduction_boundary_normal_exit_is_noop() {
+    let mut sched = make_scheduler();
+    let (module, func_idx) = spin_forever_module(sched.atom_table());
+
+    let pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: func_idx,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    let slot1 = sched.run_one();
+    assert!(
+        matches!(slot1, RunResult::Yielded(ref p) if p == &pid),
+        "loop must yield; got: {:?}",
+        slot1
+    );
+
+    // Push a NORMAL-reason exit signal -- a no-op for a non-trap process.
+    let from = dummy_sender_pid(996);
+    sched
+        .process_table_mut()
+        .get_mut(&pid)
+        .expect("target must be in table")
+        .push_signal(Signal::Exit {
+            from,
+            reason: ExitReason::Normal,
+            link_exit: false,
+        });
+
+    // The process must keep yielding, never dying.
+    for _ in 0..4 {
+        match sched.run_one() {
+            RunResult::Yielded(ref p) if p == &pid => continue,
+            other => panic!(
+                "normal-reason exit must be a no-op; process must keep \
+                 yielding, got: {:?}",
+                other
+            ),
+        }
+    }
+
+    assert!(
+        sched.process_table().contains(&pid),
+        "process must still be alive after a normal-reason exit signal"
     );
 }
