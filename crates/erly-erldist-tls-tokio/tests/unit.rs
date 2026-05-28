@@ -358,6 +358,44 @@ async fn health_check_does_not_lose_application_messages() {
 }
 
 // ---------------------------------------------------------------------------
+// peer_certificate: accessor returns the server's leaf cert in ServerAuth mode
+// ---------------------------------------------------------------------------
+
+/// In ServerAuth mode the client verifies the server certificate during the
+/// TLS handshake. rustls retains the chain on the ClientConnection for the
+/// connection's lifetime. The accessor must return the leaf cert matching the
+/// fixture's server cert DER.
+///
+/// OTP equivalent: after `ssl:connect/4` succeeds, `ssl:peercert(Sock)`
+/// returns the peer certificate. We model the same post-handshake accessor.
+#[tokio::test]
+async fn peer_certificate_returns_server_cert_in_server_auth_mode() {
+    let certs = generate_test_certs();
+    let (client_conn, server_conn) = connect_and_accept(
+        server_auth_tls_config(&certs),
+        server_auth_server_config(&certs),
+    )
+    .await;
+
+    // Initiator side: verified the server cert; rustls retains the chain.
+    let leaf = client_conn
+        .peer_certificate()
+        .expect("client must see server cert in ServerAuth mode");
+    assert_eq!(
+        leaf.as_ref(),
+        certs.server_cert_der.as_slice(),
+        "client-side peer cert must match the server cert fixture"
+    );
+
+    // Acceptor side: ServerAuth mode requires no client cert; the server
+    // saw no peer certificate.
+    assert!(
+        server_conn.peer_certificate().is_none(),
+        "server side must return None in ServerAuth mode (no client cert)"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // F-0005: check_ip rejects peers outside the local subnet
 // ---------------------------------------------------------------------------
 

@@ -373,6 +373,28 @@ impl TlsDistConnection {
         self.cipher_suite
     }
 
+    /// The peer's leaf certificate, as presented during the TLS handshake.
+    ///
+    /// Returns the first element of the peer certificate chain (the end-entity
+    /// certificate). `None` in two cases:
+    ///
+    /// - The connection was established in `TlsClientMode::Insecure` or
+    ///   `TlsServerMode::Insecure` and the peer sent no certificate.
+    /// - The connection has been closed (the stream has been taken on drop).
+    ///
+    /// OTP equivalent: `ssl:peercert/1`. rustls retains the negotiated peer
+    /// certificate chain for the connection's lifetime via
+    /// `CommonState::peer_certificates()`, accessible through the inner
+    /// rustls `Connection` at `get_ref().1`.
+    pub fn peer_certificate(&self) -> Option<&rustls::pki_types::CertificateDer<'static>> {
+        let stream = self.tls_stream.as_ref()?;
+        let certs = match stream {
+            TlsStream::Client(s) => s.get_ref().1.peer_certificates(),
+            TlsStream::Server(s) => s.get_ref().1.peer_certificates(),
+        }?;
+        certs.first()
+    }
+
     /// Register a [`TrafficObserver`] to observe every frame this connection
     /// decodes or encodes.
     pub fn set_traffic_observer(&mut self, observer: Arc<dyn TrafficObserver>) {

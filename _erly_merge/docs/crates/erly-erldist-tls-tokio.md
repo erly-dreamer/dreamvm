@@ -78,6 +78,12 @@ impl TlsDistConnection {
     pub fn local_creation(&self) -> u32;
     pub fn negotiated_tls_version(&self) -> rustls::ProtocolVersion;
     pub fn negotiated_cipher_suite(&self) -> rustls::SupportedCipherSuite;
+    /// Leaf cert from the peer's TLS certificate chain. None if the peer
+    /// sent no cert (e.g. Insecure-mode acceptor side) or after close.
+    /// OTP equivalent: ssl:peercert/1. rustls retains the chain for the
+    /// connection's lifetime via CommonState::peer_certificates().
+    pub fn peer_certificate(&self)
+        -> Option<&rustls::pki_types::CertificateDer<'static>>;
     pub fn pending_write_bytes(&self) -> usize;
     pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent>;
     pub fn stats(&self) -> TlsDistConnectionStats;
@@ -184,13 +190,6 @@ from a dedicated task.
 #### Deferred
 - **TLS 1.2 fallback knob.** Default supports TLS 1.2 and 1.3;
   further tuning deferred until a consumer needs it.
-- **Peer certificate accessor** (`peer_certificate() ->
-  Option<&CertificateDer>`). Neither this crate nor
-  `erly-erldist-tls-blocking` exposes a post-handshake
-  cert accessor; `tokio-rustls`'s `TlsStream` does not keep
-  the peer cert alive on the `ServerConnection` / `ClientConnection`
-  after the handshake. Deferred until a consumer surfaces the
-  need and we can anchor the API shape.
 
 ## Definition of done
 

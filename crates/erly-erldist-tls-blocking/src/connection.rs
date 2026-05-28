@@ -85,6 +85,13 @@ impl TlsStream {
             TlsStream::Server(s) => s.conn.negotiated_cipher_suite(),
         }
     }
+
+    pub fn peer_certificates(&self) -> Option<&[rustls::pki_types::CertificateDer<'static>]> {
+        match self {
+            TlsStream::Client(s) => s.conn.peer_certificates(),
+            TlsStream::Server(s) => s.conn.peer_certificates(),
+        }
+    }
 }
 
 impl Read for TlsStream {
@@ -316,6 +323,23 @@ impl TlsDistConnection {
     /// The cipher suite negotiated during the TLS handshake.
     pub fn negotiated_cipher_suite(&self) -> rustls::SupportedCipherSuite {
         self.cipher_suite
+    }
+
+    /// The peer's leaf certificate, as presented during the TLS handshake.
+    ///
+    /// Returns the first element of the peer certificate chain (the end-entity
+    /// certificate). `None` in two cases:
+    ///
+    /// - The connection was established in `TlsClientMode::Insecure` or
+    ///   `TlsServerMode::Insecure` and the peer sent no certificate.
+    /// - The connection has been closed (the stream has been taken on drop).
+    ///
+    /// OTP equivalent: `ssl:peercert/1`. rustls retains the negotiated peer
+    /// certificate chain for the connection's lifetime via
+    /// `CommonState::peer_certificates()`, accessible through `.conn` on the
+    /// `StreamOwned` wrapper.
+    pub fn peer_certificate(&self) -> Option<&rustls::pki_types::CertificateDer<'static>> {
+        self.stream.as_ref()?.peer_certificates()?.first()
     }
 
     /// Number of bytes currently queued in the write buffer.

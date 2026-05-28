@@ -80,6 +80,12 @@ impl TlsDistConnection {
     pub fn negotiated_flags(&self) -> DFlags;
     pub fn negotiated_tls_version(&self) -> rustls::ProtocolVersion;
     pub fn negotiated_cipher_suite(&self) -> rustls::SupportedCipherSuite;
+    /// Leaf cert from the peer's TLS certificate chain. None if the peer
+    /// sent no cert (e.g. Insecure-mode acceptor side) or after close.
+    /// OTP equivalent: ssl:peercert/1. rustls retains the chain for the
+    /// connection's lifetime via CommonState::peer_certificates().
+    pub fn peer_certificate(&self)
+        -> Option<&rustls::pki_types::CertificateDer<'static>>;
     pub fn close(self) -> Result<(), TlsDistBlockingError>;
 
     /// Mirrors the plaintext sibling's lifecycle stream.
