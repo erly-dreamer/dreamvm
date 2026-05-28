@@ -79,6 +79,17 @@ Definition of done for this chunk:
   group-leader behaviour; erpc-host's alias-reply / abandon /
   noconnection; code-host's load_module mutation; pg-host's
   cluster-wide CRDT broadcast.
+- **`erly-node-tokio` link subsystem + outbound monitor/link
+  wire-send** (OTP-parity vs the blocking node). Mirror
+  `erly-node-blocking`'s `links.rs` (`link` / `unlink`, EXIT
+  propagation, nodedown EXIT), and emit outbound `MonitorP` /
+  `DemonitorP` / `Link` / `UnlinkId`. Monitor *nodedown* DOWNs
+  (pid + `{Name, Node}`, `noconnection`) are wired; until the
+  wire-send lands, remote monitors fire DOWN only on nodedown,
+  not on remote-process exit. Also: local-name monitor DOWN on
+  local exit, and mailbox-slot cleanup on peer/handle teardown.
+  Detail in the `erly-node-tokio` scope-doc Deferred section.
+  **Trigger:** the next node-tokio fidelity pass.
 
 ## Last completed
 
@@ -190,10 +201,14 @@ runs.
   `DecodeAfterHandshake`). ADR 0026 declined it because those carry
   typed sources and are returned outside the closure path; revisit
   only if a consumer surfaces real friction from the variant count.
-  Likewise, threading the reason through `erly-rpc` ->
-  `DriveError::NodeDown` -> the `-live` wrappers' `NodeDown` was
-  scoped out (deep ripple, marginal value); revisit if a consumer
-  needs to branch on the reason from inside a `-live` call.
+  Reason threading to `NodeDown` is now *done on the async path*:
+  `erly-rpc-tokio` carries the real `ClosedReason`
+  (`NetTickTimeout` / `Graceful` / `SendNetTickFailed` /
+  `ConnectionClosed`) to `AsyncClient`'s `NodeDown` via a
+  `CallOutcome::Closed(reason)` waker payload. The *blocking*
+  `-live` path still folds to a bare `NodeDown` (the deep-ripple
+  threading was scoped out there); revisit if a consumer needs to
+  branch on the reason from inside a blocking `-live` call.
 - **`erly-logger-events` shape.** Candidate phase-9 crate for
   parsing OTP `logger` event maps + SASL reports + legacy
   `error_logger` formats. Earns its place when the boundary is
