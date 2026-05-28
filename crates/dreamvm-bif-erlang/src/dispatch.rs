@@ -28,6 +28,10 @@ use crate::cmp::{
     bif_lt_inner, bif_lte_inner, bif_ne_inner,
 };
 use crate::exc::{EXC_COST, bif_error_inner, bif_exit_inner, bif_throw_inner};
+use crate::io_format::{
+    IO_FORMAT_COST, bif_io_format_1_inner, bif_io_format_2_inner, bif_io_format_3_inner,
+    bif_io_fwrite_1_inner, bif_io_fwrite_2_inner, bif_io_fwrite_3_inner,
+};
 use crate::logger_stub::{
     bif_error_logger_get_format_depth_0_inner, bif_logger_allow_2_inner,
     bif_logger_macro_log_3_inner, bif_logger_macro_log_4_inner, bif_logger_macro_log_5_inner,
@@ -330,6 +334,41 @@ fn shim_error_logger_get_format_depth_0(args: &[Term]) -> Result<Term, Exception
     debug_assert_eq!(args.len(), 0);
     let _ = args;
     bif_error_logger_get_format_depth_0_inner()
+}
+
+// --- io:format / io:fwrite (B.7) ------------------------------------------
+// Phoenix logging, OTP crash reports, and ordinary debugging route through
+// these. The `_inner` bodies format the term and write to stdout/stderr,
+// returning `ok`. See `crate::io_format`.
+
+fn shim_io_format_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_io_format_1_inner(args[0].clone())
+}
+
+fn shim_io_format_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_io_format_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_io_format_3(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_io_format_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
+}
+
+fn shim_io_fwrite_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_io_fwrite_1_inner(args[0].clone())
+}
+
+fn shim_io_fwrite_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_io_fwrite_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_io_fwrite_3(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_io_fwrite_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
 }
 
 fn shim_tuple_to_list(args: &[Term]) -> Result<Term, Exception> {
@@ -783,6 +822,51 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: STDLIB_COST,
         func: shim_bit_size,
     },
+    // --- io:format / io:fwrite (B.7) ---
+    // The whole `io:` module was undef before v0.4. These cover the formatting
+    // surface that Phoenix logging, crash reports, and debugging exercise.
+    BifEntry {
+        module: "io",
+        function: "format",
+        arity: 1,
+        cost: IO_FORMAT_COST,
+        func: shim_io_format_1,
+    },
+    BifEntry {
+        module: "io",
+        function: "format",
+        arity: 2,
+        cost: IO_FORMAT_COST,
+        func: shim_io_format_2,
+    },
+    BifEntry {
+        module: "io",
+        function: "format",
+        arity: 3,
+        cost: IO_FORMAT_COST,
+        func: shim_io_format_3,
+    },
+    BifEntry {
+        module: "io",
+        function: "fwrite",
+        arity: 1,
+        cost: IO_FORMAT_COST,
+        func: shim_io_fwrite_1,
+    },
+    BifEntry {
+        module: "io",
+        function: "fwrite",
+        arity: 2,
+        cost: IO_FORMAT_COST,
+        func: shim_io_fwrite_2,
+    },
+    BifEntry {
+        module: "io",
+        function: "fwrite",
+        arity: 3,
+        cost: IO_FORMAT_COST,
+        func: shim_io_fwrite_3,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -865,7 +949,18 @@ impl BifTable {
     /// Assigns each entry a `BifRef` index of `BIF_REGISTRY.len() + offset_in_ext`
     /// so it does not collide with the static registry.
     ///
-    /// Panics in debug builds if a duplicate MFA is registered.
+    /// Panics if a duplicate MFA is registered.
+    ///
+    /// A duplicate `(module, function, arity)` registration is a DREAM
+    /// build-time invariant violation: two crates (or one crate twice) claim
+    /// the same BIF, which would otherwise silently shadow one
+    /// implementation with another. Per the resilience model, framework-level
+    /// invariant violations fail fast, so this is an always-on `panic!`
+    /// rather than a `debug_assert!` (which would let a release build
+    /// silently overwrite the entry *and* leak an unreachable `ext` slot).
+    ///
+    /// On collision we panic before pushing into `self.ext`, so the table is
+    /// never left with an orphaned entry that no MFA key points at.
     ///
     /// Called at VM startup to wire in BIFs from other crates (`lists:*`,
     /// `maps:*`, `crypto:*`, `persistent_term:*`, `inet:*`, `asn1:*`).
@@ -885,11 +980,15 @@ impl BifTable {
             let idx = BIF_REGISTRY.len() + self.ext.len();
             let key = (module.to_string(), function.to_string(), arity);
             let bif_ref = BifRef::new(idx as u32);
-            let existing = self.by_mfa.insert(key, bif_ref);
-            debug_assert!(
-                existing.is_none(),
-                "duplicate BIF registration for {module}:{function}/{arity} at ext index {idx}",
-            );
+            // Check for collision *before* mutating `by_mfa` or `self.ext`, so
+            // a duplicate leaves the table unchanged (no orphaned ext slot, no
+            // clobbered MFA mapping).
+            if self.by_mfa.contains_key(&key) {
+                panic!(
+                    "duplicate BIF registration for {module}:{function}/{arity} at ext index {idx}",
+                );
+            }
+            self.by_mfa.insert(key, bif_ref);
             self.ext.push(ExtBifEntry {
                 module,
                 function,
@@ -1157,6 +1256,58 @@ mod tests {
             .dispatch(bif_ref, std::slice::from_ref(&arg))
             .expect("dispatch must not error");
         assert_eq!(result, arg, "dummy_bif returns the first argument");
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate BIF registration for lists:reverse/1")]
+    fn extend_rejects_duplicate_mfa() {
+        // Registering the same (M,F,arity) twice is a build-time invariant
+        // violation -- it must panic, not silently overwrite (E.10).
+        let mut table = BifTable::new();
+        table.extend(std::iter::once((
+            "lists",
+            "reverse",
+            1u32,
+            5u32,
+            dummy_bif as BifFn,
+        )));
+        table.extend(std::iter::once((
+            "lists",
+            "reverse",
+            1u32,
+            5u32,
+            dummy_bif as BifFn,
+        )));
+    }
+
+    #[test]
+    fn extend_collision_leaves_no_orphaned_ext_entry() {
+        // After a rejected duplicate, the table's ext vec must not have grown
+        // past the first successful registration (no orphaned slot).
+        let mut table = BifTable::new();
+        table.extend(std::iter::once((
+            "lists",
+            "reverse",
+            1u32,
+            5u32,
+            dummy_bif as BifFn,
+        )));
+        let len_after_first = table.total_len();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            table.extend(std::iter::once((
+                "lists",
+                "reverse",
+                1u32,
+                5u32,
+                dummy_bif as BifFn,
+            )));
+        }));
+        assert!(result.is_err(), "duplicate registration must panic");
+        assert_eq!(
+            table.total_len(),
+            len_after_first,
+            "rejected duplicate must not push an orphaned ext entry"
+        );
     }
 
     #[test]

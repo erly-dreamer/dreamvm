@@ -168,9 +168,10 @@ fn registry_has_expected_entry_count() {
     // v0.4 G1e additions (+1): erlang:yield/0.
     // post-v0.4 data BIFs (+5): erlang:tuple_to_list/1, list_to_tuple/1,
     // size/1, byte_size/1, bit_size/1.
+    // B.7 io BIFs (+6): io:format/1,2,3, io:fwrite/1,2,3.
     assert_eq!(
         BIF_REGISTRY.len(),
-        53,
+        59,
         "registry entry count changed; update this assertion if the change was intentional"
     );
 }
@@ -180,9 +181,11 @@ fn registry_all_entries_are_erlang_or_logger_module() {
     // v0.4 G1d: logger:* and error_logger:* stubs registered in the
     // BIF table so they dispatch from `call_ext` without needing a
     // user-loaded module. See `crate::logger_stub`.
+    // B.7: io:* formatting BIFs registered for the same reason. See
+    // `crate::io_format`.
     for entry in BIF_REGISTRY {
         assert!(
-            matches!(entry.module, "erlang" | "logger" | "error_logger"),
+            matches!(entry.module, "erlang" | "logger" | "error_logger" | "io"),
             "unexpected module on entry {}:{}/{}",
             entry.module,
             entry.function,
