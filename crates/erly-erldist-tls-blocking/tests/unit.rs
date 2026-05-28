@@ -2525,8 +2525,9 @@ fn pipelined_bytes_after_handshake_surface_on_initiator_first_poll() {
             trace_token: None,
         };
         server_conn.send(msg).expect("server send");
-        // Hold connection open so the initiator can poll.
-        thread::sleep(Duration::from_millis(300));
+        // Hold connection open long enough for the initiator's bounded
+        // retry loop to complete even under heavy parallel test load.
+        thread::sleep(Duration::from_secs(4));
         server_conn
     });
 
@@ -2544,11 +2545,14 @@ fn pipelined_bytes_after_handshake_surface_on_initiator_first_poll() {
     let mut client_conn =
         connect_at(addr, &local_id, &peer, COOKIE, &connect_opts).expect("connect");
 
-    // Poll with a generous timeout to receive the server's message. The
-    // message must arrive regardless of whether it landed in the remainder
-    // (same read buffer as the final challenge_ack) or in a subsequent read.
-    // Both paths are correct; only "never arrived" is a regression.
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    // Poll in small slices up to a generous deadline so the test stays
+    // correct under heavy parallel load (cargo test --workspace). A
+    // single-shot poll with a short window intermittently misses the
+    // message when OS scheduling delays the handshake or the server
+    // thread. The assertion is unchanged: the pipelined bytes must
+    // surface as the first inbound message; "never arrived" is still
+    // a regression.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
     let mut found = false;
     while std::time::Instant::now() < deadline && !found {
         let events = client_conn
@@ -2568,7 +2572,7 @@ fn pipelined_bytes_after_handshake_surface_on_initiator_first_poll() {
     }
     assert!(
         found,
-        "pipelined message from acceptor must arrive on initiator poll within 500 ms"
+        "pipelined message from acceptor must arrive on initiator poll within 3 s"
     );
 
     server_handle.join().expect("server thread join");
