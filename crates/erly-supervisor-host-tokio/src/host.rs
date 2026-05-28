@@ -177,8 +177,11 @@ impl SupervisorHost {
 
     /// Return a snapshot of `which_children` information.
     ///
-    /// Each entry is `(id, pid_or_none, child_type, restart_type)` matching
-    /// OTP's `supervisor:which_children/1` tuple shape.
+    /// Each entry surfaces `(id, pid_or_none, child_type, restart_type)`. This
+    /// is the crate's own shape and does NOT match OTP's
+    /// `supervisor:which_children/1` tuple, whose 4th element is the child's
+    /// modules list (`{Id, Child, Type, Modules}`, supervisor.erl), not the
+    /// restart type.
     pub fn which_children(&self) -> Vec<WhichChild> {
         self.children
             .iter()
