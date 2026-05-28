@@ -3162,9 +3162,7 @@ impl Drop for PendingOutboundGuard<'_> {
 fn map_bind_error(e: DistBlockingError) -> NodeError {
     match e {
         DistBlockingError::Bind { addr, source } => NodeError::BindFailed { addr, io: source },
-        other => NodeError::HandshakeFailed {
-            reason: other.to_string(),
-        },
+        other => NodeError::HandshakeFailed { source: other },
     }
 }
 

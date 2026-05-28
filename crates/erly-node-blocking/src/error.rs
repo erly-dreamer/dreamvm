@@ -1,3 +1,4 @@
+use erly_erldist_blocking::DistBlockingError;
 use erly_symbols::{Atom, NodeName, Pid};
 use thiserror::Error;
 
@@ -88,11 +89,15 @@ pub enum NodeError {
         reason: PeerConnError,
     },
 
-    /// Dist handshake failed.
-    #[error("handshake failed: {reason}")]
+    /// A listener-setup dist error that was not a bind failure (e.g. EPMD
+    /// registration). Carries the typed `DistBlockingError` source so callers
+    /// can downcast rather than read a stringified summary; mirrors the
+    /// `ConnectFailed` / `BindFailed` typed-source discipline.
+    #[error("handshake failed: {source}")]
     HandshakeFailed {
-        /// Description of the failure.
-        reason: String,
+        /// The underlying dist error from the listener-setup path.
+        #[source]
+        source: DistBlockingError,
     },
 
     /// Node has been shut down.
