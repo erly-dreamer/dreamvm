@@ -71,7 +71,7 @@ an optional `--otp <vsn>` flag on its gen-fixtures command:
 ```
 cargo xtask gen-<crate>-fixtures               # default OTP (mise.toml-pinned)
 cargo xtask gen-<crate>-fixtures --otp 26.2.5  # specific OTP version
-cargo xtask gen-<crate>-fixtures --otp all     # all versions in mise.toml [tools]
+cargo xtask gen-<crate>-fixtures --otp all
 ```
 
 Without `--otp`, the command writes to the existing top-level
@@ -86,9 +86,25 @@ helper `oracle::shared::mise_exec(version, command)` wraps this
 mechanic so individual gen commands do not re-implement the
 version-switching logic.
 
-`--otp all` iterates every version listed in `mise.toml`'s
-`[tools]` section (or a per-crate-declared subset) and writes
-fixtures for each.
+`--otp all` iterates every `[[erlang]]` row in top-level
+`otp-matrix.toml` (or a per-crate-declared subset) and writes
+fixtures for each. `mise.toml` still names the canonical
+single-version toolchain; `otp-matrix.toml` names the exact peer
+rows for release coverage and row-specific artifacts.
+
+Run BEAM-dependent regeneration commands through mise even when
+the command itself is a Cargo xtask:
+
+```
+mise exec -- cargo xtask gen-<crate>-oracle
+mise exec -- cargo xtask gen-<crate>-fixtures
+```
+
+This matters because `cargo xtask ...` may spawn `erl`,
+`escript`, `erlc`, or `elixirc` from the ambient `PATH`.
+`mise current` can report the intended repo pin while a plain
+shell still resolves an older installed executable. The
+mise-wrapped form makes the canonical toolchain explicit.
 
 ## Oracle generation
 
@@ -151,8 +167,8 @@ A crate adopting multi-OTP fixtures:
    the oracle has per-fixture rows.
 3. Calls `oracle::shared::mise_exec(version, ...)` from its
    gen command rather than spawning bare `escript`.
-4. Adds the alternate OTP versions to `mise.toml` if not
-   already pinned. This is a deliberate change with implications
+4. Adds the alternate OTP versions to `otp-matrix.toml` if not
+   already present. This is a deliberate change with implications
    per the no-silent-OTP-drift discipline.
 
 Crates that do not need multi-OTP fixtures continue with the
@@ -199,10 +215,11 @@ The cache is never populated automatically by `cargo test`.
 
 ## What this is not
 
-- This is not a "test against every OTP version" runtime
-  matrix. Erly's tests run against committed fixtures; the
-  fixtures encode what specific OTP versions emit. Erly
-  itself is OTP-version-agnostic at runtime.
+- This is not the same thing as the live release matrix.
+  `just preflight-matrix` runs selected real-OTP tests against
+  each peer row. Multi-OTP fixtures are committed artifacts for
+  crates whose on-disk or wire corpus needs row-specific bytes.
+  A crate can need either, both, or neither.
 - This is not adversarial-input or fuzzing infrastructure.
   ADR 0008 / `trust-model.md` apply unchanged.
 - This does not change the default ship-time OTP pin. The

@@ -12,12 +12,14 @@ bumping the peer-OTP range.
 ## The two axes
 
 - **Canonical reference** -- exactly one OTP version, named
-  in `mise.toml`. Used by `cargo xtask gen-<crate>-oracle`,
-  `gen-<crate>-fixtures`, and integration tests that spawn
-  a real BEAM. Single version, deliberately bumped.
+  in `mise.toml` and mirrored by `otp-matrix.toml`
+  `[canonical]`. Used by `cargo xtask gen-<crate>-oracle`,
+  `gen-<crate>-fixtures`, and normal `just preflight`.
+  Single version, deliberately bumped.
 - **Peer-OTP range** -- the range of OTP versions a tool
   built on erly can target. Declared per crate in the
-  scope doc when it matters. Wider than the mise pin.
+  scope doc when it matters. Wider than the mise pin, and
+  named as exact release rows in top-level `otp-matrix.toml`.
 
 The mise pin is the *proof*; the peer-OTP range is the
 *claim*. Both have to be honest.
@@ -56,6 +58,21 @@ must say so; live crates that target the legacy
 `erlang:trace/3` / `dbg` shape and work on the full
 supported range say so. The peer-OTP question gets sharpest
 here, because BIF / module surface drift fastest.
+
+`just preflight-matrix` is the release-readiness proof for this
+range. It is intentionally heavier than `just preflight`: it
+runs the canonical preflight once, validates `otp-matrix.toml`,
+checks generated peer artifacts, then runs live OTP test binaries
+against each exact Erlang row using `ERLY_OTP_VERSION`.
+
+The matrix also carries `[[elixir]]` rows for Elixir-dependent
+form-patch canaries. These are a deliberate diagonal, not a
+Cartesian product: one representative Elixir toolchain per
+supported OTP major, selected to exercise minor-version drift
+without multiplying release time. The Elixir lane is driven by
+both `ERLY_OTP_VERSION` and `ERLY_ELIXIR_VERSION`; tests that
+belong in that lane use the `fp_elixir_` name prefix so the
+matrix filter can route them explicitly.
 
 ## The lower bound
 
@@ -165,7 +182,9 @@ bundled matrix is in lock-step with the peer-OTP range:
   `erly-companion-beams/beams/` directory plus the
   `for_otp_major` constant list. The `vsn` attribute is
   consistent across the matrix (a single companion protocol
-  contract); the xtask enforces this.
+  contract); the xtask enforces this. API tests derive their
+  expected majors from `otp-matrix.toml`, so adding or dropping
+  a peer row updates the assertion source of truth in one place.
 
 - **The mise pin's role for this matrix.** The mise pin
   selects exactly one OTP version for oracle / fixture

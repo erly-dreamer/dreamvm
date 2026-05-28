@@ -82,6 +82,22 @@ pub fn otp_command_for(otp_version: Option<&str>, program: &str) -> Command;
 /// Return the selected OTP version from `ERLY_OTP_VERSION`, if set.
 pub fn selected_otp_version() -> Option<String>;
 
+/// Construct a command for an Elixir tool. Uses PATH by default, or
+/// `mise exec erlang@<ERLY_OTP_VERSION> elixir@<ERLY_ELIXIR_VERSION>
+/// -- <program>` when the release matrix selects an Elixir row.
+pub fn elixir_command(program: &str) -> Command;
+
+/// Construct a command for an Elixir tool with explicit Erlang and
+/// Elixir version overrides. `None` preserves PATH lookup.
+pub fn elixir_command_for(
+    otp_version: Option<&str>,
+    elixir_version: Option<&str>,
+    program: &str,
+) -> Command;
+
+/// Return the selected Elixir version from `ERLY_ELIXIR_VERSION`, if set.
+pub fn selected_elixir_version() -> Option<String>;
+
 /// Probes whether `epmd` is available. Returns `false` and
 /// prints a `mise install` hint when it is not.
 pub fn epmd_available() -> bool;
@@ -622,6 +638,9 @@ each, with `cite` pointing at the implementation.
 - `otp_command`, `otp_command_for`, `selected_otp_version`, and
   `OtpNodeSpec::otp_version` present so live tests can run
   against an explicit peer OTP version without changing PATH.
+- `elixir_command`, `elixir_command_for`, and
+  `selected_elixir_version` present so Elixir form-patch tests
+  can run against explicit Erlang / Elixir matrix rows.
 - `mock` cargo feature gates a `mock` module with
   `MockAdapter` (impl `erly_erldist::Adapter`, six
   behaviour modes via seven constructors: `new` / `failing` /

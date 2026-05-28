@@ -4,8 +4,9 @@ Status: anticipated (Wave 4 of the concurrency buildout)
 Layer: 5 (depends on `erly-symbols`, `erly-etf`,
 `erly-instrument`, `erly-instrument-blocking`, `erly-rpc`,
 `erly-rpc-tokio`, `erly-erldist`, `erly-erldist-tokio`)
-Peer-OTP: 21.0+ (instrument BIF surface stabilised in OTP 21;
-default range per `docs/stewardship/peer-otp-range.md`)
+Peer-OTP: 27.0+ (inherits `erly-instrument`; the BIFs exist
+earlier, but the typed bucket semantics documented by the base
+crate are OTP 27+)
 
 ## What this crate is
 

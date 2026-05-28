@@ -145,14 +145,13 @@ it.
   per-crate `wait_for_*` reimplementations. See the
   `application_controller` race note in plan.md *Open
   questions*.
-- **Multi-OTP CI matrix.** Promote the deferred matrix
-  (`docs/stewardship/multi-otp-fixtures.md`) when the second
-  drift incident lands or contributor onboarding needs it.
-  Atom-cache header shape and TLS dist defaults both vary
-  across OTP versions; the foundation buildout will likely
-  promote this. Needs `.github/workflows/matrix.yml`, a
-  `just preflight-matrix` recipe, and a per-version
-  `oracles/fixture-compile/` oracle.
+- **Multi-OTP release matrix.** `otp-matrix.toml` and
+  `just preflight-matrix` now provide the release-readiness
+  gate for live OTP peers and Elixir form-patch canaries.
+  Per-crate row-specific fixture artifacts remain opt-in via
+  `docs/stewardship/multi-otp-fixtures.md`; promote a CI
+  fixture-regeneration lane when multiple crates need committed
+  multi-OTP fixture corpora.
 
 ## Upcoming (post-buildout)
 

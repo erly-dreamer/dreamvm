@@ -167,7 +167,7 @@ is added in a future release (to match the format-crate pattern), an
    Note: tree-sitter-elixir parses `'...'` charlist literals as
    `charlist` nodes, which the scanner classifies as
    `AttributeBody::String`. However, the Elixir compiler (verified
-   against the `mise.toml`-pinned Elixir 1.19.4 / OTP 28) rejects
+   against the pinned Elixir toolchain) rejects
    charlist-bodied doc attributes via `Module.preprocess_attribute/2`
    with an `ArgumentError`. This shape is syntactically
    reachable in source but compiler-invalid in practice. The scanner
@@ -281,8 +281,8 @@ is added in a future release (to match the format-crate pattern), an
     `::` signature text
   - charlist `@typedoc 'classic'` -> `String("classic")` (constructed-
     input test; charlist-bodied doc attributes are syntactically
-    reachable but compiler-rejected under Elixir 1.19.4 / OTP 28 --
-    see Behavioural guarantee 2)
+    reachable but compiler-rejected under the pinned Elixir toolchain
+    (see Behavioural guarantee 2))
   - multiple attributes on consecutive lines -> records in
     source order
   - nested `defmodule` -> all attributes surfaced

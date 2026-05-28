@@ -386,7 +386,7 @@ pub enum MsaccClientError {
     sequence on one `MsaccClient` records four RPC envelopes
     in order (available, start, stats-from-sample, stats);
     Drop sends no extra envelopes.
-- Integration test against the mise-pinned OTP 28 toolchain:
+- Integration test against the mise-pinned OTP toolchain:
   spawn an Erlang escript that boots a small named node
   (microstate accounting available by default in modern
   OTP), connect, call `available()` and assert true; call
@@ -442,7 +442,7 @@ property.
 - **Mock-adapter test** confirms call sequencing and
   per-call independence.
 - **Real-fixture integration test** against the
-  mise-pinned OTP 28: connect, call `available`, `sample`,
+  mise-pinned OTP toolchain: connect, call `available`, `sample`,
   `stats` and assert non-empty results matching `erly-msacc`'s
   shape expectations.
 - **No fuzz target.** Wire-format fuzzing is owned by

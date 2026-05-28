@@ -34,21 +34,37 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Async acceptor-path handshake bug.** OTP 29 adoption work has closed
-the pin, matrix, native-record wire / AST / disassembler, generated
-fixture, and oracle blockers. The next active blocker is the
-`erly-erldist-tokio` listener-accept handshake regression captured by
-the ignored `listener_accept_no_epmd` real-OTP test.
+**OTP 29 release-readiness wrap-up.** OTP 29 adoption work has
+closed the pin, release matrix, Elixir canaries, native-record
+wire / AST / disassembler, generated fixture, and oracle
+blockers. The remaining active work is to make the durable docs
+match the implemented matrix policy, run a holistic review of
+all local OTP-29 commits against `~/erly-otp-29/`, then
+investigate and fix the slow `erly-erldist-tokio` live test.
+That slow test is the non-ignored `connect_poll_close` smoke;
+do not conflate it with the separately ignored acceptor-path
+bug below.
 
 Definition of done for this chunk:
-- The ignored listener-accept real-OTP test is understood and either
-  green or re-scoped with a narrower failing test.
-- The fix preserves initiator-path behavior.
-- Any protocol-state-machine change is covered by a non-live unit test
-  where possible, with the live test as the OTP differential.
-- `just preflight` is green before commit.
+- Stewardship / process docs name `otp-matrix.toml` as the peer
+  range source of truth and explain the Elixir diagonal canary
+  policy.
+- Fresh-eyes review compares `origin/main..HEAD` against
+  `~/erly-otp-29/` and any feedback is addressed.
+- The slow `erly-erldist-tokio::realotp::connect_poll_close`
+  test is root-caused and either fixed or recorded with a
+  narrower follow-up if the fix belongs outside OTP 29.
+- `just preflight` is green before each commit; `just
+  preflight-matrix` is green before declaring the OTP 29 work
+  complete.
 
 ### Carried-forward follow-ups (gated, with engineering reasons)
+- **Async acceptor-path handshake bug.** The ignored
+  `erly-erldist-tokio::realotp::listener_accept_no_epmd` test
+  captures a loopback acceptor handshake regression. The
+  initiator path works and is covered by sibling-equivalence
+  tests. **Trigger:** before Wave 6 `erly-node-tokio`, where
+  the acceptor path becomes load-bearing.
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
   per ADR 0030: adapter `waker()` + per-peer thread + remove
   `tick` + add `with_peer` / `fan_out` / `poll_events` /
@@ -86,13 +102,16 @@ Definition of done for this chunk:
 
 ## Last completed
 
-**OTP 29 adoption.** The canonical OTP pin is `29.0.1`; release
-matrix infrastructure is wired through `just preflight-matrix`; OTP 29
-fixture/oracle drift has been regenerated; ETF / distribution native
-records are supported; Erlang AST supports native-record forms; and
-`erly-beam-disasm` now decodes OTP 29 opcodes 185-191 with oracle
-coverage for every new tail opcode. Remaining `Type` chunk resolution
-stays an honest `z=5` deferred item in the beam-disasm scope doc.
+**OTP 29 adoption implementation.** The canonical OTP pin is
+`29.0.1`; release matrix infrastructure is wired through
+`just preflight-matrix`; OTP 29 fixture/oracle drift has been
+regenerated; ETF / distribution native records are supported;
+Erlang AST supports native-record forms and OTP 29 multi-valued
+comprehensions; `erly-beam-disasm` decodes OTP 29 opcodes
+185-191 with oracle coverage for every new tail opcode; and the
+matrix has Elixir form-patch canaries for OTP 26 through 29.
+Remaining `Type` chunk resolution stays an honest `z=5`
+deferred item in the beam-disasm scope doc.
 
 ### Other active threads (parked behind the buildout)
 
@@ -118,10 +137,11 @@ stays an honest `z=5` deferred item in the beam-disasm scope doc.
   record). `erly-crashdump-trigger` parked on peer-crashdump-
   channel design conversation.
 - **Multi-OTP fixture follow-through.** `otp-matrix.toml`,
-  harness version selection, companion-beam matrix generation, and
-  `just preflight-matrix` are wired. Remaining work is per-crate
-  adoption when a fixture family needs row-specific committed artifacts,
-  using `docs/stewardship/multi-otp-fixtures.md` as the pattern.
+  harness version selection, Elixir version selection,
+  companion-beam matrix generation, and `just preflight-matrix`
+  are wired. Remaining work is per-crate adoption when a fixture
+  family needs row-specific committed artifacts, using
+  `docs/stewardship/multi-otp-fixtures.md` as the pattern.
 - **Serde adoption (ADR 0014).** Shipped on erly-symbols,
   erly-crashdump, erly-etf, erly-trace-events, plus
   fprof's siblings. Remaining candidates wait for a non-test

@@ -24,6 +24,10 @@ or `cargo xtask gen-fixtures` regenerates fixtures from their
 sources, against the BEAM-side toolchain pinned in
 `mise.toml`. BEAM bytes shift across toolchain versions and we
 want committed fixtures stable between runs of `cargo test`.
+Run BEAM-dependent regeneration through `mise exec -- cargo
+xtask ...`, not a bare `cargo xtask ...`, so any child `erl`,
+`escript`, `erlc`, or `elixirc` resolves through the pinned
+toolchain rather than an older ambient `PATH` entry.
 
 For format crates whose oracle digests are computed *over* the
 fixture binaries (rather than alongside them), the canonical
@@ -81,6 +85,29 @@ compiler will never emit. The footgun is recorded in
 
 For new source-text-fixture-bearing crates, the v0.1 DoD
 should include "fixtures compile under `check-fixtures-compile`."
+
+## Release-time peer matrix
+
+`just preflight` is the normal local gate and runs against the
+canonical toolchain from `mise.toml`. `just preflight-matrix` is
+the release-readiness gate for the supported peer range named in
+`otp-matrix.toml`. It is expected to be slower and is not part of
+the per-commit loop.
+
+The matrix gate does not repeat every workspace unit test for
+every OTP major. It runs the full canonical preflight once, then
+reruns only live OTP-facing test binaries for each `[[erlang]]`
+row with `ERLY_OTP_VERSION` set. The selected live lane includes
+real OTP peers and the row-pure `erly-erl-rewrite` realfixture
+tests; synthetic unit tests and committed-fixture parsers stay in
+the canonical preflight.
+
+Elixir-dependent form-patch tests are routed separately using
+the `fp_elixir_` test-name prefix. Those tests run once per
+`[[elixir]]` row with both `ERLY_OTP_VERSION` and
+`ERLY_ELIXIR_VERSION` set. Add new Elixir form-patch live tests
+under that prefix or the matrix will not exercise the intended
+Elixir lane.
 
 ## Reproducibility under wall-clock noise
 

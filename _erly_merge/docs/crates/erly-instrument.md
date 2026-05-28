@@ -4,6 +4,8 @@ Status: ready
 Release: v0.1
 Layer: 3 (see xtask layer map; depends on `erly-etf` and
 `erly-symbols`)
+Peer-OTP: 27.0+ (public docs describe OTP 27+ histogram bucket
+semantics; OTP 26 used different bucket slot formulas)
 
 ## What this crate is
 
@@ -259,9 +261,9 @@ since the arity is dynamic. An empty histogram tuple (arity
 this type." The parser accepts arity 0 and exposes it as an
 empty `Vec<u64>`.
 
-**Histogram slot formula (OTP 27+).** The workspace is pinned
-to OTP 28 (`mise.toml`). The bucket-bound formulas throughout
-this doc describe OTP 27+ behaviour, where
+**Histogram slot formula (OTP 27+).** This crate declares
+`Peer-OTP: 27.0+`. The bucket-bound formulas throughout this
+doc describe OTP 27+ behaviour, where
 `get_hist_slot(v) = floor(log2(v)) + 1` for `v > 0`, and 0
 for `v == 0` (`erl_alloc_util.c:7567-7591`). OTP 26 used
 `u64_log2(v + 1)` (`erl_alloc_util.c:7612-7615` at the
@@ -270,7 +272,8 @@ therefore different bucket boundaries (OTP-26 boundaries would
 be 1, 3, 7, 15, ... rather than 1, 2, 4, 8, ...). Consumers
 reading OTP-26-generated `instrument` snapshots would see
 different bucket boundaries and should not use the formulas
-here. OTP 26 is outside the supported range for this crate.
+here. OTP 26 support is deferred in
+`docs/process/otp-pin-bump.md`.
 
 **Allocations origin shape.** `allocation_origin() =
 atom() | mfa() | pid() | port()`

@@ -410,7 +410,7 @@ disambiguation).
    code path (`dbg.erl:1798`) does not install a monitor
    on the calling process, so the transient RPC worker
    dying does not tear down the tracer (verified
-   empirically against the mise-pinned OTP 28; see
+   empirically against the canonical OTP toolchain; see
    *Notes on design choices*). The DOWN handler at
    `dbg.erl:1944` only fires for the OTP 27+
    `session_create/1` path, which v0.1 does not use.
@@ -520,11 +520,11 @@ disambiguation).
 
 ### Deferred (with engineering reason)
 
-- **OTP 27+ session-based `trace:*/N` BIFs.** erly's pinned
-  toolchain is OTP 28, but erly-trace-blocking's *consumers*
-  are tool builders writing tools that connect to whichever
-  BEAM their users run. The named consumer profile that
-  forces legacy support is "ad-hoc tracer for live incident
+- **OTP 27+ session-based `trace:*/N` BIFs.** The pinned
+  toolchain supports sessions, but erly-trace-blocking's
+  *consumers* are tool builders writing tools that connect to
+  whichever BEAM their users run. The named consumer profile
+  that forces legacy support is "ad-hoc tracer for live incident
   inspection" (see *What this crate is*): the operator
   reaching for this in production rarely controls the
   target's OTP version, and the LTS BEAM in long-running
@@ -635,8 +635,8 @@ disambiguation).
     pattern -- mock adapter that records sent envelopes).
   - Recipe validation: `Pattern::Raw(Term)` with non-list
     body returns `InvalidRecipe`.
-- Integration test against the mise-pinned OTP 28
-  toolchain: spawn an Erlang escript that boots a small
+- Integration test against the mise-pinned OTP toolchain:
+  spawn an Erlang escript that boots a small
   named node, run a recipe (`{lists, seq, 2}` with
   `ReturnTrace`, max_events=10), assert we receive 10
   events of the expected shape, then assert the node has
@@ -716,7 +716,7 @@ opportunity, but per the trust model that is out of scope.
   control-plane adapter (records the
   `dbg:stop_clear/0` envelope).
 - **Real-fixture integration test pair** against the
-  mise-pinned OTP 28:
+  mise-pinned OTP toolchain:
   1. *Happy path + iterate-to-completion*: escript boots
      a named node and a small workload; the test connects,
      runs a recipe with `max_events = N`, asserts the
@@ -832,7 +832,7 @@ session, by design).
   the theory that `dbg.erl:1944`'s parent-DOWN handler
   would tear down tracing as soon as the transient RPC
   worker exited. Two direct experiments against the
-  mise-pinned OTP 28 (process tracer at
+  canonical OTP toolchain (process tracer at
   `crates/xtask/oracles/trace-blocking/dbg-lifecycle-process-tracer.erl`;
   ip-port tracer at
   `dbg-lifecycle-ip-port-tracer.erl`) showed the dbg

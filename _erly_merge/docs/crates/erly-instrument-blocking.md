@@ -4,9 +4,9 @@ Status: ready
 Release: v0.1
 Layer: 5 (depends on `erly-symbols`, `erly-etf`,
 `erly-instrument`, `erly-rpc`, `erly-erldist-blocking`)
-Peer-OTP: 21.0+ (per `instrument:allocations/0,1` and
-`instrument:carriers/0,1` `since` doc; default range per
-`docs/stewardship/peer-otp-range.md`)
+Peer-OTP: 27.0+ (inherits `erly-instrument`; the BIFs exist
+earlier, but the typed bucket semantics documented by the base
+crate are OTP 27+)
 
 ## What this crate is
 
@@ -378,11 +378,11 @@ pub enum InstrumentClientError {
     `carriers` -> `allocations` against a recorded mock
     confirms RPC envelopes are sent in order and the same
     `InstrumentClient` is reusable (Behavioural guarantee 2).
-- Integration test against the mise-pinned OTP 28 toolchain:
+- Integration test against the mise-pinned OTP toolchain:
   spawn an Erlang escript that boots a small named node,
   connect, call `allocations(default)`, assert at least one
   origin is returned with non-empty histograms (binaries
-  are tagged by default in OTP 28 so the call should
+  are tagged by default in supported OTP rows so the call should
   succeed); call `carriers(default)`, assert at least one
   carrier is returned. Second scenario (optional, only if
   cheap to set up): call `allocations` with
@@ -439,7 +439,7 @@ on malformed remote responses).
   per-call independence (no leaked state between
   `allocations` and `carriers` on the same connection).
 - **Real-fixture integration test** against the
-  mise-pinned OTP 28: connect, call `allocations` and
+  mise-pinned OTP toolchain: connect, call `allocations` and
   `carriers` with default options, assert non-empty
   results matching the upstream `instrument` shapes. Per
   ADR 0016, no separate oracle file; the format-decoder
