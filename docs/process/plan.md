@@ -31,42 +31,37 @@ verify/record-declines/delete-file; expect heavy ALREADY-DONE overlap
 since it was filed 2026-05-28 19:27, before this cleanup). NOTE: the
 earlier "rizer" reference was a mistake -- it's `~/audits/dreamvm/`.
 
->>> COMPACTION HANDOFF (2026-05-29). Read `~/dreamvm-post-v0.4.md`
-end-to-end first (Part 1 letter + the completed-list + the "Surfaced
-during the cleanup pass (queued)" section + remaining A-G items).
+>>> PAUSED AT THE PHASE-2 GATE (2026-05-29). Phase 1 (the
+`~/dreamvm-post-v0.4.md` findings) is SUBSTANTIVELY COMPLETE. Next is
+Phase 2 -- the `~/audits/dreamvm/` triage -- which the user gated
+behind Phase 1. Read `~/dreamvm-post-v0.4.md` end-to-end on resume
+(Part 1 letter + completed-list + "Surfaced during the cleanup pass"
+section). No agents in flight; main is green.
 
-**No agents in flight** -- A.3 + A.15-completeness landed (faf95c3):
-real reduction-boundary preemption (`InterpError::Yielded{resume_ip}` +
-scheduler re-enqueue), `yield/0` zeroes fcalls, signal drain at
-reduction boundaries. 1555 tests / 0 failures, preflight green. All
-Phase-1 *implementation* items are now done; only the tail + Phase 2
-remain.
+**LANDED this pass (~40 commits, all gated, preflight green):** every
+real bug and missing BIF closed -- erly drift fix; A.6 exact int/float;
+A.7/A.8; A.10/A.11 jit; F.3+A.2 (Ctx GAT, apply_fun unsafe + BifCtx
+gone, interp `forbid(unsafe_code)`, ETS ctx); B.4 name registry; B.8
+apply/2 + send-by-name; A.16; signal cluster (A.15 fix + A.3 preempt +
+A.15-completeness + A.1/A.13/A.14/B.10 verified); A.12 hibernate roots;
+A.18 recursion depth-guard; 5 data BIFs + io:format + phash2 (OTP-28
+verified) + term_to_binary/binary_to_term (new `dreamvm-etf` crate,
+distribution deduped) (B.5/B.6/B.7/B.11/B.12); catch-stacktrace shape +
+process_info self-stacktrace (A.9/#43); float Display (OTP Ryu,
+fuzz-verified); tokio-runtime safety (#41); E.10 extend hardening;
+hygiene/verify (D.1/D.3/D.7/E.2/E.3/E.4/E.5); proptests (C.6/C.7/B.1);
+ETS stress (C.5); behaviour failure tests (C.3 + C.4 partial); ETF
+DRIFT-1 fix (E.7); F.1 dispatch modularization; F.2 layer-8; timer
+wheel (A.4/A.5/F.4). Section G erly concerns handed off.
 
-**LANDED this pass (all gated; preflight green; ~27 commits):** erly
-DistEvent drift fix; A.6 exact int/float compare + C.6/C.7/B.1
-proptests; A.7/A.8; A.10/A.11 (jit); F.3+A.2 (Ctx GAT -- apply_fun
-unsafe + BifCtx deleted, interp `forbid(unsafe_code)`, ETS ctx); B.4
-name registry; B.8 apply/2; send-by-name Send opcode; A.16; signal
-cluster (A.15 fix + A.1/A.13/A.14/B.10 verified, E.8/E.9 documented);
-5 data BIFs (B.11/B.12); io:format + E.10 (B.7); Section G erly
-handoff (`~/dreamvm-post-v0.4-sectionG-erly.md`); hygiene/verify (D.1
-0-ignored-doctests, D.3, E.3 verify-fixtures, E.2); C.5 ETS stress;
-E.4 module-reload test; E.7 ETF round-trip + DRIFT-1 fix; F.1
-(guards/maps/data dispatch submodules); F.2 layer-8; timer wheel
-(A.4/A.5/F.4, new dreamvm-timer crate).
-
-**REMAINING tail (Phase 1):** phash2 (exact OTP hash -- bif-erlang,
-needs oracle verification); term_to_binary/binary_to_term (B.5 --
-needs a layering decision: where Term<->etf conversion lives <=layer
-6; a designed unit, do whole); A.18 trampoline (interp, hard, latent);
-A.12 hibernate (latent); B.9 drain-order; A.9+D.7 process_info
-stacktrace (bif-erlang+interp); remaining C/D/E (C.1-C.4 oracle/test
-gaps, D.2/D.4/D.5/D.6-rest/D.9/D.10, E.1/E.5-fixes). Plus the SURFACED
-queue (see post-v0.4.md): #41 tokio-runtime panic (HIGH; MODIFY not
-`#[tokio::main]` -- runtime Handle entered on the sync scheduler
-thread + typed error), #42 float Display (BEAM-compat), timer
-idle-wakeup, send_after, Term::nil(), etc. Then Phase 2: the
-`~/audits/dreamvm/` triage.
+**DEFERRED cosmetic/latent tail (need NOT block Phase 2; see the
+"Surfaced" + remaining sections of post-v0.4.md):** C.1/C.2 oracle
+entries; D.2/D.4/D.5/D.9/D.10 hygiene; E.1 REASON_CODE_MASK retro-audit;
+and the queued latent items -- timer idle-wakeup + timed-`receive`
+wall-clock advance, send_after, Term::nil(), phash2 fun/resource,
+remote-process stacktrace, F.1-remainder (call/msg/try/bin groups),
+Vm::load_bytes silent-replace, Signal::Down producer, timer ref
+counter. All MEDIUM-or-LOW; fold into v0.5 or do opportunistically.
 
 **Erly drift watch.** `../erly` changes under us; build breaks on
 upstream API drift (removed variants/new fields/changed sigs) are
