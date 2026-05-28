@@ -18,6 +18,7 @@
 //! - Monitor-down event removes pid from all groups automatically.
 //! - Stale `MonitorDown` ref is silently ignored.
 //! - `PidNotLocal` on join with a pid from a different node.
+//! - Tuple term as group key (OTP `group() :: term()`).
 
 use std::net::SocketAddr;
 
@@ -38,8 +39,15 @@ fn scope() -> Atom {
     atom("test_scope")
 }
 
-fn group(s: &str) -> Atom {
-    atom(s)
+/// Construct an atom-typed group key. OTP `group() :: term()`; atom is
+/// the common case but not the only one.
+fn group(s: &str) -> Term {
+    Term::Atom(atom(s))
+}
+
+/// Construct a tuple-typed group key, e.g. `{node, Role}`.
+fn tuple_group(tag: &str, role: &str) -> Term {
+    Term::Tuple(vec![Term::Atom(atom(tag)), Term::Atom(atom(role))])
 }
 
 fn test_node_config() -> NodeConfig {
@@ -97,8 +105,8 @@ async fn which_groups_lists_non_empty_groups() {
     pg.join(&node, group("beta"), p2).await.expect("join beta");
 
     let mut groups = pg.which_groups();
-    groups.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    assert_eq!(groups, vec![atom("alpha"), atom("beta")]);
+    groups.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    assert_eq!(groups, vec![group("alpha"), group("beta")]);
 }
 
 #[tokio::test]
@@ -259,6 +267,33 @@ async fn leave_many_returns_ok_when_at_least_one_removed() {
 
     let result = pg.leave_many(&node, &group("workers"), &[p1, p2]).await;
     assert!(result.is_ok(), "expected Ok, got {result:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Tests: tuple group key (OTP group() :: term())
+// ---------------------------------------------------------------------------
+
+/// OTP defines `group() :: term()` (pg.erl:168). Tuple group keys are a
+/// common idiom, e.g. `{node, Role}`. Verify that non-atom term keys work
+/// correctly as HashMap keys throughout the API.
+#[tokio::test]
+async fn tuple_term_as_group_key() {
+    let node = test_node();
+    let mut pg = PgHost::with_node(&node, scope()).await;
+
+    let (pid, _mb) = node.spawn_local(member_opts()).await;
+    let key = tuple_group("node", "primary");
+
+    pg.join(&node, key.clone(), pid.clone())
+        .await
+        .expect("join with tuple key ok");
+
+    assert_eq!(pg.get_local_members(&key), vec![pid.clone()]);
+    assert_eq!(pg.which_groups(), vec![key.clone()]);
+
+    pg.leave(&node, &key, &pid).await.expect("leave ok");
+    assert!(pg.get_local_members(&key).is_empty());
+    assert!(pg.which_groups().is_empty());
 }
 
 // ---------------------------------------------------------------------------

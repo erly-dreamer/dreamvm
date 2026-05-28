@@ -27,25 +27,26 @@ the protocol history. This crate implements local-node semantics only.
   -- allocates a local pid and subscribes an `AsyncMailbox` for `MonitorDown`
   delivery.
 - `PgHost::scope() -> &Atom` -- scope name accessor.
-- `join(node, group: Atom, pid: Pid) -> Result<(), PgHostError>` (async)
+- `join(node, group: Term, pid: Pid) -> Result<(), PgHostError>` (async)
   -- add one local pid. Enforces local-pid invariant. Establishes monitor
-  on first join.
-- `join_many(node, group: Atom, pids: Vec<Pid>) -> Result<(), PgHostError>` (async)
-  -- add multiple local pids.
-- `leave(node, group: &Atom, pid: &Pid) -> Result<(), PgHostError>` (async)
+  on first join. Group key is `erly_etf::Term` per OTP `group() :: term()`
+  (`pg.erl:168`).
+- `join_many(node, group: Term, pids: Vec<Pid>) -> Result<(), PgHostError>` (async)
+  -- add multiple local pids. All pids must be local.
+- `leave(node, group: &Term, pid: &Pid) -> Result<(), PgHostError>` (async)
   -- remove one occurrence. Returns `NotJoined` if absent. Removes monitor
   when pid has no remaining memberships.
-- `leave_many(node, group: &Atom, pids: &[Pid]) -> Result<(), PgHostError>` (async)
-  -- remove multiple pids; `NotJoined` only when none removed.
-- `get_local_members(group: &Atom) -> Vec<Pid>` -- local members; empty for
+- `leave_many(node, group: &Term, pids: &[Pid]) -> Result<(), PgHostError>` (async)
+  -- remove multiple pids. `NotJoined` only when none removed.
+- `get_local_members(group: &Term) -> Vec<Pid>` -- local members; empty for
   unknown group.
-- `get_members(group: &Atom) -> Vec<Pid>` -- local view only (peer-broadcast
+- `get_members(group: &Term) -> Vec<Pid>` -- local view only (peer-broadcast
   deferred; same as `get_local_members`).
-- `which_groups() -> Vec<Atom>` -- non-empty groups.
+- `which_groups() -> Vec<Term>` -- non-empty groups.
 - Multi-join: same pid may join same group multiple times.
 - `handle_mailbox_event(MailboxEvent, &Node) -> Result<(), PgHostError>` (async)
   -- handles `MonitorDown` for automatic pid removal.
-- `PgHostError`: `Node`, `PidNotLocal`, `NotJoined`.
+- `PgHostError`: `Node`, `PidNotLocal`, `NotJoined { group: Term }`.
 
 ### Out of scope
 
@@ -57,10 +58,9 @@ Same axes as `erly-pg-host-blocking`:
   per-node remote membership view; disconnect handling. Trigger: a consumer
   that needs cross-node pg membership from a Rust-side scope server.
 - **`get_members` remote view** (deferred; follows from peer-broadcast).
-- **Arbitrary-term group keys** (deferred; `Term: Eq + Hash` not yet stable
-  in erly-etf).
 - **`monitor_scope` / `monitor` / `demonitor` subscriber notifications**
-  (deferred; OTP 25.1+ feature).
+  (deferred; OTP 25.1+; see Design notes below for the engineering
+  assessment).
 - **`which_local_groups`** (deferred; equivalent to `which_groups` in
   local-only mode).
 - **Scope process registration under the scope atom** (deferred; depends on
@@ -75,6 +75,61 @@ Same axes as `erly-pg-host-blocking`:
 
 Same monitor strategy and local-pid enforcement as the blocking sibling. See
 `docs/crates/erly-pg-host-blocking.md` Design notes.
+
+### Group key type
+
+OTP defines `group() :: term()` (`pg.erl:168`). Any ETF term is a valid
+group key: atoms (the common case), tuples (`{node, Role}` is idiomatic),
+integers, pids, etc. The internal `HashMap<Term, GroupEntry>` uses
+`erly_etf::Term` directly; `Term` derives `Hash + Eq` in `erly-etf`.
+
+The earlier deferral in this scope doc ("Term: Eq + Hash not yet stable
+in erly-etf") was stale; `Term` has carried `#[derive(Hash, Eq)]` since
+the initial `erly-etf` buildout. Implemented.
+
+### monitor_scope / monitor / demonitor subscriber API (F-0003 assessment)
+
+OTP 25.1+ adds a subscription API (`pg:monitor_scope/1`,
+`pg:monitor/2`, `pg:demonitor/2`) that delivers
+`{Ref, join|leave, Group, Pids}` messages to subscribers
+(`pg.erl:272-352`, `notify/4` at lines 631-645). The deferral here
+rests on a concrete engineering blocker:
+
+The OTP implementation routes notifications through `data_publisher`
+(an OTP 29-era gen_server process) or directly via `gen_server:cast` to
+the scope server on OTP 25-28. Either way, the delivery vehicle is a
+message-send to a subscriber pid. In our local-only `PgHost` there is no
+subscriber table (no `data_publisher` equivalent, no `notify` call on
+join/leave) and no message-delivery path to external pids. Building the
+subscription API requires:
+
+1. A subscriber table: `HashMap<Ref, (Term /* scope or group key */, Pid)>`
+   keyed on a locally-allocated `Ref`.
+2. `Ref` allocation for subscription handles -- requires a call into
+   `node.local_ref()` (already available on `Node`).
+3. A notify step wired into every `join`, `leave`, and the
+   `on_monitor_down` cleanup path, sending
+   `{Ref, join|leave, Group, Pids}` messages to each matching
+   subscriber's pid mailbox.
+4. A `flush` step on `demonitor` to drain in-flight messages, which
+   requires access to the subscriber's mailbox from the host (or
+   cooperative draining by the subscriber).
+
+The subscriber table and Ref allocation are straightforward additions.
+The notify step is also mechanical. The flush step for `demonitor` is
+the non-trivial piece: OTP's `pg:demonitor/2` calls `flush(Ref)` which
+drains the *calling process's* message queue, not the scope server's
+state. In the Rust model, that means the subscriber owns the drain loop;
+we can omit flush-on-demonitor from the host and document that the
+caller must drain its own mailbox after demonitor (or we expose a
+`flush` helper that takes the subscriber's mailbox).
+
+Net: the blocker is "no notify call on join/leave and no subscriber
+table" -- missing plumbing, not a fundamental obstacle. The work is
+substantial (subscriber table, Ref allocation, notify on every mutation,
+flush semantics) but well-defined. Deferred pending a decision from the
+maintainer on whether to include it in this crate's v0.1 scope or track
+it as a do-before-ready item.
 
 ### Drive loop integration
 
@@ -102,7 +157,7 @@ pre-v0.1, all paths `O(n)` over group or member count.
 |-------|-------|------|
 | `erly-node-tokio` | 7 | Async node substrate: pid allocation, mailbox, monitor, exit |
 | `erly-symbols` | 1 | `Atom`, `Pid`, `Ref`, `MonitorTarget` |
-| `erly-etf` | 2 | `Term` (exit reasons, future message terms) |
+| `erly-etf` | 2 | `Term`: group key type (`group() :: term()`) and mailbox event payloads |
 | `thiserror` | -- | error derive |
 | `tokio` | -- | `sync`, `rt`, `macros` features |
 
@@ -110,8 +165,7 @@ pre-v0.1, all paths `O(n)` over group or member count.
 
 ## Test coverage
 
-`tests/membership.rs` -- 15 async unit tests (same coverage as the blocking
-sibling, adapted for the `async fn` API):
+`tests/membership.rs` -- 16 async unit tests:
 
 - `join_adds_pid_to_group`
 - `which_groups_lists_non_empty_groups`
@@ -124,6 +178,7 @@ sibling, adapted for the `async fn` API):
 - `join_many_adds_all_pids`
 - `leave_many_returns_not_joined_when_all_absent`
 - `leave_many_returns_ok_when_at_least_one_removed`
+- `tuple_term_as_group_key` -- `{tag, role}` tuple term as group key
 - `monitor_down_removes_pid_from_all_groups`
 - `stale_monitor_down_ref_is_silently_ignored`
 - `join_rejects_non_local_pid`

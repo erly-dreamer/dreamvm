@@ -16,9 +16,9 @@ description = "Local pg scope participant hosted by erly-node-tokio: async join/
 [dependencies]
 erly-node-tokio = { path = "../erly-node-tokio" }
 erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "macros"] }
 
 [dev-dependencies]
-erly-etf = { path = "../erly-etf" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

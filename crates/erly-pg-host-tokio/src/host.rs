@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use erly_etf::Term;
 use erly_node_tokio::{AsyncMailbox, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node};
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
@@ -19,6 +20,13 @@ struct GroupEntry {
 /// `PgHost` tracks process-group memberships on the local node, monitors
 /// member pids via `Node::monitor`, and automatically removes a pid from
 /// all its groups when the pid exits without an explicit `leave` call.
+///
+/// # Group keys
+///
+/// OTP defines `group() :: term()` (`pg.erl:168`). Any `Term` value may
+/// serve as a group key: atoms, tuples (`{node, Role}` is a common
+/// pattern), integers, pids, and so on. `erly_etf::Term` derives
+/// `Hash + Eq`, so it is directly usable as a `HashMap` key.
 ///
 /// # Mode A only
 ///
@@ -53,8 +61,8 @@ pub struct PgHost {
     pub(crate) self_pid: Pid,
     /// The mailbox owned by the host's self pid.
     pub(crate) mailbox: AsyncMailbox,
-    /// Per-group membership state.
-    groups: HashMap<Atom, GroupEntry>,
+    /// Per-group membership state. OTP `group() :: term()` (pg.erl:168).
+    groups: HashMap<Term, GroupEntry>,
     /// Monitor ref -> pid (for MonitorDown dispatch).
     monitor_map: HashMap<Ref, Pid>,
     /// Pid -> monitor ref (deduplication; reuse existing monitor across multi-join).
@@ -107,8 +115,11 @@ impl PgHost {
     /// A pid may join the same group multiple times; `leave` must be called
     /// the same number of times to fully remove it from the group.
     ///
-    /// Reference: `pg.erl::join/3` lines 222-226.
-    pub async fn join(&mut self, node: &Node, group: Atom, pid: Pid) -> Result<(), PgHostError> {
+    /// OTP `group() :: term()` (pg.erl:168): any term value is a valid
+    /// group key.
+    ///
+    /// Reference: `pg.erl::join/3` lines 236-241.
+    pub async fn join(&mut self, node: &Node, group: Term, pid: Pid) -> Result<(), PgHostError> {
         self.ensure_local(node, &pid).await?;
         self.ensure_monitored(node, pid.clone()).await?;
         self.groups.entry(group).or_default().members.push(pid);
@@ -120,11 +131,14 @@ impl PgHost {
     /// All pids must be local. If any pid is not local, returns
     /// `Err(PgHostError::PidNotLocal)` without modifying state.
     ///
+    /// OTP `group() :: term()` (pg.erl:168): any term value is a valid
+    /// group key.
+    ///
     /// Reference: `pg.erl::join/3` with a list argument.
     pub async fn join_many(
         &mut self,
         node: &Node,
-        group: Atom,
+        group: Term,
         pids: Vec<Pid>,
     ) -> Result<(), PgHostError> {
         for pid in &pids {
@@ -146,8 +160,11 @@ impl PgHost {
     /// Returns `Err(PgHostError::NotJoined)` if `pid` is not a member.
     /// Removes the monitor when the pid has no remaining group memberships.
     ///
-    /// Reference: `pg.erl::leave/3` lines 248-257.
-    pub async fn leave(&mut self, node: &Node, group: &Atom, pid: &Pid) -> Result<(), PgHostError> {
+    /// OTP `group() :: term()` (pg.erl:168): any term value is a valid
+    /// group key.
+    ///
+    /// Reference: `pg.erl::leave/3` lines 259-268.
+    pub async fn leave(&mut self, node: &Node, group: &Term, pid: &Pid) -> Result<(), PgHostError> {
         self.ensure_local(node, pid).await?;
 
         let entry = self
@@ -187,11 +204,14 @@ impl PgHost {
     /// Returns `Err(PgHostError::NotJoined)` only when none of the pids were
     /// removed. Mirrors OTP `pg:leave/3` list-path semantics.
     ///
-    /// Reference: `pg.erl::leave/3` list path, lines 248-257.
+    /// OTP `group() :: term()` (pg.erl:168): any term value is a valid
+    /// group key.
+    ///
+    /// Reference: `pg.erl::leave/3` list path, lines 259-268.
     pub async fn leave_many(
         &mut self,
         node: &Node,
-        group: &Atom,
+        group: &Term,
         pids: &[Pid],
     ) -> Result<(), PgHostError> {
         let mut any_removed = false;
@@ -212,7 +232,7 @@ impl PgHost {
     /// Return all known groups in this scope (local view only).
     ///
     /// Reference: `pg.erl::which_groups/1` lines 410-412.
-    pub fn which_groups(&self) -> Vec<Atom> {
+    pub fn which_groups(&self) -> Vec<Term> {
         self.groups.keys().cloned().collect()
     }
 
@@ -220,8 +240,11 @@ impl PgHost {
     ///
     /// Returns an empty list for an unknown group.
     ///
+    /// OTP `group() :: term()` (pg.erl:168): any term value is a valid
+    /// group key.
+    ///
     /// Reference: `pg.erl::get_local_members/2` lines 380-398.
-    pub fn get_local_members(&self, group: &Atom) -> Vec<Pid> {
+    pub fn get_local_members(&self, group: &Term) -> Vec<Pid> {
         match self.groups.get(group) {
             Some(entry) => entry.members.clone(),
             None => vec![],
@@ -230,8 +253,11 @@ impl PgHost {
 
     /// Return all members of `group` (local view only; remote view deferred).
     ///
+    /// OTP `group() :: term()` (pg.erl:168): any term value is a valid
+    /// group key.
+    ///
     /// Reference: `pg.erl::get_members/2` lines 357-375.
-    pub fn get_members(&self, group: &Atom) -> Vec<Pid> {
+    pub fn get_members(&self, group: &Term) -> Vec<Pid> {
         self.get_local_members(group)
     }
 

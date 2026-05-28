@@ -19,9 +19,16 @@
 //! See `docs/crates/erly-pg-host-tokio.md` Out-of-scope for the
 //! engineering reasons and deferred trigger.
 //!
+//! # Group keys
+//!
+//! OTP defines `group() :: term()` (`pg.erl:168`): atoms, tuples,
+//! integers, pids -- any term may be a group key. Pass any
+//! `erly_etf::Term` value as the group argument.
+//!
 //! # Drive loop
 //!
 //! ```ignore
+//! use erly_etf::Term;
 //! use erly_pg_host_tokio::PgHost;
 //! use erly_symbols::Atom;
 //!
@@ -29,7 +36,7 @@
 //! async fn main() {
 //!     let node = Node::new(config).unwrap();
 //!     let scope = Atom::from_utf8(b"my_scope").unwrap();
-//!     let group = Atom::from_utf8(b"workers").unwrap();
+//!     let group = Term::Atom(Atom::from_utf8(b"workers").unwrap());
 //!
 //!     let mut pg = PgHost::with_node(&node, scope).await;
 //!

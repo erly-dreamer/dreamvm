@@ -1,6 +1,6 @@
 //! Error type for `erly-pg-host-tokio`.
 
-use erly_symbols::Atom;
+use erly_etf::Term;
 
 /// Errors returned by [`PgHost`](crate::PgHost) operations.
 #[derive(Debug, thiserror::Error)]
@@ -21,7 +21,7 @@ pub enum PgHostError {
     /// Mirrors OTP `pg:leave/3` returning `not_joined`.
     #[error("pid is not a member of group {group:?}")]
     NotJoined {
-        /// The group name.
-        group: Atom,
+        /// The group term.
+        group: Term,
     },
 }
