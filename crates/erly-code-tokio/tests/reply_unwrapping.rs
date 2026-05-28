@@ -10,6 +10,7 @@
 //!   async tier; see note), `NodeDown` from channel close.
 
 use erly_etf::Term;
+use erly_otp_harness::mock::charlist;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Atom;
 
@@ -21,18 +22,6 @@ fn atom(s: &str) -> Atom {
 
 fn atom_term(s: &str) -> Term {
     Term::Atom(atom(s))
-}
-
-fn charlist(s: &str) -> Term {
-    let elems: Vec<Term> = s.bytes().map(Term::SmallInteger).collect();
-    if elems.is_empty() {
-        Term::Nil
-    } else {
-        Term::List {
-            elements: elems,
-            tail: Box::new(Term::Nil),
-        }
-    }
 }
 
 fn proper_list(elems: Vec<Term>) -> Term {
