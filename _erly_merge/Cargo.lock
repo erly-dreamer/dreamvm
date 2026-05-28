@@ -1294,8 +1294,11 @@ version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
  "erly-epmd-blocking",
+ "erly-erldist-blocking",
  "erly-etf",
  "erly-node-blocking",
+ "erly-otp-harness",
+ "erly-rpc",
  "erly-symbols",
  "thiserror",
 ]

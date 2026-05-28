@@ -1,7 +1,7 @@
 //! Unit tests for `ErpcHost` spawn-handler logic.
 //!
 //! Tests verify the `SpawnHandler` decision for various MFA shapes, argument
-//! decoding, and the drive-loop dispatch path.
+//! decoding, and the full deferred-dispatch chain.
 //!
 //! All tests use `Node::start_no_epmd` so no port binding occurs.
 //!
@@ -10,20 +10,49 @@
 //! - `SpawnHandler::handle` returns `Defer` for `erpc:execute_call/4`.
 //! - `ErpcHost::build` produces a working handler + host.
 //! - `decode_erpc_args` extracts `ref_`, `module`, `function`, `args`.
-//! - `handle_node_events` dispatches pending entries and allocates a pid.
-//! - `drain_results` after handler completion delivers exit terms.
+//! - `handle_node_events` -> dispatch -> worker -> `drain_results` end to end:
+//!   the deferred event is looked up by the SPAWN_REQUEST's own ref, the work
+//!   runs, and `drain_results` delivers exactly one exit term.
+//! - A panicking handler still drains an error result rather than hanging.
 
 use std::net::SocketAddr;
+use std::panic;
 use std::time::Duration;
 
 use erly_etf::Term;
 use erly_node_blocking::{
-    GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeMode,
-    SpawnDecision, SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse,
+    GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeEvent,
+    NodeMode, SpawnDecision, SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse,
 };
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use erly_erpc_host_blocking::{ErpcCall, ErpcHost};
+
+type PanicHook = Box<dyn Fn(&panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+/// Silences the default panic hook for the duration of a test that
+/// deliberately panics inside a worker thread, then restores it.
+struct SilentPanicHook {
+    previous: Option<PanicHook>,
+}
+
+impl SilentPanicHook {
+    fn install() -> Self {
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(|_| {}));
+        Self {
+            previous: Some(previous),
+        }
+    }
+}
+
+impl Drop for SilentPanicHook {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            panic::set_hook(previous);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -33,9 +62,21 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
+/// The SPAWN_REQUEST's own ref (the `ReqId`). This is the ref the node echoes
+/// on `NodeEvent::SpawnRequestDeferred`, so it must be the pending-map key.
 fn test_ref() -> Ref {
     let node_atom = atom("test@127.0.0.1");
     Ref::new(node_atom, 1, &[1, 0, 0]).expect("valid ref")
+}
+
+/// The erpc correlation ref (`Res`), embedded in the spawn args as element 0.
+/// OTP generates this with a *separate* `make_ref()` from the spawn ReqId
+/// (`erpc.erl` lines 304-305), so it is deliberately distinct from
+/// [`test_ref`]. Keeping them distinct is what lets the end-to-end test prove
+/// the pending map is keyed on the request ref and not this one.
+fn test_correlation_ref() -> Ref {
+    let node_atom = atom("test@127.0.0.1");
+    Ref::new(node_atom, 1, &[2, 0, 0]).expect("valid ref")
 }
 
 fn test_pid() -> Pid {
@@ -63,8 +104,9 @@ fn test_node_config() -> NodeConfig {
 }
 
 fn erpc_spawn_request() -> SpawnRequest {
-    // Args: [Ref, Module, Function, ArgList]
-    let correlation_ref = test_ref();
+    // Args: [Res, Module, Function, ArgList]. `Res` is the erpc correlation
+    // ref, distinct from the SPAWN_REQUEST's own ref below.
+    let correlation_ref = test_correlation_ref();
     let args = Term::List {
         elements: vec![
             Term::Reference(correlation_ref),
@@ -119,9 +161,7 @@ fn non_erpc_spawn_request() -> SpawnRequest {
 
 #[test]
 fn non_erpc_mfa_is_refused() {
-    let node = Node::start_no_epmd(test_node_config()).expect("node starts");
-    let reply_handle = node.reply_handle();
-    let (handler, _host) = ErpcHost::build(reply_handle, |_call: ErpcCall| Term::Nil, 1);
+    let (handler, _host) = ErpcHost::build(|_call: ErpcCall| Term::Nil, 1);
 
     let decision = handler.handle(non_erpc_spawn_request());
     assert!(
@@ -135,9 +175,7 @@ fn non_erpc_mfa_is_refused() {
 
 #[test]
 fn erpc_execute_call_is_deferred() {
-    let node = Node::start_no_epmd(test_node_config()).expect("node starts");
-    let reply_handle = node.reply_handle();
-    let (handler, _host) = ErpcHost::build(reply_handle, |_call: ErpcCall| Term::Nil, 1);
+    let (handler, _host) = ErpcHost::build(|_call: ErpcCall| Term::Nil, 1);
 
     let decision = handler.handle(erpc_spawn_request());
     assert!(
@@ -148,9 +186,7 @@ fn erpc_execute_call_is_deferred() {
 
 #[test]
 fn wrong_arity_is_refused() {
-    let node = Node::start_no_epmd(test_node_config()).expect("node starts");
-    let reply_handle = node.reply_handle();
-    let (handler, _host) = ErpcHost::build(reply_handle, |_call: ErpcCall| Term::Nil, 1);
+    let (handler, _host) = ErpcHost::build(|_call: ErpcCall| Term::Nil, 1);
 
     let mut req = erpc_spawn_request();
     req.mfa.arity = 3; // wrong arity
@@ -166,9 +202,7 @@ fn wrong_arity_is_refused() {
 
 #[test]
 fn wrong_module_is_refused() {
-    let node = Node::start_no_epmd(test_node_config()).expect("node starts");
-    let reply_handle = node.reply_handle();
-    let (handler, _host) = ErpcHost::build(reply_handle, |_call: ErpcCall| Term::Nil, 1);
+    let (handler, _host) = ErpcHost::build(|_call: ErpcCall| Term::Nil, 1);
 
     let mut req = erpc_spawn_request();
     req.mfa.module = atom("rpc"); // wrong module
@@ -188,12 +222,8 @@ fn wrong_module_is_refused() {
 
 #[test]
 fn erpc_call_decodes_module_function_args() {
-    let node = Node::start_no_epmd(test_node_config()).expect("node starts");
-    let reply_handle = node.reply_handle();
-
     let decoded_call: Option<ErpcCall> = None;
     let (handler, _host) = ErpcHost::build(
-        reply_handle,
         move |call: ErpcCall| {
             // We can't easily extract the call here since the closure runs in
             // a thread; just return a recognizable atom.
@@ -214,9 +244,7 @@ fn erpc_call_decodes_module_function_args() {
 
 #[test]
 fn malformed_args_list_is_refused() {
-    let node = Node::start_no_epmd(test_node_config()).expect("node starts");
-    let reply_handle = node.reply_handle();
-    let (handler, _host) = ErpcHost::build(reply_handle, |_call: ErpcCall| Term::Nil, 1);
+    let (handler, _host) = ErpcHost::build(|_call: ErpcCall| Term::Nil, 1);
 
     // Args with wrong element count (3 instead of 4).
     let bad_args = Term::List {
@@ -244,52 +272,100 @@ fn malformed_args_list_is_refused() {
 // Tests: drive loop integration
 // ---------------------------------------------------------------------------
 
+/// End-to-end deferred-dispatch chain.
+///
+/// Drives the full path the way a live connection would: the handler defers
+/// (inserting a pending entry keyed by the SPAWN_REQUEST's own ref), the drive
+/// loop replays the `SpawnRequestDeferred` event carrying *that same ref*,
+/// dispatches to the worker, and `drain_results` delivers exactly one exit
+/// term.
+///
+/// This is the regression that the prior no-op test missed: when the pending
+/// map was keyed by the embedded erpc correlation ref (`call.ref_`) instead of
+/// the request ref, the lookup here never matched, the worker never ran, and
+/// `drain_results` drained nothing -- every erpc call hung. Reverting the
+/// insert key back to `call.ref_` makes this test fail (drain_results loops to
+/// the panic).
 #[test]
 fn handle_node_events_dispatches_pending_erpc_request() {
-    let config = test_node_config();
-    // We need to supply the spawn_handler in the config.
-    // But ErpcHost::build needs the reply_handle which requires a started node.
-    // Pattern: start node without handler, then use reply_handle.
-    // The handler is only needed for live connections; for this unit test we
-    // drive manually.
-    let mut node = Node::start_no_epmd(config).expect("node starts");
-    let reply_handle = node.reply_handle();
-    let (_, mut host) = ErpcHost::build(
-        reply_handle,
+    let mut node = Node::start_no_epmd(test_node_config()).expect("node starts");
+    let (handler, mut host) = ErpcHost::build(
         |call: ErpcCall| {
-            // Return a recognizable atom as the result.
             let _ = call;
-            Term::Atom(Atom::from_utf8(b"handler_ran").unwrap())
+            Term::Atom(atom("handler_ran"))
         },
         1,
     );
 
-    // Manually inject a SpawnRequestDeferred event to simulate the node
-    // receiving an erpc spawn request that was already deferred.
-    // Since the handler isn't installed in the node for this test, we
-    // simulate the pending state by noting that handle_node_events
-    // only processes SpawnRequestDeferred events whose ref_ is in the
-    // pending map. If the ref_ is not present (handler not installed),
-    // no dispatch happens -- which is the expected no-op behaviour.
-    let fake_events = vec![erly_node_blocking::NodeEvent::SpawnRequest {
-        from: test_pid(),
-        ref_: test_ref(),
-        mfa: erly_node_blocking::SpawnMfa {
-            module: atom("erpc"),
-            function: atom("execute_call"),
-            arity: 4,
-        },
-        opts: SpawnOpts {
-            link: false,
-            monitor: true,
-            group_leader: None,
-            other: vec![],
-        },
-    }];
+    // Defer a well-formed erpc request; capture the request ref the node would
+    // echo back on the deferred event.
+    let request = erpc_spawn_request();
+    let request_ref = request.ref_.clone();
+    assert!(
+        matches!(handler.handle(request), SpawnDecision::Defer(_)),
+        "erpc request should be deferred"
+    );
 
-    // handle_node_events processes SpawnRequestDeferred only; SpawnRequest is ignored.
     let events = host
-        .handle_node_events(&fake_events, &mut node)
+        .handle_node_events(
+            &[NodeEvent::SpawnRequestDeferred {
+                from: test_pid(),
+                ref_: request_ref,
+                fingerprint: "test".to_owned(),
+            }],
+            &mut node,
+        )
         .expect("no error");
-    assert!(events.is_empty(), "no erpc events from non-deferred event");
+    assert!(events.is_empty(), "no PoolShutdown event on a live pool");
+
+    for _ in 0..50 {
+        let count = host.drain_results(&mut node).expect("drain results");
+        if count == 1 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("erpc result was never drained -- dispatch chain did not complete");
+}
+
+/// A handler that panics must still produce a drained error result rather than
+/// leaving the caller hanging.
+#[test]
+fn panicking_handler_still_drains_error_result() {
+    let _hook = SilentPanicHook::install();
+    let mut node = Node::start_no_epmd(test_node_config()).expect("node starts");
+    let (handler, mut host) =
+        ErpcHost::build(|_call: ErpcCall| -> Term { panic!("handler panic") }, 1);
+
+    let request = erpc_spawn_request();
+    let request_ref = request.ref_.clone();
+    assert!(matches!(handler.handle(request), SpawnDecision::Defer(_)));
+
+    host.handle_node_events(
+        &[NodeEvent::SpawnRequestDeferred {
+            from: test_pid(),
+            ref_: request_ref,
+            fingerprint: "test".to_owned(),
+        }],
+        &mut node,
+    )
+    .expect("no error");
+
+    for _ in 0..50 {
+        let count = host.drain_results(&mut node).expect("drain results");
+        if count == 1 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("panic result was never drained");
+}
+
+/// `drain_results` is a no-op when nothing has completed.
+#[test]
+fn drain_results_is_noop_when_empty() {
+    let mut node = Node::start_no_epmd(test_node_config()).expect("node starts");
+    let (_, mut host) = ErpcHost::build(|_: ErpcCall| Term::Nil, 1);
+    let count = host.drain_results(&mut node).expect("drain results");
+    assert_eq!(count, 0);
 }
