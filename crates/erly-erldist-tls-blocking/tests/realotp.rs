@@ -35,6 +35,20 @@ fn free_port() -> u16 {
     l.local_addr().expect("local_addr").port()
 }
 
+fn otp_command(program: &str) -> Command {
+    match std::env::var("ERLY_OTP_VERSION") {
+        Ok(version) if !version.trim().is_empty() => {
+            let mut cmd = Command::new("mise");
+            cmd.arg("exec")
+                .arg(format!("erlang@{}", version.trim()))
+                .arg("--")
+                .arg(program);
+            cmd
+        }
+        _ => Command::new(program),
+    }
+}
+
 struct EpmdGuard {
     child: Child,
     port: u16,
@@ -42,7 +56,7 @@ struct EpmdGuard {
 
 impl EpmdGuard {
     fn start(port: u16) -> Option<Self> {
-        let child = Command::new("epmd")
+        let child = otp_command("epmd")
             .arg("-daemon")
             .arg("-port")
             .arg(port.to_string())
@@ -67,7 +81,7 @@ impl EpmdGuard {
 
 impl Drop for EpmdGuard {
     fn drop(&mut self) {
-        let _ = Command::new("epmd")
+        let _ = otp_command("epmd")
             .arg("-port")
             .arg(self.port.to_string())
             .arg("-kill")
@@ -89,7 +103,7 @@ impl Drop for OtpNodeGuard {
 }
 
 fn epmd_available() -> bool {
-    match Command::new("epmd").arg("-version").output() {
+    match otp_command("epmd").arg("-version").output() {
         Ok(out) => {
             if out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty() {
                 true
@@ -128,7 +142,7 @@ fn wait_for_node_registered(epmd_port: u16, node_short: &str, deadline: Instant)
 }
 
 fn erl_available() -> bool {
-    match Command::new("erl")
+    match otp_command("erl")
         .arg("-noshell")
         .arg("-eval")
         .arg("halt().")
@@ -244,7 +258,7 @@ fn connect_tls_and_rpc_call_returns_node_name() {
     let node_name = "tlstarget@127.0.0.1";
     let cookie = "erly_tls_testcookie";
 
-    let erl_child = Command::new("erl")
+    let erl_child = otp_command("erl")
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .arg("-name")
         .arg(node_name)

@@ -39,7 +39,7 @@ fail-fast = false
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "binary(realotp) | binary(realdns) | binary(realepmd) | binary(realfixture)"
+filter = "binary(realotp) | binary(cluster_realotp) | binary(round_trip_realotp) | binary(realdns) | binary(realepmd) | binary(realfixture)"
 test-group = "real_fixtures"
 
 # ---------------------------------------------------------------------------

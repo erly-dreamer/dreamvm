@@ -22,6 +22,20 @@ fn free_port() -> u16 {
         .port()
 }
 
+fn otp_command(program: &str) -> Command {
+    match std::env::var("ERLY_OTP_VERSION") {
+        Ok(version) if !version.trim().is_empty() => {
+            let mut cmd = Command::new("mise");
+            cmd.arg("exec")
+                .arg(format!("erlang@{}", version.trim()))
+                .arg("--")
+                .arg(program);
+            cmd
+        }
+        _ => Command::new(program),
+    }
+}
+
 struct EpmdGuard {
     child: Child,
     port: u16,
@@ -29,7 +43,7 @@ struct EpmdGuard {
 
 impl EpmdGuard {
     fn start(port: u16) -> Option<Self> {
-        let child = Command::new("epmd")
+        let child = otp_command("epmd")
             .arg("-daemon")
             .arg("-port")
             .arg(port.to_string())
@@ -72,7 +86,7 @@ impl EpmdGuard {
 
 impl Drop for EpmdGuard {
     fn drop(&mut self) {
-        let _ = Command::new("epmd")
+        let _ = otp_command("epmd")
             .arg("-port")
             .arg(self.port.to_string())
             .arg("-kill")
@@ -83,7 +97,7 @@ impl Drop for EpmdGuard {
 }
 
 fn epmd_available() -> bool {
-    Command::new("epmd").arg("-version").output().is_ok()
+    otp_command("epmd").arg("-version").output().is_ok()
 }
 
 #[test]

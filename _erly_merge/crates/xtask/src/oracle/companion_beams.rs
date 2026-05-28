@@ -14,10 +14,13 @@ use std::process::Command;
 
 use md5::{Digest, Md5};
 
+use crate::otp_matrix::{self, ErlangRow};
+
 use super::shared::xtask_dir;
 
 const COMPANION_SRC_REL: &str = "../erly-companion-beams/companion/erly_companion.erl";
 const BEAMS_DIR_REL: &str = "../erly-companion-beams/beams";
+const OTP_MATRIX_REL: &str = "../../otp-matrix.toml";
 const MISE_TOML_REL: &str = "../../mise.toml";
 const CACHE_FILE_REL: &str = "../../target/xtask-cache/check-companion-beams.digest";
 
@@ -27,18 +30,12 @@ const CACHE_FILE_REL: &str = "../../target/xtask-cache/check-companion-beams.dig
 /// the three is a coordinated change.
 const EXPECTED_VSN: u32 = 5;
 
-/// One row of the supported-peer-OTP matrix. Bumping the range is a
-/// deliberate stewardship change (see
-/// `docs/stewardship/peer-otp-range.md`). The minor/patch segments are
-/// the mise alias resolution; only the leading major is load-bearing for
-/// the file name.
-const MATRIX: &[(u32, &str)] = &[(26, "erlang@26"), (27, "erlang@27"), (28, "erlang@28.3")];
-
 /// Compile `erly_companion.erl` against every OTP major in the matrix
 /// and write the resulting `.beam` files to the committed `beams/`
 /// directory.  Idempotent on a clean tree.
 pub fn gen_companion_beams() -> Result<(), String> {
     let dir = xtask_dir();
+    let matrix = otp_matrix::load()?;
     let src = dir.join(COMPANION_SRC_REL);
     let beams_dir = dir.join(BEAMS_DIR_REL);
 
@@ -49,58 +46,40 @@ pub fn gen_companion_beams() -> Result<(), String> {
     fs::create_dir_all(&beams_dir)
         .map_err(|e| format!("creating beams dir {}: {e}", beams_dir.display()))?;
 
-    for &(major, alias) in MATRIX {
-        let outfile = beams_dir.join(format!("erly_companion_otp{major}.beam"));
+    for row in &matrix.erlang_rows {
+        let outfile = beams_dir.join(format!("erly_companion_otp{}.beam", row.major));
 
-        let tmpdir =
-            tempfile::tempdir().map_err(|e| format!("OTP {major}: creating temp dir: {e}"))?;
+        let tmpdir = tempfile::tempdir()
+            .map_err(|e| format!("OTP {}: creating temp dir: {e}", row.major))?;
 
-        // Compile the .erl source using this OTP major's erlc via mise.
-        let status = Command::new("mise")
-            .args([
-                "x",
-                alias,
-                "--",
-                "erlc",
-                "-W",
-                "+deterministic",
-                "+debug_info",
-                "-o",
-                tmpdir.path().to_str().ok_or("non-UTF-8 tmpdir path")?,
-                src.to_str().ok_or("non-UTF-8 source path")?,
-            ])
-            .status()
-            .map_err(|e| format!("OTP {major}: failed to spawn mise: {e}"))?;
-
-        if !status.success() {
-            return Err(format!(
-                "OTP {major}: erlc (alias {alias}) failed (exit {})",
-                status.code().unwrap_or(-1)
-            ));
-        }
+        compile_companion(&src, tmpdir.path(), row)?;
 
         let beam_tmp = tmpdir.path().join("erly_companion.beam");
         if !beam_tmp.exists() {
             return Err(format!(
-                "OTP {major}: erlc did not produce erly_companion.beam in {}",
+                "OTP {}: erlc did not produce erly_companion.beam in {}",
+                row.major,
                 tmpdir.path().display()
             ));
         }
 
         // Assert the vsn attribute in the compiled .beam matches the expected
         // protocol version (EXPECTED_VSN).
-        assert_vsn(&beam_tmp, major, alias)?;
+        assert_vsn(&beam_tmp, row)?;
 
         fs::copy(&beam_tmp, &outfile).map_err(|e| {
             format!(
-                "OTP {major}: copying {} -> {}: {e}",
+                "OTP {}: copying {} -> {}: {e}",
+                row.major,
                 beam_tmp.display(),
                 outfile.display()
             )
         })?;
 
         eprintln!(
-            "gen-companion-beams: OTP {major} ({alias}) -> {}",
+            "gen-companion-beams: OTP {} ({}) -> {}",
+            row.major,
+            row.tool(),
             outfile.display()
         );
     }
@@ -113,7 +92,7 @@ pub fn gen_companion_beams() -> Result<(), String> {
 /// vsn attribute on each generated blob.
 ///
 /// Cached on the digest of (`.erl` source, every committed `.beam`,
-/// `mise.toml`). When the digest matches the previous successful run
+/// `otp-matrix.toml`, `mise.toml`). When the digest matches the previous successful run
 /// stored under `target/xtask-cache/`, the per-OTP `erlc` invocations
 /// are skipped -- nothing depends on a fresh compile when none of the
 /// inputs changed. The cache is invalidated automatically when any
@@ -121,6 +100,7 @@ pub fn gen_companion_beams() -> Result<(), String> {
 /// rerun.
 pub fn check_companion_beams() -> Result<(), String> {
     let dir = xtask_dir();
+    let matrix = otp_matrix::load()?;
     let src = dir.join(COMPANION_SRC_REL);
     let beams_dir = dir.join(BEAMS_DIR_REL);
 
@@ -133,72 +113,62 @@ pub fn check_companion_beams() -> Result<(), String> {
     if let Some(cached) = read_cached_digest(&cache_path)
         && cached == current_digest
     {
-        for &(major, alias) in MATRIX {
-            eprintln!("check-companion-beams: OTP {major} ({alias}) ok (cached)");
+        for row in &matrix.erlang_rows {
+            eprintln!(
+                "check-companion-beams: OTP {} ({}) ok (cached)",
+                row.major,
+                row.tool()
+            );
         }
         return Ok(());
     }
 
-    for &(major, alias) in MATRIX {
-        let committed = beams_dir.join(format!("erly_companion_otp{major}.beam"));
+    for row in &matrix.erlang_rows {
+        let committed = beams_dir.join(format!("erly_companion_otp{}.beam", row.major));
 
         if !committed.exists() {
             return Err(format!(
-                "check-companion-beams: committed .beam missing for OTP {major}: {}",
+                "check-companion-beams: committed .beam missing for OTP {}: {}",
+                row.major,
                 committed.display()
             ));
         }
 
-        let tmpdir =
-            tempfile::tempdir().map_err(|e| format!("OTP {major}: creating temp dir: {e}"))?;
+        let tmpdir = tempfile::tempdir()
+            .map_err(|e| format!("OTP {}: creating temp dir: {e}", row.major))?;
 
-        let status = Command::new("mise")
-            .args([
-                "x",
-                alias,
-                "--",
-                "erlc",
-                "-W",
-                "+deterministic",
-                "+debug_info",
-                "-o",
-                tmpdir.path().to_str().ok_or("non-UTF-8 tmpdir path")?,
-                src.to_str().ok_or("non-UTF-8 source path")?,
-            ])
-            .status()
-            .map_err(|e| format!("OTP {major}: failed to spawn mise: {e}"))?;
-
-        if !status.success() {
-            return Err(format!(
-                "OTP {major}: erlc (alias {alias}) failed (exit {})",
-                status.code().unwrap_or(-1)
-            ));
-        }
+        compile_companion(&src, tmpdir.path(), row)?;
 
         let beam_tmp = tmpdir.path().join("erly_companion.beam");
         if !beam_tmp.exists() {
             return Err(format!(
-                "OTP {major}: erlc did not produce erly_companion.beam in {}",
+                "OTP {}: erlc did not produce erly_companion.beam in {}",
+                row.major,
                 tmpdir.path().display()
             ));
         }
 
-        assert_vsn(&beam_tmp, major, alias)?;
+        assert_vsn(&beam_tmp, row)?;
 
-        let fresh =
-            fs::read(&beam_tmp).map_err(|e| format!("OTP {major}: reading fresh .beam: {e}"))?;
+        let fresh = fs::read(&beam_tmp)
+            .map_err(|e| format!("OTP {}: reading fresh .beam: {e}", row.major))?;
         let committed_bytes = fs::read(&committed)
-            .map_err(|e| format!("OTP {major}: reading committed .beam: {e}"))?;
+            .map_err(|e| format!("OTP {}: reading committed .beam: {e}", row.major))?;
 
         if fresh != committed_bytes {
             return Err(format!(
-                "check-companion-beams: OTP {major}: committed .beam differs from \
+                "check-companion-beams: OTP {}: committed .beam differs from \
                  freshly compiled output -- run `cargo xtask gen-companion-beams` \
-                 and commit the updated .beams"
+                 and commit the updated .beams",
+                row.major
             ));
         }
 
-        eprintln!("check-companion-beams: OTP {major} ({alias}) ok");
+        eprintln!(
+            "check-companion-beams: OTP {} ({}) ok",
+            row.major,
+            row.tool()
+        );
     }
 
     write_cached_digest(&cache_path, &current_digest)?;
@@ -207,23 +177,29 @@ pub fn check_companion_beams() -> Result<(), String> {
 
 /// Hash every input that the `check-companion-beams` result depends on:
 /// the `.erl` source, every committed `.beam` blob in the matrix, and
-/// the workspace `mise.toml` (pin changes invalidate the cache because
-/// erlc output is OTP-major-specific).
+/// `otp-matrix.toml`, and the workspace `mise.toml`.
 fn compute_inputs_digest(xtask_dir: &Path, src: &Path, beams_dir: &Path) -> Result<String, String> {
     let mut hasher = Md5::new();
+    let matrix = otp_matrix::load()?;
 
     let src_bytes =
         fs::read(src).map_err(|e| format!("hashing companion source {}: {e}", src.display()))?;
     hasher.update(b"src:");
     hasher.update(&src_bytes);
 
-    for &(major, _alias) in MATRIX {
-        let beam_path = beams_dir.join(format!("erly_companion_otp{major}.beam"));
+    for row in &matrix.erlang_rows {
+        let beam_path = beams_dir.join(format!("erly_companion_otp{}.beam", row.major));
         let bytes = fs::read(&beam_path)
             .map_err(|e| format!("hashing committed .beam {}: {e}", beam_path.display()))?;
-        hasher.update(format!("beam{major}:").as_bytes());
+        hasher.update(format!("beam{}:", row.major).as_bytes());
         hasher.update(&bytes);
     }
+
+    let matrix_path = xtask_dir.join(OTP_MATRIX_REL);
+    let matrix_bytes = fs::read(&matrix_path)
+        .map_err(|e| format!("hashing otp-matrix.toml {}: {e}", matrix_path.display()))?;
+    hasher.update(b"otp-matrix:");
+    hasher.update(&matrix_bytes);
 
     let mise_path = xtask_dir.join(MISE_TOML_REL);
     let mise_bytes = fs::read(&mise_path)
@@ -255,10 +231,39 @@ fn write_cached_digest(cache_path: &Path, digest: &str) -> Result<(), String> {
 // Helpers
 // ---------------------------------------------------------------------------
 
+fn compile_companion(src: &Path, out_dir: &Path, row: &ErlangRow) -> Result<(), String> {
+    let tool = row.tool();
+    let status = Command::new("mise")
+        .args([
+            "exec",
+            &tool,
+            "--",
+            "erlc",
+            "-W",
+            "+deterministic",
+            "+debug_info",
+            "-o",
+            out_dir.to_str().ok_or("non-UTF-8 output dir path")?,
+            src.to_str().ok_or("non-UTF-8 source path")?,
+        ])
+        .status()
+        .map_err(|e| format!("OTP {}: failed to spawn mise: {e}", row.major))?;
+
+    if !status.success() {
+        return Err(format!(
+            "OTP {}: erlc ({tool}) failed (exit {})",
+            row.major,
+            status.code().unwrap_or(-1)
+        ));
+    }
+
+    Ok(())
+}
+
 /// Shell out to `erl -noshell -eval` to read the `vsn` attribute from a
 /// compiled `.beam` and assert it equals `EXPECTED_VSN` (the current
 /// COMPANION_PROTOCOL_VSN, declared as a const above).
-fn assert_vsn(beam_path: &std::path::Path, major: u32, alias: &str) -> Result<(), String> {
+fn assert_vsn(beam_path: &std::path::Path, row: &ErlangRow) -> Result<(), String> {
     let path_str = beam_path
         .to_str()
         .ok_or("non-UTF-8 beam path for vsn check")?;
@@ -277,14 +282,18 @@ fn assert_vsn(beam_path: &std::path::Path, major: u32, alias: &str) -> Result<()
         + "io:format(\"~p~n\", [Vsn]), "
         + "halt(0).";
 
+    let tool = row.tool();
     let out = Command::new("mise")
-        .args(["x", alias, "--", "erl", "-noshell", "-eval", &eval])
+        .args(["exec", &tool, "--", "erl", "-noshell", "-eval", &eval])
         .output()
-        .map_err(|e| format!("OTP {major}: failed to spawn erl for vsn check: {e}"))?;
+        .map_err(|e| format!("OTP {}: failed to spawn erl for vsn check: {e}", row.major))?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("OTP {major}: vsn check erl eval failed: {stderr}"));
+        return Err(format!(
+            "OTP {}: vsn check erl eval failed: {stderr}",
+            row.major
+        ));
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -293,10 +302,11 @@ fn assert_vsn(beam_path: &std::path::Path, major: u32, alias: &str) -> Result<()
 
     if trimmed != expected {
         return Err(format!(
-            "OTP {major}: expected vsn={expected} in {}, got {trimmed:?}; \
+            "OTP {}: expected vsn={expected} in {}, got {trimmed:?}; \
              protocol version mismatch -- update EXPECTED_VSN, \
              erly_companion_beams::COMPANION_PROTOCOL_VSN, \
              and the .erl source together",
+            row.major,
             beam_path.display()
         ));
     }
@@ -314,14 +324,6 @@ pub(crate) fn beams_dir() -> PathBuf {
 
 const COMPANION_TEST_DIR_REL: &str = "../erly-companion-beams/companion/test";
 
-/// Default OTP major to run the companion EUnit suite against. We pick
-/// one (the newest in the matrix) for the EUnit lane rather than every
-/// row; the receive-shape / module-API tests are not version-sensitive,
-/// and running them once is enough to catch the regressions the suite
-/// guards. The per-major `.beam` build is exercised separately by
-/// `check-companion-beams`.
-const TEST_OTP_ALIAS: &str = "erlang@28.3";
-
 /// Compile the companion source AND the EUnit test source against the
 /// pinned test OTP major and run `eunit:test/2` over the test module.
 ///
@@ -333,6 +335,12 @@ const TEST_OTP_ALIAS: &str = "erlang@28.3";
 /// makes such tests possible.
 pub fn test_companion_beams() -> Result<(), String> {
     let dir = xtask_dir();
+    let matrix = otp_matrix::load()?;
+    let test_row = matrix
+        .erlang_rows
+        .last()
+        .ok_or("otp-matrix.toml has no [[erlang]] rows")?;
+    let test_tool = test_row.tool();
     let src = dir.join(COMPANION_SRC_REL);
     let test_dir = dir.join(COMPANION_TEST_DIR_REL);
 
@@ -352,8 +360,8 @@ pub fn test_companion_beams() -> Result<(), String> {
     // Compile companion source first.
     let status = Command::new("mise")
         .args([
-            "x",
-            TEST_OTP_ALIAS,
+            "exec",
+            &test_tool,
             "--",
             "erlc",
             "-W",
@@ -366,7 +374,7 @@ pub fn test_companion_beams() -> Result<(), String> {
         .map_err(|e| format!("spawning mise for erlc (companion): {e}"))?;
     if !status.success() {
         return Err(format!(
-            "erlc on erly_companion.erl ({TEST_OTP_ALIAS}) failed (exit {})",
+            "erlc on erly_companion.erl ({test_tool}) failed (exit {})",
             status.code().unwrap_or(-1)
         ));
     }
@@ -387,8 +395,8 @@ pub fn test_companion_beams() -> Result<(), String> {
     }
 
     let mut compile_args: Vec<&str> = vec![
-        "x",
-        TEST_OTP_ALIAS,
+        "exec",
+        &test_tool,
         "--",
         "erlc",
         "-W",
@@ -409,7 +417,7 @@ pub fn test_companion_beams() -> Result<(), String> {
         .map_err(|e| format!("spawning mise for erlc (tests): {e}"))?;
     if !status.success() {
         return Err(format!(
-            "erlc on test sources ({TEST_OTP_ALIAS}) failed (exit {})",
+            "erlc on test sources ({test_tool}) failed (exit {})",
             status.code().unwrap_or(-1)
         ));
     }
@@ -439,8 +447,8 @@ pub fn test_companion_beams() -> Result<(), String> {
     );
     let status = Command::new("mise")
         .args([
-            "x",
-            TEST_OTP_ALIAS,
+            "exec",
+            &test_tool,
             "--",
             "erl",
             "-noshell",
@@ -455,12 +463,12 @@ pub fn test_companion_beams() -> Result<(), String> {
         .map_err(|e| format!("spawning mise for erl: {e}"))?;
     if !status.success() {
         return Err(format!(
-            "EUnit ({TEST_OTP_ALIAS}) failed (exit {}); see verbose output above",
+            "EUnit ({test_tool}) failed (exit {}); see verbose output above",
             status.code().unwrap_or(-1)
         ));
     }
     eprintln!(
-        "test-companion-beams: ok ({} test module(s) on {TEST_OTP_ALIAS})",
+        "test-companion-beams: ok ({} test module(s) on {test_tool})",
         test_modules.len()
     );
     Ok(())

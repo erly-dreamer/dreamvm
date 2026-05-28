@@ -57,6 +57,10 @@ pub mod mock;
 #[cfg(feature = "mock-tokio")]
 pub mod mock_async;
 
+/// Environment variable used by release-matrix tests to select the
+/// Erlang toolchain for `epmd`, `erl`, and `erlc` subprocesses.
+pub const OTP_VERSION_ENV: &str = "ERLY_OTP_VERSION";
+
 /// The OTP major-release prefix the mise.toml-pinned toolchain
 /// reports via `erlang:system_info(otp_release)`.
 ///
@@ -70,12 +74,49 @@ pub const EXPECTED_OTP_RELEASE: &str = "28";
 
 /// Convenience accessor for [`EXPECTED_OTP_RELEASE`].
 ///
-/// Returns the same string the constant carries. Exposed as a function
-/// for symmetry with future variants (e.g. a per-crate override) and so
-/// `use erly_otp_harness::expected_otp_release;` lets test code read
-/// naturally as `assert!(s.starts_with(expected_otp_release()));`.
-pub fn expected_otp_release() -> &'static str {
-    EXPECTED_OTP_RELEASE
+/// Returns the major release from [`OTP_VERSION_ENV`] when a matrix row
+/// is active, otherwise the same string the constant carries.
+pub fn expected_otp_release() -> String {
+    selected_otp_version()
+        .as_deref()
+        .and_then(|version| version.split('.').next())
+        .filter(|major| !major.is_empty())
+        .unwrap_or(EXPECTED_OTP_RELEASE)
+        .to_string()
+}
+
+/// Return the selected OTP version from [`OTP_VERSION_ENV`], if set.
+pub fn selected_otp_version() -> Option<String> {
+    std::env::var(OTP_VERSION_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Construct a command for an OTP tool, honoring [`OTP_VERSION_ENV`].
+///
+/// With no matrix version selected, this preserves the historical PATH
+/// lookup. With `ERLY_OTP_VERSION=29.0.1`, `otp_command("erl")`
+/// produces `mise exec erlang@29.0.1 -- erl`.
+pub fn otp_command(program: &str) -> Command {
+    let selected = selected_otp_version();
+    otp_command_for(selected.as_deref(), program)
+}
+
+/// Construct a command for an OTP tool with an explicit version
+/// override. `None` preserves the historical PATH lookup.
+pub fn otp_command_for(otp_version: Option<&str>, program: &str) -> Command {
+    let version = otp_version.map(str::trim).filter(|value| !value.is_empty());
+    if let Some(version) = version {
+        let mut cmd = Command::new("mise");
+        cmd.arg("exec")
+            .arg(format!("erlang@{version}"))
+            .arg("--")
+            .arg(program);
+        cmd
+    } else {
+        Command::new(program)
+    }
 }
 
 const DEFAULT_COOKIE: &str = "erly_testcookie";
@@ -111,10 +152,17 @@ pub fn free_port() -> u16 {
 /// printing the version banner. "Spawn succeeded and *something*
 /// arrived" is the practical "epmd is here" signal.
 pub fn epmd_available() -> bool {
-    match Command::new("epmd").arg("-version").output() {
+    epmd_available_for(selected_otp_version().as_deref())
+}
+
+fn epmd_available_for(otp_version: Option<&str>) -> bool {
+    match otp_command_for(otp_version, "epmd")
+        .arg("-version")
+        .output()
+    {
         Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
         Err(_) => {
-            eprintln!("hint: `epmd` not found on PATH; install OTP via `mise install`");
+            eprintln!("hint: `epmd` not found for selected OTP; install via `mise install`");
             false
         }
     }
@@ -123,7 +171,11 @@ pub fn epmd_available() -> bool {
 /// Probes whether `erl` is on PATH. Prints a `mise install` hint when
 /// it is not.
 pub fn erl_available() -> bool {
-    match Command::new("erl")
+    erl_available_for(selected_otp_version().as_deref())
+}
+
+fn erl_available_for(otp_version: Option<&str>) -> bool {
+    match otp_command_for(otp_version, "erl")
         .arg("-noshell")
         .arg("-eval")
         .arg("halt().")
@@ -131,7 +183,7 @@ pub fn erl_available() -> bool {
     {
         Ok(_) => true,
         Err(_) => {
-            eprintln!("hint: `erl` not found on PATH; install OTP via `mise install`");
+            eprintln!("hint: `erl` not found for selected OTP; install via `mise install`");
             false
         }
     }
@@ -192,6 +244,7 @@ pub fn elixir_ebin_path() -> Option<String> {
 pub struct EpmdGuard {
     child: Child,
     port: u16,
+    otp_version: Option<String>,
 }
 
 impl EpmdGuard {
@@ -201,19 +254,29 @@ impl EpmdGuard {
     /// EPMD round trip) to confirm the daemon is listening; this
     /// constructor does not block on readiness.
     pub fn start(port: u16) -> Option<Self> {
+        let otp_version = selected_otp_version();
+        Self::start_with_version(port, otp_version.as_deref())
+    }
+
+    /// Spawn `epmd` for an explicit OTP version.
+    pub fn start_with_version(port: u16, otp_version: Option<&str>) -> Option<Self> {
         // `-relaxed_command_check` lets the `epmd -port P -kill` in `Drop`
         // succeed even when a node is still (transiently) registered. Without
         // it, `-kill` refuses while a node is alive, and since `epmd -daemon`
         // double-forks (our `Child` is the already-exited launcher, so
         // `Child::kill` is a no-op), the daemon would leak. See the Drop impl.
-        let child = Command::new("epmd")
+        let child = otp_command_for(otp_version, "epmd")
             .arg("-relaxed_command_check")
             .arg("-daemon")
             .arg("-port")
             .arg(port.to_string())
             .spawn()
             .ok()?;
-        Some(Self { child, port })
+        Some(Self {
+            child,
+            port,
+            otp_version: otp_version.map(str::to_string),
+        })
     }
 
     /// The port this epmd instance is listening on.
@@ -224,7 +287,7 @@ impl EpmdGuard {
 
 impl Drop for EpmdGuard {
     fn drop(&mut self) {
-        let _ = Command::new("epmd")
+        let _ = otp_command_for(self.otp_version.as_deref(), "epmd")
             .arg("-port")
             .arg(self.port.to_string())
             .arg("-kill")
@@ -273,6 +336,10 @@ pub struct OtpNodeSpec {
     /// code path at boot time (e.g. the Elixir ebin directory for
     /// `elixir_erl` availability).
     pub extra_pa: Vec<String>,
+    /// Erlang/OTP version to use for this fixture's `epmd`, `erl`,
+    /// and dynamic `erlc` subprocesses. Defaults to
+    /// [`OTP_VERSION_ENV`] when set.
+    pub otp_version: Option<String>,
 }
 
 impl OtpNodeSpec {
@@ -286,6 +353,7 @@ impl OtpNodeSpec {
             readiness_timeout: DEFAULT_READINESS_TIMEOUT,
             net_ticktime: None,
             extra_pa: Vec::new(),
+            otp_version: selected_otp_version(),
         }
     }
 
@@ -328,6 +396,12 @@ impl OtpNodeSpec {
         self.extra_pa.push(path.into());
         self
     }
+
+    /// Override the Erlang/OTP version used by this fixture.
+    pub fn otp_version(mut self, version: impl Into<String>) -> Self {
+        self.otp_version = Some(version.into());
+        self
+    }
 }
 
 /// A booted-and-ready epmd + erl pair.
@@ -345,6 +419,7 @@ pub struct OtpFixture {
     node_name: String,
     cookie: String,
     peer_node_name: NodeName,
+    otp_version: Option<String>,
 }
 
 impl OtpFixture {
@@ -358,7 +433,9 @@ impl OtpFixture {
     /// All four shapes are handled by skipping the test (the historic
     /// realotp behaviour) rather than panicking.
     pub fn start(spec: &OtpNodeSpec) -> Option<Self> {
-        if !epmd_available() || !erl_available() {
+        if !epmd_available_for(spec.otp_version.as_deref())
+            || !erl_available_for(spec.otp_version.as_deref())
+        {
             return None;
         }
         let _guard = FIXTURE_START_LOCK
@@ -366,13 +443,13 @@ impl OtpFixture {
             .expect("FIXTURE_START_LOCK poisoned");
         let epmd_port = free_port();
         let dist_port = free_port();
-        let epmd = EpmdGuard::start(epmd_port)?;
+        let epmd = EpmdGuard::start_with_version(epmd_port, spec.otp_version.as_deref())?;
         let node_name = format!("{}@127.0.0.1", spec.short_name);
 
         // ERL_EPMD_PORT is read by erlexec.c's add_epmd_port() and injected
         // as -epmd_port automatically; passing the flag explicitly alongside
         // the env var is redundant.
-        let mut cmd = Command::new("erl");
+        let mut cmd = otp_command_for(spec.otp_version.as_deref(), "erl");
         cmd.env("ERL_EPMD_PORT", epmd_port.to_string())
             .arg("-name")
             .arg(&node_name)
@@ -423,6 +500,7 @@ impl OtpFixture {
             node_name,
             cookie: spec.cookie.clone(),
             peer_node_name,
+            otp_version: spec.otp_version.clone(),
         };
 
         // EPMD readiness confirms net_kernel is listening, but the
@@ -799,7 +877,7 @@ impl OtpFixture {
         let src_path = tmpdir.join(format!("{module_name_str}.erl"));
         std::fs::write(&src_path, source).map_err(CompileAndLoadError::WriteSource)?;
 
-        let output = Command::new("erlc")
+        let output = otp_command_for(self.otp_version.as_deref(), "erlc")
             .arg("+deterministic")
             .arg("-o")
             .arg(&tmpdir)

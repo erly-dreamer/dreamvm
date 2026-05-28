@@ -40,7 +40,7 @@ use erly_erldist_blocking::DistConnection;
 use erly_etf::Term;
 use erly_otp_harness::{
     OtpFixture, OtpNodeSpec, elixir_ebin_path, elixirc_available, epmd_available, erl_available,
-    try_with_retry,
+    otp_command, try_with_retry,
 };
 use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::Atom;
@@ -64,7 +64,6 @@ const COVWORKER_SRC: &str = concat!(
 /// files are written to the returned directory.
 fn prepare_covworker(tmpdir: &str) -> Result<(), String> {
     use std::fs;
-    use std::process::Command;
 
     fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
 
@@ -72,7 +71,7 @@ fn prepare_covworker(tmpdir: &str) -> Result<(), String> {
     fs::write(&src, COVWORKER_SRC).map_err(|e| format!("write {src}: {e}"))?;
 
     // Compile with +line_coverage so the same .beam works for all three modes.
-    let status = Command::new("erlc")
+    let status = otp_command("erlc")
         .args(["+line_coverage", "-o", tmpdir, &src])
         .status()
         .map_err(|e| format!("erlc spawn: {e}"))?;
@@ -88,14 +87,13 @@ fn prepare_covworker(tmpdir: &str) -> Result<(), String> {
 /// chunk (sets it to `none`); form-patch requires the full abstract_code.
 fn prepare_covworker_debug_info(tmpdir: &str) -> Result<(), String> {
     use std::fs;
-    use std::process::Command;
 
     fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
 
     let src = format!("{tmpdir}/covworker.erl");
     fs::write(&src, COVWORKER_SRC).map_err(|e| format!("write {src}: {e}"))?;
 
-    let status = Command::new("erlc")
+    let status = otp_command("erlc")
         .args(["+debug_info", "-o", tmpdir, &src])
         .status()
         .map_err(|e| format!("erlc spawn: {e}"))?;
@@ -545,7 +543,6 @@ const COVWORKER_BRANCH_SRC: &str = concat!(
 
 fn prepare_branch_worker(tmpdir: &str) -> Result<(), String> {
     use std::fs;
-    use std::process::Command;
 
     fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
 
@@ -553,7 +550,7 @@ fn prepare_branch_worker(tmpdir: &str) -> Result<(), String> {
     fs::write(&src, COVWORKER_BRANCH_SRC).map_err(|e| format!("write {src}: {e}"))?;
 
     // debug_info suffices for form-patch (Dbgi abstract_code is present).
-    let status = Command::new("erlc")
+    let status = otp_command("erlc")
         .args(["+debug_info", "-o", tmpdir, &src])
         .status()
         .map_err(|e| format!("erlc spawn: {e}"))?;

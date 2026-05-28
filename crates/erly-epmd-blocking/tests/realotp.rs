@@ -32,6 +32,20 @@ fn free_port() -> u16 {
     l.local_addr().expect("local_addr").port()
 }
 
+fn otp_command(program: &str) -> Command {
+    match std::env::var("ERLY_OTP_VERSION") {
+        Ok(version) if !version.trim().is_empty() => {
+            let mut cmd = Command::new("mise");
+            cmd.arg("exec")
+                .arg(format!("erlang@{}", version.trim()))
+                .arg("--")
+                .arg(program);
+            cmd
+        }
+        _ => Command::new(program),
+    }
+}
+
 /// RAII guard that kills `epmd` when dropped.
 struct EpmdGuard {
     child: Child,
@@ -48,7 +62,7 @@ impl EpmdGuard {
         // exists to be torn down mid-lifecycle while a registration is held,
         // so the relaxed mode is what we want. Without it, `kill()` returns
         // `Ok(Refused)` and the daemon-close path is never exercised.
-        let child = Command::new("epmd")
+        let child = otp_command("epmd")
             .arg("-daemon")
             .arg("-relaxed_command_check")
             .arg("-port")
@@ -99,7 +113,7 @@ impl Drop for EpmdGuard {
     fn drop(&mut self) {
         // Try a graceful kill first, then hard-kill the launcher child.
         // The daemon process itself is separate; we kill it via `epmd -kill`.
-        let _ = Command::new("epmd")
+        let _ = otp_command("epmd")
             .arg("-port")
             .arg(self.port.to_string())
             .arg("-kill")
@@ -111,7 +125,7 @@ impl Drop for EpmdGuard {
 
 /// Check that `epmd` is on PATH. Returns `false` and prints a hint if not.
 fn epmd_available() -> bool {
-    match Command::new("epmd").arg("-version").output() {
+    match otp_command("epmd").arg("-version").output() {
         Ok(out) => {
             if out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty() {
                 true

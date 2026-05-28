@@ -26,6 +26,7 @@ use erly_symbols::Atom;
 const BEAM_OTP_26: &[u8] = include_bytes!("../beams/erly_companion_otp26.beam");
 const BEAM_OTP_27: &[u8] = include_bytes!("../beams/erly_companion_otp27.beam");
 const BEAM_OTP_28: &[u8] = include_bytes!("../beams/erly_companion_otp28.beam");
+const BEAM_OTP_29: &[u8] = include_bytes!("../beams/erly_companion_otp29.beam");
 
 // ---------------------------------------------------------------------------
 // Public surface
@@ -45,7 +46,7 @@ const _: () = assert!(COMPANION_PROTOCOL_VSN <= u8::MAX as u32);
 /// compiled against it.
 #[derive(Debug, Clone)]
 pub struct CompanionBeam {
-    /// OTP major version this `.beam` was compiled against (e.g. 26, 27, 28).
+    /// OTP major version this `.beam` was compiled against.
     pub otp_major: u32,
     /// Module name encoded in the `.beam` (always `erly_companion`; exposed
     /// for asserting against the peer's `code:which/1` result post-load).
@@ -70,7 +71,8 @@ pub fn all() -> &'static [CompanionBeam] {
         vec![
             build_entry(26, module.clone(), BEAM_OTP_26),
             build_entry(27, module.clone(), BEAM_OTP_27),
-            build_entry(28, module, BEAM_OTP_28),
+            build_entry(28, module.clone(), BEAM_OTP_28),
+            build_entry(29, module, BEAM_OTP_29),
         ]
     })
 }

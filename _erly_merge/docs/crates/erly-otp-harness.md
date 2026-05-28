@@ -17,9 +17,10 @@ every consumer's tests were duplicating:
    registered** (replacing the fixed `thread::sleep(800ms)`
    that five crates copied), and expose typed guards that tear
    the processes down on `Drop`. Plus the
-   [`EXPECTED_OTP_RELEASE`] constant / [`expected_otp_release`]
-   accessor so realotp assertions do not duplicate the
-   mise.toml-pinned major-release string.
+   [`EXPECTED_OTP_RELEASE`] constant, [`expected_otp_release`]
+   accessor, and OTP command helpers so realotp assertions and
+   subprocesses can follow either the canonical `mise.toml` pin
+   or an explicit matrix row.
 
 2. **Mock-adapter scaffolding (`mock` feature).** The
    `RecordingAdapter` / `extract_alias` /
@@ -69,11 +70,23 @@ References:
 /// EPMD daemon or the erl distribution port range.
 pub fn free_port() -> u16;
 
-/// Probes whether `epmd` is on PATH. Returns `false` and
+/// Construct a command for an OTP tool. Uses PATH by default, or
+/// `mise exec erlang@<ERLY_OTP_VERSION> -- <program>` when the
+/// release matrix selects a row.
+pub fn otp_command(program: &str) -> Command;
+
+/// Construct a command for an OTP tool with an explicit version
+/// override. `None` preserves PATH lookup.
+pub fn otp_command_for(otp_version: Option<&str>, program: &str) -> Command;
+
+/// Return the selected OTP version from `ERLY_OTP_VERSION`, if set.
+pub fn selected_otp_version() -> Option<String>;
+
+/// Probes whether `epmd` is available. Returns `false` and
 /// prints a `mise install` hint when it is not.
 pub fn epmd_available() -> bool;
 
-/// Probes whether `erl` is on PATH. Returns `false` and
+/// Probes whether `erl` is available. Returns `false` and
 /// prints a `mise install` hint when it is not.
 pub fn erl_available() -> bool;
 
@@ -109,6 +122,9 @@ pub struct OtpNodeSpec {
     /// readiness probe. Default: 5 seconds. Polling cadence
     /// (50ms) is fixed; the budget is the user-visible knob.
     pub readiness_timeout: Duration,
+    /// Erlang/OTP version used for `epmd`, `erl`, and `erlc`
+    /// subprocesses. Defaults to `ERLY_OTP_VERSION` when set.
+    pub otp_version: Option<String>,
     /// `-kernel net_ticktime <secs>` override. `None` leaves
     /// OTP's default (60s). Set to 300 when running alongside
     /// the full workspace to avoid the peer being declared down
@@ -125,6 +141,8 @@ impl OtpNodeSpec {
     /// consumer adopts this by default; it is the opt-in escape
     /// hatch for stress-sensitive test suites.
     pub fn net_ticktime(self, secs: u32) -> Self;
+    pub fn extra_pa(self, path: impl Into<String>) -> Self;
+    pub fn otp_version(self, version: impl Into<String>) -> Self;
 }
 
 /// A booted-and-ready epmd + erl pair.
@@ -225,7 +243,7 @@ pub enum CompileAndLoadError {
 /// reports via `erlang:system_info(otp_release)`.
 pub const EXPECTED_OTP_RELEASE: &str;
 
-pub fn expected_otp_release() -> &'static str;
+pub fn expected_otp_release() -> String;
 
 /// One step of a [`poll_until`] iteration.
 pub enum PollStep<T> {
@@ -479,13 +497,7 @@ for what the harness owes those consumers.
    `erly-cover-blocking`'s form-patch path -- each of which
    depends on a peer-side BEAM module living in the
    companion library (see `docs/companion/erly_companion.md`).
-2. **Multi-OTP version support.**
-   `OtpNodeSpec::otp_release(major)` selecting a non-pinned
-   `erl` via `mise exec erlang@<vsn> -- erl`. Deferred entry
-   below earns its place when the Multi-OTP CI matrix lands
-   (see `docs/process/plan.md`); this is its primary
-   adoption surface.
-3. **TLS dist enablement.**
+2. **TLS dist enablement.**
    `OtpFixture::with_tls(TlsConfig)` builder method that
    starts the OTP node with `inet_tls_dist` enabled via the
    `-proto_dist inet_tls` / `-ssl_dist_optfile <path>`
@@ -592,13 +604,6 @@ each, with `cite` pointing at the implementation.
   multi-node coordination wants a pre-link RPC step the
   current single-node shape cannot express; lands when
   `erly-net-kernel` ships.
-- **Pinned-OTP-version harness.** `OtpNodeSpec::otp_release(26)`
-  selecting a non-pinned `erl` via `mise exec`. *Engineering
-  reason:* the multi-OTP-fixture xtask helpers
-  (`oracle::shared::mise_exec` / `otp_release_for`) already
-  cover the regenerate-fixtures workflow; live multi-OTP
-  realotp testing is a separate axis and lands when a
-  consumer needs it.
 - **Workload helpers.** `OtpNodeSpec::workload(Workload::SeqLoop)`
   for canned eval scripts, instead of the free-form `eval`
   string. *Engineering reason:* only `erly-trace-blocking`
@@ -611,8 +616,12 @@ each, with `cite` pointing at the implementation.
   `OtpNodeGuard`, `free_port`, `epmd_available`,
   `erl_available` implemented per the shapes above.
 - `EXPECTED_OTP_RELEASE` constant and `expected_otp_release()`
-  accessor present; bumped in lock-step with `mise.toml`'s
-  `erlang` entry.
+  accessor present; the constant tracks `mise.toml` and the
+  accessor follows `ERLY_OTP_VERSION` during release-matrix
+  runs.
+- `otp_command`, `otp_command_for`, `selected_otp_version`, and
+  `OtpNodeSpec::otp_version` present so live tests can run
+  against an explicit peer OTP version without changing PATH.
 - `mock` cargo feature gates a `mock` module with
   `MockAdapter` (impl `erly_erldist::Adapter`, six
   behaviour modes via seven constructors: `new` / `failing` /

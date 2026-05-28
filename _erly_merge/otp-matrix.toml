@@ -1,0 +1,28 @@
+# OTP matrix for release-time peer compatibility checks.
+#
+# `mise.toml` remains the active canonical toolchain pin for ordinary
+# development and oracle regeneration. This file names the supported peer
+# Erlang versions used by release matrix checks and generated peer artifacts.
+
+[canonical]
+# Must match `mise.toml` exactly.
+erlang = "28.3"
+elixir = "1.19.4-otp-28"
+
+# Release-readiness peer rows. These intentionally track the latest patch
+# release for each supported OTP major, not necessarily the canonical pin.
+[[erlang]]
+major = 26
+version = "26.2.5.21"
+
+[[erlang]]
+major = 27
+version = "27.3.4.12"
+
+[[erlang]]
+major = 28
+version = "28.5"
+
+[[erlang]]
+major = 29
+version = "29.0.1"

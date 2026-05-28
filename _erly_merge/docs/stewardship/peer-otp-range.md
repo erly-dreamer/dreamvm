@@ -150,13 +150,12 @@ bundled matrix is in lock-step with the peer-OTP range:
   not compile a single `.beam` against the oldest supported
   OTP and rely on forward compat; `.beam` cross-major compat
   is not promised by OTP. The matrix is linear in the range
-  (3 entries at v0.1: OTP 26 / 27 / 28), not in consumer
-  count.
+  and the exact rows live in the top-level `otp-matrix.toml`.
 
 - **`xtask gen-companion-beams`** rebuilds the matrix from
-  source against the mise-pinned `erlc` for each OTP version
-  in the range. The xtask is idempotent (rerunning against a
-  clean tree produces no diff; CI gate via
+  source against the mise-registered `erlc` for each OTP
+  version in the matrix. The xtask is idempotent (rerunning
+  against a clean tree produces no diff; CI gate via
   `xtask check-companion-beams`).
 
 - **Bumping the range adds an entry; dropping the range

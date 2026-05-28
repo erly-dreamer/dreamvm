@@ -464,8 +464,16 @@ run_one_result(Action) ->
 do_action({uncover, Module}) when is_atom(Module) ->
     cover:stop(Module);
 do_action(stop_tracer) ->
-    _ = (catch dbg:stop()),
-    _ = (catch erlang:trace(all, false, [all])),
+    try dbg:stop() of
+        _ -> ok
+    catch
+        _:_ -> ok
+    end,
+    try erlang:trace(all, false, [all]) of
+        _ -> ok
+    catch
+        _:_ -> ok
+    end,
     ok;
 do_action({unregister_name, Name}) when is_atom(Name) ->
     erlang:unregister(Name);

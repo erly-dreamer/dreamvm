@@ -40,7 +40,6 @@
 //!    drop one fixture mid-session; next survey reflects the disconnect (dropped
 //!    node in failures or skipped, remaining two in successes).
 
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -50,7 +49,7 @@ use erly_cover_blocking::{
 use erly_dist_pool_blocking::{ConnectError, Pool, PoolConfig, PoolEvent, ReconnectPolicy};
 use erly_erldist_blocking::{DFlags, DistConnection, HandshakeIdentity, HandshakeRole};
 use erly_etf::Term;
-use erly_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available};
+use erly_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available, otp_command};
 use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::{Atom, NodeName};
 
@@ -83,7 +82,7 @@ fn prepare_covworker(tmpdir: &str) -> Result<(), String> {
     fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
     let src = format!("{tmpdir}/covworker.erl");
     fs::write(&src, COVWORKER_SRC).map_err(|e| format!("write {src}: {e}"))?;
-    let status = Command::new("erlc")
+    let status = otp_command("erlc")
         .args(["+line_coverage", "-o", tmpdir, &src])
         .status()
         .map_err(|e| format!("erlc spawn: {e}"))?;
@@ -408,7 +407,7 @@ fn prepare_covworker_debug_info(tmpdir: &str) -> Result<(), String> {
     fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
     let src = format!("{tmpdir}/covworker.erl");
     fs::write(&src, COVWORKER_SRC).map_err(|e| format!("write {src}: {e}"))?;
-    let status = Command::new("erlc")
+    let status = otp_command("erlc")
         .args(["+debug_info", "-o", tmpdir, &src])
         .status()
         .map_err(|e| format!("erlc spawn: {e}"))?;

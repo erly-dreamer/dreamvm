@@ -4,6 +4,10 @@
 //!
 //! Subcommands:
 //!   preflight                  Run every CI gate locally; fail fast on the first.
+//!   preflight-matrix           Run release-readiness live OTP checks across
+//!                              the supported peer-OTP matrix.
+//!   check-otp-matrix           Validate otp-matrix.toml and installed Erlang
+//!                              versions.
 //!   check-layers               Verify no crate depends upward on a higher-layer
 //!                              workspace crate. Same-layer DAGs are allowed per
 //!                              ADR 0009. The layer map below is authoritative.
@@ -395,11 +399,14 @@ use std::time::Instant;
 use cargo_metadata::MetadataCommand;
 
 mod oracle;
+mod otp_matrix;
 
 fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("preflight") => exit_on_err(cmd_preflight()),
+        Some("preflight-matrix") => exit_on_err(cmd_preflight_matrix()),
+        Some("check-otp-matrix") => exit_on_err(otp_matrix::check()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("check-roadmap-status") => exit_on_err(cmd_check_roadmap_status()),
         Some("check-deferrals") => exit_on_err(cmd_check_deferrals()),
@@ -487,7 +494,8 @@ fn exit_on_err(result: Result<(), String>) {
 fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
     eprintln!(
-        "available: preflight, check-layers, check-roadmap-status, check-deferrals, \
+        "available: preflight, preflight-matrix, check-otp-matrix, \
+         check-layers, check-roadmap-status, check-deferrals, \
          check-scope-docs, check-badrpc-discipline, check-fixtures-compile, \
          sync-fixture-cache, \
          gen-atom-oracle, gen-elixir-module-oracle, gen-elixir-dbgi-oracle, \
@@ -588,6 +596,7 @@ fn cmd_preflight() -> Result<(), String> {
         eprintln!("preflight: {label} ...");
         let status = Command::new("cargo")
             .args(*args)
+            .env_remove("ERLY_OTP_VERSION")
             .status()
             .map_err(|e| format!("failed to spawn cargo for stage `{label}`: {e}"))?;
         if !status.success() {
@@ -603,6 +612,68 @@ fn cmd_preflight() -> Result<(), String> {
     }
     eprintln!(
         "preflight: all required gates green ({:.1}s total)",
+        total_start.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+// Elixir coverage tests stay in canonical preflight until the matrix also names
+// an Elixir toolchain per Erlang row. Running PATH elixirc against a row-pinned
+// peer would be a mixed-toolchain check, not a valid OTP matrix result.
+const LIVE_OTP_NEXTEST_FILTER: &str = "(binary(realotp) | binary(cluster_realotp) | \
+binary(round_trip_realotp) | binary(realepmd) | binary(realdns)) and not test(/fp_elixir_/)";
+
+/// Release-readiness gate for the supported peer-OTP matrix.
+///
+/// Runs normal preflight once, validates the matrix, then runs all live OTP
+/// test binaries once for every matrix row. This is intentionally heavier than
+/// `preflight`; use before releases rather than before every commit.
+fn cmd_preflight_matrix() -> Result<(), String> {
+    let total_start = Instant::now();
+
+    eprintln!("preflight-matrix: canonical preflight ...");
+    cmd_preflight()?;
+
+    eprintln!("preflight-matrix: check-otp-matrix ...");
+    otp_matrix::check()?;
+
+    eprintln!("preflight-matrix: check-companion-beams ...");
+    oracle::check_companion_beams()?;
+
+    let matrix = otp_matrix::load()?;
+    for row in &matrix.erlang_rows {
+        let label = format!("live OTP tests on {}", row.tool());
+        let stage_start = Instant::now();
+        eprintln!("preflight-matrix: {label} ...");
+
+        let status = Command::new("cargo")
+            .env("ERLY_OTP_VERSION", &row.version)
+            .args([
+                "nextest",
+                "run",
+                "--workspace",
+                "--profile",
+                "ci",
+                "-E",
+                LIVE_OTP_NEXTEST_FILTER,
+            ])
+            .status()
+            .map_err(|e| format!("failed to spawn cargo nextest for {label}: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "{label} failed (exit {})",
+                status.code().unwrap_or(-1)
+            ));
+        }
+
+        eprintln!(
+            "preflight-matrix: {label} ok ({:.1}s)",
+            stage_start.elapsed().as_secs_f32()
+        );
+    }
+
+    eprintln!(
+        "preflight-matrix: all matrix gates green ({:.1}s total)",
         total_start.elapsed().as_secs_f32()
     );
     Ok(())

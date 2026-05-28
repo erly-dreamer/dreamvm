@@ -7,6 +7,9 @@
 # `just preflight` -- full local CI sweep. Covers fmt, build, clippy, test,
 #                     check-layers. Run before push or when in doubt.
 #                     Delegates to `cargo xtask preflight`.
+# `just preflight-matrix`
+#                  -- release-readiness sweep across the supported peer-OTP
+#                     matrix. Slower than preflight; run before releases.
 # `just check-layers` -- layer rule only.
 # `just fmt`       -- format the workspace.
 # `just fmt-check` -- fmt-check only (subset of `just gate`).
@@ -32,6 +35,10 @@ gate:
 # Full local CI sweep: fmt-check, build, clippy, test, check-layers.
 preflight:
     cargo xtask preflight
+
+# Release-readiness sweep across the supported peer-OTP matrix.
+preflight-matrix:
+    cargo xtask preflight-matrix
 
 # Prime external dependency caches required by test suites.
 #

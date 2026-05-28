@@ -62,10 +62,11 @@ fn system_info_blocking_against_real_otp() {
     match &otp_release {
         SystemInfoValue::String(s) => {
             eprintln!("otp_release: {s}");
+            let expected = expected_otp_release();
             assert!(
-                s.starts_with(expected_otp_release()),
+                s.starts_with(&expected),
                 "expected OTP release starting with '{}', got: {s}",
-                expected_otp_release()
+                expected
             );
         }
         other => panic!("expected String for OtpRelease, got {other:?}"),

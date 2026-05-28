@@ -35,6 +35,20 @@ fn free_port() -> u16 {
     l.local_addr().expect("local_addr").port()
 }
 
+fn otp_command(program: &str) -> Command {
+    match std::env::var("ERLY_OTP_VERSION") {
+        Ok(version) if !version.trim().is_empty() => {
+            let mut cmd = Command::new("mise");
+            cmd.arg("exec")
+                .arg(format!("erlang@{}", version.trim()))
+                .arg("--")
+                .arg(program);
+            cmd
+        }
+        _ => Command::new(program),
+    }
+}
+
 /// RAII guard that kills the `epmd` daemon when dropped.
 struct EpmdGuard {
     child: Child,
@@ -45,7 +59,7 @@ impl EpmdGuard {
     fn start(port: u16) -> Option<Self> {
         // `epmd -daemon -port <port>` forks immediately; the launcher process
         // exits and the daemon runs in the background.
-        let child = Command::new("epmd")
+        let child = otp_command("epmd")
             .arg("-daemon")
             .arg("-port")
             .arg(port.to_string())
@@ -72,7 +86,7 @@ impl EpmdGuard {
 impl Drop for EpmdGuard {
     fn drop(&mut self) {
         // Graceful kill first, then hard-kill the launcher child.
-        let _ = Command::new("epmd")
+        let _ = otp_command("epmd")
             .arg("-port")
             .arg(self.port.to_string())
             .arg("-kill")
@@ -96,7 +110,7 @@ impl Drop for OtpNodeGuard {
 
 /// Check that `epmd` is on PATH.
 fn epmd_available() -> bool {
-    match Command::new("epmd").arg("-version").output() {
+    match otp_command("epmd").arg("-version").output() {
         Ok(out) => {
             if out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty() {
                 true
@@ -137,7 +151,7 @@ fn wait_for_node_registered(epmd_port: u16, node_short: &str, deadline: Instant)
 
 /// Check that `erl` is on PATH.
 fn erl_available() -> bool {
-    match Command::new("erl")
+    match otp_command("erl")
         .arg("-noshell")
         .arg("-eval")
         .arg("halt().")
@@ -157,7 +171,7 @@ fn erl_available() -> bool {
 /// Start an OTP node with a pinned dist port, pointed at our private EPMD.
 /// Returns the child process on success (caller wraps it in an `OtpNodeGuard`).
 fn start_otp_node(epmd_port: u16, dist_port: u16, node_name: &str, cookie: &str) -> Option<Child> {
-    Command::new("erl")
+    otp_command("erl")
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .arg("-name")
         .arg(node_name)

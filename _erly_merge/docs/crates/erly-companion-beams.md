@@ -88,8 +88,7 @@ right .beam for a peer's OTP runtime.
 /// One supported peer OTP major version, with the .beam blob
 /// compiled against it.
 pub struct CompanionBeam {
-    /// OTP major version this .beam was compiled against
-    /// (e.g. 26, 27, 28).
+    /// OTP major version this .beam was compiled against.
     pub otp_major: u32,
     /// Module name encoded in the .beam (always
     /// `erly_companion`; exposed for asserting against the
@@ -161,18 +160,18 @@ matrix grows linearly with the supported peer-OTP range
 count.
 
 **Build-time policy.** `xtask gen-companion-beams` invokes
-`erlc` once per OTP major in the supported range, sourcing each
-`erlc` from the mise registry. The xtask is idempotent: on a
-clean tree, re-running produces no diff (CI gate). The xtask
+`erlc` once per OTP major named in the top-level
+`otp-matrix.toml`, sourcing each `erlc` from the mise registry.
+The xtask is idempotent: on a clean tree, re-running produces no
+diff (CI gate). The xtask
 fails loudly if any `erlc` invocation produces a different
 `vsn` than the others -- the protocol version is a single
 contract across the matrix, not per-OTP-version.
 
-**Bumping the range.** Adding OTP 29 (when it ships) is a
-mechanical xtask call plus a single commit. Dropping OTP 26
-(when peer-otp-range drops it) is the same: delete the .beam
-blob, update `for_otp_major`'s constant list, commit. The
-range and the bundled matrix stay in lock-step.
+**Bumping the range.** Adding or dropping an OTP major is a
+matrix-file edit plus `cargo xtask gen-companion-beams`: add
+or delete the .beam blob, update the compile-time constant list,
+commit. The range and the bundled matrix stay in lock-step.
 
 **Why per-OTP-major, not a single .beam targeting the oldest.**
 BEAM .beam files carry a min-OTP-version stamp and feature
@@ -235,9 +234,9 @@ matrix; the alternative is brittleness we cannot guarantee.
   each peer-OTP-range major; the workspace `Cargo.toml`
   includes the .beams as `include_bytes!()` payloads.
 - One .beam per supported peer-OTP major committed under
-  `crates/erly-companion-beams/beams/`. v0.1 targets OTP 26
-  / 27 / 28 (the current peer-OTP range). Each .beam has the
-  same `vsn` attribute equal to `COMPANION_PROTOCOL_VSN`.
+  `crates/erly-companion-beams/beams/`. The exact peer rows
+  come from the top-level `otp-matrix.toml`. Each .beam has
+  the same `vsn` attribute equal to `COMPANION_PROTOCOL_VSN`.
 - CI gate via `cargo xtask check-companion-beams`: re-running
   `gen-companion-beams` against the committed source produces
   no diff against the committed .beams (catches drift between
@@ -273,13 +272,11 @@ matrix; the alternative is brittleness we cannot guarantee.
   what the API claims. This is the integration point with the
   rest of the format-crate stack -- if a .beam ever ships
   malformed, the test catches it before consumers do.
-- **Cross-OTP-major round trip.** Optional, deferred: an
-  integration test that, for each supported OTP major, spawns
-  a real BEAM via mise, loads the matching .beam via
-  `code:load_binary/3`, and confirms `code:which(erly_companion)`
-  reports the module loaded. Earns its place when the
-  multi-OTP CI matrix lands (the plan.md "multi-OTP fixture
-  infrastructure" parked thread).
+- **Cross-OTP-major round trip.** The release matrix runs the
+  live OTP suites once per row in `otp-matrix.toml`; companion
+  load paths are exercised there by the anchor / cluster /
+  cover consumers that install the bundled module on a real
+  peer.
 
 ## Runtime stance
 
