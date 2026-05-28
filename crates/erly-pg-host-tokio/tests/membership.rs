@@ -18,6 +18,8 @@
 //! - Monitor-down event removes pid from all groups automatically.
 //! - Stale `MonitorDown` ref is silently ignored.
 //! - `PidNotLocal` on join with a pid from a different node.
+//! - `join_many` is atomic: non-local pid in list leaves no members added.
+//! - `leave_many` is atomic: non-local pid in list leaves no members removed.
 //! - Tuple term as group key (OTP `group() :: term()`).
 
 use std::net::SocketAddr;
@@ -267,6 +269,72 @@ async fn leave_many_returns_ok_when_at_least_one_removed() {
 
     let result = pg.leave_many(&node, &group("workers"), &[p1, p2]).await;
     assert!(result.is_ok(), "expected Ok, got {result:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Tests: join_many / leave_many atomicity (OTP pg.erl ensure_local)
+// ---------------------------------------------------------------------------
+
+/// `join_many` must be atomic: a non-local pid anywhere in the list must
+/// leave the group unchanged (no pids added). Mirrors OTP `pg:join/3`
+/// which calls `ensure_local(PidOrPids)` before any state mutation
+/// (`pg.erl::join/3` lines 236-241, `ensure_local/1` lines 660-672).
+#[tokio::test]
+async fn join_many_is_atomic_on_non_local_pid() {
+    let node = test_node();
+    let mut pg = PgHost::with_node(&node, scope()).await;
+
+    let (p_local, _mb) = node.spawn_local(member_opts()).await;
+    let remote_pid = Pid::new(atom("other@127.0.0.1"), 99, 0, 1);
+
+    // Local pid first, non-local second -- the non-local must prevent any add.
+    let result = pg
+        .join_many(&node, group("workers"), vec![p_local.clone(), remote_pid])
+        .await;
+
+    assert!(
+        matches!(result, Err(PgHostError::PidNotLocal)),
+        "expected PidNotLocal, got {result:?}"
+    );
+    // No partial state: the local pid must NOT have been added.
+    assert!(
+        pg.get_local_members(&group("workers")).is_empty(),
+        "join_many must not add any pids when validation fails"
+    );
+}
+
+/// `leave_many` must be atomic: a non-local pid anywhere in the list must
+/// leave the group unchanged (no pids removed). Mirrors OTP `pg:leave/3`
+/// which calls `ensure_local(PidOrPids)` before any state mutation
+/// (`pg.erl::leave/3` lines 259-268, `ensure_local/1` lines 660-672).
+#[tokio::test]
+async fn leave_many_is_atomic_on_non_local_pid() {
+    let node = test_node();
+    let mut pg = PgHost::with_node(&node, scope()).await;
+
+    let (p_local, _mb) = node.spawn_local(member_opts()).await;
+    pg.join(&node, group("workers"), p_local.clone())
+        .await
+        .expect("join ok");
+
+    let remote_pid = Pid::new(atom("other@127.0.0.1"), 99, 0, 1);
+
+    // Local pid first (which is a member), non-local second -- the
+    // non-local must prevent any removal.
+    let result = pg
+        .leave_many(&node, &group("workers"), &[p_local.clone(), remote_pid])
+        .await;
+
+    assert!(
+        matches!(result, Err(PgHostError::PidNotLocal)),
+        "expected PidNotLocal, got {result:?}"
+    );
+    // No partial state: the local pid must still be a member.
+    assert_eq!(
+        pg.get_local_members(&group("workers")),
+        vec![p_local],
+        "leave_many must not remove any pids when validation fails"
+    );
 }
 
 // ---------------------------------------------------------------------------

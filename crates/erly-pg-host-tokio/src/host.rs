@@ -201,22 +201,29 @@ impl PgHost {
 
     /// Remove multiple pids from `group` in a single call.
     ///
-    /// Returns `Err(PgHostError::NotJoined)` only when none of the pids were
-    /// removed. Mirrors OTP `pg:leave/3` list-path semantics.
+    /// Validates locality for ALL pids before mutating any state; a
+    /// non-local pid anywhere in the list leaves no pids removed. Mirrors
+    /// OTP `pg:leave/3` which calls `ensure_local(PidOrPids)` over the
+    /// full list before the single `data_publisher:update`
+    /// (`pg.erl::leave/3` lines 259-268, `ensure_local/1` lines 660-672).
+    ///
+    /// Returns `Err(PgHostError::NotJoined)` only when none of the pids
+    /// were removed (matching OTP `pg:leave/3` list-path semantics).
     ///
     /// OTP `group() :: term()` (pg.erl:168): any term value is a valid
     /// group key.
-    ///
-    /// Reference: `pg.erl::leave/3` list path, lines 259-268.
     pub async fn leave_many(
         &mut self,
         node: &Node,
         group: &Term,
         pids: &[Pid],
     ) -> Result<(), PgHostError> {
-        let mut any_removed = false;
+        // Validate ALL pids before touching state (OTP atomicity).
         for pid in pids {
             self.ensure_local(node, pid).await?;
+        }
+        let mut any_removed = false;
+        for pid in pids {
             if self.leave(node, group, pid).await.is_ok() {
                 any_removed = true;
             }

@@ -32,12 +32,15 @@ the protocol history. This crate implements local-node semantics only.
   on first join. Group key is `erly_etf::Term` per OTP `group() :: term()`
   (`pg.erl:168`).
 - `join_many(node, group: Term, pids: Vec<Pid>) -> Result<(), PgHostError>` (async)
-  -- add multiple local pids. All pids must be local.
+  -- add multiple local pids. Validates ALL pids before any mutation (OTP
+  atomicity: `pg.erl::join/3` lines 236-241, `ensure_local/1` lines 660-672).
 - `leave(node, group: &Term, pid: &Pid) -> Result<(), PgHostError>` (async)
   -- remove one occurrence. Returns `NotJoined` if absent. Removes monitor
   when pid has no remaining memberships.
 - `leave_many(node, group: &Term, pids: &[Pid]) -> Result<(), PgHostError>` (async)
-  -- remove multiple pids. `NotJoined` only when none removed.
+  -- remove multiple pids. Validates ALL pids before any mutation (OTP
+  atomicity: `pg.erl::leave/3` lines 259-268, `ensure_local/1` lines 660-672).
+  `NotJoined` only when none removed.
 - `get_local_members(group: &Term) -> Vec<Pid>` -- local members; empty for
   unknown group.
 - `get_members(group: &Term) -> Vec<Pid>` -- local view only (peer-broadcast
@@ -86,6 +89,16 @@ integers, pids, etc. The internal `HashMap<Term, GroupEntry>` uses
 The earlier deferral in this scope doc ("Term: Eq + Hash not yet stable
 in erly-etf") was stale; `Term` has carried `#[derive(Hash, Eq)]` since
 the initial `erly-etf` buildout. Implemented.
+
+### join_many / leave_many atomicity
+
+OTP's `pg:join/3` and `pg:leave/3` both call `ensure_local(PidOrPids)`
+over the full list before any state mutation, then perform a single
+`data_publisher:update` (`pg.erl::join/3` lines 236-241,
+`pg.erl::leave/3` lines 259-268, `ensure_local/1` lines 660-672).
+The Rust implementation mirrors this: locality is validated for all pids
+before the monitor/membership mutation loop, so a non-local pid anywhere
+in the list leaves no partial state.
 
 ### monitor_scope / monitor / demonitor subscriber API (F-0003 assessment)
 
@@ -165,7 +178,7 @@ pre-v0.1, all paths `O(n)` over group or member count.
 
 ## Test coverage
 
-`tests/membership.rs` -- 16 async unit tests:
+`tests/membership.rs` -- 18 async unit tests:
 
 - `join_adds_pid_to_group`
 - `which_groups_lists_non_empty_groups`
@@ -178,6 +191,8 @@ pre-v0.1, all paths `O(n)` over group or member count.
 - `join_many_adds_all_pids`
 - `leave_many_returns_not_joined_when_all_absent`
 - `leave_many_returns_ok_when_at_least_one_removed`
+- `join_many_is_atomic_on_non_local_pid` -- non-local pid in list leaves no pids added
+- `leave_many_is_atomic_on_non_local_pid` -- non-local pid in list leaves no pids removed
 - `tuple_term_as_group_key` -- `{tag, role}` tuple term as group key
 - `monitor_down_removes_pid_from_all_groups`
 - `stale_monitor_down_ref_is_silently_ignored`
