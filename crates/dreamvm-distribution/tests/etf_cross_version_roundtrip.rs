@@ -364,53 +364,34 @@ fn tag_byte(bytes: &[u8]) -> u8 {
 // Integer tag selection
 // ---------------------------------------------------------------------------
 
-/// DRIFT DOCUMENTED: dream_to_etf maps Repr::Int to EtfTerm::Integer for all
-/// values in the i32 range, including 0..=255.  erly-etf's encoder then emits
-/// INTEGER_EXT(98) for EtfTerm::Integer, regardless of magnitude.  But OTP
-/// (external.c SMALL_DEF: `if ((Uint)val < 256) { *ep++ = SMALL_INTEGER_EXT; }`)
-/// would emit SMALL_INTEGER_EXT(97) for 0..=255.
-///
-/// The round-trip is semantically correct: OTP-28 decodes INTEGER_EXT(98) just
-/// fine for 0..=255.  However, the wire shape differs from what an OTP-28 encoder
-/// would produce for the same value, which can affect:
-///   - Any code that inspects raw bytes expecting canonical shape (e.g. the
-///     erts_decode_dist_ext fast-path pattern match in newer OTP versions).
-///   - Equality of term_to_binary outputs between a DREAM node and an OTP node,
-///     should a peer rely on binary-identity for caching or deduplication.
-///
-/// ROUTE TO: upstream-erly agent.  dream_to_etf should emit EtfTerm::SmallInteger
-/// for Repr::Int values in 0..=255 to produce canonical OTP wire shape.
+/// DRIFT 1 FIXED: `dream_to_etf` now emits `EtfTerm::SmallInteger` for
+/// `Repr::Int` values in 0..=255, so erly-etf encodes them as
+/// SMALL_INTEGER_EXT(97) -- the canonical OTP wire shape (external.c
+/// SMALL_DEF: `if ((Uint)val < 256) { *ep++ = SMALL_INTEGER_EXT; }`).
+/// Values above 255 (and the rest of sint32) still use INTEGER_EXT(98).
 #[test]
-fn tag_integer_zero_is_integer_ext_not_small_integer_ext() {
-    // DRIFT: OTP would emit TAG_SMALL_INTEGER_EXT(97) for 0.
-    //        erly emits TAG_INTEGER_EXT(98) because dream_to_etf
-    //        uses EtfTerm::Integer for all i32-range values.
+fn tag_integer_zero_is_small_integer_ext() {
     let at = atom_table();
     let etf = dream_to_etf(&Term::from(0i64), &at).unwrap();
     let bytes = encode_with_prefix(&etf);
-    let actual_tag = tag_byte(&bytes);
-    // Assert the ACTUAL behaviour (INTEGER_EXT, not OTP's SMALL_INTEGER_EXT).
-    // This will need fixing in dream_to_etf when erly-etf cross-version compat
-    // is addressed; update this assertion when the fix lands.
     assert_eq!(
-        actual_tag, TAG_INTEGER_EXT,
-        // DRIFT: expected TAG_SMALL_INTEGER_EXT({}) from OTP-28, got INTEGER_EXT({}) from erly",
-        "DRIFT [E.7/G.4]: integer 0 encoded as INTEGER_EXT({}) not SMALL_INTEGER_EXT({}) as OTP would",
-        TAG_INTEGER_EXT, TAG_SMALL_INTEGER_EXT
+        tag_byte(&bytes),
+        TAG_SMALL_INTEGER_EXT,
+        "integer 0 must encode as canonical SMALL_INTEGER_EXT({}) per OTP-28",
+        TAG_SMALL_INTEGER_EXT
     );
 }
 
 #[test]
-fn tag_integer_255_is_integer_ext_not_small_integer_ext() {
-    // DRIFT: same as above for the upper boundary of SMALL_INTEGER_EXT range.
+fn tag_integer_255_is_small_integer_ext() {
     let at = atom_table();
     let etf = dream_to_etf(&Term::from(255i64), &at).unwrap();
     let bytes = encode_with_prefix(&etf);
-    let actual_tag = tag_byte(&bytes);
     assert_eq!(
-        actual_tag, TAG_INTEGER_EXT,
-        "DRIFT [E.7/G.4]: integer 255 encoded as INTEGER_EXT({}) not SMALL_INTEGER_EXT({}) as OTP would",
-        TAG_INTEGER_EXT, TAG_SMALL_INTEGER_EXT
+        tag_byte(&bytes),
+        TAG_SMALL_INTEGER_EXT,
+        "integer 255 (upper boundary) must encode as SMALL_INTEGER_EXT({}) per OTP-28",
+        TAG_SMALL_INTEGER_EXT
     );
 }
 

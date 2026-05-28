@@ -149,7 +149,12 @@ pub fn dream_to_etf(term: &Term, atom_table: &AtomTable) -> Result<EtfTerm, Dist
         Repr::Nil => Ok(EtfTerm::Nil),
 
         Repr::Int(v) => {
-            if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 {
+            if (0..=255).contains(v) {
+                // OTP emits SMALL_INTEGER_EXT (tag 97) for unsigned bytes
+                // 0..=255; INTEGER_EXT (tag 98) only for the rest of sint32.
+                // OTP source: `external.c` SMALL_DEF -- `if ((Uint)val < 256)`.
+                Ok(EtfTerm::SmallInteger(*v as u8))
+            } else if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 {
                 Ok(EtfTerm::Integer(*v as i32))
             } else {
                 // i64 value outside i32 range: encode as SMALL_BIG_EXT.
@@ -320,12 +325,14 @@ mod tests {
 
     #[test]
     fn integer_round_trips() {
+        // Use a value above 255 so it stays in the INTEGER_EXT path; values
+        // in 0..=255 canonicalize to SmallInteger (see small_integer_canonicalizes).
         let at = atom_table();
-        let etf = EtfTerm::Integer(42);
+        let etf = EtfTerm::Integer(4242);
         let dream = etf_to_dream(&etf, &at).unwrap();
-        assert!(matches!(dream.0, Repr::Int(42)));
+        assert!(matches!(dream.0, Repr::Int(4242)));
         let back = dream_to_etf(&dream, &at).unwrap();
-        assert!(matches!(back, EtfTerm::Integer(42)));
+        assert!(matches!(back, EtfTerm::Integer(4242)));
     }
 
     #[test]
@@ -334,6 +341,25 @@ mod tests {
         let etf = EtfTerm::SmallInteger(7);
         let dream = etf_to_dream(&etf, &at).unwrap();
         assert!(matches!(dream.0, Repr::Int(7)));
+    }
+
+    #[test]
+    fn small_integer_canonicalizes() {
+        // dream_to_etf must emit SmallInteger (-> SMALL_INTEGER_EXT) for
+        // 0..=255 to match OTP's canonical wire shape (DRIFT 1 fix).
+        let at = atom_table();
+        for v in [0i64, 7, 255] {
+            let back = dream_to_etf(&Term::from(v), &at).unwrap();
+            assert!(
+                matches!(back, EtfTerm::SmallInteger(b) if b as i64 == v),
+                "Int({v}) must encode as SmallInteger, got {back:?}"
+            );
+        }
+        // 256 stays Integer.
+        assert!(matches!(
+            dream_to_etf(&Term::from(256i64), &at).unwrap(),
+            EtfTerm::Integer(256)
+        ));
     }
 
     #[test]
