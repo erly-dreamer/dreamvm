@@ -691,3 +691,130 @@ pub fn bif_subtract_op(list1: Term, list2: Term) -> Result<Term, Exception> {
     }
     Ok(acc)
 }
+
+// ---------------------------------------------------------------------------
+// erlang:tuple_to_list/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:tuple_to_list/1` -- convert a tuple to a proper list of its elements.
+///
+/// Returns the elements of the tuple as a proper list in order.
+/// Raises `error:badarg` if the argument is not a tuple.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `tuple_to_list_1`.
+/// The OTP implementation walks the tuple backwards building a list via CONS
+/// to avoid a reverse pass; DREAM does the same by iterating in reverse.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "tuple_to_list", arity = 1, cost = 1)]
+pub fn bif_tuple_to_list(tuple: Term) -> Result<Term, Exception> {
+    match &tuple.0 {
+        Repr::Tuple(elems) => {
+            // Build the list tail-first (same order as OTP's backwards CONS loop).
+            let mut list = Term(Repr::Nil);
+            for elem in elems.iter().rev() {
+                list = Term(Repr::Cons(Box::new((elem.clone(), list))));
+            }
+            Ok(list)
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:list_to_tuple/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:list_to_tuple/1` -- convert a proper list to a tuple.
+///
+/// Returns a tuple whose elements are the elements of the list in order.
+/// Raises `error:badarg` if the argument is not a proper list (i.e. is an
+/// improper list or not a list at all).
+///
+/// OTP source: `erts/emulator/beam/bif.c` `list_to_tuple_1`.
+/// OTP calls `erts_list_length` which returns -1 for improper lists; DREAM
+/// mirrors this by returning `badarg` on any non-Nil/Cons tail.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_tuple", arity = 1, cost = 1)]
+pub fn bif_list_to_tuple(list: Term) -> Result<Term, Exception> {
+    let mut elems: Vec<Term> = Vec::new();
+    let mut cur = list;
+    loop {
+        match cur.0 {
+            Repr::Nil => return Ok(Term(Repr::Tuple(elems))),
+            Repr::Cons(cell) => {
+                elems.push(cell.0);
+                cur = cell.1;
+            }
+            // Improper list tail or non-list type: badarg.
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:size/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:size/1` -- return the size of a tuple or binary.
+///
+/// For a tuple, returns its arity (element count).
+/// For a binary, returns its byte count.
+/// Raises `error:badarg` for any other type.
+///
+/// This is the legacy combined BIF superseded by `tuple_size/1` and
+/// `byte_size/1` but still required by OTP stdlib code.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_guard.c` `size_1`.
+/// OTP's `size/1` accepts any bitstring (not just byte-aligned binaries)
+/// and returns `ceil(bit_count / 8)`. DREAM has no sub-byte bitstrings at
+/// v0.4; `Repr::Binary` is always byte-aligned, so `len()` is exact.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "size", arity = 1, cost = 1)]
+pub fn bif_size(term: Term) -> Result<Term, Exception> {
+    match &term.0 {
+        Repr::Tuple(elems) => Ok(Term::from(elems.len() as i64)),
+        Repr::Binary(bytes) => Ok(Term::from(bytes.len() as i64)),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:byte_size/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:byte_size/1` -- return the number of bytes in a binary.
+///
+/// Raises `error:badarg` if the argument is not a binary.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_guard.c` `byte_size_1`.
+/// OTP's `byte_size/1` accepts any bitstring and returns `ceil(bit_count / 8)`
+/// (i.e. `NBYTES(bitstring_size(...))`). DREAM has no sub-byte bitstrings at
+/// v0.4: `Repr::Binary(Vec<u8>)` is always byte-aligned, so `len()` equals
+/// `ceil(bit_count / 8)` exactly. When sub-byte bitstrings land, this
+/// implementation will need to account for a fractional trailing byte.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "byte_size", arity = 1, cost = 1)]
+pub fn bif_byte_size(binary: Term) -> Result<Term, Exception> {
+    match &binary.0 {
+        Repr::Binary(bytes) => Ok(Term::from(bytes.len() as i64)),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:bit_size/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:bit_size/1` -- return the number of bits in a binary.
+///
+/// Raises `error:badarg` if the argument is not a binary.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_guard.c` `bit_size_1`.
+/// OTP's `bit_size/1` returns the raw bit count of a bitstring
+/// (`bitstring_size(...)` is already in bits). DREAM has no sub-byte
+/// bitstrings at v0.4: `Repr::Binary(Vec<u8>)` is always byte-aligned, so
+/// `bit_count = len * 8` exactly. When sub-byte bitstrings land, the stored
+/// representation will need to carry the sub-byte count and this will change.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "bit_size", arity = 1, cost = 1)]
+pub fn bif_bit_size(binary: Term) -> Result<Term, Exception> {
+    match &binary.0 {
+        Repr::Binary(bytes) => Ok(Term::from((bytes.len() as i64) * 8)),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}

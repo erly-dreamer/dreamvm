@@ -33,12 +33,13 @@ use crate::logger_stub::{
     bif_logger_macro_log_3_inner, bif_logger_macro_log_4_inner, bif_logger_macro_log_5_inner,
 };
 use crate::stdlib::{
-    STDLIB_COST, bif_and_inner, bif_append_op_inner, bif_element_inner, bif_fun_info_mfa_1_inner,
-    bif_get_1_inner, bif_hd_inner, bif_is_map_key_inner, bif_length_inner, bif_make_fun_3_inner,
+    STDLIB_COST, bif_and_inner, bif_append_op_inner, bif_bit_size_inner, bif_byte_size_inner,
+    bif_element_inner, bif_fun_info_mfa_1_inner, bif_get_1_inner, bif_hd_inner,
+    bif_is_map_key_inner, bif_length_inner, bif_list_to_tuple_inner, bif_make_fun_3_inner,
     bif_make_ref_0_inner, bif_map_get_inner, bif_map_size_inner, bif_max_inner, bif_min_inner,
     bif_monotonic_time_1_inner, bif_node_0_inner, bif_node_1_inner, bif_or_inner, bif_put_2_inner,
-    bif_raise_3_inner, bif_raise_inner, bif_subtract_op_inner, bif_tl_inner, bif_tuple_size_inner,
-    bif_yield_0_inner,
+    bif_raise_3_inner, bif_raise_inner, bif_size_inner, bif_subtract_op_inner, bif_tl_inner,
+    bif_tuple_size_inner, bif_tuple_to_list_inner, bif_yield_0_inner,
 };
 use crate::type_tests::{TYPE_TEST_COST, bif_is_atom_inner, bif_is_integer_inner};
 
@@ -329,6 +330,31 @@ fn shim_error_logger_get_format_depth_0(args: &[Term]) -> Result<Term, Exception
     debug_assert_eq!(args.len(), 0);
     let _ = args;
     bif_error_logger_get_format_depth_0_inner()
+}
+
+fn shim_tuple_to_list(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_tuple_to_list_inner(args[0].clone())
+}
+
+fn shim_list_to_tuple(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_list_to_tuple_inner(args[0].clone())
+}
+
+fn shim_size(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_size_inner(args[0].clone())
+}
+
+fn shim_byte_size(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_byte_size_inner(args[0].clone())
+}
+
+fn shim_bit_size(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_bit_size_inner(args[0].clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -721,6 +747,41 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 0,
         cost: STDLIB_COST,
         func: shim_error_logger_get_format_depth_0,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "tuple_to_list",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_tuple_to_list,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "list_to_tuple",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_list_to_tuple,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "size",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_size,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "byte_size",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_byte_size,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "bit_size",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_bit_size,
     },
 ];
 
