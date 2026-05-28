@@ -34,19 +34,30 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Async acceptor-path handshake fix in `erly-erldist-tokio`** is the
-top of the queue. Its `#[ignore]`'d test
-(`tests/realotp.rs::listener_accept_no_epmd`) is the single largest
-unblock left in the workspace: it gates Mode B/C in
-`erly-node-tokio`, which gates real (non-scaffolding) wiring for
-every `-host-tokio` crate. The initiator path is solid; the bug is
-specifically on the listener accept side.
+**OTP 29 adoption (deliberate pin bump; supported range 26-29)** is
+the top of the queue. We have already spent time making the workspace
+behave against OTP 29, but the deliberate adoption pass is still
+parked even though stewardship says no silent OTP-version drift: the
+canonical BEAM reference in `mise.toml` is still 28.3, the bundled
+`erly_companion` matrix stops at OTP 28, and several deferrals are
+explicitly tagged "unblocks at OTP 29." This chunk makes OTP 29 the
+actual pinned reference and burns down the work that move unlocks.
 
-The concurrency buildout otherwise landed end-to-end (Waves 0-9
-complete; Wave 10's pool-multiplexing item landed; the other two
-Wave-10 items stay deferred-with-trigger). Detail is in the git log
-and in `docs/process/concurrency-buildout-plan.md`; this section
-only names the next thing.
+Definition of done for this chunk:
+- `mise.toml` pins Erlang 29.x and the matching Elixir build.
+- Every `OTP 29` entry in `docs/process/otp-pin-bump.md` is either
+  landed or rewritten as a narrower residual follow-up with an
+  explicit engineering reason.
+- `erly-companion-beams` bundles an OTP-29 `.beam`, keeping the
+  companion matrix aligned with the declared peer range.
+- Affected fixtures, oracles, and generated corpora are regenerated
+  against the new pin, with any surfaced OTP-29 drift either fixed in
+  the same pass or routed into scope docs / *Open questions*.
+- `plan.md` is synced to name the next post-bump blocker.
+
+Immediately next once the pin-bump chunk lands: the async acceptor-path
+handshake fix in `erly-erldist-tokio`, then the remaining gated
+concurrency follow-ups.
 
 ### Carried-forward follow-ups (gated, with engineering reasons)
 - **Async acceptor-path handshake bug** in `erly-erldist-tokio`
@@ -55,6 +66,7 @@ only names the next thing.
   Initiator works; the listener-accept handshake is broken.
   **Unblocks:** Mode B/C in `erly-node-tokio`; real
   `Defer(handler)` wiring for every `-host-tokio` crate.
+  **Queue position:** first post-OTP-29-adoption blocker.
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
   per ADR 0030: adapter `waker()` + per-peer thread + remove
   `tick` + add `with_peer` / `fan_out` / `poll_events` /
@@ -120,17 +132,6 @@ follow-ups* above.
   but an OTP-peer-dials-in-over-`inet_tls` differential needs TLS-dist
   OTP-node support in `erly-otp-harness` (its own infra task). Trigger:
   that harness support lands. (In the erly-node-blocking scope doc's Deferred.)
-- **OTP 29 adoption (supported range 26-29).** Policy decision:
-  erly supports OTP 26-29 and fixes whatever surfaces from 29.
-  Reactive fixes flow from the BEAM-fidelity audit (which now
-  scopes findings to 26-29). The proactive deliberate-bump work
-  is outstanding per the no-silent-OTP-drift discipline:
-  `mise.toml` still pins 28.3, `erly-companion-beams` ships only
-  26/27/28 (needs an OTP-29 `.beam`), and oracles/fixtures are
-  generated against 28. Bump the toolchain, add the OTP-29
-  companion beam, and regenerate oracles when starting the
-  adoption pass; until then 29 support is declared but not yet
-  exercised in CI.
 - **Phase 9.5 sequence.** Nine ADR-0017 BIF-query pairs +
   three lifecycle wrappers shipped. Two BIFs deferred with
   documented unblock triggers (`supervisor:which_child/2` --
