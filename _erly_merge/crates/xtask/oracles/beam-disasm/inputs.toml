@@ -20,3 +20,11 @@ path = "crates/erly-beam-disasm/tests/fixtures/disasm_corpus_frames.beam"
 [[input]]
 description = "disasm_corpus_records.beam (OTP 29 native-record create, update, match, wildcard access, wildcard update, and is_record/3 bif3; +debug_info Line chunk)"
 path = "crates/erly-beam-disasm/tests/fixtures/disasm_corpus_records.beam"
+
+[[input]]
+description = "disasm_corpus_bs_raise.beam (bs_get_float2, bs_get_utf8/16/32, bs_skip_utf8/16/32, raise via try-after; +debug_info Line chunk)"
+path = "crates/erly-beam-disasm/tests/fixtures/disasm_corpus_bs_raise.beam"
+
+[[input]]
+description = "disasm_corpus_call_fun2.beam (call_fun2 with integer lambda-index tag -> {f,Label}; +debug_info Line chunk)"
+path = "crates/erly-beam-disasm/tests/fixtures/disasm_corpus_call_fun2.beam"

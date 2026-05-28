@@ -132,6 +132,11 @@ enum Cmp {
     Char(u32),
     /// A typed register: resolved register plus decoded Type-table summary.
     TypedReg(Box<Cmp>, BeamType),
+    /// Decoded binary-syntax field flags from `decode_field_flags/1`
+    /// (beam_disasm.erl:1496-1505). The sorted flag list: a subset of
+    /// `["little","native","signed"]`. Compared on both sides after
+    /// decoding the `{u,N}` wire integer or the `{field_flags,[...]}` term.
+    FieldFlags(Vec<String>),
 }
 
 // ---------------------------------------------------------------------
@@ -299,6 +304,22 @@ fn ref_tuple_operand(elems: &[Term]) -> Cmp {
             assert!(matches!(**tail, Term::Nil), "improper {{alloc,..}}");
             Cmp::Alloc(elements.iter().map(ref_alloc_entry).collect())
         }
+        // {field_flags,[Flag...]}: decoded bit-syntax flags from
+        // decode_field_flags/1 (beam_disasm.erl:1496-1505). The flag
+        // atoms are a subset of [little, signed, native].
+        ("field_flags", [Term::List { elements, tail }]) => {
+            assert!(matches!(**tail, Term::Nil), "improper {{field_flags,..}}");
+            let mut flags: Vec<String> = elements
+                .iter()
+                .map(|t| match t {
+                    Term::Atom(a) => a.as_str().to_string(),
+                    other => panic!("field_flags element not atom: {other:?}"),
+                })
+                .collect();
+            flags.sort();
+            Cmp::FieldFlags(flags)
+        }
+        ("field_flags", [Term::Nil]) => Cmp::FieldFlags(Vec::new()),
         other => panic!("unrecognised beam_disasm operand tuple {tag:?}: {other:?}"),
     }
 }
@@ -625,6 +646,56 @@ fn compare_inst(
         // compared (FunT-index decode is covered by the smoke test).
         "make_fun2" => cmp_make_fun2(&ours.args, their_name, their_rest, where_),
         "make_fun3" => cmp_make_fun3(&ours.args, their_name, their_rest, where_),
+
+        // ---- raise (op 108) -> {bif,raise,{f,0},[Reg1,Reg2],{x,0}}.
+        // resolve_inst line 1089-1090. Emitted by try-after blocks;
+        // our wire has no fail label or destination (they are hardcoded
+        // by beam_disasm).
+        "raise" => cmp_raise(&ours.args, their_name, their_rest, where_),
+
+        // ---- bs_get_integer2 / bs_get_float2 / bs_get_binary2 ->
+        // {test, I, Fail, Live, [Ms,Size,Unit,decode_field_flags(Flags)], Dst}.
+        // 6-element tuple. resolve_inst lines 1129-1137.
+        "bs_get_integer2" | "bs_get_float2" | "bs_get_binary2" => {
+            cmp_bs_get_n(our_name, &ours.args, their_name, their_rest, where_)
+        }
+
+        // ---- bs_skip_bits2 -> {test, I, Lbl, [Ms,Arg2,N,flags]}.
+        // resolve_inst line 1138-1140.
+        "bs_skip_bits2" => cmp_bs_skip_bits2(&ours.args, their_name, their_rest, where_),
+
+        // ---- bs_test_tail2 / bs_test_unit -> {test, I, F, [Ms, N]}.
+        // resolve_inst lines 1141-1142, 1187-1188. No flags decoding.
+        "bs_test_tail2" | "bs_test_unit" => {
+            cmp_bs_test_2(our_name, &ours.args, their_name, their_rest, where_)
+        }
+
+        // ---- bs_match_string -> {test, I, F, [Ms, Bits, {string, Bytes}]}.
+        // resolve_inst lines 1189-1197. The string bytes are already
+        // resolved on our side by the resolve pass.
+        "bs_match_string" => cmp_bs_match_string(&ours.args, their_name, their_rest, where_),
+
+        // ---- bs_get_utf8/16/32 -> {test, I, Lbl, [A2,A3,flags,A4]}.
+        // resolve_inst lines 1215-1229.
+        "bs_get_utf8" | "bs_get_utf16" | "bs_get_utf32" => {
+            cmp_bs_get_utf(our_name, &ours.args, their_name, their_rest, where_)
+        }
+
+        // ---- bs_skip_utf8/16/32 -> {test, I, Lbl, [A2,A3,flags]}.
+        // resolve_inst lines 1218-1231.
+        "bs_skip_utf8" | "bs_skip_utf16" | "bs_skip_utf32" => {
+            cmp_bs_skip_utf(our_name, &ours.args, their_name, their_rest, where_)
+        }
+
+        // ---- call_fun2 with integer lambda-index tag ->
+        // {call_fun2, {f,Label}, Arity, Func}.
+        // resolve_inst lines 845-854. Our resolve pass upgrades the u
+        // integer to Operand::Lambda; beam_disasm replaces it with
+        // {f,Label}. Distinguished from the {atom,safe} form by checking
+        // whether our first operand is a Lambda.
+        "call_fun2" if matches!(ours.args.first(), Some(Operand::Lambda(_))) => {
+            cmp_call_fun2_lambda(&ours.args, their_name, their_rest, where_)
+        }
 
         // ---- Local-call families. beam_disasm resolves the target
         // LABEL to its callee MFA via lookup(L,Lbls): {call,N,{M,F,A}},
@@ -1202,6 +1273,518 @@ fn normalise_bs_flags(c: Cmp) -> Cmp {
         Cmp::Literal(bytes) if bytes.as_slice() == [106] => Cmp::Atom(None),
         _ => c,
     }
+}
+
+/// Decode a `{u,N}` wire integer to a `FieldFlags` value, mirroring
+/// `decode_field_flags/1` (beam_disasm.erl:1496-1505).
+/// Bits: 0x02 = little, 0x04 = signed, 0x10 = native. The returned
+/// list is sorted so both sides compare in a canonical order.
+fn decode_field_flags_u(n: u64) -> Cmp {
+    let mut flags = Vec::new();
+    if n & 0x02 != 0 {
+        flags.push("little".to_string());
+    }
+    if n & 0x10 != 0 {
+        flags.push("native".to_string());
+    }
+    if n & 0x04 != 0 {
+        flags.push("signed".to_string());
+    }
+    // Already sorted: little < native < signed in lexicographic order.
+    Cmp::FieldFlags(flags)
+}
+
+/// raise reshape: {bif,raise,{f,0},[Reg1,Reg2],{x,0}}.
+/// Our wire: [Reg1, Reg2]. beam_disasm.erl:1089-1090.
+///
+/// raise/2 is emitted by the compiler from try-after blocks
+/// (v3_core.erl:after_block/2, beam_ssa_codegen.erl:cg_instr(resume)).
+/// Unlike bif0/1/2/3, the bif name and fail label are hardcoded by
+/// beam_disasm (not from the import table), and the destination is
+/// always {x,0}.
+fn cmp_raise(
+    our_args: &[Operand],
+    their_name: &str,
+    their_rest: &[Term],
+    where_: &str,
+) -> Result<(), String> {
+    if their_name != "bif" {
+        return Err(format!(
+            "{where_}: raise expected {{bif,..}}, got {their_name}"
+        ));
+    }
+    // their_rest: [raise_atom, {f,0}, [Reg1,Reg2], {x,0}]
+    let [their_bif_name, their_fail, their_args_list, their_dst] = their_rest else {
+        return Err(format!(
+            "{where_}: raise {{bif,..}} arity {}",
+            their_rest.len()
+        ));
+    };
+    let bif_name = atom_str(their_bif_name, where_)?;
+    if bif_name != "raise" {
+        return Err(format!(
+            "{where_}: raise bif-name is {bif_name:?}, expected 'raise'"
+        ));
+    }
+    // Fail must be {f,0}.
+    let their_fail_c = normalise_nil(ref_operand(their_fail));
+    if their_fail_c != Cmp::Label(0) {
+        return Err(format!("{where_}: raise fail {their_fail_c:?} != Label(0)"));
+    }
+    // Our operands [Reg1, Reg2] must match beam_disasm's [Reg1, Reg2] list.
+    cmp_one_to_list(our_args, their_args_list, where_, "raise args")?;
+    // Destination is hardcoded {x,0} by beam_disasm; our side has no dst
+    // operand. Verify they match {x,0}.
+    let their_dst_c = normalise_nil(ref_operand(their_dst));
+    if their_dst_c != Cmp::X(0) {
+        return Err(format!("{where_}: raise dst {their_dst_c:?} != X(0)"));
+    }
+    Ok(())
+}
+
+/// bs_get_integer2 / bs_get_float2 / bs_get_binary2 reshape:
+/// {test, I, Fail, Live, [Ms, Size, Unit, decode_field_flags(Flags)], Dst}.
+/// Our wire: [Fail, Ms, Live(u), Size, Unit(u), Flags(u), Dst].
+/// beam_disasm.erl:1129-1137.
+fn cmp_bs_get_n(
+    our_name: &str,
+    our_args: &[Operand],
+    their_name: &str,
+    their_rest: &[Term],
+    where_: &str,
+) -> Result<(), String> {
+    if their_name != "test" {
+        return Err(format!(
+            "{where_}: {our_name} expected {{test,..}}, got {their_name}"
+        ));
+    }
+    // their_rest: [Name, Fail, Live, [Ms,Size,Unit,Flags], Dst]
+    let [
+        their_test_name,
+        their_fail,
+        their_live,
+        their_args_list,
+        their_dst,
+    ] = their_rest
+    else {
+        return Err(format!(
+            "{where_}: {our_name} {{test,..}} arity {}",
+            their_rest.len()
+        ));
+    };
+    let test_name = atom_str(their_test_name, where_)?;
+    if test_name != our_name {
+        return Err(format!(
+            "{where_}: test name {test_name:?} != opcode {our_name:?}"
+        ));
+    }
+    // Our wire: [Fail, Ms, Live(u), Size, Unit(u), Flags(u), Dst]
+    let [
+        our_fail,
+        our_ms,
+        our_live,
+        our_size,
+        our_unit,
+        our_flags,
+        our_dst,
+    ] = our_args
+    else {
+        return Err(format!(
+            "{where_}: {our_name} wire arity {}",
+            our_args.len()
+        ));
+    };
+    cmp_one(our_fail, their_fail, where_, &format!("{our_name} fail"))?;
+    cmp_one(our_live, their_live, where_, &format!("{our_name} live"))?;
+    // Args list: [Ms, Size, Unit, decode_field_flags(Flags)]
+    let their_list = ref_args_list(their_args_list, where_)?;
+    let [their_ms, their_size, their_unit, their_flags_cmp] = their_list.as_slice() else {
+        return Err(format!(
+            "{where_}: {our_name} args list len {}",
+            their_list.len()
+        ));
+    };
+    let ours_ms = normalise_nil(our_operand(our_ms));
+    if ours_ms != *their_ms {
+        return Err(format!(
+            "{where_}: {our_name} Ms {ours_ms:?} != {their_ms:?}"
+        ));
+    }
+    let ours_size = normalise_nil(our_operand(our_size));
+    if ours_size != *their_size {
+        return Err(format!(
+            "{where_}: {our_name} Size {ours_size:?} != {their_size:?}"
+        ));
+    }
+    let ours_unit = normalise_nil(our_operand(our_unit));
+    if ours_unit != *their_unit {
+        return Err(format!(
+            "{where_}: {our_name} Unit {ours_unit:?} != {their_unit:?}"
+        ));
+    }
+    // Flags: our side is a raw u integer; their side is decode_field_flags.
+    let ours_flags = match our_flags {
+        Operand::U(n) => decode_field_flags_u(*n),
+        other => {
+            return Err(format!(
+                "{where_}: {our_name} Flags operand not U: {other:?}"
+            ));
+        }
+    };
+    if ours_flags != *their_flags_cmp {
+        return Err(format!(
+            "{where_}: {our_name} Flags {ours_flags:?} != {their_flags_cmp:?}"
+        ));
+    }
+    cmp_one(our_dst, their_dst, where_, &format!("{our_name} dst"))
+}
+
+/// bs_skip_bits2 reshape:
+/// {test, I, Lbl, [Ms, Arg2, N, decode_field_flags(U)]}.
+/// Our wire: [Lbl, Ms, Arg2, N(u), U(u)].
+/// beam_disasm.erl:1138-1140.
+fn cmp_bs_skip_bits2(
+    our_args: &[Operand],
+    their_name: &str,
+    their_rest: &[Term],
+    where_: &str,
+) -> Result<(), String> {
+    if their_name != "test" {
+        return Err(format!(
+            "{where_}: bs_skip_bits2 expected {{test,..}}, got {their_name}"
+        ));
+    }
+    let [their_test_name, their_fail, their_args_list] = their_rest else {
+        return Err(format!(
+            "{where_}: bs_skip_bits2 {{test,..}} arity {}",
+            their_rest.len()
+        ));
+    };
+    if atom_str(their_test_name, where_)? != "bs_skip_bits2" {
+        return Err(format!("{where_}: test name != bs_skip_bits2"));
+    }
+    let [our_fail, our_ms, our_arg2, our_n, our_u] = our_args else {
+        return Err(format!(
+            "{where_}: bs_skip_bits2 wire arity {}",
+            our_args.len()
+        ));
+    };
+    cmp_one(our_fail, their_fail, where_, "bs_skip_bits2 fail")?;
+    let their_list = ref_args_list(their_args_list, where_)?;
+    let [their_ms, their_arg2, their_n, their_flags] = their_list.as_slice() else {
+        return Err(format!(
+            "{where_}: bs_skip_bits2 args list len {}",
+            their_list.len()
+        ));
+    };
+    let ours_ms = normalise_nil(our_operand(our_ms));
+    if ours_ms != *their_ms {
+        return Err(format!(
+            "{where_}: bs_skip_bits2 Ms {ours_ms:?} != {their_ms:?}"
+        ));
+    }
+    let ours_arg2 = normalise_nil(our_operand(our_arg2));
+    if ours_arg2 != *their_arg2 {
+        return Err(format!(
+            "{where_}: bs_skip_bits2 Arg2 {ours_arg2:?} != {their_arg2:?}"
+        ));
+    }
+    let ours_n = normalise_nil(our_operand(our_n));
+    if ours_n != *their_n {
+        return Err(format!(
+            "{where_}: bs_skip_bits2 N {ours_n:?} != {their_n:?}"
+        ));
+    }
+    let ours_flags = match our_u {
+        Operand::U(n) => decode_field_flags_u(*n),
+        other => return Err(format!("{where_}: bs_skip_bits2 U not U: {other:?}")),
+    };
+    if ours_flags != *their_flags {
+        return Err(format!(
+            "{where_}: bs_skip_bits2 flags {ours_flags:?} != {their_flags:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// bs_test_tail2 / bs_test_unit reshape:
+/// {test, I, F, [Ms, N]}.
+/// Our wire: [F, Ms, N(u)].
+/// beam_disasm.erl:1141-1142, 1187-1188.
+/// The N operand is already a bare U in both models; no flags decoding.
+fn cmp_bs_test_2(
+    our_name: &str,
+    our_args: &[Operand],
+    their_name: &str,
+    their_rest: &[Term],
+    where_: &str,
+) -> Result<(), String> {
+    if their_name != "test" {
+        return Err(format!(
+            "{where_}: {our_name} expected {{test,..}}, got {their_name}"
+        ));
+    }
+    let [their_test_name, their_fail, their_args_list] = their_rest else {
+        return Err(format!(
+            "{where_}: {our_name} {{test,..}} arity {}",
+            their_rest.len()
+        ));
+    };
+    let test_name = atom_str(their_test_name, where_)?;
+    if test_name != our_name {
+        return Err(format!("{where_}: test name {test_name:?} != {our_name:?}"));
+    }
+    let [our_fail, our_ms, our_n] = our_args else {
+        return Err(format!(
+            "{where_}: {our_name} wire arity {}",
+            our_args.len()
+        ));
+    };
+    cmp_one(our_fail, their_fail, where_, &format!("{our_name} fail"))?;
+    cmp_one_to_list(
+        &[our_ms.clone(), our_n.clone()],
+        their_args_list,
+        where_,
+        &format!("{our_name} args"),
+    )
+}
+
+/// bs_match_string reshape:
+/// {test, I, F, [Ms, Bits, {string, Bytes}]}.
+/// Our wire: [F, Ms, Bits(u), Off(u)] but our resolve pass upgrades Off
+/// to Operand::String(bytes), so our args are [F, Ms, Bits, String].
+/// beam_disasm.erl:1189-1197.
+fn cmp_bs_match_string(
+    our_args: &[Operand],
+    their_name: &str,
+    their_rest: &[Term],
+    where_: &str,
+) -> Result<(), String> {
+    if their_name != "test" {
+        return Err(format!(
+            "{where_}: bs_match_string expected {{test,..}}, got {their_name}"
+        ));
+    }
+    let [their_test_name, their_fail, their_args_list] = their_rest else {
+        return Err(format!(
+            "{where_}: bs_match_string {{test,..}} arity {}",
+            their_rest.len()
+        ));
+    };
+    if atom_str(their_test_name, where_)? != "bs_match_string" {
+        return Err(format!("{where_}: test name != bs_match_string"));
+    }
+    // Our wire after resolve: [F, Ms, Bits(u), String(bytes)]
+    let [our_fail, our_ms, our_bits, our_string] = our_args else {
+        return Err(format!(
+            "{where_}: bs_match_string wire arity {}",
+            our_args.len()
+        ));
+    };
+    cmp_one(our_fail, their_fail, where_, "bs_match_string fail")?;
+    let their_list = ref_args_list(their_args_list, where_)?;
+    let [their_ms, their_bits, their_string] = their_list.as_slice() else {
+        return Err(format!(
+            "{where_}: bs_match_string args list len {}",
+            their_list.len()
+        ));
+    };
+    let ours_ms = normalise_nil(our_operand(our_ms));
+    if ours_ms != *their_ms {
+        return Err(format!(
+            "{where_}: bs_match_string Ms {ours_ms:?} != {their_ms:?}"
+        ));
+    }
+    let ours_bits = normalise_nil(our_operand(our_bits));
+    if ours_bits != *their_bits {
+        return Err(format!(
+            "{where_}: bs_match_string Bits {ours_bits:?} != {their_bits:?}"
+        ));
+    }
+    let ours_string = normalise_nil(our_operand(our_string));
+    if ours_string != *their_string {
+        return Err(format!(
+            "{where_}: bs_match_string string {ours_string:?} != {their_string:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// bs_get_utf8/16/32 reshape:
+/// {test, I, Lbl, [A2, A3, decode_field_flags(U), A4]}.
+/// Our wire: [Lbl, Arg2, Arg3, U(u), Arg4].
+/// beam_disasm.erl:1215-1229.
+fn cmp_bs_get_utf(
+    our_name: &str,
+    our_args: &[Operand],
+    their_name: &str,
+    their_rest: &[Term],
+    where_: &str,
+) -> Result<(), String> {
+    if their_name != "test" {
+        return Err(format!(
+            "{where_}: {our_name} expected {{test,..}}, got {their_name}"
+        ));
+    }
+    let [their_test_name, their_fail, their_args_list] = their_rest else {
+        return Err(format!(
+            "{where_}: {our_name} {{test,..}} arity {}",
+            their_rest.len()
+        ));
+    };
+    let test_name = atom_str(their_test_name, where_)?;
+    if test_name != our_name {
+        return Err(format!("{where_}: test name {test_name:?} != {our_name:?}"));
+    }
+    // Our wire: [Lbl, A2, A3, U(flags), A4]
+    let [our_fail, our_a2, our_a3, our_u, our_a4] = our_args else {
+        return Err(format!(
+            "{where_}: {our_name} wire arity {}",
+            our_args.len()
+        ));
+    };
+    cmp_one(our_fail, their_fail, where_, &format!("{our_name} fail"))?;
+    let their_list = ref_args_list(their_args_list, where_)?;
+    let [their_a2, their_a3, their_flags, their_a4] = their_list.as_slice() else {
+        return Err(format!(
+            "{where_}: {our_name} args list len {}",
+            their_list.len()
+        ));
+    };
+    let ours_a2 = normalise_nil(our_operand(our_a2));
+    if ours_a2 != *their_a2 {
+        return Err(format!(
+            "{where_}: {our_name} A2 {ours_a2:?} != {their_a2:?}"
+        ));
+    }
+    let ours_a3 = normalise_nil(our_operand(our_a3));
+    if ours_a3 != *their_a3 {
+        return Err(format!(
+            "{where_}: {our_name} A3 {ours_a3:?} != {their_a3:?}"
+        ));
+    }
+    let ours_flags = match our_u {
+        Operand::U(n) => decode_field_flags_u(*n),
+        other => return Err(format!("{where_}: {our_name} U not U: {other:?}")),
+    };
+    if ours_flags != *their_flags {
+        return Err(format!(
+            "{where_}: {our_name} flags {ours_flags:?} != {their_flags:?}"
+        ));
+    }
+    let ours_a4 = normalise_nil(our_operand(our_a4));
+    if ours_a4 != *their_a4 {
+        return Err(format!(
+            "{where_}: {our_name} A4 {ours_a4:?} != {their_a4:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// bs_skip_utf8/16/32 reshape:
+/// {test, I, Lbl, [A2, A3, decode_field_flags(U)]}.
+/// Our wire: [Lbl, Arg2, Arg3, U(u)].
+/// beam_disasm.erl:1218-1231.
+fn cmp_bs_skip_utf(
+    our_name: &str,
+    our_args: &[Operand],
+    their_name: &str,
+    their_rest: &[Term],
+    where_: &str,
+) -> Result<(), String> {
+    if their_name != "test" {
+        return Err(format!(
+            "{where_}: {our_name} expected {{test,..}}, got {their_name}"
+        ));
+    }
+    let [their_test_name, their_fail, their_args_list] = their_rest else {
+        return Err(format!(
+            "{where_}: {our_name} {{test,..}} arity {}",
+            their_rest.len()
+        ));
+    };
+    let test_name = atom_str(their_test_name, where_)?;
+    if test_name != our_name {
+        return Err(format!("{where_}: test name {test_name:?} != {our_name:?}"));
+    }
+    // Our wire: [Lbl, A2, A3, U(flags)]
+    let [our_fail, our_a2, our_a3, our_u] = our_args else {
+        return Err(format!(
+            "{where_}: {our_name} wire arity {}",
+            our_args.len()
+        ));
+    };
+    cmp_one(our_fail, their_fail, where_, &format!("{our_name} fail"))?;
+    let their_list = ref_args_list(their_args_list, where_)?;
+    let [their_a2, their_a3, their_flags] = their_list.as_slice() else {
+        return Err(format!(
+            "{where_}: {our_name} args list len {}",
+            their_list.len()
+        ));
+    };
+    let ours_a2 = normalise_nil(our_operand(our_a2));
+    if ours_a2 != *their_a2 {
+        return Err(format!(
+            "{where_}: {our_name} A2 {ours_a2:?} != {their_a2:?}"
+        ));
+    }
+    let ours_a3 = normalise_nil(our_operand(our_a3));
+    if ours_a3 != *their_a3 {
+        return Err(format!(
+            "{where_}: {our_name} A3 {ours_a3:?} != {their_a3:?}"
+        ));
+    }
+    let ours_flags = match our_u {
+        Operand::U(n) => decode_field_flags_u(*n),
+        other => return Err(format!("{where_}: {our_name} U not U: {other:?}")),
+    };
+    if ours_flags != *their_flags {
+        return Err(format!(
+            "{where_}: {our_name} flags {ours_flags:?} != {their_flags:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// call_fun2 with integer lambda-index tag reshape:
+/// {call_fun2, {f,Label}, Arity, Func}.
+/// Our side upgrades the integer tag to Operand::Lambda; beam_disasm
+/// replaces it with {f,Label} from the lambda table.
+/// beam_disasm.erl:845-854. Our wire: [Lambda, Arity, Func].
+fn cmp_call_fun2_lambda(
+    our_args: &[Operand],
+    their_name: &str,
+    their_rest: &[Term],
+    where_: &str,
+) -> Result<(), String> {
+    if their_name != "call_fun2" {
+        return Err(format!(
+            "{where_}: call_fun2 (lambda) expected call_fun2, got {their_name}"
+        ));
+    }
+    // their_rest: [{f,Label}, Arity, Func]
+    let [their_tag, their_arity, their_func] = their_rest else {
+        return Err(format!("{where_}: call_fun2 arity {}", their_rest.len()));
+    };
+    // Our wire: [Lambda, Arity, Func]
+    let [our_lambda, our_arity, our_func] = our_args else {
+        return Err(format!("{where_}: call_fun2 wire arity {}", our_args.len()));
+    };
+    // The tag: our side is Lambda with a label; their side is {f,Label}.
+    let Operand::Lambda(l) = our_lambda else {
+        return Err(format!(
+            "{where_}: call_fun2 tag operand is not Lambda: {our_lambda:?}"
+        ));
+    };
+    let their_tag_c = normalise_nil(ref_operand(their_tag));
+    let ours_tag_c = Cmp::Label(l.label);
+    if ours_tag_c != their_tag_c {
+        return Err(format!(
+            "{where_}: call_fun2 tag {ours_tag_c:?} != {their_tag_c:?}"
+        ));
+    }
+    cmp_one(our_arity, their_arity, where_, "call_fun2 arity")?;
+    cmp_one(our_func, their_func, where_, "call_fun2 func")
 }
 
 /// The set of opcodes `beam_disasm` reshapes to the 4-tuple
