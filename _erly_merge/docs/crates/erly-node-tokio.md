@@ -88,11 +88,26 @@ intake and `AsyncAdapter::poll().await`.
 
 **Deferred**:
 
-- **Link / monitor registries** (full OTP semantics): wire-level
-  outbound `MonitorP`, `DemonitorP`, `Link`, `UnlinkId`, and full
-  disconnect cleanup. Inbound monitors and accepted-spawn monitor
-  setup emit remote `DOWN` when a local pid exits; the remaining
-  monitor lifecycle stays deferred.
+- **Link subsystem** (full OTP semantics): the async node has no
+  `LinkRegistry`, no `link` / `unlink` API, no EXIT propagation to
+  linked processes on a local exit, and no `{'EXIT', Pid, noconnection}`
+  delivery to local pids linked to a dropped peer. `erly-node-blocking`
+  has the complete subsystem (`links.rs` + `link` / `unlink` + EXIT
+  propagation + nodedown EXIT); the tokio port should mirror it. This is
+  the direct twin of the monitor nodedown work that is already wired.
+- **Monitor / link wire-send (outbound)**: `Node::monitor` /
+  `Node::monitor_named` record the monitor locally but do not emit
+  `MonitorP` / `DemonitorP` to the peer (`erly-node-blocking` sends
+  `MonitorP` to a connected peer); likewise `Link` / `UnlinkId` are not
+  emitted. Monitor *disconnect cleanup* IS wired: `on_peer_disconnect`
+  fires pid and `{Name, Node}` `DOWN`s with reason `noconnection`, and
+  inbound / accepted-spawn monitors emit remote `DOWN` when a local pid
+  exits.
+- **Local-name monitor DOWN on local exit**: `monitor(from, Name(n))`
+  for a *locally* registered name does not fire a `DOWN` when that local
+  process exits -- `fire_monitor_down_for_pid` only resolves pid targets
+  (no name -> pid resolution at exit time). The nodedown path for
+  remote-name monitors (`monitor_named`) is wired.
 - **Backpressure-aware mailbox policy** (`MailboxOverflowPolicy::
   DropNewest` is present; TCP-level backpressure analogous to the
   blocking node's `Backpressure` variant requires a per-task
