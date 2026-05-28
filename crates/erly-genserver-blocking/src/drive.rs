@@ -157,14 +157,20 @@ pub fn run_drive_loop<G: GenServer>(node: &mut Node, mailbox: &mut Mailbox, mut 
                         reply_term,
                         state: next,
                     } => {
-                        // sys replies are wrapped in {ok, _} per sys.erl:748-754.
-                        // The global dispatch_system_message path auto-wraps before
-                        // calling reply_gen_call; the mailbox path must wrap here.
-                        let wrapped = Term::Tuple(vec![
-                            Term::Atom(Atom::from_utf8(b"ok").expect("static")),
-                            reply_term,
-                        ]);
-                        let _ = node.reply_gen_call(&envelope, wrapped);
+                        // Send the handler's reply term verbatim. sys.erl's
+                        // `handle_system_msg` forwards `do_cmd`'s per-command
+                        // reply via `gen:reply(From, Reply)` with NO extra
+                        // wrapping (sys.erl:830-840). The `{ok, _}` the caller-
+                        // side `send_system_msg` unwraps (sys.erl:750) is
+                        // gen:call's own transport envelope, applied by
+                        // `reply_gen_call`'s `{Tag, reply}` framing -- not an
+                        // extra wrapper the responder adds. Each sys command
+                        // carries its own reply shape: `ok` (suspend / resume /
+                        // {terminate,_}), `{ok, State}` (get_state /
+                        // replace_state), the status term (get_status). The
+                        // handler produces the full term; the drive loop does
+                        // not reshape it.
+                        let _ = node.reply_gen_call(&envelope, reply_term);
                         state = next;
                     }
                 }

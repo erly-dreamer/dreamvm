@@ -74,11 +74,23 @@ pub enum InfoReply<S> {
 
 /// The reply returned by [`GenServer::handle_sys`].
 pub enum SysReply<S> {
-    /// Reply to the sys caller and continue. The node wraps the reply in
-    /// `{ok, Reply}` automatically per `sys.erl`'s unwrap convention before
-    /// sending; return the bare value.
+    /// Reply to the sys caller and continue.
+    ///
+    /// `reply_term` is the full, verbatim reply term for the command, sent
+    /// unchanged. The drive loop does NOT add a `{ok, _}` wrapper: OTP's
+    /// `sys:handle_system_msg` forwards `do_cmd`'s per-command reply via
+    /// `gen:reply(From, Reply)` with no extra wrapping (sys.erl:830-840), and
+    /// each command has its own reply shape:
+    ///
+    /// - `suspend` / `resume` / `{terminate, _}` -> `ok`
+    /// - `get_state` / `{replace_state, _}` -> `{ok, State}`
+    /// - `get_status` -> the status term (no `{ok, _}` wrapper)
+    ///
+    /// Return the term the command expects. For example, answering
+    /// `SystemMessage::GetState` yields `{ok, State}`; answering
+    /// `SystemMessage::Suspend` yields the bare atom `ok`.
     Reply {
-        /// The bare reply term (the node wraps in `{ok, _}` before sending).
+        /// The full reply term, sent to the caller verbatim.
         reply_term: Term,
         /// The next state.
         state: S,

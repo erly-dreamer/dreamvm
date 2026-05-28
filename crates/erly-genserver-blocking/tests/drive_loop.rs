@@ -10,13 +10,19 @@
 
 use std::time::Duration;
 
-use erly_etf::Term;
-use erly_genserver_blocking::{CallReply, CastReply, GenServer, InfoReply, run_drive_loop};
-use erly_node_blocking::{
-    GlobalStrategy, MailboxOptions, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig,
-    NodeMode, SendTarget,
+use erly_erldist::{DistEvent, DistMessage};
+use erly_erldist_blocking::{
+    ConnectOptions, DFlag, DFlags, HandshakeIdentity, HandshakeRole, connect_at,
 };
-use erly_symbols::{Atom, NodeName};
+use erly_etf::Term;
+use erly_genserver_blocking::{
+    CallReply, CastReply, GenServer, InfoReply, SysReply, run_drive_loop,
+};
+use erly_node_blocking::{
+    DistConnection, GlobalStrategy, MailboxOptions, MailboxOverflowPolicy, NetKernelStrategy, Node,
+    NodeConfig, NodeEvent, NodeMode, SendTarget, SystemMessage,
+};
+use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -47,6 +53,91 @@ fn make_config(name: &str, cookie: &str) -> NodeConfig {
         tls: None,
         tls_connect: None,
     }
+}
+
+/// Run a real in-process initiator handshake against `node` and return the
+/// peer-side `DistConnection`. Polls the node until it accepts the peer.
+fn connect_peer(
+    node: &mut Node,
+    peer_name: &str,
+    node_name_str: &str,
+    cookie: &str,
+) -> DistConnection {
+    let listen_addr = node.listen_addr();
+    let peer_node = node_name(peer_name);
+    let acceptor_node = node_name(node_name_str);
+    let cookie_str = cookie.to_string();
+
+    let thread = std::thread::spawn(move || {
+        let identity = HandshakeIdentity::new(
+            peer_node,
+            3,
+            HandshakeRole::Initiator,
+            DFlags::default().clear(DFlag::Published),
+        );
+        connect_at(
+            listen_addr,
+            &identity,
+            &acceptor_node,
+            &cookie_str,
+            &ConnectOptions::default(),
+        )
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let events = node.poll(Duration::from_millis(10));
+        if events
+            .iter()
+            .any(|e| matches!(e, NodeEvent::PeerConnected { .. }))
+        {
+            break;
+        }
+    }
+
+    thread
+        .join()
+        .expect("initiator thread panicked")
+        .expect("connect_at should succeed")
+}
+
+/// Drive both sides until `peer_conn` surfaces an inbound `DistMessage::Send`
+/// whose payload is a 2-tuple `{Tag, Reply}`, returning the `Reply` element.
+/// Polls the node so buffered replies flush onto the wire.
+fn poll_for_reply(node: &mut Node, peer_conn: &mut DistConnection, max_ms: u64) -> Option<Term> {
+    let deadline = std::time::Instant::now() + Duration::from_millis(max_ms);
+    while std::time::Instant::now() < deadline {
+        let _ = node.poll(Duration::from_millis(5));
+        if let Ok(events) = peer_conn.poll(Duration::from_millis(5)) {
+            for ev in events {
+                if let DistEvent::Message(msg) = ev
+                    && let DistMessage::Send { message, .. } = *msg
+                    && let Term::Tuple(els) = &message
+                    && els.len() == 2
+                {
+                    return Some(els[1].clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pid_for_peer(peer_name: &str, id: u32) -> Pid {
+    Pid::new(atom(peer_name), id, 0, 1)
+}
+
+fn ref_for_peer(peer_name: &str) -> Ref {
+    Ref::new(atom(peer_name), 3, &[7, 0, 0]).expect("valid ref")
+}
+
+/// A `{system, {FromPid, TagRef}, Request}` wire term targeting a hosted pid.
+fn system_msg(from_pid: Pid, tag: Ref, request: Term) -> Term {
+    Term::Tuple(vec![
+        Term::Atom(atom("system")),
+        Term::Tuple(vec![Term::Pid(from_pid), Term::Reference(tag)]),
+        request,
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -140,4 +231,166 @@ fn killed_mailbox_forwards_real_reason_to_terminate() {
     );
 
     node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// F-0002: sys replies are sent verbatim, no universal {ok, _} wrap
+// ---------------------------------------------------------------------------
+
+/// Answers each sys command with its OTP-faithful reply term, then stops on a
+/// `stop` info message so the blocking drive loop returns.
+struct SysServer;
+
+impl GenServer for SysServer {
+    type State = ();
+
+    fn init(_args: Term) -> Result<Self::State, Term> {
+        Ok(())
+    }
+
+    fn handle_call(
+        state: Self::State,
+        envelope: erly_node_blocking::GenCallEnvelope,
+    ) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: envelope.request,
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: Term) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, msg: Term) -> InfoReply<Self::State> {
+        if matches!(&msg, Term::Atom(a) if a.as_str() == "stop") {
+            InfoReply::Stop {
+                reason: Term::Atom(atom("normal")),
+                state,
+            }
+        } else {
+            InfoReply::Continue { state }
+        }
+    }
+
+    fn handle_sys(state: Self::State, message: SystemMessage) -> SysReply<Self::State> {
+        let reply_term = match message {
+            // suspend / resume / {terminate,_} -> bare `ok` (sys.erl do_cmd
+            // lines 931, 933, 946).
+            SystemMessage::Suspend | SystemMessage::Resume | SystemMessage::Terminate { .. } => {
+                Term::Atom(atom("ok"))
+            }
+            // get_status -> the status term verbatim, no {ok,_} (sys.erl
+            // do_cmd line 940 + get_status helper line 1005).
+            SystemMessage::GetStatus => Term::Tuple(vec![
+                Term::Atom(atom("status")),
+                Term::Atom(atom("a_pid_placeholder")),
+            ]),
+            // get_state / replace_state -> {ok, State} (sys.erl do_cmd lines
+            // 935, 937 + do_get_state / do_replace_state).
+            SystemMessage::GetState | SystemMessage::ReplaceState(_) => {
+                Term::Tuple(vec![Term::Atom(atom("ok")), Term::Atom(atom("the_state"))])
+            }
+            _ => return SysReply::Ignore { state },
+        };
+        SysReply::Reply { reply_term, state }
+    }
+}
+
+/// Drive one sys command end-to-end and return the reply term the peer
+/// observed on the wire. Pre-loads the sys request plus a trailing `stop`
+/// info message so the (blocking) drive loop processes the sys reply and then
+/// returns; the buffered reply is then flushed and read off the peer.
+fn drive_one_sys_command(request: Term) -> Term {
+    let cookie = "sys_cookie";
+    let node_name_str = "sysnode@127.0.0.1";
+    let peer_name_str = "syspeer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config(node_name_str, cookie)).expect("start");
+    let mut peer_conn = connect_peer(&mut node, peer_name_str, node_name_str, cookie);
+
+    let name = atom("sys_server");
+    let options = MailboxOptions {
+        policy: MailboxOverflowPolicy::Unbounded,
+        trap_exit: false,
+    };
+    // Allocate the hosted pid + mailbox directly. `spawn_genserver` hands the
+    // mailbox into a consumer-supplied `thread_fn`; here the test owns the
+    // mailbox so it can drive `run_drive_loop` itself on this thread.
+    let (pid, mut mailbox) = node
+        .spawn_local_named(name.clone(), options)
+        .expect("spawn local");
+
+    // Deliver the sys request to the hosted pid over the wire.
+    let from_pid = pid_for_peer(peer_name_str, 1);
+    let tag = ref_for_peer(peer_name_str);
+    peer_conn
+        .send(DistMessage::Send {
+            to: pid.clone(),
+            message: system_msg(from_pid, tag, request),
+            trace_token: None,
+        })
+        .expect("send sys request");
+
+    // Pump the node so the inbound sys message lands in the mailbox, then
+    // queue a `stop` so the drive loop returns after replying.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while std::time::Instant::now() < deadline {
+        let _ = peer_conn.poll(Duration::from_millis(5));
+        let _ = node.poll(Duration::from_millis(5));
+        if !mailbox.is_empty() {
+            break;
+        }
+    }
+    node.send(
+        SendTarget::LocalName(name.clone()),
+        Term::Atom(atom("stop")),
+    )
+    .expect("send stop");
+
+    run_drive_loop::<SysServer>(&mut node, &mut mailbox, ());
+
+    let reply =
+        poll_for_reply(&mut node, &mut peer_conn, 500).expect("peer should receive a reply");
+    node.shutdown().unwrap();
+    reply
+}
+
+/// `suspend` replies the bare atom `ok` -- not `{ok, ok}`. Pre-fix the drive
+/// loop wrapped every sys reply in `{ok, _}`, producing `{ok, ok}`.
+#[test]
+fn sys_suspend_replies_bare_ok() {
+    let reply = drive_one_sys_command(Term::Atom(atom("suspend")));
+    assert_eq!(
+        reply,
+        Term::Atom(atom("ok")),
+        "suspend must reply bare `ok`, not `{{ok, ok}}`; got {reply:?}"
+    );
+}
+
+/// `get_status` replies the status term verbatim -- not `{ok, status_term}`.
+#[test]
+fn sys_get_status_replies_status_term_unwrapped() {
+    let reply = drive_one_sys_command(Term::Atom(atom("get_status")));
+    assert_eq!(
+        reply,
+        Term::Tuple(vec![
+            Term::Atom(atom("status")),
+            Term::Atom(atom("a_pid_placeholder")),
+        ]),
+        "get_status must reply the status term verbatim, not wrapped in {{ok, _}}; got {reply:?}"
+    );
+}
+
+/// `get_state` replies `{ok, State}` -- the handler already produces the full
+/// term, so the wire reply is `{ok, the_state}` (single wrap, not
+/// `{ok, {ok, _}}`).
+#[test]
+fn sys_get_state_replies_single_ok_wrap() {
+    let reply = drive_one_sys_command(Term::Atom(atom("get_state")));
+    assert_eq!(
+        reply,
+        Term::Tuple(vec![Term::Atom(atom("ok")), Term::Atom(atom("the_state"))]),
+        "get_state must reply {{ok, State}} once, not doubly wrapped; got {reply:?}"
+    );
 }
