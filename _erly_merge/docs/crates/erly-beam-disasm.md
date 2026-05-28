@@ -182,8 +182,7 @@ tag (`u/i/a/x/y/f/h/z` = 0..7). Value size:
 **Opcode table.** `genop.tab` maps opcode number -> `name/arity`; a
 leading `-` marks a deprecated opcode that still appears in older
 `.beam` files and must remain decodable. The table is embedded as
-static data covering the full supported range (see Deferred for the
-OTP 29 tail).
+static data covering the full supported OTP 29 range, opcodes 1-191.
 
 **Function chunking.** The flat stream is split on the
 `label`/`func_info`/`int_code_end` structure into per-function lists
@@ -231,18 +230,12 @@ NumFree:32, OldUniq:32>>]>>` (`beam_dict.erl`).
   consumer demand.) This is in-domain-deferred, not
   out-of-domain: the operand is decoded and located; only the index ->
   type lattice step is held back.
-- **OTP-29 opcode tail (185-191) and the v4 `Type` chunk.** The
-  embedded opcode table and oracle fixtures still cover the OTP 28
-  table, opcodes 1-184. The OTP 29 pin now makes this work actionable,
-  but the tail should land with regenerated `genop.tab` data plus a
-  fixture corpus that actually emits the new instructions. Until then,
-  an OTP 29 `.beam` that uses an opcode in the tail fails clean via
-  `DisasmError::UnknownOpcode`, not a panic or fabricated instruction.
 
 ## Definition of done for v0.1
 
 - `disassemble(&ParsedBeam)` decodes every active opcode in the
-  supported range, all six extended tags, and all size encodings.
+  supported OTP 29 range, all six extended tags, and all size
+  encodings.
 - Operands resolved: atoms, literals, imports (`ExtFunc`), strings,
   lambdas (`Lambda`), lines attached where the `Line` chunk is present.
 - Deprecated opcodes decode (generic path) without panicking.
@@ -277,16 +270,18 @@ disassembles a whole release tree in a latency-sensitive loop.
 ## Test strategy
 
 - **Differential oracle (ADR 0008, the spine).** `cargo xtask
-  gen-beam-disasm-oracle` compiles a fixture corpus against the pinned
-  toolchain and captures `term_to_binary(beam_disasm:file(Bytes))` per
-  module. The Rust test decodes the oracle ETF and compares structurally
-  against our `Disassembly` through an adapter that maps `beam_disasm`'s
-  tuple shapes onto ours (the adapter is the explicit, reviewed bridge
-  between the two operand models). The corpus must exercise: external
-  calls (`ExtFunc`), `select_val` lists, maps, binary construction
+  gen-beam-disasm-oracle` reads committed `.beam` fixtures built
+  against the pinned toolchain and captures
+  `term_to_binary(beam_disasm:file(Bytes))` per module. The Rust test
+  decodes the oracle ETF and compares structurally against our
+  `Disassembly` through an adapter that maps `beam_disasm`'s tuple
+  shapes onto ours (the adapter is the explicit, reviewed bridge between
+  the two operand models). The corpus must exercise: external calls
+  (`ExtFunc`), `select_val` lists, maps, binary construction
   (`bs_create_bin`) and matching (`bs_match`), `make_fun`,
-  `init_yregs`, gc_bif, float ops, strings, and a module with a `Line`
-  chunk. A decode-only oracle is correct here -- there is no encode
+  `init_yregs`, gc_bif, bif3, float ops, strings, native-record create /
+  update / match / access shapes, and a module with a `Line` chunk. A
+  decode-only oracle is correct here because there is no encode
   direction (see Out of domain).
 - **Unit tests** for the operand decoder's size-encoding boundaries
   (4-bit / 11-bit / multi-byte / `n==7` nested-length) and each

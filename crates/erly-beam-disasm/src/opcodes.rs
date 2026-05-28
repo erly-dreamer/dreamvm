@@ -1,22 +1,14 @@
 //! The embedded BEAM opcode table.
 //!
-//! Source: OTP `lib/compiler/src/genop.tab`, opcodes 1-184. To
+//! Source: OTP `lib/compiler/src/genop.tab`, opcodes 1-191. To
 //! regenerate, read the `N: [-]name/arity` rows from genop.tab for N
-//! in 1..=184; the `-` prefix marks a deprecated opcode (still
-//! decodable, no longer emitted). Opcodes 185+ are the OTP 29 tail and
-//! are a post-pin residual until a fixture corpus exercises them; an
-//! OTP 29 `.beam` that uses one fails clean via
-//! [`crate::DisasmError::UnknownOpcode`] until then.
-//!
-//! genop.tab rows 1-184 are byte-identical across OTP 28 and 29
-//! because `BEAM_FORMAT_NUMBER` has not bumped. The table is
-//! append-only, so the existing range remains correct while the OTP 29
-//! tail is deferred.
+//! in 1..=191; the `-` prefix marks a deprecated opcode (still
+//! decodable, no longer emitted).
 
 /// Typed opcode name + arity, from `genop.tab`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Opcode {
-    /// Opcode number (1-184 in the supported range).
+    /// Opcode number (1-191 in the supported range).
     pub num: u8,
     /// Symbolic instruction name.
     pub name: &'static str,
@@ -29,7 +21,7 @@ pub struct Opcode {
 }
 
 /// Look up an opcode by its wire number. Returns `None` for 0 or any
-/// number above the supported table range (185+ OTP 29 tail).
+/// number above the supported table range.
 pub(crate) fn lookup(num: u8) -> Option<&'static Opcode> {
     // The table is dense and 1-based; index `num - 1`.
     if num == 0 {
@@ -39,8 +31,8 @@ pub(crate) fn lookup(num: u8) -> Option<&'static Opcode> {
 }
 
 /// The opcode table, indexed by `num - 1`. Generated from genop.tab
-/// 1-184; see the module doc for the regeneration recipe.
-static OPCODES: [Opcode; 184] = [
+/// 1-191; see the module doc for the regeneration recipe.
+static OPCODES: [Opcode; 191] = [
     Opcode {
         num: 1,
         name: "label",
@@ -1145,6 +1137,48 @@ static OPCODES: [Opcode; 184] = [
         arity: 4,
         deprecated: false,
     },
+    Opcode {
+        num: 185,
+        name: "bif3",
+        arity: 6,
+        deprecated: false,
+    },
+    Opcode {
+        num: 186,
+        name: "is_any_native_record",
+        arity: 2,
+        deprecated: false,
+    },
+    Opcode {
+        num: 187,
+        name: "is_native_record",
+        arity: 4,
+        deprecated: false,
+    },
+    Opcode {
+        num: 188,
+        name: "get_record_elements",
+        arity: 3,
+        deprecated: false,
+    },
+    Opcode {
+        num: 189,
+        name: "put_record",
+        arity: 6,
+        deprecated: false,
+    },
+    Opcode {
+        num: 190,
+        name: "is_record_accessible",
+        arity: 3,
+        deprecated: false,
+    },
+    Opcode {
+        num: 191,
+        name: "get_record_field",
+        arity: 5,
+        deprecated: false,
+    },
 ];
 
 #[cfg(test)]
@@ -1161,8 +1195,7 @@ mod tests {
     #[test]
     fn lookup_rejects_zero_and_out_of_range() {
         assert!(lookup(0).is_none());
-        assert!(lookup(185).is_none());
-        assert!(lookup(200).is_none());
+        assert!(lookup(192).is_none());
     }
 
     #[test]
@@ -1170,6 +1203,8 @@ mod tests {
         assert_eq!(lookup(1).unwrap().name, "label");
         assert_eq!(lookup(2).unwrap().name, "func_info");
         assert_eq!(lookup(184).unwrap().name, "debug_line");
+        assert_eq!(lookup(185).unwrap().name, "bif3");
+        assert_eq!(lookup(191).unwrap().name, "get_record_field");
         assert!(
             lookup(14).unwrap().deprecated,
             "allocate_zero is deprecated"

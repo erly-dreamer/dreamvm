@@ -382,6 +382,34 @@ fn function_any_arity_intersection_narrows_ranges() {
     assert!(ops::is_subtype(&ctx, any_arity_int, intersected));
 }
 
+#[test]
+fn function_any_arity_intersection_with_empty_range_is_empty() {
+    let ctx = TypeCtx::new();
+    let any_arity_int = ctx.function_any_arity(ctx.integer());
+    let any_arity_atom = ctx.function_any_arity(ctx.atom_any());
+    let intersected = ops::inf(&ctx, any_arity_int, any_arity_atom);
+    assert!(ops::is_empty(&ctx, intersected));
+}
+
+#[test]
+fn concrete_function_and_empty_any_arity_range_is_empty() {
+    let ctx = TypeCtx::new();
+    let one_arg_any_to_any = ctx.function(vec![ctx.any()], ctx.any());
+    let any_arity_int = ctx.function_any_arity(ctx.integer());
+    let any_arity_atom = ctx.function_any_arity(ctx.atom_any());
+    let range_empty = ops::inf(&ctx, any_arity_int, any_arity_atom);
+    let intersected = ops::inf(&ctx, one_arg_any_to_any, range_empty);
+    assert!(ops::is_empty(&ctx, intersected));
+}
+
+#[test]
+fn function_any_arity_semantically_empty_range_is_empty() {
+    let ctx = TypeCtx::new();
+    let tuple_with_no_value = ctx.tuple(vec![ctx.none()]);
+    let any_arity_empty = ctx.function_any_arity(tuple_with_no_value);
+    assert!(ops::is_empty(&ctx, any_arity_empty));
+}
+
 // --- Negation -------------------------------------------------------------
 
 #[test]

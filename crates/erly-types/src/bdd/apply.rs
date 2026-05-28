@@ -657,14 +657,22 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<Ty
         (A::FunctionAny, A::FunctionAnyArity(_)) => Some(ctx.positive_atom(b.clone())),
         (A::FunctionAnyArity(_), A::FunctionAny) => Some(ctx.positive_atom(a.clone())),
         // FunctionAnyArity(R1) ∩ FunctionAnyArity(R2) = FunctionAnyArity(R1 ∩ R2).
-        // Safe to collapse here -- both atoms are FunctionAnyArity, no
+        // Safe to collapse here: both atoms are FunctionAnyArity, no
         // concrete arrows in play, so there is no Frisch-canonicalization
         // gap (Function ∩ Function defers to the line so the leaf sees
         // the original arrows; FunctionAnyArity is its own discriminator
-        // and the simplification preserves canonical form).
+        // and the simplification preserves canonical form). A literal
+        // none() range can collapse immediately. Semantically empty but
+        // non-canonical ranges are decided by `check_function_kind`,
+        // which has the assumptions/current-module context needed by
+        // the emptiness walk.
         (A::FunctionAnyArity(r1), A::FunctionAnyArity(r2)) => {
             let r = bdd_and(ctx, *r1, *r2);
-            Some(ctx.function_any_arity(r))
+            if ctx.is_false(r) {
+                Some(ctx.none())
+            } else {
+                Some(ctx.function_any_arity(r))
+            }
         }
         // Function ∩ FunctionAnyArity: defer to the line / Frisch, mirroring
         // the same-arity Function ∩ Function rule. Collapsing eagerly here

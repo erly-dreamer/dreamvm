@@ -117,7 +117,8 @@ fn resolve_instruction(
         "bif0" => upgrade_import(&mut args, 0, table)?,
         // bif1/4: [F, Bif, A1, Reg]. line 888.
         // bif2/5: [F, Bif, A1, A2, Reg]. line 892.
-        "bif1" | "bif2" => upgrade_import(&mut args, 1, table)?,
+        // bif3/6: [F, Bif, A1, A2, A3, Reg]. line 896.
+        "bif1" | "bif2" | "bif3" => upgrade_import(&mut args, 1, table)?,
         // gc_bif1/5: [F, Live, Bif, A1, Reg]. line 1157.
         // gc_bif2/6: [F, Live, Bif, A1, A2, Reg]. line 1161.
         // gc_bif3/7: [F, Live, Bif, A1, A2, A3, Reg]. line 1169.

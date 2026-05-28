@@ -45,22 +45,6 @@ range knows the formula history.
 **Action if range expands backward:** add a per-version formula
 table to the scope doc.
 
-### OTP 29 BEAM disassembler opcode tail
-
-**Where:**
-- `crates/erly-beam-disasm/src/opcodes.rs`.
-- `docs/crates/erly-beam-disasm.md`.
-
-**Residual reason:** The opcode table still covers the OTP 28 range,
-opcodes 1-184. OTP 29 adds opcodes 185-191, but landing them honestly
-requires regenerating the table from `genop.tab` and adding disassembly
-fixtures that exercise the new tail. Until then, unknown tail opcodes
-fail cleanly as `DisasmError::UnknownOpcode`.
-
-**Next action:** regenerate the opcode table from OTP 29 `genop.tab`,
-add oracle fixtures that emit the new instructions, and regenerate the
-beam-disasm oracle.
-
 ## Inactive (resolved) entries
 
 Entries removed from this file when the work lands. `git log` on

@@ -513,6 +513,15 @@ fn check_function_kind(
         }
         r
     };
+    if !pos_any_arity_ranges.is_empty()
+        && is_empty_with_assumptions(ctx, pos_range_ceiling, assumptions, current_module)
+    {
+        // The positive FunctionAnyArity constraints require the range to
+        // inhabit an empty intersection. No function value can satisfy
+        // that all-arity range ceiling, even before concrete-arrow
+        // bucket checks.
+        return true;
+    }
 
     // For concrete pos arrows: when there are pos_any_arity_ranges, every
     // concrete arrow's range must be a subtype of the ceiling. The Frisch

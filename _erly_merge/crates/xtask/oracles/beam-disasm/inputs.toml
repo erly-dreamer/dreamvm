@@ -16,3 +16,7 @@ path = "crates/erly-beam-disasm/tests/fixtures/disasm_corpus_core.beam"
 [[input]]
 description = "disasm_corpus_frames.beam (multi-clause stack frames: allocate, test_heap, init_yregs z=1 list; +debug_info Line chunk)"
 path = "crates/erly-beam-disasm/tests/fixtures/disasm_corpus_frames.beam"
+
+[[input]]
+description = "disasm_corpus_records.beam (OTP 29 native-record create, update, match, wildcard access, wildcard update, and is_record/3 bif3; +debug_info Line chunk)"
+path = "crates/erly-beam-disasm/tests/fixtures/disasm_corpus_records.beam"

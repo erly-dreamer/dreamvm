@@ -150,7 +150,7 @@ fn opcode_zero_is_typed_error() {
 
 #[test]
 fn opcode_above_table_is_typed_error() {
-    // Opcode 200 is past the 1-184 supported range (and past 191).
+    // Opcode 200 is past the supported OTP 29 range.
     let payload = code_with_stream(&[200]);
     assert!(matches!(
         disasm_patched(&payload),

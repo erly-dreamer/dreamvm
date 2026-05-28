@@ -34,35 +34,21 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**OTP 29 native-record AST support.** The canonical OTP 29 pin,
-matrix infrastructure, IO-host fallback, ETF `RECORD_EXT`, and
-distribution `DFLAG_NATIVE_RECORDS` support have landed. This chunk
-teaches `erly-erl-ast` the OTP 29 native-record source and abstract
-forms.
+**Async acceptor-path handshake bug.** OTP 29 adoption work has closed
+the pin, matrix, native-record wire / AST / disassembler, generated
+fixture, and oracle blockers. The next active blocker is the
+`erly-erldist-tokio` listener-accept handshake regression captured by
+the ignored `listener_accept_no_epmd` real-OTP test.
 
 Definition of done for this chunk:
-- `erly-erl-ast` has a typed native-record identity for local,
-  module-qualified, and wildcard record forms where OTP emits them.
-- `Form::ImportRecord` parses and prints `-import_record(...)`.
-- `Form::NativeRecord` prints OTP 29 `-record #Name{...}.` syntax,
-  including typed fields.
-- Erlang AST oracle inputs cover native-record declaration,
-  construction, module-qualified construction, access, update, import,
-  and remote native-record type syntax.
-- Downstream exhaustive matches compile cleanly.
-
-Immediately next once this chunk lands: the OTP 29
-`erly-beam-disasm` opcode-tail pass. The async acceptor-path handshake
-fix resumes after those OTP 29 blockers are closed.
+- The ignored listener-accept real-OTP test is understood and either
+  green or re-scoped with a narrower failing test.
+- The fix preserves initiator-path behavior.
+- Any protocol-state-machine change is covered by a non-live unit test
+  where possible, with the live test as the OTP differential.
+- `just preflight` is green before commit.
 
 ### Carried-forward follow-ups (gated, with engineering reasons)
-- **Async acceptor-path handshake bug** in `erly-erldist-tokio`
-  (`#[ignore]`'d test at
-  `crates/erly-erldist-tokio/tests/realotp.rs::listener_accept_no_epmd`).
-  Initiator works; the listener-accept handshake is broken.
-  **Unblocks:** Mode B/C in `erly-node-tokio`; real
-  `Defer(handler)` wiring for every `-host-tokio` crate.
-  **Queue position:** first post-OTP-29-adoption blocker.
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
   per ADR 0030: adapter `waker()` + per-peer thread + remove
   `tick` + add `with_peer` / `fan_out` / `poll_events` /
@@ -100,16 +86,13 @@ fix resumes after those OTP 29 blockers are closed.
 
 ## Last completed
 
-**Concurrency buildout.** Ten waves (~70 commits) landing the
-sans-io / `-blocking` / `-tokio` capability triplet across the
-toolbox: rename sweep, shared pool types, async adapter tier,
-async pool with `TaskPerPeer` + `Multiplexed` layouts, 15 of 17
-async capability clients, async node substrate (Mode A), host
-crates for eight locally-participating BEAM protocols in both
-runtimes, and the Wave 10 pool-multiplexing item. Detail in
-`docs/process/concurrency-buildout-plan.md` and the git log;
-remaining gated work is named under *Carried-forward
-follow-ups* above.
+**OTP 29 adoption.** The canonical OTP pin is `29.0.1`; release
+matrix infrastructure is wired through `just preflight-matrix`; OTP 29
+fixture/oracle drift has been regenerated; ETF / distribution native
+records are supported; Erlang AST supports native-record forms; and
+`erly-beam-disasm` now decodes OTP 29 opcodes 185-191 with oracle
+coverage for every new tail opcode. Remaining `Type` chunk resolution
+stays an honest `z=5` deferred item in the beam-disasm scope doc.
 
 ### Other active threads (parked behind the buildout)
 
@@ -134,14 +117,11 @@ follow-ups* above.
   OTP-28+ only; `net_kernel:nodes_info/0` -- opaque internal
   record). `erly-crashdump-trigger` parked on peer-crashdump-
   channel design conversation.
-- **Multi-OTP fixture infrastructure + CI matrix.** Shared
-  helpers landed; adoption opt-in per crate via `--otp <vsn>`
-  pattern in `docs/stewardship/multi-otp-fixtures.md`. Drift
-  findings accumulated across edoc, behaviours, supervisor,
-  exdoc. The deferred multi-version CI matrix (needs
-  `.github/workflows/matrix.yml`, a `just preflight-matrix`
-  recipe, a per-version `oracles/fixture-compile/` oracle) is
-  likely to be promoted by the buildout itself.
+- **Multi-OTP fixture follow-through.** `otp-matrix.toml`,
+  harness version selection, companion-beam matrix generation, and
+  `just preflight-matrix` are wired. Remaining work is per-crate
+  adoption when a fixture family needs row-specific committed artifacts,
+  using `docs/stewardship/multi-otp-fixtures.md` as the pattern.
 - **Serde adoption (ADR 0014).** Shipped on erly-symbols,
   erly-crashdump, erly-etf, erly-trace-events, plus
   fprof's siblings. Remaining candidates wait for a non-test

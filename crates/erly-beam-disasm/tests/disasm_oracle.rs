@@ -33,7 +33,7 @@
 //! index -- compares the recoverable subset and documents the
 //! exclusion). Every reshape handler cites the `resolve_inst` clause it
 //! reverses (line numbers are for the `~/github/erlang/otp` checkout,
-//! `lib/compiler/src/beam_disasm.erl`, OTP 28).
+//! `lib/compiler/src/beam_disasm.erl`, OTP 29).
 //!
 //! One model difference is tolerated by design (a documented deferral,
 //! NOT a papered-over bug):
@@ -44,16 +44,15 @@
 //!     deferral). The adapter compares the underlying register and
 //!     tolerates the type detail. See `resolve_arg(#tr{r=Reg})` ~1426.
 //!
-//! Note on `line` instructions: `beam_disasm:file/1` on OTP 28 emits
-//! `{line, Index}` -- the bare 1-based Line-table INDEX, not a
-//! `{location,File,Line}` triple (verified empirically: every `line`
-//! in the corpus reference output is `{line, N}`). That index equals
-//! our raw `U(index)` operand, so `line` compares in the generic path
-//! with no special handling. Our resolved `SourceLocation` (the actual
-//! source file + line) is a separate product validated by the smoke
-//! test, not this oracle.
+//! Note on `line` instructions: OTP 29 `beam_disasm:file/1` emits
+//! `{line,[{location,File,Line}]}` for real locations and `{line,[]}`
+//! for the no-location sentinel. Erly keeps the raw line-table index in
+//! `args` and exposes the resolved `SourceLocation` separately, so the
+//! adapter compares that side channel for `line`.
 
-use erly_beam_disasm::{Alloc, AllocKind, Instruction, Lambda, Operand, disassemble};
+use erly_beam_disasm::{
+    Alloc, AllocKind, Instruction, Lambda, Operand, SourceLocation, disassemble,
+};
 use erly_beam_format::ParsedBeam;
 use erly_etf::{Term, decode_with_prefix};
 
@@ -398,9 +397,9 @@ fn compare_inst(
 
         // ---- Reshaped: bif0/1/2/3 -> {bif,Name,Fail,Args,Dst}. Our
         // wire order is bif0:[Bif,Reg]; bif1:[F,Bif,A1,Reg];
-        // bif2:[F,Bif,A1,A2,Reg]. We upgraded Bif to ExtFunc, so our
-        // operands hold the resolved MFA where beam_disasm holds the
-        // bare BifName atom. resolve_inst ~884-899.
+        // bif2:[F,Bif,A1,A2,Reg]; bif3:[F,Bif,A1,A2,A3,Reg]. We upgraded
+        // Bif to ExtFunc, so our operands hold the resolved MFA where
+        // beam_disasm holds the bare BifName atom. resolve_inst ~884-899.
         "bif0" | "bif1" | "bif2" | "bif3" => {
             cmp_bif(our_name, &ours.args, their_name, their_rest, where_)
         }
@@ -412,6 +411,8 @@ fn compare_inst(
             cmp_gc_bif(our_name, &ours.args, their_rest, their_name, where_)
         }
 
+        "line" => cmp_line(ours.location.as_ref(), their_name, their_rest, where_),
+
         // ---- Float arithmetic fadd/fsub/fmul/fdiv/fnegate ->
         // {bif,Op,Fail,[Args],Dst}. These carry no import (the op name is
         // the opcode name itself), so our operands are plain registers /
@@ -420,20 +421,6 @@ fn compare_inst(
             cmp_float_bif(our_name, &our, their_name, their_rest, where_)
         }
 
-        // `line` is unreshaped on OTP 28: contrary to the
-        // `{line,[{location,F,L}]}` shape in the 8-arg
-        // resolve_inst({line,[{u,Index}]}) clause (~856), `beam_disasm`'s
-        // `disasm_code` resolves the line operand to a bare integer
-        // before resolve_inst runs, so the R15A 4-arg clause
-        // resolve_inst({line,[Index]}) (~924) fires and emits
-        // `{line, IndexInt}` -- the 1-based Line-table INDEX, not the
-        // source line number. Our `args` carry that same index as a raw
-        // `U(index)`, so the generic per-operand compare below pins it
-        // exactly. Our resolved `SourceLocation` (the actual source line
-        // number + filename) is an extra resolution `beam_disasm` does
-        // not perform here; it is exercised by the smoke test's
-        // line-number assertions, not this oracle. (Verified against the
-        // OTP-28 checkout: no fixture function emits `{location,..}`.)
         // ---- Reshaped: the test family. Comparison /
         // type-test / bit-syntax-test opcodes reshape to
         // {test, Name, Fail, [Args]} (4-tuple) -- the opcode name moves
@@ -445,6 +432,14 @@ fn compare_inst(
         name if is_test_4tuple(name) => {
             cmp_test_4tuple(our_name, &ours.args, their_name, their_rest, where_)
         }
+        "is_any_native_record" => {
+            cmp_is_any_native_record(&ours.args, their_name, their_rest, where_)
+        }
+        "is_native_record" => cmp_is_native_record(&ours.args, their_name, their_rest, where_),
+        "is_record_accessible" => {
+            cmp_is_record_accessible(&ours.args, their_name, their_rest, where_)
+        }
+        "get_record_field" => cmp_get_record_field(&ours.args, their_name, their_rest, where_),
         "bs_start_match3" => cmp_bs_start_match3(&ours.args, their_name, their_rest, where_),
 
         // ---- bs_create_bin falls through to the generic element-wise
@@ -466,6 +461,16 @@ fn compare_inst(
         // {literal,[]} <-> nil flags spelling. Nothing is dropped; the
         // regrouping is fully reversible here.
         "bs_match" => cmp_bs_match(&ours.args, their_name, their_rest, where_),
+
+        // Native-record op-list reshapes. beam_disasm unwraps the
+        // z=1 list as `{list,List}` and, for put_record, drops the Live
+        // operand. The dropped Live count is heap/register bookkeeping;
+        // the semantic record operation is still checked operand-for-
+        // operand. resolve_inst ~1398-1405.
+        "get_record_elements" => {
+            cmp_get_record_elements(&ours.args, their_name, their_rest, where_)
+        }
+        "put_record" => cmp_put_record(&ours.args, their_name, their_rest, where_),
 
         // ---- make_fun2 -> {make_fun2,{M,F,A},OldIndex,OldUniq,NumFree}.
         //      make_fun3 -> {make_fun3,{M,F,A},OldIndex,OldUniq,Dst,{list,Env}}.
@@ -700,6 +705,94 @@ fn cmp_float_bif(
         ));
     }
     Ok(())
+}
+
+/// line -> {line,[{location,File,Line}]} or {line,[]}.
+fn cmp_line(
+    our_location: Option<&SourceLocation>,
+    their_name: &str,
+    their_rest: &[Term],
+    where_: &str,
+) -> Result<(), String> {
+    if their_name != "line" {
+        return Err(format!("{where_}: expected line, got {their_name}"));
+    }
+    let [their_locations] = their_rest else {
+        return Err(format!("{where_}: line arity {}", their_rest.len()));
+    };
+    let their_location = ref_line_location(their_locations, where_)?;
+    match (our_location, their_location) {
+        (None, None) => Ok(()),
+        (Some(ours), Some((their_file, their_line))) => {
+            let our_file = line_file_key(&ours.file);
+            let their_file_key = line_file_key(&their_file);
+            if our_file == their_file_key && ours.line == their_line {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{where_}: line location mismatch ours=({}, {}) theirs=({}, {})",
+                    our_file, ours.line, their_file_key, their_line
+                ))
+            }
+        }
+        (ours, theirs) => Err(format!(
+            "{where_}: line location presence mismatch ours={ours:?} theirs={theirs:?}"
+        )),
+    }
+}
+
+fn ref_line_location(t: &Term, where_: &str) -> Result<Option<(String, u32)>, String> {
+    match t {
+        Term::Nil => Ok(None),
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) && elements.is_empty() => {
+            Ok(None)
+        }
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) && elements.len() == 1 => {
+            let Term::Tuple(tuple) = &elements[0] else {
+                return Err(format!("{where_}: line location entry not tuple: {t:?}"));
+            };
+            let [Term::Atom(tag), file, line] = tuple.as_slice() else {
+                return Err(format!("{where_}: line location shape: {tuple:?}"));
+            };
+            if tag.as_str() != "location" {
+                return Err(format!("{where_}: line location tag is {}", tag.as_str()));
+            }
+            Ok(Some((
+                charlist_to_string(file, where_)?,
+                int_of(line) as u32,
+            )))
+        }
+        other => Err(format!("{where_}: line location list shape: {other:?}")),
+    }
+}
+
+fn charlist_to_string(t: &Term, where_: &str) -> Result<String, String> {
+    let Term::List { elements, tail } = t else {
+        return Err(format!("{where_}: expected charlist, got {t:?}"));
+    };
+    if !matches!(**tail, Term::Nil) {
+        return Err(format!("{where_}: improper charlist: {t:?}"));
+    }
+    let mut out = String::new();
+    for element in elements {
+        let cp = int_of(element) as u32;
+        let ch = char::from_u32(cp)
+            .ok_or_else(|| format!("{where_}: invalid charlist codepoint {cp}"))?;
+        out.push(ch);
+    }
+    Ok(out)
+}
+
+fn line_file_key(file: &str) -> String {
+    // Older committed fixtures were compiled from an absolute source
+    // path, while OTP 29 beam_disasm reports the Line chunk basename.
+    // The source-line identity this oracle can compare portably is
+    // therefore filename plus line number.
+    std::path::Path::new(file)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(file)
+        .to_string()
 }
 
 /// Local-call comparison. Our wire: [N, Label] (call/call_only) or
@@ -1085,6 +1178,215 @@ fn cmp_bs_start_match3(
     cmp_one(our_dst, their_dst, where_, "bs_start_match3 dst")
 }
 
+/// is_any_native_record -> {test,is_record,Fail,Src}.
+fn cmp_is_any_native_record(
+    our_args: &[Operand],
+    their_name: &str,
+    their_rest: &[Term],
+    where_: &str,
+) -> Result<(), String> {
+    if their_name != "test" {
+        return Err(format!(
+            "{where_}: is_any_native_record expected {{test,..}}, got {their_name}"
+        ));
+    }
+    let [their_test_name, their_fail, their_src] = their_rest else {
+        return Err(format!(
+            "{where_}: is_any_native_record {{test,..}} arity {}",
+            their_rest.len()
+        ));
+    };
+    if atom_str(their_test_name, where_)? != "is_record" {
+        return Err(format!("{where_}: test name != is_record"));
+    }
+    let [our_fail, our_src] = our_args else {
+        return Err(format!(
+            "{where_}: is_any_native_record wire arity {}",
+            our_args.len()
+        ));
+    };
+    cmp_one(our_fail, their_fail, where_, "is_any_native_record fail")?;
+    cmp_one(our_src, their_src, where_, "is_any_native_record src")
+}
+
+/// is_native_record -> {test,is_record,Fail,Src,Mod,Name}.
+fn cmp_is_native_record(
+    our_args: &[Operand],
+    their_name: &str,
+    their_rest: &[Term],
+    where_: &str,
+) -> Result<(), String> {
+    if their_name != "test" {
+        return Err(format!(
+            "{where_}: is_native_record expected {{test,..}}, got {their_name}"
+        ));
+    }
+    let [
+        their_test_name,
+        their_fail,
+        their_src,
+        their_mod,
+        their_rec_name,
+    ] = their_rest
+    else {
+        return Err(format!(
+            "{where_}: is_native_record {{test,..}} arity {}",
+            their_rest.len()
+        ));
+    };
+    if atom_str(their_test_name, where_)? != "is_record" {
+        return Err(format!("{where_}: test name != is_record"));
+    }
+    let [our_fail, our_src, our_mod, our_rec_name] = our_args else {
+        return Err(format!(
+            "{where_}: is_native_record wire arity {}",
+            our_args.len()
+        ));
+    };
+    cmp_one(our_fail, their_fail, where_, "is_native_record fail")?;
+    cmp_one(our_src, their_src, where_, "is_native_record src")?;
+    cmp_one(our_mod, their_mod, where_, "is_native_record module")?;
+    cmp_one(
+        our_rec_name,
+        their_rec_name,
+        where_,
+        "is_native_record name",
+    )
+}
+
+/// is_record_accessible -> {test,is_record_accessible,Fail,Src,Scope}.
+fn cmp_is_record_accessible(
+    our_args: &[Operand],
+    their_name: &str,
+    their_rest: &[Term],
+    where_: &str,
+) -> Result<(), String> {
+    if their_name != "test" {
+        return Err(format!(
+            "{where_}: is_record_accessible expected {{test,..}}, got {their_name}"
+        ));
+    }
+    let [their_test_name, their_fail, their_src, their_scope] = their_rest else {
+        return Err(format!(
+            "{where_}: is_record_accessible {{test,..}} arity {}",
+            their_rest.len()
+        ));
+    };
+    if atom_str(their_test_name, where_)? != "is_record_accessible" {
+        return Err(format!("{where_}: test name != is_record_accessible"));
+    }
+    let [our_fail, our_src, our_scope] = our_args else {
+        return Err(format!(
+            "{where_}: is_record_accessible wire arity {}",
+            our_args.len()
+        ));
+    };
+    cmp_one(our_fail, their_fail, where_, "is_record_accessible fail")?;
+    cmp_one(our_src, their_src, where_, "is_record_accessible src")?;
+    cmp_one(our_scope, their_scope, where_, "is_record_accessible scope")
+}
+
+/// get_record_field -> {test,get_record_field,Fail,Src,Id,Name,Dst}.
+fn cmp_get_record_field(
+    our_args: &[Operand],
+    their_name: &str,
+    their_rest: &[Term],
+    where_: &str,
+) -> Result<(), String> {
+    if their_name != "test" {
+        return Err(format!(
+            "{where_}: get_record_field expected {{test,..}}, got {their_name}"
+        ));
+    }
+    let [
+        their_test_name,
+        their_fail,
+        their_src,
+        their_id,
+        their_field,
+        their_dst,
+    ] = their_rest
+    else {
+        return Err(format!(
+            "{where_}: get_record_field {{test,..}} arity {}",
+            their_rest.len()
+        ));
+    };
+    if atom_str(their_test_name, where_)? != "get_record_field" {
+        return Err(format!("{where_}: test name != get_record_field"));
+    }
+    let [our_fail, our_src, our_id, our_field, our_dst] = our_args else {
+        return Err(format!(
+            "{where_}: get_record_field wire arity {}",
+            our_args.len()
+        ));
+    };
+    cmp_one(our_fail, their_fail, where_, "get_record_field fail")?;
+    cmp_one(our_src, their_src, where_, "get_record_field src")?;
+    cmp_one(our_id, their_id, where_, "get_record_field id")?;
+    cmp_one(our_field, their_field, where_, "get_record_field field")?;
+    cmp_one(our_dst, their_dst, where_, "get_record_field dst")
+}
+
+/// get_record_elements -> {get_record_elements,Fail,Src,{list,List}}.
+fn cmp_get_record_elements(
+    our_args: &[Operand],
+    their_name: &str,
+    their_rest: &[Term],
+    where_: &str,
+) -> Result<(), String> {
+    if their_name != "get_record_elements" {
+        return Err(format!(
+            "{where_}: expected get_record_elements, got {their_name}"
+        ));
+    }
+    let [their_fail, their_src, their_list] = their_rest else {
+        return Err(format!(
+            "{where_}: get_record_elements arity {}",
+            their_rest.len()
+        ));
+    };
+    let [our_fail, our_src, Operand::List(our_list)] = our_args else {
+        return Err(format!(
+            "{where_}: get_record_elements wire shape: {our_args:?}"
+        ));
+    };
+    cmp_one(our_fail, their_fail, where_, "get_record_elements fail")?;
+    cmp_one(our_src, their_src, where_, "get_record_elements src")?;
+    cmp_list_wrapper(our_list, their_list, where_, "get_record_elements list")
+}
+
+/// put_record -> {put_record,Fail,Id,Src,Dst,{list,List}}.
+fn cmp_put_record(
+    our_args: &[Operand],
+    their_name: &str,
+    their_rest: &[Term],
+    where_: &str,
+) -> Result<(), String> {
+    if their_name != "put_record" {
+        return Err(format!("{where_}: expected put_record, got {their_name}"));
+    }
+    let [their_fail, their_id, their_src, their_dst, their_list] = their_rest else {
+        return Err(format!("{where_}: put_record arity {}", their_rest.len()));
+    };
+    let [
+        our_fail,
+        our_id,
+        our_src,
+        our_dst,
+        _our_live,
+        Operand::List(our_list),
+    ] = our_args
+    else {
+        return Err(format!("{where_}: put_record wire shape: {our_args:?}"));
+    };
+    cmp_one(our_fail, their_fail, where_, "put_record fail")?;
+    cmp_one(our_id, their_id, where_, "put_record id")?;
+    cmp_one(our_src, their_src, where_, "put_record src")?;
+    cmp_one(our_dst, their_dst, where_, "put_record dst")?;
+    cmp_list_wrapper(our_list, their_list, where_, "put_record list")
+}
+
 // ---- small helpers shared by the reshape handlers --------------------
 
 fn atom_str(t: &Term, where_: &str) -> Result<String, String> {
@@ -1125,6 +1427,32 @@ fn cmp_one_to_list(
         .map(|o| normalise_nil(our_operand(o)))
         .collect();
     let theirs = ref_args_list(their_args, where_)?;
+    if ours != theirs {
+        return Err(format!(
+            "{where_}: {what}\n  ours:   {ours:?}\n  theirs: {theirs:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn cmp_list_wrapper(
+    our_items: &[Operand],
+    their_list: &Term,
+    where_: &str,
+    what: &str,
+) -> Result<(), String> {
+    let ours: Vec<Cmp> = our_items
+        .iter()
+        .map(|o| normalise_nil(our_operand(o)))
+        .collect();
+    let theirs = match ref_operand(their_list) {
+        Cmp::List(items) => items,
+        other => {
+            return Err(format!(
+                "{where_}: {what} expected list wrapper, got {other:?}"
+            ));
+        }
+    };
     if ours != theirs {
         return Err(format!(
             "{where_}: {what}\n  ours:   {ours:?}\n  theirs: {theirs:?}"
@@ -1220,31 +1548,63 @@ fn leading_run_len_terms(terms: &[Term]) -> usize {
 type ProjInst = (String, Vec<Cmp>);
 
 fn project_insts(insts: &[Instruction]) -> Vec<ProjInst> {
-    insts
-        .iter()
-        .map(|i| {
-            (
-                i.op.name.to_string(),
-                i.args
-                    .iter()
-                    .map(|o| normalise_nil(our_operand(o)))
-                    .collect(),
-            )
-        })
-        .collect()
+    insts.iter().map(project_inst).collect()
 }
 
 fn project_terms(terms: &[Term]) -> Vec<ProjInst> {
-    terms
-        .iter()
-        .map(|t| {
-            let (name, rest) = ref_inst_parts(t);
-            (
-                name.to_string(),
-                rest.iter().map(|r| normalise_nil(ref_operand(r))).collect(),
-            )
-        })
-        .collect()
+    terms.iter().map(project_term).collect()
+}
+
+fn project_inst(inst: &Instruction) -> ProjInst {
+    if inst.op.name == "line" {
+        return (
+            "line".to_string(),
+            project_source_location(inst.location.as_ref()),
+        );
+    }
+    (
+        inst.op.name.to_string(),
+        inst.args
+            .iter()
+            .map(|o| normalise_nil(our_operand(o)))
+            .collect(),
+    )
+}
+
+fn project_term(t: &Term) -> ProjInst {
+    let (name, rest) = ref_inst_parts(t);
+    if name == "line" {
+        let [locations] = rest else {
+            panic!("line projection arity {}", rest.len());
+        };
+        let location = ref_line_location(locations, "leading-run projection")
+            .unwrap_or_else(|e| panic!("{e}"));
+        return ("line".to_string(), project_ref_location(location));
+    }
+    (
+        name.to_string(),
+        rest.iter().map(|r| normalise_nil(ref_operand(r))).collect(),
+    )
+}
+
+fn project_source_location(location: Option<&SourceLocation>) -> Vec<Cmp> {
+    match location {
+        Some(location) => vec![
+            Cmp::Str(line_file_key(&location.file).into_bytes()),
+            Cmp::Int(location.line as i64),
+        ],
+        None => Vec::new(),
+    }
+}
+
+fn project_ref_location(location: Option<(String, u32)>) -> Vec<Cmp> {
+    match location {
+        Some((file, line)) => vec![
+            Cmp::Str(line_file_key(&file).into_bytes()),
+            Cmp::Int(line as i64),
+        ],
+        None => Vec::new(),
+    }
 }
 
 /// Order-insensitive equality: same elements, any order.
@@ -1378,4 +1738,32 @@ fn beam_disasm_oracle_matches_our_decoder() {
         "the oracle compared zero instructions -- corpus or adapter is broken"
     );
     eprintln!("beam-disasm differential: compared {instructions_compared} instructions");
+}
+
+#[test]
+fn otp29_opcode_tail_fixture_exercises_every_new_opcode() {
+    let bytes = read_fixture("crates/erly-beam-disasm/tests/fixtures/disasm_corpus_records.beam");
+    let beam = ParsedBeam::parse(&bytes).expect("record fixture parses");
+    let disasm = disassemble(&beam).expect("record fixture disassembles");
+    let opcodes: std::collections::BTreeSet<&str> = disasm
+        .functions
+        .iter()
+        .flat_map(|function| function.instructions.iter())
+        .map(|instruction| instruction.op.name)
+        .collect();
+
+    for expected in [
+        "bif3",
+        "is_any_native_record",
+        "is_native_record",
+        "get_record_elements",
+        "put_record",
+        "is_record_accessible",
+        "get_record_field",
+    ] {
+        assert!(
+            opcodes.contains(expected),
+            "record fixture must exercise OTP 29 opcode {expected}"
+        );
+    }
 }
