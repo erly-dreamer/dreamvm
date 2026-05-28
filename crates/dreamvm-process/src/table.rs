@@ -439,12 +439,12 @@ impl ProcessTable {
                 // status; we just have to enqueue the PID for `pool.wake`.
                 if was_waiting && !died {
                     // Trap_exit converted the signal to a message; wake to receive.
-                    self.pending_signal_wakeups.push(link_pid.clone());
+                    self.pending_wakeups.push(link_pid.clone());
                 } else if died {
                     // Linked proc is now Exiting. It needs to be re-scheduled
                     // so the scheduler can observe the exit and drive its own
                     // exit_process pass (cascading link/monitor propagation).
-                    self.pending_signal_wakeups.push(link_pid.clone());
+                    self.pending_wakeups.push(link_pid.clone());
                 }
             }
         }

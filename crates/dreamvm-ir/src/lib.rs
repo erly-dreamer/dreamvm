@@ -1400,19 +1400,19 @@ impl DreamModule {
         let mut best_idx: Option<usize> = None;
 
         for (idx, func) in self.functions.iter().enumerate() {
-            if let Some(&entry_off) = self.label_offsets.get(&func.entry) {
-                if entry_off <= ip {
-                    match best_offset {
-                        None => {
-                            best_offset = Some(entry_off);
-                            best_idx = Some(idx);
-                        }
-                        Some(prev) if entry_off > prev => {
-                            best_offset = Some(entry_off);
-                            best_idx = Some(idx);
-                        }
-                        _ => {}
+            if let Some(&entry_off) = self.label_offsets.get(&func.entry)
+                && entry_off <= ip
+            {
+                match best_offset {
+                    None => {
+                        best_offset = Some(entry_off);
+                        best_idx = Some(idx);
                     }
+                    Some(prev) if entry_off > prev => {
+                        best_offset = Some(entry_off);
+                        best_idx = Some(idx);
+                    }
+                    _ => {}
                 }
             }
         }
