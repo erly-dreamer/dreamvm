@@ -1,0 +1,169 @@
+//! Data-construction and -deconstruction opcodes: cons/tuple builders
+//! (`put_list`, `put_tuple`), tuple/list accessors (`get_tuple_element`,
+//! `get_hd`, `get_tl`, `get_list`), and `swap`.
+//!
+//! These are pure register data movement: evaluate the source operand(s),
+//! build or extract a term, write the destination register(s), advance the
+//! instruction pointer. On a shape mismatch they return an exception (or, for
+//! the unguarded tuple-index path, `UnsupportedInstruction`) directly as `Err`
+//! -- never through the `raise_exc!` catch/try machinery -- and they never
+//! touch the loop's active-module binding. So they extract on the same
+//! `&mut ProcessImpl` contract as the guard and map groups, with no `module`
+//! parameter needed (none of them resolve a label).
+
+use dreamvm_ir::{Operand, Register};
+use dreamvm_term::{Repr, Term};
+
+use crate::{InterpError, ProcessImpl, SchedulingPolicy, eval_operand, eval_register, store_register};
+
+/// put_list {head, tail, dst} -- build a cons cell.
+pub(crate) fn put_list<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    head: &Operand,
+    tail: &Operand,
+    dst: Register,
+) -> Result<(), InterpError> {
+    let h = eval_operand(head, process)?;
+    let t = eval_operand(tail, process)?;
+    let cons = Term(Repr::Cons(Box::new((h, t))));
+    store_register(dst, cons, process)?;
+    process.ip += 1;
+    Ok(())
+}
+
+/// put_tuple {dst, elements} -- build a tuple.
+pub(crate) fn put_tuple<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    dst: Register,
+    elements: &[Operand],
+) -> Result<(), InterpError> {
+    let mut terms = Vec::with_capacity(elements.len());
+    for elem in elements {
+        terms.push(eval_operand(elem, process)?);
+    }
+    let tuple = Term(Repr::Tuple(terms));
+    store_register(dst, tuple, process)?;
+    process.ip += 1;
+    Ok(())
+}
+
+/// get_tuple_element {src, index, dst} -- read the `index`-th tuple element.
+pub(crate) fn get_tuple_element<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    src: &Operand,
+    index: u32,
+    dst: Register,
+) -> Result<(), InterpError> {
+    let tuple_term = eval_operand(src, process)?;
+    let elem = match &tuple_term.0 {
+        Repr::Tuple(elems) => {
+            let idx = index as usize;
+            elems
+                .get(idx)
+                .cloned()
+                .ok_or(InterpError::UnsupportedInstruction {
+                    name: "get_tuple_element",
+                })?
+        }
+        _other => {
+            return Err(InterpError::UnsupportedInstruction {
+                name: "get_tuple_element",
+            });
+        }
+    };
+    store_register(dst, elem, process)?;
+    process.ip += 1;
+    Ok(())
+}
+
+/// get_hd {src, dst} -- extract the head of a cons cell.
+///
+/// OTP source: erts/emulator/beam/emu/instrs.tab get_hd/2.
+pub(crate) fn get_hd<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    src: &Operand,
+    dst: Register,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    match v.0 {
+        Repr::Cons(ref pair) => {
+            let head = pair.0.clone();
+            store_register(dst, head, process)?;
+            process.ip += 1;
+        }
+        _ => {
+            return Err(InterpError::Exception(
+                dreamvm_error::Exception::badmatch_no_interner(v),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// get_tl {src, dst} -- extract the tail of a cons cell.
+///
+/// OTP source: erts/emulator/beam/emu/instrs.tab get_tl/2.
+/// Semantics: `$Tl = CDR(list_val($Src));`
+pub(crate) fn get_tl<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    src: &Operand,
+    dst: Register,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    match v.0 {
+        Repr::Cons(ref pair) => {
+            let tail = pair.1.clone();
+            store_register(dst, tail, process)?;
+            process.ip += 1;
+        }
+        _ => {
+            return Err(InterpError::Exception(
+                dreamvm_error::Exception::badmatch_no_interner(v),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// get_list {src, hd, tl} -- split a cons cell into head and tail.
+///
+/// OTP source: erts/emulator/beam/emu/instrs.tab get_list/3.
+/// Semantics: `$Hd = CAR(list_val($Src)); $Tl = CDR(list_val($Src));`
+pub(crate) fn get_list<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    src: &Operand,
+    hd: Register,
+    tl: Register,
+) -> Result<(), InterpError> {
+    let v = eval_operand(src, process)?;
+    match v.0 {
+        Repr::Cons(ref pair) => {
+            let head = pair.0.clone();
+            let tail = pair.1.clone();
+            store_register(hd, head, process)?;
+            store_register(tl, tail, process)?;
+            process.ip += 1;
+        }
+        _ => {
+            return Err(InterpError::Exception(
+                dreamvm_error::Exception::badmatch_no_interner(v),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// swap {a, b} -- exchange the contents of two registers.
+pub(crate) fn swap<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    a: Register,
+    b: Register,
+) -> Result<(), InterpError> {
+    // Read both, write both.
+    let va = eval_register(a, process)?;
+    let vb = eval_register(b, process)?;
+    store_register(a, vb, process)?;
+    store_register(b, va, process)?;
+    process.ip += 1;
+    Ok(())
+}

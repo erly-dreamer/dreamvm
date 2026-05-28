@@ -2696,49 +2696,21 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // put_list {head, tail, dst} -- build [head | tail]
             // ------------------------------------------------------------------
             Instruction::PutList { head, tail, dst } => {
-                let h = eval_operand(head, process)?;
-                let t = eval_operand(tail, process)?;
-                let cons = dreamvm_term::Term(dreamvm_term::Repr::Cons(Box::new((h, t))));
-                store_register(*dst, cons, process)?;
-                process.ip += 1;
+                dispatch::data::put_list(process, head, tail, *dst)?;
             }
 
             // ------------------------------------------------------------------
             // put_tuple {dst, elements} -- build a tuple
             // ------------------------------------------------------------------
             Instruction::PutTuple { dst, elements } => {
-                let mut terms = Vec::with_capacity(elements.len());
-                for elem in elements {
-                    terms.push(eval_operand(elem, process)?);
-                }
-                let tuple = dreamvm_term::Term(dreamvm_term::Repr::Tuple(terms));
-                store_register(*dst, tuple, process)?;
-                process.ip += 1;
+                dispatch::data::put_tuple(process, *dst, elements)?;
             }
 
             // ------------------------------------------------------------------
             // get_tuple_element {src, index, dst}
             // ------------------------------------------------------------------
             Instruction::GetTupleElement { src, index, dst } => {
-                let tuple_term = eval_operand(src, process)?;
-                let elem = match &tuple_term.0 {
-                    Repr::Tuple(elems) => {
-                        let idx = *index as usize;
-                        elems
-                            .get(idx)
-                            .cloned()
-                            .ok_or(InterpError::UnsupportedInstruction {
-                                name: "get_tuple_element",
-                            })?
-                    }
-                    _other => {
-                        return Err(InterpError::UnsupportedInstruction {
-                            name: "get_tuple_element",
-                        });
-                    }
-                };
-                store_register(*dst, elem, process)?;
-                process.ip += 1;
+                dispatch::data::get_tuple_element(process, src, *index, *dst)?;
             }
 
             // ------------------------------------------------------------------
@@ -2778,12 +2750,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // swap {a, b} -- swap two registers
             // ------------------------------------------------------------------
             Instruction::Swap { a, b } => {
-                // Read both, write both.
-                let va = eval_register(*a, process)?;
-                let vb = eval_register(*b, process)?;
-                store_register(*a, vb, process)?;
-                store_register(*b, va, process)?;
-                process.ip += 1;
+                dispatch::data::swap(process, *a, *b)?;
             }
 
             // ------------------------------------------------------------------
@@ -3161,19 +3128,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // DREAM raises badmatch defensively if src is not a cons.
             // ------------------------------------------------------------------
             Instruction::GetHd { src, dst } => {
-                let v = eval_operand(src, process)?;
-                match v.0 {
-                    Repr::Cons(ref pair) => {
-                        let head = pair.0.clone();
-                        store_register(*dst, head, process)?;
-                        process.ip += 1;
-                    }
-                    _ => {
-                        return Err(InterpError::Exception(
-                            dreamvm_error::Exception::badmatch_no_interner(v),
-                        ));
-                    }
-                }
+                dispatch::data::get_hd(process, src, *dst)?;
             }
 
             // ------------------------------------------------------------------
@@ -3183,19 +3138,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // Semantics: $Tl = CDR(list_val($Src));
             // ------------------------------------------------------------------
             Instruction::GetTl { src, dst } => {
-                let v = eval_operand(src, process)?;
-                match v.0 {
-                    Repr::Cons(ref pair) => {
-                        let tail = pair.1.clone();
-                        store_register(*dst, tail, process)?;
-                        process.ip += 1;
-                    }
-                    _ => {
-                        return Err(InterpError::Exception(
-                            dreamvm_error::Exception::badmatch_no_interner(v),
-                        ));
-                    }
-                }
+                dispatch::data::get_tl(process, src, *dst)?;
             }
 
             // ------------------------------------------------------------------
@@ -3205,21 +3148,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // Semantics: $Hd = CAR(list_val($Src)); $Tl = CDR(list_val($Src));
             // ------------------------------------------------------------------
             Instruction::GetList { src, hd, tl } => {
-                let v = eval_operand(src, process)?;
-                match v.0 {
-                    Repr::Cons(ref pair) => {
-                        let head = pair.0.clone();
-                        let tail = pair.1.clone();
-                        store_register(*hd, head, process)?;
-                        store_register(*tl, tail, process)?;
-                        process.ip += 1;
-                    }
-                    _ => {
-                        return Err(InterpError::Exception(
-                            dreamvm_error::Exception::badmatch_no_interner(v),
-                        ));
-                    }
-                }
+                dispatch::data::get_list(process, src, *hd, *tl)?;
             }
 
             // ------------------------------------------------------------------
