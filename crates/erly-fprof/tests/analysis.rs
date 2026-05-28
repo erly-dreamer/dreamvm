@@ -663,3 +663,76 @@ fn trace_in_double_suspend_pops_only_outer_level() {
     // OWN for suspend = 0.
     assert_eq!(w_t.own, 20, "m:w/0 own (0..10 + 40..50)");
 }
+
+// ---------------------------------------------------------------------------
+// Regression: process already running at trace-start (first event is `Out`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn out_first_seeds_running_function_from_mfa() {
+    // A process already executing `foo/0` when fprof tracing started. Its first
+    // traced event is `Out` (scheduled out) carrying the running function, then
+    // it is scheduled back `In`, then it returns.
+    //
+    // OTP's `trace_out` seeds the empty stack with `[[{Func,TS}]]` below the
+    // suspend marker (fprof.erl:2903-2910), so `foo/0` is tracked. The pre-fix
+    // code discarded the `mfa`, pushing suspend onto an empty stack -- `foo/0`
+    // never appeared in the analysis at all (the `.expect` below panicked).
+    let foo = mfa("m", "foo", 0);
+    let events = vec![
+        FprofEvent::Out {
+            pid: pid(),
+            mfa: Some(foo.clone()),
+            timestamp: ts(0),
+        },
+        in_event(pid(), Some(foo.clone()), 10),
+        return_to(None, 20),
+    ];
+
+    let analysis = FprofAnalysis::compute(&events);
+    let foo_t = analysis
+        .mfa(&foo)
+        .expect("foo/0 was running at trace-start; it must appear in the analysis");
+
+    // No `Call` event for foo/0 (it was already running), so cnt stays 0.
+    assert_eq!(foo_t.cnt, 0, "foo/0 cnt (never explicitly called)");
+    // foo/0 is on the stack the whole window T=0..T=20 -> acc=20.
+    assert_eq!(foo_t.acc, 20, "foo/0 acc (on stack 0..20)");
+    // foo/0 is suspended 0..10 (own 0) and active 10..20 (own 10).
+    assert_eq!(foo_t.own, 10, "foo/0 own (active 10..20 only)");
+}
+
+// ---------------------------------------------------------------------------
+// Regression: return_to a target absent from the stack preserves deeper levels
+// ---------------------------------------------------------------------------
+
+#[test]
+fn return_to_absent_target_preserves_original_stack() {
+    // foo/0 calls bar/0, then a `return_to qux/0` arrives whose target is NOT
+    // anywhere on the stack (trace started mid-execution / exception unwind).
+    //
+    // OTP's `trace_return_to_int` prepends the target ON TOP of the original
+    // stack (`{undefined,_} -> [[{Func,TS}] | Stack]`, fprof.erl:2795-2796),
+    // leaving foo/0 and bar/0 underneath. The pre-fix code replaced the whole
+    // stack with `[[qux]]`, so foo/0 and bar/0 were dropped and never received
+    // ACC time on the final unwind -- their acc came out 0.
+    let foo = mfa("m", "foo", 0);
+    let bar = mfa("m", "bar", 0);
+    let qux = mfa("m", "qux", 0);
+    let events = vec![
+        call(foo.clone(), None, 0),
+        call(bar.clone(), Some(foo.clone()), 10),
+        return_to(Some(qux.clone()), 20), // qux is not on the stack
+        return_to(None, 30),
+    ];
+
+    let analysis = FprofAnalysis::compute(&events);
+
+    let foo_t = analysis.mfa(&foo).expect("foo/0 must appear");
+    let bar_t = analysis.mfa(&bar).expect("bar/0 must appear");
+
+    // foo/0 on stack 0..30, bar/0 on stack 10..30. Both must retain full ACC
+    // because the absent-target return_to no longer truncates them.
+    assert_eq!(foo_t.acc, 30, "foo/0 acc (on stack 0..30)");
+    assert_eq!(bar_t.acc, 20, "bar/0 acc (on stack 10..30)");
+}

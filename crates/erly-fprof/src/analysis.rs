@@ -245,9 +245,13 @@ impl AnalysisState {
                 self.record_ts(pid, timestamp);
                 self.trace_return_to(pid, target.as_ref(), timestamp);
             }
-            FprofEvent::Out { pid, timestamp, .. } => {
+            FprofEvent::Out {
+                pid,
+                timestamp,
+                mfa,
+            } => {
                 self.record_ts(pid, timestamp);
-                self.trace_out(pid, timestamp);
+                self.trace_out(pid, mfa.as_ref(), timestamp);
             }
             FprofEvent::In {
                 pid,
@@ -747,15 +751,30 @@ impl AnalysisState {
     /// function above that point. This matches OTP's `{undefined, _}` short-
     /// circuit in `trace_return_to_2`.
     fn unwind_to(&mut self, ts: &Timestamp, stack: Stack, target: Option<&StackEntry>) -> Stack {
+        // `rtt2` consumes `stack` during its recursive descent, so snapshot the
+        // original first: OTP's `{undefined, _}` branch prepends the target on
+        // top of the ORIGINAL, unmodified stack -- it does not discard the
+        // deeper levels.
+        let original = stack.clone();
         let mut charged: Vec<StackEntry> = Vec::new();
         match self.rtt2(ts, stack, target, &mut charged) {
             UnwindResult::Found(new_stack) => new_stack,
             UnwindResult::NotFound => {
-                // Target not found anywhere in stack: push target at top (fprof.erl:2797).
-                if let Some(t) = target {
-                    vec![vec![(t.clone(), ts.clone())]]
-                } else {
-                    vec![]
+                // Target not on the stack (fprof.erl:2795-2796,
+                // `{undefined, _} -> [[{Func, TS}] | Stack]`): prepend a fresh
+                // level for the target ON TOP of the original stack. The
+                // pre-fix behaviour replaced the whole stack with a single
+                // target entry, truncating every deeper level and corrupting
+                // ACC/OWN for all later events on this pid.
+                match target {
+                    Some(t) => {
+                        let mut result = original;
+                        result.insert(0, vec![(t.clone(), ts.clone())]);
+                        result
+                    }
+                    // Unreachable: a `None` target resolves to `Found` at the
+                    // empty-stack base of `rtt2`. Preserve the stack regardless.
+                    None => original,
                 }
             }
         }
@@ -874,9 +893,42 @@ impl AnalysisState {
     // trace_out / trace_in
     // ------------------------------------------------------------------
 
-    fn trace_out(&mut self, pid: &Pid, ts: &Timestamp) {
-        // Push `suspend` onto the stack (trace_call_push with suspend).
+    fn trace_out(&mut self, pid: &Pid, mfa: Option<&FprofMfa>, ts: &Timestamp) {
+        // Mirrors `trace_out(Table, Pid, Func, TS)` in fprof.erl:2900-2916,
+        // which has three cases keyed on the current stack.
         let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
+
+        if stack_snapshot.is_empty() {
+            // Empty stack (fprof.erl:2903-2910): a process already running when
+            // tracing started, whose first event is `Out`. OTP seeds the stack
+            // with the scheduled-out function `[[{Func,TS}]]` (when known) BELOW
+            // the suspend marker, so the running function is tracked and the
+            // subsequent `In` can return to it. When `Func` is undefined the
+            // seed is `[]`. Previously this `mfa` was discarded, so a process
+            // first seen as `Out` lost its running function entirely.
+            let mut s: Stack = match mfa {
+                Some(m) => vec![vec![(StackEntry::Mfa(m.clone()), ts.clone())]],
+                None => Vec::new(),
+            };
+            self.call_push(pid, StackEntry::Suspend, ts, &mut s);
+            return;
+        }
+
+        // Suspend-on-suspend (fprof.erl:2911-2913): the top level is already a
+        // suspend marker. OTP prepends a fresh suspend level WITHOUT a stats
+        // update (no `trace_call_push`), leaving the existing stack intact.
+        let top_is_suspend = stack_snapshot[0]
+            .first()
+            .map(|(e, _)| e.is_suspend())
+            .unwrap_or(false);
+        if top_is_suspend {
+            let mut s = stack_snapshot;
+            s.insert(0, vec![(StackEntry::Suspend, ts.clone())]);
+            self.stacks.insert(pid.clone(), s);
+            return;
+        }
+
+        // Otherwise (fprof.erl:2914-2915): push suspend onto the live stack.
         let mut s = stack_snapshot;
         self.call_push(pid, StackEntry::Suspend, ts, &mut s);
     }
