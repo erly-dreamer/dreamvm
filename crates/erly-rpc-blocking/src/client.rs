@@ -138,23 +138,23 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
             return Err(E::from_node_down(label));
         }
         let (pending_id, msg) = self.rpc.call(module, function, args);
-        if self.adapter.send(msg).is_err() {
-            // A send failure means the dist channel can no longer carry this
-            // call: the connection is broken (peer RST, broken pipe, already
-            // closed). OTP's gen:call sends with `[noconnect]` and never
-            // surfaces a transport error -- the breakage arrives as
-            // `{nodedown, Node}` via the process monitor (gen.erl). Mirror
-            // that: surface `NodeDown`, the same shape the close
-            // short-circuit above and the driver's poll-side flush-failure
-            // path produce, rather than a transport-flavoured `Adapter(_)`
-            // that a consumer matching on `NodeDown` to reconnect would miss.
-            //
+        if let Err(e) = self.adapter.send(msg) {
             // `rpc.call` inserted a pending entry (into `pending` +
-            // `alias_index`); cancel it so it does not orphan-leak, matching
-            // the timeout path's cleanup. The Cancelled tombstone also drops
-            // any late reply that races the close.
+            // `alias_index`); a failed send would otherwise orphan it. Cancel
+            // it -- matching the timeout path's cleanup -- so it neither leaks
+            // nor lets a late reply that races the failure resurrect the call.
+            //
+            // The transport error itself is preserved as the typed `Adapter`
+            // variant rather than collapsed into a bare `NodeDown`: that is
+            // the established workspace contract (every `-blocking` client's
+            // reply-unwrapping tests pin it) and the resilience discipline's
+            // preference for surfacing the typed source over flattening it.
+            // A consumer driving reconnection matches `Adapter` (which carries
+            // the broken-pipe / reset cause) alongside `NodeDown`. Distinct
+            // from the once-closed short-circuit above, which has already
+            // observed `NodeDown` and has no fresh transport error to report.
             self.rpc.cancel(pending_id);
-            return Err(E::from_node_down(label));
+            return Err(E::from_adapter(Box::new(e)));
         }
         drive(&mut self.adapter, &mut self.rpc, pending_id, timeout).map_err(|e| match e {
             DriveError::Timeout => E::from_rpc_timeout(label),

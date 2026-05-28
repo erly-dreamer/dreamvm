@@ -74,28 +74,24 @@ fn peer_is_exposed() {
 }
 
 #[test]
-fn adapter_send_failure_maps_to_node_down() {
-    // A failed initial send means the dist channel is broken. OTP surfaces
-    // connection breakage as {nodedown} (gen.erl's [noconnect] send never
-    // errors; the monitor delivers nodedown), and erly's other two
-    // broken-connection detection points -- the close short-circuit and the
-    // driver's poll-side flush-failure path -- already produce NodeDown. The
-    // send path must match rather than leaking a transport-flavoured
-    // Adapter(_) that a NodeDown-matching reconnect would miss. A second call
-    // on the same client must also stay NodeDown (the failing send marked the
-    // channel broken via the cancelled pending), never resurrect a reply.
+fn adapter_send_failure_maps_to_from_adapter() {
+    // A failed send surfaces the typed transport error as the Adapter variant
+    // (the established workspace contract; resilience favors preserving the
+    // typed source). The orphaned pending entry rpc.call inserted is cancelled
+    // so it does not leak or resurrect a late reply -- verified here by a
+    // second call behaving identically rather than wedging or resurrecting.
     let (adapter, _sent) = MockAdapter::failing();
     let mut client: BlockingClient<MockAdapter, TestError> =
         BlockingClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     assert!(matches!(
         client.run_rpc(call("erlang:node")),
-        Err(TestError::NodeDown("erlang:node"))
+        Err(TestError::Adapter(_))
     ));
-    // The orphaned pending entry was cancelled, so a second call behaves
-    // identically (no leaked Awaiting entry, no resurrected reply).
+    // Second call: the first call's pending was cancelled (no leak), so this
+    // behaves identically rather than tripping over a stale Awaiting entry.
     assert!(matches!(
         client.run_rpc(call("erlang:nodes")),
-        Err(TestError::NodeDown("erlang:nodes"))
+        Err(TestError::Adapter(_))
     ));
 }
 
