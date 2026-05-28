@@ -55,6 +55,7 @@ use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 use crate::pid_gen::PidGenerator;
 use crate::process::{Process, ProcessStatus, SpawnOpts};
+use crate::signal_queue::Signal;
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
 
 // ---------------------------------------------------------------------------
@@ -477,20 +478,30 @@ impl ProcessTable {
             (links, monitors_in, exit_pid_term, is_normal)
         };
 
-        // Propagate exit signal to each linked process.
+        // Propagate exit signal to each linked process by ENQUEUEING a
+        // `Signal::Exit { link_exit: true }` into the linked process's signal
+        // queue -- NOT by applying `deliver_exit_signal` synchronously.
         //
-        // Linked processes that were Waiting (parked on receive) are flipped
-        // to Runnable by `deliver_exit_signal`, but the scheduler still needs
-        // a `pool.wake(pid)` to re-enqueue them on the run queue. Push their
-        // PIDs into `pending_wakeups` -- the scheduler drains it at the
-        // top of the next `run_one` slot via `drain_table_signal_wakeups`.
+        // A.15 (trap_exit flag race): the F_TRAP_EXIT flag must be read when the
+        // RECEIVING process handles the signal from its queue, not when the
+        // dying process sends it. OTP reads the flag late
+        // (`erl_proc_sig_queue.c:4738` -- the `c_p->flags & F_TRAP_EXIT` check
+        // is in `handle_exit_signal`, driven by the receiver). Applying
+        // `deliver_exit_signal` here would bind the trap_exit decision at the
+        // sender's exit instant, so a linked process that sets `trap_exit` after
+        // the partner died (but before its own next receive) could not trap the
+        // exit. Enqueuing the signal defers the decision to the interpreter's
+        // signal-drain at the receiver's next `LoopRec` boundary, where the
+        // up-to-date flag is read (same path already exercised by
+        // `dreamvm-sched/tests/signal_drain.rs` for `exit/2` signals).
         //
-        // OTP citation: `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c`
-        // wakes a Waiting process when a new signal lands in its outer queue.
-        // Without this wakeup, a trap_exit supervisor parked in its
-        // gen_server receive loop never observes the EXIT signal from a
-        // crashing linked worker. (G1f bug: `exit_process` woke monitor
-        // observers but not link recipients.)
+        // We then push the linked PID into `pending_wakeups` so the scheduler
+        // re-enqueues it (`erts_proc_notify_new_sig` in `erl_proc_sig_queue.c`
+        // wakes a Waiting process when a new signal lands in its outer queue).
+        // Without this wakeup, a trap_exit supervisor parked in its gen_server
+        // receive loop never observes the EXIT signal from a crashing linked
+        // worker. (G1f bug: `exit_process` woke monitor observers but not link
+        // recipients.)
         for link_pid in &links {
             if let Some(linked_proc) = self.processes.get_mut(link_pid) {
                 let signal_reason = if is_normal {
@@ -498,25 +509,21 @@ impl ProcessTable {
                 } else {
                     reason.term_clone(&self.atom_table).into()
                 };
-                let was_waiting = linked_proc.status == ProcessStatus::Waiting;
-                let died = SignalDispatch::deliver_exit_signal(
-                    linked_proc,
-                    &exit_pid_term,
-                    signal_reason,
-                    &self.atom_table,
-                );
-                // Wake the linked process if it transitioned Waiting -> Runnable
-                // (either because trap_exit converted the signal to a mailbox
-                // message, or because the linked proc is now itself Exiting and
-                // needs to drain). `deliver_exit_signal` already flipped the
-                // status; we just have to enqueue the PID for `pool.wake`.
-                if was_waiting && !died {
-                    // Trap_exit converted the signal to a message; wake to receive.
-                    self.pending_wakeups.push(link_pid.clone());
-                } else if died {
-                    // Linked proc is now Exiting. It needs to be re-scheduled
-                    // so the scheduler can observe the exit and drive its own
-                    // exit_process pass (cascading link/monitor propagation).
+                linked_proc.push_signal(Signal::Exit {
+                    from: exit_pid_term.clone(),
+                    reason: signal_reason,
+                    link_exit: true,
+                });
+                // Only a Waiting (parked) process needs an explicit wakeup: it
+                // is not on the run queue, so without `pool.wake` it would never
+                // get a slot to drain the queued exit. A process that is already
+                // Runnable (or Running this slot) is already scheduled and will
+                // drain the signal at its next `LoopRec`; waking it again would
+                // double-enqueue its PID and break the run-queue/task-map
+                // invariant. (OTP `erts_proc_notify_new_sig` likewise only
+                // schedules a process that is not already in a run queue.)
+                if linked_proc.status == ProcessStatus::Waiting {
+                    linked_proc.status = ProcessStatus::Runnable;
                     self.pending_wakeups.push(link_pid.clone());
                 }
             }
@@ -685,6 +692,24 @@ mod tests {
         ErlRef::new(node, 0, &[n]).expect("valid ref")
     }
 
+    /// Drain one queued `Signal::Exit` from `pid` and apply it via
+    /// `deliver_exit_signal`, returning `true` if the process died.
+    ///
+    /// Mirrors what the interpreter's `LoopRec` signal-drain does: it reads
+    /// the receiver's *current* `trap_exit` flag and decides kill-vs-message.
+    /// Tests use this to verify the async link-exit contract (`exit_process`
+    /// enqueues; the receiver decides at drain time -- A.15).
+    fn drain_one_exit(t: &mut ProcessTable, pid: &ErlPid) -> bool {
+        let sig = t.get_mut(pid).and_then(|p| p.next_signal());
+        let (from, reason) = match sig {
+            Some(Signal::Exit { from, reason, .. }) => (from, reason),
+            other => panic!("expected a queued Exit signal, got {other:?}"),
+        };
+        let at = Arc::clone(&t.atom_table);
+        let proc = t.get_mut(pid).expect("process must still be present");
+        SignalDispatch::deliver_exit_signal(proc, &from, reason, &at)
+    }
+
     // -----------------------------------------------------------------------
     // Spawn
     // -----------------------------------------------------------------------
@@ -737,6 +762,59 @@ mod tests {
         assert!(
             child_proc.links.contains(&parent),
             "child must link to parent"
+        );
+    }
+
+    #[test]
+    fn spawn_link_child_crash_before_running_notifies_trapping_parent() {
+        // A.13: spawn_link is atomic -- the link exists before the child can
+        // run or exit. A child that crashes "immediately" (before getting a
+        // scheduler slot) must still notify the parent, because the link was
+        // recorded at PCB creation. Here we never run the child; we exit it
+        // straight after spawn_link to model the fast-crash race.
+        //
+        // OTP: `spawn_link/1,3` establishes the link inside `create_process`
+        // before the child is enqueued, closing the spawn-then-link race that
+        // a two-step `spawn` + `link` would have.
+        let mut t = table();
+        let parent = t.spawn(SpawnOpts::default());
+        // Parent traps exits so the abnormal child exit becomes a message.
+        t.get_mut(&parent).unwrap().flags.trap_exit = true;
+
+        let child = t
+            .spawn_link(&parent, SpawnOpts::default())
+            .expect("parent is alive, spawn_link must succeed");
+
+        // The link must already be bidirectional, before the child ran.
+        assert!(
+            t.get(&child).unwrap().links.contains(&parent),
+            "child->parent link must exist at spawn time"
+        );
+        assert!(
+            t.get(&parent).unwrap().links.contains(&child),
+            "parent->child link must exist at spawn time"
+        );
+
+        // Child crashes abnormally before ever running.
+        t.exit_process(&child, ExitReason::Abnormal(Term::from(99i64)));
+
+        // The exit is queued into the (trapping) parent; draining it converts
+        // to a message rather than killing the parent.
+        let died = drain_one_exit(&mut t, &parent);
+        assert!(
+            !died,
+            "trapping parent must not die on the child's link exit"
+        );
+        let parent_proc = t.get(&parent).unwrap();
+        assert_eq!(
+            parent_proc.mailbox.len(),
+            1,
+            "trapping parent must receive EXIT from fast-crashing linked child"
+        );
+        assert_eq!(
+            parent_proc.status,
+            ProcessStatus::Runnable,
+            "trapping parent must stay alive"
         );
     }
 
@@ -811,6 +889,50 @@ mod tests {
     }
 
     #[test]
+    fn double_monitor_same_target_yields_two_refs_and_two_downs() {
+        // A.1: one observer placing two monitors on the same target via two
+        // monitor/2 calls must produce two distinct refs, and BOTH must fire a
+        // DOWN when the target exits. Regression guard: if monitors_out (or
+        // monitors_in) were keyed by target pid rather than by ref, the second
+        // monitor would clobber the first and only one DOWN would be delivered.
+        //
+        // OTP: `erts_monitor_create` keys the monitor tree by ref; a process
+        // may hold multiple independent monitors on the same target.
+        let mut t = table();
+        let observer = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        let r1 = make_ref(101);
+        let r2 = make_ref(102);
+        assert_ne!(r1, r2, "the two monitor refs must be distinct");
+
+        t.monitor(&observer, &target, r1.clone()).unwrap();
+        t.monitor(&observer, &target, r2.clone()).unwrap();
+
+        // Observer's out-table must hold both refs (not clobbered).
+        {
+            let obs = t.get(&observer).unwrap();
+            assert!(obs.monitors_out.contains_key(&r1), "ref 1 must survive");
+            assert!(obs.monitors_out.contains_key(&r2), "ref 2 must survive");
+            assert_eq!(obs.monitors_out.len(), 2, "two monitors_out entries");
+        }
+        // Target's in-table must hold both refs.
+        {
+            let tgt = t.get(&target).unwrap();
+            assert_eq!(tgt.monitors_in.len(), 2, "two monitors_in entries");
+        }
+
+        t.exit_process(&target, ExitReason::Normal);
+
+        // Observer must receive exactly two DOWN messages (one per ref).
+        let obs = t.get(&observer).unwrap();
+        assert_eq!(
+            obs.mailbox.len(),
+            2,
+            "both monitors must fire a DOWN on target exit"
+        );
+    }
+
+    #[test]
     fn table_demonitor_clears_tables() {
         let mut t = table();
         let observer = t.spawn(SpawnOpts::default());
@@ -864,13 +986,23 @@ mod tests {
         t.link(&a, &b);
         t.exit_process(&a, ExitReason::Abnormal(Term::from(42i64)));
 
-        // b was linked and is not trapping exits -> b dies too.
-        // Since exit_process removes the exited process and delivers signals
-        // synchronously: b's status should be Exiting.
-        let b_proc = t.get(&b).unwrap();
+        // A.15 async contract: exit_process ENQUEUES a link-exit signal into b
+        // rather than killing it synchronously. b is still alive (Runnable)
+        // with a pending signal; the kill decision happens when b drains it.
+        {
+            let b_proc = t.get(&b).unwrap();
+            assert_eq!(b_proc.status, ProcessStatus::Runnable);
+            assert!(
+                b_proc.has_pending_signals(),
+                "b must have a queued link-exit signal"
+            );
+        }
+        // Draining the signal: b is not trapping -> b dies.
+        let died = drain_one_exit(&mut t, &b);
+        assert!(died, "abnormal exit must kill linked non-trapping process");
         assert!(
-            matches!(b_proc.status, ProcessStatus::Exiting(_)),
-            "abnormal exit must kill linked non-trapping process"
+            matches!(t.get(&b).unwrap().status, ProcessStatus::Exiting(_)),
+            "b must be Exiting after draining the link-exit"
         );
     }
 
@@ -885,6 +1017,10 @@ mod tests {
 
         t.exit_process(&a, ExitReason::Abnormal(Term::from(99i64)));
 
+        // A.15 async contract: the link-exit is queued; b (trapping) converts
+        // it to a message when it drains the signal.
+        let died = drain_one_exit(&mut t, &b);
+        assert!(!died, "trap_exit process must not die on a link exit");
         let b_proc = t.get(&b).unwrap();
         assert_eq!(
             b_proc.mailbox.len(),
@@ -1073,6 +1209,73 @@ mod tests {
         let new_pid = t.spawn(SpawnOpts::default());
         t.register_name(name, new_pid)
             .expect("re-register after exit must succeed");
+    }
+
+    #[test]
+    fn linked_exit_enqueues_signal_for_async_trap_exit_handling() {
+        // A.15: trap_exit flag race. When a linked process Q exits, the exit
+        // must be delivered to P as a QUEUED Signal::Exit (async), NOT applied
+        // synchronously reading P's trap_exit at Q's exit instant. Otherwise a
+        // process that is about to call `process_flag(trap_exit, true)` and
+        // then `receive` the EXIT cannot win the race -- it would be killed
+        // before it ever flips the flag.
+        //
+        // OTP: `erl_proc_sig_queue.c:4738` -- the F_TRAP_EXIT check happens
+        // when the receiving process HANDLES the signal from its queue, not
+        // when the dying process sends it. The flag is read late.
+        //
+        // We model the race by leaving P non-trapping at Q's exit instant, then
+        // flipping trap_exit AFTER the exit propagated, then draining P's signal
+        // queue. P must convert the queued EXIT to a message and survive.
+        let mut t = table();
+        let p = t.spawn(SpawnOpts::default());
+        let q = t.spawn(SpawnOpts::default());
+        t.link(&p, &q);
+        // P is NOT trapping exits at the instant Q dies.
+        assert!(!t.get(&p).unwrap().flags.trap_exit);
+
+        t.exit_process(&q, ExitReason::Abnormal(Term::from(7i64)));
+
+        // P must still be alive: the exit was queued, not applied synchronously.
+        assert!(
+            t.contains(&p),
+            "linked exit must be queued so P survives long enough to trap it"
+        );
+        // P now flips trap_exit (winning the race) and drains its signal queue.
+        t.get_mut(&p).unwrap().flags.trap_exit = true;
+
+        let sig = t
+            .get_mut(&p)
+            .unwrap()
+            .next_signal()
+            .expect("queued EXIT signal must be present");
+        assert!(
+            matches!(
+                sig,
+                crate::Signal::Exit {
+                    link_exit: true,
+                    ..
+                }
+            ),
+            "queued signal must be a link exit"
+        );
+        // Apply it now that trap_exit is set: it must become a message, not kill.
+        let (from, reason) = match sig {
+            crate::Signal::Exit { from, reason, .. } => (from, reason),
+            _ => unreachable!(),
+        };
+        let at = Arc::clone(&t.atom_table);
+        let p_proc = t.get_mut(&p).unwrap();
+        let died = SignalDispatch::deliver_exit_signal(p_proc, &from, reason, &at);
+        assert!(
+            !died,
+            "with trap_exit set, the EXIT must convert to a message"
+        );
+        assert_eq!(
+            t.get(&p).unwrap().mailbox.len(),
+            1,
+            "P (now trapping) must receive {{'EXIT', Q, Reason}}"
+        );
     }
 
     // -----------------------------------------------------------------------

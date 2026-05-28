@@ -590,6 +590,27 @@ impl Scheduler {
     ///
     /// OTP: `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c` handles the
     /// equivalent wake-up when a signal is enqueued in the outer signal queue.
+    ///
+    /// # E.8 audit: which process states need a signal wakeup?
+    ///
+    /// A newly-enqueued signal must reschedule a process only when that process
+    /// is parked (off the run queue). The `ProcessStatus` states and their
+    /// wakeup obligation:
+    ///
+    /// | State        | Parked? | Needs wakeup | Notes                          |
+    /// |--------------|---------|--------------|--------------------------------|
+    /// | `Created`    | no      | no           | not yet scheduled; spawn-intent drain enqueues it |
+    /// | `Runnable`   | no      | no           | already on the run queue (waking again double-enqueues) |
+    /// | `Running`    | no      | no           | executing this slot; drains the signal at its next `LoopRec` |
+    /// | `Waiting`    | yes     | YES          | parked on `receive`; handled here + in the per-slot drains |
+    /// | `Hibernated` | yes     | (moot)       | unreachable at runtime: `erlang:hibernate/3` is not wired as a BIF and there is no resume path, so no process can be in this state when a signal lands. When hibernate lands, its resume path must wake on signal arrival here. |
+    /// | `Exiting`    | n/a     | YES          | dying; rescheduled so the scheduler can drive its own `exit_process` cascade |
+    /// | `Exited`     | n/a     | no           | already removed from the table |
+    ///
+    /// DREAM has no `Suspended` / `GcWaiting` / `Garbing` states (suspend is
+    /// not implemented; GC is synchronous at the slot boundary), so those OTP
+    /// states have no analogue to wake. The only reachable parked state is
+    /// `Waiting`, which is covered.
     fn drain_table_signal_wakeups(&mut self) {
         let pending = self.table.take_pending_wakeups();
         for pid in pending {

@@ -743,6 +743,56 @@ mod tests {
     }
 
     #[test]
+    fn normal_exit_to_non_trap_does_not_mark_exiting_even_when_waiting() {
+        // A.14: exit(P, normal) from another process to a non-trap_exit P is a
+        // no-op -- P must NOT be marked Exiting. G1f widened the scheduler's
+        // wakeup set to include the Exiting state; this test guards that a
+        // normal exit signal does not (mistakenly) push P into Exiting, which
+        // would break supervisor shutdown cascades that rely on exit(P,normal)
+        // being inert against non-trapping children.
+        //
+        // OTP: `erl_proc_sig_queue.c:4758` -- when reason == am_normal and the
+        // process is not trapping, the signal is ignored/destroyed (no exit).
+        let mut a = make_process();
+        let mut b = make_process();
+        let at = atom_table();
+        let a_pid = a.pid.clone();
+        SignalDispatch::link(&mut a, &mut b);
+
+        // Park b in a receive (Waiting) before the normal exit arrives.
+        b.status = ProcessStatus::Waiting;
+
+        let died = SignalDispatch::deliver_exit_signal(&mut b, &a_pid, ExitReason::Normal, &at);
+
+        assert!(!died, "normal exit must not kill a non-trapping process");
+        assert_eq!(
+            b.status,
+            ProcessStatus::Waiting,
+            "normal exit to a non-trapping process must NOT mark it Exiting; \
+             it must stay parked"
+        );
+        assert!(b.mailbox.is_empty(), "no EXIT message for non-trapping P");
+    }
+
+    #[test]
+    fn kill_signal_always_kills_non_trap_process() {
+        // A.14 counterpart: exit(P, kill) always kills, even a non-trapping P.
+        let a = make_process();
+        let mut b = make_process();
+        let at = atom_table();
+        // b does NOT trap exits.
+        let a_pid = a.pid.clone();
+
+        let died = SignalDispatch::deliver_exit_signal(&mut b, &a_pid, ExitReason::Kill, &at);
+
+        assert!(died, "kill must always kill the target");
+        assert!(
+            matches!(b.status, ProcessStatus::Exiting(_)),
+            "killed process must be Exiting"
+        );
+    }
+
+    #[test]
     fn normal_exit_delivers_message_when_trap_exit_true() {
         let mut a = make_process();
         let mut b = make_process();

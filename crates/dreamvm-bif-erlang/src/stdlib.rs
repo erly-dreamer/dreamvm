@@ -412,20 +412,34 @@ pub fn bif_node_0() -> Result<Term, Exception> {
 
 /// `erlang:yield/0` -- hint to the scheduler to schedule another process.
 ///
-/// In OTP, `yield/0` zeroes the calling process's reduction budget so the
-/// scheduler picks the next runnable process at the next reduction
+/// In OTP, `yield/0` zeroes the calling process's reduction budget (`c_p->fcalls
+/// = 0`) so the scheduler picks the next runnable process at the next reduction
 /// boundary. The BIF itself always returns `true`.
 ///
-/// DREAM's scheduler at v0.4 is cooperative on its own; `yield/0` is a
-/// no-op that returns `true`. The supervisor restart driver
-/// (`g1d_sup_driver:wait_for_restart/3`) calls this to give the
-/// supervisor process a chance to run between `which_children` polls. As
-/// long as the polling loop yields the entry process at all, the
-/// scheduler's round-robin gives the supervisor a slot to handle the
-/// `{'EXIT', _, killed}` signal and restart the worker.
+/// DREAM at v0.4 returns `true` without forcing a reschedule. Making yield
+/// preempt is a `dreamvm-interp` change, NOT a `dreamvm-bif-erlang` one, for two
+/// reasons that the next engineer needs to know:
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `yield_0`. Semantics: reset
-/// fcalls to 0 (force scheduler yield) and return `am_true`.
+///   1. `fcalls` lives on `dreamvm_interp::ProcessImpl<P>` (the interpreter's
+///      execution state, layer 7). A process BIF here reaches `&mut ProcessTable`
+///      via `wants_process`, but NOT the interpreter's reduction counter.
+///   2. Even if `fcalls` could be zeroed, the dispatch loop's yield check is a
+///      no-op stub at v0.4: `dreamvm-interp/src/lib.rs` runs
+///      `if P::ALLOW_PREEMPTION && P::YieldStrategy::should_yield(fcalls) { /* no
+///      return */ }` -- it does not return control to the scheduler. The slot
+///      runs to completion regardless of `fcalls`. True preemption lands when
+///      that arm returns a `Yielded` outcome (tracked as the JIT yield-safe
+///      suspension-point work).
+///
+/// Until both land, a tight `yield/0` loop does not actually surrender the slot;
+/// a process that never blocks on `receive` runs to completion in one slot. This
+/// is benign for the current OTP-behaviour fixtures (the supervisor restart
+/// driver `g1d_sup_driver:wait_for_restart/3` interleaves `yield/0` with
+/// `gen_server`/`receive` calls, and those receive points are the real yield
+/// boundaries the scheduler observes), but it is a documented BEAM divergence.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `yield_0` -- sets `c_p->fcalls = 0`
+/// and returns `am_true`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "yield", arity = 0, cost = 1)]
 pub fn bif_yield_0() -> Result<Term, Exception> {
     Ok(atom_true())

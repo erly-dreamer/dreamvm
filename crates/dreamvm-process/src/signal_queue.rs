@@ -58,6 +58,43 @@
 //! - Cross-node EXIT/DOWN propagation (C2 dist work).
 //! - Signal priority ordering beyond FIFO within the queue.
 //! - Async (multi-scheduler) signal processing (v0.5+).
+//!
+//! # E.9 audit: signal producer / consumer coverage
+//!
+//! Each signal variant, where it is produced (sender side) and consumed
+//! (receiver side), and the trap_exit-dependence of the consumer. The consumer
+//! for queued signals is the interpreter's `LoopRec` drain
+//! (`dreamvm-interp/src/lib.rs`); `deliver_exit_signal` is the decision function
+//! it calls for `Exit`.
+//!
+//! | Signal    | Producer (sender side)                                   | Consumer (receiver side)                          | trap_exit-sensitive |
+//! |-----------|----------------------------------------------------------|---------------------------------------------------|---------------------|
+//! | `Exit`    | `exit/2` (`do_exit_2`); link death (`ProcessTable::exit_process`); dead-target `noproc` (`bif_link`) | interp drain -> `deliver_exit_signal`: kill / `{'EXIT',From,R}` / ignore | YES (kill bypasses) |
+//! | `Down`    | NOT produced as a queued signal -- `exit_process` delivers the `{'DOWN',...}` 5-tuple straight to the observer's mailbox (see finding below) | interp drain arm exists (consumer-ready) but currently unreached | no (always a message) |
+//! | `Monitor` | `monitor/2` (`bif_monitor_2`) into the target's queue    | interp drain: record observer in `monitors_in`    | no                  |
+//! | `Link`    | `link/1` (`bif_link`) into the target's queue            | interp drain: insert linker into `links`          | no                  |
+//! | `Unlink`  | `unlink/1` (`bif_unlink`) into the target's queue         | interp drain: remove unlinker from `links`        | no                  |
+//!
+//! There is no `Demonitor` signal variant: `demonitor/1,2` mutates both monitor
+//! tables synchronously (`SignalDispatch::demonitor`) rather than enqueuing a
+//! signal, which is correct for the single-scheduler v0.4 model where there is
+//! no observer/target race.
+//!
+//! ## Finding (latent, v0.4): `Signal::Down` is producer-less
+//!
+//! `ProcessTable::exit_process` delivers DOWN by pushing the `{'DOWN', Ref,
+//! process, Pid, Reason}` 5-tuple directly into the observer's message mailbox
+//! (via `down_message`), NOT by enqueuing `Signal::Down`. This is behaviourally
+//! correct in the single-scheduler model -- DOWN always becomes a mailbox
+//! message regardless of trap_exit, so the observer receives it either way.
+//! The `Signal::Down` consumer arm in the interpreter is therefore currently
+//! unreached. The only observable difference from routing through the queue
+//! would be ordering of a DOWN relative to other queued signals on the SAME
+//! observer, which does not arise at v0.4 (signals to an observer are drained
+//! FIFO at its next `LoopRec`, and DOWN delivery happens during the dying
+//! process's slot when the observer is not running). Converting DOWN to the
+//! queued path is a v0.5 multi-scheduler ordering concern, tracked here so it
+//! is not lost.
 
 use std::collections::VecDeque;
 

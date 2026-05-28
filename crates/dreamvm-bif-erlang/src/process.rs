@@ -2730,6 +2730,69 @@ mod tests {
     }
 
     #[test]
+    fn link_is_idempotent_at_bif_level() {
+        // B.10: link/1 establishment must be idempotent. Two link/1 calls on the
+        // same target produce exactly one link entry on each side (HashSet
+        // semantics), matching OTP `erts_link_create` which is a no-op if the
+        // link already exists.
+        let mut pt = make_table();
+        let a_erl = pt.spawn(SpawnOpts::default());
+        let b_erl = pt.spawn(SpawnOpts::default());
+        let a = Pid::new(a_erl.clone());
+        let b_term = Term(Repr::Pid(Pid::new(b_erl.clone())));
+
+        bif_link_inner(&a, b_term.clone(), &mut pt).unwrap();
+        bif_link_inner(&a, b_term, &mut pt).unwrap();
+
+        assert_eq!(
+            pt.get(&a_erl).unwrap().links.len(),
+            1,
+            "double link must produce a single entry on the caller"
+        );
+        assert_eq!(
+            pt.get(&b_erl).unwrap().links.len(),
+            1,
+            "double link must produce a single entry on the target"
+        );
+    }
+
+    #[test]
+    fn unlink_then_relink_restores_link() {
+        // B.10: unlink removes both sides; a subsequent link re-establishes
+        // bidirectionally. Guards against an unlink that only clears one side.
+        let mut pt = make_table();
+        let a_erl = pt.spawn(SpawnOpts::default());
+        let b_erl = pt.spawn(SpawnOpts::default());
+        let a = Pid::new(a_erl.clone());
+        let b_term = Term(Repr::Pid(Pid::new(b_erl.clone())));
+
+        bif_link_inner(&a, b_term.clone(), &mut pt).unwrap();
+        bif_unlink_inner(&a, b_term.clone(), &mut pt).unwrap();
+        assert!(pt.get(&a_erl).unwrap().links.is_empty());
+        assert!(pt.get(&b_erl).unwrap().links.is_empty());
+
+        bif_link_inner(&a, b_term, &mut pt).unwrap();
+        assert!(pt.get(&a_erl).unwrap().links.contains(&b_erl));
+        assert!(pt.get(&b_erl).unwrap().links.contains(&a_erl));
+    }
+
+    #[test]
+    fn unlink_non_linked_is_noop_and_returns_true() {
+        // B.10: unlink of a process that was never linked is a no-op and still
+        // returns `true` (OTP `unlink_1` always returns true).
+        let mut pt = make_table();
+        let a_erl = pt.spawn(SpawnOpts::default());
+        let b_erl = pt.spawn(SpawnOpts::default());
+        let a = Pid::new(a_erl.clone());
+        let b_term = Term(Repr::Pid(Pid::new(b_erl.clone())));
+
+        let result = bif_unlink_inner(&a, b_term, &mut pt).unwrap();
+        assert!(is_atom_named(&result, "true"));
+        assert!(pt.get(&a_erl).unwrap().links.is_empty());
+        assert!(pt.get(&b_erl).unwrap().links.is_empty());
+    }
+
+    #[test]
     fn unlink_removes_bidirectional_link() {
         let mut pt = make_table();
         let a_erl = pt.spawn(SpawnOpts::default());
