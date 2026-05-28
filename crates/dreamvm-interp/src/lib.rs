@@ -1007,6 +1007,15 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             InterpError::Exception(exc) => exc,
             other => {
                 // Interpreter faults from inside apply_fun: promote to error.
+                //
+                // Note: as of G1f, WaitingForMessage from inside apply_fun is
+                // still treated as a fault here. A closure body that parks on
+                // receive is a real substrate gap (the BIF state would need to
+                // be saved to resume); for v0.4 the supervisor / gen_server
+                // path no longer reaches here because exception unwinding
+                // respects the APPLY_FUN_RETURN_SENTINEL barrier (see
+                // `raise_exception`). Closures that genuinely park inside
+                // HO BIFs remain a v0.5+ concern.
                 let atom = erly_symbols::Atom::from_utf8(
                     format!("apply_fun_interp_fault:{other:?}").as_bytes(),
                 )
@@ -4633,6 +4642,44 @@ fn raise_exception<P: SchedulingPolicy>(
     module: &DreamModule,
     exc: dreamvm_error::Exception,
 ) -> Result<(usize, Arc<DreamModule>), InterpError> {
+    if let Some(frame) = process.catch_stack.last() {
+        // Check whether unwinding to this catch frame would cross an
+        // `apply_fun` barrier. The barrier is the `APPLY_FUN_RETURN_SENTINEL`
+        // frame pushed by `BifProcess::apply_fun` before the recursive
+        // dispatch_loop call. If the catch frame's `stack_depth` is at or
+        // below such a sentinel, unwinding would (a) discard the sentinel
+        // and (b) leave the inner dispatch_loop running instructions that
+        // belong to the OUTER process, violating the invariant that "the
+        // inner dispatch_loop runs only the closure body."
+        //
+        // Symptom prior to this fix: a `throw` from inside `maps:fold` /
+        // `lists:foreach` / `ets:foldl` whose try-frame lived in the caller
+        // would unwind past the barrier, then the inner loop would execute
+        // *the caller's* post-handler code -- including any receive it
+        // contained -- and propagate `WaitingForMessage` back as an
+        // `apply_fun_interp_fault`. See OTP's `bif.c` `apply_fun` /
+        // `beam_common.c` exception path: BEAM's `c_p->catches` interacts
+        // with the C stack of `apply_fun` via the same depth check; DREAM
+        // mirrors it by punting unwinding to the recursive dispatch_loop's
+        // return path.
+        //
+        // OTP source: `erts/emulator/beam/beam_common.c::handle_error` --
+        // exception unwinding stops at the BIF boundary; BIFs (including the
+        // HO BIFs that call `apply_fun`) propagate the exception up.
+        let target_depth = frame.stack_depth as usize;
+        let crosses_apply_fun_barrier = process
+            .call_stack
+            .iter()
+            .skip(target_depth)
+            .any(|f| f.return_ip == APPLY_FUN_RETURN_SENTINEL);
+        if crosses_apply_fun_barrier {
+            // Leave the catch frame in place; the HO BIF (the apply_fun
+            // caller) returns the exception, the outer dispatch_loop
+            // re-enters raise_exception in the OUTER frame, and the catch
+            // frame is consumed at the correct nesting level.
+            return Err(InterpError::Exception(exc));
+        }
+    }
     if let Some(frame) = process.catch_stack.pop() {
         // Pop the parallel module entry in sync with the catch frame.
         let handler_module_arc = process.module_catch_stack.pop();

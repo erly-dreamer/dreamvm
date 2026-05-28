@@ -29,6 +29,7 @@ use crate::construction::{
 };
 use crate::higher_order::{
     maps_filter_ho, maps_filtermap_ho, maps_fold_ho, maps_foreach_ho, maps_map_ho,
+    maps_update_with_3_ho, maps_update_with_4_ho,
 };
 use crate::iteration::{maps_keys_inner, maps_values_inner};
 
@@ -442,6 +443,20 @@ pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
         arity: 2,
         cost: 3,
         func: maps_filtermap_ho,
+    },
+    HoBifEntry {
+        module: "maps",
+        function: "update_with",
+        arity: 3,
+        cost: 3,
+        func: maps_update_with_3_ho,
+    },
+    HoBifEntry {
+        module: "maps",
+        function: "update_with",
+        arity: 4,
+        cost: 3,
+        func: maps_update_with_4_ho,
     },
 ];
 

@@ -1506,12 +1506,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "G1e: supervisor start_link smoke is green (apply_fun barrier + \
-                start_timer/cancel_timer/yield BIFs landed). The restart \
-                end-to-end driver polls supervisor:which_children/1 after \
-                exit(Pid, kill); needs link/EXIT-signal delivery from the \
-                killed worker to the supervisor + supervisor's signal \
-                handling. Routed to G1f for the signal-propagation work."]
     fn g1d_supervisor_restart_end_to_end() {
         // G1d DoD candidate:
         //   1. supervisor:start_link/2 -> {ok, SupPid}

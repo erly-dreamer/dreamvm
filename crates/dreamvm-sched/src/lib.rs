@@ -546,12 +546,21 @@ impl Scheduler {
     fn drain_table_signal_wakeups(&mut self) {
         let pending = self.table.take_pending_wakeups();
         for pid in pending {
-            if self
+            // Wake on Runnable (the common case: monitor/link/trap_exit
+            // delivery flipped the process from Waiting -> Runnable) and on
+            // Exiting (cascading link death: the linked process is now dying
+            // and needs the scheduler to drive its exit_process pass).
+            let should_wake = self
                 .table
                 .get(&pid)
-                .map(|p| p.status == ProcessStatus::Runnable)
-                .unwrap_or(false)
-            {
+                .map(|p| {
+                    matches!(
+                        p.status,
+                        ProcessStatus::Runnable | ProcessStatus::Exiting(_)
+                    )
+                })
+                .unwrap_or(false);
+            if should_wake {
                 self.pool.wake(pid);
             }
         }

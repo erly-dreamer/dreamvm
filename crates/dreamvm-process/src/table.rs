@@ -400,6 +400,19 @@ impl ProcessTable {
         };
 
         // Propagate exit signal to each linked process.
+        //
+        // Linked processes that were Waiting (parked on receive) are flipped
+        // to Runnable by `deliver_exit_signal`, but the scheduler still needs
+        // a `pool.wake(pid)` to re-enqueue them on the run queue. Push their
+        // PIDs into `pending_signal_wakeups` -- the scheduler drains it at the
+        // top of the next `run_one` slot via `drain_table_signal_wakeups`.
+        //
+        // OTP citation: `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c`
+        // wakes a Waiting process when a new signal lands in its outer queue.
+        // Without this wakeup, a trap_exit supervisor parked in its
+        // gen_server receive loop never observes the EXIT signal from a
+        // crashing linked worker. (G1f bug: `exit_process` woke monitor
+        // observers but not link recipients.)
         for link_pid in &links {
             if let Some(linked_proc) = self.processes.get_mut(link_pid) {
                 let signal_reason = if is_normal {
@@ -407,12 +420,27 @@ impl ProcessTable {
                 } else {
                     reason.term_clone(&self.atom_table).into()
                 };
-                SignalDispatch::deliver_exit_signal(
+                let was_waiting = linked_proc.status == ProcessStatus::Waiting;
+                let died = SignalDispatch::deliver_exit_signal(
                     linked_proc,
                     &exit_pid_term,
                     signal_reason,
                     &self.atom_table,
                 );
+                // Wake the linked process if it transitioned Waiting -> Runnable
+                // (either because trap_exit converted the signal to a mailbox
+                // message, or because the linked proc is now itself Exiting and
+                // needs to drain). `deliver_exit_signal` already flipped the
+                // status; we just have to enqueue the PID for `pool.wake`.
+                if was_waiting && !died {
+                    // Trap_exit converted the signal to a message; wake to receive.
+                    self.pending_signal_wakeups.push(link_pid.clone());
+                } else if died {
+                    // Linked proc is now Exiting. It needs to be re-scheduled
+                    // so the scheduler can observe the exit and drive its own
+                    // exit_process pass (cascading link/monitor propagation).
+                    self.pending_signal_wakeups.push(link_pid.clone());
+                }
             }
         }
 

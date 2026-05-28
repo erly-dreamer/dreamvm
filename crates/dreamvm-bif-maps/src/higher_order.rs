@@ -28,7 +28,7 @@ use dreamvm_bif_traits::{BifCtx, BifProcess};
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
-use crate::helpers::{as_map, badmap, make_map_sorted};
+use crate::helpers::{as_map, badkey, badmap, make_map_sorted, map_put};
 
 /// Reborrow `Option<&mut dyn BifCtx>` for one more iteration of a HO BIF loop.
 #[inline]
@@ -221,6 +221,88 @@ pub fn maps_filtermap_ho(
 }
 
 // ---------------------------------------------------------------------------
+// maps:update_with/3
+// ---------------------------------------------------------------------------
+
+/// `maps:update_with/3` -- replace the value at `Key` with `Fun(OldValue)`.
+///
+/// OTP: `lib/stdlib/src/maps.erl` line 629:
+/// ```erlang
+/// update_with(Key, Fun, Map) when is_function(Fun, 1), is_map(Map) ->
+///     case Map of
+///         #{Key := Value} -> Map#{Key := Fun(Value)};
+///         #{} -> error({badkey,Key}, [Key,Fun,Map])
+///     end;
+/// ```
+///
+/// Raises `error:{badmap, Map}` if `Map` is not a map.
+/// Raises `error:{badkey, Key}` if `Key` is not present.
+/// Propagates exceptions raised by `Fun`.
+///
+/// (Supervisor's `set_pid/3` uses this BIF on each restart to update the
+/// child's pid in the children map; G1f surfaced its absence.)
+pub fn maps_update_with_3_ho(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    let key = &args[0];
+    let fun_term = &args[1];
+    let map = &args[2];
+    let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
+    let old_value = match pairs.binary_search_by(|(k, _)| k.cmp(key)) {
+        Ok(idx) => pairs[idx].1.clone(),
+        Err(_) => return Err(badkey(key.clone())),
+    };
+    process.charge_reductions(1);
+    let new_value = process.apply_fun(fun_term, &[old_value], reborrow_ctx(&mut ctx))?;
+    let new_pairs = map_put(pairs.clone(), key.clone(), new_value);
+    Ok(make_map_sorted(new_pairs))
+}
+
+// ---------------------------------------------------------------------------
+// maps:update_with/4
+// ---------------------------------------------------------------------------
+
+/// `maps:update_with/4` -- replace the value at `Key` with `Fun(OldValue)`,
+/// or insert `Init` if `Key` is not present.
+///
+/// OTP: `lib/stdlib/src/maps.erl` line 659:
+/// ```erlang
+/// update_with(Key, Fun, Init, Map) when is_function(Fun, 1), is_map(Map) ->
+///     case Map of
+///         #{Key := Value} -> Map#{Key := Fun(Value)};
+///         #{} -> Map#{Key => Init}
+///     end;
+/// ```
+///
+/// Raises `error:{badmap, Map}` if `Map` is not a map.
+/// Propagates exceptions raised by `Fun`.
+pub fn maps_update_with_4_ho(
+    process: &mut dyn BifProcess,
+    mut ctx: Option<&mut dyn BifCtx>,
+    args: &[Term],
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 4);
+    let key = &args[0];
+    let fun_term = &args[1];
+    let init = &args[2];
+    let map = &args[3];
+    let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
+    let new_value = match pairs.binary_search_by(|(k, _)| k.cmp(key)) {
+        Ok(idx) => {
+            let old_value = pairs[idx].1.clone();
+            process.charge_reductions(1);
+            process.apply_fun(fun_term, &[old_value], reborrow_ctx(&mut ctx))?
+        }
+        Err(_) => init.clone(),
+    };
+    let new_pairs = map_put(pairs.clone(), key.clone(), new_value);
+    Ok(make_map_sorted(new_pairs))
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -311,6 +393,11 @@ mod tests {
                             Term(Repr::Int(v * 2)),
                         ])))
                     }
+                    _ => Err(Exception::badarg_no_interner()),
+                },
+                // arity-1 fun: (V) -> V + 100 (used by update_with tests)
+                Repr::Int(6) => match &args[0].0 {
+                    Repr::Int(v) => Ok(Term(Repr::Int(v + 100))),
                     _ => Err(Exception::badarg_no_interner()),
                 },
                 _ => Err(Exception::badarg_no_interner()),
@@ -421,5 +508,66 @@ mod tests {
         let not_a_map = int(42);
         let result = maps_map_ho(&mut proc, None, &[int(3), not_a_map]);
         assert!(result.is_err(), "must raise on non-map");
+    }
+
+    // -----------------------------------------------------------------------
+    // update_with/3
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn maps_update_with_3_replaces_existing_key() {
+        // maps:update_with(a, fun(V) -> V + 100 end, #{a => 1, b => 2}) = #{a => 101, b => 2}
+        let mut proc = StubProcess;
+        let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
+        let b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
+        let input = make_map(vec![(a.clone(), int(1)), (b.clone(), int(2))]);
+        let expected = make_map(vec![(a.clone(), int(101)), (b.clone(), int(2))]);
+        let result = maps_update_with_3_ho(&mut proc, None, &[a, int(6), input]).unwrap();
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn maps_update_with_3_raises_badkey_when_missing() {
+        let mut proc = StubProcess;
+        let missing = Term::atom(erly_symbols::Atom::from_utf8(b"missing").unwrap());
+        let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
+        let input = make_map(vec![(a, int(1))]);
+        let result = maps_update_with_3_ho(&mut proc, None, &[missing, int(6), input]);
+        assert!(result.is_err(), "must raise badkey when key absent");
+    }
+
+    #[test]
+    fn maps_update_with_3_raises_badmap_on_non_map() {
+        let mut proc = StubProcess;
+        let key = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
+        let result = maps_update_with_3_ho(&mut proc, None, &[key, int(6), int(42)]);
+        assert!(result.is_err(), "must raise badmap on non-map");
+    }
+
+    // -----------------------------------------------------------------------
+    // update_with/4
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn maps_update_with_4_replaces_existing_key() {
+        let mut proc = StubProcess;
+        let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
+        let input = make_map(vec![(a.clone(), int(1))]);
+        let expected = make_map(vec![(a.clone(), int(101))]);
+        let result = maps_update_with_4_ho(&mut proc, None, &[a, int(6), int(999), input]).unwrap();
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn maps_update_with_4_inserts_init_when_missing() {
+        // Key absent -> insert Init unchanged (no fun call).
+        let mut proc = StubProcess;
+        let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
+        let missing = Term::atom(erly_symbols::Atom::from_utf8(b"new").unwrap());
+        let input = make_map(vec![(a.clone(), int(1))]);
+        let expected = make_map(vec![(a, int(1)), (missing.clone(), int(42))]);
+        let result =
+            maps_update_with_4_ho(&mut proc, None, &[missing, int(6), int(42), input]).unwrap();
+        assert_eq!(result, expected);
     }
 }
