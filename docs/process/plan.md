@@ -22,8 +22,28 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**v0.4 shipped.** All chunks landed and v0.4.0 tagged. The next *Now*
-is the v0.5 milestone bootstrap.
+**Post-v0.4 cleanup pass** (pre-v0.5; user-directed). Working through
+two finding sources before the v0.5 bootstrap:
+
+1. `~/dreamvm-post-v0.4.md` (Sections A-G; ~70 tagged items). The doc
+   itself is the live tracker -- each item is marked DONE / WONTFIX in
+   place as it lands, so this pass is resumable from the doc.
+2. **Then** `~/audits/rizer/triage.md` (independent audit; worked
+   findings-file-by-findings-file).
+
+DoD: every post-v0.4.md item addressed (fixed or deferred with a
+recorded engineering reason), then every rizer finding triaged.
+Functional commits throughout. Design choices go toward the best
+design per stewardship docs; no backcompat (pre-1.0).
+
+**Erly drift watch.** Another agent is landing changes in `../erly/`
+(path dep) that merge to its main under us. Builds can break from
+upstream API changes (removed variants, new fields, changed sigs) on
+code we did not touch -- that is expected drift, not our regression.
+Accommodate minimally on the dreamvm side and continue; do not fix
+erly from here; document genuine erly concerns for the upstream agent
+(post-v0.4.md Section G). First instance: `DistEvent::UnsupportedOp`
+removal, accommodated.
 
 ## Last completed
 

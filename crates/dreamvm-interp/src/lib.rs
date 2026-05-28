@@ -3697,7 +3697,23 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     Repr::Atom(a) if a.atom().as_str() == "exit" => {
                         dreamvm_error::Exception::exit(reason_val)
                     }
-                    _ => dreamvm_error::Exception::error(reason_val),
+                    Repr::Atom(a) if a.atom().as_str() == "error" => {
+                        dreamvm_error::Exception::error(reason_val)
+                    }
+                    // X[0] is set by DREAM's own catch machinery (try_case),
+                    // which only ever stores throw/exit/error. Any other value
+                    // here is a DREAM invariant violation, not a condition valid
+                    // bytecode can produce -- assert in debug so it is caught
+                    // under test, but fall back to `error` in release rather than
+                    // crashing the VM (OTP's erts_sanitize_freason coerces an
+                    // unknown class to error similarly).
+                    other => {
+                        debug_assert!(
+                            false,
+                            "raise: X[0] holds non-class term {other:?}"
+                        );
+                        dreamvm_error::Exception::error(reason_val)
+                    }
                 };
                 raise_exc!(exc);
             }
@@ -4181,16 +4197,28 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // recv_marker_reserve {dst} -- reserve a receive marker slot.
             //
             // At v0.4 DREAM does not implement the selective-receive marker
-            // optimisation. We write nil into `dst` so the register is
-            // initialised; `recv_marker_bind`, `recv_marker_use`, and
-            // `recv_marker_clear` can then read it without seeing garbage.
+            // optimisation. OTP's `erts_msgq_recv_marker_insert` returns
+            // `am_undefined` when no marker is reserved (empty queue) and
+            // `am_new_uniq` when one is created; we always return `am_undefined`,
+            // which is the faithful "no marker" sentinel and matches what an
+            // observer would see. `recv_marker_bind`/`use`/`clear` gate on
+            // is_small/is_big/is_internal_ref, so an atom slot is inert there --
+            // identical effect to nil but BEAM-observable-correct.
             // The receive loop via `loop_rec`/`wait` is unaffected.
             //
             // OTP source: erts/emulator/beam/emu/msg_instrs.tab
             // recv_marker_reserve(Dst) { $Dst = erts_msgq_recv_marker_insert(c_p); }
             // ------------------------------------------------------------------
             Instruction::RecvMarkerReserve { dst } => {
-                store_register(*dst, Term(Repr::Nil), process)?;
+                static UNDEFINED: std::sync::OnceLock<erly_symbols::Atom> =
+                    std::sync::OnceLock::new();
+                let undefined = UNDEFINED
+                    .get_or_init(|| {
+                        erly_symbols::Atom::from_utf8(b"undefined")
+                            .expect("undefined is a valid atom")
+                    })
+                    .clone();
+                store_register(*dst, Term::atom(undefined), process)?;
                 process.ip += 1;
             }
 
