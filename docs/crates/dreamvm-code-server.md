@@ -1,7 +1,7 @@
 # dreamvm-code-server
 
 Status: ready
-Milestone: v0.3
+Milestone: v0.4
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -84,11 +84,20 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 - [x] `PurgerState` sub-module implementing the `erts_code_purger` protocol.
 - [x] Differential oracle (13 entries in code_server_oracle.toml).
 - [x] `gen-code-server-oracle` xtask wired in.
-- [x] 41 unit tests + 2 oracle tests, all green.
+- [x] 48 unit tests + 2 oracle tests, all green (G3 adds 7 async_loader tests).
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
+- [x] Async module loading: `async_loader::load_beam_file` using `tokio::fs::read`
+  (G3 Item 1). Non-blocking path verified by 4 concurrent-load tests.
+- [x] `code_change/3` callback wiring: `g3_code_change_test.erl` fixture exercises
+  the full sys:suspend + sys:change_code + gen_server:system_code_change/4 +
+  Module:code_change/3 chain end-to-end on DREAM (G3 Item 2).
 - [ ] Core BIF set (code:load_file/1 etc.) wired to interpreter -- deferred to G1.
   Engineering reason: BIF dispatch requires the interpreter's BifTable surface;
   landing at G1 when the interpreter opcode expansion is done.
+- [ ] Cluster-wide hot reload 2PC -- deferred to v0.5.
+  Engineering reason: requires `dreamvm-distribution` multi-peer fan-out and a
+  cluster-wide code_server coordination protocol. Neither exists at v0.4.
+  See Open Questions below.
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean (Z3 walk).
 
 ## Performance budget
@@ -113,23 +122,47 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   the OTP behaviour acceptance chunk drives the requirement).
 - **Constructed-input tests**: double-load, purge-before-load, on_load-failure.
 - **Real fixtures**: Phoenix module loading sequence via `.beam` files.
+- **Async loader tests** (G3): `load_beam_file_returns_correct_module_name`,
+  `load_beam_file_error_on_nonexistent_path`, `concurrent_loads_all_succeed_and_are_independent`,
+  `concurrent_loads_of_distinct_fixtures_return_correct_names`. Verify non-blocking
+  I/O and concurrency properties of `async_loader::load_beam_file`.
+- **code_change/3 end-to-end** (G3): `g3_code_change_fixture_lowers_to_ir` +
+  `g3_code_change_full_lifecycle` in `dreamvm` (top-level VM). Exercises
+  sys:suspend -> sys:change_code -> gen_server:system_code_change/4 ->
+  Module:code_change/3 -> state verification.
 
 ## Runtime stance
 
 Sync core (module registry, two-version tracking). Process-stack scanning
 interfaces with `dreamvm-process` and `dreamvm-interp` via trait hooks. Layer-7
-crate. No async at this layer per ADR 0002; the soft-purge wait loop runs on the
-scheduler's coordination thread.
+crate.
 
-## Dependencies (v0.3)
+Async module loading is provided by `async_loader::load_beam_file` (G3):
+`tokio::fs::read` wraps the `dreamvm-loader::parse_beam` call so the
+scheduler thread is not blocked during hot reload I/O. The `CodeServer`
+registry itself (`load_module`, soft/hard purge) remains synchronous;
+only the file-read step is async per ADR 0002 (the sans-io discipline
+applies to foundation layers 4-6, not layer 7).
+
+## Dependencies (v0.4)
 
 - `dreamvm-term` (path dep) -- `Term`, `AtomIndex`.
 - `dreamvm-ir` (path dep) -- `Module` IR type (the parsed module representation).
 - `dreamvm-process` (path dep) -- process-stack scanning hook; exit signaling.
 - `dreamvm-bif-traits` (path dep) -- `BifTable` + `#[bif]` dispatch.
 - `dreamvm-bif-macro` (proc-macro, compile-time only) -- `#[bif]` attribute.
+- `tokio` (workspace dep, G3) -- async file I/O for `async_loader::load_beam_file`.
 
 ## Open questions
+
+- **Cluster-wide hot reload 2PC** (deferred to v0.5):
+  Cluster-wide `code_change/3` semantics require broadcasting a load request to
+  all connected nodes, collecting acknowledgements, and committing or rolling back
+  atomically. At v0.4 `dreamvm-distribution` has a single-peer connection model
+  with no broadcast mechanism. The v0.5 headline (multi-node Phoenix LiveView
+  cluster) will require this. Prerequisites: `dreamvm-distribution` multi-peer
+  fan-out + `dreamvm-node` cluster coordinator + a 2PC state machine in this
+  crate or a new `dreamvm-code-server-cluster` crate.
 
 - **Process-stack scanning precision** (improved v0.3, full precision at v0.4):
   v0.3 uses `spawn_intent.module` as a conservative proxy: processes whose

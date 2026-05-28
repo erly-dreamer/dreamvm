@@ -363,6 +363,9 @@ fn typed_reg_operand_strips_to_inner_register() {
                     DisasmOperand::TypedReg {
                         reg: Box::new(DisasmOperand::XReg(5)),
                         type_index: 7,
+                        // BeamType: empty (no type info needed for this test;
+                        // the lower pass strips the annotation and uses only the
+                        // wrapped register operand).
                         typ: erly_beam_disasm::BeamType {
                             kinds: vec![],
                             numeric_range: None,

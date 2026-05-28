@@ -490,14 +490,12 @@ mod tests {
         let run2: Vec<String> = reg.iter().map(|(a, _)| a.as_str().to_owned()).collect();
         assert_eq!(run1, run2, "iter order must be deterministic across runs");
 
-        // Module count grows as fixtures land. Currently 44:
-        // 7 original + 4 G1 user + 15 OTP + 8 A1a + 1 A1b (try_catch_test)
-        // + 1 A1c (fun_call_test) + 1 A1d (recv_marker_test)
-        // + 1 A5 fix-pass (ets_basic_test) + 1 G1b driver
-        // + 5 G1d fixtures (sup_driver, sup_smoke, sup_probe, sup_drv,
-        // statem) = 44.
-        // G1c added 2 OTP fixtures bumping the OTP count from 13 to 15.
-        assert_eq!(run1.len(), 44, "iter must yield all 44 registered modules");
+        // Module count grows as fixtures land. Currently 45:
+        // 7 original + 4 G1 user + 15 OTP + 8 A1a + 1 A1b + 1 A1c + 1 A1d
+        // + 1 A5 (ets_basic_test) + 1 G1b driver
+        // + 5 G1d fixtures (sup_driver, sup_smoke, sup_probe, sup_drv, statem)
+        // + 1 G3 (g3_code_change_test) = 45.
+        assert_eq!(run1.len(), 45, "iter must yield all 45 registered modules");
     }
 
     #[test]

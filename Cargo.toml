@@ -93,7 +93,7 @@ erly-node-tokio = { path = "../erly/crates/erly-node-tokio" }
 # v0.4 C3: pg client-side BIFs (dreamvm-bif-pg).
 erly-pg-tokio = { path = "../erly/crates/erly-pg-tokio" }
 erly-otp-harness = { path = "../erly/crates/erly-otp-harness" }
-tokio = { version = "1", features = ["net", "rt", "io-util", "time", "sync", "macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["net", "rt", "io-util", "time", "sync", "macros", "rt-multi-thread", "fs"] }
 # Lifted from per-crate pins at v0.4 W0 (#14).
 tiny-keccak = { version = "2.0", features = ["sha3"] }
 md-5 = "0.10"

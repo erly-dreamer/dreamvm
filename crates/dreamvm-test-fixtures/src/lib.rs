@@ -102,6 +102,15 @@ static RECV_MARKER_TEST_BEAM: &[u8] = include_bytes!("../fixtures/recv_marker_te
 static ETS_BASIC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_basic_test.beam");
 
 // ---------------------------------------------------------------------------
+// v0.4 G3: hot reload polish fixture.
+// Exercises code_change/3 callback via sys:suspend + sys:change_code +
+// sys:resume; validates the full gen_server system_code_change/4 chain.
+// OTP: gen_server.erl:2667, sys.erl:do_cmd/8 (suspended + change_code arm).
+// ---------------------------------------------------------------------------
+
+static G3_CODE_CHANGE_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_code_change_test.beam");
+
+// ---------------------------------------------------------------------------
 // OTP behaviour modules from the pinned OTP installation.
 // Source: OTP 28.3, stdlib-7.2, kernel-10.5.
 // These are the canonical .beam files DREAM must be compatible with.
@@ -170,6 +179,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "map_ops_test" => MAP_OPS_TEST_BEAM,
         // v0.4 A5 fix-pass: ETS basic round-trip.
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
+        // v0.4 G3: hot reload polish (code_change/3 callback chain).
+        "g3_code_change_test" => G3_CODE_CHANGE_TEST_BEAM,
         "select_arity_test" => SELECT_ARITY_TEST_BEAM,
         "trim_test" => TRIM_TEST_BEAM,
         "try_catch_test" => TRY_CATCH_TEST_BEAM,
@@ -245,6 +256,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g1d_sup_driver",
         "g1d_sup_probe",
         "g1d_sup_smoke",
+        "g3_code_change_test",
         "gc_stress",
         "guards",
         "jump_test",
@@ -335,11 +347,12 @@ mod tests {
     #[test]
     fn list_fixtures_returns_expected_names_in_sorted_order() {
         let names = list_fixtures();
-        // 7 original + 4 G1 user + 1 G1b driver + 5 G1d (driver + sup_drv +
-        // smoke + probe + statem) + 15 OTP + 8 A1a + 1 A1b (try_catch_test) +
-        // 1 A1c (fun_call_test) + 1 A1d (recv_marker_test) + 1 A5 (ets_basic_test)
-        // = 44.
-        assert_eq!(names.len(), 44, "expected 44 fixtures; got {names:?}");
+        // 7 original + 4 G1 user + 1 G1b driver
+        // + 5 G1d (sup_driver, sup_smoke, sup_probe, sup_drv, statem)
+        // + 15 OTP + 8 A1a + 1 A1b (try_catch_test) + 1 A1c (fun_call_test)
+        // + 1 A1d (recv_marker_test) + 1 A5 (ets_basic_test)
+        // + 1 G3 (g3_code_change_test) = 45.
+        assert_eq!(names.len(), 45, "expected 45 fixtures; got {names:?}");
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
@@ -433,6 +446,7 @@ mod tests {
             "g1d_sup_driver",
             "g1d_sup_probe",
             "g1d_sup_smoke",
+            "g3_code_change_test",
             "gc_stress",
             "guards",
             "jump_test",

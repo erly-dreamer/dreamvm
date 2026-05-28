@@ -1569,4 +1569,86 @@ mod tests {
             );
         }
     }
+
+    // -----------------------------------------------------------------------
+    // G3: hot reload polish -- code_change/3 callback wiring.
+    //
+    // These tests verify the code_change/3 acceptance path:
+    //   g3_code_change_test:run/0 exercises:
+    //     gen_server:start_link/3
+    //     sys:suspend/1         -- process must be suspended before change_code
+    //     sys:change_code/4     -- triggers gen_server:system_code_change/4
+    //                          -> Module:code_change/3 callback
+    //     sys:resume/1          -- resumes after code change
+    //     gen_server:call/2     -- verifies state was mutated by code_change/3
+    //     gen_server:stop/1
+    //
+    // OTP citations:
+    //   sys:change_code/4  -- lib/stdlib/src/sys.erl:change_code/4
+    //   sys:suspend/1      -- lib/stdlib/src/sys.erl:suspend/1
+    //   sys:resume/1       -- lib/stdlib/src/sys.erl:resume/1
+    //   gen_server:system_code_change/4 -- lib/stdlib/src/gen_server.erl:2667
+    //   sys:do_cmd/8 (suspended + change_code arm) -- lib/stdlib/src/sys.erl:948
+    //   sys:do_change_code/5 -- lib/stdlib/src/sys.erl:1073
+    //
+    // Note on sys:change_code return value (OTP verified):
+    //   do_change_code destructures system_code_change/4's {ok, NewMisc} as
+    //   {Res=ok, NMisc=NewMisc}. handle_system_msg replies with Res=ok.
+    //   sys:change_code/4 therefore returns ok on success.
+    //
+    // Note on sys:suspend requirement (OTP verified):
+    //   sys:do_cmd only handles {change_code,...} when SysState =:= suspended.
+    //   The fixture calls sys:suspend(Pid) first, then sys:change_code/4.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn g3_code_change_fixture_lowers_to_ir() {
+        // Structural sanity: g3_code_change_test.beam must parse + lower
+        // to DREAM IR without error. If this fails, the whole G3 suite is moot.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g3_code_change_test"))
+            .expect("g3_code_change_test.beam must parse and lower to IR");
+    }
+
+    #[test]
+    fn g3_code_change_full_lifecycle() {
+        // G3 Item 2 DoD: code_change/3 callback chain works end-to-end.
+        //
+        // Loads the full OTP behaviour stack (same as G1b) plus
+        // g3_code_change_test, then calls g3_code_change_test:run/0 via
+        // run_scheduled. The driver exercises:
+        //   1. gen_server:start_link -> {ok, Pid} (state = 1)
+        //   2. gen_server:call(get) -> 1
+        //   3. sys:suspend(Pid) -> ok
+        //   4. sys:change_code(Pid, g3_code_change_test, undefined, double) -> ok
+        //      (triggers code_change/3 which doubles state: 1 -> 2)
+        //   5. sys:resume(Pid) -> ok
+        //   6. gen_server:call(get) -> 2
+        //   7. gen_server:stop -> ok
+        //   returns: pass
+        //
+        // If this test fails with a specific error, the error message will
+        // indicate which part of the chain is not yet implemented.
+        // Prerequisites: G1b passes (gen_server lifecycle ok).
+        let mut vm = build_gen_server_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g3_code_change_test"))
+            .expect("g3_code_change_test.beam must load");
+
+        let result = vm
+            .run_scheduled("g3_code_change_test", "run", &[])
+            .expect("g3_code_change_test:run/0 must complete without error");
+
+        assert!(
+            matches!(result.0, Repr::Atom(_)),
+            "g3_code_change_test:run/0 must return an atom (`pass`), got: {:?}",
+            result
+        );
+        if let Repr::Atom(idx) = &result.0 {
+            let name = idx.atom().as_str();
+            assert_eq!(
+                name, "pass",
+                "g3_code_change_test:run/0 must return `pass`, got atom `{name}`"
+            );
+        }
+    }
 }

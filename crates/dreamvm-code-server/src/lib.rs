@@ -61,10 +61,12 @@
 //!
 //! See `docs/crates/dreamvm-code-server.md` for the canonical scope doc.
 
+pub mod async_loader;
 pub mod boot;
 pub mod purger;
 pub mod registry;
 
+pub use async_loader::{AsyncLoaderError, load_beam_file};
 pub use boot::{
     BootInstruction, BootScript, BootScriptError, interpret_boot_script, parse_boot_script,
 };
