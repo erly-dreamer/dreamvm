@@ -142,14 +142,27 @@ unsafe impl Sync for CompiledFunction {}
 // JitCache
 // ---------------------------------------------------------------------------
 
-/// Cache key: packed atom identity + arity.
-type CacheKey = (u64, u32);
+/// Cache key: canonical atom identity + arity.
+///
+/// `AtomIndex`'s `Eq` and `Hash` delegate to the wrapped `erly_symbols::Atom`
+/// (see `dreamvm_term::AtomIndex` -- its `PartialEq` / `Hash` impls compare
+/// and hash `self.atom`, not `self.packed`). Using `AtomIndex` directly as
+/// the key therefore gives correct deduplication across module reloads and
+/// differing generation/index values that represent the same atom name.
+///
+/// The previous key was `(name.as_packed(), arity)`, which compared raw u64
+/// packed bits. Two `AtomIndex` values wrapping the same atom but carrying
+/// different generation counters (e.g. after a reload) or different table
+/// indices (e.g. table-free `pack(a, 0, 0)` vs. intern-assigned `pack(a, N,
+/// G)`) would hash and compare differently, causing spurious cache misses or
+/// stale interpreter-only marks for the same logical function.
+type CacheKey = (AtomIndex, u32);
 
 fn cache_key(name: &AtomIndex, arity: u32) -> CacheKey {
-    (name.as_packed(), arity)
+    (name.clone(), arity)
 }
 
-/// Cache mapping `(function_atom_packed, arity)` to compiled or interpreter entries.
+/// Cache mapping `(function_atom, arity)` to compiled or interpreter entries.
 pub struct JitCache {
     /// Functions successfully JIT-compiled.
     pub compiled: HashMap<CacheKey, CompiledFunction>,
@@ -1464,6 +1477,84 @@ pub fn run_or_interpret(
     }
 
     call_function(module, function, args, bif_table)
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two `AtomIndex` values wrapping the same canonical atom but carrying
+    /// different packed bits (different table index and generation) must
+    /// produce the same `CacheKey` and therefore hit the same cache entry.
+    ///
+    /// This is the invariant broken by the old `(name.as_packed(), arity)` key:
+    /// `as_packed()` returns raw u64 bits that differ across module generations
+    /// and table-free `pack(a, 0, 0)` vs. intern-assigned `pack(a, N, G)`.
+    /// The fix keys on `AtomIndex` directly; its `Eq`/`Hash` delegate to the
+    /// canonical `erly_symbols::Atom` (see `dreamvm_term::AtomIndex`).
+    #[test]
+    fn cache_key_is_canonical_not_packed() {
+        // Construct two AtomIndex values for the same atom name with different
+        // packed bits (index=1,gen=0 vs. index=99,gen=15).
+        let atom: erly_symbols::Atom = "my_func".parse().expect("valid atom");
+        let idx_a = AtomIndex::pack(atom.clone(), 1, 0);
+        let idx_b = AtomIndex::pack(atom.clone(), 99, 15);
+
+        // Sanity: packed bits differ, canonical equality holds.
+        assert_ne!(
+            idx_a.as_packed(),
+            idx_b.as_packed(),
+            "test requires different packed bits"
+        );
+        assert_eq!(idx_a, idx_b, "AtomIndex Eq must delegate to canonical atom");
+
+        let key_a = cache_key(&idx_a, 2);
+        let key_b = cache_key(&idx_b, 2);
+
+        assert_eq!(
+            key_a, key_b,
+            "cache_key must be equal for canonically-equal AtomIndex values \
+             regardless of packed bits (index/generation)"
+        );
+
+        // Verify HashMap deduplication: inserting under idx_a and looking up
+        // under idx_b must find the same entry.
+        let mut map: HashMap<CacheKey, &'static str> = HashMap::new();
+        map.insert(cache_key(&idx_a, 2), "compiled");
+        assert_eq!(
+            map.get(&cache_key(&idx_b, 2)).copied(),
+            Some("compiled"),
+            "lookup under different-packed-bits AtomIndex must hit the same entry"
+        );
+
+        // Different arity still misses.
+        assert!(
+            !map.contains_key(&cache_key(&idx_b, 3)),
+            "different arity must not collide"
+        );
+    }
+
+    /// Different atom names must not share a cache entry even if their packed
+    /// representations happen to collide (index and generation are the same).
+    #[test]
+    fn cache_key_distinguishes_different_atoms() {
+        let foo: erly_symbols::Atom = "foo".parse().expect("valid");
+        let bar: erly_symbols::Atom = "bar".parse().expect("valid");
+        // Give them the same index+generation to ensure only the atom name
+        // drives separation.
+        let idx_foo = AtomIndex::pack(foo, 1, 0);
+        let idx_bar = AtomIndex::pack(bar, 1, 0);
+
+        assert_ne!(
+            cache_key(&idx_foo, 1),
+            cache_key(&idx_bar, 1),
+            "different atoms must produce different cache keys"
+        );
+    }
 }
 
 /// Execute native code at `code_ptr` with the given arguments.
