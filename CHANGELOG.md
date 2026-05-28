@@ -3,6 +3,37 @@
 All notable changes to DREAM are documented here. Format roughly
 follows Keep a Changelog; pre-1.0 versioning per ADR 0007.
 
+## [Unreleased]
+
+Post-v0.4 cleanup pass (no new milestone; hygiene + correctness).
+
+### Changes
+
+- **apply_fun unsafe removed**: `BifProcess` gains a `Ctx` GAT; the
+  raw-pointer escape hatch in `ProcessImpl::apply_fun` and the
+  `BifCtx`/`BifCtxHandle` indirection are deleted; `dreamvm-interp`
+  is back to `unsafe_code = forbid` (closes ADR 0009 deviation).
+- **Process name registry**: `ProcessTable` now owns the registered-name
+  table; `register/2`, `unregister/1`, `whereis/1`, `registered/0` are
+  live; `gen_server:start_link({local, Name}, ...)` registers correctly.
+- **BIFs added**: `erlang:phash2/1,2` (BEAM-exact); `io:format/1,2` and
+  `io:fwrite/1,2`; `term_to_binary/1` and `binary_to_term/1` (via new
+  `dreamvm-etf` crate).
+- **Signal / cluster fixes**: signal-queue drain order locked at
+  `LoopRec`; apply_fun recursion depth-guard (`system_limit`); hibernate
+  GC roots fixed; stacktrace catch error-class wrap; reduction-boundary
+  preemption + signal check wired.
+- **Timer wheel**: new `dreamvm-timer` crate; `start_timer/cancel_timer`
+  are real; scheduler polls expiry each slot.
+- **Float Display**: `impl Display for Term` matches OTP
+  `io_lib:format("~p", _)` float semantics.
+- **Tokio-runtime safety**: `bif-inet` and `bif-ssl` use `Handle::try_current`
+  + `block_on` fallback; safe inside and outside a tokio runtime.
+- **Dispatch modularization**: `dreamvm-interp` dispatch loop split into
+  per-category submodules (data, guards, maps, control).
+- **Layer-8 restructure**: `dreamvm-node` moves to layer 9; `dreamvm-cli`
+  moves to layer 9; `dreamvm-distribution` stays at layer 8.
+
 ## [0.4.0] -- 2026-05-28
 
 The OTP-behaviour-end-to-end + Phoenix-readiness-substrate release.
@@ -21,8 +52,7 @@ both pass: a real `gen_server:start_link/3` returns `{ok, Pid}`,
 terminates cleanly, and a `supervisor:start_link/2` with
 `one_for_one` strategy correctly restarts a worker after
 `exit(Pid, kill)`. Workspace ships at 1379 tests passing / 0
-failed / 2 ignored (the 2 are pre-existing macro doctests, not
-functional ignores).
+failed / 0 ignored.
 
 ### What landed
 
