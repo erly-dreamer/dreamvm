@@ -26,6 +26,7 @@
 //! ```
 
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::thread;
@@ -65,28 +66,80 @@ pub const OTP_VERSION_ENV: &str = "ERLY_OTP_VERSION";
 /// toolchain paired with [`OTP_VERSION_ENV`].
 pub const ELIXIR_VERSION_ENV: &str = "ERLY_ELIXIR_VERSION";
 
-/// The OTP major-release prefix the mise.toml-pinned toolchain
-/// reports via `erlang:system_info(otp_release)`.
-///
-/// Consumers that need to assert "remote BEAM matches the pinned
-/// toolchain" in a realotp suite do
-/// `assert!(s.starts_with(EXPECTED_OTP_RELEASE))`. The constant lives
-/// here so the assertion does not duplicate the literal across six
-/// crates' realotp tests; bump it in lock-step with `mise.toml`'s
-/// `erlang` entry.
-pub const EXPECTED_OTP_RELEASE: &str = "29";
-
-/// Convenience accessor for [`EXPECTED_OTP_RELEASE`].
+/// Return the OTP major-release prefix the selected or canonical
+/// toolchain reports via `erlang:system_info(otp_release)`.
 ///
 /// Returns the major release from [`OTP_VERSION_ENV`] when a matrix row
-/// is active, otherwise the same string the constant carries.
+/// is active, otherwise derives the canonical major from the top-level
+/// `otp-matrix.toml`.
 pub fn expected_otp_release() -> String {
-    selected_otp_version()
+    let selected = selected_otp_version()
         .as_deref()
-        .and_then(|version| version.split('.').next())
-        .filter(|major| !major.is_empty())
-        .unwrap_or(EXPECTED_OTP_RELEASE)
-        .to_string()
+        .and_then(otp_major_from_version)
+        .map(str::to_string);
+    selected
+        .or_else(|| canonical_otp_major_from_matrix().map(|major| major.to_string()))
+        .expect("could not determine canonical OTP major from otp-matrix.toml")
+}
+
+/// Return the expected OTP major as an integer.
+pub fn expected_otp_major() -> u32 {
+    expected_otp_release()
+        .parse()
+        .expect("expected OTP release is a major integer")
+}
+
+fn otp_major_from_version(version: &str) -> Option<&str> {
+    version.split('.').next().filter(|major| !major.is_empty())
+}
+
+fn canonical_otp_major_from_matrix() -> Option<u32> {
+    let matrix_path = find_workspace_file("otp-matrix.toml")?;
+    let text = std::fs::read_to_string(matrix_path).ok()?;
+    let mut in_canonical = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_canonical = trimmed == "[canonical]";
+            continue;
+        }
+        if !in_canonical {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("erlang") else {
+            continue;
+        };
+        let Some((_, value)) = rest.split_once('=') else {
+            continue;
+        };
+        let version = value.trim().trim_matches('"');
+        return otp_major_from_version(version)?.parse().ok();
+    }
+    None
+}
+
+fn find_workspace_file(name: &str) -> Option<PathBuf> {
+    let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    loop {
+        let candidate = dir.join(name);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+
+    let mut dir = std::env::current_dir().ok()?;
+    loop {
+        let candidate = dir.join(name);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
 }
 
 /// Return the selected OTP version from [`OTP_VERSION_ENV`], if set.
@@ -207,11 +260,21 @@ fn epmd_available_for(otp_version: Option<&str>) -> bool {
         .arg("-version")
         .output()
     {
-        Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
-        Err(_) => {
-            eprintln!("hint: `epmd` not found for selected OTP; install via `mise install`");
-            false
+        Ok(out) => {
+            let available =
+                out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty();
+            if !available {
+                return matrix_required_unavailable(
+                    otp_version,
+                    "`epmd` returned unexpected output for selected OTP",
+                );
+            }
+            true
         }
+        Err(_) => matrix_required_unavailable(
+            otp_version,
+            "`epmd` not found for selected OTP; install via `mise install`",
+        ),
     }
 }
 
@@ -229,10 +292,10 @@ fn erl_available_for(otp_version: Option<&str>) -> bool {
         .output()
     {
         Ok(_) => true,
-        Err(_) => {
-            eprintln!("hint: `erl` not found for selected OTP; install via `mise install`");
-            false
-        }
+        Err(_) => matrix_required_unavailable(
+            otp_version,
+            "`erl` not found for selected OTP; install via `mise install`",
+        ),
     }
 }
 
@@ -240,16 +303,47 @@ fn erl_available_for(otp_version: Option<&str>) -> bool {
 /// when it is not.
 ///
 /// Tests that compile Elixir source at runtime use this guard alongside
-/// [`epmd_available`] and [`erl_available`] to skip gracefully when the
-/// Elixir toolchain is absent.
+/// [`epmd_available`] and [`erl_available`]. Normal non-matrix runs skip
+/// gracefully when the Elixir toolchain is absent; row-selected matrix runs
+/// fail closed when [`ELIXIR_VERSION_ENV`] or [`OTP_VERSION_ENV`] is set.
 pub fn elixirc_available() -> bool {
     match elixir_command("elixirc").arg("--version").output() {
-        Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
+        Ok(out) => {
+            let available =
+                out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty();
+            if !available
+                && (selected_otp_version().is_some() || selected_elixir_version().is_some())
+            {
+                panic!("elixirc returned unexpected output for selected matrix row");
+            }
+            available
+        }
         Err(_) => {
+            let required = selected_otp_version().is_some() || selected_elixir_version().is_some();
+            if required {
+                panic!("elixirc unavailable for selected matrix row; install via `mise install`");
+            }
             eprintln!("hint: `elixirc` not found on PATH; install Elixir via `mise install`");
             false
         }
     }
+}
+
+fn matrix_required_unavailable(otp_version: Option<&str>, message: &str) -> bool {
+    if otp_version.is_some() {
+        panic!("{message}");
+    }
+    eprintln!("hint: {message}");
+    false
+}
+
+fn fixture_unavailable<T>(spec: &OtpNodeSpec, message: impl AsRef<str>) -> Option<T> {
+    let message = message.as_ref();
+    if spec.otp_version.is_some() {
+        panic!("{message}");
+    }
+    eprintln!("erly-otp-harness: {message}; skipping");
+    None
 }
 
 /// Return the `lib/elixir/ebin` directory for the `elixirc` binary
@@ -471,8 +565,10 @@ impl OtpFixture {
     /// - the EPMD readiness probe times out within
     ///   `spec.readiness_timeout`.
     ///
-    /// All four shapes are handled by skipping the test (the historic
-    /// realotp behaviour) rather than panicking.
+    /// Normal non-matrix runs handle all four shapes by skipping the test
+    /// (the historic realotp behaviour). Row-selected matrix runs fail closed
+    /// instead: when `spec.otp_version` is set, fixture startup failures panic
+    /// so `preflight-matrix` cannot silently pass a broken row.
     pub fn start(spec: &OtpNodeSpec) -> Option<Self> {
         if !epmd_available_for(spec.otp_version.as_deref())
             || !erl_available_for(spec.otp_version.as_deref())
@@ -484,7 +580,10 @@ impl OtpFixture {
             .expect("FIXTURE_START_LOCK poisoned");
         let epmd_port = free_port();
         let dist_port = free_port();
-        let epmd = EpmdGuard::start_with_version(epmd_port, spec.otp_version.as_deref())?;
+        let epmd = match EpmdGuard::start_with_version(epmd_port, spec.otp_version.as_deref()) {
+            Some(epmd) => epmd,
+            None => return fixture_unavailable(spec, "failed to spawn epmd"),
+        };
         let node_name = format!("{}@127.0.0.1", spec.short_name);
 
         // ERL_EPMD_PORT is read by erlexec.c's add_epmd_port() and injected
@@ -510,7 +609,10 @@ impl OtpFixture {
         for pa_path in &spec.extra_pa {
             cmd.arg("-pa").arg(pa_path);
         }
-        let erl_child = cmd.arg("-eval").arg(&spec.eval).spawn().ok()?;
+        let erl_child = match cmd.arg("-eval").arg(&spec.eval).spawn() {
+            Ok(child) => child,
+            Err(e) => return fixture_unavailable(spec, format!("failed to spawn erl: {e}")),
+        };
         let node_guard = OtpNodeGuard { child: erl_child };
 
         if !poll_epmd_for_node(epmd_port, &spec.short_name, spec.readiness_timeout) {
@@ -521,7 +623,13 @@ impl OtpFixture {
                  within {:?}; skipping",
                 spec.short_name, spec.readiness_timeout,
             );
-            return None;
+            return fixture_unavailable(
+                spec,
+                format!(
+                    "node `{}` did not register with epmd within {:?}",
+                    spec.short_name, spec.readiness_timeout
+                ),
+            );
         }
 
         let peer_node_name = match NodeName::parse(&node_name) {
@@ -531,7 +639,12 @@ impl OtpFixture {
                     "erly-otp-harness: invalid node name `{node_name}`: {e}; \
                      check that short_name does not contain `@`; skipping"
                 );
-                return None;
+                return fixture_unavailable(
+                    spec,
+                    format!(
+                        "invalid node name `{node_name}`: {e}; check that short_name does not contain `@`"
+                    ),
+                );
             }
         };
         let fixture = Self {
@@ -563,7 +676,13 @@ impl OtpFixture {
                  to application_controller running set within {:?}; skipping",
                 spec.short_name, spec.readiness_timeout,
             );
-            return None;
+            return fixture_unavailable(
+                spec,
+                format!(
+                    "node `{}` did not promote kernel + stdlib to application_controller running set within {:?}",
+                    spec.short_name, spec.readiness_timeout
+                ),
+            );
         }
         Some(fixture)
     }
@@ -784,11 +903,11 @@ impl OtpFixture {
 }
 
 // ---------------------------------------------------------------------------
-// compile_and_load -- compile Erlang source against the pinned `erlc` and
-// load the resulting .beam onto the running peer via code:load_binary/3.
+// compile_and_load -- compile Erlang source against the fixture-selected
+// `erlc` and load the resulting .beam onto the running peer via
+// code:load_binary/3.
 // ---------------------------------------------------------------------------
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static COMPILE_AND_LOAD_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -874,7 +993,7 @@ impl std::fmt::Display for CompileAndLoadError {
 impl std::error::Error for CompileAndLoadError {}
 
 impl OtpFixture {
-    /// Compile Erlang `source` via the mise-pinned `erlc` and load
+    /// Compile Erlang `source` via the fixture-selected `erlc` and load
     /// the resulting `.beam` onto the running peer via
     /// `code:load_binary/3`. Returns the loaded module's atom.
     ///
@@ -884,17 +1003,17 @@ impl OtpFixture {
     /// module names are not supported.
     ///
     /// Mirrors the offline compilation pattern in
-    /// `erly-companion-beams` (compile against the mise-pinned
-    /// toolchain, ship `.beam` bytes, `code:load_binary/3`), but
-    /// drives it dynamically at test time. Intended for tests that
-    /// need a realistic OTP callback module (a supervisor
-    /// behaviour, a gen_server, custom code-server entries) that
-    /// stdlib-only `-eval` cannot express.
+    /// `erly-companion-beams` (compile with the selected OTP toolchain,
+    /// ship `.beam` bytes, `code:load_binary/3`), but drives it
+    /// dynamically at test time. Intended for tests that need a
+    /// realistic OTP callback module (a supervisor behaviour, a
+    /// gen_server, custom code-server entries) that stdlib-only `-eval`
+    /// cannot express.
     ///
-    /// `erlc` is invoked from `PATH`. The harness assumes the
-    /// surrounding test environment is already running under the
-    /// mise-pinned toolchain (the fact that `OtpFixture::start`
-    /// succeeded implies `erl` resolved correctly).
+    /// When the fixture was started with an explicit OTP version,
+    /// `erlc` is invoked through `mise exec erlang@<version>`. Otherwise
+    /// it preserves the normal developer behavior and invokes `erlc`
+    /// from `PATH`.
     ///
     /// Side effects on the peer persist until the fixture drops:
     /// the loaded module stays loaded, processes that called into

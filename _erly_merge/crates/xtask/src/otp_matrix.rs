@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -119,6 +120,7 @@ fn validate_matrix_shape(matrix: &OtpMatrix) -> Result<(), String> {
 }
 
 fn validate_elixir_rows(matrix: &OtpMatrix) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
     for row in &matrix.elixir_rows {
         let Some(erlang_row) = matrix
             .erlang_rows
@@ -130,6 +132,12 @@ fn validate_elixir_rows(matrix: &OtpMatrix) -> Result<(), String> {
                 row.erlang
             ));
         };
+        if !seen.insert(row.erlang.as_str()) {
+            return Err(format!(
+                "Elixir matrix has more than one row for Erlang {}",
+                row.erlang
+            ));
+        }
         let suffix = format!("-otp-{}", erlang_row.major);
         if !row.elixir.ends_with(&suffix) {
             return Err(format!(
@@ -141,6 +149,14 @@ fn validate_elixir_rows(matrix: &OtpMatrix) -> Result<(), String> {
             return Err(format!(
                 "Elixir version {:?} must be an exact version, not a tool alias",
                 row.elixir
+            ));
+        }
+    }
+    for row in &matrix.erlang_rows {
+        if !seen.contains(row.version.as_str()) {
+            return Err(format!(
+                "Elixir matrix must name one row for Erlang {}",
+                row.version
             ));
         }
     }

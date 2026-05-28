@@ -126,9 +126,8 @@ or `fixed: <release>` (merged + shipped).
   setup.
 
   Code path is stable: the explicit timeout-path trace emission has
-  shipped since OTP 21.0 (commit `81a6adab69`, August 2017) and is
-  present in every OTP version from 21 through the current 29.0-rc3
-  master. Not a regression in OTP 28; a long-standing behaviour.
+  shipped since OTP 21.0 and is present through OTP 29.0.1. Not a
+  regression in OTP 28; a long-standing behaviour.
 
   The `erlang:trace/3` documentation describes the `'receive'` flag
   as "trace messages received by the process," which arguably should

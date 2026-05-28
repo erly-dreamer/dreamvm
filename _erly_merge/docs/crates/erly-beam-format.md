@@ -352,9 +352,8 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
 
 - **Real fixtures.** Committed BEAMs covering: an Erlang module
   (small + idiomatic), an Elixir module (with `:elixir_erl`
-  Dbgi), a Gleam module (Erlang-emitted target), a pre-OTP-28
-  module (compressed `LitT`), and an OTP-28 module
-  (uncompressed `LitT`). Stored under
+  Dbgi), a Gleam module (Erlang-emitted target), and an OTP-28
+  module (uncompressed `LitT`). Stored under
   `crates/erly-beam-format/tests/fixtures/`. The
   cross-language Gleam fixture from `erly-symbols` is reused
   where it fits.

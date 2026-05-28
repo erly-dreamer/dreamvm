@@ -36,6 +36,13 @@ fn otp_command(program: &str) -> Command {
     }
 }
 
+fn matrix_row_required() -> bool {
+    std::env::var("ERLY_OTP_VERSION")
+        .ok()
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+}
+
 struct EpmdGuard {
     child: Child,
     port: u16,
@@ -97,7 +104,11 @@ impl Drop for EpmdGuard {
 }
 
 fn epmd_available() -> bool {
-    otp_command("epmd").arg("-version").output().is_ok()
+    let available = otp_command("epmd").arg("-version").output().is_ok();
+    if !available && matrix_row_required() {
+        panic!("epmd unavailable for selected OTP row");
+    }
+    available
 }
 
 #[test]

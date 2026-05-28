@@ -17,10 +17,9 @@ every consumer's tests were duplicating:
    registered** (replacing the fixed `thread::sleep(800ms)`
    that five crates copied), and expose typed guards that tear
    the processes down on `Drop`. Plus the
-   [`EXPECTED_OTP_RELEASE`] constant, [`expected_otp_release`]
-   accessor, and OTP command helpers so realotp assertions and
-   subprocesses can follow either the canonical `mise.toml` pin
-   or an explicit matrix row.
+   [`expected_otp_release`] accessor and OTP command helpers so
+   realotp assertions and subprocesses can follow either the
+   canonical `otp-matrix.toml` pin or an explicit matrix row.
 
 2. **Mock-adapter scaffolding (`mock` feature).** The
    `RecordingAdapter` / `extract_alias` /
@@ -213,8 +212,8 @@ impl OtpFixture {
     /// the peer's own teardown of that atom.
     pub fn wait_for_registered_name(&self, name: &str, budget: Duration) -> bool;
 
-    /// Compile Erlang `source` via the mise-pinned `erlc` and
-    /// load the resulting `.beam` onto the running peer via
+    /// Compile Erlang `source` via the fixture-selected `erlc`
+    /// and load the resulting `.beam` onto the running peer via
     /// `code:load_binary/3`. Returns the loaded module's atom.
     /// Source must begin with `-module(Name).` (bare-atom form
     /// only; the helper parses the name to determine the .beam
@@ -255,11 +254,11 @@ pub enum CompileAndLoadError {
     UnexpectedReply(Term),
 }
 
-/// The OTP major-release prefix the mise.toml-pinned toolchain
-/// reports via `erlang:system_info(otp_release)`.
-pub const EXPECTED_OTP_RELEASE: &str;
-
+/// The OTP major-release prefix the selected or canonical
+/// toolchain reports via `erlang:system_info(otp_release)`.
 pub fn expected_otp_release() -> String;
+
+pub fn expected_otp_major() -> u32;
 
 /// One step of a [`poll_until`] iteration.
 pub enum PollStep<T> {
@@ -631,10 +630,10 @@ each, with `cite` pointing at the implementation.
 - `OtpFixture::start`, `OtpNodeSpec`, `EpmdGuard`,
   `OtpNodeGuard`, `free_port`, `epmd_available`,
   `erl_available` implemented per the shapes above.
-- `EXPECTED_OTP_RELEASE` constant and `expected_otp_release()`
-  accessor present; the constant tracks `mise.toml` and the
-  accessor follows `ERLY_OTP_VERSION` during release-matrix
-  runs.
+- `expected_otp_release()` and `expected_otp_major()`
+  accessors present; they derive the canonical value from
+  `otp-matrix.toml` and follow `ERLY_OTP_VERSION` during
+  release-matrix runs.
 - `otp_command`, `otp_command_for`, `selected_otp_version`, and
   `OtpNodeSpec::otp_version` present so live tests can run
   against an explicit peer OTP version without changing PATH.
@@ -669,8 +668,8 @@ each, with `cite` pointing at the implementation.
     `erly-instrument-blocking`, `erly-msacc-blocking`) depend with
     `features = ["mock"]` and use `mock::MockAdapter` rather
     than inline duplicates.
-  - The `s.starts_with("28")` literal in each realotp suite
-    is replaced with `expected_otp_release()`.
+  - Hard-coded OTP-major assertions in each realotp suite are
+    replaced with `expected_otp_release()`.
 - All five gates green
   (`cargo build --workspace`, `cargo test --workspace`,
   `cargo clippy --workspace --all-targets -- -D warnings`,

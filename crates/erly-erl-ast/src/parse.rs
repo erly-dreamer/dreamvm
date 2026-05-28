@@ -126,6 +126,7 @@ fn parse_attribute_form(term: Term) -> Result<Form, ParseError> {
         "export" => parse_export_attribute(anno, value_term),
         "import" => parse_import_attribute(anno, value_term),
         "import_record" => parse_import_record_attribute(anno, value_term),
+        "export_record" => parse_export_record_attribute(anno, value_term),
         "file" => parse_file_attribute(anno, value_term),
         "behaviour" | "behavior" => parse_behaviour_attribute(anno, attr_name, value_term),
         "compile" => Ok(Form::Compile {
@@ -204,6 +205,16 @@ fn parse_import_record_attribute(anno: crate::anno::Anno, value: Term) -> Result
         entries,
         anno,
     })
+}
+
+/// `{attribute, ANNO, export_record, [Name, ...]}` -> `Form::ExportRecord`.
+fn parse_export_record_attribute(anno: crate::anno::Anno, value: Term) -> Result<Form, ParseError> {
+    let name_terms = expect_list_proper(value)?;
+    let mut entries = Vec::with_capacity(name_terms.len());
+    for name_term in name_terms {
+        entries.push(expect_atom(name_term)?);
+    }
+    Ok(Form::ExportRecord { entries, anno })
 }
 
 /// `{attribute, ANNO, file, {"path", Line}}` -> `Form::File`.

@@ -93,6 +93,8 @@ consumers that want the original sequence get it.
   `-import(M, [...]).`
 - `ImportRecord { module: Atom, entries: Vec<Atom>, anno: Anno }` -
   `-import_record(M, [R, ...]).` for OTP 29 native records.
+- `ExportRecord { entries: Vec<Atom>, anno: Anno }` -
+  `-export_record([R, ...]).` for OTP 29 native records.
 - `File { path: String, line: i64, anno: Anno }` -
   `-file("path", Line).`
 - `Behaviour { name: Atom, attribute_atom: Atom, anno: Anno }`

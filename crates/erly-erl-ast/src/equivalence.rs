@@ -79,6 +79,10 @@ fn normalise_form(form: Form) -> Form {
             entries,
             anno: Anno::default(),
         },
+        Form::ExportRecord { entries, .. } => Form::ExportRecord {
+            entries,
+            anno: Anno::default(),
+        },
         // Form::File is filtered out by for_equivalence before this function
         // is called; this arm is a passthrough for exhaustiveness only.
         Form::File { path, line, .. } => Form::File {

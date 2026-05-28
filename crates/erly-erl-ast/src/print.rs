@@ -197,6 +197,16 @@ impl Printer {
                 }
                 self.push("]).\n");
             }
+            Form::ExportRecord { entries, .. } => {
+                self.push("-export_record([");
+                for (i, entry) in entries.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    print_atom(self, entry);
+                }
+                self.push("]).\n");
+            }
             Form::File { path, line, .. } => {
                 self.push("-file(\"");
                 // Escape the path string.

@@ -109,12 +109,16 @@ fn nested_round_trips() {
 /// `false` when the binary is absent so the test returns early instead of
 /// failing in a toolchain-less environment.
 fn escript_available() -> bool {
-    otp_command("escript")
+    let available = otp_command("escript")
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok()
+        .is_ok();
+    if !available && matrix_row_required() {
+        panic!("escript unavailable for selected OTP row");
+    }
+    available
 }
 
 fn otp_command(program: &str) -> Command {
@@ -129,6 +133,13 @@ fn otp_command(program: &str) -> Command {
         }
         _ => Command::new(program),
     }
+}
+
+fn matrix_row_required() -> bool {
+    std::env::var("ERLY_OTP_VERSION")
+        .ok()
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
 }
 
 fn assert_round_trips(beam: &[u8], desc: &str) {

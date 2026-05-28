@@ -1496,11 +1496,10 @@ rather than kept for history.
    the allocation cost matters.
 5. **Oracle scope: cross-version peers** (deferred; probe
    extension and CI bandwidth). The probe runs one OTP
-   version (whatever `mise.toml` pins). Running against
-   multiple pinned OTP versions (`OTP-23`, `OTP-25`,
-   `OTP-26`, `OTP-27`) catches version-specific
-   regressions. Trigger: CI bandwidth and the xtask
-   multi-version probe work.
+   version (whatever `mise.toml` pins). Running against the
+   exact supported peer rows from `otp-matrix.toml` catches
+   version-specific regressions. Trigger: CI bandwidth and
+   the xtask multi-version probe work.
 6. **`Connection` keep-alive semantics on the state-machine
    side** (deferred; timer-wheel design). The current release
    owns no clock; the adapter's timer wheel emits

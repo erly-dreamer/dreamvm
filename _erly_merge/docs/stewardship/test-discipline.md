@@ -98,9 +98,10 @@ The matrix gate does not repeat every workspace unit test for
 every OTP major. It runs the full canonical preflight once, then
 reruns only live OTP-facing test binaries for each `[[erlang]]`
 row with `ERLY_OTP_VERSION` set. The selected live lane includes
-real OTP peers and the row-pure `erly-erl-rewrite` realfixture
-tests; synthetic unit tests and committed-fixture parsers stay in
-the canonical preflight.
+real OTP peers, the row-pure `erly-erl-rewrite` realfixture
+tests, and `erly-otp-harness::compile_and_load` coverage for
+the row-aware `erlc` path; synthetic unit tests and committed-
+fixture parsers stay in the canonical preflight.
 
 Elixir-dependent form-patch tests are routed separately using
 the `fp_elixir_` test-name prefix. Those tests run once per

@@ -71,7 +71,8 @@
 //!   gen-companion-beams        Compile `erly_companion.erl` against every OTP major
 //!                              in the supported matrix and write the resulting .beam
 //!                              blobs to `crates/erly-companion-beams/beams/`.
-//!                              Requires mise + OTP 26/27/28 (pinned via `mise.toml`).
+//!                              Requires mise plus every Erlang row in
+//!                              `otp-matrix.toml`.
 //!   check-companion-beams      Re-compile every matrix row into a tempdir and
 //!                              byte-compare against the committed .beam blobs.
 //!                              Fails on drift; part of `preflight`.
@@ -621,7 +622,8 @@ fn cmd_preflight() -> Result<(), String> {
 
 const LIVE_OTP_NEXTEST_FILTER: &str = "((binary(realotp) | binary(cluster_realotp) | \
 binary(round_trip_realotp) | binary(realepmd) | binary(realdns)) and not test(/fp_elixir_/)) | \
-(package(erly-erl-rewrite) and binary(realfixture))";
+(package(erly-erl-rewrite) and binary(realfixture)) | \
+(package(erly-otp-harness) and binary(compile_and_load))";
 
 const LIVE_ELIXIR_NEXTEST_FILTER: &str = "test(/fp_elixir_/)";
 

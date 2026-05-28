@@ -39,7 +39,7 @@
 //   Type spec / callback forms: multi-clause specs with constraints
 //     interact with the TypeConstraint printer in ways not yet verified
 //     round-trip-clean.
-//   Record / ImportRecord / NativeRecord / Compile forms: raw Term
+//   Record / ImportRecord / ExportRecord / NativeRecord / Compile forms: raw Term
 //     values inside Compile options and record default expressions require a
 //     controlled sub-strategy to avoid generating Terms that OTP's
 //     compiler rejects as type errors.

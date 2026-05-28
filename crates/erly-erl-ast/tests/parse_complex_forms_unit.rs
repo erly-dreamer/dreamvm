@@ -168,6 +168,19 @@ fn function_form_non_list_clauses_error() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn export_record_form() {
+    let term = attribute(anno(1), "export_record", list(vec![term_atom("point")]));
+    let form = parse_form(term).unwrap();
+    match form {
+        Form::ExportRecord { entries, anno: a } => {
+            assert_eq!(entries, vec![atom_val("point")]);
+            assert_eq!(a, Anno::new(1));
+        }
+        other => panic!("expected ExportRecord, got {other:?}"),
+    }
+}
+
+#[test]
 fn record_form_no_fields() {
     // {attribute, 1, record, {point, []}}
     let value = tuple(vec![term_atom("point"), nil()]);

@@ -528,8 +528,9 @@ disambiguation).
   inspection" (see *What this crate is*): the operator
   reaching for this in production rarely controls the
   target's OTP version, and the LTS BEAM in long-running
-  shops is still pre-OTP-27 in 2026 (Erlang OTP 26 LTS,
-  EOL 2027). Session-based `trace:*` would also give us
+  shops is still pre-OTP-27 in 2026 (Erlang OTP 26 remains
+  erly's deliberate legacy peer-support floor even though
+  upstream no longer maintains it). Session-based `trace:*` would also give us
   cleaner isolation from other operators sharing the node
   -- a real win for the tool-builder story -- but at the
   cost of a node-version detection layer and a dual

@@ -60,7 +60,7 @@ below are the authority on each axis when an axis is in play.
 - `peer-otp-range.md` -- the supported peer-OTP range a
   consumer can target with a erly-built tool, distinct from
   the canonical reference pinned in `mise.toml`. Per-crate-tier
-  policy, lower-bound default (most recent maintained LTS),
+  policy, lower-bound default (oldest `otp-matrix.toml` row),
   and the `Peer-OTP:` scope-doc declaration.
 - `capability-family-shape.md` (renamed from `live-family-shape.md`)
   -- the recurring shape every capability-family crate triplet

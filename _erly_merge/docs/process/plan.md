@@ -34,21 +34,15 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**OTP 29 release-readiness wrap-up.** OTP 29 adoption work has
-closed the pin, release matrix, Elixir canaries, native-record
-wire / AST / disassembler, generated fixture, oracle blockers,
-durable matrix docs, and the slow `erly-erldist-tokio`
-`connect_poll_close` smoke. The remaining active work is to run
-a holistic review of all local OTP-29 commits against
-`~/erly-otp-29/`, address any final findings, and run the full
-release-time verification.
+**Post-OTP-29 handoff.** OTP 29 release-readiness is complete.
+The next active work is to choose the next planned buildout item
+from the carried-forward follow-ups below or the roadmap. Do not
+start the ignored async acceptor-path handshake bug casually; its
+trigger remains Wave 6 `erly-node-tokio`.
 
 Definition of done for this chunk:
-- Fresh-eyes review compares `origin/main..HEAD` against
-  `~/erly-otp-29/` and any feedback is addressed.
-- `just preflight` is green before each commit; `just
-  preflight-matrix` is green before declaring the OTP 29 work
-  complete.
+- A new item is selected deliberately and moved into *Now* with
+  its crate scope doc(s) named.
 
 ### Carried-forward follow-ups (gated, with engineering reasons)
 - **Async acceptor-path handshake bug.** The ignored
@@ -94,16 +88,21 @@ Definition of done for this chunk:
 
 ## Last completed
 
-**OTP 29 adoption implementation.** The canonical OTP pin is
+**OTP 29 release-readiness.** The canonical OTP pin is
 `29.0.1`; release matrix infrastructure is wired through
 `just preflight-matrix`; OTP 29 fixture/oracle drift has been
 regenerated; ETF / distribution native records are supported;
-Erlang AST supports native-record forms and OTP 29 multi-valued
-comprehensions; `erly-beam-disasm` decodes OTP 29 opcodes
-185-191 with oracle coverage for every new tail opcode; and the
-matrix has Elixir form-patch canaries for OTP 26 through 29.
-Remaining `Type` chunk resolution stays an honest `z=5`
-deferred item in the beam-disasm scope doc.
+Erlang AST supports native-record forms, `-export_record(...)`,
+and OTP 29 multi-valued comprehensions; `erly-beam-disasm`
+decodes OTP 29 opcodes 185-191 with oracle coverage for every
+new tail opcode; the slow `erly-erldist-tokio`
+`connect_poll_close` smoke now uses a short local tick cadence;
+the matrix fail-closes row-selected OTP fixture failures; and
+Elixir form-patch canaries cover OTP 26 through 29. A holistic
+fresh-eyes review of `origin/main..HEAD` against `~/erly-otp-29/`
+is complete, and final `just preflight` plus `just
+preflight-matrix` are green. Remaining `Type` chunk resolution
+stays an honest `z=5` deferred item in the beam-disasm scope doc.
 
 ### Other active threads (parked behind the buildout)
 

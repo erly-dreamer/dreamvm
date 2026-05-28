@@ -193,6 +193,15 @@ fn print_import_record_form() {
     assert_eq!(print_form(&form), "-import_record(m, [r, s]).\n");
 }
 
+#[test]
+fn print_export_record_form() {
+    let form = Form::ExportRecord {
+        entries: vec![a("r"), a("s")],
+        anno: anno(),
+    };
+    assert_eq!(print_form(&form), "-export_record([r, s]).\n");
+}
+
 // ---------------------------------------------------------------------------
 // Form: -file
 // ---------------------------------------------------------------------------

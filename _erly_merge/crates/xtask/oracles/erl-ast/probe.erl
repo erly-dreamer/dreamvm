@@ -149,6 +149,7 @@ form_tag({attribute, _Anno, module, _}) -> "module";
 form_tag({attribute, _Anno, export, _}) -> "export";
 form_tag({attribute, _Anno, import, _}) -> "import";
 form_tag({attribute, _Anno, import_record, _}) -> "import_record";
+form_tag({attribute, _Anno, export_record, _}) -> "export_record";
 form_tag({attribute, _Anno, file, _}) -> "file";
 form_tag({attribute, _Anno, behaviour, _}) -> "behaviour";
 form_tag({attribute, _Anno, behavior, _}) -> "behavior";

@@ -152,6 +152,16 @@ f() -> #point{x = 1, y = 2}.
 '''
 
 [[input]]
+description = "native record: export declaration"
+source = '''
+-module(native_record_export).
+-export([f/0]).
+-record #point{x, y}.
+-export_record([point]).
+f() -> #point{x = 1, y = 2}.
+'''
+
+[[input]]
 description = "native record: import remote access and update"
 source = '''
 -module(native_record_remote).

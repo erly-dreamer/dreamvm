@@ -50,7 +50,7 @@ use erly_dist_pool_blocking::{ConnectError, Pool, PoolConfig, PoolEvent, Reconne
 use erly_erldist_blocking::{DFlags, DistConnection, HandshakeIdentity, HandshakeRole};
 use erly_etf::Term;
 use erly_otp_harness::{
-    OtpFixture, OtpNodeSpec, epmd_available, erl_available, expected_otp_release, otp_command,
+    OtpFixture, OtpNodeSpec, epmd_available, erl_available, expected_otp_major, otp_command,
     selected_otp_version,
 };
 use erly_rpc::{LocalCaller, Rpc, Status};
@@ -81,7 +81,7 @@ fn selected_otp_major() -> u32 {
         .as_deref()
         .and_then(|version| version.split('.').next())
         .and_then(|major| major.parse::<u32>().ok())
-        .unwrap_or_else(|| expected_otp_release().parse::<u32>().unwrap_or(29))
+        .unwrap_or_else(expected_otp_major)
 }
 
 fn native_coverage_available() -> bool {

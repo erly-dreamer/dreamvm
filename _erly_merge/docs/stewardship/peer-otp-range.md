@@ -30,8 +30,8 @@ The mise pin is the *proof*; the peer-OTP range is the
 The wire format is largely stable across OTP versions. The
 declared range is "all OTP versions whose wire shape we have
 verified equivalent to the mise-pinned version." A scope doc
-without a stated range defaults to "OTP 26 LTS through the
-mise pin, inclusive." A wider range is permitted only with
+without a stated range defaults to "OTP 26 through the mise
+pin, inclusive." A wider range is permitted only with
 fixture coverage to back it (see
 `docs/stewardship/multi-otp-fixtures.md`).
 
@@ -63,7 +63,10 @@ here, because BIF / module surface drift fastest.
 range. It is intentionally heavier than `just preflight`: it
 runs the canonical preflight once, validates `otp-matrix.toml`,
 checks generated peer artifacts, then runs live OTP test binaries
-against each exact Erlang row using `ERLY_OTP_VERSION`.
+against each exact Erlang row using `ERLY_OTP_VERSION`. Matrix
+row selection is fail-closed: normal developer live tests can
+self-skip when OTP is absent, but a row-pinned matrix run treats
+missing tools or fixture startup failures as test failures.
 
 The matrix also carries `[[elixir]]` rows for Elixir-dependent
 form-patch canaries. These are a deliberate diagonal, not a
@@ -76,14 +79,19 @@ matrix filter can route them explicitly.
 
 ## The lower bound
 
-The default lower bound is **the most recent OTP LTS still
-    under upstream maintenance**. As of 2026-05-28:
+The default lower bound is the oldest row in `otp-matrix.toml`.
+As of 2026-05-28 that row is OTP 26. This is a deliberate
+legacy peer-support exception, not a claim that upstream still
+maintains OTP 26: Erlang's published versions tree marks
+`maint-26` as no longer maintained while still listing
+`OTP-26.2.5.21` as the latest patch release on that branch.
 
-- OTP 26 LTS, maintained until 2027-05.
-- OTP 27, regular release, maintained ~2026-05.
-- OTP 28, regular release, maintained ~2027-05.
-- OTP 29, regular release (`mise.toml` pin), maintained
-  ~2028-05.
+Current default rows:
+
+- OTP 26.2.5.21, legacy peer-support floor.
+- OTP 27.3.4.12.
+- OTP 28.5.
+- OTP 29.0.1 (`mise.toml` pin).
 
 A crate that supports the default range supports OTP 26
 through the mise pin (currently OTP 29). A crate that needs
@@ -92,17 +100,18 @@ doc and surfaces a deferred entry naming the trigger. A crate
 that goes wider than the default (OTP 25 /
 24) earns it through committed multi-OTP fixtures.
 
-Pre-LTS-EOL OTPs are out of scope by default. A consumer
-running a BEAM older than the LTS floor is operating
+Rows older than the matrix floor are out of scope by default.
+A consumer running a BEAM older than the floor is operating
 unsupported regardless of erly; we do not extend our floor
-below upstream's.
+below the committed matrix without a concrete consumer and
+fixtures.
 
 ## When to bump
 
 The lower bound moves up when:
 
-1. The most recent LTS hits upstream EOL. The crate's
-   default range steps to the next LTS. Multi-OTP fixtures
+1. The project deliberately drops the legacy floor. The crate's
+   default range steps to the next committed matrix row. Multi-OTP fixtures
    for the dropped version stay (audit trail), but the
    declared range narrows.
 2. A consumer profile that drove keeping the older version
@@ -202,10 +211,9 @@ bundled matrix is in lock-step with the peer-OTP range:
   what that means.** The phrase is acceptable in narrative
   prose only when the doc also names a `Peer-OTP:` line or
   cites this stewardship doc.
-- **Designing for OTP versions older than the LTS floor.**
-  No engineering reason wins against "upstream stopped
-  maintaining it." If a real consumer surfaces using a
-  pre-LTS BEAM, multi-OTP fixtures earn their place
+- **Designing for OTP versions older than the matrix floor.**
+  If a real consumer surfaces using a BEAM older than the
+  committed floor, multi-OTP fixtures earn their place
   case-by-case; do not pre-extend.
 - **Letting the mise pin drift quietly.** Per
   `ecosystem-citizenship.md`, OTP-version bumps are a

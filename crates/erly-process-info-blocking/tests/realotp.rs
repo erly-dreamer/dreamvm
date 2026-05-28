@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use erly_etf::Term;
 use erly_otp_harness::{
-    OtpFixture, OtpNodeSpec, SentinelStep, expected_otp_release, selected_otp_version,
+    OtpFixture, OtpNodeSpec, SentinelStep, expected_otp_major, selected_otp_version,
 };
 use erly_process_info::{ProcessPriority, ProcessStatus};
 use erly_process_info_blocking::{Item, MonitorTarget, ProcessInfoClient, ProcessInfoClientError};
@@ -59,7 +59,7 @@ fn selected_otp_version_pair() -> (u32, u32) {
             .unwrap_or(0);
         (major, minor)
     } else {
-        (expected_otp_release().parse::<u32>().unwrap_or(29), 0)
+        (expected_otp_major(), 0)
     }
 }
 

@@ -49,6 +49,13 @@ fn otp_command(program: &str) -> Command {
     }
 }
 
+fn matrix_row_required() -> bool {
+    std::env::var("ERLY_OTP_VERSION")
+        .ok()
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+}
+
 /// RAII guard that kills the `epmd` daemon when dropped.
 struct EpmdGuard {
     child: Child,
@@ -115,11 +122,17 @@ fn epmd_available() -> bool {
             if out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty() {
                 true
             } else {
+                if matrix_row_required() {
+                    panic!("epmd returned unexpected output for selected OTP row");
+                }
                 eprintln!("hint: epmd returned unexpected output; skipping");
                 false
             }
         }
         Err(_) => {
+            if matrix_row_required() {
+                panic!("epmd unavailable for selected OTP row");
+            }
             eprintln!(
                 "hint: `epmd` not found on PATH; install OTP via `mise install` \
                  and ensure the OTP bin directory is in your PATH"
@@ -159,6 +172,9 @@ fn erl_available() -> bool {
     {
         Ok(_) => true,
         Err(_) => {
+            if matrix_row_required() {
+                panic!("erl unavailable for selected OTP row");
+            }
             eprintln!(
                 "hint: `erl` not found on PATH; install OTP via `mise install` \
                  and ensure the OTP bin directory is in your PATH"

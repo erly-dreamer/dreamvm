@@ -53,6 +53,13 @@ pub enum Form {
         /// Source position.
         anno: Anno,
     },
+    /// `-export_record([Name, ...]).`
+    ExportRecord {
+        /// Exported native-record names.
+        entries: Vec<Atom>,
+        /// Source position.
+        anno: Anno,
+    },
     /// `-file("path", Line).`
     File {
         /// Source file path.
