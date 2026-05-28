@@ -952,7 +952,7 @@ fn parse_maybe_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_lc_expr(term: Term) -> Result<Expr, ParseError> {
     // Two shapes:
     //   {lc, ANNO, E, [Q, ...]}          -- single element (OTP < 29)
-    //   {lc, ANNO, [E, ...], [Q, ...]}   -- multi-element (OTP 29+)
+    //   {lc, ANNO, [E, ...], [Q, ...]}   -- multi-valued (OTP 29+)
     let mut elems = untagged(term, 4, "lc")?;
     let anno = decode_anno(elems.remove(0))?;
     let elem_or_list = elems.remove(0);
@@ -964,8 +964,11 @@ fn parse_lc_expr(term: Term) -> Result<Expr, ParseError> {
 
     let elements = match elem_or_list {
         Term::List { .. } | Term::Nil => {
-            // multi-element form
+            // multi-valued form
             let terms = expect_list_proper(elem_or_list)?;
+            if terms.is_empty() {
+                return Err(ParseError::ExpectedNonEmptyList { form: "lc" });
+            }
             parse_expr_list(terms)?
         }
         other => {
@@ -1001,7 +1004,7 @@ fn parse_bc_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_mc_expr(term: Term) -> Result<Expr, ParseError> {
     // Two shapes:
     //   {mc, ANNO, MapEntry, [Q, ...]}          -- single (OTP < 29)
-    //   {mc, ANNO, [MapEntry, ...], [Q, ...]}   -- multi (OTP 29+)
+    //   {mc, ANNO, [MapEntry, ...], [Q, ...]}   -- multi-valued (OTP 29+)
     let mut elems = untagged(term, 4, "mc")?;
     let anno = decode_anno(elems.remove(0))?;
     let entry_or_list = elems.remove(0);
@@ -1014,6 +1017,9 @@ fn parse_mc_expr(term: Term) -> Result<Expr, ParseError> {
     let entries = match entry_or_list {
         Term::List { .. } | Term::Nil => {
             let terms = expect_list_proper(entry_or_list)?;
+            if terms.is_empty() {
+                return Err(ParseError::ExpectedNonEmptyList { form: "mc" });
+            }
             parse_map_entry_list(terms)?
         }
         other => {

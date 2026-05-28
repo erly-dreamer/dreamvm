@@ -10,12 +10,13 @@
 #   - Every expression category (literals, variables, construction, records,
 #     operators, calls, funs, control flow, comprehensions, patterns)
 #   - OTP 25+ maybe..else, OTP 26 map generator, OTP 28 strict generators
-#     and zip generators, OTP 29+ multi-element list/map comprehensions
+#     and zip generators, OTP 29+ multi-valued list/map comprehensions
 #   - Binary patterns with full type-spec lists
 #   - Multi-clause specs with constraints
 #
-# Adding an input here then running `cargo xtask gen-erl-ast-oracle` is the
-# only sanctioned way to grow the committed oracle.  See ADR 0008.
+# Adding an input here then running
+# `mise exec -- cargo xtask gen-erl-ast-oracle` is the only sanctioned way
+# to grow the committed oracle.  See ADR 0008.
 
 # ---------------------------------------------------------------------------
 # Minimal / attribute forms
@@ -856,6 +857,22 @@ source = '''
 -module(comp_strict_map).
 -export([f/1]).
 f(M) -> #{K => V || K := V <:- M}.
+'''
+
+[[input]]
+description = "comprehension: multi-valued list comprehension (OTP 29)"
+source = '''
+-module(comp_multi_element_list).
+-export([f/1]).
+f(L) -> [X, X * 2 || X <- L].
+'''
+
+[[input]]
+description = "comprehension: multi-valued map comprehension (OTP 29)"
+source = '''
+-module(comp_multi_element_map).
+-export([f/1]).
+f(M) -> #{K => V, K => V + 1 || K := V <- M}.
 '''
 
 # ---------------------------------------------------------------------------

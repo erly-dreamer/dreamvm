@@ -1316,7 +1316,7 @@ fn expr_lc_with_filter() {
 }
 
 #[test]
-fn expr_lc_multi_element_otp28() {
+fn expr_lc_multi_element_otp29() {
     // {lc, 1, [{var, 1, 'X'}, {var, 1, 'Y'}], [{generate, 1, {var, 1, 'X'}, {nil, 1}}]}
     let qual = tuple(vec![
         term_atom("generate"),
@@ -1336,7 +1336,71 @@ fn expr_lc_multi_element_otp28() {
         Expr::Lc { elements, .. } => {
             assert_eq!(elements.len(), 2);
         }
-        other => panic!("expected Lc (multi-element), got {other:?}"),
+        other => panic!("expected Lc (multi-valued), got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_mc_multi_element_otp29() {
+    let entry_a = tuple(vec![
+        term_atom("map_field_assoc"),
+        small_int(1),
+        var_expr(1, "K"),
+        var_expr(1, "V"),
+    ]);
+    let entry_b = tuple(vec![
+        term_atom("map_field_assoc"),
+        small_int(1),
+        var_expr(1, "V"),
+        var_expr(1, "K"),
+    ]);
+    let qual_field = tuple(vec![
+        term_atom("map_field_exact"),
+        small_int(1),
+        var_expr(1, "K"),
+        var_expr(1, "V"),
+    ]);
+    let qual = tuple(vec![
+        term_atom("m_generate"),
+        small_int(1),
+        qual_field,
+        var_expr(1, "M"),
+    ]);
+    let term = tuple(vec![
+        term_atom("mc"),
+        small_int(1),
+        list(vec![entry_a, entry_b]),
+        list(vec![qual]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Mc {
+            entries,
+            qualifiers,
+            ..
+        } => {
+            assert_eq!(entries.len(), 2);
+            assert_eq!(qualifiers.len(), 1);
+        }
+        other => panic!("expected Mc (multi-valued), got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_lc_empty_multi_value_list_is_rejected() {
+    let term = tuple(vec![term_atom("lc"), small_int(1), nil(), nil()]);
+    match parse_expr(term) {
+        Err(ParseError::ExpectedNonEmptyList { form: "lc" }) => {}
+        other => panic!("expected ExpectedNonEmptyList for lc, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_mc_empty_multi_value_list_is_rejected() {
+    let term = tuple(vec![term_atom("mc"), small_int(1), nil(), nil()]);
+    match parse_expr(term) {
+        Err(ParseError::ExpectedNonEmptyList { form: "mc" }) => {}
+        other => panic!("expected ExpectedNonEmptyList for mc, got {other:?}"),
     }
 }
 

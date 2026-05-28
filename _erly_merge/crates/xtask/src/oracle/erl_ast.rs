@@ -97,7 +97,7 @@ pub fn gen_erl_ast_oracle() -> Result<(), String> {
         "# erl_ast_oracle.toml -- committed differential oracle for erly-erl-ast\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
-         #   cargo xtask gen-erl-ast-oracle\n\
+         #   mise exec -- cargo xtask gen-erl-ast-oracle\n\
          #\n\
          # OTP release: {release}\n\
          # Probe:       crates/xtask/oracles/erl-ast/probe.erl\n\
@@ -106,9 +106,11 @@ pub fn gen_erl_ast_oracle() -> Result<(), String> {
          # Schema:\n\
          #   [[entry]]\n\
          #   description     -- human-readable label for the curated source\n\
-         #   absform_etf_hex -- hex of term_to_binary(Forms) for the bare form list\n\
-         #                      (without the raw_abstract_v1 wrapper beam_lib adds)\n\
-         #   fingerprint     -- structural summary: module:M|exports:N|functions:[f/A,...]|forms:[tag,...]\n",
+         #   absform_etf_hex -- hex of term_to_binary(Forms) for the bare\n\
+         #                      form list (without the raw_abstract_v1\n\
+         #                      wrapper beam_lib adds)\n\
+         #   fingerprint     -- structural summary:\n\
+         #                      module:M|exports:N|functions:[f/A,...]|forms:[tag,...]\n",
     );
     let count = entries.len();
     let body = render_body(entries)?;

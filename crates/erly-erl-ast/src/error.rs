@@ -38,6 +38,11 @@ pub enum ParseError {
         /// Description of what was actually seen.
         got: TermDescription,
     },
+    /// Expected a non-empty list at this position; got `[]`.
+    ExpectedNonEmptyList {
+        /// Form / expression / type tag whose slot was empty.
+        form: &'static str,
+    },
     /// Expected a string-shaped term (`Term::String` or a list of
     /// integer codepoints); got something else.
     ExpectedString {
@@ -223,6 +228,9 @@ impl fmt::Display for ParseError {
             ParseError::ExpectedInteger { got } => write!(f, "expected integer, got {got}"),
             ParseError::ExpectedFloat { got } => write!(f, "expected float, got {got}"),
             ParseError::ExpectedList { got } => write!(f, "expected list, got {got}"),
+            ParseError::ExpectedNonEmptyList { form } => {
+                write!(f, "{form}: expected non-empty list")
+            }
             ParseError::ExpectedString { got } => {
                 write!(f, "expected string-shaped term, got {got}")
             }
