@@ -42,7 +42,16 @@ pub trait IoSink: Send {
 ///     let event = io.mailbox().recv().await.expect("mailbox alive");
 ///     io.handle_mailbox_event(event, &node).await?;
 /// }
+/// io.shutdown(&node).await?;
 /// ```
+///
+/// # Teardown
+///
+/// `Drop` does **not** unregister the `group_leader` name -- async teardown
+/// is not possible in `Drop`. Call [`IoHost::shutdown`] explicitly before
+/// dropping if the node will be reused or another `IoHost` will be started.
+/// A second `with_node` on the same node without a prior `shutdown` returns
+/// [`IoHostError::AlreadyRegistered`].
 ///
 /// Layer 8 per `crates/xtask/src/main.rs::layer_map`.
 pub struct IoHost<S: IoSink> {
@@ -78,6 +87,22 @@ impl<S: IoSink> IoHost<S> {
             mailbox,
             sink,
         })
+    }
+
+    /// Unregister the `group_leader` name and tear down the host.
+    ///
+    /// Unregisters the name that was registered in [`IoHost::with_node`],
+    /// allowing a fresh `IoHost` to be started on the same node. This is the
+    /// only supported teardown path: `Drop` cannot do async work, so the
+    /// name stays registered until this method is called.
+    ///
+    /// Returns an error only if the underlying `Node::unregister_name` call
+    /// fails (e.g. the node has already been shut down and the name was
+    /// automatically cleared).
+    pub async fn shutdown(self, node: &Node) -> Result<(), IoHostError> {
+        let gl_atom = group_leader_atom();
+        node.unregister_name(gl_atom).await?;
+        Ok(())
     }
 
     /// Return a reference to the host's async mailbox.
