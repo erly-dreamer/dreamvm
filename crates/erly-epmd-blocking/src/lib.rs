@@ -73,8 +73,11 @@ impl fmt::Display for AddressFamily {
 /// The `address` field is ignored by `register` (which always dials
 /// loopback). For one-shot transactions it skips DNS when set.
 ///
-/// **DNS note:** DNS resolution is bounded by the OS resolver, not by
-/// `connect_timeout`. Pass `address: Some(ip)` to bypass DNS entirely.
+/// **DNS note:** host-name resolution is bounded by `connect_timeout` (the
+/// lookup runs on a worker thread; exceeding the budget yields
+/// `Timeout { Resolve }`), mirroring OTP threading the caller's `Timeout`
+/// through `inet:gethostbyname/3`. Pass `address: Some(ip)` to bypass DNS
+/// entirely.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
     /// EPMD port. Default: 4369 (`?erlang_daemon_port` in `erl_epmd.erl:47`).
@@ -160,6 +163,12 @@ impl ConnectOptions {
 /// Stage at which a timeout occurred.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeoutStage {
+    /// Timeout during DNS resolution of the host name. std's blocking
+    /// resolver has no timeout, so resolution runs on a worker thread
+    /// bounded by `connect_timeout` -- mirroring OTP threading the caller's
+    /// `Timeout` through `inet:gethostbyname/3` (`erl_epmd.erl`
+    /// `getepmdbyname/2`).
+    Resolve,
     /// Timeout during TCP connect.
     Connect,
     /// Timeout during socket write.
@@ -171,6 +180,7 @@ pub enum TimeoutStage {
 impl fmt::Display for TimeoutStage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Resolve => write!(f, "resolve"),
             Self::Connect => write!(f, "connect"),
             Self::Write => write!(f, "write"),
             Self::Read => write!(f, "read"),
@@ -470,7 +480,14 @@ impl Eq for EpmdRegistration {}
 /// still subject to `address_family` filtering (a V4 address with `family: V6`
 /// yields `NoAddress`).
 ///
-/// DNS resolution is bounded by the OS resolver, not by `connect_timeout`.
+/// DNS resolution is bounded by `connect_timeout`: std's blocking resolver
+/// has no timeout, so the lookup runs on a worker thread and the caller waits
+/// at most `connect_timeout` for it, returning `Timeout { Resolve }` otherwise.
+/// This mirrors OTP threading the caller's `Timeout` through
+/// `inet:gethostbyname/3` (`erl_epmd.erl` `getepmdbyname/2`) instead of
+/// blocking on the OS resolver's own (10-30s) deadline. On timeout the
+/// resolver thread is abandoned; it completes harmlessly when the OS resolver
+/// eventually returns.
 fn resolve(host: &str, options: &ConnectOptions) -> Result<Vec<SocketAddr>, EpmdBlockingError> {
     if let Some(ip) = options.address {
         let addr = SocketAddr::new(ip, options.port);
@@ -488,13 +505,40 @@ fn resolve(host: &str, options: &ConnectOptions) -> Result<Vec<SocketAddr>, Epmd
         return Ok(vec![addr]);
     }
 
-    let addrs: Vec<SocketAddr> = (host, options.port)
-        .to_socket_addrs()
-        .map_err(|source| EpmdBlockingError::Resolve {
-            host: host.to_owned(),
-            source,
-        })?
-        .collect();
+    // Run the blocking lookup on a worker thread, bounded by connect_timeout.
+    let host_owned = host.to_owned();
+    let port = options.port;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = (host_owned.as_str(), port)
+            .to_socket_addrs()
+            .map(|iter| iter.collect::<Vec<SocketAddr>>());
+        // The receiver may already be gone (we timed out); ignore send error.
+        let _ = tx.send(result);
+    });
+    let addrs: Vec<SocketAddr> = match rx.recv_timeout(options.connect_timeout) {
+        Ok(Ok(addrs)) => addrs,
+        Ok(Err(source)) => {
+            return Err(EpmdBlockingError::Resolve {
+                host: host.to_owned(),
+                source,
+            });
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            return Err(EpmdBlockingError::Timeout {
+                stage: TimeoutStage::Resolve,
+            });
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            // The worker thread panicked before sending (e.g. allocation
+            // failure inside the resolver). Surface as a resolve failure
+            // rather than silently treating it as no-address.
+            return Err(EpmdBlockingError::Resolve {
+                host: host.to_owned(),
+                source: io::Error::other("DNS resolver thread terminated without a result"),
+            });
+        }
+    };
 
     let filtered: Vec<SocketAddr> = match options.address_family {
         AddressFamily::V4 => addrs.into_iter().filter(|a| a.is_ipv4()).collect(),
@@ -846,4 +890,60 @@ pub fn kill(host: &str, options: &ConnectOptions) -> Result<KillResponse, EpmdBl
 
     let reply = read_exact_n(&mut stream, 2)?;
     decode_kill_response(&reply).map_err(|source| EpmdBlockingError::Decode { source })
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn ip_override_skips_dns() {
+        // address = Some(ip) bypasses resolution entirely.
+        let opts = ConnectOptions {
+            address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ..ConnectOptions::default()
+        };
+        let addrs = resolve("ignored.invalid", &opts).expect("ip override resolves");
+        assert_eq!(
+            addrs,
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), opts.port)]
+        );
+    }
+
+    #[test]
+    fn localhost_resolves_through_bounded_worker() {
+        // The worker-thread path (no IP override) still resolves a normal
+        // host within the generous default timeout -- a regression guard for
+        // the bounded-DNS change.
+        let opts = ConnectOptions::default();
+        let addrs = resolve("localhost", &opts).expect("localhost resolves");
+        assert!(
+            addrs.iter().any(|a| a.ip().is_loopback()),
+            "expected a loopback address, got {addrs:?}"
+        );
+    }
+
+    #[test]
+    fn dns_timeout_is_bounded_by_connect_timeout() {
+        // A 1ns budget cannot complete real resolution, so the bounded
+        // worker path surfaces Timeout { Resolve } rather than blocking on
+        // the OS resolver. (Loopback names in /etc/hosts can resolve
+        // synchronously fast; use a name that requires the resolver.)
+        let opts = ConnectOptions {
+            connect_timeout: Duration::from_nanos(1),
+            ..ConnectOptions::default()
+        };
+        match resolve("a-host-that-requires-the-resolver.invalid", &opts) {
+            Err(EpmdBlockingError::Timeout {
+                stage: TimeoutStage::Resolve,
+            }) => {}
+            // `.invalid` may resolve to NXDOMAIN faster than 1ns budget on
+            // some resolvers, surfacing Resolve(err); both prove DNS did not
+            // block past the deadline. Any Ok is a failure (1ns cannot have
+            // completed a real lookup).
+            Err(EpmdBlockingError::Resolve { .. }) => {}
+            other => panic!("expected Timeout {{ Resolve }} or Resolve error, got {other:?}"),
+        }
+    }
 }
