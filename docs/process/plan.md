@@ -52,22 +52,26 @@ recv_marker sentinel); A.6 + map/fun proptests (term); A.10/A.11
 (jit); 5 data BIFs (tuple_to_list, list_to_tuple, size, byte_size,
 bit_size); Section G erly investigation. Full suite green.
 
-LANDED: F.3+A.2 (BifProcess Ctx GAT -- apply_fun unsafe + BifCtx
-deleted, interp now forbid(unsafe_code); ETS foldl/foldr thread real
-ctx) and B.4 process name registry. Preflight green.
+LANDED (all gated/preflight-green): F.3+A.2 (Ctx GAT, apply_fun
+unsafe + BifCtx gone, interp forbid(unsafe_code), ETS ctx); B.4 name
+registry; B.8 apply/2; send-by-name Send opcode; A.16 (Fun display
+divergence documented); A.6/A.7/A.8/A.10/A.11; signal cluster (A.15
+fixed, A.1/A.13/A.14/B.10 verified, E.8/E.9 documented); 5 data BIFs
+(B.11/B.12); proptests (C.6/C.7/B.1); Section G; hygiene/verify
+(D.1 -> 0 ignored doctests, D.3 idempotent provenance, E.3
+verify-fixtures, E.2 OTP-28 fixture audit); C.5 ETS stress tests.
 
-In flight (worktree subagents, rebase-onto-main-first to dodge the
-stale-base tax): interp/term batch (A.16 Fun display+fields, apply/2
-as interp intercept, send-by-name Send opcode) and the signal/
-link/monitor cluster (A.1 monitors_out rekey, A.13 spawn_link
-atomicity, A.14 exit-normal, A.15 trap_exit race, B.10 link/unlink,
-A.3 yield-preempt, E.8/E.9 signal audits).
+In flight (rebase-onto-main-first): timer wheel (A.4/A.5/F.4, new
+dreamvm-timer crate); ETF cross-version round-trip test (E.7/G.4);
+F.1 dispatch_loop modularization (incremental).
 
-Still queued: A.18 trampoline + F.1 dispatch modularization (both
-interp, sequence after the interp batch); timer wheel (A.4/A.5/F.4,
-new crate); remaining BIFs (phash2 exact, io:format, term_to_binary
-layering); F.2 layer-8; B.9 drain-order; A.12 hibernate (latent);
-hygiene/verify batch (C/D/E). Then Phase 2: rizer audit.
+Queued: phash2 (exact), io:format, term_to_binary (layering decision
+needed -- where Term<->etf conversion lives below layer 6); A.18
+trampoline; F.2 layer-8; A.9+D.7 process_info stacktrace; the
+deferred interp follow-ups (A.3 yield-preempt arm, A.15-completeness
+signal-check-at-reduction-boundary); A.12 hibernate (latent); B.9
+drain-order; remaining C/D/E (C.1-C.4 oracle/test gaps, D.2/D.4/D.5/
+D.6-rest/D.9/D.10, E.1/E.4/E.5). Then Phase 2: rizer audit.
 
 Process note: the harness worktree machinery left a stale-base /
 stash-pop conflict in `dreamvm-port` Cargo.toml+lib.rs once (resolved
