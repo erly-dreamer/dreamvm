@@ -555,27 +555,24 @@ fn lower_builtin(
             ctx.union(vec![ctx.empty_list(), cons])
         }
         ("maybe_improper_list", 2) => {
-            let head = lower_arg(0);
-            let tail = lower_arg(1);
-            let pl = ctx.proper_list(head);
-            let tail_union = ctx.union(vec![pl, tail, ctx.empty_list()]);
-            let cons = ctx.cons(head, tail_union);
-            ctx.union(vec![ctx.empty_list(), cons])
+            // OTP `t_maybe_improper_list(Content, Termination)` =
+            // `?list(Content, Termination, ?unknown_qual)`: zero-or-more
+            // `Content` elements with a uniform spine terminated by nil or
+            // `Termination` (erl_types.erl). The ctx constructor builds
+            // `[] | ImproperList(Content, nil | Termination)`.
+            ctx.maybe_improper_list(lower_arg(0), lower_arg(1))
         }
         ("nonempty_improper_list", 2) => {
-            let head = lower_arg(0);
-            let tail = lower_arg(1);
-            let pl = ctx.proper_list(head);
-            let tail_union = ctx.union(vec![pl, tail]);
-            ctx.cons(head, tail_union)
+            // OTP `from_form` lowers this to `t_cons(Cont, Term)`, i.e.
+            // `?nonempty_list(Cont, Term)`: one-or-more `Cont` elements
+            // with the spine terminated EXACTLY by `Term` (never nil).
+            ctx.improper_list(lower_arg(0), lower_arg(1))
         }
         ("nonempty_maybe_improper_list", 0) => ctx.cons(ctx.any(), ctx.any()),
         ("nonempty_maybe_improper_list", 2) => {
-            let head = lower_arg(0);
-            let tail = lower_arg(1);
-            let pl = ctx.proper_list(head);
-            let tail_union = ctx.union(vec![pl, tail, ctx.empty_list()]);
-            ctx.cons(head, tail_union)
+            // One-or-more `Content`, spine terminated by nil or
+            // `Termination`: `ImproperList(Content, nil | Termination)`.
+            ctx.nonempty_maybe_improper_list(lower_arg(0), lower_arg(1))
         }
 
         // Tuples.
@@ -930,6 +927,95 @@ mod tests {
         assert!(!is_subtype(&ctx, ctx.empty_list(), nonempty_t));
         // nonempty <: proper.
         assert!(is_subtype(&ctx, nonempty_t, proper_t));
+    }
+
+    // ---- Improper lists (OTP `?list(Content, Termination, Size)`) ----
+    //
+    // OTP models every spine element uniformly with a single termination
+    // (erl_types.erl ~line 344, t_cons ~line 1032). A faithful lowering
+    // must therefore admit multi-element improper lists `[H, H | T]` and,
+    // for the nonempty *improper* variant, exclude nil-terminated lists.
+
+    /// `[1, 2 | atom]` -- a two-cell improper list terminated by an atom.
+    fn cons_1_2_atom(ctx: &TypeCtx) -> Type {
+        let one = ctx.int_range(IntRange::singleton(1));
+        let two = ctx.int_range(IntRange::singleton(2));
+        let tail = ctx.cons(two, ctx.atom_lit(atom("undefined")));
+        ctx.cons(one, tail)
+    }
+
+    /// `[1 | atom]` -- a single-cell improper list terminated by an atom.
+    fn cons_1_atom(ctx: &TypeCtx) -> Type {
+        let one = ctx.int_range(IntRange::singleton(1));
+        ctx.cons(one, ctx.atom_lit(atom("undefined")))
+    }
+
+    /// `[1]` -- a proper, nil-terminated single-element list.
+    fn proper_one(ctx: &TypeCtx) -> Type {
+        let one = ctx.int_range(IntRange::singleton(1));
+        ctx.cons(one, ctx.empty_list())
+    }
+
+    fn improper_call(name: &str) -> TypeExpr {
+        call(None, name, vec![builtin("integer"), builtin("atom")])
+    }
+
+    #[test]
+    fn maybe_improper_list_admits_multi_element_improper() {
+        let ctx = TypeCtx::new();
+        let ty = lower_type_expr(&ctx, &improper_call("maybe_improper_list"), &empty_scope());
+        // Multi-element improper: [1, 2 | atom] (F-0001 regression).
+        assert!(
+            is_subtype(&ctx, cons_1_2_atom(&ctx), ty),
+            "[1,2|atom] is a maybe_improper_list(integer(), atom())"
+        );
+        // Single improper still admitted.
+        assert!(is_subtype(&ctx, cons_1_atom(&ctx), ty));
+        // Proper lists still admitted: [] and [1].
+        assert!(is_subtype(&ctx, ctx.empty_list(), ty));
+        assert!(is_subtype(&ctx, proper_one(&ctx), ty));
+    }
+
+    #[test]
+    fn nonempty_maybe_improper_list_admits_multi_element_improper() {
+        let ctx = TypeCtx::new();
+        let ty = lower_type_expr(
+            &ctx,
+            &improper_call("nonempty_maybe_improper_list"),
+            &empty_scope(),
+        );
+        // Multi-element improper: [1, 2 | atom] (F-0001 regression).
+        assert!(
+            is_subtype(&ctx, cons_1_2_atom(&ctx), ty),
+            "[1,2|atom] is a nonempty_maybe_improper_list(integer(), atom())"
+        );
+        assert!(is_subtype(&ctx, cons_1_atom(&ctx), ty));
+        // Nonempty: [] is excluded, but nonempty proper [1] is admitted.
+        assert!(!is_subtype(&ctx, ctx.empty_list(), ty));
+        assert!(is_subtype(&ctx, proper_one(&ctx), ty));
+    }
+
+    #[test]
+    fn nonempty_improper_list_excludes_proper_lists() {
+        let ctx = TypeCtx::new();
+        let ty = lower_type_expr(
+            &ctx,
+            &improper_call("nonempty_improper_list"),
+            &empty_scope(),
+        );
+        // Termination must be exactly atom(), never nil: [1] is excluded
+        // (F-0002 regression -- previously wrongly accepted).
+        assert!(
+            !is_subtype(&ctx, proper_one(&ctx), ty),
+            "[1] is NOT a nonempty_improper_list(integer(), atom())"
+        );
+        assert!(!is_subtype(&ctx, ctx.empty_list(), ty));
+        // Improper lists, single and multi-cell, are admitted.
+        assert!(is_subtype(&ctx, cons_1_atom(&ctx), ty));
+        assert!(
+            is_subtype(&ctx, cons_1_2_atom(&ctx), ty),
+            "[1,2|atom] is a nonempty_improper_list(integer(), atom())"
+        );
     }
 
     #[test]
