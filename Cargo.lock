@@ -1305,6 +1305,7 @@ dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
  "erly-etf",
+ "erly-rpc",
  "erly-symbols",
  "if-addrs",
  "md-5",

@@ -296,16 +296,10 @@ impl DistClient {
                             closed_nodes.push(node.clone());
                         }
                         DistEvent::Tick => {} // handled by the codec internally
-                        DistEvent::UnsupportedOp { op, .. } => {
-                            // Log and continue; the connection stays open.
-                            // tracing is not a workspace dep at v0.3; use eprintln!
-                            // so deviations are visible per ADR 0008.
-                            eprintln!(
-                                "[dreamvm-distribution] UnsupportedOp from peer {}: op={:?}",
-                                node, op
-                            );
-                        }
                         DistEvent::BadFrame { .. } => {
+                            // erly treats an unsupported/undecodable control op
+                            // (e.g. DOP_UNLINK, op 4) as a fatal protocol error
+                            // surfaced here as BadFrame; close the connection.
                             closed_nodes.push(node.clone());
                         }
                     }
