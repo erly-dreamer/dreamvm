@@ -36,30 +36,6 @@ const TAG_PASSTHROUGH: u8 = b'p'; // 112
 const TAG_FRAG_HEADER: u8 = b'E'; // 69
 const TAG_FRAG_CONT: u8 = b'F'; // 70
 
-/// Known-but-unsupported opcodes (in `enum dop` per `dist.h`) that the
-/// state machine surfaces as [`DistEvent::UnsupportedOp`] rather than
-/// treating as a protocol error.
-///
-/// Ops 1-3, 6-8, 12-13, 16, 18-27, 28-37 are handled by v0.1 (op 37 is
-/// `DOP_ALTACT_SIG_SEND` -> [`DistMessage::AltactSigSend`]).
-/// The remainder (listed here) are decoded as no-ops that leave the
-/// connection open.
-pub const UNSUPPORTED_OPS: &[u8] = &[
-    4, // DOP_UNLINK (obsolete since OTP 26)
-      // 5 is not in the enum ("was here, can be reused") -- treated as BadOp
-      // 12 (DOP_SEND_TT) is supported -- collapses onto DistMessage::Send.
-      // 13 (DOP_EXIT_TT) is supported -- collapses onto DistMessage::Exit.
-      // 16 (DOP_REG_SEND_TT) is supported -- collapses onto DistMessage::RegSend.
-      // 18 (DOP_EXIT2_TT) is supported -- collapses onto DistMessage::Exit2.
-      // 23 (DOP_SEND_SENDER_TT) is supported -- collapses onto DistMessage::SendSender.
-      // 25 (DOP_PAYLOAD_EXIT_TT) is supported -- collapses onto DistMessage::PayloadExit.
-      // 27 (DOP_PAYLOAD_EXIT2_TT) is supported -- collapses onto DistMessage::PayloadExit2.
-      // 29-32 (DOP_SPAWN_REQUEST, _TT, DOP_SPAWN_REPLY, _TT) are supported.
-      // 33 (DOP_ALIAS_SEND) is supported -- see DistMessage::AliasSend.
-      // 34 (DOP_ALIAS_SEND_TT) is supported -- collapses onto DistMessage::AliasSend.
-      // 37 (DOP_ALTACT_SIG_SEND) is supported -- see DistMessage::AltactSigSend.
-];
-
 /// Why an established distribution connection went down.
 ///
 /// Mirrors OTP's `net_kernel` `nodedown_reason` vocabulary (the post-handshake
@@ -113,7 +89,7 @@ pub enum DistEvent {
     /// A successfully-parsed distribution control message.
     ///
     /// [`DistMessage`] is boxed so that the cheap variants (`Tick`,
-    /// `BadFrame`, `Closed`, `UnsupportedOp`) remain stack-small.
+    /// `BadFrame`, `Closed`) remain stack-small.
     /// The `SpawnRequest` variant alone is ~400 bytes, which triggered
     /// `clippy::large_enum_variant` without boxing.
     Message(Box<DistMessage>),
@@ -123,17 +99,6 @@ pub enum DistEvent {
     /// The adapter resets its inbound-tick deadline; the state machine
     /// itself owns no clock. Reference: `dist_util.erl` tick convention.
     Tick,
-
-    /// A control-tuple opcode that is outside the v0.1 supported set.
-    ///
-    /// `raw` carries the full frame bytes for forensics. The connection
-    /// remains open; the consumer may log and ignore.
-    UnsupportedOp {
-        /// The opcode byte that was not handled.
-        op: u8,
-        /// The full frame bytes for forensic logging.
-        raw: Vec<u8>,
-    },
 
     /// A frame that could not be decoded.
     ///
@@ -282,8 +247,10 @@ impl Connection {
     /// Parses one or more 4-byte-prefixed distribution frames per call
     /// per `erl_dist_protocol.md`. Emits a [`DistEvent::Message`] per
     /// parsed control message, [`DistEvent::Tick`] for keepalive frames,
-    /// [`DistEvent::UnsupportedOp`] for known-but-out-of-scope opcodes,
-    /// and [`DistEvent::BadFrame`] for decode errors (fatal).
+    /// and [`DistEvent::BadFrame`] for decode errors (fatal). Unknown or
+    /// obsolete opcodes (including the pre-OTP-26 `DOP_UNLINK`) surface as
+    /// a fatal `BadFrame { source: DistError::BadOp }`, matching OTP's
+    /// `goto invalid_message` -> `erts_kill_dist_connection`.
     ///
     /// EOF / socket closure is the adapter's concern, not the state
     /// machine's: an empty `bytes` slice is a no-op here.
@@ -709,7 +676,7 @@ fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEv
     let op = extract_op_u8(&elements[0])?;
 
     // Dispatch on opcode, passing attab and version-prefix flag for payload resolution.
-    dispatch_op(op, elements, remainder, body, &attab, has_version_prefix)
+    dispatch_op(op, elements, remainder, &attab, has_version_prefix)
 }
 
 /// Extract an opcode byte from a Term that should be a small integer.
@@ -894,18 +861,9 @@ fn dispatch_op(
     op: u8,
     elements: &[Term],
     remainder: &[u8],
-    raw_frame: &[u8],
     attab: &[erly_symbols::Atom],
     has_version_prefix: bool,
 ) -> Result<DistEvent, DistError> {
-    // Check if this is a known-but-unsupported op.
-    if UNSUPPORTED_OPS.contains(&op) {
-        return Ok(DistEvent::UnsupportedOp {
-            op,
-            raw: raw_frame.to_vec(),
-        });
-    }
-
     match op {
         // Op 1: LINK -- {1, FromPid, ToPid}
         1 => {

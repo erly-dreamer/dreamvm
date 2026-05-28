@@ -76,11 +76,14 @@ pub enum DistError {
         source: crate::atom_cache::AtomCacheError,
     },
 
-    /// The control tuple's first integer was not a recognised opcode.
+    /// The control tuple's first integer was not a handled opcode.
     ///
-    /// Distinct from `DistEvent::UnsupportedOp` (which surfaces *known*
-    /// but out-of-scope ops); this fires for values not present in OTP's
-    /// `enum dop`.
+    /// Fires for any opcode the state machine does not decode -- values
+    /// absent from OTP's `enum dop`, and obsolete ops OTP itself rejects
+    /// (the pre-OTP-26 `DOP_UNLINK`, op 4). All of these are fatal: OTP
+    /// routes them through `goto invalid_message` ->
+    /// `erts_kill_dist_connection`, so erly surfaces them as a fatal
+    /// `BadFrame` and the adapter tears the connection down.
     BadOp {
         /// The unrecognised opcode byte.
         op: u8,

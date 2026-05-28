@@ -1041,7 +1041,6 @@ pub fn health_check<T: BlockingTransport>(
                     }
                 }
                 DistEvent::Tick => continue,
-                DistEvent::UnsupportedOp { .. } => continue,
                 DistEvent::BadFrame { .. } => {
                     // `poll` intercepts BadFrame via signal_closed_or_err and
                     // converts it to DistEvent::Closed before this arm is

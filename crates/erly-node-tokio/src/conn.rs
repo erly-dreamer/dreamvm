@@ -125,8 +125,6 @@ fn route_events(peer_name: &NodeName, events: Vec<DistEvent>, core: &mut NodeCor
             }
             // Tick: keepalive, no action needed.
             DistEvent::Tick => {}
-            // UnsupportedOp: log nothing, ignore for now.
-            DistEvent::UnsupportedOp { .. } => {}
             // BadFrame: deregistration happens in the caller (should_stop path)
             // for Closed; BadFrame without Closed is unexpected but not fatal.
             DistEvent::BadFrame { .. } => {}

@@ -112,8 +112,9 @@ pub enum AltactTarget {
 /// baseline, OTP-22 `PAYLOAD_*` variants, OTP-23 unlink protocol, and
 /// OTP-21 `SEND_SENDER`.
 ///
-/// Unsupported opcodes surface as [`crate::DistEvent::UnsupportedOp`]
-/// rather than failing the connection.
+/// Unknown or obsolete opcodes (including the pre-OTP-26 `DOP_UNLINK`)
+/// fail the connection with [`crate::error::DistError::BadOp`], matching
+/// OTP's `goto invalid_message` -> `erts_kill_dist_connection`.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum DistMessage {

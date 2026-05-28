@@ -601,7 +601,7 @@ impl<A: Adapter> Pool<A> {
                         self.transition_peer_down(node, peer_reason, now, detail);
                         return;
                     }
-                    // Tick, Message, UnsupportedOp: the pool does not act on
+                    // Tick, Message: the pool does not act on
                     // message-level events; consumers drive message processing
                     // themselves via their own adapter reference. A fatal
                     // `BadFrame` is not expected here -- the blocking adapter

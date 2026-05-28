@@ -1487,10 +1487,12 @@ fn unlink_id_large_u64_encode_roundtrip() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn unsupported_op_surfaced() {
-    // Op 4 = DOP_UNLINK (obsolete since OTP 26), still in UNSUPPORTED_OPS.
-    // Op 37 (DOP_ALTACT_SIG_SEND) was here previously but is now a supported
-    // variant (DistMessage::AltactSigSend).
+fn dop_unlink_op_4_is_fatal() {
+    // Op 4 = DOP_UNLINK. The new link protocol (DOP_UNLINK_ID / _ACK) is
+    // mandatory as of OTP 26; OTP routes a received DOP_UNLINK through
+    // `goto invalid_message` -> `erts_kill_dist_connection` (dist.c:2276,
+    // 3143, 3162). erly mirrors that: op 4 is a fatal `BadFrame { BadOp }`
+    // and the connection transitions to failed.
     let pid_a = make_pid("a@host", 1, 0, 1);
     let pid_b = make_pid("b@host", 2, 0, 1);
     let control = Term::Tuple(vec![
@@ -1504,32 +1506,19 @@ fn unsupported_op_surfaced() {
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
     match &events[0] {
-        DistEvent::UnsupportedOp { op, .. } => {
-            assert_eq!(*op, 4u8);
+        DistEvent::BadFrame {
+            source: DistError::BadOp { op },
+        } => {
+            assert_eq!(*op, 4u8, "DOP_UNLINK must surface as BadOp(4)");
         }
-        other => panic!("expected UnsupportedOp(4), got {other:?}"),
+        other => panic!("expected fatal BadFrame {{ BadOp(4) }}, got {other:?}"),
     }
-    // Connection must remain open after UnsupportedOp.
-    assert!(!conn.is_failed());
-}
-
-#[test]
-fn unsupported_op_unlink_4() {
-    // Op 4 = DOP_UNLINK (obsolete since OTP 26).
-    let pid_a = make_pid("a@host", 1, 0, 1);
-    let pid_b = make_pid("b@host", 2, 0, 1);
-    let control = Term::Tuple(vec![
-        Term::SmallInteger(4),
-        Term::Pid(pid_a),
-        Term::Pid(pid_b),
-    ]);
-    let frame = make_frame(&control, None);
-
-    let mut conn = make_connection_via_handshake();
-    let events = conn.feed_bytes(&frame);
-    assert_eq!(events.len(), 1);
-    assert!(matches!(events[0], DistEvent::UnsupportedOp { op: 4, .. }));
-    assert!(!conn.is_failed());
+    // Connection must transition to failed after an obsolete/unknown op,
+    // matching OTP's kill-the-connection behaviour.
+    assert!(
+        conn.is_failed(),
+        "connection must be failed after DOP_UNLINK"
+    );
 }
 
 #[test]
@@ -2435,56 +2424,35 @@ fn alias_send_tt_round_trip() {
 }
 
 // ---------------------------------------------------------------------------
-// Tests: all UNSUPPORTED_OPS entries emit UnsupportedOp and leave channel open
+// Tests: unknown opcodes are fatal (no keep-open concept; matches OTP)
 // ---------------------------------------------------------------------------
 
-/// Walk every entry in `UNSUPPORTED_OPS` and assert that each produces
-/// exactly one `DistEvent::UnsupportedOp` with the correct opcode, and
-/// that the connection remains open afterwards.
-///
-/// UNSUPPORTED_OPS now contains 4 (DOP_UNLINK) only.
-/// Op 37 (DOP_ALTACT_SIG_SEND) moved to handled (DistMessage::AltactSigSend).
-/// The _TT opcodes (12, 13, 16, 18, 23, 25, 27, 34) are also handled and
-/// have dedicated round-trip tests above.
+/// A control opcode absent from OTP's `enum dop` is fatal: OTP's `default:`
+/// switch case is `goto invalid_message` -> `erts_kill_dist_connection`
+/// (dist.c:3130). erly surfaces it as `BadFrame { BadOp }` and fails the
+/// connection. (DOP_UNLINK, the one obsolete-but-named op, has its own test
+/// `dop_unlink_op_4_is_fatal`.)
 #[test]
-fn all_unsupported_ops_emit_unsupported_op_event() {
-    use erly_erldist::UNSUPPORTED_OPS;
+fn unknown_op_is_fatal() {
+    // Op 99 is not present in OTP's enum dop.
+    let pid = make_pid("a@host", 1, 0, 1);
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(99),
+        Term::Pid(pid),
+        Term::Atom(make_atom("placeholder")),
+    ]);
+    let frame = make_frame(&control, None);
 
-    for &op in UNSUPPORTED_OPS {
-        // Build a minimal 3-tuple control frame with the given opcode.
-        // Most unsupported ops have at least two further fields; a
-        // 3-tuple is the minimum that does not trigger BadControlTupleArity
-        // for any handled op (and for unsupported ops the arity check is
-        // never reached).
-        let pid = make_pid("a@host", 1, 0, 1);
-        let control = Term::Tuple(vec![
-            Term::SmallInteger(op),
-            Term::Pid(pid),
-            Term::Atom(make_atom("placeholder")),
-        ]);
-        let frame = make_frame(&control, None);
-
-        let mut conn = make_connection_via_handshake();
-        let events = conn.feed_bytes(&frame);
-        assert_eq!(
-            events.len(),
-            1,
-            "op {op}: expected one event, got {events:?}"
-        );
-        match &events[0] {
-            DistEvent::UnsupportedOp { op: got_op, .. } => {
-                assert_eq!(
-                    *got_op, op,
-                    "op {op}: UnsupportedOp carries wrong opcode {got_op}"
-                );
-            }
-            other => panic!("op {op}: expected UnsupportedOp, got {other:?}"),
-        }
-        assert!(
-            !conn.is_failed(),
-            "op {op}: connection must remain open after UnsupportedOp"
-        );
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1, "expected one event, got {events:?}");
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: DistError::BadOp { op },
+        } => assert_eq!(*op, 99u8),
+        other => panic!("expected fatal BadFrame {{ BadOp(99) }}, got {other:?}"),
     }
+    assert!(conn.is_failed(), "connection must fail on unknown op");
 }
 
 // ---------------------------------------------------------------------------

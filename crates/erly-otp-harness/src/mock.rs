@@ -383,11 +383,10 @@ impl Adapter for MockAdapter {
     /// and no tick machinery; consumers that test the `PeerNotResponding`
     /// path need a real connection or a purpose-built stub.
     ///
-    /// **Never emits `BadFrame` or `UnsupportedOp`.** Real `poll` can
-    /// surface decode errors as `DistEvent::BadFrame { .. }` (fatal,
-    /// followed by `Closed`) and unknown opcodes as `UnsupportedOp { .. }`.
-    /// The mock only emits `Message`, `Tick`, and `Closed`. Tests for
-    /// these event variants require a real connection.
+    /// **Never emits `BadFrame`.** Real `poll` can surface decode errors
+    /// (including unknown or obsolete opcodes) as `DistEvent::BadFrame { .. }`
+    /// (fatal, followed by `Closed`). The mock only emits `Message`, `Tick`,
+    /// and `Closed`. Tests for `BadFrame` require a real connection.
     ///
     /// **No backpressure.** Real `DistConnection::send` returns
     /// `Err(WriteBufferFull)` when the internal write buffer would
