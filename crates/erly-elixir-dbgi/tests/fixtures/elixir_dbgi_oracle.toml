@@ -1,9 +1,9 @@
 # elixir_dbgi_oracle.toml -- committed differential oracle for erly-elixir-dbgi
 #
 # DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-elixir-dbgi-oracle
+#   mise exec -- cargo xtask gen-elixir-dbgi-oracle
 #
-# Elixir 1.19.4 (compiled with Erlang/OTP 28)
+# Elixir 1.20.0-rc.6 (285c15f) (compiled with Erlang/OTP 29)
 # Probe:   crates/xtask/oracles/elixir-dbgi/probe.exs
 # Inputs:  crates/xtask/oracles/elixir-dbgi/inputs.toml
 #

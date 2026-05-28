@@ -237,12 +237,14 @@ pub enum ParseError { /* same shape as ProbeError::Parse */ }
 
 - **mix DOT format support.** Mix has `--format=dot`, which is
   more parser-friendly than the indented text format. v0.1 uses
-  `--format=plain` because (a) `--output=-` (writing DOT to
-  stdout) is Elixir 1.20+, our pinned toolchain is 1.19.4, and
-  (b) without `--output=-`, Mix writes DOT to a file in the
-  project root and emits prose to stdout, which adds filesystem
-  side-effects we do not want. When we bump the pinned Elixir
-  past 1.20, switching to DOT becomes worth evaluating.
+  `--format=plain` because `--output=-` (writing DOT to stdout)
+  is Elixir 1.20+, while this crate probes the consumer
+  project's Mix toolchain rather than erly's pinned toolchain.
+  Without `--output=-`, Mix writes DOT to a file in the project
+  root and emits prose to stdout, which adds filesystem
+  side-effects we do not want. Switching to DOT becomes worth
+  evaluating when the consumer profile no longer needs older Mix
+  toolchains.
 - **`mix deps` output (resolved pins from Mix).** `mix deps`
   emits resolved versions in a less-structured format than
   `deps.tree`. For v0.1 we expose Mix's tree (with requirement

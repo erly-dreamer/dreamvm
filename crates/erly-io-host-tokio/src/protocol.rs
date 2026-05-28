@@ -104,11 +104,17 @@ fn decode_put_chars(els: &[Term]) -> IoRequest {
     match els.len() {
         3 => IoRequest::PutChars {
             encoding: Some(els[1].clone()),
-            text: charlist_or_binary_to_string(&els[2]),
+            text: match charlist_or_binary_to_string(&els[2]) {
+                Some(text) => text,
+                None => return IoRequest::Other(Term::Tuple(els.to_vec())),
+            },
         },
-        2 => IoRequest::PutChars {
-            encoding: None,
-            text: charlist_or_binary_to_string(&els[1]),
+        2 => match charlist_or_binary_to_string(&els[1]) {
+            Some(text) => IoRequest::PutChars {
+                encoding: None,
+                text,
+            },
+            None => IoRequest::Other(Term::Tuple(els.to_vec())),
         },
         5 => decode_put_chars_mfa(els),
         _ => IoRequest::Other(Term::Tuple(els.to_vec())),
@@ -132,10 +138,10 @@ fn decode_put_chars_mfa(els: &[Term]) -> IoRequest {
     };
 
     let text = match function.as_str() {
-        "format" | "fwrite" if args.len() == 2 => {
-            format_io_text(&args[0], &args[1]).unwrap_or_default()
-        }
-        "write" if args.len() == 1 => format!("{:?}", args[0]),
+        "format" | "fwrite" if args.len() == 2 => match format_io_text(&args[0], &args[1]) {
+            Some(text) => text,
+            None => return IoRequest::Other(Term::Tuple(els.to_vec())),
+        },
         _ => return IoRequest::Other(Term::Tuple(els.to_vec())),
     };
 
@@ -146,18 +152,18 @@ fn decode_put_chars_mfa(els: &[Term]) -> IoRequest {
 }
 
 fn format_io_text(format: &Term, args: &Term) -> Option<String> {
-    let format = charlist_or_binary_to_string_checked(format)?;
+    let format = charlist_or_binary_to_string(format)?;
     if format == "~s" || format == "~s~n" {
         let args = collect_proper_list(args)?;
         if args.len() == 1 {
-            let mut text = charlist_or_binary_to_string_checked(&args[0])?;
+            let mut text = charlist_or_binary_to_string(&args[0])?;
             if format.ends_with("~n") {
                 text.push('\n');
             }
             return Some(text);
         }
     }
-    Some(format!("{format}{args:?}"))
+    None
 }
 
 fn decode_requests(els: &[Term]) -> IoRequest {
@@ -187,11 +193,7 @@ fn collect_proper_list(term: &Term) -> Option<Vec<Term>> {
     }
 }
 
-pub(crate) fn charlist_or_binary_to_string(term: &Term) -> String {
-    charlist_or_binary_to_string_checked(term).unwrap_or_default()
-}
-
-fn charlist_or_binary_to_string_checked(term: &Term) -> Option<String> {
+pub(crate) fn charlist_or_binary_to_string(term: &Term) -> Option<String> {
     match term {
         Term::Binary(_) | Term::Nil | Term::List { .. } => decode_string(term).ok(),
         _ => None,

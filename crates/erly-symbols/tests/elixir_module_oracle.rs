@@ -1,7 +1,7 @@
 // Oracle-backed differential tests for erly_symbols Elixir-module conversions.
 //
 // Each entry in the committed oracle (`tests/fixtures/elixir_module_oracle.toml`)
-// records what Elixir 1.19.4's `Module.concat/1` + `Atom.to_string/1` produces
+// records what Elixir's `Module.concat/1` + `Atom.to_string/1` produces
 // for a specific dotted module name input. We assert that our
 // `elixir_module_to_erlang_atom` reproduces that behaviour.
 //

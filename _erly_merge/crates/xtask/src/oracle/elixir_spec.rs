@@ -19,38 +19,17 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::shared::{otp_release, run_command, xtask_dir};
+use super::shared::{otp_release, verify_elixir_version, xtask_dir};
 
 const EX_SOURCE_REL: &str = "crates/erly-elixir-spec/tests/fixtures/elixir_spec_sample.ex";
 const ERL_SOURCE_REL: &str = "crates/erly-elixir-spec/tests/fixtures/erly_elixir_spec_sample.erl";
 const FIXTURES_REL: &str = "crates/erly-elixir-spec/tests/fixtures";
 
-/// Expected Elixir version prefix (must match `mise.toml` pin).
-const ELIXIR_EXPECTED_PREFIX: &str = "Elixir 1.19.4";
 fn workspace_root(dir: &Path) -> Result<PathBuf, String> {
     dir.ancestors()
         .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
         .ok_or_else(|| "could not locate workspace root".to_string())
         .map(|p| p.to_path_buf())
-}
-
-fn verify_elixir_version() -> Result<String, String> {
-    let mut cmd = Command::new("elixir");
-    cmd.args(["--version"]);
-    let stdout = run_command(&mut cmd, "elixir --version")?;
-    let line = stdout
-        .lines()
-        .find(|l| l.starts_with("Elixir "))
-        .map(str::trim)
-        .unwrap_or_else(|| stdout.trim())
-        .to_string();
-    if !line.starts_with(ELIXIR_EXPECTED_PREFIX) {
-        return Err(format!(
-            "expected Elixir '{ELIXIR_EXPECTED_PREFIX}' but got '{line}'. \
-             Run `mise install`."
-        ));
-    }
-    Ok(line)
 }
 
 fn compile_ex(workspace_root: &Path, source_rel: &str, out_dir: &Path) -> Result<(), String> {

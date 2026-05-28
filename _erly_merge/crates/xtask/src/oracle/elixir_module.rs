@@ -6,7 +6,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use super::shared::{
-    load_inputs, render_body, run_command, run_probe, write_oracle_file, xtask_dir,
+    load_inputs, render_body, run_probe, verify_elixir_version, write_oracle_file, xtask_dir,
 };
 
 const ELIXIR_PROBE_REL: &str = "oracles/elixir-module/probe.exs";
@@ -60,31 +60,6 @@ fn parse_elixir_line(input: &ElixirInput, line: &str) -> Result<ElixirEntry, Str
     })
 }
 
-/// Expected Elixir version line prefix, derived from the mise.toml
-/// pin (`elixir = "1.19.4-otp-28"` -> "Elixir 1.19.4"). Mirrors the
-/// Gleam version check in gleam_cache.rs; bumping the pin requires
-/// updating this string and regenerating affected oracles.
-const ELIXIR_EXPECTED_PREFIX: &str = "Elixir 1.19.4";
-
-fn elixir_version() -> Result<String, String> {
-    let mut cmd = Command::new("elixir");
-    cmd.args(["--version"]);
-    let stdout = run_command(&mut cmd, "elixir --version")?;
-    let line = stdout
-        .lines()
-        .find(|l| l.starts_with("Elixir "))
-        .map(str::trim)
-        .unwrap_or_else(|| stdout.trim())
-        .to_string();
-    if !line.starts_with(ELIXIR_EXPECTED_PREFIX) {
-        return Err(format!(
-            "expected '{ELIXIR_EXPECTED_PREFIX}' but got '{line}'. \
-             Run `mise install` to pin the version declared in mise.toml."
-        ));
-    }
-    Ok(line)
-}
-
 pub fn gen_elixir_module_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe = dir.join(ELIXIR_PROBE_REL);
@@ -93,7 +68,7 @@ pub fn gen_elixir_module_oracle() -> Result<(), String> {
     let inputs: Vec<ElixirInput> = load_inputs(&dir.join(ELIXIR_INPUTS_REL))?;
     let stdin_lines: Vec<String> = inputs.iter().map(|i| i.module.clone()).collect();
 
-    let elixir_ver = elixir_version()?;
+    let elixir_ver = verify_elixir_version()?;
 
     let mut probe_cmd = Command::new("elixir");
     probe_cmd.arg(&probe);
@@ -111,7 +86,7 @@ pub fn gen_elixir_module_oracle() -> Result<(), String> {
          # erly_symbols Elixir-module conversions.\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
-         #   cargo xtask gen-elixir-module-oracle\n\
+         #   mise exec -- cargo xtask gen-elixir-module-oracle\n\
          #\n\
          # {elixir_ver}\n\
          # Probe:   crates/xtask/oracles/elixir-module/probe.exs\n\

@@ -93,6 +93,38 @@ fn put_chars_format(text: &str) -> Term {
     ])
 }
 
+fn put_chars_unsupported_format() -> Term {
+    Term::Tuple(vec![
+        Term::Atom(atom("put_chars")),
+        Term::Atom(atom("unicode")),
+        Term::Atom(atom("io_lib")),
+        Term::Atom(atom("format")),
+        Term::List {
+            elements: vec![
+                Term::Binary(b"~p".to_vec()),
+                Term::List {
+                    elements: vec![Term::Atom(atom("not_rendered"))],
+                    tail: Box::new(Term::Nil),
+                },
+            ],
+            tail: Box::new(Term::Nil),
+        },
+    ])
+}
+
+fn put_chars_write_mfa() -> Term {
+    Term::Tuple(vec![
+        Term::Atom(atom("put_chars")),
+        Term::Atom(atom("unicode")),
+        Term::Atom(atom("io_lib")),
+        Term::Atom(atom("write")),
+        Term::List {
+            elements: vec![Term::Atom(atom("not_rendered"))],
+            tail: Box::new(Term::Nil),
+        },
+    ])
+}
+
 fn put_ansi_request() -> Term {
     Term::Tuple(vec![
         Term::Atom(atom("put_ansi")),
@@ -230,6 +262,36 @@ async fn unsupported_top_level_request_replies_error_request() {
     let (from, mref, mut mailbox) = reply_mailbox(&node).await;
 
     let event = io_request_msg_from(from, mref.clone(), put_ansi_request());
+    io.handle_mailbox_event(event, &node).await.expect("handle");
+
+    assert_reply(&mut mailbox, &mref, error_request_term());
+    assert_eq!(seen.lock().unwrap().as_slice(), &["other"]);
+}
+
+#[tokio::test]
+async fn unsupported_formatted_put_chars_replies_error_request() {
+    let node = test_node();
+    let sink = SeenSink::default();
+    let seen = Arc::clone(&sink.seen);
+    let mut io = IoHost::with_node(&node, sink).await.expect("host start");
+    let (from, mref, mut mailbox) = reply_mailbox(&node).await;
+
+    let event = io_request_msg_from(from, mref.clone(), put_chars_unsupported_format());
+    io.handle_mailbox_event(event, &node).await.expect("handle");
+
+    assert_reply(&mut mailbox, &mref, error_request_term());
+    assert_eq!(seen.lock().unwrap().as_slice(), &["other"]);
+}
+
+#[tokio::test]
+async fn unsupported_write_mfa_replies_error_request() {
+    let node = test_node();
+    let sink = SeenSink::default();
+    let seen = Arc::clone(&sink.seen);
+    let mut io = IoHost::with_node(&node, sink).await.expect("host start");
+    let (from, mref, mut mailbox) = reply_mailbox(&node).await;
+
+    let event = io_request_msg_from(from, mref.clone(), put_chars_write_mfa());
     io.handle_mailbox_event(event, &node).await.expect("handle");
 
     assert_reply(&mut mailbox, &mref, error_request_term());

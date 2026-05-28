@@ -132,16 +132,18 @@ fn decode_put_chars(els: &[Term]) -> IoRequest {
     match els.len() {
         3 => {
             let encoding = Some(els[1].clone());
-            let text = charlist_or_binary_to_string(&els[2]);
-            IoRequest::PutChars { encoding, text }
-        }
-        2 => {
-            let text = charlist_or_binary_to_string(&els[1]);
-            IoRequest::PutChars {
-                encoding: None,
-                text,
+            match charlist_or_binary_to_string(&els[2]) {
+                Some(text) => IoRequest::PutChars { encoding, text },
+                None => IoRequest::Other(Term::Tuple(els.to_vec())),
             }
         }
+        2 => match charlist_or_binary_to_string(&els[1]) {
+            Some(text) => IoRequest::PutChars {
+                encoding: None,
+                text,
+            },
+            None => IoRequest::Other(Term::Tuple(els.to_vec())),
+        },
         5 => decode_put_chars_mfa(els),
         _ => IoRequest::Other(Term::Tuple(els.to_vec())),
     }
@@ -164,10 +166,10 @@ fn decode_put_chars_mfa(els: &[Term]) -> IoRequest {
     };
 
     let text = match function.as_str() {
-        "format" | "fwrite" if args.len() == 2 => {
-            format_io_text(&args[0], &args[1]).unwrap_or_default()
-        }
-        "write" if args.len() == 1 => format!("{:?}", args[0]),
+        "format" | "fwrite" if args.len() == 2 => match format_io_text(&args[0], &args[1]) {
+            Some(text) => text,
+            None => return IoRequest::Other(Term::Tuple(els.to_vec())),
+        },
         _ => return IoRequest::Other(Term::Tuple(els.to_vec())),
     };
 
@@ -178,18 +180,18 @@ fn decode_put_chars_mfa(els: &[Term]) -> IoRequest {
 }
 
 fn format_io_text(format: &Term, args: &Term) -> Option<String> {
-    let format = charlist_or_binary_to_string_checked(format)?;
+    let format = charlist_or_binary_to_string(format)?;
     if format == "~s" || format == "~s~n" {
         let args = collect_proper_list(args)?;
         if args.len() == 1 {
-            let mut text = charlist_or_binary_to_string_checked(&args[0])?;
+            let mut text = charlist_or_binary_to_string(&args[0])?;
             if format.ends_with("~n") {
                 text.push('\n');
             }
             return Some(text);
         }
     }
-    Some(format!("{format}{args:?}"))
+    None
 }
 
 /// Decode `{requests, [Request, ...]}`.
@@ -222,19 +224,10 @@ fn collect_proper_list(term: &Term) -> Option<Vec<Term>> {
     }
 }
 
-/// Convert a charlist or binary to a Rust `String`, best-effort.
-///
 /// OTP's `put_chars` sends either:
 /// - A charlist: a list of codepoint integers (unicode encoding).
 /// - A binary: raw bytes (latin1 or utf-8).
-///
-/// Unknown shapes produce an empty string and are silently dropped; the host
-/// replies `ok` regardless (the io_protocol has no error-per-char path).
-fn charlist_or_binary_to_string(term: &Term) -> String {
-    charlist_or_binary_to_string_checked(term).unwrap_or_default()
-}
-
-fn charlist_or_binary_to_string_checked(term: &Term) -> Option<String> {
+fn charlist_or_binary_to_string(term: &Term) -> Option<String> {
     match term {
         Term::Binary(_) | Term::Nil | Term::List { .. } => decode_string(term).ok(),
         _ => None,

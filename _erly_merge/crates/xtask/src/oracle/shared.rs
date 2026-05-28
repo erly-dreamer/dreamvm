@@ -179,6 +179,42 @@ pub(super) fn otp_release() -> Result<String, String> {
     Ok(run_command(&mut cmd, "erl")?.trim().to_string())
 }
 
+pub(super) fn canonical_elixir_version_prefix() -> Result<String, String> {
+    let matrix = crate::otp_matrix::load()?;
+    let display = matrix
+        .canonical
+        .elixir
+        .split_once("-otp-")
+        .map(|(version, _otp)| version)
+        .ok_or_else(|| {
+            format!(
+                "canonical Elixir version {:?} must include an -otp-<major> suffix",
+                matrix.canonical.elixir
+            )
+        })?;
+    Ok(format!("Elixir {display}"))
+}
+
+pub(super) fn verify_elixir_version() -> Result<String, String> {
+    let expected_prefix = canonical_elixir_version_prefix()?;
+    let mut cmd = Command::new("elixir");
+    cmd.args(["--version"]);
+    let stdout = run_command(&mut cmd, "elixir --version")?;
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("Elixir "))
+        .map(str::trim)
+        .unwrap_or_else(|| stdout.trim())
+        .to_string();
+    if !line.starts_with(&expected_prefix) {
+        return Err(format!(
+            "expected '{expected_prefix}' but got '{line}'. \
+             Run `mise install` to pin the version declared in otp-matrix.toml."
+        ));
+    }
+    Ok(line)
+}
+
 /// Build a `Command` that runs `program` (e.g. `escript`, `erl`) under
 /// the requested mise-managed Erlang version via `mise exec
 /// erlang@<vsn> -- <program>`.

@@ -4,7 +4,7 @@
 //! into typed, resolved instructions: `move {atom, undef} {x,0}`
 //! rather than a wall of tagged bytes. See
 //! `docs/crates/erly-beam-disasm.md` for scope, the trust model, the
-//! performance budget, and the deferred `Type`-chunk / OTP 29 tail.
+//! performance budget, and the deferred `Type`-chunk decode.
 //!
 //! Reference: OTP `lib/compiler/src/beam_disasm.erl` (the decode) and
 //! `lib/compiler/src/genop.tab` (the opcode table). We follow them; we

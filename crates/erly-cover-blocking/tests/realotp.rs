@@ -40,7 +40,8 @@ use erly_erldist_blocking::DistConnection;
 use erly_etf::Term;
 use erly_otp_harness::{
     OtpFixture, OtpNodeSpec, elixir_command, elixir_ebin_path, elixirc_available, epmd_available,
-    erl_available, expected_otp_release, otp_command, selected_otp_version, try_with_retry,
+    erl_available, expected_otp_release, otp_command, selected_elixir_version,
+    selected_otp_version, try_with_retry,
 };
 use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::Atom;
@@ -59,6 +60,10 @@ fn selected_otp_major() -> u32 {
 
 fn native_coverage_available() -> bool {
     selected_otp_major() >= 27
+}
+
+fn elixir_matrix_required() -> bool {
+    selected_elixir_version().is_some()
 }
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -949,6 +954,36 @@ fn prepare_elixir_calc(tmpdir: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn elixir_ebin_or_skip() -> Option<String> {
+    let required = elixir_matrix_required();
+    if !epmd_available() || !erl_available() || !elixirc_available() {
+        assert!(
+            !required,
+            "Elixir matrix row requires epmd, erl, and elixirc"
+        );
+        return None;
+    }
+    match elixir_ebin_path() {
+        Some(path) => Some(path),
+        None => {
+            assert!(!required, "Elixir matrix row requires an Elixir ebin path");
+            None
+        }
+    }
+}
+
+fn prepare_elixir_calc_or_skip(tmpdir: &str) -> Option<String> {
+    let ebin = elixir_ebin_or_skip()?;
+    if let Err(e) = prepare_elixir_calc(tmpdir) {
+        assert!(
+            !elixir_matrix_required(),
+            "Elixir matrix row failed to compile ElixirCalc: {e}"
+        );
+        return None;
+    }
+    Some(ebin)
+}
+
 /// Boot a peer node with the Elixir ebin directory on its code path,
 /// pre-loading the given Elixir module (e.g. `'Elixir.ElixirCalc'`).
 fn start_elixir_node(
@@ -993,31 +1028,22 @@ fn drive_elixir_calc(rpc: &mut Rpc, conn: &mut DistConnection, n: u32) -> Result
 /// - Snapshot: assert non-empty line coverage with at least one hit.
 #[test]
 fn fp_elixir_line_mode_snapshot_has_line_hits() {
-    if !epmd_available() || !erl_available() || !elixirc_available() {
-        return;
-    }
-    let elixir_ebin = match elixir_ebin_path() {
-        Some(p) => p,
-        None => return,
-    };
     let tmpdir = "/tmp/erly_cov_elixir_line1";
-    if prepare_elixir_calc(tmpdir).is_err() {
+    let Some(elixir_ebin) = prepare_elixir_calc_or_skip(tmpdir) else {
         return;
-    }
+    };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
         |_e: &String| true,
         || {
-            let fixture = match start_elixir_node(
+            let fixture = start_elixir_node(
                 "coverlive_elixir_line1",
                 tmpdir,
                 &elixir_ebin,
                 "Elixir.ElixirCalc",
-            ) {
-                Some(f) => f,
-                None => return Ok(()),
-            };
+            )
+            .ok_or_else(|| "failed to start ElixirCalc peer node".to_string())?;
 
             let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_elixir_line1_sess")?;
             let mut sess_rpc = Rpc::new(sess_lc, false);
@@ -1072,31 +1098,22 @@ fn fp_elixir_line_mode_snapshot_has_line_hits() {
 /// - Assert at least one line has `call_count > 0`.
 #[test]
 fn fp_elixir_line_counters_mode_snapshot_has_call_counts() {
-    if !epmd_available() || !erl_available() || !elixirc_available() {
-        return;
-    }
-    let elixir_ebin = match elixir_ebin_path() {
-        Some(p) => p,
-        None => return,
-    };
     let tmpdir = "/tmp/erly_cov_elixir_lc1";
-    if prepare_elixir_calc(tmpdir).is_err() {
+    let Some(elixir_ebin) = prepare_elixir_calc_or_skip(tmpdir) else {
         return;
-    }
+    };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
         |_e: &String| true,
         || {
-            let fixture = match start_elixir_node(
+            let fixture = start_elixir_node(
                 "coverlive_elixir_lc1",
                 tmpdir,
                 &elixir_ebin,
                 "Elixir.ElixirCalc",
-            ) {
-                Some(f) => f,
-                None => return Ok(()),
-            };
+            )
+            .ok_or_else(|| "failed to start ElixirCalc peer node".to_string())?;
 
             let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_elixir_lc1_sess")?;
             let mut sess_rpc = Rpc::new(sess_lc, false);
@@ -1154,31 +1171,22 @@ fn fp_elixir_line_counters_mode_snapshot_has_call_counts() {
 /// fresh hits. Validates the reset path on the Elixir branch end-to-end.
 #[test]
 fn fp_elixir_line_mode_reset_clears_and_reaccumulates() {
-    if !epmd_available() || !erl_available() || !elixirc_available() {
-        return;
-    }
-    let elixir_ebin = match elixir_ebin_path() {
-        Some(p) => p,
-        None => return,
-    };
     let tmpdir = "/tmp/erly_cov_elixir_rst1";
-    if prepare_elixir_calc(tmpdir).is_err() {
+    let Some(elixir_ebin) = prepare_elixir_calc_or_skip(tmpdir) else {
         return;
-    }
+    };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
         |_e: &String| true,
         || {
-            let fixture = match start_elixir_node(
+            let fixture = start_elixir_node(
                 "coverlive_elixir_rst1",
                 tmpdir,
                 &elixir_ebin,
                 "Elixir.ElixirCalc",
-            ) {
-                Some(f) => f,
-                None => return Ok(()),
-            };
+            )
+            .ok_or_else(|| "failed to start ElixirCalc peer node".to_string())?;
 
             let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_elixir_rst1_sess")?;
             let mut sess_rpc = Rpc::new(sess_lc, false);
@@ -1514,33 +1522,36 @@ fn prepare_elixir_branchy(tmpdir: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn prepare_elixir_branchy_or_skip(tmpdir: &str) -> Option<String> {
+    let ebin = elixir_ebin_or_skip()?;
+    if let Err(e) = prepare_elixir_branchy(tmpdir) {
+        assert!(
+            !elixir_matrix_required(),
+            "Elixir matrix row failed to compile ElixirBranchy: {e}"
+        );
+        return None;
+    }
+    Some(ebin)
+}
+
 #[test]
 fn fp_elixir_branch_mode_generated_flag_and_node_lines() {
-    if !epmd_available() || !erl_available() || !elixirc_available() {
-        return;
-    }
-    let elixir_ebin = match elixir_ebin_path() {
-        Some(p) => p,
-        None => return,
-    };
     let tmpdir = "/tmp/erly_cov_elixir_br1";
-    if prepare_elixir_branchy(tmpdir).is_err() {
+    let Some(elixir_ebin) = prepare_elixir_branchy_or_skip(tmpdir) else {
         return;
-    }
+    };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
         |_e: &String| true,
         || {
-            let fixture = match start_elixir_node(
+            let fixture = start_elixir_node(
                 "coverlive_elixir_br1",
                 tmpdir,
                 &elixir_ebin,
                 "Elixir.ElixirBranchy",
-            ) {
-                Some(f) => f,
-                None => return Ok(()),
-            };
+            )
+            .ok_or_else(|| "failed to start ElixirBranchy peer node".to_string())?;
 
             let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_elixir_br1_sess")?;
             let mut sess_rpc = Rpc::new(sess_lc, false);

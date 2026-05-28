@@ -13,15 +13,12 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use super::shared::{
-    load_inputs, render_body, run_command, run_probe, write_oracle_file, xtask_dir,
+    load_inputs, render_body, run_probe, verify_elixir_version, write_oracle_file, xtask_dir,
 };
 
 const ELIXIR_DBGI_PROBE_REL: &str = "oracles/elixir-dbgi/probe.exs";
 const ELIXIR_DBGI_INPUTS_REL: &str = "oracles/elixir-dbgi/inputs.toml";
 const ELIXIR_DBGI_ORACLE_REL: &str = "../erly-elixir-dbgi/tests/fixtures/elixir_dbgi_oracle.toml";
-
-/// Expected Elixir version prefix (must match `mise.toml` pin).
-const ELIXIR_EXPECTED_PREFIX: &str = "Elixir 1.19.4";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,25 +33,6 @@ struct ElixirDbgiEntry {
     description: String,
     beam_rel: String,
     fingerprint: String,
-}
-
-fn elixir_version() -> Result<String, String> {
-    let mut cmd = Command::new("elixir");
-    cmd.args(["--version"]);
-    let stdout = run_command(&mut cmd, "elixir --version")?;
-    let line = stdout
-        .lines()
-        .find(|l| l.starts_with("Elixir "))
-        .map(str::trim)
-        .unwrap_or_else(|| stdout.trim())
-        .to_string();
-    if !line.starts_with(ELIXIR_EXPECTED_PREFIX) {
-        return Err(format!(
-            "expected '{ELIXIR_EXPECTED_PREFIX}' but got '{line}'. \
-             Run `mise install` to pin the version declared in mise.toml."
-        ));
-    }
-    Ok(line)
 }
 
 /// Compile a single .ex source to a tempdir, returning the path to the .beam.
@@ -129,7 +107,7 @@ pub fn gen_elixir_dbgi_oracle() -> Result<(), String> {
     let output = dir.join(ELIXIR_DBGI_ORACLE_REL);
     let inputs: Vec<ElixirDbgiInput> = load_inputs(&dir.join(ELIXIR_DBGI_INPUTS_REL))?;
 
-    let elixir_ver = elixir_version()?;
+    let elixir_ver = verify_elixir_version()?;
 
     // Compile each fixture and collect the path we'll pass to the probe.
     let mut compiled_beams: Vec<PathBuf> = Vec::new();
@@ -159,7 +137,7 @@ pub fn gen_elixir_dbgi_oracle() -> Result<(), String> {
         "# elixir_dbgi_oracle.toml -- committed differential oracle for erly-elixir-dbgi\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
-         #   cargo xtask gen-elixir-dbgi-oracle\n\
+         #   mise exec -- cargo xtask gen-elixir-dbgi-oracle\n\
          #\n\
          # {elixir_ver}\n\
          # Probe:   crates/xtask/oracles/elixir-dbgi/probe.exs\n\

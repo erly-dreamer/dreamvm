@@ -2,9 +2,9 @@
 # erly_symbols Elixir-module conversions.
 #
 # DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-elixir-module-oracle
+#   mise exec -- cargo xtask gen-elixir-module-oracle
 #
-# Elixir 1.19.4 (compiled with Erlang/OTP 28)
+# Elixir 1.20.0-rc.6 (285c15f) (compiled with Erlang/OTP 29)
 # Probe:   crates/xtask/oracles/elixir-module/probe.exs
 # Inputs:  crates/xtask/oracles/elixir-module/inputs.toml
 #
