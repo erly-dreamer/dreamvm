@@ -90,6 +90,23 @@ Definition of done for this chunk:
   local exit, and mailbox-slot cleanup on peer/handle teardown.
   Detail in the `erly-node-tokio` scope-doc Deferred section.
   **Trigger:** the next node-tokio fidelity pass.
+- **`erly-node-blocking` spawn-monitor + sys-reply fidelity**
+  (surfaced by the 2026-05-28 erpc/genserver audit). Two
+  layer-7 gaps the blocking node has that the async sibling
+  already closed: (a) no remote `MONITOR_P_EXIT` for
+  accepted-spawn monitors -- so `erly-erpc-host-blocking`
+  decodes/dispatches/drains a real OTP `erpc:call/4` correctly
+  but cannot deliver the result back to the OTP caller (mirror
+  `erly-node-tokio::send_remote_monitor_down`); (b)
+  `dispatch_system_message` wraps every `SystemMessageHandler`
+  reply in `{ok, _}`, the same over-wrap fixed in
+  `erly-genserver-blocking` -- wrong for `suspend` / `resume` /
+  `get_status` / `{terminate, _}`. Both have workspace blast
+  radius (node-blocking is a foundation), so they were kept out
+  of the host-crate audit fixes. Detail in the
+  `erly-node-blocking` scope-doc Deferred section. **Trigger:**
+  a node-blocking fidelity pass (pairs with the link-subsystem
+  follow-up above).
 
 ## Last completed
 
