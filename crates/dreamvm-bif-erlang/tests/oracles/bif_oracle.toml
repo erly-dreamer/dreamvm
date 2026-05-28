@@ -527,3 +527,42 @@ function = "send"
 args = ["Pid(0)", "42", "[noconnect]"]
 expected_value = "ok"
 oracle_tag = "process_bif"
+
+# ---------------------------------------------------------------------------
+# erlang:raise/3 -- re-raise an exception with explicit stacktrace (v0.4 G1b)
+#
+# erlang:raise/3 never returns normally -- it always raises. The class, reason,
+# and stacktrace args determine the raised exception.
+#
+# Verified against OTP 28.3:
+#   1> erlang:raise(error, oops, []).  -> ** exception error: oops
+#   2> erlang:raise(exit, bye, []).    -> ** exception exit: bye
+#   3> erlang:raise(throw, ball, []).  -> ** exception throw: ball
+#
+# OTP source: erts/emulator/beam/bif.c raise_3 (line ~5300).
+# Note: raises an exception matching the given class in all cases.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "raise_3_error_class"
+function = "raise"
+args = ["error", "oops", "[]"]
+expected_exception = "error"
+
+[[entries]]
+name = "raise_3_exit_class"
+function = "raise"
+args = ["exit", "bye", "[]"]
+expected_exception = "exit"
+
+[[entries]]
+name = "raise_3_throw_class"
+function = "raise"
+args = ["throw", "ball", "[]"]
+expected_exception = "throw"
+
+# ---------------------------------------------------------------------------
+# Note: erlang:++/2 and erlang:--/2 are implemented in dreamvm-bif-lists as
+# lists:append/2 and lists:subtract/2. Their oracle entries live in
+# crates/dreamvm-bif-lists/tests/oracles/lists_oracle.toml.
+# ---------------------------------------------------------------------------

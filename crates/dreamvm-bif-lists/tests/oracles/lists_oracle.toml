@@ -763,3 +763,116 @@ name = "sum_1_non_integer_elem_raises_badarg"
 function = "sum"
 args = ["[1, a]"]
 expected_exception = "error"
+
+# ---------------------------------------------------------------------------
+# lists:append/2 -- list concatenation (erlang:++/2 in Erlang syntax)
+#
+# Verified against OTP 28.3:
+#   1> lists:append([1,2], [3]).    -> [1,2,3]
+#   2> lists:append([], [1,2,3]).   -> [1,2,3]
+#   3> lists:append([1,2,3], []).   -> [1,2,3]
+#   4> lists:append([], []).        -> []
+#
+# OTP source: erts/emulator/beam/bif.c append_2 (the ++ operator).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "append_2_basic"
+function = "append"
+args = ["[1, 2]", "[3]"]
+expected_value = "[1, 2, 3]"
+
+[[entries]]
+name = "append_2_empty_left"
+function = "append"
+args = ["[]", "[1, 2, 3]"]
+expected_value = "[1, 2, 3]"
+
+[[entries]]
+name = "append_2_empty_right"
+function = "append"
+args = ["[1, 2, 3]", "[]"]
+expected_value = "[1, 2, 3]"
+
+[[entries]]
+name = "append_2_both_empty"
+function = "append"
+args = ["[]", "[]"]
+expected_value = "[]"
+
+# ---------------------------------------------------------------------------
+# lists:subtract/2 -- list difference (erlang:--/2 in Erlang syntax)
+#
+# Per OTP: A -- B removes the first occurrence of each element of B from A.
+#
+# Verified against OTP 28.3:
+#   1> lists:subtract([1,2,3], [2]).      -> [1,3]
+#   2> lists:subtract([1,2,3,2], [2]).    -> [1,3,2]  (removes first occurrence only)
+#   3> lists:subtract([1,2,3], []).       -> [1,2,3]
+#   4> lists:subtract([], [1]).            -> []
+#
+# OTP source: erts/emulator/beam/bif.c subtract_2 (the -- operator).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "subtract_2_removes_element"
+function = "subtract"
+args = ["[1, 2, 3]", "[2]"]
+expected_value = "[1, 3]"
+
+[[entries]]
+name = "subtract_2_removes_first_occurrence_only"
+function = "subtract"
+args = ["[1, 2, 3, 2]", "[2]"]
+expected_value = "[1, 3, 2]"
+
+[[entries]]
+name = "subtract_2_empty_right"
+function = "subtract"
+args = ["[1, 2, 3]", "[]"]
+expected_value = "[1, 2, 3]"
+
+[[entries]]
+name = "subtract_2_empty_left"
+function = "subtract"
+args = ["[]", "[1]"]
+expected_value = "[]"
+
+# ---------------------------------------------------------------------------
+# Higher-order BIFs (v0.4 A4): lists:map/filter/foldl/foldr/foreach/any/all/
+# takewhile/dropwhile/partition/flatmap
+#
+# These BIFs require a Fun argument and call it via BifProcess::apply_fun.
+# They are registered in HO_BIF_REGISTRY, not BifTable, so they cannot be
+# dispatched by the oracle test's BifTable::dispatch path.
+#
+# Oracle values verified against OTP 28.3 (canonical reference).
+# End-to-end dispatch is covered by:
+#   1. Unit tests in crates/dreamvm-bif-lists/src/higher_order.rs (StubProcess).
+#   2. interp-oracle entries via a fun_call_test or similar fixture (Z2 or later).
+#
+# lists:map(fun(X) -> X*2 end, [1,2,3])             = [2, 4, 6]
+# lists:map(fun(X) -> X*2 end, [])                  = []
+# lists:filter(fun(X) -> X > 1 end, [1,2,3])        = [2, 3]
+# lists:filter(fun(_) -> true end, [1,2,3])          = [1, 2, 3]
+# lists:foldl(fun(X,A) -> X+A end, 0, [1,2,3])      = 6
+# lists:foldl(fun(X,A) -> X+A end, 0, [])            = 0
+# lists:foldr(fun(X,A) -> X+A end, 0, [1,2,3])      = 6
+# lists:foreach(fun(_) -> ok end, [1,2,3])            = ok
+# lists:foreach(fun(_) -> ok end, [])                 = ok
+# lists:any(fun(X) -> X > 2 end, [1,2,3])           = true
+# lists:any(fun(X) -> X > 5 end, [1,2,3])           = false
+# lists:all(fun(X) -> X > 0 end, [1,2,3])           = true
+# lists:all(fun(X) -> X > 1 end, [1,2,3])           = false
+# lists:takewhile(fun(X) -> X < 3 end, [1,2,3])     = [1, 2]
+# lists:takewhile(fun(_) -> false end, [1,2,3])      = []
+# lists:dropwhile(fun(X) -> X < 3 end, [1,2,3])     = [3]
+# lists:dropwhile(fun(_) -> false end, [1,2,3])      = [1, 2, 3]
+# lists:partition(fun(X) -> X > 1 end, [1,2,3])     = {[2,3],[1]}
+# lists:flatmap(fun(X) -> [X,X] end, [1,2])          = [1, 1, 2, 2]
+# lists:flatmap(fun(X) -> [X,X] end, [])             = []
+#
+# NOTE: these are documentation entries only -- the BifTable dispatch test
+# does not execute them. Add [[entries]] stanzas when the oracle test gains
+# HO_BIF_REGISTRY dispatch support.
+# ---------------------------------------------------------------------------

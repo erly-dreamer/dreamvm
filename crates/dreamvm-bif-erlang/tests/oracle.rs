@@ -29,7 +29,6 @@ mod mock_interner;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_term::Term;
 use dreamvm_test_harness::load_oracle;
-use mock_interner::{false_term, true_term};
 
 // ---------------------------------------------------------------------------
 // Extended oracle entry -- reads the `function` extra field.
@@ -72,35 +71,21 @@ struct BifOracleFile {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Parse an arg string as an integer Term.
+/// Parse an arg string into a Term using the full term-notation parser.
 ///
-/// Only integer literals are supported at v0.1. The oracle TOML must not
-/// include non-integer args until v0.2 extends parse_term_notation.
+/// Supports integers, atoms, lists, and tuples per `parse_term_notation` (v0.2+).
+/// Pid/Ref placeholders without bindings are rejected at parse time.
 fn parse_arg(s: &str) -> Term {
-    s.trim().parse::<i64>().map(Term::from).unwrap_or_else(|_| {
-        panic!(
-            "oracle arg {:?} is not a valid integer -- v0.1 supports integer args only",
-            s
-        )
-    })
+    dreamvm_test_harness::parse_term_notation(s.trim())
+        .unwrap_or_else(|e| panic!("oracle arg {:?} failed to parse: {e}", s))
 }
 
-/// Parse an expected-value string into a Term.
+/// Parse an expected-value string into a Term using the full term-notation parser.
 ///
-/// Supports integer literals and the boolean atoms "true" / "false".
-/// Atoms are constructed via `Term::atom` (same path as BIF bodies use).
+/// Supports integers, atoms, lists, and tuples per `parse_term_notation` (v0.2+).
 fn parse_expected(s: &str) -> Term {
-    let s = s.trim();
-    match s {
-        "true" => true_term(),
-        "false" => false_term(),
-        other => other.parse::<i64>().map(Term::from).unwrap_or_else(|_| {
-            panic!(
-                "oracle expected_value {:?} is not a supported v0.1 term notation",
-                s
-            )
-        }),
-    }
+    dreamvm_test_harness::parse_term_notation(s.trim())
+        .unwrap_or_else(|e| panic!("oracle expected_value {:?} failed to parse: {e}", s))
 }
 
 // ---------------------------------------------------------------------------

@@ -129,3 +129,259 @@ fixture = "exceptions"
 function = "raise_error"
 args = ["1"]
 expected_exception = "error"
+
+# ---------------------------------------------------------------------------
+# jump_test fixture: branch/1 (v0.4 A1a -- jump opcode)
+#
+# The `jump_test:branch/1` function exercises the unconditional-jump opcode:
+#   branch(N) when N > 0 -> yes;
+#   branch(_) -> no.
+#
+# Verified against OTP 28.3:
+#   1> jump_test:branch(1).   -> yes
+#   2> jump_test:branch(-1).  -> no
+#   3> jump_test:branch(0).   -> no
+#
+# OTP source: erts/emulator/beam/emu/instrs.tab -- jump(Lbl) opcode.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "jump_test_branch_positive"
+fixture = "jump_test"
+function = "branch"
+args = ["1"]
+expected_value = "yes"
+
+[[entries]]
+name = "jump_test_branch_negative"
+fixture = "jump_test"
+function = "branch"
+args = ["-1"]
+expected_value = "no"
+
+[[entries]]
+name = "jump_test_branch_zero"
+fixture = "jump_test"
+function = "branch"
+args = ["0"]
+expected_value = "no"
+
+# ---------------------------------------------------------------------------
+# trim_test fixture: f/2 (v0.4 A1a -- allocate/deallocate/trim opcodes)
+#
+# trim_test:f/2 exercises Y-register frame management:
+#   double(X) -> X * 2.
+#   f(A, B) ->
+#     D = double(A),
+#     double(D + B).
+#
+# Verified against OTP 28.3:
+#   1> trim_test:f(3, 4).  -> double(3) = 6, double(6+4) = 20
+#   2> trim_test:f(0, 5).  -> double(0) = 0, double(0+5) = 10
+#   3> trim_test:f(5, 5).  -> double(5) = 10, double(10+5) = 30
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "trim_test_f_3_4"
+fixture = "trim_test"
+function = "f"
+args = ["3", "4"]
+expected_value = "20"
+
+[[entries]]
+name = "trim_test_f_0_5"
+fixture = "trim_test"
+function = "f"
+args = ["0", "5"]
+expected_value = "10"
+
+[[entries]]
+name = "trim_test_f_5_5"
+fixture = "trim_test"
+function = "f"
+args = ["5", "5"]
+expected_value = "30"
+
+# ---------------------------------------------------------------------------
+# try_catch_test fixture: safe_divide/2, catch_throw/1, try_error/1
+# (v0.4 A1a -- try/try_case/try_end/catch/catch_end opcodes)
+#
+# safe_divide(A, B):
+#   try A div B of Q -> {ok, Q}
+#   catch error:badarith -> {error, badarith}
+#   end.
+#
+# Verified against OTP 28.3:
+#   1> try_catch_test:safe_divide(10, 2). -> {ok, 5}
+#   2> try_catch_test:safe_divide(10, 0). -> {error, badarith}
+#   3> try_catch_test:safe_divide(7, 3).  -> {ok, 2}
+#
+# catch_throw(V): catch throw(V).
+#   4> try_catch_test:catch_throw(42). -> 42
+#
+# OTP source:
+#   erts/emulator/beam/emu/instrs.tab: try_, try_end, try_case_end
+#   erts/emulator/beam/emu/instrs.tab: catch_, catch_end
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "try_catch_test_safe_divide_ok"
+fixture = "try_catch_test"
+function = "safe_divide"
+args = ["10", "2"]
+expected_value = "{ok, 5}"
+
+[[entries]]
+name = "try_catch_test_safe_divide_by_zero"
+fixture = "try_catch_test"
+function = "safe_divide"
+args = ["10", "0"]
+expected_value = "{error, badarith}"
+
+[[entries]]
+name = "try_catch_test_safe_divide_truncates"
+fixture = "try_catch_test"
+function = "safe_divide"
+args = ["7", "3"]
+expected_value = "{ok, 2}"
+
+[[entries]]
+name = "try_catch_test_catch_throw_integer"
+fixture = "try_catch_test"
+function = "catch_throw"
+args = ["42"]
+expected_value = "42"
+
+[[entries]]
+name = "try_catch_test_try_error_integer"
+fixture = "try_catch_test"
+function = "try_error"
+args = ["99"]
+expected_value = "{caught, 99}"
+
+# ---------------------------------------------------------------------------
+# fun_call_test fixture (v0.4 A1a -- make_fun3/call_fun/call_fun2/apply)
+#
+# make_fun() -> (fun() -> 42 end)()  = 42
+# make_fun_env(X) -> (fun() -> X+1 end)()
+# call_local_fun(N) -> (fun(X) -> X*X end)(N)
+# badfun_raises() -> catches error:{badfun,_}
+#
+# Verified against OTP 28.3:
+#   1> fun_call_test:make_fun().         -> 42
+#   2> fun_call_test:make_fun_env(5).    -> 6
+#   3> fun_call_test:call_local_fun(4).  -> 16
+#   4> fun_call_test:badfun_raises().    -> badfun_caught
+#
+# OTP source: erts/emulator/beam/emu/instrs.tab (make_fun3, call_fun, call_fun2)
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "fun_call_test_make_fun"
+fixture = "fun_call_test"
+function = "make_fun"
+args = []
+expected_value = "42"
+
+[[entries]]
+name = "fun_call_test_make_fun_env_5"
+fixture = "fun_call_test"
+function = "make_fun_env"
+args = ["5"]
+expected_value = "6"
+
+[[entries]]
+name = "fun_call_test_make_fun_env_0"
+fixture = "fun_call_test"
+function = "make_fun_env"
+args = ["0"]
+expected_value = "1"
+
+[[entries]]
+name = "fun_call_test_call_local_fun_4"
+fixture = "fun_call_test"
+function = "call_local_fun"
+args = ["4"]
+expected_value = "16"
+
+[[entries]]
+name = "fun_call_test_call_local_fun_0"
+fixture = "fun_call_test"
+function = "call_local_fun"
+args = ["0"]
+expected_value = "0"
+
+[[entries]]
+name = "fun_call_test_badfun_raises"
+fixture = "fun_call_test"
+function = "badfun_raises"
+args = []
+expected_value = "badfun_caught"
+
+# ---------------------------------------------------------------------------
+# wait_timeout_test fixture: poll/0 (v0.4 A1a -- wait_timeout opcode)
+#
+# poll() sends hello to self() then receives it; exercises wait_timeout.
+# The message is present before receive so the timeout branch is not taken.
+#
+# Verified against OTP 28.3:
+#   1> wait_timeout_test:poll(). -> got_hello
+#
+# OTP source: erts/emulator/beam/emu/msg_instrs.tab wait_timeout_*
+#
+# Deferred: poll/0 calls erlang:self/0 which compiles to bif0; bif0 is not yet
+# implemented in dreamvm-interp. Add once bif0 (erlang:self/0) lands.
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# recv_marker_test fixture (v0.4 A1a -- recv_marker_* opcodes)
+#
+# recv_with_timeout(): creates a ref, receives nothing (0ms timeout).
+#   -> timeout  (no matching message in mailbox)
+# recv_and_match(Payload): sends {Ref, Payload} to self, receives it.
+#   -> Payload (= 42 for input 42)
+#
+# Verified against OTP 28.3:
+#   1> recv_marker_test:recv_with_timeout(). -> timeout
+#   2> recv_marker_test:recv_and_match(42).  -> 42
+#
+# OTP source: recv_marker_reserve / recv_marker_bind / recv_marker_use /
+#   recv_marker_clear opcodes; OTP 25+ selective-receive optimisation.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "recv_marker_test_with_timeout_returns_timeout"
+fixture = "recv_marker_test"
+function = "recv_with_timeout"
+args = []
+expected_value = "timeout"
+
+# recv_and_match/1 deferred: calls make_ref/0 which compiles to bif0; bif0 is
+# not yet implemented in dreamvm-interp. Add once bif0 (erlang:make_ref/0) lands.
+# Expected: recv_marker_test:recv_and_match(42) -> 42  (OTP 28.3 verified)
+
+# ---------------------------------------------------------------------------
+# case_end_test fixture (v0.4 A1a -- select_val + function_clause)
+#
+# case_end_test:test(a) -> hit_a
+# case_end_test:test(b) -> hit_b  [exercised via separate test; atom arg unsupported here]
+# test(other) raises error:function_clause
+#
+# Note: args use integer notation; atom-arg entries deferred pending
+# parse_arg atom support in the interp oracle test driver.
+# The exception path does not require an atom arg (call with an integer
+# that does not match any clause to trigger function_clause).
+#
+# Verified against OTP 28.3:
+#   1> case_end_test:test(a).   -> hit_a
+#   2> case_end_test:test(999). -> ** exception error: no function clause
+#
+# OTP source: erts/emulator/beam/emu/instrs.tab func_info -> function_clause.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "case_end_test_test_999_raises_function_clause"
+fixture = "case_end_test"
+function = "test"
+args = ["999"]
+expected_exception = "error"

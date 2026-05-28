@@ -16,12 +16,16 @@
 //! all entries for that fixture. This keeps fixture-load overhead O(fixtures)
 //! rather than O(entries).
 //!
-//! # v0.1 scope
+//! # v0.4 scope
 //!
 //! - Integer-valued return entries: compared via `assert_matches_oracle`.
+//! - Atom-valued return entries (e.g. `yes`, `no`, `timeout`, `badfun_caught`):
+//!   compared via `assert_matches_oracle` (uses `parse_term_notation`).
+//! - Tuple-valued return entries (e.g. `{ok, 5}`, `{error, badarith}`):
+//!   compared via `assert_matches_oracle`.
 //! - Exception entries: asserted via `assert_matches_oracle` (exception path).
-//! - Atom-valued return entries (compare/guards fixtures): deferred to v0.2
-//!   when `parse_term_notation` supports atoms.
+//! - Integer args only: `parse_arg` parses integer literals. Entries with
+//!   atom/list args are not yet supported in the interp oracle driver.
 
 use dreamvm_term::Term;
 use dreamvm_test_harness::{CallResult, OracleEntry, assert_matches_oracle, load_oracle};
@@ -52,11 +56,12 @@ struct InterpOracleFile {
 
 /// Parse an arg string as an integer Term.
 ///
-/// Only integer literals are supported at v0.1.
+/// Only integer literals are supported. All current interp oracle entries
+/// use integer args; atom/list arg entries are not yet needed.
 fn parse_arg(s: &str) -> Term {
     s.trim().parse::<i64>().map(Term::from).unwrap_or_else(|_| {
         panic!(
-            "oracle arg {:?} is not a valid integer -- v0.1 supports integer args only",
+            "oracle arg {:?} is not a valid integer -- interp oracle supports integer args only",
             s
         )
     })

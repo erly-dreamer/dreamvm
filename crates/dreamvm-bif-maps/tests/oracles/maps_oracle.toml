@@ -420,3 +420,49 @@ arity = 3
 args = []
 expected_exception = "error"
 oracle_tag = "map_badmap_put"
+
+# ---------------------------------------------------------------------------
+# Higher-order BIFs (v0.4 A4): maps:map/filter/fold/foreach/filtermap
+#
+# These BIFs require a Fun argument and call it via BifProcess::apply_fun.
+# They are registered in HO_BIF_REGISTRY, not BifTable, so they cannot be
+# dispatched by the oracle test's BifTable::dispatch path.
+#
+# Oracle values verified against OTP 28.3 (canonical reference).
+# End-to-end dispatch is covered by:
+#   1. Unit tests in crates/dreamvm-bif-maps/src/higher_order.rs (StubProcess).
+#   2. interp-oracle entries via a fixture that calls these BIFs (Z2 or later).
+#
+# maps:map(fun(_, V) -> V*2 end, #{1=>1, 2=>2})
+#   = #{1 => 2, 2 => 4}
+#
+# maps:map(fun(_, V) -> V*2 end, #{})
+#   = #{}
+#
+# maps:filter(fun(_, _) -> true end, #{1=>1, 2=>2})
+#   map_size = 2
+#
+# maps:filter(fun(_, _) -> false end, #{1=>1, 2=>2})
+#   map_size = 0
+#
+# maps:fold(fun(_, V, Acc) -> Acc + V end, 0, #{1=>10, 2=>20})
+#   = 30
+#
+# maps:fold(fun(_, V, Acc) -> Acc + V end, 0, #{})
+#   = 0
+#
+# maps:foreach(fun(_, _) -> ok end, #{1=>1})
+#   = ok
+#
+# maps:filtermap(fun(_, V) -> {true, V*2} end, #{1=>1, 2=>2})
+#   map_size = 2; values doubled
+#
+# maps:filtermap(fun(_, _) -> false end, #{1=>1, 2=>2})
+#   map_size = 0
+#
+# NOTE: maps:update_with/3,4 is not yet implemented (G1f deferred).
+#
+# NOTE: these are documentation entries only -- the BifTable dispatch test
+# does not execute them. Add [[entries]] stanzas when the oracle test gains
+# HO_BIF_REGISTRY dispatch support (Z2 or later).
+# ---------------------------------------------------------------------------
