@@ -4,8 +4,17 @@
 //! satisfies the algebraic properties required of a total order.
 //!
 //! The term generator covers the v0.1 variant set: Int, Float, Atom, Nil,
-//! Tuple, Cons cells, and a small fixed set of Pid, Ref, and Port values.
+//! Tuple, Cons cells, Fun, and a small fixed set of Pid, Ref, and Port values.
 //! Map and Binary are not generated here; they are deferred to v0.2.
+//!
+//! ## Fun coverage (C.7)
+//!
+//! `Repr::Fun` is included in the generator. `FunClosure` is constructed via
+//! its public fields (all fields are `pub`). Module, function, arity, env,
+//! index, and old_uniq are varied to exercise the Fun-vs-Fun ordering arms
+//! in `Term::cmp` as well as cross-type (Fun vs other rank) transitions.
+//! The `fun_label` field is set to 0 throughout (it is not consulted during
+//! ordering, only during dispatch).
 //!
 //! # TODO(post-test-harness)
 //!
@@ -17,7 +26,7 @@
 //! comparisons. Do not block the current tests on the oracle -- they check
 //! algebraic invariants that hold regardless of the BEAM reference.
 
-use dreamvm_term::{Pid, Port, Ref, Repr, Term};
+use dreamvm_term::{AtomIndex, FunClosure, Pid, Port, Ref, Repr, Term};
 use proptest::prelude::*;
 
 // ---------------------------------------------------------------------------
@@ -40,6 +49,35 @@ fn make_port_term(node: &str, id: u64, creation: u32) -> Term {
     let node_atom = node.parse::<erly_symbols::Atom>().expect("valid atom");
     let inner = erly_symbols::Port::new(node_atom, id, creation);
     Term::from(Port::new(inner))
+}
+
+fn make_atom_index(name: &str) -> AtomIndex {
+    AtomIndex::pack(
+        name.parse::<erly_symbols::Atom>().expect("valid atom"),
+        0,
+        0,
+    )
+}
+
+/// Build a `Term::fun` from module name, function name, arity, index, old_uniq,
+/// and an env vector. `fun_label` is always 0 (not consulted in ordering).
+fn make_fun_term(
+    module: &str,
+    function: &str,
+    arity: u32,
+    index: u32,
+    old_uniq: u32,
+    env: Vec<Term>,
+) -> Term {
+    Term::fun(FunClosure {
+        module: make_atom_index(module),
+        function: make_atom_index(function),
+        arity,
+        fun_label: 0,
+        env,
+        index,
+        old_uniq,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -105,6 +143,30 @@ fn term_strategy_depth(depth: u32) -> impl Strategy<Value = Term> {
     ];
     let port_strat = (0..port_fixtures.len()).prop_map(move |i| port_fixtures[i].clone());
 
+    // Fun strategy (C.7): vary module, function, arity, env length and content,
+    // index, and old_uniq. fun_label is always 0 (not used in ordering).
+    //
+    // Module and function names come from a small fixed set so ordering
+    // between funs is deterministic and exercises all field-level comparison
+    // arms in Term::cmp for Fun (module -> function -> arity -> env_len -> env).
+    //
+    // OTP source: `erts/emulator/beam/utils.c` ~line 2300 -- funs are ordered
+    // structurally (ErlFunEntry fields). DREAM uses module, function, arity,
+    // env length, env elements as the structural key.
+    let mod_names = ["m", "n", "mymod"];
+    let fun_names = ["f", "g", "myfun", "loop"];
+    let fun_strat = (
+        0..mod_names.len(),                                                 // module index
+        0..fun_names.len(),                                                 // function index
+        0u32..4,                                                            // arity
+        0u32..4,                                                            // index
+        0u32..4,                                                            // old_uniq
+        proptest::collection::vec(any::<i64>().prop_map(Term::from), 0..3), // env
+    )
+        .prop_map(move |(mi, fi, arity, index, old_uniq, env)| {
+            make_fun_term(mod_names[mi], fun_names[fi], arity, index, old_uniq, env)
+        });
+
     let leaf = prop_oneof![
         int_strat,
         float_strat,
@@ -113,6 +175,7 @@ fn term_strategy_depth(depth: u32) -> impl Strategy<Value = Term> {
         pid_strat,
         ref_strat,
         port_strat,
+        fun_strat,
     ];
 
     if depth == 0 {

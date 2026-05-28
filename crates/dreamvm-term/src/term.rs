@@ -208,6 +208,23 @@ pub enum Repr {
     /// The `Vec<(Term, Term)>` is a minimal placeholder carrying key-value
     /// pairs in insertion order. The full small-map / HAMT representation
     /// lands at v0.2 with `dreamvm-gc`.
+    ///
+    /// ## Iteration order vs OTP
+    ///
+    /// DREAM iterates maps in term-sorted key order (ascending BEAM term
+    /// order). OTP guarantees only "arbitrary but stable" iteration order
+    /// for maps; it does not guarantee term-sorted order. In practice OTP
+    /// uses a hash-array-mapped-trie which produces neither insertion order
+    /// nor lexicographic order. For small maps the two orders can coincide;
+    /// for larger maps they will generally diverge.
+    ///
+    /// This is a documented BEAM-safe divergence: no correct Erlang/OTP
+    /// program may depend on the specific arbitrary order OTP uses (the
+    /// OTP spec explicitly states the order is implementation-defined).
+    /// Code that observes only the key-set and values, or that sorts before
+    /// comparing, is unaffected. Matching OTP's specific arbitrary order
+    /// is impossible without embedding OTP's internal hash function, and
+    /// pointless since no correct program relies on it.
     Map(Vec<(Term, Term)>),
 
     // --- nil rank (rank 8) ---
@@ -494,19 +511,16 @@ impl Term {
     #[inline]
     pub fn cmp_equiv_eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
-            // Numeric cross-type: compare as f64.
-            // OTP source: `erts/emulator/beam/erl_utils.h` line 187
-            // `erts_float_comp(x, y)` returns 0 on numeric equality.
-            (Repr::Int(a), Repr::Float(b)) => compare_floats(*a as f64, *b) == Ordering::Equal,
-            (Repr::Float(a), Repr::Int(b)) => compare_floats(*a, *b as f64) == Ordering::Equal,
-            (Repr::BigInt(a), Repr::Float(b)) => {
-                let a_f = a.to_f64().unwrap_or(f64::NAN);
-                compare_floats(a_f, *b) == Ordering::Equal
-            }
-            (Repr::Float(a), Repr::BigInt(b)) => {
-                let b_f = b.to_f64().unwrap_or(f64::NAN);
-                compare_floats(*a, b_f) == Ordering::Equal
-            }
+            // Numeric cross-type: exact integer-vs-float comparison.
+            // OTP source: `erts/emulator/beam/utils.c` compare_terms,
+            // SMALL_FLOAT/FLOAT_SMALL/BIG_FLOAT/FLOAT_BIG cases (~lines 2392-2445):
+            // OTP converts the float to a bignum (double_to_big) and uses big_comp
+            // to avoid precision loss. DREAM mirrors this via compare_i64_to_float
+            // / compare_bigint_to_float for exact integer-vs-float comparison.
+            (Repr::Int(a), Repr::Float(b)) => compare_i64_to_float(*a, *b) == Ordering::Equal,
+            (Repr::Float(a), Repr::Int(b)) => compare_i64_to_float(*b, *a) == Ordering::Equal,
+            (Repr::BigInt(a), Repr::Float(b)) => compare_bigint_to_float(a, *b) == Ordering::Equal,
+            (Repr::Float(a), Repr::BigInt(b)) => compare_bigint_to_float(b, *a) == Ordering::Equal,
             // BigInt vs Int cross-type: numeric equality (same rank).
             (Repr::Int(a), Repr::BigInt(b)) => NumBigInt::from(*a) == *b,
             (Repr::BigInt(a), Repr::Int(b)) => *a == NumBigInt::from(*b),
@@ -1593,46 +1607,40 @@ impl Ord for Term {
             // is bit-exact). This ensures cmp == Equal iff bits equal.
             (Repr::Float(a), Repr::Float(b)) => compare_float_terms(*a, *b),
             // Mixed numbers (rank 0 but different variant):
-            // compare numerically, then apply Int < Float tie-break on
-            // numeric equality. OTP source: utils.c lines 2366-2391
-            // (SMALL_FLOAT case), erl_utils.h line 187.
+            // compare numerically (exactly, no precision loss), then apply the
+            // BEAM type tie-break: integer < float on numeric equality.
+            // OTP source: `erts/emulator/beam/utils.c` compare_terms,
+            // SMALL_FLOAT/FLOAT_SMALL/BIG_FLOAT/FLOAT_BIG cases (~lines 2392-2445):
+            // OTP uses double_to_big + big_comp for exact comparison. DREAM
+            // mirrors this via compare_i64_to_float / compare_bigint_to_float.
+            // The helpers compute INTEGER-vs-FLOAT order; Float arms reverse
+            // the direction and swap the tie-break to Float > Integer.
             (Repr::Int(a), Repr::Float(b)) => {
-                match compare_floats(*a as f64, *b) {
+                match compare_i64_to_float(*a, *b) {
                     Ordering::Equal => Ordering::Less, // Int < Float tie-break
                     other => other,
                 }
             }
             (Repr::Float(a), Repr::Int(b)) => {
-                match compare_floats(*a, *b as f64) {
+                // compare_i64_to_float computes Int-vs-Float; reverse for Float-vs-Int.
+                match compare_i64_to_float(*b, *a) {
                     Ordering::Equal => Ordering::Greater, // Float > Int tie-break
-                    other => other,
+                    Ordering::Less => Ordering::Greater,  // Int < Float => Float > Int
+                    Ordering::Greater => Ordering::Less,  // Int > Float => Float < Int
                 }
             }
-            // BigInt vs Float: convert BigInt to f64 for numeric comparison,
-            // then apply BigInt < Float tie-break on equality (same rationale
-            // as Int < Float: lossy-but-documented, deterministic total order).
-            // OTP source: `erts/emulator/beam/utils.c` BIG_FLOAT case (~line
-            // 2356): `big_to_double(arg1, &f1)` then `erts_float_comp(f1, f2)`.
             (Repr::BigInt(a), Repr::Float(b)) => {
-                let a_f = a.to_f64().unwrap_or(if *a < NumBigInt::ZERO {
-                    f64::NEG_INFINITY
-                } else {
-                    f64::INFINITY
-                });
-                match compare_floats(a_f, *b) {
+                match compare_bigint_to_float(a, *b) {
                     Ordering::Equal => Ordering::Less, // BigInt < Float tie-break
                     other => other,
                 }
             }
             (Repr::Float(a), Repr::BigInt(b)) => {
-                let b_f = b.to_f64().unwrap_or(if *b < NumBigInt::ZERO {
-                    f64::NEG_INFINITY
-                } else {
-                    f64::INFINITY
-                });
-                match compare_floats(*a, b_f) {
+                // compare_bigint_to_float computes BigInt-vs-Float; reverse for Float-vs-BigInt.
+                match compare_bigint_to_float(b, *a) {
                     Ordering::Equal => Ordering::Greater, // Float > BigInt tie-break
-                    other => other,
+                    Ordering::Less => Ordering::Greater,  // BigInt < Float => Float > BigInt
+                    Ordering::Greater => Ordering::Less,  // BigInt > Float => Float < BigInt
                 }
             }
             (Repr::Atom(a), Repr::Atom(b)) => a.cmp(b),
@@ -1857,6 +1865,158 @@ impl Clone for Term {
 // ---------------------------------------------------------------------------
 // Comparison helpers
 // ---------------------------------------------------------------------------
+
+/// Returns the NUMERIC ordering of an `i64` integer versus a finite float,
+/// matching OTP arithmetic number comparison with no precision loss.
+///
+/// The caller is responsible for applying the BEAM type tie-break (integer <
+/// float on `Ordering::Equal`) when using this for `Ord` purposes.
+///
+/// OTP source: `erts/emulator/beam/utils.c`, `compare_terms`, SMALL_FLOAT /
+/// FLOAT_SMALL cases (~lines 2392-2445). OTP converts the float to a bignum
+/// via `double_to_big` then does `big_comp` when the float is outside the
+/// lossless i64 range, ensuring exact integer vs. float comparison without
+/// precision loss. DREAM mirrors this by using bigint arithmetic for the
+/// exact path and keeping the lossy fast-path only for the losslessly
+/// representable range.
+fn compare_i64_to_float(n: i64, f: f64) -> Ordering {
+    // Defensive: if f is not finite, fall back to the lossy path.
+    // Erlang floats are always finite; NaN / inf can only appear through
+    // arithmetic overflow or explicit construction. The lossy path is
+    // deterministic and consistent with compare_floats for those edge cases.
+    if !f.is_finite() {
+        return compare_floats(n as f64, f);
+    }
+    // Fast path: integers in [-2^53, 2^53] are exactly representable as f64,
+    // so the cast is lossless and we can compare directly.
+    if n.unsigned_abs() <= (1u64 << 53) {
+        return compare_floats(n as f64, f);
+    }
+    // Exact path: decompose f into sign * mantissa * 2^exp (integers only),
+    // build both sides as NumBigInt, and compare exactly.
+    // This matches OTP's `double_to_big` + `big_comp` strategy.
+    let bits = f.to_bits();
+    let negative = (bits >> 63) != 0;
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    // Reconstruct mantissa: for normal numbers add the implicit leading 1.
+    // For subnormals (raw_exp == 0) there is no implicit bit; shift left by 1
+    // per the IEEE 754 subnormal encoding. exp is adjusted accordingly.
+    let mantissa: u64 = if raw_exp == 0 {
+        (bits & 0x000F_FFFF_FFFF_FFFF) << 1
+    } else {
+        (bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000
+    };
+    // exp: the IEEE 754 biased exponent encodes (actual_exp + 1023).
+    // The 52 mantissa bits already contribute to the value as integer*2^-52,
+    // so the effective exponent offset is 1023 + 52 = 1075.
+    let exp: i32 = raw_exp - 1075;
+
+    // m is the integer value of the mantissa (always non-negative).
+    let m = NumBigInt::from(mantissa);
+    // float_as_bigint = sign * mantissa * 2^exp
+    // Build as an integer on the appropriate side of the comparison:
+    //   if exp >= 0: float_int = m << exp; compare N vs float_int.
+    //   if exp < 0:  multiply N up: N * 2^(-exp) vs m (both exact integers).
+    let n_big = NumBigInt::from(n);
+    let raw_cmp: Ordering = if exp >= 0 {
+        let float_int = m << (exp as usize);
+        n_big.cmp(&float_int)
+    } else {
+        // Shift N left by -exp to match the scale of m.
+        let n_scaled = n_big << ((-exp) as usize);
+        n_scaled.cmp(&m)
+    };
+    // If the float is negative, the mantissa was treated as positive above;
+    // we need to flip the comparison direction. (N cmp -|f| = -(N cmp |f|)
+    // ... actually we need N cmp (negative * m * 2^exp)).
+    // Restate: float = -|float| when negative. So N > float iff N > -|float|
+    // which is always true when N >= 0, and for N < 0: |N| < |float| => N > float.
+    // The signed bigint approach: build signed m and let BigInt::cmp do the work.
+    // The raw_cmp above compared n_big (signed) vs float_int (unsigned, i.e. |float_int|).
+    // Correct: if !negative, raw_cmp is already correct (both sides same sign as n).
+    // If negative, float is negative, so we need n_big.cmp(&(-float_int)).
+    if negative {
+        // -|float| < 0 always, so if n >= 0 => n > float; if n < 0 compare magnitudes reversed.
+        // Negate: n_big cmp (-|float_int|) = -((-n_big) cmp |float_int|) by symmetry,
+        // but more simply: n_big.cmp(&(-float_int)) where float_int is the magnitude.
+        // We already have raw_cmp = n_big.cmp(&|float_int|).
+        // n_big.cmp(&(-|float_int|)):
+        //   if n >= 0: n >= 0 > -|float_int|, so Greater (raw_cmp doesn't matter here
+        //              unless n == 0 and |float_int| == 0, handled below).
+        //   if n < 0:  both sides negative. n cmp (-|f|) = |f| cmp |n| = raw_cmp.reverse().
+        // Handle mantissa=0 (float is -0.0, but we checked is_finite above and -0.0 is finite).
+        // -0.0 has mantissa=0 after reconstruction only if the raw bits encode -0.0.
+        // In that case float_int = 0, raw_cmp = n_big.cmp(0).
+        if mantissa == 0 {
+            // float is -0.0; treat as 0 (IEEE 754: -0.0 == 0.0 numerically).
+            // negative flag on -0.0 is set but the value is 0; n.cmp(0) is raw_cmp already.
+            raw_cmp
+        } else if n >= 0 {
+            Ordering::Greater
+        } else {
+            raw_cmp.reverse()
+        }
+    } else {
+        raw_cmp
+    }
+}
+
+/// Returns the NUMERIC ordering of a `NumBigInt` integer versus a finite float,
+/// matching OTP arithmetic number comparison with no precision loss.
+///
+/// The caller is responsible for applying the BEAM type tie-break (integer <
+/// float on `Ordering::Equal`) when using this for `Ord` purposes.
+///
+/// OTP source: `erts/emulator/beam/utils.c`, `compare_terms`, BIG_FLOAT /
+/// FLOAT_BIG cases (~lines 2392-2445). Same double_to_big + big_comp strategy
+/// as for the SMALL_FLOAT case; DREAM mirrors it by using exact bigint arithmetic
+/// for numbers outside the lossless f64 range.
+fn compare_bigint_to_float(n: &NumBigInt, f: f64) -> Ordering {
+    // Defensive: non-finite f falls back to lossy path.
+    if !f.is_finite() {
+        let n_f = n.to_f64().unwrap_or(if *n < NumBigInt::ZERO {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+        return compare_floats(n_f, f);
+    }
+    // Fast path: if n fits in i64 with |n| <= 2^53, delegate to compare_i64_to_float.
+    if let Some(i) = n.to_i64()
+        && i.unsigned_abs() <= (1u64 << 53)
+    {
+        return compare_i64_to_float(i, f);
+    }
+    // Exact path: same decomposition as compare_i64_to_float.
+    let bits = f.to_bits();
+    let negative = (bits >> 63) != 0;
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let mantissa: u64 = if raw_exp == 0 {
+        (bits & 0x000F_FFFF_FFFF_FFFF) << 1
+    } else {
+        (bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000
+    };
+    let exp: i32 = raw_exp - 1075;
+    let m = NumBigInt::from(mantissa);
+    let raw_cmp: Ordering = if exp >= 0 {
+        let float_int = m << (exp as usize);
+        n.cmp(&float_int)
+    } else {
+        let n_scaled = n << ((-exp) as usize);
+        n_scaled.cmp(&m)
+    };
+    if negative {
+        if mantissa == 0 {
+            raw_cmp
+        } else if *n >= NumBigInt::ZERO {
+            Ordering::Greater
+        } else {
+            raw_cmp.reverse()
+        }
+    } else {
+        raw_cmp
+    }
+}
 
 /// Total comparison on `f64`, extending IEEE 754 partial order to a total order.
 ///
@@ -3097,6 +3257,208 @@ mod tests {
     fn bigint_reflexive() {
         let t = bigint_term(999);
         assert_eq!(t.cmp(&t.clone()), Ordering::Equal);
+    }
+
+    // ------------------------------------------------------------------
+    // A.6 -- OTP-faithful integer-vs-float comparison (exact, no ULP loss)
+    //
+    // OTP source: `erts/emulator/beam/utils.c` compare_terms,
+    // SMALL_FLOAT/FLOAT_SMALL/BIG_FLOAT/FLOAT_BIG (~lines 2392-2445):
+    // OTP converts the float to a bignum (double_to_big) then uses big_comp
+    // for exact integer-vs-float comparison without precision loss.
+    // ------------------------------------------------------------------
+
+    // Small: Int(1) == Float(1.0) under BEAM ==; Int(1) < Float(1.0) in Ord.
+    #[test]
+    fn cmp_equiv_eq_int_float_small_equal() {
+        assert!(
+            int(1).cmp_equiv_eq(&float(1.0)),
+            "Int(1) == Float(1.0) under BEAM =="
+        );
+        assert!(
+            float(1.0).cmp_equiv_eq(&int(1)),
+            "Float(1.0) == Int(1) under BEAM == (symmetric)"
+        );
+    }
+
+    #[test]
+    fn cmp_int_float_small_tie_break() {
+        // Numeric tie (1 == 1.0) => Int < Float tie-break.
+        assert_eq!(
+            int(1).cmp(&float(1.0)),
+            Ordering::Less,
+            "Int(1) < Float(1.0) in Ord tie-break"
+        );
+        assert_eq!(
+            float(1.0).cmp(&int(1)),
+            Ordering::Greater,
+            "Float(1.0) > Int(1) in Ord tie-break"
+        );
+    }
+
+    // Fractional: Int(2) vs Float(1.5) -- Int is numerically greater.
+    #[test]
+    fn cmp_equiv_eq_int_gt_float() {
+        assert!(
+            !int(2).cmp_equiv_eq(&float(1.5)),
+            "Int(2) != Float(1.5) under BEAM =="
+        );
+        assert_eq!(
+            int(2).cmp(&float(1.5)),
+            Ordering::Greater,
+            "Int(2) > Float(1.5)"
+        );
+        assert_eq!(
+            float(1.5).cmp(&int(2)),
+            Ordering::Less,
+            "Float(1.5) < Int(2)"
+        );
+    }
+
+    // Fractional: Int(1) vs Float(1.5) -- Int is numerically smaller.
+    #[test]
+    fn cmp_equiv_eq_int_lt_float() {
+        assert!(
+            !int(1).cmp_equiv_eq(&float(1.5)),
+            "Int(1) != Float(1.5) under BEAM =="
+        );
+        assert_eq!(
+            int(1).cmp(&float(1.5)),
+            Ordering::Less,
+            "Int(1) < Float(1.5)"
+        );
+        assert_eq!(
+            float(1.5).cmp(&int(1)),
+            Ordering::Greater,
+            "Float(1.5) > Int(1)"
+        );
+    }
+
+    // THE REGRESSION: BigInt(2^60 + 128) vs Float(2^60 as f64).
+    //
+    // ULP at 2^60 is 256. 128 == ULP/2, so (2^60 + 128) rounds to 2^60
+    // under the default IEEE 754 round-to-even rule. The OLD lossy path
+    // computes `bigint.to_f64() == 2^60.0` and wrongly reports Equal.
+    // The exact path MUST report Greater (BigInt > Float) because the
+    // integer 2^60 + 128 is strictly larger than the float 2^60.
+    //
+    // OTP source: `erts/emulator/beam/utils.c` BIG_FLOAT case -- this is
+    // exactly the scenario OTP's double_to_big + big_comp handles correctly.
+    #[test]
+    fn cmp_bigint_vs_float_ulp_regression() {
+        let two_60: NumBigInt = NumBigInt::from(1u64) << 60;
+        let two_60_plus_128: NumBigInt = two_60.clone() + NumBigInt::from(128u64);
+        // The float is exactly 2^60 (representable since 2^60 is a power of 2).
+        let f_two_60: f64 = (1u64 << 60) as f64;
+
+        // Sanity: the lossy cast rounds 2^60+128 to 2^60 (ULP = 256, 128 rounds even).
+        assert_eq!(
+            (two_60_plus_128.clone().to_i128().unwrap() as f64),
+            f_two_60,
+            "sanity: lossy cast rounds 2^60+128 to 2^60 (demonstrates the regression)"
+        );
+
+        // The Term uses Term::bigint which demotes if the value fits in i64.
+        // 2^60 fits in i64 (i64::MAX = 2^63-1), so Term::bigint(2^60) returns Int.
+        // But 2^60+128 also fits in i64. We want a BigInt to exercise that path,
+        // so push the value past i64::MAX by multiplying past i64::MAX.
+        // Instead, test the helper directly since the Term constructor demotes.
+        //
+        // Direct helper test (compare_bigint_to_float is private; access via cmp on
+        // constructed Terms -- we can use values outside i64 range to stay BigInt).
+        //
+        // Use 2^63 + 128 (outside i64 range, stays BigInt) vs the float 2^63.
+        // ULP at 2^63 is 1024. 128 is well below the ULP so it rounds to 2^63.
+        let two_63: u64 = 1u64 << 63;
+        let two_63_big = NumBigInt::from(two_63) + NumBigInt::from(128u64);
+        let f_two_63: f64 = (1u128 << 63) as f64;
+
+        // Verify the regression scenario: lossy cast rounds 2^63+128 to 2^63.
+        // to_f64() on a BigInt around 2^63 should return 2^63.
+        let lossy = two_63_big.to_f64().unwrap();
+        assert_eq!(
+            lossy, f_two_63,
+            "sanity: lossy to_f64 rounds 2^63+128 to 2^63 (demonstrates the regression)"
+        );
+
+        // Now use Term::bigint -- 2^63+128 is > i64::MAX so it stays BigInt.
+        let t_big = Term::bigint(two_63_big);
+        let t_float = Term::from(f_two_63);
+
+        // BEAM ==: the integer 2^63+128 is NOT equal to float 2^63.
+        assert!(
+            !t_big.cmp_equiv_eq(&t_float),
+            "BigInt(2^63+128) != Float(2^63) under exact comparison (regression)"
+        );
+        assert!(
+            !t_float.cmp_equiv_eq(&t_big),
+            "Float(2^63) != BigInt(2^63+128) under exact comparison (symmetric)"
+        );
+
+        // Ord: BigInt(2^63+128) > Float(2^63).
+        assert_eq!(
+            t_big.cmp(&t_float),
+            Ordering::Greater,
+            "BigInt(2^63+128) > Float(2^63) in Ord (exact path)"
+        );
+        assert_eq!(
+            t_float.cmp(&t_big),
+            Ordering::Less,
+            "Float(2^63) < BigInt(2^63+128) in Ord (exact path)"
+        );
+    }
+
+    // Negative: Int(-1) vs Float(-1.0): numerically equal, tie-break Int < Float.
+    #[test]
+    fn cmp_int_float_negative_equal() {
+        assert!(
+            int(-1).cmp_equiv_eq(&float(-1.0)),
+            "Int(-1) == Float(-1.0) under BEAM =="
+        );
+        assert_eq!(
+            int(-1).cmp(&float(-1.0)),
+            Ordering::Less,
+            "Int(-1) < Float(-1.0) tie-break"
+        );
+        assert_eq!(
+            float(-1.0).cmp(&int(-1)),
+            Ordering::Greater,
+            "Float(-1.0) > Int(-1) tie-break"
+        );
+    }
+
+    // Large i64 near float ULP boundary: Int(2^53 + 1) vs Float(2^53).
+    // 2^53 is the exact representability limit for i64 as f64.
+    // 2^53 + 1 is NOT representable as f64 (rounds down to 2^53).
+    // Old path: (2^53+1) as f64 == 2^53 => wrongly Equal.
+    // Exact path: 2^53+1 > 2^53 => Greater, not Equal.
+    #[test]
+    fn cmp_int_float_just_outside_exact_range() {
+        let n: i64 = (1i64 << 53) + 1;
+        let f: f64 = (1u64 << 53) as f64;
+
+        // Sanity: the lossy cast loses the +1.
+        assert_eq!(n as f64, f, "sanity: (2^53+1) as f64 rounds to 2^53");
+
+        let t_int = Term::from(n);
+        let t_float = Term::from(f);
+
+        // BEAM ==: NOT equal (2^53+1 != 2^53 exactly).
+        assert!(
+            !t_int.cmp_equiv_eq(&t_float),
+            "Int(2^53+1) != Float(2^53) under exact comparison"
+        );
+        // Ord: Int(2^53+1) > Float(2^53) numerically, so cmp = Greater.
+        assert_eq!(
+            t_int.cmp(&t_float),
+            Ordering::Greater,
+            "Int(2^53+1) > Float(2^53) in Ord (exact path)"
+        );
+        assert_eq!(
+            t_float.cmp(&t_int),
+            Ordering::Less,
+            "Float(2^53) < Int(2^53+1) in Ord"
+        );
     }
 
     #[test]
