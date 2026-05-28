@@ -45,6 +45,31 @@ erly from here; document genuine erly concerns for the upstream agent
 (post-v0.4.md Section G). First instance: `DistEvent::UnsupportedOp`
 removal, accommodated.
 
+### Cleanup-pass progress (detail in `~/dreamvm-post-v0.4.md`)
+
+Landed on main: erly DistEvent drift fix; A.7/A.8 (raise class +
+recv_marker sentinel); A.6 + map/fun proptests (term); A.10/A.11
+(jit); 5 data BIFs (tuple_to_list, list_to_tuple, size, byte_size,
+bit_size); Section G erly investigation. Full suite green.
+
+In flight (worktree subagents): F.3+A.2 (BifProcess generic-over-Ctx
+removes the apply_fun unsafe + ETS foldl/foldr snapshot threads real
+ctx -- locks the interp cluster) and the local process name registry
+(register/whereis/unregister/registered + dead-proc cleanup).
+
+Sequenced AFTER F.3 lands (interp cluster frees): A.18 trampoline,
+apply/2, A.16 (Display Fun fields), A.3 (yield preempt), F.1
+(dispatch_loop modularization), and the interp-touching parts of the
+signal/link/monitor cluster (B.9 drain order, etc.). Parallel-safe
+now: F.2 layer-8, phash2, io:format, term_to_binary (layering Q),
+hygiene/verify batch.
+
+Process note: the harness worktree machinery left a stale-base /
+stash-pop conflict in `dreamvm-port` Cargo.toml+lib.rs once (resolved
+to HEAD) and a worktree branched from a base missing v0.4 BIFs (B-data
+re-applied additively). Watch for both when integrating worktree
+branches; cherry-pick from main, verify counts.
+
 ## Last completed
 
 **v0.4.0 tagged** (2026-05-28). All 23 chunks landed across two
