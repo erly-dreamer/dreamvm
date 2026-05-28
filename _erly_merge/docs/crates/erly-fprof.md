@@ -414,13 +414,13 @@ v0.1 accepts both per the variant union.
 **Plain `trace` (no `_ts`) records.** `fprof:tracer_loop/2`
 accepts both `{trace, ...}` and `{trace_ts, ...}` (lines
 2189-2192) but always sets the `timestamp` flag (lines
-2143-2148), so all records in a fprof-generated file are
-`trace_ts`. v0.1 accepts both shapes for robustness; a
-`trace` record (5-tuple instead of 6) decodes the same with
-a synthesised `Timestamp::NowStyle { mega_seconds: 0,
-seconds: 0, micro_seconds: 0 }` so consumers that sort by
-timestamp do not break; in practice fprof always sets the
-timestamp flag so this branch is defensive.
+2143-2148), so every record in a fprof-generated file is
+`trace_ts`. A plain `trace` record (5-tuple instead of 6) is
+therefore **rejected** with a `FrameShape` error: synthesising
+a zero timestamp would silently corrupt timing analysis, which
+the resilience discipline forbids (no coercion of malformed
+input at a format boundary). Because fprof always sets the
+`timestamp` flag, a real fprof recording never contains them.
 
 **Timestamp shape.** `{MegaSec, Sec, MicroSec}` (now-style).
 Decoded via `erly_trace_events::Timestamp::NowStyle`.
@@ -598,13 +598,14 @@ Layer 3 composition crate. `parse` is sans-io; `open` uses
 2. **`Pid` creation==0 interaction.** Resolved by ADR 0012.
    `Pid::new` now accepts `creation==0`; the fixture generator
    no longer starts `net_kernel` before recording.
-3. **Plain `trace` (no `_ts`) timestamping.** A `trace`
-   record without a timestamp slot is in principle decodable
-   (5-tuple instead of 6 for call), but fprof's tracer
-   always sets the `timestamp` flag, so this branch is
-   theoretical. v0.1 supports it for robustness; if a real
-   fprof recording without timestamps surfaces it earns a
-   regression test.
+3. **Plain `trace` (no `_ts`) timestamping.** *Resolved.* A
+   `trace` record without a timestamp slot is rejected with a
+   `FrameShape` error rather than decoded with a fabricated
+   zero timestamp -- silently synthesising timing data would
+   corrupt the analysis. fprof's tracer always sets the
+   `timestamp` flag, so a real recording never contains them;
+   if one ever does it surfaces the typed error, not coerced
+   data.
 
 ## Notes on design choices
 
