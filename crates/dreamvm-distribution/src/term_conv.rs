@@ -126,6 +126,15 @@ pub fn etf_to_dream(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, DistE
         EtfTerm::AtomCacheRef(_) => Err(DistError::UnsupportedTermShape {
             reason: "AtomCacheRef should have been resolved by the dist codec before reaching DREAM",
         }),
+
+        // NativeRecord is an erly-side extension carrying the Rust-side typed
+        // payload that survives a Native<->Native ETF roundtrip without going
+        // through the generic tuple shape. DREAM does not consume native
+        // records at v0.4; the wire-format peer should never send one to a
+        // non-Native receiver, so this branch is a defensive error.
+        EtfTerm::NativeRecord(_) => Err(DistError::UnsupportedTermShape {
+            reason: "NativeRecord is an erly Native<->Native extension; not consumed by DREAM at v0.4",
+        }),
     }
 }
 
