@@ -31,6 +31,7 @@ fn fixture_connect_options(fixture: &OtpFixture) -> ConnectOptions {
     let epmd_opts = fixture.connect_options();
     ConnectOptions {
         epmd_address: std::net::SocketAddr::from(([127, 0, 0, 1], epmd_opts.epmd.port)),
+        tick_intensity: 1000,
         ..ConnectOptions::default()
     }
 }
@@ -61,7 +62,8 @@ async fn connect_poll_close() {
 
     assert!(!conn.peer().name.as_str().is_empty(), "peer name is empty");
 
-    // Poll for one slice (returns empty vec when quiet -- that's fine).
+    // Poll for one local tick slice. The fixture helper keeps the
+    // OTP-compatible liveness window but shortens the idle poll cadence.
     let events = conn.poll().await.expect("poll should not error");
     let _ = events;
 

@@ -137,8 +137,8 @@ impl DistListener {
 
 /// Bind a distribution listener and register with EPMD.
 ///
-/// Binds a `TcpListener` on `options.listen_addr` (or any free port when
-/// port 0 is specified), registers the node name with the EPMD daemon at
+/// Binds a `TcpListener` on `listen_addr` (or any free port when port 0 is
+/// specified), registers the node name with the EPMD daemon at
 /// `options.epmd_address`, and returns a [`DistListener`].
 ///
 /// # Registration

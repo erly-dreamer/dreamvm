@@ -36,24 +36,16 @@ See `loop.md` for how to update this file.
 
 **OTP 29 release-readiness wrap-up.** OTP 29 adoption work has
 closed the pin, release matrix, Elixir canaries, native-record
-wire / AST / disassembler, generated fixture, and oracle
-blockers. The remaining active work is to make the durable docs
-match the implemented matrix policy, run a holistic review of
-all local OTP-29 commits against `~/erly-otp-29/`, then
-investigate and fix the slow `erly-erldist-tokio` live test.
-That slow test is the non-ignored `connect_poll_close` smoke;
-do not conflate it with the separately ignored acceptor-path
-bug below.
+wire / AST / disassembler, generated fixture, oracle blockers,
+durable matrix docs, and the slow `erly-erldist-tokio`
+`connect_poll_close` smoke. The remaining active work is to run
+a holistic review of all local OTP-29 commits against
+`~/erly-otp-29/`, address any final findings, and run the full
+release-time verification.
 
 Definition of done for this chunk:
-- Stewardship / process docs name `otp-matrix.toml` as the peer
-  range source of truth and explain the Elixir diagonal canary
-  policy.
 - Fresh-eyes review compares `origin/main..HEAD` against
   `~/erly-otp-29/` and any feedback is addressed.
-- The slow `erly-erldist-tokio::realotp::connect_poll_close`
-  test is root-caused and either fixed or recorded with a
-  narrower follow-up if the fix belongs outside OTP 29.
 - `just preflight` is green before each commit; `just
   preflight-matrix` is green before declaring the OTP 29 work
   complete.

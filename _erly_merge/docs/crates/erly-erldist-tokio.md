@@ -2,7 +2,7 @@
 
 Status: anticipated (Wave 2 of the concurrency buildout)
 Release: v0.1
-Layer: 3
+Layer: 5
 Peer-OTP: tracks `erly-erldist`'s pinned range
 
 ## What this crate is
@@ -32,10 +32,11 @@ pub use erly_erldist::{
 pub struct DistConnection { /* opaque */ }
 
 pub struct ConnectOptions {
-    pub epmd_address: Option<SocketAddr>,
-    pub connect_timeout: Option<Duration>,
-    pub handshake_timeout: Option<Duration>,
+    pub epmd_address: SocketAddr,
+    pub connect_timeout: Duration,
+    pub handshake_timeout: Duration,
     pub net_ticktime: Duration,
+    pub tick_intensity: u32,
     // ... mirrors erly-erldist-blocking::ConnectOptions ...
 }
 
@@ -44,60 +45,54 @@ pub async fn connect(
     peer: &NodeName,
     cookie: &str,
     options: &ConnectOptions,
-) -> Result<DistConnection, DistAsyncError>;
+) -> Result<DistConnection, DistTokioError>;
 
 impl AsyncAdapter for DistConnection {
-    type Error = DistAsyncError;
+    type Error = DistTokioError;
 
     async fn send(&mut self, msg: DistMessage)
         -> Result<(), Self::Error>;
 
-    /// Poll waits for at least one event or until the
-    /// optional timeout elapses. Unlike the blocking
-    /// `Adapter::poll(timeout)` which always takes a Duration,
-    /// the async variant takes `Option<Duration>`:
-    /// - `None`: wait indefinitely (until cancellation via
-    ///   `select!` / `abort` / drop).
-    /// - `Some(d)`: return Ok(vec![]) if no event within d.
+    /// Poll waits until events arrive, the transport closes, or
+    /// one local tick slice elapses. A quiet slice returns
+    /// `Ok(vec![])`. The slice is `net_ticktime / tick_intensity`.
     ///
-    /// The blocking trait carries a required Duration because
-    /// `select(2)` semantics; the async trait makes the
-    /// timeout optional because tokio's cancellation
-    /// primitives are the canonical interrupt mechanism (no
-    /// waker() on the async trait per ADR 0028).
-    async fn poll(&mut self, timeout: Option<Duration>)
+    /// Consumers that need external interruption use standard
+    /// tokio cancellation patterns, but should drive `poll()`
+    /// from a dedicated task because dropping the future mid-read
+    /// can lose bytes already received from the OS.
+    async fn poll(&mut self)
         -> Result<Vec<DistEvent>, Self::Error>;
 }
 
 impl DistConnection {
     pub fn peer(&self) -> &PeerInfo;
     pub fn stats(&self) -> DistConnectionStats;
-    pub async fn health_check(&mut self) -> Result<(), DistAsyncError>;
-    pub async fn close(self) -> Result<(), DistAsyncError>;
+    pub async fn health_check(&mut self) -> Result<(), DistTokioError>;
+    pub async fn close(self) -> Result<(), DistTokioError>;
 }
 
 pub struct DistListener { /* opaque */ }
 
 pub struct AcceptOptions {
-    pub listen_addr: SocketAddr,
-    pub epmd: bool,
+    pub epmd_address: SocketAddr,
     pub net_ticktime: Duration,
-    pub handshake_timeout: Option<Duration>,
-    pub accept_predicate: Option<Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>>,
-    pub check_ip: Option<IpVerifier>,
+    pub tick_intensity: u32,
+    pub handshake_timeout: Duration,
     // ... mirrors erly-erldist-blocking::AcceptOptions ...
 }
 
 pub async fn bind(
     local: &HandshakeIdentity,
     cookie: &str,
-    options: &AcceptOptions,
-) -> Result<DistListener, DistAsyncError>;
+    listen_addr: SocketAddr,
+    options: AcceptOptions,
+) -> Result<DistListener, DistTokioError>;
 
 impl DistListener {
-    pub async fn accept(&mut self) -> Result<DistConnection, DistAsyncError>;
+    pub async fn accept(&mut self) -> Result<DistConnection, DistTokioError>;
     pub async fn accept_with_timeout(&mut self, timeout: Duration)
-        -> Result<Option<DistConnection>, DistAsyncError>;
+        -> Result<Option<DistConnection>, DistTokioError>;
     pub fn local_addr(&self) -> SocketAddr;
     pub fn epmd_registered_port(&self) -> u16;
     pub fn set_accept_predicate(
@@ -114,7 +109,7 @@ impl DistListener {
 /// tokio cancellation patterns.
 
 #[derive(Debug, thiserror::Error)]
-pub enum DistAsyncError {
+pub enum DistTokioError {
     #[error("connect failed: {0}")]
     Connect(#[source] std::io::Error),
     #[error("handshake failed: {0}")]
@@ -168,7 +163,7 @@ pub enum DistAsyncError {
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
   clean.
 - [ ] `cargo test --workspace` passes.
-- [ ] `cargo xtask check-layers` passes; this crate at layer 3.
+- [ ] `cargo xtask check-layers` passes; this crate at layer 5.
 - [ ] `just preflight` passes.
 - [ ] Differential oracle inherited from `erly-erldist` per
   ADR 0016; envelope-by-envelope test against
