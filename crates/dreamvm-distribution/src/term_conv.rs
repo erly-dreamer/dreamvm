@@ -131,7 +131,8 @@ pub fn etf_to_dream(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, DistE
         // payload that survives a Native<->Native ETF roundtrip without going
         // through the generic tuple shape. DREAM does not consume native
         // records at v0.4; the wire-format peer should never send one to a
-        // non-Native receiver, so this branch is a defensive error.
+        // non-Native receiver, so this branch is a defensive error. Route to
+        // v0.5 alongside the dreamvm-distribution next-pass scope.
         EtfTerm::NativeRecord(_) => Err(DistError::UnsupportedTermShape {
             reason: "NativeRecord is an erly Native<->Native extension; not consumed by DREAM at v0.4",
         }),

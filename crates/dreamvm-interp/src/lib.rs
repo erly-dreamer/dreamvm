@@ -539,6 +539,23 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// recursive dispatch from BIF code needs the BIF table. Set alongside
     /// `module` at `dispatch_loop` entry.
     pub bif_table: Option<Arc<dreamvm_bif_erlang::BifTable>>,
+    /// Shared reference to the global module table, set by `dispatch_loop` at
+    /// entry when the scheduler provides a `ProcessBifCtx`.
+    ///
+    /// Used by `BifProcess::apply_fun` to look up the closure's defining
+    /// module (per the closure's `module` atom) so a fun created in module A
+    /// can be invoked from a BIF called by a process whose home module is B
+    /// (e.g. `supervisor:check_startspec` calls `lists:all(Fun, ...)` from a
+    /// process whose entry module was `proc_lib`).
+    ///
+    /// `None` for processes that never receive a `ProcessBifCtx` (e.g.
+    /// dispatch tests without a scheduler). In that case `apply_fun` falls
+    /// back to `process.module` -- correct for same-module closures.
+    ///
+    /// OTP: the C BEAM uses absolute code pointers so closure resolution is
+    /// implicit; the closure's `ErlFunEntry` already points at the right
+    /// instruction. DREAM's module-relative IP needs an explicit table lookup.
+    pub module_table: Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
     /// Process dictionary (OTP: `erlang:get/1`, `erlang:put/2`, `erlang:erase/*`).
     ///
     /// A `Vec<(Term, Term)>` keyed by arbitrary terms. Lookup uses
@@ -604,6 +621,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             exception: None,
             module: None,
             bif_table: None,
+            module_table: None,
             dispatch_module: None,
             pdict: Vec::new(),
             _policy: std::marker::PhantomData,
@@ -793,12 +811,39 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             ));
         }
 
-        let module = match self.module.as_ref() {
-            Some(m) => Arc::clone(m),
-            None => {
-                // apply_fun called outside dispatch_loop context.
-                return Err(dreamvm_error::Exception::badarg_no_interner());
+        // Resolve the closure's defining module. A fun created in module A
+        // (closure.module) and invoked from a BIF called by a process whose
+        // home module is B must dispatch into A's instruction stream.
+        //
+        // Strategy:
+        //   1. If `closure.module == self.module.name`, the closure was
+        //      built in the same module as the process's home; use that
+        //      directly (cheap, no table lookup).
+        //   2. Otherwise consult `self.module_table` (populated at
+        //      dispatch_loop entry from `ProcessBifCtx`).
+        //   3. If neither resolves, fall back to `self.module` for
+        //      backwards compatibility with the v0.3 same-module path.
+        let home_module = self.module.as_ref();
+        let module = if let Some(home) = home_module {
+            if home.name == closure.module {
+                Arc::clone(home)
+            } else if let Some(mt) = self.module_table.as_ref() {
+                match mt.get(&closure.module) {
+                    Some(m) => Arc::clone(m),
+                    None => {
+                        // Closure's module not in the loaded set: badfun.
+                        return Err(dreamvm_error::Exception::badfun_no_interner(
+                            fun_term.clone(),
+                        ));
+                    }
+                }
+            } else {
+                // No module table available; fall back to home.
+                Arc::clone(home)
             }
+        } else {
+            // apply_fun called outside dispatch_loop context.
+            return Err(dreamvm_error::Exception::badarg_no_interner());
         };
 
         // Set up X-registers: args in X[0..arity], env in X[arity..arity+num_free].
@@ -1060,6 +1105,16 @@ fn dispatch_loop<P: SchedulingPolicy>(
     process
         .bif_table
         .get_or_insert_with(|| Arc::new(bif_table.clone()));
+    // Stash the module_table so `apply_fun` can resolve closures whose
+    // defining module differs from the process's home module (e.g. a fun
+    // built in `supervisor:check_startspec` invoked via `lists:all/2`
+    // from a process whose home module is `proc_lib`).
+    if process.module_table.is_none()
+        && let Some(ctx) = proc_ctx.as_ref()
+        && let Some(mt) = ctx.module_table.as_ref()
+    {
+        process.module_table = Some(Arc::clone(mt));
+    }
 
     // raise_exc!(exc) -- raise an exception through the catch/try frame stack.
     //
@@ -1555,18 +1610,65 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     }
                                 }
                             } else {
-                                eprintln!(
-                                    "[DREAM debug] call_ext (no ctx): no dispatch for \
-                                 {}:{}/{} at ip {} in module {}",
-                                    dbg_ce_mod,
-                                    dbg_ce_fn,
-                                    arg_count,
-                                    process.ip,
-                                    cur_module.name.atom().as_str()
-                                );
-                                return Err(InterpError::UnsupportedInstruction {
-                                    name: "call_ext",
-                                });
+                                // No proc_ctx (we are inside the recursive
+                                // dispatch_loop spawned by `apply_fun`). Fall
+                                // back to the module_table stashed on the
+                                // process at first dispatch_loop entry so
+                                // cross-module user-code calls inside fun
+                                // bodies still dispatch (G1d: supervisor's
+                                // `Start` fun calls gen_server:start_link/...).
+                                //
+                                // Static BIF table was already consulted by
+                                // the outer match arm above; this branch only
+                                // handles cross-module user code.
+                                let dispatched = if let Some(mt) =
+                                    process.module_table.as_ref().map(Arc::clone)
+                                {
+                                    if let Some(target_mod) = mt.get(&dest.module).cloned() {
+                                        let entry_label = target_mod
+                                            .functions
+                                            .iter()
+                                            .find(|f| {
+                                                f.name == dest.function && f.arity == dest.arity
+                                            })
+                                            .map(|f| f.entry);
+                                        if let Some(lbl) = entry_label {
+                                            if let Some(&entry_ip) =
+                                                target_mod.label_offsets.get(&lbl)
+                                            {
+                                                process.call_stack.push(ReturnFrame {
+                                                    return_ip: process.ip + 1,
+                                                    return_module: Some(Arc::clone(&cur_module)),
+                                                });
+                                                cur_module = target_mod;
+                                                process.ip = entry_ip;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                if !dispatched {
+                                    eprintln!(
+                                        "[DREAM debug] call_ext (no ctx): no dispatch for \
+                                     {}:{}/{} at ip {} in module {}",
+                                        dbg_ce_mod,
+                                        dbg_ce_fn,
+                                        arg_count,
+                                        process.ip,
+                                        cur_module.name.atom().as_str()
+                                    );
+                                    return Err(InterpError::UnsupportedInstruction {
+                                        name: "call_ext",
+                                    });
+                                }
                             }
                         }
                     }
@@ -1977,14 +2079,51 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     }
                                 }
                             } else {
-                                eprintln!(
-                                    "[DREAM debug] call_ext_only (no ctx): no dispatch for \
-                                 {}:{}/{} at ip {} in module {}",
-                                    dbg_mod, dbg_fn, arg_count, process.ip, dbg_caller
-                                );
-                                return Err(InterpError::UnsupportedInstruction {
-                                    name: "call_ext_only",
-                                });
+                                // No proc_ctx: recursive dispatch_loop spawned
+                                // by `apply_fun`. Fall back to `process.module_table`
+                                // for cross-module tail dispatch so a fun body
+                                // can tail-call user code in another module.
+                                let dispatched = if let Some(mt) =
+                                    process.module_table.as_ref().map(Arc::clone)
+                                {
+                                    if let Some(target_mod) = mt.get(&dest.module).cloned() {
+                                        let entry_label = target_mod
+                                            .functions
+                                            .iter()
+                                            .find(|f| {
+                                                f.name == dest.function && f.arity == dest.arity
+                                            })
+                                            .map(|f| f.entry);
+                                        if let Some(lbl) = entry_label {
+                                            if let Some(&entry_ip) =
+                                                target_mod.label_offsets.get(&lbl)
+                                            {
+                                                // Tail call: NO return frame push.
+                                                cur_module = target_mod;
+                                                process.ip = entry_ip;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                if !dispatched {
+                                    eprintln!(
+                                        "[DREAM debug] call_ext_only (no ctx): no dispatch for \
+                                     {}:{}/{} at ip {} in module {}",
+                                        dbg_mod, dbg_fn, arg_count, process.ip, dbg_caller
+                                    );
+                                    return Err(InterpError::UnsupportedInstruction {
+                                        name: "call_ext_only",
+                                    });
+                                }
                             }
                         }
                     }

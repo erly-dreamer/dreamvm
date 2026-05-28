@@ -28,12 +28,16 @@ use crate::cmp::{
     bif_lt_inner, bif_lte_inner, bif_ne_inner,
 };
 use crate::exc::{EXC_COST, bif_error_inner, bif_exit_inner, bif_throw_inner};
+use crate::logger_stub::{
+    bif_error_logger_get_format_depth_0_inner, bif_logger_allow_2_inner,
+    bif_logger_macro_log_3_inner, bif_logger_macro_log_4_inner, bif_logger_macro_log_5_inner,
+};
 use crate::stdlib::{
-    STDLIB_COST, bif_and_inner, bif_element_inner, bif_fun_info_mfa_1_inner, bif_get_1_inner,
-    bif_hd_inner, bif_is_map_key_inner, bif_length_inner, bif_make_fun_3_inner,
+    STDLIB_COST, bif_and_inner, bif_append_op_inner, bif_element_inner, bif_fun_info_mfa_1_inner,
+    bif_get_1_inner, bif_hd_inner, bif_is_map_key_inner, bif_length_inner, bif_make_fun_3_inner,
     bif_make_ref_0_inner, bif_map_get_inner, bif_map_size_inner, bif_max_inner, bif_min_inner,
     bif_monotonic_time_1_inner, bif_node_0_inner, bif_node_1_inner, bif_or_inner, bif_put_2_inner,
-    bif_raise_3_inner, bif_raise_inner, bif_tl_inner, bif_tuple_size_inner,
+    bif_raise_3_inner, bif_raise_inner, bif_subtract_op_inner, bif_tl_inner, bif_tuple_size_inner,
 };
 use crate::type_tests::{TYPE_TEST_COST, bif_is_atom_inner, bif_is_integer_inner};
 
@@ -262,6 +266,62 @@ fn shim_fun_info_mfa_1(args: &[Term]) -> Result<Term, Exception> {
 fn shim_monotonic_time_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_monotonic_time_1_inner(args[0].clone())
+}
+
+// --- list operators surfaced as call_ext targets by OTP stdlib (G1d) ---
+// supervisor / proc_lib emit `call_ext erlang:++/2` rather than the bif2
+// shape for list concat. erlang:--/2 is added for symmetry.
+
+fn shim_append_op(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_append_op_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_subtract_op(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_subtract_op_inner(args[0].clone(), args[1].clone())
+}
+
+// --- logger:* and error_logger:* v0.4 stubs (G1d) -------------------
+// Allow/2 returns `false` so the ?DO_LOG case-expression short-circuits
+// before reaching erlang:apply(logger, macro_log, ...). macro_log/3,4,5
+// are defensive no-ops for direct callers. See `crate::logger_stub`.
+
+fn shim_logger_allow_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_logger_allow_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_logger_macro_log_3(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_logger_macro_log_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
+}
+
+fn shim_logger_macro_log_4(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 4);
+    bif_logger_macro_log_4_inner(
+        args[0].clone(),
+        args[1].clone(),
+        args[2].clone(),
+        args[3].clone(),
+    )
+}
+
+fn shim_logger_macro_log_5(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 5);
+    bif_logger_macro_log_5_inner(
+        args[0].clone(),
+        args[1].clone(),
+        args[2].clone(),
+        args[3].clone(),
+        args[4].clone(),
+    )
+}
+
+fn shim_error_logger_get_format_depth_0(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    let _ = args;
+    bif_error_logger_get_format_depth_0_inner()
 }
 
 // ---------------------------------------------------------------------------
@@ -593,6 +653,60 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: STDLIB_COST,
         func: shim_monotonic_time_1,
+    },
+    // --- list operators surfaced as call_ext targets (G1d) ---
+    BifEntry {
+        module: "erlang",
+        function: "++",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_append_op,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "--",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_subtract_op,
+    },
+    // --- logger / error_logger v0.4 stubs (G1d) ---
+    // logger:allow/2 returns `false` so `?DO_LOG` short-circuits before
+    // reaching `erlang:apply(logger, macro_log, ...)`. Real logger lands
+    // at v0.5 alongside `dreamvm-logging`.
+    BifEntry {
+        module: "logger",
+        function: "allow",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_logger_allow_2,
+    },
+    BifEntry {
+        module: "logger",
+        function: "macro_log",
+        arity: 3,
+        cost: STDLIB_COST,
+        func: shim_logger_macro_log_3,
+    },
+    BifEntry {
+        module: "logger",
+        function: "macro_log",
+        arity: 4,
+        cost: STDLIB_COST,
+        func: shim_logger_macro_log_4,
+    },
+    BifEntry {
+        module: "logger",
+        function: "macro_log",
+        arity: 5,
+        cost: STDLIB_COST,
+        func: shim_logger_macro_log_5,
+    },
+    BifEntry {
+        module: "error_logger",
+        function: "get_format_depth",
+        arity: 0,
+        cost: STDLIB_COST,
+        func: shim_error_logger_get_format_depth_0,
     },
 ];
 

@@ -57,6 +57,15 @@ static G1_SUPERVISOR_BEAM: &[u8] = include_bytes!("../fixtures/g1_supervisor.bea
 static G1_APP_BEAM: &[u8] = include_bytes!("../fixtures/g1_app.beam");
 // G1b end-to-end driver: exercises gen_server start_link/call/cast/stop.
 static G1B_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g1b_driver.beam");
+// G1d supervisor end-to-end driver + dedicated supervisor callback
+// (`g1_supervisor_drv` wraps `g1_counter` so an external exit(P, kill)
+// drives the restart path without needing the crasher gen_server).
+static G1D_SUP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g1d_sup_driver.beam");
+static G1_SUPERVISOR_DRV_BEAM: &[u8] = include_bytes!("../fixtures/g1_supervisor_drv.beam");
+static G1D_SUP_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/g1d_sup_smoke.beam");
+static G1D_SUP_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/g1d_sup_probe.beam");
+// G1d gen_statem two-state on/off FSM callback (priority 2).
+static G1D_STATEM_BEAM: &[u8] = include_bytes!("../fixtures/g1d_statem.beam");
 
 // ---------------------------------------------------------------------------
 // v0.4 A1a opcode-coverage fixtures.
@@ -144,6 +153,12 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g1_app" => G1_APP_BEAM,
         // G1b end-to-end driver fixture.
         "g1b_driver" => G1B_DRIVER_BEAM,
+        // G1d supervisor end-to-end driver + dedicated supervisor callback.
+        "g1d_sup_driver" => G1D_SUP_DRIVER_BEAM,
+        "g1_supervisor_drv" => G1_SUPERVISOR_DRV_BEAM,
+        "g1d_sup_smoke" => G1D_SUP_SMOKE_BEAM,
+        "g1d_sup_probe" => G1D_SUP_PROBE_BEAM,
+        "g1d_statem" => G1D_STATEM_BEAM,
         // v0.4 A1a opcode-coverage fixtures.
         "jump_test" => JUMP_TEST_BEAM,
         "case_end_test" => CASE_END_TEST_BEAM,
@@ -224,6 +239,12 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g1_counter",
         "g1_crasher",
         "g1_supervisor",
+        "g1_supervisor_drv",
+        "g1b_driver",
+        "g1d_statem",
+        "g1d_sup_driver",
+        "g1d_sup_probe",
+        "g1d_sup_smoke",
         "gc_stress",
         "guards",
         "jump_test",
@@ -314,9 +335,11 @@ mod tests {
     #[test]
     fn list_fixtures_returns_expected_names_in_sorted_order() {
         let names = list_fixtures();
-        // 7 original + 4 G1 user + 15 OTP + 8 A1a + 1 A1b (try_catch_test) + 1 A1c (fun_call_test)
-        // + 1 A1d (recv_marker_test) + 1 A5 (ets_basic_test) = 38.
-        assert_eq!(names.len(), 38, "expected 38 fixtures; got {names:?}");
+        // 7 original + 4 G1 user + 1 G1b driver + 5 G1d (driver + sup_drv +
+        // smoke + probe + statem) + 15 OTP + 8 A1a + 1 A1b (try_catch_test) +
+        // 1 A1c (fun_call_test) + 1 A1d (recv_marker_test) + 1 A5 (ets_basic_test)
+        // = 44.
+        assert_eq!(names.len(), 44, "expected 44 fixtures; got {names:?}");
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
@@ -404,6 +427,12 @@ mod tests {
             "g1_counter",
             "g1_crasher",
             "g1_supervisor",
+            "g1_supervisor_drv",
+            "g1b_driver",
+            "g1d_statem",
+            "g1d_sup_driver",
+            "g1d_sup_probe",
+            "g1d_sup_smoke",
             "gc_stress",
             "guards",
             "jump_test",

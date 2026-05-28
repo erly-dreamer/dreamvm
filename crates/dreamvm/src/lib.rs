@@ -1409,6 +1409,131 @@ mod tests {
             .expect("g1b_driver.beam must load and lower to IR");
     }
 
+    /// Load the module set needed for the supervisor end-to-end test.
+    ///
+    /// Extends the gen_server VM with `supervisor` and the G1d driver
+    /// + supervisor callback fixtures.
+    fn build_supervisor_vm() -> Vm {
+        let mut vm = build_gen_server_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1d_sup_driver"))
+            .expect("g1d_sup_driver.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_supervisor_drv"))
+            .expect("g1_supervisor_drv.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("supervisor").unwrap())
+            .expect("otp/supervisor.beam must load");
+        vm
+    }
+
+    /// Smoke driver: just call `supervisor:start_link/2` and return `pass`.
+    /// Used to isolate whether the supervisor reaches enter_loop, independent
+    /// of which_children / restart machinery.
+    fn build_supervisor_smoke_vm() -> Vm {
+        let mut vm = build_gen_server_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1d_sup_smoke"))
+            .expect("g1d_sup_smoke.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_supervisor_drv"))
+            .expect("g1_supervisor_drv.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("supervisor").unwrap())
+            .expect("otp/supervisor.beam must load");
+        vm
+    }
+
+    #[test]
+    fn g1d_supervisor_init_callback_returns_spec() {
+        // Probe: invoke g1_supervisor_drv:init/1 directly, bypassing
+        // supervisor/gen_server. Verifies the user's callback returns the
+        // {ok, {SupFlags, ChildSpecs}} shape under DREAM (map literal,
+        // tuple literal, atom literal).
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_supervisor_drv"))
+            .expect("g1_supervisor_drv.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1d_sup_probe"))
+            .expect("g1d_sup_probe.beam must load");
+        let result = vm
+            .run_scheduled("g1d_sup_probe", "run", &[])
+            .expect("g1d_sup_probe:run/0 must complete");
+        if let Repr::Atom(idx) = &result.0 {
+            assert_eq!(idx.atom().as_str(), "pass");
+        } else {
+            panic!("expected atom `pass`, got: {result:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "G1d supervisor smoke: bring-up; routed to G1e if substrate-blocked"]
+    fn g1d_supervisor_start_link_returns_ok() {
+        let vm = build_supervisor_smoke_vm();
+        let result = vm
+            .run_scheduled("g1d_sup_smoke", "run", &[])
+            .expect("g1d_sup_smoke:run/0 must complete");
+        if let Repr::Atom(idx) = &result.0 {
+            assert_eq!(idx.atom().as_str(), "pass");
+        } else {
+            panic!("expected atom `pass`, got: {result:?}");
+        }
+    }
+
+    #[test]
+    fn g1d_driver_loads_and_lowers_to_ir() {
+        // Structural sanity: g1d_sup_driver.beam + g1_supervisor_drv.beam
+        // must parse + lower to IR.
+        let _vm = build_supervisor_vm();
+    }
+
+    #[test]
+    fn g1d_gen_statem_loads_and_lowers_to_ir() {
+        // Priority 2 (gen_statem) structural sanity: callback module loads
+        // and lowers to IR alongside otp/gen_statem. Full state-transition
+        // end-to-end depends on the same proc_lib spawn + cross-module
+        // fun-from-BIF substrate as the supervisor smoke; that work is
+        // routed to G1e (see commit message).
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1d_statem"))
+            .expect("g1d_statem.beam must load and lower to IR");
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("gen_statem").unwrap())
+            .expect("otp/gen_statem.beam must load");
+    }
+
+    #[test]
+    fn g1d_application_loads_and_lowers_to_ir() {
+        // Priority 3 (application) structural sanity: the OTP application
+        // module loads and lowers to IR. Full application:start/1
+        // end-to-end depends on application_controller (a registered named
+        // process started at runtime init) which DREAM does not yet
+        // host -- routed to v0.5 per the dreamvm-application scope note.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("application").unwrap())
+            .expect("otp/application.beam must load and lower to IR");
+    }
+
+    #[test]
+    #[ignore = "G1d supervisor restart end-to-end -- bring-up in progress; see G1e routing"]
+    fn g1d_supervisor_restart_end_to_end() {
+        // G1d DoD candidate:
+        //   1. supervisor:start_link/2 -> {ok, SupPid}
+        //   2. supervisor:which_children/1 -> [{counter, Pid1, worker, _}]
+        //   3. exit(Pid1, kill)
+        //   4. supervisor:which_children/1 -> [{counter, Pid2, worker, _}]
+        //      where Pid2 =/= Pid1
+        //   5. returns `pass`
+        let vm = build_supervisor_vm();
+        let result = vm
+            .run_scheduled("g1d_sup_driver", "run", &[])
+            .expect("g1d_sup_driver:run/0 must complete without error");
+
+        assert!(
+            matches!(result.0, Repr::Atom(_)),
+            "g1d_sup_driver:run/0 must return an atom (`pass`), got: {result:?}",
+        );
+        if let Repr::Atom(idx) = &result.0 {
+            let name = idx.atom().as_str();
+            assert_eq!(
+                name, "pass",
+                "g1d_sup_driver:run/0 must return `pass`, got atom `{name}`"
+            );
+        }
+    }
+
     #[test]
     fn g1b_gen_server_full_lifecycle() {
         // C1 end-to-end (G1b DoD):

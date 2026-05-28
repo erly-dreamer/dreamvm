@@ -587,3 +587,86 @@ pub fn bif_fun_info_mfa_1(fun_term: Term) -> Result<Term, Exception> {
         _ => Err(Exception::badarg_no_interner()),
     }
 }
+
+// ---------------------------------------------------------------------------
+// erlang:++/2 and erlang:--/2 (list concat / subtract)
+// ---------------------------------------------------------------------------
+
+/// `erlang:++/2` -- list concatenation operator.
+///
+/// OTP: `erts/emulator/beam/bif.c` `lists_append_2`. Equivalent to
+/// `lists:append/2`. Raises `badarg` if the first argument is not a proper
+/// list.
+///
+/// Used by stdlib modules (e.g. `supervisor`) which emit `call_ext` to
+/// `erlang:++/2` rather than the `bif2` shape.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "++", arity = 2, cost = 3)]
+pub fn bif_append_op(list1: Term, list2: Term) -> Result<Term, Exception> {
+    // Collect list1 into a Vec then prepend it to list2.
+    let mut elems: Vec<Term> = Vec::new();
+    let mut cur = list1.clone();
+    loop {
+        match cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(pair) => {
+                let (h, t) = *pair;
+                elems.push(h);
+                cur = t;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    let mut acc = list2;
+    for elem in elems.into_iter().rev() {
+        acc = Term(Repr::Cons(Box::new((elem, acc))));
+    }
+    Ok(acc)
+}
+
+/// `erlang:--/2` -- list subtraction operator.
+///
+/// OTP: `erts/emulator/beam/bif.c` `subtract_2`. Removes the first
+/// occurrence in `list1` of each element of `list2`, in order. Raises
+/// `badarg` if either argument is not a proper list.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "--", arity = 2, cost = 3)]
+pub fn bif_subtract_op(list1: Term, list2: Term) -> Result<Term, Exception> {
+    // Collect both into Vecs.
+    let mut left: Vec<Term> = Vec::new();
+    let mut cur = list1.clone();
+    loop {
+        match cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(pair) => {
+                let (h, t) = *pair;
+                left.push(h);
+                cur = t;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    let mut right: Vec<Term> = Vec::new();
+    let mut cur = list2.clone();
+    loop {
+        match cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(pair) => {
+                let (h, t) = *pair;
+                right.push(h);
+                cur = t;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    // For each element of right, remove the first occurrence in left.
+    for r in right {
+        if let Some(pos) = left.iter().position(|l| l.cmp_equiv_eq(&r)) {
+            left.remove(pos);
+        }
+    }
+    // Rebuild a proper list from the remaining elements.
+    let mut acc = Term(Repr::Nil);
+    for elem in left.into_iter().rev() {
+        acc = Term(Repr::Cons(Box::new((elem, acc))));
+    }
+    Ok(acc)
+}

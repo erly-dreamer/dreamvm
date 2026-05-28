@@ -722,14 +722,31 @@ impl Scheduler {
                     continue;
                 }
                 // Worker or entry with abnormal exit reason (normal is handled above).
-                RunResult::Exited(_, _, _) => {
+                RunResult::Exited(_pid, _reason, _val) => {
+                    if std::env::var_os("DREAMVM_DEBUG_SCHED").is_some() {
+                        eprintln!(
+                            "DREAMVM_DEBUG_SCHED: exited (pid={:?}, reason={:?}, val={:?})",
+                            _pid, _reason, _val
+                        );
+                    }
                     continue;
                 }
                 RunResult::Exception(pid, err) if &pid == entry_pid => {
                     return Err(err);
                 }
                 // Worker exception: silently consume and keep driving.
-                RunResult::Exception(_, _) => {
+                //
+                // Set the `DREAMVM_DEBUG_SCHED` env var to print the silenced
+                // exception (useful when an entry process is unexpectedly
+                // parked and the scheduler hits Drained -- a non-entry process
+                // exception may carry the root cause).
+                RunResult::Exception(_pid, _err) => {
+                    if std::env::var_os("DREAMVM_DEBUG_SCHED").is_some() {
+                        eprintln!(
+                            "DREAMVM_DEBUG_SCHED: worker exception (pid={:?}): {:?}",
+                            _pid, _err
+                        );
+                    }
                     continue;
                 }
                 RunResult::Yielded(_) => continue,
