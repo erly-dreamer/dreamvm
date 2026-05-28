@@ -817,10 +817,14 @@ fn parse_type_record(term: Term) -> Result<TypeExpr, ParseError> {
     elems.remove(0); // "record"
     let parts = expect_list_proper(elems.remove(0))?;
     if parts.is_empty() {
-        return Err(ParseError::WrongArity {
-            expected: 1,
-            got: 0,
-            form: "record_type_parts",
+        let name = "record"
+            .parse()
+            .map_err(|source| ParseError::BadAtomInForm { source })?;
+        return Ok(TypeExpr::Call {
+            module: None,
+            name,
+            args: vec![],
+            anno,
         });
     }
     let mut it = parts.into_iter();

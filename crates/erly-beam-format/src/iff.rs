@@ -395,11 +395,10 @@ impl<'a> ParsedBeam<'a> {
     /// order defined by the list below; the result is identical to what
     /// `beam_lib:md5/1` returns for the same file.
     ///
-    /// Chunk list (from `beam_lib:md5_chunks/0`, OTP 28,
+    /// Chunk list (from `beam_lib:md5_chunks/0`, OTP 29,
     /// `lib/stdlib/src/beam_lib.erl:1385`):
-    /// `Atom`, `AtU8`, `Code`, `StrT`, `ImpT`, `ExpT`, `FunT`, `LitT`, `Meta`.
-    /// OTP 29 adds `Recs` and `DbgB`; bump `SIGNIFICANT_CHUNKS` when the
-    /// workspace pin moves to OTP 29.
+    /// `Atom`, `AtU8`, `Code`, `StrT`, `ImpT`, `ExpT`, `FunT`, `LitT`,
+    /// `Meta`, `Recs`, `DbgB`.
     ///
     /// The `FunT` chunk is fed with the `OldUniq` field zeroed in each
     /// entry (4 bytes at offset 20 within every 24-byte entry after the
@@ -429,12 +428,11 @@ impl<'a> ParsedBeam<'a> {
 /// See [`ParsedBeam::module_md5`] for the full contract.
 pub fn module_md5_from_chunks(chunks: &[RawChunk<'_>]) -> [u8; 16] {
     // Significant chunks in declaration order.
-    // Matches OTP 28's beam_lib:md5_chunks/0 (the workspace-pinned toolchain).
-    // OTP 29 adds Recs and DbgB; bump this list when the workspace pin moves
-    // to OTP 29.
+    // Matches OTP 29's beam_lib:md5_chunks/0 (the workspace-pinned toolchain).
     // Source: beam_lib:md5_chunks/0, lib/stdlib/src/beam_lib.erl:1385.
-    const SIGNIFICANT_CHUNKS: [&[u8; 4]; 9] = [
-        b"Atom", b"AtU8", b"Code", b"StrT", b"ImpT", b"ExpT", b"FunT", b"LitT", b"Meta",
+    const SIGNIFICANT_CHUNKS: [&[u8; 4]; 11] = [
+        b"Atom", b"AtU8", b"Code", b"StrT", b"ImpT", b"ExpT", b"FunT", b"LitT", b"Meta", b"Recs",
+        b"DbgB",
     ];
 
     let mut h = Md5::new();

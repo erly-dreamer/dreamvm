@@ -35,29 +35,27 @@ See `loop.md` for how to update this file.
 ## Now
 
 **OTP 29 adoption (deliberate pin bump; supported range 26-29)** is
-the top of the queue. We have already spent time making the workspace
-behave against OTP 29, but the deliberate adoption pass is still
-parked even though stewardship says no silent OTP-version drift: the
-canonical BEAM reference in `mise.toml` is still 28.3, the bundled
-`erly_companion` matrix stops at OTP 28, and several deferrals are
-explicitly tagged "unblocks at OTP 29." This chunk makes OTP 29 the
-actual pinned reference and burns down the work that move unlocks.
+the top of the queue. The release matrix infrastructure has landed,
+including OTP 29 companion beams and `just preflight-matrix`. The
+current pass makes OTP 29 the canonical reference and burns down the
+work that move unlocks. Remaining OTP 29 items should either land or
+be rewritten as explicit residual follow-ups with engineering reasons.
 
 Definition of done for this chunk:
 - `mise.toml` pins Erlang 29.x and the matching Elixir build.
 - Every `OTP 29` entry in `docs/process/otp-pin-bump.md` is either
   landed or rewritten as a narrower residual follow-up with an
   explicit engineering reason.
-- `erly-companion-beams` bundles an OTP-29 `.beam`, keeping the
-  companion matrix aligned with the declared peer range.
 - Affected fixtures, oracles, and generated corpora are regenerated
   against the new pin, with any surfaced OTP-29 drift either fixed in
   the same pass or routed into scope docs / *Open questions*.
 - `plan.md` is synced to name the next post-bump blocker.
 
-Immediately next once the pin-bump chunk lands: the async acceptor-path
-handshake fix in `erly-erldist-tokio`, then the remaining gated
-concurrency follow-ups.
+Immediately next once the pin-bump chunk lands: OTP 29 IO-host fallback
+for unsupported ANSI requests, then native-record ETF / dist / AST
+fixture support, then the OTP 29 `erly-beam-disasm` opcode-tail pass.
+The async acceptor-path handshake fix resumes after those OTP 29
+blockers are closed.
 
 ### Carried-forward follow-ups (gated, with engineering reasons)
 - **Async acceptor-path handshake bug** in `erly-erldist-tokio`

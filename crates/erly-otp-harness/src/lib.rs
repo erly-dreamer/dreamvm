@@ -70,7 +70,7 @@ pub const OTP_VERSION_ENV: &str = "ERLY_OTP_VERSION";
 /// here so the assertion does not duplicate the literal across six
 /// crates' realotp tests; bump it in lock-step with `mise.toml`'s
 /// `erlang` entry.
-pub const EXPECTED_OTP_RELEASE: &str = "28";
+pub const EXPECTED_OTP_RELEASE: &str = "29";
 
 /// Convenience accessor for [`EXPECTED_OTP_RELEASE`].
 ///

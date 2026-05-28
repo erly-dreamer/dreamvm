@@ -428,12 +428,12 @@ fn cross_module_transparent_reference_registered() {
     );
 }
 
-// ---- erlang BIF corpus (OTP-28 erts/preloaded/src/erlang.erl) ----------
+// ---- erlang BIF corpus (OTP 29 erts/preloaded/src/erlang.erl) ----------
 
 #[test]
 fn erlang_element_2_args_are_builtins_not_nominal() {
     // -spec element(N, Tuple) -> term() when N :: pos_integer(), Tuple :: tuple().
-    // Verified against erts/preloaded/src/erlang.erl (OTP-28).
+    // Verified against erts/preloaded/src/erlang.erl (OTP 29).
     // The fix for predefined-builtin markers must cause N and Tuple to lower
     // to the lattice builtins, NOT to nominal user_type(erlang:pos_integer/0)
     // / user_type(erlang:tuple/0) tokens.
@@ -480,7 +480,7 @@ fn erlang_element_2_args_are_builtins_not_nominal() {
 #[test]
 fn erlang_atom_to_list_1_returns_string() {
     // -spec atom_to_list(Atom) -> string() when Atom :: atom().
-    // Verified against erts/preloaded/src/erlang.erl (OTP-28).
+    // Verified against erts/preloaded/src/erlang.erl (OTP 29).
     // atom() arg must be the lattice atom_any(), not user_type(erlang:atom/0).
     // Return is erlang:string/0, which after registration resolves to
     // proper_list(char()) = proper_list(0..0x10FFFF).
@@ -518,7 +518,7 @@ fn erlang_atom_to_list_1_returns_string() {
 fn erlang_abs_1_has_correct_arity() {
     // -spec abs(Float) -> float() when Float :: float();
     //           (Int)   -> non_neg_integer() when Int :: integer().
-    // Verified against erts/preloaded/src/erlang.erl (OTP-28).
+    // Verified against erts/preloaded/src/erlang.erl (OTP 29).
     // Multi-clause spec; each clause takes one argument.
     let ctx = TypeCtx::new();
     register_stdlib_types(&ctx);

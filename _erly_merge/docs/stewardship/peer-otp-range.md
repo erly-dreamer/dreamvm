@@ -60,18 +60,19 @@ here, because BIF / module surface drift fastest.
 ## The lower bound
 
 The default lower bound is **the most recent OTP LTS still
-under upstream maintenance**. As of 2026-05-10:
+    under upstream maintenance**. As of 2026-05-28:
 
-- OTP 26 LTS -- maintained until 2027-05.
-- OTP 27 -- regular release, maintained ~2026-05.
-- OTP 28 -- regular release (`mise.toml` pin), maintained
-  ~2027-05.
+- OTP 26 LTS, maintained until 2027-05.
+- OTP 27, regular release, maintained ~2026-05.
+- OTP 28, regular release, maintained ~2027-05.
+- OTP 29, regular release (`mise.toml` pin), maintained
+  ~2028-05.
 
 A crate that supports the default range supports OTP 26
-through the mise pin (currently OTP 28). A crate that needs
+through the mise pin (currently OTP 29). A crate that needs
 to drop OTP 26 names the engineering reason in its scope
-doc and surfaces a deferred entry: "support OTP 26 -- lands
-when X." A crate that goes wider than the default (OTP 25 /
+doc and surfaces a deferred entry naming the trigger. A crate
+that goes wider than the default (OTP 25 /
 24) earns it through committed multi-OTP fixtures.
 
 Pre-LTS-EOL OTPs are out of scope by default. A consumer

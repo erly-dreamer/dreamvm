@@ -6,8 +6,8 @@
 
 [canonical]
 # Must match `mise.toml` exactly.
-erlang = "28.3"
-elixir = "1.19.4-otp-28"
+erlang = "29.0.1"
+elixir = "1.20.0-rc.6-otp-29"
 
 # Release-readiness peer rows. These intentionally track the latest patch
 # release for each supported OTP major, not necessarily the canonical pin.

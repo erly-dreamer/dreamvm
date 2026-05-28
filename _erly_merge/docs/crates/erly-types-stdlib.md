@@ -259,10 +259,10 @@ discriminator is authoritative: `module_info(exports)` for the surface, the
 `-spec` attributes in the `.beam` abstract code for the spec'd set, and the
 EEP-48 `code:get_doc/1` doc chunk for documentation status.
 
-The empirical result on the pinned OTP (28.3): of 114 spec-less exported
-functions across the module set, **zero are documented** -- 108 are
-`-doc false` internals and 6 are the compiler-injected `behaviour_info/1`
-(both out-of-domain; see Out of scope). A function whose `.beam` carries no
+The empirical result on the pinned OTP is that every documented function in
+the module set carries a `.beam` `-spec`; spec-less exports are either
+`-doc false` internals or the compiler-injected `behaviour_info/1` (both
+out-of-domain; see Out of scope). A function whose `.beam` carries no
 `-spec` resolves to `None` -- the corpus never invents a signature, and the
 gate proves nothing documented falls into that bucket.
 

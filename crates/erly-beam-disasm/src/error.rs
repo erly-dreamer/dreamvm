@@ -35,9 +35,8 @@ pub enum DisasmError {
         needed: usize,
     },
     /// An opcode byte was 0 or above the supported table range
-    /// (1-184 on the `mise.toml`-pinned OTP 28 toolchain; 185+ is the
-    /// deferred OTP-29 tail). Surfaced as a typed error, not a panic,
-    /// so an OTP-29 `.beam` fails clean.
+    /// (1-184 today; 185+ is the deferred OTP 29 tail). Surfaced as a
+    /// typed error, not a panic, so an OTP 29 `.beam` fails clean.
     UnknownOpcode {
         /// The opcode byte read from the stream.
         num: u8,
@@ -162,7 +161,7 @@ impl fmt::Display for DisasmError {
             ),
             DisasmError::UnknownOpcode { num, offset } => write!(
                 f,
-                "unknown opcode {num} at offset {offset} (supported range 1-184; 185+ is the deferred OTP-29 tail)"
+                "unknown opcode {num} at offset {offset} (supported range 1-184; 185+ is the deferred OTP 29 tail)"
             ),
             DisasmError::InvalidExtendedTag { sub, offset } => write!(
                 f,

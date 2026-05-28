@@ -3,16 +3,15 @@
 //! Source: OTP `lib/compiler/src/genop.tab`, opcodes 1-184. To
 //! regenerate, read the `N: [-]name/arity` rows from genop.tab for N
 //! in 1..=184; the `-` prefix marks a deprecated opcode (still
-//! decodable, no longer emitted). Opcodes 185+ are the OTP-29 tail and
-//! are deferred to the project-wide OTP-29 adoption pass: no fixture
-//! corpus exists to test them until the `mise.toml` pin moves, and an
-//! OTP-29 `.beam` fails clean via [`crate::DisasmError::UnknownOpcode`]
-//! until then.
+//! decodable, no longer emitted). Opcodes 185+ are the OTP 29 tail and
+//! are a post-pin residual until a fixture corpus exercises them; an
+//! OTP 29 `.beam` that uses one fails clean via
+//! [`crate::DisasmError::UnknownOpcode`] until then.
 //!
 //! genop.tab rows 1-184 are byte-identical across OTP 28 and 29
-//! because `BEAM_FORMAT_NUMBER` has not bumped -- the table is
-//! append-only -- so reading the github checkout's 1-184 is correct
-//! for the OTP 28.3 pin.
+//! because `BEAM_FORMAT_NUMBER` has not bumped. The table is
+//! append-only, so the existing range remains correct while the OTP 29
+//! tail is deferred.
 
 /// Typed opcode name + arity, from `genop.tab`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,7 +29,7 @@ pub struct Opcode {
 }
 
 /// Look up an opcode by its wire number. Returns `None` for 0 or any
-/// number above the supported table range (185+ OTP-29 tail).
+/// number above the supported table range (185+ OTP 29 tail).
 pub(crate) fn lookup(num: u8) -> Option<&'static Opcode> {
     // The table is dense and 1-based; index `num - 1`.
     if num == 0 {

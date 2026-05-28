@@ -182,8 +182,8 @@ tag (`u/i/a/x/y/f/h/z` = 0..7). Value size:
 **Opcode table.** `genop.tab` maps opcode number -> `name/arity`; a
 leading `-` marks a deprecated opcode that still appears in older
 `.beam` files and must remain decodable. The table is embedded as
-static data covering the full supported range (see Out of scope for
-the OTP-29 tail).
+static data covering the full supported range (see Deferred for the
+OTP 29 tail).
 
 **Function chunking.** The flat stream is split on the
 `label`/`func_info`/`int_code_end` structure into per-function lists
@@ -232,12 +232,12 @@ NumFree:32, OldUniq:32>>]>>` (`beam_dict.erl`).
   out-of-domain: the operand is decoded and located; only the index ->
   type lattice step is held back.
 - **OTP-29 opcode tail (185-191) and the v4 `Type` chunk.** The
-  embedded opcode table and oracle fixtures are generated against the
-  `mise.toml`-pinned toolchain (OTP 28, opcodes 1-184). The OTP-29 tail
-  lands with the project-wide OTP-29 adoption pass (a named parked
-  thread): no fixture corpus exists to test 185-191 until the pin
-  moves. The decoder handles unknown opcode numbers as a typed error,
-  not a panic, so an OTP-29 `.beam` fails clean until then.
+  embedded opcode table and oracle fixtures still cover the OTP 28
+  table, opcodes 1-184. The OTP 29 pin now makes this work actionable,
+  but the tail should land with regenerated `genop.tab` data plus a
+  fixture corpus that actually emits the new instructions. Until then,
+  an OTP 29 `.beam` that uses an opcode in the tail fails clean via
+  `DisasmError::UnknownOpcode`, not a panic or fabricated instruction.
 
 ## Definition of done for v0.1
 

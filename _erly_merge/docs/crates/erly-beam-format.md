@@ -129,10 +129,9 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   and `code:module_md5/1`. The digest covers the raw payload bytes of
   a fixed list of "significant" chunks present in the file (absent
   chunks silently skipped), in declaration order:
-  `Atom`, `AtU8`, `Code`, `StrT`, `ImpT`, `ExpT`, `FunT`, `LitT`, `Meta`
-  (source: `beam_lib:md5_chunks/0`, OTP 28, `lib/stdlib/src/beam_lib.erl:1385`).
-  OTP 29 adds `Recs` and `DbgB`; `SIGNIFICANT_CHUNKS` in `iff.rs` will be
-  bumped when the workspace pin moves to OTP 29.
+  `Atom`, `AtU8`, `Code`, `StrT`, `ImpT`, `ExpT`, `FunT`, `LitT`,
+  `Meta`, `Recs`, `DbgB` (source: `beam_lib:md5_chunks/0`, OTP 29,
+  `lib/stdlib/src/beam_lib.erl:1385`).
   The `FunT` chunk is fed with the `OldUniq` field zeroed in each entry
   (mirroring `beam_lib:filter_funtab/1`); modern OTP compiles with
   zeros there already, but old BEAMs on disk may not.

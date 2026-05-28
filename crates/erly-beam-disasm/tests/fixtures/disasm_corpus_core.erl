@@ -14,8 +14,8 @@
 %%   - calling the fun                         -> call_fun2
 %%   - float literal + float arithmetic        -> z=0 float and/or fp registers
 %%
-%% Compiled with the mise.toml-pinned OTP 28 toolchain, +debug_info so a
-%% Line chunk is present:
+%% Committed beam was compiled with OTP 28 and +debug_info so a Line
+%% chunk is present:
 %%   erlc +debug_info -o tests/fixtures tests/fixtures/disasm_corpus_core.erl
 %% The resulting disasm_corpus_core.beam is committed.
 -module(disasm_corpus_core).

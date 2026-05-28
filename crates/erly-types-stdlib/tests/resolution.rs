@@ -15,7 +15,7 @@
 //!    types, and concrete atom types are not subtypes of it (D-OPAQUE-VIEW).
 //!
 //! The assertions are verified against `lib/stdlib/src/maps.erl` from the
-//! `~/github/erlang/otp` clone (OTP-28):
+//! `~/github/erlang/otp` clone (OTP 29):
 //!
 //! ```erlang
 //! %% iterator/2's body has further improper-list branches, elided here;

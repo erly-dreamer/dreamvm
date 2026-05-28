@@ -435,6 +435,14 @@ this is; a future release of this crate does not pick them up.
 In-domain functionality a reasonable tool builder would expect,
 deferred for a concrete engineering reason.
 
+- **OTP 29 native-record source syntax and oracle fixtures.** The
+  existing `Form::NativeRecord` path preserves the historical
+  `native_record` abstract tag, but the accepted OTP 29 source syntax
+  is `-record #Name{...}.` with construction, remote construction,
+  access, update, wildcard, and import forms. Engineering reason: the
+  parser, printer, expression record identity, and oracle fixture set
+  must move together against real OTP 29 output to avoid replacing one
+  guessed syntax with another. Lands in the native-record OTP 29 chunk.
 - **Modifying / synthesising forms (builder API).** A
   `merl`-style builder for constructing abstract forms
   programmatically is in-domain for code-gen consumers (IDEs,
@@ -497,8 +505,8 @@ deferred for a concrete engineering reason.
   re-compute the fingerprint, and verify it matches per case.
   The curated set covers every form variant, every expression
   category, comprehensions through OTP 28 (zip qualifiers + strict
-  generators; multi-element LC/MC are OTP 29+ and deferred to the
-  forthcoming pin bump), `maybe`, binary patterns,
+  generators; multi-element LC/MC are OTP 29+ and remain a post-pin
+  oracle follow-up), `maybe`, binary patterns,
   type and spec forms (including remote types and bounded
   function types).
 - Layer 2 entry in `crates/xtask/src/main.rs::layer_map`
@@ -564,7 +572,7 @@ or carry explicit engineering-bounded deferral:
   - `-spec` / `-callback` forms -- multi-clause specs with
     constraints interact with the TypeConstraint printer in ways
     not yet round-trip-verified under proptest.
-  - `-record` / `-native_record` / `-compile` forms -- raw `Term`
+  - `-record` / native-record / `-compile` forms -- raw `Term`
     values inside compile options and record default expressions
     require a controlled sub-strategy to avoid generating Terms
     that OTP rejects as type errors.

@@ -118,16 +118,10 @@ pub enum Form {
         /// Source position.
         anno: Anno,
     },
-    /// `-native_record(name, {field [= default], ...}).` (OTP 29+;
-    /// HiPE-style native record declaration; the pinned OTP 28.3
-    /// toolchain does not emit this form -- this variant is
-    /// forward-compat scaffolding for the forthcoming pin bump).
-    /// Semantically distinct
-    /// from a user `-record` declaration: fields carry no type
-    /// annotations (the absform grammar uses `af_field()` without
-    /// `typed_record_field` wrappers), and the runtime representation
-    /// differs. Surfaced as a dedicated variant rather than folded
-    /// into `Record` so consumers can distinguish the two.
+    /// Abstract-form native record declaration. OTP 29 source syntax is
+    /// `-record #name{field [= default], ...}.`; the historical
+    /// `native_record` abstract tag remains a dedicated variant so
+    /// consumers can distinguish native records from tuple records.
     NativeRecord {
         /// Record name.
         name: Atom,

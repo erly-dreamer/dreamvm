@@ -1,7 +1,7 @@
 //! Real-`.beam` smoke test for erly-beam-disasm.
 //!
-//! Compiled fixture: `tests/fixtures/disasm_smoke.erl` built with the
-//! `mise.toml`-pinned OTP 28 toolchain. The committed `.beam` exercises
+//! Compiled fixture: `tests/fixtures/disasm_smoke.erl`. The committed
+//! OTP 28 `.beam` exercises
 //! an external call (`lists:reverse/1` -> `Operand::ExtFunc`) and a
 //! `case` (`select_val` with a `z=1` list operand).
 //!

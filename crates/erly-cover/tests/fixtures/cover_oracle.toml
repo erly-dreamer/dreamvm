@@ -4,7 +4,7 @@
 #   cargo xtask gen-cover-fixtures
 #   cargo xtask gen-cover-oracle
 #
-# OTP release: 28
+# OTP release: 29
 # Probe:       crates/xtask/oracles/cover/probe.erl
 # Fixtures:    crates/erly-cover/tests/fixtures/
 #

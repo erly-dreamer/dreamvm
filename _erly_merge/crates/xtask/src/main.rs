@@ -580,8 +580,8 @@ fn cmd_preflight() -> Result<(), String> {
         // Other stages are unaffected. Failing here with a clear message is
         // far better than the cryptic "no such subcommand: nextest" cargo gives.
         if *label == "test" {
-            let nextest_ok = Command::new("cargo")
-                .args(["nextest", "--version"])
+            let nextest_ok = Command::new("mise")
+                .args(["exec", "--", "cargo", "nextest", "--version"])
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
@@ -594,7 +594,8 @@ fn cmd_preflight() -> Result<(), String> {
 
         let stage_start = Instant::now();
         eprintln!("preflight: {label} ...");
-        let status = Command::new("cargo")
+        let status = Command::new("mise")
+            .args(["exec", "--", "cargo"])
             .args(*args)
             .env_remove("ERLY_OTP_VERSION")
             .status()

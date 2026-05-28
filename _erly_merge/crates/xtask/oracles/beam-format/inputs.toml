@@ -18,3 +18,7 @@ path = "crates/erly-symbols/tests/fixtures/cross_lang_calls_gleam.beam"
 [[input]]
 description = "elixir_simple.beam (Elixir module, Dbgi-bearing)"
 path = "crates/erly-beam-format/tests/fixtures/elixir_simple.beam"
+
+[[input]]
+description = "otp29_md5_chunks.beam (OTP 29 Recs and DbgB significant chunks)"
+path = "crates/erly-beam-format/tests/fixtures/otp29_md5_chunks.beam"

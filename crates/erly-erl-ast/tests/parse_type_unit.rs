@@ -586,6 +586,26 @@ fn type_record_no_overrides() {
 }
 
 #[test]
+fn type_record_empty_parts_is_otp29_builtin_record_type() {
+    let term = tuple(vec![
+        term_atom("type"),
+        small_int(1),
+        term_atom("record"),
+        list(vec![]),
+    ]);
+    let got = parse_type_expr(term).unwrap();
+    assert_eq!(
+        got,
+        TypeExpr::Call {
+            module: None,
+            name: atom_val("record"),
+            args: vec![],
+            anno: Anno::new(1),
+        }
+    );
+}
+
+#[test]
 fn type_record_with_field_override() {
     // #my_record{field :: integer()}
     // OTP wraps both the record name and field name in {atom, ANNO, Name} nodes.

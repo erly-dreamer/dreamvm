@@ -5,7 +5,7 @@
 %% Y registers). Kept separate from the core corpus so each fixture
 %% reads for what it exercises.
 %%
-%% Compiled with the mise.toml-pinned OTP 28 toolchain, +debug_info:
+%% Committed beam was compiled with OTP 28 and +debug_info:
 %%   erlc +debug_info -o tests/fixtures tests/fixtures/disasm_corpus_frames.erl
 %% The resulting disasm_corpus_frames.beam is committed.
 -module(disasm_corpus_frames).

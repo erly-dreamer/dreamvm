@@ -1,4 +1,4 @@
-# OTP pin bump — deferred-cluster tracker
+# OTP pin bump - deferred-cluster tracker
 
 A standing checklist of items that become actionable when
 `mise.toml`'s `erlang` pin moves. Each entry names what's
@@ -7,7 +7,7 @@ and the file(s) to revisit.
 
 ## How this is used
 
-The `mise.toml` pin (`erlang = "28.3"` at the time of writing)
+The `mise.toml` pin (`erlang = "29.0.1"` at the time of writing)
 is the authoritative supported-OTP range per
 `docs/stewardship/ecosystem-citizenship.md`. Deferrals scattered
 across scope docs, false-positives, and code comments accumulate
@@ -23,105 +23,50 @@ When the pin moves to the next major OTP version:
 4. If a new deferral is added during the pin-bump work itself,
    add it here with the OTP version that would lift it.
 
-## Active deferrals
+## Post-pin residual follow-ups
 
-### OTP 29: `beam_lib:md5_chunks/0` adds `Recs` and `DbgB`
-
-**Where:** `crates/erly-beam-format/src/iff.rs::SIGNIFICANT_CHUNKS`
-(currently 9 entries matching OTP 28.5's `md5_chunks/0`).
-
-**Why deferred:** OTP 28 emits `DbgB` as part of `ExtraChunks`
-(`beam_asm.erl:426`) but does NOT include it in `md5_chunks/0`.
-OTP 29's `md5_chunks/0` adds both `Recs` and `DbgB` to the list.
-Matching OTP 29's list against OTP 28 BEAMs would produce digests
-that differ from `beam_lib:md5/1` whenever a `DbgB` chunk is
-present.
-
-**Unblocks at:** OTP 29.
-
-**Action when pin bumps:** extend `SIGNIFICANT_CHUNKS` to 11
-entries:
-```rust
-const SIGNIFICANT_CHUNKS: [&[u8; 4]; 11] = [
-    b"Atom", b"AtU8", b"Code", b"StrT", b"ImpT", b"ExpT",
-    b"FunT", b"LitT", b"Meta", b"Recs", b"DbgB",
-];
-```
-Update the doc comment naming the pin. Regenerate the
-beam-format oracle.
-
----
-
-### OTP 29: native records become first-class in our fixture corpus
+### Native-record fixture corpus
 
 **Where:**
 - `crates/erly-erl-ast/` (already supports `Form::NativeRecord`
   via the parser).
 - `crates/erly-beam-diff/src/diff.rs::records_map` (already
   handles `Form::NativeRecord`).
-- `crates/erly-types/`, `crates/erly-types-stdlib/` if either
-  encodes record types.
+- `crates/erly-types/`, `crates/erly-types-stdlib/`, if either
+  encodes record types beyond the generated `record()` builtin.
 
-**Why deferred:** Native records (EEP-79) first landed in OTP
-29.0. The Rust types support them today but the fixture corpus
-under OTP 28 cannot exercise them.
+**Residual reason:** The pin bump unblocks real native-record
+fixtures, but the accepted OTP 29 syntax and abstract-form shapes
+need a focused `erly-erl-ast` oracle pass. That pass is coupled to
+the larger native-record wire-support chunk below because fixtures
+should prove the same OTP surface that ETF / dist will negotiate.
 
-**Unblocks at:** OTP 29.
-
-**Action when pin bumps:** regenerate fixtures that include
-modules using `-record_native(...)` syntax (or whatever the
-syntax lands as). Add at least one fixture per affected crate
-that exercises native records. Drop any "deferred per audit
-F-XXXX" comments about native records.
-
----
-
-### OTP 29: `erlang:is_record/3` becomes a two-clause spec
-
-**Where:** `crates/erly-types-stdlib/src/generated/erlang.rs::build_is_record_3`
-(generated against the OTP-pinned `mise.toml`).
-
-**Why deferred:** OTP-28's `is_record/3` has a single-clause spec
-`(Term, RecordTag :: atom(), Size :: non_neg_integer()) -> boolean()`.
-OTP-29 splits it into two clauses to accommodate native records:
-
-```erlang
--spec is_record(Term :: dynamic(), Module :: module(), Name :: atom())
-        -> boolean();
-       (Term :: dynamic(), Name :: atom(), Arity :: non_neg_integer())
-        -> boolean().
-```
-
-The current corpus encodes only the OTP-28 single-clause shape.
-
-**Unblocks at:** OTP 29.
-
-**Action when pin bumps:** regenerate the stdlib corpus via
-`cargo xtask gen-types-stdlib`. The new two-clause shape lands
-automatically; verify `build_is_record_3` carries two `SigClause`s.
-Update any consumer relying on the old single-clause shape.
+**Next action:** add OTP 29 oracle inputs and fixtures that
+exercise native-record declaration, construction, remote
+construction, access, update, wildcard, and import forms. Drop any
+"deferred per audit F-XXXX" comments about native records when the
+fixture-backed parser pass lands.
 
 ---
 
-### OTP 29: `DFLAG_NATIVE_RECORDS` joins `DFLAG_DIST_HOPEFULLY`
+### Native-record ETF / dist support
 
-**Where:** `crates/erly-erldist/src/dflags.rs::DFlag::NativeRecords`
-doc comment (notes the OTP-29 HOPEFULLY membership).
+**Where:**
+- `crates/erly-etf/` (`RECORD_EXT`, tag 67).
+- `crates/erly-erldist/src/dflags.rs::DFlag::NativeRecords`.
+- `crates/erly-erldist/` atom-cache and outbound feature gating.
 
-**Why deferred:** `DFLAG_NATIVE_RECORDS` is defined across OTP
-26-29 but only enters `DFLAG_DIST_HOPEFULLY` at OTP 29 per
-`dist.h:110`. Setting it in `DFlags::default()` against an OTP-28
-peer is a no-op (peer doesn't have it in HOPEFULLY); against an
-OTP-29 peer the peer would expect it in the hopefully set if
-negotiated.
+**Residual reason:** `DFLAG_NATIVE_RECORDS` cannot be added to
+`DFlags::default()` honestly until `erly-etf` can decode and
+encode `RECORD_EXT`. The work crosses ETF, erldist atom-cache
+encoding, feature negotiation, oracle generation, and scope docs,
+so it should land as its own self-contained chunk rather than be
+hidden inside the mechanical pin and generated-corpus bump.
 
-**Unblocks at:** OTP 29.
-
-**Action when pin bumps:** add `DFlag::NativeRecords.bits()` to
-the `DFlags::default()` OR-chain in `dflags.rs`. Update the doc
-comment to drop the "OTP 29+ adds it" version qualifier (it now
-matches the supported range). Regenerate any handshake oracle
-that pins the default flag set.
+**Next action:** implement `RECORD_EXT` in `erly-etf`, then add
+`DFlag::NativeRecords.bits()` to the `DFlags::default()` OR-chain
+with outbound record gating when the negotiated flag is absent.
+Regenerate ETF and erldist oracles in the same chunk.
 
 ---
 
@@ -147,20 +92,58 @@ table to the scope doc.
 
 ---
 
-### Pre-existing: `erly-erl-ast` audit F-0001..F-0005 / F-0008
+### Native-record audit follow-up
 
 **Where:** `~/audits/erly/false-positives.md` (decline stanzas
 for the native-record family).
 
-**Why deferred:** Auditor misattributed the OTP version. "Implement
-native records" first tagged in OTP 29.0, not OTP 26 as the audit
-claimed. Declined as out-of-pinned-range at the time.
+**Residual reason:** The original audit stanzas were declined
+because they treated native records as pre-OTP-29. Now that OTP 29
+is the canonical pin, the declined findings should be re-evaluated
+against real OTP 29 oracle output, not accepted by audit wording
+alone.
 
-**Unblocks at:** OTP 29.
+**Next action:** re-evaluate the declined findings during the
+native-record parser / fixture chunk and route each finding to a
+real implementation, a corrected decline, or a scope-doc residual.
 
-**Action when pin bumps:** re-evaluate the declined findings;
-likely accept and implement the native-record handling the audits
-proposed.
+---
+
+### OTP 29 IO-host ANSI fallback
+
+**Where:**
+- `crates/erly-io-host-blocking/`.
+- `crates/erly-io-host-tokio/`.
+
+**Residual reason:** OTP 29's `io_ansi:fwrite/*` sends
+`{put_ansi, ...}` requests and expects `{error, request}` before
+falling back to ordinary characters. The host protocol currently keeps
+unknown requests observable as `IoRequest::Other`, but both hosts reply
+`ok`. The fix is localized but needs blocking and tokio parity plus a
+real OTP regression, so it should land as its own self-contained chunk.
+
+**Next action:** reply `{error, request}` for unsupported top-level and
+nested requests while still passing the decoded request to the sink for
+observability. Add unit coverage in both runtimes and a hosted OTP 29
+regression for `io_ansi:fwrite`.
+
+---
+
+### OTP 29 BEAM disassembler opcode tail
+
+**Where:**
+- `crates/erly-beam-disasm/src/opcodes.rs`.
+- `docs/crates/erly-beam-disasm.md`.
+
+**Residual reason:** The opcode table still covers the OTP 28 range,
+opcodes 1-184. OTP 29 adds opcodes 185-191, but landing them honestly
+requires regenerating the table from `genop.tab` and adding disassembly
+fixtures that exercise the new tail. Until then, unknown tail opcodes
+fail cleanly as `DisasmError::UnknownOpcode`.
+
+**Next action:** regenerate the opcode table from OTP 29 `genop.tab`,
+add oracle fixtures that emit the new instructions, and regenerate the
+beam-disasm oracle.
 
 ## Inactive (resolved) entries
 
