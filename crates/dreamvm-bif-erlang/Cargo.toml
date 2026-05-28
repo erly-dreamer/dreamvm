@@ -13,6 +13,7 @@ dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-timer = { path = "../dreamvm-timer" }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }

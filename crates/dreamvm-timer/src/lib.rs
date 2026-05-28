@@ -48,7 +48,7 @@ use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 
 use dreamvm_term::Term;
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Ref as ErlRef};
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -56,13 +56,16 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// A single registered timer.
 ///
 /// `msg` is the user payload delivered as the third element of
-/// `{timeout, Ref, Msg}`. `target` is the destination pid resolved at
-/// registration time (a registered-atom dest is resolved to a pid by the BIF
-/// before calling [`TimerWheel::start`]).
+/// `{timeout, Ref, Msg}`. `dest` is the destination as the caller supplied it:
+/// a pid `Term` or a registered-name atom `Term`. The wheel deliberately does
+/// not resolve names -- name resolution belongs to the process table and
+/// happens at *fire* time (matching OTP `erl_hl_timer.c:1168` which calls
+/// `erts_whereis_name_to_id` when the timer expires, not when it is set).
 #[derive(Debug, Clone)]
 pub struct TimerEntry {
-    /// Destination process that receives `{timeout, Ref, Msg}` on expiry.
-    pub target: ErlPid,
+    /// Destination (pid `Term` or registered-name atom `Term`) that receives
+    /// `{timeout, Ref, Msg}` on expiry.
+    pub dest: Term,
     /// User payload (`Msg` in `{timeout, Ref, Msg}`).
     pub msg: Term,
     /// Absolute deadline in monotonic milliseconds.
@@ -157,9 +160,9 @@ impl TimerWheel {
     /// `{timeout, Ref, Msg}`. A `delay_ms` of 0 is valid: the timer is due at
     /// `now` and fires on the next [`TimerWheel::expire`] (matching OTP, where
     /// `start_timer(0, ...)` fires "immediately").
-    pub fn start(&mut self, now: u64, delay_ms: u64, target: ErlPid, msg: Term) -> ErlRef {
+    pub fn start(&mut self, now: u64, delay_ms: u64, dest: Term, msg: Term) -> ErlRef {
         let deadline = now.saturating_add(delay_ms);
-        self.start_abs(deadline, target, msg)
+        self.start_abs(deadline, dest, msg)
     }
 
     /// Register a one-shot timer with an absolute monotonic deadline.
@@ -167,12 +170,12 @@ impl TimerWheel {
     /// Backs `start_timer/4` with `{abs, true}`: the caller supplies the
     /// absolute deadline directly. A deadline already in the past fires on the
     /// next [`TimerWheel::expire`].
-    pub fn start_abs(&mut self, deadline: u64, target: ErlPid, msg: Term) -> ErlRef {
+    pub fn start_abs(&mut self, deadline: u64, dest: Term, msg: Term) -> ErlRef {
         let r = fresh_timer_ref();
         self.entries.insert(
             r.clone(),
             TimerEntry {
-                target,
+                dest,
                 msg,
                 deadline,
             },
@@ -210,12 +213,13 @@ impl TimerWheel {
 
     /// Drain every timer whose deadline is `<= now`, in deadline order.
     ///
-    /// Returns `(target, msg, ref)` triples for the caller (scheduler) to
-    /// deliver as `{timeout, ref, msg}` and to wake `target`. Stale heap
-    /// tombstones (refs no longer in `entries` because they were cancelled or
-    /// read) are skipped. Stops at the first heap entry whose deadline is in
-    /// the future, since the heap is deadline-ordered.
-    pub fn expire(&mut self, now: u64) -> Vec<(ErlPid, Term, ErlRef)> {
+    /// Returns `(dest, msg, ref)` triples for the caller (process table) to
+    /// resolve `dest` (pid or registered name), deliver `{timeout, ref, msg}`,
+    /// and wake the destination. Stale heap tombstones (refs no longer in
+    /// `entries` because they were cancelled or read) are skipped. Stops at the
+    /// first heap entry whose deadline is in the future, since the heap is
+    /// deadline-ordered.
+    pub fn expire(&mut self, now: u64) -> Vec<(Term, Term, ErlRef)> {
         let mut fired = Vec::new();
         while let Some(Reverse(slot)) = self.heap.peek() {
             if slot.deadline > now {
@@ -225,7 +229,7 @@ impl TimerWheel {
             let Reverse(slot) = self.heap.pop().expect("peek succeeded");
             // Skip tombstones: refs cancelled (or otherwise removed) since push.
             if let Some(entry) = self.entries.remove(&slot.timer_ref) {
-                fired.push((entry.target, entry.msg, slot.timer_ref));
+                fired.push((entry.dest, entry.msg, slot.timer_ref));
             }
         }
         fired
@@ -249,6 +253,24 @@ impl TimerWheel {
     }
 }
 
+/// Node-wide monotonic clock in milliseconds.
+///
+/// The wheel itself is time-source-agnostic (every method takes `now`), but
+/// the timer BIFs and the scheduler need a *shared, consistent* clock so a
+/// `start_timer` registered in one slot expires at the right wall-clock moment
+/// in a later slot. This is that shared source: milliseconds since a fixed
+/// process-global epoch (`Instant`), which is monotonic and never goes
+/// backwards.
+///
+/// OTP analogue: `erts_get_monotonic_time` (`erl_time_sup.c`) -- a monotonic
+/// clock with a fixed offset, used by both `start_timer` argument conversion
+/// and the timer-service expiry sweep.
+pub fn now_ms() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    let epoch = EPOCH.get_or_init(std::time::Instant::now);
+    epoch.elapsed().as_millis() as u64
+}
+
 /// Mint a fresh timer ref (`nonode@nohost`, creation 0, `[counter, 0, 0]`).
 fn fresh_timer_ref() -> ErlRef {
     let n = TIMER_REF_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -259,10 +281,17 @@ fn fresh_timer_ref() -> ErlRef {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::Repr;
+    use dreamvm_term::{Pid, Repr};
+    use erly_symbols::Pid as ErlPid;
 
-    fn pid(id: u32) -> ErlPid {
-        ErlPid::new(nonode_atom().clone(), id, 0, 0)
+    /// A pid destination `Term` for tests.
+    fn pid(id: u32) -> Term {
+        Term(Repr::Pid(Pid::new(ErlPid::new(
+            nonode_atom().clone(),
+            id,
+            0,
+            0,
+        ))))
     }
 
     fn int_msg(n: i64) -> Term {
@@ -282,8 +311,8 @@ mod tests {
         // Due at the deadline (1500).
         let fired = w.expire(1_500);
         assert_eq!(fired.len(), 1);
-        let (target, msg, fired_ref) = &fired[0];
-        assert_eq!(*target, pid(7));
+        let (dest, msg, fired_ref) = &fired[0];
+        assert!(matches!(&dest.0, Repr::Pid(_)));
         assert!(matches!(&msg.0, Repr::Int(42)));
         assert_eq!(*fired_ref, r);
         assert!(w.is_empty(), "fired timer must leave the wheel");

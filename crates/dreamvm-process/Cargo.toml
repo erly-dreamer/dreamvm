@@ -13,6 +13,7 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-timer = { path = "../dreamvm-timer" }
 erly-symbols = { workspace = true }
 
 [dev-dependencies]

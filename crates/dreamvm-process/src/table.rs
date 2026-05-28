@@ -50,7 +50,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_term::{AtomIndex, Pid, Term};
+use dreamvm_term::{AtomIndex, Pid, Repr, Term};
+use dreamvm_timer::TimerWheel;
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 use crate::pid_gen::PidGenerator;
@@ -153,6 +154,21 @@ pub struct ProcessTable {
     /// raises `badarg` if the pid already has a registered name), and to
     /// clean up on process exit without a full scan of `name_to_pid`.
     pid_to_name: HashMap<ErlPid, AtomIndex>,
+
+    /// Per-node timer wheel backing `erlang:start_timer/3,4`,
+    /// `erlang:cancel_timer/1,2`, and `erlang:read_timer/1,2`.
+    ///
+    /// The timer BIFs (in `dreamvm-bif-erlang`) register and cancel directly
+    /// against this wheel because they receive `&mut ProcessTable`. The
+    /// scheduler drives expiry by calling [`ProcessTable::expire_timers`] each
+    /// slot with a fresh `now`; that method delivers `{timeout, Ref, Msg}` to
+    /// each fired timer's target mailbox and queues the target in
+    /// `pending_wakeups`.
+    ///
+    /// OTP: the C BEAM keeps a per-scheduler timer wheel + BIF-timer red-black
+    /// tree (`erts/emulator/beam/erl_hl_timer.c`). DREAM is single-scheduler at
+    /// v0.4, so one wheel per node suffices.
+    timers: TimerWheel,
 }
 
 impl ProcessTable {
@@ -170,6 +186,7 @@ impl ProcessTable {
             alias_table: HashMap::new(),
             name_to_pid: HashMap::new(),
             pid_to_name: HashMap::new(),
+            timers: TimerWheel::new(),
         }
     }
 
@@ -183,6 +200,7 @@ impl ProcessTable {
             alias_table: HashMap::new(),
             name_to_pid: HashMap::new(),
             pid_to_name: HashMap::new(),
+            timers: TimerWheel::new(),
         }
     }
 
@@ -655,6 +673,91 @@ impl ProcessTable {
     /// and builds a list of all registered atom names.
     pub fn registered_names(&self) -> Vec<AtomIndex> {
         self.name_to_pid.keys().cloned().collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // Timers
+    // -----------------------------------------------------------------------
+
+    /// Mutable borrow of the per-node timer wheel.
+    ///
+    /// The `erlang:start_timer` / `cancel_timer` / `read_timer` BIFs reach the
+    /// wheel through here (they receive `&mut ProcessTable`). Returns the
+    /// `&mut TimerWheel` so the BIF can `start` / `cancel` / `read` directly.
+    pub fn timers_mut(&mut self) -> &mut TimerWheel {
+        &mut self.timers
+    }
+
+    /// Expire every timer due at `now`, delivering `{timeout, Ref, Msg}` to
+    /// each target and queueing the target for wakeup.
+    ///
+    /// Returns the number of timers that fired. The scheduler calls this once
+    /// per slot with a fresh monotonic-ms `now`; fired-timer targets are pushed
+    /// into `pending_wakeups` so the scheduler re-runs any process parked in a
+    /// `receive ... after` that this timeout satisfies.
+    ///
+    /// Targets that have since exited are skipped silently (the timeout message
+    /// is dropped, matching BEAM: a message to a dead pid is not an error).
+    ///
+    /// OTP: mirrors the timer-service callback in `erl_hl_timer.c`
+    /// (`tmr->btm.message` is enqueued to the destination on expiry, then the
+    /// destination is scheduled via the normal message-arrival path).
+    pub fn expire_timers(&mut self, now: u64) -> usize {
+        let fired = self.timers.expire(now);
+        let count = fired.len();
+        for (dest, msg, timer_ref) in fired {
+            // Resolve the destination at FIRE time (matching OTP
+            // `erl_hl_timer.c:1168` `erts_whereis_name_to_id`): a pid Term
+            // targets that pid directly; an atom Term is a registered name
+            // resolved via the local registry. Anything else, or an
+            // unregistered name, drops silently (dead-dest send is a no-op).
+            let target = match &dest.0 {
+                Repr::Pid(p) => Some(p.inner().clone()),
+                Repr::Atom(name) => self.whereis_name(name),
+                _ => None,
+            };
+            let Some(target) = target else { continue };
+            let tuple = self.timeout_tuple(timer_ref, msg);
+            if self.send(&target, tuple) {
+                // A timeout message just landed. If the target is parked on a
+                // `receive ... after`, flip it Waiting -> Runnable (mirroring
+                // the message-arrival wakeup the scheduler performs for `!`)
+                // and queue it so `drain_table_signal_wakeups` re-enqueues it
+                // on the run queue. The status flip is what distinguishes a
+                // timeout wakeup from a signal wakeup: a parked process must
+                // become Runnable before the scheduler will `pool.wake` it.
+                if let Some(proc) = self.processes.get_mut(&target)
+                    && proc.status == ProcessStatus::Waiting
+                {
+                    proc.status = ProcessStatus::Runnable;
+                }
+                self.pending_wakeups.push(target);
+            }
+        }
+        count
+    }
+
+    /// Monotonic-ms deadline of the soonest live timer, or `None` if no timers
+    /// are pending. Lets the scheduler bound an idle park (idle-wakeup
+    /// follow-up; see `docs/crates/dreamvm-timer.md`).
+    pub fn next_timer_deadline(&mut self) -> Option<u64> {
+        self.timers.next_deadline()
+    }
+
+    /// Build the `{timeout, Ref, Msg}` message delivered on timer expiry.
+    ///
+    /// `timeout` is interned in the shared atom table so the receiving
+    /// process's pattern match (which compares canonical `AtomId`s) succeeds.
+    fn timeout_tuple(&self, timer_ref: ErlRef, msg: Term) -> Term {
+        let timeout_atom = self
+            .atom_table
+            .intern("timeout")
+            .expect("interning the static atom \"timeout\" must succeed");
+        Term(Repr::Tuple(vec![
+            Term(Repr::Atom(timeout_atom)),
+            Term(Repr::Ref(dreamvm_term::Ref::new(timer_ref))),
+            msg,
+        ]))
     }
 }
 

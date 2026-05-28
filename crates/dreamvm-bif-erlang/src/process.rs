@@ -175,6 +175,8 @@ pub const FUNCTION_EXPORTED_COST: u32 = 1;
 pub const CANCEL_TIMER_COST: u32 = 1;
 /// Reduction cost for `erlang:start_timer/3` and `/4`.
 pub const START_TIMER_COST: u32 = 1;
+/// Reduction cost for `erlang:read_timer/1,2`.
+pub const READ_TIMER_COST: u32 = 1;
 
 // ---------------------------------------------------------------------------
 // List helpers
@@ -1529,84 +1531,40 @@ fn is_builtin_by_idx(
 // erlang:cancel_timer/2
 // ---------------------------------------------------------------------------
 
-/// `erlang:cancel_timer/2` -- cancel a timer.
-///
-/// At v0.3 there is no timer wheel. Returns `false` (timer not found), which
-/// is valid BEAM semantics when no timer has been set with `erlang:send_after`
-/// or `erlang:start_timer`.
-///
-/// OTP source: `erts/emulator/beam/erl_hl_timer.c:2649` `cancel_timer_2`.
-/// The `{async, true}` option causes the result to be sent as a message
-/// instead of returned; at v0.3 we reject `{async, true}` with `badarg`
-/// so gen_server callers fail loud rather than hanging on a message that
-/// never arrives (timer wheel required; v0.4+).
-///
-/// Deferral: timer wheel is a v0.4+ concern. Returning `false` is safe
-/// because no timers have been set (the BIFs `send_after/3` and
-/// `start_timer/4` do not exist at v0.3 either).
-#[bif(
-    module = "erlang",
-    name = "cancel_timer",
-    arity = 2,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_cancel_timer(
-    _caller: &Pid,
-    _timer_ref: Term,
-    opts: Term,
-    _table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    // Validate timer_ref is a Ref (badarg otherwise).
-    if !matches!(&_timer_ref.0, Repr::Ref(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
+/// Parsed `[{async, Bool}, {info, Bool}]` options for `cancel_timer/2` and
+/// `read_timer/2`. OTP defaults: `async=false`, `info=true`
+/// (`erl_hl_timer.c` `parse_bif_timer_options`).
+struct TimerInfoOpts {
+    async_mode: bool,
+    info: bool,
+}
 
-    // Parse options: [{async, Bool}, {info, Bool}]. Unknown options raise
-    // badarg per OTP `erts/emulator/beam/erl_hl_timer.c`
-    // `parse_bif_timer_options`.
-    //
-    // v0.4: there is no timer wheel, so no timer ever fires and no
-    // `{cancel_timer, Ref, _}` info message can be delivered. We accept
-    // both `{async, true}` and `{async, false}`:
-    //   - `{async, false}` (synchronous): we return `false` (timer not
-    //     found), matching the BEAM outcome for a stale Ref.
-    //   - `{async, true}` (asynchronous): per OTP, the call returns `ok`
-    //     synchronously and the result is delivered as a message later.
-    //     We return `ok` synchronously; the would-be `{cancel_timer, Ref,
-    //     false}` message is not delivered. This is what gen_server's
-    //     `cancel_timer/1` (lib/stdlib/src/gen_server.erl:2350-2351) wants
-    //     -- it asserts `ok = erlang:cancel_timer(TRef, [{async, true},
-    //     {info, false}])` and discards any subsequent info messages.
-    //
-    // Engineering reason for the stub: the timer wheel is a v0.5+
-    // concern. At v0.4 we need to unblock the supervisor / gen_server
-    // smoke without breaking BIF semantics for callers that observe the
-    // synchronous return.
-    let mut cur = &opts;
-    let mut async_mode = false;
+/// Parse the option list for `cancel_timer/2` / `read_timer/2`.
+///
+/// Accepts `{async, Bool}` and `{info, Bool}`; any other option, a non-bool
+/// value, or a non-proper list raises badarg. Mirrors OTP
+/// `parse_bif_timer_options` (`erl_hl_timer.c:2352`).
+fn parse_timer_info_opts(opts: &Term) -> Result<TimerInfoOpts, Exception> {
+    let mut cur = opts;
+    let mut o = TimerInfoOpts {
+        async_mode: false,
+        info: true,
+    };
     loop {
         match &cur.0 {
-            Repr::Nil => break,
+            Repr::Nil => return Ok(o),
             Repr::Cons(cell) => {
-                if let Repr::Tuple(elems) = &cell.0.0
-                    && elems.len() == 2
-                    && is_atom_named(&elems[0], "async")
-                {
-                    if is_atom_named(&elems[1], "true") {
-                        async_mode = true;
-                    } else if !is_atom_named(&elems[1], "false") {
-                        return Err(Exception::badarg_no_interner());
-                    }
-                } else if let Repr::Tuple(elems) = &cell.0.0
-                    && elems.len() == 2
-                    && is_atom_named(&elems[0], "info")
-                {
-                    // {info, Bool}: accepted; ignored (no info message to
-                    // suppress when there is no timer wheel).
-                    if !is_atom_named(&elems[1], "true") && !is_atom_named(&elems[1], "false") {
-                        return Err(Exception::badarg_no_interner());
-                    }
+                let Repr::Tuple(elems) = &cell.0.0 else {
+                    return Err(Exception::badarg_no_interner());
+                };
+                if elems.len() != 2 {
+                    return Err(Exception::badarg_no_interner());
+                }
+                let val = parse_bool(&elems[1])?;
+                if is_atom_named(&elems[0], "async") {
+                    o.async_mode = val;
+                } else if is_atom_named(&elems[0], "info") {
+                    o.info = val;
                 } else {
                     return Err(Exception::badarg_no_interner());
                 }
@@ -1615,14 +1573,195 @@ fn bif_cancel_timer(
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
+}
 
-    if async_mode {
-        // Per OTP: async returns `ok` synchronously.
-        Ok(cached_atom!("ok"))
+/// Parse a `true`/`false` atom; any other term is badarg
+/// (OTP `bool_arg`).
+fn parse_bool(t: &Term) -> Result<bool, Exception> {
+    if is_atom_named(t, "true") {
+        Ok(true)
+    } else if is_atom_named(t, "false") {
+        Ok(false)
     } else {
-        // Synchronous: timer not found in our (empty) wheel.
-        Ok(cached_atom!("false"))
+        Err(Exception::badarg_no_interner())
     }
+}
+
+/// Build a remaining-ms result term: a non-negative integer, or `false` when
+/// `remaining` is `None` (timer already fired / cancelled / never existed).
+///
+/// OTP `return_info` (`erl_hl_timer.c:1975`): `time_left < 0 -> am_false`,
+/// else the integer.
+fn timer_remaining_term(remaining: Option<u64>) -> Term {
+    match remaining {
+        Some(ms) => Term(Repr::Int(ms as i64)),
+        None => cached_atom!("false"),
+    }
+}
+
+/// Apply the OTP cancel/read result decision table for the *self-targeted*
+/// case (the calling process owns the BIF result).
+///
+/// OTP `access_sched_local_btm` (`erl_hl_timer.c:2077`) with `c_p` set, plus
+/// `no_timer_result` (`:2208`):
+///
+/// - `!async`: `!info -> ok`; else the remaining-ms / `false` value returned.
+/// - `async`: `!info -> ok`; else `ok` is returned synchronously and a
+///   `{Tag, Ref, Result}` info message is delivered to the caller, where
+///   `Tag` is `cancel_timer` or `read_timer`.
+///
+/// `tag` is `"cancel_timer"` or `"read_timer"`. Returns the synchronous BIF
+/// result; pushes any info message into the caller's mailbox + wakeups.
+fn timer_access_result(
+    caller: &Pid,
+    timer_ref: &Term,
+    remaining: Option<u64>,
+    o: &TimerInfoOpts,
+    tag: &str,
+    table: &mut ProcessTable,
+) -> Term {
+    if !o.async_mode {
+        if !o.info {
+            return cached_atom!("ok");
+        }
+        return timer_remaining_term(remaining);
+    }
+    // async:
+    if !o.info {
+        return cached_atom!("ok");
+    }
+    // async + info: deliver {Tag, Ref, Result} to the caller, return ok.
+    let tag_atom = if tag == "cancel_timer" {
+        cached_atom!("cancel_timer")
+    } else {
+        cached_atom!("read_timer")
+    };
+    let result = timer_remaining_term(remaining);
+    let msg = Term(Repr::Tuple(vec![tag_atom, timer_ref.clone(), result]));
+    let caller_pid = caller.inner().clone();
+    if table.send(&caller_pid, msg) {
+        table.pending_wakeups.push(caller_pid);
+    }
+    cached_atom!("ok")
+}
+
+/// `erlang:cancel_timer/2` -- cancel a timer started with `erlang:start_timer`.
+///
+/// Returns the remaining milliseconds if the timer was still active, or
+/// `false` if it had already fired / been cancelled (synchronous, default
+/// options). The `{async, true}` / `{info, false}` options follow the OTP
+/// decision table in [`timer_access_result`].
+///
+/// OTP source: `erts/emulator/beam/erl_hl_timer.c:2649` `cancel_timer_2`;
+/// result table in `access_sched_local_btm` / `no_timer_result`.
+#[bif(
+    module = "erlang",
+    name = "cancel_timer",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_cancel_timer(
+    caller: &Pid,
+    timer_ref: Term,
+    opts: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let Repr::Ref(r) = &timer_ref.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let o = parse_timer_info_opts(&opts)?;
+    let now = dreamvm_timer::now_ms();
+    let remaining = table.timers_mut().cancel(&r.inner().clone(), now);
+    Ok(timer_access_result(
+        caller,
+        &timer_ref,
+        remaining,
+        &o,
+        "cancel_timer",
+        table,
+    ))
+}
+
+/// `erlang:cancel_timer/1` -- cancel with default options (synchronous,
+/// `info=true`). Returns remaining ms or `false`.
+///
+/// OTP source: `erl_hl_timer.c` `cancel_timer_1`.
+#[bif(
+    module = "erlang",
+    name = "cancel_timer",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_cancel_timer_1(
+    _caller: &Pid,
+    timer_ref: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let Repr::Ref(r) = &timer_ref.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let now = dreamvm_timer::now_ms();
+    let remaining = table.timers_mut().cancel(&r.inner().clone(), now);
+    Ok(timer_remaining_term(remaining))
+}
+
+/// `erlang:read_timer/2` -- read the remaining time on a timer without
+/// cancelling it. Same option shape and result table as `cancel_timer/2`.
+///
+/// OTP source: `erts/emulator/beam/erl_hl_timer.c` `read_timer_2`.
+#[bif(
+    module = "erlang",
+    name = "read_timer",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_read_timer(
+    caller: &Pid,
+    timer_ref: Term,
+    opts: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let Repr::Ref(r) = &timer_ref.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let o = parse_timer_info_opts(&opts)?;
+    let now = dreamvm_timer::now_ms();
+    let remaining = table.timers_mut().read(&r.inner().clone(), now);
+    Ok(timer_access_result(
+        caller,
+        &timer_ref,
+        remaining,
+        &o,
+        "read_timer",
+        table,
+    ))
+}
+
+/// `erlang:read_timer/1` -- read remaining time with default options. Returns
+/// remaining ms or `false`.
+///
+/// OTP source: `erl_hl_timer.c` `read_timer_1`.
+#[bif(
+    module = "erlang",
+    name = "read_timer",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_read_timer_1(
+    _caller: &Pid,
+    timer_ref: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let Repr::Ref(r) = &timer_ref.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let now = dreamvm_timer::now_ms();
+    let remaining = table.timers_mut().read(&r.inner().clone(), now);
+    Ok(timer_remaining_term(remaining))
 }
 
 // ---------------------------------------------------------------------------
@@ -1664,24 +1803,21 @@ fn bif_start_timer_3(
     _caller: &Pid,
     time: Term,
     dest: Term,
-    _msg: Term,
-    _table: &mut ProcessTable,
+    msg: Term,
+    table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Validate Time is a non-negative integer; OTP raises badarg otherwise.
-    let time_ok = matches!(
-        &time.0,
-        Repr::Int(n) if *n >= 0
-    ) || matches!(&time.0, Repr::BigInt(b) if b.sign() != num_bigint::Sign::Minus);
-    if !time_ok {
+    let Some(delay_ms) = non_neg_delay_ms(&time, false) else {
         return Err(Exception::badarg_no_interner());
-    }
+    };
     // Validate Dest is a pid or atom; otherwise OTP raises badarg.
-    let dest_ok = matches!(&dest.0, Repr::Pid(_) | Repr::Atom(_));
-    if !dest_ok {
+    if !matches!(&dest.0, Repr::Pid(_) | Repr::Atom(_)) {
         return Err(Exception::badarg_no_interner());
     }
-    // No timer wheel: return a fresh Ref. The "timer" never fires.
-    let r = fresh_ref();
+    // Register the timer relative to the shared monotonic clock. The wheel
+    // stores `dest` as-is; name resolution happens at fire time (OTP-faithful).
+    let now = dreamvm_timer::now_ms();
+    let r = table.timers_mut().start(now, delay_ms, dest, msg);
     Ok(Term(Repr::Ref(Ref::new(r))))
 }
 
@@ -1706,27 +1842,77 @@ fn bif_start_timer_4(
     _caller: &Pid,
     time: Term,
     dest: Term,
-    _msg: Term,
+    msg: Term,
     opts: Term,
-    _table: &mut ProcessTable,
+    table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    // Validate Time (allows negatives when {abs, true} -- monotonic-time
-    // absolute deadlines can sit in the past).
     let abs_opt = is_abs_true(&opts)?;
-    let time_ok = match &time.0 {
-        Repr::Int(n) => abs_opt || *n >= 0,
-        Repr::BigInt(b) => abs_opt || b.sign() != num_bigint::Sign::Minus,
-        _ => false,
+    if !matches!(&dest.0, Repr::Pid(_) | Repr::Atom(_)) {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    let now = dreamvm_timer::now_ms();
+    let r = if abs_opt {
+        // {abs, true}: Time is an absolute monotonic-ms deadline. DREAM's
+        // monotonic epoch (dreamvm_timer::now_ms) starts at 0, so a negative
+        // absolute deadline is already in the past; clamp to 0 (fires next
+        // sweep). Non-integer Time is badarg.
+        let deadline = match &time.0 {
+            Repr::Int(n) => (*n).max(0) as u64,
+            Repr::BigInt(b) => {
+                if b.sign() == num_bigint::Sign::Minus {
+                    0
+                } else {
+                    bigint_to_u64_saturating(b)
+                }
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        table.timers_mut().start_abs(deadline, dest, msg)
+    } else {
+        // {abs, false} / absent: Time is a non-negative relative delay.
+        let Some(delay_ms) = non_neg_delay_ms(&time, false) else {
+            return Err(Exception::badarg_no_interner());
+        };
+        table.timers_mut().start(now, delay_ms, dest, msg)
     };
-    if !time_ok {
-        return Err(Exception::badarg_no_interner());
-    }
-    let dest_ok = matches!(&dest.0, Repr::Pid(_) | Repr::Atom(_));
-    if !dest_ok {
-        return Err(Exception::badarg_no_interner());
-    }
-    let r = fresh_ref();
     Ok(Term(Repr::Ref(Ref::new(r))))
+}
+
+/// Extract a non-negative relative-delay (ms) from a `Time` term.
+///
+/// Returns `None` (caller raises badarg) for a negative or non-integer value
+/// unless `allow_neg` is set. A bigint delay is saturated to `u64::MAX`
+/// (effectively "never" on a single-node v0.4 substrate; OTP caps at
+/// `ERTS_MONOTONIC_TO_MSEC(ERTS_MONOTONIC_END)`).
+fn non_neg_delay_ms(time: &Term, allow_neg: bool) -> Option<u64> {
+    match &time.0 {
+        Repr::Int(n) => {
+            if *n >= 0 {
+                Some(*n as u64)
+            } else if allow_neg {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        Repr::BigInt(b) => {
+            if b.sign() != num_bigint::Sign::Minus {
+                Some(bigint_to_u64_saturating(b))
+            } else if allow_neg {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Saturating conversion of a non-negative bigint to `u64`.
+fn bigint_to_u64_saturating(b: &num_bigint::BigInt) -> u64 {
+    use num_traits::ToPrimitive;
+    b.to_u64().unwrap_or(u64::MAX)
 }
 
 /// Walk an options list looking for `{abs, true}`. Returns `Ok(true)` if
@@ -2170,6 +2356,33 @@ fn shim_cancel_timer(
     bif_cancel_timer_inner(caller, args[0].clone(), args[1].clone(), table)
 }
 
+fn shim_cancel_timer_1(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_cancel_timer_1_inner(caller, args[0].clone(), table)
+}
+
+fn shim_read_timer(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_read_timer_inner(caller, args[0].clone(), args[1].clone(), table)
+}
+
+fn shim_read_timer_1(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_read_timer_1_inner(caller, args[0].clone(), table)
+}
+
 fn shim_start_timer_3(
     caller: &Pid,
     args: &[Term],
@@ -2381,6 +2594,27 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 2,
         cost: CANCEL_TIMER_COST,
         func: shim_cancel_timer,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "cancel_timer",
+        arity: 1,
+        cost: CANCEL_TIMER_COST,
+        func: shim_cancel_timer_1,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "read_timer",
+        arity: 2,
+        cost: READ_TIMER_COST,
+        func: shim_read_timer,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "read_timer",
+        arity: 1,
+        cost: READ_TIMER_COST,
+        func: shim_read_timer_1,
     },
     ProcessBifEntry {
         module: "erlang",
@@ -3256,11 +3490,12 @@ mod tests {
 
     #[test]
     fn cancel_timer_async_true_returns_ok() {
-        // {async, true}: per OTP `erts/emulator/beam/erl_hl_timer.c`, the
-        // call returns `ok` synchronously and the result is delivered as a
-        // message later. v0.4 has no timer wheel, so no message is delivered;
-        // but the synchronous return matches BEAM semantics, and gen_server's
-        // `cancel_timer/1` (lib/stdlib/src/gen_server.erl:2351) asserts
+        // {async, true} (default info=true): per OTP
+        // `erts/emulator/beam/erl_hl_timer.c`, the call returns `ok`
+        // synchronously and a `{cancel_timer, Ref, Result}` info message is
+        // delivered later. Here the ref is for no live timer, so the info
+        // message carries `false`. gen_server's `cancel_timer/1`
+        // (lib/stdlib/src/gen_server.erl:2351) asserts
         // `ok = erlang:cancel_timer(TRef, [{async, true}, {info, false}])`.
         let mut pt = make_table();
         let caller = make_pid();
@@ -3299,6 +3534,170 @@ mod tests {
             is_atom_named(&result, "false"),
             "cancel_timer with {{async, false}} must return false (no timer set)"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // start_timer / read_timer / cancel_timer round-trips (real wheel)
+    // -----------------------------------------------------------------------
+
+    /// A pid `Term` destination for a timer (the pid need not be live in the
+    /// table for the wheel-level round-trip; delivery is tested at the
+    /// scheduler layer).
+    fn dest_pid_term() -> Term {
+        Term(Repr::Pid(make_pid()))
+    }
+
+    #[test]
+    fn start_timer_registers_a_live_timer_and_returns_a_ref() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let before = pt.timers_mut().len();
+        let r =
+            bif_start_timer_3_inner(&caller, Term::from(10_000i64), dest_pid_term(), Term::from(7i64), &mut pt)
+                .unwrap();
+        assert!(matches!(&r.0, Repr::Ref(_)), "must return a fresh ref");
+        assert_eq!(
+            pt.timers_mut().len(),
+            before + 1,
+            "start_timer must install one live timer"
+        );
+    }
+
+    #[test]
+    fn start_timer_negative_time_raises_badarg() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let err = bif_start_timer_3_inner(
+            &caller,
+            Term::from(-1i64),
+            dest_pid_term(),
+            Term::from(0i64),
+            &mut pt,
+        )
+        .unwrap_err();
+        assert!(matches!(err.class, dreamvm_error::Class::Error));
+    }
+
+    #[test]
+    fn read_timer_returns_remaining_then_cancel_removes() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        // A long timer so it does not expire during the test.
+        let r = bif_start_timer_3_inner(
+            &caller,
+            Term::from(3_600_000i64),
+            dest_pid_term(),
+            Term::from(0i64),
+            &mut pt,
+        )
+        .unwrap();
+
+        // read_timer/1: a non-negative integer remaining (close to the delay).
+        let remaining = bif_read_timer_1_inner(&caller, r.clone(), &mut pt).unwrap();
+        match &remaining.0 {
+            Repr::Int(ms) => assert!(
+                *ms > 3_000_000 && *ms <= 3_600_000,
+                "read_timer must report remaining ms, got {ms}"
+            ),
+            other => panic!("expected integer remaining, got {other:?}"),
+        }
+
+        // cancel_timer/1: returns remaining ms and removes the timer.
+        let cancelled = bif_cancel_timer_1_inner(&caller, r.clone(), &mut pt).unwrap();
+        assert!(matches!(&cancelled.0, Repr::Int(_)), "cancel returns remaining ms");
+
+        // A second read after cancel: `false` (timer gone).
+        let after = bif_read_timer_1_inner(&caller, r, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&after, "false"),
+            "read_timer on a cancelled timer must be false"
+        );
+    }
+
+    #[test]
+    fn cancel_timer_async_info_delivers_info_message_to_caller() {
+        // {async, true} with default info=true: returns `ok` synchronously and
+        // delivers `{cancel_timer, Ref, Result}` to the caller's mailbox.
+        // OTP `erl_hl_timer.c` `send_async_info` / `no_timer_result`.
+        let mut pt = make_table();
+        // Caller must be live in the table to receive the info message.
+        let caller_pid = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_pid.clone());
+        let at = AtomTable::default();
+        let r = fresh_ref();
+        let ref_term = Term(Repr::Ref(Ref::new(r)));
+        let async_atom = Term(Repr::Atom(at.intern("async").unwrap()));
+        let true_atom = Term(Repr::Atom(at.intern("true").unwrap()));
+        let opt = Term(Repr::Tuple(vec![async_atom, true_atom]));
+        let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
+
+        let result = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap();
+        assert!(is_atom_named(&result, "ok"), "async returns ok synchronously");
+
+        // The caller's mailbox must hold {cancel_timer, Ref, false}.
+        let proc = pt.get(&caller_pid).expect("caller live");
+        let msgs = proc.mailbox.peek_all();
+        let msg = msgs
+            .first()
+            .expect("async+info must deliver an info message");
+        match &msg.0 {
+            Repr::Tuple(elems) if elems.len() == 3 => {
+                assert!(is_atom_named(&elems[0], "cancel_timer"));
+                assert!(matches!(&elems[1].0, Repr::Ref(_)));
+                assert!(
+                    is_atom_named(&elems[2], "false"),
+                    "no live timer -> result is false"
+                );
+            }
+            other => panic!("expected {{cancel_timer, Ref, false}}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cancel_timer_async_info_false_returns_ok_with_no_message() {
+        // {async, true}, {info, false}: returns `ok`, delivers nothing
+        // (the gen_server cancel_timer/1 path).
+        let mut pt = make_table();
+        let caller_pid = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_pid.clone());
+        let at = AtomTable::default();
+        let r = fresh_ref();
+        let ref_term = Term(Repr::Ref(Ref::new(r)));
+        let mk = |k: &str, v: &str| {
+            Term(Repr::Tuple(vec![
+                Term(Repr::Atom(at.intern(k).unwrap())),
+                Term(Repr::Atom(at.intern(v).unwrap())),
+            ]))
+        };
+        let opts = Term(Repr::Cons(Box::new((
+            mk("async", "true"),
+            Term(Repr::Cons(Box::new((mk("info", "false"), Term(Repr::Nil))))),
+        ))));
+
+        let result = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap();
+        assert!(is_atom_named(&result, "ok"));
+        let proc = pt.get(&caller_pid).expect("caller live");
+        assert_eq!(
+            proc.mailbox.len(),
+            0,
+            "{{info, false}} must suppress the info message"
+        );
+    }
+
+    #[test]
+    fn read_timer_unknown_option_raises_badarg() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let at = AtomTable::default();
+        let r = fresh_ref();
+        let ref_term = Term(Repr::Ref(Ref::new(r)));
+        let bogus = Term(Repr::Tuple(vec![
+            Term(Repr::Atom(at.intern("bogus").unwrap())),
+            Term(Repr::Atom(at.intern("true").unwrap())),
+        ]));
+        let opts = Term(Repr::Cons(Box::new((bogus, Term(Repr::Nil)))));
+        let err = bif_read_timer_inner(&caller, ref_term, opts, &mut pt).unwrap_err();
+        assert!(matches!(err.class, dreamvm_error::Class::Error));
     }
 
     // -----------------------------------------------------------------------

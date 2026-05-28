@@ -317,10 +317,28 @@ impl Scheduler {
     /// - **Wakeups**: PIDs of processes that received a message this slot. Each
     ///   `Waiting` process is woken by re-enqueueing it on the run queue.
     pub fn run_one(&mut self) -> RunResult {
+        // Fire any timers due as of now (scheduler-polled expiry, option A).
+        // `expire_timers` delivers `{timeout, Ref, Msg}` into each fired
+        // timer's target mailbox and pushes the target into `pending_wakeups`;
+        // the `drain_table_signal_wakeups` call below then transitions those
+        // targets Waiting -> Runnable before `pool.dequeue`. This runs every
+        // slot, so a `start_timer` fires on the first slot at or after its
+        // deadline while there is concurrent scheduler activity.
+        //
+        // Limitation (documented in docs/crates/dreamvm-timer.md): when the
+        // pool is fully idle the scheduler returns `Drained` and stops calling
+        // this, so a timer aimed at an otherwise-idle system does not fire
+        // until the scheduler is driven again. Idle-wakeup needs a tokio park
+        // loop keyed on `next_timer_deadline`; that is a substrate-wide gap
+        // (the port subsystem shares it) routed as a follow-up.
+        let now = dreamvm_timer::now_ms();
+        self.table.expire_timers(now);
+
         // Drain any signal wakeups that were enqueued by exit_process (e.g.
-        // DOWN messages delivered when a monitored process exited last slot).
-        // This must happen before pool.dequeue() so that processes woken by
-        // monitor signals are in the run queue before we check for Drained.
+        // DOWN messages delivered when a monitored process exited last slot)
+        // or by timer expiry above. This must happen before pool.dequeue() so
+        // that processes woken by these are in the run queue before we check
+        // for Drained.
         self.drain_table_signal_wakeups();
 
         let erl_pid = match self.pool.dequeue() {
@@ -1074,6 +1092,98 @@ mod tests {
     // -----------------------------------------------------------------------
     // Test: Multiple processes interleave (FIFO within same priority)
     // -----------------------------------------------------------------------
+
+    // -----------------------------------------------------------------------
+    // Test: a real timer fires through the scheduler with concurrent activity
+    // -----------------------------------------------------------------------
+
+    /// Registers a `start_timer`-equivalent in the wheel targeting a parked
+    /// process, then drives the scheduler with a concurrent worker. The
+    /// scheduler's per-slot `expire_timers` must deliver `{timeout, Ref, Msg}`
+    /// into the target's mailbox and wake it.
+    ///
+    /// Uses a delay of 0 ms so the timer is due immediately on the next slot;
+    /// the worker process provides the "concurrent activity" that keeps the
+    /// scheduler running (the idle-wakeup case is the documented follow-up).
+    #[test]
+    fn timer_fires_and_delivers_timeout_tuple_with_concurrent_activity() {
+        use dreamvm_process::{ProcessStatus, SpawnOpts};
+        use dreamvm_term::{Pid, Repr, Term};
+
+        let atom_table = AtomTable::default();
+        let (worker_module, worker_fn) = trivial_module(&atom_table, "worker", 1);
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // The timer target: a process we park in Waiting so it stays in the
+        // table and does not run/exit before the timer fires.
+        let target_pid = sched
+            .process_table_mut()
+            .spawn(SpawnOpts::default());
+        sched
+            .process_table_mut()
+            .get_mut(&target_pid)
+            .expect("target live")
+            .status = ProcessStatus::Waiting;
+
+        // Register a due-now timer targeting the parked process. Delay 0 means
+        // `now_ms()` (any value) is already >= the deadline.
+        let now = dreamvm_timer::now_ms();
+        let timer_ref = sched.process_table_mut().timers_mut().start(
+            now,
+            0,
+            Term(Repr::Pid(Pid::new(target_pid.clone()))),
+            Term::from(99i64),
+        );
+
+        // Concurrent activity: a worker that runs and exits. Driving it calls
+        // run_one, which expires the due timer.
+        sched.spawn(
+            worker_module,
+            EntryPoint {
+                function: worker_fn,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        let _ = sched.run();
+
+        // The target's mailbox must now hold {timeout, Ref, 99}.
+        let proc = sched
+            .process_table()
+            .get(&target_pid)
+            .expect("target must still be live (it was parked, not run)");
+        let msgs = proc.mailbox.peek_all();
+        let msg = msgs.first().expect("timer must deliver a timeout message");
+        match &msg.0 {
+            Repr::Tuple(elems) if elems.len() == 3 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "timeout"),
+                    "element 0 must be the atom `timeout`"
+                );
+                match &elems[1].0 {
+                    Repr::Ref(r) => assert_eq!(
+                        *r.inner(),
+                        timer_ref,
+                        "element 1 must be the timer ref returned by start"
+                    ),
+                    other => panic!("element 1 must be the timer ref, got {other:?}"),
+                }
+                assert!(
+                    matches!(&elems[2].0, Repr::Int(99)),
+                    "element 2 must be the user payload Msg"
+                );
+            }
+            other => panic!("expected {{timeout, Ref, 99}}, got {other:?}"),
+        }
+
+        // And the target must have been flipped Waiting -> Runnable by the
+        // timeout delivery (the wakeup path).
+        assert_ne!(
+            proc.status,
+            ProcessStatus::Waiting,
+            "a delivered timeout must wake the parked target"
+        );
+    }
 
     #[test]
     fn multiple_processes_run_in_fifo_order() {

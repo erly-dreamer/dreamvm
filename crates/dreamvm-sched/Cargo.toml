@@ -19,6 +19,7 @@ dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-port = { path = "../dreamvm-port" }
+dreamvm-timer = { path = "../dreamvm-timer" }
 erly-symbols = { workspace = true }
 tokio = { workspace = true }
 
