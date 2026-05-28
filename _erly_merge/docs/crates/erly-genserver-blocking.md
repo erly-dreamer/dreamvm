@@ -32,7 +32,9 @@ monitor signals to the appropriate callback. The blocking sibling of
 - `run_drive_loop::<G>(&mut node, &mut mailbox, state)` -- the canonical
   mailbox drive loop. Blocks on `Mailbox::recv` with a fixed 10ms timeout and
   dispatches each event. Returns when a `Stop` reply fires or the mailbox is
-  killed (clean `normal` exit synthesized on kill).
+  killed; on kill, `terminate` receives the killed mailbox's real exit reason
+  (`shutdown`, `killed`, or a crash term) verbatim, matching OTP's gen_server
+  passing the parent EXIT's reason through (gen_server.erl:2377-2379).
 - Drive loop event routing:
   - `MailboxEvent::GenCall { envelope }` routes to `handle_call`; reply via
     `Node::reply_gen_call` (fire-and-forget; a disconnected peer is not
@@ -44,14 +46,21 @@ monitor signals to the appropriate callback. The blocking sibling of
     envelope; on match routes to `handle_cast`, otherwise falls through to
     `handle_info`.
   - `MailboxEvent::SysCall { from_pid, tag, message }` routes to
-    `handle_sys`. The drive loop wraps the `Reply` term in `{ok, _}` per
-    `sys.erl` convention before sending (the global dispatch path auto-wraps;
-    the mailbox path must wrap here).
+    `handle_sys`. The `Reply` term is sent verbatim -- the drive loop adds no
+    `{ok, _}` wrapper. OTP's `sys:handle_system_msg` forwards `do_cmd`'s per-
+    command reply via `gen:reply(From, Reply)` with no extra wrapping
+    (sys.erl:830-840), so each command carries its own reply shape: `ok`
+    (suspend / resume / `{terminate,_}`), `{ok, State}` (get_state /
+    replace_state), the status term (get_status, no `{ok, _}`). The handler
+    produces the full term per command.
   - `MailboxEvent::Exit { from, reason }` surfaces as `{'EXIT', From, Reason}`
     to `handle_info`.
-  - `MailboxEvent::MonitorDown { target, reason, .. }` surfaces as
-    `{'DOWN', Target, Reason}` to `handle_info` (3-tuple; the OTP 5-tuple
-    shape is deferred -- see Out of scope).
+  - `MailboxEvent::MonitorDown { ref_, target, reason }` surfaces as the full
+    OTP-faithful 5-tuple `{'DOWN', MonitorRef, process, Object, Reason}` to
+    `handle_info` (erlang.erl:4546-4560). `Object` is the node-layer `target`
+    term (`Pid` for pid monitors, `{Name, Node}` for named monitors); the type
+    tag is always `process` (port / time_offset monitors are not yet wired
+    through at v0.1).
   - `MailboxEvent::NodeUp(node)` surfaces as `{nodeup, NodeAtom}`.
   - `MailboxEvent::NodeDown { node, .. }` surfaces as `{nodedown, NodeAtom}`.
 - Default `handle_sys` returns `SysReply::Ignore` (the peer's `sys:` call
@@ -62,14 +71,11 @@ monitor signals to the appropriate callback. The blocking sibling of
 
 ### Out of scope
 
-- **5-tuple `'DOWN'` shape** (deferred-with-engineering-reason): OTP's
-  gen_server delivers `{'DOWN', Ref, process, Target, Reason}` (5-tuple). The
-  blocking drive loop currently emits the 3-tuple shape (without `Ref` and
-  the `process` atom). Promoting to the 5-tuple requires `MailboxEvent::
-  MonitorDown` to expose the ref and a type tag the drive loop can stamp;
-  the wiring is mechanical but touches both the host crate and
-  `erly-node-blocking`. Trigger: a consumer that pattern-matches on the
-  5-tuple shape.
+- **Non-`process` monitor type tags** (deferred-with-engineering-reason): the
+  5-tuple `'DOWN'` always stamps `process` as the type. OTP also emits `port`
+  and `time_offset` monitor downs; wiring those requires `MailboxEvent::
+  MonitorDown` to carry the monitor type from `erly-node-blocking`. Trigger: a
+  consumer monitoring ports or the time offset.
 - **Panic-to-exit translation** (deferred-with-engineering-reason): callbacks
   that panic currently unwind the worker thread; the pid's mailbox becomes
   dead-letter and peer-side links fire a DOWN/EXIT with reason `killed`. OTP
