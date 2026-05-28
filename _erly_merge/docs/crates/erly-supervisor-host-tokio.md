@@ -55,10 +55,9 @@ sibling of `erly-supervisor-host-blocking`.
   itself, not at the data-structure level).
 - **No `which_children` pid liveness verification** (deferred; same trade-off
   as the blocking sibling: pid is last-known until a `MonitorDown` fires).
-- **Mode A only at v0.1**: `Node::monitor` fires `MonitorDown` for local-pid
-  targets when `Node::exit` is called; remote-pid monitor wire sends are
-  deferred until Mode B/C lands. The supervisor works correctly for local-pid
-  children in the current Mode-A node.
+- **Local children only**: `Node::monitor` fires `MonitorDown` for local-pid
+  targets when `Node::exit` is called. Remote-pid monitor wire sends remain
+  deferred, so the supervisor works correctly for local-pid children only.
 
 ---
 

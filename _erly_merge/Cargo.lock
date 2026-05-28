@@ -1303,9 +1303,13 @@ dependencies = [
 name = "erly-erpc-host-tokio"
 version = "0.0.0"
 dependencies = [
+ "erly-erldist-blocking",
  "erly-etf",
  "erly-node-tokio",
+ "erly-otp-harness",
+ "erly-rpc",
  "erly-symbols",
+ "futures-util",
  "thiserror",
  "tokio",
 ]

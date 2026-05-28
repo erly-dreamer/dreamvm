@@ -12,8 +12,12 @@ description = "erpc spawn-request handler hosted by erly-node-tokio: intercepts 
 erly-node-tokio = { path = "../erly-node-tokio" }
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "macros"] }
 
 [dev-dependencies]
+erly-erldist-blocking = { path = "../erly-erldist-blocking" }
+erly-otp-harness = { path = "../erly-otp-harness" }
+erly-rpc = { path = "../erly-rpc" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

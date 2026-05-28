@@ -9,10 +9,9 @@ sibling of `erly-pg-host-blocking`. A `PgHost` tracks process-group
 memberships on the local node, monitors member pids via `Node::monitor`, and
 automatically removes a pid from all its groups when the pid exits.
 
-**Mode A only:** `erly-node-tokio` at v0.1 ships Mode A (initiator-only
-with local mailboxes). `PgHost` composes against the Mode A surface. Mode
-B/C extensions (inbound peer connections) are deferred per ADR 0028; the
-peer-broadcast path in this host crate is equally deferred.
+**Local-node surface only:** `erly-node-tokio` now has Mode B/C peer
+connections, but `PgHost` still implements local-node membership semantics
+only. The peer-broadcast path in this host crate remains deferred.
 
 **Peer-OTP range:** OTP 23+. See `docs/crates/erly-pg-host-blocking.md` for
 the protocol history. This crate implements local-node semantics only.
@@ -68,7 +67,9 @@ Same axes as `erly-pg-host-blocking`:
   local-only mode).
 - **Scope process registration under the scope atom** (deferred; depends on
   peer-broadcast).
-- **Mode B/C extensions** (deferred per ADR 0028).
+- **Tokio peer-broadcast integration** (deferred): the node substrate can
+  accept peers, but this host has not implemented the remote pg exchange
+  loop.
 - **pg2 (legacy) protocol** (out-of-domain; removed in OTP 24).
 - **Task ownership** (out-of-domain; consumers drive from their task).
 

@@ -4,10 +4,9 @@
 
 **Layer:** 8 (depends on `erly-node-tokio` at layer 7; ADR 0031)
 
-**Purpose:** Async counterpart of `erly-net-kernel-host-blocking`. At v0.1
-`erly-node-tokio` ships Mode A only (initiator-only; no inbound connections).
-Inbound `net_kernel` queries from peers only arrive on inbound dist connections
-(Mode B/C), so this crate's active surface is deferred until Mode B/C lands.
+**Purpose:** Async counterpart of `erly-net-kernel-host-blocking`.
+`erly-node-tokio` now accepts inbound peers, but this crate's active surface
+is still deferred until the node exposes typed `net_kernel` query events.
 
 The crate ships now so consumers can depend on it unconditionally and the
 deferred surface is documented with clear engineering reasons.
@@ -24,12 +23,11 @@ deferred surface is documented with clear engineering reasons.
 
 ### Out of scope
 
-- **Inbound net_kernel query classification** (deferred): `erly-node-tokio`
-  at v0.1 is Mode A only. The `NodeEvent` enum does not include a
-  `NetKernelQuery` variant; inbound queries require Mode B/C inbound-connection
-  support. Trigger: Mode B/C lands in `erly-node-tokio` and `NodeEvent` gains
-  a `NetKernelQuery` variant. The blocking sibling (`erly-net-kernel-host-blocking`)
-  is the reference implementation; the tokio variant will mirror it.
+- **Inbound net_kernel query classification** (deferred): the `NodeEvent`
+  enum does not include a `NetKernelQuery` variant yet. Trigger:
+  `erly-node-tokio` gains typed net_kernel query events. The blocking
+  sibling (`erly-net-kernel-host-blocking`) is the reference implementation;
+  the tokio variant will mirror it.
 - **Thread ownership** (out-of-domain): the host is a stub at v0.1.
 
 ---

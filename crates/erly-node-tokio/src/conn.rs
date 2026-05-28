@@ -188,8 +188,11 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
             // registry; drop and note the peer for traceability.
             let _ = (peer_name, message, alias);
         }
-        // All other message types (SpawnRequest, Link, Unlink, MonitorP, etc.)
-        // are deferred until their registries / reply paths are implemented.
+        msg @ DistMessage::SpawnRequest { .. } => {
+            core.dispatch_spawn_request(peer_name, msg);
+        }
+        // All other message types (Link, Unlink, MonitorP, etc.) are deferred
+        // until their registries / reply paths are implemented.
         _ => {}
     }
 }

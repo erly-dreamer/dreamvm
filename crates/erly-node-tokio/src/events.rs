@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use erly_symbols::{NodeName, Pid, Ref};
 
+use crate::spawn::{SpawnMfa, SpawnOpts};
+
 /// Direction of a dist connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerDirection {
@@ -71,13 +73,24 @@ pub enum NodeEvent {
         /// Description of the failure.
         error: String,
     },
-    /// A `SPAWN_REQUEST` arrived from a remote peer.
-    ///
-    /// Deferred until spawn-request dispatch is implemented.
-    SpawnRequested {
+    /// An inbound `SPAWN_REQUEST` arrived and no `SpawnHandler` is installed.
+    SpawnRequest {
         /// The requesting process.
         from: Pid,
         /// The request reference.
         ref_: Ref,
+        /// The requested MFA.
+        mfa: SpawnMfa,
+        /// The spawn options.
+        opts: SpawnOpts,
+    },
+    /// A `SpawnHandler` returned `SpawnDecision::Defer`.
+    SpawnRequestDeferred {
+        /// The requesting process.
+        from: Pid,
+        /// The request reference.
+        ref_: Ref,
+        /// Debug fingerprint for log correlation.
+        fingerprint: String,
     },
 }

@@ -6,9 +6,8 @@
 
 **Purpose:** Async counterpart of `erly-io-host-blocking`. `IoHost` registers a
 local pid as `group_leader` and handles inbound `io_protocol` messages from
-peer processes. At v0.1 `erly-node-tokio` is Mode A (initiator-only); messages
-from outbound connections (peer sending to our local pids) can arrive and are
-handled.
+peer processes. Messages from connected peers to our local pids can arrive
+and are handled.
 
 Primary use case: logging redirect -- peer-side IO output dispatched to a
 consumer-chosen sink.

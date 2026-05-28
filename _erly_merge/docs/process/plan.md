@@ -34,36 +34,19 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Async deferred spawn replies and refusal cleanup.** The tokio
-node now has Mode B/C listener and EPMD registration support. The
-next active work is the spawn-request layer that was deliberately
-left blocked: add async deferred spawn replies to
-`erly-node-tokio`, then flip `erly-erpc-host-tokio` from its
-refusal scaffold to live `SpawnDecision::Defer` dispatch. In a
-separate small fix, clean up the remaining
-`erly-erldist-blocking` `unknown@unknown` accept-refusal
-fabrication so blocking matches the tokio refusal shape.
-Scope docs: `docs/crates/erly-node-tokio.md`,
-`docs/crates/erly-erpc-host-tokio.md`, and
-`docs/crates/erly-erldist-blocking.md`.
+**OTP-29 final validation pass.** The concrete OTP-29 compatibility
+work is now in review / proof mode rather than feature-build mode.
+Review the unmerged commits against the scope docs and the
+`~/erly-otp-29/` research notes, address any fresh-eyes findings,
+then run `just preflight` before committing the final validation
+chunk. `just preflight-matrix` remains the release-readiness gate
+and should run before cutting an erly release.
 
 Definition of done for this chunk:
-- `erly-node-tokio` has blocking-parity async deferred spawn
-  reply machinery: `SpawnDecision::Defer`, a spawn request handle,
-  a node reply handle, and `SPAWN_REPLY` send with link / monitor
-  flags.
-- `erly-node-tokio` routes inbound `SPAWN_REQUEST` messages to the
-  configured `SpawnHandler` and emits a deferred-spawn event for
-  host crates.
-- `erly-erpc-host-tokio` valid `erpc:execute_call/4` requests
-  return `SpawnDecision::Defer`; handler futures run on tokio tasks,
-  and `drain_results` delivers `{Ref, return | error, Result}` via
-  the node.
-- Real OTP `erpc:call/4` into a visible tokio node returns the
-  handler result.
-- `erly-erldist-blocking` no longer fabricates `unknown@unknown`
-  on accept-refusal paths where the peer name is unavailable, or
-  the remaining API blocker is documented in its scope doc.
+- Fresh review has no unaddressed correctness findings for the
+  tokio inbound / deferred-spawn / erpc-host work.
+- Scope docs and `docs/design/02-roadmap.md` do not claim stale
+  blockers or stale next steps.
 - `just preflight` is green. Run `just preflight-matrix` before
   release, since it is the release-readiness gate.
 
@@ -75,12 +58,6 @@ Definition of done for this chunk:
   `erly-cover-blocking`, `erly-anchor`, possibly
   `erly-node-blocking`. **Trigger:** before promoting the
   blocking pool to `Status: ready`.
-- **Host-tokio deferred-spawn scaffolding** (one crate today):
-  `erly-erpc-host-tokio` ships a `SpawnHandler` that returns
-  `Reply(default_refused())` with `#[allow(dead_code)]`
-  `PendingEntry` / `results_tx` plumbing. **Trigger:** async
-  deferred spawn replies in `erly-node-tokio`. Handler then flips
-  to `Defer(handle)` mirroring `erly-erpc-host-blocking`.
 - **Wave 4 remaining (2 crates):**
   - `erly-eprof-tokio` -- gleader-discipline async wrapper. An
     earlier attempt left borrow-checker errors on the
@@ -105,19 +82,17 @@ Definition of done for this chunk:
 
 ## Last completed
 
-**`erly-node-tokio` Mode B/C connection substrate.** The async node
-now has `Node::start` for EPMD-registered Mode C nodes,
-`Node::start_no_epmd` for Mode B tests / external registration,
-and `Node::listen_addr` for discovering the bound listener port.
-The accept loop owns the tokio dist listener, keeps EPMD
-registration alive, splits TCP accept from handshake completion,
-and registers accepted peers as inbound before reusing the same
-per-peer drive task as outbound connections. Mode B loopback tests
-cover inbound peer registration and remote-name mailbox delivery;
-the Mode C test proves EPMD lookup can connect to the registered
-tokio node. `erly-erpc-host-tokio` is updated to document the real
-remaining blocker: async deferred spawn replies are not implemented
-yet, so the host stays on `Reply(default_refused())`.
+**Async deferred spawn and refusal cleanup.** `erly-node-tokio`
+routes inbound `SPAWN_REQUEST` messages to `SpawnHandler`, supports
+`SpawnDecision::Defer`, exposes `NodeReplyHandle`, sends
+`SPAWN_REPLY` with link / monitor flags, and emits remote monitor
+exit signals for accepted spawned pids. `erly-erpc-host-tokio`
+now defers real `erpc:execute_call/4` requests, runs handler
+futures on tokio tasks, catches handler panics as
+`{Ref, error, erpc_panic, []}`, and is proven by a real OTP
+`erpc:call/4` integration test. The blocking accept-refusal path
+also preserves `None` instead of fabricating `unknown@unknown`
+when the peer name is unavailable.
 
 ### Other active threads (parked behind the buildout)
 

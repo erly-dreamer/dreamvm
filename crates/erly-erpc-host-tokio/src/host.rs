@@ -2,11 +2,16 @@
 //! spawn-handler hook (tokio variant).
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use erly_etf::Term;
-use erly_node_tokio::{Node, NodeEvent, SpawnDecision, SpawnHandler, SpawnRequest, SpawnResponse};
-use erly_symbols::{Atom, Ref};
+use erly_node_tokio::{
+    Node, NodeEvent, SpawnDecision, SpawnHandler, SpawnRequest, SpawnRequestHandle, SpawnResponse,
+};
+use erly_symbols::{Atom, NodeName, Ref};
+use futures_util::FutureExt;
 use tokio::sync::mpsc;
 
 use crate::call::ErpcCall;
@@ -16,24 +21,20 @@ use crate::error::ErpcHostError;
 // Shared state
 // ---------------------------------------------------------------------------
 
-// Mode A scaffolding: these fields are populated by the SpawnHandler and will
-// be consumed by the drive loop when Mode B/C lands. All fields are
-// structurally correct; the dead_code lint fires because Mode A never reaches
-// the dispatch path.
-#[allow(dead_code)]
 struct PendingEntry {
+    handle: SpawnRequestHandle,
     call: ErpcCall,
-    from: erly_symbols::Pid,
-    request_ref: Ref,
-    link: bool,
-    monitor: bool,
 }
 
 struct SharedState {
+    /// Pending deferred requests keyed by the spawn request ref emitted on
+    /// `NodeEvent::SpawnRequestDeferred`.
     pending: HashMap<Ref, PendingEntry>,
-    #[allow(dead_code)]
     results_tx: mpsc::UnboundedSender<(erly_symbols::Pid, Term)>,
 }
+
+type HandlerFuture = Pin<Box<dyn Future<Output = Term> + Send>>;
+type HandlerFn = dyn Fn(ErpcCall) -> HandlerFuture + Send + Sync;
 
 // ---------------------------------------------------------------------------
 // SpawnHandler implementation
@@ -60,35 +61,30 @@ impl SpawnHandler for ErpcSpawnHandler {
             None => return SpawnDecision::Reply(SpawnResponse::default_refused()),
         };
 
-        let correlation_ref = call.ref_.clone();
+        let peer = match NodeName::parse(request.from.node().as_str()) {
+            Ok(peer) => peer,
+            Err(_) => return SpawnDecision::Reply(SpawnResponse::default_refused()),
+        };
+        let handle = SpawnRequestHandle::new(
+            peer,
+            request.ref_.clone(),
+            request.from.clone(),
+            request.opts.link,
+            request.opts.monitor,
+        );
+        let event_ref = request.ref_.clone();
         {
             let mut state = self.state.lock().expect("erpc tokio state lock poisoned");
-            state.pending.insert(
-                correlation_ref,
-                PendingEntry {
-                    call,
-                    from: request.from.clone(),
-                    request_ref: request.ref_.clone(),
-                    link: request.opts.link,
-                    monitor: request.opts.monitor,
-                },
-            );
+            state
+                .pending
+                .insert(event_ref, PendingEntry { handle, call });
         }
 
-        // Return `Reply(Refused)` with a dummy refused for Mode A.
-        // At v0.1, erly-node-tokio is Mode A (initiator-only); inbound
-        // `SPAWN_REQUEST` messages do not arrive. This handler is present
-        // for API symmetry with the blocking variant and for Mode B/C readiness.
-        // When Mode B/C lands, return `Defer(handle)` using the same pattern
-        // as `erly-erpc-host-blocking`. The pending map is populated so the
-        // handler is ready to pivot.
-        //
-        // Mode A note: the only reachable code path here is via tests that
-        // manually inject a SpawnRequest via `SpawnRequested` events, which
-        // the tokio node surfaces (event type differs from blocking). The
-        // `SpawnRequested` event carries only from/ref; actual dispatch uses
-        // the `pending` map keyed by the erpc correlation ref.
-        SpawnDecision::Reply(SpawnResponse::default_refused())
+        let sentinel_peer =
+            NodeName::parse("erpc_sentinel@localhost").expect("valid sentinel name");
+        let sentinel =
+            SpawnRequestHandle::new(sentinel_peer, request.ref_, request.from, false, false);
+        SpawnDecision::Defer(sentinel)
     }
 }
 
@@ -98,16 +94,10 @@ impl SpawnHandler for ErpcSpawnHandler {
 
 /// Handles inbound `erpc:call` requests on an async [`Node`].
 ///
-/// At v0.1 (Mode A), `erly-node-tokio` is initiator-only; inbound
-/// `SPAWN_REQUEST` messages do not arrive. `ErpcHost` is present for API
-/// symmetry and for consumers who want to compose the same host-crate pattern
-/// across both runtimes, or who intend to upgrade to Mode B/C.
-///
-/// When Mode B/C lands, the host will:
-/// 1. Defer spawn requests via `SpawnDecision::Defer`.
-/// 2. Spawn a tokio task per request.
-/// 3. Send `SpawnResponse::Accepted { pid }` via `NodeReplyHandle`.
-/// 4. Deliver the result via `Node::exit(pid, {Ref, return, Result})`.
+/// `ErpcHost` intercepts `SPAWN_REQUEST` messages with MFA
+/// `erpc:execute_call/4`, defers them from the node drive task, sends
+/// `SpawnResponse::Accepted { pid }`, runs the consumer future on a tokio
+/// task, and later delivers `{Ref, return, Result}` through `Node::exit`.
 ///
 /// # Drive loop integration
 ///
@@ -126,13 +116,12 @@ impl SpawnHandler for ErpcSpawnHandler {
 ///
 /// # OTP version compatibility
 ///
-/// `erpc:call` requires OTP 23+ (`DFLAG_SPAWN`). Mode B/C required for
-/// inbound connections. See `docs/crates/erly-erpc-host-tokio.md`.
+/// `erpc:call` requires OTP 23+ (`DFLAG_SPAWN`). See
+/// `docs/crates/erly-erpc-host-tokio.md`.
 pub struct ErpcHost {
-    #[allow(dead_code)]
     state: Arc<Mutex<SharedState>>,
-    #[allow(dead_code)]
     results_rx: mpsc::UnboundedReceiver<(erly_symbols::Pid, Term)>,
+    handler_fn: Arc<HandlerFn>,
 }
 
 impl ErpcHost {
@@ -152,37 +141,79 @@ impl ErpcHost {
             results_tx,
         }));
 
-        // Capture handler_fn for future Mode B/C dispatch.
-        let _handler_fn = handler_fn;
+        let handler_fn: Arc<HandlerFn> = Arc::new(move |call: ErpcCall| Box::pin(handler_fn(call)));
 
         let spawn_handler = Box::new(ErpcSpawnHandler {
             state: Arc::clone(&state),
         });
 
-        let host = ErpcHost { state, results_rx };
+        let host = ErpcHost {
+            state,
+            results_rx,
+            handler_fn,
+        };
         (spawn_handler, host)
     }
 
     /// Process `NodeEvent`s from the node's event stream.
-    ///
-    /// At v0.1 (Mode A) `SpawnRequested` events do not fire. This method is
-    /// present for drive-loop symmetry and future Mode B/C readiness.
     pub async fn handle_node_events(
         &mut self,
-        _events: &[NodeEvent],
-        _node: &Node,
+        events: &[NodeEvent],
+        node: &Node,
     ) -> Result<Vec<ErpcEvent>, ErpcHostError> {
-        // Mode A: no inbound spawn requests; no-op.
-        Ok(vec![])
+        let erpc_events = Vec::new();
+        for event in events {
+            if let NodeEvent::SpawnRequestDeferred { ref_, .. } = event {
+                let entry = {
+                    let mut state = self.state.lock().expect("erpc tokio state lock poisoned");
+                    state.pending.remove(ref_)
+                };
+                if let Some(entry) = entry {
+                    let pid = node.local_pid().await;
+                    node.reply_handle()
+                        .reply_spawn_request(
+                            entry.handle,
+                            SpawnResponse::Accepted { pid: pid.clone() },
+                        )
+                        .await?;
+
+                    let results_tx = {
+                        self.state
+                            .lock()
+                            .expect("erpc tokio state lock poisoned")
+                            .results_tx
+                            .clone()
+                    };
+                    let handler_fn = Arc::clone(&self.handler_fn);
+                    tokio::spawn(async move {
+                        let future = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            handler_fn(entry.call.clone())
+                        }));
+                        let reply_term = match future {
+                            Ok(future) => {
+                                match std::panic::AssertUnwindSafe(future).catch_unwind().await {
+                                    Ok(result) => build_return_term(&entry.call.ref_, result),
+                                    Err(_) => build_panic_term(&entry.call.ref_),
+                                }
+                            }
+                            Err(_) => build_panic_term(&entry.call.ref_),
+                        };
+                        let _ = results_tx.send((pid, reply_term));
+                    });
+                }
+            }
+        }
+        Ok(erpc_events)
     }
 
-    /// Drain completed erpc results.
-    ///
-    /// At v0.1 (Mode A) the results channel is always empty. This method is
-    /// present for drive-loop symmetry.
-    pub async fn drain_results(&mut self, _node: &Node) -> Result<usize, ErpcHostError> {
-        // Mode A: no results to drain.
-        Ok(0)
+    /// Drain completed erpc results and deliver them through `Node::exit`.
+    pub async fn drain_results(&mut self, node: &Node) -> Result<usize, ErpcHostError> {
+        let mut count = 0;
+        while let Ok((pid, result)) = self.results_rx.try_recv() {
+            node.exit(pid, result).await?;
+            count += 1;
+        }
+        Ok(count)
     }
 }
 
@@ -229,4 +260,28 @@ fn decode_erpc_args(request: &SpawnRequest) -> Option<ErpcCall> {
         args,
         from: request.from.clone(),
     })
+}
+
+fn build_return_term(ref_: &Ref, return_value: Term) -> Term {
+    let return_atom = Atom::from_utf8(b"return").expect("static atom");
+    Term::Tuple(vec![
+        Term::Reference(ref_.clone()),
+        Term::Atom(return_atom),
+        return_value,
+    ])
+}
+
+fn build_panic_term(ref_: &Ref) -> Term {
+    let reason = Atom::from_utf8(b"erpc_panic").expect("static atom");
+    build_error_term(ref_, reason)
+}
+
+fn build_error_term(ref_: &Ref, reason: Atom) -> Term {
+    let error_atom = Atom::from_utf8(b"error").expect("static atom");
+    Term::Tuple(vec![
+        Term::Reference(ref_.clone()),
+        Term::Atom(error_atom),
+        Term::Atom(reason),
+        Term::Nil,
+    ])
 }

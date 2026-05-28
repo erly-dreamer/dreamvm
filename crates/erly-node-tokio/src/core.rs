@@ -6,9 +6,12 @@
 //! `.await` points in the drive loop.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use erly_erldist::{DFlags, DistMessage, MonitorTarget};
+use erly_erldist::{
+    DFlag, DFlags, DistMessage, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult,
+};
 use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -24,12 +27,16 @@ struct MonitorEntry {
 
 use crate::config::NodeMode;
 use crate::error::NodeError;
-use crate::events::{NodeDownReason, PeerDirection};
+use crate::events::{NodeDownReason, NodeEvent, PeerDirection};
 use crate::identity::ProcessRegistry;
 use crate::mailbox::{
     AsyncMailbox, MailboxEvent, MailboxManager, MailboxOptions, MailboxOverflowPolicy,
 };
 use crate::names::NamedProcessRegistry;
+use crate::spawn::{
+    SpawnDecision, SpawnHandler, SpawnMfa, SpawnOpts, SpawnRequest, SpawnRequestHandle,
+    SpawnResponse,
+};
 
 // ---------------------------------------------------------------------------
 // PeerSender
@@ -94,6 +101,7 @@ pub(crate) struct NodeCore {
     pub(crate) named_processes: NamedProcessRegistry,
     pub(crate) mailbox_manager: MailboxManager,
     pub(crate) mailbox_overflow_default: MailboxOverflowPolicy,
+    pub(crate) spawn_handler: Option<Arc<dyn SpawnHandler>>,
     /// Per-peer outbound senders, keyed by peer name. Drive tasks register here
     /// after a successful handshake and deregister on close.
     pub(crate) peer_senders: HashMap<NodeName, PeerSender>,
@@ -111,6 +119,7 @@ impl NodeCore {
         creation: u32,
         mode: NodeMode,
         mailbox_overflow_default: MailboxOverflowPolicy,
+        spawn_handler: Option<Arc<dyn SpawnHandler>>,
     ) -> Self {
         let node_atom =
             Atom::from_utf8(name.as_str().as_bytes()).expect("NodeName is always valid UTF-8");
@@ -122,6 +131,7 @@ impl NodeCore {
             named_processes: NamedProcessRegistry::new(),
             mailbox_manager: MailboxManager::new(),
             mailbox_overflow_default,
+            spawn_handler,
             peer_senders: HashMap::new(),
             pending_events: VecDeque::new(),
             monitor_registry: HashMap::new(),
@@ -278,6 +288,125 @@ impl NodeCore {
         } else {
             Err(NodeError::PeerNotConnected { node: peer.clone() })
         }
+    }
+
+    pub(crate) fn dispatch_spawn_request(&mut self, peer: &NodeName, msg: DistMessage) {
+        let DistMessage::SpawnRequest {
+            request_id,
+            from,
+            group_leader,
+            module,
+            function,
+            arity,
+            arg_list,
+            options,
+            trace_token,
+        } = msg
+        else {
+            return;
+        };
+        let opts = decode_spawn_opts(group_leader, options);
+        let request = SpawnRequest {
+            from: from.clone(),
+            ref_: request_id.clone(),
+            mfa: SpawnMfa {
+                module: module.clone(),
+                function: function.clone(),
+                arity,
+            },
+            args: arg_list,
+            opts: SpawnOpts {
+                link: opts.link,
+                monitor: opts.monitor,
+                group_leader: opts.group_leader.clone(),
+                priority: opts.priority.clone(),
+                max_heap_size: opts.max_heap_size,
+                other: opts.other.clone(),
+            },
+            trace_token,
+        };
+
+        let response = if let Some(handler) = self.spawn_handler.as_ref().map(Arc::clone) {
+            let fallback = SpawnDecision::Reply(SpawnResponse::default_refused());
+            let decision =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler.handle(request)))
+                    .unwrap_or(fallback);
+            match decision {
+                SpawnDecision::Reply(response) => response,
+                SpawnDecision::Defer(handle) => {
+                    let fingerprint = format!("{peer}:{request_id}");
+                    self.pending_events
+                        .push_back(NodeEvent::SpawnRequestDeferred {
+                            from,
+                            ref_: request_id,
+                            fingerprint,
+                        });
+                    let _ = handle;
+                    return;
+                }
+            }
+        } else {
+            self.pending_events.push_back(NodeEvent::SpawnRequest {
+                from: from.clone(),
+                ref_: request_id.clone(),
+                mfa: SpawnMfa {
+                    module,
+                    function,
+                    arity,
+                },
+                opts: SpawnOpts {
+                    link: opts.link,
+                    monitor: opts.monitor,
+                    group_leader: opts.group_leader.clone(),
+                    priority: opts.priority.clone(),
+                    max_heap_size: opts.max_heap_size,
+                    other: opts.other.clone(),
+                },
+            });
+            SpawnResponse::default_refused()
+        };
+
+        let handle =
+            SpawnRequestHandle::new(peer.clone(), request_id, from, opts.link, opts.monitor);
+        self.send_spawn_reply(&handle, response);
+    }
+
+    pub(crate) fn send_spawn_reply(
+        &mut self,
+        handle: &SpawnRequestHandle,
+        response: SpawnResponse,
+    ) {
+        let (result, flags) = match &response {
+            SpawnResponse::Accepted { pid } => {
+                if handle.monitor {
+                    self.monitor_registry.insert(
+                        handle.request_id.clone(),
+                        MonitorEntry {
+                            from: handle.to.clone(),
+                            target: MonitorTarget::Pid(pid.clone()),
+                        },
+                    );
+                }
+                (
+                    SpawnResult::Spawned(pid.clone()),
+                    SpawnReplyFlags::from_raw(
+                        (handle.link as u64) | ((handle.monitor as u64) << 1),
+                    ),
+                )
+            }
+            SpawnResponse::Refused { reason } => (
+                SpawnResult::Error(reason.clone()),
+                SpawnReplyFlags::from_raw(0),
+            ),
+        };
+        let msg = DistMessage::SpawnReply {
+            request_id: handle.request_id.clone(),
+            to: handle.to.clone(),
+            flags,
+            result,
+            trace_token: None,
+        };
+        let _ = self.send_to_peer_tx(&handle.peer, msg);
     }
 
     // -----------------------------------------------------------------------
@@ -468,9 +597,8 @@ impl NodeCore {
         Ok(())
     }
 
-    /// Fire `MonitorDown` events to all pids that were watching `exited_pid`.
+    /// Fire monitor-down signals to all pids that were watching `exited_pid`.
     fn fire_monitor_down_for_pid(&mut self, exited_pid: &Pid, reason: Term) {
-        // Collect refs where target == Pid(exited_pid).
         let firing: Vec<Ref> = self
             .monitor_registry
             .iter()
@@ -480,39 +608,79 @@ impl NodeCore {
 
         for ref_ in firing {
             if let Some(entry) = self.monitor_registry.remove(&ref_) {
-                // Local-pid monitors only (the filter at `firing` ensures
-                // `entry.target` is `MonitorTarget::Pid(_)`); the `Object`
-                // term in the `'DOWN'` 5-tuple is the pid itself.
-                let target_term = match entry.target {
-                    MonitorTarget::Pid(p) => Term::Pid(p),
-                    MonitorTarget::Name(name) => {
-                        // Unreachable per the filter above, but be defensive
-                        // so future Mode B/C wiring that fires named-target
-                        // DOWNs through this helper does not silently produce
-                        // the wrong term shape.
-                        //
-                        // OTP builds a `{Name, Node}` 2-tuple for the `Object`
-                        // field of the 'DOWN' 5-tuple when monitoring a
-                        // registered name (erl_proc_sig_queue.c:2866-2884,
-                        // `TUPLE2(name, node)`). A bare atom is wrong.
-                        debug_assert!(false, "fire_monitor_down_for_pid invoked with Name target",);
-                        let node_atom = Term::Atom(
-                            Atom::from_utf8(self.name.as_str().as_bytes())
-                                .expect("NodeName is always valid UTF-8"),
-                        );
-                        Term::Tuple(vec![Term::Atom(name), node_atom])
-                    }
-                };
-                self.mailbox_manager.enqueue(
-                    &entry.from,
-                    crate::mailbox::MailboxEvent::MonitorDown {
+                if self.is_local_pid(&entry.from) {
+                    self.fire_local_monitor_down(&entry.from, ref_, entry.target, reason.clone());
+                } else if let Ok(peer) = NodeName::parse(entry.from.node().as_str()) {
+                    self.send_remote_monitor_down(
+                        &peer,
+                        MonitorTarget::Pid(exited_pid.clone()),
+                        entry.from,
                         ref_,
-                        target: target_term,
-                        reason: reason.clone(),
-                    },
-                );
+                        reason.clone(),
+                    );
+                }
             }
         }
+    }
+
+    fn fire_local_monitor_down(
+        &mut self,
+        from: &Pid,
+        ref_: Ref,
+        target: MonitorTarget,
+        reason: Term,
+    ) {
+        // The `Object` field of the local `'DOWN'` 5-tuple is the pid itself
+        // for a pid monitor; for a registered-name monitor OTP builds a
+        // `{Name, Node}` 2-tuple (erl_proc_sig_queue.c:2866-2884,
+        // `TUPLE2(name, node)`), never a bare atom.
+        let target_term = match target {
+            MonitorTarget::Pid(p) => Term::Pid(p),
+            MonitorTarget::Name(name) => {
+                let node_atom = Term::Atom(
+                    Atom::from_utf8(self.name.as_str().as_bytes())
+                        .expect("NodeName is always valid UTF-8"),
+                );
+                Term::Tuple(vec![Term::Atom(name), node_atom])
+            }
+        };
+        self.mailbox_manager.enqueue(
+            from,
+            crate::mailbox::MailboxEvent::MonitorDown {
+                ref_,
+                target: target_term,
+                reason,
+            },
+        );
+    }
+
+    fn send_remote_monitor_down(
+        &self,
+        peer: &NodeName,
+        from: MonitorTarget,
+        to: Pid,
+        ref_: Ref,
+        reason: Term,
+    ) {
+        let Some(entry) = self.peer_senders.get(peer) else {
+            return;
+        };
+        let msg = if entry.dflags.contains(DFlag::ExitPayload) {
+            DistMessage::PayloadMonitorPExit {
+                from,
+                to,
+                ref_,
+                reason,
+            }
+        } else {
+            DistMessage::MonitorPExit {
+                from,
+                to,
+                ref_,
+                reason,
+            }
+        };
+        let _ = entry.tx.send(msg);
     }
 
     // -----------------------------------------------------------------------
@@ -532,6 +700,40 @@ impl Drop for NodeCore {
     }
 }
 
+fn decode_spawn_opts(group_leader: Pid, options: Vec<SpawnOption>) -> SpawnOpts {
+    let mut link = false;
+    let mut monitor = false;
+    let mut gl = None;
+    let mut priority = None;
+    let mut max_heap_size = None;
+    let mut other = Vec::new();
+
+    for option in options {
+        match option {
+            SpawnOption::Link => link = true,
+            SpawnOption::Monitor => monitor = true,
+            SpawnOption::GroupLeader(pid) => gl = Some(pid),
+            SpawnOption::Priority(atom) => priority = Some(atom),
+            SpawnOption::MaxHeapSize(size) => max_heap_size = Some(size),
+            SpawnOption::Other(term) => other.push(term),
+            _ => {}
+        }
+    }
+
+    if gl.is_none() {
+        gl = Some(group_leader);
+    }
+
+    SpawnOpts {
+        link,
+        monitor,
+        group_leader: gl,
+        priority,
+        max_heap_size,
+        other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,31 +748,43 @@ mod tests {
             1,
             NodeMode::Hidden,
             MailboxOverflowPolicy::Unbounded,
+            None,
         )
     }
 
-    fn sender(token: u64, direction: PeerDirection) -> PeerSender {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        PeerSender {
-            token,
-            tx,
-            task_abort: None,
-            dflags: DFlags::default(),
-            creation: 1,
-            direction,
-        }
+    fn sender(
+        token: u64,
+        direction: PeerDirection,
+    ) -> (
+        PeerSender,
+        tokio::sync::mpsc::UnboundedReceiver<DistMessage>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            PeerSender {
+                token,
+                tx,
+                task_abort: None,
+                dflags: DFlags::default(),
+                creation: 1,
+                direction,
+            },
+            rx,
+        )
     }
 
     #[test]
     fn outbound_register_reuses_existing_peer_slot() {
         let mut core = core();
         let peer = node_name("peer@127.0.0.1");
+        let (first, _rx) = sender(1, PeerDirection::Inbound);
         assert!(matches!(
-            core.register_peer(peer.clone(), sender(1, PeerDirection::Inbound)),
+            core.register_peer(peer.clone(), first),
             RegisterPeer::Inserted
         ));
 
-        let existing = match core.register_peer(peer.clone(), sender(2, PeerDirection::Outbound)) {
+        let (second, _rx) = sender(2, PeerDirection::Outbound);
+        let existing = match core.register_peer(peer.clone(), second) {
             RegisterPeer::Existing(tx) => tx,
             RegisterPeer::Inserted => panic!("outbound registration should reuse existing peer"),
         };
@@ -585,12 +799,14 @@ mod tests {
     fn inbound_register_replaces_existing_peer_slot() {
         let mut core = core();
         let peer = node_name("peer@127.0.0.1");
+        let (first, _rx) = sender(1, PeerDirection::Outbound);
         assert!(matches!(
-            core.register_peer(peer.clone(), sender(1, PeerDirection::Outbound)),
+            core.register_peer(peer.clone(), first),
             RegisterPeer::Inserted
         ));
+        let (second, _rx) = sender(2, PeerDirection::Inbound);
         assert!(matches!(
-            core.register_peer(peer.clone(), sender(2, PeerDirection::Inbound)),
+            core.register_peer(peer.clone(), second),
             RegisterPeer::Inserted
         ));
 
@@ -598,5 +814,96 @@ mod tests {
         assert!(core.is_peer_current(&peer, 2));
         assert_eq!(core.peer_count(), 1);
         assert_eq!(core.peer_senders[&peer].direction, PeerDirection::Inbound);
+    }
+
+    #[test]
+    fn spawn_reply_carries_link_and_monitor_flags() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+        let (sender, mut rx) = sender(1, PeerDirection::Inbound);
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender),
+            RegisterPeer::Inserted
+        ));
+        let peer_atom = Atom::from_utf8(b"peer@127.0.0.1").expect("valid atom");
+        let request_id = Ref::new(peer_atom.clone(), 1, &[1, 0, 0]).expect("valid ref");
+        let to = Pid::new(peer_atom, 1, 0, 1);
+        let local_atom = Atom::from_utf8(b"local@127.0.0.1").expect("valid atom");
+        let pid = Pid::new(local_atom, 1, 0, 1);
+        let handle = SpawnRequestHandle::new(peer, request_id.clone(), to.clone(), true, true);
+
+        core.send_spawn_reply(&handle, SpawnResponse::Accepted { pid: pid.clone() });
+
+        match rx.try_recv().expect("spawn reply queued") {
+            DistMessage::SpawnReply {
+                request_id: got_ref,
+                to: got_to,
+                flags,
+                result,
+                ..
+            } => {
+                assert_eq!(got_ref, request_id);
+                assert_eq!(got_to, to);
+                assert!(flags.link_setup);
+                assert!(flags.monitor_setup);
+                assert!(matches!(result, SpawnResult::Spawned(got_pid) if got_pid == pid));
+            }
+            other => panic!("expected SpawnReply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spawn_opts_preserve_large_max_heap_size() {
+        let group_leader = Pid::new(
+            Atom::from_utf8(b"local@127.0.0.1").expect("valid atom"),
+            1,
+            0,
+            1,
+        );
+        let large = i32::MAX as u64 + 1;
+        let opts = decode_spawn_opts(group_leader, vec![SpawnOption::MaxHeapSize(large)]);
+
+        assert_eq!(opts.max_heap_size, Some(large));
+        assert!(opts.other.is_empty());
+    }
+
+    #[test]
+    fn accepted_spawn_monitor_fires_remote_down_on_exit() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+        let (mut sender, mut rx) = sender(1, PeerDirection::Inbound);
+        sender.dflags = DFlags::default().clear(DFlag::ExitPayload);
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender),
+            RegisterPeer::Inserted
+        ));
+        let peer_atom = Atom::from_utf8(b"peer@127.0.0.1").expect("valid atom");
+        let request_id = Ref::new(peer_atom.clone(), 1, &[1, 0, 0]).expect("valid ref");
+        let to = Pid::new(peer_atom, 1, 0, 1);
+        let local_atom = Atom::from_utf8(b"local@127.0.0.1").expect("valid atom");
+        let pid = Pid::new(local_atom, 1, 0, 1);
+        let handle = SpawnRequestHandle::new(peer, request_id.clone(), to.clone(), false, true);
+
+        core.send_spawn_reply(&handle, SpawnResponse::Accepted { pid: pid.clone() });
+        let _ = rx.try_recv().expect("spawn reply queued");
+
+        let reason = Term::Atom(Atom::from_utf8(b"done").expect("valid atom"));
+        core.exit(pid.clone(), reason.clone())
+            .expect("exit local pid");
+
+        match rx.try_recv().expect("monitor down queued") {
+            DistMessage::MonitorPExit {
+                from,
+                to: got_to,
+                ref_: got_ref,
+                reason: got_reason,
+            } => {
+                assert!(matches!(from, MonitorTarget::Pid(got_pid) if got_pid == pid));
+                assert_eq!(got_to, to);
+                assert_eq!(got_ref, request_id);
+                assert_eq!(got_reason, reason);
+            }
+            other => panic!("expected MonitorPExit, got {other:?}"),
+        }
     }
 }

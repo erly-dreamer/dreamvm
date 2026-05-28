@@ -57,6 +57,8 @@ loop.
 - `Node::peers()` / `Node::peer_count()` -- connected peer info.
 - `Node::listen_addr()`: bound listener address for Mode B/C
   nodes.
+- `Node::reply_handle()`: cloneable side handle for deferred
+  `SPAWN_REQUEST` replies.
 - `NodePeerHandle` -- handle to a connected peer; `send_raw()`,
   `is_connected()`.
 - `AsyncMailbox` -- per-pid async receive handle; `recv().await`,
@@ -64,7 +66,8 @@ loop.
 - `NodeConfig`, `NodeMode`, `NodeError`, `NodeEvent`, `NodeDownReason`,
   `SendTarget`, `MailboxEvent`, `MailboxOptions`, `MailboxOverflowPolicy`,
   `GenCallEnvelope`, `GenCallTag`, `decode_gen_call`, `SpawnHandler`,
-  `SpawnRequest`, `SpawnDecision`, `SpawnResponse`.
+  `SpawnRequest`, `SpawnRequestHandle`, `NodeReplyHandle`,
+  `SpawnDecision`, `SpawnResponse`.
 
 **Route from sans-io**: uses `erly_erldist_tokio::connect` /
 `connect_at` for outbound handshakes and
@@ -85,16 +88,11 @@ intake and `AsyncAdapter::poll().await`.
 
 **Deferred**:
 
-- **Deferred spawn replies / ERPC hosting**: inbound connections are
-  accepted, but `SPAWN_REQUEST` dispatch is still ignored. This
-  requires the blocking sibling's deferred-reply shape in async
-  form: `SpawnDecision::Defer`, an async-safe spawn request handle,
-  a node reply handle, and remote monitor / result delivery. Trigger:
-  `erly-erpc-host-tokio` moves from scaffold to live host.
 - **Link / monitor registries** (full OTP semantics): wire-level
-  `MonitorP`, `DemonitorP`, `Link`, `UnlinkId` handling. The
-  `Node::monitor` stub allocates a ref; the registry and remote
-  `DOWN` delivery land with the deferred spawn / monitor work.
+  outbound `MonitorP`, `DemonitorP`, `Link`, `UnlinkId`, and full
+  disconnect cleanup. Inbound monitors and accepted-spawn monitor
+  setup emit remote `DOWN` when a local pid exits; the remaining
+  monitor lifecycle stays deferred.
 - **Backpressure-aware mailbox policy** (`MailboxOverflowPolicy::
   DropNewest` is present; TCP-level backpressure analogous to the
   blocking node's `Backpressure` variant requires a per-task
@@ -155,8 +153,16 @@ connection token before sending or routing messages.
 
 The `SpawnHandler` trait is present for API symmetry with
 `erly-node-blocking` so host-tier consumers can use the same shape.
-Inbound `SPAWN_REQUEST` dispatch remains deferred; current routing
-ignores spawn requests until the async deferred-reply shape lands.
+Mode B/C nodes route inbound `SPAWN_REQUEST` messages to the
+configured handler. `SpawnDecision::Reply` sends `SPAWN_REPLY`
+immediately. `SpawnDecision::Defer` emits
+`NodeEvent::SpawnRequestDeferred`; the consumer replies later with
+`NodeReplyHandle::reply_spawn_request`.
+
+Accepted spawn replies with the monitor flag set record the requesting
+remote pid as a monitor of the accepted local pid. `Node::exit` on that pid
+emits `MONITOR_P_EXIT` / `PAYLOAD_MONITOR_P_EXIT`, which is the result path
+used by OTP `erpc:call/4`.
 
 ## Performance
 

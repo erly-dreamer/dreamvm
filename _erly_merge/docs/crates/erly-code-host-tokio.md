@@ -9,13 +9,13 @@ Async sibling of `erly-code-host-blocking`. A `CodeHost` registers a local
 pid as `code_server`, holds a consumer-supplied module table, and responds
 to the internal `{code_call, Pid, Req}` protocol used by local callers.
 
-**Mode A only:** `erly-node-tokio` at v0.1 ships Mode A (initiator-only
-with local mailboxes). The tokio node does not yet expose a
-`MailboxEvent::GenCall` variant; inbound `gen_server:call`-style code-server
-queries from remote peers will land once Mode B/C connections do. The host
-composes against the Mode A surface today (internal `{code_call, ...}`
-shape only), with the same dispatch logic ready to wire the gen_call branch
-when Mode B/C arrives.
+**Local mailbox surface only:** `erly-node-tokio` now has Mode B/C peer
+connections, but this host still composes against local mailbox delivery
+only. The tokio node does not yet expose a `MailboxEvent::GenCall` variant;
+inbound `gen_server:call`-style code-server queries from remote peers will
+land once that mailbox event branch is added. The host handles the internal
+`{code_call, ...}` shape today, with the same dispatch logic ready to wire
+the gen_call branch later.
 
 **Peer-OTP range:** OTP 23+. See `docs/crates/erly-code-host-blocking.md`
 for the wire-protocol contract.
@@ -51,14 +51,14 @@ for the wire-protocol contract.
 
 ### Out of scope
 
-Same axes as `erly-code-host-blocking`, plus the Mode A note below:
+Same axes as `erly-code-host-blocking`, plus the mailbox-event note below:
 
 - **Inbound `gen_server:call` from remote peers** (deferred-with-engineering-
-  reason): `erly-node-tokio` at v0.1 is Mode A; remote-peer `gen_call`
-  envelopes do not flow to local mailboxes yet. When Mode B/C lands, this
-  host gains a `MailboxEvent::GenCall { envelope }` branch using
-  `Node::reply_gen_call` (mirroring the blocking sibling's dispatch).
-  Trigger: Mode B/C in `erly-node-tokio`.
+  reason): remote-peer `gen_call` envelopes do not flow to local mailboxes
+  yet. This host gains a `MailboxEvent::GenCall { envelope }` branch using
+  `Node::reply_gen_call` once the tokio node exposes that event, mirroring
+  the blocking sibling's dispatch. Trigger: gen_call mailbox events in
+  `erly-node-tokio`.
 - **Dynamic loading / unloading** (deferred-with-engineering-reason; same
   as blocking sibling).
 - **Loaded-module enumeration (`code:all_loaded/0`)** (deferred-with-

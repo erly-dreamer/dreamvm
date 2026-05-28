@@ -470,7 +470,7 @@ when the crate actually lands. Scope docs at
 | `erly-cluster-blocking`       | 7    | 5     | ready (v0.1) |
 | `erly-cluster-fanout`         | 7    | 5     | ready (v0.1) |
 | `erly-node-blocking`          | 7    | 5     | ready (v0.1) |
-| `erly-node-tokio`             | 7    | 6     | anticipated (Mode A shipped; Mode B/C deferred) |
+| `erly-node-tokio`             | 7    | 6     | anticipated (Mode A/B/C substrate live; release-readiness pending) |
 | `erly-genserver-tokio`        | 8    | 7     | anticipated (Wave 7 of the concurrency buildout) |
 | `erly-supervisor-host-tokio`  | 8    | 7     | anticipated (Wave 7 of the concurrency buildout) |
 | `erly-pg-host-blocking`       | 8    | 8     | anticipated (Wave 8 of the concurrency buildout; local-node surface; peer-broadcast deferred) |
@@ -812,8 +812,8 @@ stabilises here before the tokio node rewrite.
 
 ### Wave 6 -- `erly-node-tokio`
 
-Tokio implementation of the Mode-B / Mode-C Rust-side BEAM
-node. **This is a rewrite, not a port**: `erly-node-blocking`
+Tokio implementation of the Mode-A / Mode-B / Mode-C Rust-side
+BEAM node. **This is a rewrite, not a port**: `erly-node-blocking`
 uses `Rc<RefCell<NodeCore>>` (it's `!Send`); the tokio variant
 requires either `Arc<Mutex<NodeCore>>` or the actor pattern.
 Choice made against the API surface settled in Wave 5.

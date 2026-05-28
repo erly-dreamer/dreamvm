@@ -7,11 +7,10 @@
 //!
 //! # Status
 //!
-//! Mode A scaffolding only -- the handler returns
-//! `Reply(default_refused())` until `erly-node-tokio` enables Mode B/C
-//! participation. The pending map and result-channel plumbing are
-//! structurally correct and will pivot to `Defer(handle)` once inbound
-//! spawn requests reach the tokio node. See `docs/process/plan.md`.
+//! Handles `erpc:execute_call/4` spawn requests by returning
+//! `SpawnDecision::Defer`, accepting them from the async drive loop, running
+//! the consumer future on a tokio task, and delivering the result through
+//! `Node::exit`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

@@ -42,4 +42,7 @@ pub use node::{Node, NodePeerHandle};
 // Re-export MonitorTarget so callers can use it without depending on erly-erldist directly.
 pub use erly_erldist::MonitorTarget;
 pub use send_target::SendTarget;
-pub use spawn::{SpawnDecision, SpawnHandler, SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
+pub use spawn::{
+    NodeReplyHandle, SpawnDecision, SpawnHandler, SpawnMfa, SpawnOpts, SpawnRequest,
+    SpawnRequestHandle, SpawnResponse,
+};

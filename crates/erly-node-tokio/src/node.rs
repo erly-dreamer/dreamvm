@@ -91,6 +91,7 @@ impl Node {
             config.creation,
             config.mode,
             config.mailbox_overflow_default,
+            config.spawn_handler.map(Arc::from),
         );
         Ok(Self {
             name: config.name,
@@ -316,6 +317,11 @@ impl Node {
         self.core.lock().await.exit(to, reason)
     }
 
+    /// Return a cloneable side-handle for deferred `SPAWN_REQUEST` replies.
+    pub fn reply_handle(&self) -> crate::spawn::NodeReplyHandle {
+        crate::spawn::NodeReplyHandle::new(Arc::downgrade(&self.core))
+    }
+
     // -----------------------------------------------------------------------
     // Pending events (polling API)
     // -----------------------------------------------------------------------
@@ -417,6 +423,7 @@ impl Node {
             config.creation,
             config.mode,
             config.mailbox_overflow_default,
+            config.spawn_handler.map(Arc::from),
         )));
         let pending_outbounds = Arc::new(StdMutex::new(std::collections::HashMap::new()));
         let identity = HandshakeIdentity::new(

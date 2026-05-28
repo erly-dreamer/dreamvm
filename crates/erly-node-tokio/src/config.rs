@@ -25,8 +25,8 @@ pub struct NodeConfig {
     pub epmd_address: std::net::SocketAddr,
     /// Optional consumer-supplied handler for inbound `SPAWN_REQUEST` messages.
     ///
-    /// Deferred-spawn dispatch is not implemented yet; inbound spawn requests
-    /// are still ignored by the drive loop.
+    /// Mode B/C nodes call this from the peer drive task when a remote peer
+    /// sends `SPAWN_REQUEST`.
     pub spawn_handler: Option<Box<dyn SpawnHandler>>,
     /// Default mailbox overflow policy used by `subscribe`.
     pub mailbox_overflow_default: MailboxOverflowPolicy,

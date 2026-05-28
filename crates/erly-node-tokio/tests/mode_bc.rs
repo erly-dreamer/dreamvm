@@ -2,14 +2,14 @@
 
 use std::time::Duration;
 
-use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+use erly_erldist::{DFlags, DistMessage, HandshakeIdentity, HandshakeRole, SpawnOption};
 use erly_erldist_tokio::{ConnectOptions, connect};
 use erly_node_tokio::{
     MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig, NodeEvent, NodeMode,
-    PeerDirection, SendTarget,
+    PeerDirection, SendTarget, SpawnDecision, SpawnHandler, SpawnRequest, SpawnRequestHandle,
 };
 use erly_otp_harness::{OtpFixture, OtpNodeSpec};
-use erly_symbols::{Atom, NodeName};
+use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 fn test_config(name: &str) -> NodeConfig {
     NodeConfig {
@@ -23,6 +23,49 @@ fn test_config(name: &str) -> NodeConfig {
     }
 }
 
+fn atom(name: &str) -> Atom {
+    Atom::from_utf8(name.as_bytes()).expect("valid atom")
+}
+
+fn test_ref(node: &str, id: u32) -> Ref {
+    Ref::new(atom(node), id, &[id, 0, 0]).expect("valid ref")
+}
+
+fn test_pid(node: &str, id: u32) -> Pid {
+    Pid::new(atom(node), id, 0, 1)
+}
+
+fn spawn_request(from_node: &str, request_id: Ref) -> DistMessage {
+    let from = test_pid(from_node, 1);
+    DistMessage::SpawnRequest {
+        request_id,
+        from: from.clone(),
+        group_leader: from,
+        module: atom("erpc"),
+        function: atom("execute_call"),
+        arity: 4,
+        arg_list: erly_etf::Term::Nil,
+        options: vec![SpawnOption::Link, SpawnOption::Monitor],
+        trace_token: None,
+    }
+}
+
+struct DeferHandler;
+
+impl SpawnHandler for DeferHandler {
+    fn handle(&self, request: SpawnRequest) -> SpawnDecision {
+        let peer = NodeName::parse(request.from.node().as_str()).expect("valid peer node");
+        let handle = SpawnRequestHandle::new(
+            peer,
+            request.ref_.clone(),
+            request.from.clone(),
+            request.opts.link,
+            request.opts.monitor,
+        );
+        SpawnDecision::Defer(handle)
+    }
+}
+
 async fn wait_for_peer(node: &Node, peer: &NodeName) {
     for _ in 0..50 {
         if node.peers().await.iter().any(|name| name == peer) {
@@ -31,6 +74,17 @@ async fn wait_for_peer(node: &Node, peer: &NodeName) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("peer {peer} did not connect");
+}
+
+async fn wait_for_event(node: &Node, mut predicate: impl FnMut(&NodeEvent) -> bool) -> NodeEvent {
+    for _ in 0..50 {
+        let events = node.take_pending_events().await;
+        if let Some(event) = events.into_iter().find(|event| predicate(event)) {
+            return event;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("event did not arrive");
 }
 
 #[tokio::test]
@@ -114,6 +168,84 @@ async fn mode_b_routes_remote_name_to_inbound_peer_mailbox() {
             assert_eq!(atom.as_str(), "ping");
         }
         other => panic!("expected ping message, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mode_b_surfaces_spawn_request_without_handler() {
+    let server = Node::start_no_epmd(test_config("erly-mode-b-spawn-no-handler@127.0.0.1"))
+        .await
+        .expect("server start_no_epmd");
+    let client = Node::new(test_config("erly-mode-b-spawn-client@127.0.0.1")).expect("client new");
+    let server_name = server.name().clone();
+    let handle = client
+        .connect_to_addr(
+            server_name,
+            server.listen_addr().expect("server listen addr"),
+        )
+        .await
+        .expect("client connect_to_addr");
+    wait_for_peer(&server, client.name()).await;
+    server.take_pending_events().await;
+
+    let request_id = test_ref("erly-mode-b-spawn-client@127.0.0.1", 10);
+    handle
+        .send_raw(spawn_request(
+            "erly-mode-b-spawn-client@127.0.0.1",
+            request_id.clone(),
+        ))
+        .expect("send spawn request");
+
+    let event = wait_for_event(
+        &server,
+        |event| matches!(event, NodeEvent::SpawnRequest { ref_, .. } if ref_ == &request_id),
+    )
+    .await;
+    match event {
+        NodeEvent::SpawnRequest { ref_, opts, .. } => {
+            assert_eq!(ref_, request_id);
+            assert!(opts.link);
+            assert!(opts.monitor);
+        }
+        _ => panic!("expected SpawnRequest event, got unexpected event"),
+    }
+}
+
+#[tokio::test]
+async fn mode_b_surfaces_deferred_spawn_request_with_handler() {
+    let mut config = test_config("erly-mode-b-spawn-defer@127.0.0.1");
+    config.spawn_handler = Some(Box::new(DeferHandler));
+    let server = Node::start_no_epmd(config)
+        .await
+        .expect("server start_no_epmd");
+    let client =
+        Node::new(test_config("erly-mode-b-spawn-defer-client@127.0.0.1")).expect("client new");
+    let server_name = server.name().clone();
+    let handle = client
+        .connect_to_addr(
+            server_name,
+            server.listen_addr().expect("server listen addr"),
+        )
+        .await
+        .expect("client connect_to_addr");
+    wait_for_peer(&server, client.name()).await;
+    server.take_pending_events().await;
+
+    let request_id = test_ref("erly-mode-b-spawn-defer-client@127.0.0.1", 11);
+    handle
+        .send_raw(spawn_request(
+            "erly-mode-b-spawn-defer-client@127.0.0.1",
+            request_id.clone(),
+        ))
+        .expect("send spawn request");
+
+    let event = wait_for_event(&server, |event| {
+        matches!(event, NodeEvent::SpawnRequestDeferred { ref_, .. } if ref_ == &request_id)
+    })
+    .await;
+    match event {
+        NodeEvent::SpawnRequestDeferred { ref_, .. } => assert_eq!(ref_, request_id),
+        _ => panic!("expected SpawnRequestDeferred event, got unexpected event"),
     }
 }
 
