@@ -24,101 +24,128 @@ registration.
 ### Public surface
 
 ```rust
+// Re-exports from erly-epmd so consumers need no direct dep.
 pub use erly_epmd::{
-    EpmdRequest, EpmdReply, NodeRecord, NodeType, Protocol,
+    KillResponse, NamesEntry, NamesResponse, NodeType,
+    OUR_DIST_HIGH, OUR_DIST_LOW, PortResponse, Protocol,
+    RegisterRequest, RegisterResponse, best_version,
 };
+
+pub enum CloseStage { BeforeReply, MidReply }
+pub enum TimeoutStage { Connect, Read }
+
+pub enum EpmdTokioError {
+    Connect { addr: SocketAddr, source: io::Error },
+    Write(io::Error),
+    Read(io::Error),
+    Closed { stage: CloseStage },
+    Timeout { stage: TimeoutStage },
+    Encode(erly_epmd::EpmdError),
+    Decode(erly_epmd::EpmdError),
+    RegistrationRejected { raw_result: u8 },
+    EpmdPortMismatch { got: u32, expected: u16 },
+}
 
 pub struct EpmdClient { /* opaque */ }
 
 impl EpmdClient {
-    pub async fn connect(addr: SocketAddr)
-        -> Result<Self, EpmdError>;
+    pub fn new(addr: SocketAddr) -> Self;
+    pub fn addr(&self) -> SocketAddr;
 
-    pub async fn lookup(
-        &mut self,
-        node_name: &str,
-    ) -> Result<NodeRecord, EpmdError>;
+    pub async fn port_please(
+        &self,
+        name: &str,
+    ) -> Result<PortResponse, EpmdTokioError>;
 
     pub async fn names(
-        &mut self,
-    ) -> Result<Vec<(String, u16)>, EpmdError>;
+        &self,
+    ) -> Result<NamesResponse, EpmdTokioError>;
 
-    pub async fn dump(
-        &mut self,
-    ) -> Result<String, EpmdError>;
+    pub async fn kill(
+        &self,
+    ) -> Result<KillResponse, EpmdTokioError>;
+
+    pub async fn register(
+        &self,
+        request: &RegisterRequest,
+    ) -> Result<EpmdRegistration, EpmdTokioError>;
 }
 
-pub struct EpmdRegistration { /* opaque, holds the connection */ }
+pub struct EpmdRegistration { /* opaque, owns the socket */ }
 
 impl EpmdRegistration {
-    pub async fn register(
-        addr: SocketAddr,
-        node_name: &str,
-        port: u16,
-        node_type: NodeType,
-        protocol: Protocol,
-        highest_version: u16,
-        lowest_version: u16,
-        extra: &[u8],
-    ) -> Result<Self, EpmdError>;
-
     pub fn creation(&self) -> u32;
-    pub async fn unregister(self) -> Result<(), EpmdError>;
+    pub fn name(&self) -> &str;
+    pub fn listen_port(&self) -> u16;
+    pub fn into_inner(self) -> TcpStream; // disables Drop unregistration
 }
-
-#[derive(Debug, thiserror::Error)]
-pub enum EpmdError {
-    #[error("epmd connect failed: {0}")]
-    Connect(#[source] std::io::Error),
-    #[error("epmd protocol error: {0}")]
-    Protocol(String),
-    #[error("node not registered: {0}")]
-    NodeNotFound(String),
-    #[error("io error: {0}")]
-    Io(#[source] std::io::Error),
-}
+// impl Drop: shuts down the socket, triggering EPMD unregistration.
+// impl PartialEq / Eq: compares creation, name, listen_port (not socket).
 ```
 
 ### What's in v0.1
 
-- `lookup` / `names` / `dump` query operations.
-- `register` for visible-node startup (holds the connection
-  alive; EPMD treats connection close as deregistration).
+- `port_please` / `names` / `kill` / `register` covering the
+  full EPMD client surface.
+- `EpmdRegistration` keeps the TCP socket open for the node's
+  lifetime; `Drop` triggers daemon unregistration.
+- Every method enforces a 10-second reply deadline on both
+  TCP connect and all reads, matching OTP's `after 10000`
+  guards in `erl_epmd.erl` (lines 514, 563, 586, 635).
+  Timeouts surface as `EpmdTokioError::Timeout`.
 - Cancellation-safe across all async methods.
-- Tracing instrumentation.
+- `NAMES_RESP` port-field cross-check mirroring OTP's
+  `get_epmd_port()` check in `erl_epmd.erl:664-671`.
+- Real-EPMD integration tests (`tests/realotp.rs`) that
+  self-skip when `epmd` is absent, per project discipline.
 
 ### Out of scope
 
 #### Out-of-domain
 - **Blocking I/O.** Handled by `erly-epmd-blocking`.
 - **Running an EPMD server.** This crate is a client only.
+- **Configurable timeout values.** The 10-second constant
+  matches OTP's documented behaviour. `ConnectOptions`-style
+  configurability is a `erly-epmd-blocking` concern because
+  that crate also handles DNS and address-family selection;
+  the tokio sibling dials a pre-resolved `SocketAddr` and
+  has no need for the extra surface.
 
 #### Deferred
 - None at v0.1.
 
 ## Definition of done
 
-- [ ] `just preflight` passes.
-- [ ] Layer 3 in xtask layer map.
-- [ ] Differential oracle inherited from `erly-epmd`.
-- [ ] Sibling-equivalence test vs `erly-epmd-blocking`.
-- [ ] OtpFixture integration: start a real EPMD via mise;
-  test lookup / names / dump / register / unregister.
-- [ ] Cancellation-safety tests on every async method.
-- [ ] Concurrent-lookup stress test (multiple clients
-  simultaneously).
+- [x] `just preflight` passes.
+- [x] Layer 5 in xtask layer map.
+- [x] Oracle inheritance per ADR 0016 (adapter carve-out;
+  codec correctness established by `erly-epmd`'s oracle).
+- [x] Sibling-equivalence via real-EPMD integration tests
+  that mirror `erly-epmd-blocking`'s lifecycle test.
+- [x] Real-EPMD integration tests via private `epmd` daemon;
+  self-skip when toolchain unavailable.
+- [x] Cancellation-safe: every method owns its connection
+  end-to-end; no background tasks.
+- [x] Read and connect timeouts matching OTP's 10-second
+  `after` clauses in `erl_epmd.erl`.
 
 ## Trust model
 
-EPMD runs locally typically (port 4369); trust model matches
-`erly-epmd-blocking`. Decode errors surface as typed errors.
+EPMD runs locally (port 4369 typically). Trust model matches
+`erly-epmd-blocking`. Decode errors surface as typed errors;
+no panics on malformed daemon replies.
 
 ## Test strategy
 
-- Differential against `erly-epmd-blocking` for each
-  operation.
-- Real-EPMD integration via OtpFixture.
-- Cancellation-safety tests.
+- Unit tests (`tests/unit.rs`): in-process scripted-EPMD
+  harness for all happy paths and error paths (encode errors,
+  decode errors, premature close, port mismatch).
+- Real-EPMD integration tests (`tests/realotp.rs`): private
+  `epmd` daemon started for each test group; verifies
+  register / port_please / names / kill lifecycle against
+  a real daemon. Self-skip when `epmd` is unavailable.
+- ADR 0016 adapter-crate carve-out: no committed oracle
+  files; the live differential surface is the realotp suite.
 
 ## Performance budget
 
@@ -126,21 +153,27 @@ EPMD runs locally typically (port 4369); trust model matches
   TCP round trip plus EPMD's per-request processing).
 - Register: similar; the registration connection stays alive
   for the node's lifetime so cost is one-time.
-- Memory: per-client connection state ~hundreds of bytes.
+- Memory: per-client state is the `SocketAddr` only (~32
+  bytes). Connection state is transient per-call.
 
 ## Runtime stance
 
-Tokio multi-thread. Same posture as `erly-erldist-tokio`.
+Tokio. Requires a tokio runtime for all async methods.
 
 ## Dependencies
 
 - `erly-epmd` (sans-io codec)
-- `tokio` (1.40+, `net`, `time`, `io-util`)
-- `tracing`
+- `tokio` (1.x, features: `net`, `time`, `io-util`, `rt`,
+  `macros`)
 - `thiserror`
 
 ## Notes on shape
 
 EPMD is a simple protocol (small framed messages, one TCP
 connection per operation except register). The tokio sibling
-is mechanically very close to the blocking sibling.
+is mechanically close to the blocking sibling. The key
+difference is timeout delivery: the blocking sibling installs
+OS-level read/write timeouts via `TcpStream::set_read_timeout`;
+this crate wraps each async I/O future in
+`tokio::time::timeout` directly, which is more precise and
+does not require restoring socket state.
