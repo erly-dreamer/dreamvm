@@ -3182,7 +3182,7 @@ fn dynamic_initiator_recv_status_not_allowed_is_allowed() {
 
 /// When the acceptor receives a send_name with DFLAG_NAME_ME set, the name
 /// field carries only a host string (not name@host). The state machine must
-/// emit DynamicPeerName and continue normally (status + challenge).
+/// emit DynamicPeerName and pause until the adapter assigns a concrete name.
 ///
 /// OTP dist_util.erl:784-790 accepts host-only names when NameType = dynamic.
 #[test]
@@ -3212,18 +3212,35 @@ fn acceptor_handles_dynamic_initiator_host_only_name() {
     assert_eq!(host, "myhost", "DynamicPeerName host must be 'myhost'");
     assert_eq!(creation, 0, "dynamic initiator must send creation=0");
 
-    // Must also emit WriteBytes(status) + WriteBytes(challenge) and continue.
+    // Must not send plain ok to a dynamic initiator. The acceptor pauses until
+    // the adapter assigns the concrete node identity.
+    let write_count = events
+        .iter()
+        .filter(|e| matches!(e, HandshakeEvent::WriteBytes(_)))
+        .count();
+    assert_eq!(
+        write_count, 0,
+        "acceptor must not write before dynamic assignment; got {events:?}"
+    );
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingDynamicNameAssignment),
+        "state must await dynamic assignment after dynamic send_name; got {:?}",
+        hs.state()
+    );
+
+    let assigned = NodeName::parse("dyn@myhost").unwrap();
+    let events = hs.assign_dynamic_peer(assigned, 44);
     let write_count = events
         .iter()
         .filter(|e| matches!(e, HandshakeEvent::WriteBytes(_)))
         .count();
     assert_eq!(
         write_count, 2,
-        "acceptor must still emit status + challenge for a dynamic initiator; got {events:?}"
+        "assignment should emit named status + challenge; got {events:?}"
     );
     assert!(
         matches!(hs.state(), HandshakeState::AwaitingChallengeReply),
-        "state must be AwaitingChallengeReply after dynamic send_name; got {:?}",
+        "state must continue to AwaitingChallengeReply after assignment; got {:?}",
         hs.state()
     );
 }

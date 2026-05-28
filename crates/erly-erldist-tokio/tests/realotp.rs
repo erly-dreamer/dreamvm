@@ -10,7 +10,7 @@
 //! post-handshake state (same peer info, same negotiated flags).
 
 use erly_erldist::{AsyncAdapter, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
-use erly_erldist_tokio::{ConnectOptions, connect};
+use erly_erldist_tokio::{AcceptDecision, ConnectOptions, connect};
 use erly_otp_harness::{OtpFixture, OtpNodeSpec};
 use erly_symbols::NodeName;
 
@@ -79,6 +79,16 @@ async fn connect_poll_close() {
     .expect("connect should succeed");
 
     assert!(!conn.peer().name.as_str().is_empty(), "peer name is empty");
+    assert_ne!(
+        conn.local_node_name().name(),
+        "undefined",
+        "dynamic initiator should adopt the OTP-assigned node name"
+    );
+    assert_ne!(
+        conn.local_creation(),
+        0,
+        "dynamic initiator should adopt the OTP-assigned creation"
+    );
 
     // Poll for one local tick slice. The fixture helper keeps the
     // OTP-compatible liveness window but shortens the idle poll cadence.
@@ -213,4 +223,291 @@ async fn listener_accept_no_epmd() {
         local_acceptor.node_name.as_str(),
         "client sees wrong acceptor name"
     );
+}
+
+#[tokio::test]
+async fn listener_accept_allow_simultaneous_no_epmd() {
+    use erly_erldist_tokio::{AcceptOptions, bind_without_epmd, connect_at};
+
+    let local_acceptor = make_acceptor_identity("erly_sim_acceptor@127.0.0.1", 20);
+    let local_initiator = make_static_initiator_identity("erly_sim_initiator@127.0.0.1", 21);
+
+    let mut listener = bind_without_epmd(
+        &local_acceptor,
+        "erly_testcookie",
+        "127.0.0.1:0".parse().unwrap(),
+        AcceptOptions::default(),
+    )
+    .await
+    .expect("bind_without_epmd should succeed");
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::AllowSimultaneous));
+
+    let connect_addr = std::net::SocketAddr::from(([127, 0, 0, 1], listener.listen_port()));
+    let peer_name = NodeName::parse("erly_sim_acceptor@127.0.0.1").expect("static valid");
+    let connect_opts = ConnectOptions::default();
+
+    let (accepted, initiated) = tokio::join!(
+        listener.accept(),
+        connect_at(
+            connect_addr,
+            &local_initiator,
+            &peer_name,
+            "erly_testcookie",
+            &connect_opts,
+        ),
+    );
+
+    let (server_conn, client_conn) = match (accepted, initiated) {
+        (Ok(server_conn), Ok(client_conn)) => (server_conn, client_conn),
+        (accepted, initiated) => panic!(
+            "allow_simultaneous handshake failed: accept={:?}, initiate={:?}",
+            accepted.as_ref().err(),
+            initiated.as_ref().err()
+        ),
+    };
+    assert_eq!(server_conn.peer().name, local_initiator.node_name);
+    assert_eq!(client_conn.peer().name, local_acceptor.node_name);
+}
+
+#[tokio::test]
+async fn listener_accept_up_pending_no_epmd() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use erly_erldist_tokio::{AcceptOptions, AliveResolution, bind_without_epmd, connect_at};
+
+    let local_acceptor = make_acceptor_identity("erly_up_acceptor@127.0.0.1", 30);
+    let local_initiator = make_static_initiator_identity("erly_up_initiator@127.0.0.1", 31);
+    let resolver_called = Arc::new(AtomicBool::new(false));
+    let resolver_flag = Arc::clone(&resolver_called);
+    let accept_opts = AcceptOptions {
+        wait_pending_resolver: Some(Arc::new(move |peer| {
+            assert_eq!(peer.as_str(), "erly_up_initiator@127.0.0.1");
+            resolver_flag.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        })),
+        ..AcceptOptions::default()
+    };
+
+    let mut listener = bind_without_epmd(
+        &local_acceptor,
+        "erly_testcookie",
+        "127.0.0.1:0".parse().unwrap(),
+        accept_opts,
+    )
+    .await
+    .expect("bind_without_epmd should succeed");
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::UpPending));
+
+    let connect_addr = std::net::SocketAddr::from(([127, 0, 0, 1], listener.listen_port()));
+    let peer_name = NodeName::parse("erly_up_acceptor@127.0.0.1").expect("static valid");
+    let connect_opts = ConnectOptions {
+        alive_resolution: AliveResolution::Replace,
+        ..ConnectOptions::default()
+    };
+
+    let (accepted, initiated) = tokio::join!(
+        listener.accept(),
+        connect_at(
+            connect_addr,
+            &local_initiator,
+            &peer_name,
+            "erly_testcookie",
+            &connect_opts,
+        ),
+    );
+
+    let (server_conn, client_conn) = match (accepted, initiated) {
+        (Ok(server_conn), Ok(client_conn)) => (server_conn, client_conn),
+        (accepted, initiated) => panic!(
+            "up_pending handshake failed: accept={:?}, initiate={:?}",
+            accepted.as_ref().err(),
+            initiated.as_ref().err()
+        ),
+    };
+    assert_eq!(server_conn.peer().name, local_initiator.node_name);
+    assert_eq!(client_conn.peer().name, local_acceptor.node_name);
+    assert!(resolver_called.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn listener_accept_dynamic_name_no_epmd() {
+    use std::sync::Arc;
+
+    use erly_erldist_tokio::{AcceptOptions, bind_without_epmd, connect_at};
+
+    let local_acceptor = make_acceptor_identity("erly_dyn_acceptor@127.0.0.1", 40);
+    let local_initiator = make_local_identity("undefined@127.0.0.1", 0);
+    let assigned_name = NodeName::parse("dyn1@127.0.0.1").expect("static valid");
+    let assigned_creation = 41;
+
+    let accept_opts = AcceptOptions {
+        dynamic_name_assigner: Some(Arc::new({
+            let assigned_name = assigned_name.clone();
+            move |host| {
+                assert_eq!(host, "127.0.0.1");
+                Some((assigned_name.clone(), assigned_creation))
+            }
+        })),
+        ..AcceptOptions::default()
+    };
+    let mut listener = bind_without_epmd(
+        &local_acceptor,
+        "erly_testcookie",
+        "127.0.0.1:0".parse().unwrap(),
+        accept_opts,
+    )
+    .await
+    .expect("bind_without_epmd should succeed");
+
+    let connect_addr = std::net::SocketAddr::from(([127, 0, 0, 1], listener.listen_port()));
+    let peer_name = NodeName::parse("erly_dyn_acceptor@127.0.0.1").expect("static valid");
+    let connect_opts = ConnectOptions::default();
+
+    let (accepted, initiated) = tokio::join!(
+        listener.accept(),
+        connect_at(
+            connect_addr,
+            &local_initiator,
+            &peer_name,
+            "erly_testcookie",
+            &connect_opts,
+        ),
+    );
+
+    let (server_conn, client_conn) = match (accepted, initiated) {
+        (Ok(server_conn), Ok(client_conn)) => (server_conn, client_conn),
+        (accepted, initiated) => panic!(
+            "dynamic-name handshake failed: accept={:?}, initiate={:?}",
+            accepted.as_ref().err(),
+            initiated.as_ref().err()
+        ),
+    };
+    assert_eq!(server_conn.peer().name, assigned_name);
+    assert_eq!(server_conn.peer().creation, assigned_creation);
+    assert_eq!(client_conn.local_node_name(), &assigned_name);
+    assert_eq!(client_conn.local_creation(), assigned_creation);
+}
+
+#[tokio::test]
+async fn listener_applies_predicate_to_dynamic_name_no_epmd() {
+    use std::sync::Arc;
+
+    use erly_erldist_tokio::{AcceptOptions, DistTokioError, bind_without_epmd, connect_at};
+
+    let local_acceptor = make_acceptor_identity("erly_dyn_reject_acceptor@127.0.0.1", 42);
+    let local_initiator = make_local_identity("undefined@127.0.0.1", 0);
+    let assigned_name = NodeName::parse("dyn_rejected@127.0.0.1").expect("static valid");
+    let assigned_creation = 43;
+
+    let accept_opts = AcceptOptions {
+        dynamic_name_assigner: Some(Arc::new({
+            let assigned_name = assigned_name.clone();
+            move |_| Some((assigned_name.clone(), assigned_creation))
+        })),
+        ..AcceptOptions::default()
+    };
+    let mut listener = bind_without_epmd(
+        &local_acceptor,
+        "erly_testcookie",
+        "127.0.0.1:0".parse().unwrap(),
+        accept_opts,
+    )
+    .await
+    .expect("bind_without_epmd should succeed");
+    listener.set_accept_predicate(Box::new({
+        let assigned_name = assigned_name.clone();
+        move |name| {
+            assert_eq!(name, &assigned_name);
+            AcceptDecision::NotAllowed
+        }
+    }));
+
+    let connect_addr = std::net::SocketAddr::from(([127, 0, 0, 1], listener.listen_port()));
+    let peer_name = NodeName::parse("erly_dyn_reject_acceptor@127.0.0.1").expect("static valid");
+    let connect_opts = ConnectOptions::default();
+
+    let (accepted, initiated) = tokio::join!(
+        listener.accept(),
+        connect_at(
+            connect_addr,
+            &local_initiator,
+            &peer_name,
+            "erly_testcookie",
+            &connect_opts,
+        ),
+    );
+
+    match accepted {
+        Err(DistTokioError::AcceptRefused {
+            peer: Some(peer),
+            decision: AcceptDecision::NotAllowed,
+        }) => assert_eq!(peer, assigned_name),
+        other => panic!("expected dynamic AcceptRefused, got {other:?}"),
+    }
+    assert!(
+        matches!(initiated, Err(DistTokioError::PeerStatusNotAllowed)),
+        "dynamic initiator should receive not_allowed; got {initiated:?}"
+    );
+}
+
+#[tokio::test]
+async fn listener_pending_handshake_limit_is_enforced() {
+    use erly_erldist_tokio::{AcceptOptions, DistTokioError, bind_without_epmd, connect_at};
+
+    let local_acceptor = make_acceptor_identity("erly_limit_acceptor@127.0.0.1", 50);
+    let local_initiator = make_static_initiator_identity("erly_limit_initiator@127.0.0.1", 51);
+    let accept_opts = AcceptOptions {
+        max_simultaneous_handshakes: 1,
+        ..AcceptOptions::default()
+    };
+    let mut listener = bind_without_epmd(
+        &local_acceptor,
+        "erly_testcookie",
+        "127.0.0.1:0".parse().unwrap(),
+        accept_opts,
+    )
+    .await
+    .expect("bind_without_epmd should succeed");
+
+    let connect_addr = std::net::SocketAddr::from(([127, 0, 0, 1], listener.listen_port()));
+    let peer_name = NodeName::parse("erly_limit_acceptor@127.0.0.1").expect("static valid");
+    let connect_opts = ConnectOptions::default();
+
+    let initiated = tokio::spawn({
+        let local_initiator = local_initiator.clone();
+        let peer_name = peer_name.clone();
+        async move {
+            connect_at(
+                connect_addr,
+                &local_initiator,
+                &peer_name,
+                "erly_testcookie",
+                &connect_opts,
+            )
+            .await
+        }
+    });
+    let pending = listener
+        .accept_handshake()
+        .await
+        .expect("first socket accepted");
+    let err = match listener.accept_handshake().await {
+        Ok(_) => panic!("second pending handshake should exceed the limit"),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        err,
+        DistTokioError::TooManyPendingHandshakes { limit: 1 }
+    ));
+
+    let server_conn = pending.complete().await.expect("first handshake completes");
+    let client_conn = initiated
+        .await
+        .expect("initiator task joins")
+        .expect("initiator handshake completes");
+    assert_eq!(server_conn.peer().name, local_initiator.node_name);
+    assert_eq!(client_conn.peer().name, local_acceptor.node_name);
 }

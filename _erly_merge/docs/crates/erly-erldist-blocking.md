@@ -276,11 +276,13 @@ pub struct AcceptOptions {
     pub tick: TickConfig,
     pub max_simultaneous_handshakes: u32,           // bounded; default 16
     pub wait_pending_resolver: Option<WaitPendingResolver>, // default None
+    pub dynamic_name_assigner: Option<DynamicNameAssigner>, // default None
     pub check_ip: bool,                             // default false
 }
 
 /// Fn(&NodeName) -> Result<(), io::Error>, wrapped in Arc for Clone.
 pub type WaitPendingResolver = Arc<dyn Fn(&NodeName) -> Result<(), io::Error> + Send + Sync>;
+pub type DynamicNameAssigner = Arc<dyn Fn(&str) -> Option<(NodeName, u32)> + Send + Sync>;
 
 pub enum AcceptDecision {
     Accept,                                         // send status = ok
@@ -310,11 +312,15 @@ is symmetric with the outbound direction.
 Status selection follows `dist_util.erl:320-345` (the
 `KernelReply` branch of `handshake_other_started`): `Accept`
 -> `ok`, `AllowSimultaneous` -> `ok_simultaneous`,
-`Refuse` -> `nok`, `NotAllowed` -> `not_allowed`. The
-dynamic-node `named` status (`dist_util.erl:329-333`) is
-handled internally when the local identity is a dynamic node;
-consumers do not select it directly. The default predicate
-returns `Accept`.
+`Refuse` -> `nok`, `NotAllowed` -> `not_allowed`. Dynamic-name
+inbound peers (`DFLAG_NAME_ME`) send only a host string; the
+listener calls `dynamic_name_assigner` to choose the full
+`name@host` plus creation. The assigned `NodeName` still passes
+through the listener predicate before the listener sends OTP's
+`named:` status. When no assigner is configured, or the predicate
+returns anything other than `Accept`, dynamic-name inbound peers
+are rejected with `not_allowed` rather than receiving an invalid
+plain `ok`. The default predicate returns `Accept`.
 
 **Simultaneous-connect race resolution** (verified at
 `dist_util.erl:320-345`): when this node already has a

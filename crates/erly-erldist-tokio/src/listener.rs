@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time;
 
 use erly_epmd_tokio::{EpmdClient, EpmdRegistration, RegisterRequest};
@@ -38,7 +39,7 @@ pub struct DistListener {
     pub(crate) epmd_reg: EpmdRegistration,
     pub(crate) epmd_port: u16,
     pub(crate) accept_predicate: Arc<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
-    pub(crate) pending_handshakes: u32,
+    pub(crate) handshake_permits: Arc<Semaphore>,
 }
 
 impl fmt::Debug for DistListener {
@@ -46,7 +47,10 @@ impl fmt::Debug for DistListener {
         f.debug_struct("DistListener")
             .field("local", &self.local)
             .field("epmd_port", &self.epmd_port)
-            .field("pending_handshakes", &self.pending_handshakes)
+            .field(
+                "available_handshake_permits",
+                &self.handshake_permits.available_permits(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -67,7 +71,8 @@ impl DistListener {
     /// Set the accept predicate.
     ///
     /// The predicate is called with the peer's `NodeName` (parsed from the
-    /// `send_name` frame) before the challenge handshake.
+    /// `send_name` frame) before the challenge handshake. Dynamic-name peers
+    /// are checked after `dynamic_name_assigner` chooses the concrete name.
     pub fn set_accept_predicate(
         &mut self,
         predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
@@ -77,7 +82,7 @@ impl DistListener {
 
     /// Accept the next incoming connection, waiting indefinitely.
     pub async fn accept(&mut self) -> Result<DistConnection, DistTokioError> {
-        self.accept_with_timeout_inner(None).await
+        self.accept_handshake().await?.complete().await
     }
 
     /// Accept the next incoming connection, waiting at most `timeout`.
@@ -87,47 +92,37 @@ impl DistListener {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<DistConnection>, DistTokioError> {
-        match time::timeout(timeout, self.accept_with_timeout_inner(None)).await {
-            Ok(result) => result.map(Some),
+        match time::timeout(timeout, self.accept_handshake()).await {
+            Ok(result) => result?.complete().await.map(Some),
             Err(_elapsed) => Ok(None),
         }
     }
 
-    async fn accept_with_timeout_inner(
-        &mut self,
-        _explicit_timeout: Option<Duration>,
-    ) -> Result<DistConnection, DistTokioError> {
-        if self.pending_handshakes >= self.options.max_simultaneous_handshakes {
-            // Busy-wait is wrong but the contract is per-call serial accept;
-            // erly-node-tokio will spawn one task per accept. Returning an
-            // error here lets the caller retry or back off.
-            return Err(DistTokioError::InvalidConfig {
-                reason: "too many simultaneous handshakes; caller should retry",
-            });
-        }
-
-        self.pending_handshakes += 1;
-        let result = self.run_accept().await;
-        self.pending_handshakes = self.pending_handshakes.saturating_sub(1);
-        result
-    }
-
-    async fn run_accept(&mut self) -> Result<DistConnection, DistTokioError> {
+    /// Accept the next TCP connection and return a pending handshake object.
+    ///
+    /// The returned object owns a handshake permit. Consumers such as
+    /// `erly-node-tokio` can spawn [`AcceptedDistHandshake::complete`] in a
+    /// task and immediately return to accepting sockets.
+    pub async fn accept_handshake(&mut self) -> Result<AcceptedDistHandshake, DistTokioError> {
+        let permit = Arc::clone(&self.handshake_permits)
+            .try_acquire_owned()
+            .map_err(|_| DistTokioError::TooManyPendingHandshakes {
+                limit: self.options.max_simultaneous_handshakes,
+            })?;
         let (stream, _peer_addr) = self
             .listener
             .accept()
             .await
             .map_err(DistTokioError::Accept)?;
 
-        let predicate = Arc::clone(&self.accept_predicate);
-        run_acceptor_handshake(
+        Ok(AcceptedDistHandshake {
             stream,
-            &self.local,
-            &self.cookie,
-            &self.options,
-            predicate.as_ref(),
-        )
-        .await
+            local: self.local.clone(),
+            cookie: self.cookie.clone(),
+            options: self.options.clone(),
+            accept_predicate: Arc::clone(&self.accept_predicate),
+            _permit: permit,
+        })
     }
 }
 
@@ -185,6 +180,8 @@ pub async fn bind(
         .await
         .map_err(DistTokioError::EpmdRegister)?;
 
+    let handshake_permits = Arc::new(Semaphore::new(options.max_simultaneous_handshakes as usize));
+
     Ok(DistListener {
         listener,
         local: local.clone(),
@@ -193,7 +190,7 @@ pub async fn bind(
         epmd_reg,
         epmd_port: actual_port,
         accept_predicate: Arc::new(|_| AcceptDecision::Accept),
-        pending_handshakes: 0,
+        handshake_permits,
     })
 }
 
@@ -228,6 +225,8 @@ pub async fn bind_without_epmd(
         })?
         .port();
 
+    let handshake_permits = Arc::new(Semaphore::new(options.max_simultaneous_handshakes as usize));
+
     Ok(DistListenerNoEpmd {
         listener,
         local: local.clone(),
@@ -235,7 +234,7 @@ pub async fn bind_without_epmd(
         options,
         actual_port,
         accept_predicate: Arc::new(|_| AcceptDecision::Accept),
-        pending_handshakes: 0,
+        handshake_permits,
     })
 }
 
@@ -249,7 +248,7 @@ pub struct DistListenerNoEpmd {
     pub(crate) options: AcceptOptions,
     pub(crate) actual_port: u16,
     pub(crate) accept_predicate: Arc<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
-    pub(crate) pending_handshakes: u32,
+    pub(crate) handshake_permits: Arc<Semaphore>,
 }
 
 impl DistListenerNoEpmd {
@@ -266,6 +265,10 @@ impl DistListenerNoEpmd {
     }
 
     /// Set the accept predicate.
+    ///
+    /// The predicate is called with static peers before the challenge
+    /// handshake and with dynamic-name peers after `dynamic_name_assigner`
+    /// chooses the concrete name.
     pub fn set_accept_predicate(
         &mut self,
         predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
@@ -275,26 +278,65 @@ impl DistListenerNoEpmd {
 
     /// Accept the next incoming connection.
     pub async fn accept(&mut self) -> Result<DistConnection, DistTokioError> {
-        self.pending_handshakes += 1;
-        let result = self.run_accept().await;
-        self.pending_handshakes = self.pending_handshakes.saturating_sub(1);
-        result
+        self.accept_handshake().await?.complete().await
     }
 
-    async fn run_accept(&mut self) -> Result<DistConnection, DistTokioError> {
+    /// Accept the next incoming connection, waiting at most `timeout` for the
+    /// TCP accept. The handshake itself uses `AcceptOptions::handshake_timeout`.
+    pub async fn accept_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<DistConnection>, DistTokioError> {
+        match time::timeout(timeout, self.accept_handshake()).await {
+            Ok(result) => result?.complete().await.map(Some),
+            Err(_elapsed) => Ok(None),
+        }
+    }
+
+    /// Accept the next TCP connection and return a pending handshake object.
+    pub async fn accept_handshake(&mut self) -> Result<AcceptedDistHandshake, DistTokioError> {
+        let permit = Arc::clone(&self.handshake_permits)
+            .try_acquire_owned()
+            .map_err(|_| DistTokioError::TooManyPendingHandshakes {
+                limit: self.options.max_simultaneous_handshakes,
+            })?;
         let (stream, _peer_addr) = self
             .listener
             .accept()
             .await
             .map_err(DistTokioError::Accept)?;
 
-        let predicate = Arc::clone(&self.accept_predicate);
-        run_acceptor_handshake(
+        Ok(AcceptedDistHandshake {
             stream,
+            local: self.local.clone(),
+            cookie: self.cookie.clone(),
+            options: self.options.clone(),
+            accept_predicate: Arc::clone(&self.accept_predicate),
+            _permit: permit,
+        })
+    }
+}
+
+/// A TCP connection accepted by a dist listener whose handshake has not yet
+/// completed.
+pub struct AcceptedDistHandshake {
+    stream: tokio::net::TcpStream,
+    local: HandshakeIdentity,
+    cookie: String,
+    options: AcceptOptions,
+    accept_predicate: Arc<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AcceptedDistHandshake {
+    /// Complete the dist acceptor handshake.
+    pub async fn complete(self) -> Result<DistConnection, DistTokioError> {
+        run_acceptor_handshake(
+            self.stream,
             &self.local,
             &self.cookie,
             &self.options,
-            predicate.as_ref(),
+            self.accept_predicate.as_ref(),
         )
         .await
     }

@@ -321,6 +321,7 @@ enum HandshakeState {
     AwaitingChallengeAck,                 // sent send_challenge_reply
     // Acceptor path
     AwaitingName,                         // start; awaiting recv_name
+    AwaitingDynamicNameAssignment,        // DFLAG_NAME_ME; await assigned name
     AwaitingAliveReply,                   // sent "alive" (up_pending); awaiting reply
     AwaitingChallengeReply,               // sent send_challenge, awaiting reply
     AwaitingPendingResolution,            // up_pending: challenge_reply valid; await resolve_pending()

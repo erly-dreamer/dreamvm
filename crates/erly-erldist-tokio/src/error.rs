@@ -6,6 +6,7 @@ use erly_erldist::{AuthStage, CloseReason, DFlags, DistError};
 use erly_symbols::NodeName;
 
 use crate::options::AcceptDecision;
+use crate::options::WaitPendingError;
 
 /// Errors returned by the `erly-erldist-tokio` adapter.
 #[derive(Debug, Error)]
@@ -111,6 +112,13 @@ pub enum DistTokioError {
         reason: &'static str,
     },
 
+    /// Too many simultaneous handshakes are already in progress.
+    #[error("too many pending handshakes (limit {limit})")]
+    TooManyPendingHandshakes {
+        /// The configured limit.
+        limit: u32,
+    },
+
     /// Attempted to use a `DistConnection` that has already been closed.
     #[error("connection is already closed")]
     Closed,
@@ -120,12 +128,19 @@ pub enum DistTokioError {
     HealthCheckMismatch,
 
     /// The accept predicate refused the incoming connection.
-    #[error("accept predicate refused connection from {peer} ({decision:?})")]
+    #[error("accept predicate refused connection from {peer:?} ({decision:?})")]
     AcceptRefused {
-        /// The peer node name (best-effort parsed from the wire frame).
-        peer: NodeName,
+        /// The peer node name parsed from the wire frame, if available.
+        peer: Option<NodeName>,
         /// The decision that caused the refusal.
         decision: AcceptDecision,
+    },
+
+    /// The up_pending resolver rejected the handoff.
+    #[error("wait-pending resolver rejected the handshake: {source}")]
+    WaitPendingRejected {
+        /// The resolver error.
+        source: WaitPendingError,
     },
 
     /// The acceptor reported `nok`: rejected due to conflicting pending connection.

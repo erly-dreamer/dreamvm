@@ -13,7 +13,9 @@ use crate::check_ip::check_ip_for_peer_with_provider;
 use crate::connection::DistConnection;
 use crate::error::DistBlockingError;
 use crate::events::TimeoutStage;
-use crate::handshake::{build_dist_connection, map_close_reason, run_acceptor_handshake_inner};
+use crate::handshake::{
+    build_dist_connection, handle_dynamic_peer_name, map_close_reason, run_acceptor_handshake_inner,
+};
 use crate::internal::{
     build_challenge_ack_frame, build_send_challenge_frame, compute_digest, deadline_after,
     encode_status_frame, is_timeout_error,
@@ -216,6 +218,7 @@ impl DistListener {
                     &self.local,
                     &self.cookie,
                     &self.options,
+                    &*self.accept_predicate,
                     &full_frame,
                 )
             }
@@ -316,11 +319,15 @@ impl DistListener {
                     // WaitPending: only emitted on the up_pending path; not
                     // expected in the DistListener acceptor loop.
                     HandshakeEvent::WaitPending { .. } => {}
-                    // DynamicPeerName: emitted when the connecting peer requests a
-                    // dynamic name (DFLAG_NAME_ME). Informational; the DistListener
-                    // forwards the handshake. Consumers needing the raw host should
-                    // use the sans-io layer directly.
-                    HandshakeEvent::DynamicPeerName { .. } => {}
+                    HandshakeEvent::DynamicPeerName { host, .. } => {
+                        handle_dynamic_peer_name(
+                            &mut stream,
+                            &mut handshake,
+                            &self.options,
+                            &*self.accept_predicate,
+                            host,
+                        )?;
+                    }
                 }
             }
         };
@@ -430,11 +437,15 @@ impl DistListener {
                     "WaitPending cannot fire from AwaitingName; \
                      only emitted after challenge_reply on the up_pending path"
                 ),
-                // DynamicPeerName: emitted from AwaitingName when the peer's
-                // send_name carries DFLAG_NAME_ME (host-only name field). The
-                // DistListener forwards the handshake; consumers needing the raw
-                // host for routing should use the sans-io layer directly.
-                HandshakeEvent::DynamicPeerName { .. } => {}
+                HandshakeEvent::DynamicPeerName { host, .. } => {
+                    handle_dynamic_peer_name(
+                        stream,
+                        _handshake,
+                        &self.options,
+                        &*self.accept_predicate,
+                        host,
+                    )?;
+                }
             }
         }
         Ok(())

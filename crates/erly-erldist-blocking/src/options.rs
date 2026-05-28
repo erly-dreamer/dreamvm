@@ -2,6 +2,7 @@ use std::fmt;
 use std::time::Duration;
 
 use erly_epmd_blocking::AddressFamily;
+use erly_symbols::NodeName;
 
 use crate::error::DistBlockingError;
 use crate::tick::TickConfig;
@@ -17,7 +18,13 @@ use crate::tick::TickConfig;
 /// equivalent is this synchronous closure call inside the accept
 /// loop. Returning `Err` aborts the handshake with the inner error.
 pub type WaitPendingResolver =
-    std::sync::Arc<dyn Fn(&erly_symbols::NodeName) -> Result<(), std::io::Error> + Send + Sync>;
+    std::sync::Arc<dyn Fn(&NodeName) -> Result<(), std::io::Error> + Send + Sync>;
+
+/// Assigns a concrete node identity to an inbound dynamic-name peer.
+///
+/// The assigned name is still passed through the listener accept predicate.
+pub type DynamicNameAssigner =
+    std::sync::Arc<dyn Fn(&str) -> Option<(NodeName, u32)> + Send + Sync>;
 
 /// How the initiator resolves a simultaneous-connect `"alive"` status reply.
 ///
@@ -148,6 +155,11 @@ pub struct AcceptOptions {
     /// to a closure that confirms the old per-peer connection is dead
     /// before returning `Ok`.
     pub wait_pending_resolver: Option<WaitPendingResolver>,
+    /// Assign a full name to an inbound dynamic-name peer.
+    ///
+    /// Default: `None`, which rejects dynamic-name inbound peers with
+    /// `not_allowed`.
+    pub dynamic_name_assigner: Option<DynamicNameAssigner>,
     /// Reject inbound connections whose peer IP is outside the listener's
     /// local subnet.
     ///
@@ -183,6 +195,7 @@ impl Default for AcceptOptions {
             tick: TickConfig::default(),
             max_simultaneous_handshakes: 16,
             wait_pending_resolver: None,
+            dynamic_name_assigner: None,
             check_ip: false,
             iface_provider: crate::check_ip::system_iface_provider(),
         }
@@ -206,6 +219,13 @@ impl fmt::Debug for AcceptOptions {
                     .wait_pending_resolver
                     .as_ref()
                     .map(|_| "<WaitPendingResolver>"),
+            )
+            .field(
+                "dynamic_name_assigner",
+                &self
+                    .dynamic_name_assigner
+                    .as_ref()
+                    .map(|_| "<DynamicNameAssigner>"),
             )
             .field("check_ip", &self.check_ip)
             .field("iface_provider", &"<dyn IfaceProvider>")

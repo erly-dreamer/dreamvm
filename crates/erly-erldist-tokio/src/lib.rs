@@ -40,5 +40,7 @@ pub use connection::DistConnection;
 pub use error::DistTokioError;
 pub use events::{DistConnectionEvent, DistConnectionStats};
 pub use handshake::{connect, connect_at};
-pub use listener::{DistListener, DistListenerNoEpmd, bind, bind_without_epmd};
+pub use listener::{
+    AcceptedDistHandshake, DistListener, DistListenerNoEpmd, bind, bind_without_epmd,
+};
 pub use options::{AcceptDecision, AcceptOptions, AliveResolution, ConnectOptions};

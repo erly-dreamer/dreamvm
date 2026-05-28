@@ -406,7 +406,14 @@ pub(crate) fn run_acceptor_handshake_inner(
             let mut full_frame = Vec::with_capacity(2 + frame_len);
             full_frame.extend_from_slice(&len_buf);
             full_frame.extend_from_slice(&frame_body);
-            run_acceptor_state_machine_inner(stream, local, cookie, options, &full_frame)
+            run_acceptor_state_machine_inner(
+                stream,
+                local,
+                cookie,
+                options,
+                accept_predicate,
+                &full_frame,
+            )
         }
         AcceptDecision::AllowSimultaneous => run_manual_acceptor_handshake_inner(
             stream,
@@ -423,7 +430,14 @@ pub(crate) fn run_acceptor_handshake_inner(
             let mut full_frame = Vec::with_capacity(2 + frame_len);
             full_frame.extend_from_slice(&len_buf);
             full_frame.extend_from_slice(&frame_body);
-            run_up_pending_acceptor_handshake_inner(stream, local, cookie, options, &full_frame)
+            run_up_pending_acceptor_handshake_inner(
+                stream,
+                local,
+                cookie,
+                options,
+                accept_predicate,
+                &full_frame,
+            )
         }
         AcceptDecision::Refuse => {
             let status_frame = encode_status_frame(b"nok");
@@ -455,6 +469,7 @@ pub(crate) fn run_acceptor_state_machine_inner(
     local: &HandshakeIdentity,
     cookie: &str,
     options: &AcceptOptions,
+    accept_predicate: &dyn Fn(&NodeName) -> AcceptDecision,
     initial_bytes: &[u8],
 ) -> Result<DistConnection, DistBlockingError> {
     let mut handshake = Handshake::accept(local.clone(), cookie, Framing::Packet2);
@@ -519,11 +534,15 @@ pub(crate) fn run_acceptor_state_machine_inner(
                 "WaitPending cannot fire from AwaitingName; \
                  only emitted after challenge_reply on the up_pending path"
             ),
-            // DynamicPeerName: emitted from AwaitingName when the peer's
-            // send_name carries DFLAG_NAME_ME (host-only name field).
-            // The blocking adapter forwards the handshake; consumers needing
-            // the raw host for routing should use the sans-io layer directly.
-            HandshakeEvent::DynamicPeerName { .. } => {}
+            HandshakeEvent::DynamicPeerName { host, .. } => {
+                handle_dynamic_peer_name(
+                    &mut stream,
+                    &mut handshake,
+                    options,
+                    accept_predicate,
+                    host,
+                )?;
+            }
         }
     }
 
@@ -588,11 +607,15 @@ pub(crate) fn run_acceptor_state_machine_inner(
                 // WaitPending: only emitted on the up_pending path; not
                 // expected on the normal acceptor path.
                 HandshakeEvent::WaitPending { .. } => {}
-                // DynamicPeerName: emitted when the connecting peer requests
-                // a dynamic name (DFLAG_NAME_ME). The blocking adapter
-                // forwards the handshake; consumers needing the host for
-                // routing should use the sans-io layer directly.
-                HandshakeEvent::DynamicPeerName { .. } => {}
+                HandshakeEvent::DynamicPeerName { host, .. } => {
+                    handle_dynamic_peer_name(
+                        &mut stream,
+                        &mut handshake,
+                        options,
+                        accept_predicate,
+                        host,
+                    )?;
+                }
             }
         }
     };
@@ -662,13 +685,21 @@ pub(crate) fn run_up_pending_acceptor_handshake_inner(
     local: &HandshakeIdentity,
     cookie: &str,
     options: &AcceptOptions,
+    accept_predicate: &dyn Fn(&NodeName) -> AcceptDecision,
     initial_bytes: &[u8],
 ) -> Result<DistConnection, DistBlockingError> {
     // Reuse the normal acceptor state machine path, but mark the handshake
     // as up_pending so handle_recv_name takes the alive branch.
     let mut handshake = Handshake::accept(local.clone(), cookie, Framing::Packet2);
     handshake.mark_up_pending();
-    run_up_pending_state_machine_inner(stream, local, options, initial_bytes, handshake)
+    run_up_pending_state_machine_inner(
+        stream,
+        local,
+        options,
+        accept_predicate,
+        initial_bytes,
+        handshake,
+    )
 }
 
 /// Drive the up_pending-marked acceptor state machine over the given stream.
@@ -681,6 +712,7 @@ fn run_up_pending_state_machine_inner(
     mut stream: TcpStream,
     local: &HandshakeIdentity,
     options: &AcceptOptions,
+    accept_predicate: &dyn Fn(&NodeName) -> AcceptDecision,
     initial_bytes: &[u8],
     mut handshake: Handshake,
 ) -> Result<DistConnection, DistBlockingError> {
@@ -745,11 +777,15 @@ fn run_up_pending_state_machine_inner(
                 "WaitPending cannot fire from AwaitingName; \
                  only emitted after challenge_reply on the up_pending path"
             ),
-            // DynamicPeerName: emitted from AwaitingName when the peer's
-            // send_name carries DFLAG_NAME_ME (host-only name field).
-            // The blocking adapter forwards the handshake; consumers needing
-            // the raw host for routing should use the sans-io layer directly.
-            HandshakeEvent::DynamicPeerName { .. } => {}
+            HandshakeEvent::DynamicPeerName { host, .. } => {
+                handle_dynamic_peer_name(
+                    &mut stream,
+                    &mut handshake,
+                    options,
+                    accept_predicate,
+                    host,
+                )?;
+            }
         }
     }
 
@@ -823,10 +859,15 @@ fn run_up_pending_state_machine_inner(
                 HandshakeEvent::EarlyStatus { .. } => {}
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
                 HandshakeEvent::FlagNegotiationFailed { .. } => {}
-                // DynamicPeerName: emitted when the connecting peer requests a
-                // dynamic name (DFLAG_NAME_ME). Informational; the consumer
-                // that needs the raw host should use the sans-io layer.
-                HandshakeEvent::DynamicPeerName { .. } => {}
+                HandshakeEvent::DynamicPeerName { host, .. } => {
+                    handle_dynamic_peer_name(
+                        &mut stream,
+                        &mut handshake,
+                        options,
+                        accept_predicate,
+                        host,
+                    )?;
+                }
                 // WaitPending: the sans-io machine paused after validating
                 // challenge_reply on the up_pending path, between
                 // challenge_reply validation and challenge_ack send. This
@@ -1126,6 +1167,69 @@ pub(crate) fn build_dist_connection(
         wakeup_rx: wakeup.rx,
         wakeup_tx: wakeup.tx,
     }
+}
+
+pub(crate) fn handle_dynamic_peer_name(
+    stream: &mut TcpStream,
+    handshake: &mut Handshake,
+    options: &AcceptOptions,
+    accept_predicate: &dyn Fn(&NodeName) -> AcceptDecision,
+    host: String,
+) -> Result<(), DistBlockingError> {
+    let Some(assigner) = options.dynamic_name_assigner.as_ref() else {
+        let status_frame = encode_status_frame(b"not_allowed");
+        stream.write_all(&status_frame).ok();
+        return Err(DistBlockingError::PeerStatusNotAllowed);
+    };
+    let Some((name, creation)) = assigner(&host) else {
+        let status_frame = encode_status_frame(b"not_allowed");
+        stream.write_all(&status_frame).ok();
+        return Err(DistBlockingError::PeerStatusNotAllowed);
+    };
+    let decision = accept_predicate(&name);
+    if !matches!(decision, AcceptDecision::Accept) {
+        let status_frame = encode_status_frame(b"not_allowed");
+        let status_write_error = stream.write_all(&status_frame).err();
+        return Err(DistBlockingError::AcceptRefused {
+            peer: name,
+            decision,
+            status_write_error,
+        });
+    }
+
+    for event in handshake.assign_dynamic_peer(name, creation) {
+        match event {
+            HandshakeEvent::WriteBytes(bytes) => {
+                stream.write_all(&bytes).map_err(|e| {
+                    if is_timeout_error(&e) {
+                        DistBlockingError::Timeout {
+                            stage: TimeoutStage::AcceptHandshakeWrite,
+                        }
+                    } else {
+                        DistBlockingError::Write { source: e }
+                    }
+                })?;
+            }
+            HandshakeEvent::Closed { reason } => return Err(map_close_reason(reason)),
+            HandshakeEvent::AuthFailed { stage } => {
+                return Err(DistBlockingError::AuthFailed { stage });
+            }
+            HandshakeEvent::MissingMandatoryFlag { flag } => {
+                return Err(DistBlockingError::MissingMandatoryFlags {
+                    missing: DFlags::from_bits(flag.bits()),
+                });
+            }
+            HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
+            }
+            HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            other => unreachable!(
+                "assign_dynamic_peer cannot emit {other:?}; \
+                 sans-io contract: only WriteBytes or terminal errors"
+            ),
+        }
+    }
+    Ok(())
 }
 
 /// Resolve a peer `host:port` to a `SocketAddr`, respecting address options.

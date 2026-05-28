@@ -7,6 +7,7 @@
 //!
 //! Reference: `lib/kernel/src/dist_util.erl` (handshake).
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::Instant;
 
@@ -25,6 +26,13 @@ use crate::connection::DistConnection;
 use crate::error::DistTokioError;
 use crate::options::{AcceptDecision, AcceptOptions, AliveResolution, ConnectOptions};
 use crate::transport::AsyncDistState;
+
+#[derive(Debug, Clone, Copy)]
+enum AcceptorMode {
+    Normal,
+    AllowSimultaneous,
+    UpPending,
+}
 
 // ---------------------------------------------------------------------------
 // map_close_reason
@@ -383,27 +391,62 @@ pub(crate) async fn run_acceptor_handshake(
             let mut full_frame = Vec::with_capacity(2 + frame_len);
             full_frame.extend_from_slice(&len_buf);
             full_frame.extend_from_slice(&frame_body);
-            run_acceptor_state_machine(stream, local, cookie, options, &full_frame).await
+            run_acceptor_state_machine(
+                stream,
+                local,
+                cookie,
+                options,
+                &full_frame,
+                AcceptorMode::Normal,
+                accept_predicate,
+            )
+            .await
+        }
+        AcceptDecision::AllowSimultaneous => {
+            let mut full_frame = Vec::with_capacity(2 + frame_len);
+            full_frame.extend_from_slice(&len_buf);
+            full_frame.extend_from_slice(&frame_body);
+            run_acceptor_state_machine(
+                stream,
+                local,
+                cookie,
+                options,
+                &full_frame,
+                AcceptorMode::AllowSimultaneous,
+                accept_predicate,
+            )
+            .await
         }
         AcceptDecision::Refuse => {
             let status_frame = encode_status_frame(b"nok");
             stream.write_all(&status_frame).await.ok();
-            let peer = peer_name_parsed
-                .unwrap_or_else(|| NodeName::parse("unknown@unknown").expect("static valid"));
             Err(DistTokioError::AcceptRefused {
-                peer,
+                peer: peer_name_parsed,
                 decision: AcceptDecision::Refuse,
             })
         }
         AcceptDecision::NotAllowed => {
             let status_frame = encode_status_frame(b"not_allowed");
             stream.write_all(&status_frame).await.ok();
-            let peer = peer_name_parsed
-                .unwrap_or_else(|| NodeName::parse("unknown@unknown").expect("static valid"));
             Err(DistTokioError::AcceptRefused {
-                peer,
+                peer: peer_name_parsed,
                 decision: AcceptDecision::NotAllowed,
             })
+        }
+        AcceptDecision::UpPending => {
+            let mut full_frame = Vec::with_capacity(2 + frame_len);
+            full_frame.extend_from_slice(&len_buf);
+            full_frame.extend_from_slice(&frame_body);
+            run_acceptor_state_machine(
+                stream,
+                local,
+                cookie,
+                options,
+                &full_frame,
+                AcceptorMode::UpPending,
+                accept_predicate,
+            )
+            .await
         }
     }
 }
@@ -414,60 +457,28 @@ async fn run_acceptor_state_machine(
     cookie: &str,
     options: &AcceptOptions,
     initial_bytes: &[u8],
+    mode: AcceptorMode,
+    accept_predicate: &dyn Fn(&NodeName) -> AcceptDecision,
 ) -> Result<DistConnection, DistTokioError> {
     let hs_timeout = options.handshake_timeout;
     let mut handshake = Handshake::accept(local.clone(), cookie, Framing::Packet2);
+    match mode {
+        AcceptorMode::Normal => {}
+        AcceptorMode::AllowSimultaneous => handshake.mark_allow_simultaneous(),
+        AcceptorMode::UpPending => handshake.mark_up_pending(),
+    }
 
     let events = handshake.feed_bytes(initial_bytes);
-    for event in events {
-        match event {
-            HandshakeEvent::WriteBytes(bytes) => {
-                time::timeout(hs_timeout, stream.write_all(&bytes))
-                    .await
-                    .map_err(|_| {
-                        DistTokioError::Write(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "acceptor handshake write timed out",
-                        ))
-                    })?
-                    .map_err(DistTokioError::Write)?;
-            }
-            HandshakeEvent::Closed { reason } => return Err(map_close_reason(reason)),
-            HandshakeEvent::AuthFailed { stage } => {
-                return Err(DistTokioError::AuthFailed { stage });
-            }
-            HandshakeEvent::MissingMandatoryFlag { flag } => {
-                return Err(DistTokioError::MissingMandatoryFlags {
-                    missing: DFlags::from_bits(flag.bits()),
-                });
-            }
-            HandshakeEvent::UnsupportedVersion { peer_supports } => {
-                return Err(DistTokioError::PeerVersionTooOld { peer_supports });
-            }
-            HandshakeEvent::FlagNegotiationFailed { .. } => {}
-            HandshakeEvent::HandshakeComplete { .. } => {
-                unreachable!("HandshakeComplete cannot fire from AwaitingName on the acceptor path")
-            }
-            HandshakeEvent::StatusAlive { .. } => {
-                unreachable!("StatusAlive is initiator-only")
-            }
-            HandshakeEvent::DynamicNameAssigned { .. } => {
-                unreachable!("DynamicNameAssigned is initiator-only")
-            }
-            HandshakeEvent::EarlyStatus { .. } => {
-                unreachable!("EarlyStatus is initiator-only")
-            }
-            HandshakeEvent::ChallengeReplyMismatch { .. } => {
-                unreachable!("ChallengeReplyMismatch cannot fire from AwaitingName")
-            }
-            HandshakeEvent::AcceptorUpPending { .. } => {
-                unreachable!("AcceptorUpPending cannot fire on the normal acceptor path")
-            }
-            HandshakeEvent::WaitPending { .. } => {
-                unreachable!("WaitPending cannot fire from AwaitingName")
-            }
-            HandshakeEvent::DynamicPeerName { .. } => {}
-        }
+    if let Some(done) = dispatch_acceptor_events(
+        &mut stream,
+        &mut handshake,
+        options,
+        accept_predicate,
+        events,
+    )
+    .await?
+    {
+        return finish_acceptor_handshake(stream, handshake, done, local, options).await;
     }
 
     let mut read_buf = vec![0u8; 4096];
@@ -489,47 +500,115 @@ async fn run_acceptor_state_machine(
         }
 
         let events = handshake.feed_bytes(&read_buf[..n]);
-        for event in events {
-            match event {
-                HandshakeEvent::WriteBytes(bytes) => {
-                    time::timeout(hs_timeout, stream.write_all(&bytes))
-                        .await
-                        .map_err(|_| {
-                            DistTokioError::Write(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "acceptor handshake write timed out",
-                            ))
-                        })?
-                        .map_err(DistTokioError::Write)?;
-                }
-                HandshakeEvent::HandshakeComplete {
-                    peer,
-                    negotiated_flags,
-                } => break 'hs (peer, negotiated_flags),
-                HandshakeEvent::AuthFailed { stage } => {
-                    return Err(DistTokioError::AuthFailed { stage });
-                }
-                HandshakeEvent::UnsupportedVersion { peer_supports } => {
-                    return Err(DistTokioError::PeerVersionTooOld { peer_supports });
-                }
-                HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    return Err(DistTokioError::MissingMandatoryFlags {
-                        missing: DFlags::from_bits(flag.bits()),
-                    });
-                }
-                HandshakeEvent::Closed { reason } => return Err(map_close_reason(reason)),
-                HandshakeEvent::StatusAlive { .. } => {}
-                HandshakeEvent::DynamicNameAssigned { .. } => {}
-                HandshakeEvent::EarlyStatus { .. } => {}
-                HandshakeEvent::ChallengeReplyMismatch { .. } => {}
-                HandshakeEvent::FlagNegotiationFailed { .. } => {}
-                HandshakeEvent::AcceptorUpPending { .. } => {}
-                HandshakeEvent::WaitPending { .. } => {}
-                HandshakeEvent::DynamicPeerName { .. } => {}
-            }
+        if let Some(done) = dispatch_acceptor_events(
+            &mut stream,
+            &mut handshake,
+            options,
+            accept_predicate,
+            events,
+        )
+        .await?
+        {
+            break 'hs done;
         }
     };
 
+    finish_acceptor_handshake(
+        stream,
+        handshake,
+        (peer_info, negotiated_flags),
+        local,
+        options,
+    )
+    .await
+}
+
+async fn dispatch_acceptor_events(
+    stream: &mut TcpStream,
+    handshake: &mut Handshake,
+    options: &AcceptOptions,
+    accept_predicate: &dyn Fn(&NodeName) -> AcceptDecision,
+    events: Vec<HandshakeEvent>,
+) -> Result<Option<(PeerInfo, DFlags)>, DistTokioError> {
+    let hs_timeout = options.handshake_timeout;
+    let mut pending = VecDeque::from(events);
+    while let Some(event) = pending.pop_front() {
+        match event {
+            HandshakeEvent::WriteBytes(bytes) => {
+                time::timeout(hs_timeout, stream.write_all(&bytes))
+                    .await
+                    .map_err(|_| {
+                        DistTokioError::Write(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "acceptor handshake write timed out",
+                        ))
+                    })?
+                    .map_err(DistTokioError::Write)?;
+            }
+            HandshakeEvent::HandshakeComplete {
+                peer,
+                negotiated_flags,
+            } => return Ok(Some((peer, negotiated_flags))),
+            HandshakeEvent::AuthFailed { stage } => {
+                return Err(DistTokioError::AuthFailed { stage });
+            }
+            HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                return Err(DistTokioError::PeerVersionTooOld { peer_supports });
+            }
+            HandshakeEvent::MissingMandatoryFlag { flag } => {
+                return Err(DistTokioError::MissingMandatoryFlags {
+                    missing: DFlags::from_bits(flag.bits()),
+                });
+            }
+            HandshakeEvent::Closed { reason } => return Err(map_close_reason(reason)),
+            HandshakeEvent::DynamicPeerName { host, .. } => {
+                let Some(assigner) = options.dynamic_name_assigner.as_ref() else {
+                    let status_frame = encode_status_frame(b"not_allowed");
+                    stream.write_all(&status_frame).await.ok();
+                    return Err(DistTokioError::PeerStatusNotAllowed);
+                };
+                let Some((name, creation)) = assigner(&host) else {
+                    let status_frame = encode_status_frame(b"not_allowed");
+                    stream.write_all(&status_frame).await.ok();
+                    return Err(DistTokioError::PeerStatusNotAllowed);
+                };
+                let decision = accept_predicate(&name);
+                if !matches!(decision, AcceptDecision::Accept) {
+                    let status_frame = encode_status_frame(b"not_allowed");
+                    stream.write_all(&status_frame).await.ok();
+                    return Err(DistTokioError::AcceptRefused {
+                        peer: Some(name),
+                        decision,
+                    });
+                }
+                pending.extend(handshake.assign_dynamic_peer(name, creation));
+            }
+            HandshakeEvent::WaitPending { peer_name } => {
+                if let Some(resolver) = options.wait_pending_resolver.as_ref() {
+                    resolver(peer_name)
+                        .await
+                        .map_err(|source| DistTokioError::WaitPendingRejected { source })?;
+                }
+                pending.extend(handshake.resolve_pending());
+            }
+            HandshakeEvent::AcceptorUpPending { .. }
+            | HandshakeEvent::StatusAlive { .. }
+            | HandshakeEvent::DynamicNameAssigned { .. }
+            | HandshakeEvent::EarlyStatus { .. }
+            | HandshakeEvent::ChallengeReplyMismatch { .. }
+            | HandshakeEvent::FlagNegotiationFailed { .. } => {}
+        }
+    }
+    Ok(None)
+}
+
+async fn finish_acceptor_handshake(
+    stream: TcpStream,
+    handshake: Handshake,
+    (peer_info, negotiated_flags): (PeerInfo, DFlags),
+    local: &HandshakeIdentity,
+    options: &AcceptOptions,
+) -> Result<DistConnection, DistTokioError> {
     let (connection, remainder) = handshake
         .into_connection_with_remainder()
         .expect("HandshakeComplete was observed");

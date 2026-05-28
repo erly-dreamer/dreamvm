@@ -1,8 +1,13 @@
 //! Connect and accept options for the tokio distribution adapter.
 
 use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
+
+use erly_symbols::NodeName;
 
 use crate::error::DistTokioError;
 
@@ -109,18 +114,34 @@ impl ConnectOptions {
     }
 }
 
-/// Decision returned by the accept predicate.
+/// Error returned by an async wait-pending resolver.
+pub type WaitPendingError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+/// Future returned by a wait-pending resolver.
+pub type WaitPendingFuture = Pin<Box<dyn Future<Output = Result<(), WaitPendingError>> + Send>>;
+
+/// Hook called between challenge_reply validation and challenge_ack send in
+/// the up_pending acceptor path.
+pub type WaitPendingResolver = Arc<dyn Fn(NodeName) -> WaitPendingFuture + Send + Sync>;
+
+/// Assigns a concrete node identity to an inbound dynamic-name peer.
 ///
-/// Async subset of `erly_erldist_blocking::AcceptDecision`; simultaneous
-/// connect policy is audited at the node-tokio Mode B/C boundary.
+/// The assigned name is still passed through the listener accept predicate.
+pub type DynamicNameAssigner = Arc<dyn Fn(&str) -> Option<(NodeName, u32)> + Send + Sync>;
+
+/// Decision returned by the accept predicate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcceptDecision {
     /// Accept the incoming connection normally.
     Accept,
+    /// Accept but send status `ok_simultaneous`.
+    AllowSimultaneous,
     /// Refuse the connection (send status `nok`).
     Refuse,
     /// Send status `not_allowed`.
     NotAllowed,
+    /// Enter the up_pending simultaneous-connect path.
+    UpPending,
 }
 
 /// Options for [`crate::bind`].
@@ -158,6 +179,15 @@ pub struct AcceptOptions {
     ///
     /// Default: 16.
     pub max_simultaneous_handshakes: u32,
+    /// Hook called before completing the up_pending path.
+    ///
+    /// Default: `None`, which auto-resolves immediately.
+    pub wait_pending_resolver: Option<WaitPendingResolver>,
+    /// Assign a full name to an inbound dynamic-name peer.
+    ///
+    /// Default: `None`, which rejects dynamic-name inbound peers with
+    /// `not_allowed`.
+    pub dynamic_name_assigner: Option<DynamicNameAssigner>,
 }
 
 impl Default for AcceptOptions {
@@ -171,6 +201,8 @@ impl Default for AcceptOptions {
             backpressure_warn_pct: 50,
             backpressure_recover_pct: 25,
             max_simultaneous_handshakes: 16,
+            wait_pending_resolver: None,
+            dynamic_name_assigner: None,
         }
     }
 }
@@ -188,6 +220,14 @@ impl fmt::Debug for AcceptOptions {
             .field(
                 "max_simultaneous_handshakes",
                 &self.max_simultaneous_handshakes,
+            )
+            .field(
+                "wait_pending_resolver",
+                &self.wait_pending_resolver.as_ref().map(|_| "<resolver>"),
+            )
+            .field(
+                "dynamic_name_assigner",
+                &self.dynamic_name_assigner.as_ref().map(|_| "<assigner>"),
             )
             .finish()
     }

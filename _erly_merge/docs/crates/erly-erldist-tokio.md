@@ -74,12 +74,17 @@ impl DistConnection {
 
 pub struct DistListener { /* opaque */ }
 
+pub struct AcceptedDistHandshake { /* opaque */ }
+
 pub struct AcceptOptions {
     pub epmd_address: SocketAddr,
     pub net_ticktime: Duration,
     pub tick_intensity: u32,
     pub handshake_timeout: Duration,
-    // ... async subset of erly-erldist-blocking::AcceptOptions ...
+    pub max_simultaneous_handshakes: u32,
+    pub wait_pending_resolver: Option<WaitPendingResolver>,
+    pub dynamic_name_assigner: Option<DynamicNameAssigner>,
+    // ... async form of erly-erldist-blocking::AcceptOptions ...
 }
 
 pub async fn bind(
@@ -91,6 +96,8 @@ pub async fn bind(
 
 impl DistListener {
     pub async fn accept(&mut self) -> Result<DistConnection, DistTokioError>;
+    pub async fn accept_handshake(&mut self)
+        -> Result<AcceptedDistHandshake, DistTokioError>;
     pub async fn accept_with_timeout(&mut self, timeout: Duration)
         -> Result<Option<DistConnection>, DistTokioError>;
     pub fn local_addr(&self) -> SocketAddr;
@@ -99,6 +106,10 @@ impl DistListener {
         &mut self,
         predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
     );
+}
+
+impl AcceptedDistHandshake {
+    pub async fn complete(self) -> Result<DistConnection, DistTokioError>;
 }
 
 /// Adapter trait note: `AsyncAdapter` has NO `Waker` associated
@@ -137,7 +148,13 @@ pub enum DistTokioError {
   (preserves the codec's `Closed`-exactly-once contract;
   see ADR 0028).
 - `DistListener` for accepting inbound dist connections
-  (consumed by `erly-node-tokio`).
+  (consumed by `erly-node-tokio`), including split
+  socket-accept / handshake completion for spawned handshake tasks.
+- Acceptor policy parity with the blocking sibling for normal accept,
+  `ok_simultaneous`, `not_allowed`, `nok`, and `up_pending`.
+- Inbound dynamic-name assignment through `dynamic_name_assigner`;
+  assigned names still pass through the accept predicate, and
+  unset or rejected assignments return `not_allowed`.
 - `health_check` for liveness probing.
 - `stats` for per-connection counters (bytes in/out, ticks,
   rpcs, backpressure waterline).
@@ -154,15 +171,8 @@ pub enum DistTokioError {
   core / `LocalSet` consumers.
 
 #### Deferred
-- **Simultaneous-connect accept policy parity.** The async
-  `AcceptDecision` currently supports normal accept / refuse /
-  not-allowed outcomes. The blocking sibling also exposes
-  `AllowSimultaneous` and `UpPending` for OTP's simultaneous
-  connect race path. Before `erly-node-tokio` ships Mode B/C,
-  audit whether those paths are required for the node's v0.1
-  semantics or whether the node can document a narrower policy
-  that refuses racing inbound handshakes. Trigger:
-  `erly-node-tokio` Mode B/C inbound wiring.
+- None at v0.1. The crate ships as a complete I/O adapter for
+  the dist protocol over tokio.
 
 ## Definition of done for v0.1
 
@@ -240,7 +250,6 @@ MSRV per the workspace pin (1.75+ per ADR 0028).
 ## Notes on shape
 
 Direct sibling of `erly-erldist-blocking`. Public API
-mirrors as closely as the sync/async distinction and current
-acceptor policy allow.
+mirrors as closely as the sync/async distinction allows.
 Consumers switching between blocking and async typically
 need only `use` path changes plus `.await` insertion.

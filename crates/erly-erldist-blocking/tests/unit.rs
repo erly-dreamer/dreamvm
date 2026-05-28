@@ -1177,6 +1177,139 @@ fn acceptor_handshake_accept() {
     let _ = initiated; // initiator connected successfully
 }
 
+#[test]
+fn acceptor_handshake_assigns_dynamic_name() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let assigned_name = NodeName::parse("dyn_blocking@127.0.0.1").expect("valid");
+    let assigned_creation = 55;
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        dynamic_name_assigner: Some(Arc::new({
+            let assigned_name = assigned_name.clone();
+            move |host| {
+                assert_eq!(host, "127.0.0.1");
+                Some((assigned_name.clone(), assigned_creation))
+            }
+        })),
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    let initiator_peer = NodeName::parse("acceptor@127.0.0.1").expect("valid");
+    let initiator_handle = thread::spawn(move || {
+        let connect_opts = ConnectOptions {
+            address: Some(listen_addr.ip()),
+            address_family: AddressFamily::V4,
+            connect_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let dynamic_local = HandshakeIdentity::new(
+            NodeName::parse("undefined@127.0.0.1").expect("valid"),
+            0,
+            HandshakeRole::Initiator,
+            DFlags::default().set(DFlag::NameMe),
+        );
+        connect_at(
+            listen_addr,
+            &dynamic_local,
+            &initiator_peer,
+            COOKIE,
+            &connect_opts,
+        )
+    });
+
+    let accepted = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect("accept");
+    let initiated = initiator_handle
+        .join()
+        .expect("thread join")
+        .expect("connect");
+
+    assert_eq!(accepted.peer().name, assigned_name);
+    assert_eq!(accepted.peer().creation, assigned_creation);
+    assert_eq!(initiated.local_node_name(), &assigned_name);
+    assert_eq!(initiated.local_creation(), assigned_creation);
+}
+
+#[test]
+fn acceptor_handshake_applies_predicate_to_dynamic_name() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let assigned_name = NodeName::parse("dyn_blocking_reject@127.0.0.1").expect("valid");
+    let assigned_creation = 56;
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        dynamic_name_assigner: Some(Arc::new({
+            let assigned_name = assigned_name.clone();
+            move |_| Some((assigned_name.clone(), assigned_creation))
+        })),
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    listener.set_accept_predicate(Box::new({
+        let assigned_name = assigned_name.clone();
+        move |name| {
+            assert_eq!(name, &assigned_name);
+            AcceptDecision::NotAllowed
+        }
+    }));
+    let listen_addr = listener.local_addr();
+    let initiator_peer = NodeName::parse("acceptor@127.0.0.1").expect("valid");
+    let initiator_handle = thread::spawn(move || {
+        let connect_opts = ConnectOptions {
+            address: Some(listen_addr.ip()),
+            address_family: AddressFamily::V4,
+            connect_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let dynamic_local = HandshakeIdentity::new(
+            NodeName::parse("undefined@127.0.0.1").expect("valid"),
+            0,
+            HandshakeRole::Initiator,
+            DFlags::default().set(DFlag::NameMe),
+        );
+        connect_at(
+            listen_addr,
+            &dynamic_local,
+            &initiator_peer,
+            COOKIE,
+            &connect_opts,
+        )
+    });
+
+    let accepted = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect_err("dynamic assigned peer should be rejected by predicate");
+    match accepted {
+        DistBlockingError::AcceptRefused {
+            peer,
+            decision: AcceptDecision::NotAllowed,
+            ..
+        } => assert_eq!(peer, assigned_name),
+        other => panic!("expected dynamic AcceptRefused, got {other:?}"),
+    }
+
+    let initiated = initiator_handle.join().expect("thread join");
+    assert!(
+        matches!(initiated, Err(DistBlockingError::PeerStatusNotAllowed)),
+        "dynamic initiator should receive not_allowed; got {initiated:?}"
+    );
+}
+
 /// `accept` with a predicate returning `Refuse` returns `AcceptRefused`.
 #[test]
 fn acceptor_handshake_refuse() {

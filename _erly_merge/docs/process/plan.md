@@ -44,11 +44,10 @@ Scope docs: `docs/crates/erly-node-tokio.md`,
 `docs/crates/erly-erpc-host-tokio.md`.
 
 Definition of done for this chunk:
-- `erly-erldist-tokio` acceptor parity is audited against
-  `erly-erldist-blocking` before depending on it from the node.
-  In particular, decide whether Mode B/C needs
-  `AllowSimultaneous` / `UpPending` support now or can document a
-  narrower v0.1 acceptor policy.
+- `erly-erldist-tokio` acceptor parity stays green for
+  `AllowSimultaneous`, `UpPending`, split accept / handshake
+  driving, and dynamic-name inbound assignment before the node
+  depends on it.
 - `erly-node-tokio` can run Mode B inbound acceptor flow against
   real OTP peers.
 - `erly-node-tokio` can run Mode C EPMD registration and is visible
