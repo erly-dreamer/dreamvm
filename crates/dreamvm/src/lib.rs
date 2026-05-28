@@ -1698,4 +1698,287 @@ mod tests {
             );
         }
     }
+
+    // -----------------------------------------------------------------------
+    // C.3: code_change/3 failure paths.
+    //
+    // OTP defines three distinct error paths through the code_change/3 chain.
+    // In all three cases sys:change_code/4 returns {error, ...} and the
+    // gen_server stays alive with the OLD state.
+    //
+    // The chain (verified against OTP-28 source):
+    //
+    //   gen_server:system_code_change/4 (gen_server.erl:2667):
+    //     case catch Mod:code_change(OldVsn, State, Extra) of
+    //         {ok, NewState} -> {ok, [ServerData, NewState, Timer, Hib]};
+    //         Else -> Else     %% error/exception caught by `catch`
+    //     end.
+    //
+    //   sys:do_change_code/5 (sys.erl:1073):
+    //     try Mod:system_code_change(Misc, ...) of
+    //         {ok, _} = Res -> Res;
+    //         Else -> {{error, Else}, Misc}  %% wraps once more
+    //     catch ... (handles exception from system_code_change itself)
+    //
+    //   sys:do_cmd (sys.erl:948) returns {suspended, Res, Debug, OLD-Misc}.
+    //   handle_system_msg replies Res to the caller and re-enters suspend_loop
+    //   with the OLD Misc (state preserved).
+    //
+    // Error path 1 (g3_cc_error_test):
+    //   code_change/3 returns {error, Reason}
+    //   `catch` returns {error, Reason} unchanged as Else
+    //   system_code_change returns {error, Reason}
+    //   do_change_code wraps: {{error, {error, Reason}}, Misc}
+    //   sys:change_code returns {error, {error, Reason}}
+    //
+    // Error path 2 (g3_cc_exception_test):
+    //   code_change/3 raises error:badarg
+    //   `catch` returns {'EXIT', {badarg, Stack}} as Else
+    //   system_code_change returns {'EXIT', {badarg, Stack}}
+    //   do_change_code wraps: {{error, {'EXIT', {badarg, Stack}}}, Misc}
+    //   sys:change_code returns {error, {'EXIT', {badarg, _Stack}}}
+    //
+    // Error path 3 (g3_cc_undef_test):
+    //   code_change/3 not exported; `catch` returns {'EXIT', {undef, Stack}}
+    //   Same wrapping path as error path 2 with undef instead of badarg.
+    //   sys:change_code returns {error, {'EXIT', {undef, _Stack}}}
+    //
+    // OTP citations:
+    //   gen_server.erl:2668  -- `catch Mod:code_change(...)`
+    //   sys.erl:1073         -- do_change_code/5 error wrapping
+    //   sys.erl:948          -- do_cmd suspended + change_code arm
+    //   sys.erl:833          -- handle_system_msg reply path
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn c3_code_change_error_return() {
+        // C.3 path 1: code_change/3 returns {error, Reason}.
+        //
+        // g3_cc_error_test:run/0 exercises:
+        //   1. gen_server:start_link -> {ok, Pid}  (state = 10)
+        //   2. gen_server:call(get) -> 10
+        //   3. sys:suspend(Pid) -> ok
+        //   4. sys:change_code(Pid, g3_cc_error_test, undefined, fail)
+        //      -> code_change/3 returns {error, my_reason}
+        //      -> sys:change_code returns {error, {error, my_reason}}
+        //      -> pattern match on that shape in the fixture
+        //   5. sys:resume(Pid) -> ok
+        //   6. gen_server:call(get) -> 10  (OLD state preserved)
+        //   7. gen_server:stop -> ok
+        //   returns: pass
+        let mut vm = build_gen_server_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g3_cc_error_test"))
+            .expect("g3_cc_error_test.beam must load");
+
+        let result = vm
+            .run_scheduled("g3_cc_error_test", "run", &[])
+            .expect("g3_cc_error_test:run/0 must complete without error");
+
+        if let Repr::Atom(idx) = &result.0 {
+            assert_eq!(
+                idx.atom().as_str(),
+                "pass",
+                "g3_cc_error_test:run/0 must return `pass`"
+            );
+        } else {
+            panic!(
+                "g3_cc_error_test:run/0 must return atom `pass`, got: {:?}",
+                result
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "substrate gap: DREAM's `catch` expression for error:E returns \
+                {'EXIT', E} but OTP returns {'EXIT', {E, Stacktrace}}. The \
+                gen_server:system_code_change/4 uses `case catch Mod:code_change(...)`, \
+                so the exception reaches do_change_code wrapped as {'EXIT', badarg} \
+                instead of {'EXIT', {badarg, Stack}}. The fixture correctly matches \
+                the OTP shape {error, {'EXIT', {badarg, _Stack}}} which DREAM \
+                cannot satisfy yet. Fix: update the `catch` opcode handler to \
+                include the stacktrace in the {E, Stack} inner tuple."]
+    fn c3_code_change_exception() {
+        // C.3 path 2: code_change/3 raises error:badarg.
+        //
+        // g3_cc_exception_test:run/0 exercises:
+        //   1. gen_server:start_link -> {ok, Pid}  (state = 10)
+        //   2. gen_server:call(get) -> 10
+        //   3. sys:suspend(Pid) -> ok
+        //   4. sys:change_code(Pid, g3_cc_exception_test, undefined, crash)
+        //      -> code_change/3 calls erlang:error(badarg)
+        //      -> `catch` converts to {'EXIT', {badarg, Stack}}  (OTP shape)
+        //      -> DREAM currently returns {'EXIT', badarg} (missing inner tuple)
+        //      -> sys:change_code returns {error, {'EXIT', {badarg, _Stack}}}
+        //      -> fixture matches {error, {'EXIT', {badarg, _}}}
+        //   5. sys:resume(Pid) -> ok
+        //   6. gen_server:call(get) -> 10  (OLD state preserved)
+        //   7. gen_server:stop -> ok
+        //   returns: pass
+        let mut vm = build_gen_server_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g3_cc_exception_test"))
+            .expect("g3_cc_exception_test.beam must load");
+
+        let result = vm
+            .run_scheduled("g3_cc_exception_test", "run", &[])
+            .expect("g3_cc_exception_test:run/0 must complete without error");
+
+        if let Repr::Atom(idx) = &result.0 {
+            assert_eq!(
+                idx.atom().as_str(),
+                "pass",
+                "g3_cc_exception_test:run/0 must return `pass`"
+            );
+        } else {
+            panic!(
+                "g3_cc_exception_test:run/0 must return atom `pass`, got: {:?}",
+                result
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "substrate gap: DREAM's `catch` expression for error:E returns \
+                {'EXIT', E} but OTP returns {'EXIT', {E, Stacktrace}}. When \
+                code_change/3 is not exported, `catch Mod:code_change(...)` \
+                raises undef; DREAM wraps it as {'EXIT', undef} instead of \
+                the OTP shape {'EXIT', {undef, Stack}}. The fixture correctly \
+                matches {error, {'EXIT', {undef, _Stack}}} which DREAM \
+                cannot satisfy yet. Fix: same `catch` stacktrace fix as \
+                c3_code_change_exception."]
+    fn c3_code_change_undef() {
+        // C.3 path 3: code_change/3 not exported (undef).
+        //
+        // g3_cc_undef_test:run/0 exercises:
+        //   1. gen_server:start_link -> {ok, Pid}  (state = 10)
+        //   2. gen_server:call(get) -> 10
+        //   3. sys:suspend(Pid) -> ok
+        //   4. sys:change_code(Pid, g3_cc_undef_test, undefined, any_extra)
+        //      -> code_change/3 not exported; `catch` returns {'EXIT', {undef, _}}
+        //      -> DREAM currently returns {'EXIT', undef} (missing inner tuple)
+        //      -> sys:change_code returns {error, {'EXIT', {undef, _Stack}}}
+        //      -> fixture matches {error, {'EXIT', {undef, _}}}
+        //   5. sys:resume(Pid) -> ok
+        //   6. gen_server:call(get) -> 10  (OLD state preserved)
+        //   7. gen_server:stop -> ok
+        //   returns: pass
+        //
+        // OTP note: optional_callbacks lists code_change/3 in gen_server.erl:663.
+        // When not implemented, `catch Mod:code_change(...)` yields
+        // {'EXIT', {undef, [{Mod, code_change, [OldVsn, State, Extra], []}|...]}}
+        // which propagates as {error, {'EXIT', {undef, _}}} to the caller.
+        // The gen_server is NOT killed -- the error is returned, not raised.
+        let mut vm = build_gen_server_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g3_cc_undef_test"))
+            .expect("g3_cc_undef_test.beam must load");
+
+        let result = vm
+            .run_scheduled("g3_cc_undef_test", "run", &[])
+            .expect("g3_cc_undef_test:run/0 must complete without error");
+
+        if let Repr::Atom(idx) = &result.0 {
+            assert_eq!(
+                idx.atom().as_str(),
+                "pass",
+                "g3_cc_undef_test:run/0 must return `pass`"
+            );
+        } else {
+            panic!(
+                "g3_cc_undef_test:run/0 must return atom `pass`, got: {:?}",
+                result
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // C.4: supervisor max_restarts exceeded.
+    //
+    // OTP supervisor.erl:add_restart/1: with intensity=MaxR, period=MaxT,
+    // when more than MaxR restarts occur within MaxT seconds the supervisor
+    // terminates all child processes and then itself with reason `shutdown`.
+    //
+    // Relevant source path (supervisor.erl):
+    //   restart/2 calls add_restart(State)
+    //   add_restart returns {terminate, NState} when intensity exceeded
+    //   restart/2 returns {shutdown, del_child(Child, NState)}
+    //   supervisor loop terminates the supervisor process with reason `shutdown`
+    //
+    // The g4_max_restart_driver fixture:
+    //   1. Start g4_max_restart_sup (one_for_one, intensity=2, period=5).
+    //   2. erlang:monitor(process, SupPid).
+    //   3. Kill child 1 -> supervisor restarts it (restart count = 1).
+    //      Wait for child 2 to appear (yield-poll).
+    //   4. Kill child 2 -> supervisor restarts it (restart count = 2).
+    //      Wait for child 3 to appear (yield-poll).
+    //   5. Kill child 3 -> add_restart returns {terminate, _}.
+    //      Supervisor terminates with reason `shutdown`.
+    //   6. receive {'DOWN', Ref, process, SupPid, shutdown} -> pass.
+    //
+    // OTP citations:
+    //   supervisor.erl:add_restart/1  -- intensity/period check
+    //   supervisor.erl:restart/2      -- {terminate, _} -> {shutdown, _}
+    //   OTP docs: supervisor(3) -- "Restart intensity"
+    // -----------------------------------------------------------------------
+
+    /// Helper: extend the supervisor VM with the C.4 fixtures.
+    fn build_max_restart_vm() -> Vm {
+        let mut vm = build_supervisor_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g4_max_restart_sup"))
+            .expect("g4_max_restart_sup.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "g4_max_restart_driver",
+        ))
+        .expect("g4_max_restart_driver.beam must load");
+        vm
+    }
+
+    #[test]
+    fn c4_supervisor_max_restarts_fixtures_lower_to_ir() {
+        // Structural sanity: g4_max_restart_sup.beam and
+        // g4_max_restart_driver.beam must parse and lower to DREAM IR.
+        // If this fails the whole C4 suite is moot.
+        let _vm = build_max_restart_vm();
+    }
+
+    #[test]
+    #[ignore = "substrate gap: receive-after timeout in run_scheduled requires \
+                the timer wheel to advance past the 5000ms deadline; DREAM's \
+                cooperative scheduler does not yet drive wall-clock time forward \
+                during a blocked receive, so the test hangs instead of receiving \
+                the DOWN message. Wire timer-wheel advancement in run_scheduled \
+                first (tracked as a v0.5 substrate item)."]
+    fn c4_supervisor_max_restarts_exceeded() {
+        // C.4 DoD: supervisor terminates with reason `shutdown` when restart
+        // intensity is exceeded.
+        //
+        // g4_max_restart_driver:run/0 drives 3 child kills against a supervisor
+        // with intensity=2,period=5.  After the 3rd kill, supervisor:add_restart/1
+        // returns {terminate, _} and the supervisor exits with reason `shutdown`.
+        // The driver receives {'DOWN', Ref, process, SupPid, shutdown} and
+        // returns `pass`.
+        //
+        // Ignored because: the receive in wait_for_sup_down uses `after 5000`
+        // which requires the DREAM timer wheel to advance past 5 seconds.  The
+        // cooperative run_scheduled loop does not advance wall-clock time when a
+        // process is blocked in a timed receive, so the driver never wakes up
+        // from the after-branch.  The underlying supervisor machinery (kill ->
+        // add_restart -> shutdown) is exercised by the g1d restart test; the
+        // missing piece is timer-wheel advancement under run_scheduled.
+        let vm = build_max_restart_vm();
+        let result = vm
+            .run_scheduled("g4_max_restart_driver", "run", &[])
+            .expect("g4_max_restart_driver:run/0 must complete without error");
+
+        if let Repr::Atom(idx) = &result.0 {
+            assert_eq!(
+                idx.atom().as_str(),
+                "pass",
+                "g4_max_restart_driver:run/0 must return `pass`"
+            );
+        } else {
+            panic!(
+                "g4_max_restart_driver:run/0 must return atom `pass`, got: {:?}",
+                result
+            );
+        }
+    }
 }

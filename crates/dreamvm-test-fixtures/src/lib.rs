@@ -111,6 +111,36 @@ static ETS_BASIC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_basic_test.b
 static G3_CODE_CHANGE_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_code_change_test.beam");
 
 // ---------------------------------------------------------------------------
+// C.3 failure-path fixtures: code_change/3 error paths.
+// Verify OTP semantics for the three code_change failure modes:
+//   g3_cc_error_test:     code_change/3 returns {error, Reason}
+//                         -> sys:change_code returns {error, {error, Reason}}
+//                         -> server survives, state unchanged.
+//   g3_cc_exception_test: code_change/3 raises error:badarg
+//                         -> sys:change_code returns {error, {'EXIT', {badarg, _}}}
+//                         -> server survives, state unchanged.
+//   g3_cc_undef_test:     code_change/3 not exported (undef)
+//                         -> sys:change_code returns {error, {'EXIT', {undef, _}}}
+//                         -> server survives, state unchanged.
+// OTP: gen_server.erl:2668 (catch), sys.erl:do_change_code/5 (error wrapping).
+// ---------------------------------------------------------------------------
+
+static G3_CC_ERROR_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_error_test.beam");
+static G3_CC_EXCEPTION_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_exception_test.beam");
+static G3_CC_UNDEF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_undef_test.beam");
+
+// ---------------------------------------------------------------------------
+// C.4 supervisor max_restarts fixture.
+// Exercises the exceeded-intensity path in supervisor.erl:add_restart/1.
+// With intensity=2,period=5: three kills within the window exceed the limit;
+// the supervisor terminates itself with reason `shutdown`.
+// OTP: supervisor.erl:add_restart/1, restart/2.
+// ---------------------------------------------------------------------------
+
+static G4_MAX_RESTART_SUP_BEAM: &[u8] = include_bytes!("../fixtures/g4_max_restart_sup.beam");
+static G4_MAX_RESTART_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g4_max_restart_driver.beam");
+
+// ---------------------------------------------------------------------------
 // OTP behaviour modules from the pinned OTP installation.
 // Source: OTP 28.3, stdlib-7.2, kernel-10.5.
 // These are the canonical .beam files DREAM must be compatible with.
@@ -180,7 +210,13 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // v0.4 A5 fix-pass: ETS basic round-trip.
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
         // v0.4 G3: hot reload polish (code_change/3 callback chain).
+        "g3_cc_error_test" => G3_CC_ERROR_TEST_BEAM,
+        "g3_cc_exception_test" => G3_CC_EXCEPTION_TEST_BEAM,
+        "g3_cc_undef_test" => G3_CC_UNDEF_TEST_BEAM,
         "g3_code_change_test" => G3_CODE_CHANGE_TEST_BEAM,
+        // C.4 supervisor max_restarts exceeded.
+        "g4_max_restart_sup" => G4_MAX_RESTART_SUP_BEAM,
+        "g4_max_restart_driver" => G4_MAX_RESTART_DRIVER_BEAM,
         "select_arity_test" => SELECT_ARITY_TEST_BEAM,
         "trim_test" => TRIM_TEST_BEAM,
         "try_catch_test" => TRY_CATCH_TEST_BEAM,
@@ -256,7 +292,12 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g1d_sup_driver",
         "g1d_sup_probe",
         "g1d_sup_smoke",
+        "g3_cc_error_test",
+        "g3_cc_exception_test",
+        "g3_cc_undef_test",
         "g3_code_change_test",
+        "g4_max_restart_driver",
+        "g4_max_restart_sup",
         "gc_stress",
         "guards",
         "jump_test",
@@ -351,8 +392,9 @@ mod tests {
         // + 5 G1d (sup_driver, sup_smoke, sup_probe, sup_drv, statem)
         // + 15 OTP + 8 A1a + 1 A1b (try_catch_test) + 1 A1c (fun_call_test)
         // + 1 A1d (recv_marker_test) + 1 A5 (ets_basic_test)
-        // + 1 G3 (g3_code_change_test) = 45.
-        assert_eq!(names.len(), 45, "expected 45 fixtures; got {names:?}");
+        // + 1 G3 (g3_code_change_test) + 3 C3 (g3_cc_{error,exception,undef}_test)
+        // + 2 C4 (g4_max_restart_{sup,driver}) = 50.
+        assert_eq!(names.len(), 50, "expected 50 fixtures; got {names:?}");
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
@@ -446,7 +488,12 @@ mod tests {
             "g1d_sup_driver",
             "g1d_sup_probe",
             "g1d_sup_smoke",
+            "g3_cc_error_test",
+            "g3_cc_exception_test",
+            "g3_cc_undef_test",
             "g3_code_change_test",
+            "g4_max_restart_driver",
+            "g4_max_restart_sup",
             "gc_stress",
             "guards",
             "jump_test",
