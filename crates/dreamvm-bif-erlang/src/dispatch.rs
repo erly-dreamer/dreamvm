@@ -46,6 +46,10 @@ use crate::stdlib::{
     bif_raise_3_inner, bif_raise_inner, bif_size_inner, bif_subtract_op_inner, bif_tl_inner,
     bif_tuple_size_inner, bif_tuple_to_list_inner, bif_yield_0_inner,
 };
+use crate::term_to_binary::{
+    TERM_TO_BINARY_COST, bif_binary_to_term_1_inner, bif_binary_to_term_2_inner,
+    bif_term_to_binary_1_inner, bif_term_to_binary_2_inner,
+};
 use crate::type_tests::{TYPE_TEST_COST, bif_is_atom_inner, bif_is_integer_inner};
 
 // ---------------------------------------------------------------------------
@@ -409,6 +413,30 @@ fn shim_phash2_1(args: &[Term]) -> Result<Term, Exception> {
 fn shim_phash2_2(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_phash2_2_inner(args[0].clone(), args[1].clone())
+}
+
+// --- term_to_binary / binary_to_term (B.5) --------------------------------
+// The external-term-format codec. The conversion + codec live in dreamvm-etf
+// (layer 5). See `crate::term_to_binary`.
+
+fn shim_term_to_binary_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_term_to_binary_1_inner(args[0].clone())
+}
+
+fn shim_term_to_binary_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_term_to_binary_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_binary_to_term_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_binary_to_term_1_inner(args[0].clone())
+}
+
+fn shim_binary_to_term_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_binary_to_term_2_inner(args[0].clone(), args[1].clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -897,6 +925,38 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: IO_FORMAT_COST,
         func: shim_io_fwrite_3,
+    },
+    // --- term_to_binary / binary_to_term (B.5) ---
+    // External-term-format codec. Phoenix uses these for ETS storage of
+    // arbitrary terms, distributed RPC, and serialised state. The conversion
+    // lives in dreamvm-etf (layer 5). See `crate::term_to_binary`.
+    BifEntry {
+        module: "erlang",
+        function: "term_to_binary",
+        arity: 1,
+        cost: TERM_TO_BINARY_COST,
+        func: shim_term_to_binary_1,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "term_to_binary",
+        arity: 2,
+        cost: TERM_TO_BINARY_COST,
+        func: shim_term_to_binary_2,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "binary_to_term",
+        arity: 1,
+        cost: TERM_TO_BINARY_COST,
+        func: shim_binary_to_term_1,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "binary_to_term",
+        arity: 2,
+        cost: TERM_TO_BINARY_COST,
+        func: shim_binary_to_term_2,
     },
 ];
 

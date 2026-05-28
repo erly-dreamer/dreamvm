@@ -9,9 +9,8 @@ description = "Erlang distribution client: initiator-only; consumes erly-erldist
 [dependencies]
 dreamvm-term        = { path = "../dreamvm-term" }
 dreamvm-error       = { path = "../dreamvm-error" }
+dreamvm-etf         = { path = "../dreamvm-etf" }
 dreamvm-atom-table  = { path = "../dreamvm-atom-table" }
-num-bigint          = { workspace = true }
-num-traits          = { workspace = true }
 dreamvm-mailbox     = { path = "../dreamvm-mailbox" }
 dreamvm-process     = { path = "../dreamvm-process" }
 erly-symbols        = { workspace = true }
@@ -23,6 +22,9 @@ tokio               = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# Used by the etf_cross_version_roundtrip test to build bignum fixtures; the
+# crate's own source no longer touches num-bigint after the term_conv dedup.
+num-bigint = { workspace = true }
 
 [lints]
 workspace = true

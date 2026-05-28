@@ -45,6 +45,7 @@ pub(crate) mod logger_stub;
 mod phash2;
 pub mod process;
 pub(crate) mod stdlib;
+mod term_to_binary;
 mod type_tests;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry};
