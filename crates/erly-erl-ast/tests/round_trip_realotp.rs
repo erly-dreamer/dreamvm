@@ -37,7 +37,9 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+
+mod common;
 
 use erly_beam_format::{DebugInfo, ParsedBeam};
 use erly_erl_ast::{Module, for_equivalence, parse_forms, print_module};
@@ -109,37 +111,16 @@ fn nested_round_trips() {
 /// `false` when the binary is absent so the test returns early instead of
 /// failing in a toolchain-less environment.
 fn escript_available() -> bool {
-    let available = otp_command("escript")
+    let available = common::otp_command("escript")
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok();
-    if !available && matrix_row_required() {
+    if !available && common::matrix_row_required() {
         panic!("escript unavailable for selected OTP row");
     }
     available
-}
-
-fn otp_command(program: &str) -> Command {
-    match std::env::var("ERLY_OTP_VERSION") {
-        Ok(version) if !version.trim().is_empty() => {
-            let mut cmd = Command::new("mise");
-            cmd.arg("exec")
-                .arg(format!("erlang@{}", version.trim()))
-                .arg("--")
-                .arg(program);
-            cmd
-        }
-        _ => Command::new(program),
-    }
-}
-
-fn matrix_row_required() -> bool {
-    std::env::var("ERLY_OTP_VERSION")
-        .ok()
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false)
 }
 
 fn assert_round_trips(beam: &[u8], desc: &str) {
@@ -215,7 +196,7 @@ fn probe_path() -> PathBuf {
 /// On failure, status is `"error:<reason>"` and etf_hex is empty.
 fn probe_round_trip(source: &str, desc: &str) -> (String, String) {
     let probe = probe_path();
-    let mut child = otp_command("escript")
+    let mut child = common::otp_command("escript")
         .arg(&probe)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

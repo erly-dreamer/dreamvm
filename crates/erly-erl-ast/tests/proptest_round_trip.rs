@@ -46,7 +46,9 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+
+mod common;
 
 use erly_erl_ast::{
     Anno, BinOpKind, Clause, Expr, Form, FunRef, ListKind, Module, TypeExpr, TypeKind, TypeVar,
@@ -487,12 +489,16 @@ fn wrap_in_module(form: Form) -> Module {
 // ---------------------------------------------------------------------------
 
 fn escript_available() -> bool {
-    Command::new("escript")
+    let available = common::otp_command("escript")
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok()
+        .is_ok();
+    if !available && common::matrix_row_required() {
+        panic!("escript unavailable for selected OTP row");
+    }
+    available
 }
 
 fn probe_path() -> PathBuf {
@@ -513,7 +519,7 @@ fn probe_path() -> PathBuf {
 // Returns a Vec<(description, Result<etf_bytes, error_message>)>.
 fn probe_batch(pairs: &[(String, String)]) -> Vec<(String, Result<Vec<u8>, String>)> {
     let probe = probe_path();
-    let mut child = Command::new("escript")
+    let mut child = common::otp_command("escript")
         .arg(&probe)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
