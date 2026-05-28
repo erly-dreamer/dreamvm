@@ -6,7 +6,7 @@
 //!
 //! Reference: `stdlib/src/io.erl:1668` and `kernel/src/group.erl`.
 
-use erly_etf::{Term, decode_string};
+use erly_etf::Term;
 use erly_symbols::{Pid, Ref};
 
 /// A decoded io_protocol request.
@@ -59,7 +59,16 @@ pub(crate) struct IoEnvelope {
 
 /// Try to decode a raw `Term` as an `{io_request, From, MRef, Request}` envelope.
 ///
-/// Returns `None` if the term does not match the outer io_request shape.
+/// Returns `None` only when the term is **not** a recognizable io_request
+/// envelope (wrong tag, wrong outer shape, or a non-pid `From`). In that
+/// case the caller correctly ignores the message.
+///
+/// When the envelope IS recognizable (`io_request` atom + pid From + ref
+/// MRef) but the `Request` body is unrecognized, this still returns
+/// `Some(IoEnvelope { request: IoRequest::Other(..) })` so that
+/// `handle_mailbox_event` replies `{error, request}` rather than silently
+/// dropping the message. OTP's `group.erl:499-500` has the same catch-all:
+/// any `{io_request, From, ReplyAs, _Req}` with a pid From gets a reply.
 pub(crate) fn try_decode_envelope(term: &Term) -> Option<IoEnvelope> {
     let els = match term {
         Term::Tuple(e) if e.len() == 4 => e,
@@ -70,12 +79,17 @@ pub(crate) fn try_decode_envelope(term: &Term) -> Option<IoEnvelope> {
     }
     let from = match &els[1] {
         Term::Pid(p) => p.clone(),
+        // Non-pid From: not a valid io_request; ignore.
         _ => return None,
     };
     let mref = match &els[2] {
         Term::Reference(r) => r.clone(),
+        // Non-ref ReplyAs: not a valid io_request; ignore.
         _ => return None,
     };
+    // Request body may be anything -- decode_request always returns a valid
+    // IoRequest (falling back to IoRequest::Other for unrecognized shapes).
+    // The caller will reply {error, request} for Other variants.
     let request = decode_request(&els[3]);
     Some(IoEnvelope {
         from,
@@ -104,12 +118,19 @@ fn decode_put_chars(els: &[Term]) -> IoRequest {
     match els.len() {
         3 => IoRequest::PutChars {
             encoding: Some(els[1].clone()),
-            text: match charlist_or_binary_to_string(&els[2]) {
+            text: match chardata_to_string(&els[2]) {
                 Some(text) => text,
                 None => return IoRequest::Other(Term::Tuple(els.to_vec())),
             },
         },
-        2 => match charlist_or_binary_to_string(&els[1]) {
+        // Backward-compat 2-tuple: `{put_chars, Binary}`.
+        //
+        // OTP sends this when `net_kernel:dflag_unicode_io/1` is false
+        // (old-style node). The binary is encoded latin1 -- each byte
+        // is a codepoint in the 0x00-0xFF range, NOT UTF-8.
+        //
+        // Reference: `stdlib/src/io.erl:1786-1789`.
+        2 => match decode_bc_chardata(&els[1]) {
             Some(text) => IoRequest::PutChars {
                 encoding: None,
                 text,
@@ -152,11 +173,11 @@ fn decode_put_chars_mfa(els: &[Term]) -> IoRequest {
 }
 
 fn format_io_text(format: &Term, args: &Term) -> Option<String> {
-    let format = charlist_or_binary_to_string(format)?;
+    let format = chardata_to_string(format)?;
     if format == "~s" || format == "~s~n" {
         let args = collect_proper_list(args)?;
         if args.len() == 1 {
-            let mut text = charlist_or_binary_to_string(&args[0])?;
+            let mut text = chardata_to_string(&args[0])?;
             if format.ends_with("~n") {
                 text.push('\n');
             }
@@ -193,9 +214,123 @@ fn collect_proper_list(term: &Term) -> Option<Vec<Term>> {
     }
 }
 
-pub(crate) fn charlist_or_binary_to_string(term: &Term) -> Option<String> {
+/// Decode OTP chardata (deep iolist or binary) to a Rust `String`.
+///
+/// OTP's `unicode:characters_to_binary` accepts **deep iolists**: proper
+/// lists whose elements may be integer codepoints, binaries (UTF-8), or
+/// further nested iolists. This mirrors that contract for put_chars
+/// chardata that arrives with an encoding qualifier (unicode or latin1).
+///
+/// `erly_etf::decode_string` only handles flat charlists; this function
+/// adds the recursion layer on top. The binary leaves are decoded as UTF-8,
+/// which is correct for the 3-element `{put_chars, unicode, Chars}` path
+/// (and for the charlist case generally, since codepoints > 0xFF are valid
+/// unicode chardata).
+///
+/// The 2-tuple backward-compat path uses [`decode_bc_chardata`] instead,
+/// where binary leaves are latin1.
+pub(crate) fn chardata_to_string(term: &Term) -> Option<String> {
+    let mut buf = String::new();
+    flatten_chardata(term, &mut buf)?;
+    Some(buf)
+}
+
+/// Recursively flatten an OTP chardata term into `buf`.
+///
+/// Chardata leaves are:
+/// - `Binary` -- UTF-8 encoded bytes.
+/// - `SmallInteger` / `Integer` (non-negative) -- unicode codepoints.
+/// - `Nil` -- empty (contributes nothing).
+///
+/// A chardata list may contain any mix of those leaf types and further
+/// nested proper lists of chardata. An improper list tail or a list element
+/// that is neither a codepoint, a binary, nor a nested list is a wire-shape
+/// mismatch and returns `None`.
+fn flatten_chardata(term: &Term, buf: &mut String) -> Option<()> {
     match term {
-        Term::Binary(_) | Term::Nil | Term::List { .. } => decode_string(term).ok(),
+        Term::Nil => {}
+        Term::Binary(bytes) => {
+            let s = std::str::from_utf8(bytes).ok()?;
+            buf.push_str(s);
+        }
+        Term::SmallInteger(n) => {
+            let c = char::from_u32(u32::from(*n))?;
+            buf.push(c);
+        }
+        Term::Integer(n) if *n >= 0 => {
+            let c = char::from_u32(*n as u32)?;
+            buf.push(c);
+        }
+        Term::List { elements, tail } => {
+            // Proper list only: a non-Nil tail is a malformed chardata shape.
+            if !matches!(**tail, Term::Nil) {
+                return None;
+            }
+            for e in elements {
+                flatten_chardata(e, buf)?;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Decode the backward-compat 2-tuple `{put_chars, Chars}` chardata.
+///
+/// When `dflag_unicode_io` is false (old-style node), OTP encodes the
+/// text into a `latin1` binary before sending it as `{put_chars, Binary}`.
+/// Each byte in that binary is a latin1 codepoint (0x00-0xFF), not UTF-8.
+///
+/// For a charlist in this position (OTP falls back to the original list
+/// when `characters_to_binary` would fail; `stdlib/src/io.erl:1790-1794`),
+/// treat it the same way: integer elements are latin1 codepoints, so any
+/// byte value 0-255 is valid.
+///
+/// Reference: `stdlib/src/io.erl:1786-1795`.
+fn decode_bc_chardata(term: &Term) -> Option<String> {
+    match term {
+        Term::Binary(bytes) => {
+            // Each byte is a latin1 codepoint; all are valid Unicode
+            // scalar values (U+0000-U+00FF).
+            Some(bytes.iter().map(|&b| b as char).collect())
+        }
+        Term::Nil => Some(String::new()),
+        Term::List { .. } => {
+            // Charlist in the bc path: flatten with latin1 semantics.
+            let mut buf = String::new();
+            flatten_bc_chardata(term, &mut buf)?;
+            Some(buf)
+        }
         _ => None,
     }
+}
+
+/// Flatten a charlist with latin1 codepoint semantics.
+///
+/// Used for the 2-tuple `{put_chars, Chars}` path where integer elements
+/// are latin1 bytes (0-255), not arbitrary Unicode codepoints.
+fn flatten_bc_chardata(term: &Term, buf: &mut String) -> Option<()> {
+    match term {
+        Term::Nil => {}
+        Term::Binary(bytes) => {
+            buf.extend(bytes.iter().map(|&b| b as char));
+        }
+        // SmallInteger is u8 (0-255), always a valid latin1 codepoint.
+        Term::SmallInteger(n) => {
+            buf.push(*n as char);
+        }
+        Term::Integer(n) if *n >= 0 && *n <= 255 => {
+            buf.push(*n as u8 as char);
+        }
+        Term::List { elements, tail } => {
+            if !matches!(**tail, Term::Nil) {
+                return None;
+            }
+            for e in elements {
+                flatten_bc_chardata(e, buf)?;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
 }
