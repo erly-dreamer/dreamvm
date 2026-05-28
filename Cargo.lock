@@ -1146,12 +1146,14 @@ dependencies = [
  "dreamvm-interp",
  "dreamvm-ir",
  "dreamvm-loader",
+ "dreamvm-port",
  "dreamvm-process",
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
  "erly-symbols",
  "serde",
+ "tokio",
  "toml 0.8.23",
 ]
 

@@ -4604,8 +4604,86 @@ fn resolve_label(module: &DreamModule, label: Label) -> Result<usize, InterpErro
 }
 
 // ---------------------------------------------------------------------------
-// raise_exception -- route an exception through the catch/try frame stack
+// raise_exception + build_stacktrace_term
 // ---------------------------------------------------------------------------
+
+/// Build a `[{M, F, A, []}]` stacktrace term from the interpreter call stack.
+///
+/// Walks the call stack (most recent first) plus the current execution position,
+/// and emits one entry per frame whose function can be identified via
+/// `DreamModule::function_at_ip`.
+///
+/// The innermost frame is the raise site: `cur_module` + `cur_ip`. Each
+/// `ReturnFrame` in `call_stack` contributes a frame for its caller
+/// (the address execution would return to).  Cross-module frames carry
+/// `return_module`; intra-module frames inherit the module from the frame
+/// above them on the stack.
+///
+/// Capped at `dreamvm_error::DEFAULT_BACKTRACE_SIZE` frames, matching OTP's
+/// `erts_backtrace_depth` default of 8.
+///
+/// OTP source: `beam_common.c::build_stacktrace` -- iterates `s->trace[]`
+/// (saved continuation pointers) and calls `erts_lookup_function_info`
+/// on each, building `{Mod, Fun, Arity, []}` tuples via `erts_build_mfa_item`.
+fn build_stacktrace_term(
+    cur_module: &DreamModule,
+    cur_ip: usize,
+    call_stack: &[ReturnFrame],
+) -> Term {
+    let cap = dreamvm_error::DEFAULT_BACKTRACE_SIZE;
+    let mut frames: Vec<Term> = Vec::with_capacity(cap);
+
+    // Helper: emit one {M, F, A, []} tuple for the given module + ip, if the
+    // function can be identified.
+    let push_frame = |m: &DreamModule, ip: usize, frames: &mut Vec<Term>| {
+        if frames.len() >= cap {
+            return;
+        }
+        if let Some(func) = m.function_at_ip(ip) {
+            let mod_term = Term(Repr::Atom(m.name.clone()));
+            let fun_term = Term(Repr::Atom(func.name.clone()));
+            let arity_term = Term(Repr::Int(func.arity as i64));
+            let info_term = Term(Repr::Nil); // [] -- no source location at v0.4
+            frames.push(Term(Repr::Tuple(vec![
+                mod_term, fun_term, arity_term, info_term,
+            ])));
+        }
+    };
+
+    // Innermost frame: the raise site.
+    push_frame(cur_module, cur_ip, &mut frames);
+
+    // Walk the call stack from top (most recent caller) to bottom.
+    // `call_stack` is ordered bottom-to-top (index 0 = outermost), so we
+    // iterate in reverse.
+    let mut active_module: Option<Arc<DreamModule>> = None;
+    for ret_frame in call_stack.iter().rev() {
+        let m: &DreamModule = match &ret_frame.return_module {
+            Some(arc) => {
+                active_module = Some(Arc::clone(arc));
+                arc
+            }
+            None => {
+                // Intra-module frame: use the last cross-module module, or fall
+                // back to `cur_module` (the innermost module is the right owner
+                // for the first chain of intra-module frames).
+                match &active_module {
+                    Some(arc) => arc,
+                    None => cur_module,
+                }
+            }
+        };
+        push_frame(m, ret_frame.return_ip, &mut frames);
+    }
+
+    // Materialise as an Erlang list (cons-chain), most-recent frame first.
+    // Build from the tail end so the final list has most-recent frame at head.
+    let mut list = Term(Repr::Nil);
+    for entry in frames.into_iter().rev() {
+        list = Term(Repr::Cons(Box::new((entry, list))));
+    }
+    list
+}
 
 /// Handle a raised exception, routing it to the nearest catch/try frame.
 ///
@@ -4614,29 +4692,14 @@ fn resolve_label(module: &DreamModule, label: Label) -> Result<usize, InterpErro
 /// depth it was when the frame was pushed, and returns `Ok((handler_ip, module))`
 /// so the dispatch loop can resume there.
 ///
-/// The returned `module` is the one that was active when the catch/try frame
-/// was pushed. For cross-module exception unwinding (e.g. exception raised in
-/// `gen` while a `try` frame was pushed in `proc_lib`), the handler label
-/// belongs to `proc_lib` so execution must resume in that module. The caller
-/// (`raise_exc!` macro) must restore `cur_module` to the returned value before
-/// continuing.
-///
-/// If no catch frame exists, returns `Err(InterpError::Exception(exc))` so
-/// the exception propagates to the caller (the scheduler or `call_function`).
-///
 /// ## Register layout on handler entry
 ///
-/// This follows the C BEAM's convention established in `handle_error` in
-/// `erts/emulator/beam/beam_common.c:468-558`:
+/// Per OTP `beam_common.c:524-545`:
 ///
-/// - X[0] = `NON_VALUE` sentinel (signals "exception path" to `catch_end`
-///   and `try_case`)
+/// - X[0] = `NON_VALUE` sentinel (signals "exception path" to `catch_end`/`try_case`)
 /// - X[1] = exception reason term (the `fvalue`)
-/// - X[2] = stacktrace (empty list for now; full materialisation deferred)
+/// - X[2] = stacktrace as `[{M,F,A,[]}]` list (G2-main stacktrace materialisation)
 /// - X[3] = class atom (`error`, `exit`, or `throw`)
-///
-/// OTP source: `beam_common.c:524-545` (the register setup before jumping
-/// to the catch handler in `handle_error`).
 fn raise_exception<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -4683,6 +4746,16 @@ fn raise_exception<P: SchedulingPolicy>(
     if let Some(frame) = process.catch_stack.pop() {
         // Pop the parallel module entry in sync with the catch frame.
         let handler_module_arc = process.module_catch_stack.pop();
+
+        // Capture the stacktrace BEFORE truncating the call stack.
+        //
+        // OTP: `save_stacktrace` in `beam_common.c:880` is called before
+        // `handle_error` unwinds the E-stack. We mirror this by building the
+        // trace from the live call stack before truncation.
+        //
+        // G2-main post-mortem #I.
+        let stacktrace_term = build_stacktrace_term(module, process.ip, &process.call_stack);
+
         // Unwind the call stack to the depth it was at the catch/try entry.
         let target_depth = frame.stack_depth as usize;
         if process.call_stack.len() > target_depth {
@@ -4704,8 +4777,13 @@ fn raise_exception<P: SchedulingPolicy>(
         // Set up exception registers per OTP beam_common.c:524-545.
         process.x_regs[0] = Term::NON_VALUE;
         process.x_regs[1] = exc.value.clone();
-        // X[2] = stacktrace (empty list; full materialisation deferred to G2).
-        process.x_regs[2] = Term(Repr::Nil);
+        // X[2] = stacktrace as [{M,F,A,[]}] list (G2-main stacktrace materialisation).
+        //
+        // OTP: `beam_common.c:524` -- `reg[2] = *s` where `s` is the saved
+        // stack-trace bignum pointer. On the Erlang side, `erlang:get_stacktrace/0`
+        // (now superseded by the `try ... catch ... -> Stacktrace` syntax) returns
+        // this value. The catch handler receives it directly as X[2].
+        process.x_regs[2] = stacktrace_term;
         // X[3] = class atom.
         let class_str = exc.class.as_str();
         use std::sync::OnceLock;

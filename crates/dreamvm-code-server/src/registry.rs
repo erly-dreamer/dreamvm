@@ -73,10 +73,20 @@ pub struct ModuleEntry {
     pub curr: Option<Arc<DreamModule>>,
     /// Old generation awaiting purge.
     pub old: Option<Arc<DreamModule>>,
-    /// Raw loader representation (retained for `module_info` queries).
+    /// Raw loader representation for `curr` (retained for `module_info` queries).
     ///
-    /// Always the representation corresponding to `curr`.
+    /// Symmetric with `curr`: updated in step with `curr` on every load/upgrade.
     pub repr: Option<Arc<ModuleRepr>>,
+    /// Raw loader representation for `old` (retained for `module_info` queries).
+    ///
+    /// Symmetric with `old`: set when `curr` is promoted to `old`, cleared when
+    /// `old` is purged. Restored to `repr` on `on_load` rollback so that
+    /// `module_info` queries against the restored version remain correct.
+    ///
+    /// Post-mortem #2: `repr` was a single slot that was always overwritten on
+    /// load. When `on_load` fails and the old version is restored, `repr` now
+    /// correctly reflects the old version's representation.
+    pub repr_old: Option<Arc<ModuleRepr>>,
 }
 
 impl ModuleEntry {
@@ -86,6 +96,7 @@ impl ModuleEntry {
             curr: None,
             old: None,
             repr: None,
+            repr_old: None,
         }
     }
 }
@@ -200,7 +211,10 @@ impl CodeServer {
             }
             (Some(_), None) => {
                 // curr exists, old slot is free -- promote curr -> old.
+                // Mirror repr into repr_old so module_info queries against
+                // the old generation work after rollback (post-mortem #2).
                 entry.old = entry.curr.take();
+                entry.repr_old = entry.repr.clone();
                 entry.curr = Some(module);
                 entry.repr = Some(repr);
                 LoadResult::Upgraded
@@ -294,6 +308,7 @@ impl CodeServer {
         }
 
         entry.old = None;
+        entry.repr_old = None;
         true
     }
 
@@ -315,9 +330,10 @@ impl CodeServer {
 
         let old_name = name.clone();
         let killed = kill_processes_in_old(processes, &old_name);
-        // After signaling, remove old generation.
+        // After signaling, remove old generation and its repr.
         if let Some(e) = self.modules.get_mut(name) {
             e.old = None;
+            e.repr_old = None;
         }
         killed
     }

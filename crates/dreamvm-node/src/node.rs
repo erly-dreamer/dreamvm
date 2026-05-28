@@ -349,15 +349,13 @@ impl DreamNode {
                 if proc_table.send(&target, msg) {
                     // Wakeup: push the resolved pid so the scheduler can
                     // transition any process parked in Waiting to Runnable.
-                    // `pending_signal_wakeups` is the general wakeup buffer
-                    // that the scheduler drains at the end of each slot; the
-                    // name "signal" is historical -- it covers both message
-                    // and signal wakeups (see `dreamvm-sched::Scheduler`).
+                    // `pending_wakeups` is the general wakeup buffer
+                    // that the scheduler drains at the end of each slot.
                     //
                     // OTP: `dist.c case DOP_REG_SEND` calls `erts_queue_message`
                     // which internally calls `erts_proc_notify_new_msg` if the
                     // target is `Waiting`.
-                    proc_table.pending_signal_wakeups.push(target.clone());
+                    proc_table.pending_wakeups.push(target.clone());
                     RouteOutcome::Delivered { to: target }
                 } else {
                     // Pid was in the name table but the process has since
@@ -387,7 +385,7 @@ impl DreamNode {
     pub fn push_signal(&self, to: &ErlPid, signal: Signal, proc_table: &mut ProcessTable) -> bool {
         if let Some(proc) = proc_table.get_mut(to) {
             proc.push_signal(signal);
-            proc_table.pending_signal_wakeups.push(to.clone());
+            proc_table.pending_wakeups.push(to.clone());
             true
         } else {
             false
@@ -620,11 +618,8 @@ mod tests {
 
         let ok = node.push_signal(&pid, Signal::Link { from }, &mut pt);
         assert!(ok, "push_signal must return true for a live pid");
-        assert!(
-            !pt.pending_signal_wakeups.is_empty(),
-            "wakeup must be recorded"
-        );
-        assert_eq!(pt.pending_signal_wakeups[0], pid);
+        assert!(!pt.pending_wakeups.is_empty(), "wakeup must be recorded");
+        assert_eq!(pt.pending_wakeups[0], pid);
     }
 
     #[test]
@@ -704,7 +699,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Inbound REG_SEND to a registered pid must push the pid into
-    /// `pending_signal_wakeups` so the scheduler can wake a Waiting process.
+    /// `pending_wakeups` so the scheduler can wake a Waiting process.
     ///
     /// Regression test for C2 fix-pass: `route_reg_send` previously deposited
     /// the message without recording a wakeup, leaving parked-on-receive
@@ -727,11 +722,11 @@ mod tests {
             "expected Delivered"
         );
         assert!(
-            !pt.pending_signal_wakeups.is_empty(),
+            !pt.pending_wakeups.is_empty(),
             "wakeup must be recorded after REG_SEND delivery"
         );
         assert_eq!(
-            pt.pending_signal_wakeups[0], pid,
+            pt.pending_wakeups[0], pid,
             "wakeup pid must be the delivery target"
         );
     }

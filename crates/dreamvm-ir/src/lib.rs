@@ -1375,6 +1375,52 @@ pub struct DreamModule {
     pub label_offsets: HashMap<Label, usize>,
 }
 
+impl DreamModule {
+    /// Return the `FunctionIr` whose body contains instruction offset `ip`.
+    ///
+    /// Finds the function whose entry label maps to the largest instruction
+    /// offset that is still `<= ip`. Returns `None` when:
+    /// - `functions` is empty, or
+    /// - `ip` is before all function entry points (should not occur in correct
+    ///   bytecode; signals a lowering bug).
+    ///
+    /// Used by the stacktrace capture path in `dreamvm-interp` at exception
+    /// raise time (G2-main post-mortem #I).
+    ///
+    /// OTP equivalent: `erts_lookup_function_info` in
+    /// `erts/emulator/beam/beam_common.c` which walks the code index to map a
+    /// program counter back to `{Module, Function, Arity}`.
+    pub fn function_at_ip(&self, ip: usize) -> Option<&FunctionIr> {
+        // Build a list of (entry_offset, function_index) pairs and pick the
+        // function with the highest entry_offset that is still <= ip.
+        //
+        // O(n) over self.functions; n <= ~200 even for large modules, so this
+        // is acceptable on the exception path (exceptions are rare).
+        let mut best_offset: Option<usize> = None;
+        let mut best_idx: Option<usize> = None;
+
+        for (idx, func) in self.functions.iter().enumerate() {
+            if let Some(&entry_off) = self.label_offsets.get(&func.entry) {
+                if entry_off <= ip {
+                    match best_offset {
+                        None => {
+                            best_offset = Some(entry_off);
+                            best_idx = Some(idx);
+                        }
+                        Some(prev) if entry_off > prev => {
+                            best_offset = Some(entry_off);
+                            best_idx = Some(idx);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        best_idx.map(|i| &self.functions[i])
+    }
+}
+
 // ---------------------------------------------------------------------------
 // FunctionIr
 // ---------------------------------------------------------------------------

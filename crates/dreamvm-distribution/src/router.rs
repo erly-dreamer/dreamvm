@@ -95,14 +95,14 @@ pub fn route_message(
                     if table.send(&target, dream_msg) {
                         // Wakeup: a process parked on `receive` must be
                         // rescheduled when a message arrives.  Push the target
-                        // pid into `pending_signal_wakeups`; the scheduler
+                        // pid into `pending_wakeups`; the scheduler
                         // drains this buffer after each slot and calls
                         // `pool.wake` for any process that is still `Waiting`.
                         //
                         // OTP: `erts_proc_notify_new_msg` / `erts_queue_message`
                         // sets the ERTS_PROC_LOCKS_NEED_WRITE bit which causes
                         // the scheduler to re-examine the process.
-                        table.pending_signal_wakeups.push(target.clone());
+                        table.pending_wakeups.push(target.clone());
                         RouteOutcome::Delivered { to: target }
                     } else {
                         // Dead pid: silently drop per BEAM semantics.
@@ -126,7 +126,7 @@ pub fn route_message(
                 let target = to.clone();
                 if table.send(&target, dream_msg) {
                     // Same wakeup rationale as SEND above.
-                    table.pending_signal_wakeups.push(target.clone());
+                    table.pending_wakeups.push(target.clone());
                     RouteOutcome::Delivered { to: target }
                 } else {
                     RouteOutcome::Dropped
@@ -427,7 +427,7 @@ fn push_exit_signal(
 fn push_signal_to(table: &mut ProcessTable, to: &ErlPid, signal: Signal) -> RouteOutcome {
     if let Some(proc) = table.get_mut(to) {
         proc.push_signal(signal);
-        table.pending_signal_wakeups.push(to.clone());
+        table.pending_wakeups.push(to.clone());
         RouteOutcome::SignalPushed { to: to.clone() }
     } else {
         RouteOutcome::Dropped
@@ -533,8 +533,8 @@ mod tests {
 
         let proc = table.get(&pid).unwrap();
         assert!(proc.has_pending_signals());
-        // Signal wakeups recorded.
-        assert!(!table.pending_signal_wakeups.is_empty());
+        // Wakeups recorded.
+        assert!(!table.pending_wakeups.is_empty());
     }
 
     #[test]
@@ -647,7 +647,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Inbound SEND to a live pid must push the pid into
-    /// `pending_signal_wakeups` so the scheduler can wake a parked process.
+    /// `pending_wakeups` so the scheduler can wake a parked process.
     ///
     /// Regression test for C2 fix-pass: SEND delivery previously deposited
     /// the message without recording a wakeup, leaving Waiting processes
@@ -667,16 +667,16 @@ mod tests {
         route_message(msg, &mut table, &at);
 
         assert!(
-            !table.pending_signal_wakeups.is_empty(),
+            !table.pending_wakeups.is_empty(),
             "wakeup must be recorded after SEND delivery"
         );
         assert_eq!(
-            table.pending_signal_wakeups[0], pid,
+            table.pending_wakeups[0], pid,
             "wakeup pid must be the delivery target"
         );
     }
 
-    /// Inbound SEND_SENDER to a live pid must also populate `pending_signal_wakeups`.
+    /// Inbound SEND_SENDER to a live pid must also populate `pending_wakeups`.
     #[test]
     fn send_sender_to_live_pid_populates_wakeup_vec() {
         let at = atom_table();
@@ -694,11 +694,11 @@ mod tests {
         route_message(msg, &mut table, &at);
 
         assert!(
-            !table.pending_signal_wakeups.is_empty(),
+            !table.pending_wakeups.is_empty(),
             "wakeup must be recorded after SEND_SENDER delivery"
         );
         assert_eq!(
-            table.pending_signal_wakeups[0], pid,
+            table.pending_wakeups[0], pid,
             "wakeup pid must be the delivery target"
         );
     }

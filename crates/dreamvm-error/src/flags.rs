@@ -106,11 +106,16 @@ impl ExceptionFlags {
     /// OTP: `EXC_OFFSET` (`error.h` line 94).
     pub const REASON_CODE_SHIFT: u16 = 10;
 
-    /// Mask for the 5-bit pre-built exception code index (after shifting).
+    /// Mask for the 5-bit pre-built exception code index.
     ///
-    /// OTP: `EXC_BITS = 5` (`error.h` line 95); 23 codes defined (indices
-    /// 0-22). Index 0 is `EXC_PRIMARY` (generic).
-    pub const REASON_CODE_MASK: u16 = 0b1111_1100_0000_0000;
+    /// Covers bits [14:10] (5 bits at `EXC_OFFSET = 10`). Bit 15 is reserved
+    /// and zero per OTP (`error.h`): `EXC_INDEXBITS = ((1<<(5+10))-1) & ~((1<<10)-1)
+    /// = 0x7C00`.
+    ///
+    /// OTP: `EXC_BITS = 5` (`error.h` line 95); 23 codes defined (indices 0-22).
+    /// Prior to G2-main this was incorrectly set to `0xFC00` (6 bits, spanning
+    /// reserved bit 15). Corrected to `0x7C00` (5 bits, matching OTP exactly).
+    pub const REASON_CODE_MASK: u16 = 0b0111_1100_0000_0000;
 
     // -----------------------------------------------------------------------
     // Accessors
@@ -176,5 +181,99 @@ impl ExceptionFlags {
     pub const fn with_reason_code(self, index: u8) -> Self {
         let cleared = self.0 & !Self::REASON_CODE_MASK;
         Self(cleared | (((index as u16) << Self::REASON_CODE_SHIFT) & Self::REASON_CODE_MASK))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verify flag bit positions match OTP `error.h` exactly.
+    ///
+    /// OTP: `EXF_OFFSET = 2`; each flag is `1 << (N + EXF_OFFSET)`.
+    #[test]
+    fn flag_bit_positions_match_otp() {
+        // EXF_PANIC = 1 << (0 + 2) = 4
+        assert_eq!(ExceptionFlags::FLAG_PANIC, 1 << 2);
+        // EXF_THROWN = 1 << (1 + 2) = 8
+        assert_eq!(ExceptionFlags::FLAG_THROWN, 1 << 3);
+        // EXF_LOG = 1 << (2 + 2) = 16
+        assert_eq!(ExceptionFlags::FLAG_LOG, 1 << 4);
+        // EXF_NATIVE = 1 << (3 + 2) = 32
+        assert_eq!(ExceptionFlags::FLAG_NATIVE, 1 << 5);
+        // EXF_SAVETRACE = 1 << (4 + 2) = 64
+        assert_eq!(ExceptionFlags::FLAG_SAVETRACE, 1 << 6);
+        // EXF_ARGLIST = 1 << (5 + 2) = 128
+        assert_eq!(ExceptionFlags::FLAG_ARGLIST, 1 << 7);
+        // EXF_RESTORE_NFUNC = 1 << (6 + 2) = 256
+        assert_eq!(ExceptionFlags::FLAG_RESTORE_NFUNC, 1 << 8);
+        // EXF_HAS_EXT_INFO = 1 << (7 + 2) = 512
+        assert_eq!(ExceptionFlags::FLAG_HAS_EXT_INFO, 1 << 9);
+        // EXC_OFFSET = EXF_OFFSET + EXF_BITS = 2 + 8 = 10
+        assert_eq!(ExceptionFlags::REASON_CODE_SHIFT, 10);
+    }
+
+    /// Verify REASON_CODE_MASK is exactly OTP's EXC_INDEXBITS = 0x7C00.
+    ///
+    /// OTP: `EXC_INDEXBITS = ((1<<(5+10))-1) & ~((1<<10)-1)
+    ///     = 0x7FFF & ~0x03FF = 0x7C00`.
+    /// Bit 15 must NOT be set (reserved per OTP).
+    #[test]
+    fn reason_code_mask_matches_otp_exc_indexbits() {
+        assert_eq!(ExceptionFlags::REASON_CODE_MASK, 0x7C00);
+    }
+
+    /// EXC_ERROR bits: SAVETRACE | LOG (class tag excluded from flags field).
+    ///
+    /// OTP: `EXC_ERROR = EXC_PRIMARY | EXTAG_ERROR | EXF_LOG`
+    /// where `EXC_PRIMARY = EXF_SAVETRACE`. EXTAG_ERROR = 0 (the error class tag,
+    /// stored in `Class` not here). So the flag portion is `EXF_SAVETRACE | EXF_LOG`.
+    #[test]
+    fn exc_error_flags_match_otp() {
+        let flags = ExceptionFlags::new()
+            .with_bits(ExceptionFlags::FLAG_SAVETRACE | ExceptionFlags::FLAG_LOG);
+        // 0x40 | 0x10 = 0x50
+        assert_eq!(flags.bits(), 0x50);
+    }
+
+    /// EXC_EXIT flags: SAVETRACE only (no LOG, no class tag).
+    ///
+    /// OTP: `EXC_EXIT = EXC_PRIMARY | EXTAG_EXIT` where EXTAG_EXIT = 1 (class tag;
+    /// not in flags field). `EXC_PRIMARY = EXF_SAVETRACE`. So flags = SAVETRACE.
+    #[test]
+    fn exc_exit_flags_match_otp() {
+        let flags = ExceptionFlags::new().with_bits(ExceptionFlags::FLAG_SAVETRACE);
+        assert_eq!(flags.bits(), 0x40);
+    }
+
+    /// EXC_THROWN flags: SAVETRACE | THROWN.
+    ///
+    /// OTP: `EXC_THROWN = EXC_PRIMARY | EXTAG_THROWN | EXF_THROWN`. The EXTAG_THROWN
+    /// is the class tag (stored in `Class`). The flag portion is SAVETRACE | THROWN.
+    #[test]
+    fn exc_thrown_flags_match_otp() {
+        let flags = ExceptionFlags::new()
+            .with_bits(ExceptionFlags::FLAG_SAVETRACE | ExceptionFlags::FLAG_THROWN);
+        // 0x40 | 0x08 = 0x48
+        assert_eq!(flags.bits(), 0x48);
+    }
+
+    /// Pre-built exception code indices are packed into bits [14:10] exactly.
+    #[test]
+    fn reason_code_round_trip() {
+        for index in [0u8, 3, 4, 5, 9, 10, 11, 22] {
+            let flags = ExceptionFlags::new().with_reason_code(index);
+            assert_eq!(
+                flags.reason_code_index(),
+                index,
+                "round-trip failed for index {index}"
+            );
+            // Bit 15 must always be zero.
+            assert_eq!(flags.bits() & (1 << 15), 0, "bit 15 must not be set");
+        }
     }
 }

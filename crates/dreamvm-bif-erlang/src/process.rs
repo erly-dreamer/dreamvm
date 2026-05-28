@@ -271,9 +271,9 @@ fn bif_send(
                 // Target is alive: stash a wakeup so the scheduler wakes it
                 // if it is parked in a receive. Mirrors the `Instruction::Send`
                 // (`!`) path which pushes to `ctx.wakeups` directly; the interp
-                // drains `pending_signal_wakeups` into `ctx.signal_wakeups` after
+                // drains `pending_wakeups` into `ctx.signal_wakeups` after
                 // each process-BIF dispatch (see dreamvm-interp `CallExt` arm).
-                table.pending_signal_wakeups.push(p.inner().clone());
+                table.pending_wakeups.push(p.inner().clone());
             }
         }
         Repr::Ref(r) => {
@@ -285,7 +285,7 @@ fn bif_send(
             if let Some(owner_pid) = table.alias_table.get(&inner).cloned()
                 && table.send(&owner_pid, msg.clone())
             {
-                table.pending_signal_wakeups.push(owner_pid);
+                table.pending_wakeups.push(owner_pid);
             }
             // Alias not found (already demonitored): silently drop.
         }
@@ -382,7 +382,7 @@ fn bif_send_3(
         Repr::Pid(p) => {
             if table.send(p.inner(), msg) {
                 // Wake a parked receiver, same as bif_send/2.
-                table.pending_signal_wakeups.push(p.inner().clone());
+                table.pending_wakeups.push(p.inner().clone());
             }
         }
         Repr::Ref(r) => {
@@ -391,7 +391,7 @@ fn bif_send_3(
             if let Some(owner_pid) = table.alias_table.get(&inner).cloned()
                 && table.send(&owner_pid, msg)
             {
-                table.pending_signal_wakeups.push(owner_pid);
+                table.pending_wakeups.push(owner_pid);
             }
             // Alias not found: silently drop.
         }
@@ -1866,7 +1866,7 @@ fn shim_exit_2(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Wakeups cannot be passed through the `ProcessBifFn` signature directly.
-    // We collect them locally then stash on `ProcessTable::pending_signal_wakeups`;
+    // We collect them locally then stash on `ProcessTable::pending_wakeups`;
     // the interp drains that buffer into `ProcessBifCtx::signal_wakeups` after
     // each process-BIF dispatch so the scheduler sees them.
     // OTP: `erts_proc_notify_new_sig` is called after the signal is enqueued.
@@ -1878,7 +1878,7 @@ fn shim_exit_2(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<
         table,
         &mut local_wakeups,
     );
-    table.pending_signal_wakeups.extend(local_wakeups);
+    table.pending_wakeups.extend(local_wakeups);
     result
 }
 
@@ -2562,10 +2562,10 @@ mod tests {
     fn exit_2_shim_populates_table_pending_wakeups() {
         // Blocker 1 regression test: the shim path (ProcessBifFn) cannot accept
         // a signal_wakeups argument directly. Instead, shim_exit_2 drains
-        // local_wakeups into table.pending_signal_wakeups. The interp drains
+        // local_wakeups into table.pending_wakeups. The interp drains
         // that into ProcessBifCtx::signal_wakeups after dispatch.
         // This test verifies the intermediate state: after shim dispatch,
-        // table.pending_signal_wakeups must contain the target.
+        // table.pending_wakeups must contain the target.
         let mut pt = make_table();
         let caller_erl = pt.spawn(SpawnOpts::default());
         let target_erl = pt.spawn(SpawnOpts::default());
@@ -2582,7 +2582,7 @@ mod tests {
         assert_eq!(
             wakeups,
             vec![target_erl],
-            "shim_exit_2 must populate table.pending_signal_wakeups with the target pid"
+            "shim_exit_2 must populate table.pending_wakeups with the target pid"
         );
     }
 

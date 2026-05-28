@@ -62,6 +62,7 @@ use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_interp::{Dispatcher, InterpError, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
+use dreamvm_port::PortTable;
 use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
 use dreamvm_term::{AtomIndex, Term};
 use erly_symbols::Pid as ErlPid;
@@ -180,6 +181,16 @@ pub struct Scheduler {
     /// The `Arc<HashMap>` is cloned into each `ProcessBifCtx` slot so all
     /// processes on this scheduler share the same module table.
     module_table: Arc<HashMap<AtomIndex, Arc<DreamModule>>>,
+    /// Port ownership registry (post-mortem #4).
+    ///
+    /// Tracks which ports are owned by which process. When a process exits,
+    /// `run_one` calls `port_table.close_ports_for_owner(pid_id, &handle)`
+    /// to clean up any ports it owns (matching OTP `erts_do_exit_process`
+    /// which calls `erts_port_release` for each owned port at process death).
+    ///
+    /// The scheduler holds the authoritative `PortTable`; callers that need
+    /// to open ports should obtain a `&mut PortTable` via `port_table_mut()`.
+    port_table: PortTable,
 }
 
 impl Scheduler {
@@ -203,7 +214,17 @@ impl Scheduler {
             ets_ho_bif_table: EtsHoBifTable::new(),
             ets_registry: EtsRegistry::new(),
             module_table: Arc::new(HashMap::new()),
+            port_table: PortTable::new(),
         }
+    }
+
+    /// Access the port table for opening ports.
+    ///
+    /// Callers that open ports (e.g. `erlang:open_port/2` BIF) receive a
+    /// `&mut PortTable` here. The scheduler is the sole owner and closes
+    /// ports automatically when their owner process exits.
+    pub fn port_table_mut(&mut self) -> &mut PortTable {
+        &mut self.port_table
     }
 
     /// Register a loaded module in the cross-module dispatch table.
@@ -482,6 +503,11 @@ impl Scheduler {
                 // Process returned normally. Capture X[0] before removing the
                 // task so callers (e.g. `Vm::run_scheduled`) can read the result.
                 self.pool.remove_task(&erl_pid);
+                // Post-mortem #4: close ports owned by this process.
+                // OTP: `erts_do_exit_process` -> `erts_port_release` for each
+                // owned port. We close before `exit_process` so the port resources
+                // are freed before monitors/links see the death signal.
+                self.close_owned_ports(&erl_pid);
                 self.table.exit_process(&erl_pid, ExitReason::Normal);
                 RunResult::Exited(erl_pid, ExitReason::Normal, return_value)
             }
@@ -517,6 +543,8 @@ impl Scheduler {
                     ExitReason::Abnormal(reason_term)
                 };
                 self.pool.remove_task(&erl_pid);
+                // Post-mortem #4: close ports owned by this process.
+                self.close_owned_ports(&erl_pid);
                 self.table.exit_process(&erl_pid, exit_reason);
                 RunResult::Exception(erl_pid, InterpError::Exception(exc))
             }
@@ -531,10 +559,29 @@ impl Scheduler {
         }
     }
 
-    /// Drain pending signal wakeups from `ProcessTable` into the run pool.
+    /// Close all ports owned by `pid` when that process exits (post-mortem #4).
+    ///
+    /// OTP analogue: `erts_do_exit_process` -> `erts_port_release` for each
+    /// port where `port->connected == pid`. DREAM stores ownership in
+    /// `PortTable`; a single `close_ports_for_owner` call handles all of them.
+    ///
+    /// The call requires a tokio `Handle` because ports are backed by async
+    /// tasks. `Handle::try_current()` picks up whatever runtime is active (the
+    /// VM always runs under one). If no runtime is active (e.g. pure-Erlang
+    /// unit tests with no ports), the process owns no ports anyway so the
+    /// no-op path is correct.
+    fn close_owned_ports(&mut self, pid: &ErlPid) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.port_table
+                .close_ports_for_owner(pid.id() as u64, &handle);
+        }
+        // No tokio runtime: no ports can have been opened; nothing to close.
+    }
+
+    /// Drain pending wakeups from `ProcessTable` into the run pool.
     ///
     /// `ProcessTable::exit_process` enqueues observer PIDs into
-    /// `pending_signal_wakeups` when delivering DOWN messages. Those wakeups
+    /// `pending_wakeups` when delivering DOWN messages. Those wakeups
     /// occur outside the normal slot execution (after `match result`), so they
     /// are not covered by the `signal_wakeups` drain that runs mid-slot. This
     /// method flushes them at the top of the next `run_one` call so that

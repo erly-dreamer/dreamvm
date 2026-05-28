@@ -214,16 +214,30 @@ impl PurgerState {
         match &result {
             OnLoadResult::Ok => {
                 // Module is kept; nothing to do here.
+                // Clear repr_old since the on_load succeeded and old generation
+                // will be purged in normal course.
+                if let Some(entry) = code_server.entry_mut(module_name) {
+                    entry.repr_old = None;
+                }
             }
             OnLoadResult::Fail(_) => {
                 // Rollback: discard the failed curr. If old exists, restore it
                 // to curr so the previous version stays callable.
+                //
+                // Post-mortem #2: also restore repr_old -> repr so that
+                // module_info(attributes) queries against the restored version
+                // return the correct data rather than None.
+                //
+                // OTP: `code_server.erl:1360` -- on Keep=false the old version
+                // stays current; `module_info/0` must reflect the old version.
                 if let Some(entry) = code_server.entry_mut(module_name) {
                     entry.curr = None;
                     entry.repr = None;
                     if entry.old.is_some() {
                         // Restore old -> curr. The module remains callable.
                         entry.curr = entry.old.take();
+                        // Restore the repr for the old (now current) version.
+                        entry.repr = entry.repr_old.take();
                     }
                 }
             }
@@ -476,6 +490,60 @@ mod tests {
         assert!(
             !cs.is_loaded(&make_atom("m")),
             "module must be undef when on_load Fail has no previous version to restore"
+        );
+    }
+
+    /// Post-mortem #2 regression: on_load rollback must restore `repr` to the
+    /// old version's representation so module_info queries return correct data.
+    ///
+    /// Before the fix, `finish_after_on_load` cleared `repr = None` but only
+    /// restored `curr` from `old`; the repr field was left as `None`, causing
+    /// `module_info(attributes)` to return wrong / empty results on the restored
+    /// version.
+    #[test]
+    fn on_load_fail_restores_repr_alongside_curr() {
+        let purger = PurgerState::new();
+        let mut cs = CodeServer::new();
+
+        // Load v1 (becomes curr).
+        let (dm1, repr1) = make_module("m");
+        let repr1_ptr = Arc::clone(&repr1);
+        cs.load_module(dm1, repr1);
+
+        // Load v2 (promotes v1 to old, v2 becomes curr).
+        let (dm2, repr2) = make_module("m");
+        cs.load_module(dm2, repr2);
+
+        // repr_old should now point to v1's repr.
+        {
+            let entry = cs.entry(&make_atom("m")).unwrap();
+            assert!(
+                entry.repr_old.is_some(),
+                "repr_old must be set after upgrade to preserve old generation repr"
+            );
+        }
+
+        // Simulate on_load Fail for v2.
+        purger.finish_after_on_load(
+            &make_atom("m"),
+            OnLoadResult::Fail("bad".to_string()),
+            &mut cs,
+        );
+
+        // After rollback, curr repr must match v1's repr (same Arc pointer).
+        let entry = cs.entry(&make_atom("m")).unwrap();
+        assert!(
+            entry.repr.is_some(),
+            "repr must be restored (not None) after on_load rollback"
+        );
+        assert!(
+            Arc::ptr_eq(entry.repr.as_ref().unwrap(), &repr1_ptr),
+            "repr must point to v1's representation after rollback"
+        );
+        // repr_old must be cleared after rollback.
+        assert!(
+            entry.repr_old.is_none(),
+            "repr_old must be cleared after rollback"
         );
     }
 }

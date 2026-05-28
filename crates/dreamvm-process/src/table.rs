@@ -51,19 +51,24 @@ pub struct ProcessTable {
     /// (`intern(&self)` takes `&self`), so the `Arc` is sufficient without
     /// any additional lock wrapper.
     atom_table: Arc<AtomTable>,
-    /// Pending signal wakeups accumulated by process BIF shims.
+    /// Pending wakeups accumulated by process BIF shims and monitor notifications.
+    ///
+    /// Both signal-triggered wakeups (exit/DOWN signals from BIF shims) and
+    /// message-arrival wakeups share this buffer. The name `pending_signal_wakeups`
+    /// was misleading after v0.3 C2 reused it for message wakeups; renamed to
+    /// `pending_wakeups` (post-mortem #6).
     ///
     /// Process BIF shims (the `ProcessBifFn` function pointers in
     /// `dreamvm-bif-erlang`) cannot accept a `&mut Vec<ErlPid>` directly
     /// because the `ProcessBifFn` type only carries `(caller, args, table)`.
-    /// Instead, shims that produce signal wakeups push into this buffer.
+    /// Instead, shims that produce wakeups push into this buffer.
     /// The interpreter drains it into `ProcessBifCtx::signal_wakeups` after
     /// each process-BIF dispatch (see `dreamvm-interp`'s `CallExt` arm).
     ///
     /// OTP: `erts_proc_notify_new_sig` is called after enqueueing a signal to
     /// wake a Waiting process. We approximate this by stashing the PID here so
     /// the scheduler can call `pool.wake(pid)` at the end of the time-slot.
-    pub pending_signal_wakeups: Vec<ErlPid>,
+    pub pending_wakeups: Vec<ErlPid>,
 
     /// Process alias table.
     ///
@@ -91,7 +96,7 @@ impl ProcessTable {
             processes: HashMap::new(),
             pid_gen: PidGenerator::local(),
             atom_table,
-            pending_signal_wakeups: Vec::new(),
+            pending_wakeups: Vec::new(),
             alias_table: HashMap::new(),
         }
     }
@@ -102,7 +107,7 @@ impl ProcessTable {
             processes: HashMap::new(),
             pid_gen,
             atom_table,
-            pending_signal_wakeups: Vec::new(),
+            pending_wakeups: Vec::new(),
             alias_table: HashMap::new(),
         }
     }
@@ -112,7 +117,7 @@ impl ProcessTable {
     /// Called by `dreamvm-interp` after each process-BIF dispatch to merge
     /// shim-produced wakeups into `ProcessBifCtx::signal_wakeups`.
     pub fn take_pending_wakeups(&mut self) -> Vec<ErlPid> {
-        std::mem::take(&mut self.pending_signal_wakeups)
+        std::mem::take(&mut self.pending_wakeups)
     }
 
     // -----------------------------------------------------------------------
@@ -446,7 +451,7 @@ impl ProcessTable {
 
         // Deliver DOWN messages to monitors-in (observers of this process).
         // Observers that were Waiting must be re-enqueued; push them into
-        // pending_signal_wakeups so the scheduler can call pool.wake after
+        // pending_wakeups so the scheduler can call pool.wake after
         // this call returns.
         let reason_term = reason.term_clone(&self.atom_table);
         for (monitor_ref, observer_pid) in &monitors_in {
@@ -460,7 +465,7 @@ impl ProcessTable {
                 observer_proc.mailbox.push(down);
                 if observer_proc.status == ProcessStatus::Waiting {
                     observer_proc.status = ProcessStatus::Runnable;
-                    self.pending_signal_wakeups.push(observer_pid.clone());
+                    self.pending_wakeups.push(observer_pid.clone());
                 }
             }
         }
