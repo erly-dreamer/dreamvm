@@ -79,7 +79,9 @@ pub fn parse_get_reply(
     term: Term, call: &'static str,
 ) -> Result<Option<Term>, PersistentTermError>;
 
-pub fn parse_get_default_reply(term: Term, call: &'static str) -> Term;
+pub fn parse_get_default_reply(
+    term: Term, call: &'static str,
+) -> Result<Term, PersistentTermError>;
 
 pub fn parse_info_reply(
     term: Term, call: &'static str,
@@ -114,8 +116,11 @@ _}}` to trigger a false positive.
 
 `persistent_term:get/2` never raises. OTP returns the stored value if the
 key is present, or the Default argument if the key is absent. The decoder
-returns the term unconditionally; there is no wire-level distinction between
-the two cases. The caller chose the default at call time.
+returns the term unconditionally -- there is no wire-level distinction between
+the two cases, and the caller chose the default at call time. The one
+exception is a `{badrpc, Reason}` envelope (e.g. the remote node went down
+mid-call): the decoder surfaces this as `Err(BadRpc)` rather than returning
+the envelope as if it were the stored value or default.
 
 ### `info/0` reply shape
 
@@ -129,16 +134,17 @@ surface as `MissingInfoKey`.
 
 ```text
 pub enum PersistentTermError {
+    BadRpc          { call: &'static str, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
     MissingInfoKey  { call: &'static str, key: &'static str },
 }
 ```
 
 The blocking-client wrapping
-(`erly-persistent-term-blocking::PersistentTermClientError`) re-surfaces both
-variants verbatim and adds four blocking-only variants (`Connect`, `Adapter`,
-`RpcTimeout`, `NodeDown`). `From<PersistentTermError>` lets the client
-methods `?`-propagate.
+(`erly-persistent-term-blocking::PersistentTermClientError`) re-surfaces all
+three variants verbatim and adds four blocking-only variants (`Connect`,
+`Adapter`, `RpcTimeout`, `NodeDown`). `From<PersistentTermError>` lets the
+client methods `?`-propagate.
 
 The former `RpcEncode` variant is gone: `Rpc::new` is infallible
 (`LocalCaller::creation` is `NonZeroU32`; ADR 0012), so the encode path
@@ -150,8 +156,10 @@ cannot fail.
    produces same output. No interior mutability, no I/O, no `Adapter`.
 2. **`get/1` absent key -> `Ok(None)`.** The `{badrpc, {'EXIT', {badarg,
    _}}}` wire shape is decoded to `None`; it does not surface as an error.
-3. **`get/2` is unconditional.** The decoder returns the term without
-   attempting to distinguish "value present" from "value == default".
+3. **`get/2` is unconditional (absent badrpc).** The decoder returns the term
+   without attempting to distinguish "value present" from "value == default".
+   A `{badrpc, Reason}` envelope surfaces as `Err(BadRpc)` rather than being
+   returned as a value.
 4. **Unknown info keys tolerated.** `info/0` decoders skip unknown keys; only
    missing required keys surface as errors.
 5. **Non-2-tuple entries in `get/0` are errors.** Malformed entries surface
@@ -276,10 +284,13 @@ functions). Sans-io per ADR 0002 -- this crate is foundation-tier for the
   site clean -- `match result { Ok(Some(v)) => ..., Ok(None) => ..., Err(e)
   => ... }` -- rather than requiring a special error variant for a
   first-class operational outcome.
-- **`get/2` returns Term unconditionally.** The BIF does not distinguish
-  "key present" from "key absent" at the wire level; the caller chose the
-  default and gets it back if the key is absent. Returning `Term`
-  unconditionally is the correct abstraction.
+- **`get/2` returns Term unconditionally (absent badrpc).** The BIF does not
+  distinguish "key present" from "key absent" at the wire level; the caller
+  chose the default and gets it back if the key is absent. Returning `Term`
+  unconditionally is the correct abstraction. The decoder still checks for a
+  `{badrpc, Reason}` envelope and surfaces it as `Err(BadRpc)` -- without
+  that guard the RPC error envelope would be returned as if it were the stored
+  value or the default.
 - **`info/0` is a map, not a proplist.** OTP returns a native Erlang map
   (`#{ count => N, memory => N }`). The decoder operates on `Term::Map`
   pairs, unlike the proplist-based `count_children` in erly-supervisor.
