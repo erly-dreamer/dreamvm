@@ -164,32 +164,27 @@ fn cmd_preflight() -> Result<(), String> {
 /// Layer 5: subsystems that build on `dreamvm-term` (atom GC, exceptions).
 /// Layer 6: IR + BIF surface that consume layer-5 subsystems; v0.3 BIF crates.
 /// Layer 7: interpreter + top-level VM facade; v0.3 ETS, code-server, port.
-/// Layer 8: CLI binary; v0.3 distribution layer (dreamvm-distribution, dreamvm-node).
+/// Layer 8: distribution wire-format layer (dreamvm-distribution); v0.4 JIT + pg.
+/// Layer 9: node coordinator (dreamvm-node) + CLI binary (dreamvm-cli).
 ///
-/// ## Layer-8 fragility (post-mortem #7)
+/// ## Layer split: distribution (8) vs node + cli (9)  [post-mortem #7]
 ///
-/// Three crates currently sit at layer 8: `dreamvm-cli`, `dreamvm-distribution`,
-/// and `dreamvm-node`. They form a valid DAG today (cli depends on
-/// distribution and node; distribution and node do not depend on cli or each
-/// other). However, as soon as `dreamvm` (layer 7) needs to embed a live node
-/// -- which the v0.4 G1-equivalent live-node integration test will require --
-/// the current assignment breaks: `dreamvm` (7) cannot depend on `dreamvm-node`
-/// (8) without an upward-layer violation.
+/// `dreamvm-distribution` stays at layer 8: it is a pure wire-format /
+/// protocol crate with no execution loop. Its direct consumers (layer 7 crates
+/// such as `dreamvm-sched` and eventually `dreamvm`) can depend on it without
+/// an upward-layer violation.
 ///
-/// The right long-term fix is to split the layer-8 cluster:
-///   - `dreamvm-distribution` stays at 8 (pure wire-format; no exec loop).
-///   - `dreamvm-node` bumps to 9 (has the execution loop; depends on sched).
-///   - `dreamvm-cli` bumps to 9 (top-level binary; depends on node).
-///   - `dreamvm` stays at 7 (or bumps to 8 if it needs distribution APIs).
+/// `dreamvm-node` moves to layer 9: it has the coordinator execution loop and
+/// depends on `dreamvm-distribution` (layer 8, downward) plus `dreamvm-process`
+/// (layer 6, downward). Putting it at 9 means `dreamvm` or `dreamvm-sched`
+/// (both layer 7) can depend on `dreamvm-distribution` (8) without touching
+/// the coordinator, and the coordinator itself can later depend on `dreamvm`
+/// (7) without a cycle.
 ///
-/// This restructure touches per-crate scope docs and the `docs/design/`
-/// architecture doc in addition to this map, so it is deferred until the
-/// v0.4 G1-equivalent work adds the first real consumer that triggers the
-/// violation. At that point, the layer promotion is a prerequisite and can
-/// be done atomically.
-///
-/// TODO(v0.5): restructure layer-8 cluster when the live-node integration
-/// test lands. See post-mortem #7 in the v0.4 memory file.
+/// `dreamvm-cli` moves to layer 9: it depends only on `dreamvm` (layer 7) and
+/// lower-layer crates. There is no runtime dep from `dreamvm-cli` on
+/// `dreamvm-node`; both sit at layer 9 as independent crates. cli(9) depends
+/// on dreamvm(7) -- cleanly downward.
 fn layer_map() -> HashMap<&'static str, u32> {
     let entries: &[(&str, u32)] = &[
         // Layer 4: foundation crates above erly.
@@ -221,13 +216,17 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-ets", 7),
         ("dreamvm-code-server", 7),
         ("dreamvm-port", 7),
-        // Layer 8: CLI binary; v0.3 distribution layer; v0.4 JIT + pg.
-        // NOTE: see the layer-8 fragility comment on this function above.
-        ("dreamvm-cli", 8),
+        // Layer 8: distribution wire-format crate; v0.4 JIT + pg.
+        // dreamvm-distribution is pure protocol; no execution loop.
+        // Layer-7 crates can depend on it without upward violations.
         ("dreamvm-distribution", 8),
-        ("dreamvm-node", 8),
         ("dreamvm-jit-cranelift", 8),
         ("dreamvm-bif-pg", 8),
+        // Layer 9: node coordinator + CLI binary.
+        // dreamvm-node depends on dreamvm-distribution (8, downward).
+        // dreamvm-cli depends on dreamvm (7, downward); no dep on dreamvm-node.
+        ("dreamvm-node", 9),
+        ("dreamvm-cli", 9),
         // v0.4 new crates (W0 stub burst).
         // Layer 6: pure BIF crates + type adapter.
         ("dreamvm-types", 6),

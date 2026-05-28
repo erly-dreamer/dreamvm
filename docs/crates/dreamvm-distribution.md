@@ -2,7 +2,7 @@
 
 Status: ready (C1+C2 shipped; C3 RPC deferred to v0.4 with engineering reason)
 Milestone: v0.3; v0.4 (P2 bignum wire format SMALL_BIG_EXT/LARGE_BIG_EXT; term_conv NativeRecord follow-ups)
-Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
+Layer: 8 (see `crates/xtask/src/main.rs::layer_map`; stays at 8 -- pure wire-format, no execution loop)
 
 ## What this crate is
 
@@ -151,9 +151,11 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 
 ## Runtime stance
 
-Async (tokio); built on `erly-erldist-tokio`. Layer-8 crate -- depends on
-`dreamvm-sched` (layer 7) for tokio runtime integration and on `dreamvm-mailbox`
-(layer 5) for message delivery. Per ADR 0002.
+Async (tokio); built on `erly-erldist-tokio`. Layer-8 crate (post-mortem #7
+restructure: stays at 8 as a pure wire-format crate so layer-7 crates can
+depend on it without upward violations). Depends on `dreamvm-mailbox` (layer 5)
+for message delivery. Does not depend on `dreamvm-sched`; the caller supplies
+the tokio runtime context. Per ADR 0002.
 
 ## Dependencies (v0.3)
 

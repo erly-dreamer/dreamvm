@@ -2,7 +2,7 @@
 
 Status: ready
 Milestone: v0.2 (routes through Vm::run_scheduled at C1)
-Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
+Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
 
 ## What this crate is
 

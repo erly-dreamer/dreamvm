@@ -2,7 +2,7 @@
 
 Status: ready (v0.3 C2 fix-pass shipped)
 Milestone: v0.3
-Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
+Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
 
 ## What this crate is
 
@@ -141,8 +141,9 @@ observable protocol consists of non-reproducible nonces and port assignments.
 ## Runtime stance
 
 Async (tokio); built on `dreamvm-distribution` which wraps `erly-erldist-tokio`.
-Layer-8 crate; depends on `dreamvm-distribution` (layer 8, same-layer DAG),
-`dreamvm-process` (layer 6), `dreamvm-mailbox` (layer 5). Per ADR 0002.
+Layer-9 crate (post-mortem #7 restructure; moved from 8); depends on
+`dreamvm-distribution` (layer 8, downward), `dreamvm-process` (layer 6),
+`dreamvm-mailbox` (layer 5). Per ADR 0002.
 
 ## Dependencies (v0.3)
 

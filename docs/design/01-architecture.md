@@ -13,7 +13,7 @@ Layer numbers are enforced by `cargo xtask check-layers` (ADR
 ### v0.1 (current workspace)
 
 ```
-Layer 8: dreamvm-cli                       (binary, CLI surface)
+Layer 9: dreamvm-cli                       (binary, CLI surface)
          |
 Layer 7: dreamvm-interp, dreamvm           (interpreter + Vm facade)
          |
@@ -25,6 +25,11 @@ Layer 4: dreamvm-term, dreamvm-loader      (foundation)
          |
 Layer ~: (erly crates -- see ../erly/crates/xtask layer map)
 ```
+
+Note: layers 8 and 9 were introduced at v0.3 for the distribution tier.
+`dreamvm-cli` was originally at layer 8; it was moved to layer 9 at v0.4
+(post-mortem #7 restructure) to give `dreamvm-distribution` a clean layer 8
+of its own. See the v0.3+ section below.
 
 Test-infrastructure crates (`dreamvm-test-harness`,
 `dreamvm-test-fixtures`) and the build-time crate (`xtask`) are
@@ -39,18 +44,22 @@ Adds layers for the process model:
 - Layer 6 grows: `dreamvm-gc`, `dreamvm-process`.
 - Layer 7 grows: `dreamvm-sched` (consumes processes + gc).
 
-### v0.3+ (projected)
+### v0.3+ (shipped)
 
-Adds distribution-tier layers above the v0.2 set:
+The distribution tier shipped at v0.3 and was restructured at v0.4
+(post-mortem #7):
 
-- Layer 9: `dreamvm-ets`, `dreamvm-persistent-term`,
-  `dreamvm-code-server`.
-- Layer 10: `dreamvm-distribution`, `dreamvm-node`,
-  `dreamvm-port`, the curated NIF crates
-  (`dreamvm-bif-crypto`, `dreamvm-bif-jiffy`, ...).
+- Layer 7 grows: `dreamvm-sched`, `dreamvm-ets`, `dreamvm-code-server`,
+  `dreamvm-port` (all ship at v0.3).
+- Layer 8: `dreamvm-distribution` (pure wire-format; no execution loop),
+  `dreamvm-jit-cranelift` (v0.4 stub), `dreamvm-bif-pg` (v0.4 stub).
+- Layer 9: `dreamvm-node` (coordinator; depends on distribution at 8),
+  `dreamvm-cli` (binary; depends on dreamvm at 7). Both moved from 8
+  to 9 at v0.4 to give distribution a clean layer. See post-mortem #7.
 
-Detail in `~/projects/dreamvm-docs/crate-map/discussion.md`'s v0.3+
-sections.
+The curated NIF crates (`dreamvm-bif-crypto`, `dreamvm-bif-jiffy`, etc.)
+sit at layer 6 or 7 depending on their deps (see `layer_map` in
+`crates/xtask/src/main.rs`).
 
 ## v0.1 dependency graph
 
@@ -76,7 +85,7 @@ layer; arrows go upward):
        (erly-symbols, erly-etf, erly-beam-format, erly-beam-disasm)
 ```
 
-`dreamvm-cli` sits above `dreamvm` at layer 8.
+`dreamvm-cli` sits above `dreamvm` at layer 9.
 
 `dreamvm-test-harness` consumes `dreamvm`; `dreamvm-test-fixtures`
 is a leaf carrying committed `.beam` bytes plus their `.erl`
@@ -98,11 +107,15 @@ Per ADR 0002:
   interpreter dispatch loop). The top-level `dreamvm` library may
   eventually expose async surfaces for embedded deployment shapes
   (v0.2+).
-- **Application tier** (layer 8): runtime-agnostic. The CLI picks
-  whatever runtime fits.
-- **Distribution tier** (v0.3+): sans-io codecs consumed by
-  tokio-backed adapters. erly's tokio adoption per its ADR 0028
-  applies here; DREAM consumes the `-tokio` adapter crates.
+- **Distribution tier** (layer 8): async wire-format crate
+  (`dreamvm-distribution`). Sans-io codecs consumed by tokio-backed
+  adapters. erly's tokio adoption per its ADR 0028 applies here; DREAM
+  consumes the `-tokio` adapter crates. Sits at layer 8 so layer-7
+  runtime crates can depend on it.
+- **Application tier** (layer 9): runtime-agnostic. `dreamvm-node`
+  (coordinator) and `dreamvm-cli` (binary). The CLI picks whatever
+  runtime fits; the coordinator delegates the tokio runtime to the
+  caller.
 
 ## Identity types
 
