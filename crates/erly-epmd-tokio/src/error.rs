@@ -20,6 +20,24 @@ impl std::fmt::Display for CloseStage {
     }
 }
 
+/// Stage at which a timeout occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutStage {
+    /// Timeout during TCP connect.
+    Connect,
+    /// Timeout during socket read or EOF wait.
+    Read,
+}
+
+impl std::fmt::Display for TimeoutStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connect => f.write_str("connect"),
+            Self::Read => f.write_str("read"),
+        }
+    }
+}
+
 /// Errors returned by the `erly-epmd-tokio` adapter.
 #[derive(Debug, Error)]
 pub enum EpmdTokioError {
@@ -46,6 +64,17 @@ pub enum EpmdTokioError {
     Closed {
         /// When the closure was detected.
         stage: CloseStage,
+    },
+
+    /// A deadline elapsed before the daemon responded.
+    ///
+    /// OTP's `erl_epmd.erl` installs a 10-second `after` clause on every
+    /// reply-wait receive (lines 514, 563, 586, 635). This crate matches that
+    /// posture with `REPLY_TIMEOUT`.
+    #[error("epmd {stage} timed out")]
+    Timeout {
+        /// Which stage timed out.
+        stage: TimeoutStage,
     },
 
     /// The request could not be encoded; invalid caller input.

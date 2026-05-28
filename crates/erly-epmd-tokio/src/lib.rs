@@ -21,7 +21,7 @@ mod client;
 mod error;
 
 pub use client::{EpmdClient, EpmdRegistration};
-pub use error::{CloseStage, EpmdTokioError};
+pub use error::{CloseStage, EpmdTokioError, TimeoutStage};
 
 // Re-export wire types so consumers do not need a direct erly-epmd dep.
 pub use erly_epmd::{
