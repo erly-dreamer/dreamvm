@@ -293,6 +293,11 @@ impl Node {
     /// At v0.1 (Mode A) this allocates a reference and records the entry in
     /// the monitor registry. `MonitorDown` events are fired for local-pid
     /// targets when `Node::exit` is called on that pid.
+    ///
+    /// Note: for a *remote* target (a pid on another node) the outbound
+    /// `MonitorP` wire-send is not yet wired, so this fires `DOWN` only on
+    /// nodedown of the target's node (reason `noconnection`), not when the
+    /// remote process itself exits while the node stays up.
     pub async fn monitor(&self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError> {
         self.core.lock().await.monitor(from, target)
     }
@@ -310,6 +315,10 @@ impl Node {
     /// recorded locally and the `noconnection` DOWN fires on nodedown. If
     /// `target_node` is not currently connected, the monitor is still recorded;
     /// a DOWN fires if that peer later connects and disconnects.
+    ///
+    /// Note: until outbound `MonitorP` is wired, this fires `DOWN` only on
+    /// nodedown of `target_node`, not when the remote process registered under
+    /// `name` exits while the node stays up.
     pub async fn monitor_named(
         &self,
         from: Pid,

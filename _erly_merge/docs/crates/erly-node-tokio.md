@@ -102,7 +102,14 @@ intake and `AsyncAdapter::poll().await`.
   emitted. Monitor *disconnect cleanup* IS wired: `on_peer_disconnect`
   fires pid and `{Name, Node}` `DOWN`s with reason `noconnection`, and
   inbound / accepted-spawn monitors emit remote `DOWN` when a local pid
-  exits.
+  exits. **Consequence**: until the outbound `MonitorP` wire-send lands,
+  a remote monitor (`Node::monitor` of a remote pid, or
+  `Node::monitor_named({Name, Node})`) fires its `DOWN` only when the
+  *peer node disconnects* (the `on_peer_disconnect` path) -- never when
+  the remote *process* exits while the node stays up. The peer is never
+  told we are monitoring (no `MonitorP` sent means no `MONITOR_P_EXIT`
+  received), so the only `DOWN` a remote monitor can produce today is the
+  `noconnection` one on nodedown.
 - **Local-name monitor DOWN on local exit**: `monitor(from, Name(n))`
   for a *locally* registered name does not fire a `DOWN` when that local
   process exits -- `fire_monitor_down_for_pid` only resolves pid targets

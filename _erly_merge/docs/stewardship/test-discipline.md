@@ -373,6 +373,18 @@ Likewise: treat all transients during the boot phase as "not yet" --
 `NodeDown` AND `RpcTimeout` AND empty-result-set are all structurally
 "peer is still booting" until the peer settles.
 
+The same deadline-loop discipline applies to in-process distribution
+tests -- real TCP plus threads or tokio tasks plus a timing assertion,
+with no OTP node in the loop. A test that asserts on a single `poll()`
+call within a short window flakes under workspace-parallel load for the
+same reason: scheduling jitter can push the expected event past the
+window even though the code is correct. Poll in small slices until a
+generous deadline (a few seconds) and assert once the expected event
+arrives, rather than asserting on one poll. The assertion stays the same
+-- "this event arrives" -- only the patience widens. The first instance
+brought to this pattern is `erly-erldist-tls-blocking`'s
+`pipelined_bytes_after_handshake_surface_on_initiator_first_poll`.
+
 For `-live` realotp tests the standard pattern is
 `OtpFixture::connect_live_with_retry` with a read-only sentinel call
 (`info`, `available`, `nodename`, `which_applications`, etc.). The
