@@ -1462,7 +1462,7 @@ impl Node {
             let conn = tls_connect_peer(&identity, peer, &self.cookie, tls_opts).map_err(|e| {
                 NodeError::ConnectFailed {
                     node: peer.clone(),
-                    reason: e.to_string(),
+                    source: Box::new(e),
                 }
             })?;
             self.core
@@ -1480,7 +1480,7 @@ impl Node {
             let conn = connect(&identity, peer, &self.cookie, &conn_opts).map_err(|e| {
                 NodeError::ConnectFailed {
                     node: peer.clone(),
-                    reason: e.to_string(),
+                    source: Box::new(e),
                 }
             })?;
             self.core
@@ -1517,7 +1517,7 @@ impl Node {
                 tls_connect_at(addr, &identity, peer, &self.cookie, tls_opts).map_err(|e| {
                     NodeError::ConnectFailed {
                         node: peer.clone(),
-                        reason: e.to_string(),
+                        source: Box::new(e),
                     }
                 })?;
             self.core
@@ -1539,7 +1539,7 @@ impl Node {
             )
             .map_err(|e| NodeError::ConnectFailed {
                 node: peer.clone(),
-                reason: e.to_string(),
+                source: Box::new(e),
             })?;
             self.core
                 .borrow_mut()

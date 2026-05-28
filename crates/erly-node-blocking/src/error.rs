@@ -61,12 +61,19 @@ pub enum NodeError {
     },
 
     /// Outbound connection attempt failed.
-    #[error("connect failed to {node}: {reason}")]
+    #[error("connect failed to {node}: {source}")]
     ConnectFailed {
         /// The target peer.
         node: NodeName,
-        /// Description of the failure.
-        reason: String,
+        /// The underlying connect error. Preserved as a typed, downcastable
+        /// source (the plaintext `DistBlockingError` or the TLS
+        /// `TlsDistBlockingError`, depending on the configured transport)
+        /// rather than stringified, so a consumer can distinguish
+        /// peer-not-registered / auth-failed / timeout / version-too-old.
+        /// Boxed because the connect path is heterogeneous over the two
+        /// transports; mirrors `BindFailed`'s boxed source.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
 
     /// A message or spawn-reply could not be dispatched.

@@ -52,12 +52,17 @@ pub enum NodeError {
     },
 
     /// Outbound connection attempt failed.
-    #[error("connect failed to {node}: {reason}")]
+    #[error("connect failed to {node}: {source}")]
     ConnectFailed {
         /// The target peer.
         node: NodeName,
-        /// Description of the failure.
-        reason: String,
+        /// The underlying dist-connection error. Preserved as a typed,
+        /// downcastable source (e.g. to `erly_erldist_tokio::DistTokioError`)
+        /// rather than stringified, so a consumer can distinguish
+        /// peer-not-registered / auth-failed / timeout / version-too-old and
+        /// drive retry-vs-give-up logic. Mirrors `BindFailed`'s boxed source.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
 
     /// A message could not be dispatched (adapter send error).

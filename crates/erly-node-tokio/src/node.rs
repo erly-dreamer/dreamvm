@@ -348,7 +348,7 @@ impl Node {
             .await
             .map_err(|e| NodeError::ConnectFailed {
                 node: peer.clone(),
-                reason: e.to_string(),
+                source: Box::new(e),
             })?;
 
         self.register_and_spawn_peer(peer, conn).await
@@ -369,7 +369,7 @@ impl Node {
             .await
             .map_err(|e| NodeError::ConnectFailed {
                 node: peer.clone(),
-                reason: e.to_string(),
+                source: Box::new(e),
             })?;
 
         self.register_and_spawn_peer(peer, conn).await
