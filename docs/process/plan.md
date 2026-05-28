@@ -22,62 +22,68 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**Post-v0.4 cleanup pass** (pre-v0.5; user-directed). Working through
-two finding sources before the v0.5 bootstrap:
+**Post-v0.4 cleanup pass** (pre-v0.5; user-directed). Two sources, in
+order: (1) `~/dreamvm-post-v0.4.md` -- the live tracker, items marked
+DONE in place; (2) **then** the independent DREAM audit at
+`~/audits/dreamvm/` (Phase 2; ~27 non-empty per-crate findings files;
+PM-triage per `~/audits/dreamvm/triage.md` -- classify/cite/dispatch/
+verify/record-declines/delete-file; expect heavy ALREADY-DONE overlap
+since it was filed 2026-05-28 19:27, before this cleanup). NOTE: the
+earlier "rizer" reference was a mistake -- it's `~/audits/dreamvm/`.
 
-1. `~/dreamvm-post-v0.4.md` (Sections A-G; ~70 tagged items). The doc
-   itself is the live tracker -- each item is marked DONE / WONTFIX in
-   place as it lands, so this pass is resumable from the doc.
-2. **Then** `~/audits/rizer/triage.md` (independent audit; worked
-   findings-file-by-findings-file).
+>>> COMPACTION HANDOFF (2026-05-29). Read `~/dreamvm-post-v0.4.md`
+end-to-end first (Part 1 letter + the completed-list + the "Surfaced
+during the cleanup pass (queued)" section + remaining A-G items).
 
-DoD: every post-v0.4.md item addressed (fixed or deferred with a
-recorded engineering reason), then every rizer finding triaged.
-Functional commits throughout. Design choices go toward the best
-design per stewardship docs; no backcompat (pre-1.0).
+**ONE AGENT IN FLIGHT at compaction:** `a45627c...` (worktree-agent-
+a45627cac07521ff7) -- interp+sched, doing A.3 (yield-preempt: dispatch
+loop honors reduction budget + returns a Yielded outcome; yield/0
+zeroes fcalls) and A.15-completeness (signal-queue check at reduction
+boundaries so non-receiving linked procs die). When it completes:
+cherry-pick its commit(s) onto main (interp/sched, disjoint from
+everything landed), `just preflight`, then remove its worktree +
+branch. If it reports a backed-out change (it was told to back out
+anything risking the scheduler invariant), queue the remainder.
 
-**Erly drift watch.** Another agent is landing changes in `../erly/`
-(path dep) that merge to its main under us. Builds can break from
-upstream API changes (removed variants, new fields, changed sigs) on
-code we did not touch -- that is expected drift, not our regression.
-Accommodate minimally on the dreamvm side and continue; do not fix
-erly from here; document genuine erly concerns for the upstream agent
-(post-v0.4.md Section G). First instance: `DistEvent::UnsupportedOp`
-removal, accommodated.
+**LANDED this pass (all gated; preflight green; ~27 commits):** erly
+DistEvent drift fix; A.6 exact int/float compare + C.6/C.7/B.1
+proptests; A.7/A.8; A.10/A.11 (jit); F.3+A.2 (Ctx GAT -- apply_fun
+unsafe + BifCtx deleted, interp `forbid(unsafe_code)`, ETS ctx); B.4
+name registry; B.8 apply/2; send-by-name Send opcode; A.16; signal
+cluster (A.15 fix + A.1/A.13/A.14/B.10 verified, E.8/E.9 documented);
+5 data BIFs (B.11/B.12); io:format + E.10 (B.7); Section G erly
+handoff (`~/dreamvm-post-v0.4-sectionG-erly.md`); hygiene/verify (D.1
+0-ignored-doctests, D.3, E.3 verify-fixtures, E.2); C.5 ETS stress;
+E.4 module-reload test; E.7 ETF round-trip + DRIFT-1 fix; F.1
+(guards/maps/data dispatch submodules); F.2 layer-8; timer wheel
+(A.4/A.5/F.4, new dreamvm-timer crate).
 
-### Cleanup-pass progress (detail in `~/dreamvm-post-v0.4.md`)
+**REMAINING tail (Phase 1):** phash2 (exact OTP hash -- bif-erlang,
+needs oracle verification); term_to_binary/binary_to_term (B.5 --
+needs a layering decision: where Term<->etf conversion lives <=layer
+6; a designed unit, do whole); A.18 trampoline (interp, hard, latent);
+A.12 hibernate (latent); B.9 drain-order; A.9+D.7 process_info
+stacktrace (bif-erlang+interp); remaining C/D/E (C.1-C.4 oracle/test
+gaps, D.2/D.4/D.5/D.6-rest/D.9/D.10, E.1/E.5-fixes). Plus the SURFACED
+queue (see post-v0.4.md): #41 tokio-runtime panic (HIGH; MODIFY not
+`#[tokio::main]` -- runtime Handle entered on the sync scheduler
+thread + typed error), #42 float Display (BEAM-compat), timer
+idle-wakeup, send_after, Term::nil(), etc. Then Phase 2: the
+`~/audits/dreamvm/` triage.
 
-Landed on main: erly DistEvent drift fix; A.7/A.8 (raise class +
-recv_marker sentinel); A.6 + map/fun proptests (term); A.10/A.11
-(jit); 5 data BIFs (tuple_to_list, list_to_tuple, size, byte_size,
-bit_size); Section G erly investigation. Full suite green.
+**Erly drift watch.** `../erly` changes under us; build breaks on
+upstream API drift (removed variants/new fields/changed sigs) are
+expected -- accommodate minimally on the dreamvm side, don't fix erly,
+route genuine erly concerns to Section G. Seen: `DistEvent::Unsupported`
+removal; `pending_signal_wakeups` rename.
 
-LANDED (all gated/preflight-green): F.3+A.2 (Ctx GAT, apply_fun
-unsafe + BifCtx gone, interp forbid(unsafe_code), ETS ctx); B.4 name
-registry; B.8 apply/2; send-by-name Send opcode; A.16 (Fun display
-divergence documented); A.6/A.7/A.8/A.10/A.11; signal cluster (A.15
-fixed, A.1/A.13/A.14/B.10 verified, E.8/E.9 documented); 5 data BIFs
-(B.11/B.12); proptests (C.6/C.7/B.1); Section G; hygiene/verify
-(D.1 -> 0 ignored doctests, D.3 idempotent provenance, E.3
-verify-fixtures, E.2 OTP-28 fixture audit); C.5 ETS stress tests.
-
-In flight (rebase-onto-main-first): timer wheel (A.4/A.5/F.4, new
-dreamvm-timer crate); ETF cross-version round-trip test (E.7/G.4);
-F.1 dispatch_loop modularization (incremental).
-
-Queued: phash2 (exact), io:format, term_to_binary (layering decision
-needed -- where Term<->etf conversion lives below layer 6); A.18
-trampoline; F.2 layer-8; A.9+D.7 process_info stacktrace; the
-deferred interp follow-ups (A.3 yield-preempt arm, A.15-completeness
-signal-check-at-reduction-boundary); A.12 hibernate (latent); B.9
-drain-order; remaining C/D/E (C.1-C.4 oracle/test gaps, D.2/D.4/D.5/
-D.6-rest/D.9/D.10, E.1/E.4/E.5). Then Phase 2: rizer audit.
-
-Process note: the harness worktree machinery left a stale-base /
-stash-pop conflict in `dreamvm-port` Cargo.toml+lib.rs once (resolved
-to HEAD) and a worktree branched from a base missing v0.4 BIFs (B-data
-re-applied additively). Watch for both when integrating worktree
-branches; cherry-pick from main, verify counts.
+**Worktree gotchas (recurring):** the harness sometimes cuts agent
+worktrees from a STALE base (a mid-v0.4 commit) -> cherry-picks
+conflict as unions; once left a stash-pop conflict in `dreamvm-port`
+Cargo.toml+lib.rs on main (resolve to HEAD). MITIGATION (works): every
+agent brief now says "FIRST `git rebase main` in your worktree" -- this
+eliminated the stale-base pain. Always cherry-pick onto main from the
+main dir (watch cwd drift into a worktree), verify registry counts.
 
 ## Last completed
 
