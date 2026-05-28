@@ -381,6 +381,10 @@ impl SupervisorHost {
         node: &Node,
         _failed_idx: usize,
     ) -> Result<(), SupervisorHostError> {
+        // Mirror OTP's terminate_children (supervisor.erl): every child is
+        // terminated; temporary children are then dropped from the list (they
+        // are NOT restarted), and only non-temporary children survive to the
+        // start pass.
         let len = self.children.len();
         for i in (0..len).rev() {
             if self.children[i].pid.is_some() {
@@ -388,7 +392,9 @@ impl SupervisorHost {
             }
         }
         self.monitor_map.clear();
-        for i in 0..len {
+        self.children
+            .retain(|e| e.spec.restart_type != RestartType::Temporary);
+        for i in 0..self.children.len() {
             let pid = self.do_start_at(node, i).await?;
             self.children[i].pid = Some(pid.clone());
             let ref_ = node
@@ -404,21 +410,36 @@ impl SupervisorHost {
         node: &Node,
         failed_idx: usize,
     ) -> Result<(), SupervisorHostError> {
+        // Mirror OTP's terminate_children over the affected suffix: terminate
+        // the failed child and every child after it, drop temporary children
+        // from the list (terminated but NOT restarted), and restart the
+        // non-temporary survivors from `failed_idx` onward. Children before
+        // `failed_idx` are untouched, so their monitor_map entries stay valid.
         let len = self.children.len();
         for i in (failed_idx + 1..len).rev() {
             if self.children[i].pid.is_some() {
                 self.do_terminate_one(node, i).await?;
-                let demonitor_ref = self
-                    .monitor_map
-                    .iter()
-                    .find(|&(_, &j)| j == i)
-                    .map(|(r, _)| r.clone());
-                if let Some(ref_) = demonitor_ref {
-                    self.monitor_map.remove(&ref_);
+            }
+            self.drop_monitor_at(node, i).await;
+        }
+
+        // Remove temporary children in the affected suffix. Iterate high-to-low
+        // so earlier indices are unaffected by each removal; drop the stale
+        // monitor_map entry (the child is already terminated above) and shift
+        // higher-index map entries down to track the removal.
+        for i in (failed_idx..self.children.len()).rev() {
+            if self.children[i].spec.restart_type == RestartType::Temporary {
+                self.drop_monitor_at(node, i).await;
+                self.children.remove(i);
+                for v in self.monitor_map.values_mut() {
+                    if *v > i {
+                        *v -= 1;
+                    }
                 }
             }
         }
-        for i in failed_idx..len {
+
+        for i in failed_idx..self.children.len() {
             let pid = self.do_start_at(node, i).await?;
             self.children[i].pid = Some(pid.clone());
             let ref_ = node

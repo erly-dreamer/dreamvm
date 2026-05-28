@@ -263,6 +263,148 @@ async fn one_for_one_restarts_only_failed_child() {
 }
 
 #[tokio::test]
+async fn one_for_all_drops_temporary_child_on_restart() {
+    // OTP's terminate_children removes temporary children from the list before
+    // the start pass: on a one_for_all restart they are terminated but NOT
+    // revived. Only non-temporary children survive to start_children.
+    let node = test_node();
+    let counter_perm = Arc::new(Mutex::new(0u32));
+    let counter_tmp = Arc::new(Mutex::new(0u32));
+
+    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::OneForAll, 5, 60).await;
+
+    let pid_perm = sup
+        .start_child(
+            &node,
+            child_spec(
+                "perm",
+                counting_start_fn(Arc::clone(&counter_perm)),
+                RestartType::Permanent,
+            ),
+        )
+        .await
+        .expect("start perm");
+    let _pid_tmp = sup
+        .start_child(
+            &node,
+            child_spec(
+                "tmp",
+                counting_start_fn(Arc::clone(&counter_tmp)),
+                RestartType::Temporary,
+            ),
+        )
+        .await
+        .expect("start tmp");
+
+    assert_eq!(*counter_perm.lock().unwrap(), 1);
+    assert_eq!(*counter_tmp.lock().unwrap(), 1);
+
+    // Permanent child dies abnormally -> one_for_all restart pass runs.
+    node.exit(pid_perm.clone(), abnormal_reason())
+        .await
+        .expect("exit succeeds");
+    let event = sup.mailbox().try_recv().expect("mailbox ok");
+    if let Some(event) = event {
+        sup.handle_mailbox_event(event, &node)
+            .await
+            .expect("handle ok");
+    }
+
+    // Permanent child restarted (start_fn fired a second time).
+    assert_eq!(
+        *counter_perm.lock().unwrap(),
+        2,
+        "permanent child restarted"
+    );
+    // Temporary child terminated, NOT revived.
+    assert_eq!(
+        *counter_tmp.lock().unwrap(),
+        1,
+        "temporary child not revived"
+    );
+
+    // which_children reflects the dropped temporary child.
+    let children = sup.which_children();
+    assert_eq!(children.len(), 1, "temporary spec removed from list");
+    assert_eq!(children[0].id, atom("perm"));
+    let new_perm_pid = children[0].pid.clone().expect("perm has a fresh pid");
+    assert_ne!(new_perm_pid, pid_perm, "perm has a new pid after restart");
+}
+
+#[tokio::test]
+async fn rest_for_one_drops_temporary_child_on_restart() {
+    // rest_for_one restarts the failed child and everything after it; a
+    // temporary child in that suffix is terminated but NOT revived. A child
+    // before the failed one is untouched.
+    let node = test_node();
+    let counter_head = Arc::new(Mutex::new(0u32));
+    let counter_fail = Arc::new(Mutex::new(0u32));
+    let counter_tmp = Arc::new(Mutex::new(0u32));
+
+    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::RestForOne, 5, 60).await;
+
+    let pid_head = sup
+        .start_child(
+            &node,
+            child_spec(
+                "head",
+                counting_start_fn(Arc::clone(&counter_head)),
+                RestartType::Permanent,
+            ),
+        )
+        .await
+        .expect("start head");
+    let pid_fail = sup
+        .start_child(
+            &node,
+            child_spec(
+                "fail",
+                counting_start_fn(Arc::clone(&counter_fail)),
+                RestartType::Permanent,
+            ),
+        )
+        .await
+        .expect("start fail");
+    let _pid_tmp = sup
+        .start_child(
+            &node,
+            child_spec(
+                "tmp",
+                counting_start_fn(Arc::clone(&counter_tmp)),
+                RestartType::Temporary,
+            ),
+        )
+        .await
+        .expect("start tmp");
+
+    // Middle child fails -> "fail" and "tmp" (the suffix) are affected; "head"
+    // is untouched.
+    node.exit(pid_fail.clone(), abnormal_reason())
+        .await
+        .expect("exit succeeds");
+    let event = sup.mailbox().try_recv().expect("mailbox ok");
+    if let Some(event) = event {
+        sup.handle_mailbox_event(event, &node)
+            .await
+            .expect("handle ok");
+    }
+
+    assert_eq!(*counter_head.lock().unwrap(), 1, "head untouched");
+    assert_eq!(*counter_fail.lock().unwrap(), 2, "failed child restarted");
+    assert_eq!(
+        *counter_tmp.lock().unwrap(),
+        1,
+        "temporary child not revived"
+    );
+
+    let children = sup.which_children();
+    assert_eq!(children.len(), 2, "temporary spec dropped");
+    assert_eq!(children[0].id, atom("head"));
+    assert_eq!(children[0].pid, Some(pid_head), "head pid unchanged");
+    assert_eq!(children[1].id, atom("fail"));
+}
+
+#[tokio::test]
 async fn temporary_child_not_restarted_on_exit() {
     let node = test_node();
     let counter = Arc::new(Mutex::new(0u32));
