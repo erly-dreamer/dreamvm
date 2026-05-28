@@ -309,6 +309,16 @@ pub enum TlsDistBlockingError {
         /// Human-readable description of the violated invariant.
         detail: &'static str,
     },
+    /// An inbound dynamic-name peer (`DFLAG_NAME_ME`) was rejected because no
+    /// `dynamic_name_assigner` is configured on `TlsAcceptOptions`, or the
+    /// assigner returned `None`.
+    ///
+    /// The acceptor sends a `not_allowed` status frame before returning this
+    /// error. Mirrors `DistBlockingError::PeerStatusNotAllowed` in the
+    /// plaintext adapter.
+    ///
+    /// Reference: `dist_util.erl` recv_name, DFLAG_NAME_ME handling.
+    DynamicPeerNameNotAllowed,
 }
 
 impl fmt::Display for TlsDistBlockingError {
@@ -446,6 +456,13 @@ impl fmt::Display for TlsDistBlockingError {
             }
             Self::InternalInvariant { detail } => {
                 write!(f, "internal handshake invariant violated: {detail}")
+            }
+            Self::DynamicPeerNameNotAllowed => {
+                write!(
+                    f,
+                    "dynamic-name peer (DFLAG_NAME_ME) rejected: \
+                     no dynamic_name_assigner configured or assigner returned None"
+                )
             }
         }
     }

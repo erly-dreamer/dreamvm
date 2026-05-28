@@ -36,8 +36,8 @@ pub use erly_erldist::{
 // ---------------------------------------------------------------------------
 
 pub use erly_erldist_blocking::{
-    AcceptDecision, ClockSource, DistConnectionEvent, DistConnectionStats, PipeWaker, TickConfig,
-    TimeoutStage,
+    AcceptDecision, ClockSource, DistConnectionEvent, DistConnectionStats, DynamicNameAssigner,
+    PipeWaker, TickConfig, TimeoutStage,
 };
 
 pub use erly_epmd_blocking::AddressFamily;

@@ -260,6 +260,10 @@ fn run_initiator_dist_handshake(
         .map_err(|e| hs_write_err(e, TimeoutStage::HandshakeWrite))?;
 
     let mut read_buf = vec![0u8; 4096];
+    // Set by DynamicNameAssigned when the acceptor assigns us a name/creation
+    // in response to DFLAG_NAME_ME. Mirrors the plaintext and tokio initiator
+    // handling (erly-erldist-blocking/src/handshake.rs:272-278).
+    let mut assigned_identity: Option<(NodeName, u32)> = None;
 
     let (peer_info, negotiated_flags) = 'hs: loop {
         let n = match stream.read(&mut read_buf) {
@@ -332,8 +336,16 @@ fn run_initiator_dist_handshake(
                         }
                     }
                 }
-                HandshakeEvent::DynamicNameAssigned { .. }
-                | HandshakeEvent::EarlyStatus { .. }
+                // DynamicNameAssigned: the acceptor responded to our
+                // DFLAG_NAME_ME with a "named:<name>" status, telling us
+                // our assigned node name and creation. Capture them so
+                // BlockingDistState is built with the real identity rather
+                // than the "undefined@<host>" placeholder.
+                // Reference: dist_util.erl recv_status_reply, ~line 1092.
+                HandshakeEvent::DynamicNameAssigned { name, creation } => {
+                    assigned_identity = Some((name, creation));
+                }
+                HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
                 | HandshakeEvent::FlagNegotiationFailed { .. }
                 // AcceptorUpPending: only emitted on the acceptor path; not
@@ -349,23 +361,33 @@ fn run_initiator_dist_handshake(
         }
     };
 
-    let connection = handshake
-        .into_connection()
-        .expect("Handshake::into_connection invariant: HandshakeComplete observed in loop");
+    let (connection, remainder) = handshake
+        .into_connection_with_remainder()
+        .expect("Handshake::into_connection_with_remainder: HandshakeComplete observed in loop");
 
     // Reset to steady-state timeouts.
     set_tcp_timeouts(&stream, options.tick.poll_interval)?;
 
     let now = Instant::now();
-    let state = erly_erldist_blocking::BlockingDistState::new(
+    let (local_node_name, local_creation) =
+        assigned_identity.unwrap_or_else(|| (local.node_name.clone(), local.creation()));
+    let mut state = erly_erldist_blocking::BlockingDistState::new(
         connection,
         peer_info,
         negotiated_flags,
         options.tick.clone(),
         now,
-        local.node_name.clone(),
-        local.creation(),
+        local_node_name,
+        local_creation,
     );
+
+    // Feed any bytes the peer pipelined after the final challenge_ack frame.
+    // Mirrors the plaintext and tokio sibling behaviour: bytes arriving
+    // before the poll loop starts are not discarded.
+    if let Err(source) = state.feed_remainder(remainder) {
+        return Err(TlsDistBlockingError::DecodeAfterHandshake { source });
+    }
+
     Ok(TlsDistConnection::build(stream, state))
 }
 
@@ -638,10 +660,15 @@ fn run_acceptor_dist_handshake(
                  only emitted after challenge_reply on the up_pending path"
             ),
             // DynamicPeerName: emitted from AwaitingName when the peer's
-            // send_name carries DFLAG_NAME_ME (host-only name field).
-            // The TLS blocking adapter forwards the handshake; consumers
-            // needing the raw host for routing should use the sans-io layer.
-            HandshakeEvent::DynamicPeerName { .. } => {}
+            // send_name carries DFLAG_NAME_ME (host-only node name field).
+            // The state machine is now paused in AwaitingDynamicNameAssignment;
+            // it will not advance until assign_dynamic_peer is called.
+            // Call the handler to derive and assign the name, or reject with
+            // not_allowed if no assigner is configured.
+            // Reference: dist_util.erl recv_name/1, DFLAG_NAME_ME handling.
+            HandshakeEvent::DynamicPeerName { host, .. } => {
+                handle_dynamic_peer_name_tls(&mut stream, &mut handshake, options, host)?;
+            }
         }
     }
 
@@ -710,23 +737,26 @@ fn run_acceptor_dist_handshake(
                                  needs to be implemented (see erly-erldist-blocking for the pattern).",
                     });
                 }
-                // DynamicPeerName: emitted when the connecting peer requests a
-                // dynamic name (DFLAG_NAME_ME). The TLS blocking adapter forwards
-                // the handshake; consumers needing the raw host should use the
-                // sans-io layer directly.
-                HandshakeEvent::DynamicPeerName { .. } => {}
+                // DynamicPeerName: handled in the first event loop above
+                // (from AwaitingName after the send_name frame). If it fires
+                // here in the main read loop the state machine has already
+                // advanced past AwaitingDynamicNameAssignment, so this arm
+                // is unreachable in practice.
+                HandshakeEvent::DynamicPeerName { host, .. } => {
+                    handle_dynamic_peer_name_tls(&mut stream, &mut handshake, options, host)?;
+                }
             }
         }
     };
 
-    let connection = handshake
-        .into_connection()
-        .expect("Handshake::into_connection invariant: HandshakeComplete observed in loop");
+    let (connection, remainder) = handshake
+        .into_connection_with_remainder()
+        .expect("Handshake::into_connection_with_remainder: HandshakeComplete observed in loop");
 
     set_tcp_timeouts(&stream, options.tick.poll_interval)?;
 
     let now = Instant::now();
-    let state = erly_erldist_blocking::BlockingDistState::new(
+    let mut state = erly_erldist_blocking::BlockingDistState::new(
         connection,
         peer_info,
         negotiated_flags,
@@ -735,12 +765,105 @@ fn run_acceptor_dist_handshake(
         local.node_name.clone(),
         local.creation(),
     );
+
+    // Feed any bytes the peer pipelined after the final challenge_ack frame.
+    // Mirrors the plaintext and tokio sibling behaviour.
+    if let Err(source) = state.feed_remainder(remainder) {
+        return Err(TlsDistBlockingError::DecodeAfterHandshake { source });
+    }
+
     Ok(TlsDistConnection::build(stream, state))
 }
 
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Assign a dynamic name to a connecting `DFLAG_NAME_ME` peer.
+///
+/// Called from both event loops in `run_acceptor_dist_handshake` when the
+/// sans-io `Handshake` emits `HandshakeEvent::DynamicPeerName { host }` and
+/// enters the `AwaitingDynamicNameAssignment` pause state. The state machine
+/// will not advance (and `feed_bytes` will not produce new events) until
+/// `handshake.assign_dynamic_peer(name, creation)` is called.
+///
+/// If no `dynamic_name_assigner` is configured or it returns `None`, this
+/// function sends a `not_allowed` status frame to the peer and returns
+/// `Err(DynamicPeerNameNotAllowed)`.
+///
+/// Mirrors `handle_dynamic_peer_name` in `erly-erldist-blocking/src/handshake.rs`
+/// (plaintext adapter). Key differences: uses TLS framing (Packet4 4-byte
+/// length prefix) and `TlsStream` instead of `TcpStream`.
+///
+/// Reference: `dist_util.erl` `recv_name/1` DFLAG_NAME_ME handling;
+/// OTP dist_util.erl:1246-1270.
+fn handle_dynamic_peer_name_tls(
+    stream: &mut TlsStream,
+    handshake: &mut Handshake,
+    options: &TlsAcceptOptions,
+    host: String,
+) -> Result<(), TlsDistBlockingError> {
+    let Some(assigner) = options.dynamic_name_assigner.as_ref() else {
+        // No assigner: reject with not_allowed status (Packet4 framing).
+        let status_frame = encode_status_frame_packet4(b"not_allowed");
+        stream.write_all(&status_frame).ok();
+        return Err(TlsDistBlockingError::DynamicPeerNameNotAllowed);
+    };
+    let Some((name, creation)) = assigner(&host) else {
+        let status_frame = encode_status_frame_packet4(b"not_allowed");
+        stream.write_all(&status_frame).ok();
+        return Err(TlsDistBlockingError::DynamicPeerNameNotAllowed);
+    };
+
+    // Feed the assignment back into the state machine. assign_dynamic_peer
+    // transitions from AwaitingDynamicNameAssignment to AwaitingStatus and
+    // emits the WriteBytes frames the acceptor must send to the initiator.
+    for event in handshake.assign_dynamic_peer(name, creation) {
+        match event {
+            HandshakeEvent::WriteBytes(bytes) => {
+                stream
+                    .write_all(&bytes)
+                    .map_err(|e| hs_write_err(e, TimeoutStage::AcceptHandshakeWrite))?;
+            }
+            HandshakeEvent::Closed { reason } => {
+                return Err(TlsDistBlockingError::ClosedDuringHandshake { reason });
+            }
+            HandshakeEvent::AuthFailed { stage } => {
+                return Err(TlsDistBlockingError::AuthFailed { stage });
+            }
+            HandshakeEvent::MissingMandatoryFlag { flag } => {
+                return Err(TlsDistBlockingError::MissingMandatoryFlags {
+                    missing: DFlags::from_bits(flag.bits()),
+                });
+            }
+            HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                return Err(TlsDistBlockingError::PeerVersionTooOld { peer_supports });
+            }
+            HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            other => unreachable!(
+                "assign_dynamic_peer cannot emit {other:?}; \
+                 sans-io contract: WriteBytes or terminal errors only"
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Encode a dist-handshake status frame using Packet4 (4-byte big-endian
+/// length prefix): `[len:4][b's'][status_bytes]`.
+///
+/// TLS dist uses `{packet, 4}` throughout
+/// (`inet_tls_dist.erl:367` acceptor, `:657` initiator), so the status
+/// frame prefix must be 4 bytes, not the 2-byte prefix used by the
+/// plaintext dist adapter.
+fn encode_status_frame_packet4(status: &[u8]) -> Vec<u8> {
+    let body_len = 1 + status.len(); // b's' tag + status bytes
+    let mut buf = Vec::with_capacity(4 + body_len);
+    buf.extend_from_slice(&(body_len as u32).to_be_bytes());
+    buf.push(b's');
+    buf.extend_from_slice(status);
+    buf
+}
 
 fn validate_tick(tick: &TickConfig) -> Result<(), TlsDistBlockingError> {
     if !(4..=1000).contains(&tick.tick_intensity) {

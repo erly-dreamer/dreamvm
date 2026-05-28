@@ -173,6 +173,7 @@ fn accept_opts(tls: TlsServerConfig) -> TlsAcceptOptions {
         tls,
         check_ip: false,
         iface_provider: erly_erldist_blocking::system_iface_provider(),
+        dynamic_name_assigner: None,
     }
 }
 
@@ -1303,6 +1304,7 @@ fn server_config_with_ocsp_staple_builds_rustls_config() {
         tls: cfg,
         check_ip: false,
         iface_provider: erly_erldist_blocking::system_iface_provider(),
+        dynamic_name_assigner: None,
     };
     let _listener = TlsListener::bind(addr, id, COOKIE.to_owned(), opts)
         .expect("TlsListener::bind with OCSP staple should succeed");
@@ -1644,6 +1646,7 @@ fn send_blocking_timeout_when_peer_never_reads() {
         tls: insecure_server_config(&certs),
         check_ip: false,
         iface_provider: erly_erldist_blocking::system_iface_provider(),
+        dynamic_name_assigner: None,
     };
 
     let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), server_opts)
@@ -1773,6 +1776,7 @@ fn check_ip_true_allows_same_subnet_loopback_peer() {
         tls: insecure_server_config(&certs),
         check_ip: true, // enabled; both sides are loopback
         iface_provider: erly_erldist_blocking::system_iface_provider(),
+        dynamic_name_assigner: None,
     };
 
     let mut listener =
@@ -1952,6 +1956,7 @@ fn cookie_mismatch_returns_auth_failed() {
         tls: insecure_server_config(&certs),
         check_ip: false,
         iface_provider: erly_erldist_blocking::system_iface_provider(),
+        dynamic_name_assigner: None,
     };
 
     let mut listener = TlsListener::bind(addr, acceptor_id, "server_cookie".to_owned(), opts)
@@ -2272,4 +2277,262 @@ fn require_ocsp_staple_rejects_server_without_staple_with_cert_error() {
              misclassified (e.g. timeout, connection-refused)."
         ),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fix 1: DynamicPeerName (DFLAG_NAME_ME) acceptor hang
+// ---------------------------------------------------------------------------
+
+/// When an initiator connects with `DFLAG_NAME_ME` (anonymous / test node)
+/// the TLS acceptor must call `assign_dynamic_peer` to advance the sans-io
+/// state machine out of `AwaitingDynamicNameAssignment`. Without the fix the
+/// acceptor silently discards the `DynamicPeerName` event and the read loop
+/// spins forever waiting for the state machine to advance.
+///
+/// This test asserts that the handshake completes, the accepted connection
+/// carries the assigned name, and the initiator-side connection sees the
+/// acceptor-assigned name and creation.
+///
+/// Fail-when-reverted: with the old no-op `DynamicPeerName { .. } => {}` arms
+/// the state machine pauses indefinitely; the acceptor's `accept_with_timeout`
+/// call returns `Err(Timeout { AcceptHandshakeRead })` after 1 s.
+#[test]
+fn dynamic_peer_name_tls_acceptor_completes_handshake() {
+    use erly_erldist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
+    use erly_erldist_tls_blocking::{DynamicNameAssigner, TlsConnectOptions};
+
+    let certs = generate_test_certs();
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let assigned_name = NodeName::parse("dyn_tls@127.0.0.1").expect("valid");
+    let assigned_creation: u32 = 77;
+
+    let assigner: DynamicNameAssigner = std::sync::Arc::new({
+        let assigned_name = assigned_name.clone();
+        move |host| {
+            assert_eq!(host, "127.0.0.1");
+            Some((assigned_name.clone(), assigned_creation))
+        }
+    });
+
+    let opts = TlsAcceptOptions {
+        accept_timeout: Duration::from_secs(5),
+        tick: Default::default(),
+        tls: insecure_server_config(&certs),
+        check_ip: false,
+        iface_provider: erly_erldist_blocking::system_iface_provider(),
+        dynamic_name_assigner: Some(assigner),
+    };
+
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+
+    // Accept with a 1 s deadline so a hang surfaces as a timeout rather than
+    // blocking the test runner indefinitely.
+    let server_handle = thread::spawn(move || listener.accept_with_timeout(Duration::from_secs(1)));
+
+    // Initiator uses DFLAG_NAME_ME: its node name is the placeholder
+    // "undefined@<host>"; creation is 0 per dist_util.erl:696.
+    let dynamic_local = HandshakeIdentity::new(
+        NodeName::parse("undefined@127.0.0.1").expect("valid"),
+        0,
+        HandshakeRole::Initiator,
+        DFlags::default().set(DFlag::NameMe),
+    );
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: insecure_tls_config(),
+    };
+
+    let client_conn = connect_at(addr, &dynamic_local, &peer, COOKIE, &connect_opts)
+        .expect("dynamic-name connect should succeed");
+
+    let server_conn = server_handle
+        .join()
+        .expect("acceptor thread join")
+        .expect("dynamic-name accept should succeed, not hang");
+
+    // Acceptor sees the peer with the assigned name.
+    assert_eq!(
+        server_conn.peer().name,
+        assigned_name,
+        "acceptor must see the assigned dynamic name as the peer name"
+    );
+    assert_eq!(
+        server_conn.peer().creation,
+        assigned_creation,
+        "acceptor must see the assigned creation"
+    );
+
+    // Initiator receives the assigned name and creation from the acceptor.
+    assert_eq!(
+        client_conn.local_node_name(),
+        &assigned_name,
+        "initiator local_node_name must be the acceptor-assigned name"
+    );
+    assert_eq!(
+        client_conn.local_creation(),
+        assigned_creation,
+        "initiator local_creation must be the acceptor-assigned creation"
+    );
+}
+
+/// When no `dynamic_name_assigner` is configured and a `DFLAG_NAME_ME`
+/// initiator connects, the TLS acceptor must reject it with
+/// `DynamicPeerNameNotAllowed` rather than hanging.
+#[test]
+fn dynamic_peer_name_no_assigner_returns_error() {
+    use erly_erldist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
+    use erly_erldist_tls_blocking::{TlsConnectOptions, TlsDistBlockingError};
+
+    let certs = generate_test_certs();
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    // No dynamic_name_assigner -- dynamic-name peers must be rejected.
+    let opts = accept_opts(insecure_server_config(&certs));
+
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+
+    let server_handle = thread::spawn(move || listener.accept());
+
+    let dynamic_local = HandshakeIdentity::new(
+        NodeName::parse("undefined@127.0.0.1").expect("valid"),
+        0,
+        HandshakeRole::Initiator,
+        DFlags::default().set(DFlag::NameMe),
+    );
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: insecure_tls_config(),
+    };
+
+    // Initiator-side result: the server sends not_allowed then drops the
+    // connection, so the initiator sees either ClosedDuringHandshake or an
+    // error. We don't require a specific error on the initiator side.
+    let _ = connect_at(addr, &dynamic_local, &peer, COOKIE, &connect_opts);
+
+    let server_result = server_handle.join().expect("acceptor thread join");
+    assert!(
+        matches!(
+            server_result,
+            Err(TlsDistBlockingError::DynamicPeerNameNotAllowed)
+        ),
+        "acceptor must return DynamicPeerNameNotAllowed when no assigner is configured; \
+         got: {server_result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix 2: post-handshake pipelined bytes not discarded
+// ---------------------------------------------------------------------------
+
+/// Bytes sent by the acceptor immediately after accepting appear on the
+/// initiator's first poll, not silently discarded.
+///
+/// This test exercises the case where the acceptor's first outbound message
+/// may co-arrive with the final `challenge_ack` in the same TLS record or
+/// arrive in a closely-following read. In both cases the message must surface
+/// on the initiator's first poll rather than being lost.
+///
+/// Fail-when-reverted: with `into_connection()` instead of
+/// `into_connection_with_remainder()`, bytes that arrive in the same read
+/// buffer as the final handshake frame are silently discarded. The test
+/// would fail with a poll timeout (no events) rather than finding the message.
+#[test]
+fn pipelined_bytes_after_handshake_surface_on_initiator_first_poll() {
+    use erly_erldist::{DistEvent, DistMessage};
+    use erly_etf::Term;
+    use erly_symbols::{Atom, Pid};
+
+    let certs = generate_test_certs();
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = accept_opts(insecure_server_config(&certs));
+    let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("bind");
+
+    // The payload the acceptor will send to the initiator immediately after
+    // the handshake completes.
+    let payload_str = "pipelined_hello";
+
+    let server_handle = thread::spawn(move || {
+        let mut server_conn = listener.accept().expect("accept");
+        // Send a message to the initiator immediately after handshake
+        // completes. When OS scheduling cooperates, this write may arrive in
+        // the same TLS record as data the initiator reads right after
+        // connect_at returns, exercising the remainder path.
+        let from_node: Atom = "server@127.0.0.1".parse().expect("atom");
+        let from_pid = Pid::new(from_node, 0, 0, 1);
+        let to_name: Atom = "test_proc".parse().expect("atom");
+        let payload: Atom = payload_str.parse().expect("atom");
+        let msg = DistMessage::RegSend {
+            from: from_pid,
+            to_name,
+            message: Term::Atom(payload),
+            trace_token: None,
+        };
+        server_conn.send(msg).expect("server send");
+        // Hold connection open so the initiator can poll.
+        thread::sleep(Duration::from_millis(300));
+        server_conn
+    });
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: insecure_tls_config(),
+    };
+
+    let mut client_conn =
+        connect_at(addr, &local_id, &peer, COOKIE, &connect_opts).expect("connect");
+
+    // Poll with a generous timeout to receive the server's message. The
+    // message must arrive regardless of whether it landed in the remainder
+    // (same read buffer as the final challenge_ack) or in a subsequent read.
+    // Both paths are correct; only "never arrived" is a regression.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut found = false;
+    while std::time::Instant::now() < deadline && !found {
+        let events = client_conn
+            .poll(Duration::from_millis(50))
+            .expect("poll should not error");
+        for event in events {
+            if let DistEvent::Message(decoded) = event
+                && let DistMessage::RegSend {
+                    message: Term::Atom(a),
+                    ..
+                } = *decoded
+                && a.as_str() == payload_str
+            {
+                found = true;
+            }
+        }
+    }
+    assert!(
+        found,
+        "pipelined message from acceptor must arrive on initiator poll within 500 ms"
+    );
+
+    server_handle.join().expect("server thread join");
 }

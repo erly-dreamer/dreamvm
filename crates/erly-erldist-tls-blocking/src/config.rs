@@ -322,6 +322,21 @@ pub struct TlsAcceptOptions {
     /// the rejection path of the acceptor without spoofing the kernel's
     /// peer IP. Ignored when `check_ip == false`.
     pub iface_provider: erly_erldist_blocking::SharedIfaceProvider,
+    /// Assign a concrete node identity to an inbound dynamic-name peer.
+    ///
+    /// Called when the connecting initiator sends `DFLAG_NAME_ME` (its local
+    /// node name is `nonode@nohost` -- anonymous / test nodes). The closure
+    /// receives the `host` string extracted from the initiator's `send_name`
+    /// frame and returns `Some((name, creation))` to accept the connection
+    /// with that identity, or `None` to reject it with `not_allowed`.
+    ///
+    /// Mirrors `AcceptOptions::dynamic_name_assigner` in
+    /// `erly-erldist-blocking`. Default: `None`, which rejects all
+    /// dynamic-name inbound peers.
+    ///
+    /// Reference: `dist_util.erl` `recv_name/1`, OTP's handling of
+    /// `DFLAG_NAME_ME` at `dist_util.erl:1246-1270`.
+    pub dynamic_name_assigner: Option<erly_erldist_blocking::DynamicNameAssigner>,
 }
 
 // ---------------------------------------------------------------------------

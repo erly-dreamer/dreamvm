@@ -152,6 +152,7 @@ fn build_tls_pair(
         tls: server_config,
         check_ip: false,
         iface_provider: erly_erldist_blocking::system_iface_provider(),
+        dynamic_name_assigner: None,
     };
 
     let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), accept_opts)

@@ -15,6 +15,7 @@ use erly_erldist::{DFlags, DistEvent, DistMessage, PeerInfo};
 use erly_erldist_blocking::{
     BlockingTransport, DistConnectionEvent, DistConnectionStats, PipeWaker, waker::WakeupPipe,
 };
+use erly_symbols::NodeName;
 
 use crate::error::TlsDistBlockingError;
 
@@ -144,8 +145,11 @@ impl BlockingTransport for TlsStream {
     /// TLS record is flushed.
     ///
     /// After the write half-close, the peer's `close_notify` is drained from
-    /// the read side with a bounded 500 ms timeout, mirroring OTP's
-    /// `tls_gen_connection:close/2` (`tls_gen_connection.erl:562-574`).
+    /// the read side with a bounded 500 ms timeout. This is erly's own bounded
+    /// drain: close should not block, and a live peer sends `close_notify`
+    /// within microseconds. OTP's own drain timeout is the longer 5000 ms
+    /// `DEFAULT_TIMEOUT` (`ssl_internal.hrl:58`, used by
+    /// `ssl_gen_statem.erl:1228` via `tls_gen_connection.erl:562-574`).
     /// Drain errors are not fatal -- the close is already in progress; they
     /// are discarded silently.
     fn shutdown_write(&mut self) -> io::Result<()> {
@@ -156,11 +160,12 @@ impl BlockingTransport for TlsStream {
                 let _ = $s.conn.complete_io(&mut $s.sock);
                 $s.sock.shutdown(Shutdown::Write)?;
 
-                // Bounded drain of the peer's close_notify. 500 ms matches
-                // the posture OTP's tls_gen_connection uses for its
-                // read-side drain. Failure (timeout, broken pipe) is
-                // intentionally ignored -- the close is already in progress
-                // and a drain error does not change the outcome for the caller.
+                // Bounded drain of the peer's close_notify. 500 ms is erly's
+                // deliberately-shorter limit (close should not block; a live
+                // peer sends close_notify within microseconds). Failure
+                // (timeout, broken pipe) is intentionally ignored -- the close
+                // is already in progress and a drain error does not change the
+                // outcome for the caller.
                 let _ = $s.sock.set_read_timeout(Some(Duration::from_millis(500)));
                 let mut drain_buf = [0u8; 256];
                 loop {
@@ -286,6 +291,21 @@ impl TlsDistConnection {
     /// Remove any registered traffic observer.
     pub fn clear_traffic_observer(&mut self) {
         self.state.clear_traffic_observer();
+    }
+
+    /// This node's name as established by the handshake.
+    ///
+    /// For a dynamic-name (`DFLAG_NAME_ME`) connection this is the name the
+    /// acceptor assigned, not the `undefined@host` placeholder the initiator
+    /// started with. For a static connection it is the configured local name.
+    pub fn local_node_name(&self) -> &NodeName {
+        self.state.local_node_name()
+    }
+
+    /// This node's creation as established by the handshake (the
+    /// acceptor-assigned value on a dynamic-name connection).
+    pub fn local_creation(&self) -> u32 {
+        self.state.local_creation()
     }
 
     /// The TLS protocol version negotiated during the TLS handshake.

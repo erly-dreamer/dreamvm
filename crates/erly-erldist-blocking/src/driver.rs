@@ -432,6 +432,38 @@ impl BlockingDistState {
         });
         crate::error::DistBlockingError::DecodeAfterHandshake { source }
     }
+
+    /// Feed bytes that the peer pipelined immediately after the final
+    /// handshake frame into the freshly-built connection state.
+    ///
+    /// Intended for adapter crates (e.g. `erly-erldist-tls-blocking`) that
+    /// complete the handshake externally and cannot call the `pub(crate)`
+    /// `signal_remainder_close`. On a `BadFrame` event the method returns
+    /// `Err(source)` carrying the decode error; the caller maps it to the
+    /// adapter-specific error type (e.g. `TlsDistBlockingError::DecodeAfterHandshake`).
+    /// All non-error events are queued internally. Returns `Ok(())` when all
+    /// events are accepted cleanly or `remainder` is empty.
+    pub fn feed_remainder(&mut self, remainder: Vec<u8>) -> Result<(), erly_erldist::DistError> {
+        if remainder.is_empty() {
+            return Ok(());
+        }
+        let conn = match self.connection.as_mut() {
+            Some(c) => c,
+            None => return Ok(()),
+        };
+        for event in conn.feed_bytes(&remainder) {
+            if let DistEvent::BadFrame { source } = event {
+                self.closed_signaled = true;
+                self.push_lifecycle(DistConnectionEvent::Closed);
+                self.event_queue.push_back(DistEvent::Closed {
+                    reason: NodeDownReason::ConnectionClosed,
+                });
+                return Err(source);
+            }
+            self.event_queue.push_back(event);
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------

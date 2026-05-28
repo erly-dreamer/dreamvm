@@ -1333,6 +1333,7 @@ fn server_tls_accept_opts(certs: &TestCerts) -> TlsAcceptOptions {
         },
         check_ip: false,
         iface_provider: erly_erldist_blocking::system_iface_provider(),
+        dynamic_name_assigner: None,
     }
 }
 
