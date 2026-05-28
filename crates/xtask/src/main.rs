@@ -201,6 +201,9 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-error", 5),
         ("dreamvm-mailbox", 5),
         ("dreamvm-resources", 5),
+        // Timer wheel: deps dreamvm-term (L4) + erly-symbols only. Consumed by
+        // dreamvm-process (L6), which owns the per-node wheel.
+        ("dreamvm-timer", 5),
         // Layer 6: IR + BIF surface; v0.2 process model + GC; v0.3 BIF crates.
         ("dreamvm-ir", 6),
         ("dreamvm-bif-erlang", 6),

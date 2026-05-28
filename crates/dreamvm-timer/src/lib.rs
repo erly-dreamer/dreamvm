@@ -1,0 +1,394 @@
+//! Deadline-ordered timer wheel backing `erlang:start_timer/3,4`,
+//! `erlang:cancel_timer/1,2`, and `erlang:read_timer/1,2`.
+//!
+//! # What this crate owns
+//!
+//! A single [`TimerWheel`] type: a deadline-ordered set of one-shot timers,
+//! each carrying a target [`ErlPid`], a payload [`Term`], and a deadline in
+//! monotonic milliseconds. The wheel allocates a fresh [`ErlRef`] per timer
+//! and supports start / cancel / read / bulk-expire.
+//!
+//! # Time-source-agnostic by construction
+//!
+//! The wheel never reads the clock. Every method that needs the current time
+//! takes `now: u64` (monotonic milliseconds) as a parameter. This keeps the
+//! data structure pure and trivially testable: a unit test advances `now` by
+//! hand and observes deterministic expiry, with no `sleep` and no flakiness.
+//! The clock lives at the call site (the scheduler), per the same separation
+//! `dreamvm-port` uses between async producers and the scheduler poll site.
+//!
+//! # Firing mechanism (the substrate decision)
+//!
+//! The wheel is the *data structure*; it does not fire timers on its own. The
+//! scheduler drives expiry by calling [`TimerWheel::expire`] each slot with a
+//! fresh `now` and delivering the returned `{timeout, Ref, Msg}` tuples. See
+//! `docs/crates/dreamvm-timer.md` for why scheduler-polled (option A) is the
+//! shipped mechanism and what the idle-wakeup follow-up requires.
+//!
+//! # OTP mapping
+//!
+//! OTP's real implementation is a hierarchical timing wheel plus a red-black
+//! tree of BIF timers (`erts/emulator/beam/erl_hl_timer.c`,
+//! `time.c::erts_twheel_*`). DREAM's structure is a deadline-ordered binary
+//! heap (next-to-fire ordering) plus a `HashMap<ErlRef, TimerEntry>` for O(1)
+//! lookup by ref (cancel / read). Same observable contract; simpler internals
+//! appropriate for a single-node v0.4 substrate.
+//!
+//! OTP semantics matched:
+//!
+//! - `start_timer(Time, Dest, Msg)` returns a fresh ref immediately; after
+//!   `Time` ms, sends `{timeout, Ref, Msg}` to `Dest`
+//!   (`erl_hl_timer.c` `setup_bif_timer` / `tmr->btm.message`).
+//! - `cancel_timer(Ref)` / `read_timer(Ref)` return the remaining ms if the
+//!   timer is still active, or `false` if it already fired or was cancelled
+//!   (`erl_hl_timer.c` `return_info`: `time_left < 0 -> am_false`).
+//! - `read_timer` is a non-destructive peek; `cancel_timer` removes the timer.
+
+use std::cmp::{Ordering as CmpOrdering, Reverse};
+use std::collections::{BinaryHeap, HashMap};
+
+use dreamvm_term::Term;
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// A single registered timer.
+///
+/// `msg` is the user payload delivered as the third element of
+/// `{timeout, Ref, Msg}`. `target` is the destination pid resolved at
+/// registration time (a registered-atom dest is resolved to a pid by the BIF
+/// before calling [`TimerWheel::start`]).
+#[derive(Debug, Clone)]
+pub struct TimerEntry {
+    /// Destination process that receives `{timeout, Ref, Msg}` on expiry.
+    pub target: ErlPid,
+    /// User payload (`Msg` in `{timeout, Ref, Msg}`).
+    pub msg: Term,
+    /// Absolute deadline in monotonic milliseconds.
+    pub deadline: u64,
+}
+
+/// A heap entry: orders on `(deadline, seq)` only.
+///
+/// `ErlRef` is deliberately not `Ord` in `erly-symbols` (it carries a manual
+/// `Hash`/`Eq` that ignores creation; total ordering would be a lie). So the
+/// heap cannot key on the ref directly. We order on the deadline plus a
+/// monotone `seq` tiebreaker (FIFO among equal deadlines, matching OTP's
+/// insertion order for same-deadline timers) and carry the ref as an unordered
+/// payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeapSlot {
+    deadline: u64,
+    seq: u64,
+    timer_ref: ErlRef,
+}
+
+impl Ord for HeapSlot {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        (self.deadline, self.seq).cmp(&(other.deadline, other.seq))
+    }
+}
+
+impl PartialOrd for HeapSlot {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A deadline-ordered set of one-shot timers.
+///
+/// The min-heap orders by `(deadline, seq)` so the next timer to fire is always
+/// at the top; the `HashMap` gives O(1) cancel / read by ref. A cancelled or
+/// fired timer is removed from the map but may linger in the heap as a stale
+/// entry until [`TimerWheel::expire`] pops it -- at which point the missing map
+/// entry marks it dead and it is skipped (lazy deletion). This avoids an O(n)
+/// heap rebuild on every cancel.
+#[derive(Debug, Default)]
+pub struct TimerWheel {
+    /// Min-heap of `(deadline, seq, ref)`, soonest deadline on top.
+    heap: BinaryHeap<Reverse<HeapSlot>>,
+    /// Live timers keyed by ref. Absence from this map means cancelled/fired.
+    entries: HashMap<ErlRef, TimerEntry>,
+    /// Monotone insertion counter; FIFO tiebreak among equal deadlines.
+    seq: u64,
+}
+
+/// Node atom for refs minted by the wheel. Single-node: `nonode@nohost`.
+fn nonode_atom() -> &'static Atom {
+    static NODE: OnceLock<Atom> = OnceLock::new();
+    NODE.get_or_init(|| {
+        "nonode@nohost"
+            .parse::<Atom>()
+            .expect("static node name is valid")
+    })
+}
+
+/// Global monotone counter for timer-ref allocation.
+///
+/// Refs minted here share the `nonode@nohost` node and creation 0 with the
+/// process / monitor refs minted in `dreamvm-bif-erlang`. The counters are
+/// distinct, so a timer ref and a monitor ref could in principle collide on
+/// the low word; at v0.4 single-node this is benign because timer refs are
+/// looked up only in this wheel and monitor refs only in the monitor table.
+/// A unified node-wide ref counter is a v0.5 cleanup.
+static TIMER_REF_COUNTER: AtomicU32 = AtomicU32::new(1);
+
+impl TimerWheel {
+    /// Create an empty wheel.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of live (not-yet-fired, not-cancelled) timers.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if there are no live timers.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Register a one-shot timer firing `delay_ms` after `now`.
+    ///
+    /// Returns the freshly-minted [`ErlRef`] that identifies the timer for
+    /// later cancel / read and that appears in the delivered
+    /// `{timeout, Ref, Msg}`. A `delay_ms` of 0 is valid: the timer is due at
+    /// `now` and fires on the next [`TimerWheel::expire`] (matching OTP, where
+    /// `start_timer(0, ...)` fires "immediately").
+    pub fn start(&mut self, now: u64, delay_ms: u64, target: ErlPid, msg: Term) -> ErlRef {
+        let deadline = now.saturating_add(delay_ms);
+        self.start_abs(deadline, target, msg)
+    }
+
+    /// Register a one-shot timer with an absolute monotonic deadline.
+    ///
+    /// Backs `start_timer/4` with `{abs, true}`: the caller supplies the
+    /// absolute deadline directly. A deadline already in the past fires on the
+    /// next [`TimerWheel::expire`].
+    pub fn start_abs(&mut self, deadline: u64, target: ErlPid, msg: Term) -> ErlRef {
+        let r = fresh_timer_ref();
+        self.entries.insert(
+            r.clone(),
+            TimerEntry {
+                target,
+                msg,
+                deadline,
+            },
+        );
+        let seq = self.seq;
+        self.seq += 1;
+        self.heap.push(Reverse(HeapSlot {
+            deadline,
+            seq,
+            timer_ref: r.clone(),
+        }));
+        r
+    }
+
+    /// Remaining milliseconds until the timer fires, or `None` if the ref is
+    /// not a live timer (already fired / cancelled / never existed).
+    ///
+    /// Non-destructive: backs `read_timer`. Saturates at 0 for a past-due
+    /// timer that has not yet been swept by [`TimerWheel::expire`] (OTP returns
+    /// the actual remaining value, which is >= 0 for a still-active timer).
+    pub fn read(&self, r: &ErlRef, now: u64) -> Option<u64> {
+        self.entries.get(r).map(|e| e.deadline.saturating_sub(now))
+    }
+
+    /// Cancel a timer, returning the remaining milliseconds it had left, or
+    /// `None` if the ref is not a live timer.
+    ///
+    /// Destructive: backs `cancel_timer`. The heap entry is left as a stale
+    /// tombstone and skipped on the next [`TimerWheel::expire`] sweep.
+    pub fn cancel(&mut self, r: &ErlRef, now: u64) -> Option<u64> {
+        self.entries
+            .remove(r)
+            .map(|e| e.deadline.saturating_sub(now))
+    }
+
+    /// Drain every timer whose deadline is `<= now`, in deadline order.
+    ///
+    /// Returns `(target, msg, ref)` triples for the caller (scheduler) to
+    /// deliver as `{timeout, ref, msg}` and to wake `target`. Stale heap
+    /// tombstones (refs no longer in `entries` because they were cancelled or
+    /// read) are skipped. Stops at the first heap entry whose deadline is in
+    /// the future, since the heap is deadline-ordered.
+    pub fn expire(&mut self, now: u64) -> Vec<(ErlPid, Term, ErlRef)> {
+        let mut fired = Vec::new();
+        while let Some(Reverse(slot)) = self.heap.peek() {
+            if slot.deadline > now {
+                break;
+            }
+            // Deadline is due; pop it.
+            let Reverse(slot) = self.heap.pop().expect("peek succeeded");
+            // Skip tombstones: refs cancelled (or otherwise removed) since push.
+            if let Some(entry) = self.entries.remove(&slot.timer_ref) {
+                fired.push((entry.target, entry.msg, slot.timer_ref));
+            }
+        }
+        fired
+    }
+
+    /// Monotonic-ms deadline of the soonest live timer, or `None` if the wheel
+    /// is empty (or holds only tombstones at the top).
+    ///
+    /// Lets the scheduler decide how long it may park before the next timer is
+    /// due (the idle-wakeup follow-up uses this). Pops leading tombstones so
+    /// the returned deadline always corresponds to a live timer.
+    pub fn next_deadline(&mut self) -> Option<u64> {
+        while let Some(Reverse(slot)) = self.heap.peek() {
+            if self.entries.contains_key(&slot.timer_ref) {
+                return Some(slot.deadline);
+            }
+            // Leading tombstone: drop it and look at the next.
+            let _ = self.heap.pop();
+        }
+        None
+    }
+}
+
+/// Mint a fresh timer ref (`nonode@nohost`, creation 0, `[counter, 0, 0]`).
+fn fresh_timer_ref() -> ErlRef {
+    let n = TIMER_REF_COUNTER.fetch_add(1, Ordering::Relaxed);
+    ErlRef::new(nonode_atom().clone(), 0, &[n, 0, 0])
+        .expect("fresh_timer_ref: ErlRef::new must succeed with valid inputs")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_term::Repr;
+
+    fn pid(id: u32) -> ErlPid {
+        ErlPid::new(nonode_atom().clone(), id, 0, 0)
+    }
+
+    fn int_msg(n: i64) -> Term {
+        Term(Repr::Int(n))
+    }
+
+    #[test]
+    fn start_then_expire_delivers_the_entry() {
+        let mut w = TimerWheel::new();
+        let r = w.start(1_000, 500, pid(7), int_msg(42));
+        assert_eq!(w.len(), 1);
+
+        // Not due yet at now=1499.
+        assert!(w.expire(1_499).is_empty());
+        assert_eq!(w.len(), 1);
+
+        // Due at the deadline (1500).
+        let fired = w.expire(1_500);
+        assert_eq!(fired.len(), 1);
+        let (target, msg, fired_ref) = &fired[0];
+        assert_eq!(*target, pid(7));
+        assert!(matches!(&msg.0, Repr::Int(42)));
+        assert_eq!(*fired_ref, r);
+        assert!(w.is_empty(), "fired timer must leave the wheel");
+    }
+
+    #[test]
+    fn expire_drains_all_due_in_deadline_order() {
+        let mut w = TimerWheel::new();
+        // Register out of deadline order.
+        let _r_late = w.start(0, 300, pid(1), int_msg(3));
+        let _r_early = w.start(0, 100, pid(1), int_msg(1));
+        let _r_mid = w.start(0, 200, pid(1), int_msg(2));
+
+        let fired = w.expire(250);
+        // Two due (100, 200), one not (300).
+        assert_eq!(fired.len(), 2);
+        let payloads: Vec<i64> = fired
+            .iter()
+            .map(|(_, m, _)| match &m.0 {
+                Repr::Int(n) => *n,
+                _ => panic!("expected int"),
+            })
+            .collect();
+        assert_eq!(payloads, vec![1, 2], "must drain in deadline order");
+        assert_eq!(w.len(), 1, "the 300ms timer remains");
+    }
+
+    #[test]
+    fn read_is_non_destructive_and_returns_remaining() {
+        let mut w = TimerWheel::new();
+        let r = w.start(1_000, 500, pid(1), int_msg(0));
+
+        assert_eq!(w.read(&r, 1_000), Some(500));
+        assert_eq!(w.read(&r, 1_200), Some(300));
+        // Still present after reads.
+        assert_eq!(w.len(), 1);
+        // Past-due but unswept: saturates at 0, still readable.
+        assert_eq!(w.read(&r, 2_000), Some(0));
+    }
+
+    #[test]
+    fn cancel_returns_remaining_and_removes() {
+        let mut w = TimerWheel::new();
+        let r = w.start(1_000, 500, pid(1), int_msg(0));
+
+        assert_eq!(w.cancel(&r, 1_200), Some(300));
+        assert!(w.is_empty());
+        // Second cancel: gone.
+        assert_eq!(w.cancel(&r, 1_200), None);
+    }
+
+    #[test]
+    fn cancel_after_fire_returns_none() {
+        let mut w = TimerWheel::new();
+        let r = w.start(0, 100, pid(1), int_msg(0));
+        let fired = w.expire(100);
+        assert_eq!(fired.len(), 1);
+        // OTP: cancel_timer on an already-fired ref returns `false` -> None here.
+        assert_eq!(w.cancel(&r, 100), None);
+        assert_eq!(w.read(&r, 100), None);
+    }
+
+    #[test]
+    fn read_or_cancel_unknown_ref_returns_none() {
+        let mut w = TimerWheel::new();
+        let r = fresh_timer_ref();
+        assert_eq!(w.read(&r, 0), None);
+        assert_eq!(w.cancel(&r, 0), None);
+    }
+
+    #[test]
+    fn cancelled_timer_is_not_redelivered_by_expire() {
+        let mut w = TimerWheel::new();
+        let r = w.start(0, 100, pid(1), int_msg(0));
+        assert_eq!(w.cancel(&r, 50), Some(50));
+        // The heap still holds a tombstone; expire must skip it.
+        let fired = w.expire(200);
+        assert!(fired.is_empty(), "cancelled timer must not fire");
+    }
+
+    #[test]
+    fn next_deadline_skips_tombstones_and_reports_soonest() {
+        let mut w = TimerWheel::new();
+        let r_soon = w.start(0, 100, pid(1), int_msg(0));
+        let _r_later = w.start(0, 500, pid(1), int_msg(1));
+        assert_eq!(w.next_deadline(), Some(100));
+
+        // Cancel the soonest; next_deadline must skip its tombstone.
+        w.cancel(&r_soon, 0);
+        assert_eq!(w.next_deadline(), Some(500));
+    }
+
+    #[test]
+    fn zero_delay_fires_on_next_expire() {
+        let mut w = TimerWheel::new();
+        let _r = w.start(1_000, 0, pid(1), int_msg(9));
+        let fired = w.expire(1_000);
+        assert_eq!(fired.len(), 1, "delay_ms=0 is due immediately");
+    }
+
+    #[test]
+    fn start_abs_uses_absolute_deadline() {
+        let mut w = TimerWheel::new();
+        let _r = w.start_abs(1_500, pid(1), int_msg(0));
+        assert!(w.expire(1_499).is_empty());
+        assert_eq!(w.expire(1_500).len(), 1);
+    }
+}

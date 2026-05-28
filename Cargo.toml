@@ -41,6 +41,7 @@ members = [
     "crates/dreamvm-jit-cranelift",
     "crates/dreamvm-bif-ssl",
     "crates/dreamvm-bif-pg",
+    "crates/dreamvm-timer",
     # All crates -- runtime, binary, test infra, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time
