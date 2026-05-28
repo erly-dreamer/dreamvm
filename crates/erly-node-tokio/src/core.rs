@@ -539,8 +539,15 @@ impl NodeCore {
         Ok((pid, mailbox))
     }
 
-    /// Unsubscribe a pid's mailbox slot. Used by NodePeerHandle drop cleanup
-    /// when Mode B/C hosted clients land.
+    /// Unsubscribe a pid's mailbox slot.
+    ///
+    /// Currently unwired: no teardown path owns a set of pids to reclaim.
+    /// `NodePeerHandle` tracks only a peer name and an mpsc sender, not the
+    /// pids a future Mode B/C hosted client would want torn down with the
+    /// connection. Wiring this into handle `Drop` / `deregister_peer` is
+    /// blocked on that hosted-client design (see `docs/crates/erly-node-tokio.md`
+    /// Deferred: "Mailbox-slot cleanup on peer/handle teardown"). The primitive
+    /// stays so that becomes a wiring step, not a new method.
     #[allow(dead_code)]
     pub(crate) fn unsubscribe_pid(&mut self, pid: &Pid) {
         self.mailbox_manager.unsubscribe(pid);

@@ -122,6 +122,22 @@ intake and `AsyncAdapter::poll().await`.
 - **Alias registry**: `AliasSend` routing to local pids when the
   alias was minted by this node. At v0.1 (no alias-minting API),
   inbound `AliasSend` is silently dropped.
+- **Mailbox-slot cleanup on peer/handle teardown**: `NodeCore::
+  unsubscribe_pid` and `MailboxManager::unsubscribe` exist but are
+  unwired (`#[allow(dead_code)]`). There is no automatic
+  unsubscribe on peer churn today, and none is currently owed: local
+  pids are minted through the *consumer-facing* surface (`Node::
+  spawn_local`, `spawn_local_named`, `subscribe`) and owned by the
+  consumer, not by a peer connection; a peer-driven `SpawnRequest` is
+  answered with a pid the consumer's `SpawnHandler` supplies, so the
+  node never subscribes a mailbox of its own to leak. `NodePeerHandle`
+  holds only a peer name and an mpsc sender -- it does not track which
+  pids (if any) a future Mode B/C hosted client would want torn down
+  with the connection. Wiring `unsubscribe_pid` into handle `Drop` /
+  `deregister_peer` is therefore blocked on that hosted-client design:
+  the handle has to first track the pid set a teardown should reclaim.
+  The unsubscribe primitives stay so the cleanup path is a wiring
+  step, not a new method, once that design lands.
 
 ## Design notes
 

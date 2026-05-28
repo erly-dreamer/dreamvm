@@ -197,7 +197,9 @@ impl MailboxManager {
     /// Remove the mailbox slot for `pid`. The consumer's `AsyncMailbox::recv`
     /// will return `Err(Closed)` after the slot is removed.
     ///
-    /// Used by NodeCore::unsubscribe_pid and by Mode B/C cleanup paths.
+    /// Backs `NodeCore::unsubscribe_pid`, which is itself unwired pending the
+    /// Mode B/C hosted-client teardown design (see that method's doc comment
+    /// and `docs/crates/erly-node-tokio.md` Deferred).
     #[allow(dead_code)]
     pub(crate) fn unsubscribe(&mut self, pid: &Pid) {
         self.slots.remove(pid);
