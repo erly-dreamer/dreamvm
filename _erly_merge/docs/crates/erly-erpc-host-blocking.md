@@ -24,16 +24,22 @@ stable across the supported range.
 
 ### In scope
 
-- `ErpcHost::build(reply_handle, handler_fn, worker_threads) -> (Box<dyn SpawnHandler>, Self)`
+- `ErpcHost::build(handler_fn, worker_threads) -> (Box<dyn SpawnHandler>, Self)`
   -- constructs the host and the `SpawnHandler` to install in
   `NodeConfig::spawn_handler` before starting the node. The returned
   `Box<dyn SpawnHandler>` is `Send + Sync` so the node may invoke it from
-  any thread.
+  any thread. No reply handle is threaded in: the `SPAWN_REPLY` is enqueued
+  through the node's own reply handle in `handle_node_events` (which takes
+  `&mut Node`). A handle minted before `Node::start` would target a
+  throwaway queue the node never drains, silently dropping every `Accepted`
+  reply.
 - `handler_fn: Fn(ErpcCall) -> Term + Send + Sync + 'static` -- the
   consumer's call handler. Receives a decoded `ErpcCall { ref_, module,
   function, args, from }`; returns the result `Term` on success. Panics
   inside the handler are caught (`catch_unwind` with `AssertUnwindSafe`) and
-  translated to the OTP `{Ref, error, erpc_panic, []}` exit shape.
+  translated to the OTP `{Ref, error, erpc_panic, [{M, F, A, []}]}` exit
+  shape (the single synthetic stack frame OTP's `trim_stack/4` guarantees;
+  never an empty stack).
 - Thread pool: `worker_threads` worker threads (clamped to `>= 1`) share a
   `crossbeam-channel` work queue (`Mutex<Receiver<WorkItem>>` for racing-
   free pulls). Pool sizes are immutable post-build; the pool tears down when
@@ -43,34 +49,41 @@ stable across the supported range.
     `SpawnDecision::Reply(SpawnResponse::default_refused())`.
   - Decodes `[Ref, M, F, ArgList]` from `SpawnRequest::args`; malformed args
     yield a refused reply.
-  - Inserts a `PendingEntry { handle, call, reply_handle }` into shared state
-    keyed by the erpc correlation ref, then returns `SpawnDecision::Defer`
-    with a sentinel handle (no `reply_queue` -- the sentinel's drop guard
-    does not fire a spurious refused; the real reply is sent from the drive
-    loop after pid allocation).
+  - Inserts a `PendingEntry { handle, call }` into shared state keyed by the
+    SPAWN_REQUEST's own ref (the `ReqId`, which is what
+    `NodeEvent::SpawnRequestDeferred` carries) -- NOT the embedded erpc
+    correlation ref (`Res`), which the drive loop never looks up by. Then
+    returns `SpawnDecision::Defer` with a sentinel handle (no `reply_queue`
+    -- the sentinel's drop guard does not fire a spurious refused; the real
+    reply is sent from the drive loop after pid allocation).
 - `ErpcHost::handle_node_events(&[NodeEvent], &mut Node) -> Result<Vec<ErpcEvent>, ErpcHostError>`
   -- for each `NodeEvent::SpawnRequestDeferred { ref_, .. }` matching the
-  pending map: allocates `node.local_pid()`, sends
-  `SpawnResponse::Accepted { pid }` via `NodeReplyHandle::reply_spawn_request`,
-  dispatches the work to the pool. If the pool is shut down, surfaces
-  `ErpcEvent::PoolShutdown` to the caller (rather than a hard error -- the
-  drive loop must continue draining other events).
+  pending map: allocates `node.local_pid()`, enqueues the work to the pool
+  FIRST, and only then sends `SpawnResponse::Accepted { pid }` via the node's
+  own `NodeReplyHandle::reply_spawn_request`. If the pool is shut down the
+  enqueue fails, so it sends `SpawnResponse::Refused` instead of `Accepted`
+  (the erpc caller fails fast via `{spawn_reply, ReqId, error, Reason}`
+  rather than monitoring a process that never emits a DOWN) and surfaces
+  `ErpcEvent::PoolShutdown` to the caller so the drive loop continues
+  draining other events.
 - `ErpcHost::drain_results(&mut Node) -> Result<usize, ErpcHostError>` --
   drains completed `(pid, result_term)` pairs from the results channel and
   delivers each via `Node::exit(pid, result_term)`. Returns the count.
 - Result envelope construction:
   - Success: `{Ref, return, ReturnValue}` via `build_return_term`.
-  - Panic: `{Ref, error, erpc_panic, []}` via `build_error_term`. The
-    `[]` (empty list) is the stack-trace slot; producing a real Rust
-    backtrace is deferred (see Out of scope).
+  - Panic: `{Ref, error, erpc_panic, [{M, F, A, []}]}` via
+    `build_error_term`, where `[{M, F, A, []}]` is the single synthetic stack
+    frame OTP's `trim_stack/4` collapses the `erpc:execute_call` cut frame to
+    (`erpc.erl` lines 1322-1331; the minimum is one frame, never `[]`).
+    Producing a real Rust backtrace inside that frame is deferred (see Out of
+    scope).
 - `ErpcCall` (public struct): the decoded erpc payload. Fields documented
   inline; `ref_` is the erpc correlation reference embedded in the exit-
   reason tuple, distinct from the spawn-request `Ref` (which is the monitor
   ref OTP's `erpc:call` waits on).
 - `ErpcEvent::PoolShutdown` -- surfaced when the work-send channel is
   closed (worker threads gone).
-- `ErpcHostError`: `Node(NodeError)`, `PoolShutdown`,
-  `UnexpectedMfa { module, function, arity }`.
+- `ErpcHostError`: `Node(NodeError)`, `PoolShutdown`.
 
 ### Out of scope
 
@@ -101,11 +114,13 @@ stable across the supported range.
   work). Trigger: a consumer using `spawn_request_abandon` for
   cancellation-aware erpc.
 - **Real Rust stack traces in the error envelope** (deferred-with-
-  engineering-reason): the `[]` slot in `{Ref, error, erpc_panic, []}` is
-  the OTP stack-trace slot. Producing an Erlang-shape stack trace from a
-  Rust panic requires either a frame-walking dependency or a textual
-  fallback (e.g., a list of `{rust_frame, "..."}` tuples). Trigger: a
-  consumer that needs panic-site visibility in cross-language erpc.
+  engineering-reason): the inner `[]` of the single synthetic frame in
+  `{Ref, error, erpc_panic, [{M, F, A, []}]}` is the OTP stack-trace slot.
+  The crate fills the one synthetic frame OTP's `trim_stack/4` guarantees,
+  but does not walk the Rust panic into Erlang-shape frames. Producing those
+  requires either a frame-walking dependency or a textual fallback (e.g., a
+  list of `{rust_frame, "..."}` tuples). Trigger: a consumer that needs
+  panic-site visibility in cross-language erpc.
 - **`throw` and `exit` exit shapes** (deferred-with-engineering-reason):
   OTP's `execute_call/4` builds `{Ref, throw, Reason}` and `{Ref, exit,
   Reason}` when the handler throws or exits. Rust has no direct
@@ -126,6 +141,29 @@ stable across the supported range.
   drive loop that calls `handle_node_events` / `drain_results`; consumers
   drive from their `Node::poll` loop on the node's owning thread.
 
+### Known dependency limitation: remote monitor-down delivery
+
+The host delivers the erpc result by calling `Node::exit(pid, exit_term)`
+on the local pid it allocated for the spawned process. For the OTP caller's
+`erpc:call` to observe that result, `erly-node-blocking` must send a remote
+`MONITOR_P_EXIT` (or `PAYLOAD_MONITOR_P_EXIT`) to the OTP process that
+monitored the spawn-accepted pid -- the OTP caller reads the result from the
+`'DOWN'` reason. As of this writing `erly-node-blocking`'s
+`propagate_exit_from_kill` fires DOWN only to LOCAL monitors; it does not
+register the inbound spawn-accept monitor nor send a remote monitor-down on
+exit. `erly-node-tokio` has this path (`send_remote_monitor_down`, covered by
+`accepted_spawn_monitor_fires_remote_down_on_exit`).
+
+Consequence: against a real OTP peer the host correctly decodes, defers,
+dispatches, and builds + delivers the exit term, but the OTP `erpc:call`
+hangs until its own timeout because the DOWN never crosses the wire. The
+`realotp.rs` test asserts the host's own end-to-end responsibility (a real
+OTP-issued spawn request is decoded, dispatched, and drained with the
+correct return value) and does not assert OTP-side unwrap for this reason.
+Closing the gap is layer-7 work in `erly-node-blocking` (mirror the tokio
+spawn-monitor registration + remote monitor-down propagation), tracked as a
+follow-up.
+
 ---
 
 ## Design notes
@@ -138,17 +176,21 @@ The `SpawnDecision::Defer` API requires a `SpawnRequestHandle`. The
 record the deferral). To avoid the drop guard sending a spurious
 `SpawnResponse::default_refused()`, the handler constructs a sentinel
 handle with no `reply_queue` injected. The real reply (with the allocated
-pid) is sent from the drive loop via the stored `reply_handle.clone()`
-once `NodeEvent::SpawnRequestDeferred` arrives.
+pid) is sent from the drive loop via the node's own `node.reply_handle()`
+once `NodeEvent::SpawnRequestDeferred` arrives -- the node drains that
+handle's queue in `Node::poll`, so the reply has to go through it (not a
+handle captured at build time).
 
 ### Shared state shape
 
 `SharedState { pending: HashMap<Ref, PendingEntry>, results_tx: Sender<...> }`
 is wrapped in `Arc<Mutex<...>>` so the `Send + Sync` spawn handler can
-mutate it from the node's signal thread. The `pending` map is keyed by
-the erpc correlation ref (not the spawn request's own ref) because the
-drive loop matches against `SpawnRequestDeferred::ref_` -- which carries
-the erpc correlation ref forward.
+mutate it from the node's signal thread. The `pending` map is keyed by the
+SPAWN_REQUEST's own ref (the `ReqId`, = `request.ref_`), NOT the embedded
+erpc correlation ref (`Res`, = `call.ref_`): the drive loop matches against
+`SpawnRequestDeferred::ref_`, and the node sets that to `request.ref_`. The
+correlation ref is kept inside `PendingEntry`'s `call` for building the
+exit-reason term later.
 
 ### Pool send is fallible
 
