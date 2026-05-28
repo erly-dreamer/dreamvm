@@ -75,7 +75,7 @@ static G1D_STATEM_BEAM: &[u8] = include_bytes!("../fixtures/g1d_statem.beam");
 // ---------------------------------------------------------------------------
 
 static JUMP_TEST_BEAM: &[u8] = include_bytes!("../fixtures/jump_test.beam");
-static CASE_END_TEST_BEAM: &[u8] = include_bytes!("../fixtures/case_end_test.beam");
+static FUNCTION_CLAUSE_TEST_BEAM: &[u8] = include_bytes!("../fixtures/function_clause_test.beam");
 static CONS_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/cons_ops_test.beam");
 static FUN_CALL_TEST_BEAM: &[u8] = include_bytes!("../fixtures/fun_call_test.beam");
 static MAP_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/map_ops_test.beam");
@@ -200,7 +200,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g1d_statem" => G1D_STATEM_BEAM,
         // v0.4 A1a opcode-coverage fixtures.
         "jump_test" => JUMP_TEST_BEAM,
-        "case_end_test" => CASE_END_TEST_BEAM,
+        "function_clause_test" => FUNCTION_CLAUSE_TEST_BEAM,
         "cons_ops_test" => CONS_OPS_TEST_BEAM,
         // v0.4 A1c fun-call opcode-coverage fixture.
         "fun_call_test" => FUN_CALL_TEST_BEAM,
@@ -275,13 +275,13 @@ pub fn fixture_path(name: &str) -> PathBuf {
 pub fn list_fixtures() -> &'static [&'static str] {
     &[
         "arith",
-        "case_end_test",
         "compare",
         "cons_ops_test",
         "ets_basic_test",
         "exceptions",
         "factorial",
         "fun_call_test",
+        "function_clause_test",
         "g1_app",
         "g1_counter",
         "g1_crasher",
@@ -471,13 +471,13 @@ mod tests {
         // OTP fixtures are accessed via otp_fixture_bytes() directly.
         for &name in &[
             "arith",
-            "case_end_test",
             "compare",
             "cons_ops_test",
             "ets_basic_test",
             "exceptions",
             "factorial",
             "fun_call_test",
+            "function_clause_test",
             "g1_app",
             "g1_counter",
             "g1_crasher",

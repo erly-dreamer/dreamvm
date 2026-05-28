@@ -361,10 +361,10 @@ expected_value = "timeout"
 # Expected: recv_marker_test:recv_and_match(42) -> 42  (OTP 28.3 verified)
 
 # ---------------------------------------------------------------------------
-# case_end_test fixture (v0.4 A1a -- select_val + function_clause)
+# function_clause_test fixture (v0.4 A1a -- select_val + function_clause)
 #
-# case_end_test:test(a) -> hit_a
-# case_end_test:test(b) -> hit_b  [exercised via separate test; atom arg unsupported here]
+# function_clause_test:test(a) -> hit_a
+# function_clause_test:test(b) -> hit_b  [exercised via separate test; atom arg unsupported here]
 # test(other) raises error:function_clause
 #
 # Note: args use integer notation; atom-arg entries deferred pending
@@ -373,15 +373,15 @@ expected_value = "timeout"
 # that does not match any clause to trigger function_clause).
 #
 # Verified against OTP 28.3:
-#   1> case_end_test:test(a).   -> hit_a
-#   2> case_end_test:test(999). -> ** exception error: no function clause
+#   1> function_clause_test:test(a).   -> hit_a
+#   2> function_clause_test:test(999). -> ** exception error: no function clause
 #
 # OTP source: erts/emulator/beam/emu/instrs.tab func_info -> function_clause.
 # ---------------------------------------------------------------------------
 
 [[entries]]
-name = "case_end_test_test_999_raises_function_clause"
-fixture = "case_end_test"
+name = "function_clause_test_test_999_raises_function_clause"
+fixture = "function_clause_test"
 function = "test"
 args = ["999"]
 expected_exception = "error"

@@ -6,11 +6,10 @@
 %% OTP source: erts/emulator/beam/beam_emu.c OpCase(func_info)
 %% Semantics: c_p->freason = EXC_FUNCTION_CLAUSE; load_args_into_xregs.
 %%
-%% (Fixture name retained for git-history continuity; the
-%% `case_end` opcode itself is exercised by `update_record_test`
+%% The `case_end` opcode itself is exercised by `update_record_test`
 %% via `select_tuple_arity` + `case_end` fall-through and by the
-%% A1a fixture suite.)
--module(case_end_test).
+%% A1a fixture suite.
+-module(function_clause_test).
 -export([test/1]).
 
 %% Returns 'a' or 'b' for known atoms; raises function_clause otherwise.

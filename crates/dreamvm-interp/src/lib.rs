@@ -7365,11 +7365,11 @@ mod tests {
     }
 
     #[test]
-    fn fixture_case_end_test_hit_a() {
+    fn fixture_function_clause_test_hit_a() {
         let atom_table = make_atom_table();
         let a_idx = atom_table.intern("a").unwrap();
         let arg = Term(Repr::Atom(a_idx));
-        let result = run_fixture("case_end_test", "test", &[arg]).unwrap();
+        let result = run_fixture("function_clause_test", "test", &[arg]).unwrap();
         let hit_a_idx = atom_table.intern("hit_a").unwrap();
         assert!(matches!(&result.0, Repr::Atom(a) if *a == hit_a_idx));
     }
@@ -7379,16 +7379,16 @@ mod tests {
     // non-matching argument raises `function_clause` (not `case_clause`);
     // `case_clause` is reserved for a `case X of ... end` expression with no
     // matching arm. C BEAM confirms: `test(c)` raises
-    // `{function_clause, [{case_end_test, test, [c], [...]}]}`.
+    // `{function_clause, [{function_clause_test, test, [c], [...]}]}`.
     //
     // OTP source: `erts/emulator/beam/beam_emu.c` `OpCase(func_info)`.
     #[test]
-    fn fixture_case_end_test_raises_function_clause_for_unknown() {
+    fn fixture_function_clause_test_raises_function_clause_for_unknown() {
         use dreamvm_error::Class;
         let atom_table = make_atom_table();
         let c_idx = atom_table.intern("c").unwrap();
         let arg = Term(Repr::Atom(c_idx));
-        let result = run_fixture("case_end_test", "test", &[arg]);
+        let result = run_fixture("function_clause_test", "test", &[arg]);
         match result {
             Err(InterpError::Exception(exc)) => {
                 assert_eq!(exc.class, Class::Error);
