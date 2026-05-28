@@ -591,10 +591,18 @@ impl ProcessTable {
 
     /// Hibernate a process: GC the heap to minimum, set status to Hibernated.
     ///
+    /// `resume_args` must be the three argument terms from the interpreter's
+    /// X-registers at the point of the `erlang:hibernate/3` call (Module,
+    /// Function, Args). They are passed as live GC roots so they survive
+    /// the hibernate full-sweep GC, matching OTP `garbage_collect_hibernate`
+    /// (`erl_gc.c:1019`) which passes `p->arg_reg[0..arity]` to
+    /// `full_sweep_heaps`. Pass `&[]` when no resume context is needed
+    /// (e.g. tests exercising the GC-shrink path in isolation).
+    ///
     /// Returns `false` if the PID is not in the table.
-    pub fn hibernate(&mut self, pid: &ErlPid) -> bool {
+    pub fn hibernate(&mut self, pid: &ErlPid, resume_args: &[Term]) -> bool {
         if let Some(proc) = self.processes.get_mut(pid) {
-            SignalDispatch::hibernate(proc);
+            SignalDispatch::hibernate(proc, resume_args);
             true
         } else {
             false
@@ -1389,7 +1397,7 @@ mod tests {
     fn table_hibernate_sets_status_hibernated() {
         let mut t = table();
         let pid = t.spawn(SpawnOpts::default());
-        t.hibernate(&pid);
+        t.hibernate(&pid, &[]);
         assert_eq!(t.get(&pid).unwrap().status, ProcessStatus::Hibernated);
     }
 
@@ -1398,6 +1406,46 @@ mod tests {
         let mut t = table();
         let node = "nonode@nohost".parse::<Atom>().unwrap();
         let ghost = ErlPid::new(node, 9999, 9999, 0);
-        assert!(!t.hibernate(&ghost));
+        assert!(!t.hibernate(&ghost, &[]));
+    }
+
+    // OTP erl_gc.c:1019 -- hibernate passes resume args as live GC roots.
+    // Verify the table-level API threads resume_args through to the GC.
+    // Three distinct resume-arg terms are passed; after hibernate the heap
+    // must hold exactly those 3 terms (50 dead terms were collected).
+    #[test]
+    fn table_hibernate_resume_args_survive_gc() {
+        let mut t = table();
+        let pid = t.spawn(SpawnOpts::default());
+        // Allocate 50 dead terms on the process heap.
+        {
+            let proc = t.get_mut(&pid).unwrap();
+            for i in 0..50 {
+                proc.heap.alloc(Term::from(i as i64));
+            }
+            // Allocate the 3 resume-arg terms.
+            proc.heap.alloc(Term::from(100i64));
+            proc.heap.alloc(Term::from(200i64));
+            proc.heap.alloc(Term::from(300i64));
+        }
+        let resume_args = [Term::from(100i64), Term::from(200i64), Term::from(300i64)];
+        assert!(t.hibernate(&pid, &resume_args));
+        let proc = t.get(&pid).unwrap();
+        assert_eq!(
+            proc.status,
+            ProcessStatus::Hibernated,
+            "status must be Hibernated"
+        );
+        assert_eq!(
+            proc.heap.young_len(),
+            0,
+            "young gen must be empty after hibernate"
+        );
+        assert_eq!(
+            proc.heap.old_len(),
+            3,
+            "old gen must hold exactly the 3 resume-arg roots (got {})",
+            proc.heap.old_len()
+        );
     }
 }

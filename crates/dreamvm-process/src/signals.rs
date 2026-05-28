@@ -420,25 +420,41 @@ impl SignalDispatch {
     /// `Hibernated`. The process will be woken (status -> `Runnable`) when
     /// a message arrives. The MFA to resume at is a scheduler concern (B2).
     ///
+    /// ## GC roots: resume args must be passed in
+    ///
+    /// OTP `garbage_collect_hibernate` (`erl_gc.c:1019`) calls
+    /// `full_sweep_heaps(p, ..., p->arg_reg, p->arity)`: the resume MFA's
+    /// argument registers are live roots during the hibernate GC. Omitting
+    /// them causes the GC to collect the resume args, corrupting the resume
+    /// context.
+    ///
+    /// The caller (the BIF dispatch path, or the scheduler at B2) must
+    /// extract the three argument terms from the interpreter's X-registers
+    /// (`arg_reg[0]` = Module, `arg_reg[1]` = Function, `arg_reg[2]` =
+    /// Args) and pass them here as `resume_args`. Callsites without a real
+    /// resume context (e.g. unit tests exercising the GC-shrink behaviour)
+    /// may pass `&[]`.
+    ///
     /// OTP citation: `erlang:hibernate/3` -- `erts_hibernate` in
     /// `erl_process.c` routes through `garbage_collect_hibernate` which runs
     /// a full sweep (`erl_gc.c:1019`), then deschedules the process.
     ///
     /// DREAM: we run `ProcessHeap::hibernate` (which is the full-GC +
     /// shrink path) and set status to `Hibernated`.
-    pub fn hibernate(process: &mut Process) {
-        // Run a full GC with empty roots: in hibernate there are no live
-        // values; the MFA to resume at is passed via the interpreter's
-        // X-registers before hibernate, and the interpreter will have
-        // already handed those off to the scheduler before calling this.
+    pub fn hibernate(process: &mut Process, resume_args: &[Term]) {
+        // Pass resume_args as GC roots so the three argument terms
+        // (Module, Function, Args) allocated on the heap survive the
+        // full-sweep GC.  Without this, any heap-allocated arg terms
+        // (atoms, lists, tuples) would be collected and the resume context
+        // would be corrupted -- the latent bug identified in the B2 review.
         //
         // Hook: ForceCloseResourceDropHook -- wired at B2 (dreamvm-rust-process).
-        // Calls `ResourceRef::close()` on any `Repr::Resource` term collected
-        // during hibernate's full-sweep GC. Replaces NoopResourceDropHook
-        // (P1 post-mortem #5 / #9). Hibernate passes empty roots: all terms
-        // on the heap are dead, so every resource term gets closed immediately.
+        // Calls `ResourceRef::close()` on any `Repr::Resource` term NOT
+        // reachable from resume_args (i.e. resources not needed for the
+        // resume call) during hibernate's full-sweep GC. Replaces
+        // NoopResourceDropHook (P1 post-mortem #5 / #9).
         let hook = ForceCloseResourceDropHook;
-        process.heap.hibernate(&[], Some(&hook));
+        process.heap.hibernate(resume_args, Some(&hook));
         process.status = ProcessStatus::Hibernated;
     }
 }
@@ -891,7 +907,7 @@ mod tests {
         let mut p = make_process();
         p.heap.alloc(Term::from(1i64));
         p.heap.alloc(Term::from(2i64));
-        SignalDispatch::hibernate(&mut p);
+        SignalDispatch::hibernate(&mut p, &[]);
         assert_eq!(p.status, ProcessStatus::Hibernated);
     }
 
@@ -902,7 +918,7 @@ mod tests {
         for i in 0..100 {
             p.heap.alloc(Term::from(i as i64));
         }
-        SignalDispatch::hibernate(&mut p);
+        SignalDispatch::hibernate(&mut p, &[]);
         // After hibernate with empty roots, young and old must both be empty.
         assert_eq!(
             p.heap.young_len(),
@@ -910,6 +926,78 @@ mod tests {
             "young gen must be empty after hibernate"
         );
         assert_eq!(p.heap.old_len(), 0, "old gen must be empty after hibernate");
+    }
+
+    // OTP erl_gc.c:1019 -- garbage_collect_hibernate passes p->arg_reg[0..arity]
+    // as live roots to full_sweep_heaps.  Verify DREAM matches: resume args
+    // passed as roots must not be collected by the hibernate GC.
+    //
+    // Strategy: allocate 50 "dead" terms + 3 resume-arg terms on the heap,
+    // then call hibernate with only the 3 resume args as roots.  After the
+    // GC the total heap size (young_len + old_len) must be exactly 3.
+    // Hibernate always clears young and compacts old, so young_len == 0
+    // and old_len == 3.
+    #[test]
+    fn hibernate_resume_args_survive_gc() {
+        let mut p = make_process();
+        // Allocate 50 "dead" terms that must be collected.
+        for i in 0..50 {
+            p.heap.alloc(Term::from(i as i64));
+        }
+        // Allocate the three resume-arg terms (distinct values to avoid
+        // accidental equality matches with the dead range 0..50).
+        p.heap.alloc(Term::from(100i64)); // arg0 = Module
+        p.heap.alloc(Term::from(200i64)); // arg1 = Function
+        p.heap.alloc(Term::from(300i64)); // arg2 = Args
+        let resume_args = [Term::from(100i64), Term::from(200i64), Term::from(300i64)];
+        SignalDispatch::hibernate(&mut p, &resume_args);
+        // Status must be Hibernated.
+        assert_eq!(
+            p.status,
+            ProcessStatus::Hibernated,
+            "process must be Hibernated after hibernate call"
+        );
+        // Hibernate full-sweeps then shrinks.  Young must be empty; old
+        // must hold exactly the 3 resume-arg terms (the 50 dead terms
+        // were collected).
+        assert_eq!(
+            p.heap.young_len(),
+            0,
+            "young gen must be empty after hibernate GC"
+        );
+        assert_eq!(
+            p.heap.old_len(),
+            3,
+            "old gen must hold exactly the 3 resume args after hibernate GC \
+             (old_len was {})",
+            p.heap.old_len()
+        );
+    }
+
+    // Counterpart: when no roots are passed, every heap term is collected.
+    // Passing empty roots and verifying old_len == 0 pins that the root
+    // slot is actually threaded through (not silently overridden with all
+    // live terms).
+    #[test]
+    fn hibernate_non_root_terms_are_collected() {
+        let mut p = make_process();
+        // Allocate two terms that are NOT in the resume-args root set.
+        p.heap.alloc(Term::from(999i64));
+        p.heap.alloc(Term::from(42i64));
+        // Hibernate with empty roots -- both terms must be collected.
+        SignalDispatch::hibernate(&mut p, &[]);
+        assert_eq!(p.status, ProcessStatus::Hibernated);
+        assert_eq!(
+            p.heap.young_len(),
+            0,
+            "young gen must be empty after hibernate with no roots"
+        );
+        assert_eq!(
+            p.heap.old_len(),
+            0,
+            "old gen must be empty after hibernate with no roots (both terms \
+             were dead)"
+        );
     }
 
     // -----------------------------------------------------------------------
