@@ -1,25 +1,46 @@
 //! Internal walker helpers.
 //!
-//! Module-level entry point [`walk_module_bodies_no_guards`] applies a
-//! caller-supplied closure to every `Expr` in every `Form::Function`'s
-//! clause patterns and bodies. Guard contexts are intentionally left
-//! intact at every clause depth -- rewriting there would turn a silent
-//! guard failure into a raised exception, changing observable semantics.
-//! Specifically: clause guard sequences (`Clause.guards`) and comprehension
-//! filter qualifier expressions (`Qualifier::Filter`) are both guard-test
-//! contexts and are passed through unchanged. This matches the OTP
-//! `sys_coverage.erl::expand/3` precedent (lines 122-187).
+//! Two filter policies cross the same recursion, selected by [`FilterMode`]:
 //!
-//! [`walk_expr_bottom_up`] is the workhorse: it recurses into all
-//! sub-expressions and then applies the closure to the result.
-//! Bottom-up order means nested `andalso`/`orelse` are fully rewritten
-//! before the enclosing one is visited.
+//! - [`walk_expr_bottom_up`] is the exhaustive workhorse ([`FilterMode::Descend`]):
+//!   it recurses into all sub-expressions -- including comprehension filter
+//!   qualifier expressions -- and then applies the closure to the result.
+//!   Bottom-up order means nested `andalso`/`orelse` (or nested branch nodes)
+//!   are fully rewritten before the enclosing one is visited. This mirrors OTP
+//!   `sys_coverage.erl` munge_qs, which munges filter expressions via munge_expr
+//!   (full recursion).
+//!
+//! - Module-level entry point [`walk_module_bodies_no_guards`]
+//!   ([`FilterMode::SkipGuardTests`]) applies a caller-supplied closure to every
+//!   `Expr` in every `Form::Function`'s clause patterns and bodies, but leaves
+//!   guard contexts intact: rewriting there would turn a silent guard failure
+//!   into a raised exception, changing observable semantics. Clause guard
+//!   sequences (`Clause.guards`) and comprehension filter qualifier expressions
+//!   are passed through unchanged. This matches OTP
+//!   `sys_coverage.erl::expand/3` (lines 122-187).
 
 use erly_erl_ast::{
     Clause, Expr, Form, MapEntry, Module, Qualifier, ReceiveAfter, RecordFieldInit,
 };
 
 use crate::error::RewriteError;
+
+/// How the walker treats comprehension `Qualifier::Filter` expressions.
+///
+/// Generator qualifier source expressions are always descended into in both
+/// modes (a generator is not a guard test); the two modes differ only on the
+/// filter qualifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilterMode {
+    /// Descend into every filter expression unconditionally. Used by the
+    /// exhaustive bottom-up walk (e.g. `EveryBranch` instrumentation), matching
+    /// OTP munge_qs.
+    Descend,
+    /// Descend into a filter expression only when it is NOT a guard test;
+    /// pass guard-test filters through unchanged. Used by the boolean-op
+    /// desugaring walk, matching OTP `expand_qualifiers`.
+    SkipGuardTests,
+}
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -42,7 +63,7 @@ pub fn walk_module_bodies_no_guards(
     let forms = module
         .forms
         .into_iter()
-        .map(|form| walk_form(form, f))
+        .map(|form| walk_form(form, f, FilterMode::SkipGuardTests))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Module {
         name: module.name,
@@ -57,6 +78,7 @@ pub fn walk_module_bodies_no_guards(
 fn walk_form(
     form: Form,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
+    mode: FilterMode,
 ) -> Result<Form, RewriteError> {
     match form {
         Form::Function {
@@ -67,7 +89,7 @@ fn walk_form(
         } => {
             let clauses = clauses
                 .into_iter()
-                .map(|c| walk_clause(c, f))
+                .map(|c| walk_clause(c, f, mode))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Form::Function {
                 name,
@@ -88,6 +110,7 @@ fn walk_form(
 fn walk_clause(
     clause: Clause,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
+    mode: FilterMode,
 ) -> Result<Clause, RewriteError> {
     // Walk patterns (pattern positions accept the same grammar as exprs
     // in OTP's absform; our Expr enum covers both). Guard sequences are
@@ -97,13 +120,13 @@ fn walk_clause(
     let patterns = clause
         .patterns
         .into_iter()
-        .map(|e| walk_expr_bottom_up(e, f))
+        .map(|e| walk_expr(e, f, mode))
         .collect::<Result<Vec<_>, _>>()?;
 
     let body = clause
         .body
         .into_iter()
-        .map(|e| walk_expr_bottom_up(e, f))
+        .map(|e| walk_expr(e, f, mode))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(Clause {
@@ -119,12 +142,22 @@ fn walk_clause(
 // ---------------------------------------------------------------------------
 
 /// Walk `expr` recursively, applying `f` to each node bottom-up (children
-/// first, then the node itself). The full `Expr` enum is covered; adding a
-/// variant to `Expr` that carries sub-expressions must be reflected here or
-/// the compiler will warn about non-exhaustive patterns.
+/// first, then the node itself), descending into every sub-expression
+/// including comprehension filter qualifiers. The full `Expr` enum is covered;
+/// adding a variant to `Expr` that carries sub-expressions must be reflected in
+/// [`walk_expr`] or the compiler will warn about non-exhaustive patterns.
 pub fn walk_expr_bottom_up(
     expr: Expr,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
+) -> Result<Expr, RewriteError> {
+    walk_expr(expr, f, FilterMode::Descend)
+}
+
+/// Recursion core shared by both filter policies; see [`FilterMode`].
+fn walk_expr(
+    expr: Expr,
+    f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
+    mode: FilterMode,
 ) -> Result<Expr, RewriteError> {
     let rewritten = match expr {
         // Leaves: no sub-expressions.
@@ -144,23 +177,23 @@ pub fn walk_expr_bottom_up(
             expr: rhs,
             anno,
         } => Expr::Match {
-            pattern: Box::new(walk_expr_bottom_up(*pattern, f)?),
-            expr: Box::new(walk_expr_bottom_up(*rhs, f)?),
+            pattern: Box::new(walk_expr(*pattern, f, mode)?),
+            expr: Box::new(walk_expr(*rhs, f, mode)?),
             anno,
         },
 
         // Construction.
         Expr::Tuple { elements, anno } => Expr::Tuple {
-            elements: walk_exprs(elements, f)?,
+            elements: walk_exprs(elements, f, mode)?,
             anno,
         },
         Expr::Cons { head, tail, anno } => Expr::Cons {
-            head: Box::new(walk_expr_bottom_up(*head, f)?),
-            tail: Box::new(walk_expr_bottom_up(*tail, f)?),
+            head: Box::new(walk_expr(*head, f, mode)?),
+            tail: Box::new(walk_expr(*tail, f, mode)?),
             anno,
         },
         Expr::Map { entries, anno } => Expr::Map {
-            entries: walk_map_entries(entries, f)?,
+            entries: walk_map_entries(entries, f, mode)?,
             anno,
         },
         Expr::MapUpdate {
@@ -168,8 +201,8 @@ pub fn walk_expr_bottom_up(
             entries,
             anno,
         } => Expr::MapUpdate {
-            base: Box::new(walk_expr_bottom_up(*base, f)?),
-            entries: walk_map_entries(entries, f)?,
+            base: Box::new(walk_expr(*base, f, mode)?),
+            entries: walk_map_entries(entries, f, mode)?,
             anno,
         },
         Expr::Bin { elements, anno } => {
@@ -177,10 +210,10 @@ pub fn walk_expr_bottom_up(
                 .into_iter()
                 .map(|el| {
                     Ok(erly_erl_ast::BinElement {
-                        value: Box::new(walk_expr_bottom_up(*el.value, f)?),
+                        value: Box::new(walk_expr(*el.value, f, mode)?),
                         size: el
                             .size
-                            .map(|s| walk_expr_bottom_up(*s, f).map(Box::new))
+                            .map(|s| walk_expr(*s, f, mode).map(Box::new))
                             .transpose()?,
                         type_specs: el.type_specs,
                         anno: el.anno,
@@ -198,14 +231,14 @@ pub fn walk_expr_bottom_up(
             anno,
         } => {
             let base = base
-                .map(|b| walk_expr_bottom_up(*b, f).map(Box::new))
+                .map(|b| walk_expr(*b, f, mode).map(Box::new))
                 .transpose()?;
             let fields = fields
                 .into_iter()
                 .map(|fi| {
                     Ok(RecordFieldInit {
                         name: fi.name,
-                        value: walk_expr_bottom_up(fi.value, f)?,
+                        value: walk_expr(fi.value, f, mode)?,
                         anno: fi.anno,
                     })
                 })
@@ -223,7 +256,7 @@ pub fn walk_expr_bottom_up(
             field,
             anno,
         } => Expr::RecordFieldAccess {
-            base: Box::new(walk_expr_bottom_up(*base, f)?),
+            base: Box::new(walk_expr(*base, f, mode)?),
             name,
             field,
             anno,
@@ -237,20 +270,20 @@ pub fn walk_expr_bottom_up(
             anno,
         } => Expr::BinOp {
             op,
-            left: Box::new(walk_expr_bottom_up(*left, f)?),
-            right: Box::new(walk_expr_bottom_up(*right, f)?),
+            left: Box::new(walk_expr(*left, f, mode)?),
+            right: Box::new(walk_expr(*right, f, mode)?),
             anno,
         },
         Expr::UnaryOp { op, operand, anno } => Expr::UnaryOp {
             op,
-            operand: Box::new(walk_expr_bottom_up(*operand, f)?),
+            operand: Box::new(walk_expr(*operand, f, mode)?),
             anno,
         },
 
         // Calls.
         Expr::Call { callee, args, anno } => Expr::Call {
-            callee: Box::new(walk_expr_bottom_up(*callee, f)?),
-            args: walk_exprs(args, f)?,
+            callee: Box::new(walk_expr(*callee, f, mode)?),
+            args: walk_exprs(args, f, mode)?,
             anno,
         },
         Expr::Remote {
@@ -258,8 +291,8 @@ pub fn walk_expr_bottom_up(
             function,
             anno,
         } => Expr::Remote {
-            module: Box::new(walk_expr_bottom_up(*module, f)?),
-            function: Box::new(walk_expr_bottom_up(*function, f)?),
+            module: Box::new(walk_expr(*module, f, mode)?),
+            function: Box::new(walk_expr(*function, f, mode)?),
             anno,
         },
 
@@ -271,14 +304,14 @@ pub fn walk_expr_bottom_up(
             anno,
         } => Expr::LocalFun {
             module: module
-                .map(|m| walk_expr_bottom_up(*m, f).map(Box::new))
+                .map(|m| walk_expr(*m, f, mode).map(Box::new))
                 .transpose()?,
-            name: Box::new(walk_expr_bottom_up(*name, f)?),
-            arity: Box::new(walk_expr_bottom_up(*arity, f)?),
+            name: Box::new(walk_expr(*name, f, mode)?),
+            arity: Box::new(walk_expr(*arity, f, mode)?),
             anno,
         },
         Expr::LambdaFun { clauses, anno } => Expr::LambdaFun {
-            clauses: walk_clauses(clauses, f)?,
+            clauses: walk_clauses(clauses, f, mode)?,
             anno,
         },
         Expr::NamedFun {
@@ -287,7 +320,7 @@ pub fn walk_expr_bottom_up(
             anno,
         } => Expr::NamedFun {
             name,
-            clauses: walk_clauses(clauses, f)?,
+            clauses: walk_clauses(clauses, f, mode)?,
             anno,
         },
 
@@ -297,12 +330,12 @@ pub fn walk_expr_bottom_up(
             clauses,
             anno,
         } => Expr::Case {
-            subject: Box::new(walk_expr_bottom_up(*subject, f)?),
-            clauses: walk_clauses(clauses, f)?,
+            subject: Box::new(walk_expr(*subject, f, mode)?),
+            clauses: walk_clauses(clauses, f, mode)?,
             anno,
         },
         Expr::If { clauses, anno } => Expr::If {
-            clauses: walk_clauses(clauses, f)?,
+            clauses: walk_clauses(clauses, f, mode)?,
             anno,
         },
         Expr::Receive {
@@ -310,12 +343,12 @@ pub fn walk_expr_bottom_up(
             after_clause,
             anno,
         } => Expr::Receive {
-            clauses: walk_clauses(clauses, f)?,
+            clauses: walk_clauses(clauses, f, mode)?,
             after_clause: after_clause
                 .map(|a| {
                     Ok(ReceiveAfter {
-                        timeout: Box::new(walk_expr_bottom_up(*a.timeout, f)?),
-                        body: walk_exprs(a.body, f)?,
+                        timeout: Box::new(walk_expr(*a.timeout, f, mode)?),
+                        body: walk_exprs(a.body, f, mode)?,
                         anno: a.anno,
                     })
                 })
@@ -329,18 +362,18 @@ pub fn walk_expr_bottom_up(
             after_body,
             anno,
         } => Expr::Try {
-            body: walk_exprs(body, f)?,
-            of_clauses: walk_clauses(of_clauses, f)?,
-            catch_clauses: walk_clauses(catch_clauses, f)?,
-            after_body: walk_exprs(after_body, f)?,
+            body: walk_exprs(body, f, mode)?,
+            of_clauses: walk_clauses(of_clauses, f, mode)?,
+            catch_clauses: walk_clauses(catch_clauses, f, mode)?,
+            after_body: walk_exprs(after_body, f, mode)?,
             anno,
         },
         Expr::Catch { expr: inner, anno } => Expr::Catch {
-            expr: Box::new(walk_expr_bottom_up(*inner, f)?),
+            expr: Box::new(walk_expr(*inner, f, mode)?),
             anno,
         },
         Expr::Block { body, anno } => Expr::Block {
-            body: walk_exprs(body, f)?,
+            body: walk_exprs(body, f, mode)?,
             anno,
         },
         Expr::Maybe {
@@ -348,8 +381,8 @@ pub fn walk_expr_bottom_up(
             else_clauses,
             anno,
         } => Expr::Maybe {
-            body: walk_exprs(body, f)?,
-            else_clauses: walk_clauses(else_clauses, f)?,
+            body: walk_exprs(body, f, mode)?,
+            else_clauses: walk_clauses(else_clauses, f, mode)?,
             anno,
         },
         Expr::MaybeMatch {
@@ -357,8 +390,8 @@ pub fn walk_expr_bottom_up(
             expr: rhs,
             anno,
         } => Expr::MaybeMatch {
-            pattern: Box::new(walk_expr_bottom_up(*pattern, f)?),
-            expr: Box::new(walk_expr_bottom_up(*rhs, f)?),
+            pattern: Box::new(walk_expr(*pattern, f, mode)?),
+            expr: Box::new(walk_expr(*rhs, f, mode)?),
             anno,
         },
 
@@ -368,8 +401,8 @@ pub fn walk_expr_bottom_up(
             qualifiers,
             anno,
         } => Expr::Lc {
-            elements: walk_exprs(elements, f)?,
-            qualifiers: walk_qualifiers(qualifiers, f)?,
+            elements: walk_exprs(elements, f, mode)?,
+            qualifiers: walk_qualifiers(qualifiers, f, mode)?,
             anno,
         },
         Expr::Bc {
@@ -377,8 +410,8 @@ pub fn walk_expr_bottom_up(
             qualifiers,
             anno,
         } => Expr::Bc {
-            element: Box::new(walk_expr_bottom_up(*element, f)?),
-            qualifiers: walk_qualifiers(qualifiers, f)?,
+            element: Box::new(walk_expr(*element, f, mode)?),
+            qualifiers: walk_qualifiers(qualifiers, f, mode)?,
             anno,
         },
         Expr::Mc {
@@ -386,8 +419,8 @@ pub fn walk_expr_bottom_up(
             qualifiers,
             anno,
         } => Expr::Mc {
-            entries: walk_map_entries(entries, f)?,
-            qualifiers: walk_qualifiers(qualifiers, f)?,
+            entries: walk_map_entries(entries, f, mode)?,
+            qualifiers: walk_qualifiers(qualifiers, f, mode)?,
             anno,
         },
     };
@@ -403,52 +436,56 @@ pub fn walk_expr_bottom_up(
 fn walk_exprs(
     exprs: Vec<Expr>,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
+    mode: FilterMode,
 ) -> Result<Vec<Expr>, RewriteError> {
-    exprs
-        .into_iter()
-        .map(|e| walk_expr_bottom_up(e, f))
-        .collect()
+    exprs.into_iter().map(|e| walk_expr(e, f, mode)).collect()
 }
 
 fn walk_map_entries(
     entries: Vec<MapEntry>,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
+    mode: FilterMode,
 ) -> Result<Vec<MapEntry>, RewriteError> {
     entries
         .into_iter()
         .map(|e| {
             Ok(MapEntry {
                 kind: e.kind,
-                key: walk_expr_bottom_up(e.key, f)?,
-                value: walk_expr_bottom_up(e.value, f)?,
+                key: walk_expr(e.key, f, mode)?,
+                value: walk_expr(e.value, f, mode)?,
                 anno: e.anno,
             })
         })
         .collect()
 }
 
-/// Walk clauses without any guard-skip. Used for sub-expression positions
-/// Walk every clause; each clause's guards are left intact.
+/// Walk every clause; each clause's guards are left intact regardless of mode.
 fn walk_clauses(
     clauses: Vec<Clause>,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
+    mode: FilterMode,
 ) -> Result<Vec<Clause>, RewriteError> {
-    clauses.into_iter().map(|c| walk_clause(c, f)).collect()
+    clauses
+        .into_iter()
+        .map(|c| walk_clause(c, f, mode))
+        .collect()
 }
 
 fn walk_qualifiers(
     qualifiers: Vec<Qualifier>,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
+    mode: FilterMode,
 ) -> Result<Vec<Qualifier>, RewriteError> {
     qualifiers
         .into_iter()
-        .map(|q| walk_qualifier(q, f))
+        .map(|q| walk_qualifier(q, f, mode))
         .collect()
 }
 
 fn walk_qualifier(
     q: Qualifier,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
+    mode: FilterMode,
 ) -> Result<Qualifier, RewriteError> {
     match q {
         Qualifier::Generate {
@@ -458,8 +495,8 @@ fn walk_qualifier(
             anno,
         } => Ok(Qualifier::Generate {
             strict,
-            pattern: Box::new(walk_expr_bottom_up(*pattern, f)?),
-            expr: Box::new(walk_expr_bottom_up(*expr, f)?),
+            pattern: Box::new(walk_expr(*pattern, f, mode)?),
+            expr: Box::new(walk_expr(*expr, f, mode)?),
             anno,
         }),
         Qualifier::BinGenerate {
@@ -469,8 +506,8 @@ fn walk_qualifier(
             anno,
         } => Ok(Qualifier::BinGenerate {
             strict,
-            pattern: Box::new(walk_expr_bottom_up(*pattern, f)?),
-            expr: Box::new(walk_expr_bottom_up(*expr, f)?),
+            pattern: Box::new(walk_expr(*pattern, f, mode)?),
+            expr: Box::new(walk_expr(*expr, f, mode)?),
             anno,
         }),
         Qualifier::MapGenerate {
@@ -481,21 +518,30 @@ fn walk_qualifier(
             anno,
         } => Ok(Qualifier::MapGenerate {
             strict,
-            key_pattern: Box::new(walk_expr_bottom_up(*key_pattern, f)?),
-            value_pattern: Box::new(walk_expr_bottom_up(*value_pattern, f)?),
-            expr: Box::new(walk_expr_bottom_up(*expr, f)?),
+            key_pattern: Box::new(walk_expr(*key_pattern, f, mode)?),
+            value_pattern: Box::new(walk_expr(*value_pattern, f, mode)?),
+            expr: Box::new(walk_expr(*expr, f, mode)?),
             anno,
         }),
         Qualifier::Zip { qualifiers, anno } => Ok(Qualifier::Zip {
-            qualifiers: walk_qualifiers(qualifiers, f)?,
+            qualifiers: walk_qualifiers(qualifiers, f, mode)?,
             anno,
         }),
-        // Filter: the filter expression is a guard-test context -- desugaring
-        // boolean ops here would turn a silent guard failure (element excluded
-        // from the comprehension) into a raised case_clause exception, changing
-        // observable semantics. Consistent with how clause guard sequences are
-        // handled, the filter expression is left intact and the closure is not
-        // applied. Per OTP sys_coverage.erl:122-187.
-        Qualifier::Filter { expr, anno } => Ok(Qualifier::Filter { expr, anno }),
+        Qualifier::Filter { expr, anno } => {
+            let expr = match mode {
+                // Exhaustive walk: descend into the filter expression, matching
+                // OTP munge_qs (filter munged via munge_expr).
+                FilterMode::Descend => Box::new(walk_expr(*expr, f, mode)?),
+                // Boolean-op desugaring: the filter expression is left intact.
+                // Desugaring `andalso`/`orelse` in a guard-test filter would
+                // turn a silent guard failure (element excluded from the
+                // comprehension) into a raised exception, changing observable
+                // semantics. Per OTP sys_coverage.erl:122-187. (The guard-test-
+                // aware refinement -- descend into non-guard-test filters -- is
+                // a separate change.)
+                FilterMode::SkipGuardTests => expr,
+            };
+            Ok(Qualifier::Filter { expr, anno })
+        }
     }
 }

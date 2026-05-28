@@ -1168,3 +1168,106 @@ fn every_line_lc_filter_case_is_instrumented() {
         "expected bumps inside the filter case arms (>=2), got {inside_bumps}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// F-0003: EveryBranch descends into comprehension filter qualifier expressions
+// ---------------------------------------------------------------------------
+
+/// f() -> [X || X <- some_list, (case X of 0 -> false; _ -> true end)].
+///
+/// A `case` nested inside a comprehension filter qualifier is a branch node
+/// and must receive per-arm branch counters under EveryBranch -- matching
+/// EveryLine's own descent (see `every_line_lc_filter_case_is_instrumented`)
+/// and OTP `sys_coverage.erl` munge_qs, which munges filter expressions via
+/// munge_expr (full recursion).
+///
+/// Pre-fix the bottom-up walker returned `Qualifier::Filter` verbatim, so the
+/// closure never reached the nested case and no branch counters were placed.
+#[test]
+fn every_branch_lc_filter_case_is_instrumented() {
+    let filter_case = Expr::Case {
+        subject: Box::new(Expr::Var {
+            name: "X".parse::<Atom>().unwrap(),
+            anno: Anno::new(3),
+        }),
+        clauses: vec![
+            Clause {
+                patterns: vec![Expr::Integer {
+                    value: 0,
+                    anno: Anno::new(4),
+                }],
+                guards: vec![],
+                body: vec![Expr::Atom {
+                    value: "false".parse::<Atom>().unwrap(),
+                    anno: Anno::new(4),
+                }],
+                anno: Anno::new(4),
+            },
+            Clause {
+                patterns: vec![Expr::Atom {
+                    value: "_".parse::<Atom>().unwrap(),
+                    anno: Anno::new(5),
+                }],
+                guards: vec![],
+                body: vec![Expr::Atom {
+                    value: "true".parse::<Atom>().unwrap(),
+                    anno: Anno::new(5),
+                }],
+                anno: Anno::new(5),
+            },
+        ],
+        anno: Anno::new(3),
+    };
+
+    let lc = Expr::Lc {
+        elements: vec![Expr::Var {
+            name: "X".parse::<Atom>().unwrap(),
+            anno: Anno::new(2),
+        }],
+        qualifiers: vec![
+            Qualifier::Generate {
+                strict: false,
+                pattern: Box::new(Expr::Var {
+                    name: "X".parse::<Atom>().unwrap(),
+                    anno: Anno::new(2),
+                }),
+                expr: Box::new(Expr::Atom {
+                    value: "some_list".parse::<Atom>().unwrap(),
+                    anno: Anno::new(2),
+                }),
+                anno: Anno::new(2),
+            },
+            Qualifier::Filter {
+                expr: Box::new(filter_case),
+                anno: Anno::new(3),
+            },
+        ],
+        anno: Anno::new(2),
+    };
+
+    let module = module_with_body(vec![lc]);
+
+    let (bump, pairs) = custom_recording_bump();
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryBranch],
+    };
+    let result = pass.run(module).unwrap();
+
+    let seen = pairs.lock().unwrap().clone();
+    assert!(
+        seen.len() >= 2,
+        "expected at least 2 branch bumps (2 case arms inside filter), got {}: {seen:?}",
+        seen.len()
+    );
+
+    let body = match &result.forms[0] {
+        Form::Function { clauses, .. } => &clauses[0].body,
+        _ => panic!("expected Function"),
+    };
+    let inside_bumps = count_bumps(body, "t", "bump");
+    assert!(
+        inside_bumps >= 2,
+        "expected branch bumps inside the filter case arms (>=2), got {inside_bumps}"
+    );
+}
