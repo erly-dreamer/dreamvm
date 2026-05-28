@@ -12,7 +12,9 @@
 use dreamvm_ir::{DreamModule, Label, Operand, Register};
 use dreamvm_term::{Repr, Term};
 
-use crate::{InterpError, ProcessImpl, SchedulingPolicy, eval_operand, resolve_label, store_register};
+use crate::{
+    InterpError, ProcessImpl, SchedulingPolicy, eval_operand, resolve_label, store_register,
+};
 
 /// get_map_elements {fail, src, pairs} -- bulk map lookup with all-or-nothing
 /// binding. Each `(key, dst)` is resolved; if any key is absent the whole op

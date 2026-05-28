@@ -178,7 +178,12 @@ pub(crate) fn is_list<P: SchedulingPolicy>(
     src: &Operand,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.0, Repr::Nil | Repr::Cons(_)))
+    branch_on(
+        process,
+        module,
+        fail,
+        matches!(v.0, Repr::Nil | Repr::Cons(_)),
+    )
 }
 
 /// is_nil {fail, src}

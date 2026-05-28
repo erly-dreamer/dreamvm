@@ -14,7 +14,9 @@
 use dreamvm_ir::{Operand, Register};
 use dreamvm_term::{Repr, Term};
 
-use crate::{InterpError, ProcessImpl, SchedulingPolicy, eval_operand, eval_register, store_register};
+use crate::{
+    InterpError, ProcessImpl, SchedulingPolicy, eval_operand, eval_register, store_register,
+};
 
 /// put_list {head, tail, dst} -- build a cons cell.
 pub(crate) fn put_list<P: SchedulingPolicy>(
