@@ -21,6 +21,7 @@ use erly_beam_disasm::{DisasmError, disassemble};
 use erly_beam_format::ParsedBeam;
 
 const SMOKE: &[u8] = include_bytes!("fixtures/disasm_smoke.beam");
+const CORPUS_CORE: &[u8] = include_bytes!("fixtures/disasm_corpus_core.beam");
 
 /// Locate the `Code` chunk in an IFF BEAM: returns
 /// `(header_offset, payload_offset, payload_len)`. The header offset
@@ -43,6 +44,53 @@ fn find_code_chunk(bytes: &[u8]) -> (usize, usize, usize) {
         pos += 8 + size + pad;
     }
     panic!("Code chunk not found in fixture");
+}
+
+/// Locate any named chunk in an IFF BEAM: returns
+/// `(header_offset, payload_offset, payload_len)`. Panics if the
+/// chunk is absent, because the test is asserting on a known fixture.
+fn find_named_chunk(bytes: &[u8], name: &[u8; 4]) -> (usize, usize, usize) {
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_be_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        if id == name.as_ref() {
+            return (pos, pos + 8, size);
+        }
+        let pad = (4 - size % 4) % 4;
+        pos += 8 + size + pad;
+    }
+    panic!("chunk {:?} not found in fixture", std::str::from_utf8(name));
+}
+
+/// Rebuild a BEAM from `base` with the named chunk's payload replaced
+/// by `new_payload`. Fixes the chunk size word and the IFF form size.
+fn with_named_chunk_payload(base: &[u8], name: &[u8; 4], new_payload: &[u8]) -> Vec<u8> {
+    let (hdr, payload_start, old_len) = find_named_chunk(base, name);
+    let old_pad = (4 - old_len % 4) % 4;
+    let new_pad = (4 - new_payload.len() % 4) % 4;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&base[..hdr + 4]);
+    out.extend_from_slice(&(new_payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(new_payload);
+    out.extend(std::iter::repeat_n(0u8, new_pad));
+    let rest_start = payload_start + old_len + old_pad;
+    out.extend_from_slice(&base[rest_start..]);
+
+    let form_size = (out.len() - 8) as u32;
+    out[4..8].copy_from_slice(&form_size.to_be_bytes());
+    out
+}
+
+fn disasm_bytes(bytes: &[u8]) -> Result<(), DisasmError> {
+    let beam = ParsedBeam::parse(bytes).expect("fixture should parse as IFF");
+    disassemble(&beam).map(|_| ())
 }
 
 /// Rebuild a BEAM with the `Code` chunk payload replaced by
@@ -303,5 +351,130 @@ fn typed_reg_type_index_over_u32_max_is_typed_error() {
     assert!(matches!(
         disasm_patched(&payload),
         Err(DisasmError::IntegerTooWide { .. })
+    ));
+}
+
+// --- ImportIndexOutOfRange ------------------------------------------------
+//
+// resolve_inst (beam_disasm.erl:880) resolves call_ext's second operand
+// as a 0-based ImpT index via `lookup(MFAix+1, Imports)`. The smoke
+// fixture has 3 imports (lists:reverse/1, erlang:get_module_info/1,
+// erlang:get_module_info/2), so any MFAix >= 3 is out of range.
+//
+// Verified: removing the `index < table.len()` guard in resolve.rs
+// makes this test fail with an index-out-of-bounds panic instead of
+// the typed error.
+
+#[test]
+fn call_ext_import_index_out_of_range_is_typed_error() {
+    // call_ext/2 (opcode 7): [N, MFAix]. Wrap in func_info + label so
+    // function chunking succeeds, then emit call_ext with N=u(1) and
+    // MFAix=u11(99). The smoke fixture's ImpT has 3 entries, so index
+    // 99 triggers ImportIndexOutOfRange from resolve.rs:191.
+    let mut stream = func_info();
+    stream.extend(label1());
+    // call_ext/2 = opcode 7: N = u 1, MFAix = u11 99 (out of range).
+    stream.push(7);
+    stream.push(tagged(0, 1)); // u, value 1 (N = arity)
+    stream.extend(u11(99)); // u11, value 99 (import index)
+    let payload = code_with_stream(&stream);
+    assert!(matches!(
+        disasm_patched(&payload),
+        Err(DisasmError::ImportIndexOutOfRange { index: 99 })
+    ));
+}
+
+// --- MalformedFunT --------------------------------------------------------
+//
+// decode_funt (resolve.rs:37-79) validates the FunT layout in two
+// places:
+//   (a) chunk shorter than 4-byte count word (resolve.rs:42-45)
+//   (b) body length != Count * 24 bytes (resolve.rs:51-54)
+// The corpus_core fixture has a FunT chunk (one 24-byte entry, count=1).
+// Both tests patch that chunk to break the layout.
+//
+// Verified: removing the respective length guards in resolve.rs makes
+// each test fall through to an index panic or wrong-size decode
+// instead of the typed error.
+
+#[test]
+fn funt_shorter_than_count_word_is_typed_error() {
+    // A FunT payload of 3 bytes cannot hold the 4-byte count word.
+    // Patching the corpus_core FunT to 3 bytes triggers the first guard
+    // in decode_funt (resolve.rs:42-45).
+    let bytes = with_named_chunk_payload(CORPUS_CORE, b"FunT", &[0u8, 0, 0]);
+    assert!(matches!(
+        disasm_bytes(&bytes),
+        Err(DisasmError::MalformedFunT {
+            what: "chunk shorter than the 4-byte count word"
+        })
+    ));
+}
+
+#[test]
+fn funt_body_length_not_multiple_of_24_is_typed_error() {
+    // FunT with count=1 but body of 23 bytes (not 1*24): the second
+    // guard in decode_funt (resolve.rs:51-54) catches this.
+    // Payload layout: 4-byte count word (=1) + 23 body bytes.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&1u32.to_be_bytes()); // Count = 1
+    payload.extend(std::iter::repeat_n(0u8, 23)); // 23 != 1*24
+    let bytes = with_named_chunk_payload(CORPUS_CORE, b"FunT", &payload);
+    assert!(matches!(
+        disasm_bytes(&bytes),
+        Err(DisasmError::MalformedFunT {
+            what: "body length is not Count * 24 bytes"
+        })
+    ));
+}
+
+// --- ChunkDecode ----------------------------------------------------------
+//
+// disassemble (decode.rs:115-138) decodes three sibling chunks via
+// erly-beam-format and wraps failures as ChunkDecode:
+//   - LitT (decode.rs:117): beam.literals() returns Err
+//   - ImpT (decode.rs:132): beam.imports() returns Err
+//   - Line (decode.rs:137): beam.lines() returns Err
+// Patching the respective chunk to a single 0x00 byte gives a byte
+// slice that the format decoder cannot parse, surfacing ChunkDecode.
+//
+// Verified: each error path is exercised by its specific chunk being
+// corrupt; a valid fixture passes all three decoders cleanly.
+
+#[test]
+fn corrupt_litt_chunk_surfaces_chunk_decode_error() {
+    // A 1-byte LitT payload cannot be a valid compressed literal table;
+    // erly-beam-format's literal decoder will return Err, which
+    // disassemble wraps as ChunkDecode { table: "LitT", .. }
+    // (decode.rs:117).
+    let bytes = with_named_chunk_payload(CORPUS_CORE, b"LitT", &[0x00]);
+    assert!(matches!(
+        disasm_bytes(&bytes),
+        Err(DisasmError::ChunkDecode { table: "LitT", .. })
+    ));
+}
+
+#[test]
+fn corrupt_impt_chunk_surfaces_chunk_decode_error() {
+    // A 1-byte ImpT payload cannot hold the 4-byte count word, so
+    // erly-beam-format's import decoder returns Err, wrapped as
+    // ChunkDecode { table: "ImpT", .. } (decode.rs:132).
+    let bytes = with_named_chunk_payload(SMOKE, b"ImpT", &[0x00]);
+    assert!(matches!(
+        disasm_bytes(&bytes),
+        Err(DisasmError::ChunkDecode { table: "ImpT", .. })
+    ));
+}
+
+#[test]
+fn corrupt_line_chunk_surfaces_chunk_decode_error() {
+    // A 1-byte Line payload cannot hold the Line chunk header;
+    // erly-beam-format's line decoder returns Err, wrapped as
+    // ChunkDecode { table: "Line", .. } (decode.rs:137).
+    // The smoke fixture has a Line chunk (OTP 29 default).
+    let bytes = with_named_chunk_payload(SMOKE, b"Line", &[0x00]);
+    assert!(matches!(
+        disasm_bytes(&bytes),
+        Err(DisasmError::ChunkDecode { table: "Line", .. })
     ));
 }
