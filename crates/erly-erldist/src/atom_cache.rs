@@ -640,7 +640,7 @@ pub fn decode_dist_header(
 ///
 /// Only the term shapes that [`encode_term_with_refs`] can actually
 /// substitute are walked: bare `Atom` plus the recursive containers
-/// `Tuple`, `List`, and `Map`.
+/// `Tuple`, `List`, `Map`, and `NativeRecord`.
 ///
 /// `Pid`, `Port`, `Reference`, `NewFun`, and `Export` all carry atoms in
 /// structured positions (node atom, module, function) that OTP does
@@ -677,8 +677,21 @@ pub fn collect_atoms(term: &erly_etf::Term, out: &mut Vec<Atom>) {
                 collect_atoms(v, out);
             }
         }
+        erly_etf::Term::NativeRecord(record) => {
+            for atom in std::iter::once(&record.module)
+                .chain(std::iter::once(&record.name))
+                .chain(record.fields.iter().map(|(field_name, _)| field_name))
+            {
+                if !out.contains(atom) {
+                    out.push(atom.clone());
+                }
+            }
+            for (_, value) in &record.fields {
+                collect_atoms(value, out);
+            }
+        }
         // SmallInteger, Integer, BigInt, Float, Nil, Binary, BitBinary,
-        // Pid, Port, Reference, NewFun, Export, AtomCacheRef -- see the
+        // Pid, Port, Reference, NewFun, Export, AtomCacheRef - see the
         // doc comment above; atoms in structured positions are intentionally
         // not collected until the encoder can substitute them.
         _ => {}
@@ -745,10 +758,32 @@ fn encode_term_with_refs_inner(term: &erly_etf::Term, attab: &[Atom], out: &mut 
                 encode_term_with_refs_inner(v, attab, out);
             }
         }
+        erly_etf::Term::NativeRecord(record) => {
+            out.push(67u8); // RECORD_EXT
+            out.extend_from_slice(&(record.fields.len() as u32).to_be_bytes());
+            out.push(u8::from(record.is_exported));
+            encode_atom_with_refs(&record.module, attab, out);
+            encode_atom_with_refs(&record.name, attab, out);
+            for (field_name, _) in &record.fields {
+                encode_atom_with_refs(field_name, attab, out);
+            }
+            for (_, value) in &record.fields {
+                encode_term_with_refs_inner(value, attab, out);
+            }
+        }
         // All other term types: fall back to the standard encoder.
         other => {
             erly_etf::encode_term(other, out);
         }
+    }
+}
+
+fn encode_atom_with_refs(atom: &Atom, attab: &[Atom], out: &mut Vec<u8>) {
+    if let Some(tix) = attab.iter().position(|x| x == atom) {
+        out.push(82u8);
+        out.push(tix as u8);
+    } else {
+        erly_etf::encode_term(&erly_etf::Term::Atom(atom.clone()), out);
     }
 }
 
@@ -942,5 +977,37 @@ mod tests {
 
         assert_eq!(atoms.len(), 1, "expected one atom; got {atoms:?}");
         assert_eq!(atoms[0].as_str(), "hello");
+    }
+
+    #[test]
+    fn native_record_metadata_uses_atom_cache_refs() {
+        let module = Atom::from_utf8(b"foo").unwrap();
+        let name = Atom::from_utf8(b"point").unwrap();
+        let field = Atom::from_utf8(b"x").unwrap();
+        let term = Term::NativeRecord(erly_etf::NativeRecord {
+            module: module.clone(),
+            name: name.clone(),
+            is_exported: false,
+            fields: vec![(field.clone(), Term::Atom(field.clone()))],
+        });
+        let attab = vec![module, name, field.clone()];
+
+        let encoded = encode_term_with_refs(&term, &attab);
+        assert_eq!(
+            encoded,
+            vec![
+                67, // RECORD_EXT
+                0, 0, 0, 1, // field count
+                0, // private
+                82, 0, // module
+                82, 1, // name
+                82, 2, // field name
+                82, 2, // field value
+            ]
+        );
+
+        let (decoded, rest) = erly_etf::decode_term_resolving_cache_refs(&encoded, &attab).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(decoded, term);
     }
 }

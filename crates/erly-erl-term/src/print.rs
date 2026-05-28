@@ -45,6 +45,7 @@ fn write_term(term: &Term, out: &mut String) {
         Term::Tuple(elems) => write_tuple(elems, out),
         Term::Binary(bytes) => write_binary(bytes, out),
         Term::Map(pairs) => write_map(pairs, out),
+        Term::NativeRecord(record) => write_native_record(record, out),
         // Runtime-only variants should not be produced by this crate's parser,
         // but the pretty-printer is also used for round-trip property tests
         // which may construct terms with these variants. Use a placeholder.
@@ -72,6 +73,27 @@ fn write_term(term: &Term, out: &mut String) {
             out.push_str(&format!("<<atom_cache_ref:{tix}>>"));
         }
     }
+}
+
+fn write_native_record(record: &erly_etf::NativeRecord, out: &mut String) {
+    out.push_str("records:create(");
+    write_atom(record.module.as_str(), out);
+    out.push_str(", ");
+    write_atom(record.name.as_str(), out);
+    out.push_str(", [");
+    for (i, (field_name, value)) in record.fields.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push('{');
+        write_atom(field_name.as_str(), out);
+        out.push_str(", ");
+        write_term(value, out);
+        out.push('}');
+    }
+    out.push_str("], #{is_exported => ");
+    out.push_str(if record.is_exported { "true" } else { "false" });
+    out.push_str("})");
 }
 
 /// Append an atom name to `out` in source-level Erlang form.

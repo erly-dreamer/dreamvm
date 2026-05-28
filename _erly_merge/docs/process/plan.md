@@ -34,24 +34,27 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**OTP 29 IO-host fallback.** The canonical OTP 29 pin and matrix
-infrastructure have landed. This chunk handles OTP 29's
-`io_ansi:fwrite/*` fallback path by making unsupported IO requests reply
-`{error, request}` instead of `ok`, while preserving sink observability.
+**OTP 29 native-record wire support.** The canonical OTP 29 pin,
+matrix infrastructure, and IO-host fallback have landed. This chunk
+adds `RECORD_EXT` support to `erly-etf` and negotiates
+`DFLAG_NATIVE_RECORDS` honestly in `erly-erldist`.
 
 Definition of done for this chunk:
-- Blocking and tokio IO hosts reply `{error, request}` for unsupported
-  top-level and nested requests.
-- Supported `put_chars` requests still reply `ok`.
-- A real OTP 29 regression proves `io_ansi:fwrite/*` falls back through
-  the hosted group leader.
-- Scope docs and `otp-pin-bump.md` no longer list IO-host ANSI fallback
-  as residual work.
+- `erly-etf` decodes and encodes `RECORD_EXT` including exported
+  flags, metadata atoms, field names, and field values.
+- ETF oracle coverage includes OTP 29 native records generated through
+  OTP, not hand-authored bytes only.
+- `erly-erldist` advertises `DFLAG_NATIVE_RECORDS` by default once
+  ETF support exists, substitutes native-record metadata atoms through
+  the atom cache, and rejects outbound record payloads when the flag is
+  absent.
+- Scope docs and `otp-pin-bump.md` no longer list ETF / dist native
+  records as residual work.
 
-Immediately next once this chunk lands: native-record ETF / dist /
-`erly-erl-ast` fixture support, then the OTP 29 `erly-beam-disasm`
-opcode-tail pass. The async acceptor-path handshake fix resumes after
-those OTP 29 blockers are closed.
+Immediately next once this chunk lands: native-record `erly-erl-ast`
+fixture support, then the OTP 29 `erly-beam-disasm` opcode-tail pass.
+The async acceptor-path handshake fix resumes after those OTP 29
+blockers are closed.
 
 ### Carried-forward follow-ups (gated, with engineering reasons)
 - **Async acceptor-path handshake bug** in `erly-erldist-tokio`

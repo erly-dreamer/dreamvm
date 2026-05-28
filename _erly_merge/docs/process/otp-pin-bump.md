@@ -37,38 +37,15 @@ When the pin moves to the next major OTP version:
 
 **Residual reason:** The pin bump unblocks real native-record
 fixtures, but the accepted OTP 29 syntax and abstract-form shapes
-need a focused `erly-erl-ast` oracle pass. That pass is coupled to
-the larger native-record wire-support chunk below because fixtures
-should prove the same OTP surface that ETF / dist will negotiate.
+need a focused `erly-erl-ast` oracle pass. ETF / distribution
+wire support has landed; this residual is now about source and
+abstract-form coverage.
 
 **Next action:** add OTP 29 oracle inputs and fixtures that
 exercise native-record declaration, construction, remote
 construction, access, update, wildcard, and import forms. Drop any
 "deferred per audit F-XXXX" comments about native records when the
 fixture-backed parser pass lands.
-
----
-
-### Native-record ETF / dist support
-
-**Where:**
-- `crates/erly-etf/` (`RECORD_EXT`, tag 67).
-- `crates/erly-erldist/src/dflags.rs::DFlag::NativeRecords`.
-- `crates/erly-erldist/` atom-cache and outbound feature gating.
-
-**Residual reason:** `DFLAG_NATIVE_RECORDS` cannot be added to
-`DFlags::default()` honestly until `erly-etf` can decode and
-encode `RECORD_EXT`. The work crosses ETF, erldist atom-cache
-encoding, feature negotiation, oracle generation, and scope docs,
-so it should land as its own self-contained chunk rather than be
-hidden inside the mechanical pin and generated-corpus bump.
-
-**Next action:** implement `RECORD_EXT` in `erly-etf`, then add
-`DFlag::NativeRecords.bits()` to the `DFlags::default()` OR-chain
-with outbound record gating when the negotiated flag is absent.
-Regenerate ETF and erldist oracles in the same chunk.
-
----
 
 ### OTP 27 / OTP 28: allocator-histogram formula and carrier offset
 

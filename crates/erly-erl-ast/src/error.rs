@@ -161,6 +161,11 @@ pub enum TermDescription {
         /// Number of key/value pairs.
         entries: usize,
     },
+    /// Native record with the given field count.
+    NativeRecord {
+        /// Number of fields.
+        fields: usize,
+    },
     /// Binary with the given byte length.
     Binary {
         /// Byte length.
@@ -195,6 +200,7 @@ impl fmt::Display for TermDescription {
             TermDescription::List { length } => write!(f, "list({length})"),
             TermDescription::Nil => f.write_str("nil"),
             TermDescription::Map { entries } => write!(f, "map({entries})"),
+            TermDescription::NativeRecord { fields } => write!(f, "native_record({fields})"),
             TermDescription::Binary { bytes } => write!(f, "binary({bytes})"),
             TermDescription::BitBinary {
                 bytes,

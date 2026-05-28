@@ -26,6 +26,9 @@ pub(crate) fn describe(term: &Term) -> TermDescription {
         Term::Map(pairs) => TermDescription::Map {
             entries: pairs.len(),
         },
+        Term::NativeRecord(record) => TermDescription::NativeRecord {
+            fields: record.fields.len(),
+        },
         Term::Binary(b) => TermDescription::Binary { bytes: b.len() },
         Term::BitBinary(bb) => TermDescription::BitBinary {
             bytes: bb.bytes().len(),

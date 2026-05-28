@@ -1284,6 +1284,7 @@ pub(crate) fn term_type_name(term: &Term) -> &'static str {
         Term::Binary(_) => "binary",
         Term::BitBinary(_) => "bit_binary",
         Term::Map(_) => "map",
+        Term::NativeRecord(_) => "native_record",
         Term::Pid(_) => "pid",
         Term::Port(_) => "port",
         Term::Reference(_) => "reference",

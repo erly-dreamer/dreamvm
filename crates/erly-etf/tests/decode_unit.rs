@@ -11,7 +11,8 @@
 
 use erly_etf::DecodeError;
 use erly_etf::{
-    BigInt, BitBinary, EtfFloat, Export, NewFun, Sign, Term, decode_term, decode_with_prefix,
+    BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term, decode_term,
+    decode_with_prefix,
 };
 use erly_symbols::{Atom, Pid, Port, Ref};
 
@@ -1304,6 +1305,72 @@ fn encode_term_chained_three_terms() {
     assert_eq!(t1, terms[0]);
     assert_eq!(t2, terms[1]);
     assert_eq!(t3, terms[2]);
+}
+
+// ---------------------------------------------------------------------------
+// Native records
+// ---------------------------------------------------------------------------
+
+#[test]
+fn record_ext_decodes_private_record() {
+    let bytes = with_prefix(vec![
+        67, // RECORD_EXT
+        0, 0, 0, 2, // field count
+        0, // private
+        119, 3, b'f', b'o', b'o', // module
+        119, 5, b'p', b'o', b'i', b'n', b't', // name
+        119, 1, b'x', // field name
+        119, 1, b'y', // field name
+        97, 10, // x value
+        97, 20, // y value
+    ]);
+    assert_eq!(
+        decode_with_prefix(&bytes).unwrap(),
+        Term::NativeRecord(NativeRecord {
+            module: atom("foo"),
+            name: atom("point"),
+            is_exported: false,
+            fields: vec![
+                (atom("x"), Term::SmallInteger(10)),
+                (atom("y"), Term::SmallInteger(20)),
+            ],
+        })
+    );
+}
+
+#[test]
+fn record_ext_decodes_exported_empty_record() {
+    let bytes = with_prefix(vec![
+        67, // RECORD_EXT
+        0, 0, 0, 0, // field count
+        1, // exported
+        119, 3, b'f', b'o', b'o', // module
+        119, 5, b'e', b'm', b'p', b't', b'y', // name
+    ]);
+    assert_eq!(
+        decode_with_prefix(&bytes).unwrap(),
+        Term::NativeRecord(NativeRecord {
+            module: atom("foo"),
+            name: atom("empty"),
+            is_exported: true,
+            fields: vec![],
+        })
+    );
+}
+
+#[test]
+fn record_ext_rejects_reserved_flags() {
+    let bytes = with_prefix(vec![
+        67, // RECORD_EXT
+        0, 0, 0, 0, // field count
+        2, // invalid flags
+        119, 3, b'f', b'o', b'o', // module
+        119, 5, b'e', b'm', b'p', b't', b'y', // name
+    ]);
+    assert_eq!(
+        decode_with_prefix(&bytes),
+        Err(DecodeError::InvalidRecordFlags(2))
+    );
 }
 
 // ---------------------------------------------------------------------------

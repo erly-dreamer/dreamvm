@@ -10,7 +10,7 @@
 //!   - `erts/emulator/beam/external.h` -- ETF tag bytes
 
 use erly_erldist::{AltactTarget, Connection, DFlags, DistEvent, DistMessage, MonitorTarget};
-use erly_etf::{Term, encode_term, encode_with_prefix};
+use erly_etf::{NativeRecord, Term, encode_term, encode_with_prefix};
 use erly_symbols::{Atom, Pid, Ref};
 
 use MonitorTarget as MT;
@@ -3259,6 +3259,38 @@ fn alias_send_encode_rejected_without_dflag_alias() {
     match result {
         Err(DistError::FeatureNotNegotiated { flag: DFlag::Alias }) => { /* expected */ }
         other => panic!("expected FeatureNotNegotiated(Alias); got {other:?}"),
+    }
+}
+
+/// Native-record payloads are rejected when DFLAG_NATIVE_RECORDS is absent.
+///
+/// OTP has no downgrade shape for `RECORD_EXT`; sending one without the
+/// negotiated capability would hand the peer an unknown ETF tag.
+#[test]
+fn native_record_payload_rejected_without_dflag_native_records() {
+    use erly_erldist::DFlag;
+    let mut conn = make_connection_without_flag(DFlag::NativeRecords);
+    assert!(!conn.negotiated_flags().contains(DFlag::NativeRecords));
+
+    let from = make_pid("a@localhost", 1, 0, 1);
+    let to = make_pid("b@localhost", 2, 0, 1);
+    let msg = DistMessage::SendSender {
+        from,
+        to,
+        message: Term::NativeRecord(NativeRecord {
+            module: make_atom("foo"),
+            name: make_atom("point"),
+            is_exported: false,
+            fields: vec![(make_atom("x"), Term::SmallInteger(10))],
+        }),
+        trace_token: None,
+    };
+    let result = conn.send(msg);
+    match result {
+        Err(DistError::FeatureNotNegotiated {
+            flag: DFlag::NativeRecords,
+        }) => { /* expected */ }
+        other => panic!("expected FeatureNotNegotiated(NativeRecords); got {other:?}"),
     }
 }
 

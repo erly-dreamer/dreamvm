@@ -278,13 +278,6 @@ pub enum DFlag {
 
     /// Peer supports native records (`DFLAG_NATIVE_RECORDS`, OTP 29+).
     ///
-    /// A forward-compat flag; we do not set it in our outgoing flag set
-    /// and do not decode the `RECORD_EXT` tag (`'C'`). OTP 29+ adds this
-    /// to `DFLAG_DIST_HOPEFULLY`; OTP 26-27 and OTP 28 do not include it.
-    /// We still leave it cleared in our outgoing set so the AND negotiation
-    /// masks it out (`RECORD_EXT` is out of domain per the Cleared/out-of-domain
-    /// section of the scope doc).
-    ///
     /// `dist.h`: `DFLAG_NATIVE_RECORDS = 0x40 << 32` (bit 38)
     NativeRecords,
 }
@@ -389,7 +382,7 @@ impl Default for DFlags {
     ///   `V4_NC`, `UNLINK_ID`.
     /// - Included (`DFLAG_DIST_HOPEFULLY`, `dist.h:105-110`):
     ///   `DIST_MONITOR`, `DIST_MONITOR_NAME`, `SPAWN`, `ALTACT_SIG`,
-    ///   `ALIAS`. (`NATIVE_RECORDS` excluded; OTP 29+ only, out of domain.)
+    ///   `ALIAS`, `NATIVE_RECORDS`.
     /// - Included (additional `DFLAG_DIST_DEFAULT` bits):
     ///   `UNICODE_IO`, `DIST_HDR_ATOM_CACHE`, `SMALL_ATOM_TAGS`,
     ///   `SEND_SENDER`, `BIG_SEQTRACE_LABELS`, `EXIT_PAYLOAD`,
@@ -439,6 +432,7 @@ impl Default for DFlags {
             | DFlag::Spawn.bits()
             | DFlag::AltactSig.bits()
             | DFlag::Alias.bits()
+            | DFlag::NativeRecords.bits()
             // Additional DFLAG_DIST_DEFAULT bits (dist.h:113-123)
             | DFlag::UnicodeIo.bits()
             | DFlag::DistHdrAtomCache.bits()

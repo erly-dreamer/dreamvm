@@ -479,6 +479,10 @@ fn default_dflags_include_mandatory_set() {
         f.contains(DFlag::DistHdrAtomCache),
         "default should include DFLAG_DIST_HDR_ATOM_CACHE (atom-cache is supported)"
     );
+    assert!(
+        f.contains(DFlag::NativeRecords),
+        "default should include DFLAG_NATIVE_RECORDS"
+    );
     // Fragments are still out of scope for v0.1 and must not be in the default.
     assert!(
         !f.contains(DFlag::Fragments),
@@ -486,7 +490,7 @@ fn default_dflags_include_mandatory_set() {
     );
 }
 
-/// Cross-entry: OTP 28's `send_name` carries `DFLAG_DIST_HDR_ATOM_CACHE` and
+/// Cross-entry: OTP's `send_name` carries `DFLAG_DIST_HDR_ATOM_CACHE` and
 /// `DFLAG_FRAGMENTS`. This test pins that observation; if a future OTP drops
 /// either flag, this test surfaces the change.
 ///

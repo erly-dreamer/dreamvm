@@ -118,6 +118,26 @@ pub(crate) fn fmt_term(
             }
             f.write_str(close)
         }
+        Term::NativeRecord(record) => {
+            f.write_str("records:create(")?;
+            atom_fmt::fmt_atom(f, dialect, &record.module)?;
+            f.write_str(", ")?;
+            atom_fmt::fmt_atom(f, dialect, &record.name)?;
+            f.write_str(", [")?;
+            for (i, (field_name, value)) in record.fields.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                f.write_str("{")?;
+                atom_fmt::fmt_atom(f, dialect, field_name)?;
+                f.write_str(", ")?;
+                fmt_term(f, dialect, value, depth + 1)?;
+                f.write_str("}")?;
+            }
+            f.write_str("], #{is_exported => ")?;
+            f.write_str(if record.is_exported { "true" } else { "false" })?;
+            f.write_str("})")
+        }
         Term::Pid(pid) => node_fmt::fmt_pid(f, dialect, pid, None),
         Term::Port(port) => node_fmt::fmt_port(f, dialect, port, None),
         Term::Reference(r) => node_fmt::fmt_ref(f, dialect, r, None),

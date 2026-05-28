@@ -25,6 +25,9 @@ pub enum DecodeError {
     /// `FUN_EXT` (tag 117) was removed in OTP 23+ and is not
     /// supported.
     RemovedFunExt,
+    /// A `RECORD_EXT` flags byte contained bits other than the
+    /// exported marker. OTP 29 accepts only 0 and 1.
+    InvalidRecordFlags(u8),
     /// Bytes in an atom payload were not valid UTF-8 (or did not
     /// satisfy the OTP atom-name length cap).
     InvalidAtom,
@@ -116,6 +119,9 @@ impl fmt::Display for DecodeError {
             Self::AtomCacheRef => f.write_str("ATOM_CACHE_REF requires connection state"),
             Self::LocalExt => f.write_str("LOCAL_EXT is opaque to non-local decoders"),
             Self::RemovedFunExt => f.write_str("FUN_EXT (tag 117) was removed in OTP 23"),
+            Self::InvalidRecordFlags(flags) => {
+                write!(f, "RECORD_EXT flags byte {flags} has reserved bits set")
+            }
             Self::InvalidAtom => f.write_str("atom payload was malformed"),
             Self::InvalidLegacyFloat => {
                 f.write_str("FLOAT_EXT ASCII payload was not a valid float")

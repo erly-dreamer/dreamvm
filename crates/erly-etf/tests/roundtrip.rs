@@ -10,7 +10,8 @@
 // other leaf variants. NewFun is included at depth > 0.
 
 use erly_etf::{
-    BigInt, BitBinary, EtfFloat, Export, NewFun, Sign, Term, decode_with_prefix, encode_with_prefix,
+    BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term, decode_with_prefix,
+    encode_with_prefix,
 };
 use erly_symbols::{Atom, Pid, Port, Ref};
 use proptest::prelude::*;
@@ -224,6 +225,22 @@ fn arb_term(depth: u32) -> BoxedStrategy<Term> {
             .prop_map(Term::Map)
             .boxed();
 
+    let native_record_strat = (
+        arb_atom(),
+        arb_atom(),
+        any::<bool>(),
+        prop::collection::vec((arb_atom(), arb_term(child_depth)), 0..=4usize),
+    )
+        .prop_map(|(module, name, is_exported, fields)| {
+            Term::NativeRecord(NativeRecord {
+                module,
+                name,
+                is_exported,
+                fields,
+            })
+        })
+        .boxed();
+
     // NewFun with up to 2 free vars (keeping size small).
     let new_fun_strat = (
         arb_pid(),
@@ -260,6 +277,7 @@ fn arb_term(depth: u32) -> BoxedStrategy<Term> {
         1 => proper_list,
         1 => improper_list,
         1 => map_strat,
+        1 => native_record_strat,
         1 => new_fun_strat,
     ]
     .boxed()
@@ -327,6 +345,23 @@ fn assert_terms_equal(expected: &Term, actual: &Term) {
             assert_eq!(ep.len(), ap.len(), "Map pair count mismatch");
             for ((ek, ev), (ak, av)) in ep.iter().zip(ap.iter()) {
                 assert_terms_equal(ek, ak);
+                assert_terms_equal(ev, av);
+            }
+        }
+        (Term::NativeRecord(er), Term::NativeRecord(ar)) => {
+            assert_eq!(er.module, ar.module, "NativeRecord.module mismatch");
+            assert_eq!(er.name, ar.name, "NativeRecord.name mismatch");
+            assert_eq!(
+                er.is_exported, ar.is_exported,
+                "NativeRecord.is_exported mismatch"
+            );
+            assert_eq!(
+                er.fields.len(),
+                ar.fields.len(),
+                "NativeRecord field count mismatch"
+            );
+            for ((ef, ev), (af, av)) in er.fields.iter().zip(ar.fields.iter()) {
+                assert_eq!(ef, af, "NativeRecord field name mismatch");
                 assert_terms_equal(ev, av);
             }
         }
@@ -422,6 +457,20 @@ fn roundtrip_export() {
         module: "erlang".parse().unwrap(),
         function: "length".parse().unwrap(),
         arity: 1,
+    });
+    assert_roundtrip(&term);
+}
+
+#[test]
+fn roundtrip_native_record() {
+    let term = Term::NativeRecord(NativeRecord {
+        module: "foo".parse().unwrap(),
+        name: "point".parse().unwrap(),
+        is_exported: false,
+        fields: vec![
+            ("x".parse().unwrap(), Term::SmallInteger(10)),
+            ("y".parse().unwrap(), Term::SmallInteger(20)),
+        ],
     });
     assert_roundtrip(&term);
 }

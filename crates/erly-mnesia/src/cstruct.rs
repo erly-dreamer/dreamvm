@@ -411,6 +411,7 @@ fn term_kind(term: &Term) -> &'static str {
         Term::Binary(_) => "binary",
         Term::BitBinary(_) => "bit-binary",
         Term::Map(_) => "map",
+        Term::NativeRecord(_) => "native-record",
         Term::Pid(_) => "pid",
         Term::Port(_) => "port",
         Term::Reference(_) => "reference",

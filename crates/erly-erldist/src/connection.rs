@@ -401,6 +401,14 @@ impl Connection {
         let observed_msg = self.observer.as_ref().map(|_| msg.clone());
 
         let (control_tuple, payload) = encode_dist_message(msg);
+        if !self.negotiated_flags.contains(DFlag::NativeRecords)
+            && (term_contains_native_record(&control_tuple)
+                || payload.as_ref().is_some_and(term_contains_native_record))
+        {
+            return Err(DistError::FeatureNotNegotiated {
+                flag: DFlag::NativeRecords,
+            });
+        }
 
         let frame = if let Some(ref mut cache) = self.atom_cache {
             // Atom-cache path: collect atoms from control + payload, build
@@ -1723,6 +1731,21 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             }
             (Term::Tuple(fields), Some(payload))
         }
+    }
+}
+
+fn term_contains_native_record(term: &Term) -> bool {
+    match term {
+        Term::NativeRecord(_) => true,
+        Term::Tuple(elements) => elements.iter().any(term_contains_native_record),
+        Term::List { elements, tail } => {
+            elements.iter().any(term_contains_native_record) || term_contains_native_record(tail)
+        }
+        Term::Map(pairs) => pairs.iter().any(|(key, value)| {
+            term_contains_native_record(key) || term_contains_native_record(value)
+        }),
+        Term::NewFun(fun) => fun.free_vars.iter().any(term_contains_native_record),
+        _ => false,
     }
 }
 

@@ -87,9 +87,10 @@ pub fn gen_etf_oracle() -> Result<(), String> {
          #   source       -- Erlang source text fed to erl_scan + erl_parse + term_to_binary/1\n\
          #   encoded_hex  -- hex-encoded bytes from term_to_binary/1 (includes 131 prefix)\n\
          #\n\
-         # NOTE: Pid, Port, and Reference are absent -- they involve runtime\n\
-         # state not expressible in stable source. Covered by decode unit tests\n\
-         # and round-trip property tests.\n",
+         # NOTE: Pid, Port, and Reference are absent because they involve\n\
+         # runtime state not expressible in stable source. Native records use\n\
+         # records:create/4 expressions in the input file. Runtime-state terms\n\
+         # are covered by decode unit tests and round-trip property tests.\n",
     );
     let count = entries.len();
     let body = render_body(entries)?;

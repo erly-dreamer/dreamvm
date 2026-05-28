@@ -820,6 +820,10 @@ see in peer's set fires `MissingMandatoryFlag` /
   `DFLAG_DIST_DEFAULT`). Enables `AltactSigSend` (op 37)
   delivery from OTP-28+ peers; every `rpc:call` reply on
   OTP 28+ arrives as op 37 when this flag is negotiated.
+- `DFLAG_NATIVE_RECORDS` (`(0x40 << 32)`), asserted in our
+  outgoing set. Enables native record payloads encoded as
+  `RECORD_EXT` (tag 67), with record metadata atoms participating
+  in the distribution atom cache.
 - `DFLAG_NAME_ME` (`(0x2 << 32)`) -- conditional; set by the
   initiator only when requesting a dynamic name (i.e. when
   `DFlag::NameMe` is present in the local flag set). Not set
@@ -830,9 +834,6 @@ domain, see Out of scope):
 
 - `DFLAG_FRAGMENTS` (`0x800000`) -- deferred (large-message
   fragmentation; reassembler not yet built).
-- `DFLAG_NATIVE_RECORDS` (`(0x40 << 32)`) -- out of domain;
-  OTP-internal forward-compat for unstable `RECORD_EXT`
-  semantics.
 
 **Out of domain / internal-only** (never set; never matched):
 
@@ -1067,11 +1068,6 @@ crate does.
   variant of this one. The blocking adapter
   (`erly-erldist-blocking`) is the layer that pulls in
   `rustls` if a consumer needs it.
-- **Native records (`DFLAG_NATIVE_RECORDS`, OTP 29+).**
-  A forward-compat flag for unstable OTP-internal behaviour;
-  not part of the supported wire surface. We do not set it
-  in our outgoing flag set; `erly-etf` rejects the
-  `RECORD_EXT` tag (`'C'`).
 - **Legacy old-`send_name` (`'n'` packet, dist version 5).**
   Pre-OTP-23, outside the supported toolchain range.
   Targeting OTP 23+ does not require accepting the legacy

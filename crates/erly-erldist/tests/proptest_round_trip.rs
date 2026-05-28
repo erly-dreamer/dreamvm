@@ -68,6 +68,7 @@ fn pass_through_connection() -> Connection {
     assert!(flags.contains(DFlag::SendSender));
     assert!(flags.contains(DFlag::Alias));
     assert!(flags.contains(DFlag::ExitPayload));
+    assert!(flags.contains(DFlag::NativeRecords));
     Connection::establish(flags, 1, 1)
 }
 
@@ -83,6 +84,7 @@ fn atom_cache_connection() -> Connection {
     assert!(flags.contains(DFlag::SendSender));
     assert!(flags.contains(DFlag::Alias));
     assert!(flags.contains(DFlag::ExitPayload));
+    assert!(flags.contains(DFlag::NativeRecords));
     Connection::establish(flags, 1, 1)
 }
 

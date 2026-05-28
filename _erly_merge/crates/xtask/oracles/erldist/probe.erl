@@ -86,6 +86,10 @@
 %% Reference: erts/emulator/beam/dist.h:64
 -define(DFLAG_SPAWN, 16#100000000).
 
+%% DFLAG_NATIVE_RECORDS = ((Uint64)0x40) << 32 = 0x0000004000000000
+%% Reference: erts/emulator/beam/dist.h:70
+-define(DFLAG_NATIVE_RECORDS, 16#4000000000).
+
 -define(PROBE_FLAGS,
     (16#0000_0001 bor  %% Published
      16#0000_0004 bor  %% ExtendedReferences  (mandatory-25)
@@ -104,6 +108,7 @@
      16#0200_0000 bor  %% UnlinkId            (mandatory-26)
      16#0400_0000 bor  %% Mandatory25Digest
      ?DFLAG_SPAWN bor  %% Spawn
+     ?DFLAG_NATIVE_RECORDS bor %% NativeRecords
      ?DFLAG_V4_NC)     %% V4Nc                (mandatory-26)
 ).
 
@@ -137,8 +142,7 @@ main(_) ->
     kill_epmd().
 
 get_short_hostname() ->
-    {ok, FullHost} = inet:gethostname(),
-    hd(string:split(FullHost, ".", all)).
+    "localhost".
 
 read_lines() ->
     case io:get_line("") of
@@ -606,7 +610,7 @@ sanitize_sname(Desc) ->
 spawn_otp_initiator(Desc, FakeNode, Cookie, Eval) ->
     %% Use the scenario description as the sname suffix so the OTP node name
     %% is stable across runs (Layer 1 determinism: replaces unique_integer).
-    SName = "erly_" ++ sanitize_sname(Desc),
+    SName = "erly_" ++ sanitize_sname(Desc) ++ "@" ++ get_short_hostname(),
     %% Seed rand so any OTP-internal rand callers are deterministic.
     %% (Does not affect crypto:strong_rand_bytes -- that is handled by
     %% Layer 2 post-processing canonicalization in xtask.)

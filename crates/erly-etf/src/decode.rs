@@ -12,7 +12,7 @@ use erly_symbols::{ConstructionError, Pid, Port, Ref};
 
 use crate::Term;
 use crate::error::DecodeError;
-use crate::term::{BigInt, BitBinary, EtfFloat, Export, NewFun, Sign};
+use crate::term::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign};
 
 // ETF version prefix byte.
 const VERSION_BYTE: u8 = 131;
@@ -37,6 +37,7 @@ const LARGE_BIG_DIGIT_BYTE_CAP: usize = 65535 * 8;
 
 // Tag byte constants matching the OTP spec.
 mod tag {
+    pub const RECORD_EXT: u8 = 67;
     pub const COMPRESSED: u8 = 80;
     pub const ATOM_CACHE_REF: u8 = 82;
     pub const SMALL_INTEGER_EXT: u8 = 97;
@@ -377,6 +378,9 @@ impl<'a, 'b> Decoder<'a, 'b> {
             // ----- map -----
             tag::MAP_EXT => self.decode_map(depth),
 
+            // ----- native record -----
+            tag::RECORD_EXT => self.decode_native_record(depth),
+
             // ----- identity terms -----
             tag::NEW_PID_EXT => self.decode_new_pid(),
             tag::PID_EXT => self.decode_pid_ext(),
@@ -518,6 +522,39 @@ impl<'a, 'b> Decoder<'a, 'b> {
             pairs.push((k, v));
         }
         Ok(Term::Map(pairs))
+    }
+
+    // ----- native record -----
+
+    fn decode_native_record(&mut self, depth: usize) -> Result<Term, DecodeError> {
+        let field_count = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
+        let flags = self.read_u8()?;
+        let is_exported = match flags {
+            0 => false,
+            1 => true,
+            other => return Err(DecodeError::InvalidRecordFlags(other)),
+        };
+        let module = self.read_atom_term()?;
+        let name = self.read_atom_term()?;
+
+        let mut field_names = Vec::with_capacity(field_count.min(64));
+        for _ in 0..field_count {
+            field_names.push(self.read_atom_term()?);
+        }
+
+        let next_depth = depth.checked_sub(1).ok_or(DecodeError::DepthExceeded)?;
+        let mut fields = Vec::with_capacity(field_count.min(64));
+        for field_name in field_names {
+            let value = self.read_term(next_depth)?;
+            fields.push((field_name, value));
+        }
+
+        Ok(Term::NativeRecord(NativeRecord {
+            module,
+            name,
+            is_exported,
+            fields,
+        }))
     }
 
     // ----- identity: Pid -----

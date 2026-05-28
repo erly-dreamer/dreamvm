@@ -33,6 +33,7 @@ const VERSION_BYTE: u8 = 131;
 // Tag constants -- kept local to the encoder; the decoder's `mod tag`
 // is private to decode.rs. They are the same values; duplication is
 // intentional (avoids coupling the two modules' internals).
+const TAG_RECORD_EXT: u8 = 67;
 const TAG_NEW_FLOAT_EXT: u8 = 70;
 const TAG_BIT_BINARY_EXT: u8 = 77;
 const TAG_NEW_PID_EXT: u8 = 88;
@@ -163,6 +164,7 @@ impl Encoder<'_> {
                 self.push_bytes(bb.bytes());
             }
             Term::Map(pairs) => self.write_map(pairs),
+            Term::NativeRecord(record) => self.write_native_record(record),
             Term::Pid(pid) => {
                 self.push_u8(TAG_NEW_PID_EXT);
                 self.write_atom(pid.node());
@@ -270,6 +272,22 @@ impl Encoder<'_> {
         for (k, v) in pairs {
             self.write_term(k);
             self.write_term(v);
+        }
+    }
+
+    fn write_native_record(&mut self, record: &crate::NativeRecord) {
+        self.push_u8(TAG_RECORD_EXT);
+        self.push_u32_be(
+            u32::try_from(record.fields.len()).expect("RECORD_EXT field count exceeds u32"),
+        );
+        self.push_u8(u8::from(record.is_exported));
+        self.write_atom(&record.module);
+        self.write_atom(&record.name);
+        for (field_name, _) in &record.fields {
+            self.write_atom(field_name);
+        }
+        for (_, value) in &record.fields {
+            self.write_term(value);
         }
     }
 

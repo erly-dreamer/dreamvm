@@ -492,6 +492,26 @@ impl Printer {
                 }
                 self.push_char('}');
             }
+            Term::NativeRecord(record) => {
+                self.push("records:create(");
+                print_atom(self, &record.module);
+                self.push(", ");
+                print_atom(self, &record.name);
+                self.push(", [");
+                for (i, (field_name, value)) in record.fields.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.push_char('{');
+                    print_atom(self, field_name);
+                    self.push(", ");
+                    self.print_term(value);
+                    self.push_char('}');
+                }
+                self.push("], #{is_exported => ");
+                self.push(if record.is_exported { "true" } else { "false" });
+                self.push("})");
+            }
             // For Pid, Port, Ref, Export, NewFun, BitBinary: emit a
             // placeholder -- these cannot appear in attribute values
             // in well-formed Dbgi, but we must not panic.

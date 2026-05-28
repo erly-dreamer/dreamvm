@@ -3,7 +3,7 @@
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-etf-oracle
 #
-# OTP release: 28
+# OTP release: 29
 # Probe:       crates/xtask/oracles/etf/probe.erl
 # Inputs:      crates/xtask/oracles/etf/inputs.toml
 #
@@ -13,11 +13,10 @@
 #   source       -- Erlang source text fed to erl_scan + erl_parse + term_to_binary/1
 #   encoded_hex  -- hex-encoded bytes from term_to_binary/1 (includes 131 prefix)
 #
-# NOTE: Pid, Port, Reference, NewFun, and Compressed are absent --
-# they involve runtime state (Pid/Port/Ref), compiled-fun identity
-# (NewFun), or require wrapping infrastructure (Compressed) not
-# expressible in stable term_to_binary/1 source. All are covered by
-# decode unit tests and round-trip property tests.
+# NOTE: Pid, Port, and Reference are absent because they involve
+# runtime state not expressible in stable source. Native records use
+# records:create/4 expressions in the input file. Runtime-state terms
+# are covered by decode unit tests and round-trip property tests.
 
 [[entry]]
 description = "atom: foo"
@@ -228,6 +227,21 @@ encoded_hex = "8374000000017703666F6F6101"
 description = "map: #{1 => 2, 3 => 4}"
 source = "#{1 => 2, 3 => 4}"
 encoded_hex = "8374000000026101610261036104"
+
+[[entry]]
+description = "native record: private point"
+source = "records:create(foo, point, [{x,10},{y,20}], #{is_exported=>false})"
+encoded_hex = "834300000002007703666F6F7705706F696E74770178770179610A6114"
+
+[[entry]]
+description = "native record: exported pub"
+source = "records:create(foo, pub, [{x,30},{y,40}], #{is_exported=>true})"
+encoded_hex = "834300000002017703666F6F7703707562770178770179611E6128"
+
+[[entry]]
+description = "native record: empty fields"
+source = "records:create(foo, empty, [], #{is_exported=>false})"
+encoded_hex = "834300000000007703666F6F7705656D707479"
 
 [[entry]]
 description = "map: #{a => b, c => d}"

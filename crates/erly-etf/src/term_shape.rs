@@ -46,6 +46,12 @@ pub enum TermDescription {
         /// Number of key-value pairs in the map.
         entries: usize,
     },
+    /// A native record with the given field count.
+    #[error("native_record({fields})")]
+    NativeRecord {
+        /// Number of fields in the native record.
+        fields: usize,
+    },
     /// A binary with the given byte count.
     #[error("binary({bytes})")]
     Binary {
@@ -99,6 +105,9 @@ pub fn describe_term(t: &Term) -> TermDescription {
         Term::Port(_) => TermDescription::Port,
         Term::Map(pairs) => TermDescription::Map {
             entries: pairs.len(),
+        },
+        Term::NativeRecord(record) => TermDescription::NativeRecord {
+            fields: record.fields.len(),
         },
         Term::Binary(bytes) => TermDescription::Binary { bytes: bytes.len() },
         Term::BitBinary(bb) => TermDescription::Binary {
@@ -476,6 +485,10 @@ mod tests {
         assert_eq!(TermDescription::Tuple(3).to_string(), "tuple/3");
         assert_eq!(TermDescription::List { length: 2 }.to_string(), "list(2)");
         assert_eq!(TermDescription::Map { entries: 4 }.to_string(), "map(4)");
+        assert_eq!(
+            TermDescription::NativeRecord { fields: 2 }.to_string(),
+            "native_record(2)"
+        );
         assert_eq!(
             TermDescription::Binary { bytes: 8 }.to_string(),
             "binary(8)"

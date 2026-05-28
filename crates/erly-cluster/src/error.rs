@@ -46,6 +46,11 @@ pub enum TermDescription {
         /// Number of key-value pairs in the map.
         entries: usize,
     },
+    /// A native record with the given field count.
+    NativeRecord {
+        /// Number of fields.
+        fields: usize,
+    },
     /// A binary with the given byte count.
     Binary {
         /// Number of bytes in the binary.
@@ -89,6 +94,7 @@ impl fmt::Display for TermDescription {
             Self::List { length } => write!(f, "list({length})"),
             Self::Nil => write!(f, "nil"),
             Self::Map { entries } => write!(f, "map({entries})"),
+            Self::NativeRecord { fields } => write!(f, "native_record({fields})"),
             Self::Binary { bytes } => write!(f, "binary({bytes})"),
             Self::Pid => write!(f, "pid"),
             Self::Reference => write!(f, "reference"),
@@ -117,6 +123,9 @@ pub(crate) fn describe_term(t: &erly_etf::Term) -> TermDescription {
         Term::Nil => TermDescription::Nil,
         Term::Map(pairs) => TermDescription::Map {
             entries: pairs.len(),
+        },
+        Term::NativeRecord(record) => TermDescription::NativeRecord {
+            fields: record.fields.len(),
         },
         Term::Binary(bytes) => TermDescription::Binary { bytes: bytes.len() },
         Term::Pid(_) => TermDescription::Pid,

@@ -19,10 +19,7 @@
 /// of the payload is truncated or corrupt.
 ///
 /// False negatives: none for well-formed ETF inputs produced by the
-/// `mise.toml`-pinned OTP toolchain (currently OTP 28). A `term_to_binary/1`
-/// output from a newer OTP that introduces a tag outside the 70..=121 range
-/// (e.g. OTP 29's `RECORD_EXT` at tag 67) will probe `false`; the range
-/// widens when the pin moves and the tag table is updated.
+/// `mise.toml`-pinned OTP toolchain.
 ///
 /// # Never panics
 ///
@@ -35,8 +32,9 @@ pub fn probe(bytes: &[u8]) -> bool {
     }
 
     // Check that byte[1] looks like a plausible ETF tag.
-    // We accept any tag the OTP-28 spec defines that we know about.
+    // We accept any tag the OTP-29 spec defines that we know about.
     // The full set from external.h (decimal values):
+    //   67  RECORD_EXT
     //   70  NEW_FLOAT_EXT        77  BIT_BINARY_EXT      80  COMPRESSED
     //   82  ATOM_CACHE_REF       88  NEW_PID_EXT         89  NEW_PORT_EXT
     //   90  NEWER_REFERENCE_EXT  97  SMALL_INTEGER_EXT   98  INTEGER_EXT
@@ -53,5 +51,5 @@ pub fn probe(bytes: &[u8]) -> bool {
     // spanned by the tag set (70..=121). The range check is deliberately
     // loose: within the ETF family, the more-specific probes provide
     // mutual exclusion; here we only need "is this plausibly ETF?".
-    matches!(bytes.get(1), Some(70..=121))
+    matches!(bytes.get(1), Some(67) | Some(70..=121))
 }

@@ -219,6 +219,22 @@ source = "#{foo => 1}"
 description = "map: #{1 => 2, 3 => 4}"
 source = "#{1 => 2, 3 => 4}"
 
+# ---------------------------------------------------------------------------
+# Native records
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "native record: private point"
+source = "records:create(foo, point, [{x,10},{y,20}], #{is_exported=>false})"
+
+[[input]]
+description = "native record: exported pub"
+source = "records:create(foo, pub, [{x,30},{y,40}], #{is_exported=>true})"
+
+[[input]]
+description = "native record: empty fields"
+source = "records:create(foo, empty, [], #{is_exported=>false})"
+
 [[input]]
 description = "map: #{a => b, c => d}"
 source = "#{a => b, c => d}"

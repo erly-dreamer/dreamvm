@@ -20,7 +20,7 @@ it. Per ADR 0001 it sits at layer 2 and depends only on
 ## Scope
 
 A `Term` enum and the `decode` / `encode` operations across it,
-covering the OTP-28 tag set we need:
+covering the OTP-29 tag set we need:
 
 - **Integers.** `SMALL_INTEGER_EXT` (97), `INTEGER_EXT` (98),
   `SMALL_BIG_EXT` (110), `LARGE_BIG_EXT` (111). Bigs use a
@@ -62,6 +62,11 @@ covering the OTP-28 tag set we need:
   preserving; OTP rejects duplicate keys at decode time and so do
   we. Encoder preserves insertion order; the OTP guarantee about
   duplicate-key rejection is mirrored.
+- **Native records.** `RECORD_EXT` (67), introduced in OTP 29.
+  `Term::NativeRecord` carries module atom, record-name atom,
+  exported marker, and field name/value pairs in the wire order
+  emitted by OTP. Decoder accepts only flags `0` and `1`; reserved
+  flag bits fail as `DecodeError::InvalidRecordFlags`.
 - **Identity terms.** `Term::Pid(erly_symbols::Pid)`,
   `Term::Port(erly_symbols::Port)`, `Term::Reference(erly_symbols::Ref)`.
   Decoder widens legacy encodings (`PID_EXT` 103, `NEW_PORT_EXT`
@@ -86,7 +91,7 @@ covering the OTP-28 tag set we need:
 One format-identification entry point:
 
 - `probe(&[u8]) -> bool` -- returns `true` if `bytes[0] == 0x83` and
-  `bytes[1]` is in the ETF tag range (70..=121). Loosest ETF-family
+  `bytes[1]` is in the ETF tag range (67, 70..=121). Loosest ETF-family
   probe per ADR 0018: no outermost-term-shape inspection; cannot
   distinguish raw ETF from cprof / msacc / boot-script bytes. Useful
   only when the caller wants "is this any ETF blob?" and has already
@@ -124,9 +129,9 @@ introduced silent divergence (some local copies mis-described
   shape of a `Term` without cloning its sub-trees. Used in error
   messages by every codec crate that surfaces "I got this unexpected
   shape." Variants cover Atom, Integer, Tuple { arity }, List { length },
-  Pid, Port, Map { size }, Binary { size }, OtherShape (the catch-all
-  for `BigInt`, `Float`, `Nil`, `BitBinary`, `Reference`, `Export`,
-  `NewFun`). Wider local variants -- e.g. `erly-erl-ast` and
+  Pid, Port, Map { size }, NativeRecord { fields }, Binary { size },
+  OtherShape (the catch-all for `BigInt`, `Float`, `Nil`, `BitBinary`,
+  `Reference`, `Export`, `NewFun`). Wider local variants -- e.g. `erly-erl-ast` and
   `erly-cluster` distinguishing `BitBinary`, `Reference`, etc. --
   stay local to those crates because their absform / cluster decoders
   need the discrimination.
@@ -280,7 +285,7 @@ sites `.map_err` to their own error type. Helpers:
   three input sizes (small term, 1 KB, 1 MB) for both decode and
   encode.
 
-Measured on x86_64 (Linux 7.0.3-arch1-1, Rust 1.92.0, OTP 28):
+Last measured on x86_64 (Linux 7.0.3-arch1-1, Rust 1.92.0, OTP 28):
 
 | Workload          | Encode time  | Encode thrpt  | Decode time  | Decode thrpt |
 | ----------------- | ------------ | ------------- | ------------ | ------------ |
@@ -316,14 +321,15 @@ higher since it skips atom allocation entirely.
   (including zero-digit), floating-point, empty bitstring, and
   Term::Integer across the full i32 range including 0..=255.
   256 cases per suite.
-- **Differential oracle (ADR 0008).** `tests/etf_oracle.rs`. 46
-  curated Erlang source terms run through OTP 28's
+- **Differential oracle (ADR 0008).** `tests/etf_oracle.rs`. A
+  curated set of Erlang source terms run through OTP 29's
   `term_to_binary/1` via `cargo xtask gen-etf-oracle`; oracle
   committed at `tests/fixtures/etf_oracle.toml`. Test asserts:
   decode oracle bytes -> re-encode == oracle bytes, byte-for-byte.
-  Pid/Port/Ref/NewFun/Compressed omitted from oracle (runtime
-  state or non-expressible in stable source; covered by decode
-  unit tests and round-trip property tests).
+  Native records use OTP's `records:create/4` expression path in
+  the oracle inputs. Pid/Port/Ref/NewFun/Compressed omitted from
+  oracle (runtime state or non-expressible in stable source;
+  covered by decode unit tests and round-trip property tests).
 - **Fuzz target.** Deferred; see Out of scope.
 
 ## Runtime stance

@@ -10,7 +10,7 @@ use erly_symbols::{Atom, Pid, Port, Ref};
 
 /// An Erlang term as it appears on the wire.
 ///
-/// Variants cover the OTP-28 tag set in scope per the crate's scope
+/// Variants cover the OTP-29 tag set in scope per the crate's scope
 /// doc. Legacy tags are widened at decode time so consumers see only
 /// canonical OTP-26+ shapes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -56,6 +56,8 @@ pub enum Term {
     /// `MAP_EXT` (116). Key-value pairs in insertion order. OTP
     /// rejects duplicate keys at decode; so do we.
     Map(Vec<(Term, Term)>),
+    /// `RECORD_EXT` (67). OTP 29 native record instance.
+    NativeRecord(NativeRecord),
     /// `NEW_PID_EXT` (88). Legacy `PID_EXT` (103) widens into this
     /// variant.
     Pid(Pid),
@@ -281,6 +283,24 @@ pub struct BigInt {
     pub sign: Sign,
     /// Little-endian base-256 digits.
     pub digits: Vec<u8>,
+}
+
+/// A native record instance, the `RECORD_EXT` (67) shape introduced
+/// in OTP 29.
+///
+/// `fields` preserves the wire order emitted by OTP for the record
+/// definition. Each entry carries the field name and its value.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NativeRecord {
+    /// Module where the native record is defined.
+    pub module: Atom,
+    /// Native record name.
+    pub name: Atom,
+    /// Whether the native record definition is exported.
+    pub is_exported: bool,
+    /// Field names and values in record-definition order.
+    pub fields: Vec<(Atom, Term)>,
 }
 
 /// A `fun M:F/A` reference, the `EXPORT_EXT` (113) shape.

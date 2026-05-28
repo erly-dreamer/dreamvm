@@ -25,8 +25,8 @@ pub use encode::{encode_term, encode_with_prefix};
 pub use error::DecodeError;
 pub use probe::probe;
 pub use term::{
-    BigInt, BitBinary, EtfFloat, Export, InvalidBitCountError, NewFun, NonFiniteFloatError, Sign,
-    Term,
+    BigInt, BitBinary, EtfFloat, Export, InvalidBitCountError, NativeRecord, NewFun,
+    NonFiniteFloatError, Sign, Term,
 };
 pub use term_shape::{
     TermDescription, decode_string, describe_term, etf_map_get_atom_strict, expect_atom,
