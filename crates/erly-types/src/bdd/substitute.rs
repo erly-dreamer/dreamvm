@@ -103,6 +103,10 @@ fn substitute_atom(
             substitute_inner(ctx, *t, subst, memo),
         ),
         A::ProperList(e) => A::ProperList(substitute_inner(ctx, *e, subst, memo)),
+        A::ImproperList(h, t) => A::ImproperList(
+            substitute_inner(ctx, *h, subst, memo),
+            substitute_inner(ctx, *t, subst, memo),
+        ),
         A::Function(domain, range) => A::Function(
             domain
                 .iter()
@@ -311,6 +315,9 @@ fn substitute_atom_opaques(
         A::Tuple(elems) => A::Tuple(elems.iter().map(|e| rec(ctx, *e, memo, visiting)).collect()),
         A::Cons(h, t) => A::Cons(rec(ctx, *h, memo, visiting), rec(ctx, *t, memo, visiting)),
         A::ProperList(e) => A::ProperList(rec(ctx, *e, memo, visiting)),
+        A::ImproperList(h, t) => {
+            A::ImproperList(rec(ctx, *h, memo, visiting), rec(ctx, *t, memo, visiting))
+        }
         A::Function(domain, range) => A::Function(
             domain
                 .iter()

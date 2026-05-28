@@ -331,6 +331,11 @@ fn atom_top_kind(a: &AtomKind) -> Option<AtomTopKind> {
         A::Bitstring { .. } => AtomTopKind::Bitstring,
         A::Tuple(_) | A::TupleAny => AtomTopKind::Tuple,
         A::EmptyList | A::Cons(_, _) | A::ProperList(_) => AtomTopKind::List,
+        // ImproperList spans the list spine AND its termination value-set
+        // (any kind), so it must never be declared cross-kind disjoint.
+        // Returning `None` defers every ImproperList cross-case to the leaf
+        // (mirrors UserType / Opaque).
+        A::ImproperList(_, _) => return None,
         A::Map(_) => AtomTopKind::Map,
         A::Function(_, _) | A::FunctionAny | A::FunctionAnyArity(_) => AtomTopKind::Function,
         A::Pid => AtomTopKind::Pid,
@@ -630,6 +635,23 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<Ty
                 Some(ctx.cons(new_h, new_t))
             }
         }
+
+        // ImproperList(H, T) = mu X. T | Cons(H, X). Every intersection
+        // involving it (including ImproperList ∩ ImproperList) defers to
+        // the leaf rather than collapsing eagerly. An eager componentwise
+        // collapse `ImproperList(H1∩H2, T1∩T2)` is set-correct but mints a
+        // fresh atom node, so `a ∩ (a ∩ b)` and `a ∩ b` reach different
+        // canonical handles -- breaking the index-equality absorption
+        // invariant the proptest campaign checks. Mirrors the Function ∩
+        // Function deferral: keep both atoms in the line and let
+        // `check_list_kind` decide emptiness/subtype via the unfold.
+        (A::ImproperList(_, _), A::ImproperList(_, _))
+        | (A::ImproperList(_, _), A::EmptyList)
+        | (A::EmptyList, A::ImproperList(_, _))
+        | (A::ImproperList(_, _), A::Cons(_, _))
+        | (A::Cons(_, _), A::ImproperList(_, _))
+        | (A::ImproperList(_, _), A::ProperList(_))
+        | (A::ProperList(_), A::ImproperList(_, _)) => None,
 
         (A::Pid, A::Pid) => Some(ctx.pid()),
         (A::Port, A::Port) => Some(ctx.port()),

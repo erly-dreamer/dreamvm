@@ -52,6 +52,9 @@ enum ShapeAtom {
     EmptyList,
     Cons(Box<Shape>, Box<Shape>),
     ProperList(Box<Shape>),
+    /// `ImproperList(head, term)` -- the recursive `mu X. term |
+    /// Cons(head, X)` atom behind the improper-list family.
+    ImproperList(Box<Shape>, Box<Shape>),
     MapAny,
     MapWith {
         required: Vec<(Box<Shape>, Box<Shape>)>,
@@ -117,6 +120,9 @@ fn arb_shape() -> impl Strategy<Value = Shape> {
             inner
                 .clone()
                 .prop_map(|elem| Shape::Atom(Box::new(ShapeAtom::ProperList(Box::new(elem))))),
+            (inner.clone(), inner.clone()).prop_map(|(h, t)| Shape::Atom(Box::new(
+                ShapeAtom::ImproperList(Box::new(h), Box::new(t)),
+            ))),
             (
                 prop::collection::vec((inner.clone(), inner.clone()), 0..=MAX_CHILDREN),
                 prop::collection::vec((inner.clone(), inner.clone()), 0..=MAX_CHILDREN),
@@ -190,6 +196,13 @@ fn build_atom(ctx: &TypeCtx, atom: &ShapeAtom) -> erly_types::Type {
         ShapeAtom::ProperList(elem) => {
             let et = build_type(ctx, elem);
             ctx.proper_list(et)
+        }
+        ShapeAtom::ImproperList(head, term) => {
+            let ht = build_type(ctx, head);
+            let tt = build_type(ctx, term);
+            // The consumer-facing `nonempty_improper_list` shape, which
+            // wraps the recursive ImproperList atom in an outer cons.
+            ctx.improper_list(ht, tt)
         }
         ShapeAtom::MapAny => ctx.map_any(),
         ShapeAtom::MapWith {

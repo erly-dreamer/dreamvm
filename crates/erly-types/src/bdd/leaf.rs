@@ -1025,6 +1025,20 @@ fn check_list_kind(
     assumptions: &HashMap<Type, bool>,
     current_module: Option<&ModuleRef>,
 ) -> bool {
+    // ImproperList(H, T) = mu X. T | Cons(H, X) is a recursive atom. When
+    // it appears in the line (either polarity) the proper-list-only
+    // reasoning below does not model the custom termination, so route the
+    // whole line through the unfold-and-delegate handler. The common case
+    // (no improper lists) keeps the original path untouched.
+    let has_improper = line
+        .positive
+        .iter()
+        .chain(line.negative.iter())
+        .any(|a| matches!(a, AtomKind::ImproperList(_, _)));
+    if has_improper {
+        return check_list_kind_with_improper(ctx, line, assumptions, current_module);
+    }
+
     let mut has_empty_list = false;
     let mut conses: Vec<(Type, Type)> = Vec::new();
     let mut proper_lists: Vec<Type> = Vec::new();
@@ -1156,6 +1170,91 @@ fn check_list_kind(
     }
 
     false
+}
+
+/// Per-line emptiness when one or more `ImproperList(H, T)` atoms (of
+/// either polarity) are present. `ImproperList(H, T)` is the recursive
+/// type `mu X. T | Cons(H, X)` (OTP's `?nonempty_list(H, T)`): a
+/// non-empty spine of `H` elements terminated by a value drawn from `T`.
+///
+/// Decision: rebuild the line as a BDD, replacing every `ImproperList`
+/// atom with one level of its unfold `T | Cons(H, ImproperList(H, T))`,
+/// then ask the standard emptiness walk whether the result is empty. The
+/// recursive occurrence reintroduced inside the cons branch is cut with
+/// an optimistic assume-empty assumption keyed on the `ImproperList`
+/// node, mirroring the user-type and proper-list fixpoint handling
+/// (`check_user_type_kind` seeds the same assume-empty cut for recursive
+/// bodies regardless of polarity). Delegating to `bdd_and` / `bdd_not`
+/// lets the intersection / complement machinery split the union and apply
+/// De Morgan for negative occurrences for us.
+fn check_list_kind_with_improper(
+    ctx: &TypeCtx,
+    line: &Line,
+    assumptions: &HashMap<Type, bool>,
+    current_module: Option<&ModuleRef>,
+) -> bool {
+    // Bound the unfold recursion; if the guard is exhausted, keep the line
+    // alive (conservative: report not-provably-empty rather than risk an
+    // unsound `true`).
+    let Some(_guard) = crate::widening::ExpandDepthGuard::enter(ctx) else {
+        return false;
+    };
+
+    // Reconstruct the line as a BDD node WITHOUT unfolding (raw atoms).
+    // This is the node the unfold's cons branch reproduces when the
+    // recursive spine intersects the same way (`Cons(H, IL) ∩ ProperList`
+    // collapses to `Cons(H, IL ∩ ProperList)`, whose tail is this very
+    // line again). Seeding it assume-empty is the coinductive cut that
+    // terminates the recursion -- the same greatest-fixpoint trick
+    // `check_user_type_kind` uses, but keyed on the whole line node rather
+    // than a body reference.
+    let mut line_node = ctx.any();
+    for p in &line.positive {
+        line_node = bdd_and(ctx, line_node, ctx.positive_atom(p.clone()));
+    }
+    for n in &line.negative {
+        line_node = bdd_and(ctx, line_node, bdd_not(ctx, ctx.positive_atom(n.clone())));
+    }
+
+    let mut rec_assumptions = assumptions.clone();
+    rec_assumptions.insert(line_node, true);
+    // Also cut every bare ImproperList node, for recurrences where the
+    // atom reappears alone (no surrounding intersection).
+    for a in line.positive.iter().chain(line.negative.iter()) {
+        if matches!(a, AtomKind::ImproperList(_, _)) {
+            rec_assumptions.insert(ctx.positive_atom(a.clone()), true);
+        }
+    }
+
+    // Rebuild the line BDD with each ImproperList atom replaced by one
+    // level of its unfold `T | Cons(H, ImproperList(H, T))`.
+    let mut acc = ctx.any();
+    for p in &line.positive {
+        let pos = match p {
+            AtomKind::ImproperList(h, t) => unfold_improper(ctx, *h, *t),
+            other => ctx.positive_atom(other.clone()),
+        };
+        acc = bdd_and(ctx, acc, pos);
+    }
+    for n in &line.negative {
+        let pos = match n {
+            AtomKind::ImproperList(h, t) => unfold_improper(ctx, *h, *t),
+            other => ctx.positive_atom(other.clone()),
+        };
+        acc = bdd_and(ctx, acc, bdd_not(ctx, pos));
+    }
+
+    is_empty_with_assumptions(ctx, acc, &rec_assumptions, current_module)
+}
+
+/// One level of the `ImproperList(H, T)` atom's recursive unfold:
+/// `T | Cons(H, ImproperList(H, T))`. The recursive occurrence is the
+/// `ImproperList` atom node itself, which the caller cuts with an
+/// assume-empty assumption so the surrounding emptiness walk terminates.
+fn unfold_improper(ctx: &TypeCtx, head: Type, term: Type) -> Type {
+    let il = ctx.positive_atom(AtomKind::ImproperList(head, term));
+    let cons = ctx.cons(head, il);
+    ctx.union(vec![term, cons])
 }
 
 // ---------------------------------------------------------------------
@@ -1529,6 +1628,12 @@ fn top_kind(a: &AtomKind) -> Option<TopKind> {
         A::Bitstring { .. } => TopKind::Bitstring,
         A::Tuple(_) | A::TupleAny => TopKind::Tuple,
         A::EmptyList | A::Cons(_, _) | A::ProperList(_) => TopKind::List,
+        // ImproperList(H, T) is NOT a pure list-kind atom: its termination
+        // value-set `T` (the bare spine terminator) can be of any kind, so
+        // it must not participate in cross-kind disjointness. Excluded
+        // from the partition (like UserType / Opaque) so the leaf decides
+        // its relationships via the unfold in `check_list_kind`.
+        A::ImproperList(_, _) => return None,
         A::Map(_) => TopKind::Map,
         A::Function(_, _) | A::FunctionAny | A::FunctionAnyArity(_) => TopKind::Function,
         A::Pid => TopKind::Pid,

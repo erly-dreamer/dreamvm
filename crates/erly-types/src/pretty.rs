@@ -101,6 +101,10 @@ fn walk_atom_for_cycles(
             walk_for_cycles(ctx, *tail, active, binders);
         }
         AtomKind::ProperList(element) => walk_for_cycles(ctx, *element, active, binders),
+        AtomKind::ImproperList(head, term) => {
+            walk_for_cycles(ctx, *head, active, binders);
+            walk_for_cycles(ctx, *term, active, binders);
+        }
         AtomKind::Map(shape) => {
             for (k, v) in &shape.required {
                 walk_for_cycles(ctx, *k, active, binders);
@@ -263,6 +267,16 @@ impl<'ctx> Printer<'ctx> {
                 self.out.push('[');
                 self.write(*element);
                 self.out.push(']');
+            }
+            AtomKind::ImproperList(head, term) => {
+                // `mu X. term | Cons(head, X)` is OTP's
+                // `?nonempty_list(head, term)`, i.e. Erlang's
+                // `nonempty_improper_list(head, term)`.
+                self.out.push_str("nonempty_improper_list(");
+                self.write(*head);
+                self.out.push_str(", ");
+                self.write(*term);
+                self.out.push(')');
             }
             AtomKind::Map(shape) => {
                 self.out.push('#');

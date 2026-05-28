@@ -756,6 +756,15 @@ fn emit_atom(ctx: &TypeCtx, atom: &AtomKind) -> Result<String, String> {
             format!("ctx.cons({}, {})", emit_type(ctx, *h)?, emit_type(ctx, *t)?)
         }
         AtomKind::ProperList(e) => format!("ctx.proper_list({})", emit_type(ctx, *e)?),
+        // The raw recursive improper-list tail atom `mu X. term |
+        // Cons(head, X)`. Emit via the raw constructor so the regenerated
+        // node is byte-identical; the wrapping `improper_list` /
+        // `maybe_improper_list` constructors would change the shape.
+        AtomKind::ImproperList(head, term) => format!(
+            "ctx.improper_list_tail({}, {})",
+            emit_type(ctx, *head)?,
+            emit_type(ctx, *term)?
+        ),
         AtomKind::Map(shape) => emit_map(ctx, shape)?,
         AtomKind::Function(domain, range) => {
             format!(

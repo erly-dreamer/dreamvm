@@ -404,6 +404,53 @@ impl TypeCtx {
         self.intersection(vec![pl, not_empty])
     }
 
+    /// The raw recursive list-*tail* atom `mu X. term | Cons(head, X)`: a
+    /// value is either a terminator drawn from `term` or another cons cell
+    /// of `head` whose tail recurses. This is the inner fixpoint behind
+    /// the improper-list family.
+    ///
+    /// It is only meaningful as a cons tail (a bare `term` value reached
+    /// here is the spine terminator), so consumers building Erlang
+    /// improper-list types should reach for [`Self::improper_list`],
+    /// [`Self::maybe_improper_list`], or
+    /// [`Self::nonempty_maybe_improper_list`], which wrap it in an outer
+    /// cons (or the empty list) so the result always has proper list
+    /// shape. The raw atom is exposed for oracle round-tripping and other
+    /// tooling that must reconstruct the exact atom it observed.
+    pub fn improper_list_tail(&self, head: Type, term: Type) -> Type {
+        self.positive_atom(AtomKind::ImproperList(head, term))
+    }
+
+    /// `nonempty_improper_list(head, term)`: one-or-more `head` elements
+    /// with the spine terminated EXACTLY by a value from `term` (never
+    /// `nil` unless `term` itself admits it). This is the direct lowering
+    /// of Erlang's `nonempty_improper_list` and OTP's `?nonempty_list(
+    /// head, term)`: `Cons(head, mu X. term | Cons(head, X))`.
+    pub fn improper_list(&self, head: Type, term: Type) -> Type {
+        let tail = self.improper_list_tail(head, term);
+        self.cons(head, tail)
+    }
+
+    /// `maybe_improper_list(head, term)`: zero-or-more `head` elements
+    /// terminated by `nil` or a value from `term`:
+    /// `[] | nonempty_maybe_improper_list(head, term)`. Faithful to
+    /// Erlang's `maybe_improper_list/2`, where the empty list is a
+    /// member and the termination is `nil | term`.
+    pub fn maybe_improper_list(&self, head: Type, term: Type) -> Type {
+        let nonempty = self.nonempty_maybe_improper_list(head, term);
+        let empty = self.empty_list();
+        self.union(vec![empty, nonempty])
+    }
+
+    /// `nonempty_maybe_improper_list(head, term)`: one-or-more `head`
+    /// elements terminated by `nil` or a value from `term`:
+    /// `Cons(head, mu X. (nil | term) | Cons(head, X))`.
+    pub fn nonempty_maybe_improper_list(&self, head: Type, term: Type) -> Type {
+        let nil = self.empty_list();
+        let term_or_nil = self.union(vec![nil, term]);
+        self.improper_list(head, term_or_nil)
+    }
+
     /// A map with an explicit shape.
     pub fn map_with_shape(&self, shape: MapShape) -> Type {
         self.positive_atom(AtomKind::Map(shape))

@@ -162,6 +162,24 @@ pub enum AtomKind {
     /// `Cons(T, ProperList(T)) | EmptyList`, kept distinct for
     /// readability.
     ProperList(Type),
+    /// A non-empty, possibly-improper list with a custom termination.
+    /// `ImproperList(head, term)` is the recursive type
+    /// `mu X. term | Cons(head, X)`: a spine of one-or-more `head`
+    /// elements ending in some value drawn from `term`. This is OTP's
+    /// `?nonempty_list(Contents, Termination)` / `?list(Contents,
+    /// Termination, ?nonempty_qual)` (`erl_types.erl`): every spine
+    /// element shares `head`, and `term` is the (uniform) termination
+    /// value-set.
+    ///
+    /// Distinct from [`AtomKind::ProperList`], which fixes the
+    /// termination at `nil`. `ProperList(H)` is semantically
+    /// `EmptyList | ImproperList(H, nil)`; the two are kept apart so
+    /// the common proper-list path stays byte-identical and only
+    /// improper-list specs reach this atom. When `term` admits `nil`,
+    /// `ImproperList(H, term)` includes the non-empty proper lists of
+    /// `H`; the cross-atom rules in the BDD machinery decide those
+    /// relationships.
+    ImproperList(Type, Type),
     /// A map type with required, optional, and rest entries.
     Map(MapShape),
     /// A function: domain types and a return type.
