@@ -21,7 +21,7 @@ use crate::decode_helpers::{
 use crate::error::ParseError;
 use crate::expr::{MapEntryKind, MapTypeEntry};
 use crate::form::FunctionType;
-use crate::type_expr::{FunctionTypeShape, ListKind, TypeConstraint, TypeExpr};
+use crate::type_expr::{FunctionTypeShape, ListKind, TypeConstraint, TypeExpr, TypeRecordName};
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -829,8 +829,7 @@ fn parse_type_record(term: Term) -> Result<TypeExpr, ParseError> {
     }
     let mut it = parts.into_iter();
     let name_term = it.next().unwrap();
-    // The record name is wrapped in an {atom, ANNO, Name} node.
-    let name = parse_atom_name_term(name_term)?;
+    let name = parse_type_record_name(name_term)?;
     let field_override_terms: Vec<Term> = it.collect();
     let field_overrides = field_override_terms
         .into_iter()
@@ -841,6 +840,34 @@ fn parse_type_record(term: Term) -> Result<TypeExpr, ParseError> {
         field_overrides,
         anno,
     })
+}
+
+fn parse_type_record_name(term: Term) -> Result<TypeRecordName, ParseError> {
+    match tuple_tag(&term).map(|tag| tag.as_str()) {
+        Some("atom") => Ok(TypeRecordName::Local {
+            name: parse_atom_name_term(term)?,
+        }),
+        Some("tuple") => {
+            let mut elems = expect_tuple_arity(term, 3, "tuple")?;
+            elems.remove(0); // "tuple"
+            elems.remove(0); // ANNO
+            let parts = expect_list_proper(elems.remove(0))?;
+            if parts.len() != 2 {
+                return Err(ParseError::WrongArity {
+                    expected: 2,
+                    got: parts.len(),
+                    form: "record_name",
+                });
+            }
+            let mut parts = parts;
+            let module = parse_atom_name_term(parts.remove(0))?;
+            let name = parse_atom_name_term(parts.remove(0))?;
+            Ok(TypeRecordName::Remote { module, name })
+        }
+        _ => Err(ParseError::ExpectedAtom {
+            got: describe(&term),
+        }),
+    }
 }
 
 /// Parse a `{type, ANNO, field_type, [Rep(Name), Rep(Type)]}` record

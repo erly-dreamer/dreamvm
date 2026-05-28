@@ -11,6 +11,37 @@ use erly_symbols::Atom;
 use crate::anno::Anno;
 use crate::type_expr::TypeExpr;
 
+/// Record identity in expression and type positions.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RecordName {
+    /// Local record identity: `#Name{...}`.
+    Local {
+        /// Record name.
+        name: Atom,
+    },
+    /// Native-record identity with an explicit module: `#Module:Name{...}`.
+    Remote {
+        /// Defining module.
+        module: Atom,
+        /// Record name.
+        name: Atom,
+    },
+    /// Native-record wildcard identity: `#_{...}` or `Expr#_.Field`.
+    Wildcard,
+}
+
+impl RecordName {
+    /// Construct a local record identity.
+    pub fn local(name: Atom) -> Self {
+        Self::Local { name }
+    }
+
+    /// Construct a remote native-record identity.
+    pub fn remote(module: Atom, name: Atom) -> Self {
+        Self::Remote { module, name }
+    }
+}
+
 /// A clause -- the universal shape used by functions, lambdas,
 /// `case` / `if` / `receive` / `try`, and `maybe ... else` branches.
 #[derive(Debug, Clone, PartialEq)]
@@ -153,8 +184,8 @@ pub enum Expr {
     Record {
         /// Optional record-update base expression.
         base: Option<Box<Expr>>,
-        /// Record name.
-        name: Atom,
+        /// Record identity.
+        name: RecordName,
         /// Field initialisers / pattern bindings.
         fields: Vec<RecordFieldInit>,
         /// Source position.
@@ -164,8 +195,8 @@ pub enum Expr {
     RecordFieldAccess {
         /// Expression being accessed.
         base: Box<Expr>,
-        /// Record name.
-        name: Atom,
+        /// Record identity.
+        name: RecordName,
         /// Field name.
         field: Atom,
         /// Source position.

@@ -7,6 +7,35 @@ use erly_symbols::Atom;
 use crate::anno::Anno;
 use crate::expr::MapTypeEntry;
 
+/// Record identity in type positions.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TypeRecordName {
+    /// Local record type identity: `#Name{...}`.
+    Local {
+        /// Record name.
+        name: Atom,
+    },
+    /// Native-record type identity with an explicit module: `#Module:Name{...}`.
+    Remote {
+        /// Defining module.
+        module: Atom,
+        /// Record name.
+        name: Atom,
+    },
+}
+
+impl TypeRecordName {
+    /// Construct a local record type identity.
+    pub fn local(name: Atom) -> Self {
+        Self::Local { name }
+    }
+
+    /// Construct a remote native-record type identity.
+    pub fn remote(module: Atom, name: Atom) -> Self {
+        Self::Remote { module, name }
+    }
+}
+
 /// A type expression. Mirrors the absform `Type` grammar.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeExpr {
@@ -97,8 +126,8 @@ pub enum TypeExpr {
     },
     /// Record type (`#R{f :: T, ...}`).
     Record {
-        /// Record name.
-        name: Atom,
+        /// Record identity.
+        name: TypeRecordName,
         /// Per-field type overrides.
         field_overrides: Vec<MapTypeEntry>,
         /// Source position.

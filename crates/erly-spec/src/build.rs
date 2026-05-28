@@ -74,6 +74,7 @@ pub(crate) fn from_forms(module: ModuleRef, forms: &[Form]) -> Result<SpecDb, Sp
             Form::Module { .. }
             | Form::Export { .. }
             | Form::Import { .. }
+            | Form::ImportRecord { .. }
             | Form::File { .. }
             | Form::Behaviour { .. }
             | Form::Compile { .. }

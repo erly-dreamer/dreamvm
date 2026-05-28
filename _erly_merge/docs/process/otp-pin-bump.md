@@ -25,28 +25,6 @@ When the pin moves to the next major OTP version:
 
 ## Post-pin residual follow-ups
 
-### Native-record fixture corpus
-
-**Where:**
-- `crates/erly-erl-ast/` (already supports `Form::NativeRecord`
-  via the parser).
-- `crates/erly-beam-diff/src/diff.rs::records_map` (already
-  handles `Form::NativeRecord`).
-- `crates/erly-types/`, `crates/erly-types-stdlib/`, if either
-  encodes record types beyond the generated `record()` builtin.
-
-**Residual reason:** The pin bump unblocks real native-record
-fixtures, but the accepted OTP 29 syntax and abstract-form shapes
-need a focused `erly-erl-ast` oracle pass. ETF / distribution
-wire support has landed; this residual is now about source and
-abstract-form coverage.
-
-**Next action:** add OTP 29 oracle inputs and fixtures that
-exercise native-record declaration, construction, remote
-construction, access, update, wildcard, and import forms. Drop any
-"deferred per audit F-XXXX" comments about native records when the
-fixture-backed parser pass lands.
-
 ### OTP 27 / OTP 28: allocator-histogram formula and carrier offset
 
 **Where:** `crates/erly-instrument/src/types.rs` and
@@ -66,23 +44,6 @@ range knows the formula history.
 
 **Action if range expands backward:** add a per-version formula
 table to the scope doc.
-
----
-
-### Native-record audit follow-up
-
-**Where:** `~/audits/erly/false-positives.md` (decline stanzas
-for the native-record family).
-
-**Residual reason:** The original audit stanzas were declined
-because they treated native records as pre-OTP-29. Now that OTP 29
-is the canonical pin, the declined findings should be re-evaluated
-against real OTP 29 oracle output, not accepted by audit wording
-alone.
-
-**Next action:** re-evaluate the declined findings during the
-native-record parser / fixture chunk and route each finding to a
-real implementation, a corrected decline, or a scope-doc residual.
 
 ### OTP 29 BEAM disassembler opcode tail
 

@@ -9,8 +9,8 @@
 use erly_erl_ast::{
     Anno, BinElement, BinOpKind, BinTypeSpec, Clause, Expr, Form, FunRef, FunctionType,
     FunctionTypeShape, ListKind, MapEntry, MapEntryKind, MapTypeEntry, Module, Qualifier,
-    ReceiveAfter, RecordFieldDecl, RecordFieldInit, SpecTarget, TypeConstraint, TypeExpr, TypeKind,
-    TypeVar, UnaryOpKind, print_form, print_module,
+    ReceiveAfter, RecordFieldDecl, RecordFieldInit, RecordName, SpecTarget, TypeConstraint,
+    TypeExpr, TypeKind, TypeVar, UnaryOpKind, print_form, print_module,
 };
 use erly_etf::{BigInt, EtfFloat, Sign, Term};
 use erly_symbols::Atom;
@@ -183,6 +183,16 @@ fn print_import_form() {
     assert_eq!(print_form(&form), "-import(lists, [map/2]).\n");
 }
 
+#[test]
+fn print_import_record_form() {
+    let form = Form::ImportRecord {
+        module: a("m"),
+        entries: vec![a("r"), a("s")],
+        anno: anno(),
+    };
+    assert_eq!(print_form(&form), "-import_record(m, [r, s]).\n");
+}
+
 // ---------------------------------------------------------------------------
 // Form: -file
 // ---------------------------------------------------------------------------
@@ -295,6 +305,21 @@ fn print_record_field_with_type() {
     };
     let out = print_form(&form);
     assert!(out.contains("val :: integer()"), "got: {out}");
+}
+
+#[test]
+fn print_native_record_uses_otp29_syntax() {
+    let form = Form::NativeRecord {
+        name: a("point"),
+        fields: vec![RecordFieldDecl {
+            name: a("x"),
+            default: None,
+            field_type: Some(type_call("integer", vec![])),
+            anno: anno(),
+        }],
+        anno: anno(),
+    };
+    assert_eq!(print_form(&form), "-record #point{x :: integer()}.\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -1415,7 +1440,7 @@ fn print_expr_record_construction() {
             vec![],
             vec![Expr::Record {
                 base: None,
-                name: a("point"),
+                name: RecordName::local(a("point")),
                 fields: vec![
                     RecordFieldInit {
                         name: a("x"),
@@ -1448,7 +1473,7 @@ fn print_expr_record_update() {
             vec![var_expr("R")],
             vec![Expr::Record {
                 base: Some(Box::new(var_expr("R"))),
-                name: a("point"),
+                name: RecordName::local(a("point")),
                 fields: vec![RecordFieldInit {
                     name: a("x"),
                     value: int_expr(10),
@@ -1465,6 +1490,54 @@ fn print_expr_record_update() {
 }
 
 #[test]
+fn print_expr_remote_record_update() {
+    let form = Form::Function {
+        name: a("f"),
+        arity: 1,
+        clauses: vec![fn_clause(
+            vec![var_expr("R")],
+            vec![Expr::Record {
+                base: Some(Box::new(var_expr("R"))),
+                name: RecordName::remote(a("m"), a("point")),
+                fields: vec![RecordFieldInit {
+                    name: a("x"),
+                    value: int_expr(10),
+                    anno: anno(),
+                }],
+                anno: anno(),
+            }],
+        )],
+        anno: anno(),
+    };
+    let out = print_form(&form);
+    assert!(out.contains("R#m:point{"), "got: {out}");
+}
+
+#[test]
+fn print_expr_wildcard_record_update() {
+    let form = Form::Function {
+        name: a("f"),
+        arity: 1,
+        clauses: vec![fn_clause(
+            vec![var_expr("R")],
+            vec![Expr::Record {
+                base: Some(Box::new(var_expr("R"))),
+                name: RecordName::Wildcard,
+                fields: vec![RecordFieldInit {
+                    name: a("x"),
+                    value: int_expr(10),
+                    anno: anno(),
+                }],
+                anno: anno(),
+            }],
+        )],
+        anno: anno(),
+    };
+    let out = print_form(&form);
+    assert!(out.contains("R#_{"), "got: {out}");
+}
+
+#[test]
 fn print_expr_record_field_access() {
     let form = Form::Function {
         name: a("f"),
@@ -1473,7 +1546,7 @@ fn print_expr_record_field_access() {
             vec![var_expr("R")],
             vec![Expr::RecordFieldAccess {
                 base: Box::new(var_expr("R")),
-                name: a("point"),
+                name: RecordName::local(a("point")),
                 field: a("x"),
                 anno: anno(),
             }],
@@ -1482,6 +1555,46 @@ fn print_expr_record_field_access() {
     };
     let out = print_form(&form);
     assert!(out.contains("R#point.x"), "got: {out}");
+}
+
+#[test]
+fn print_expr_remote_record_field_access() {
+    let form = Form::Function {
+        name: a("f"),
+        arity: 1,
+        clauses: vec![fn_clause(
+            vec![var_expr("R")],
+            vec![Expr::RecordFieldAccess {
+                base: Box::new(var_expr("R")),
+                name: RecordName::remote(a("m"), a("point")),
+                field: a("x"),
+                anno: anno(),
+            }],
+        )],
+        anno: anno(),
+    };
+    let out = print_form(&form);
+    assert!(out.contains("R#m:point.x"), "got: {out}");
+}
+
+#[test]
+fn print_expr_wildcard_record_field_access() {
+    let form = Form::Function {
+        name: a("f"),
+        arity: 1,
+        clauses: vec![fn_clause(
+            vec![var_expr("R")],
+            vec![Expr::RecordFieldAccess {
+                base: Box::new(var_expr("R")),
+                name: RecordName::Wildcard,
+                field: a("x"),
+                anno: anno(),
+            }],
+        )],
+        anno: anno(),
+    };
+    let out = print_form(&form);
+    assert!(out.contains("R#_.x"), "got: {out}");
 }
 
 #[test]

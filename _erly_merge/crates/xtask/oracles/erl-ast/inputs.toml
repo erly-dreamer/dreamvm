@@ -141,6 +141,24 @@ source = '''
 f() -> #state{name = test}.
 '''
 
+[[input]]
+description = "native record: declaration and local construction"
+source = '''
+-module(native_record_local).
+-export([f/0]).
+-record #point{x :: integer(), y = 0}.
+f() -> #point{x = 1, y = 2}.
+'''
+
+[[input]]
+description = "native record: import remote access and update"
+source = '''
+-module(native_record_remote).
+-export([f/1]).
+-import_record(native_record_local, [point]).
+f(P) -> {#native_record_local:point{x = 1}, P#native_record_local:point.x, P#native_record_local:point{x = 2}}.
+'''
+
 # ---------------------------------------------------------------------------
 # Type and opaque declarations
 # ---------------------------------------------------------------------------
@@ -197,6 +215,15 @@ source = '''
 -export([f/0]).
 -record(r, {x :: integer()}).
 -type r_type() :: #r{}.
+f() -> ok.
+'''
+
+[[input]]
+description = "type: remote native record type"
+source = '''
+-module(type_remote_native_record).
+-export([f/0]).
+-type r_type() :: #m:r{}.
 f() -> ok.
 '''
 

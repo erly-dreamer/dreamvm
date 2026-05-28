@@ -91,6 +91,7 @@ fn fingerprint(module: &erly_erl_ast::Module) -> String {
                     Form::Module { .. } => "module".to_string(),
                     Form::Export { .. } => "export".to_string(),
                     Form::Import { .. } => "import".to_string(),
+                    Form::ImportRecord { .. } => "import_record".to_string(),
                     Form::File { .. } => "file".to_string(),
                     Form::Behaviour { attribute_atom, .. } => attribute_atom.as_str().to_string(),
                     Form::Compile { .. } => "compile".to_string(),

@@ -6,6 +6,7 @@ use erly_symbols::Atom;
 
 use crate::anno::{Anno, AnnoError, EndLocation};
 use crate::error::{ParseError, TermDescription};
+use crate::expr::RecordName;
 
 // ---------------------------------------------------------------------------
 // Term shape summary
@@ -225,6 +226,35 @@ pub(crate) fn parse_atom_name_term(term: Term) -> Result<Atom, ParseError> {
     }
     elems.remove(0); // discard ANNO
     expect_atom(elems.remove(0))
+}
+
+/// Extract a record identity from OTP 29 record-name positions.
+///
+/// Accepted abstract forms:
+/// - `Name`
+/// - `{Module, Name}`
+/// - `[]`
+pub(crate) fn parse_record_name_term(term: Term) -> Result<RecordName, ParseError> {
+    match term {
+        Term::Atom(name) => Ok(RecordName::Local { name }),
+        Term::Tuple(parts) => {
+            if parts.len() != 2 {
+                return Err(ParseError::WrongArity {
+                    expected: 2,
+                    got: parts.len(),
+                    form: "record_name",
+                });
+            }
+            let mut parts = parts;
+            let module = expect_atom(parts.remove(0))?;
+            let name = expect_atom(parts.remove(0))?;
+            Ok(RecordName::Remote { module, name })
+        }
+        Term::Nil => Ok(RecordName::Wildcard),
+        other => Err(ParseError::ExpectedAtom {
+            got: describe(&other),
+        }),
+    }
 }
 
 // ---------------------------------------------------------------------------

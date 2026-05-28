@@ -20,7 +20,7 @@ use erly_symbols::Atom;
 use crate::anno::Anno;
 use crate::decode_helpers::{
     decode_anno, describe, expect_atom, expect_integer_i64, expect_list_proper, expect_tuple_arity,
-    expect_u32_arity, parse_atom_name_term, tuple_tag,
+    expect_u32_arity, parse_atom_name_term, parse_record_name_term, tuple_tag,
 };
 use crate::error::ParseError;
 use crate::expr::{
@@ -475,7 +475,7 @@ fn parse_record_expr(term: Term) -> Result<Expr, ParseError> {
             // {record, ANNO, Name, [Fields]}
             let mut elems = untagged(term, 4, "record")?;
             let anno = decode_anno(elems.remove(0))?;
-            let name = expect_atom(elems.remove(0))?;
+            let name = parse_record_name_term(elems.remove(0))?;
             let field_terms = expect_list_proper(elems.remove(0))?;
             let fields = field_terms
                 .into_iter()
@@ -493,7 +493,7 @@ fn parse_record_expr(term: Term) -> Result<Expr, ParseError> {
             let mut elems = untagged(term, 5, "record")?;
             let anno = decode_anno(elems.remove(0))?;
             let base = Box::new(parse_expr(elems.remove(0))?);
-            let name = expect_atom(elems.remove(0))?;
+            let name = parse_record_name_term(elems.remove(0))?;
             let field_terms = expect_list_proper(elems.remove(0))?;
             let fields = field_terms
                 .into_iter()
@@ -530,11 +530,10 @@ fn parse_record_field_init(term: Term) -> Result<RecordFieldInit, ParseError> {
 
 fn parse_record_field_access(term: Term) -> Result<Expr, ParseError> {
     // {record_field, ANNO, BaseExpr, RecordName, {atom, ANNO, FieldName}}
-    // RecordName is a bare atom; FieldName is wrapped in an atom node.
     let mut elems = untagged(term, 5, "record_field")?;
     let anno = decode_anno(elems.remove(0))?;
     let base = Box::new(parse_expr(elems.remove(0))?);
-    let name = expect_atom(elems.remove(0))?;
+    let name = parse_record_name_term(elems.remove(0))?;
     let field = parse_atom_name_term(elems.remove(0))?;
     Ok(Expr::RecordFieldAccess {
         base,

@@ -12,10 +12,10 @@ use erly_symbols::Atom;
 
 use crate::expr::{
     BinElement, BinOpKind, BinTypeSpec, Clause, Expr, MapEntry, MapEntryKind, Qualifier,
-    ReceiveAfter, RecordFieldInit, UnaryOpKind,
+    ReceiveAfter, RecordFieldInit, RecordName, UnaryOpKind,
 };
 use crate::form::{Form, FunRef, FunctionType, Module, RecordFieldDecl, SpecTarget, TypeKind};
-use crate::type_expr::{FunctionTypeShape, ListKind, TypeConstraint, TypeExpr};
+use crate::type_expr::{FunctionTypeShape, ListKind, TypeConstraint, TypeExpr, TypeRecordName};
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -183,6 +183,20 @@ impl Printer {
                 self.print_fun_refs(entries);
                 self.push("]).\n");
             }
+            Form::ImportRecord {
+                module, entries, ..
+            } => {
+                self.push("-import_record(");
+                print_atom(self, module);
+                self.push(", [");
+                for (i, entry) in entries.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    print_atom(self, entry);
+                }
+                self.push("]).\n");
+            }
             Form::File { path, line, .. } => {
                 self.push("-file(\"");
                 // Escape the path string.
@@ -226,22 +240,16 @@ impl Printer {
                 self.push("}).\n");
             }
             Form::NativeRecord { name, fields, .. } => {
-                self.push("-native_record(");
+                self.push("-record #");
                 print_atom(self, name);
-                self.push(", {");
+                self.push_char('{');
                 for (i, field) in fields.iter().enumerate() {
                     if i > 0 {
                         self.push(", ");
                     }
-                    // native_record fields never carry type annotations
-                    // (no typed_record_field wrapper in the absform grammar).
-                    print_atom(self, &field.name);
-                    if let Some(ref default) = field.default {
-                        self.push(" = ");
-                        self.print_expr(&default.value);
-                    }
+                    self.print_record_field_decl(field);
                 }
-                self.push("}).\n");
+                self.push("}.\n");
             }
             Form::Type {
                 kind,
@@ -631,7 +639,7 @@ impl Printer {
                     self.print_expr(b);
                 }
                 self.push_char('#');
-                print_atom(self, name);
+                self.print_record_name(name);
                 self.push_char('{');
                 for (i, f) in fields.iter().enumerate() {
                     if i > 0 {
@@ -646,7 +654,7 @@ impl Printer {
             } => {
                 self.print_expr(base);
                 self.push_char('#');
-                print_atom(self, name);
+                self.print_record_name(name);
                 self.push_char('.');
                 print_atom(self, field);
             }
@@ -967,6 +975,29 @@ impl Printer {
         self.print_expr(&f.value);
     }
 
+    fn print_record_name(&mut self, name: &RecordName) {
+        match name {
+            RecordName::Local { name } => print_atom(self, name),
+            RecordName::Remote { module, name } => {
+                print_atom(self, module);
+                self.push_char(':');
+                print_atom(self, name);
+            }
+            RecordName::Wildcard => self.push_char('_'),
+        }
+    }
+
+    fn print_type_record_name(&mut self, name: &TypeRecordName) {
+        match name {
+            TypeRecordName::Local { name } => print_atom(self, name),
+            TypeRecordName::Remote { module, name } => {
+                print_atom(self, module);
+                self.push_char(':');
+                print_atom(self, name);
+            }
+        }
+    }
+
     fn print_lambda_clause(&mut self, clause: &Clause) {
         self.push_char('(');
         for (i, pat) in clause.patterns.iter().enumerate() {
@@ -1232,7 +1263,7 @@ impl Printer {
                 ..
             } => {
                 self.push_char('#');
-                print_atom(self, name);
+                self.print_type_record_name(name);
                 self.push_char('{');
                 for (i, e) in field_overrides.iter().enumerate() {
                     if i > 0 {

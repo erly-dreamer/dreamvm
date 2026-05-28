@@ -9,7 +9,8 @@
 // rendered crate docs.
 
 use erly_erl_ast::{
-    Anno, BinOpKind, BinTypeSpec, Expr, MapEntryKind, ParseError, Qualifier, UnaryOpKind,
+    Anno, BinOpKind, BinTypeSpec, Expr, MapEntryKind, ParseError, Qualifier, RecordName,
+    UnaryOpKind,
 };
 use erly_etf::Term;
 
@@ -470,7 +471,55 @@ fn expr_record_construction() {
             base, name, fields, ..
         } => {
             assert!(base.is_none());
-            assert_eq!(name.as_str(), "point");
+            assert_eq!(name, RecordName::local(atom_val("point")));
+            assert_eq!(fields.len(), 1);
+        }
+        other => panic!("expected Record, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_remote_record_construction() {
+    let field = tuple(vec![
+        term_atom("record_field"),
+        small_int(1),
+        atom_expr(1, "x"),
+        integer_expr(1, 0),
+    ]);
+    let term = tuple(vec![
+        term_atom("record"),
+        small_int(1),
+        tuple(vec![term_atom("m"), term_atom("point")]),
+        list(vec![field]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Record { name, fields, .. } => {
+            assert_eq!(name, RecordName::remote(atom_val("m"), atom_val("point")));
+            assert_eq!(fields.len(), 1);
+        }
+        other => panic!("expected Record, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_wildcard_record_construction() {
+    let field = tuple(vec![
+        term_atom("record_field"),
+        small_int(1),
+        atom_expr(1, "x"),
+        integer_expr(1, 0),
+    ]);
+    let term = tuple(vec![
+        term_atom("record"),
+        small_int(1),
+        Term::Nil,
+        list(vec![field]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Record { name, fields, .. } => {
+            assert_eq!(name, RecordName::Wildcard);
             assert_eq!(fields.len(), 1);
         }
         other => panic!("expected Record, got {other:?}"),
@@ -498,7 +547,7 @@ fn expr_record_update() {
     match expr {
         Expr::Record { base, name, .. } => {
             assert!(base.is_some());
-            assert_eq!(name.as_str(), "point");
+            assert_eq!(name, RecordName::local(atom_val("point")));
         }
         other => panic!("expected Record with base, got {other:?}"),
     }
@@ -518,7 +567,45 @@ fn expr_record_field_access() {
     let expr = parse_expr(term).unwrap();
     match expr {
         Expr::RecordFieldAccess { name, field, .. } => {
-            assert_eq!(name.as_str(), "point");
+            assert_eq!(name, RecordName::local(atom_val("point")));
+            assert_eq!(field.as_str(), "x");
+        }
+        other => panic!("expected RecordFieldAccess, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_remote_record_field_access() {
+    let term = tuple(vec![
+        term_atom("record_field"),
+        small_int(1),
+        var_expr(1, "P"),
+        tuple(vec![term_atom("m"), term_atom("point")]),
+        atom_expr(1, "x"),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::RecordFieldAccess { name, field, .. } => {
+            assert_eq!(name, RecordName::remote(atom_val("m"), atom_val("point")));
+            assert_eq!(field.as_str(), "x");
+        }
+        other => panic!("expected RecordFieldAccess, got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_wildcard_record_field_access() {
+    let term = tuple(vec![
+        term_atom("record_field"),
+        small_int(1),
+        var_expr(1, "P"),
+        Term::Nil,
+        atom_expr(1, "x"),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::RecordFieldAccess { name, field, .. } => {
+            assert_eq!(name, RecordName::Wildcard);
             assert_eq!(field.as_str(), "x");
         }
         other => panic!("expected RecordFieldAccess, got {other:?}"),

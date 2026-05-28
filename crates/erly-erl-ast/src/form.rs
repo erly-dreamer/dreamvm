@@ -44,6 +44,15 @@ pub enum Form {
         /// Source position.
         anno: Anno,
     },
+    /// `-import_record(Module, [Name, ...]).`
+    ImportRecord {
+        /// Module being imported from.
+        module: Atom,
+        /// Imported native-record names.
+        entries: Vec<Atom>,
+        /// Source position.
+        anno: Anno,
+    },
     /// `-file("path", Line).`
     File {
         /// Source file path.

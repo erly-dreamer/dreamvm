@@ -148,11 +148,13 @@ extract_functions([_ | Rest]) ->
 form_tag({attribute, _Anno, module, _}) -> "module";
 form_tag({attribute, _Anno, export, _}) -> "export";
 form_tag({attribute, _Anno, import, _}) -> "import";
+form_tag({attribute, _Anno, import_record, _}) -> "import_record";
 form_tag({attribute, _Anno, file, _}) -> "file";
 form_tag({attribute, _Anno, behaviour, _}) -> "behaviour";
 form_tag({attribute, _Anno, behavior, _}) -> "behavior";
 form_tag({attribute, _Anno, compile, _}) -> "compile";
 form_tag({attribute, _Anno, record, _}) -> "record";
+form_tag({attribute, _Anno, native_record, _}) -> "native_record";
 form_tag({attribute, _Anno, type, _}) -> "type";
 form_tag({attribute, _Anno, opaque, _}) -> "opaque";
 form_tag({attribute, _Anno, nominal, _}) -> "nominal";

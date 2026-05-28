@@ -34,27 +34,26 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**OTP 29 native-record wire support.** The canonical OTP 29 pin,
-matrix infrastructure, and IO-host fallback have landed. This chunk
-adds `RECORD_EXT` support to `erly-etf` and negotiates
-`DFLAG_NATIVE_RECORDS` honestly in `erly-erldist`.
+**OTP 29 native-record AST support.** The canonical OTP 29 pin,
+matrix infrastructure, IO-host fallback, ETF `RECORD_EXT`, and
+distribution `DFLAG_NATIVE_RECORDS` support have landed. This chunk
+teaches `erly-erl-ast` the OTP 29 native-record source and abstract
+forms.
 
 Definition of done for this chunk:
-- `erly-etf` decodes and encodes `RECORD_EXT` including exported
-  flags, metadata atoms, field names, and field values.
-- ETF oracle coverage includes OTP 29 native records generated through
-  OTP, not hand-authored bytes only.
-- `erly-erldist` advertises `DFLAG_NATIVE_RECORDS` by default once
-  ETF support exists, substitutes native-record metadata atoms through
-  the atom cache, and rejects outbound record payloads when the flag is
-  absent.
-- Scope docs and `otp-pin-bump.md` no longer list ETF / dist native
-  records as residual work.
+- `erly-erl-ast` has a typed native-record identity for local,
+  module-qualified, and wildcard record forms where OTP emits them.
+- `Form::ImportRecord` parses and prints `-import_record(...)`.
+- `Form::NativeRecord` prints OTP 29 `-record #Name{...}.` syntax,
+  including typed fields.
+- Erlang AST oracle inputs cover native-record declaration,
+  construction, module-qualified construction, access, update, import,
+  and remote native-record type syntax.
+- Downstream exhaustive matches compile cleanly.
 
-Immediately next once this chunk lands: native-record `erly-erl-ast`
-fixture support, then the OTP 29 `erly-beam-disasm` opcode-tail pass.
-The async acceptor-path handshake fix resumes after those OTP 29
-blockers are closed.
+Immediately next once this chunk lands: the OTP 29
+`erly-beam-disasm` opcode-tail pass. The async acceptor-path handshake
+fix resumes after those OTP 29 blockers are closed.
 
 ### Carried-forward follow-ups (gated, with engineering reasons)
 - **Async acceptor-path handshake bug** in `erly-erldist-tokio`

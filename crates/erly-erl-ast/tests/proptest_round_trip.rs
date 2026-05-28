@@ -22,25 +22,25 @@
 //
 // Skipped variants (not yet covered by proptest generators; left for
 // follow-up once consumer demand surfaces specific shapes):
-//   case / if / receive / try / maybe -- nested clause bodies expand
+//   case / if / receive / try / maybe: nested clause bodies expand
 //     the generator surface significantly; clause-separator rules
 //     introduce inter-variant constraints that make shrinking fragile.
-//   LambdaFun / NamedFun -- generators for arbitrary function bodies
+//   LambdaFun / NamedFun: generators for arbitrary function bodies
 //     recursively require the full expression strategy; deferred to
 //     avoid the fixed-depth recursion limit blowing up test time.
-//   BinOp (non-arithmetic: Send, list ops) -- operator precedence
+//   BinOp (non-arithmetic: Send, list ops): operator precedence
 //     interaction with parenthesisation needs more investigation.
-//   String with non-ASCII codepoints -- the printer emits integer-list
+//   String with non-ASCII codepoints: the printer emits integer-list
 //     fallback that the equivalence normaliser handles, but the
 //     round-trip through OTP has encoding subtleties for rare codepoints.
-//   BigInteger / Float / Char -- parseable and printable, but floating-
+//   BigInteger / Float / Char: parseable and printable, but floating-
 //     point representation and character-escape rules in the OTP scanner
 //     add equivalence edge cases that need dedicated study.
-//   Type spec / callback forms -- multi-clause specs with constraints
+//   Type spec / callback forms: multi-clause specs with constraints
 //     interact with the TypeConstraint printer in ways not yet verified
 //     round-trip-clean.
-//   Record / NativeRecord / Compile forms -- raw Term values inside
-//     Compile options and record default expressions require a
+//   Record / ImportRecord / NativeRecord / Compile forms: raw Term
+//     values inside Compile options and record default expressions require a
 //     controlled sub-strategy to avoid generating Terms that OTP's
 //     compiler rejects as type errors.
 
@@ -161,7 +161,7 @@ fn arb_cons_list_expr() -> BoxedStrategy<Expr> {
         .boxed()
 }
 
-// ASCII string (codepoints 0x20..0x7f only -- all printable, no control chars).
+// ASCII string. Codepoints 0x20..0x7f only, all printable, no control chars.
 fn arb_string_expr() -> BoxedStrategy<Expr> {
     proptest::string::string_regex("[!-~]{0,8}")
         .expect("valid regex")
@@ -255,14 +255,14 @@ fn arb_match_expr() -> BoxedStrategy<Expr> {
 // A body expression for a 0-arity function body (no bound variables).
 //
 // Excluded from this generator:
-//   arb_var_expr        -- variable references are unbound in a 0-arity body
+//   arb_var_expr: variable references are unbound in a 0-arity body
 //                          with no patterns; OTP rejects them as "unbound variable".
-//   arb_local_call_expr -- calls to undefined local functions are compile errors;
+//   arb_local_call_expr: calls to undefined local functions are compile errors;
 //                          enforcing that the called function exists requires
 //                          coordinating generators across forms.
-//   arb_local_fun_expr  -- fun f/n references to undefined functions are also
+//   arb_local_fun_expr: fun f/n references to undefined functions are also
 //                          compile errors in OTP; same coordination issue.
-//   arb_match_expr      -- Match lhs variables do bind successfully, but the
+//   arb_match_expr: Match lhs variables do bind successfully, but the
 //                          generated pattern (Expr::Var) creates a singleton
 //                          expression whose only result IS the variable; OTP
 //                          accepts this.  Included.

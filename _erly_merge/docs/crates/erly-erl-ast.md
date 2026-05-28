@@ -86,27 +86,34 @@ consumers that want the original sequence get it.
 
 ### Form variants
 
-- `Module { name: Atom, anno: Anno }` -- `-module(Mod).`
-- `Export { entries: Vec<FunRef>, anno: Anno }` -- `-export([f/0,
+- `Module { name: Atom, anno: Anno }` - `-module(Mod).`
+- `Export { entries: Vec<FunRef>, anno: Anno }` - `-export([f/0,
   ...]).`
-- `Import { module: Atom, entries: Vec<FunRef>, anno: Anno }` --
+- `Import { module: Atom, entries: Vec<FunRef>, anno: Anno }` -
   `-import(M, [...]).`
-- `File { path: String, line: i64, anno: Anno }` --
+- `ImportRecord { module: Atom, entries: Vec<Atom>, anno: Anno }` -
+  `-import_record(M, [R, ...]).` for OTP 29 native records.
+- `File { path: String, line: i64, anno: Anno }` -
   `-file("path", Line).`
 - `Behaviour { name: Atom, attribute_atom: Atom, anno: Anno }`
-  -- `-behaviour(M).` / `-behavior(M).` (OTP accepts both as
+  - `-behaviour(M).` / `-behavior(M).` (OTP accepts both as
   separate attribute names; `attribute_atom` carries the
   spelling actually used so pretty-print round-trips, and
   consumers that don't care can ignore it).
-- `Compile { options: Term, anno: Anno }` -- `-compile(Options).`.
+- `Compile { options: Term, anno: Anno }` - `-compile(Options).`.
   The wire form is `{attribute, ANNO, compile, Options}` where
   `Options` is one term that may be a list of options or a single
   option. We pass it through verbatim; consumers walk the term
   shape directly.
 - `Record { name: Atom, fields: Vec<RecordFieldDecl>, anno: Anno }`
-  -- `-record(name, {field [= default] [:: type], ...}).`
+  - `-record(name, {field [= default] [:: type], ...}).`
+- `NativeRecord { name: Atom, fields: Vec<RecordFieldDecl>, anno:
+  Anno }` - OTP 29 `-record #name{field [= default] [:: type],
+  ...}.` The abstract tag is `native_record`; we keep a dedicated
+  form so consumers can distinguish native records from tuple
+  records.
 - `Type { kind: TypeKind, name: Atom, params: Vec<TypeVar>, body:
-  TypeExpr, anno: Anno }` -- `-type`, `-opaque`, and `-nominal`
+  TypeExpr, anno: Anno }` - `-type`, `-opaque`, and `-nominal`
   (OTP 28+) declarations, distinguished by `TypeKind`. The
   abstract format is identical across the three variants
   (`{attribute, Anno, type | opaque | nominal, {Name, Body, Args}}`);
@@ -174,9 +181,11 @@ absform shape per `absform.md`; the typed shape is this crate's:
   Map entries are `MapAssoc { key, value }` (`=>`) or
   `MapExact { key, value }` (`:=`), since the wire tags differ
   and so do their patterns-vs-expression rules.
-- **Records.** `Record { base: Option<Box<Expr>>, name: Atom,
+- **Records.** `Record { base: Option<Box<Expr>>, name: RecordName,
   fields: Vec<RecordFieldInit> }`, `RecordFieldAccess { base,
-  name, field }`, `RecordIndex { name, field }`. Field lookup
+  name: RecordName, field }`, `RecordIndex { name, field }`.
+  `RecordName` is local (`#r{}`), remote native-record
+  (`#m:r{}`), or wildcard native-record (`#_{}`). Field lookup
   is by `Atom`. Records are *not* desugared at parse time:
   Dbgi preserves the `record` form, and so do we. Spec-driven
   expansion lives in a downstream crate (`erly-spec` /
@@ -260,9 +269,9 @@ A `TypeExpr` enum mirrors the absform `Type` grammar:
 - `TypeUnion { variants }`, `TypeAnnotated { name: Atom, body }`
   for `Name :: Type`.
 - `TypeTuple { elements }`, `TypeMap { entries: Vec<MapTypeEntry>
-  }` (entries carry `Assoc` or `Exact`), `TypeRecord { name,
-  field_overrides }`, `TypeList { element, list_kind }` where
-  `list_kind` is `Proper` or `Nonempty`.
+  }` (entries carry `Assoc` or `Exact`), `TypeRecord { name:
+  TypeRecordName, field_overrides }`, `TypeList { element,
+  list_kind }` where `list_kind` is `Proper` or `Nonempty`.
 - `TypeCall { module: Option<Atom>, name: Atom, args }` -- the
   remote/local type call. Built-in names (`any`, `none`, `pid`,
   `term`, `maybe_improper_list`, ...) appear as `TypeCall` with
@@ -435,14 +444,6 @@ this is; a future release of this crate does not pick them up.
 In-domain functionality a reasonable tool builder would expect,
 deferred for a concrete engineering reason.
 
-- **OTP 29 native-record source syntax and oracle fixtures.** The
-  existing `Form::NativeRecord` path preserves the historical
-  `native_record` abstract tag, but the accepted OTP 29 source syntax
-  is `-record #Name{...}.` with construction, remote construction,
-  access, update, wildcard, and import forms. Engineering reason: the
-  parser, printer, expression record identity, and oracle fixture set
-  must move together against real OTP 29 output to avoid replacing one
-  guessed syntax with another. Lands in the native-record OTP 29 chunk.
 - **Modifying / synthesising forms (builder API).** A
   `merl`-style builder for constructing abstract forms
   programmatically is in-domain for code-gen consumers (IDEs,
@@ -572,10 +573,10 @@ or carry explicit engineering-bounded deferral:
   - `-spec` / `-callback` forms -- multi-clause specs with
     constraints interact with the TypeConstraint printer in ways
     not yet round-trip-verified under proptest.
-  - `-record` / native-record / `-compile` forms -- raw `Term`
-    values inside compile options and record default expressions
-    require a controlled sub-strategy to avoid generating Terms
-    that OTP rejects as type errors.
+  - `-record` / `-import_record` / native-record / `-compile`
+    forms: raw `Term` values inside compile options and record default
+    expressions require a controlled sub-strategy to avoid generating
+    Terms that OTP rejects as type errors.
   - Non-empty `-export` lists -- enforcing that exported functions
     are defined in the same module requires cross-form generator
     coordination; covered by fixed-fixture tests in

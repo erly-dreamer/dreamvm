@@ -348,6 +348,25 @@ fn import_form() {
     );
 }
 
+#[test]
+fn import_record_form() {
+    // {attribute, 1, import_record, {m, [r, s]}}
+    let value = tuple(vec![
+        term_atom("m"),
+        list(vec![term_atom("r"), term_atom("s")]),
+    ]);
+    let term = attribute(small_int(1), "import_record", value);
+    let form = parse_form(term).unwrap();
+    assert_eq!(
+        form,
+        Form::ImportRecord {
+            module: atom_val("m"),
+            entries: vec![atom_val("r"), atom_val("s")],
+            anno: Anno::new(1),
+        }
+    );
+}
+
 // ---------------------------------------------------------------------------
 // file attribute
 // ---------------------------------------------------------------------------
@@ -631,6 +650,31 @@ fn native_record_with_named_fields() {
             assert_eq!(fields[1].name.as_str(), "y");
             assert!(fields[0].default.is_none());
             assert!(fields[0].field_type.is_none());
+        }
+        other => panic!("expected NativeRecord, got {other:?}"),
+    }
+}
+
+#[test]
+fn native_record_with_typed_field() {
+    // {attribute, 1, native_record,
+    //   {point, [{typed_record_field,
+    //              {record_field,1,{atom,1,x}},
+    //              {type,1,integer,[]}}]}}
+    let field = record_field_no_default(small_int(1), "x");
+    let field_type = tuple(vec![
+        term_atom("type"),
+        small_int(1),
+        term_atom("integer"),
+        list(vec![]),
+    ]);
+    let typed_field = tuple(vec![term_atom("typed_record_field"), field, field_type]);
+    let term = native_record_attr(small_int(1), "point", vec![typed_field]);
+    let got = parse_form(term).unwrap();
+    match got {
+        Form::NativeRecord { fields, .. } => {
+            assert_eq!(fields.len(), 1);
+            assert!(fields[0].field_type.is_some());
         }
         other => panic!("expected NativeRecord, got {other:?}"),
     }

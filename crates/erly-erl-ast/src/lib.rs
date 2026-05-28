@@ -41,14 +41,14 @@ pub use equivalence::for_equivalence;
 pub use error::{ParseError, ParseMarker, TermDescription};
 pub use expr::{
     BinElement, BinOpKind, BinTypeSpec, Clause, Expr, MapEntry, MapEntryKind, MapTypeEntry,
-    Qualifier, ReceiveAfter, RecordFieldInit, UnaryOpKind,
+    Qualifier, ReceiveAfter, RecordFieldInit, RecordName, UnaryOpKind,
 };
 pub use form::{
     Form, FunRef, FunctionType, Module, RecordFieldDecl, SpecTarget, TypeKind, TypeVar,
 };
 pub use parse::{parse_form, parse_forms};
 pub use print::{print_form, print_module};
-pub use type_expr::{FunctionTypeShape, ListKind, TypeConstraint, TypeExpr};
+pub use type_expr::{FunctionTypeShape, ListKind, TypeConstraint, TypeExpr, TypeRecordName};
 
 // Re-exports for integration tests.  Not part of the stable API.
 //

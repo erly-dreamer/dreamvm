@@ -125,6 +125,7 @@ fn parse_attribute_form(term: Term) -> Result<Form, ParseError> {
         "module" => parse_module_attribute(anno, value_term),
         "export" => parse_export_attribute(anno, value_term),
         "import" => parse_import_attribute(anno, value_term),
+        "import_record" => parse_import_record_attribute(anno, value_term),
         "file" => parse_file_attribute(anno, value_term),
         "behaviour" | "behavior" => parse_behaviour_attribute(anno, attr_name, value_term),
         "compile" => Ok(Form::Compile {
@@ -182,6 +183,23 @@ fn parse_import_attribute(anno: crate::anno::Anno, value: Term) -> Result<Form, 
         entries.push(parse_fun_ref(elem)?);
     }
     Ok(Form::Import {
+        module,
+        entries,
+        anno,
+    })
+}
+
+/// `{attribute, ANNO, import_record, {Module, [Name, ...]}}`
+/// -> `Form::ImportRecord`.
+fn parse_import_record_attribute(anno: crate::anno::Anno, value: Term) -> Result<Form, ParseError> {
+    let mut rest = expect_tuple_arity(value, 2, "import_record")?;
+    let module = expect_atom(rest.remove(0))?;
+    let name_terms = expect_list_proper(rest.remove(0))?;
+    let mut entries = Vec::with_capacity(name_terms.len());
+    for name_term in name_terms {
+        entries.push(expect_atom(name_term)?);
+    }
+    Ok(Form::ImportRecord {
         module,
         entries,
         anno,
@@ -253,10 +271,8 @@ fn parse_record_attribute(anno: crate::anno::Anno, value: Term) -> Result<Form, 
 
 /// `{attribute, ANNO, native_record, {Name, [Field, ...]}}` -> `Form::NativeRecord`.
 ///
-/// Wire shape per `erl_parse.yrl:961-962`. Fields are `af_field()` --
-/// `{record_field, ANNO, {atom, _, Name}}` or
-/// `{record_field, ANNO, {atom, _, Name}, DefaultExpr}`. No
-/// `typed_record_field` wrappers appear here.
+/// Wire shape uses the native-record declaration tag with the same
+/// field declaration vocabulary as tuple records.
 fn parse_native_record_attribute(anno: crate::anno::Anno, value: Term) -> Result<Form, ParseError> {
     // value is a 2-tuple: {Name, [Field, ...]}
     let mut parts = expect_tuple_arity(value, 2, "native_record")?;
@@ -264,14 +280,7 @@ fn parse_native_record_attribute(anno: crate::anno::Anno, value: Term) -> Result
     let field_terms = expect_list_proper(parts.remove(0))?;
     let mut fields = Vec::with_capacity(field_terms.len());
     for ft in field_terms {
-        // native_record fields use plain af_field() -- no typed_record_field.
-        let (fname, default, fanno) = parse_record_field_inner(ft)?;
-        fields.push(crate::form::RecordFieldDecl {
-            name: fname,
-            default,
-            field_type: None,
-            anno: fanno,
-        });
+        fields.push(parse_record_field_decl(ft)?);
     }
     Ok(Form::NativeRecord { name, fields, anno })
 }

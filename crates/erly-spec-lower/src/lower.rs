@@ -149,7 +149,7 @@ fn lower(
             ctx.tuple(elems)
         }
         TypeExpr::Map { entries, .. } => lower_map(ctx, entries, scope, local),
-        TypeExpr::Record { name, .. } => lower_record(ctx, name),
+        TypeExpr::Record { .. } => lower_record(ctx),
         TypeExpr::List {
             element, list_kind, ..
         } => {
@@ -305,7 +305,7 @@ fn is_singleton_key(ctx: &TypeCtx, key: Type) -> bool {
 /// name atom `R`, but without the field list we cannot pin the arity, so
 /// the precise tagged-tuple lowering is deferred until a record table is
 /// threaded in.
-fn lower_record(ctx: &TypeCtx, _name: &Atom) -> Type {
+fn lower_record(ctx: &TypeCtx) -> Type {
     ctx.tuple_any()
 }
 
@@ -1296,7 +1296,7 @@ mod tests {
     fn record_lowers_to_tuple_any_approximation() {
         let ctx = TypeCtx::new();
         let rec = TypeExpr::Record {
-            name: atom("state"),
+            name: erly_erl_ast::TypeRecordName::local(atom("state")),
             field_overrides: vec![],
             anno: Anno::default(),
         };

@@ -8,7 +8,9 @@
 // exposed as `pub #[doc(hidden)]` from lib.rs so integration tests can reach
 // them.
 
-use erly_erl_ast::{Anno, FunctionTypeShape, ListKind, MapEntryKind, ParseError, TypeExpr};
+use erly_erl_ast::{
+    Anno, FunctionTypeShape, ListKind, MapEntryKind, ParseError, TypeExpr, TypeRecordName,
+};
 use erly_etf::Term;
 
 // ---------------------------------------------------------------------------
@@ -578,7 +580,7 @@ fn type_record_no_overrides() {
     assert_eq!(
         got,
         TypeExpr::Record {
-            name: atom_val("my_record"),
+            name: TypeRecordName::local(atom_val("my_record")),
             field_overrides: vec![],
             anno: Anno::new(1),
         }
@@ -628,13 +630,49 @@ fn type_record_with_field_override() {
             field_overrides,
             anno,
         } => {
-            assert_eq!(name, atom_val("my_record"));
+            assert_eq!(name, TypeRecordName::local(atom_val("my_record")));
             assert_eq!(field_overrides.len(), 1);
             assert_eq!(field_overrides[0].kind, MapEntryKind::Assoc);
             assert_eq!(anno, Anno::new(1));
         }
         other => panic!("expected Record, got {other:?}"),
     }
+}
+
+#[test]
+fn type_record_remote_name() {
+    let remote_name = tuple(vec![
+        term_atom("tuple"),
+        small_int(1),
+        list(vec![atom_type(1, "m"), atom_type(1, "r")]),
+    ]);
+    let term = tuple(vec![
+        term_atom("type"),
+        small_int(1),
+        term_atom("record"),
+        list(vec![remote_name]),
+    ]);
+    let got = parse_type_expr(term).unwrap();
+    assert_eq!(
+        got,
+        TypeExpr::Record {
+            name: TypeRecordName::remote(atom_val("m"), atom_val("r")),
+            field_overrides: vec![],
+            anno: Anno::new(1),
+        }
+    );
+}
+
+#[test]
+fn type_record_wildcard_name_is_rejected() {
+    let term = tuple(vec![
+        term_atom("type"),
+        small_int(1),
+        term_atom("record"),
+        list(vec![Term::Nil]),
+    ]);
+    let err = parse_type_expr(term).unwrap_err();
+    assert!(matches!(err, ParseError::ExpectedAtom { .. }));
 }
 
 // ---------------------------------------------------------------------------
@@ -1251,7 +1289,7 @@ fn type_record_two_field_overrides() {
             field_overrides,
             ..
         } => {
-            assert_eq!(name, atom_val("person"));
+            assert_eq!(name, TypeRecordName::local(atom_val("person")));
             assert_eq!(field_overrides.len(), 2);
         }
         other => panic!("expected Record, got {other:?}"),
