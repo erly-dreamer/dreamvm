@@ -63,12 +63,9 @@ impl ClusterClient<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, ClusterClientError> {
+        let lc = LocalCaller::try_from(local)?;
         let conn = erly_erldist_blocking::connect(local, peer, cookie, options)?;
         let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local).expect(
-            "caller-supplied HandshakeIdentity must carry non-zero creation for \
-             distribution-tier RPC",
-        );
         Ok(Self::with_adapter(conn, Rpc::new(lc, false), peer_info))
     }
 }

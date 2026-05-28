@@ -29,6 +29,7 @@
 use erly_cluster::SessionError;
 use erly_erldist::NodeDownReason;
 use erly_erldist_blocking::DistBlockingError;
+use erly_rpc::ZeroCreation;
 
 /// Errors returned by [`crate::ClusterClient`] methods.
 ///
@@ -71,6 +72,18 @@ pub enum ClusterClientError {
         /// Name of the ClusterClient method that timed out.
         call: &'static str,
     },
+
+    /// The caller-supplied [`HandshakeIdentity`] had `creation == 0`.
+    ///
+    /// `LocalCaller` requires a non-zero creation (ADR 0012); a zero creation
+    /// is the pre-distribution / local-encoding marker and is not valid for
+    /// distribution-tier RPC. Surfaced by [`ClusterClient::connect`] rather
+    /// than panicking on user-supplied input.
+    ///
+    /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
+    /// [`ClusterClient::connect`]: crate::ClusterClient::connect
+    #[error("handshake identity has creation=0; not valid for distribution-tier RPC")]
+    ZeroCreation(#[from] ZeroCreation),
 
     /// The underlying connection was lost while waiting for a reply.
     ///

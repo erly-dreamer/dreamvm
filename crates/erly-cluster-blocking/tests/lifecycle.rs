@@ -16,9 +16,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use erly_erldist::DistMessage;
+use erly_erldist::{DFlags, DistMessage, HandshakeIdentity, HandshakeRole};
+use erly_erldist_blocking::ConnectOptions;
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+use erly_symbols::NodeName;
 
 use erly_cluster_blocking::{ClusterClient, ClusterClientError};
 
@@ -234,6 +236,37 @@ fn decode_error_connection_remains_usable() {
         2,
         "two envelopes must have been sent, got {}",
         messages.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// connect -- zero-creation guard
+// ---------------------------------------------------------------------------
+
+/// `ClusterClient::connect` with a `creation == 0` identity returns
+/// `Err(ClusterClientError::ZeroCreation)` before attempting the network
+/// handshake. Before the fix this path panicked via `.expect()` inside
+/// `connect` (reachable only after a successful dist handshake; moving
+/// the check before the network call makes it exercisable without a peer).
+///
+/// Revert the guard and this test panics instead of returning an Err.
+#[test]
+fn connect_with_zero_creation_returns_typed_error() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("erly@127.0.0.1").unwrap(),
+        0, // creation == 0 -- invalid for distribution-tier RPC
+        HandshakeRole::Initiator,
+        DFlags::default(),
+    );
+    let peer = NodeName::parse("nonexistent@127.0.0.1").unwrap();
+    let result = ClusterClient::connect(&local, &peer, "cookie", &ConnectOptions::default());
+    let err = match result {
+        Err(e) => e,
+        Ok(_) => panic!("expected ZeroCreation error, but connect succeeded"),
+    };
+    assert!(
+        matches!(err, ClusterClientError::ZeroCreation(_)),
+        "expected ZeroCreation error, got {err:?}"
     );
 }
 
