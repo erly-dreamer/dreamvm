@@ -44,26 +44,21 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     /// tokio::select!.
     pub async fn step(&mut self) -> StepResult;
 
-    /// Register a pending-call waker. The driver will route
-    /// the matching reply to this oneshot when the codec
-    /// resolves the PendingId.
-    pub fn register(
-        &mut self,
-        pending_id: PendingId,
-        reply_tx: tokio::sync::oneshot::Sender<CallOutcome>,
-    );
-
     /// Issue an `rpc:call`: allocate a PendingId from the Rpc,
-    /// register the waker, and enqueue the outbound message
-    /// (drained, bounded per step, by the next `step()`).
-    /// Returns the allocated PendingId for later cancellation.
-    pub fn issue_call(
+    /// register the waker, and put the request on the wire via
+    /// the adapter BEFORE returning. The PendingId is always
+    /// returned (for later cancellation); the `Result` is the
+    /// send outcome. Sending here -- rather than enqueuing for
+    /// the next `step()` -- keeps a caller's per-call timeout
+    /// honest: it starts only after the request is on the wire
+    /// (OTP `gen:call` starts its deadline only after sending).
+    pub async fn issue_call(
         &mut self,
         module: Atom,
         function: Atom,
         args: erly_etf::Term,
         reply_tx: tokio::sync::oneshot::Sender<CallOutcome>,
-    ) -> PendingId;
+    ) -> (PendingId, Result<(), A::Error>);
 
     /// Cancel a pending call: drop the waker and call
     /// Rpc::cancel(id). Idempotent.
@@ -72,13 +67,6 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     /// Shutdown: drain pending wakers (each receives a Closed
     /// signal), close the adapter cleanly.
     pub async fn shutdown(self) -> Result<(), A::Error>;
-
-    // Internal-only: the per-peer task owning the driver
-    // accesses adapter and rpc between step() iterations.
-    // Public API exposes this access via the host (pool's
-    // with_peer closure receives &mut A, &mut Rpc directly,
-    // routed via the driver task's cmd channel before/after
-    // step() runs). No public parts_mut().
 }
 
 pub enum StepResult {
@@ -205,12 +193,12 @@ pub enum DriveError<E: std::error::Error + 'static> {
 
 ```rust
 pub struct DriverConfig {
-    /// Maximum outbound messages drained per step() call.
-    /// Bounds command-intake latency under a large outbound
-    /// burst. Default: 64. (An outbound burst during atom-cache
-    /// resync or fan_out across one peer can plausibly produce
-    /// hundreds of envelopes; 64 drains those without
-    /// excessive yielding while keeping cmd intake responsive.)
+    /// Maximum `Rpc` auto-reply messages drained per step()
+    /// call. Bounds time spent draining the auto-reply queue
+    /// (e.g. `noproc` MONITOR_P_EXIT answers) before yielding
+    /// back to command intake. Default: 64. Caller `rpc:call`
+    /// requests are NOT governed by this budget -- they go
+    /// straight to the wire in `issue_call`.
     pub max_outbound_per_step: usize,
     /// How proactively step() cleans up pending entries whose
     /// oneshot::Receiver has been dropped. Scanning every step
@@ -337,3 +325,18 @@ Tokio multi-thread. `AsyncAdapter` is `Send`-bounded;
 Direct sibling of `erly-rpc-blocking`. The state machine
 crate `erly-rpc` is shared; this crate adds the async
 driver pieces.
+
+There is no `DriverCmd::WithAdapter` variant and no
+`AsyncRpcDriver::register` method. `erly-dist-pool-tokio`'s
+`with_peer` (which hands `(&mut A, &mut Rpc)` to a user
+closure) does NOT route through this driver: the pool's
+`PeerActor` holds the adapter and `Rpc` directly and inlines
+its own `step` equivalent, because `AsyncRpcDriver`'s fields
+are private and cannot be borrowed out of an externally-owned
+driver. The standalone path (`AsyncClient` / `drive_loop`)
+issues calls via `DriverCmd::IssueCall`; the pool path owns
+its own actor loop. Caller `rpc:call` requests are put on the
+wire inside `issue_call` before the `PendingId` is returned,
+so a caller's per-call timeout starts only after the request
+is on the wire (OTP `gen:call` starts its deadline only after
+sending).
