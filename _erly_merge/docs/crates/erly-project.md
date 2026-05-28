@@ -231,11 +231,12 @@ pub enum ProjectError {
   surfaces the need. Engineering reason: the default covers the
   typical analysis case; custom profiles are deployment-shape
   concerns.
-- **`apps_path` / `apps_dirs` / `libs_dirs` extraction.** v0.1
+- **`apps_path` / `project_app_dirs` extraction.** v0.1
   conventionally checks for an `apps/` directory and treats it
   as an umbrella / multi-app marker. Custom paths declared in
-  `mix.exs` / `rebar.config` are detected via heuristic scan
-  for the keys; full extraction lives behind a future
+  `mix.exs` (`apps_path`) and `rebar.config` (`project_app_dirs`,
+  the canonical rebar3 multi-app key) are detected via heuristic
+  scan for the keys; full extraction lives behind a future
   refinement when a real-world project trips it.
 - **Mixed-language project handling.** A project can declare
   both Mix and rebar3 (e.g. an Elixir project with rebar3-built
