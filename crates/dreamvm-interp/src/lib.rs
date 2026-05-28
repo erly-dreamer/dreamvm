@@ -417,6 +417,24 @@ pub enum InterpError {
 // ReturnFrame
 // ---------------------------------------------------------------------------
 
+/// Sentinel `return_ip` pushed by `apply_fun` to mark the inner dispatch_loop's
+/// stack boundary.
+///
+/// When the closure body executes `Return` (with an otherwise-empty inner
+/// call_stack), it pops this sentinel; the `Return` handler then exits the
+/// recursive `dispatch_loop` cleanly instead of falling through into the
+/// outer caller's bytecode (which would happen if we let `Return` pop the
+/// next outer frame).
+///
+/// Why this is necessary: `apply_fun` reuses the caller's `ProcessImpl`,
+/// including `call_stack`. Without a barrier, a closure that ends in
+/// `Return` would pop the outer frame and the inner loop would keep
+/// executing in the outer context -- corrupting the calling HO BIF.
+///
+/// Picked as `usize::MAX` because that value cannot be a real `return_ip`
+/// (a module's instruction stream is bounded well below `usize::MAX`).
+pub const APPLY_FUN_RETURN_SENTINEL: usize = usize::MAX;
+
 /// One entry on the call-return stack.
 ///
 /// Pushed by [`Instruction::Call`]; popped by [`Instruction::Return`].
@@ -920,6 +938,22 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         let saved_y_stack_len = self.y_stack.len();
         self.ip = entry_ip;
 
+        // Push the apply_fun return-stack barrier so that the inner
+        // dispatch_loop's `Return` exits cleanly instead of falling through
+        // into the outer caller's bytecode. The closure body executes
+        // against a logical call stack of depth 1 (just this sentinel);
+        // its final `Return` pops the sentinel and dispatch_loop returns
+        // `Ok(x_regs[0])` to the caller (the HO BIF or apply_fun itself).
+        //
+        // The `return_module` is set to the closure's module so that if
+        // dispatch_loop checks `frame.return_module` on pop (it does, for
+        // cross-module Return), the cur_module restore is a no-op (we set
+        // it to the same module we're already in).
+        self.call_stack.push(ReturnFrame {
+            return_ip: APPLY_FUN_RETURN_SENTINEL,
+            return_module: Some(Arc::clone(&module)),
+        });
+
         // Obtain a separate BifTable reference for the recursive dispatch.
         // We cannot borrow `self.module` and `bif_table` from two places; the BIF
         // table lives outside the process so we access it via a thread-local.
@@ -1301,6 +1335,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // ------------------------------------------------------------------
             Instruction::Return => match process.call_stack.pop() {
                 Some(frame) => {
+                    if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
+                        // `apply_fun` barrier: closure body finished. Return the
+                        // result in X[0] to the recursive dispatch_loop caller
+                        // (`apply_fun`). The outer dispatch_loop continues from
+                        // wherever it was when it invoked the HO BIF.
+                        return Ok(process.x_regs[0].clone());
+                    }
                     process.ip = frame.return_ip;
                     // Cross-module return: switch cur_module back to the caller's module.
                     if let Some(caller_module) = frame.return_module {

@@ -165,9 +165,10 @@ fn registry_has_expected_entry_count() {
     //
     // v0.4 G1d additions (+7): erlang:++/2, erlang:--/2, logger:allow/2,
     // logger:macro_log/3,4,5, error_logger:get_format_depth/0.
+    // v0.4 G1e additions (+1): erlang:yield/0.
     assert_eq!(
         BIF_REGISTRY.len(),
-        47,
+        48,
         "registry entry count changed; update this assertion if the change was intentional"
     );
 }

@@ -410,6 +410,27 @@ pub fn bif_node_0() -> Result<Term, Exception> {
     Ok(atom_nonode())
 }
 
+/// `erlang:yield/0` -- hint to the scheduler to schedule another process.
+///
+/// In OTP, `yield/0` zeroes the calling process's reduction budget so the
+/// scheduler picks the next runnable process at the next reduction
+/// boundary. The BIF itself always returns `true`.
+///
+/// DREAM's scheduler at v0.4 is cooperative on its own; `yield/0` is a
+/// no-op that returns `true`. The supervisor restart driver
+/// (`g1d_sup_driver:wait_for_restart/3`) calls this to give the
+/// supervisor process a chance to run between `which_children` polls. As
+/// long as the polling loop yields the entry process at all, the
+/// scheduler's round-robin gives the supervisor a slot to handle the
+/// `{'EXIT', _, killed}` signal and restart the worker.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `yield_0`. Semantics: reset
+/// fcalls to 0 (force scheduler yield) and return `am_true`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "yield", arity = 0, cost = 1)]
+pub fn bif_yield_0() -> Result<Term, Exception> {
+    Ok(atom_true())
+}
+
 // ---------------------------------------------------------------------------
 // erlang:make_ref/0 -- create a unique reference.
 // ---------------------------------------------------------------------------
