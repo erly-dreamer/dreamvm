@@ -9,8 +9,7 @@ node in clusters.
 
 ## Status
 
-**v0.3 -- stdlib core, distribution begins, first NIFs, OTP behaviour
-substrate.**
+**v0.4 -- OTP-behaviour end-to-end + Phoenix-readiness substrate.**
 
 ```
 $ dreamvm-cli run factorial.beam factorial:fact/1 20
@@ -20,29 +19,30 @@ $ dreamvm-cli run ring.beam ring:run/2 3 300
 100
 ```
 
-v0.3 ships the substrate for OTP behaviours: `gen_server`,
-`supervisor`, and `application` callback bodies execute correctly
-under the v0.2 scheduler + the v0.3 process-BIF surface (signal queue,
-`#[bif(wants_process = true)]` macro, link/monitor/exit semantics).
-The full behaviour-loop end-to-end is deferred to v0.4 alongside the
-~30 BEAM opcodes the OTP behaviour modules emit which `dreamvm-interp`
-doesn't yet support (enumerated in `docs/crates/dreamvm-interp.md`'s
-v0.4 opcode-coverage section).
+v0.4 closes the v0.3 callback-body-only result with the full OTP
+behaviour loop: `gen_server:start_link/3` returns `{ok, Pid}`,
+`gen_server:call/2` and `cast/2` round-trip messages, supervisor
+`one_for_one` restart works after `exit(Pid, kill)`, gen_statem
+state transitions run, and `sys:change_code` -> `Module:code_change/3`
+hot-reload completes end-to-end. The workspace ships at 1379 tests
+passing across all crates.
 
-v0.3 adds 10 new crates (`dreamvm-bif-lists`, `-bif-maps`,
-`-persistent-term`, `-ets`, `-code-server`, `-port`, `-bif-crypto`,
-`-bif-jiffy`, `-distribution`, `-node`) and grows the v0.1/v0.2 crates
-that the new surface depends on. All 26 v0.3-shipping scope docs are
-at `Status: ready` per ADR 0005. See `CHANGELOG.md` for the full
-v0.3.0 entry and `docs/design/02-roadmap.md` for the v0.4-v0.5 arc.
+v0.4 adds 7 new crates (`dreamvm-types`, `dreamvm-rust-process`,
+`dreamvm-jit-cranelift`, `dreamvm-bif-asn1`, `dreamvm-bif-ssl`,
+`dreamvm-bif-pg`, `dreamvm-bif-inet`) plus 31 new BEAM opcodes,
+real higher-order `lists:*`/`maps:*` BIFs, the BER/TLS/pg-client
+foundation for Phoenix HTTPS + cross-node PubSub, and the Tier 1
+Cranelift JIT (gated behind `--features unsafe-jit`). All
+33 v0.4-shipping scope docs are at `Status: ready` per ADR 0005.
+See `CHANGELOG.md` for the full v0.4.0 entry and
+`docs/design/02-roadmap.md` for the v0.5 arc.
 
-Known v0.3 deferrals (each with concrete engineering reasons in the
-relevant scope doc): full OTP behaviour-loop end-to-end; cross-node
-distribution round-trip integration test; HMAC + streaming hash;
-fun-invocation surface for higher-order lists/maps BIFs; ETS
-`update_element/3` + CATree backend; cluster-wide hot reload;
-`Repr::Resource` variant + `bif-ssl`/`-asn1`/`-public-key`. All
-land at v0.4.
+Known v0.4 deferrals (each with concrete engineering reasons in the
+relevant scope doc): `application:start/1` end-to-end (needs
+`application_controller`); real `logger` backend (stubs at v0.4);
+pg host-side; distribution inbound acceptor + 3-node cluster
+fixture; `gen_tcp:controlling_process/2` ownership transfer; A4-fixup
+ADR 0009 cleanup. All land at v0.5.
 
 The v0.5 acceptance target is a 3-node DREAM cluster running Phoenix
 LiveView with Phoenix.PubSub + Phoenix.Presence across nodes, with

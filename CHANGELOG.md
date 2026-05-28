@@ -3,6 +3,134 @@
 All notable changes to DREAM are documented here. Format roughly
 follows Keep a Changelog; pre-1.0 versioning per ADR 0007.
 
+## [0.4.0] -- 2026-05-28
+
+The OTP-behaviour-end-to-end + Phoenix-readiness-substrate release.
+Ships 7 new crates (`dreamvm-types`, `dreamvm-rust-process`,
+`dreamvm-jit-cranelift`, `dreamvm-bif-asn1`, `dreamvm-bif-ssl`,
+`dreamvm-bif-pg`, `dreamvm-bif-inet`), 31 new BEAM opcodes, real
+higher-order BIFs for `lists:*` and `maps:*`, ETS production
+hardening, and the full gen_server + supervisor + gen_statem +
+hot-reload OTP-behaviour loop running on DREAM.
+
+### Headline
+
+`g1b_gen_server_full_lifecycle` and `g1d_supervisor_restart_end_to_end`
+both pass: a real `gen_server:start_link/3` returns `{ok, Pid}`,
+`gen_server:call/2`/`cast/2` round-trip messages, `gen_server:stop/1`
+terminates cleanly, and a `supervisor:start_link/2` with
+`one_for_one` strategy correctly restarts a worker after
+`exit(Pid, kill)`. Workspace ships at 1379 tests passing / 0
+failed / 2 ignored (the 2 are pre-existing macro doctests, not
+functional ignores).
+
+### What landed
+
+**Pre-foundation (P chunks)**:
+- `Repr::Resource(ResourceRef)` + `ErasedResource` trait
+  (relocated to layer 4 so `Repr` can wrap NIF resources without
+  inverting layers; P1 + A2 added `as_any` for typed downcast).
+- `Repr::BigInt(NumBigInt)` with eager-demote invariant; arith
+  BIFs use `checked_add` + BigInt fallback (P2).
+- `BifProcess::apply_fun` trait surface (P3; real impl at A1c
+  with `ProcessImpl<P>` re-entrant dispatch; A1c also added the
+  `Repr::Fun(Box<FunClosure>)` term).
+
+**Opcode coverage (A1)**: 31 new BEAM opcodes across A1a-d --
+structural (jump, case_end, get_hd/tl/list, get_map_elements,
+put_map_assoc/exact, is_map/tuple, select_tuple_arity, trim,
+update_record, wait_timeout), guards (is_nonempty_list,
+is_tagged_tuple), try/catch (catch, catch_end, try, try_case,
+try_end, raise), fun-call (make_fun3, call_fun, call_fun2, apply,
+apply_last), recv-marker (4 near-no-ops), test_arity,
+binary-match stubs (bs_start_match4, bs_get_tail, bs_match).
+
+**Foundation BIF + ETS hardening (A2-A6)**:
+- A2 `bif-crypto`: 14 hash algorithms + `crypto:hash_xof/3`
+  (SHAKE) + `crypto:mac/4` HMAC + streaming hash via
+  `Repr::Resource`.
+- A3 `bif-ets`: `update_element`, `update_counter` (incl. BigInt
+  overflow promotion), `lookup_element`, `foldl`/`foldr` HO.
+- A4 higher-order `lists:*` (11 BIFs) and `maps:*` (5 BIFs) via
+  `BifProcess::apply_fun`; `Term::cmp_equiv_eq` for BEAM `==`
+  numeric coercion.
+- A5 dispatch shim sweep: 38 lists + 16 maps + 7 crypto + 7
+  persistent_term + 3 asn1rt_nif + 13 gen_tcp/inet + 14 ssl MFAs
+  merged into the static `BifTable`; ETS HO BIFs threaded through
+  `ProcessBifCtx`.
+- A6 `bif-inet`: 13 BIFs (gen_tcp + inet:*) via `tokio::net`
+  directly with `Handle::block_on` v0.4 stance.
+
+**Mid-stack new crates (B chunks)**:
+- B1 `dreamvm-types`: `Type` lattice for JIT type-guarded entries.
+- B2 `dreamvm-rust-process`: `RustProcess` trait +
+  `RustProcessHost<T>`; replaces `NoopResourceDropHook` with
+  `ForceCloseResourceDropHook` at `sched::gc_minor` and
+  `process::hibernate`.
+- B3 `dreamvm-bif-asn1`: BER TLV codec transcribed from OTP 28.3
+  `asn1_erl_nif.c`.
+
+**Hard new crates (C chunks)**:
+- C1 `dreamvm-jit-cranelift`: Tier 1 non-specialized JIT;
+  deopt-to-interpreter for unsupported opcodes;
+  `--features unsafe-jit` gate; rust-toolchain 1.85 -> 1.92.
+- C2 `dreamvm-bif-ssl`: 14 BIFs via rustls + tokio-rustls; cert/key
+  PEM loading fails loud on parse error.
+- C3 `dreamvm-bif-pg`: 3 client-side BIFs via `erly-pg-tokio`;
+  `join`/`leave`/`monitor_*` deferred to v0.5 host-side.
+
+**OTP behaviour + post-mortem (G chunks)**:
+- G1+G1b+G1c+G1d+G1e+G1f: full OTP behaviour end-to-end including
+  the gen_server lifecycle (root cause: `monitors_in` re-keyed by
+  monitor ref instead of observer PID) and supervisor restart
+  (root cause: apply_fun stack barrier + link wakeup wiring +
+  `maps:update_with` HO BIF).
+- G2-prep + G2-main: `impl Display for Term` matching OTP
+  `io_lib:format("~p", _)` semantics, `.provenance.toml` sha256
+  source hashes, DAG acyclicity check in
+  `cargo xtask check-layers`, real `get_stacktrace/0` via
+  `build_stacktrace_term`, ExceptionFlags bit-mask fix
+  (`REASON_CODE_MASK` 0xFC00 -> 0x7C00 -- was incorrectly setting
+  reserved bit 15), port owner-EOL scheduler hook, on_load `repr`
+  restoration, workspace-wide `pending_signal_wakeups` ->
+  `pending_wakeups` rename.
+- G3 hot reload polish: async module loading via
+  `tokio::fs::read`; `code_change/3` callback chain end-to-end.
+  Cluster-wide 2PC deferred to v0.5.
+
+**Cross-cutting (Z chunks)**:
+- Z1 differential oracle coverage pass: oracle entries for
+  `erlang:raise/3`, `lists:append/2`, `lists:subtract/2`, 21 v0.4
+  A1a fixture entries, plus extended crypto/ets coverage.
+- Z2 smoke-test discipline: two persona-driven explorations
+  (v0.5 implementor + Phoenix boot evaluator); findings routed to
+  project memory for the v0.5 bootstrap agent.
+- Z3 release-readiness walks per ADR 0005 across 23 crates;
+  at-a-glance roadmap table updated.
+
+### Deferred to v0.5 (with engineering reasons)
+
+- `application:start/1` end-to-end (needs `application_controller`
+  registered named process; routes to a new `dreamvm-application`
+  crate at v0.5).
+- Real `logger` backend (v0.4 stubs all `logger:*` BIFs to no-op
+  to unblock the supervisor error-reporting path).
+- pg host-side (DREAM ships `pg` client-only at v0.4).
+- Distribution inbound acceptor + 3-node cluster fixture.
+- `gen_tcp:controlling_process/2` and `ssl:controlling_process/2`
+  ownership transfer (no-ops at v0.4; Phoenix's per-connection
+  worker pattern depends on real wiring).
+- A4-fixup ADR 0009 cleanup: `unsafe_code = "allow"` on
+  `dreamvm-interp` for the BifCtx handle deref; redesign apply_fun
+  to be generic over the ctx type OR land a proper feature-gated
+  unsafe path with benchmark evidence per ADR 0009 §5.
+- Reduction-counter active decrement in the JIT (`fcalls` is
+  threaded but not actually decremented at Tier 1; Tier 2 work).
+
+### Migration notes
+
+None. Pre-1.0 per ADR 0007; no backcompat obligation.
+
 ## [0.3.0] -- 2026-05-27
 
 The stdlib-core + distribution-begins + first-NIFs + OTP-behaviour-

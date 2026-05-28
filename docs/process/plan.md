@@ -22,19 +22,29 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**G1** -- full gen_server / supervisor / gen_statem / application
-end-to-end via standard OTP modules; sibling-`erl`-spawn cross-node
-integration test. Closes v0.3 G1's callback-body-only result with the
-full mailbox round-trip through `gen:do_call`. Per
-`docs/crates/dreamvm-interp.md`'s v0.4 opcode coverage table (now
-fully landed) + `docs/process/smoke-test-discipline.md`'s personas.
-
-All v0.4 A/B/C implementation chunks (P1-P3, A1a-d, A2-A6, B1-B3,
-C1-C3) have landed; gates green at 1285 tests. G2 (post-mortem
-consolidation) and G3 (hot reload polish) follow after G1; then
-Z1-Z4 for release.
+**v0.4 shipped.** All chunks landed and v0.4.0 tagged. The next *Now*
+is the v0.5 milestone bootstrap.
 
 ## Last completed
+
+**v0.4.0 tagged** (2026-05-28). All 23 chunks landed across two
+sessions: P1-P3 (substrate), A1a-d (31 opcodes), A2-A6 (BIF crates),
+B1-B3 (mid-stack new crates), C1-C3 (hard new crates), G1-G3 (OTP
+behaviour end-to-end + post-mortem + hot reload), Z1-Z4 (release).
+1379 tests passing / 0 failed / 2 ignored (pre-existing macro
+doctests). See `CHANGELOG.md` `[0.4.0]` entry for the canonical
+summary; `git log v0.3.0..v0.4.0 --oneline` for the commit list.
+
+Headline: `g1b_gen_server_full_lifecycle` and
+`g1d_supervisor_restart_end_to_end` both pass end-to-end through
+real OTP `gen_server.beam` and `supervisor.beam`.
+
+**Prior chunk detail consolidated into the CHANGELOG.** Earlier
+sessions of this plan kept a per-chunk Last-completed log; that
+detail is now in `CHANGELOG.md`'s `[0.4.0]` entry. Use git log
+(`git log v0.3.0..v0.4.0 --oneline`) for the canonical commit list.
+
+### Prior detail (kept for traceability; supersedes the per-chunk log)
 
 **C1 landed at `f53497e`** (2026-05-27). `dreamvm-jit-cranelift`
 Tier 1 (non-specialized) JIT: compiles leaf functions to native via
@@ -199,60 +209,7 @@ headline goal). 1.0 sweep triggers post-v0.5 per ADR 0007.
 
 ## Recent discoveries
 
-All v0.4 opus review fix-passes have landed.  Remaining items below
-route to specific chunks; clear them as each chunk lands.
-
-- **G1d landed at `14f553d` (partial)**: supervisor `#[ignore]`'d
-  (badarg in start_children pre-A4-fixup), gen_statem partial,
-  application deferred to v0.5 (needs `application_controller`),
-  cross-node deferred. Substrate landed: `erlang:++/2`, `erlang:--/2`,
-  `logger:*` stubs, `error_logger:get_format_depth/0`, `apply_fun`
-  closure-module resolution fix.
-- **G1e**: supervisor's `do_start_child_i` raises `badarg` somewhere
-  inside `start_children` AFTER A4-fixup unblocked the proc_ctx
-  threading. Root-cause + fix needed to flip the supervisor test
-  from `#[ignore]` to `#[test]`. Likely a single missing BIF or
-  opcode arm given the depth.
-- **G1c landed at `c8a12a2`**: gen_server `start_link/call/cast/stop`
-  round-trip PASSES end-to-end on DREAM. Real root cause:
-  `monitors_in: HashMap<ErlPid, ErlRef>` silently overwrote when
-  proc_lib + sys both placed monitors on the same gen_server -- the
-  second monitor's ref ID clobbered the first, so when the gen_server
-  exited, proc_lib's receive saw a stale DOWN ref and hung. Fix:
-  re-key to `HashMap<ErlRef, ErlPid>` matching BEAM's monitor-tree
-  semantics. Same chunk also landed `erlang:raise/3`, `process_info/2`
-  stubs, `Apply`/`ApplyLast` BIF fallback. **G1d** picks up the rest:
-  supervisor restart, gen_statem transitions, application boot,
-  cross-node integration.
-- **A4-fixup landed at `ba4ecec`**: apply_fun now threads
-  `&mut dyn BifCtx` through to the recursive dispatch_loop. HO BIFs
-  in `lists:*`, `maps:*`, and `ets:foldl/r` all forward the ctx.
-  All 11 lists + 5 maps + 2 ets HO BIFs now `charge_reductions(1)`
-  per fun-call iteration. Carries one ADR 0009 deviation:
-  `dreamvm-interp/Cargo.toml` sets `unsafe_code = "allow"` (not behind
-  a Cargo feature gate per ADR 0009) for a single-line raw-pointer
-  deref recovering `&mut ProcessBifCtx<'_>` from the layer-5-opaque
-  `BifCtx` handle. The lifetime parameter on `ProcessBifCtx<'a>`
-  blocks `Any` downcast. Routed to **v0.5**: either redesign
-  `BifProcess::apply_fun` to be generic over the ctx type, or land
-  a proper feature-gated unsafe path with benchmark evidence.
-- **A5-fixup**: 3 items: (i) `EtsBifTable` never constructed at the
-  top-level Vm site -- ets:* from bytecode silently fails (A5 commit
-  claim was wrong); (ii) `bif-ssl::BIF_REGISTRY` not wired into
-  `build_bif_table` (post-C2 the deferral is stale); (iii)
-  `ets:foldl/3` / `foldr/3` not in `ETS_BIF_REGISTRY` (need HO-bif
-  shape).  Plus dreamvm-ets.md scope-doc drift.  All mechanical.
-- **G2-main**: hibernate-roots semantics (`SignalDispatch::hibernate`
-  passes `&[]` to GC roots; OTP uses `arg_reg + arity`).  Latent
-  until a `hibernate/3` BIF caller lands.  Bundle with the
-  consolidated post-mortem items (stacktrace, exception class, port
-  owner-EOL, on_load repr, `pending_wakeups` rename, layer-8
-  fragility) when G2-main runs.
-- **Z1 fold-in**: B1 missing round-trip property test (`TypeTag ->
-  Repr -> TypeTag`).  ~10 LoC -- fold into Z1 oracle pass.
-- **HO BIFs and reductions**: A4 HO BIFs don't `charge_reductions`
-  per fun-call invocation -- scheduler can't preempt a 10k-element
-  `lists:foldl`.  Defer to A4-fixup or v0.5 scheduler hardening.
+(empty -- v0.4.0 shipped; all routed items closed.)
 
 ## Open questions
 
