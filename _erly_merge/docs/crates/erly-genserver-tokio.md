@@ -34,7 +34,7 @@ processes hosted by `erly-node-tokio`. The tokio sibling of
   - `MailboxEvent::MonitorDown { ref_, target, reason }` surfaces as
     `{'DOWN', Ref, 'process', Target, Reason}` to `handle_info` (OTP
     gen_server convention).
-  - `MailboxEvent::Killed { reason }` calls `terminate` and exits the task.
+  - `MailboxEvent::Killed { from, reason }` calls `terminate` and exits the task.
 - `GenServerError`: `Node(NodeError)` and `InitFailed { reason: Term }`.
 
 ### Out of scope
