@@ -424,7 +424,7 @@ impl<'a, A: Adapter> Session<'a, A> {
     // ADR 0017). Each method builds the RPC via the sibling's
     // `encode_*_call` and parses the reply via its `parse_*_reply`.
     pub fn net_kernel_state(&mut self, timeout: Duration) -> Result<erly_net_kernel::DistState, SessionError<A::Error>>;
-    pub fn peer_node_name(&mut self, timeout: Duration) -> Result<Atom, SessionError<A::Error>>;
+    pub fn peer_node_name(&mut self, timeout: Duration) -> Result<erly_net_kernel::NodeName, SessionError<A::Error>>;
     pub fn net_ticktime(&mut self, timeout: Duration) -> Result<erly_net_kernel::NetTicktime, SessionError<A::Error>>;
     pub fn globally_registered_names(&mut self, timeout: Duration) -> Result<Vec<Term>, SessionError<A::Error>>;
     pub fn whereis_globally(&mut self, name: Term, timeout: Duration) -> Result<Option<Pid>, SessionError<A::Error>>;
