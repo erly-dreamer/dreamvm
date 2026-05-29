@@ -1,17 +1,23 @@
-//! `dreamvm-distribution` -- initiator-only Erlang distribution client.
+//! `dreamvm-distribution` -- Erlang distribution wire layer (initiator + acceptor).
 //!
 //! # What this crate is
 //!
-//! The v0.3 distribution layer for DREAM.  Provides:
+//! The distribution layer for DREAM.  Provides:
 //!
 //! - **EPMD client**: resolve a remote node's distribution port via
 //!   `erly-epmd-tokio`.
-//! - **Dist handshake** (initiator side): complete the OTP-26+ distribution
+//! - **Dist handshake** (both roles): complete the OTP-26+ distribution
 //!   handshake via `erly-erldist-tokio`, advertising mandatory flags
-//!   (`DFLAG_BIG_CREATION`, `DFLAG_MANDATORY_25_DIGEST`) per
-//!   `erts/emulator/beam/erl_dflags.h`.
+//!   (`DFLAG_BIG_CREATION`, `DFLAG_MANDATORY_25_DIGEST`, `DFLAG_V4_NC`,
+//!   `DFLAG_UNLINK_ID`) per `erts/emulator/beam/erl_dflags.h`.  The initiator
+//!   side (`DistClient`) dials out; the acceptor side (`DistServer`, v0.5 C1)
+//!   binds a listener and runs the receiver-side handshake for inbound
+//!   connections, validating the peer's challenge-reply digest against the
+//!   cookie.
 //! - **Connection lifecycle**: `DistClient::connect` dials a named node and
-//!   stores the live `DistConnection`.  One connection per peer at v0.3.
+//!   stores the live `DistConnection`; `DistServer::accept_one` accepts an
+//!   inbound connection and stores the equivalent `DistConnection`.  An accepted
+//!   peer reuses the exact inbound router path as a dialed peer.
 //! - **Outgoing SEND**: encodes a DREAM `Term` into ETF and dispatches a
 //!   `DOP_SEND` (or `DOP_SEND_SENDER`) control message.
 //! - **Incoming control-message routing**: SEND / SEND_SENDER -> mailbox;
@@ -27,11 +33,15 @@
 //!   reverse `DOP_EXIT` / `DOP_MONITOR_P_EXIT` when a local process exits.
 //! - **Atom cache**: handled automatically by `erly-erldist-tokio`'s codec.
 //!
-//! # Deferred to v0.5 (with engineering reasons)
+//! # Deferred (with engineering reasons)
 //!
-//! - Visible-node mode (inbound connection acceptor + EPMD registration):
-//!   deferred until `dreamvm-node` (C2) establishes the multi-peer pool and
-//!   topology model.
+//! - EPMD registration + the node-side accept-loop / multi-peer pool: the C1
+//!   acceptor primitives (`DistServer::bind` / `accept_one` / `poll_all`) ship
+//!   here, but EPMD `ALIVE2_REQ` registration (C2) and the loop that folds
+//!   accepted peers into a cluster pool (C3, `dreamvm-node`) live in the node
+//!   coordinator -- a layer-8 wire crate gets no execution loop or upward deps.
+//!   Visible-node mode is `DistServer::with_visibility(true)`, flipped on by C2
+//!   alongside EPMD registration.
 //! - Auto-reconnect on net_tick timeout: v0.4; no production workload forces
 //!   this at v0.3.
 //! - `nodes/0` / `node()` BIFs: no stable local name in client-only mode;
@@ -45,9 +55,9 @@
 //! The OTP distribution protocol is the oracle by construction: conformance is
 //! tested via the actual round-trip against a pinned OTP node.  There is no
 //! separate xtask-generated oracle file for this crate; the live round-trip is
-//! the authoritative test.  The live-node integration test lands at C2 as the
-//! "DREAM connects to a C BEAM node" acceptance criterion; no `tests/` directory
-//! exists yet at C1.
+//! the authoritative test.  `tests/live_node.rs` drives DREAM's initiator
+//! against an `erl -sname` node (env-gated); `tests/loopback_acceptor.rs` drives
+//! an initiator against DREAM's acceptor over localhost (runs everywhere).
 //!
 //! # Layer
 //!
@@ -62,9 +72,11 @@ pub mod client;
 pub mod dist_link_table;
 pub mod error;
 pub mod router;
+pub mod server;
 pub mod term_conv;
 
 pub use client::DistClient;
 pub use dist_link_table::{DistLinkTable, DistMonitorTable};
 pub use error::DistError;
 pub use router::{RouteOutcome, route_message};
+pub use server::DistServer;

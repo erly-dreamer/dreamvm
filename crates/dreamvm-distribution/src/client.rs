@@ -55,21 +55,111 @@ use crate::term_conv::dream_to_etf;
 /// `DFLAG_SEND_SENDER` because they are negotiated automatically by
 /// `erly-erldist`.
 ///
+/// `published` controls whether `DFLAG_PUBLISHED` is advertised. A published
+/// node is a *visible* node (`erl -name` / `-sname`); a node that omits it is
+/// *hidden* (`erl -hidden`), excluded from `nodes/0` and the global name
+/// registry. The initiator path leaves it off (a dialing client's own
+/// visibility is established by its EPMD registration, not the connect flags),
+/// and the acceptor defaults to hidden until C2 wires EPMD registration and
+/// flips it on. OTP: `DFLAG_PUBLISHED` (bit `0x01`, `dist.h`); the
+/// publish/hidden choice is `dist_util.erl:148` (`make_this_flags`).
+///
 /// OTP reference: `erts/emulator/beam/dist.h:66` `DFLAG_V4_NC`
 /// (`((Uint64)0x4) << 32`, bit 34); `dist.h:92-98` `DFLAG_DIST_MANDATORY_26`
 /// / `DFLAG_DIST_MANDATORY`; `dist.c:5175` (mandatory-flag rejection);
 /// `DFLAG_MANDATORY_25_DIGEST` (bit `0x4000000`) and `DFLAG_BIG_CREATION`
 /// (bit `0x40000`).
-fn default_dflags() -> DFlags {
-    DFlags::from_bits(
-        DFlag::BigCreation.bits()
-            | DFlag::Mandatory25Digest.bits()
-            | DFlag::V4Nc.bits()
-            | DFlag::DistHdrAtomCache.bits()
-            | DFlag::ExitPayload.bits()
-            | DFlag::UnlinkId.bits()
-            | DFlag::SendSender.bits(),
-    )
+pub(crate) fn default_dflags(published: bool) -> DFlags {
+    let mut bits = DFlag::BigCreation.bits()
+        | DFlag::Mandatory25Digest.bits()
+        | DFlag::V4Nc.bits()
+        | DFlag::DistHdrAtomCache.bits()
+        | DFlag::ExitPayload.bits()
+        | DFlag::UnlinkId.bits()
+        | DFlag::SendSender.bits();
+    if published {
+        bits |= DFlag::Published.bits();
+    }
+    DFlags::from_bits(bits)
+}
+
+/// Poll one peer connection for incoming events and route them.
+///
+/// Shared by [`DistClient::poll_all`] (outbound-initiated peers) and
+/// [`crate::server::DistServer::poll_all`] (inbound-accepted peers): an
+/// accepted connection yields the same [`DistConnection`] as a dialed one, so
+/// the inbound control-message path is identical regardless of which side
+/// opened the socket.
+///
+/// Returns `Ok(Some(routed))` for a live connection (number of messages
+/// routed), or `Ok(None)` if the connection closed or hit a fatal bad frame and
+/// should be dropped by the caller.
+pub(crate) async fn poll_peer(
+    peer: &mut PeerConnection,
+    proc_table: &mut ProcessTable,
+    atom_table: &Arc<AtomTable>,
+) -> Result<Option<usize>, DistError> {
+    let mut routed = 0usize;
+    let events = peer.conn.poll().await?;
+    for event in events {
+        match event {
+            DistEvent::Message(msg) => {
+                // Record connection-level link/monitor state before routing, so
+                // the node coordinator can drive the reverse DOP_EXIT /
+                // DOP_MONITOR_P_EXIT when the local target later exits (F-0007 /
+                // F-0008).  The local-side recording (links / monitors_in)
+                // happens in the signal drain via route_message.
+                match msg.as_ref() {
+                    DistMessage::Link { from, to } => {
+                        peer.dist_links.insert(to.clone(), from.clone());
+                    }
+                    DistMessage::UnlinkId { from, to, .. } => {
+                        peer.dist_links.remove(to, from);
+                    }
+                    DistMessage::MonitorP {
+                        from,
+                        to: MonitorTarget::Pid(target),
+                        ref_,
+                    } => {
+                        peer.dist_monitors
+                            .insert(ref_.clone(), target.clone(), from.clone());
+                    }
+                    DistMessage::DemonitorP { ref_, .. } => {
+                        peer.dist_monitors.remove(ref_);
+                    }
+                    _ => {}
+                }
+                let outcome = route_message(msg, proc_table, atom_table);
+                match outcome {
+                    RouteOutcome::Delivered { .. }
+                    | RouteOutcome::SignalPushed { .. }
+                    | RouteOutcome::MonitorRemoved { .. } => {
+                        routed += 1;
+                    }
+                    RouteOutcome::SignalPushedWithReply { reply, .. }
+                    | RouteOutcome::ReplyOnly { reply } => {
+                        // E.g. UNLINK_ID_ACK, or a MONITOR_P_EXIT noproc reply:
+                        // flush the reply back to the peer on the same
+                        // connection.
+                        peer.conn.send(*reply).await?;
+                        routed += 1;
+                    }
+                    RouteOutcome::Dropped | RouteOutcome::Skipped { .. } => {}
+                }
+            }
+            DistEvent::Closed { .. } => {
+                return Ok(None);
+            }
+            DistEvent::Tick => {} // handled by the codec internally
+            DistEvent::BadFrame { .. } => {
+                // erly treats an unsupported/undecodable control op (e.g.
+                // DOP_UNLINK, op 4) as a fatal protocol error surfaced here as
+                // BadFrame; close the connection.
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(routed))
 }
 
 /// A live distribution connection to one peer node.
@@ -175,7 +265,7 @@ impl DistClient {
             node_name,
             1, // creation=1 for client-only mode; EPMD assigns real creation at v0.5.
             HandshakeRole::Initiator,
-            default_dflags(),
+            default_dflags(false),
         );
 
         Ok(Self {
@@ -305,68 +395,9 @@ impl DistClient {
 
         for node in node_names {
             if let Some(peer) = self.connections.get_mut(&node) {
-                let events = peer.conn.poll().await?;
-                for event in events {
-                    match event {
-                        DistEvent::Message(msg) => {
-                            // Record connection-level link/monitor state before
-                            // routing, so the node coordinator can drive the
-                            // reverse DOP_EXIT / DOP_MONITOR_P_EXIT when the
-                            // local target later exits (F-0007 / F-0008).  The
-                            // local-side recording (links / monitors_in) happens
-                            // in the signal drain via route_message.
-                            match msg.as_ref() {
-                                DistMessage::Link { from, to } => {
-                                    peer.dist_links.insert(to.clone(), from.clone());
-                                }
-                                DistMessage::UnlinkId { from, to, .. } => {
-                                    peer.dist_links.remove(to, from);
-                                }
-                                DistMessage::MonitorP {
-                                    from,
-                                    to: MonitorTarget::Pid(target),
-                                    ref_,
-                                } => {
-                                    peer.dist_monitors.insert(
-                                        ref_.clone(),
-                                        target.clone(),
-                                        from.clone(),
-                                    );
-                                }
-                                DistMessage::DemonitorP { ref_, .. } => {
-                                    peer.dist_monitors.remove(ref_);
-                                }
-                                _ => {}
-                            }
-                            let outcome = route_message(msg, proc_table, &self.atom_table);
-                            match outcome {
-                                RouteOutcome::Delivered { .. }
-                                | RouteOutcome::SignalPushed { .. }
-                                | RouteOutcome::MonitorRemoved { .. } => {
-                                    routed += 1;
-                                }
-                                RouteOutcome::SignalPushedWithReply { reply, .. }
-                                | RouteOutcome::ReplyOnly { reply } => {
-                                    // E.g. UNLINK_ID_ACK, or a MONITOR_P_EXIT
-                                    // noproc reply: flush the reply back to the
-                                    // peer on the same connection.
-                                    peer.conn.send(*reply).await?;
-                                    routed += 1;
-                                }
-                                RouteOutcome::Dropped | RouteOutcome::Skipped { .. } => {}
-                            }
-                        }
-                        DistEvent::Closed { .. } => {
-                            closed_nodes.push(node.clone());
-                        }
-                        DistEvent::Tick => {} // handled by the codec internally
-                        DistEvent::BadFrame { .. } => {
-                            // erly treats an unsupported/undecodable control op
-                            // (e.g. DOP_UNLINK, op 4) as a fatal protocol error
-                            // surfaced here as BadFrame; close the connection.
-                            closed_nodes.push(node.clone());
-                        }
-                    }
+                match poll_peer(peer, proc_table, &self.atom_table).await? {
+                    Some(n) => routed += n,
+                    None => closed_nodes.push(node.clone()),
                 }
             }
         }
@@ -453,7 +484,7 @@ mod tests {
     /// mandatory bit (`dist.c:5175`).
     #[test]
     fn default_dflags_includes_otp26_mandatory_flags() {
-        let flags = default_dflags();
+        let flags = default_dflags(false);
         assert!(
             flags.contains(DFlag::V4Nc),
             "DFLAG_V4_NC is mandatory in OTP 26+; the pinned OTP 28.3 node \
@@ -466,6 +497,27 @@ mod tests {
         assert!(
             flags.contains(DFlag::BigCreation),
             "DFLAG_BIG_CREATION is mandatory (OTP 25 set)"
+        );
+    }
+
+    /// The hidden default never advertises `DFLAG_PUBLISHED`; passing
+    /// `published = true` (the visible-node mode C2 enables) adds exactly that
+    /// bit and leaves the mandatory set intact.
+    #[test]
+    fn default_dflags_published_toggle() {
+        let hidden = default_dflags(false);
+        assert!(
+            !hidden.contains(DFlag::Published),
+            "hidden default must not advertise DFLAG_PUBLISHED"
+        );
+        let visible = default_dflags(true);
+        assert!(
+            visible.contains(DFlag::Published),
+            "published = true must advertise DFLAG_PUBLISHED for visible-node mode"
+        );
+        assert!(
+            visible.contains(DFlag::V4Nc) && visible.contains(DFlag::UnlinkId),
+            "toggling Published must not drop the mandatory OTP-26 flags"
         );
     }
 }

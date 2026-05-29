@@ -2,19 +2,32 @@
 
 Status: ready
 Milestone: v0.3; v0.4 (P2 bignum wire format; C3 RPC deferred); post-v0.4 audit
-  (DFLAG_V4_NC, UNLINK_ID, DOP_EXIT link semantics, MONITOR_P, REG_SEND, oracle)
+  (DFLAG_V4_NC, UNLINK_ID, DOP_EXIT link semantics, MONITOR_P, REG_SEND, oracle);
+  v0.5 C1 (inbound acceptor + handshake-as-receiver)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`; stays at 8 -- pure wire-format, no execution loop)
 
 ## What this crate is
 
-DREAM's Erlang distribution client: the layer that connects a DREAM node to remote
-BEAM (or DREAM) nodes using the Erlang Distribution Protocol. At v0.3 the mode is
-initiator-only: DREAM can connect to a remote node (dial out) and exchange
-distribution handshake messages (the DIST_HDR + control messages).
-DREAM does not yet accept inbound connections from remote nodes (that is the
-acceptor half, deferred to v0.4). Built on the erly distribution crates:
-`erly-erldist-tokio` for the distribution channel, `erly-epmd-tokio` for EPMD
+DREAM's Erlang distribution wire layer: it connects a DREAM node to remote
+BEAM (or DREAM) nodes using the Erlang Distribution Protocol. v0.3-v0.4 shipped
+the initiator half (`DistClient::connect`): DREAM dials a remote node and runs
+the initiator-side handshake (the DIST_HDR + control messages). v0.5 C1 adds the
+symmetric acceptor half (`DistServer`): DREAM binds a TCP listener and runs the
+*receiver* side of the handshake for an incoming connection, producing an
+established peer connection that drives the same inbound control-message router
+as a dialed peer. Built on the erly distribution crates: `erly-erldist-tokio`
+for the distribution channel (initiator `connect`/`connect_at`, acceptor
+`bind`/`DistListener`/`accept_handshake`), `erly-epmd-tokio` for EPMD
 interaction, and `erly-rpc-tokio` for the RPC call/reply protocol (consumed at C3).
+
+C1 is acceptor + receiver-handshake only. It deliberately stops short of EPMD
+registration (the `ALIVE2_REQ` that makes DREAM resolvable by name -- C2) and of
+the accept-loop / multi-peer pool lifecycle plus the reverse-exit hook on local
+process death (the node coordinator's job -- C3 / `dreamvm-node`). C1 binds via
+`bind_without_epmd` (real port, unregistered) and exposes `bind` / `accept_one` /
+`poll_all` as the primitives the coordinator composes; visibility defaults to
+hidden (no `DFLAG_PUBLISHED`) and is configurable via `DistServer::with_visibility`
+for C2 to flip on alongside EPMD registration.
 
 ### Design background
 
@@ -52,9 +65,6 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 
 ### Out of domain
 
-- **Inbound connection acceptor.** Accepting incoming distribution connections from
-  remote nodes is the symmetric half of this crate's work and defers to v0.4 (the
-  initiator-only model is sufficient for the v0.3 Phoenix readiness target).
 - **TLS distribution.** Erlang TLS-over-distribution (`-proto_dist inet_tls`) is
   a v0.5 concern per the acceptance test; v0.3 uses plain TCP.
 
@@ -75,10 +85,17 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   for each `DistClient`/`PeerConnection`, call `links_to_notify(pid, reason)`
   and `monitors_to_notify(pid, reason)` and `conn.send(...)` each result, then
   drop the matching entries.
-- **Acceptor (inbound connection handling).** v0.4. Engineering reason: v0.3
-  requires DREAM to initiate connections for distributed tests and RPC; fully
-  symmetric distribution (both ends initiating) is v0.4 when the cluster topology
-  model is established.
+- **Node-side accept-loop + EPMD registration.** The C1 acceptor primitives
+  (`DistServer::bind` / `accept_one` / `poll_all`) ship in this crate, but the
+  *loop* that repeatedly accepts inbound peers and folds them into a shared
+  cluster pool (alongside the outbound `DistClient` connections), and the EPMD
+  `ALIVE2_REQ` registration that makes DREAM resolvable by name, belong to the
+  node coordinator (`dreamvm-node`, C2/C3). Engineering reason:
+  `dreamvm-distribution` is a pure layer-8 wire crate with no execution loop and
+  no upward deps; an accept-loop would invert the layer dependency. C2 swaps
+  `bind_without_epmd` for the EPMD-registering `bind` and flips
+  `DistServer::with_visibility(true)` so visible-node (`erl -name`) peers see
+  DREAM in `nodes/0`.
 - **Distribution group leader and I/O routing.** The `user` process and remote
   I/O group leader are OTP infrastructure; required for Phoenix.PubSub's
   cross-node subscription routing, but the full I/O routing machinery defers to
@@ -96,6 +113,40 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   fix is applied to `DreamNode::route_reg_send` in `dreamvm-node`.
 
 ## Definition of done
+
+> Note: two generations of chunk labels share the `C1`/`C2`/`C3` names. The
+> sections immediately below ("C1 ships" / "C2 wires" / "C3 deferred") are the
+> original v0.3-v0.4 distribution chunks. The "v0.5 C1" section that follows is
+> the v0.5 inbound-acceptor chunk.
+
+### v0.5 C1: inbound acceptor + handshake-as-receiver (done)
+
+- [x] `DistServer` acceptor surface paralleling `DistClient`: `bind` (wraps
+      `erly-erldist-tokio::bind_without_epmd` -> a `DistListenerNoEpmd` bound to a
+      TCP port), `accept_one` / `accept_one_with_timeout` (run the receiver-side
+      handshake via `DistListener::accept` -> `accept_handshake` ->
+      `run_acceptor_handshake`), and `poll_all`.
+- [x] Receiver-side handshake (`recv_name` -> `send_status` -> `send_challenge` ->
+      validate reply digest against cookie -> `send_challenge_ack`) driven by erly;
+      cookie auth performed inside erly's `Handshake::accept`. A bad-cookie peer
+      surfaces as `DistTokioError::AuthFailed` and no `PeerConnection` is recorded.
+- [x] Accepted peer reuses the existing inbound router: `poll_all` calls the
+      shared `client::poll_peer` helper, so an accepted `DistConnection` drives
+      `router::route_message` identically to a dialed peer (SEND / REG_SEND /
+      LINK / MONITOR_P / EXIT / UNLINK_ID + the connection-level link/monitor
+      tables).
+- [x] Mandatory OTP-26 dflag set mirrored from the connect path
+      (`default_dflags(published)` shared by client and server, incl. `DFLAG_V4_NC`).
+- [x] `DFlag::Published` configurable; hidden is the C1 default
+      (`DistServer::new`), visible via `DistServer::with_visibility(..., true)` for
+      C2 to flip alongside EPMD registration.
+- [x] Loopback round-trip integration test (`tests/loopback_acceptor.rs`): an
+      initiator (erly `connect_at`) dials DREAM's acceptor over localhost, the
+      handshake completes, and an inbound SEND routes into a local mailbox; a
+      second test asserts a wrong-cookie peer is rejected. Runs everywhere (no
+      EPMD, no external `erl`).
+- [x] Stays at layer 8: no execution loop, no upward deps; `check-layers` green.
+- [x] All workspace gates green.
 
 ### C1 ships (done)
 
@@ -119,13 +170,12 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 ### C2 wires (fix-pass complete)
 
 - [ ] EPMD registration: DREAM node visible to `erl -name` (visible-node mode).
-      Scheduled for v0.5. Engineering reason: EPMD registration requires the
-      inbound-connection acceptor half of the dist handshake. The acceptor
-      ships in erly: `erly-erldist-tokio` provides `DistListener`/`bind`/
-      `accept_handshake` and `erly-node-tokio` provides EPMD-registered
-      inbound accept. Visible-node mode is the Phoenix LiveView clustered
-      acceptance target and lands as v0.5 chunks C1 (inbound acceptor +
-      handshake-as-receiver) and C2 (EPMD `ALIVE2_REQ` + `DFlag::Published`).
+      Scheduled for v0.5 C2. The inbound-connection acceptor half of the dist
+      handshake now ships in DREAM (v0.5 C1: `DistServer` wraps
+      `erly-erldist-tokio`'s `bind`/`DistListener`/`accept_handshake`). C2 swaps
+      C1's `bind_without_epmd` for the EPMD-registering `bind` (`ALIVE2_REQ`) and
+      flips `DistServer::with_visibility(true)` (`DFlag::Published`). Visible-node
+      mode is the Phoenix LiveView clustered acceptance target.
 - [x] REG_SEND name lookup via registered-name table (introduced by `dreamvm-node`
       C2; `DreamNode::route_reg_send` resolves names and delivers to mailboxes).
 - [x] Wakeup propagation for remote SEND to Waiting processes: SEND, SEND_SENDER,
