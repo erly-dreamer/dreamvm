@@ -4,15 +4,24 @@
 #   cargo xtask gen-mnesia-fixtures
 #   cargo xtask gen-mnesia-oracle
 #
-# OTP release: 28
+# OTP release: 29
 # Probe:       crates/xtask/oracles/mnesia/probe.erl
 # Fixtures:    crates/erly-mnesia/tests/fixtures/
 #
 # Schema is per-entry-tagged via `kind`:
-#   kind = "table" -- one per (fixture, table); fields:
+#   kind = "table"   -- one per (fixture, table); fields:
 #     fixture, table, table_type, storage,
 #     records_hex (term_to_binary per record, hex, sorted lex).
-#   kind = "dir"   -- one per fixture; fields:
+#   kind = "cstruct" -- one per (fixture, user table); the
+#     eight audit-added typed #cstruct{} fields:
+#     access_mode, load_order, majority, local_content,
+#     snmp_hex, user_properties_hex, frag_properties_hex,
+#     storage_properties_hex (the four *_hex are
+#     term_to_binary/1 of the stored open-shape term).
+#   kind = "node"    -- one per (fixture, user table, node);
+#     OTP's mnesia_lib:storage_type_at_node/2 class per node
+#     appearing in any replica list (drives storage_for_node).
+#   kind = "dir"     -- one per fixture; fields:
 #     fixture, table_count, files (sorted basenames).
 
 [[entry]]
@@ -40,6 +49,46 @@ storage = "ram_copies"
 records_hex = []
 
 [[entry]]
+kind = "cstruct"
+fixture = "schema-only"
+table = "audit_trail"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "schema-only"
+table = "audit_trail"
+node = "nonode@nohost"
+storage = "disc_copies"
+
+[[entry]]
+kind = "cstruct"
+fixture = "schema-only"
+table = "memcache"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "schema-only"
+table = "memcache"
+node = "nonode@nohost"
+storage = "ram_copies"
+
+[[entry]]
 kind = "dir"
 fixture = "schema-only"
 table_count = 2
@@ -60,6 +109,26 @@ table = "accounts"
 table_type = "set"
 storage = "disc_copies"
 records_hex = ["83680477086163636f756e747361016b000575736572316164", "83680477086163636f756e747361026b0005757365723261c8", "83680477086163636f756e747361046b000575736572346200000190", "83680477086163636f756e747361056b0005757365723562000001f4", "83680477086163636f756e747361066b0005757365723662000004b0", "83680477086163636f756e747361076b000575736572376200000578", "83680477086163636f756e747361086b000575736572386200000640", "83680477086163636f756e747361096b000575736572396200000708", "83680477086163636f756e7473610a6b000675736572313062000007d0"]
+
+[[entry]]
+kind = "cstruct"
+fixture = "disc-copies-typical"
+table = "accounts"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "disc-copies-typical"
+table = "accounts"
+node = "nonode@nohost"
+storage = "disc_copies"
 
 [[entry]]
 kind = "dir"
@@ -84,6 +153,26 @@ storage = "disc_only_copies"
 records_hex = ["8368037705626c6f627361016d00000006626c6f622d31", "8368037705626c6f627361026d00000006626c6f622d32", "8368037705626c6f627361036d00000006626c6f622d33", "8368037705626c6f627361046d00000006626c6f622d34", "8368037705626c6f627361056d00000006626c6f622d35", "8368037705626c6f627361066d00000006626c6f622d36", "8368037705626c6f627361076d00000006626c6f622d37", "8368037705626c6f627361086d00000006626c6f622d38"]
 
 [[entry]]
+kind = "cstruct"
+fixture = "disc-only-typical"
+table = "blobs"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "disc-only-typical"
+table = "blobs"
+node = "nonode@nohost"
+storage = "disc_only_copies"
+
+[[entry]]
 kind = "dir"
 fixture = "disc-only-typical"
 table_count = 1
@@ -106,7 +195,300 @@ storage = "disc_copies"
 records_hex = ["8368037704746167737704626574617703726564", "8368037704746167737704626574617704626c7565", "8368037704746167737705616c7068617703726564", "8368037704746167737705616c7068617704626c7565", "8368037704746167737705616c7068617704676f6c64", "8368037704746167737705616c7068617705677265656e", "836803770474616773770564656c7461770673696c766572", "836803770474616773770567616d6d617703726564", "836803770474616773770567616d6d617704626c7565", "836803770474616773770567616d6d617705677265656e"]
 
 [[entry]]
+kind = "cstruct"
+fixture = "bag-typical"
+table = "tags"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "bag-typical"
+table = "tags"
+node = "nonode@nohost"
+storage = "disc_copies"
+
+[[entry]]
 kind = "dir"
 fixture = "bag-typical"
 table_count = 1
 files = ["DECISION_TAB.LOG", "LATEST.LOG", "schema.DAT", "tags.DCD", "tags.DCL"]
+
+[[entry]]
+kind = "table"
+fixture = "cstruct-fields"
+table = "schema"
+table_type = "set"
+storage = "disc_copies"
+records_hex = []
+
+[[entry]]
+kind = "table"
+fixture = "cstruct-fields"
+table = "hetero"
+table_type = "set"
+storage = "disc_copies"
+records_hex = []
+
+[[entry]]
+kind = "table"
+fixture = "cstruct-fields"
+table = "fragged"
+table_type = "set"
+storage = "ram_copies"
+records_hex = []
+
+[[entry]]
+kind = "table"
+fixture = "cstruct-fields"
+table = "fragged_frag2"
+table_type = "set"
+storage = "ram_copies"
+records_hex = []
+
+[[entry]]
+kind = "table"
+fixture = "cstruct-fields"
+table = "fragged_frag3"
+table_type = "set"
+storage = "ram_copies"
+records_hex = []
+
+[[entry]]
+kind = "table"
+fixture = "cstruct-fields"
+table = "fragged_frag4"
+table_type = "set"
+storage = "ram_copies"
+records_hex = []
+
+[[entry]]
+kind = "table"
+fixture = "cstruct-fields"
+table = "userprops"
+table_type = "set"
+storage = "ram_copies"
+records_hex = []
+
+[[entry]]
+kind = "table"
+fixture = "cstruct-fields"
+table = "localc"
+table_type = "set"
+storage = "disc_copies"
+records_hex = []
+
+[[entry]]
+kind = "table"
+fixture = "cstruct-fields"
+table = "props"
+table_type = "set"
+storage = "disc_copies"
+records_hex = []
+
+[[entry]]
+kind = "table"
+fixture = "cstruct-fields"
+table = "ro"
+table_type = "set"
+storage = "ram_copies"
+records_hex = []
+
+[[entry]]
+kind = "cstruct"
+fixture = "cstruct-fields"
+table = "hetero"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "cstruct-fields"
+table = "hetero"
+node = "ghost@nohost"
+storage = "ram_copies"
+
+[[entry]]
+kind = "node"
+fixture = "cstruct-fields"
+table = "hetero"
+node = "nonode@nohost"
+storage = "disc_copies"
+
+[[entry]]
+kind = "cstruct"
+fixture = "cstruct-fields"
+table = "fragged"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836c000000066802770a626173655f7461626c657707667261676765646802770b666f726569676e5f6b65797709756e646566696e65646802770b686173685f6d6f64756c6577106d6e657369615f667261675f686173686802770a686173685f73746174656805770a686173685f737461746561046101610277067068617368326802770b6e5f667261676d656e74736104680277096e6f64655f706f6f6c6c00000001770d6e6f6e6f6465406e6f686f73746a6a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "cstruct-fields"
+table = "fragged"
+node = "nonode@nohost"
+storage = "ram_copies"
+
+[[entry]]
+kind = "cstruct"
+fixture = "cstruct-fields"
+table = "fragged_frag2"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836c000000016802770a626173655f7461626c657707667261676765646a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "cstruct-fields"
+table = "fragged_frag2"
+node = "nonode@nohost"
+storage = "ram_copies"
+
+[[entry]]
+kind = "cstruct"
+fixture = "cstruct-fields"
+table = "fragged_frag3"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836c000000016802770a626173655f7461626c657707667261676765646a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "cstruct-fields"
+table = "fragged_frag3"
+node = "nonode@nohost"
+storage = "ram_copies"
+
+[[entry]]
+kind = "cstruct"
+fixture = "cstruct-fields"
+table = "fragged_frag4"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836c000000016802770a626173655f7461626c657707667261676765646a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "cstruct-fields"
+table = "fragged_frag4"
+node = "nonode@nohost"
+storage = "ram_copies"
+
+[[entry]]
+kind = "cstruct"
+fixture = "cstruct-fields"
+table = "userprops"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836c00000002680277056f776e65727705616c6963656802770374746c613c6a"
+frag_properties_hex = "836a"
+storage_properties_hex = "836c00000001680277036574736c00000001770a636f6d707265737365646a6a"
+
+[[entry]]
+kind = "node"
+fixture = "cstruct-fields"
+table = "userprops"
+node = "nonode@nohost"
+storage = "ram_copies"
+
+[[entry]]
+kind = "cstruct"
+fixture = "cstruct-fields"
+table = "localc"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = true
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "cstruct-fields"
+table = "localc"
+node = "nonode@nohost"
+storage = "disc_copies"
+
+[[entry]]
+kind = "cstruct"
+fixture = "cstruct-fields"
+table = "props"
+access_mode = "read_write"
+load_order = 7
+majority = true
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "cstruct-fields"
+table = "props"
+node = "nonode@nohost"
+storage = "disc_copies"
+
+[[entry]]
+kind = "cstruct"
+fixture = "cstruct-fields"
+table = "ro"
+access_mode = "read_only"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "cstruct-fields"
+table = "ro"
+node = "nonode@nohost"
+storage = "ram_copies"
+
+[[entry]]
+kind = "dir"
+fixture = "cstruct-fields"
+table_count = 9
+files = ["LATEST.LOG", "hetero.DCD", "localc.DCD", "props.DCD", "schema.DAT"]

@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use erly_dets::DetsObject;
 use erly_etf::Term;
-use erly_mnesia::{DclOp, MnesiaDirectory, Storage, TableType, TableView};
+use erly_mnesia::{AccessMode, DclOp, MnesiaDirectory, Storage, TableType, TableView};
 use erly_symbols::Atom;
 use serde::Deserialize;
 
@@ -38,6 +38,26 @@ enum OracleEntry {
         table_type: String,
         storage: String,
         records_hex: Vec<String>,
+    },
+    #[serde(rename = "cstruct")]
+    Cstruct {
+        fixture: String,
+        table: String,
+        access_mode: String,
+        load_order: i64,
+        majority: bool,
+        local_content: bool,
+        snmp_hex: String,
+        user_properties_hex: String,
+        frag_properties_hex: String,
+        storage_properties_hex: String,
+    },
+    #[serde(rename = "node")]
+    Node {
+        fixture: String,
+        table: String,
+        node: String,
+        storage: String,
     },
     #[serde(rename = "dir")]
     Dir {
@@ -85,6 +105,27 @@ fn storage_str(s: &Storage) -> &'static str {
         Storage::DiscCopies { .. } => "disc_copies",
         Storage::DiscOnlyCopies { .. } => "disc_only_copies",
         Storage::External { .. } => "external_copies",
+    }
+}
+
+fn access_mode_str(m: AccessMode) -> &'static str {
+    match m {
+        AccessMode::ReadWrite => "read_write",
+        AccessMode::ReadOnly => "read_only",
+    }
+}
+
+/// Render `storage_for_node`'s answer the way OTP's
+/// `mnesia_lib:storage_type_at_node/2` renders it: each native class
+/// by its atom name, an external backend by its alias atom, and a
+/// node holding no replica as `unknown`.
+fn storage_for_node_str(s: Option<&Storage>) -> String {
+    match s {
+        None => "unknown".to_string(),
+        Some(Storage::RamCopies { .. }) => "ram_copies".to_string(),
+        Some(Storage::DiscCopies { .. }) => "disc_copies".to_string(),
+        Some(Storage::DiscOnlyCopies { .. }) => "disc_only_copies".to_string(),
+        Some(Storage::External { backend, .. }) => backend.as_str().to_string(),
     }
 }
 
@@ -331,7 +372,10 @@ fn oracle_matches_every_fixture() {
     let mut openers: HashMap<String, MnesiaDirectory> = HashMap::new();
     for entry in &oracle.entry {
         let fixture = match entry {
-            OracleEntry::Table { fixture, .. } | OracleEntry::Dir { fixture, .. } => fixture,
+            OracleEntry::Table { fixture, .. }
+            | OracleEntry::Cstruct { fixture, .. }
+            | OracleEntry::Node { fixture, .. }
+            | OracleEntry::Dir { fixture, .. } => fixture,
         };
         if !openers.contains_key(fixture) {
             let path = dirs.join(fixture);
@@ -426,6 +470,91 @@ fn oracle_matches_every_fixture() {
                         "{fixture}/{table}: record {i} hex mismatch\n  ours:   {ours}\n  oracle: {theirs}"
                     );
                 }
+            }
+            OracleEntry::Cstruct {
+                fixture,
+                table,
+                access_mode,
+                load_order,
+                majority,
+                local_content,
+                snmp_hex,
+                user_properties_hex,
+                frag_properties_hex,
+                storage_properties_hex,
+            } => {
+                let dir = openers.get(fixture).unwrap();
+                let name: Atom = table.parse().expect("valid atom name");
+                let cstruct = dir
+                    .schema()
+                    .get(&name)
+                    .unwrap_or_else(|| panic!("{fixture}: schema missing table `{table}`"));
+
+                assert_eq!(
+                    access_mode_str(cstruct.access_mode),
+                    access_mode,
+                    "{fixture}/{table}: access_mode mismatch"
+                );
+                assert_eq!(
+                    cstruct.load_order, *load_order,
+                    "{fixture}/{table}: load_order mismatch"
+                );
+                assert_eq!(
+                    cstruct.majority, *majority,
+                    "{fixture}/{table}: majority mismatch"
+                );
+                assert_eq!(
+                    cstruct.local_content, *local_content,
+                    "{fixture}/{table}: local_content mismatch"
+                );
+
+                // The four open-shape fields are compared as
+                // term_to_binary hex: erly re-encodes its decoded Term
+                // through erly_etf and must match OTP's stored bytes
+                // exactly. Absent fields decode to Term::Nil, which
+                // OTP also stores as [] (836a), so the comparison holds
+                // for both the populated and the default case.
+                assert_eq!(
+                    hex(&erly_etf::encode_with_prefix(&cstruct.snmp)),
+                    *snmp_hex,
+                    "{fixture}/{table}: snmp term_to_binary mismatch"
+                );
+                assert_eq!(
+                    hex(&erly_etf::encode_with_prefix(&cstruct.user_properties)),
+                    *user_properties_hex,
+                    "{fixture}/{table}: user_properties term_to_binary mismatch"
+                );
+                assert_eq!(
+                    hex(&erly_etf::encode_with_prefix(&cstruct.frag_properties)),
+                    *frag_properties_hex,
+                    "{fixture}/{table}: frag_properties term_to_binary mismatch"
+                );
+                assert_eq!(
+                    hex(&erly_etf::encode_with_prefix(&cstruct.storage_properties)),
+                    *storage_properties_hex,
+                    "{fixture}/{table}: storage_properties term_to_binary mismatch"
+                );
+            }
+            OracleEntry::Node {
+                fixture,
+                table,
+                node,
+                storage,
+            } => {
+                let dir = openers.get(fixture).unwrap();
+                let name: Atom = table.parse().expect("valid atom name");
+                let cstruct = dir
+                    .schema()
+                    .get(&name)
+                    .unwrap_or_else(|| panic!("{fixture}: schema missing table `{table}`"));
+                let node_atom: Atom = node.parse().expect("valid node atom");
+                let classified = cstruct.storage_for_node(&node_atom);
+                assert_eq!(
+                    &storage_for_node_str(classified.as_ref()),
+                    storage,
+                    "{fixture}/{table}: storage_for_node({node}) mismatch \
+                     (OTP says `{storage}`)"
+                );
             }
             OracleEntry::Dir {
                 fixture,
