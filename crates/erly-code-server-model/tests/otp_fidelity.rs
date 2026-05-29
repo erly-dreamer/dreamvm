@@ -1,18 +1,24 @@
 //! OTP-fidelity property tests for `erly-code-server-model`.
 //!
 //! These tests encode documented OTP post-conditions for each `would_*`
-//! operation as checkable invariants. The motivation: the recently-fixed
-//! deleted-state load bug (`would_load` from a `current=None, old=Some(v_old),
-//! holders=non-empty` snapshot yielding `LoadedAlongsideOld`) was not caught by
-//! the existing unit tests or the two snapshot-shape invariant proptests in
-//! `proptest.rs`. The existing tests verified that the snapshot *structure*
-//! satisfied shape invariants, but did not verify per-outcome *post-conditions*
-//! that encode OTP behaviour directly.
+//! operation as checkable invariants. Per-outcome *post-conditions* that
+//! encode OTP behaviour directly catch bugs the snapshot-shape invariant
+//! proptests in `proptest.rs` do not: those verify the snapshot *structure*
+//! stays valid, not that each outcome matches what OTP actually does.
+//!
+//! Group C anchors the deleted-state load semantics: loading a different label
+//! into a module in the deleted state (`current=None, old=Some(v_old)`)
+//! succeeds and preserves the old slot, because `erlang:finish_loading/1`'s
+//! `not_purged` guard is `curr.code_hdr && old.code_hdr` -- slot occupancy,
+//! not refcount -- and `curr.code_hdr` is NULL in the deleted state.
 //!
 //! Reference sources cited inline:
 //!   - `code_server.erl:323-329` -- module_loaded check before auto-purge.
-//!   - `code_server.erl:1348-1356` -- `erlang:finish_loading/1` refcount path.
-//!   - `code_server.erl:339-346` -- load result handling.
+//!   - `beam_bif_load.c:446` -- `erlang:finish_loading/1`'s `not_purged`
+//!     guard: `curr.code_hdr && old.code_hdr` (slot occupancy).
+//!   - `beam_bif_load.c:2468-2475` -- `beam_make_current_old`: old slot left
+//!     untouched when `curr.code_hdr` is NULL.
+//!   - `beam_load.c:307,315` -- `erts_finish_loading` writes `curr` only.
 //!   - `do_finish_loading/2` in `code_server.erl` -- atomic_load per-module pass.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -181,8 +187,9 @@ fn apply_op(snap: &Snapshot, op: &Op) -> Snapshot {
 
 // For every outcome of `would_load`, assert the documented OTP post-condition.
 //
-// Reference: `code_server.erl:323-329` (load dispatch), `:1348-1356`
-// (finish_loading refcount), `:339-346` (load result handling).
+// Reference: `code_server.erl:323-329` (load dispatch), `:339-346` (load
+// result handling); `beam_bif_load.c:446` (finish_loading's `not_purged`
+// slot-occupancy guard).
 proptest! {
     #[test]
     fn load_outcome_post_conditions(
@@ -557,27 +564,32 @@ proptest! {
 }
 
 // ---------------------------------------------------------------------------
-// Group C: the LoadedAlongsideOld forbidden state
+// Group C: deleted-state load preserves old (real OTP fidelity)
 // ---------------------------------------------------------------------------
 
-// The property that would have caught the deleted-state load bug fixed in the
-// "fix(erly-code-server-model): correct deleted-state load semantics" commit.
+// The property anchoring the deleted-state load fix.
 //
-// The forbidden OTP state: a module has `current=Some(_)`, `old=Some(v_old)`,
-// `holders_of_old` **preserved from a deleted-state snapshot** after a load.
-// In real OTP, loading into a deleted state with live holders fails with
-// `{not_purged, [Mod]}` (`code_server.erl:1348-1356`); it never produces a
-// state where both slots are full and old holders are carried forward.
+// Loading a *different* label into a module in the deleted state
+// (`current=None, old=Some(v_old)`) SUCCEEDS and PRODUCES the state
+// `current=Some(new), old=Some(v_old)` with `holders_of_old` carried forward
+// -- exactly the shape an earlier model wrongly treated as "forbidden".
+//
+// OTP fidelity: `erlang:finish_loading/1`'s `not_purged` guard is
+// `curr.code_hdr && old.code_hdr` (`beam_bif_load.c:446`). In the deleted
+// state `curr.code_hdr` is NULL, so the guard short-circuits to false and the
+// load succeeds regardless of holders. `beam_make_current_old`
+// (`beam_bif_load.c:2468-2475`) skips the make-current-old block when
+// `curr.code_hdr` is NULL and returns NIL, leaving the OLD slot untouched.
 //
 // Method: run an arbitrary op sequence starting from an arbitrary pre-seeded
-// snapshot (not just `Snapshot::default()`) so that deleted-state-with-holders
-// input shapes can arise. At each step where the previous state for the
-// operated-on module was `current=None, old=Some(_), holders=non-empty`,
-// assert the post-condition: the new snapshot must NOT have both slots full
-// with the old label preserved.
+// snapshot (not just `Snapshot::default()`) so deleted-state-with-holders
+// input shapes arise. At each step where the previous state for the operated-on
+// module was `current=None, old=Some(_), holders=non-empty` and the op is a
+// Load with a label differing from the old slot, assert the post-condition:
+// both slots full, the old label and its holders preserved exactly.
 proptest! {
     #[test]
-    fn load_from_deleted_state_with_holders_never_produces_forbidden_state(
+    fn load_from_deleted_state_with_holders_preserves_old(
         pre_state in arb_pre_state(),
         ops in arb_module_set().prop_flat_map(arb_op_sequence),
     ) {
@@ -600,25 +612,27 @@ proptest! {
             let prev_state = snap.modules.get(op.module()).cloned();
             let new_snap = apply_op(&snap, op);
 
-            // The interesting case: module was in deleted state with holders.
-            // Assert the forbidden OTP state is never produced: both slots full
-            // with the old label intact and holders carried forward.
-            // After the fix, a load here returns NotPurged (snap unchanged) or
-            // InitialLoad with old=None -- never the alongside-old shape.
-            if let Some(prev) = &prev_state
+            // The interesting case: module was in deleted state with holders,
+            // and the op is a Load with a label that differs from the old slot.
+            // Assert the real OTP post-state: new code occupies current, the old
+            // version and its holders are preserved untouched (no purge).
+            if let (Some(prev), Op::Load { version, .. }) = (&prev_state, op)
                 && prev.current.is_none()
-                && prev.old.is_some()
+                && let Some(prev_old) = &prev.old
                 && !prev.holders_of_old.is_empty()
-                && let Some(new_state) = new_snap.modules.get(op.module())
+                && version != prev_old
             {
-                prop_assert!(
-                    !(new_state.current.is_some()
-                        && new_state.old == prev.old
-                        && !new_state.holders_of_old.is_empty()),
-                    "Forbidden OTP state produced: load from deleted-state-with-holders \
-                     yielded both slots full with old label preserved.\n\
-                     prev={prev:?}\nop={op:?}\nnew={new_state:?}"
-                );
+                let new_state = new_snap.modules.get(op.module())
+                    .expect("module present after deleted-state load");
+                prop_assert_eq!(&new_state.current, &Some(version.clone()),
+                    "deleted-state load: new code occupies the current slot.\n\
+                     prev={:?}\nop={:?}\nnew={:?}", prev, op, new_state);
+                prop_assert_eq!(&new_state.old, &Some(prev_old.clone()),
+                    "deleted-state load: the old version is preserved untouched.\n\
+                     prev={:?}\nop={:?}\nnew={:?}", prev, op, new_state);
+                prop_assert_eq!(&new_state.holders_of_old, &prev.holders_of_old,
+                    "deleted-state load: holders of old are carried forward (no purge).\n\
+                     prev={:?}\nop={:?}\nnew={:?}", prev, op, new_state);
             }
 
             snap = new_snap;

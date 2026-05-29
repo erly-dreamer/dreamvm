@@ -184,9 +184,8 @@ fn would_load_in_deleted_state_with_holders_succeeds_and_preserves_old() {
     // touching `old`.
     //
     // Correct post-state: current=Some("2.0.0"), old=Some("1.0.0"),
-    // holders_of_old preserved. (This is the state the now-deleted
-    // `load_from_deleted_state_with_holders_never_produces_forbidden_state`
-    // test wrongly called "forbidden".)
+    // holders_of_old preserved. (An earlier model wrongly called this state
+    // "forbidden"; the otp_fidelity Group C property now asserts it directly.)
     let module = atom("myapp");
     let pid_a = pid("node@host", 7, 0);
     let mut holders = BTreeSet::new();
