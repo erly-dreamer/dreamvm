@@ -805,6 +805,55 @@ fn decode_spec(payload: Term, line: u32) -> Result<Spec, DbgiError> {
     }
 }
 
+/// Extract the declaration-order type-variable names from the third element
+/// of a `{Name, Body, [Vars]}` type payload.
+///
+/// Each entry is a `{var, ANNO, Name}` term; the names are preserved verbatim
+/// in declaration order, including phantom params (`_ignored`) and the LHS of
+/// an `ann_type` annotation. Both Erlang (`erl_parse.yrl` `build_typed_attribute`,
+/// producing `{TypeName, Type, Args}`) and Elixir (`kernel/typespec.ex`,
+/// producing `type = {name, spec, vars}`) emit this shape.
+///
+/// `reason` distinguishes the `type` and `opaque` error contexts.
+fn decode_type_vars(term: &Term, reason: &'static str) -> Result<Vec<Atom>, DbgiError> {
+    let elements = match term {
+        Term::Nil => return Ok(Vec::new()),
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => elements,
+        other => {
+            return Err(DbgiError::UnexpectedShape {
+                reason,
+                payload: describe(other),
+            });
+        }
+    };
+    let mut vars = Vec::with_capacity(elements.len());
+    for entry in elements {
+        match entry {
+            Term::Tuple(parts)
+                if parts.len() == 3
+                    && matches!(&parts[0], Term::Atom(a) if a.as_str() == "var") =>
+            {
+                match &parts[2] {
+                    Term::Atom(name) => vars.push(name.clone()),
+                    other => {
+                        return Err(DbgiError::UnexpectedShape {
+                            reason: "type var name not an atom",
+                            payload: describe(other),
+                        });
+                    }
+                }
+            }
+            other => {
+                return Err(DbgiError::UnexpectedShape {
+                    reason: "type var not a {var, _, Name} term",
+                    payload: describe(other),
+                });
+            }
+        }
+    }
+    Ok(vars)
+}
+
 /// Decode a `:type` attribute payload, determining visibility from the
 /// exported-type set.
 ///
@@ -826,19 +875,9 @@ fn decode_typedef(
                     });
                 }
             };
-            // Arity is the number of type variables (element 2 is the list).
-            let arity = match &elems[2] {
-                Term::Nil => 0u32,
-                Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
-                    elements.len() as u32
-                }
-                other => {
-                    return Err(DbgiError::UnexpectedShape {
-                        reason: "type vars not a proper list",
-                        payload: describe(other),
-                    });
-                }
-            };
+            // Element 2 is the declaration-order var list; preserve the names.
+            let vars = decode_type_vars(&elems[2], "type vars")?;
+            let arity = vars.len() as u32;
             let is_exported = exported.contains(&(name.as_str().to_owned(), arity));
             let visibility = if is_exported {
                 TypeVisibility::Type
@@ -848,6 +887,7 @@ fn decode_typedef(
             Ok(TypeDef {
                 name,
                 arity,
+                vars,
                 visibility,
                 definition: elems[1].clone(),
                 line,
@@ -877,21 +917,12 @@ fn decode_typedef_opaque(payload: Term, line: u32) -> Result<TypeDef, DbgiError>
                     });
                 }
             };
-            let arity = match &elems[2] {
-                Term::Nil => 0u32,
-                Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
-                    elements.len() as u32
-                }
-                other => {
-                    return Err(DbgiError::UnexpectedShape {
-                        reason: "opaque type vars not a proper list",
-                        payload: describe(other),
-                    });
-                }
-            };
+            let vars = decode_type_vars(&elems[2], "opaque type vars")?;
+            let arity = vars.len() as u32;
             Ok(TypeDef {
                 name,
                 arity,
+                vars,
                 visibility: TypeVisibility::Opaque,
                 definition: elems[1].clone(),
                 line,

@@ -292,6 +292,15 @@ pub struct TypeDef {
     pub name: Atom,
     /// Type arity (number of type parameters).
     pub arity: u32,
+    /// Type-variable names in declaration order, extracted from the third
+    /// element of the absform `{Name, Body, [Vars]}` payload.
+    ///
+    /// Carries the parameters verbatim, including phantom params (declared
+    /// but unused in the body, e.g. `_ignored`) and annotation-only vars.
+    /// `vars.len() == arity` always holds. Consumers should source the
+    /// declaration-order parameter list from here rather than reconstructing
+    /// it from the body, which loses phantoms and declaration order.
+    pub vars: Vec<Atom>,
     /// Visibility: public, private, or opaque.
     pub visibility: TypeVisibility,
     /// Raw type definition Term.

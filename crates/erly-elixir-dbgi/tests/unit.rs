@@ -360,6 +360,95 @@ fn type_form_decoded_correctly() {
 }
 
 #[test]
+fn type_form_preserves_declaration_order_vars() {
+    // Public @type m(a, b) :: {b, a}: the absform payload is
+    // {m, Body, [{var, _, a}, {var, _, b}]}. The decoder must preserve the
+    // declaration-order var list verbatim -- including order and any phantom
+    // names that never appear in the body.
+    let var = |name: &str| tuple(vec![atom("var"), u32_term(0), atom(name)]);
+    let type_form = tuple(vec![
+        atom("attribute"),
+        u32_term(7),
+        atom("type"),
+        tuple(vec![
+            atom("m"),
+            // body {b, a} -- usage order reversed from declaration order
+            tuple(vec![
+                atom("type"),
+                u32_term(7),
+                atom("tuple"),
+                list(vec![var("b"), var("a")]),
+            ]),
+            list(vec![var("a"), var("b")]),
+        ]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(meta, list(vec![type_form]), atom_sym("elixir_v1")).unwrap();
+    assert_eq!(dbgi.types.len(), 1);
+    assert_eq!(dbgi.types[0].arity, 2);
+    let vars: Vec<&str> = dbgi.types[0].vars.iter().map(|v| v.as_str()).collect();
+    assert_eq!(
+        vars,
+        vec!["a", "b"],
+        "declaration order, not body-usage order"
+    );
+}
+
+#[test]
+fn type_form_preserves_phantom_var() {
+    // @type foo(_ignored) :: integer(): the phantom param never appears in
+    // the body, but the absform's 3rd element still carries {var, _, _ignored}.
+    let var = |name: &str| tuple(vec![atom("var"), u32_term(0), atom(name)]);
+    let type_form = tuple(vec![
+        atom("attribute"),
+        u32_term(2),
+        atom("type"),
+        tuple(vec![
+            atom("foo"),
+            atom("integer"),
+            list(vec![var("_ignored")]),
+        ]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(meta, list(vec![type_form]), atom_sym("elixir_v1")).unwrap();
+    assert_eq!(dbgi.types.len(), 1);
+    assert_eq!(dbgi.types[0].arity, 1);
+    let vars: Vec<&str> = dbgi.types[0].vars.iter().map(|v| v.as_str()).collect();
+    assert_eq!(vars, vec!["_ignored"]);
+}
+
+#[test]
+fn opaque_form_preserves_declaration_order_vars() {
+    let var = |name: &str| tuple(vec![atom("var"), u32_term(0), atom(name)]);
+    let opaque_form = tuple(vec![
+        atom("attribute"),
+        u32_term(4),
+        atom("opaque"),
+        tuple(vec![
+            atom("o"),
+            atom("integer"),
+            list(vec![var("k"), var("v")]),
+        ]),
+    ]);
+    let export_type_form = tuple(vec![
+        atom("attribute"),
+        u32_term(4),
+        atom("export_type"),
+        list(vec![tuple(vec![atom("o"), u32_term(2)])]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(
+        meta,
+        list(vec![opaque_form, export_type_form]),
+        atom_sym("elixir_v1"),
+    )
+    .unwrap();
+    assert_eq!(dbgi.types.len(), 1);
+    let vars: Vec<&str> = dbgi.types[0].vars.iter().map(|v| v.as_str()).collect();
+    assert_eq!(vars, vec!["k", "v"]);
+}
+
+#[test]
 fn typep_form_without_export_decoded_as_typep() {
     // Private @typep: {attribute, 5, type, {priv_type, ...}} with no export_type.
     let type_form = tuple(vec![

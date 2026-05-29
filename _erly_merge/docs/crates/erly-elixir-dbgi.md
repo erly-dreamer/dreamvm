@@ -193,6 +193,7 @@ pub struct Spec {
 pub struct TypeDef {
     pub name: Atom,
     pub arity: u32,
+    pub vars: Vec<Atom>,              // declaration-order type params; vars.len() == arity
     pub visibility: TypeVisibility,   // Type | Typep | Opaque
     pub definition: Term,
     pub line: u32,

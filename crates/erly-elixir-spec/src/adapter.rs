@@ -15,19 +15,20 @@
 //!   a single `{type|var|...,ANNO,...}` term, consumed by `parse_type_expr`.
 //! - `Callback.spec` = same shape as `Spec.spec` (Exprs list).
 //!
-//! `TypeDef` does not preserve the type-variable declaration list; params
-//! are reconstructed by collecting `{var,...}` occurrences in the body in
-//! first-appearance order (see [`collect_body_vars`]).
+//! `TypeDef.vars` carries the type-variable declaration list (the
+//! `[Vars]` third element of `{Name, Body, [Vars]}`) in declaration order,
+//! including phantom params and annotation-LHS vars. `TypeDecl::params`
+//! is sourced directly from it -- no body-walk reconstruction.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use erly_elixir_dbgi::{
     Callback as DbgiCallback, ElixirDbgi, Spec as DbgiSpec, TypeDef, TypeVisibility,
 };
-use erly_erl_ast::{Anno, FunctionType, TypeExpr, parse_function_type, parse_type_expr};
+use erly_erl_ast::{Anno, FunctionType, parse_function_type, parse_type_expr};
 use erly_etf::{Term, TermDescription, describe_term};
 use erly_spec::{Callback as SpecCallback, Spec as SpecSpec, SpecDb, TypeDecl, TypeDeclKind};
-use erly_symbols::{Atom, FunctionRef, ModuleRef, TypeRef};
+use erly_symbols::{FunctionRef, ModuleRef, TypeRef};
 
 use crate::error::ElixirSpecError;
 
@@ -133,12 +134,11 @@ fn parse_type_def(
             source: e,
         })?;
 
-    // Reconstruct type-parameter names from the body. erly-elixir-dbgi
-    // does not preserve the declaration-order var list; we walk the body
-    // and collect first-appearance Var names as params. This matches the
-    // Erlang path for the common case; declaration-order divergence is
-    // documented in the crate-level deferred note.
-    let params = collect_body_vars(&body);
+    // erly-elixir-dbgi preserves the declaration-order var list from the
+    // absform `{Name, Body, [Vars]}` third element. Use it directly: it
+    // carries phantom params and annotation-LHS vars verbatim and in
+    // declaration order, matching the Erlang path's contract.
+    let params = td.vars.clone();
 
     let kind = match td.visibility {
         TypeVisibility::Type => TypeDeclKind::Type,
@@ -252,99 +252,13 @@ fn u8_arity(arity: u32, kind: &'static str) -> Result<u8, ElixirSpecError> {
     })
 }
 
-/// Collect type-variable names from a `TypeExpr` body in first-appearance
-/// order. Used to populate `TypeDecl::params` when `erly-elixir-dbgi`
-/// does not preserve the original declaration-order var list.
-///
-/// Walks the body recursively; each `TypeExpr::Var` name is added to the
-/// output if not yet seen.
-fn collect_body_vars(expr: &TypeExpr) -> Vec<Atom> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out: Vec<Atom> = Vec::new();
-    collect_vars_inner(expr, &mut seen, &mut out);
-    out
-}
-
-fn collect_vars_inner(expr: &TypeExpr, seen: &mut HashSet<String>, out: &mut Vec<Atom>) {
-    match expr {
-        TypeExpr::Var { name, .. } => {
-            if seen.insert(name.as_str().to_owned()) {
-                out.push(name.clone());
-            }
-        }
-        TypeExpr::Atom { .. }
-        | TypeExpr::Integer { .. }
-        | TypeExpr::Char { .. }
-        | TypeExpr::BigInteger { .. } => {}
-        TypeExpr::Range { low, high, .. } => {
-            collect_vars_inner(low, seen, out);
-            collect_vars_inner(high, seen, out);
-        }
-        TypeExpr::Binary {
-            base_size, unit, ..
-        } => {
-            collect_vars_inner(base_size, seen, out);
-            collect_vars_inner(unit, seen, out);
-        }
-        TypeExpr::Union { variants, .. } => {
-            for v in variants {
-                collect_vars_inner(v, seen, out);
-            }
-        }
-        TypeExpr::Annotated { body, .. } => {
-            collect_vars_inner(body, seen, out);
-        }
-        TypeExpr::Tuple { elements, .. } => {
-            for e in elements {
-                collect_vars_inner(e, seen, out);
-            }
-        }
-        TypeExpr::Map { entries, .. } => {
-            for entry in entries {
-                collect_vars_inner(&entry.key, seen, out);
-                collect_vars_inner(&entry.value, seen, out);
-            }
-        }
-        TypeExpr::Record {
-            field_overrides, ..
-        } => {
-            for entry in field_overrides {
-                collect_vars_inner(&entry.key, seen, out);
-                collect_vars_inner(&entry.value, seen, out);
-            }
-        }
-        TypeExpr::List { element, .. } => {
-            collect_vars_inner(element, seen, out);
-        }
-        TypeExpr::Call { args, .. } => {
-            for a in args {
-                collect_vars_inner(a, seen, out);
-            }
-        }
-        TypeExpr::Fun { spec, .. } => {
-            use erly_erl_ast::FunctionTypeShape;
-            match spec {
-                FunctionTypeShape::Any => {}
-                FunctionTypeShape::AnyArity { result } => {
-                    collect_vars_inner(result, seen, out);
-                }
-                FunctionTypeShape::Fixed { args, result } => {
-                    for a in args {
-                        collect_vars_inner(a, seen, out);
-                    }
-                    collect_vars_inner(result, seen, out);
-                }
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
+    use erly_erl_ast::TypeExpr;
     use erly_etf::Term;
     use erly_symbols::Atom;
 
@@ -505,11 +419,14 @@ mod tests {
         }
     }
 
-    // Build a dbgi TypeDef from name, arity, visibility, and body Term.
-    fn dbgi_typedef(name: &str, arity: u32, vis: TypeVisibility, body: Term) -> TypeDef {
+    // Build a dbgi TypeDef from name, declaration-order var names, visibility,
+    // and body Term. Arity is derived from the var list, matching the dbgi
+    // invariant `vars.len() == arity`.
+    fn dbgi_typedef(name: &str, vars: &[&str], vis: TypeVisibility, body: Term) -> TypeDef {
         TypeDef {
             name: atom(name),
-            arity,
+            arity: vars.len() as u32,
+            vars: vars.iter().map(|v| atom(v)).collect(),
             visibility: vis,
             definition: body,
             line: 1,
@@ -564,7 +481,7 @@ mod tests {
     fn parse_type_public() {
         // @type my_type :: integer()
         let body = term_integer_type(anno_int(2));
-        let td = dbgi_typedef("my_type", 0, TypeVisibility::Type, body);
+        let td = dbgi_typedef("my_type", &[], TypeVisibility::Type, body);
 
         let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
         let (type_ref, decl, is_exported) =
@@ -581,7 +498,7 @@ mod tests {
     fn parse_type_private() {
         // @typep priv_type :: atom()
         let body = term_atom_type(anno_int(3));
-        let td = dbgi_typedef("priv_type", 0, TypeVisibility::Typep, body);
+        let td = dbgi_typedef("priv_type", &[], TypeVisibility::Typep, body);
 
         let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
         let (_, decl, is_exported) =
@@ -595,7 +512,7 @@ mod tests {
     fn parse_type_opaque() {
         // @opaque token :: binary()
         let body = term_binary_type(anno_int(4));
-        let td = dbgi_typedef("token", 0, TypeVisibility::Opaque, body);
+        let td = dbgi_typedef("token", &[], TypeVisibility::Opaque, body);
 
         let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
         let (_, decl, is_exported) =
@@ -614,16 +531,74 @@ mod tests {
             anno_int(2),
             vec![term_var(a.clone(), "a"), term_integer_type(a)],
         );
-        let td = dbgi_typedef("wrapper", 1, TypeVisibility::Type, body);
+        let td = dbgi_typedef("wrapper", &["a"], TypeVisibility::Type, body);
 
         let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
         let (type_ref, decl, _) =
             parse_type_def(&td, &module).expect("parse_type_def must succeed");
 
         assert_eq!(type_ref.arity(), 1);
-        // Param reconstructed from body var occurrences.
+        // Param sourced from the dbgi declaration-order var list.
         assert_eq!(decl.params.len(), 1);
         assert_eq!(decl.params[0].as_str(), "a");
+    }
+
+    #[test]
+    fn parse_type_preserves_phantom_param() {
+        // @type foo(_ignored) :: integer(): the phantom param never appears
+        // in the body, but dbgi carries it in TypeDef.vars. params must
+        // include it so they agree with the arity (regression: body-walk
+        // reconstruction dropped it, yielding params=[] with arity=1).
+        let body = term_integer_type(anno_int(2));
+        let td = dbgi_typedef("foo", &["_ignored"], TypeVisibility::Type, body);
+
+        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let (type_ref, decl, _) =
+            parse_type_def(&td, &module).expect("parse_type_def must succeed");
+
+        assert_eq!(type_ref.arity(), 1);
+        let params: Vec<&str> = decl.params.iter().map(|p| p.as_str()).collect();
+        assert_eq!(params, vec!["_ignored"]);
+    }
+
+    #[test]
+    fn parse_type_preserves_annotation_lhs_var() {
+        // @type t(x) :: x :: integer(): the only occurrence of x is the LHS
+        // of the `::` annotation, which the body-walk never visited. The
+        // dbgi var list carries it regardless.
+        let a = anno_int(3);
+        let ann_body = Term::Tuple(vec![
+            Term::Atom(atom("ann_type")),
+            a.clone(),
+            proper_list(vec![term_var(a.clone(), "x"), term_integer_type(a)]),
+        ]);
+        let td = dbgi_typedef("t", &["x"], TypeVisibility::Type, ann_body);
+
+        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let (type_ref, decl, _) =
+            parse_type_def(&td, &module).expect("parse_type_def must succeed");
+
+        assert_eq!(type_ref.arity(), 1);
+        let params: Vec<&str> = decl.params.iter().map(|p| p.as_str()).collect();
+        assert_eq!(params, vec!["x"]);
+    }
+
+    #[test]
+    fn parse_type_preserves_declaration_order_over_body_usage() {
+        // @type m(a, b) :: {b, a}: usage order in the body is reversed.
+        // params must follow declaration order [a, b], not body-first-
+        // appearance order [b, a] (the old reconstruction's bug).
+        let a = anno_int(4);
+        let body = term_tuple_type(a.clone(), vec![term_var(a.clone(), "b"), term_var(a, "a")]);
+        let td = dbgi_typedef("m", &["a", "b"], TypeVisibility::Type, body);
+
+        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let (type_ref, decl, _) =
+            parse_type_def(&td, &module).expect("parse_type_def must succeed");
+
+        assert_eq!(type_ref.arity(), 2);
+        let params: Vec<&str> = decl.params.iter().map(|p| p.as_str()).collect();
+        assert_eq!(params, vec!["a", "b"]);
     }
 
     #[test]
@@ -844,7 +819,7 @@ mod tests {
     fn type_with_malformed_body_is_error() {
         // A body that is not a valid type-expression term.
         let garbage = Term::Atom(atom("not_a_type_expr"));
-        let td = dbgi_typedef("bad_type", 0, TypeVisibility::Type, garbage);
+        let td = dbgi_typedef("bad_type", &[], TypeVisibility::Type, garbage);
         let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
         let result = parse_type_def(&td, &module);
         assert!(result.is_err(), "malformed type body should fail");
@@ -860,7 +835,7 @@ mod tests {
     #[test]
     fn opaque_with_malformed_body_is_error() {
         let garbage = Term::Atom(atom("not_a_type_expr"));
-        let td = dbgi_typedef("bad_opaque", 0, TypeVisibility::Opaque, garbage);
+        let td = dbgi_typedef("bad_opaque", &[], TypeVisibility::Opaque, garbage);
         let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
         let result = parse_type_def(&td, &module);
         assert!(result.is_err(), "malformed opaque body should fail");

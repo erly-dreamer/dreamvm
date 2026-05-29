@@ -81,6 +81,10 @@ For each `dbgi.specs` / `dbgi.types` / `dbgi.callbacks` entry:
 - Map `dbgi`'s `TypeDef.visibility` (`Type`/`Typep`/`Opaque`) onto
   `TypeDeclKind` and the `SpecDb.exported_types` set (public `@type` /
   `@opaque`).
+- Source `TypeDecl.params` from `dbgi`'s `TypeDef.vars` (the
+  declaration-order `[Vars]` list from the absform `{Name, Body,
+  [Vars]}`), preserving phantom params and annotation-LHS vars in
+  declaration order -- no body-walk reconstruction.
 - Carry `Callback.is_macro` (the `MACRO-` macrocallback distinction
   dbgi already surfaces).
 
