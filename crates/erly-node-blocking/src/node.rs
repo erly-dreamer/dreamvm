@@ -2662,25 +2662,41 @@ impl NodeCore {
                 })
             }
             "monitors" => {
-                let local_node_atom = Atom::from_utf8(self.name.as_str().as_bytes())
-                    .expect("NodeName already validated UTF-8");
                 let refs = self.monitor_registry.refs_for_source_pid(pid);
                 let terms: Vec<Term> = refs
                     .into_iter()
                     .filter_map(|r| {
-                        self.monitor_registry.get(&r).map(|e| {
-                            let process_atom = Atom::from_utf8(b"process").expect("valid atom");
-                            let target_term = match &e.target {
-                                erly_symbols::MonitorTarget::Pid(p) => Term::Pid(p.clone()),
-                                // OTP returns {process, {RegName, Node}} for named monitors
-                                // (erl_bif_info.c:1810-1814, erlang.erl:8584).
-                                erly_symbols::MonitorTarget::Name(a) => Term::Tuple(vec![
+                        let entry = self.monitor_registry.get(&r)?;
+                        let process_atom = Atom::from_utf8(b"process").expect("valid atom");
+                        // OTP returns {process, {RegName, Node}} for named
+                        // monitors, where Node is where the name lives
+                        // (erl_bif_info.c:1810-1814, erlang.erl:8584). For a
+                        // remote named monitor (`monitor(process, {Name, Node})`,
+                        // recorded via `monitor_named`) that node is the remote
+                        // peer; for a local named monitor it is this node. The
+                        // remote node, when present, is recorded in
+                        // `named_target_node`; fall back to the local node.
+                        let target_node = self.monitor_registry.named_target_node(&r);
+                        let target_term = match (&entry.target, target_node) {
+                            (erly_symbols::MonitorTarget::Pid(p), _) => Term::Pid(p.clone()),
+                            (erly_symbols::MonitorTarget::Name(a), Some(node)) => {
+                                Term::Tuple(vec![
                                     Term::Atom(a.clone()),
-                                    Term::Atom(local_node_atom.clone()),
-                                ]),
-                            };
-                            Term::Tuple(vec![Term::Atom(process_atom), target_term])
-                        })
+                                    Term::Atom(
+                                        Atom::from_utf8(node.as_str().as_bytes())
+                                            .expect("node name is valid UTF-8"),
+                                    ),
+                                ])
+                            }
+                            (erly_symbols::MonitorTarget::Name(a), None) => Term::Tuple(vec![
+                                Term::Atom(a.clone()),
+                                Term::Atom(
+                                    Atom::from_utf8(self.name.as_str().as_bytes())
+                                        .expect("NodeName already validated UTF-8"),
+                                ),
+                            ]),
+                        };
+                        Some(Term::Tuple(vec![Term::Atom(process_atom), target_term]))
                     })
                     .collect();
                 Some(Term::List {

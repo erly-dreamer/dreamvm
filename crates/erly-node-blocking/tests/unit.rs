@@ -2342,6 +2342,49 @@ fn process_info_monitors_named_target_includes_node() {
     node.shutdown().unwrap();
 }
 
+/// `process_info(Pid, monitors)` for `monitor(process, {Name, RemoteNode})`
+/// (a remote named monitor created via `Node::monitor_named`) must report
+/// the REMOTE node, not the local one. OTP's `erl_bif_info.c:1810` builds
+/// `{Name, mic.mi[i].node}` where `node` is where the monitored name lives
+/// -- the remote peer for an outbound named monitor.
+///
+/// Before the fix: the `monitors` handler unconditionally used the local
+/// node atom, so a remote named monitor showed `{Name, LocalNode}`.
+#[test]
+fn process_info_monitors_remote_named_target_uses_remote_node() {
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+    let watcher = node.local_pid();
+    let _ = node.subscribe(watcher.clone());
+
+    // Monitor a registered name on a remote peer. The peer need not be
+    // connected for the monitor registry to record the target node.
+    let target_name = atom("some_service");
+    let remote = node_name("other@127.0.0.1");
+    node.monitor_named(watcher.clone(), target_name.clone(), remote.clone())
+        .expect("monitor_named");
+
+    let key = Term::Atom(atom("monitors"));
+    let reply = node._test_process_info_reply(&watcher, &key);
+
+    let remote_atom = Term::Atom(Atom::from_utf8(remote.as_str().as_bytes()).expect("valid atom"));
+    let expected_entry = Term::Tuple(vec![
+        Term::Atom(atom("process")),
+        Term::Tuple(vec![Term::Atom(target_name), remote_atom]),
+    ]);
+    let monitors_list = Term::List {
+        elements: vec![expected_entry],
+        tail: Box::new(Term::Nil),
+    };
+    let expected = Term::Tuple(vec![Term::Atom(atom("monitors")), monitors_list]);
+
+    assert_eq!(
+        reply, expected,
+        "monitors for a remote named target must carry the remote node; got {reply:?}"
+    );
+
+    node.shutdown().unwrap();
+}
+
 /// F-0003 regression guard: explicit `exit(Pid, normal)` via `Node::exit`
 /// must still kill a non-trapping process.  The `from_link=false` path
 /// must NOT apply the normal-ignore rule.
