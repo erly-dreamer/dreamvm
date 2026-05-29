@@ -11109,4 +11109,133 @@ mod tests {
             assert!(!is_ets_scan_family(f), "{f} is NOT a scan-family op");
         }
     }
+
+    // -----------------------------------------------------------------------
+    // H1b: bs_set_position bounds guard
+    //
+    // `bs_set_position` must reject any saved-position value that exceeds the
+    // total bit length of the match context.  Without the guard, an
+    // out-of-bounds position silently corrupts `bits_remaining()` (usize
+    // subtraction underflow in release builds; panic in debug builds).
+    //
+    // The test drives the real dispatch loop: a 4-byte binary (32 bits) is
+    // converted to a match context in X[0]; X[1] holds the out-of-bounds
+    // position 64.  `BsSetPosition` must produce `InterpError::UnsupportedInstruction`.
+    //
+    // Negative-position case: a position of -1 encodes as `i64` and must
+    // also be rejected before the cast to `usize`.
+    // -----------------------------------------------------------------------
+
+    /// Construct a minimal module that runs `BsStartMatch3 -> BsGetPosition ->
+    /// Move(pos_override) -> BsSetPosition -> Return`.
+    ///
+    /// X[0] = input binary; after start_match X[0] holds the context,
+    /// X[1] holds the saved position 0 from get_position, then Move overwrites
+    /// X[1] with the caller-supplied `bad_pos`, and BsSetPosition tries to
+    /// apply it.
+    fn bs_set_position_oob_module(bad_pos: i64) -> DreamModule {
+        use dreamvm_ir::Label;
+        // Label 1 -> fail branch for start_match (should not trigger since
+        // input is always a binary in this test).
+        let fail = Label(1);
+        let instructions = vec![
+            Instruction::Label { n: 2 },
+            // bs_start_match3 X[0] -> X[0]; fail -> L1.
+            Instruction::BsStartMatch3 {
+                fail,
+                src: Operand::Register(Register::X(0)),
+                live: 1,
+                dst: Register::X(0),
+            },
+            // bs_get_position X[0], X[1], live=1 -- save bit pos 0 into X[1].
+            Instruction::BsGetPosition {
+                ctx: Operand::Register(Register::X(0)),
+                dst: Register::X(1),
+                live: 1,
+            },
+            // Overwrite X[1] with the bad position literal.
+            Instruction::Move {
+                src: Operand::Literal(Term::from(bad_pos)),
+                dst: Register::X(1),
+            },
+            // bs_set_position: try to set the context to `bad_pos`.
+            Instruction::BsSetPosition {
+                ctx: Operand::Register(Register::X(0)),
+                pos: Operand::Register(Register::X(1)),
+            },
+            Instruction::Return,
+            // Fail label (bs_start_match3 branches here on non-binary).
+            Instruction::Label { n: 1 },
+            Instruction::Return,
+        ];
+        let atom_table = make_atom_table();
+        let name = atom_table.intern("bs_set_pos_test").unwrap();
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 6usize); // index of Label{n:1}
+        label_offsets.insert(Label(2), 0usize); // index of Label{n:2}
+        DreamModule {
+            name,
+            functions: Vec::new(),
+            instructions,
+            label_offsets,
+        }
+    }
+
+    #[test]
+    fn bs_set_position_oob_returns_error_not_panic() {
+        // A 4-byte binary has 32 bits.  Position 64 is beyond the end.
+        // Before the fix: debug build panics (usize underflow in bits_remaining);
+        // release build silently corrupts bits_remaining().
+        // After the fix: returns InterpError::UnsupportedInstruction.
+        let module = bs_set_position_oob_module(64);
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        let bin = Term::binary(vec![0xAA, 0xBB, 0xCC, 0xDD]);
+        process.x_regs[0] = bin;
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(
+            matches!(result, Err(InterpError::UnsupportedInstruction { .. })),
+            "bs_set_position with out-of-bounds pos must return UnsupportedInstruction; got {result:?}"
+        );
+    }
+
+    #[test]
+    fn bs_set_position_negative_pos_returns_error() {
+        // A negative saved position is never valid (bit positions are unsigned).
+        // Before the fix: the `new_pos as usize` cast wraps to a huge value,
+        // causing a subsequent bits_remaining() underflow or subtraction panic.
+        // After the fix: the negative check fires before the cast.
+        let module = bs_set_position_oob_module(-1);
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        let bin = Term::binary(vec![0x00, 0x01]);
+        process.x_regs[0] = bin;
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(
+            matches!(result, Err(InterpError::UnsupportedInstruction { .. })),
+            "bs_set_position with negative pos must return UnsupportedInstruction; got {result:?}"
+        );
+    }
+
+    #[test]
+    fn bs_set_position_exact_end_is_valid() {
+        // Position equal to bit_len (the one-past-the-end sentinel) is valid:
+        // it means "at the end, bits_remaining() == 0".  OTP permits this
+        // (bs_get_position on an exhausted context returns bit_len, and
+        // bs_set_position with that value must restore the exhausted state).
+        let module = bs_set_position_oob_module(32); // exactly 32 bits = end of 4-byte binary
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        let bin = Term::binary(vec![0xAA, 0xBB, 0xCC, 0xDD]);
+        process.x_regs[0] = bin;
+        process.ip = 0;
+        // Should succeed (return the value in X[0], which is the context term).
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(
+            result.is_ok(),
+            "bs_set_position at exact bit_len must succeed; got {result:?}"
+        );
+    }
 }

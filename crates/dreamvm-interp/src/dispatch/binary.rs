@@ -332,6 +332,13 @@ pub(crate) fn get_position<P: SchedulingPolicy>(
 }
 
 /// `bs_set_position` -- restore a saved bit position into the match context.
+///
+/// Guards against both negative positions (invalid; would wrap to a huge
+/// `usize` and silently corrupt `bits_remaining()`) and positions beyond
+/// `bit_len` (also invalid; same underflow hazard on the next read).
+/// Positions equal to `bit_len` are valid: they represent an exhausted
+/// context (zero bits remaining), and `bs_get_position` produces them when
+/// called on a fully consumed context.
 pub(crate) fn set_position<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     ctx: &Operand,
@@ -342,6 +349,12 @@ pub(crate) fn set_position<P: SchedulingPolicy>(
     let new_pos = i64::try_from(pos_value).map_err(|_| InterpError::UnsupportedInstruction {
         name: "bs_set_position: position operand was not an integer",
     })?;
+    if new_pos < 0 {
+        return Err(InterpError::UnsupportedInstruction {
+            name: "bs_set_position: position is negative",
+        });
+    }
+    let new_pos = new_pos as usize;
     let mut value = eval_operand(ctx, process)?;
     {
         let context = value
@@ -349,7 +362,12 @@ pub(crate) fn set_position<P: SchedulingPolicy>(
             .ok_or(InterpError::UnsupportedInstruction {
                 name: "bs_set_position: register did not hold a match context",
             })?;
-        context.set_bit_pos(new_pos as usize);
+        if new_pos > context.bit_len() {
+            return Err(InterpError::UnsupportedInstruction {
+                name: "bs_set_position: position exceeds binary length",
+            });
+        }
+        context.set_bit_pos(new_pos);
     }
     store_register(ctx_reg, value, process)?;
     process.ip += 1;
