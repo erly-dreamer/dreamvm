@@ -423,6 +423,17 @@ impl dreamvm_rust_process::RustProcess for SupervisedPgHost {
 /// The bind / EPMD addresses are placeholders: a Mode-A node binds nothing and
 /// registers nowhere (`Node::new` ignores them beyond validation), so the host
 /// task never opens a socket. The DREAM coordinator owns the real transport.
+///
+/// `creation: 1` (not 0): the host's `self_pid` and every pid it allocates carry
+/// the DREAM node's *name* plus creation 1, never the `nonode@nohost` / creation
+/// 0 boot sentinel. So when these pids ride the wire in a captured outbound send
+/// (ERLY-4), the coordinator's C4c encode-time resolver leaves them untouched --
+/// it only rewrites the sentinel. This works because the same node name is used
+/// for the host node, `DreamNode::with_epmd`, and the member pids the BIFs hand
+/// in, and pg routing is name-based. The latent footgun (a host minted under a
+/// name that later diverges from the coordinator's registered identity) is the
+/// same one the C4c `PidGenerator` resolution owns; see
+/// `docs/crates/dreamvm-node.md` "Added at v0.5 C4c".
 fn host_node_config(name: NodeName, cookie: String) -> NodeConfig {
     NodeConfig {
         name,

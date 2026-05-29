@@ -237,3 +237,9 @@ and enqueues it to `HostEvent.subscriber`'s mailbox.
   transport rather than exposing an `erly-node-tokio::Node`. The host node's
   identity matches the DREAM node's name so the local DREAM member pids the BIFs
   hand in pass `PgHost`'s `ensure_local` check (`pid.node() == node.name()`).
+  The host node uses creation 1 (not the `nonode@nohost` / 0 boot sentinel), so
+  the host pid + member pids that ride the wire in captured outbound sends
+  (ERLY-4) pass through the coordinator's C4c encode-time resolver untouched --
+  the latent "host name diverges from the coordinator's registered identity"
+  footgun is the same one C4c's `PidGenerator` resolution owns (see
+  `docs/crates/dreamvm-node.md` "Added at v0.5 C4c").

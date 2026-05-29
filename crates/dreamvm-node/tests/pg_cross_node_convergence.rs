@@ -16,13 +16,17 @@
 //! in the *other* node's `get_members` for that group -- observed over the wire,
 //! in both directions.
 //!
-//! Two scenarios, mirroring OTP `pg`'s two convergence paths:
+//! Three scenarios, mirroring OTP `pg`'s convergence paths:
 //!
 //! 1. **join-then-connect** -- node A joins a member, *then* B connects. A's
 //!    `local_data` reply to B's discover carries the member (the full-snapshot
 //!    sync-on-connect path).
 //! 2. **connect-then-join** -- B joins a member *after* the cluster is formed.
 //!    B's `update` delta broadcast carries it (the incremental path).
+//! 3. **leave converges** -- a member that *leaves* on one node disappears from
+//!    the *other* node's `get_members` (the Presence-user-disconnects path:
+//!    leaving must propagate cross-node, not just joining). A's `update` delta
+//!    with a populated `remove` set rides the same capture -> re-emit seam.
 //!
 //! Self-skips when `epmd` is absent on PATH (headless CI convention). Run:
 //!   cargo test -p dreamvm-node --test pg_cross_node_convergence
@@ -255,6 +259,79 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     assert!(
         b.members().contains(&a_member) && b.members().contains(&b_member),
         "B's overlay = local + remote: {:?}",
+        b.members()
+    );
+
+    // --- Scenario 3: leave converges cross-node (the Presence-disconnect path). ---
+    // A's member leaves the group. A broadcasts a `leave` / `update`-with-remove
+    // delta; B must drop the member from its overlay. This is the headline
+    // Presence behavior -- a user disconnecting on one node must disappear from
+    // every node's view, not just joining. Rides the SAME ToPid capture ->
+    // re-emit seam the join path uses (`broadcast_update` with a populated
+    // `remove` set). OTP `pg.erl::leave/3` lines 259-268.
+    let removed = a
+        .handle
+        .leave(EtfTerm::Atom(erl_atom(GROUP)), vec![a_member.clone()])
+        .expect("A leaves its local member");
+    assert!(removed, "A's member was a member, so leave removes it");
+
+    for _ in 0..100 {
+        rt.block_on(async {
+            a.pump().await;
+            b.pump().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        });
+        if !b.members().contains(&a_member) {
+            break;
+        }
+    }
+    assert!(
+        !b.members().contains(&a_member),
+        "node B's get_members must converge to DROP node A's departed pid \
+         (the cross-node leave leg -- the Presence-disconnect path). B sees: {:?}",
+        b.members()
+    );
+    // A's own view drops it immediately (local leave); B still has its own.
+    assert!(
+        !a.members().contains(&a_member),
+        "A's local view drops its own departed member: {:?}",
+        a.members()
+    );
+    assert!(
+        b.members().contains(&b_member),
+        "B's own local member is unaffected by A's leave: {:?}",
+        b.members()
+    );
+
+    // Symmetric: B's member leaves; A must drop it from its remote overlay.
+    let removed = b
+        .handle
+        .leave(EtfTerm::Atom(erl_atom(GROUP)), vec![b_member.clone()])
+        .expect("B leaves its local member");
+    assert!(removed, "B's member was a member, so leave removes it");
+
+    for _ in 0..100 {
+        rt.block_on(async {
+            a.pump().await;
+            b.pump().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        });
+        if !a.members().contains(&b_member) {
+            break;
+        }
+    }
+    assert!(
+        !a.members().contains(&b_member),
+        "node A's get_members must converge to DROP node B's departed pid \
+         (the symmetric cross-node leave leg). A sees: {:?}",
+        a.members()
+    );
+
+    // The group is now empty on both nodes: every join was paired with a leave.
+    assert!(
+        a.members().is_empty() && b.members().is_empty(),
+        "after both members leave, the group is empty cluster-wide: A={:?} B={:?}",
+        a.members(),
         b.members()
     );
 
