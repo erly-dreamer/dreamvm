@@ -175,6 +175,13 @@ where
             for event in &events {
                 inner.rpc.on_event(event);
             }
+            while let Some(out) = inner.rpc.take_outbound() {
+                inner
+                    .adapter
+                    .send(out)
+                    .await
+                    .map_err(|e| map_session_error(SessionError::Adapter(e), call))?;
+            }
 
             match inner.rpc.poll(pending_id) {
                 Status::Ready(reply) => {
@@ -254,6 +261,13 @@ where
 
             for event in &events {
                 inner.rpc.on_event(event);
+            }
+            while let Some(out) = inner.rpc.take_outbound() {
+                inner
+                    .adapter
+                    .send(out)
+                    .await
+                    .map_err(|e| map_session_error(SessionError::Adapter(e), call))?;
             }
 
             match inner.rpc.poll(pending_id) {

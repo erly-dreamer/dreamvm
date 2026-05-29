@@ -67,6 +67,18 @@ enum Mode {
         replies: VecDeque<Term>,
         closed_emitted: bool,
     },
+    /// Emits a caller-supplied event batch on the first `poll` (prepended
+    /// ahead of the synthesised reply), then behaves like [`Mode::Replies`].
+    ///
+    /// Models a peer-initiated event (for example, a `MONITOR_P` against the
+    /// synthesised `self_pid`) arriving in the same poll batch as the reply
+    /// to the in-flight call, so the drive loop must process the injected
+    /// event, drain the resulting auto-reply, AND still resolve the call.
+    InjectThenReply {
+        injected: Option<Vec<DistEvent>>,
+        pending_alias: Option<(Ref, Pid)>,
+        replies: VecDeque<Term>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -177,6 +189,32 @@ impl MockAsyncAdapter {
         (adapter, sent)
     }
 
+    /// Build a `MockAsyncAdapter` that emits `injected` on the first `poll`
+    /// (alongside the synthesised reply), then replies normally.
+    ///
+    /// Used to drive a peer-initiated event into the consumer's drive loop in
+    /// the same batch as the in-flight call's reply -- for example a
+    /// `MONITOR_P` against the synthesised `self_pid`, which the `Rpc` state
+    /// machine answers with a queued `MONITOR_P_EXIT` auto-reply. A correct
+    /// drive loop drains that auto-reply via `take_outbound` and `send`s it,
+    /// which this mock records into the shared `sent` buffer.
+    pub fn inject_then_reply(
+        injected: Vec<DistEvent>,
+        replies: Vec<Term>,
+    ) -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Self {
+            sent: sent.clone(),
+            negotiated_flags: DFlags::default(),
+            mode: Mode::InjectThenReply {
+                injected: Some(injected),
+                pending_alias: None,
+                replies: VecDeque::from(replies),
+            },
+        };
+        (adapter, sent)
+    }
+
     /// Override the flags reported by [`AsyncAdapter::negotiated_flags`].
     ///
     /// Tests exercising consumers that gate on a negotiated capability (for
@@ -228,6 +266,11 @@ impl AsyncAdapter for MockAsyncAdapter {
                 } else {
                     *pending_alias = extract_alias(&msg);
                 }
+                self.sent.lock().unwrap().push(msg);
+                Ok(())
+            }
+            Mode::InjectThenReply { pending_alias, .. } => {
+                *pending_alias = extract_alias(&msg);
                 self.sent.lock().unwrap().push(msg);
                 Ok(())
             }
@@ -289,6 +332,15 @@ impl AsyncAdapter for MockAsyncAdapter {
                 } else {
                     Ok(vec![])
                 }
+            }
+            Mode::InjectThenReply {
+                injected,
+                pending_alias,
+                replies,
+            } => {
+                let mut batch = injected.take().unwrap_or_default();
+                batch.extend(synthesise_alias_reply(pending_alias, replies));
+                Ok(batch)
             }
         }
     }

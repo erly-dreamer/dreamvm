@@ -9,8 +9,10 @@
 //! - Channel close after send surfaces as `NodeDown`.
 //! - `set_timeout` is callable (compile-time check).
 
+use erly_erldist::{DistEvent, DistMessage, MonitorTarget};
 use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
+use erly_symbols::{Pid, Ref};
 
 use erly_cluster_tokio::{ClusterTokioClient, ClusterTokioClientError};
 
@@ -85,6 +87,69 @@ async fn process_list_returns_pid_list() {
     let live = build_live(vec![reply]);
     let result = live.process_list().await.expect("process_list");
     assert_eq!(result.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Outbound auto-reply drain (mirrors erly-cluster's drive loops)
+// ---------------------------------------------------------------------------
+
+/// A peer `MONITOR_P` against the synthesised `self_pid`, arriving in the
+/// same poll batch as the in-flight call's reply, must have its queued
+/// `MONITOR_P_EXIT` auto-reply drained from `take_outbound` and sent.
+///
+/// Without the drain, the peer that ran `erlang:monitor(process, GleaderPid)`
+/// (the `io.erl:1667` path) never receives its `'DOWN'` and hangs. The
+/// blocking sibling drains `take_outbound` after every `on_event` batch
+/// (`erly-cluster/src/lib.rs`); this pins the async drive loop to the same
+/// behaviour.
+#[tokio::test]
+async fn drive_inner_drains_monitor_p_exit_auto_reply() {
+    // Build the rpc up front so we can read its self_pid before handing it to
+    // the client (self_pid comes from a process-global counter, so a separate
+    // mock_rpc would not match the one the client drives).
+    let rpc = mock_rpc();
+    let self_pid = rpc.self_pid().clone();
+
+    let monitorer = Pid::new(
+        erly_symbols::Atom::from_utf8(b"peer@host").expect("atom"),
+        100,
+        0,
+        1,
+    );
+    let mref = Ref::new(
+        erly_symbols::Atom::from_utf8(b"peer@host").expect("atom"),
+        1,
+        &[42, 0, 1],
+    )
+    .expect("ref ids length 3");
+
+    let monitor_event = DistEvent::Message(Box::new(DistMessage::MonitorP {
+        from: monitorer.clone(),
+        to: MonitorTarget::Pid(self_pid.clone()),
+        ref_: mref.clone(),
+    }));
+
+    let (adapter, sent) =
+        MockAsyncAdapter::inject_then_reply(vec![monitor_event], vec![probe_reply()]);
+    let live = ClusterTokioClient::with_adapter(adapter, rpc, mock_peer_info());
+
+    // The call resolves normally (the reply rides the same batch).
+    let result = live.probe().await.expect("probe should resolve");
+    assert_eq!(result.as_str(), "peer@host");
+
+    // And the MONITOR_P_EXIT auto-reply must have been drained and sent.
+    let sent = sent.lock().unwrap();
+    let saw_monitor_exit = sent.iter().any(|m| {
+        matches!(
+            m,
+            DistMessage::MonitorPExit { to, ref_, .. }
+                if *to == monitorer && *ref_ == mref
+        )
+    });
+    assert!(
+        saw_monitor_exit,
+        "drive loop must drain take_outbound and send the MONITOR_P_EXIT; sent={sent:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
