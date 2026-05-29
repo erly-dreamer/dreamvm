@@ -1240,8 +1240,8 @@ pub enum HeapEntry {
         /// Port id.
         id: u64,
     },
-    /// External-format payload (`E<hex_size>:<b64>` or fun-ref
-    /// `Rf<hex_bytes>`). Contents are the raw bytes after decode.
+    /// External-format payload (`E<hex_size>:<b64>` or distributed
+    /// external term `D`). Contents are the raw bytes after decode.
     ExternalFormat(Vec<u8>),
 }
 

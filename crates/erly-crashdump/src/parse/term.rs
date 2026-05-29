@@ -35,7 +35,6 @@
 //! - `P<a.b.c>` -- external pid (same shape as inline)
 //! - `p<n.id>` -- external port (same shape as inline)
 //! - `E<hex_size>:<b64>` -- external-format payload
-//! - `Rf<hex_bytes>` -- fun reference (external-format hex bytes)
 
 use base64::Engine;
 
@@ -108,7 +107,6 @@ fn parse_heap_entry_payload(payload: &str) -> Option<HeapEntry> {
             b'n' => parse_hashmap_node_entry(payload),
             _ => None,
         },
-        b'R' if payload.len() > 1 && bytes[1] == b'f' => parse_fun_ref_entry(payload),
         _ => None,
     }
 }
@@ -415,43 +413,8 @@ fn parse_hashmap_node_entry(payload: &str) -> Option<HeapEntry> {
     }))
 }
 
-fn parse_fun_ref_entry(payload: &str) -> Option<HeapEntry> {
-    let rest = &payload[2..];
-    let end = rest
-        .find(|c: char| !c.is_ascii_hexdigit())
-        .unwrap_or(rest.len());
-    if end == 0 {
-        return None;
-    }
-    let data = hex_decode(&rest[..end])?;
-    Some(HeapEntry::ExternalFormat(data))
-}
-
 fn b64_encoded_len(n: usize) -> usize {
     if n == 0 { 0 } else { n.div_ceil(3) * 4 }
-}
-
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let bytes = s.as_bytes();
-    for chunk in bytes.chunks_exact(2) {
-        let hi = hex_nibble(chunk[0])?;
-        let lo = hex_nibble(chunk[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Some(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -684,12 +647,6 @@ mod tests {
     }
 
     #[test]
-    fn heap_fun_ref_decoded_as_external_format() {
-        let (_, e) = parse_heap_entry("AAAA:Rf0102AABB").unwrap();
-        assert_eq!(e, HeapEntry::ExternalFormat(vec![0x01, 0x02, 0xAA, 0xBB]));
-    }
-
-    #[test]
     fn heap_invalid_address() {
         assert!(parse_heap_entry("ZZZ:t0:").is_none());
     }
@@ -706,14 +663,6 @@ mod tests {
         assert_eq!(b64_encoded_len(3), 4);
         assert_eq!(b64_encoded_len(4), 8);
         assert_eq!(b64_encoded_len(5), 8);
-    }
-
-    #[test]
-    fn hex_decode_bytes() {
-        assert_eq!(hex_decode("01FF").unwrap(), vec![0x01, 0xFF]);
-        assert_eq!(hex_decode("aabb").unwrap(), vec![0xAA, 0xBB]);
-        assert!(hex_decode("0").is_none()); // odd length
-        assert!(hex_decode("0G").is_none()); // bad nibble
     }
 
     // Allocation-cap tests: a corrupt arity/size field with an absurd
