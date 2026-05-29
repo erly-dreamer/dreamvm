@@ -85,7 +85,7 @@ pub struct ModuleState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd)]
-pub struct ModuleVersion(pub String);
+pub struct ModuleVersion(pub Cow<'static, str>);
 ```
 
 The `holders_of_old` set is the load-bearing piece: it captures
