@@ -3365,3 +3365,115 @@ fn honest_stub_sends_init_connect_ack_then_in_sync() {
 
     node.shutdown().unwrap();
 }
+
+/// A `Custom` GlobalStrategy returning `InSync` on an `InitConnect` phase
+/// must send `{init_connect_ack, OurNode, HisTag, MyTag}` BEFORE the
+/// `{in_sync, OurNode, true}`, exactly as `HonestStub` does. OTP 26+ peers
+/// track the connect session via the ack and may cancel the sync without it
+/// (global.erl:1849-1855).
+///
+/// Before the fix: the `Custom` `InSync` response mapped to `SendInSync`
+/// only, skipping the ack -- only `HonestStub` could express ack-then-sync.
+#[test]
+fn custom_strategy_in_sync_on_init_connect_sends_ack_first() {
+    use erly_node_blocking::{GlobalHandler, GlobalPhase, GlobalResponse};
+
+    struct AlwaysInSync;
+    impl GlobalHandler for AlwaysInSync {
+        fn handle(&self, _phase: GlobalPhase, _from: &NodeName) -> GlobalResponse {
+            GlobalResponse::InSync
+        }
+    }
+
+    let cookie = "global_custom_ack_cookie";
+    let node_name_str = "global_custom_node@127.0.0.1";
+    let peer_name_str = "global_custom_peer@127.0.0.1";
+
+    let mut config = make_config_named(node_name_str, 1, cookie);
+    config.mode = NodeMode::Visible;
+    config.global_strategy = GlobalStrategy::Custom(Box::new(AlwaysInSync));
+    let mut node = Node::start_no_epmd(config).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let his_tag = Term::Atom(atom("custom_his_tag_98765"));
+    let peer_pid = make_pid_for_peer(peer_name_str, 1);
+    let init_connect_inner = Term::Tuple(vec![
+        Term::Atom(atom("init_connect")),
+        Term::Tuple(vec![Term::Integer(5), his_tag.clone()]),
+        Term::Atom(atom(peer_name_str)),
+        Term::Tuple(vec![
+            Term::Atom(atom("locker")),
+            Term::Nil,
+            Term::Nil,
+            Term::Pid(peer_pid.clone()),
+        ]),
+    ]);
+    let init_connect_msg = Term::Tuple(vec![Term::Atom(atom("$gen_cast")), init_connect_inner]);
+
+    peer_conn
+        .send(DistMessage::RegSend {
+            from: peer_pid,
+            to_name: atom("global_name_server"),
+            message: init_connect_msg,
+            trace_token: None,
+        })
+        .expect("send init_connect");
+
+    let mut all_events = Vec::new();
+    let drain_deadline = std::time::Instant::now() + Duration::from_millis(800);
+    while std::time::Instant::now() < drain_deadline {
+        let _ = peer_conn.poll(Duration::from_millis(5));
+        let _ = node.poll(Duration::from_millis(5));
+        let mut batch = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        all_events.append(&mut batch);
+        if all_events.len() >= 2 {
+            break;
+        }
+    }
+
+    let reg_sends: Vec<Term> = all_events
+        .into_iter()
+        .filter_map(|ev| {
+            if let erly_erldist::DistEvent::Message(boxed) = ev
+                && let DistMessage::RegSend {
+                    to_name, message, ..
+                } = *boxed
+                && to_name.as_str() == "global_name_server"
+            {
+                return Some(message);
+            }
+            None
+        })
+        .collect();
+
+    assert!(
+        reg_sends.len() >= 2,
+        "Custom InSync on init_connect must send ack + in_sync; got {}: {reg_sends:?}",
+        reg_sends.len()
+    );
+
+    let ack_inner = match &reg_sends[0] {
+        Term::Tuple(els) if els.len() == 4 => els,
+        other => panic!("expected bare 4-tuple init_connect_ack first; got {other:?}"),
+    };
+    assert_eq!(
+        ack_inner[0],
+        Term::Atom(atom("init_connect_ack")),
+        "first message must be init_connect_ack; got {:?}",
+        ack_inner[0]
+    );
+    assert_eq!(
+        ack_inner[2], his_tag,
+        "ack HisTag (position 2) must echo the tag we sent; got {:?}",
+        ack_inner[2]
+    );
+
+    node.shutdown().unwrap();
+}

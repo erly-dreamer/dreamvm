@@ -2394,7 +2394,25 @@ impl NodeCore {
                     }
                 } else {
                     match response {
-                        GlobalResponse::InSync => GlobalAction::SendInSync,
+                        // An `InSync` response on an `InitConnect` phase must
+                        // emit the init_connect_ack BEFORE in_sync, exactly as
+                        // the HonestStub branch does -- OTP 26+ peers track the
+                        // connect session via the ack and may cancel the sync
+                        // without it (global.erl:1849-1855). On any other phase
+                        // (e.g. the peer's own in_sync), a bare in_sync is the
+                        // correct reply.
+                        GlobalResponse::InSync => {
+                            if let GlobalPhase::InitConnect { ref version_tag } = phase {
+                                let his_tag = match version_tag {
+                                    Term::Tuple(els) if els.len() >= 2 => els[1].clone(),
+                                    other => other.clone(),
+                                };
+                                let my_tag = Term::Reference(self.process_registry.allocate_ref());
+                                GlobalAction::SendInitConnectAckThenInSync { his_tag, my_tag }
+                            } else {
+                                GlobalAction::SendInSync
+                            }
+                        }
                         GlobalResponse::Drop => GlobalAction::Drop,
                         GlobalResponse::Disconnect => GlobalAction::Disconnect,
                     }
