@@ -16,6 +16,9 @@ dreamvm-process     = { path = "../dreamvm-process" }
 erly-symbols        = { workspace = true }
 erly-etf            = { workspace = true }
 erly-erldist-tokio  = { workspace = true }
+# Base dist crate: the public `NodeDownReason` carried by `DistEvent::Closed`
+# (re-exported by the tokio facade only after erly's nodedown-reason-reexport).
+erly-erldist        = { workspace = true }
 erly-epmd-tokio     = { workspace = true }
 thiserror           = { workspace = true }
 tokio               = { workspace = true }

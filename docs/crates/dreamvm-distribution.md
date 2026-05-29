@@ -6,7 +6,9 @@ Milestone: v0.3; v0.4 (P2 bignum wire format; C3 RPC deferred); post-v0.4 audit
   v0.5 C1 (inbound acceptor + handshake-as-receiver);
   v0.5 C2 (EPMD registration + visible-node mode);
   v0.5 C3 (per-peer pool primitives: connect_peer / accept_peer +
-  PeerConnection drive/send surface for the node coordinator's unified pool)
+  PeerConnection drive/send surface for the node coordinator's unified pool);
+  v0.5 C4 (split poll into gather/route + per-connection local-origin monitor
+  table + NodeDownCause for the coordinator's concurrent drive + nodedown fan-out)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`; stays at 8 -- pure wire-format, no execution loop)
 
 ## What this crate is
@@ -199,6 +201,42 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
       this node. Threading the assigned creation needs an erly `DistListener`
       accessor; tracked for C3.
 
+### v0.5 C4: gather/route split + nodedown primitives (done)
+
+The node coordinator (L9) owns the concurrent multi-peer drive loop and the
+nodedown fan-out; this L8 wire crate ships the primitives those consume:
+
+- [x] `PeerConnection::poll` split into two phases: `poll_events(read_timeout)`
+      (the socket-I/O gather, calls erly's `poll_with_timeout` so a quiet peer
+      yields promptly instead of blocking a tick interval) and `route_events`
+      (records connection-level link/monitor state, routes via
+      `router::route_message`, flushes replies, reports a close as a
+      `NodeDownCause`). The old single-phase `poll` is retained (it runs the two
+      back-to-back via `poll_peer`) for the `DistClient` / `DistServer`
+      single-peer callers. Letting the coordinator gather all peers concurrently
+      then route sequentially is what unblocks G1's responsive loop without
+      touching this crate's layer.
+- [x] `NodeDownCause` enum: DREAM's L9-facing projection of erly's wire
+      `NodeDownReason` (`DistEvent::Closed { reason }`), so the coordinator maps a
+      disconnect to the correct link/monitor-exit reason
+      (`exit_reason_atom`: `noconnection` for ConnectionClosed / SendNetTickFailed,
+      `net_tick_timeout` for NetTickTimeout) without depending on `erly-erldist`
+      itself. `dreamvm-distribution` names `erly_erldist::NodeDownReason` directly
+      (a thin base-crate dep) because the `erly-erldist-tokio` facade did not
+      re-export it; erly's `nodedown-reason-reexport` branch adds the facade
+      re-export, after which the base-crate dep can be dropped.
+- [x] `DistLocalMonitorTable` + `PeerConnection::{local_monitors,
+      record_local_monitor}`: the directional mirror of `DistMonitorTable`. Where
+      that table records monitors a *remote* watcher placed on a *local* process
+      (driving the reverse `DOP_MONITOR_P_EXIT`), this records monitors a *local*
+      watcher placed on a *remote* process, so the coordinator's nodedown fan-out
+      can deliver a local `DOWN { reason: noconnection }` to the watcher when the
+      connection drops. `DistLinkTable::links_on_nodedown` exposes the symmetric
+      link set the fan-out walks for the link-exit half.
+- [x] Stays at layer 8: no execution loop, no upward deps; the loop + fan-out
+      live in `dreamvm-node` (L9). `check-layers` green.
+- [x] All workspace gates green.
+
 ### C1 ships (done)
 
 - [x] Outbound EPMD client: resolve remote node port via `erly-epmd-tokio`.
@@ -300,6 +338,10 @@ the tokio runtime context. Per ADR 0002.
 - `dreamvm-mailbox` (path dep) -- deposit incoming messages.
 - `dreamvm-process` (path dep) -- process lookup by registered name / Pid.
 - `erly-erldist-tokio` (workspace dep) -- distribution channel.
+- `erly-erldist` (workspace dep, v0.5 C4) -- base dist crate, for the public
+  `NodeDownReason` carried by `DistEvent::Closed` (the tokio facade re-exports
+  `DistEvent` but, pre-`nodedown-reason-reexport`, not its reason type). Drop
+  once the facade re-export merges to erly main.
 - `erly-epmd-tokio` (workspace dep) -- EPMD registration.
 - `erly-rpc-tokio` (workspace dep) -- RPC call/reply.
 

@@ -85,7 +85,7 @@ use erly_erldist_tokio::{
 use erly_symbols::NodeName;
 
 use crate::client::{PeerConnection, default_dflags, poll_peer};
-use crate::dist_link_table::{DistLinkTable, DistMonitorTable};
+use crate::dist_link_table::{DistLinkTable, DistLocalMonitorTable, DistMonitorTable};
 use crate::error::DistError;
 
 /// DREAM's distribution acceptor (v0.5 C2: EPMD-registered visible node).
@@ -355,6 +355,7 @@ impl DistServer {
                 negotiated_flags,
                 dist_links: DistLinkTable::new(),
                 dist_monitors: DistMonitorTable::new(),
+                local_monitors: DistLocalMonitorTable::new(),
             },
         )
     }

@@ -32,9 +32,9 @@ use erly_erldist_tokio::{
     HandshakeIdentity, HandshakeRole, MonitorTarget, connect,
 };
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{NodeName, Pid as ErlPid};
+use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 
-use crate::dist_link_table::{DistLinkTable, DistMonitorTable};
+use crate::dist_link_table::{DistLinkTable, DistLocalMonitorTable, DistMonitorTable};
 use crate::error::DistError;
 use crate::router::{RouteOutcome, route_message};
 use crate::term_conv::dream_to_etf;
@@ -83,6 +83,69 @@ pub(crate) fn default_dflags(published: bool) -> DFlags {
     DFlags::from_bits(bits)
 }
 
+/// Why a peer connection went down, mapped from erly's wire `NodeDownReason`.
+///
+/// DREAM's own (layer-9-facing) projection of `erly_erldist::NodeDownReason`,
+/// so the node coordinator can map a disconnect to the correct
+/// link/monitor-exit reason and `monitor_nodes` `nodedown_reason` without
+/// depending on `erly-erldist` directly. The distinction the nodedown fan-out
+/// keys on:
+///
+/// - [`NodeDownCause::ConnectionClosed`] / [`NodeDownCause::SendNetTickFailed`]
+///   -> local link/monitor exit reason `noconnection`.
+/// - [`NodeDownCause::NetTickTimeout`] -> exit reason `net_tick_timeout`.
+///
+/// # OTP citation
+///
+/// `lib/kernel/src/net_kernel.erl` `nodedown_reason`s
+/// (`m:net_kernel#nodedown_reasons`): `connection_closed`,
+/// `net_tick_timeout`, `{send_net_tick_failed, _}`. `erts/.../dist.c`
+/// `erts_do_net_exits` synthesises the local EXIT/DOWN with reason
+/// `am_noconnection` for the connection-loss cases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeDownCause {
+    /// The peer closed the connection (EOF / reset / undecodable frame).
+    /// OTP `nodedown_reason`: `connection_closed`. Local exit reason:
+    /// `noconnection`.
+    ConnectionClosed,
+    /// No inbound traffic (not even a keepalive tick) arrived within
+    /// `net_ticktime`; the peer is presumed dead. OTP `nodedown_reason`:
+    /// `net_tick_timeout`. Local exit reason: `net_tick_timeout`.
+    NetTickTimeout,
+    /// Sending a keepalive tick failed. OTP `nodedown_reason`:
+    /// `{send_net_tick_failed, _}`. Local exit reason: `noconnection`.
+    SendNetTickFailed,
+    /// erly surfaced a fatal `BadFrame` (an unsupported / undecodable control
+    /// op) rather than a typed close. Folds to `noconnection` like a closed
+    /// connection -- there is no live peer to talk to once a frame is
+    /// unparseable.
+    BadFrame,
+}
+
+impl NodeDownCause {
+    /// The local link/monitor exit-reason atom name for this cause.
+    ///
+    /// `net_tick_timeout` for a tick timeout; `noconnection` for every
+    /// connection-loss cause, matching OTP `erts_do_net_exits`.
+    pub fn exit_reason_atom(self) -> &'static str {
+        match self {
+            NodeDownCause::NetTickTimeout => "net_tick_timeout",
+            NodeDownCause::ConnectionClosed
+            | NodeDownCause::SendNetTickFailed
+            | NodeDownCause::BadFrame => "noconnection",
+        }
+    }
+}
+
+/// Result of routing a poll cycle's events for one peer.
+pub struct PollOutcome {
+    /// Number of messages/signals routed this cycle.
+    pub routed: usize,
+    /// `Some(cause)` if the connection closed (or hit a fatal bad frame) and
+    /// the caller should run the nodedown fan-out then drop the peer.
+    pub closed: Option<NodeDownCause>,
+}
+
 /// Poll one peer connection for incoming events and route them.
 ///
 /// Shared by [`DistClient::poll_all`] (outbound-initiated peers),
@@ -100,67 +163,15 @@ pub(crate) async fn poll_peer(
     proc_table: &mut ProcessTable,
     atom_table: &Arc<AtomTable>,
 ) -> Result<Option<usize>, DistError> {
-    let mut routed = 0usize;
+    // Gather (socket I/O) then route (ProcessTable) -- the same two phases the
+    // node coordinator drives concurrently across the pool. Here they run
+    // back-to-back for the single-peer client/server callers.
     let events = peer.conn.poll().await?;
-    for event in events {
-        match event {
-            DistEvent::Message(msg) => {
-                // Record connection-level link/monitor state before routing, so
-                // the node coordinator can drive the reverse DOP_EXIT /
-                // DOP_MONITOR_P_EXIT when the local target later exits (F-0007 /
-                // F-0008).  The local-side recording (links / monitors_in)
-                // happens in the signal drain via route_message.
-                match msg.as_ref() {
-                    DistMessage::Link { from, to } => {
-                        peer.dist_links.insert(to.clone(), from.clone());
-                    }
-                    DistMessage::UnlinkId { from, to, .. } => {
-                        peer.dist_links.remove(to, from);
-                    }
-                    DistMessage::MonitorP {
-                        from,
-                        to: MonitorTarget::Pid(target),
-                        ref_,
-                    } => {
-                        peer.dist_monitors
-                            .insert(ref_.clone(), target.clone(), from.clone());
-                    }
-                    DistMessage::DemonitorP { ref_, .. } => {
-                        peer.dist_monitors.remove(ref_);
-                    }
-                    _ => {}
-                }
-                let outcome = route_message(msg, proc_table, atom_table);
-                match outcome {
-                    RouteOutcome::Delivered { .. }
-                    | RouteOutcome::SignalPushed { .. }
-                    | RouteOutcome::MonitorRemoved { .. } => {
-                        routed += 1;
-                    }
-                    RouteOutcome::SignalPushedWithReply { reply, .. }
-                    | RouteOutcome::ReplyOnly { reply } => {
-                        // E.g. UNLINK_ID_ACK, or a MONITOR_P_EXIT noproc reply:
-                        // flush the reply back to the peer on the same
-                        // connection.
-                        peer.conn.send(*reply).await?;
-                        routed += 1;
-                    }
-                    RouteOutcome::Dropped | RouteOutcome::Skipped { .. } => {}
-                }
-            }
-            DistEvent::Closed { .. } => {
-                return Ok(None);
-            }
-            DistEvent::Tick => {} // handled by the codec internally
-            DistEvent::BadFrame { .. } => {
-                // erly treats an unsupported/undecodable control op (e.g.
-                // DOP_UNLINK, op 4) as a fatal protocol error surfaced here as
-                // BadFrame; close the connection.
-                return Ok(None);
-            }
-        }
-    }
-    Ok(Some(routed))
+    let outcome = peer.route_events(events, proc_table, atom_table).await?;
+    Ok(match outcome.closed {
+        Some(_) => None,
+        None => Some(outcome.routed),
+    })
 }
 
 /// A live distribution connection to one peer node.
@@ -180,6 +191,14 @@ pub struct PeerConnection {
     /// remote_watcher)` for the reverse `DOP_MONITOR_P_EXIT` on local exit.
     /// Populated from inbound `MONITOR_P`; consumed by the node exit path.
     pub dist_monitors: DistMonitorTable,
+    /// Distribution-level *local-origin* monitor table: `(ref, local_watcher,
+    /// remote_target)` for monitors a local process placed on a remote one
+    /// across this connection. The directional mirror of `dist_monitors`,
+    /// consumed by the C4 nodedown fan-out: on disconnect each local watcher
+    /// gets a local `DOWN` with reason `noconnection`. Populated by
+    /// [`PeerConnection::record_local_monitor`] when DREAM sends an outbound
+    /// `MONITOR_P` (the dist `monitor/2` BIF surface drives this).
+    pub local_monitors: DistLocalMonitorTable,
 }
 
 impl PeerConnection {
@@ -202,6 +221,142 @@ impl PeerConnection {
         atom_table: &Arc<AtomTable>,
     ) -> Result<Option<usize>, DistError> {
         poll_peer(self, proc_table, atom_table).await
+    }
+
+    /// Gather available wire events for this connection (the socket-I/O phase),
+    /// bounding the inbound read to at most `read_timeout`.
+    ///
+    /// The *first* of the two phases the concurrent multi-peer driver runs: it
+    /// awaits `DistConnection::poll_with_timeout` (which returns promptly with
+    /// bytes when the peer is active, or `vec![]` after at most `read_timeout`
+    /// of silence) and hands back the raw decoded events. It touches only the
+    /// socket, never the `ProcessTable`, so the node coordinator can drive this
+    /// phase across *all* pool peers concurrently with a short `read_timeout`
+    /// (`futures::future::join_all`) -- a quiet peer returns its empty slice
+    /// quickly rather than blocking the join for a full tick interval, so an
+    /// active peer's traffic is observed promptly. The routing phase
+    /// ([`route_events`](Self::route_events)) then runs sequentially against the
+    /// single `&mut ProcessTable` the single-scheduler model owns.
+    ///
+    /// `read_timeout` is the inbound-read window only; ticks and the dead-peer
+    /// deadline are serviced on every call regardless (erly clamps the window to
+    /// the tick interval), so polling each peer once per cycle keeps the
+    /// connection net-tick-alive.
+    pub async fn poll_events(
+        &mut self,
+        read_timeout: std::time::Duration,
+    ) -> Result<Vec<DistEvent>, DistError> {
+        Ok(self.conn.poll_with_timeout(read_timeout).await?)
+    }
+
+    /// Route a batch of gathered events (the `ProcessTable` phase).
+    ///
+    /// The *second* phase: records connection-level link/monitor state, routes
+    /// each `DistEvent::Message` via `router::route_message`, flushes any reply
+    /// (e.g. `UNLINK_ID_ACK`) back over this connection, and reports a close
+    /// ([`DistEvent::Closed`]/[`DistEvent::BadFrame`]) as a [`NodeDownCause`] in
+    /// [`PollOutcome::closed`]. Splitting gather from route lets the node drive
+    /// the I/O wait concurrently while keeping routing single-threaded.
+    pub async fn route_events(
+        &mut self,
+        events: Vec<DistEvent>,
+        proc_table: &mut ProcessTable,
+        atom_table: &Arc<AtomTable>,
+    ) -> Result<PollOutcome, DistError> {
+        let mut routed = 0usize;
+        for event in events {
+            match event {
+                DistEvent::Message(msg) => {
+                    // Record connection-level link/monitor state before routing,
+                    // so the node coordinator can drive the reverse DOP_EXIT /
+                    // DOP_MONITOR_P_EXIT when the local target later exits
+                    // (F-0007 / F-0008) and the nodedown fan-out (C4) when the
+                    // peer drops. The local-side recording (links / monitors_in)
+                    // happens in the signal drain via route_message.
+                    match msg.as_ref() {
+                        DistMessage::Link { from, to } => {
+                            self.dist_links.insert(to.clone(), from.clone());
+                        }
+                        DistMessage::UnlinkId { from, to, .. } => {
+                            self.dist_links.remove(to, from);
+                        }
+                        DistMessage::MonitorP {
+                            from,
+                            to: MonitorTarget::Pid(target),
+                            ref_,
+                        } => {
+                            self.dist_monitors
+                                .insert(ref_.clone(), target.clone(), from.clone());
+                        }
+                        DistMessage::DemonitorP { ref_, .. } => {
+                            self.dist_monitors.remove(ref_);
+                        }
+                        _ => {}
+                    }
+                    let outcome = route_message(msg, proc_table, atom_table);
+                    match outcome {
+                        RouteOutcome::Delivered { .. }
+                        | RouteOutcome::SignalPushed { .. }
+                        | RouteOutcome::MonitorRemoved { .. } => {
+                            routed += 1;
+                        }
+                        RouteOutcome::SignalPushedWithReply { reply, .. }
+                        | RouteOutcome::ReplyOnly { reply } => {
+                            // E.g. UNLINK_ID_ACK, or a MONITOR_P_EXIT noproc
+                            // reply: flush the reply back to the peer on the
+                            // same connection.
+                            self.conn.send(*reply).await?;
+                            routed += 1;
+                        }
+                        RouteOutcome::Dropped | RouteOutcome::Skipped { .. } => {}
+                    }
+                }
+                DistEvent::Closed { reason } => {
+                    let cause = match reason {
+                        erly_erldist::NodeDownReason::ConnectionClosed => {
+                            NodeDownCause::ConnectionClosed
+                        }
+                        erly_erldist::NodeDownReason::NetTickTimeout => {
+                            NodeDownCause::NetTickTimeout
+                        }
+                        erly_erldist::NodeDownReason::SendNetTickFailed => {
+                            NodeDownCause::SendNetTickFailed
+                        }
+                    };
+                    return Ok(PollOutcome {
+                        routed,
+                        closed: Some(cause),
+                    });
+                }
+                DistEvent::Tick => {} // handled by the codec internally
+                DistEvent::BadFrame { .. } => {
+                    // erly treats an unsupported/undecodable control op (e.g.
+                    // DOP_UNLINK, op 4) as a fatal protocol error surfaced here
+                    // as BadFrame; close the connection. No live peer remains
+                    // once a frame is unparseable, so this folds to noconnection.
+                    return Ok(PollOutcome {
+                        routed,
+                        closed: Some(NodeDownCause::BadFrame),
+                    });
+                }
+            }
+        }
+        Ok(PollOutcome {
+            routed,
+            closed: None,
+        })
+    }
+
+    /// Record that local `watcher` monitors remote `target` under `ref_`.
+    ///
+    /// The outbound counterpart of the inbound `MONITOR_P` recording in
+    /// [`route_events`](Self::route_events): the dist `monitor/2` BIF surface
+    /// calls this when a local process monitors a remote pid, so the C4 nodedown
+    /// fan-out can deliver a local `DOWN { reason: noconnection }` to `watcher`
+    /// if this connection drops. (The outbound `monitor/2` dist BIF is a
+    /// follow-on; this records the durable connection-level state it needs.)
+    pub fn record_local_monitor(&mut self, ref_: ErlRef, watcher: ErlPid, target: ErlPid) {
+        self.local_monitors.insert(ref_, watcher, target);
     }
 
     /// Send a DREAM `Term` message to `to` over this connection.
@@ -490,6 +645,7 @@ impl DistClient {
             negotiated_flags,
             dist_links: DistLinkTable::new(),
             dist_monitors: DistMonitorTable::new(),
+            local_monitors: DistLocalMonitorTable::new(),
         })
     }
 

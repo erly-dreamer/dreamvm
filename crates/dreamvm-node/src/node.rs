@@ -95,14 +95,26 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::client::DistClient;
 use dreamvm_distribution::server::DistServer;
 use dreamvm_distribution::term_conv::dream_to_etf;
-use dreamvm_distribution::{DistError, PeerConnection};
+use dreamvm_distribution::{DistError, NodeDownCause, PeerConnection};
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{ExitReason, ProcessTable};
-use dreamvm_term::{Pid as DreamPid, Term};
+use dreamvm_term::{Pid as DreamPid, Repr, Term};
 use erly_erldist_tokio::DistListener;
 use erly_symbols::{NodeName, Pid as ErlPid};
+use futures_util::future::join_all;
 
 use crate::error::NodeCoordError;
+
+/// Per-peer inbound-read window for one concurrent `poll_all` cycle.
+///
+/// Each peer's gather phase reads for at most this long before yielding an
+/// empty slice, so a quiet peer never blocks the concurrent `join_all` for a
+/// full tick interval and an active peer's traffic surfaces within one window.
+/// Ticks and the dead-peer deadline are serviced on every poll regardless of
+/// this window (erly clamps it to the tick interval), so the connection stays
+/// net-tick-alive as long as `poll_all` runs at least once per tick interval.
+/// 50 ms keeps the loop responsive without busy-spinning when idle.
+const POLL_READ_WINDOW: Duration = Duration::from_millis(50);
 
 /// How a peer entered the unified pool.
 ///
@@ -125,6 +137,33 @@ pub enum PeerDirection {
     Outbound,
     /// This peer dialed in and DREAM accepted it (`accept_*`).
     Inbound,
+}
+
+/// A `net_kernel:monitor_nodes/2` subscription: which local process wants node
+/// up/down events and with which info options.
+///
+/// DREAM has no `net_kernel` Erlang process (the coordinator stands in for it at
+/// the Rust level, see the crate scope doc), so the subscriber set lives here on
+/// the coordinator -- the L9 object that owns node lifecycle and therefore knows
+/// when a peer goes down.
+///
+/// # OTP citation
+///
+/// `lib/kernel/src/net_kernel.erl` `monitor_nodes/1,2`: a subscriber is recorded
+/// with its option set (`node_type`, `nodedown_reason`, `connection_id`); on a
+/// nodedown the kernel sends `{nodedown, Node}` (no opts) or `{nodedown, Node,
+/// InfoList}` (opts) to each matching subscriber.
+#[derive(Debug, Clone)]
+struct NodeMonitor {
+    /// The subscribing local process.
+    pid: ErlPid,
+    /// Whether this subscription requested the `Info` map / list form
+    /// (`{nodedown, Node, Info}`) via any `monitor_nodes/2` option. A plain
+    /// `monitor_nodes(true)` records `with_info = false` and gets `{nodedown,
+    /// Node}`.
+    with_info: bool,
+    /// Whether the subscription asked for `nodedown_reason` in the info.
+    want_reason: bool,
 }
 
 /// One peer in the unified cluster pool: its live connection + how it joined.
@@ -229,6 +268,14 @@ pub struct DreamNode {
     /// calling `stop_listening`) deregisters the node. The coordinator is the L9
     /// lifecycle owner of this handle -- `dreamvm-distribution` only produces it.
     listener: Option<DistListener>,
+    /// `net_kernel:monitor_nodes` subscribers.
+    ///
+    /// Local processes that asked to be told when a node joins or leaves the
+    /// cluster. On a peer disconnect, [`DreamNode::poll_all`] delivers
+    /// `{nodedown, Node}` (or `{nodedown, Node, Info}`) to each subscriber.
+    /// DREAM has no `net_kernel` process, so this set is the coordinator's --
+    /// the L9 object that observes peer lifecycle. See [`NodeMonitor`].
+    node_monitors: Vec<NodeMonitor>,
 }
 
 impl DreamNode {
@@ -290,6 +337,7 @@ impl DreamNode {
             dialer,
             acceptor: None,
             listener: None,
+            node_monitors: Vec::new(),
         })
     }
 
@@ -549,6 +597,37 @@ impl DreamNode {
         self.pool.get(peer_node).map(|p| p.direction)
     }
 
+    /// Record that local `watcher` monitors remote `target` (`ref_`) over the
+    /// connection to `target`'s node.
+    ///
+    /// The connection-level half of a cross-node `monitor/2`: when a local
+    /// process monitors a remote pid, the dist `monitor/2` BIF sends the outbound
+    /// `MONITOR_P` and calls this so the C4 nodedown fan-out can deliver a local
+    /// `DOWN { reason: noconnection }` to `watcher` if the peer drops before the
+    /// target exits. Returns `false` if there is no connection to the target's
+    /// node (the BIF then resolves the monitor immediately with `noconnection`,
+    /// matching OTP's monitor-of-unreachable-node behaviour).
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/erl_monitor_link.c` records an origin monitor on the
+    /// connection; `dist.c::erts_do_net_exits` walks them on disconnect to emit
+    /// the local `{'DOWN', _, _, _, noconnection}`.
+    pub fn record_local_monitor(
+        &mut self,
+        target_node: &str,
+        ref_: erly_symbols::Ref,
+        watcher: ErlPid,
+        target: ErlPid,
+    ) -> bool {
+        if let Some(peer) = self.pool.get_mut(target_node) {
+            peer.conn.record_local_monitor(ref_, watcher, target);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Number of peers in the pool (inbound + outbound).
     pub fn connection_count(&self) -> usize {
         self.pool.len()
@@ -693,10 +772,10 @@ impl DreamNode {
 
     /// Push a typed signal directly onto the signal queue of a local PID.
     ///
-    /// This is the low-level primitive for synthesised signals (e.g.,
-    /// node-down signals for linked processes when a peer disconnects --
-    /// that fan-out is a v0.4 concern).  At v0.3 it is used by the test
-    /// suite to verify signal wakeup mechanics independently of the wire.
+    /// The low-level primitive for synthesised signals: the C4 nodedown fan-out
+    /// uses it to deliver `Signal::Exit { reason: noconnection }` to processes
+    /// linked across a dropped peer and `Signal::Down { reason: noconnection }`
+    /// to local monitors of remote pids on that peer.
     ///
     /// Returns `true` if the signal was delivered; `false` if the PID is not
     /// in the local process table.
@@ -713,6 +792,57 @@ impl DreamNode {
         } else {
             false
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // net_kernel:monitor_nodes subscriptions (v0.5 C4)
+    // -----------------------------------------------------------------------
+
+    /// Subscribe a local process to node up/down events
+    /// (`net_kernel:monitor_nodes/1,2`).
+    ///
+    /// While subscribed, the process receives a `{nodedown, Node}` message when a
+    /// peer disconnects (delivered by [`DreamNode::poll_all`]). If `with_info` is
+    /// set (any `monitor_nodes/2` option was given) the message is the 3-tuple
+    /// form `{nodedown, Node, Info}`; `want_reason` additionally includes
+    /// `{nodedown_reason, Reason}` in `Info`. A duplicate subscription for the
+    /// same pid+options is idempotent.
+    ///
+    /// DREAM has no `net_kernel` process; the coordinator owns this subscriber
+    /// set because it is the L9 object that observes peer lifecycle. The `nodeup`
+    /// half is wired alongside the cluster join path; C4 ships the `nodedown`
+    /// fan-out (the crash-handling criterion).
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl` `monitor_nodes/2`: records the subscriber
+    /// + option set; nodedown delivers `{nodedown, Node}` or `{nodedown, Node,
+    /// Info}` per the options.
+    pub fn monitor_nodes(&mut self, pid: &ErlPid, with_info: bool, want_reason: bool) {
+        if !self
+            .node_monitors
+            .iter()
+            .any(|m| &m.pid == pid && m.with_info == with_info && m.want_reason == want_reason)
+        {
+            self.node_monitors.push(NodeMonitor {
+                pid: pid.clone(),
+                with_info,
+                want_reason,
+            });
+        }
+    }
+
+    /// Cancel a local process's node-event subscription
+    /// (`net_kernel:monitor_nodes(false, _)`).
+    ///
+    /// Removes every subscription held by `pid`. No-op if it had none.
+    pub fn demonitor_nodes(&mut self, pid: &ErlPid) {
+        self.node_monitors.retain(|m| &m.pid != pid);
+    }
+
+    /// Number of active `monitor_nodes` subscriptions (tests / diagnostics).
+    pub fn node_monitor_count(&self) -> usize {
+        self.node_monitors.len()
     }
 
     // -----------------------------------------------------------------------
@@ -766,59 +896,248 @@ impl DreamNode {
     // -----------------------------------------------------------------------
 
     /// Drive every peer in the unified pool: poll for incoming distribution
-    /// messages and route them.
+    /// messages and route them, CONCURRENTLY across peers.
     ///
-    /// One drive-all-peers step over the merged pool -- this is the C3 collapse
-    /// of C2's separate `poll_all` (outbound) + `poll_accepted` (inbound) into a
-    /// single call. Each [`PeerConnection`] is polled via the shared L8
-    /// `PeerConnection::poll` (the same `router::route_message` path regardless
-    /// of [`PeerDirection`]). Returns the total number of messages/signals routed
-    /// across all peers.
+    /// One drive-all-peers step over the merged pool. Returns the total number
+    /// of messages/signals routed across all peers.
     ///
-    /// # C4 nodedown seam
+    /// # Concurrent drive (v0.5 C4 -- G1 blocker)
     ///
-    /// A peer whose `poll` returns `Ok(None)` (a `DistEvent::Closed` or fatal
-    /// `BadFrame`) or a transport `DistError::Connection` is dropped from the
-    /// pool here. That drop is exactly the hook C4 will extend: instead of
-    /// silently removing the entry, C4 will fan `DOWN` / link-exit signals out to
-    /// every local process linked to or monitoring a remote process on the
-    /// departed peer (`erts_do_net_exits`). The collection-then-remove shape
-    /// below is structured so C4 can intercept each `closed` node name and run
-    /// the per-peer link/monitor cleanup before the entry is gone. Auto-reconnect
-    /// is a separate later concern.
+    /// erly's `DistConnection::poll` reads with a timeout of one tick interval
+    /// (`net_ticktime / tick_intensity`, ~15 s by default), so a *quiet* peer's
+    /// poll does not return until it either receives bytes or that interval
+    /// elapses. Awaiting peers sequentially (the C3 shape) meant one idle peer
+    /// stalled the whole cycle, hiding traffic on every other peer for up to a
+    /// tick. A live 3-node cluster (G1) needs a responsive loop, so C4 drives the
+    /// peers concurrently:
+    ///
+    /// 1. **Gather (concurrent, socket-only):** [`join_all`] over each peer's
+    ///    [`PeerConnection::poll_events`] -- disjoint `&mut` borrows of each
+    ///    peer's connection, no task spawning (so no `'static` / `Send`
+    ///    requirement and the single-scheduler model is preserved). Whichever
+    ///    peer has bytes ready returns immediately; the quiet peers' tick-long
+    ///    waits run in parallel and no longer gate the active peer.
+    /// 2. **Route (sequential, `ProcessTable`):** the gathered events are routed
+    ///    one peer at a time against the single `&mut ProcessTable` the scheduler
+    ///    owns ([`PeerConnection::route_events`]). Routing stays single-threaded;
+    ///    only the I/O wait is concurrent.
+    ///
+    /// # Nodedown fan-out (v0.5 C4 -- crash-handling criterion)
+    ///
+    /// A peer whose route reports a close ([`NodeDownCause`] from a
+    /// `DistEvent::Closed` / fatal `BadFrame`) or whose gather returns a
+    /// transport `DistError::Connection` triggers the symmetric twin of
+    /// `exit_local_process`'s reverse-exit hook: before the entry leaves the
+    /// pool, [`DreamNode::nodedown_fanout`] delivers `Signal::Exit { reason:
+    /// noconnection }` to every local process linked across the dead peer, a
+    /// `Signal::Down { reason: noconnection }` to every local monitor of a remote
+    /// pid on it, and `{nodedown, Node}` to `monitor_nodes` subscribers
+    /// (`erts_do_net_exits`). Auto-reconnect is a separate later concern.
     pub async fn poll_all(
         &mut self,
         proc_table: &mut ProcessTable,
     ) -> Result<usize, NodeCoordError> {
         let atom_table = Arc::clone(&self.atom_table);
-        let mut total = 0usize;
-        // Node names whose connection closed this poll. C4 will consume this list
-        // (per-peer link/monitor fan-out) before the entries are removed.
-        let mut closed: Vec<String> = Vec::new();
 
-        let node_names: Vec<String> = self.pool.keys().cloned().collect();
-        for node in node_names {
+        // --- Phase 1: gather wire events from every peer CONCURRENTLY. ---
+        // Each future borrows one peer's connection mutably and only touches the
+        // socket (never the ProcessTable), so the borrows are disjoint and the
+        // routing stays single-threaded below.
+        let gathers = self.pool.iter_mut().map(|(node, peer)| {
+            let node = node.clone();
+            async move { (node, peer.conn.poll_events(POLL_READ_WINDOW).await) }
+        });
+        let gathered: Vec<(String, Result<Vec<_>, DistError>)> = join_all(gathers).await;
+
+        // --- Phase 2: route the gathered events SEQUENTIALLY per peer. ---
+        let mut total = 0usize;
+        // (node, cause) for peers that closed this cycle; drained after routing.
+        let mut closed: Vec<(String, NodeDownCause)> = Vec::new();
+
+        for (node, result) in gathered {
+            let events = match result {
+                Ok(events) => events,
+                // Transport-level connection error -> the peer is gone; OTP folds
+                // these into `connection_closed`.
+                Err(DistError::Connection(_)) => {
+                    closed.push((node, NodeDownCause::ConnectionClosed));
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+
             if let Some(peer) = self.pool.get_mut(&node) {
-                match peer.conn.poll(proc_table, &atom_table).await {
-                    Ok(Some(n)) => total += n,
-                    // Clean close or fatal bad frame -> drop the peer (C4 seam).
-                    Ok(None) => closed.push(node.clone()),
-                    // Transport-level connection error -> drop and defer
-                    // reconnect; any other error propagates.
-                    Err(DistError::Connection(_)) => closed.push(node.clone()),
-                    Err(e) => return Err(e.into()),
+                let outcome = peer
+                    .conn
+                    .route_events(events, proc_table, &atom_table)
+                    .await?;
+                total += outcome.routed;
+                if let Some(cause) = outcome.closed {
+                    closed.push((node, cause));
                 }
             }
         }
 
-        for node in closed {
-            // C4 hook point: per-peer link/monitor nodedown fan-out goes here,
-            // before the entry leaves the pool.
+        // --- Phase 3: nodedown fan-out, then remove the dead peers. ---
+        for (node, cause) in closed {
+            self.nodedown_fanout(&node, cause, proc_table);
             self.pool.remove(&node);
         }
 
         Ok(total)
     }
+
+    /// Fan node-down signals out to every local process affected by a dropped
+    /// peer, then deliver `{nodedown, Node}` to `monitor_nodes` subscribers.
+    ///
+    /// The symmetric twin of [`DreamNode::exit_local_process`]'s reverse-exit
+    /// hook: that path tells *remote* peers a *local* process exited; this path
+    /// tells *local* processes a *remote* peer became unreachable. Run from
+    /// [`DreamNode::poll_all`] just before the dead peer leaves the pool.
+    ///
+    /// Three deliveries, per `erts_do_net_exits`:
+    ///
+    /// 1. **Links** (symmetric): every `(local, remote)` pair recorded for this
+    ///    connection means the local process is linked to a now-unreachable
+    ///    remote, so it receives a link-propagated `Signal::Exit` with reason
+    ///    `noconnection` / `net_tick_timeout`.
+    /// 2. **Local-origin monitors:** every local watcher of a remote pid on this
+    ///    connection receives a `Signal::Down` with the same reason. (Remote
+    ///    watchers of local pids -- the `dist_monitors` table -- get nothing:
+    ///    they live on the dead peer.)
+    /// 3. **`monitor_nodes` subscribers:** `{nodedown, Node}` (or `{nodedown,
+    ///    Node, Info}` for option-based subscriptions, with `{nodedown_reason,
+    ///    Reason}` when requested).
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c::erts_do_net_exits`: on connection loss, walks
+    /// the connection's link set (link-propagated EXIT, reason `am_noconnection`)
+    /// and origin-monitor set (local `{'DOWN', ...}`, reason `am_noconnection`).
+    /// `lib/kernel/src/net_kernel.erl` nodedown: `{nodedown, Node[, Info]}` to
+    /// each `monitor_nodes` subscriber, `nodedown_reason` = `connection_closed` /
+    /// `net_tick_timeout`.
+    fn nodedown_fanout(&mut self, node: &str, cause: NodeDownCause, proc_table: &mut ProcessTable) {
+        // The reason atom for link/monitor signals (noconnection / net_tick_timeout).
+        let reason_idx = self
+            .atom_table
+            .intern(cause.exit_reason_atom())
+            .expect("atom table cap exceeded interning nodedown reason");
+        let reason_atom = Term(Repr::Atom(reason_idx));
+
+        // Pull the per-connection link/monitor data out of the (about-to-be
+        // removed) peer so the deliveries below can borrow `proc_table` freely.
+        let (link_pairs, local_monitors) = match self.pool.get(node) {
+            Some(peer) => (
+                peer.conn.dist_links.links_on_nodedown(),
+                peer.conn.local_monitors.downs_on_nodedown(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+
+        // 1. Links -> Signal::Exit { reason } to each local end.
+        for (local_pid, remote_pid) in link_pairs {
+            self.push_signal(
+                &local_pid,
+                Signal::Exit {
+                    from: DreamPid::new(remote_pid),
+                    reason: ExitReason::Abnormal(reason_atom.clone()),
+                    // The peer dropped -- this arrives via the link, like a
+                    // remote DOP_EXIT, so it is a trappable link-propagated exit.
+                    link_exit: true,
+                    normal_kills: false,
+                },
+                proc_table,
+            );
+        }
+
+        // 2. Local-origin monitors -> Signal::Down { reason } to each watcher.
+        for (watcher, ref_, remote_target) in local_monitors {
+            self.push_signal(
+                &watcher,
+                Signal::Down {
+                    ref_id: ref_,
+                    pid: DreamPid::new(remote_target),
+                    reason: reason_atom.clone(),
+                },
+                proc_table,
+            );
+        }
+
+        // 3. monitor_nodes subscribers -> {nodedown, Node[, Info]}.
+        self.deliver_nodedown_to_subscribers(node, cause, proc_table);
+    }
+
+    /// Deliver `{nodedown, Node}` / `{nodedown, Node, Info}` to every
+    /// `monitor_nodes` subscriber.
+    fn deliver_nodedown_to_subscribers(
+        &self,
+        node: &str,
+        cause: NodeDownCause,
+        proc_table: &mut ProcessTable,
+    ) {
+        if self.node_monitors.is_empty() {
+            return;
+        }
+        let nodedown_atom = Term(Repr::Atom(
+            self.atom_table
+                .intern("nodedown")
+                .expect("atom table cap exceeded interning `nodedown`"),
+        ));
+        let node_atom = Term(Repr::Atom(
+            self.atom_table
+                .intern(node)
+                .expect("atom table cap exceeded interning peer node name"),
+        ));
+        // OTP `nodedown_reason`: connection_closed / net_tick_timeout. (The
+        // link/monitor exit reason maps SendNetTickFailed -> noconnection; the
+        // monitor_nodes info reason keeps the wire-level cause.)
+        let reason_name = match cause {
+            NodeDownCause::NetTickTimeout => "net_tick_timeout",
+            NodeDownCause::ConnectionClosed
+            | NodeDownCause::SendNetTickFailed
+            | NodeDownCause::BadFrame => "connection_closed",
+        };
+
+        for mon in &self.node_monitors {
+            let msg = if mon.with_info {
+                // {nodedown, Node, InfoList}: a proplist with node_type and,
+                // when requested, nodedown_reason.
+                let mut info: Vec<Term> = Vec::new();
+                if mon.want_reason {
+                    info.push(Term(Repr::Tuple(vec![
+                        Term(Repr::Atom(
+                            self.atom_table.intern("nodedown_reason").expect("atom cap"),
+                        )),
+                        Term(Repr::Atom(
+                            self.atom_table.intern(reason_name).expect("atom cap"),
+                        )),
+                    ])));
+                }
+                let info_list = list_from_vec(info);
+                Term(Repr::Tuple(vec![
+                    nodedown_atom.clone(),
+                    node_atom.clone(),
+                    info_list,
+                ]))
+            } else {
+                Term(Repr::Tuple(vec![nodedown_atom.clone(), node_atom.clone()]))
+            };
+
+            if proc_table.send(&mon.pid, msg) {
+                proc_table.pending_wakeups.push(mon.pid.clone());
+            }
+        }
+    }
+}
+
+/// Build a proper Erlang list term from a vec of elements (`[] = nil`).
+fn list_from_vec(elems: Vec<Term>) -> Term {
+    let mut acc = Term(Repr::Nil);
+    for e in elems.into_iter().rev() {
+        acc = Term(Repr::Cons(Box::new((e, acc))));
+    }
+    acc
 }
 
 // ---------------------------------------------------------------------------
@@ -833,6 +1152,8 @@ mod tests {
     use dreamvm_process::{ExitReason, ProcessTable, SpawnOpts, signal_queue::Signal};
     use dreamvm_term::Repr;
     use erly_symbols::{Atom, Pid as ErlPid};
+
+    use dreamvm_distribution::NodeDownCause;
 
     use super::DreamNode;
     use crate::error::NodeCoordError;
@@ -1170,5 +1491,129 @@ mod tests {
 
     fn spawn_dream_pid() -> dreamvm_term::Pid {
         dream_pid("dream@localhost", 1)
+    }
+
+    // -----------------------------------------------------------------------
+    // monitor_nodes subscriptions + nodedown fan-out (v0.5 C4)
+    // -----------------------------------------------------------------------
+
+    /// `monitor_nodes` records a subscriber; `demonitor_nodes` removes it; a
+    /// duplicate subscription for the same pid+options is idempotent.
+    #[test]
+    fn monitor_nodes_subscribe_is_idempotent_and_removable() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let mut pt = process_table(&at);
+        let sub = spawn_pid(&mut pt);
+
+        node.monitor_nodes(&sub, false, false);
+        node.monitor_nodes(&sub, false, false); // duplicate
+        assert_eq!(node.node_monitor_count(), 1, "duplicate sub is idempotent");
+
+        // A different option set is a distinct subscription.
+        node.monitor_nodes(&sub, true, true);
+        assert_eq!(node.node_monitor_count(), 2);
+
+        node.demonitor_nodes(&sub);
+        assert_eq!(node.node_monitor_count(), 0, "demonitor clears all subs");
+    }
+
+    /// `record_local_monitor` returns `false` when the target's node is not in
+    /// the pool (the BIF then resolves the monitor with `noconnection`).
+    #[test]
+    fn record_local_monitor_unknown_peer_returns_false() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let watcher = remote_pid("dream@localhost", 1);
+        let target = remote_pid("ghost@nowhere", 2);
+        let ref_ = {
+            let node_atom: Atom = "dream@localhost".parse().unwrap();
+            erly_symbols::Ref::new(node_atom, 0, &[1]).expect("valid ref")
+        };
+        assert!(!node.record_local_monitor("ghost@nowhere", ref_, watcher, target));
+    }
+
+    /// The nodedown fan-out delivers `{nodedown, Node}` to a plain
+    /// `monitor_nodes(true)` subscriber even when the dead node held no pool
+    /// peer (the subscriber leg is independent of the link/monitor legs).
+    #[test]
+    fn nodedown_fanout_delivers_plain_nodedown_to_subscriber() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let mut pt = process_table(&at);
+        let sub = spawn_pid(&mut pt);
+        node.monitor_nodes(&sub, false, false);
+
+        node.nodedown_fanout("peer@elsewhere", NodeDownCause::ConnectionClosed, &mut pt);
+
+        let msgs = pt.get(&sub).expect("subscriber alive").mailbox.peek_all();
+        assert_eq!(msgs.len(), 1, "exactly one {{nodedown, Node}} message");
+        match &msgs[0].0 {
+            Repr::Tuple(elems) => {
+                assert_eq!(elems.len(), 2, "plain monitor_nodes(true) -> 2-tuple");
+                assert_atom(&elems[0], &at, "nodedown");
+                assert_atom(&elems[1], &at, "peer@elsewhere");
+            }
+            other => panic!("expected {{nodedown, Node}} tuple; got {other:?}"),
+        }
+    }
+
+    /// An option-based subscription with `nodedown_reason` gets the 3-tuple
+    /// `{nodedown, Node, Info}` carrying `{nodedown_reason, Reason}`; a tick
+    /// timeout maps to `net_tick_timeout`.
+    #[test]
+    fn nodedown_fanout_delivers_info_tuple_with_reason() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let mut pt = process_table(&at);
+        let sub = spawn_pid(&mut pt);
+        node.monitor_nodes(&sub, true, true);
+
+        node.nodedown_fanout("peer@elsewhere", NodeDownCause::NetTickTimeout, &mut pt);
+
+        let msgs = pt.get(&sub).expect("subscriber alive").mailbox.peek_all();
+        assert_eq!(msgs.len(), 1);
+        match &msgs[0].0 {
+            Repr::Tuple(elems) => {
+                assert_eq!(elems.len(), 3, "option-based sub -> 3-tuple");
+                assert_atom(&elems[0], &at, "nodedown");
+                assert_atom(&elems[1], &at, "peer@elsewhere");
+                // Info = [{nodedown_reason, net_tick_timeout}].
+                match &elems[2].0 {
+                    Repr::Cons(cell) => match &cell.0.0 {
+                        Repr::Tuple(kv) => {
+                            assert_atom(&kv[0], &at, "nodedown_reason");
+                            assert_atom(&kv[1], &at, "net_tick_timeout");
+                        }
+                        other => panic!("expected {{nodedown_reason, _}}; got {other:?}"),
+                    },
+                    other => panic!("expected a non-empty Info list; got {other:?}"),
+                }
+            }
+            other => panic!("expected {{nodedown, Node, Info}} tuple; got {other:?}"),
+        }
+    }
+
+    /// A dead subscriber (exited before the nodedown) is silently skipped --
+    /// `send` to a missing pid is a no-op, matching BEAM message semantics.
+    #[test]
+    fn nodedown_fanout_skips_dead_subscriber() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let mut pt = process_table(&at);
+        let dead = remote_pid("dream@localhost", 999);
+        node.monitor_nodes(&dead, false, false);
+        // No panic, no error: the message is dropped for the missing pid.
+        node.nodedown_fanout("peer@elsewhere", NodeDownCause::ConnectionClosed, &mut pt);
+    }
+
+    fn assert_atom(term: &dreamvm_term::Term, at: &Arc<AtomTable>, expected: &str) {
+        match &term.0 {
+            Repr::Atom(idx) => {
+                let name = at.by_index(idx.clone()).expect("live atom");
+                assert_eq!(&*name, expected, "atom name mismatch");
+            }
+            other => panic!("expected atom `{expected}`; got {other:?}"),
+        }
     }
 }

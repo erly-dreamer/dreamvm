@@ -99,6 +99,11 @@ ring = "0.17"
 num-bigint = "0.4"
 num-traits = "0.2"
 serde_json = { version = "1", features = ["arbitrary_precision"] }
+# v0.5 C4: the base dist crate, for the public `NodeDownReason` carried by
+# `DistEvent::Closed` (the tokio facade re-exports DistEvent but not its reason
+# type, so the wire crate names it from the base crate to map a disconnect to a
+# nodedown cause). erly PR `nodedown-reason-reexport` adds the facade re-export.
+erly-erldist = { path = "../erly/crates/erly-erldist" }
 erly-erldist-tokio = { path = "../erly/crates/erly-erldist-tokio" }
 erly-epmd-tokio = { path = "../erly/crates/erly-epmd-tokio" }
 erly-rpc-tokio = { path = "../erly/crates/erly-rpc-tokio" }
@@ -109,6 +114,11 @@ erly-pg-tokio = { path = "../erly/crates/erly-pg-tokio" }
 erly-pg-host-tokio = { path = "../erly/crates/erly-pg-host-tokio" }
 erly-otp-harness = { path = "../erly/crates/erly-otp-harness" }
 tokio = { version = "1", features = ["net", "rt", "io-util", "time", "sync", "macros", "rt-multi-thread", "fs"] }
+# v0.5 C4: concurrent multi-peer drive loop. `join_all` awaits a dynamic set of
+# borrowed per-peer poll futures concurrently without spawning (no 'static/Send
+# requirement), so a quiet peer's tick-interval read does not stall an active
+# peer. Already vendored transitively; this only promotes it to a direct dep.
+futures-util = "0.3"
 # Lifted from per-crate pins at v0.4 W0 (#14).
 tiny-keccak = { version = "2.0", features = ["sha3"] }
 md-5 = "0.10"

@@ -4,7 +4,8 @@ Status: ready
 Milestone: v0.3; post-v0.4 audit (forked registry removed, reverse dist exit hook,
   REG_SEND via shared ProcessTable);
   v0.5 C2 (visible-node mode: EPMD registration + inbound acceptor);
-  v0.5 C3 (unified multi-peer cluster pool + accept loop)
+  v0.5 C3 (unified multi-peer cluster pool + accept loop);
+  v0.5 C4 (concurrent multi-peer drive loop + peer-disconnect nodedown fan-out)
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
 
 ## What this crate is
@@ -34,12 +35,13 @@ would fork the authoritative one and the wire path would never consult it, so
 The routing responsibility -- "incoming SEND for pid X goes to that process's
 mailbox" -- delegates entirely to `dreamvm_distribution::router::route_message`
 via `DistClient::poll_all`. `DreamNode` adds the coordinator layer on top: the
-`push_signal` primitive for synthesised signals (node-down fan-out, deferred to
-v0.4), and the local-process-exit hook (`exit_local_process`) that drives the
-reverse `DOP_EXIT` / `DOP_MONITOR_P_EXIT` to remote peers that linked to or
-monitored the dying process. Layer-8 distribution has no exit visibility, so
-that hook belongs here, where the exit lifecycle (`ProcessTable`) and the
-`DistClient` pool meet.
+`push_signal` primitive for synthesised signals (the C4 peer-disconnect
+nodedown fan-out drives it), and the local-process-exit hook
+(`exit_local_process`) that drives the reverse `DOP_EXIT` / `DOP_MONITOR_P_EXIT`
+to remote peers that linked to or monitored the dying process. Layer-8
+distribution has no exit visibility, so that hook belongs here, where the exit
+lifecycle (`ProcessTable`) and the `DistClient` pool meet. The symmetric
+peer-disconnect direction (`nodedown_fanout`) lives here for the same reason.
 
 ## Scope
 
@@ -135,6 +137,70 @@ attribute, not a routing distinction:
   outbound peer negotiates visible when both sides are visible (a visible node
   advertises Published on initiator and acceptor handshakes alike).
 
+### Added at v0.5 C4 (concurrent multi-peer drive + nodedown fan-out)
+
+Two cohesive reworks of the drive loop, both centred on `poll_all`:
+
+- **Concurrent multi-peer drive (G1 blocker).** C3's `poll_all` awaited peers
+  SEQUENTIALLY. erly's `DistConnection::poll` blocks the inbound read for up to
+  one tick interval (`net_ticktime / tick_intensity`, ~15 s by default) on a
+  *quiet* peer, so one idle peer stalled the whole cycle and hid traffic on the
+  others for up to a tick -- fatal for a live 3-node cluster. C4 splits the loop
+  into two phases: a **concurrent gather** (`futures_util::future::join_all` over
+  every peer's `PeerConnection::poll_events(POLL_READ_WINDOW)`, disjoint `&mut`
+  borrows, no task spawning -- so no `'static`/`Send` requirement and the
+  single-scheduler model is preserved) followed by a **sequential route** of the
+  gathered events against the single `&mut ProcessTable`. Each peer's gather uses
+  the new erly short-timeout `poll_with_timeout` (50 ms `POLL_READ_WINDOW`), so a
+  quiet peer yields an empty slice quickly instead of blocking the join for a
+  tick; an active peer's traffic surfaces within one window. Ticks and the
+  dead-peer deadline are still serviced on every poll (erly clamps the window to
+  the tick interval), so peers stay net-tick-alive as long as `poll_all` runs at
+  least once per tick interval.
+- **Peer-disconnect (nodedown) fan-out (crash-handling criterion).** The
+  symmetric twin of `exit_local_process`'s reverse-exit hook. When a peer drops
+  (`PeerConnection::route_events` reports a `NodeDownCause` from a
+  `DistEvent::Closed` / fatal `BadFrame`, or the gather returns a transport
+  `DistError::Connection`), `poll_all` runs `nodedown_fanout` before removing the
+  pool entry: (1) walk the per-connection link table and deliver `Signal::Exit {
+  reason: noconnection }` (link-propagated) to every local process linked across
+  the dead peer; (2) walk the new per-connection *local-origin* monitor table
+  (`PeerConnection::local_monitors`, recorded via `record_local_monitor`) and
+  deliver `Signal::Down { reason: noconnection }` to every local process
+  monitoring a remote pid on it; (3) deliver `{nodedown, Node}` (or `{nodedown,
+  Node, Info}` with `{nodedown_reason, Reason}` for option-based subscriptions)
+  to every `net_kernel:monitor_nodes` subscriber. Reason mapping mirrors OTP's
+  nodedown taxonomy: `ConnectionClosed` / `SendNetTickFailed` -> `noconnection`,
+  `NetTickTimeout` -> `net_tick_timeout`.
+- **`net_kernel:monitor_nodes` subscriber set.** DREAM has no `net_kernel`
+  process, so the coordinator (the L9 object that observes peer lifecycle) owns
+  the subscriber set: `monitor_nodes(pid, with_info, want_reason)` /
+  `demonitor_nodes(pid)`. C4 ships the `nodedown` delivery; the `nodeup` half is
+  wired alongside the cluster-join path.
+- **`record_local_monitor(target_node, ref, watcher, target)`** records that a
+  local process monitors a remote pid over the connection to its node -- the
+  connection-level state the cross-node `monitor/2` BIF surface populates and the
+  nodedown fan-out consumes. The directional mirror of the inbound `MONITOR_P`
+  recording (which feeds `dist_monitors`, the remote-watches-local table that
+  drives the reverse `DOP_MONITOR_P_EXIT`).
+
+## BEAM-compat
+
+- **Duplicate live connection to the same node.** When `connect` (or
+  `accept_one`) folds a peer whose node name already has a live pool entry, DREAM
+  *silently supersedes* the existing connection (the old `PooledPeer` is dropped,
+  closing its socket). OTP's `net_kernel` instead *rejects* a second live
+  connection to an already-connected node: the simultaneous-connect arbitration
+  in `dist_util`/`net_kernel` (`setup`/`accept` with the
+  `am_node`/nodeup bookkeeping) keeps the first established connection and tears
+  down the loser, so a node never has two live connections to the same peer at
+  once. DREAM's last-writer-wins is benign for the single-tenant C-chunk target
+  (a duplicate connect is a caller bug, not adversarial) but is a known
+  divergence; faithful simultaneous-connect arbitration is a later cluster-
+  hardening item. OTP citation:
+  `lib/kernel/src/net_kernel.erl` `up_pending`/`up_pending_nodedown` and
+  `lib/kernel/src/dist_util.erl` simultaneous-connect resolution.
+
 ## Out of scope
 
 ### Out of domain
@@ -162,19 +228,13 @@ attribute, not a routing distinction:
   lifetime; `with_visibility(true)` advertises `DFLAG_PUBLISHED`; `accept_one`
   completes one inbound handshake. See "Added at v0.5 C2" above. The continuous
   accept loop + unified multi-peer pool remains C3.
-- **Node-down signal fan-out (peer disconnect).** Engineering reason: when a
-  remote peer disconnects, DREAM should deliver exit signals to all local
-  processes that are linked to remote processes on that peer, and DOWN signals
-  to all local monitoring processes. Note: the reverse direction (local process
-  exit -> notify remote peers) is implemented in `exit_local_process` (marked
-  done in the DoD above). The peer-disconnect direction requires the inbound
-  acceptor work (visible-node mode) to introduce symmetric node lifecycle;
-  scheduled for v0.5 chunk C4 (peer-disconnect fan-out / nodedown), built on
-  the C1/C2/C3 acceptor + multi-peer work. C3 leaves the seam: `poll_all`
-  detects a peer whose `PeerConnection::poll` returns `None`
-  (`DistEvent::Closed` / fatal `BadFrame`) or a transport error and collects it
-  for removal -- C4 hooks that collection to run per-peer link/monitor cleanup
-  before the entry leaves the pool.
+- **Node-down signal fan-out (peer disconnect)** -- DONE at v0.5 C4. On peer
+  disconnect, `poll_all` runs `nodedown_fanout` before dropping the pool entry:
+  `Signal::Exit { reason: noconnection }` to every local process linked across
+  the dead peer (link table), `Signal::Down { reason: noconnection }` to every
+  local process monitoring a remote pid on it (the new `local_monitors` table),
+  and `{nodedown, Node}` to `monitor_nodes` subscribers. The symmetric twin of
+  the `exit_local_process` reverse-exit hook. See "Added at v0.5 C4" above.
 - **Cross-node monitor `{alias, demonitor}` semantics.** Engineering reason:
   needs the alias table from F1's deferred `monitor/3 alias` work; lands
   together at v0.4.
@@ -235,6 +295,26 @@ observable protocol consists of non-reproducible nonces and port assignments.
       three in the unified pool simultaneously, asserts `nodes()` /
       `nodes_connected()` membership + per-peer direction, and routes a message
       to/from each via one `poll_all`. Self-skips when `epmd` is absent.
+- [x] (v0.5 C4) Concurrent drive: `poll_all` gathers every peer's events
+      concurrently (`join_all` over `poll_events(POLL_READ_WINDOW)`), then routes
+      sequentially; a quiet peer no longer stalls delivery on an active one.
+- [x] (v0.5 C4) Nodedown fan-out: `poll_all` delivers `Signal::Exit { reason:
+      noconnection }` to local linkers, `Signal::Down { reason: noconnection }`
+      to local origin monitors (`local_monitors` table + `record_local_monitor`),
+      and `{nodedown, Node[, Info]}` to `monitor_nodes` subscribers, before the
+      dead peer leaves the pool. Reason mapping: ConnectionClosed /
+      SendNetTickFailed -> noconnection; NetTickTimeout -> net_tick_timeout.
+- [x] (v0.5 C4) `monitor_nodes` / `demonitor_nodes` subscriber surface on the
+      coordinator (DREAM has no `net_kernel` process).
+- [x] (v0.5 C4) Real-socket concurrent-drive test
+      (`tests/concurrent_drive.rs`): a quiet + an active inbound peer; the active
+      peer's SEND is delivered well under the ~15 s tick interval (would catch
+      the C3 sequential stall). Self-skips when `epmd` is absent.
+- [x] (v0.5 C4) Real-socket nodedown test (`tests/nodedown_fanout.rs`): a local
+      process linked to / monitoring a remote pid + a `monitor_nodes` subscriber;
+      drop the peer (socket close); assert the link exit / DOWN carry
+      `noconnection` and the subscriber gets `{nodedown, Node}`. Self-skips when
+      `epmd` is absent.
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean.
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 
@@ -275,11 +355,29 @@ observable protocol consists of non-reproducible nonces and port assignments.
   per-peer `PeerDirection` is correct, and a message routes from each inbound
   peer (one `poll_all` drives them all) plus out to the outbound peer. Self-skips
   when `epmd` is absent.
+- **Concurrent drive (v0.5 C4)**: `tests/concurrent_drive.rs` runs a real
+  private `epmd` and has DREAM accept a *quiet* inbound peer (connects, never
+  sends) and an *active* one (sends a SEND). It asserts a single `poll_all`
+  (wrapped in an outer timeout far below the ~15 s tick interval) delivers the
+  active peer's message while the quiet peer is idle. Under the C3 sequential
+  drive, polling the quiet peer first would block ~15 s and the timeout would
+  fire -- so this both proves the concurrent fix and would have caught the C3
+  stall. Self-skips when `epmd` is absent.
+- **Nodedown fan-out (v0.5 C4)**: `tests/nodedown_fanout.rs` runs a real private
+  `epmd`; a local process is linked to a remote pid (inbound `DOP_LINK`) and
+  another monitors a remote pid (`record_local_monitor`), with a third
+  subscribed via `monitor_nodes`. Dropping the peer (closing the erly
+  initiator's socket -> EOF) and draining `poll_all` asserts the link exit and
+  the DOWN both carry `noconnection` and the subscriber receives `{nodedown,
+  Node}`. Self-skips when `epmd` is absent. Unit tests in `node.rs` cover the
+  `monitor_nodes` subscriber bookkeeping (idempotent subscribe, demonitor) and
+  the `{nodedown, Node}` / `{nodedown, Node, Info}` message shapes + reason
+  mapping independently of a live socket.
 - **Shared EPMD harness**: the private-`epmd` daemon harness (`EpmdGuard`,
   `free_port`, `otp_command`, `epmd_available`, `initiator_identity`) is factored
-  into `tests/common/mod.rs`, shared by `epmd_visible_node` and
-  `multi_peer_pool` (the C2 review flagged the per-file duplication). The
-  distribution crate has the parallel `tests/common/mod.rs`.
+  into `tests/common/mod.rs`, shared by `epmd_visible_node`, `multi_peer_pool`,
+  `concurrent_drive`, and `nodedown_fanout` (the C2 review flagged the per-file
+  duplication). The distribution crate has the parallel `tests/common/mod.rs`.
 - **Differential oracle**: N/A at v0.3 (protocol conformance tested via
   round-trip; documented in `lib.rs`).
 

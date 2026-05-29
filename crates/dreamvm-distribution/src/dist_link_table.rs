@@ -106,6 +106,25 @@ impl DistLinkTable {
             .collect()
     }
 
+    /// The local-side exit notifications to deliver when this connection drops.
+    ///
+    /// Links are symmetric: every `(local, remote)` pair recorded over this
+    /// connection means the local process is linked to a now-unreachable remote
+    /// process, so each local pid must receive a local exit with reason
+    /// `noconnection` / `net_tick_timeout`. Returns `(local_pid, remote_pid)`
+    /// pairs; the node coordinator turns each into a `Signal::Exit { from:
+    /// remote, reason }` for the local pid.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c::erts_do_net_exits` walks the dying
+    /// connection's link set and delivers a link-propagated EXIT
+    /// (`erts_proc_sig_send_link_exit`) with reason `am_noconnection` to each
+    /// local end.
+    pub fn links_on_nodedown(&self) -> Vec<(ErlPid, ErlPid)> {
+        self.links.clone()
+    }
+
     /// Number of recorded links (for tests and diagnostics).
     pub fn len(&self) -> usize {
         self.links.len()
@@ -176,6 +195,85 @@ impl DistMonitorTable {
     }
 
     /// Number of recorded monitors (for tests and diagnostics).
+    pub fn len(&self) -> usize {
+        self.monitors.len()
+    }
+
+    /// Whether the table is empty.
+    pub fn is_empty(&self) -> bool {
+        self.monitors.is_empty()
+    }
+}
+
+/// Distribution-level *outbound* monitor table for one peer connection.
+///
+/// The directional mirror of [`DistMonitorTable`]: that table records monitors
+/// a *remote* watcher placed on a *local* process (driving the reverse
+/// `DOP_MONITOR_P_EXIT` on local exit); this one records monitors a *local*
+/// watcher placed on a *remote* process across this connection. Entries are
+/// `(ref, local_watcher, remote_target)`.
+///
+/// # Why a second table
+///
+/// On peer disconnect (nodedown) the two directions need opposite treatment:
+///
+/// - A remote watcher of a local process (in [`DistMonitorTable`]) gets
+///   nothing -- it lives on the dead peer, so there is no one to notify.
+/// - A local watcher of a remote process (this table) must receive a local
+///   `DOWN` with reason `noconnection`, because its monitored target just
+///   became unreachable. OTP's `erts_do_net_exits` walks the node's monitor
+///   set and synthesises exactly this DOWN for each local origin monitor.
+///
+/// Conflating the two into one table would lose the direction the nodedown
+/// fan-out keys on, so DREAM keeps them separate.
+///
+/// # OTP citation
+///
+/// `erts/emulator/beam/dist.c::erts_do_net_exits` walks `ERTS_ML_FLG_IN_TABLE`
+/// origin monitors on the dying connection and delivers a local
+/// `{'DOWN', Ref, process, Pid, noconnection}` to each local watcher
+/// (`erts_proc_sig_send_monitor_down` with reason `am_noconnection`).
+#[derive(Debug, Default)]
+pub struct DistLocalMonitorTable {
+    /// Each entry is `(monitor_ref, local_watcher_pid, remote_target_pid)`.
+    monitors: Vec<(ErlRef, ErlPid, ErlPid)>,
+}
+
+impl DistLocalMonitorTable {
+    /// Construct an empty table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record that local `watcher_pid` monitors remote `target_pid` under `ref_`.
+    pub fn insert(&mut self, ref_: ErlRef, watcher_pid: ErlPid, target_pid: ErlPid) {
+        self.monitors.push((ref_, watcher_pid, target_pid));
+    }
+
+    /// Remove a monitor by reference (e.g. on local `demonitor/1`).
+    pub fn remove(&mut self, ref_: &ErlRef) {
+        self.monitors.retain(|(r, _, _)| r != ref_);
+    }
+
+    /// Whether the table holds a monitor under `ref_`.
+    pub fn contains(&self, ref_: &ErlRef) -> bool {
+        self.monitors.iter().any(|(r, _, _)| r == ref_)
+    }
+
+    /// The local `DOWN` notifications to deliver when this connection drops.
+    ///
+    /// One per monitor a local watcher placed across this connection: each is
+    /// `(local_watcher, monitor_ref, remote_target)`, which the node coordinator
+    /// turns into a `Signal::Down { ref_id, pid: remote_target, reason }` for the
+    /// local watcher (reason = `noconnection` / `net_tick_timeout`).
+    pub fn downs_on_nodedown(&self) -> Vec<(ErlPid, ErlRef, ErlPid)> {
+        self.monitors
+            .iter()
+            .map(|(ref_, watcher, target)| (watcher.clone(), ref_.clone(), target.clone()))
+            .collect()
+    }
+
+    /// Number of recorded local-origin monitors (for tests and diagnostics).
     pub fn len(&self) -> usize {
         self.monitors.len()
     }
@@ -314,5 +412,42 @@ mod tests {
         assert!(t.contains(&ref_));
         t.remove(&ref_);
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn link_table_nodedown_returns_all_local_remote_pairs() {
+        let mut t = DistLinkTable::new();
+        let l1 = pid("dream@host", 1);
+        let l2 = pid("dream@host", 2);
+        let remote = pid("otp@host", 9);
+        t.insert(l1.clone(), remote.clone());
+        t.insert(l2.clone(), remote.clone());
+
+        let pairs = t.links_on_nodedown();
+        assert_eq!(
+            pairs.len(),
+            2,
+            "one exit per local link across the dead peer"
+        );
+        assert!(pairs.contains(&(l1, remote.clone())));
+        assert!(pairs.contains(&(l2, remote)));
+    }
+
+    #[test]
+    fn local_monitor_table_records_outbound_direction() {
+        let mut t = DistLocalMonitorTable::new();
+        let watcher = pid("dream@host", 1); // local watcher
+        let target = pid("otp@host", 9); // remote target
+        let ref_ = mref(5);
+        t.insert(ref_.clone(), watcher.clone(), target.clone());
+        assert!(t.contains(&ref_));
+        assert_eq!(t.len(), 1);
+
+        let downs = t.downs_on_nodedown();
+        assert_eq!(downs.len(), 1);
+        assert_eq!(downs[0], (watcher, ref_.clone(), target));
+
+        t.remove(&ref_);
+        assert!(t.is_empty(), "demonitor drops the local-origin entry");
     }
 }

@@ -82,8 +82,8 @@ pub mod router;
 pub mod server;
 pub mod term_conv;
 
-pub use client::{DistClient, PeerConnection};
-pub use dist_link_table::{DistLinkTable, DistMonitorTable};
+pub use client::{DistClient, NodeDownCause, PeerConnection, PollOutcome};
+pub use dist_link_table::{DistLinkTable, DistLocalMonitorTable, DistMonitorTable};
 pub use error::DistError;
 pub use router::{RouteOutcome, route_message};
 pub use server::DistServer;
