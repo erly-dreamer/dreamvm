@@ -9250,4 +9250,295 @@ mod tests {
             "direct exit/2 (link_exit=false) must leave the link intact"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // Consolidated exit-signal composition matrix (#65)
+    //
+    // `drain_signals` composes four independently-authored concerns:
+    //   - `link_exit`   -- direct `exit/2` (false, `op == ERTS_SIG_Q_OP_EXIT`)
+    //                       vs link/DOP_EXIT propagation (true, `EXIT_LINKED`).
+    //   - `normal_kills` -- the `exit(self(), normal)` self-exit quirk
+    //                       (`ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS`).
+    //   - `reason.is_kill()` + `reason.term_clone()` -- the kill->killed rewrite
+    //                       guarded by `op == EXIT` only.
+    //   - `trap_exit`   -- the conversion-to-message guard.
+    //
+    // Each cell asserts the OTP-faithful outcome so a future edit to ANY one
+    // branch cannot silently regress another. OTP reference:
+    // `erl_proc_sig_queue.c` `handle_exit_signal` lines 4738-4769:
+    //
+    //   if ((op != EXIT || reason != kill) && trap_exit)  -> message
+    //   else if (reason == normal && !NORMAL_KILLS)        -> ignore
+    //   else { terminate; if (op == EXIT && reason == kill) reason = killed }
+    //
+    // and `bif.c` `send_exit_signal_bif` (`exit2_suicide` sets NORMAL_KILLS for
+    // a self-directed `exit/2` when `reason == kill || !trap_exit`).
+    // -----------------------------------------------------------------------
+
+    /// The reason flavour for a matrix cell.
+    #[derive(Clone, Copy)]
+    enum MatrixReason {
+        Normal,
+        Kill,
+        Abnormal,
+    }
+
+    /// The OTP-faithful outcome a cell must produce.
+    enum MatrixOutcome {
+        /// Process terminates; exit reason is the named atom.
+        Terminates(&'static str),
+        /// `{'EXIT', From, <atom>}` is delivered to the mailbox (the receive
+        /// in `single_receive_module` returns it).
+        MailboxExit(&'static str),
+        /// Signal silently consumed; the process parks on its empty mailbox.
+        Noop,
+    }
+
+    /// Sweep {direct exit/2 vs link-propagated} x {normal/kill/abnormal} x
+    /// {trap_exit} and assert the composed `drain_signals` outcome per cell.
+    ///
+    /// The `abnormal` reason is the atom `boom`; the killed/kill/normal atoms
+    /// are interned for comparison. `normal_kills` is set only for the
+    /// self-directed `exit/2` quirk, which exists exclusively on the direct
+    /// (`link_exit = false`) path -- a link-propagated `normal` never carries
+    /// it, matching OTP (`exit2_suicide` requires `c_p->common.id == id`).
+    #[test]
+    fn exit_signal_composition_matrix() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_error::Class;
+        use dreamvm_process::{ExitReason, ProcessTable, Signal, SignalDispatch, SpawnOpts};
+        use std::sync::Arc;
+
+        // (link_exit, reason, trap_exit, normal_kills, expected)
+        let cells: &[(bool, MatrixReason, bool, bool, MatrixOutcome)] = &[
+            // --- direct exit/2 (link_exit = false, op == EXIT) ---
+            // normal, not trapping, no self-quirk: silently consumed.
+            (
+                false,
+                MatrixReason::Normal,
+                false,
+                false,
+                MatrixOutcome::Noop,
+            ),
+            // exit(self(), normal) self-quirk on a non-trapping process: dies
+            // with reason `normal` (NORMAL_KILLS set).
+            (
+                false,
+                MatrixReason::Normal,
+                false,
+                true,
+                MatrixOutcome::Terminates("normal"),
+            ),
+            // normal, trapping: {'EXIT', From, normal} message.
+            (
+                false,
+                MatrixReason::Normal,
+                true,
+                false,
+                MatrixOutcome::MailboxExit("normal"),
+            ),
+            // kill, not trapping: dies as `killed` (kill->killed rewrite).
+            (
+                false,
+                MatrixReason::Kill,
+                false,
+                false,
+                MatrixOutcome::Terminates("killed"),
+            ),
+            // kill, trapping: untrappable -- still dies as `killed` (the trap
+            // guard `op != EXIT || reason != kill` is false here).
+            (
+                false,
+                MatrixReason::Kill,
+                true,
+                false,
+                MatrixOutcome::Terminates("killed"),
+            ),
+            // abnormal, not trapping: dies with the real reason.
+            (
+                false,
+                MatrixReason::Abnormal,
+                false,
+                false,
+                MatrixOutcome::Terminates("boom"),
+            ),
+            // abnormal, trapping: {'EXIT', From, boom} message.
+            (
+                false,
+                MatrixReason::Abnormal,
+                true,
+                false,
+                MatrixOutcome::MailboxExit("boom"),
+            ),
+            // --- link-propagated (link_exit = true, op == EXIT_LINKED) ---
+            // normal, not trapping: silently consumed (no NORMAL_KILLS).
+            (
+                true,
+                MatrixReason::Normal,
+                false,
+                false,
+                MatrixOutcome::Noop,
+            ),
+            // normal, trapping: {'EXIT', From, normal} message.
+            (
+                true,
+                MatrixReason::Normal,
+                true,
+                false,
+                MatrixOutcome::MailboxExit("normal"),
+            ),
+            // kill, not trapping: dies with reason `kill` (NOT `killed` -- the
+            // rewrite is gated on op == EXIT, and this is EXIT_LINKED).
+            (
+                true,
+                MatrixReason::Kill,
+                false,
+                false,
+                MatrixOutcome::Terminates("kill"),
+            ),
+            // kill, trapping: trappable here -- {'EXIT', From, kill} message
+            // (the trap guard `op != EXIT` is true for EXIT_LINKED).
+            (
+                true,
+                MatrixReason::Kill,
+                true,
+                false,
+                MatrixOutcome::MailboxExit("kill"),
+            ),
+            // abnormal, not trapping: dies with the real reason.
+            (
+                true,
+                MatrixReason::Abnormal,
+                false,
+                false,
+                MatrixOutcome::Terminates("boom"),
+            ),
+            // abnormal, trapping: {'EXIT', From, boom} message.
+            (
+                true,
+                MatrixReason::Abnormal,
+                true,
+                false,
+                MatrixOutcome::MailboxExit("boom"),
+            ),
+        ];
+
+        for (idx, (link_exit, reason_kind, trap_exit, normal_kills, expected)) in
+            cells.iter().enumerate()
+        {
+            let atom_table = Arc::new(make_atom_table());
+            let boom_idx = atom_table.intern("boom").expect("intern boom");
+            let module = single_receive_module();
+            let bif_table = BifTable::new();
+            let process_bif_table = ProcessBifTable::new();
+
+            let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+            let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+            let sender = make_signal_sender_pid();
+
+            let reason = match reason_kind {
+                MatrixReason::Normal => ExitReason::Normal,
+                MatrixReason::Kill => ExitReason::Kill,
+                MatrixReason::Abnormal => ExitReason::Abnormal(Term(Repr::Atom(boom_idx.clone()))),
+            };
+
+            if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+                if *trap_exit {
+                    SignalDispatch::process_flag_trap_exit(proc, true);
+                }
+                proc.push_signal(Signal::Exit {
+                    from: sender.clone(),
+                    reason,
+                    link_exit: *link_exit,
+                    normal_kills: *normal_kills,
+                });
+            }
+
+            let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
+            process.ip = 0;
+
+            let mut ctx = ProcessBifCtx {
+                table: &mut process_table,
+                process_bif_table: &process_bif_table,
+                atom_table: &atom_table,
+                spawn_requests: Vec::new(),
+                wakeups: Vec::new(),
+                signal_wakeups: Vec::new(),
+                lists_ho_bif_table: None,
+                maps_ho_bif_table: None,
+                ets_bif_table: None,
+                ets_registry: None,
+                ets_ho_bif_table: None,
+                module_table: None,
+            };
+
+            let result = dispatch_loop::<LatencyPolicy>(
+                &mut process,
+                &module,
+                &bif_table,
+                Some(&mut ctx),
+                false,
+            );
+
+            let label = format!(
+                "cell {idx}: link_exit={link_exit} reason={} trap_exit={trap_exit} \
+                 normal_kills={normal_kills}",
+                match reason_kind {
+                    MatrixReason::Normal => "normal",
+                    MatrixReason::Kill => "kill",
+                    MatrixReason::Abnormal => "boom",
+                }
+            );
+
+            match expected {
+                MatrixOutcome::Terminates(want) => {
+                    let want_idx = atom_table.intern(want).expect("intern reason");
+                    match result {
+                        Err(InterpError::Exception(exc)) => {
+                            assert_eq!(exc.class, Class::Exit, "{label}: must be exit-class");
+                            assert_eq!(
+                                exc.value,
+                                Term(Repr::Atom(want_idx)),
+                                "{label}: exit reason must be `{want}`"
+                            );
+                        }
+                        other => panic!("{label}: expected terminate with `{want}`, got {other:?}"),
+                    }
+                }
+                MatrixOutcome::MailboxExit(want) => {
+                    let want_idx = atom_table.intern(want).expect("intern reason");
+                    let got = result.unwrap_or_else(|e| {
+                        panic!("{label}: expected {{'EXIT',From,{want}}} message, got Err({e:?})")
+                    });
+                    match &got.0 {
+                        Repr::Tuple(elems) if elems.len() == 3 => {
+                            assert!(
+                                matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "EXIT"),
+                                "{label}: tag must be 'EXIT'; got {:?}",
+                                elems[0]
+                            );
+                            assert!(
+                                matches!(&elems[1].0, Repr::Pid(p) if p == &sender),
+                                "{label}: From must be the sender; got {:?}",
+                                elems[1]
+                            );
+                            assert_eq!(
+                                elems[2],
+                                Term(Repr::Atom(want_idx)),
+                                "{label}: EXIT reason must be `{want}`"
+                            );
+                        }
+                        other => panic!("{label}: expected {{'EXIT',From,{want}}}; got {other:?}"),
+                    }
+                }
+                MatrixOutcome::Noop => match result {
+                    Err(InterpError::WaitingForMessage { .. }) => {}
+                    other => panic!(
+                        "{label}: signal must be silently consumed (process parks on empty \
+                         mailbox), got {other:?}"
+                    ),
+                },
+            }
+        }
+    }
 }

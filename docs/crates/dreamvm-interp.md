@@ -400,6 +400,15 @@ OTP: matches the drain driven by `erts_proc_sig_receive_helper` in
 message queue is empty at the `loop_rec__` label). Non-message signals are
 processed before the `loop_rec` message scan resumes in the C BEAM.
 
+The `Exit` arm composes four independently-specified concerns -- `link_exit`
+(direct `exit/2` vs link/DOP_EXIT propagation), `normal_kills` (the
+`exit(self(), normal)` self-quirk), the `kill`->`killed` rewrite (gated on
+`op == EXIT`), and `trap_exit` -- so the full cross product is locked by the
+`exit_signal_composition_matrix` test against OTP `handle_exit_signal`
+(`erl_proc_sig_queue.c:4738-4769`). The reason term observers see is captured
+before delivery: a link-propagated `kill` stays `kill`, while a direct
+`exit/2 kill` becomes `killed`.
+
 ## Dependencies
 
 - `dreamvm-atom-table` (workspace dep). Atom identity resolution.
