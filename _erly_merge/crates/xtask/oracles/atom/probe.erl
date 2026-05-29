@@ -23,6 +23,13 @@
 %% output. See ADR 0008 for the oracle discipline.
 
 -mode(compile).
+%% `catch binary_to_atom/2` below is a deliberate best-effort decode of
+%% an arbitrary input; OTP 29 deprecates the bare `catch` form and emits
+%% a deprecation warning that escript prints to stdout, which would
+%% corrupt the oracle parser that reads this probe's stdout. Silence the
+%% deprecation rather than reshape it; the intent (catch any failure as a
+%% value) is exactly what bare catch expresses here.
+-compile(nowarn_deprecated_catch).
 
 main([]) ->
     each_line().

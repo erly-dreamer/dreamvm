@@ -13,6 +13,13 @@
 %% session is intact, whether trace_info reports the function as traced,
 %% and (for B) whether forced calls produce events.
 
+%% `catch rpc:call(...)` below is a deliberate best-effort cleanup of
+%% the anchor process; OTP 29 deprecates the bare `catch` form and
+%% escript prints the deprecation warning to stdout. Silence it so the
+%% warning does not interleave with this experiment's diagnostic output;
+%% the bare catch is exactly the fire-and-forget shape intended.
+-compile(nowarn_deprecated_catch).
+
 main(_) ->
     Seq      = integer_to_list(erlang:unique_integer([positive])),
     TargetSn = "dbg_fin_target_" ++ Seq,

@@ -30,6 +30,13 @@
 %% Requires OTP >= 26 (observer application must be on the code path).
 
 -mode(compile).
+%% `catch crashdump_viewer:stop()` below is a deliberate best-effort
+%% cleanup of any prior instance; OTP 29 deprecates the bare `catch`
+%% form and emits a deprecation warning that escript prints to stdout,
+%% which would corrupt the oracle parser that reads this probe's stdout.
+%% Silence the deprecation rather than reshape it into a try/catch that
+%% reads less clearly for a fire-and-forget stop.
+-compile(nowarn_deprecated_catch).
 
 %% Records from crashdump_viewer.hrl. Must appear before any function
 %% that uses them.

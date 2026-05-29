@@ -1,5 +1,12 @@
 #!/usr/bin/env escript
 %%! -noshell -sname erly_trace_gen
+%% `catch lists:nth(999, ...)` below deliberately swallows a
+%% function-clause failure to drive an exception_trace event; OTP 29
+%% deprecates the bare `catch` form and escript prints the deprecation
+%% warning to stdout. Silence it so the warning does not leak into the
+%% generator's output; the bare catch is exactly the fire-and-forget
+%% shape intended.
+-compile(nowarn_deprecated_catch).
 main([Scenario, OutFile]) ->
     dbg:start(),
     Port = dbg:trace_port(file, OutFile),

@@ -14,6 +14,13 @@
 %% Question 2: what happens when the client TCP socket closes (mimicking
 %%             kill -9 on the consumer) without dbg:stop_clear()?
 
+%% `catch rpc:call(..., dbg, stop_clear, ...)` below is a deliberate
+%% best-effort cleanup; OTP 29 deprecates the bare `catch` form and
+%% escript prints the deprecation warning to stdout. Silence it so the
+%% warning does not interleave with this experiment's diagnostic output;
+%% the bare catch is exactly the fire-and-forget shape intended.
+-compile(nowarn_deprecated_catch).
+
 main(_) ->
     Seq      = integer_to_list(erlang:unique_integer([positive])),
     TargetSn = "dbg_ip_target_" ++ Seq,
