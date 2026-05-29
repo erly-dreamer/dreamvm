@@ -113,6 +113,9 @@ pub struct DepNode {
     pub name: String,
     pub version: VersionSpec,
     pub source: SourceTag,
+    /// Mix only: `true` when Mix appended ` *override*` after the
+    /// source-tag paren. Always `false` for rebar3 and Gleam.
+    pub is_override: bool,
     pub children: Vec<DepNode>,
 }
 
@@ -201,7 +204,11 @@ pub enum ProbeError {
 pub enum ToolKind { Mix, Rebar3, Gleam }
 
 #[derive(Debug)]
-pub enum ParseError { /* same shape as ProbeError::Parse */ }
+pub struct ParseError {
+    pub tool: ToolKind,
+    pub line: usize,
+    pub detail: String,
+}
 ```
 
 `ProbeError` and `ParseError` implement `std::error::Error` and
