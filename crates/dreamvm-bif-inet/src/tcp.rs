@@ -51,9 +51,11 @@ use crate::atoms::{
     atom_badarg, atom_closed, atom_eaddrinuse, atom_econnrefused, atom_error, atom_no_runtime,
     atom_ok, atom_timeout,
 };
+use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
+
 use crate::resource::{
     ListenerState, SocketState, listener_accept, listener_close, socket_close, socket_local_addr,
-    socket_peer_addr, socket_recv, socket_send,
+    socket_peer_addr, socket_recv, socket_send, spawn_socket_reader,
 };
 
 // ---------------------------------------------------------------------------
@@ -695,13 +697,19 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
     let handle = tokio_handle()?;
 
     // Try as a socket first, then as a listener.
-    let socket_arc = SOCKET_TABLE.with(|t| {
-        t.borrow()
-            .get(&key)
-            .and_then(|res| res.with_value(|ss| ss.clone_inner()).ok())
+    let socket_handles = SOCKET_TABLE.with(|t| {
+        t.borrow().get(&key).and_then(|res| {
+            res.with_value(|ss| (ss.clone_inner(), ss.delivery_id()))
+                .ok()
+        })
     });
 
-    if let Some(arc) = socket_arc {
+    if let Some((arc, delivery_id)) = socket_handles {
+        // Deregister active-mode delivery (drops the channel receiver, which
+        // makes the reader task exit on its next send) before closing the fd.
+        if let Some(id) = delivery_id {
+            socket_delivery::deregister(id);
+        }
         handle.block_on(socket_close(&arc));
         SOCKET_TABLE.with(|t| t.borrow_mut().remove(&key));
         return Ok(Term::atom(atom_ok()));
@@ -773,12 +781,21 @@ pub(crate) fn bif_controlling_process_2_inner(
         return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
     };
 
-    // Record the new controlling process on the resource. `with_value` returns
+    // Record the new controlling process on the resource, and -- if active-mode
+    // delivery is already armed -- re-target the registry so future
+    // `{tcp, Socket, _}` messages go to the new owner. `with_value` returns
     // `Err` only if the resource was closed concurrently -> einval.
-    match socket_res.with_value(|ss| ss.set_owner(new_owner.clone())) {
-        Ok(()) => Ok(Term::atom(atom_ok())),
-        Err(_) => Ok(error_tuple(Term::atom(crate::atoms::atom_einval()))),
+    let delivery_id = match socket_res.with_value(|ss| {
+        ss.set_owner(new_owner.clone());
+        ss.delivery_id()
+    }) {
+        Ok(id) => id,
+        Err(_) => return Ok(error_tuple(Term::atom(crate::atoms::atom_einval()))),
+    };
+    if let Some(id) = delivery_id {
+        socket_delivery::set_owner(id, new_owner);
     }
+    Ok(Term::atom(atom_ok()))
 }
 
 // ---------------------------------------------------------------------------
@@ -787,19 +804,36 @@ pub(crate) fn bif_controlling_process_2_inner(
 
 /// `inet:setopts(Socket, Opts) -> ok | {error, Reason}`
 ///
-/// Set options on a socket. At v0.4 the recognised options are accepted and
-/// ignored (no kernel-level socket option application). Full enforcement
-/// deferred to v0.5.
+/// Set options on a socket. Most options are accepted-and-ignored (no
+/// kernel-level `setsockopt`); the one option with observable runtime behaviour
+/// is `{active, _}`, which arms or disarms active-mode message delivery.
 ///
-/// Recognised atoms at v0.4:
-/// `active`, `binary`, `list`, `nodelay`, `keepalive`, `packet`,
-/// `recbuf`, `sndbuf`, `reuseaddr`, `inet`, `inet6`.
+/// Recognised atoms: `active`, `binary`, `list`, `nodelay`, `keepalive`,
+/// `packet`, `recbuf`, `sndbuf`, `reuseaddr`, `inet`, `inet6`.
 ///
-/// Unrecognised option tuples return `ok` (not `{error, einval}`) at v0.4;
-/// this is a deliberate relaxation to avoid breaking Phoenix option lists
-/// that include options DREAM doesn't fully support yet.
+/// Unrecognised option tuples return `ok` (not `{error, einval}`); this is a
+/// deliberate relaxation to avoid breaking Phoenix option lists that include
+/// options DREAM does not fully model yet.
 ///
-/// OTP: `lib/kernel/src/inet.erl:setopts/2`.
+/// ## Active mode
+///
+/// `{active, false}` (the default) leaves the socket passive: data is read only
+/// by `recv`. `{active, once | true | N}` arms the active-mode reader: a tokio
+/// task pumps the read half into the delivery registry, and the scheduler
+/// delivers `{tcp, Socket, Data}` / `{tcp_closed, Socket}` /
+/// `{tcp_error, Socket, Reason}` to the controlling process. `once` reverts to
+/// passive after one message; `N` after `N` messages (emitting
+/// `{tcp_passive, Socket}`); `true` never reverts.
+///
+/// Arming requires a known controlling process. The owner is set by
+/// `gen_tcp:controlling_process/2` (the accept -> handler handoff Bandit /
+/// Thousand Island performs). If no owner has been recorded yet, the active
+/// option is accepted but no reader is armed (see the caller-pid deferral in the
+/// scope doc); the happy path records the owner via `controlling_process/2`
+/// before `setopts({active, once})`.
+///
+/// OTP: `lib/kernel/src/inet.erl:setopts/2`; active-state machine in
+/// `erts/emulator/drivers/common/inet_drv.c:1554`.
 pub(crate) fn bif_setopts_2_inner(socket_term: Term, opts_term: Term) -> Result<Term, Exception> {
     // Validate the socket term.
     match &socket_term.0 {
@@ -807,29 +841,146 @@ pub(crate) fn bif_setopts_2_inner(socket_term: Term, opts_term: Term) -> Result<
         _ => return Err(badarg()),
     }
 
-    // Walk the opts list and validate structure.
+    // Walk the opts list, validating structure and extracting the last
+    // `{active, _}` entry (OTP applies opts in order; the final active wins).
+    let mut active: Option<ActiveMode> = None;
     let mut current = &opts_term;
     loop {
         match &current.0 {
             Repr::Nil => break,
             Repr::Cons(cell) => {
-                validate_setopts_entry(&cell.0)?;
+                if let Some(mode) = parse_active_entry(&cell.0)? {
+                    active = Some(mode);
+                }
                 current = &cell.1;
             }
             _ => return Err(badarg()),
         }
     }
 
+    if let Some(mode) = active {
+        apply_active_mode(&socket_term, mode, SocketKind::Tcp, &|s| {
+            lookup_active_socket(s)
+        })?;
+    }
+
     Ok(Term::atom(atom_ok()))
 }
 
-/// Validate one option entry. Raises `badarg` only on clearly malformed
-/// shapes (not an atom and not a 2-tuple).
-fn validate_setopts_entry(opt: &Term) -> Result<(), Exception> {
+/// Validate one option entry, returning the active mode if it is an
+/// `{active, _}` tuple. Raises `badarg` only on a clearly malformed shape
+/// (neither an atom nor a 2-tuple) or an unparseable `active` value.
+fn parse_active_entry(opt: &Term) -> Result<Option<ActiveMode>, Exception> {
     match &opt.0 {
-        Repr::Atom(_) => Ok(()), // bare-atom option: accepted
-        Repr::Tuple(elems) if elems.len() == 2 => Ok(()), // {Key, Val}: accepted
+        Repr::Atom(_) => Ok(None), // bare-atom option: accepted, not active
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            if let Repr::Atom(key) = &elems[0].0
+                && key.atom().as_str() == "active"
+            {
+                return parse_active_value(&elems[1]).map(Some);
+            }
+            Ok(None) // {Key, Val} other than active: accepted, ignored
+        }
         _ => Err(badarg()),
+    }
+}
+
+/// Parse an `active` option value into an [`ActiveMode`].
+///
+/// OTP `inet:setopts` accepts `false | true | once | N` for `active` (the `N`
+/// case is bounded to a 16-bit signed count; `inet_drv.c` stores it in
+/// `active_count`). A negative or out-of-range integer, or any other term, is a
+/// `badarg`.
+fn parse_active_value(val: &Term) -> Result<ActiveMode, Exception> {
+    match &val.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "false" => Ok(ActiveMode::Passive),
+            "true" => Ok(ActiveMode::True),
+            "once" => Ok(ActiveMode::Once),
+            _ => Err(badarg()),
+        },
+        // {active, N}: deliver N then revert. N == 0 is immediately passive.
+        Repr::Int(n) if (0..=32767).contains(n) => {
+            if *n == 0 {
+                Ok(ActiveMode::Passive)
+            } else {
+                Ok(ActiveMode::Multi(*n as u32))
+            }
+        }
+        _ => Err(badarg()),
+    }
+}
+
+/// Look up the `SocketState` resource for an `{active, _}` arming.
+fn lookup_active_socket(socket_term: &Term) -> Option<Resource<SocketState>> {
+    match &socket_term.0 {
+        Repr::Resource(r) => lookup_socket(r),
+        _ => None,
+    }
+}
+
+/// Arm (or disarm) active-mode delivery for a socket.
+///
+/// Shared between `gen_tcp` and `ssl` via the `kind` parameter and a lookup
+/// closure that resolves the socket term to whatever resource type exposes
+/// `owner` / `delivery_id` / `set_delivery_id` / `clone_inner`. For TCP the
+/// closure returns a `Resource<SocketState>`; the SSL crate has its own copy of
+/// this glue against `TlsSocketState` (the two resource types do not share a
+/// trait, matching the rest of the inet/ssl split).
+///
+/// Behaviour:
+/// - `Passive`: re-arm the existing registration to passive (no delivery). If
+///   the socket was never armed, nothing to do.
+/// - active (`Once`/`Multi`/`True`): the first arming with a known owner spawns
+///   the reader task, registers the socket, and stores the id on the resource;
+///   subsequent arms re-arm by id. With no recorded owner, accept the option but
+///   do not arm (caller-pid deferral).
+fn apply_active_mode(
+    socket_term: &Term,
+    mode: ActiveMode,
+    kind: SocketKind,
+    lookup: &dyn Fn(&Term) -> Option<Resource<SocketState>>,
+) -> Result<(), Exception> {
+    let Some(res) = lookup(socket_term) else {
+        // Unknown/closed handle: OTP returns {error, einval} from setopts on a
+        // closed socket, but the historical inet behaviour here is lenient
+        // (accept-and-ignore). Keep it lenient: nothing to arm.
+        return Ok(());
+    };
+
+    // Snapshot the bits we need from inside the with_value closure.
+    let (owner, existing_id, inner) = res
+        .with_value(|ss| (ss.owner(), ss.delivery_id(), ss.clone_inner()))
+        .map_err(|_| badarg())?;
+
+    // A registration only ever exists with a known owner (it is created in the
+    // arm-first-time branch below, which requires `Some(owner)`), so once
+    // `existing_id` is set the owner snapshot is `Some`.
+    if let Some(id) = existing_id {
+        if let Some(owner) = owner {
+            socket_delivery::arm(id, mode, owner, None);
+        }
+        return Ok(());
+    }
+
+    match owner {
+        // First active arming with a known owner: register + spawn the reader.
+        Some(owner) if mode.is_active() => {
+            let handle = tokio_handle()?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let id = socket_delivery::register(owner.clone(), socket_term.clone(), kind);
+            socket_delivery::arm(id, mode, owner, Some(rx));
+            spawn_socket_reader(inner, tx, &handle);
+            res.with_value(|ss| ss.set_delivery_id(id))
+                .map_err(|_| badarg())?;
+            Ok(())
+        }
+        // Passive on an unregistered socket: nothing to arm.
+        Some(_) => Ok(()),
+        // Active requested but no owner recorded: caller-pid deferral. Accept the
+        // option; do not arm. The owner is recorded by controlling_process/2,
+        // which is the path the acceptance test exercises.
+        None => Ok(()),
     }
 }
 
@@ -849,13 +1000,20 @@ pub(crate) fn bif_getopts_2_inner(socket_term: Term, names_term: Term) -> Result
         _ => return Err(badarg()),
     }
 
+    // Resolve the live active-mode state so `{active, _}` reports reality rather
+    // than a hardcoded default. An unregistered socket (never armed) is passive.
+    let active = lookup_active_socket(&socket_term)
+        .and_then(|res| res.with_value(|ss| ss.delivery_id()).ok().flatten())
+        .and_then(socket_delivery::active_mode)
+        .unwrap_or(ActiveMode::Passive);
+
     let mut pairs: Vec<Term> = Vec::new();
     let mut current = &names_term;
     loop {
         match &current.0 {
             Repr::Nil => break,
             Repr::Cons(cell) => {
-                if let Some(pair) = getopts_pair(&cell.0) {
+                if let Some(pair) = getopts_pair(&cell.0, active) {
                     pairs.push(pair);
                 }
                 current = &cell.1;
@@ -870,15 +1028,16 @@ pub(crate) fn bif_getopts_2_inner(socket_term: Term, names_term: Term) -> Result
     Ok(ok_tuple(list))
 }
 
-/// Produce a `{Name, DefaultValue}` pair for recognised option names.
-fn getopts_pair(name: &Term) -> Option<Term> {
+/// Produce a `{Name, Value}` pair for recognised option names. `active` reports
+/// the live [`ActiveMode`]; the rest return placeholder defaults.
+fn getopts_pair(name: &Term, active: ActiveMode) -> Option<Term> {
     let name_str = match &name.0 {
         Repr::Atom(a) => a.atom().as_str().to_string(),
         _ => return None,
     };
 
     let value: Term = match name_str.as_str() {
-        "active" => Term::atom(crate::atoms::atom_false()),
+        "active" => active_mode_term(active),
         "binary" => Term::atom(crate::atoms::atom_true()),
         "nodelay" => Term::atom(crate::atoms::atom_false()),
         "keepalive" => Term::atom(crate::atoms::atom_false()),
@@ -889,6 +1048,17 @@ fn getopts_pair(name: &Term) -> Option<Term> {
     };
 
     Some(Term(Repr::Tuple(vec![name.clone(), value])))
+}
+
+/// Render an [`ActiveMode`] as the term OTP's `getopts` reports for `active`:
+/// `false` / `true` / `once` / `N`.
+fn active_mode_term(mode: ActiveMode) -> Term {
+    match mode {
+        ActiveMode::Passive => Term::atom(crate::atoms::atom_false()),
+        ActiveMode::True => Term::atom(crate::atoms::atom_true()),
+        ActiveMode::Once => Term::atom(crate::atoms::atom_once()),
+        ActiveMode::Multi(n) => Term::from(n as i64),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2005,5 +2175,137 @@ mod tests {
             },
             _ => panic!("expected {{error, nxdomain}}, got {result:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // A7: active-mode delivery over a real connected socket pair
+    // -----------------------------------------------------------------------
+
+    /// Serialise the registry-touching active-mode tests: the delivery registry
+    /// and `drain()` are process-global, so two of these running in parallel
+    /// would drain each other's buffered messages.
+    fn active_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// End-to-end producer path over a real localhost socket: record an owner
+    /// via `controlling_process/2`, arm `setopts(active, once)` (which spawns the
+    /// reader task), write from the peer, and assert the registry's `drain`
+    /// yields exactly one `{tcp, S, Data}` delivery for the owner, after which
+    /// the socket has reverted to passive.
+    #[test]
+    fn active_once_real_socket_delivers_one_then_passive() {
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+
+        // Listener + accepted server socket from a real client connection.
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+        let client = raw_connect_and_register(port);
+        let server = rref_term(&bif_accept_1_inner(lref.clone()).expect("accept"));
+
+        // Hand the server socket to a worker pid (the accept -> handler handoff)
+        // so active mode has a recorded owner to deliver to.
+        let worker = pid_term(4242);
+        let cp = bif_controlling_process_2_inner(server.clone(), worker.clone())
+            .expect("controlling_process must not raise");
+        assert!(
+            is_ok_atom(&cp),
+            "controlling_process must return ok: {cp:?}"
+        );
+
+        // Arm active:once. This spawns the reader task on the server read half.
+        let active_opt = Term(Repr::Tuple(vec![atom_term("active"), atom_term("once")]));
+        let so = bif_setopts_2_inner(server.clone(), list(vec![active_opt]))
+            .expect("setopts must not raise");
+        assert!(is_ok_atom(&so), "setopts must return ok: {so:?}");
+
+        // Peer writes; the reader task reads it and pushes onto the channel.
+        bif_send_2_inner(client.clone(), binary(b"hello")).expect("send");
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(120)).await });
+
+        // Drain the registry: exactly one Data delivery for our worker owner.
+        let deliveries: Vec<_> = socket_delivery::drain()
+            .into_iter()
+            .filter(|d| {
+                let Repr::Pid(w) = &worker.0 else {
+                    return false;
+                };
+                d.owner.inner() == w.inner()
+            })
+            .collect();
+        assert_eq!(
+            deliveries.len(),
+            1,
+            "active:once over a real socket must deliver exactly one message"
+        );
+        assert!(
+            matches!(&deliveries[0].message, socket_delivery::SocketMessage::Data(b) if b == b"hello"),
+            "delivery payload must be the bytes the peer sent"
+        );
+
+        // getopts must report the socket is back to passive (active:false).
+        let active_now =
+            bif_getopts_2_inner(server.clone(), list(vec![atom_term("active")])).expect("getopts");
+        // {ok, [{active, false}]}
+        if let Repr::Tuple(t) = &active_now.0
+            && let Repr::Cons(cell) = &t[1].0
+            && let Repr::Tuple(pair) = &cell.0.0
+        {
+            assert!(
+                matches!(&pair[1].0, Repr::Atom(a) if a.atom().as_str() == "false"),
+                "after active:once delivery, getopts active must be false: {active_now:?}"
+            );
+        }
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(lref);
+    }
+
+    /// Peer close surfaces as a `Closed` delivery (the scheduler renders it
+    /// `{tcp_closed, S}`).
+    #[test]
+    fn active_real_socket_peer_close_delivers_closed() {
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+        let client = raw_connect_and_register(port);
+        let server = rref_term(&bif_accept_1_inner(lref.clone()).expect("accept"));
+
+        let worker = pid_term(4343);
+        bif_controlling_process_2_inner(server.clone(), worker.clone())
+            .expect("controlling_process");
+        let active_opt = Term(Repr::Tuple(vec![atom_term("active"), atom_term("true")]));
+        bif_setopts_2_inner(server.clone(), list(vec![active_opt])).expect("setopts");
+
+        // Close the client; the server reader sees EOF -> Closed.
+        let _ = bif_close_1_inner(client);
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(120)).await });
+
+        let deliveries: Vec<_> = socket_delivery::drain()
+            .into_iter()
+            .filter(|d| {
+                let Repr::Pid(w) = &worker.0 else {
+                    return false;
+                };
+                d.owner.inner() == w.inner()
+            })
+            .collect();
+        assert!(
+            deliveries
+                .iter()
+                .any(|d| matches!(d.message, socket_delivery::SocketMessage::Closed)),
+            "peer close must surface a Closed delivery, got {:?}",
+            deliveries.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(lref);
     }
 }

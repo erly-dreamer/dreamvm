@@ -175,6 +175,12 @@ pub async fn listener_close(inner: &Arc<Mutex<ListenerInner>>) {
 pub(crate) struct SocketInner {
     pub(crate) read_half: Arc<Mutex<Option<OwnedReadHalf>>>,
     pub(crate) write_half: Arc<Mutex<Option<OwnedWriteHalf>>>,
+    /// Signals the active-mode reader task to stop. Notified by `socket_close`
+    /// so a `close/1` issued while the reader is parked in `read().await` (no
+    /// inbound data, no EOF) does not deadlock: the reader races its read
+    /// against this notify in a `select!` and, on notification, drops the read
+    /// future (releasing the read-half lock) before close takes the half.
+    pub(crate) shutdown: Arc<tokio::sync::Notify>,
 }
 
 /// Resource state for a connected TCP socket.
@@ -199,6 +205,14 @@ pub struct SocketState {
     /// sets it. A `std::sync::Mutex` (not tokio's) so it is readable/writable
     /// synchronously from inside a `Resource::with_value` closure.
     owner: std::sync::Mutex<Option<Pid>>,
+    /// The active-mode delivery registration id in
+    /// `dreamvm_resources::socket_delivery`, once a reader task has been armed.
+    ///
+    /// `None` until the first `setopts({active, _})` with a known owner spawns
+    /// the reader and registers the socket. Subsequent `setopts` re-arm by id;
+    /// `controlling_process/2` re-targets the owner by id. A `std::sync::Mutex`
+    /// so it is mutable from inside a `Resource::with_value` closure.
+    delivery_id: std::sync::Mutex<Option<u64>>,
 }
 
 impl SocketState {
@@ -209,8 +223,10 @@ impl SocketState {
             inner: SocketInner {
                 read_half: Arc::new(Mutex::new(Some(read_half))),
                 write_half: Arc::new(Mutex::new(Some(write_half))),
+                shutdown: Arc::new(tokio::sync::Notify::new()),
             },
             owner: std::sync::Mutex::new(None),
+            delivery_id: std::sync::Mutex::new(None),
         }
     }
 
@@ -222,14 +238,6 @@ impl SocketState {
     }
 
     /// Return the current controlling process pid, if one has been assigned.
-    ///
-    /// `#[cfg(test)]`: the recorded owner is set by `controlling_process/2`
-    /// today but read only by the ownership-transfer tests; the production
-    /// reader is the active-mode socket-message delivery loop, which lands with
-    /// the scheduler/process-model integration above this crate's layer. Gating
-    /// the getter to test builds keeps the lib free of an unused accessor
-    /// (`-D dead_code`) until that consumer exists.
-    #[cfg(test)]
     pub(crate) fn owner(&self) -> Option<Pid> {
         self.owner.lock().expect("owner mutex poisoned").clone()
     }
@@ -240,6 +248,91 @@ impl SocketState {
     pub(crate) fn set_owner(&self, pid: Pid) {
         *self.owner.lock().expect("owner mutex poisoned") = Some(pid);
     }
+
+    /// Return the active-mode delivery registration id, if a reader is armed.
+    pub(crate) fn delivery_id(&self) -> Option<u64> {
+        *self.delivery_id.lock().expect("delivery_id mutex poisoned")
+    }
+
+    /// Record the active-mode delivery registration id (first arming only).
+    pub(crate) fn set_delivery_id(&self, id: u64) {
+        *self.delivery_id.lock().expect("delivery_id mutex poisoned") = Some(id);
+    }
+}
+
+/// Spawn a tokio reader task that pumps the socket's read half into the
+/// active-mode delivery channel.
+///
+/// The task loops reading the read half; each successful read produces a
+/// [`SocketMessage::Data`], EOF produces [`SocketMessage::Closed`], and a read
+/// error produces [`SocketMessage::Error`]. It exits when the peer closes, on a
+/// read error, or when the channel receiver is dropped (socket deregistered).
+///
+/// Using the read half (not a full duplex lock) means a concurrent `send` on the
+/// write half is never blocked by this reader (A6's split). The reader only ever
+/// holds the read-half mutex.
+///
+/// OTP analogue: the inet driver's `tcp_inet_input` read callback that, in
+/// active mode, posts `{tcp, S, Data}` / `{tcp_closed, S}` to the owner
+/// (`erts/emulator/drivers/common/inet_drv.c`).
+pub fn spawn_socket_reader(
+    inner: SocketInner,
+    tx: std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
+    handle: &tokio::runtime::Handle,
+) {
+    use dreamvm_resources::socket_delivery::SocketMessage;
+    use tokio::io::AsyncReadExt;
+
+    let shutdown = Arc::clone(&inner.shutdown);
+    handle.spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            // Race one read against the shutdown notify. On a read win we hold
+            // the read-half lock only for that read; on a shutdown win the read
+            // future is dropped (releasing the lock) so a concurrent `close/1`
+            // can take the read half without deadlocking.
+            let read_result = {
+                let mut rh = inner.read_half.lock().await;
+                let Some(s) = rh.as_mut() else {
+                    break; // read half taken (socket closed): stop.
+                };
+                tokio::select! {
+                    biased;
+                    _ = shutdown.notified() => break,
+                    r = s.read(&mut buf) => r,
+                }
+            };
+            match read_result {
+                Ok(0) => {
+                    let _ = tx.send(SocketMessage::Closed);
+                    break;
+                }
+                Ok(n) => {
+                    if tx.send(SocketMessage::Data(buf[..n].to_vec())).is_err() {
+                        break; // receiver dropped: socket deregistered.
+                    }
+                }
+                Err(e) => {
+                    let reason = io_error_reason(&e);
+                    let _ = tx.send(SocketMessage::Error(reason));
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// Map a read-side `std::io::Error` to an OTP POSIX reason atom name for the
+/// `{tcp_error, S, Reason}` / `{ssl_error, S, Reason}` message.
+fn io_error_reason(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::ConnectionReset => "econnreset",
+        std::io::ErrorKind::ConnectionAborted => "econnaborted",
+        std::io::ErrorKind::TimedOut => "etimedout",
+        std::io::ErrorKind::NotConnected | std::io::ErrorKind::UnexpectedEof => "closed",
+        _ => "closed",
+    }
+    .to_string()
 }
 
 /// Read the remote peer address live from the kernel via a cloned arc.
@@ -351,6 +444,13 @@ pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, 
 /// deterministic drop-hook path (`gen_tcp:close/1`); an implicit drop of the
 /// last `Arc` clone of either half achieves the same close on its own.
 pub async fn socket_close(inner: &SocketInner) {
+    // Signal the active-mode reader to stop before contending for the read-half
+    // lock: if the reader is parked in `read().await`, the notify makes its
+    // `select!` drop the read and release the lock so this `take()` proceeds.
+    // `notify_one` latches a permit if the reader is not yet awaiting, so the
+    // signal is not lost to a race between this call and the reader's next
+    // `select!` registration.
+    inner.shutdown.notify_one();
     let _ = inner.read_half.lock().await.take();
     let _ = inner.write_half.lock().await.take();
 }

@@ -61,6 +61,29 @@ becomes a priority.
 - `ResourceError`: `AlreadyClosed` and `TypeMismatch { expected, actual }`.
 - `strong_count()` on both `Resource<T>` and `ResourceRef` for
   debugging / tracing.
+- `socket_delivery` module (A7, v0.5): a process-global registry that pumps
+  active-mode socket messages from the socket BIF crates' reader tasks to the
+  scheduler. See below.
+
+## `socket_delivery` -- active-mode socket message registry (A7)
+
+The `socket_delivery` module is the shared home for active-mode socket
+delivery, sitting between the producer (the tokio reader tasks spawned by
+`dreamvm-bif-inet` at L6 / `dreamvm-bif-ssl` at L7) and the consumer (the
+scheduler's `run_one` at L7). It lives here, not in `dreamvm-port` (L7) beside
+`PortTable`, because `dreamvm-bif-inet` (L6) cannot depend upward on L7: ports
+are opened by the runtime, but sockets are opened inside the BIF crates, so the
+shared table must sit *below* both producers. `dreamvm-resources` (L5) is the
+lowest crate the inet (6), ssl (7), and sched (7) crates all already depend on
+-- and a socket is exactly the kind of long-lived `Resource<T>` whose async
+lifecycle this crate exists to coordinate. The module is sans-IO: it holds a
+`std::sync::mpsc::Receiver` and an active-mode state machine
+(`ActiveMode::{Passive, Once, Multi(n), True}`, mirroring `inet_drv.c`'s
+`INET_CHECK_ACTIVE_TO_PASSIVE`), with no tokio and no `.await`; the tokio reader
+task feeding the channel lives in the BIF crates. Public surface: `register`,
+`arm`, `set_owner`, `active_mode`, `deregister`, `drain`, and the
+`message_term` / `passive_term` term builders (which intern atoms via a caller
+closure, keeping this module free of an atom-table dependency).
 
 ## Public API
 
@@ -204,7 +227,11 @@ types for backwards-compat. No other DREAM-crate dependencies.
 ## Runtime stance
 
 Sans-io. `Resource<T>` uses `Arc` and `Mutex` from `std`. No async,
-no I/O. Per ADR 0002, layer-5 crates are foundation tier.
+no I/O. Per ADR 0002, layer-5 crates are foundation tier. The
+`socket_delivery` registry (A7) preserves this: it holds a
+`std::sync::mpsc::Receiver` and a state machine but performs no I/O and no
+`.await`; the tokio reader task that feeds its channel lives in the socket BIF
+crates, not here.
 
 ## Open questions
 

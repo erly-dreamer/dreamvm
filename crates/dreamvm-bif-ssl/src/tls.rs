@@ -69,9 +69,11 @@ use crate::atoms::{
     atom_badarg, atom_closed, atom_einval, atom_enoent, atom_error, atom_no_runtime,
     atom_nooptions, atom_not_a_proplist, atom_ok, atom_options, atom_socket_options, atom_timeout,
 };
+use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
+
 use crate::resource::{
-    TlsListenerState, TlsSocketState, tls_listener_accept, tls_listener_close, tls_socket_close,
-    tls_socket_peercert, tls_socket_recv, tls_socket_send,
+    TlsListenerState, TlsSocketState, spawn_tls_socket_reader, tls_listener_accept,
+    tls_listener_close, tls_socket_close, tls_socket_peercert, tls_socket_recv, tls_socket_send,
 };
 
 // ---------------------------------------------------------------------------
@@ -708,13 +710,17 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
     let handle = tokio_handle()?;
 
     // Try as a TLS socket first, then as a TLS listener.
-    let socket_arc = TLS_SOCKET_TABLE.with(|t| {
-        t.borrow()
-            .get(&key)
-            .and_then(|res| res.with_value(|ss| ss.clone_inner()).ok())
+    let socket_handles = TLS_SOCKET_TABLE.with(|t| {
+        t.borrow().get(&key).and_then(|res| {
+            res.with_value(|ss| (ss.clone_inner(), ss.delivery_id()))
+                .ok()
+        })
     });
 
-    if let Some(arc) = socket_arc {
+    if let Some((arc, delivery_id)) = socket_handles {
+        if let Some(id) = delivery_id {
+            socket_delivery::deregister(id);
+        }
         handle.block_on(tls_socket_close(&arc));
         TLS_SOCKET_TABLE.with(|t| t.borrow_mut().remove(&key));
         return Ok(Term::atom(atom_ok()));
@@ -817,10 +823,17 @@ pub(crate) fn bif_controlling_process_2_inner(
         return Ok(error_tuple(Term::atom(atom_einval())));
     };
 
-    match socket_res.with_value(|ss| ss.set_owner(new_owner.clone())) {
-        Ok(()) => Ok(Term::atom(atom_ok())),
-        Err(_) => Ok(error_tuple(Term::atom(atom_einval()))),
+    let delivery_id = match socket_res.with_value(|ss| {
+        ss.set_owner(new_owner.clone());
+        ss.delivery_id()
+    }) {
+        Ok(id) => id,
+        Err(_) => return Ok(error_tuple(Term::atom(atom_einval()))),
+    };
+    if let Some(id) = delivery_id {
+        socket_delivery::set_owner(id, new_owner);
     }
+    Ok(Term::atom(atom_ok()))
 }
 
 // ---------------------------------------------------------------------------
@@ -853,6 +866,8 @@ pub(crate) fn bif_setopts_2_inner(socket_term: Term, opts_term: Term) -> Result<
         return Ok(not_a_proplist_error(opts_term));
     }
 
+    // Walk the list, validating each entry and tracking the last `{active, _}`.
+    let mut active: Option<ActiveMode> = None;
     let mut current = &opts_term;
     loop {
         match &current.0 {
@@ -861,6 +876,9 @@ pub(crate) fn bif_setopts_2_inner(socket_term: Term, opts_term: Term) -> Result<
                 if let Some(err) = validate_opt_entry(&cell.0) {
                     return Ok(err);
                 }
+                if let Some(mode) = parse_active_entry(&cell.0) {
+                    active = Some(mode);
+                }
                 current = &cell.1;
             }
             // Improper list: not a proplist.
@@ -868,7 +886,90 @@ pub(crate) fn bif_setopts_2_inner(socket_term: Term, opts_term: Term) -> Result<
         }
     }
 
+    if let Some(mode) = active {
+        apply_active_mode(&socket_term, mode)?;
+    }
+
     Ok(Term::atom(atom_ok()))
+}
+
+/// Extract the [`ActiveMode`] from an `{active, _}` option entry, or `None` for
+/// any other entry. A malformed `active` value is treated as "not active" here
+/// (the entry already passed `validate_opt_entry`'s shape check); OTP would
+/// reject an out-of-range count, but the lenient v0.4/v0.5 inet/ssl stance keeps
+/// the socket passive rather than erroring.
+fn parse_active_entry(opt: &Term) -> Option<ActiveMode> {
+    if let Repr::Tuple(elems) = &opt.0
+        && elems.len() == 2
+        && let Repr::Atom(key) = &elems[0].0
+        && key.atom().as_str() == "active"
+    {
+        return parse_active_value(&elems[1]);
+    }
+    None
+}
+
+/// Parse an `active` option value into an [`ActiveMode`]. `None` for an
+/// unrecognised value (leaves the socket passive).
+fn parse_active_value(val: &Term) -> Option<ActiveMode> {
+    match &val.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "false" => Some(ActiveMode::Passive),
+            "true" => Some(ActiveMode::True),
+            "once" => Some(ActiveMode::Once),
+            _ => None,
+        },
+        Repr::Int(n) if (0..=32767).contains(n) => {
+            if *n == 0 {
+                Some(ActiveMode::Passive)
+            } else {
+                Some(ActiveMode::Multi(*n as u32))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Arm (or disarm) active-mode delivery for a TLS socket. Mirrors
+/// `dreamvm_bif_inet::tcp::apply_active_mode` against `TlsSocketState`; the two
+/// resource types do not share a trait (matching the inet/ssl split), so the
+/// glue is duplicated rather than abstracted.
+fn apply_active_mode(socket_term: &Term, mode: ActiveMode) -> Result<(), Exception> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Ok(()),
+    };
+    let Some(res) = lookup_tls_socket(&rref) else {
+        return Ok(());
+    };
+
+    let (owner, existing_id, inner) = res
+        .with_value(|ss| (ss.owner(), ss.delivery_id(), ss.clone_inner()))
+        .map_err(|_| badarg())?;
+
+    // A registration only exists with a known owner (set in the first-arm branch).
+    if let Some(id) = existing_id {
+        if let Some(owner) = owner {
+            socket_delivery::arm(id, mode, owner, None);
+        }
+        return Ok(());
+    }
+
+    match owner {
+        Some(owner) if mode.is_active() => {
+            let handle = tokio_handle()?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Ssl);
+            socket_delivery::arm(id, mode, owner, Some(rx));
+            spawn_tls_socket_reader(inner, tx, &handle);
+            res.with_value(|ss| ss.set_delivery_id(id))
+                .map_err(|_| badarg())?;
+            Ok(())
+        }
+        // Passive on unregistered, or active with no recorded owner (caller-pid
+        // deferral; the owner is recorded by controlling_process/2).
+        _ => Ok(()),
+    }
 }
 
 /// Build `{error, {options, {not_a_proplist, Options}}}`.
@@ -918,13 +1019,22 @@ pub(crate) fn bif_getopts_2_inner(socket_term: Term, names_term: Term) -> Result
         _ => return Err(function_clause()),
     }
 
+    // Resolve the live active mode so `{active, _}` reports reality.
+    let active = match &socket_term.0 {
+        Repr::Resource(r) => lookup_tls_socket(r)
+            .and_then(|res| res.with_value(|ss| ss.delivery_id()).ok().flatten())
+            .and_then(socket_delivery::active_mode)
+            .unwrap_or(ActiveMode::Passive),
+        _ => ActiveMode::Passive,
+    };
+
     let mut pairs: Vec<Term> = Vec::new();
     let mut current = &names_term;
     loop {
         match &current.0 {
             Repr::Nil => break,
             Repr::Cons(cell) => {
-                match getopts_pair(&cell.0) {
+                match getopts_pair(&cell.0, active) {
                     Some(pair) => pairs.push(pair),
                     // Unknown option name: surface OTP's socket_options error
                     // carrying the requested name list, instead of dropping it.
@@ -948,20 +1058,33 @@ pub(crate) fn bif_getopts_2_inner(socket_term: Term, names_term: Term) -> Result
     Ok(ok_tuple(list))
 }
 
-fn getopts_pair(name: &Term) -> Option<Term> {
+fn getopts_pair(name: &Term, active: ActiveMode) -> Option<Term> {
     let name_str = match &name.0 {
         Repr::Atom(a) => a.atom().as_str().to_string(),
         _ => return None,
     };
 
     let value: Term = match name_str.as_str() {
-        "active" => Term::atom(atom_false()),
+        "active" => active_mode_term(active),
         "binary" => Term::atom(atom_true()),
         "packet" => Term::from(0i64),
         _ => return None,
     };
 
     Some(Term(Repr::Tuple(vec![name.clone(), value])))
+}
+
+/// Render an [`ActiveMode`] as OTP's `getopts` `active` term: `false` / `true`
+/// / `once` / `N`.
+fn active_mode_term(mode: ActiveMode) -> Term {
+    match mode {
+        ActiveMode::Passive => Term::atom(atom_false()),
+        ActiveMode::True => Term::atom(atom_true()),
+        ActiveMode::Once => {
+            Term::atom(erly_symbols::Atom::from_utf8(b"once").expect("valid ASCII atom"))
+        }
+        ActiveMode::Multi(n) => Term::from(n as i64),
+    }
 }
 
 fn atom_true() -> erly_symbols::Atom {
@@ -1099,8 +1222,19 @@ mod tests {
     }
 
     /// Write PEM bytes to a named temp file; return the path string.
+    ///
+    /// The filename carries a process-unique atomic counter in addition to the
+    /// pid so that two tests running in parallel never write to (and read back)
+    /// the same path -- a shared path would race (one test reads a half-written
+    /// cert and `ssl:listen/2` fails). The prefix is kept for readability.
     fn write_temp_pem(prefix: &str, pem: &[u8]) -> String {
-        let path = format!("/tmp/dreamvm-ssl-test-{prefix}-{}.pem", std::process::id());
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = format!(
+            "/tmp/dreamvm-ssl-test-{prefix}-{}-{seq}.pem",
+            std::process::id()
+        );
         let mut f = std::fs::File::create(&path).expect("create temp pem file");
         f.write_all(pem).expect("write pem");
         path
@@ -1909,6 +2043,85 @@ mod tests {
         data_tx.send(b"data".to_vec()).expect("client data send");
         let got = expect_ok_binary(bif_recv_2_inner(server.clone(), int(4)).expect("recv"));
         assert_eq!(got, b"data");
+
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    // -----------------------------------------------------------------------
+    // A7: active-mode delivery over a real TLS socket
+    // -----------------------------------------------------------------------
+
+    /// Serialise registry-touching active-mode tests (the delivery registry and
+    /// `drain()` are process-global).
+    fn active_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// End-to-end TLS producer path: record an owner via `controlling_process/2`,
+    /// arm `setopts(active, once)` (spawning the reader task over the TLS read
+    /// half), have the client send, and assert the registry yields exactly one
+    /// `{ssl, S, Data}` delivery for the owner -- after which it is passive.
+    #[test]
+    fn active_once_real_tls_socket_delivers_one_then_passive() {
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let (listener, server, data_tx) = tls_connected_server();
+
+        let worker = pid_term(909);
+        let cp = bif_controlling_process_2_inner(server.clone(), worker.clone())
+            .expect("controlling_process");
+        assert!(
+            is_ok_atom(&cp),
+            "controlling_process must return ok: {cp:?}"
+        );
+
+        let active_opt = Term(Repr::Tuple(vec![atom_term("active"), atom_term("once")]));
+        let so = bif_setopts_2_inner(server.clone(), list(vec![active_opt])).expect("setopts");
+        assert!(is_ok_atom(&so), "setopts must return ok: {so:?}");
+
+        // Client sends one application record.
+        data_tx.send(b"livedata".to_vec()).expect("client send");
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(150)).await });
+
+        let deliveries: Vec<_> = socket_delivery::drain()
+            .into_iter()
+            .filter(|d| {
+                let Repr::Pid(w) = &worker.0 else {
+                    return false;
+                };
+                d.owner.inner() == w.inner()
+            })
+            .collect();
+        assert_eq!(
+            deliveries.len(),
+            1,
+            "active:once over a real TLS socket must deliver exactly one message"
+        );
+        assert!(
+            matches!(&deliveries[0].kind, socket_delivery::SocketKind::Ssl),
+            "TLS deliveries must carry the ssl atom family"
+        );
+        assert!(
+            matches!(&deliveries[0].message, socket_delivery::SocketMessage::Data(b) if b == b"livedata"),
+            "delivery payload must be the bytes the client sent"
+        );
+
+        // getopts must report passive again.
+        let active_now =
+            bif_getopts_2_inner(server.clone(), list(vec![atom_term("active")])).expect("getopts");
+        if let Repr::Tuple(t) = &active_now.0
+            && let Repr::Cons(cell) = &t[1].0
+            && let Repr::Tuple(pair) = &cell.0.0
+        {
+            assert!(
+                matches!(&pair[1].0, Repr::Atom(a) if a.atom().as_str() == "false"),
+                "after active:once delivery, getopts active must be false: {active_now:?}"
+            );
+        }
 
         let _ = bif_close_1_inner(server);
         let _ = bif_close_1_inner(listener);

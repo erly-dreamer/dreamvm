@@ -31,3 +31,4 @@ cached_atom!(atom_true, "true");
 cached_atom!(atom_false, "false");
 cached_atom!(atom_einval, "einval");
 cached_atom!(atom_nxdomain, "nxdomain");
+cached_atom!(atom_once, "once");

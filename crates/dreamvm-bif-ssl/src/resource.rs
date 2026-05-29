@@ -169,6 +169,10 @@ pub(crate) struct TlsSocketInner {
     pub(crate) write_half: Arc<Mutex<Option<TlsWriteHalf>>>,
     /// DER-encoded peer certificate, captured after handshake (if present).
     pub(crate) peer_cert_der: Arc<Mutex<Option<Vec<u8>>>>,
+    /// Signals the active-mode reader to stop, so a `close/1` issued while the
+    /// reader is parked in `read().await` does not deadlock on the read-half
+    /// lock. See the matching field on `dreamvm_bif_inet`'s `SocketInner`.
+    pub(crate) shutdown: Arc<tokio::sync::Notify>,
 }
 
 /// Resource state for a connected TLS socket.
@@ -191,6 +195,10 @@ pub struct TlsSocketState {
     /// A `std::sync::Mutex` so it is readable/writable synchronously from
     /// inside a `Resource::with_value` closure.
     owner: std::sync::Mutex<Option<Pid>>,
+    /// Active-mode delivery registration id in
+    /// `dreamvm_resources::socket_delivery`, once a reader task is armed. See
+    /// the matching field on `dreamvm_bif_inet`'s `SocketState`.
+    delivery_id: std::sync::Mutex<Option<u64>>,
 }
 
 impl TlsSocketState {
@@ -215,10 +223,12 @@ impl TlsSocketState {
                 read_half: Arc::new(Mutex::new(Some(read_half))),
                 write_half: Arc::new(Mutex::new(Some(write_half))),
                 peer_cert_der: Arc::new(Mutex::new(peer_cert_der)),
+                shutdown: Arc::new(tokio::sync::Notify::new()),
             },
             peer_addr,
             local_addr,
             owner: std::sync::Mutex::new(None),
+            delivery_id: std::sync::Mutex::new(None),
         }
     }
 
@@ -240,12 +250,6 @@ impl TlsSocketState {
     }
 
     /// Return the current controlling process pid, if one has been assigned.
-    ///
-    /// `#[cfg(test)]`: read only by the ownership-transfer tests today; the
-    /// production reader is the active-mode `{ssl, _, _}` delivery loop, which
-    /// lands with the scheduler/process-model integration above this crate's
-    /// layer. See the matching note in `dreamvm-bif-inet::resource`.
-    #[cfg(test)]
     pub(crate) fn owner(&self) -> Option<Pid> {
         self.owner.lock().expect("owner mutex poisoned").clone()
     }
@@ -256,6 +260,71 @@ impl TlsSocketState {
     pub(crate) fn set_owner(&self, pid: Pid) {
         *self.owner.lock().expect("owner mutex poisoned") = Some(pid);
     }
+
+    /// Return the active-mode delivery registration id, if a reader is armed.
+    pub(crate) fn delivery_id(&self) -> Option<u64> {
+        *self.delivery_id.lock().expect("delivery_id mutex poisoned")
+    }
+
+    /// Record the active-mode delivery registration id (first arming only).
+    pub(crate) fn set_delivery_id(&self, id: u64) {
+        *self.delivery_id.lock().expect("delivery_id mutex poisoned") = Some(id);
+    }
+}
+
+/// Spawn a tokio reader task pumping the TLS socket's read half into the
+/// active-mode delivery channel. Mirrors `dreamvm_bif_inet::spawn_socket_reader`
+/// but over the split `TlsStream` read half.
+///
+/// OTP analogue: the ssl connection process's active-mode delivery of
+/// `{ssl, S, Data}` / `{ssl_closed, S}` (`lib/ssl/src/ssl_gen_statem.erl`).
+pub fn spawn_tls_socket_reader(
+    inner: TlsSocketInner,
+    tx: std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
+    handle: &tokio::runtime::Handle,
+) {
+    use dreamvm_resources::socket_delivery::SocketMessage;
+    use tokio::io::AsyncReadExt;
+
+    let shutdown = Arc::clone(&inner.shutdown);
+    handle.spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let read_result = {
+                let mut rh = inner.read_half.lock().await;
+                let Some(s) = rh.as_mut() else {
+                    break;
+                };
+                tokio::select! {
+                    biased;
+                    _ = shutdown.notified() => break,
+                    r = s.read(&mut buf) => r,
+                }
+            };
+            match read_result {
+                Ok(0) => {
+                    let _ = tx.send(SocketMessage::Closed);
+                    break;
+                }
+                Ok(n) => {
+                    if tx.send(SocketMessage::Data(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let reason = match e.kind() {
+                        std::io::ErrorKind::ConnectionReset => "econnreset",
+                        std::io::ErrorKind::ConnectionAborted => "econnaborted",
+                        std::io::ErrorKind::TimedOut => "etimedout",
+                        _ => "closed",
+                    }
+                    .to_string();
+                    let _ = tx.send(SocketMessage::Error(reason));
+                    break;
+                }
+            }
+        }
+    });
 }
 
 /// Send bytes via a cloned `TlsSocketInner` arc.
@@ -343,6 +412,10 @@ pub async fn tls_socket_recv(
 /// OTP: `ssl:close/1` -- `lib/ssl/src/ssl.erl:close/1`.
 pub async fn tls_socket_close(inner: &TlsSocketInner) {
     use tokio::io::AsyncWriteExt;
+    // Signal the active-mode reader to stop before contending for the read-half
+    // lock (see `dreamvm_bif_inet::resource::socket_close`). `notify_one`
+    // latches so the signal is not lost to a race.
+    inner.shutdown.notify_one();
     // Shut down the write half to emit close_notify, then take both halves so
     // the underlying stream drops (closing the TCP fd). This is the
     // deterministic drop-hook path; an implicit drop of the last `Arc` clone of

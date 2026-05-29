@@ -146,18 +146,48 @@ These were the v0.4 limitations the A6 follow-up chunk resolved.
   `controlling_process_records_new_owner` and the bad-arg / unknown-socket
   tests.
 
-## v0.5 follow-ups -- still deferred
+## v0.5 -- active-mode socket-message delivery (A7, done)
 
-These remain acceptable at single-tenant scope and depend on cross-crate
-integration outside A6.
+`inet:setopts({active, once | true | N})` now arms active-mode delivery.
+`setopts` spawns a tokio reader task over the socket's read half (A6's
+`OwnedReadHalf`); the task pushes `SocketMessage::{Data, Closed, Error}` onto a
+`std::sync::mpsc` channel held in the process-global
+`dreamvm_resources::socket_delivery` registry (layer 5 -- the lowest crate the
+producer here at L6 and the scheduler at L7 both depend on; see that module's
+docs for the layer justification, and why the registry could not sit beside
+`PortTable` in `dreamvm-port` at L7). The scheduler's `run_one`
+(`dreamvm-sched`) drains the registry each slot, applies the active-mode state
+machine (`once` -> 1, `N` -> N then `{tcp_passive, S}`, `true` -> continuous;
+matching `inet_drv.c:1554` `INET_CHECK_ACTIVE_TO_PASSIVE`), converts each to
+`{tcp, Socket, Data}` / `{tcp_closed, Socket}` / `{tcp_error, Socket, Reason}`,
+delivers it to the controlling process's mailbox, and unparks a parked owner.
+`getopts` now reports the live `active` state. `gen_tcp:close/1` deregisters the
+socket (and signals the reader to stop via a shutdown `Notify`, so a close
+issued while the reader is parked in `read().await` does not deadlock on the
+read-half lock).
 
-- **Active-mode socket-message delivery + controlling_process mailbox flush.**
-  Active mode (`{active, true | once | N}`) is not delivered: there is no
-  socket-to-mailbox pump and the BIF surface cannot reach a process mailbox at
-  L6/L7. Wiring active-mode delivery (and the `tcp_sync_input` flush in
-  `controlling_process/2`) lands with the scheduler/process-model socket
-  integration. The owner pid recorded by `controlling_process/2` is the input
-  that loop reads.
+Arming requires a recorded owner. The owner is set by `controlling_process/2`
+(the accept -> handler handoff Bandit / Thousand Island performs before
+`setopts({active, once})`), which the acceptance path uses.
+
+### Still deferred (caller-pid threading)
+
+- **`controlling_process/2` owner-check + `tcp_sync_input` flush.** The OTP
+  owner-check (`{error, not_owner}` when the caller is not the current owner)
+  and the flush of already-queued `{tcp, Socket, _}` messages from the old
+  owner's mailbox to the new owner both need the *caller* pid. The merged BIF
+  dispatch surface is `fn(&[Term]) -> Result<Term, Exception>` (the cast applied
+  in `dreamvm::build_bif_table`), which threads no caller pid down to the
+  inet/ssl bodies. Threading a caller pid would change that shared `BifFn` type
+  across every BIF crate -- out of scope for one chunk. Recording the owner via
+  `controlling_process/2` plus arming active mode covers the acceptance path;
+  the owner-check/flush is additive hardening once the caller pid is wired.
+
+- **Active mode armed with no recorded owner.** If `setopts({active, _})` is
+  issued before any `controlling_process/2` (a process that accepts and goes
+  active without a handoff), no owner is known, so the option is accepted but no
+  reader is armed -- same caller-pid gap. The handoff path the acceptance test
+  uses always records the owner first.
 
 - **Thread-local resource tables keyed by `ResourceRef::as_ptr()`.**
   `LISTENER_TABLE` and `SOCKET_TABLE` in `tcp.rs` are `thread_local!`

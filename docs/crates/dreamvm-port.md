@@ -44,7 +44,16 @@ Scheduler wiring lands at G1 (OTP behaviour acceptance) when
 
 Stdout reading: a tokio task per port reads stdout in a loop and sends
 `PortMessage::Data` / `Eof` through an `mpsc::channel`. The scheduler drains the
-channel on each tick via `PortTable::drain_port_messages`.
+channel each slot via `PortTable::drain_port_messages` and converts each message
+to its BEAM mailbox term (`{Port, {data, Bytes}}` / `{Port, eof}` /
+`{Port, {exit_status, N}}` / `{Port, closed}`), delivering it to the owner.
+
+> Wiring note (A7): `drain_port_messages` existed since v0.3 but was never
+> actually called in `Scheduler::run_one` -- so port stdout never reached a
+> mailbox. A7 wired the call (alongside the new socket active-mode delivery),
+> closing the long-standing `dreamvm-port` idle-poll / delivery gap that the
+> `dreamvm-sched` scope doc tracked. Covered by `port_stdout_delivered_to_owner_mailbox`
+> in `dreamvm-sched/tests/async_io_delivery.rs`.
 
 Stdin writes: synchronous via `Handle::block_on` at v0.3 (single-threaded
 scheduler; full async write path defers to v0.4 with multi-pool scheduling).

@@ -62,9 +62,10 @@ use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_interp::{Dispatcher, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
-use dreamvm_port::PortTable;
+use dreamvm_port::{PortMessage, PortTable};
 use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_resources::socket_delivery;
+use dreamvm_term::{AtomIndex, Repr, Term};
 use erly_symbols::Pid as ErlPid;
 
 // ---------------------------------------------------------------------------
@@ -368,6 +369,12 @@ impl Scheduler {
         // that processes woken by these are in the run queue before we check
         // for Drained.
         self.drain_table_signal_wakeups();
+
+        // Drain async socket and port messages into owner mailboxes (A7). A
+        // delivered message that targets a parked owner unparks it; this runs
+        // before pool.dequeue() so a freshly-woken owner is on the run queue
+        // before the Drained check (same contract as the wakeup drains above).
+        self.deliver_async_io_messages();
 
         let erl_pid = match self.pool.dequeue() {
             Some(pid) => pid,
@@ -748,6 +755,130 @@ impl Scheduler {
                 self.sync_task_priority(&pid);
                 self.pool.wake(pid);
             }
+        }
+    }
+
+    /// Deliver async socket (A7) and port messages into owner mailboxes, then
+    /// wake any parked owners.
+    ///
+    /// This is the scheduler-side half of two reader-task -> mpsc -> mailbox
+    /// pumps that were previously unwired:
+    ///
+    /// - **Sockets** (A7): `setopts({active, _})` arms a tokio reader task that
+    ///   pushes `SocketMessage`s onto a channel held by
+    ///   `dreamvm_resources::socket_delivery`. `socket_delivery::drain` applies
+    ///   the active-mode state machine (once / N / true) and returns the
+    ///   deliveries; each becomes `{tcp|ssl, Socket, Data}` /
+    ///   `{tcp|ssl_closed, Socket}` / `{tcp|ssl_error, Socket, Reason}`, with a
+    ///   trailing `{tcp|ssl_passive, Socket}` when active:N reaches zero.
+    /// - **Ports**: `PortTable::drain_port_messages` was implemented but never
+    ///   called -- so even port stdout never reached a mailbox. It is wired here
+    ///   alongside sockets. Each `PortMessage` becomes `{Port, {data, Bytes}}` /
+    ///   `{Port, eof}` / `{Port, {exit_status, N}}` / `{Port, closed}`.
+    ///
+    /// Delivery uses `ProcessTable::send`, which appends to the mailbox without
+    /// changing process status; the scheduler is the sole authority on the
+    /// Waiting -> Runnable transition, so a parked owner is explicitly woken
+    /// here (the A4 park/unpark contract). An owner that has already exited is
+    /// simply skipped -- the message is dropped, matching OTP, where a message
+    /// to a dead pid is silently discarded.
+    ///
+    /// OTP message shapes: sockets -- `erts/emulator/drivers/common/inet_drv.c`
+    /// (`tcp_message`/`tcp_closed_message`/`tcp_error_message`/
+    /// `packet_passive_message`); ports -- `erts/emulator/beam/io.c`
+    /// `deliver_read_message`.
+    fn deliver_async_io_messages(&mut self) {
+        // --- Sockets (A7) ---
+        for delivery in socket_delivery::drain() {
+            let owner: ErlPid = delivery.owner.clone().into_inner();
+            let msg = socket_delivery::message_term(&delivery, |name| self.intern_atom(name));
+            self.deliver_to_mailbox(&owner, msg);
+            if delivery.emit_passive {
+                let passive =
+                    socket_delivery::passive_term(&delivery, |name| self.intern_atom(name));
+                self.deliver_to_mailbox(&owner, passive);
+            }
+        }
+
+        // --- Ports (fix: drain_port_messages was never called) ---
+        let port_msgs = self.port_table.drain_port_messages();
+        for (port, owner_id, msg) in port_msgs {
+            // The port owner is stored as the raw numeric pid id; resolve it to
+            // the live ErlPid (skip if the owner has exited).
+            let owner = self.table.iter_pids().find(|p| p.id() as u64 == owner_id);
+            let Some(owner) = owner else {
+                continue;
+            };
+            let port_term = Term(Repr::Port(dreamvm_term::Port::new(port)));
+            let msg_term = self.port_message_term(&port_term, &msg);
+            self.deliver_to_mailbox(&owner, msg_term);
+        }
+    }
+
+    /// Append `msg` to `pid`'s mailbox (if it is live) and wake it when parked.
+    ///
+    /// A no-op if `pid` is not in the table (already exited): OTP silently drops
+    /// a message sent to a dead process.
+    fn deliver_to_mailbox(&mut self, pid: &ErlPid, msg: Term) {
+        if !self.table.send(pid, msg) {
+            return; // dead/unknown target: message dropped (OTP semantics).
+        }
+        // Wake a parked owner: Waiting -> Runnable + re-enqueue (A4 contract).
+        if self
+            .table
+            .get(pid)
+            .map(|p| p.status == ProcessStatus::Waiting)
+            .unwrap_or(false)
+        {
+            if let Some(proc) = self.table.get_mut(pid) {
+                proc.status = ProcessStatus::Runnable;
+            }
+            self.sync_task_priority(pid);
+            self.pool.wake(pid.clone());
+        }
+    }
+
+    /// Intern an atom name into an atom `Term`. Helper for building delivery
+    /// message tuples.
+    fn intern_atom(&self, name: &str) -> Term {
+        Term(Repr::Atom(
+            self.atom_table
+                .intern(name)
+                .expect("atom table cap exceeded"),
+        ))
+    }
+
+    /// Convert a [`PortMessage`] into its BEAM mailbox term.
+    ///
+    /// OTP shapes (`erts/emulator/beam/io.c` `deliver_read_message`):
+    /// - `Data`       -> `{Port, {data, <<Bytes>>}}`
+    /// - `Eof`        -> `{Port, eof}`
+    /// - `ExitStatus` -> `{Port, {exit_status, N}}`
+    /// - `Closed`     -> `{Port, closed}`
+    fn port_message_term(&self, port_term: &Term, msg: &PortMessage) -> Term {
+        match msg {
+            PortMessage::Data(bytes) => Term(Repr::Tuple(vec![
+                port_term.clone(),
+                Term(Repr::Tuple(vec![
+                    self.intern_atom("data"),
+                    Term(Repr::Binary(bytes.clone())),
+                ])),
+            ])),
+            PortMessage::Eof => Term(Repr::Tuple(vec![
+                port_term.clone(),
+                self.intern_atom("eof"),
+            ])),
+            PortMessage::ExitStatus(code) => Term(Repr::Tuple(vec![
+                port_term.clone(),
+                Term(Repr::Tuple(vec![
+                    self.intern_atom("exit_status"),
+                    Term::from(*code as i64),
+                ])),
+            ])),
+            PortMessage::Closed => Term(Repr::Tuple(vec![
+                port_term.clone(),
+                self.intern_atom("closed"),
+            ])),
         }
     }
 

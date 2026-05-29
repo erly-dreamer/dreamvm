@@ -47,6 +47,7 @@ mod erased;
 mod error;
 mod resource;
 mod resource_ref;
+pub mod socket_delivery;
 
 pub use error::ResourceError;
 pub use resource::{Resource, ResourceState};

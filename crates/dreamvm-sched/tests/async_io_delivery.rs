@@ -1,0 +1,430 @@
+//! A7: active-mode socket delivery + port delivery into process mailboxes.
+//!
+//! These tests live in their own integration binary (not the lib unit tests)
+//! because they touch the process-global `dreamvm_resources::socket_delivery`
+//! registry. The scheduler drains that registry on every `run_one`, so a socket
+//! test running in parallel with another scheduler instance would have its
+//! buffered messages stolen (drained by the other scheduler, whose process
+//! table does not contain this test's owner, so the message is dropped). Keeping
+//! them in a dedicated binary, serialised behind one lock, means no other
+//! draining scheduler races them.
+//!
+//! The socket tests feed the registry channel directly (the channel stands in
+//! for the reader task); the real reader-task -> channel path against live
+//! localhost sockets is covered in `dreamvm-bif-inet` and `dreamvm-bif-ssl`.
+//! These tests exercise the scheduler-side drain -> convert -> deliver -> wake
+//! half, plus the active-mode once/N semantics as observed end-to-end.
+//!
+//! The port test opens a real `/bin/echo` port through the scheduler's
+//! `PortTable` and asserts the previously-uncalled `drain_port_messages` now
+//! delivers `{Port, {data, _}}` into the owner mailbox.
+
+use std::sync::mpsc::channel;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
+use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind, SocketMessage};
+use dreamvm_sched::{EntryPoint, Scheduler};
+use dreamvm_term::{AtomIndex, Repr, Term};
+
+/// Serialise the registry-touching socket tests in this binary.
+fn socket_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Build a "return a constant" module so the scheduler has a runnable process
+/// to slot (driving the per-slot async-IO drain).
+fn trivial_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
+    let name_idx = atom_table.intern(name).unwrap();
+    let func_idx = atom_table.intern("run").unwrap();
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::Move {
+            src: Operand::Literal(Term::from(1i64)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = std::collections::HashMap::new();
+    for (i, instr) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            label_offsets.insert(Label(*n), i);
+        }
+    }
+    let module = DreamModule {
+        name: name_idx,
+        functions: vec![FunctionIr {
+            name: func_idx.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    };
+    (module, func_idx)
+}
+
+/// Build a tight infinite-loop module (used as a never-exiting spinner that
+/// keeps the scheduler slotting while async IO drains).
+fn spinner_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
+    let name_idx = atom_table.intern(name).unwrap();
+    let func_idx = atom_table.intern("run").unwrap();
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::Jump { label: Label(1) },
+    ];
+    let mut label_offsets = std::collections::HashMap::new();
+    label_offsets.insert(Label(1), 0);
+    let module = DreamModule {
+        name: name_idx,
+        functions: vec![FunctionIr {
+            name: func_idx.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    };
+    (module, func_idx)
+}
+
+fn scheduler() -> Scheduler {
+    Scheduler::new(AtomTable::default(), BifTable::new())
+}
+
+fn term_pid(owner: &erly_symbols::Pid) -> dreamvm_term::Pid {
+    dreamvm_term::Pid::new(owner.clone())
+}
+
+#[test]
+fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
+    let _g = socket_lock();
+    let mut sched = scheduler();
+
+    // Owner parked in Waiting (as if blocked in a receive).
+    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
+    sched
+        .process_table_mut()
+        .get_mut(&owner)
+        .expect("owner live")
+        .status = ProcessStatus::Waiting;
+
+    // Register + arm an active:once socket owned by `owner`.
+    let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_a").expect("atom"));
+    let (tx, rx) = channel();
+    let id = socket_delivery::register(term_pid(&owner), socket_term, SocketKind::Tcp);
+    socket_delivery::arm(id, ActiveMode::Once, term_pid(&owner), Some(rx));
+    tx.send(SocketMessage::Data(b"ping".to_vec())).unwrap();
+
+    // A trivial worker keeps run() slotting so the drain runs.
+    let atom_table = AtomTable::default();
+    let (module, func) = trivial_module(&atom_table, "worker");
+    sched.spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let _ = sched.run();
+
+    let proc = sched.process_table().get(&owner).expect("owner live");
+    let msg = proc
+        .mailbox
+        .peek_all()
+        .into_iter()
+        .next()
+        .expect("owner must receive {tcp, Socket, Data}");
+    match &msg.0 {
+        Repr::Tuple(elems) if elems.len() == 3 => {
+            assert!(
+                matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "tcp"),
+                "element 0 must be the atom `tcp`"
+            );
+            assert!(
+                matches!(&elems[2].0, Repr::Binary(b) if b == b"ping"),
+                "element 2 must be the payload binary"
+            );
+        }
+        other => panic!("expected {{tcp, Socket, <<\"ping\">>}}, got {other:?}"),
+    }
+    assert_ne!(
+        proc.status,
+        ProcessStatus::Waiting,
+        "a delivered socket message must wake the parked owner"
+    );
+
+    socket_delivery::deregister(id);
+}
+
+#[test]
+fn active_once_delivers_exactly_one_then_reverts_to_passive() {
+    let _g = socket_lock();
+    let mut sched = scheduler();
+
+    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
+    sched
+        .process_table_mut()
+        .get_mut(&owner)
+        .expect("owner live")
+        .status = ProcessStatus::Waiting;
+
+    let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_b").expect("atom"));
+    let (tx, rx) = channel();
+    let id = socket_delivery::register(term_pid(&owner), socket_term, SocketKind::Tcp);
+    socket_delivery::arm(id, ActiveMode::Once, term_pid(&owner), Some(rx));
+    tx.send(SocketMessage::Data(b"a".to_vec())).unwrap();
+    tx.send(SocketMessage::Data(b"b".to_vec())).unwrap();
+
+    let atom_table = AtomTable::default();
+    let (module, func) = trivial_module(&atom_table, "worker");
+    sched.spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let _ = sched.run();
+
+    let proc = sched.process_table().get(&owner).expect("owner live");
+    assert_eq!(
+        proc.mailbox.len(),
+        1,
+        "active:once delivers exactly one; the second buffered message stays passive"
+    );
+
+    socket_delivery::deregister(id);
+}
+
+#[test]
+fn active_multi_emits_passive_after_n_messages() {
+    let _g = socket_lock();
+    let mut sched = scheduler();
+
+    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
+    sched
+        .process_table_mut()
+        .get_mut(&owner)
+        .expect("owner live")
+        .status = ProcessStatus::Waiting;
+
+    let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_c").expect("atom"));
+    let (tx, rx) = channel();
+    let id = socket_delivery::register(term_pid(&owner), socket_term, SocketKind::Tcp);
+    socket_delivery::arm(id, ActiveMode::Multi(2), term_pid(&owner), Some(rx));
+    tx.send(SocketMessage::Data(b"1".to_vec())).unwrap();
+    tx.send(SocketMessage::Data(b"2".to_vec())).unwrap();
+    tx.send(SocketMessage::Data(b"3".to_vec())).unwrap();
+
+    let atom_table = AtomTable::default();
+    let (module, func) = trivial_module(&atom_table, "worker");
+    sched.spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let _ = sched.run();
+
+    let proc = sched.process_table().get(&owner).expect("owner live");
+    let msgs = proc.mailbox.peek_all();
+    // Two {tcp, S, Data} then one {tcp_passive, S}; the third data stays buffered.
+    assert_eq!(
+        msgs.len(),
+        3,
+        "active:2 delivers 2 data + 1 passive notice, got {msgs:?}"
+    );
+    assert!(
+        matches!(&msgs[2].0, Repr::Tuple(e) if e.len() == 2
+            && matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "tcp_passive")),
+        "third message must be {{tcp_passive, Socket}}, got {:?}",
+        msgs[2]
+    );
+
+    socket_delivery::deregister(id);
+}
+
+#[test]
+fn closed_delivered_as_tcp_closed_tuple() {
+    let _g = socket_lock();
+    let mut sched = scheduler();
+
+    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
+    sched
+        .process_table_mut()
+        .get_mut(&owner)
+        .expect("owner live")
+        .status = ProcessStatus::Waiting;
+
+    let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_d").expect("atom"));
+    let (tx, rx) = channel();
+    let id = socket_delivery::register(term_pid(&owner), socket_term, SocketKind::Tcp);
+    socket_delivery::arm(id, ActiveMode::True, term_pid(&owner), Some(rx));
+    tx.send(SocketMessage::Closed).unwrap();
+
+    let atom_table = AtomTable::default();
+    let (module, func) = trivial_module(&atom_table, "worker");
+    sched.spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let _ = sched.run();
+
+    let proc = sched.process_table().get(&owner).expect("owner live");
+    let msg = proc
+        .mailbox
+        .peek_all()
+        .into_iter()
+        .next()
+        .expect("owner must receive {tcp_closed, Socket}");
+    assert!(
+        matches!(&msg.0, Repr::Tuple(e) if e.len() == 2
+            && matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "tcp_closed")),
+        "expected {{tcp_closed, Socket}}, got {msg:?}"
+    );
+
+    socket_delivery::deregister(id);
+}
+
+#[test]
+fn ssl_socket_data_delivered_as_ssl_tuple() {
+    let _g = socket_lock();
+    let mut sched = scheduler();
+
+    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
+    sched
+        .process_table_mut()
+        .get_mut(&owner)
+        .expect("owner live")
+        .status = ProcessStatus::Waiting;
+
+    let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_e").expect("atom"));
+    let (tx, rx) = channel();
+    let id = socket_delivery::register(term_pid(&owner), socket_term, SocketKind::Ssl);
+    socket_delivery::arm(id, ActiveMode::Once, term_pid(&owner), Some(rx));
+    tx.send(SocketMessage::Data(b"tls".to_vec())).unwrap();
+
+    let atom_table = AtomTable::default();
+    let (module, func) = trivial_module(&atom_table, "worker");
+    sched.spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let _ = sched.run();
+
+    let proc = sched.process_table().get(&owner).expect("owner live");
+    let msg = proc
+        .mailbox
+        .peek_all()
+        .into_iter()
+        .next()
+        .expect("owner must receive {ssl, Socket, Data}");
+    assert!(
+        matches!(&msg.0, Repr::Tuple(e) if e.len() == 3
+            && matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "ssl")
+            && matches!(&e[2].0, Repr::Binary(b) if b == b"tls")),
+        "expected {{ssl, Socket, <<\"tls\">>}}, got {msg:?}"
+    );
+
+    socket_delivery::deregister(id);
+}
+
+/// A real `/bin/echo` port: opening it through the scheduler's `PortTable` and
+/// driving slots must deliver `{Port, {data, <<"pong\n">>}}` into the owner's
+/// mailbox -- proving the previously-uncalled `drain_port_messages` is wired.
+#[test]
+fn port_stdout_delivered_to_owner_mailbox() {
+    use dreamvm_port::PortConfig;
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _guard = rt.enter();
+
+    let mut sched = scheduler();
+
+    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
+    sched
+        .process_table_mut()
+        .get_mut(&owner)
+        .expect("owner live")
+        .status = ProcessStatus::Waiting;
+
+    let cfg = PortConfig {
+        program: "/bin/echo".to_string(),
+        args: vec!["pong".to_string()],
+        cd: None,
+        binary_mode: true,
+        eof: false,
+        exit_status: false,
+    };
+    let handle = tokio::runtime::Handle::current();
+    sched
+        .port_table_mut()
+        .open_port(&cfg, owner.id() as u64, &handle)
+        .expect("open /bin/echo port");
+
+    // A spinner keeps run_one slotting while the reader task fills the channel.
+    let atom_table = AtomTable::default();
+    let (module, func) = spinner_module(&atom_table, "spinner");
+    let spinner = sched.spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    for _ in 0..50 {
+        sched.run_one();
+        let got = sched
+            .process_table()
+            .get(&owner)
+            .map(|p| !p.mailbox.is_empty())
+            .unwrap_or(false);
+        if got {
+            break;
+        }
+    }
+
+    let proc = sched.process_table().get(&owner).expect("owner live");
+    let data_msg = proc.mailbox.peek_all().into_iter().find(|m| {
+        matches!(&m.0, Repr::Tuple(e) if e.len() == 2
+            && matches!(&e[1].0, Repr::Tuple(inner) if inner.len() == 2
+                && matches!(&inner[0].0, Repr::Atom(a) if a.atom().as_str() == "data")))
+    });
+    let data_msg = data_msg.expect("owner must receive a {Port, {data, _}} message");
+    if let Repr::Tuple(e) = &data_msg.0 {
+        assert!(
+            matches!(&e[0].0, Repr::Port(_)),
+            "element 0 must be the Port"
+        );
+        if let Repr::Tuple(inner) = &e[1].0 {
+            assert!(
+                matches!(&inner[1].0, Repr::Binary(b) if b == b"pong\n"),
+                "data payload must be `pong\\n`"
+            );
+        }
+    }
+
+    // Stop the spinner so the process exits cleanly.
+    sched
+        .process_table_mut()
+        .exit_process(&spinner, ExitReason::Normal);
+}

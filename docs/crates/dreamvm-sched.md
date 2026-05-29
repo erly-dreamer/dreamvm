@@ -442,6 +442,30 @@ process correctness fixture with C BEAM differential).
   else runnable while idle); multi-scheduler idle coordination is a v0.6
   deferral. See `docs/crates/dreamvm-timer.md`.
 
+- **Async socket + port message delivery (A7).** `Scheduler::run_one` now calls
+  `deliver_async_io_messages()` at the top of each slot (after the signal-wakeup
+  drain, before `pool.dequeue`, so a freshly-woken owner is on the run queue
+  before the Drained check). It drains two reader-task -> mpsc -> mailbox pumps:
+  - **Sockets**: `dreamvm_resources::socket_delivery::drain()` applies the
+    active-mode state machine and returns deliveries; each becomes
+    `{tcp|ssl, S, Data}` / `{tcp|ssl_closed, S}` / `{tcp|ssl_error, S, R}`
+    (+ `{tcp|ssl_passive, S}` for active:N), via `socket_delivery::message_term`
+    / `passive_term`. The reader tasks live in `dreamvm-bif-inet` (L6) and
+    `dreamvm-bif-ssl` (L7); the registry is in `dreamvm-resources` (L5), the
+    layer-correct shared home (sched depends on it downward, no inverted edge).
+  - **Ports**: `PortTable::drain_port_messages` -- which existed since v0.3 but
+    was **never called** in `run_one`, so port stdout never reached a mailbox
+    (the long-standing `dreamvm-port` idle-poll / delivery gap noted above) --
+    is now wired here. Each `PortMessage` becomes `{Port, {data, B}}` /
+    `{Port, eof}` / `{Port, {exit_status, N}}` / `{Port, closed}`.
+
+  Delivery uses `ProcessTable::send` (append-only; no status change) plus an
+  explicit Waiting -> Runnable wake of a parked owner (the A4 park/unpark
+  contract; a delivered message must unpark a parked owner). A message to an
+  exited owner is dropped (OTP semantics). The port-owner pid is resolved from
+  the recorded numeric id by scanning `iter_pids` (no by-id index at v0.4).
+  Covered by `dreamvm-sched/tests/async_io_delivery.rs`.
+
 - **Signal wakeup path** (E2, v0.3). `Scheduler::run_one` now drains
   `proc_ctx.signal_wakeups` after the message-wakeup drain. Any Waiting
   process that received a signal (pushed via `Process::push_signal` by

@@ -33,8 +33,9 @@ BIF list (all in module `ssl`):
 - `ssl:peercert/1` -- DER-encoded peer certificate.
 - `ssl:controlling_process/2` -- ownership transfer (records the new
   controlling pid on the socket; see the A6 follow-up section).
-- `ssl:setopts/2` -- accept-and-ignore socket options.
-- `ssl:getopts/2` -- placeholder option values.
+- `ssl:setopts/2` -- accept-and-ignore for most options; `{active, _}` arms
+  active-mode delivery (A7, see below).
+- `ssl:getopts/2` -- placeholder option values; `active` reports the live state.
 
 ## Cert / key loading
 
@@ -55,9 +56,12 @@ built from these with the ring crypto backend and `with_no_client_auth`
 - **Full `ssl:setopts/2` enforcement**. Actual kernel socket options
   (`SO_NODELAY`, etc.) deferred to v0.5, same reasoning as
   `dreamvm-bif-inet`.
-- **`ssl:controlling_process/2` ownership transfer**. Requires v0.5
-  process model integration for `{ssl, Socket, Data}` message
-  delivery.
+- **`ssl:controlling_process/2` owner-check + mailbox flush**. The owner
+  re-target and `{ssl, Socket, _}` active-mode delivery now work (A7, below).
+  The OTP owner-check (`{error, not_owner}`) and the flush of already-queued
+  messages to the new owner still need the caller pid, which the merged
+  `fn(&[Term])` BIF surface does not thread down -- same deferral as
+  `dreamvm-bif-inet`.
 - **TLS session resumption**. Correctness-irrelevant at v0.4
   single-tenant; deferred to v0.5 as a performance concern.
 - **Trap-resume for blocking BIFs**. `accept`, `recv`, and `send` use
@@ -174,12 +178,27 @@ Blocking stance at v0.4 (`Handle::block_on`); trap-resume at v0.5.
   tests. OTP: `ssl.erl:2745` (`controlling_process/2` ->
   `ssl_gen_statem:new_user/2`).
 
-## v0.5 follow-ups -- still deferred
+## v0.5 -- active-mode `{ssl, Socket, Data}` delivery (A7, done)
 
-- **Active-mode `{ssl, Socket, Data}` delivery + controlling_process flush.**
-  Same as `dreamvm-bif-inet`: there is no socket-to-mailbox pump and the BIF
-  surface cannot reach a process mailbox at L7. The owner pid recorded by
-  `controlling_process/2` is the input the future delivery loop reads.
+`ssl:setopts({active, once | true | N})` arms a tokio reader task over the TLS
+read half (A6's split `ReadHalf`); the task pushes `SocketMessage`s onto a
+`std::sync::mpsc` channel in the process-global
+`dreamvm_resources::socket_delivery` registry, which the scheduler drains and
+renders as `{ssl, Socket, Data}` / `{ssl_closed, Socket}` /
+`{ssl_error, Socket, Reason}` (and `{ssl_passive, Socket}` for active:N),
+delivering to the controlling process and waking it. `getopts` reports the live
+`active` state; `ssl:close/1` deregisters and signals the reader to stop. The
+TCP and TLS paths share the registry and the scheduler drain (one `SocketKind`
+selects the atom family); the per-resource arming glue is duplicated against
+`TlsSocketState` rather than abstracted, matching the rest of the inet/ssl
+split. Covered by `active_once_real_tls_socket_delivers_one_then_passive`
+(real-handshake TLS socket) and the cross-crate scheduler tests in
+`dreamvm-sched/tests/async_io_delivery.rs`.
+
+The `controlling_process/2` owner-check + mailbox flush remain deferred (caller
+pid not threaded through the BIF surface) -- same as `dreamvm-bif-inet`.
+
+## v0.5 follow-ups -- still deferred
 
 - **PEM temp files in tests are not cleaned up.**
   `write_temp_pem` writes to `/tmp/dreamvm-ssl-test-*.pem` but never removes

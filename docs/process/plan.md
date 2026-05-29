@@ -178,14 +178,22 @@ multi-core matters for the perf number, not the gate).
 
 ## Last completed
 
-**Post-v0.4 cleanup pass (2026-05-29).** Phase 1
-(`~/dreamvm-post-v0.4.md` tracker) and Phase 2 (the independent
-`~/audits/dreamvm/` audit, 27 findings files triaged + resolved, 42
-declines recorded, findings dir empty) both complete; ~50 commits since
-v0.4.0; final `just preflight` green. Notable catch: `DFLAG_V4_NC`
-missing (DREAM couldn't connect to OTP 26+ nodes). Canonical detail:
-`git log v0.4.0..HEAD --oneline`, `CHANGELOG.md` `[Unreleased]`, and
-memory `project_v0_4_phase2_audit_triage`.
+**A7 -- active-mode socket -> mailbox delivery (2026-05-29).** `setopts({active,
+once|true|N})` now arms a tokio reader task (over A6's split read half) that
+feeds a process-global `dreamvm_resources::socket_delivery` registry (L5, the
+layer-correct home below the L6/L7 socket BIF crates and the L7 scheduler); the
+scheduler's `run_one` drains it each slot, renders `{tcp/ssl, S, Data}` /
+`{tcp/ssl_closed, S}` / `{tcp/ssl_error, S, R}` (+ `{*_passive, S}` for
+active:N), delivers to the controlling process, and unparks it (A4 contract).
+Also wired the previously-uncalled `PortTable::drain_port_messages` so ports
+finally deliver `{Port, {data, _}}` etc. into mailboxes. `close/1` deregisters +
+signals a shutdown `Notify` so close-while-reading does not deadlock on the
+read-half lock. Step-5 owner-check / `tcp_sync_input` flush deferred (caller pid
+not threaded through the `fn(&[Term])` BIF surface). Real-socket + real-TLS
+producer tests in inet/ssl; cross-crate scheduler tests in
+`dreamvm-sched/tests/async_io_delivery.rs`. Canonical detail: scope docs
+`dreamvm-bif-inet` / `dreamvm-bif-ssl` / `dreamvm-port` / `dreamvm-sched` /
+`dreamvm-resources`.
 
 ## Erly drift watch
 

@@ -13,5 +13,9 @@ description = "Resource<T> wrappers, explicit-close BIF pattern, and Drop coordi
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 
+[dev-dependencies]
+# Socket-delivery tests construct canonical pids/atoms directly.
+erly-symbols = { workspace = true }
+
 [lints]
 workspace = true

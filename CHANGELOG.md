@@ -5,6 +5,27 @@ follows Keep a Changelog; pre-1.0 versioning per ADR 0007.
 
 ## [Unreleased]
 
+### v0.5 -- active-mode socket delivery (A7)
+
+- **Active-mode socket messages**: `gen_tcp`/`ssl` `setopts({active, once | true
+  | N})` now deliver `{tcp, S, Data}` / `{ssl, S, Data}` (and `{tcp_closed, S}`
+  / `{tcp_error, S, R}` and the `ssl_*` equivalents, plus `{tcp_passive, S}` /
+  `{ssl_passive, S}` when an `active:N` budget reaches zero) into the
+  controlling process's mailbox. A tokio reader task over the socket's read half
+  feeds a process-global delivery registry (`dreamvm_resources::socket_delivery`)
+  that the scheduler drains each slot, applying OTP's `once`/`N`/`true` re-arm
+  semantics (`inet_drv.c` `INET_CHECK_ACTIVE_TO_PASSIVE`) and waking a parked
+  owner. `getopts` reports the live `active` state. This unblocks the
+  LiveView/WebSocket path (Bandit/Thousand Island `setopts(active, once)`).
+- **Port message delivery wired**: `PortTable::drain_port_messages` existed since
+  v0.3 but was never called in the scheduler, so port stdout never reached a
+  mailbox. The scheduler now drains it each slot alongside sockets, delivering
+  `{Port, {data, Bytes}}` / `{Port, eof}` / `{Port, {exit_status, N}}` /
+  `{Port, closed}`.
+- **Deferred**: `controlling_process/2` owner-check (`{error, not_owner}`) and
+  the `tcp_sync_input` mailbox flush -- both need the caller pid, which the
+  shared `fn(&[Term])` BIF dispatch surface does not thread down.
+
 Post-v0.4 cleanup pass (no new milestone; hygiene + correctness).
 Includes the Phase-2 independent audit resolution: ~159 accepts across
 26 crates, 42 declines recorded in `audits/dreamvm/false-positives.md`,

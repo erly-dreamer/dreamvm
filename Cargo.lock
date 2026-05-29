@@ -1155,6 +1155,7 @@ name = "dreamvm-resources"
 version = "0.4.0"
 dependencies = [
  "dreamvm-term",
+ "erly-symbols",
 ]
 
 [[package]]
@@ -1186,6 +1187,7 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-port",
  "dreamvm-process",
+ "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
