@@ -222,8 +222,21 @@ fn three_args(a: Term, b: Term, c: Term) -> Term {
 fn u32_term(v: u32) -> Term {
     if v <= 255 {
         Term::SmallInteger(v as u8)
-    } else {
+    } else if v <= i32::MAX as u32 {
         Term::Integer(v as i32)
+    } else {
+        Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: {
+                let mut d = Vec::new();
+                let mut r = v;
+                while r > 0 {
+                    d.push((r & 0xff) as u8);
+                    r >>= 8;
+                }
+                d
+            },
+        })
     }
 }
 

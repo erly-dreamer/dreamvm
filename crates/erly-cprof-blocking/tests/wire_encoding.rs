@@ -227,6 +227,61 @@ fn analyse2_encodes_module_atom_and_limit() {
 }
 
 // ---------------------------------------------------------------------------
+// analyse/1 and analyse/2 -- limit > i32::MAX must encode as BigInt
+// ---------------------------------------------------------------------------
+
+#[test]
+fn analyse1_limit_above_i32_max_encodes_as_bigint() {
+    // 3_000_000_000 > i32::MAX (2_147_483_647); the old code silently
+    // truncated via `as i32`, producing a negative INTEGER_EXT that OTP's
+    // cprof:analyse/1 treats as "include everything" (not the caller's intent).
+    let limit: u32 = 3_000_000_000;
+    let env = encode_analyse1_call(limit);
+    match &env.args {
+        Term::List { elements, .. } => match &elements[0] {
+            Term::BigInt(b) => {
+                assert_eq!(b.sign, erly_etf::Sign::Positive, "BigInt must be positive");
+                // Reconstruct the u32 value from little-endian digits.
+                let mut reconstructed: u64 = 0;
+                for (i, byte) in b.digits.iter().enumerate() {
+                    reconstructed |= (*byte as u64) << (8 * i);
+                }
+                assert_eq!(
+                    reconstructed, limit as u64,
+                    "BigInt must encode the exact value"
+                );
+            }
+            other => panic!(
+                "expected Term::BigInt for limit {limit}, got {other:?} \
+                 (the old `as i32` truncation produces a negative Integer)"
+            ),
+        },
+        other => panic!("expected List, got {other:?}"),
+    }
+}
+
+#[test]
+fn analyse2_limit_above_i32_max_encodes_as_bigint() {
+    let limit: u32 = 3_000_000_000;
+    let m = atom("my_app");
+    let env = encode_analyse2_call(&m, limit);
+    match &env.args {
+        Term::List { elements, .. } => match &elements[1] {
+            Term::BigInt(b) => {
+                assert_eq!(b.sign, erly_etf::Sign::Positive);
+                let mut reconstructed: u64 = 0;
+                for (i, byte) in b.digits.iter().enumerate() {
+                    reconstructed |= (*byte as u64) << (8 * i);
+                }
+                assert_eq!(reconstructed, limit as u64);
+            }
+            other => panic!("expected Term::BigInt for limit {limit}, got {other:?}"),
+        },
+        other => panic!("expected List, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // timer:sleep/1
 // ---------------------------------------------------------------------------
 
