@@ -143,15 +143,33 @@ impl ResourceDropHook for NoopResourceDropHook {
 ///
 /// The inet/ssl socket tables (`SOCKET_TABLE` / `LISTENER_TABLE`) hold their own
 /// `Resource<T>` clone for each registered socket, so a registered socket's
-/// `strong_count` is `>= 2` until the table entry is removed. That clone is what
-/// keeps the resource alive across GC of any single term copy -- the GC hook
-/// will (correctly) never close a still-registered socket. The fd is released by
-/// the deterministic explicit-close path: `gen_tcp:close/1` (and owner-EOL)
-/// closes the OS fd via the inner half handles *and* removes the table entry.
-/// Once the table entry is gone and the last user term is collected, this hook's
+/// `strong_count` is `>= 2` until the table entry is removed. That clone is the
+/// real refcount floor that keeps the resource alive across GC of any single
+/// term copy -- the GC hook will (correctly) never close a still-registered
+/// socket. (Note: a trapping blocking-I/O BIF driver task -- `accept`/`recv`/
+/// `send` -- captures the *inner-half* `Arc` via `clone_inner()`, which is a
+/// separate refcount from the `ResourceInner` `Arc` that `strong_count()`
+/// measures; the driver task does NOT bump `strong_count`. The table's
+/// `Resource<T>` clone is what holds the count at `>= 2`.) The fd is released by
+/// the deterministic explicit-close path: `gen_tcp:close/1` and owner-EOL (the
+/// scheduler's `close_owned_sockets_for_owner` sweep on process exit) close the
+/// OS fd via the inner half handles *and* remove the table entry. Once the table
+/// entry is gone and the last user term is collected, this hook's
 /// `strong_count() == 1` gate fires and runs the `ResourceInner` destructor for
 /// the leftover allocation. So the close still happens on the right event, and
 /// an in-use socket is never closed prematurely.
+///
+/// ## `ResourceRef::is_closed()` is not "fd closed" for sockets
+///
+/// The explicit-close path (`gen_tcp:close/1` / the owner-EOL sweep) closes the
+/// socket by taking the *inner halves* out (`socket_close`) and removing the
+/// table entry; it does **not** call `force_close` on the `ResourceInner`. So
+/// after an explicit close the `ResourceInner` still holds `Some(SocketState)`
+/// (with emptied halves) and `ResourceRef::is_closed()` returns `false` until
+/// this hook later force-closes the leftover allocation on the last term drop.
+/// `is_closed()` therefore means "the `ResourceInner` was force-closed", not
+/// "the OS fd is closed". Do not treat `is_closed()` as a socket-usability
+/// signal.
 ///
 /// ## OTP analogy
 ///
@@ -185,9 +203,11 @@ impl ResourceDropHook for ForceCloseResourceDropHook {
             // Last-reference gate: only the final holder runs the destructor.
             // `strong_count() == 1` means the only remaining `Arc` is the one
             // held by this term -- which the GC drops immediately after this
-            // hook returns. If another process's term copy, the inet/ssl table
-            // clone, or a driver-task clone is still alive, count is > 1 and we
-            // leave the resource open; the genuine last drop closes it.
+            // hook returns. If another process's term copy or the inet/ssl
+            // resource-table `Resource<T>` clone is still alive, count is > 1 and
+            // we leave the resource open; the genuine last drop closes it.
+            // (A trapping driver task holds only the inner-half `Arc`, a
+            // separate refcount, so it does not figure into this count.)
             if resource_ref.strong_count() == 1 {
                 resource_ref.close();
             }
