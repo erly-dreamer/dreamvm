@@ -8,6 +8,24 @@
 %%
 %%   <dir>\ttable\t<name>\t<type>\t<storage>\t<sorted-hex-of-records-csv>
 %%
+%% One #cstruct{} typed-field line per (directory, user table):
+%%
+%%   <dir>\tcstruct\t<name>\t<access_mode>\t<load_order>\t<majority>
+%%        \t<local_content>\t<snmp_hex>\t<user_hex>\t<frag_hex>
+%%        \t<storage_props_hex>
+%%
+%%   where the four *_hex fields are term_to_binary/1 of the
+%%   corresponding open-shape field (snmp ustruct, user_properties,
+%%   frag_properties, storage_properties), hex-encoded; the scalar
+%%   fields are mnesia:table_info/2 values rendered with ~p.
+%%
+%% One per-node storage-class line per (directory, user table, node)
+%% for every node appearing in any of the table's replica lists,
+%% mirroring mnesia_lib:storage_type_at_node/2 (the public form of
+%% cs_to_storage_type/2 that Cstruct::storage_for_node mirrors):
+%%
+%%   <dir>\tnode\t<name>\t<node>\t<storage_class>
+%%
 %% Plus one summary line per directory:
 %%
 %%   <dir>\tdir\t<table_count>\t<storage>:<has_dcd>:<has_dcl>:<has_dat> ...
@@ -16,6 +34,12 @@
 %%   <dir>\terror:<class>:<reason>
 
 -mode(compile).
+%% `catch mnesia:stop()` below is a deliberate best-effort cleanup of
+%% any prior instance; OTP 29 deprecates the bare `catch` form but the
+%% intent (swallow any error, keep going) is exactly what bare catch
+%% expresses here. Silence the deprecation rather than reshape it into
+%% a try/catch that reads less clearly for a fire-and-forget stop.
+-compile(nowarn_deprecated_catch).
 
 main([]) ->
     %% Silence mnesia's INFO reports so probe stdout is exclusively
@@ -73,10 +97,20 @@ probe_directory(SrcPath, Basename) ->
     Tables = mnesia:system_info(tables) -- [schema],
     [mnesia:wait_for_tables([T], 5000) || T <- Tables],
 
-    %% Per-table emission.
+    %% Per-table emission. `table` lines cover schema + every user
+    %% table; the `cstruct` (typed fields) and `node` (per-node
+    %% storage class) lines are user-table only -- the schema table's
+    %% own cstruct is mnesia-internal and not what erly_mnesia decodes
+    %% into the user-facing Schema.
     lists:foreach(
         fun(Tab) -> emit_table(Basename, Tab) end,
         [schema | Tables]),
+    lists:foreach(
+        fun(Tab) ->
+            emit_cstruct(Basename, Tab),
+            emit_nodes(Basename, Tab)
+        end,
+        Tables),
 
     %% Directory-level summary uses the source directory, not the
     %% temp copy, so the oracle reflects what is committed.
@@ -116,6 +150,54 @@ emit_table(Basename, Tab) ->
                atom_to_list(Type),
                atom_to_list(Storage),
                string:join(Hexes, ",")]).
+
+%% Emit the eight audit-added typed #cstruct{} fields. The four
+%% open-shape fields (snmp, user_properties, frag_properties,
+%% storage_properties) are pinned as term_to_binary/1 hex so the
+%% oracle compares the exact stored term; erly_mnesia re-encodes its
+%% decoded Term through erly_etf and must produce identical bytes.
+%% The scalar fields are rendered with ~p (read_write / read_only,
+%% an integer, true / false).
+emit_cstruct(Basename, Tab) ->
+    AccessMode = mnesia:table_info(Tab, access_mode),
+    LoadOrder = mnesia:table_info(Tab, load_order),
+    Majority = mnesia:table_info(Tab, majority),
+    LocalContent = mnesia:table_info(Tab, local_content),
+    Snmp = mnesia:table_info(Tab, snmp),
+    UserProps = mnesia:table_info(Tab, user_properties),
+    FragProps = mnesia:table_info(Tab, frag_properties),
+    StorageProps = mnesia:table_info(Tab, storage_properties),
+    io:format("~s\tcstruct\t~s\t~p\t~p\t~p\t~p\t~s\t~s\t~s\t~s~n",
+              [Basename,
+               atom_to_list(Tab),
+               AccessMode,
+               LoadOrder,
+               Majority,
+               LocalContent,
+               bin_to_hex(term_to_binary(Snmp)),
+               bin_to_hex(term_to_binary(UserProps)),
+               bin_to_hex(term_to_binary(FragProps)),
+               bin_to_hex(term_to_binary(StorageProps))]).
+
+%% Emit one per-node storage-class line for every node that appears
+%% in any of the table's replica lists. mnesia_lib:storage_type_at_node/2
+%% is OTP's authoritative per-node classifier (the public form of
+%% cs_to_storage_type/2); Cstruct::storage_for_node mirrors it exactly,
+%% so the oracle pins OTP's answer per node and the differential test
+%% calls storage_for_node for the same nodes.
+emit_nodes(Basename, Tab) ->
+    Ram = mnesia:table_info(Tab, ram_copies),
+    Disc = mnesia:table_info(Tab, disc_copies),
+    DiscOnly = mnesia:table_info(Tab, disc_only_copies),
+    Nodes = lists:usort(Ram ++ Disc ++ DiscOnly),
+    lists:foreach(
+        fun(Node) ->
+            Class = mnesia_lib:storage_type_at_node(Node, Tab),
+            io:format("~s\tnode\t~s\t~s\t~p~n",
+                      [Basename, atom_to_list(Tab),
+                       atom_to_list(Node), Class])
+        end,
+        Nodes).
 
 bin_to_hex(B) when is_binary(B) ->
     lists:flatten([io_lib:format("~2.16.0b", [Byte])

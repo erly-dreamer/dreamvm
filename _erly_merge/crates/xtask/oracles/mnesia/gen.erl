@@ -94,4 +94,76 @@ run(bag_typical, _DestDir) ->
     ok = mnesia:dirty_write({tags, delta, silver}),
     ok = mnesia:dirty_delete_object({tags, beta, green}),
     mnesia:dump_log(),
+    mnesia:stop();
+
+%% cstruct_fields exercises the eight typed #cstruct{} fields the
+%% audit surfaced (load_order, access_mode, majority, local_content,
+%% snmp, user_properties, frag_properties, storage_properties) plus
+%% per-node storage classification (Cstruct::storage_for_node). No
+%% rows are written: the schema-level cstruct *is* the fixture under
+%% test, so the probe pins the typed fields and the per-node storage
+%% map rather than record contents.
+run(cstruct_fields, _DestDir) ->
+    ok = mnesia:create_schema([node()]),
+    ok = mnesia:start(),
+
+    %% access_mode = read_only.
+    {atomic, ok} = mnesia:create_table(ro, [
+        {access_mode, read_only},
+        {ram_copies, [node()]},
+        {attributes, [k, v]}
+    ]),
+
+    %% Non-default load_order + majority. (OTP rejects majority and
+    %% local_content on the *same* table -- {combine_error, ...} from
+    %% mnesia_schema:verify_cstruct/1 -- so local_content rides its
+    %% own table below.)
+    {atomic, ok} = mnesia:create_table(props, [
+        {load_order, 7},
+        {majority, true},
+        {disc_copies, [node()]},
+        {attributes, [k, v]}
+    ]),
+
+    %% local_content = true.
+    {atomic, ok} = mnesia:create_table(localc, [
+        {local_content, true},
+        {disc_copies, [node()]},
+        {attributes, [k, v]}
+    ]),
+
+    %% user_properties + storage_properties. mnesia sorts both via
+    %% lists:sort/1 (mnesia_schema.erl:863-865) before storing; the
+    %% oracle pins the stored (sorted) shape.
+    {atomic, ok} = mnesia:create_table(userprops, [
+        {user_properties, [{owner, alice}, {ttl, 60}]},
+        {storage_properties, [{ets, [compressed]}]},
+        {ram_copies, [node()]},
+        {attributes, [k, v]}
+    ]),
+
+    %% Fragmented table. mnesia_frag expands frag_properties into the
+    %% full hash-state cstruct (base_table, foreign_key, hash_module,
+    %% hash_state, n_fragments, node_pool) and creates `frag_frag2..4`
+    %% subtables; the probe pins the base table's expanded
+    %% frag_properties and the subtables fall out as ordinary tables.
+    {atomic, ok} = mnesia:create_table(fragged, [
+        {frag_properties, [{n_fragments, 4}, {node_pool, [node()]}]},
+        {ram_copies, [node()]},
+        {attributes, [k, v]}
+    ]),
+
+    %% Heterogeneous storage: disc_copies on the local node, ram_copies
+    %% on a foreign node name. mnesia stores both lists in the cstruct
+    %% without materialising the foreign replica, so this is a genuine
+    %% OTP-written heterogeneous cstruct that exercises per-node
+    %% classification: storage_for_node(nonode@nohost) -> disc_copies,
+    %% storage_for_node(ghost@nohost) -> ram_copies, dominant ->
+    %% disc_copies.
+    {atomic, ok} = mnesia:create_table(hetero, [
+        {disc_copies, [node()]},
+        {ram_copies, ['ghost@nohost']},
+        {attributes, [k, v]}
+    ]),
+
     mnesia:stop().

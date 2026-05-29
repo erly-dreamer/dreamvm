@@ -34,6 +34,7 @@ const MNESIA_FIXTURE_NAMES: &[&str] = &[
     "disc-copies-typical",
     "disc-only-typical",
     "bag-typical",
+    "cstruct-fields",
 ];
 
 /// Erlang escript that produces one mnesia fixture directory per
@@ -68,6 +69,7 @@ pub fn gen_mnesia_fixtures() -> Result<(), String> {
         ("disc_copies_typical", "disc-copies-typical"),
         ("disc_only_typical", "disc-only-typical"),
         ("bag_typical", "bag-typical"),
+        ("cstruct_fields", "cstruct-fields"),
     ];
 
     for (scenario, dirname) in scenarios {
@@ -115,6 +117,34 @@ enum MnesiaOracleEntry {
         table_type: String,
         storage: String,
         records_hex: Vec<String>,
+    },
+    #[serde(rename = "cstruct")]
+    Cstruct {
+        fixture: String,
+        table: String,
+        access_mode: String,
+        load_order: i64,
+        majority: bool,
+        local_content: bool,
+        /// `term_to_binary/1` hex of the snmp ustruct.
+        snmp_hex: String,
+        /// `term_to_binary/1` hex of user_properties.
+        user_properties_hex: String,
+        /// `term_to_binary/1` hex of frag_properties.
+        frag_properties_hex: String,
+        /// `term_to_binary/1` hex of storage_properties.
+        storage_properties_hex: String,
+    },
+    #[serde(rename = "node")]
+    Node {
+        fixture: String,
+        table: String,
+        node: String,
+        /// OTP storage class for this node: `ram_copies`,
+        /// `disc_copies`, `disc_only_copies`, an external alias, or
+        /// `unknown` (no replica). Mirrors
+        /// `mnesia_lib:storage_type_at_node/2`.
+        storage: String,
     },
     #[serde(rename = "dir")]
     Dir {
@@ -193,10 +223,19 @@ pub fn gen_mnesia_oracle() -> Result<(), String> {
          # Fixtures:    crates/erly-mnesia/tests/fixtures/\n\
          #\n\
          # Schema is per-entry-tagged via `kind`:\n\
-         #   kind = \"table\" -- one per (fixture, table); fields:\n\
+         #   kind = \"table\"   -- one per (fixture, table); fields:\n\
          #     fixture, table, table_type, storage,\n\
          #     records_hex (term_to_binary per record, hex, sorted lex).\n\
-         #   kind = \"dir\"   -- one per fixture; fields:\n\
+         #   kind = \"cstruct\" -- one per (fixture, user table); the\n\
+         #     eight audit-added typed #cstruct{{}} fields:\n\
+         #     access_mode, load_order, majority, local_content,\n\
+         #     snmp_hex, user_properties_hex, frag_properties_hex,\n\
+         #     storage_properties_hex (the four *_hex are\n\
+         #     term_to_binary/1 of the stored open-shape term).\n\
+         #   kind = \"node\"    -- one per (fixture, user table, node);\n\
+         #     OTP's mnesia_lib:storage_type_at_node/2 class per node\n\
+         #     appearing in any replica list (drives storage_for_node).\n\
+         #   kind = \"dir\"     -- one per fixture; fields:\n\
          #     fixture, table_count, files (sorted basenames).\n",
     );
 
@@ -270,6 +309,39 @@ fn parse_mnesia_oracle_lines(lines: &[String]) -> Result<Vec<MnesiaOracleEntry>,
                     table_type,
                     storage,
                     records_hex,
+                });
+            }
+            "cstruct" if parts.len() >= 11 => {
+                let table = parts[2].to_string();
+                let access_mode = parts[3].to_string();
+                let load_order: i64 = parts[4]
+                    .parse()
+                    .map_err(|e| format!("load_order parse for {fixture}/{table}: {e}"))?;
+                let majority: bool = parts[5]
+                    .parse()
+                    .map_err(|e| format!("majority parse for {fixture}/{table}: {e}"))?;
+                let local_content: bool = parts[6]
+                    .parse()
+                    .map_err(|e| format!("local_content parse for {fixture}/{table}: {e}"))?;
+                out.push(MnesiaOracleEntry::Cstruct {
+                    fixture,
+                    table,
+                    access_mode,
+                    load_order,
+                    majority,
+                    local_content,
+                    snmp_hex: parts[7].to_string(),
+                    user_properties_hex: parts[8].to_string(),
+                    frag_properties_hex: parts[9].to_string(),
+                    storage_properties_hex: parts[10].to_string(),
+                });
+            }
+            "node" if parts.len() >= 5 => {
+                out.push(MnesiaOracleEntry::Node {
+                    fixture,
+                    table: parts[2].to_string(),
+                    node: parts[3].to_string(),
+                    storage: parts[4].to_string(),
                 });
             }
             "dir" if parts.len() >= 4 => {
