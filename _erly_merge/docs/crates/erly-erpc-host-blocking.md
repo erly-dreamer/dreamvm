@@ -87,13 +87,6 @@ stable across the supported range.
 
 ### Out of scope
 
-- **Alias-reply pattern (OTP 24+)** (deferred-with-engineering-reason): OTP
-  24 added the `{alias, MRef}` reply tag for `erpc:call` to avoid the
-  process-spawn cost. Implementing this requires the node to support
-  alias-tagged sends and the caller-side `erpc:call` flag negotiation. The
-  current spawn-and-exit path is wire-compatible with OTP 23-26 callers
-  that have not opted into aliases. Trigger: a consumer that needs alias-
-  reply performance for high-throughput erpc workloads.
 - **Reply-mode flags (`no_reply`, `error_only`)** (deferred-with-engineering-
   reason): `erpc:cast` and the `error_only` mode (return value suppressed,
   exit signal only on failure) require decoding additional spawn-opts and
