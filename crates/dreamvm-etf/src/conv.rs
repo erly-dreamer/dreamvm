@@ -302,12 +302,22 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
             reason: "Port encoding not supported",
         }),
 
-        // OTP encodes local funs as NEW_FUN_EXT and external funs as EXPORT_EXT;
-        // DREAM defers fun serialisation (the codec requires FunT metadata not
-        // carried in the term representation at this layer).
-        // OTP source: erts/emulator/beam/external.c `enc_term` NEW_FUN_EXT path.
+        // OTP encodes local funs as NEW_FUN_EXT and external funs as EXPORT_EXT.
+        // DREAM now carries the creator pid (`FunClosure.creator`, stamped at
+        // make_fun3 runtime) and `old_uniq`, but NOT the 16-byte MD5 `uniq` that
+        // NEW_FUN_EXT requires (`erly_etf::write_new_fun` writes `f.uniq`; OTP's
+        // fun-entry identity hashes that MD5 -- `erl_fun.c:84` memcmp on
+        // `fe->uniq`). DREAM does not compute the MD5 (it is not needed for
+        // Display or term ordering), so a faithful NEW_FUN_EXT cannot be
+        // produced without fabricating the digest -- which would make the
+        // re-decoded fun fail to match the loaded module's fun entry on the
+        // receiving node. The MD5 computation is the remaining step before the
+        // encoder can land.
+        // OTP source: erts/emulator/beam/external.c `enc_term` NEW_FUN_EXT path;
+        // erts/emulator/beam/erl_fun.c:60-85 (uniq is the identity key).
         Repr::Fun(_) => Err(EtfError::UnsupportedTermShape {
-            reason: "Fun terms are not ETF-serialisable; deferred",
+            reason: "Fun terms are not ETF-serialisable; NEW_FUN_EXT needs the \
+                     16-byte MD5 uniq DREAM does not compute",
         }),
 
         // Resources are not ETF-serialisable. OTP raises an error if Erlang
