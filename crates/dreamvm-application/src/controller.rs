@@ -33,9 +33,10 @@ pub enum StartType {
     /// If the application terminates, all other applications and the node
     /// are terminated. OTP: `permanent`.
     Permanent,
-    /// If the application terminates normally, this is reported and the node
-    /// stays up; an abnormal termination takes the node down. OTP:
-    /// `transient`.
+    /// If the application terminates with reason `normal`, this is reported
+    /// and the node stays up; any other reason -- including `shutdown` --
+    /// takes the node down. OTP: `transient` (the clean case is keyed on
+    /// `Reason =:= normal` only).
     Transient,
     /// If the application terminates (normally or not), it is reported and
     /// no other application is affected. OTP: `temporary`.
@@ -67,15 +68,23 @@ impl StartType {
     /// Whether an exit with the given reason atom must take the node down,
     /// per the start-type policy.
     ///
-    /// - `permanent`: any exit (even `normal`/`shutdown`) takes the node down.
-    /// - `transient`: only an *abnormal* exit takes the node down; `normal`
-    ///   and `shutdown` are clean.
+    /// - `permanent`: any exit (even `normal`) takes the node down.
+    /// - `transient`: takes the node down on any reason *except* `normal`. In
+    ///   particular `shutdown` DOES take the node down -- OTP keys the clean
+    ///   case on `Reason =:= normal` only, and a terminating supervision tree
+    ///   exits with `shutdown`, not `normal` (see citation below).
     /// - `temporary`: never takes the node down.
     ///
-    /// OTP source: `application_master.erl` -- a `permanent` app exit
-    /// propagates an `{application_terminated, ...}` that `application_controller`
-    /// turns into a node halt; `transient` only halts on a non-`normal` reason.
-    /// Mirrors the doc table in `application_controller.erl:226-247`.
+    /// OTP source:
+    /// `~/github/erlang/otp/lib/kernel/src/application_controller.erl:1246`
+    /// -- `handle_info({'EXIT', ...})` matches `{_AppName, transient} when
+    /// Reason =:= normal` for the clean (`{noreply, ...}`) path; every other
+    /// reason (including `shutdown`) falls through to the `{_AppName, Type}`
+    /// clause that returns `{stop, {application_terminated, ...}}`, halting the
+    /// controller and thus the node. `permanent` always reaches that clause.
+    /// The doc note at `application.erl:534` ("when a supervision tree
+    /// terminates, the reason is set to shutdown, not normal") confirms why
+    /// `shutdown` is *not* clean for transient.
     pub fn exit_takes_node_down(self, reason_is_normal: bool) -> bool {
         match self {
             Self::Permanent => true,
@@ -439,7 +448,10 @@ impl ApplicationController {
     /// `application_master.erl` / `application_controller.erl` start-type table.
     pub fn exit_takes_node_down(&self, app: &str, reason_atom: Option<&str>) -> Option<bool> {
         let started = self.started.iter().find(|s| s.name == app)?;
-        let reason_is_normal = matches!(reason_atom, Some("normal") | Some("shutdown"));
+        // OTP keys the transient clean case on `Reason =:= normal` ONLY;
+        // `shutdown` is abnormal for this purpose. See
+        // `application_controller.erl:1246` and the StartType doc above.
+        let reason_is_normal = matches!(reason_atom, Some("normal"));
         Some(started.start_type.exit_takes_node_down(reason_is_normal))
     }
 
@@ -448,6 +460,11 @@ impl ApplicationController {
     /// `which_applications/0`: `[{Name, Descr, Vsn}]` for each running app.
     /// OTP application_controller.erl:294. `Descr`/`Vsn` come from the loaded
     /// `.app` keys (empty string when absent, matching OTP's default `""`).
+    ///
+    /// `Descr` and `Vsn` are OTP `string()` = charlists, not binaries
+    /// (`application.erl:711-713`: `Description :: string(), Vsn :: string()`;
+    /// the values originate as charlists in the `.app` resource). DREAM emits
+    /// them as proper lists of integer codepoints.
     pub fn which_applications(&self, atoms: &AtomTable) -> Term {
         let entries: Vec<Term> = self
             .started
@@ -458,8 +475,8 @@ impl ApplicationController {
                 let vsn = keys.and_then(|k| k.vsn.clone()).unwrap_or_default();
                 Term(Repr::Tuple(vec![
                     intern_app(atoms, &s.name),
-                    Term(Repr::Binary(descr.into_bytes())),
-                    Term(Repr::Binary(vsn.into_bytes())),
+                    charlist(&descr),
+                    charlist(&vsn),
                 ]))
             })
             .collect();
@@ -478,8 +495,8 @@ impl ApplicationController {
                 let vsn = keys.vsn.clone().unwrap_or_default();
                 Term(Repr::Tuple(vec![
                     intern_app(atoms, name),
-                    Term(Repr::Binary(descr.into_bytes())),
-                    Term(Repr::Binary(vsn.into_bytes())),
+                    charlist(&descr),
+                    charlist(&vsn),
                 ]))
             })
             .collect();
@@ -488,9 +505,19 @@ impl ApplicationController {
 
     // -- environment (the B2 accessor) ---------------------------------------
 
-    /// `get_env(App, Key)` -> `{ok, Val}` | `undefined`. The Rust accessor B2
-    /// wraps as the `application:get_env/2` BIF. OTP
-    /// application_controller.erl:353 (`ets:lookup_element(ac_tab, {env,A,K},...)`).
+    /// `get_env(App, Key)` -> `Some(Val)` when the key is present (`Val` may
+    /// itself be the atom `undefined`), `None` when absent. The Rust accessor
+    /// B2 wraps this as the `application:get_env/2` BIF, mapping `Some(Val)` to
+    /// `{ok, Val}` and `None` to `undefined`.
+    ///
+    /// Existence vs value: a *stored* `undefined` is a real value and must
+    /// return `Some(undefined)`, not absent. OTP achieves this with a fresh
+    /// `make_ref()` not-found sentinel
+    /// (`~/github/erlang/otp/lib/kernel/src/application_controller.erl:355`,
+    /// `get_env(AppName, Key) -> NotFound = make_ref(), ...`). DREAM does the
+    /// same distinction with an explicit existence check: `ets:lookup` returns
+    /// the matching objects (none -> absent), so a stored `undefined` round-
+    /// trips correctly. Phoenix legitimately stores `undefined` config values.
     pub fn get_env(
         &self,
         app: &str,
@@ -500,22 +527,92 @@ impl ApplicationController {
     ) -> Option<Term> {
         let tid = self.ac_tab?;
         let env_key = self.env_key(app, key, atoms);
-        let default = Term(Repr::Atom(atoms.intern("undefined").expect("atom cap")));
-        match ets.lookup_element_default(
-            &tid.to_term(),
-            &self.controller_pid,
-            env_key,
-            2,
-            default.clone(),
-        ) {
-            Ok(val) => {
-                if val == default {
-                    None
-                } else {
-                    Some(val)
+        // ac_tab is a `set`, so lookup returns at most one {{env,A,K}, Val}
+        // object. An empty list means the key is absent; a present object
+        // yields its Val (element 2), which may be the atom `undefined`.
+        let objects = ets
+            .lookup(&tid.to_term(), &self.controller_pid, env_key)
+            .ok()?;
+        let first = iter_list(&objects).into_iter().next()?;
+        match first.0 {
+            Repr::Tuple(elems) if elems.len() >= 2 => Some(elems[1].clone()),
+            _ => None,
+        }
+    }
+
+    /// `get_all_env(App)` -> `[{Key, Val}]` for every env object of `App`.
+    /// OTP application_controller.erl:369
+    /// (`map(fun([Key,Val]) -> {Key,Val} end, ets:match(ac_tab, {{env,App,'$1'},'$2'}))`).
+    /// An unloaded app (or one with no env) yields `[]`.
+    pub fn get_all_env(&self, app: &str, ets: &EtsRegistry, atoms: &AtomTable) -> Term {
+        let Some(tid) = self.ac_tab else {
+            return Term::nil();
+        };
+        // Match the {{env, App, '$1'}, '$2'} objects and project to {Key, Val}.
+        let var1 = Term(Repr::Atom(atoms.intern("$1").expect("atom cap")));
+        let var2 = Term(Repr::Atom(atoms.intern("$2").expect("atom cap")));
+        let env_atom = Term(Repr::Atom(atoms.intern("env").expect("atom cap")));
+        let pattern = Term(Repr::Tuple(vec![
+            Term(Repr::Tuple(vec![env_atom, intern_app(atoms, app), var1])),
+            var2,
+        ]));
+        let mut pairs = Vec::new();
+        if let Ok(matched) = ets.match_object(&tid.to_term(), &self.controller_pid, &pattern) {
+            for obj in iter_list(&matched) {
+                // obj is {{env, App, Key}, Val}; project to {Key, Val}.
+                if let Repr::Tuple(elems) = &obj.0
+                    && elems.len() == 2
+                    && let Repr::Tuple(key_tuple) = &elems[0].0
+                    && key_tuple.len() == 3
+                {
+                    pairs.push(Term(Repr::Tuple(vec![
+                        key_tuple[2].clone(),
+                        elems[1].clone(),
+                    ])));
                 }
             }
-            Err(_) => None,
+        }
+        list_from_vec(pairs)
+    }
+
+    /// `get_key(App, Key)` -> `{ok, Val}` | `undefined` for the *static* `.app`
+    /// keys. OTP application_controller.erl:379-409 reads these from the
+    /// `#appl{}`/`#appl_data{}` records of the loaded app; an unloaded app or
+    /// an unsupported key yields `undefined` (the `get_key(_,_)` fallback).
+    ///
+    /// B1's [`AppKeys`] carries the subset the boot path needs:
+    /// `description`, `vsn`, `applications`, `mod`, `env`. Keys OTP supports
+    /// but B1 does not yet parse (`modules`, `registered`, `maxP`/`maxT`,
+    /// `id`, `start_phases`, `included_applications`, `optional_applications`)
+    /// return `undefined` -- the same shape OTP returns for an absent record
+    /// field. `dreamvm-config` (B2) owns full `.app` parsing.
+    pub fn get_key(&self, app: &str, key: &str, atoms: &AtomTable) -> Option<Term> {
+        let keys = self.loaded.get(app)?;
+        match key {
+            "description" => Some(charlist(keys.description.as_deref().unwrap_or_default())),
+            "vsn" => Some(charlist(keys.vsn.as_deref().unwrap_or_default())),
+            "applications" => Some(list_from_vec(
+                keys.dependencies
+                    .iter()
+                    .map(|d| intern_app(atoms, d))
+                    .collect(),
+            )),
+            "mod" => match &keys.callback {
+                // OTP returns {Module, StartArgs} for `mod`, or `[]` (the
+                // #appl_data{mod=[]} default) for a library application.
+                Some(cb) => Some(Term(Repr::Tuple(vec![
+                    Term(Repr::Atom(cb.module.clone())),
+                    cb.start_args.clone(),
+                ]))),
+                None => Some(Term::nil()),
+            },
+            "env" => Some(list_from_vec(
+                keys.env
+                    .iter()
+                    .map(|(k, v)| Term(Repr::Tuple(vec![k.clone(), v.clone()])))
+                    .collect(),
+            )),
+            _ => None,
         }
     }
 
@@ -604,6 +701,15 @@ fn intern_app(atoms: &AtomTable, app: &str) -> Term {
     Term(Repr::Atom(atoms.intern(app).expect("atom cap")))
 }
 
+/// Build an Erlang charlist (a proper list of small-integer codepoints) from
+/// `s`. OTP carries `.app` `description`/`vsn` as `string()` (charlists), and
+/// `which_applications`/`loaded_applications` return them unchanged
+/// (`application.erl:711-713`). An empty string becomes `[]` (nil), matching
+/// OTP's default `""`.
+fn charlist(s: &str) -> Term {
+    list_from_vec(s.chars().map(|c| Term::int(c as i64)).collect())
+}
+
 /// Build a proper Erlang list term from a vec of element terms.
 fn list_from_vec(items: Vec<Term>) -> Term {
     let mut acc = Term::nil();
@@ -675,6 +781,25 @@ mod tests {
     }
 
     #[test]
+    fn stored_undefined_value_is_present_not_absent() {
+        // OTP uses a make_ref() not-found sentinel so a stored `undefined`
+        // returns {ok, undefined}, distinct from an absent key returning
+        // `undefined`. Phoenix stores `undefined` config values; get_env must
+        // round-trip them. (application_controller.erl:355)
+        let (mut ctrl, mut ets, atoms) = setup();
+        let key = intern(&atoms, "maybe");
+        let undefined = intern(&atoms, "undefined");
+        ctrl.set_env("a", key.clone(), undefined.clone(), &mut ets, &atoms);
+        // Present with value `undefined` -- NOT None.
+        assert_eq!(ctrl.get_env("a", &key, &ets, &atoms), Some(undefined));
+        // A genuinely absent key is None.
+        assert_eq!(
+            ctrl.get_env("a", &intern(&atoms, "absent"), &ets, &atoms),
+            None
+        );
+    }
+
+    #[test]
     fn set_env_overwrites_and_unset_env_removes() {
         let (mut ctrl, mut ets, atoms) = setup();
         let key = intern(&atoms, "k");
@@ -738,6 +863,85 @@ mod tests {
         );
     }
 
+    #[test]
+    fn get_all_env_lists_seeded_pairs() {
+        let (mut ctrl, mut ets, atoms) = setup();
+        ctrl.load("a", keys_with_env(&atoms), &mut ets, &atoms);
+        ctrl.set_env(
+            "a",
+            intern(&atoms, "extra"),
+            intern(&atoms, "val"),
+            &mut ets,
+            &atoms,
+        );
+        let env = ctrl.get_all_env("a", &ets, &atoms);
+        let pairs = iter_list(&env);
+        assert_eq!(pairs.len(), 2);
+        // Each element is a {Key, Val} tuple. Order is not guaranteed, so
+        // check membership.
+        let want_k = Term(Repr::Tuple(vec![intern(&atoms, "k"), intern(&atoms, "v")]));
+        let want_extra = Term(Repr::Tuple(vec![
+            intern(&atoms, "extra"),
+            intern(&atoms, "val"),
+        ]));
+        assert!(pairs.contains(&want_k));
+        assert!(pairs.contains(&want_extra));
+        // Unloaded app yields [].
+        assert_eq!(ctrl.get_all_env("ghost", &ets, &atoms), Term::nil());
+    }
+
+    #[test]
+    fn get_key_reads_static_app_keys() {
+        let (mut ctrl, mut ets, atoms) = setup();
+        let modidx = atoms.intern("cb_mod").unwrap();
+        let keys = AppKeys {
+            vsn: Some("2.3.4".into()),
+            description: Some("desc".into()),
+            callback: Some(AppCallback {
+                module: modidx.clone(),
+                start_args: Term::nil(),
+            }),
+            dependencies: vec!["dep_a".into(), "dep_b".into()],
+            env: vec![(intern(&atoms, "k"), intern(&atoms, "v"))],
+        };
+        ctrl.load("a", keys, &mut ets, &atoms);
+
+        // vsn / description are charlists (OTP string()).
+        assert_eq!(ctrl.get_key("a", "vsn", &atoms), Some(charlist("2.3.4")));
+        assert_eq!(
+            ctrl.get_key("a", "description", &atoms),
+            Some(charlist("desc"))
+        );
+        // applications is a list of atoms.
+        assert_eq!(
+            ctrl.get_key("a", "applications", &atoms),
+            Some(list_from_vec(vec![
+                intern(&atoms, "dep_a"),
+                intern(&atoms, "dep_b"),
+            ]))
+        );
+        // mod is {Module, StartArgs}.
+        assert_eq!(
+            ctrl.get_key("a", "mod", &atoms),
+            Some(Term(Repr::Tuple(vec![
+                Term(Repr::Atom(modidx)),
+                Term::nil(),
+            ])))
+        );
+        // A key B1 does not parse -> None (OTP `undefined`).
+        assert_eq!(ctrl.get_key("a", "maxP", &atoms), None);
+        // An unloaded app -> None.
+        assert_eq!(ctrl.get_key("ghost", "vsn", &atoms), None);
+    }
+
+    #[test]
+    fn get_key_mod_is_nil_for_library_app() {
+        let (mut ctrl, mut ets, atoms) = setup();
+        ctrl.load("lib", AppKeys::default(), &mut ets, &atoms);
+        // Library app (no callback): OTP #appl_data{mod=[]} -> {ok, []}.
+        assert_eq!(ctrl.get_key("lib", "mod", &atoms), Some(Term::nil()));
+    }
+
     // -- start-type exit policy ----------------------------------------------
 
     #[test]
@@ -776,10 +980,13 @@ mod tests {
             ctrl.exit_takes_node_down("trans", Some("crash")),
             Some(true)
         );
-        // shutdown counts as a clean reason for transient.
+        // shutdown is NOT clean for transient: OTP keys the clean case on
+        // `Reason =:= normal` only, and a terminating supervision tree exits
+        // with `shutdown`. So shutdown takes the node down.
+        // (application_controller.erl:1246; application.erl:534)
         assert_eq!(
             ctrl.exit_takes_node_down("trans", Some("shutdown")),
-            Some(false)
+            Some(true)
         );
         // a non-atom reason is abnormal.
         assert_eq!(ctrl.exit_takes_node_down("trans", None), Some(true));
@@ -872,12 +1079,13 @@ mod tests {
         let term = ctrl.which_applications(&atoms);
         let entries = iter_list(&term);
         assert_eq!(entries.len(), 1);
+        // Descr/Vsn are charlists (OTP string()), not binaries.
         assert_eq!(
             entries[0],
             Term(Repr::Tuple(vec![
                 intern(&atoms, "a"),
-                Term(Repr::Binary(b"test".to_vec())),
-                Term(Repr::Binary(b"1.0".to_vec())),
+                charlist("test"),
+                charlist("1.0"),
             ]))
         );
     }

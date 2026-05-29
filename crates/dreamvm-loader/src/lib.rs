@@ -490,21 +490,17 @@ mod tests {
         let run2: Vec<String> = reg.iter().map(|(a, _)| a.as_str().to_owned()).collect();
         assert_eq!(run1, run2, "iter order must be deterministic across runs");
 
-        // Registers every name from `list_fixtures()`; the count tracks that
-        // list (currently 57):
-        // 7 original + 4 G1 user + 15 OTP + 8 A1a + 1 A1b + 1 A1c + 1 A1d
-        // + 1 A5 (ets_basic_test) + 1 G1b driver
-        // + 5 G1d fixtures (sup_driver, sup_smoke, sup_probe, sup_drv, statem)
-        // + 1 G3 (g3_code_change_test)
-        // + 5 post-v0.4 C.3/C.4 fixtures (g3_cc_error/exception/undef,
-        //   g4_max_restart_sup, g4_max_restart_driver)
-        // + 1 bignum_literal (BigInt ETF-literal loader coverage)
-        // + 1 bignum_inline (v0.5 A5 inline wide-integer operand coverage)
-        // + 2 arithmetic coverage (bignum_arith, float_arith)
-        // + 1 bin_match (v0.5 A1 binary pattern matching)
-        // + 1 bin_construct (v0.5 A2 binary construction)
-        // + 1 logger_calls (v0.5 B3 logger BIF dispatch) = 57.
-        assert_eq!(run1.len(), 57, "iter must yield all 57 registered modules");
+        // The registry must register every fixture from `list_fixtures()`
+        // exactly once. Assert against the list length rather than a hardcoded
+        // count -- the magic number rotted and merge-conflicted on every
+        // fixture-adding chunk (A3/D1/B1). All fixture module names are
+        // distinct, so the registry size equals the fixture count; a dropped
+        // registration or a duplicate-name collision would make this fail.
+        assert_eq!(
+            run1.len(),
+            dreamvm_test_fixtures::list_fixtures().len(),
+            "registry must register every fixture from list_fixtures() exactly once",
+        );
     }
 
     #[test]

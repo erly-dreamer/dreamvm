@@ -866,6 +866,21 @@ fn dispatch_application_controller<P: SchedulingPolicy>(
                 .get_env(&name, &args[1], ets, ctx.atom_table)
                 .unwrap_or_else(|| args[2].clone())))
         }
+        ("get_all_env", 1) => {
+            let name = atom_name_of(&args[0])?;
+            let ets = ctx.ets_registry.as_deref()?;
+            let ctrl = ctx.application.as_ref().unwrap();
+            Some(Ok(ctrl.get_all_env(&name, ets, ctx.atom_table)))
+        }
+        ("get_key", 2) => {
+            let name = atom_name_of(&args[0])?;
+            let key = atom_name_of(&args[1])?;
+            let ctrl = ctx.application.as_ref().unwrap();
+            Some(Ok(match ctrl.get_key(&name, &key, ctx.atom_table) {
+                Some(val) => Term(Repr::Tuple(vec![ok(), val])),
+                None => atom("undefined"),
+            }))
+        }
         ("set_env", 3) => {
             let name = atom_name_of(&args[0])?;
             let ets = ctx.ets_registry.as_deref_mut()?;

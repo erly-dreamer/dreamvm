@@ -14,7 +14,9 @@
 %%      {ok, Pid} the callback returns.
 %%   3. application:which_applications/0 -- must list b1_simple_app as running.
 %%   4. application:get_env/3 -- must read a value seeded from the .app env.
-%%   5. application:stop/1 + which_applications/0 -- the app is deregistered.
+%%   5. application:get_all_env/1 -- must list the seeded {greeting, hello}.
+%%   6. application:get_key/2 -- must read a static .app key (vsn).
+%%   7. application:stop/1 + which_applications/0 -- the app is deregistered.
 %%
 %% Returns `pass` when every step matches, or a `{fail, Step, Got}` tuple.
 %%
@@ -63,8 +65,21 @@ step_which() ->
 
 step_env() ->
     case application:get_env(b1_simple_app, greeting, missing) of
-        hello -> step_stop();
+        hello -> step_all_env();
         Other -> {fail, env, Other}
+    end.
+
+step_all_env() ->
+    Env = application:get_all_env(b1_simple_app),
+    case lists:keyfind(greeting, 1, Env) of
+        {greeting, hello} -> step_key();
+        Other -> {fail, all_env, Other}
+    end.
+
+step_key() ->
+    case application:get_key(b1_simple_app, vsn) of
+        {ok, "1.0.0"} -> step_stop();
+        Other -> {fail, key, Other}
     end.
 
 step_stop() ->

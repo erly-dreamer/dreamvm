@@ -55,9 +55,13 @@ start order and drives `application:start/1` per entry.
   key/value set (consumed from `dreamvm-config`'s `.app` parser) and seed its
   environment into the env table without starting it.
 - Application master: links the started app's top supervisor to the controller;
-  on supervisor exit, applies the start-type policy (`permanent` -> node down,
-  `transient` -> down only on abnormal exit, `temporary` -> log and continue),
-  matching `application_master.erl`.
+  on supervisor exit, applies the start-type policy (`permanent` -> node down on
+  any reason, `transient` -> node down on any reason except `normal` -- note a
+  terminating supervision tree exits with `shutdown`, which is NOT `normal` and
+  so DOES take the node down -- `temporary` -> log and continue), matching the
+  `handle_info({'EXIT', ...})` clauses in `application_controller.erl:1246`
+  (clean case keyed on `Reason =:= normal` only) and the doc note at
+  `application.erl:534`.
 - Owns the application-environment table: a single ETS-backed
   `{{App, Key}, Value}` store. `dreamvm-config` defines the
   `application:get_env/set_env/unset_env/get_all_env/get_key` BIFs over it; this
@@ -98,17 +102,28 @@ start order and drives `application:start/1` per entry.
   distributed-application failover, so there is no triggering consumer and the
   takeover state machine cannot be validated against the acceptance test.
 
-## Dependencies (v0.5)
+## Dependencies (v0.5, as built)
 
-- `dreamvm-term` (workspace, layer 4) -- `Term`, `AtomIndex`.
-- `dreamvm-error` (workspace, layer 5) -- `Exception`.
-- `dreamvm-ets` (workspace, layer 7) -- backing store for the env table.
-- `dreamvm-rust-process` / `dreamvm-sched` (workspace, layer 7) -- controller
-  and application-master processes.
-- `dreamvm-bif-traits` + `dreamvm-bif-macro` -- `#[bif]` dispatch surface.
-- `erly-app-runtime-tokio` (workspace) -- application runtime primitives.
-- `erly-boot-script` (workspace) -- boot-script representation.
-- `erly-childspec` (workspace) -- child-spec / start-type representation.
+- `dreamvm-term` (workspace, layer 4) -- `Term`, `AtomIndex`, `Repr`.
+- `dreamvm-error` (workspace, layer 5) -- `Exception` (the `{error, Reason}`
+  shapes `ControllerError` renders).
+- `dreamvm-atom-table` (workspace, layer 5) -- interning the reason/key atoms.
+- `dreamvm-process` (workspace, layer 6) -- `ErlPid` for the controller and
+  application-master link targets.
+- `dreamvm-ets` (workspace, layer 7, same-layer DAG) -- backing store for the
+  `ac_tab` env table.
+- `erly-symbols` (workspace) -- canonical `Pid` identity (ADR 0004; wrapped,
+  not forked).
+
+The controller is a pure state machine over the process table + ETS registry;
+it deliberately does **not** depend on `dreamvm-interp` or `dreamvm-sched`.
+The interpreter (which depends on this crate) drives the `Mod:start/2`
+re-entry and threads the controller into the per-slot context, keeping the
+dependency edge one-way. The deferred application-master-as-scheduler-process
+work (below) is what would pull in the scheduler / runtime primitives; the
+as-built B1 surface does not, so the bif-trait/macro, `erly-app-runtime-tokio`,
+`erly-boot-script`, and `erly-childspec` deps the earlier plan anticipated are
+not present.
 
 ## Design as built (B1)
 
@@ -153,7 +168,10 @@ master / link target. The start type drives `exit_takes_node_down`.
       `apply_fun` re-entry.
 - [x] `application:stop/1`, `which_applications/0`, `loaded_applications/0`,
       `load/1,2`, `unload/1`, `is_running/1`, `get_env/2,3`, `set_env/3,4`,
-      `unset_env/2`. (`ensure_all_started/1,2` is the recursive dependency
+      `unset_env/2`, `get_all_env/1`, `get_key/2`. (`get_key/2` covers the
+      static `.app` keys B1 parses -- `description`/`vsn`/`applications`/`mod`/
+      `env`; keys B1 does not yet parse return `undefined`, matching OTP's
+      absent-field shape.) (`ensure_all_started/1,2` is the recursive dependency
       driver in `application.erl`; it runs on top of the intercepted
       `is_running`/`start_application` surface and is exercised once the on-disk
       `.app` path lands with D1 -- the synchronous primitives it calls are in
