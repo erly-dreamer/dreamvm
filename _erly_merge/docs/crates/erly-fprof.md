@@ -354,6 +354,36 @@ pub struct ObservedFlags {
     pub exception_from: bool,
     pub drop: bool,
 }
+
+// ----- call-cost aggregator -----------------------------------------
+
+/// Per-MFA timing entry.
+pub struct MfaTiming {
+    /// Number of times the function was called in the trace.
+    pub cnt: u64,
+    /// Accumulated time including callee time (microseconds).
+    pub acc: i64,
+    /// Own time excluding callee time (microseconds).
+    pub own: i64,
+}
+
+/// Global per-MFA analysis; replicates `fprof:analyse/1` `{totals, true}`
+/// output. Keyed by [`FprofMfa`] for real functions and by name string for
+/// pseudo-functions (`"suspend"`, `"garbage_collect"`).
+pub struct FprofAnalysis { /* private */ }
+
+impl FprofAnalysis {
+    /// Return timing for the given MFA, if it appeared in the trace.
+    pub fn mfa(&self, key: &FprofMfa) -> Option<&MfaTiming>;
+    /// Return timing for a pseudo-function by name.
+    pub fn pseudo(&self, name: &str) -> Option<&MfaTiming>;
+    /// Iterate over all real-function entries.
+    pub fn iter_mfa(&self) -> impl Iterator<Item = (&FprofMfa, &MfaTiming)>;
+    /// Iterate over all pseudo-function entries.
+    pub fn iter_pseudo(&self) -> impl Iterator<Item = (&&'static str, &MfaTiming)>;
+    /// Compute the global per-MFA analysis from a decoded event stream.
+    pub fn compute(events: &[FprofEvent]) -> Self;
+}
 ```
 
 ### Format details (precise)
@@ -461,21 +491,13 @@ Decoded via `erly_trace_events::Timestamp::NowStyle`.
 
 ### Deferred (with engineering reason)
 
-- **Aggregation: `(cnt, acc, own)` per-MFA timings.** fprof's
-  central output is the per-MFA call count plus accumulated
-  and own time triples it produces in `do_analyse_1`. v0.1
-  surfaces the raw event stream but does not aggregate.
-  *Engineering reason:* fprof's aggregator runs a state
-  machine over the call/return/in/out/gc events, with
-  GC-during-suspend bookkeeping (`fprof.erl:304-309`) and
-  callgraph descent for `acc` time. Replicating it precisely
-  is substantial engineering work; nailing the parser surface
-  and oracle pattern first lets us iterate on the aggregator
-  with confidence the input stream is correct. Lands as a
-  layer-4 `erly-fprof-analyse` crate (or a new module here)
-  when the first consumer surfaces. The aggregator's oracle
-  compares against `fprof:analyse/1`'s text output parsed via
-  `file:consult/1`.
+- **Aggregation oracle.** `FprofAnalysis::compute` replicates
+  `fprof:analyse/1` `{totals, true}` output; differential
+  testing against `fprof:analyse/1`'s text output (parsed via
+  `file:consult/1`) is deferred. *Engineering reason:* parsing
+  Erlang source via `erl_scan`/`erl_parse` is a separate lift.
+  Trigger: a consumer surfacing with a parity gap between
+  `FprofAnalysis` output and `fprof:analyse/1`.
 - **Analysis-text reader.** `fprof:analyse/1` writes a
   pretty-printed Erlang source-text file (default
   `fprof.analysis`). v0.1 does not parse it. *Engineering
