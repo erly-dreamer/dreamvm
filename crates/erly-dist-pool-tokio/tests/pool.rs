@@ -557,6 +557,127 @@ both_layouts!(
 );
 
 // ---------------------------------------------------------------------------
+// Inbound lifecycle (F-0012): drive NON-empty MockAsyncAdapter behaviour so
+// the actor's inbound path (DistEvent::Closed / Message) is exercised
+// end-to-end, not just the empty-reply happy path. These cover the adapter
+// close -> PeerDown reason mapping and an inbound application message handled
+// without a spurious teardown.
+// ---------------------------------------------------------------------------
+
+/// An adapter that emits `Closed { NetTickTimeout }` on its first poll drives
+/// the actor's inbound close path; the supervisor emits a `PeerDown` whose
+/// reason is the mapped `PeerNotResponding`.
+#[tokio::test]
+async fn adapter_close_emits_peerdown_with_mapped_reason() {
+    use erly_erldist::NodeDownReason;
+
+    let pool = Pool::with_connector(
+        no_reconnect_config(),
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        move |_node| {
+            // Emits Closed { NetTickTimeout } on the first poll.
+            let (adapter, _sent) =
+                MockAsyncAdapter::closing_with_reason(NodeDownReason::NetTickTimeout);
+            futures_util::future::ready(Ok::<MockAsyncAdapter, ConnectError>(adapter))
+        },
+    );
+
+    let node = test_node("closing@localhost");
+    pool.add_peer(node.clone()).await;
+
+    // The actor polls, sees Closed, and exits; the supervisor transitions the
+    // entry (ReconnectPolicy::None -> Failed) and emits PeerDown.
+    let mut saw = None;
+    for _ in 0..50 {
+        let events = pool.poll_events(Duration::from_millis(20)).await;
+        if let Some(reason) = events.iter().find_map(|e| match e {
+            PoolEvent::PeerDown {
+                node: n, reason, ..
+            } if n == &node => Some(reason.clone()),
+            _ => None,
+        }) {
+            saw = Some(reason);
+            break;
+        }
+    }
+
+    let reason = saw.expect("expected a PeerDown for the closing peer");
+    assert!(
+        matches!(reason, PeerDownReason::PeerNotResponding),
+        "NetTickTimeout close must map to PeerNotResponding; got: {reason:?}"
+    );
+}
+
+/// An adapter that delivers an inbound application message (an alias-send
+/// reply) must have it handled by the actor's Rpc state machine without
+/// tearing the peer down. The peer stays `Up` and remains usable.
+#[tokio::test]
+async fn inbound_message_handled_without_teardown() {
+    use erly_etf::Term;
+    use erly_rpc::GenServerTarget;
+    use erly_symbols::Atom;
+
+    let pool = Pool::with_connector(
+        no_reconnect_config(),
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        move |_node| {
+            // One reply queued; delivered as an inbound AliasSend after the
+            // first outgoing RegSend captures an alias.
+            let (adapter, _sent) =
+                MockAsyncAdapter::new(vec![Term::Atom(Atom::from_utf8(b"pong").unwrap())]);
+            futures_util::future::ready(Ok::<MockAsyncAdapter, ConnectError>(adapter))
+        },
+    );
+
+    let node = test_node("inbound@localhost");
+    pool.add_peer(node.clone()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(pool.healthy_count(), 1);
+
+    // Issue a gen_server call so the mock captures an alias and the next poll
+    // delivers the queued reply as an inbound DistEvent::Message. We do not
+    // depend on the reply's value here -- the assertion is that processing the
+    // inbound message does not tear the peer down.
+    let _ = pool
+        .with_peer(&node, |_adapter, rpc| {
+            Box::pin(async move {
+                let _ = rpc.gen_server_call(
+                    GenServerTarget::Named(Atom::from_utf8(b"srv").unwrap()),
+                    Term::Atom(Atom::from_utf8(b"ping").unwrap()),
+                );
+            })
+        })
+        .await;
+
+    // Let the actor poll, ingest the inbound message, and feed it to Rpc.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // No spurious teardown: peer is still Up and still reachable.
+    assert_eq!(
+        pool.healthy_count(),
+        1,
+        "inbound message must not tear down the peer; peers: {:?}",
+        pool.peers()
+    );
+    let reachable = pool
+        .with_peer(&node, |_a, _r| Box::pin(async move { 11u32 }))
+        .await;
+    assert_eq!(reachable.unwrap(), 11u32);
+
+    // And no PeerDown was emitted for this peer.
+    let events = pool.poll_events(Duration::from_millis(30)).await;
+    let down = events
+        .iter()
+        .any(|e| matches!(e, PoolEvent::PeerDown { node: n, .. } if n == &node));
+    assert!(
+        !down,
+        "unexpected PeerDown for {node:?}; events: {events:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Cancellation safety: dropping with_peer future before resolution
 // ---------------------------------------------------------------------------
 
