@@ -163,8 +163,18 @@ relevant scope doc when each is picked up.
   schemas) and extend `gen-mnesia-fixtures` / `gen-mnesia-oracle` / `probe.erl`.
   Captured as a deferred entry in the erly-mnesia scope doc; close before the
   next release touching cstruct decoding.
-
-### Discovered follow-ups (2026-05-29 design-review sweep)
+- **Stale `Status: anticipated` on already-implemented crates.** The
+  workspace-wide scope-doc accuracy sweep found several crates carrying
+  `Status: anticipated` whose code is in fact implemented (observed:
+  `erly-global-tokio`, `erly-global-host-blocking`, `erly-global-host-tokio`,
+  `erly-genserver-blocking`; likely more). `check-roadmap-status` validates
+  ready/must-build coherence but does not flag anticipated-but-implemented, so
+  these pass silently. This is NOT a mechanical status flip: promoting a crate
+  to `ready` requires walking the ADR-0005 release-readiness checklist
+  per crate (DoD, oracle, scope-doc accuracy, performance framing). Track as a
+  per-crate readiness pass; do not bulk-flip. A `check-roadmap-status`
+  enhancement that cross-checks `Status: anticipated` against the crate having a
+  non-stub `src/` would catch the class going forward.
 Surfaced while reconsidering this batch's design decisions.
 - **`erly-erldist-tokio` `SendNetTickFailed` gap.** The tokio dist transport
   emits only `NetTickTimeout` + `ConnectionClosed`; it never emits
