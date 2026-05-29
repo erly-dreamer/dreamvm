@@ -24,10 +24,15 @@ differ only in the I/O driver.
 ### Public surface
 
 ```rust
+// Re-exports from erly-erldist.
 pub use erly_erldist::{
-    DistMessage, DistEvent, AsyncAdapter, LocalAsyncAdapter,
-    HandshakeIdentity, PeerInfo, ...,
+    AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection,
+    DFlag, DFlags, DistError, DistEvent, DistMessage, HandshakeIdentity,
+    HandshakeRole, LocalAsyncAdapter, MonitorTarget, PeerInfo,
 };
+
+// Re-exports from erly-epmd-tokio.
+pub use erly_epmd_tokio::{EpmdClient, EpmdRegistration};
 
 pub struct DistConnection { /* opaque */ }
 
@@ -37,8 +42,12 @@ pub struct ConnectOptions {
     pub handshake_timeout: Duration,
     pub net_ticktime: Duration,
     pub tick_intensity: u32,
-    // ... mirrors erly-erldist-blocking::ConnectOptions ...
+    pub max_pending_writes_bytes: usize,
+    pub backpressure_warn_pct: u8,
+    pub backpressure_recover_pct: u8,
 }
+
+pub enum AliveResolution { Accept, Decline }
 
 pub async fn connect(
     local: &HandshakeIdentity,
@@ -47,45 +56,78 @@ pub async fn connect(
     options: &ConnectOptions,
 ) -> Result<DistConnection, DistTokioError>;
 
+pub async fn connect_at(
+    local: &HandshakeIdentity,
+    addr: SocketAddr,
+    cookie: &str,
+    options: &ConnectOptions,
+) -> Result<DistConnection, DistTokioError>;
+
 impl AsyncAdapter for DistConnection {
     type Error = DistTokioError;
-
-    async fn send(&mut self, msg: DistMessage)
-        -> Result<(), Self::Error>;
-
-    /// Poll waits until events arrive, the transport closes, or
-    /// one local tick slice elapses. A quiet slice returns
-    /// `Ok(vec![])`. The slice is `net_ticktime / tick_intensity`.
-    ///
-    /// Consumers that need external interruption use standard
-    /// tokio cancellation patterns, but should drive `poll()`
-    /// from a dedicated task because dropping the future mid-read
-    /// can lose bytes already received from the OS.
-    async fn poll(&mut self)
-        -> Result<Vec<DistEvent>, Self::Error>;
+    async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
+    async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error>;
 }
 
 impl DistConnection {
     pub fn peer(&self) -> &PeerInfo;
+    pub fn negotiated_flags(&self) -> DFlags;
+    pub fn atom_cache_stats(&self) -> Option<AtomCacheStats>;
+    pub fn local_node_name(&self) -> &NodeName;
+    pub fn local_creation(&self) -> u32;
+    pub fn set_traffic_observer(&mut self, observer: Arc<dyn TrafficObserver>);
+    pub fn clear_traffic_observer(&mut self);
+    pub fn pending_write_bytes(&self) -> usize;
+    pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent>;
     pub fn stats(&self) -> DistConnectionStats;
     pub async fn health_check(&mut self) -> Result<(), DistTokioError>;
     pub async fn close(self) -> Result<(), DistTokioError>;
 }
 
-pub struct DistListener { /* opaque */ }
+pub enum DistConnectionEvent {
+    HandshakeBegin,
+    HandshakeComplete { peer: NodeName, peer_creation: u32 },
+    TickSent,
+    TickReceived,
+    BackpressureWarning { pending_bytes: usize, threshold: usize },
+    BackpressureRecovered,
+    PeerNotResponding,
+    PeerClosed { reason: NodeDownReason },
+    Closed,
+}
 
+pub struct DistConnectionStats {
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub messages_sent: u64,
+    pub messages_received: u64,
+    pub ticks_sent: u64,
+    pub ticks_received: u64,
+    pub last_event_at: Option<Instant>,
+    pub connected_at: Instant,
+    pub current_pending_write_bytes: usize,
+    pub negotiated_flags: DFlags,
+    pub atom_cache: Option<AtomCacheStats>,
+}
+
+pub struct DistListener { /* opaque; EPMD-registered */ }
+pub struct DistListenerNoEpmd { /* opaque; no EPMD registration */ }
 pub struct AcceptedDistHandshake { /* opaque */ }
 
 pub struct AcceptOptions {
     pub epmd_address: SocketAddr,
+    pub handshake_timeout: Duration,
     pub net_ticktime: Duration,
     pub tick_intensity: u32,
-    pub handshake_timeout: Duration,
+    pub max_pending_writes_bytes: usize,
+    pub backpressure_warn_pct: u8,
+    pub backpressure_recover_pct: u8,
     pub max_simultaneous_handshakes: u32,
     pub wait_pending_resolver: Option<WaitPendingResolver>,
     pub dynamic_name_assigner: Option<DynamicNameAssigner>,
-    // ... async form of erly-erldist-blocking::AcceptOptions ...
 }
+
+pub enum AcceptDecision { Accept, AllowSimultaneous, Refuse, NotAllowed, UpPending }
 
 pub async fn bind(
     local: &HandshakeIdentity,
@@ -93,6 +135,13 @@ pub async fn bind(
     listen_addr: SocketAddr,
     options: AcceptOptions,
 ) -> Result<DistListener, DistTokioError>;
+
+pub async fn bind_without_epmd(
+    local: &HandshakeIdentity,
+    cookie: &str,
+    listen_addr: SocketAddr,
+    options: AcceptOptions,
+) -> Result<DistListenerNoEpmd, DistTokioError>;
 
 impl DistListener {
     pub async fn accept(&mut self) -> Result<DistConnection, DistTokioError>;
@@ -108,33 +157,51 @@ impl DistListener {
     );
 }
 
+impl DistListenerNoEpmd {
+    pub fn local_addr(&self) -> SocketAddr;
+    pub fn listen_port(&self) -> u16;
+    pub fn set_accept_predicate(
+        &mut self,
+        predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
+    );
+    pub async fn accept(&mut self) -> Result<DistConnection, DistTokioError>;
+    pub async fn accept_with_timeout(&mut self, timeout: Duration)
+        -> Result<Option<DistConnection>, DistTokioError>;
+}
+
 impl AcceptedDistHandshake {
     pub async fn complete(self) -> Result<DistConnection, DistTokioError>;
 }
 
-/// Adapter trait note: `AsyncAdapter` has NO `Waker` associated
-/// type (unlike sync `Adapter`). Tokio futures are inherently
-/// interruptible via `select!` / `abort` / drop; the blocking-
-/// only waker primitive is not needed. Consumers wanting to
-/// interrupt an in-progress `poll().await` do so via standard
-/// tokio cancellation patterns.
-
-#[derive(Debug, thiserror::Error)]
 pub enum DistTokioError {
-    #[error("connect failed: {0}")]
-    Connect(#[source] std::io::Error),
-    #[error("handshake failed: {0}")]
-    Handshake(String),
-    #[error("epmd lookup failed: {0}")]
-    Epmd(#[source] erly_epmd_tokio::EpmdError),
-    #[error("dist decode error: {0}")]
-    Decode(#[source] erly_erldist::DecodeError),
-    #[error("dist encode error: {0}")]
-    Encode(#[source] erly_erldist::EncodeError),
-    #[error("io error: {0}")]
-    Io(#[source] std::io::Error),
-    #[error("peer closed connection")]
+    EpmdLookup(erly_epmd_tokio::EpmdTokioError),
+    EpmdRegister(erly_epmd_tokio::EpmdTokioError),
+    PeerNotRegistered { name: String },
+    Connect { addr: SocketAddr, source: io::Error },
+    Bind { addr: SocketAddr, source: io::Error },
+    Accept(io::Error),
+    Write(io::Error),
+    Read(io::Error),
+    ClosedDuringHandshake { reason: CloseReason },
+    AuthFailed { stage: AuthStage },
+    PeerVersionTooOld { peer_supports: Option<u16> },
+    MissingMandatoryFlags { missing: DFlags },
+    EncodeOnSend(DistError),
+    DecodeAfterHandshake(DistError),
+    WriteBufferFull { pending_bytes: usize },
+    PeerNotResponding,
+    InvalidConfig { reason: &'static str },
+    TooManyPendingHandshakes { limit: u32 },
     Closed,
+    HealthCheckMismatch,
+    AcceptRefused { peer: Option<NodeName>, decision: AcceptDecision },
+    WaitPendingRejected { source: WaitPendingError },
+    PeerStatusNok,
+    PeerStatusNotAllowed,
+    HandshakeFrameTooLarge { len: usize, max: usize },
+    ConnectionAliveDeclined,
+    PeerAbortedAlive,
+    BadAliveReply { got: Vec<u8> },
 }
 ```
 
