@@ -1882,6 +1882,67 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // A.4: receive-after timeout fires through the idle scheduler.
+    //
+    // `wait_timeout_test:block/0` enters `receive _Any -> got_message after 10
+    // -> timed_out` with NO message ever sent. The process parks; the scheduler
+    // run queue empties; the A4 idle-park loop sleeps until the receive-after
+    // timer's deadline, then `expire_timers` resumes the process at the `after`
+    // clause. The result must be `timed_out` -- if the timer never fired, the
+    // scheduler would return `Drained` (a scheduler-invariant error from
+    // `run_entry`) or hang.
+    //
+    // OTP: `receive ... after T` arms a proc timer (`wait.src`,
+    // `emu/msg_instrs.tab`); the timer service resumes the process at the
+    // `timeout` opcode (`erl_time_sup.c` / `time.c` `bump_timer`).
+    // -----------------------------------------------------------------------
+    #[test]
+    fn a4_receive_after_timeout_fires_on_idle_scheduler() {
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("wait_timeout_test"))
+            .expect("wait_timeout_test.beam must load");
+
+        let result = vm
+            .run_scheduled("wait_timeout_test", "block", &[])
+            .expect("wait_timeout_test:block/0 must complete (timer must fire)");
+
+        match &result.0 {
+            Repr::Atom(idx) => assert_eq!(
+                idx.atom().as_str(),
+                "timed_out",
+                "block/0 must take the `after` clause when no message arrives"
+            ),
+            other => panic!("block/0 must return atom `timed_out`, got: {other:?}"),
+        }
+    }
+
+    // A.4: the message-present arm of `wait_timeout` still fires immediately.
+    //
+    // `wait_timeout_test:poll/0` sends `hello` to self before the receive, so
+    // `wait_timeout` finds a message and matches it without arming a timer. The
+    // result must be `got_hello` -- proving the new timer-arming path does not
+    // regress the message-already-present case.
+    #[test]
+    fn a4_receive_after_message_present_takes_match_arm() {
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("wait_timeout_test"))
+            .expect("wait_timeout_test.beam must load");
+
+        let result = vm
+            .run_scheduled("wait_timeout_test", "poll", &[])
+            .expect("wait_timeout_test:poll/0 must complete");
+
+        match &result.0 {
+            Repr::Atom(idx) => assert_eq!(
+                idx.atom().as_str(),
+                "got_hello",
+                "poll/0 must match the message before the timeout"
+            ),
+            other => panic!("poll/0 must return atom `got_hello`, got: {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // C.4: supervisor max_restarts exceeded.
     //
     // OTP supervisor.erl:add_restart/1: with intensity=MaxR, period=MaxT,
@@ -1932,12 +1993,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "substrate gap: receive-after timeout in run_scheduled requires \
-                the timer wheel to advance past the 5000ms deadline; DREAM's \
-                cooperative scheduler does not yet drive wall-clock time forward \
-                during a blocked receive, so the test hangs instead of receiving \
-                the DOWN message. Wire timer-wheel advancement in run_scheduled \
-                first (tracked as a v0.5 substrate item)."]
     fn c4_supervisor_max_restarts_exceeded() {
         // C.4 DoD: supervisor terminates with reason `shutdown` when restart
         // intensity is exceeded.
@@ -1948,13 +2003,13 @@ mod tests {
         // The driver receives {'DOWN', Ref, process, SupPid, shutdown} and
         // returns `pass`.
         //
-        // Ignored because: the receive in wait_for_sup_down uses `after 5000`
-        // which requires the DREAM timer wheel to advance past 5 seconds.  The
-        // cooperative run_scheduled loop does not advance wall-clock time when a
-        // process is blocked in a timed receive, so the driver never wakes up
-        // from the after-branch.  The underlying supervisor machinery (kill ->
-        // add_restart -> shutdown) is exercised by the g1d restart test; the
-        // missing piece is timer-wheel advancement under run_scheduled.
+        // Un-ignored at A4: the driver's `receive ... after 5000` now arms a
+        // real receive-after timer and the scheduler's idle-park loop advances
+        // wall-clock time to fire it. In practice the supervisor delivers the
+        // DOWN well before 5000ms (the kills/restarts run as fast as the
+        // scheduler drives them), so the `after` branch is the safety net, not
+        // the path the test exercises -- the DOWN arrives first and the timer
+        // is cancelled.
         let vm = build_max_restart_vm();
         let result = vm
             .run_scheduled("g4_max_restart_driver", "run", &[])

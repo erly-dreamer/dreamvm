@@ -325,6 +325,29 @@ impl Exception {
         Self::error_with_code(value, 9)
     }
 
+    /// `error:timeout_value` -- a `receive ... after T` had an invalid `T`.
+    ///
+    /// Interner-free variant. Raised by `wait_timeout` when the timeout
+    /// operand is neither the atom `infinity` nor a non-negative integer in
+    /// the `0..=ERTS_MAX` range (a negative or non-integer timeout value).
+    ///
+    /// OTP: `EXC_TIMEOUT_VALUE` (index 12), `error_atom[12] = am_timeout_value`.
+    /// `erts/emulator/beam/error.h` line 154; `beam_common.c:395`. The raise
+    /// path is `wait.src` in `emu/msg_instrs.tab`
+    /// (`c_p->freason = EXC_TIMEOUT_VALUE; goto find_func_info;`).
+    pub fn timeout_value_no_interner() -> Self {
+        use std::sync::OnceLock;
+        static TIMEOUT_VALUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = TIMEOUT_VALUE_ATOM
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"timeout_value")
+                    .expect("timeout_value is a valid ASCII atom")
+            })
+            .clone();
+        let value = dreamvm_term::Term::atom(atom);
+        Self::error_with_code(value, 12)
+    }
+
     /// `error:badarg` -- argument failed a type or shape check.
     ///
     /// Interner-free variant for `#[bif]`-generated wrappers that do not have

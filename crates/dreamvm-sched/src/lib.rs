@@ -346,18 +346,19 @@ impl Scheduler {
         // Fire any timers due as of now (scheduler-polled expiry, option A).
         // `expire_timers` delivers the timer message into each fired timer's
         // target mailbox: `{timeout, Ref, Msg}` for `start_timer` timers,
-        // bare `Msg` for `send_after` timers. Pushes the target into
-        // `pending_wakeups`; the `drain_table_signal_wakeups` call below
+        // bare `Msg` for `send_after` timers, and nothing for a `receive ...
+        // after` timer (`ReceiveTimeout`) -- which instead flips the target
+        // Runnable and records its post-receive resume IP. All push the target
+        // into `pending_wakeups`; the `drain_table_signal_wakeups` call below
         // then transitions those targets Waiting -> Runnable before
-        // `pool.dequeue`. This runs every slot, so a timer fires on the
-        // first slot at or after its deadline.
+        // `pool.dequeue`. This runs every slot, so a timer fires on the first
+        // slot at or after its deadline.
         //
-        // Limitation (documented in docs/crates/dreamvm-timer.md): when the
-        // pool is fully idle the scheduler returns `Drained` and stops calling
-        // this, so a timer aimed at an otherwise-idle system does not fire
-        // until the scheduler is driven again. Idle-wakeup needs a tokio park
-        // loop keyed on `next_timer_deadline`; that is a substrate-wide gap
-        // (the port subsystem shares it) routed as a follow-up.
+        // Idle case (A4): when the run queue empties with a timer still
+        // pending, `run`/`run_entry` park on `next_timer_deadline` via
+        // `park_until_next_timer` and loop, so this still runs at the deadline
+        // even on an otherwise-idle node. (The `dreamvm-port` idle-poll gap
+        // shares the root and remains open; this loop bounds on timers only.)
         let now = dreamvm_timer::now_ms();
         self.table.expire_timers(now);
 
@@ -572,6 +573,39 @@ impl Scheduler {
                 self.pool.park(&erl_pid);
                 RunResult::Waiting(erl_pid)
             }
+            Err(InterpError::WaitingForTimeout {
+                resume_ip,
+                timeout_ip,
+                timeout_ms,
+            }) => {
+                // Process blocked on `receive ... after T` with a finite T. Park
+                // it like `WaitingForMessage`, AND arm a receive-after timer so
+                // the scheduler wakes it when the deadline passes even if no
+                // message ever arrives.
+                //
+                // Two resume paths:
+                //   - a message arrives first -> the message-wakeup drain
+                //     re-enqueues the process at `resume_ip` (the LoopRec) and
+                //     `RemoveMessage` cancels this timer on a successful match;
+                //   - the timer fires first -> `expire_timers` records
+                //     `timeout_ip` as the resume point and flips the process
+                //     Runnable; `resume_after_timeout` sets `task.interp.ip =
+                //     timeout_ip` before re-enqueueing.
+                //
+                // OTP: `wait.execute` parks at the LoopRec label and the proc
+                // timer (set by `wait.src`/`wait.int`) overrides `c_p->i` to the
+                // post-`wait_timeout` instruction on expiry (`emu/msg_instrs.tab`).
+                if let Some(proc) = self.table.get_mut(&erl_pid) {
+                    proc.status = ProcessStatus::Waiting;
+                }
+                if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                    task.interp.ip = resume_ip;
+                }
+                let deadline = dreamvm_timer::now_ms().saturating_add(timeout_ms);
+                self.table.arm_receive_timer(&erl_pid, deadline, timeout_ip);
+                self.pool.park(&erl_pid);
+                RunResult::Waiting(erl_pid)
+            }
             Err(InterpError::Yielded { resume_ip }) => {
                 // A.3: the process exhausted its reduction budget (or called
                 // `erlang:yield/0`) at a reduction boundary. Unlike a receive,
@@ -708,6 +742,9 @@ impl Scheduler {
                 })
                 .unwrap_or(false);
             if should_wake {
+                // If this wakeup came from a `receive ... after` timer firing,
+                // advance the IP to the `after` clause before re-enqueueing.
+                self.resume_after_timeout(&pid);
                 self.sync_task_priority(&pid);
                 self.pool.wake(pid);
             }
@@ -816,6 +853,43 @@ impl Scheduler {
         }
     }
 
+    /// Park the (single, v0.4) scheduler until the next timer is due, when the
+    /// run queue is empty but a timer is still pending (A4 idle wakeup).
+    ///
+    /// Returns `true` if it parked (a timer is pending and the caller should
+    /// loop back into `run_one`, which will `expire_timers` and wake whatever
+    /// the timer fired); `false` if the system is genuinely idle (no pending
+    /// timers) and the caller should return `Drained`.
+    ///
+    /// When the nearest deadline is in the future, this sleeps the OS thread
+    /// for `deadline - now` ms. A real wall-clock sleep is acceptable at v0.4:
+    /// the scheduler is single-threaded, so there is no other work to do while
+    /// idle, and the sleep is bounded by the nearest timer. Multi-scheduler
+    /// execution (where idle schedulers steal work rather than sleep) is a
+    /// documented v0.6 deferral.
+    ///
+    /// OTP: a scheduler with an empty run queue blocks in `erts_sys_schedule`
+    /// (`scheduler_wait`, `erl_process.c`) on a timeout bounded by the next
+    /// timer-wheel deadline; the timer service wakes it via `erts_bump_timers`
+    /// (`time.c` / `erl_time_sup.c`). DREAM's single-thread equivalent is a
+    /// bounded `thread::sleep` on `next_timer_deadline`.
+    fn park_until_next_timer(&mut self) -> bool {
+        let Some(deadline) = self.table.next_timer_deadline() else {
+            return false;
+        };
+        let now = dreamvm_timer::now_ms();
+        if deadline > now {
+            // Bounded sleep until the nearest deadline. Cap the per-iteration
+            // sleep so a pathologically large deadline cannot wedge the thread
+            // for an unbounded span; the loop re-checks after each nap.
+            let wait_ms = (deadline - now).min(60_000);
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        }
+        // Whether the deadline was already past or we just slept up to it, there
+        // is a due (or soon-due) timer: loop back so `run_one` expires it.
+        true
+    }
+
     /// Drive all processes until the scheduler is drained.
     ///
     /// Loops over `run_one()` until `Drained` is returned: the pool is empty
@@ -824,12 +898,24 @@ impl Scheduler {
     /// the pool by `run_one()`; this method keeps driving the remaining
     /// processes until the pool is fully empty.
     ///
+    /// When the run queue empties but a `receive ... after` / `start_timer`
+    /// timer is still pending, the loop parks on the nearest deadline
+    /// (`park_until_next_timer`) instead of returning, so an otherwise-idle
+    /// node still fires its timers (A4).
+    ///
     /// Use `run_one()` directly when you need to observe individual process
     /// exits or exceptions before the pool drains.
     pub fn run(&mut self) -> RunResult {
         loop {
             match self.run_one() {
-                RunResult::Drained => return RunResult::Drained,
+                RunResult::Drained => {
+                    // Run queue empty: park on the next timer if one is pending,
+                    // otherwise the system is genuinely idle.
+                    if self.park_until_next_timer() {
+                        continue;
+                    }
+                    return RunResult::Drained;
+                }
                 // v0.3: scheduler will detect yield mid-run; re-enqueue
                 // is handled by run_one; just continue driving.
                 RunResult::Yielded(_) => continue,
@@ -865,9 +951,17 @@ impl Scheduler {
         loop {
             match self.run_one() {
                 RunResult::Drained => {
-                    // Pool exhausted. Return the entry process's result if it exited.
-                    // This indicates a scheduler invariant violation: the pool
-                    // drained without the entry process having exited. Fail fast.
+                    // Run queue empty. If a timer is still pending (e.g. the
+                    // entry process is parked in `receive ... after T`), park on
+                    // the nearest deadline and loop -- the next `run_one` expires
+                    // it and wakes the parked process (A4).
+                    if self.park_until_next_timer() {
+                        continue;
+                    }
+                    // Pool exhausted with no pending timers. Return the entry
+                    // process's result if it exited. Reaching here without the
+                    // entry having exited is a scheduler invariant violation;
+                    // fail fast.
                     return entry_result.ok_or(InterpError::UnsupportedInstruction {
                         name: "scheduler_drain_without_entry_exit",
                     });
@@ -961,6 +1055,27 @@ impl Scheduler {
     /// the gap by copying the current flag priority into the task right before
     /// it is (re-)enqueued, so a priority change made while the process was
     /// running or parked takes effect on its next scheduling decision.
+    /// If `pid` was woken by a `receive ... after` timer firing, advance its
+    /// interpreter IP to the post-receive `timeout` opcode so it runs the
+    /// `after` clause on resume (A4).
+    ///
+    /// `ProcessTable::take_receive_timeout_resume_ip` returns `Some(ip)` only
+    /// when `expire_timers` recorded a timeout for this process; a message
+    /// arrival leaves it `None`, so the process resumes at the LoopRec IP that
+    /// was stored when it parked. Idempotent: the IP is taken (cleared) here so
+    /// a later wakeup-drain pass does not re-apply it.
+    ///
+    /// OTP: the proc-timer callback writes `c_p->def_arg_reg[0]` (the
+    /// instruction after `wait_timeout`) into `c_p->i` on expiry
+    /// (`emu/msg_instrs.tab` `wait.src`/`wait.int`).
+    fn resume_after_timeout(&mut self, pid: &ErlPid) {
+        if let Some(timeout_ip) = self.table.take_receive_timeout_resume_ip(pid)
+            && let Some(task) = self.pool.get_task_mut(pid)
+        {
+            task.interp.ip = timeout_ip;
+        }
+    }
+
     fn sync_task_priority(&mut self, pid: &ErlPid) {
         let flag_prio = self.table.get(pid).map(|p| p.flags.priority);
         if let (Some(prio), Some(task)) = (flag_prio, self.pool.get_task_mut(pid)) {

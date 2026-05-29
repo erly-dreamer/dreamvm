@@ -437,6 +437,41 @@ pub enum InterpError {
         /// the yield.
         resume_ip: usize,
     },
+
+    /// The process executed a `wait_timeout` with a finite, positive timeout
+    /// and an empty mailbox: it must park AND arm a receive-after timer.
+    ///
+    /// Like [`Self::WaitingForMessage`] the process parks, but the scheduler
+    /// additionally arms a [`dreamvm_timer::DeliveryKind::ReceiveTimeout`]
+    /// timer at `now + timeout_ms`. Two wakeup paths then exist:
+    /// - a message arrives first -> resume at `resume_ip` (the `LoopRec`), retry
+    ///   the match, and cancel the timer if the match succeeds;
+    /// - the timer fires first -> resume at `timeout_ip` (the `timeout` opcode
+    ///   after `wait_timeout`), running the `after` clause.
+    ///
+    /// `infinity` and the message-already-present cases never produce this
+    /// variant: `infinity` parks via [`Self::WaitingForMessage`] (no timer) and
+    /// a present message falls through without parking. A zero timeout falls
+    /// through to `timeout_ip` immediately without parking.
+    ///
+    /// OTP: `wait.src` / `wait.int` (`emu/msg_instrs.tab`) call
+    /// `erts_set_proc_timer_*` and stash `$NEXT_INSTRUCTION` in
+    /// `c_p->def_arg_reg[0]`; `wait.execute` sets `c_p->i` to the `LoopRec`
+    /// label `L1` and `goto do_schedule`.
+    #[error(
+        "process waiting with timeout (resume ip: {resume_ip}, timeout ip: {timeout_ip}, timeout_ms: {timeout_ms})"
+    )]
+    WaitingForTimeout {
+        /// Instruction pointer to resume at when a message arrives (the
+        /// `LoopRec` label).
+        resume_ip: usize,
+        /// Instruction pointer to resume at when the timer fires (the `timeout`
+        /// opcode immediately after `wait_timeout`).
+        timeout_ip: usize,
+        /// Relative timeout in monotonic milliseconds. The scheduler computes
+        /// the absolute deadline as `now_ms() + timeout_ms`.
+        timeout_ms: u64,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -3269,6 +3304,11 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
                         proc.mailbox.consume_current();
                     }
+                    // The receive matched a message: cancel any armed
+                    // `after`-timer so a later sweep does not resume this
+                    // process a second time. OTP: `erts_cancel_proc_timer`
+                    // on receive completion (`emu/msg_instrs.tab`).
+                    ctx.table.cancel_receive_timer(&caller_erl_pid);
                 }
                 process.ip += 1;
             }
@@ -3531,17 +3571,27 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // ------------------------------------------------------------------
             // wait_timeout {start, timeout} -- block until message or timeout.
             //
-            // At v0.4, the timer wheel is not yet wired. DREAM returns
-            // WaitingForMessage if the mailbox is empty, exactly like Wait.
-            // The actual timeout path lands when the scheduler delivers a tick
-            // via the timer wheel (deferred to the G2 timer-wheel chunk).
+            // Mirrors OTP `wait.src`/`wait.int` + `wait.execute`
+            // (`emu/msg_instrs.tab:317-385`):
+            //   - a message is already present  -> jump to `start` (LoopRec) and
+            //     retry the match (no parking);
+            //   - timeout `infinity`            -> set F_TIMO, park forever (same
+            //     as `wait`): WaitingForMessage;
+            //   - timeout `0`                   -> fall through immediately to the
+            //     `timeout` opcode (`$NEXT0()`), running the `after` clause now;
+            //   - timeout `N > 0`               -> arm a receive-after timer and
+            //     park: WaitingForTimeout. The scheduler resumes at `start` on a
+            //     message or at the `timeout` opcode (ip+1) on expiry;
+            //   - any other value (negative, non-integer, too large) ->
+            //     error:timeout_value (EXC_TIMEOUT_VALUE).
             //
-            // OTP source: erts/emulator/beam/emu/msg_instrs.tab
-            // wait_timeout_unlocked_int/2, wait_timeout_locked_src/2.
+            // The interpreter does not read the clock (it has no `dreamvm-timer`
+            // dep); it returns the *relative* timeout and lets the scheduler --
+            // which already calls `now_ms()` each slot -- compute the absolute
+            // deadline. The `timeout` opcode sits at ip+1 (the compiler always
+            // emits it immediately after `wait_timeout`).
             // ------------------------------------------------------------------
-            Instruction::WaitTimeout { start, .. } => {
-                // Check mailbox: if a message is available, fall through to
-                // the loop_rec instruction at `start`. Otherwise park.
+            Instruction::WaitTimeout { start, timeout } => {
                 let has_msg = if let Some(ctx) = proc_ctx.as_mut() {
                     let caller_erl_pid = process.pid.inner().clone();
                     ctx.table
@@ -3551,14 +3601,67 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else {
                     false
                 };
+
                 if has_msg {
+                    // A message is waiting: retry the receive match at LoopRec.
                     process.ip = resolve_label(&cur_module, *start)?;
                 } else {
-                    // No message: park (same as Wait). Timer-wheel wiring deferred.
+                    // Classify the timeout operand.
+                    let timeout_val = eval_operand(timeout, process)?;
+                    let timeout_ms: Option<u64> = match &timeout_val.0 {
+                        Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
+                        Repr::Int(n) if *n >= 0 => Some(*n as u64),
+                        // Negative, non-integer, or bigint (always out of the
+                        // 0..=ERTS_MAX_PROCESS_TIMER ms range) timeout values are
+                        // EXC_TIMEOUT_VALUE in OTP. The save pointer is reset to
+                        // the first message before raising (`wait.src`).
+                        _ => {
+                            if let Some(ctx) = proc_ctx.as_mut() {
+                                let caller_erl_pid = process.pid.inner().clone();
+                                if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                                    proc.mailbox.reset_save();
+                                }
+                            }
+                            raise_exc!(dreamvm_error::Exception::timeout_value_no_interner());
+                        }
+                    };
+
                     let resume_ip = resolve_label(&cur_module, *start)?;
-                    // Save cur_module for cross-module resume correctness.
+                    // Save cur_module for cross-module resume correctness on both
+                    // the message-arrival and timer-fire wakeup paths.
                     process.dispatch_module = Some(Arc::clone(&cur_module));
-                    return Err(InterpError::WaitingForMessage { resume_ip });
+
+                    match timeout_ms {
+                        // infinity: park forever, no timer (identical to `wait`).
+                        None => return Err(InterpError::WaitingForMessage { resume_ip }),
+                        // Zero: do not park; run the `after` clause immediately by
+                        // falling through to the `timeout` opcode at ip+1.
+                        Some(0) => {
+                            process.ip += 1;
+                        }
+                        // Positive: arm a receive-after timer and park -- but only
+                        // if one is not already armed. A process woken by a
+                        // non-matching message re-enters `wait_timeout`; OTP
+                        // guards re-arming with `(c_p->flags & (F_INSLPQUEUE |
+                        // F_TIMO)) == 0` (`wait.src`) so the ORIGINAL deadline is
+                        // preserved. DREAM mirrors this: if `receive_timer` is
+                        // already set, park via `WaitingForMessage` (no re-arm).
+                        Some(ms) => {
+                            let already_armed = proc_ctx
+                                .as_mut()
+                                .and_then(|ctx| ctx.table.get(process.pid.inner()))
+                                .map(|p| p.receive_timer.is_some())
+                                .unwrap_or(false);
+                            if already_armed {
+                                return Err(InterpError::WaitingForMessage { resume_ip });
+                            }
+                            return Err(InterpError::WaitingForTimeout {
+                                resume_ip,
+                                timeout_ip: process.ip + 1,
+                                timeout_ms: ms,
+                            });
+                        }
+                    }
                 }
             }
 
@@ -9643,6 +9746,142 @@ mod tests {
                     ),
                 },
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // A4 -- wait_timeout timeout-value classification.
+    //
+    // OTP `wait.src` (`emu/msg_instrs.tab`): with an empty mailbox,
+    //   - `infinity`        -> park forever (no timer): WaitingForMessage;
+    //   - integer `N > 0`   -> arm a receive-after timer: WaitingForTimeout;
+    //   - integer `0`       -> fall through to the `timeout` opcode (no park);
+    //   - other             -> error:timeout_value (EXC_TIMEOUT_VALUE).
+    // -----------------------------------------------------------------------
+
+    /// A `wait_timeout {start, <timeout operand>}` module. ip layout:
+    ///   ip 0  Label(1)                       -- LoopRec head (resume on msg)
+    ///   ip 1  WaitTimeout { start, timeout }  -- the opcode under test
+    ///   ip 2  Timeout                         -- the `after` resume point
+    ///   ip 3  Move ok -> X0 ; Return          -- after-clause body
+    fn wait_timeout_module(atom_table: &AtomTable, timeout: Operand) -> DreamModule {
+        use dreamvm_ir::FunctionIr;
+        let name = atom_table.intern("wt_test").unwrap();
+        let ok = atom_table.intern("ok").unwrap();
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize);
+        DreamModule {
+            name,
+            functions: vec![FunctionIr {
+                name: atom_table.intern("run").unwrap(),
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions: vec![
+                Instruction::Label { n: 1 },
+                Instruction::WaitTimeout {
+                    start: Label(1),
+                    timeout,
+                },
+                Instruction::Timeout,
+                Instruction::Move {
+                    src: Operand::Literal(Term(Repr::Atom(ok))),
+                    dst: Register::X(0),
+                },
+                Instruction::Return,
+            ],
+            label_offsets,
+        }
+    }
+
+    /// Drive `wait_timeout_module` through one slot against an empty mailbox.
+    fn run_wait_timeout(timeout: Operand) -> Result<Term, InterpError> {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let module = wait_timeout_module(&atom_table, timeout);
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
+        process.ip = 0;
+        let mut ctx = ProcessBifCtx {
+            table: &mut process_table,
+            process_bif_table: &process_bif_table,
+            atom_table: &atom_table,
+            spawn_requests: Vec::new(),
+            wakeups: Vec::new(),
+            signal_wakeups: Vec::new(),
+            lists_ho_bif_table: None,
+            maps_ho_bif_table: None,
+            ets_bif_table: None,
+            ets_registry: None,
+            ets_ho_bif_table: None,
+            module_table: None,
+        };
+        dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
+    }
+
+    #[test]
+    fn wait_timeout_infinity_parks_without_timer() {
+        let atom_table = make_atom_table();
+        let infinity = atom_table.intern("infinity").unwrap();
+        match run_wait_timeout(Operand::Literal(Term(Repr::Atom(infinity)))) {
+            Err(InterpError::WaitingForMessage { resume_ip }) => {
+                assert_eq!(resume_ip, 0, "infinity must park at the LoopRec head");
+            }
+            other => panic!("`after infinity` must park (WaitingForMessage), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wait_timeout_positive_arms_receive_timer() {
+        match run_wait_timeout(Operand::Literal(Term::from(50i64))) {
+            Err(InterpError::WaitingForTimeout {
+                resume_ip,
+                timeout_ip,
+                timeout_ms,
+            }) => {
+                assert_eq!(resume_ip, 0, "message wakeup resumes at LoopRec (ip 0)");
+                assert_eq!(
+                    timeout_ip, 2,
+                    "timeout wakeup resumes at the `timeout` opcode (ip 2)"
+                );
+                assert_eq!(timeout_ms, 50, "relative timeout must be carried verbatim");
+            }
+            other => panic!("`after 50` must arm a timer (WaitingForTimeout), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wait_timeout_zero_runs_after_clause_immediately() {
+        // `after 0` does not park: it falls through to `timeout` and runs the
+        // after-clause body, returning `ok`.
+        match run_wait_timeout(Operand::Literal(Term::from(0i64))) {
+            Ok(v) => assert!(
+                matches!(&v.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                "`after 0` must run the after-clause and return ok, got {v:?}"
+            ),
+            other => panic!("`after 0` must not park, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wait_timeout_negative_raises_timeout_value() {
+        use dreamvm_error::Class;
+        match run_wait_timeout(Operand::Literal(Term::from(-1i64))) {
+            Err(InterpError::Exception(exc)) => {
+                assert_eq!(exc.class, Class::Error);
+                assert!(
+                    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "timeout_value"),
+                    "negative timeout must raise error:timeout_value, got {:?}",
+                    exc.value
+                );
+            }
+            other => panic!("`after -1` must raise error:timeout_value, got {other:?}"),
         }
     }
 }

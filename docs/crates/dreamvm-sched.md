@@ -1,7 +1,7 @@
 # dreamvm-sched
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups)
+Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups); v0.5 A4 (idle-process timer wakeup: park/unpark + receive-after timer)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -416,17 +416,31 @@ process correctness fixture with C BEAM differential).
   interp grow item; see TODO at `crates/dreamvm-sched/src/lib.rs`
   in the GC trigger block).
 
-- **No park/unpark loop -> idle node never fires timers or timed
-  receives** (post-v0.4 residual). `run()` / `run_entry()` return
-  `Drained` the moment no process is runnable, so a fully-idle node stops
-  calling `expire_timers` and never advances wall-clock. Consequences: a
-  `receive ... after T` on an otherwise-idle node never times out, and a
-  `start_timer` aimed at an idle system does not fire until the scheduler
-  is driven again. Same root as the `dreamvm-port` idle-poll gap. Fix is a
-  scheduler park/unpark loop parking on `min(next_timer_deadline(), port
-  readiness)`; `TimerWheel::next_deadline()` and
-  `ProcessTable::next_timer_deadline()` already expose the bound. v0.5
-  substrate (see `docs/crates/dreamvm-timer.md`).
+- **Idle-process timer wakeup (park/unpark) -- RESOLVED at A4.** `run()` /
+  `run_entry()` no longer return `Drained` the moment the run queue empties:
+  when a timer is still pending they call `park_until_next_timer`, which
+  sleeps the (single, v0.4) scheduler thread until `next_timer_deadline()`
+  and then loops so the next `run_one` expires the timer and wakes whatever
+  it fired. A `receive ... after T` now arms a real
+  `dreamvm_timer::DeliveryKind::ReceiveTimeout` timer (via the new
+  `InterpError::WaitingForTimeout` park path): `wait_timeout` returns it for a
+  finite positive `T`, the scheduler arms it at `now_ms() + T` and parks; on
+  expiry `expire_timers` flips the process `Waiting -> Runnable` and records
+  the post-receive resume IP (`receive_timed_out`) so the scheduler resumes at
+  the `timeout` opcode and runs the `after` clause. A message arriving first
+  wakes the process at the `LoopRec` (the existing message-wakeup path) and
+  `RemoveMessage` cancels the timer on a successful match -- no double-wake.
+  `infinity` parks with no timer (as before); `after 0` runs the after-clause
+  immediately without parking; a negative/non-integer `T` raises
+  `error:timeout_value` (`EXC_TIMEOUT_VALUE`). OTP: `wait.src`/`wait.int` +
+  `wait.execute` (`emu/msg_instrs.tab`), the proc timer set by
+  `erts_set_proc_timer_*`, and a run-queue-empty scheduler blocking in
+  `erts_sys_schedule` bounded by the timer wheel (`erl_process.c`,
+  `time.c`/`erl_time_sup.c`). The `dreamvm-port` idle-poll gap shares the same
+  root and remains open; this loop parks on the timer deadline only. A real
+  wall-clock `thread::sleep` is acceptable at v0.4 (single scheduler, nothing
+  else runnable while idle); multi-scheduler idle coordination is a v0.6
+  deferral. See `docs/crates/dreamvm-timer.md`.
 
 - **Signal wakeup path** (E2, v0.3). `Scheduler::run_one` now drains
   `proc_ctx.signal_wakeups` after the message-wakeup drain. Any Waiting

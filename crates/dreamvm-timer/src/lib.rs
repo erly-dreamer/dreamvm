@@ -23,9 +23,11 @@
 //!
 //! The wheel is the *data structure*; it does not fire timers on its own. The
 //! scheduler drives expiry by calling [`TimerWheel::expire`] each slot with a
-//! fresh `now` and delivering the returned fired entries. See
+//! fresh `now` and delivering the returned fired entries. The scheduler's A4
+//! idle-park loop bounds an idle sleep on [`TimerWheel::next_deadline`] so even
+//! a fully-idle node reaches the next `expire`. See
 //! `docs/crates/dreamvm-timer.md` for why scheduler-polled (option A) is the
-//! shipped mechanism and what the idle-wakeup follow-up requires.
+//! shipped mechanism.
 //!
 //! # OTP mapping
 //!
@@ -72,6 +74,17 @@ pub enum DeliveryKind {
     Wrapped,
     /// Deliver the bare `Msg` directly (the `send_after` shape).
     Bare,
+    /// A `receive ... after T` timeout: deliver **no** message. On expiry the
+    /// scheduler resumes the waiting process past its receive block (at the
+    /// `timeout` opcode) rather than appending anything to its mailbox.
+    ///
+    /// OTP: the receive-after timer set by `erts_set_proc_timer_*` in
+    /// `wait.src`/`wait.int` (`emu/msg_instrs.tab`) does not enqueue a message;
+    /// the timer callback sets `c_p->i` to `def_arg_reg[0]` (the instruction
+    /// after `wait_timeout`) and reschedules the process. DREAM mirrors this:
+    /// `expire_timers` flips the target `Waiting -> Runnable` and the scheduler
+    /// reads the stored resume IP off the process.
+    ReceiveTimeout,
 }
 
 /// A single registered timer.
@@ -280,8 +293,8 @@ impl TimerWheel {
     /// is empty (or holds only tombstones at the top).
     ///
     /// Lets the scheduler decide how long it may park before the next timer is
-    /// due (the idle-wakeup follow-up uses this). Pops leading tombstones so
-    /// the returned deadline always corresponds to a live timer.
+    /// due (the A4 idle-park loop bounds its sleep on this). Pops leading
+    /// tombstones so the returned deadline always corresponds to a live timer.
     pub fn next_deadline(&mut self) -> Option<u64> {
         while let Some(Reverse(slot)) = self.heap.peek() {
             if self.entries.contains_key(&slot.timer_ref) {
@@ -455,6 +468,25 @@ mod tests {
         // Cancel the soonest; next_deadline must skip its tombstone.
         w.cancel(&r_soon, 0);
         assert_eq!(w.next_deadline(), Some(500));
+    }
+
+    #[test]
+    fn receive_timeout_kind_round_trips_through_expire() {
+        // The wheel is delivery-kind agnostic: a `ReceiveTimeout` timer fires
+        // in deadline order and reports its kind so the process table can
+        // resume (rather than deliver) the target. The payload is unused for
+        // this kind; `Repr::Nil` is the placeholder the table ignores.
+        let mut w = TimerWheel::new();
+        let r = w.start_abs(100, pid(1), Term(Repr::Nil), DeliveryKind::ReceiveTimeout);
+        let fired = w.expire(100);
+        assert_eq!(fired.len(), 1, "receive-after timer must fire at deadline");
+        let (_dest, _msg, fired_ref, kind) = &fired[0];
+        assert_eq!(*fired_ref, r, "fired ref must match the armed ref");
+        assert_eq!(
+            *kind,
+            DeliveryKind::ReceiveTimeout,
+            "the wheel must carry the ReceiveTimeout kind through to expiry"
+        );
     }
 
     #[test]

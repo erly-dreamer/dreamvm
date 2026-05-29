@@ -35,6 +35,15 @@
 -export([run/0]).
 
 run() ->
+    %% supervisor:start_link/2 LINKS the supervisor to this driver. When the
+    %% supervisor exits `shutdown` (intensity exceeded), that link delivers an
+    %% exit signal to this process. A non-trapping process would itself die
+    %% with reason `shutdown` (verified against OTP-28: a process linked to a
+    %% process that `exit(shutdown)`s and is not trapping exits terminates with
+    %% `shutdown`). We trap exits so the link signal arrives as an
+    %% `{'EXIT', SupPid, shutdown}` message instead, letting us observe the
+    %% supervisor's self-termination via the monitor DOWN.
+    process_flag(trap_exit, true),
     {ok, SupPid} = g4_max_restart_sup:start_link(),
     Ref = erlang:monitor(process, SupPid),
     %% Kill 1: supervisor restarts -> restart count becomes 1.

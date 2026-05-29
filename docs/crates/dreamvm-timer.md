@@ -2,7 +2,8 @@
 
 Status: ready
 Milestone: v0.4 (A.4 / A.5 / F.4 -- timer wheel replaces the start_timer /
-cancel_timer stubs)
+cancel_timer stubs); v0.5 A4 (DeliveryKind::ReceiveTimeout for `receive ...
+after T` + scheduler idle park/unpark)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -23,10 +24,14 @@ A single public type, `TimerWheel`, plus a shared monotonic clock `now_ms()`:
   O(1) lookup by ref (cancel / read). Cancel and read are lazy: a removed
   timer leaves a tombstone in the heap that `expire` / `next_deadline` skip,
   avoiding an O(n) heap rebuild.
-- `TimerEntry { dest: Term, msg: Term, deadline: u64 }`. `dest` is stored as
-  the caller supplied it (a pid `Term` or a registered-name atom `Term`); the
-  wheel never resolves names. Name resolution happens at *fire* time in the
-  process table (OTP-faithful -- see below).
+- `TimerEntry { dest: Term, msg: Term, deadline: u64, kind: DeliveryKind }`.
+  `dest` is stored as the caller supplied it (a pid `Term` or a registered-name
+  atom `Term`); the wheel never resolves names. Name resolution happens at
+  *fire* time in the process table (OTP-faithful -- see below).
+- `DeliveryKind`: `Wrapped` (`start_timer` -> `{timeout, Ref, Msg}`), `Bare`
+  (`send_after` -> raw `Msg`), and (v0.5 A4) `ReceiveTimeout` (a `receive ...
+  after T` timeout -- delivers no message; the scheduler resumes the waiting
+  process past its receive block).
 - Methods: `start(now, delay_ms, dest, msg) -> ErlRef`,
   `start_abs(deadline, dest, msg) -> ErlRef`, `cancel(ref, now) -> Option<u64>`,
   `read(ref, now) -> Option<u64>`, `expire(now) -> Vec<(dest, msg, ref)>`,
@@ -95,16 +100,44 @@ ports already reach mailboxes), is fully tested, and is BEAM-faithful for the
 common case: a gen_server in `receive ... after T` that shares the node with any
 other activity gets its timeout on the first slot at or after the deadline.
 
-### Documented limitation -> follow-up
+### Idle-timer wakeup -> RESOLVED at v0.5 A4
 
-When the pool is fully idle, the scheduler returns `Drained` and stops calling
-`expire_timers`, so a timer aimed at an otherwise-idle system does not fire
-until the scheduler is driven again. This is a **substrate-wide gap shared with
-`dreamvm-port`** (an idle port also stops being polled). The fix is a scheduler
-park/unpark loop: park on a tokio timer set to `min(next_timer_deadline(), port
-readiness)` and wake to run a slot. `TimerWheel::next_deadline()` and
-`ProcessTable::next_timer_deadline()` already expose the bound that loop needs.
-Routed as a follow-up against the scheduler, not this crate.
+The original ship deferred the fully-idle case: when the pool emptied the
+scheduler returned `Drained` and stopped calling `expire_timers`, so a timer
+aimed at an otherwise-idle system did not fire until the scheduler was driven
+again. v0.5 A4 closes this for timers. `dreamvm-sched::Scheduler::run` /
+`run_entry` now call `park_until_next_timer` when the run queue empties: if a
+timer is pending they sleep the (single, v0.4) scheduler thread until
+`ProcessTable::next_timer_deadline()` and loop, so the next slot's
+`expire_timers` fires it. The decision above (option A, scheduler-polled
+delivery) is unchanged -- A4 only adds a bounded park so an idle scheduler still
+*reaches* the poll. A real wall-clock `thread::sleep` is acceptable at v0.4/v0.5
+(single scheduler, nothing else runnable while idle); multi-scheduler idle
+coordination is a v0.6 deferral.
+
+The `dreamvm-port` idle-poll gap shares the same root and is **still open**:
+the A4 park loop bounds its sleep on the timer deadline only, not on port
+readiness. Folding port readiness into the bound
+(`min(next_timer_deadline(), port readiness)`) remains a follow-up against the
+scheduler/port subsystems.
+
+### `receive ... after T` (the receive-timer path)
+
+A timed receive is not a `start_timer` -- it delivers no message. v0.5 A4 wires
+it through a third [`DeliveryKind`], `ReceiveTimeout`. `wait_timeout` (in
+`dreamvm-interp`) classifies the timeout operand: `infinity` parks with no timer
+(like `wait`); `0` runs the `after` clause immediately; a finite positive `T`
+returns `InterpError::WaitingForTimeout`, on which the scheduler arms a
+`ReceiveTimeout` timer at `now_ms() + T` via `ProcessTable::arm_receive_timer`
+and parks the process; a negative/non-integer `T` raises `error:timeout_value`.
+On expiry `expire_timers` does **not** touch the mailbox -- it flips the target
+`Waiting -> Runnable` and promotes the stored resume IP into `receive_timed_out`
+so the scheduler resumes execution at the `timeout` opcode (the `after` clause).
+A message arriving first wakes the process at its `LoopRec` (the normal
+message-wakeup path), and `RemoveMessage` calls `cancel_receive_timer` on a
+successful match so the after-timer cannot double-wake. OTP: `wait.src` /
+`wait.int` + `wait.execute` in `emu/msg_instrs.tab`, `erts_set_proc_timer_*` /
+`erts_cancel_proc_timer`.
 
 ## OTP semantics matched
 
@@ -150,10 +183,24 @@ timer refs are out of scope until distribution-aware timers (v0.5+).
 - Wheel unit tests (`src/lib.rs`): start/expire delivery, deadline-order
   draining, non-destructive read, cancel returns remaining + removes,
   cancel-after-fire returns `None`, tombstone skipping, `next_deadline`
-  tombstone skipping, zero-delay, absolute deadline.
+  tombstone skipping, zero-delay, absolute deadline, and (A4) the
+  `ReceiveTimeout` kind round-tripping through `expire`.
 - BIF tests (`dreamvm-bif-erlang`): start registers a live timer, negative
   time badarg, read-then-cancel round-trip, async+info delivers the info
   message, async+`{info,false}` suppresses it, unknown option badarg.
-- Integration test (`dreamvm-sched`): a real timer fires through `run_one`
-  with concurrent activity, delivering `{timeout, Ref, Msg}` and waking the
-  parked target.
+- Process-table tests (`dreamvm-process`, A4): `arm_receive_timer` expiry wakes
+  the parked process + records the after-clause resume IP without delivering a
+  message; `cancel_receive_timer` prevents a later sweep from waking it;
+  `next_timer_deadline` reports an armed receive timer.
+- Interp tests (`dreamvm-interp`, A4): `wait_timeout` classifies `infinity` ->
+  park, `N>0` -> arm receive timer, `0` -> run after-clause now, negative ->
+  `error:timeout_value`.
+- Integration test (`dreamvm-sched`): a real `start_timer` fires through
+  `run_one` with concurrent activity, delivering `{timeout, Ref, Msg}` and
+  waking the parked target.
+- End-to-end fixtures (`dreamvm`, A4): `wait_timeout_test:block/0` returns
+  `timed_out` via the idle-park loop firing the receive-after timer;
+  `wait_timeout_test:poll/0` still matches a present message; the un-ignored
+  `c4_supervisor_max_restarts_exceeded` exercises the supervisor
+  intensity-exceeded shutdown cascade with a `receive ... after 5000` safety
+  net.

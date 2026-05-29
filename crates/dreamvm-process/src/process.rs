@@ -285,6 +285,44 @@ pub struct Process {
     /// `erl_proc_sig_queue.h`) is a v0.5+ concern when multi-scheduler
     /// concurrent delivery is implemented.
     pub signal_queue: SignalQueue,
+
+    /// The receive-after timer armed for this process while it is parked in a
+    /// `receive ... after T` (A4 idle-timer wakeup).
+    ///
+    /// `Some(ref)` while the process is blocked in a timed receive: the
+    /// scheduler armed a [`dreamvm_timer::DeliveryKind::ReceiveTimeout`] timer
+    /// in the wheel keyed by this ref. Cleared (and cancelled in the wheel)
+    /// when a matching message lets the receive complete (`RemoveMessage`), or
+    /// consumed when the timer fires.
+    ///
+    /// OTP: `c_p`'s proc timer set by `erts_set_proc_timer_*`; cancelled by
+    /// `erts_cancel_proc_timer` when the receive matches a message
+    /// (`emu/msg_instrs.tab` `remove_message` / `timeout`).
+    pub receive_timer: Option<ErlRef>,
+
+    /// The post-receive resume IP recorded while a `ReceiveTimeout` timer is
+    /// armed: the offset of the `timeout` opcode that follows `wait_timeout`.
+    ///
+    /// Set at arm time alongside `receive_timer`; read by `expire_timers` when
+    /// the timer fires to populate `receive_timed_out`. This is the *candidate*
+    /// resume point, NOT a signal that the timer has fired -- a message arrival
+    /// must not consult it (it resumes at the LoopRec instead).
+    ///
+    /// OTP: `c_p->def_arg_reg[0]` holds `$NEXT_INSTRUCTION` (the instruction
+    /// after `wait_timeout`); the proc-timer callback writes it back to
+    /// `c_p->i` (`wait.src`/`wait.int` in `emu/msg_instrs.tab`).
+    pub receive_timeout_ip: Option<usize>,
+
+    /// Set by `expire_timers` ONLY when a `receive ... after` timer actually
+    /// fires: `Some(ip)` is the `timeout`-opcode offset the scheduler must
+    /// resume at to run the `after` clause.
+    ///
+    /// Distinct from `receive_timeout_ip` so a message-arrival wakeup (which
+    /// leaves this `None`) resumes at the LoopRec, while a timer-fire wakeup
+    /// (which sets this) resumes past the receive. The scheduler takes
+    /// (clears) it via `take_receive_timeout_resume_ip` when it re-enqueues
+    /// the woken process.
+    pub receive_timed_out: Option<usize>,
 }
 
 impl Process {
@@ -313,6 +351,9 @@ impl Process {
             status: ProcessStatus::Created,
             spawn_intent: None,
             signal_queue: SignalQueue::new(),
+            receive_timer: None,
+            receive_timeout_ip: None,
+            receive_timed_out: None,
         }
     }
 

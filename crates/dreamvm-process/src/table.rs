@@ -766,6 +766,36 @@ impl ProcessTable {
         let fired = self.timers.expire(now);
         let count = fired.len();
         for (dest, msg, timer_ref, kind) in fired {
+            // A receive-after timer (`receive ... after T`) delivers NO message:
+            // it just resumes the waiting process past its receive block. The
+            // resume IP was stashed on the process when the timer was armed
+            // (`receive_timeout_resume_ip`); the scheduler reads it when it
+            // re-enqueues the woken process. OTP: the proc-timer callback writes
+            // `c_p->def_arg_reg[0]` (the instruction after `wait_timeout`) into
+            // `c_p->i` and reschedules -- no mailbox append (`emu/msg_instrs.tab`
+            // `wait.src`/`wait.int`).
+            if kind == dreamvm_timer::DeliveryKind::ReceiveTimeout {
+                let Repr::Pid(p) = &dest.0 else { continue };
+                let target = p.inner().clone();
+                if let Some(proc) = self.processes.get_mut(&target) {
+                    // Only fire if this is still the armed timer: a message that
+                    // arrived first (and matched) cancels `receive_timer`, so a
+                    // stale tombstone here must not resume the process.
+                    if proc.receive_timer.as_ref() == Some(&timer_ref) {
+                        proc.receive_timer = None;
+                        // Promote the candidate resume IP into the fired signal
+                        // so the scheduler resumes the process at the `after`
+                        // clause (and a message wakeup, which never sets this,
+                        // resumes at the LoopRec).
+                        proc.receive_timed_out = proc.receive_timeout_ip.take();
+                        if proc.status == ProcessStatus::Waiting {
+                            proc.status = ProcessStatus::Runnable;
+                        }
+                        self.pending_wakeups.push(target);
+                    }
+                }
+                continue;
+            }
             // Resolve the destination at FIRE time (matching OTP
             // `erl_hl_timer.c:1168` `erts_whereis_name_to_id`): a pid Term
             // targets that pid directly; an atom Term is a registered name
@@ -790,6 +820,10 @@ impl ProcessTable {
             let delivered = match kind {
                 dreamvm_timer::DeliveryKind::Wrapped => self.timeout_tuple(timer_ref, msg),
                 dreamvm_timer::DeliveryKind::Bare => msg,
+                // Handled (and `continue`d) above before any dest resolution.
+                dreamvm_timer::DeliveryKind::ReceiveTimeout => unreachable!(
+                    "ReceiveTimeout is handled before message delivery in expire_timers"
+                ),
             };
             if self.send(&target, delivered) {
                 // A timeout message just landed. If the target is parked on a
@@ -811,10 +845,78 @@ impl ProcessTable {
     }
 
     /// Monotonic-ms deadline of the soonest live timer, or `None` if no timers
-    /// are pending. Lets the scheduler bound an idle park (idle-wakeup
-    /// follow-up; see `docs/crates/dreamvm-timer.md`).
+    /// are pending. Lets the scheduler bound an idle park (the A4 idle-wakeup
+    /// loop parks on this deadline).
     pub fn next_timer_deadline(&mut self) -> Option<u64> {
         self.timers.next_deadline()
+    }
+
+    /// Arm a `receive ... after T` timer for a parked process (A4).
+    ///
+    /// Registers a [`dreamvm_timer::DeliveryKind::ReceiveTimeout`] timer at
+    /// `deadline` (absolute monotonic ms) targeting `pid`, and records the
+    /// timer ref plus the post-receive resume IP on the process so a later
+    /// expiry (handled in [`Self::expire_timers`]) resumes execution at the
+    /// `timeout` opcode. No-op if the pid is not in the table.
+    ///
+    /// OTP: `erts_set_proc_timer_*` armed from `wait.src`/`wait.int`
+    /// (`emu/msg_instrs.tab`), which also stashes `$NEXT_INSTRUCTION` in
+    /// `c_p->def_arg_reg[0]`.
+    pub fn arm_receive_timer(&mut self, pid: &ErlPid, deadline: u64, resume_ip: usize) {
+        let pid_term = match self.processes.get(pid) {
+            Some(proc) => Term(Repr::Pid(proc.pid.clone())),
+            None => return,
+        };
+        // The receive-after timer carries no payload; `Term(Repr::Nil)` is a
+        // placeholder the `ReceiveTimeout` branch of `expire_timers` ignores.
+        let timer_ref = self.timers.start_abs(
+            deadline,
+            pid_term,
+            Term(Repr::Nil),
+            dreamvm_timer::DeliveryKind::ReceiveTimeout,
+        );
+        if let Some(proc) = self.processes.get_mut(pid) {
+            proc.receive_timer = Some(timer_ref);
+            proc.receive_timeout_ip = Some(resume_ip);
+        }
+    }
+
+    /// Cancel the receive-after timer armed for `pid`, if any (A4).
+    ///
+    /// Called when a `receive` matches a message before its `after` timer
+    /// fires: the timer must be removed so a later sweep does not resume the
+    /// process a second time. Clears both `receive_timer` and
+    /// `receive_timeout_resume_ip`. No-op if no timer is armed.
+    ///
+    /// OTP: `erts_cancel_proc_timer(c_p)` invoked when the receive completes
+    /// (the `remove_message` / `timeout` paths in `emu/msg_instrs.tab`).
+    pub fn cancel_receive_timer(&mut self, pid: &ErlPid) {
+        let armed_ref = match self.processes.get_mut(pid) {
+            Some(proc) => {
+                proc.receive_timeout_ip = None;
+                proc.receive_timed_out = None;
+                proc.receive_timer.take()
+            }
+            None => None,
+        };
+        if let Some(r) = armed_ref {
+            // `now` is only used for the discarded remaining-ms return value.
+            self.timers.cancel(&r, 0);
+        }
+    }
+
+    /// Take the post-receive resume IP recorded when a receive-after timer
+    /// fired, clearing it (A4).
+    ///
+    /// The scheduler calls this when it re-enqueues a process woken by a
+    /// `ReceiveTimeout` expiry: `Some(ip)` means the wakeup was a timeout (set
+    /// `task.interp.ip = ip` to run the `after` clause); `None` means the
+    /// wakeup came from a message arrival (resume at the already-stored
+    /// LoopRec IP).
+    pub fn take_receive_timeout_resume_ip(&mut self, pid: &ErlPid) -> Option<usize> {
+        self.processes
+            .get_mut(pid)
+            .and_then(|proc| proc.receive_timed_out.take())
     }
 
     /// Build the `{timeout, Ref, Msg}` message delivered on timer expiry.
@@ -1592,6 +1694,101 @@ mod tests {
             3,
             "old gen must hold exactly the 3 resume-arg roots (got {})",
             proc.heap.old_len()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Receive-after timer lifecycle (A4 idle-process timer wakeup)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn arm_receive_timer_expiry_wakes_and_records_resume_ip() {
+        // A process parked in `receive ... after T`: arming a receive-after
+        // timer and letting it expire must flip the process Waiting -> Runnable,
+        // record the post-receive resume IP in `receive_timed_out`, and queue
+        // the process for wakeup -- WITHOUT delivering any mailbox message.
+        let mut t = table();
+        let pid = t.spawn(SpawnOpts::default());
+        t.get_mut(&pid).unwrap().status = ProcessStatus::Waiting;
+
+        t.arm_receive_timer(&pid, 100, 42);
+        assert!(t.get(&pid).unwrap().receive_timer.is_some());
+        assert_eq!(t.get(&pid).unwrap().receive_timeout_ip, Some(42));
+
+        // Before the deadline: nothing fires.
+        assert_eq!(
+            t.expire_timers(99),
+            0,
+            "timer must not fire before deadline"
+        );
+        assert_eq!(t.get(&pid).unwrap().status, ProcessStatus::Waiting);
+        assert_eq!(t.get(&pid).unwrap().receive_timed_out, None);
+
+        // At the deadline: the receive-after timer fires.
+        assert_eq!(t.expire_timers(100), 1, "timer must fire at deadline");
+        let proc = t.get(&pid).unwrap();
+        assert_eq!(
+            proc.status,
+            ProcessStatus::Runnable,
+            "expiry must wake the parked process"
+        );
+        assert_eq!(
+            proc.receive_timed_out,
+            Some(42),
+            "expiry must record the after-clause resume IP"
+        );
+        assert_eq!(proc.receive_timer, None, "fired timer ref must be cleared");
+        assert!(
+            proc.mailbox.is_empty(),
+            "a receive-after timeout must NOT deliver a mailbox message"
+        );
+
+        // The scheduler takes the resume IP exactly once.
+        assert_eq!(t.take_receive_timeout_resume_ip(&pid), Some(42));
+        assert_eq!(t.take_receive_timeout_resume_ip(&pid), None);
+    }
+
+    #[test]
+    fn cancel_receive_timer_prevents_expiry_wakeup() {
+        // A message arrives before the after-timer fires: cancelling the timer
+        // must stop a later sweep from waking the process a second time.
+        let mut t = table();
+        let pid = t.spawn(SpawnOpts::default());
+        t.get_mut(&pid).unwrap().status = ProcessStatus::Waiting;
+
+        t.arm_receive_timer(&pid, 100, 7);
+        t.cancel_receive_timer(&pid);
+
+        let proc = t.get(&pid).unwrap();
+        assert_eq!(proc.receive_timer, None, "cancel clears the timer ref");
+        assert_eq!(proc.receive_timeout_ip, None, "cancel clears the resume IP");
+
+        // The sweep at/after the deadline must be a no-op (tombstone skipped).
+        assert_eq!(
+            t.expire_timers(200),
+            0,
+            "a cancelled receive-after timer must not fire"
+        );
+        assert_eq!(
+            t.get(&pid).unwrap().status,
+            ProcessStatus::Waiting,
+            "cancelled timer must not wake the process"
+        );
+        assert_eq!(t.get(&pid).unwrap().receive_timed_out, None);
+    }
+
+    #[test]
+    fn next_timer_deadline_reports_armed_receive_timer() {
+        // The idle-park loop bounds its sleep on `next_timer_deadline`; an armed
+        // receive-after timer must be visible there.
+        let mut t = table();
+        let pid = t.spawn(SpawnOpts::default());
+        assert_eq!(t.next_timer_deadline(), None, "no timers yet");
+        t.arm_receive_timer(&pid, 1234, 0);
+        assert_eq!(
+            t.next_timer_deadline(),
+            Some(1234),
+            "armed receive-after timer must set the next deadline"
         );
     }
 }
