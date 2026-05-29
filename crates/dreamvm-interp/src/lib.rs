@@ -1619,10 +1619,6 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 let module_name = dest.module.atom().as_str();
                 let func_name = dest.function.atom().as_str();
                 let arg_count = *arity as usize;
-                // Owned snapshots for debug prints (same as CallExtOnly).
-                let dbg_ce_mod = module_name.to_owned();
-                let dbg_ce_fn = func_name.to_owned();
-
                 // Pdict intercept: erlang:get/1, erlang:put/2, erlang:erase/1.
                 //
                 // The static BIF registry carries stub bodies for these that return
@@ -2135,15 +2131,6 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         false
                                     };
                                     if !dispatched {
-                                        eprintln!(
-                                            "[DREAM debug] call_ext: no dispatch for \
-                                         {}:{}/{} at ip {} in module {}",
-                                            dbg_ce_mod,
-                                            dbg_ce_fn,
-                                            arg_count,
-                                            process.ip,
-                                            cur_module.name.atom().as_str()
-                                        );
                                         return Err(InterpError::UnsupportedInstruction {
                                             name: "call_ext",
                                         });
@@ -2196,15 +2183,6 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     false
                                 };
                                 if !dispatched {
-                                    eprintln!(
-                                        "[DREAM debug] call_ext (no ctx): no dispatch for \
-                                     {}:{}/{} at ip {} in module {}",
-                                        dbg_ce_mod,
-                                        dbg_ce_fn,
-                                        arg_count,
-                                        process.ip,
-                                        cur_module.name.atom().as_str()
-                                    );
                                     return Err(InterpError::UnsupportedInstruction {
                                         name: "call_ext",
                                     });
@@ -2226,14 +2204,6 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 let module_name = dest.module.atom().as_str();
                 let func_name = dest.function.atom().as_str();
                 let arg_count = *arity as usize;
-                // Owned snapshots for debug prints: `module_name` / `func_name`
-                // borrow transitively from `cur_module` (via `instr`), and
-                // `cur_module` may be reassigned by cross-module dispatch before
-                // the error paths execute. Cloning upfront ends the chain.
-                let dbg_mod = module_name.to_owned();
-                let dbg_fn = func_name.to_owned();
-                let dbg_caller = cur_module.name.atom().as_str().to_owned();
-
                 // Pdict intercept (tail-call path): same as CallExt but acts
                 // as a tail call (pop call stack / return if empty).
                 if module_name == "erlang"
@@ -2634,11 +2604,6 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                 }
                                             }
                                         } else {
-                                            eprintln!(
-                                                "[DREAM debug] call_ext_only (ets, no registry): \
-                                             {}:{}/{} ip {} mod {}",
-                                                dbg_mod, dbg_fn, arg_count, process.ip, dbg_caller
-                                            );
                                             return Err(InterpError::UnsupportedInstruction {
                                                 name: "call_ext_only",
                                             });
@@ -2673,15 +2638,6 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                     }
                                                 }
                                                 None => {
-                                                    eprintln!(
-                                                        "[DREAM debug] call_ext_only (ets ho, no \
-                                                     registry): {}:{}/{} ip {} mod {}",
-                                                        dbg_mod,
-                                                        dbg_fn,
-                                                        arg_count,
-                                                        process.ip,
-                                                        dbg_caller
-                                                    );
                                                     return Err(
                                                         InterpError::UnsupportedInstruction {
                                                             name: "call_ext_only",
@@ -2719,11 +2675,6 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                 }
                                             }
                                         } else {
-                                            eprintln!(
-                                                "[DREAM debug] call_ext_only (ets, no idx): \
-                                             {}:{}/{} ip {} mod {}",
-                                                dbg_mod, dbg_fn, arg_count, process.ip, dbg_caller
-                                            );
                                             return Err(InterpError::UnsupportedInstruction {
                                                 name: "call_ext_only",
                                             });
@@ -2765,11 +2716,6 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         false
                                     };
                                     if !dispatched {
-                                        eprintln!(
-                                            "[DREAM debug] call_ext_only: no dispatch for \
-                                         {}:{}/{} at ip {} in module {}",
-                                            dbg_mod, dbg_fn, arg_count, process.ip, dbg_caller
-                                        );
                                         return Err(InterpError::UnsupportedInstruction {
                                             name: "call_ext_only",
                                         });
@@ -2812,11 +2758,6 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     false
                                 };
                                 if !dispatched {
-                                    eprintln!(
-                                        "[DREAM debug] call_ext_only (no ctx): no dispatch for \
-                                     {}:{}/{} at ip {} in module {}",
-                                        dbg_mod, dbg_fn, arg_count, process.ip, dbg_caller
-                                    );
                                     return Err(InterpError::UnsupportedInstruction {
                                         name: "call_ext_only",
                                     });

@@ -72,9 +72,9 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 
 - **SEND/SEND_SENDER: no wakeup for Waiting processes -- RESOLVED at C2 fix-pass.**
   The SEND and SEND_SENDER routing paths in `router.rs` now push the target pid
-  into `ProcessTable::pending_signal_wakeups` immediately after a successful
+  into `ProcessTable::pending_wakeups` immediately after a successful
   `ProcessTable::send`, matching the wakeup path used by signal delivery.  The
-  scheduler drains `pending_signal_wakeups` at slot boundaries and calls
+  scheduler drains `pending_wakeups` at slot boundaries and calls
   `pool.wake` for any process still in `Waiting` state.  Regression tests in
   `router.rs` confirm wakeup population for both SEND and SEND_SENDER; the same
   fix is applied to `DreamNode::route_reg_send` in `dreamvm-node`.
@@ -102,7 +102,7 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 - [x] REG_SEND name lookup via registered-name table (introduced by `dreamvm-node`
       C2; `DreamNode::route_reg_send` resolves names and delivers to mailboxes).
 - [x] Wakeup propagation for remote SEND to Waiting processes: SEND, SEND_SENDER,
-      and REG_SEND now push to `pending_signal_wakeups` after delivery.  See
+      and REG_SEND now push to `pending_wakeups` after delivery.  See
       BEAM-compat deviations section (resolved at C2 fix-pass).
 - [ ] Live-node integration test: deferred to v0.4 with engineering reason --
       requires a sibling-`erl`-spawn test harness (spawn an OTP node in the test

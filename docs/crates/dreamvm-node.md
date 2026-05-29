@@ -54,7 +54,7 @@ synthesised signals (node-down fan-out, deferred to v0.4).
 - `DreamNode::route_reg_send(name, msg, proc_table)` -- resolve a registered
   name and deliver a message to the target's mailbox (the C2 REG_SEND handler).
 - `DreamNode::push_signal(to, signal, proc_table)` -- push a typed signal onto
-  a local PID's `SignalQueue` and record a wakeup in `pending_signal_wakeups`.
+  a local PID's `SignalQueue` and record a wakeup in `pending_wakeups`.
 - `RegisteredNames` struct (in `reg_names` module) -- BEAM-faithful name table.
 - `NodeCoordError` error type (in `error` module).
 

@@ -288,7 +288,7 @@ into the target's queue.
 
 `exit/2` wakeup propagation via the shim path (Blocker 1 fix, F1 review):
 the `ProcessBifFn` shim cannot accept a `signal_wakeups` parameter directly.
-Instead, `shim_exit_2` stashes wakeups in `ProcessTable::pending_signal_wakeups`
+Instead, `shim_exit_2` stashes wakeups in `ProcessTable::pending_wakeups`
 and the interpreter drains them into `ProcessBifCtx::signal_wakeups` after
 each process-BIF dispatch.
 

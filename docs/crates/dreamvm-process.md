@@ -331,11 +331,10 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
   malicious peer or buggy supervisor can flood -> OOM. OTP has
   `max_heap_size` per-process to bound this. v0.4-5 hardening item
   alongside the multi-tenant primary landing.
-- **`pending_signal_wakeups` name lies** (post-mortem #6 from
-  earlier list). C2 fix-pass reused it for message-arrival wakeups;
-  both routes are correct but the name doesn't reflect what it
-  carries. Rename to `pending_wakeups` is overdue (mechanical;
-  ProcessTable + scheduler + dist/router call sites).
+- **`pending_signal_wakeups` renamed to `pending_wakeups`** (post-mortem #6,
+  resolved). C2 fix-pass reused the field for message-arrival wakeups;
+  the name was misleading so it was renamed to `pending_wakeups`
+  (ProcessTable + scheduler + dist/router call sites updated).
 - **`erly_symbols::Pid` allocation atomicity under multi-scheduler
   spawn pressure** (post-mortem H). Whether `Pid::new` uses
   `AtomicU64::fetch_add` vs a Mutex is untested. ABA semantics on
