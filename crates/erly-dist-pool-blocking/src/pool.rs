@@ -34,8 +34,6 @@ enum InternalState<A> {
     Reconnecting {
         attempt: u32,
         next_try_at: Instant,
-        // Retained internally; not exposed in PeerState::Reconnecting at v0.1.
-        #[allow(dead_code)]
         last_error: String,
     },
     /// Terminal: no further reconnects.
@@ -62,11 +60,12 @@ impl<A> PeerEntry<A> {
             InternalState::Reconnecting {
                 attempt,
                 next_try_at,
-                ..
+                last_error,
             } => (
                 PeerState::Reconnecting {
                     attempt: *attempt,
                     next_try_at: *next_try_at,
+                    last_error: last_error.clone(),
                 },
                 None,
             ),

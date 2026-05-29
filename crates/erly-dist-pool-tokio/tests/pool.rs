@@ -840,6 +840,57 @@ async fn connect_failure_emits_reconnect_events() {
 }
 
 // ---------------------------------------------------------------------------
+// Regression (F-0015): PeerState::Reconnecting exposes last_error, parity with
+// Failed. A consumer can observe why a peer is mid-backoff, not only why it
+// gave up.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reconnecting_snapshot_exposes_last_error() {
+    use erly_dist_pool_tokio::PeerState;
+
+    // Connector always fails; a long fixed delay with no attempt cap keeps the
+    // peer parked in Reconnecting between attempts so we can snapshot it.
+    let pool = Pool::with_connector(
+        PoolConfig {
+            reconnect: ReconnectPolicy::FixedDelay {
+                delay: Duration::from_secs(3600),
+                max_attempts: None,
+            },
+            ..Default::default()
+        },
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        |_node| {
+            futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
+                ConnectError::Underlying("dns lookup failed".into()),
+            ))
+        },
+    );
+
+    let node = test_node("backoff@localhost");
+    pool.add_peer(node.clone()).await;
+
+    // Wait for the first attempt to fail and the peer to enter Reconnecting.
+    let mut last_error = None;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if let Some(snap) = pool.peers().into_iter().find(|p| p.node == node)
+            && let PeerState::Reconnecting { last_error: e, .. } = snap.state
+        {
+            last_error = Some(e);
+            break;
+        }
+    }
+
+    let last_error = last_error.expect("peer should be Reconnecting with a last_error");
+    assert!(
+        last_error.contains("dns lookup failed"),
+        "Reconnecting.last_error should carry the connect failure detail; got: {last_error:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Pool drop releases promptly even with a pending reconnect timer in flight
 // ---------------------------------------------------------------------------
 

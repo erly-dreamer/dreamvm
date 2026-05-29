@@ -329,6 +329,11 @@ pub enum PeerState {
         attempt: u32,
         /// When the next reconnect will be attempted.
         next_try_at: Instant,
+        /// Stringified error from the most recent failed attempt (the cause
+        /// of the current `Reconnecting` state). Parity with
+        /// [`PeerState::Failed::last_error`]: a consumer can observe why a
+        /// peer is mid-backoff, not only why it gave up.
+        last_error: String,
     },
     /// The peer has failed and will not be retried (either
     /// `ReconnectPolicy::None`, or `max_attempts` exhausted).

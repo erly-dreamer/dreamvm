@@ -609,13 +609,18 @@ fn exponential_backoff_deterministic() {
     if let PeerState::Reconnecting {
         next_try_at,
         attempt,
-    } = snap[0].state
+        last_error,
+    } = &snap[0].state
     {
-        assert_eq!(attempt, 2, "second attempt scheduled");
+        assert_eq!(*attempt, 2, "second attempt scheduled");
         // next_try_at should be >= t_before_fail + initial.
         assert!(
-            next_try_at >= t_before_fail + initial,
+            *next_try_at >= t_before_fail + initial,
             "next_try_at too soon"
+        );
+        assert!(
+            last_error.contains("refused"),
+            "Reconnecting.last_error should carry the connect failure detail; got: {last_error:?}"
         );
     } else {
         panic!("expected Reconnecting, got {:?}", snap[0].state);

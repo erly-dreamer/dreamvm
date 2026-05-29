@@ -58,7 +58,6 @@ enum PeerInternalState<A: AsyncAdapter> {
     Reconnecting {
         attempt: u32,
         next_try_at: Instant,
-        #[allow(dead_code)]
         last_error: String,
     },
     Failed {
@@ -117,11 +116,12 @@ impl<A: AsyncAdapter> PeerEntry<A> {
             PeerInternalState::Reconnecting {
                 attempt,
                 next_try_at,
-                ..
+                last_error,
             } => (
                 PeerState::Reconnecting {
                     attempt: *attempt,
                     next_try_at: *next_try_at,
+                    last_error: last_error.clone(),
                 },
                 None,
             ),
