@@ -3,7 +3,8 @@
 Status: ready
 Milestone: v0.3; v0.4 (P2 bignum wire format; C3 RPC deferred); post-v0.4 audit
   (DFLAG_V4_NC, UNLINK_ID, DOP_EXIT link semantics, MONITOR_P, REG_SEND, oracle);
-  v0.5 C1 (inbound acceptor + handshake-as-receiver)
+  v0.5 C1 (inbound acceptor + handshake-as-receiver);
+  v0.5 C2 (EPMD registration + visible-node mode)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`; stays at 8 -- pure wire-format, no execution loop)
 
 ## What this crate is
@@ -20,14 +21,20 @@ for the distribution channel (initiator `connect`/`connect_at`, acceptor
 `bind`/`DistListener`/`accept_handshake`), `erly-epmd-tokio` for EPMD
 interaction, and `erly-rpc-tokio` for the RPC call/reply protocol (consumed at C3).
 
-C1 is acceptor + receiver-handshake only. It deliberately stops short of EPMD
-registration (the `ALIVE2_REQ` that makes DREAM resolvable by name -- C2) and of
-the accept-loop / multi-peer pool lifecycle plus the reverse-exit hook on local
-process death (the node coordinator's job -- C3 / `dreamvm-node`). C1 binds via
-`bind_without_epmd` (real port, unregistered) and exposes `bind` / `accept_one` /
-`poll_all` as the primitives the coordinator composes; visibility defaults to
-hidden (no `DFLAG_PUBLISHED`) and is configurable via `DistServer::with_visibility`
-for C2 to flip on alongside EPMD registration.
+C1 shipped acceptor + receiver-handshake only. v0.5 C2 makes DREAM a *visible,
+EPMD-registered* node: `DistServer::bind` now calls erly's public `bind` (which
+performs the `ALIVE2_REQ` registration), replacing C1's `bind_without_epmd`
+(`#[doc(hidden)]`, "not for production"). The returned `DistListener` *holds* the
+`EpmdRegistration` for its lifetime, so a peer doing `port_please` /
+`net_adm:ping` resolves DREAM's listen port. Visibility is configurable via
+`DistServer::with_visibility`/`with_epmd` (`DFLAG_PUBLISHED` -> listed in
+`nodes/0`); hidden is the conservative default but still registers with EPMD.
+C2 still stops short of the accept-*loop* / multi-peer pool lifecycle plus the
+reverse-exit hook on local process death (the node coordinator's job -- C3 /
+`dreamvm-node`): `bind` / `accept_one` / `poll_all` remain the data-only
+primitives the coordinator composes, so this layer-8 wire crate owns no
+execution loop. The `DistListener` (and its EPMD registration) is held by the
+L9 coordinator (`dreamvm-node`) for the node's lifetime.
 
 ### Design background
 
@@ -85,17 +92,17 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   for each `DistClient`/`PeerConnection`, call `links_to_notify(pid, reason)`
   and `monitors_to_notify(pid, reason)` and `conn.send(...)` each result, then
   drop the matching entries.
-- **Node-side accept-loop + EPMD registration.** The C1 acceptor primitives
-  (`DistServer::bind` / `accept_one` / `poll_all`) ship in this crate, but the
-  *loop* that repeatedly accepts inbound peers and folds them into a shared
-  cluster pool (alongside the outbound `DistClient` connections), and the EPMD
-  `ALIVE2_REQ` registration that makes DREAM resolvable by name, belong to the
-  node coordinator (`dreamvm-node`, C2/C3). Engineering reason:
-  `dreamvm-distribution` is a pure layer-8 wire crate with no execution loop and
-  no upward deps; an accept-loop would invert the layer dependency. C2 swaps
-  `bind_without_epmd` for the EPMD-registering `bind` and flips
-  `DistServer::with_visibility(true)` so visible-node (`erl -name`) peers see
-  DREAM in `nodes/0`.
+- **Node-side accept-loop (C3).** The acceptor primitives (`DistServer::bind` /
+  `accept_one` / `poll_all`) ship in this crate, and v0.5 C2 wired EPMD
+  registration into `bind` (the public erly `bind` performs the `ALIVE2_REQ`;
+  the returned `DistListener` holds the registration for the node's lifetime).
+  What remains deferred to C3 is the *loop* that repeatedly accepts inbound
+  peers and folds them into a shared cluster pool alongside the outbound
+  `DistClient` connections. Engineering reason: `dreamvm-distribution` is a pure
+  layer-8 wire crate with no execution loop and no upward deps; an accept-loop
+  would invert the layer dependency. The loop lives in `dreamvm-node` (L9),
+  which already owns the held `DistListener` (via `DreamNode::listen`) and the
+  `accept_one` single-accept primitive C3 will loop over.
 - **Distribution group leader and I/O routing.** The `user` process and remote
   I/O group leader are OTP infrastructure; required for Phoenix.PubSub's
   cross-node subscription routing, but the full I/O routing machinery defers to
@@ -143,10 +150,50 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 - [x] Loopback round-trip integration test (`tests/loopback_acceptor.rs`): an
       initiator (erly `connect_at`) dials DREAM's acceptor over localhost, the
       handshake completes, and an inbound SEND routes into a local mailbox; a
-      second test asserts a wrong-cookie peer is rejected. Runs everywhere (no
-      EPMD, no external `erl`).
+      second test asserts a wrong-cookie peer is rejected. Since v0.5 C2 the
+      acceptor's `bind` registers with EPMD, so a private `epmd` (pinned OTP) is
+      started in-test; the initiator still dials directly via `connect_at`. The
+      test self-skips when `epmd` is absent on PATH (headless CI convention).
 - [x] Stays at layer 8: no execution loop, no upward deps; `check-layers` green.
 - [x] All workspace gates green.
+
+### v0.5 C2: EPMD registration + visible-node mode (done)
+
+- [x] `DistServer::bind` swaps C1's `bind_without_epmd` (`#[doc(hidden)]`, "not
+      for production") for erly's public `bind`, which performs the EPMD
+      `ALIVE2_REQ` registration. The doc-hidden API is no longer used -- the
+      visible-node release does not ship it.
+- [x] The returned `DistListener` holds the `EpmdRegistration` for its lifetime
+      (Drop deregisters); the listen port is read via
+      `DistListener::epmd_registered_port()`. The handle is *returned* to the
+      caller -- it is data, not an execution loop -- and the L9 coordinator
+      (`dreamvm-node`) holds it for node lifetime via `DreamNode::listen`. This
+      keeps `dreamvm-distribution` at layer 8 (no loop, no upward deps).
+- [x] `DFLAG_PUBLISHED` flipped on for visible mode via
+      `DistServer::with_visibility(true)`; hidden remains available
+      (`DistServer::new`). Visibility + EPMD address are threaded through
+      `DistServer::with_epmd(name, cookie, atoms, published, epmd_addr)`.
+- [x] Node identity (name `dream@host`, cookie, listen addr, EPMD addr) is wired
+      from the caller into both the EPMD registration (`ALIVE2_REQ` uses the
+      short name + bound port) and the acceptor handshake.
+- [x] A peer doing `port_please` for DREAM's name resolves DREAM's listen port:
+      `tests/epmd_visible_node.rs` registers DREAM with a *real* private `epmd`
+      (started in-test from the pinned OTP) and asserts `port_please` returns the
+      registered port; dropping the listener deregisters it. A second test is the
+      full peer-discovers-then-connects loopback: an erly initiator does the EPMD
+      lookup -> connects -> DREAM's acceptor handshake completes. Self-skips when
+      `epmd` is absent on PATH.
+- [x] Stays at layer 8: the registration handle is data; the lifecycle owner is
+      `dreamvm-node` (L9). `check-layers` green.
+- [x] All workspace gates green.
+- Known boundary (C3 / erly follow-up): the EPMD-assigned creation in the
+      `ALIVE2_RESP` is not threaded back into the acceptor's `HandshakeIdentity`
+      (erly's public `bind` clones the identity verbatim and exposes no creation
+      accessor on `DistListener`), so the handshake-advertised creation stays the
+      `1` placeholder. This does not affect discovery (`port_please` / `nodes/0`);
+      it only affects the creation word a peer embeds in pids/refs minted for
+      this node. Threading the assigned creation needs an erly `DistListener`
+      accessor; tracked for C3.
 
 ### C1 ships (done)
 
@@ -169,13 +216,12 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 
 ### C2 wires (fix-pass complete)
 
-- [ ] EPMD registration: DREAM node visible to `erl -name` (visible-node mode).
-      Scheduled for v0.5 C2. The inbound-connection acceptor half of the dist
-      handshake now ships in DREAM (v0.5 C1: `DistServer` wraps
-      `erly-erldist-tokio`'s `bind`/`DistListener`/`accept_handshake`). C2 swaps
-      C1's `bind_without_epmd` for the EPMD-registering `bind` (`ALIVE2_REQ`) and
-      flips `DistServer::with_visibility(true)` (`DFlag::Published`). Visible-node
-      mode is the Phoenix LiveView clustered acceptance target.
+- [x] EPMD registration: DREAM node visible to `erl -name` (visible-node mode).
+      Done at v0.5 C2 -- see the "v0.5 C2: EPMD registration + visible-node mode"
+      section above. `DistServer::bind` performs the `ALIVE2_REQ` via erly's
+      public `bind`, `DistServer::with_visibility(true)` advertises
+      `DFlag::Published`, and `DreamNode::listen` holds the registration for node
+      lifetime. Visible-node mode is the Phoenix LiveView clustered target.
 - [x] REG_SEND name lookup via registered-name table (introduced by `dreamvm-node`
       C2; `DreamNode::route_reg_send` resolves names and delivers to mailboxes).
 - [x] Wakeup propagation for remote SEND to Waiting processes: SEND, SEND_SENDER,

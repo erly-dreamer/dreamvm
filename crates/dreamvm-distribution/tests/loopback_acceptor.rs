@@ -11,9 +11,12 @@
 //! into a local process mailbox -- proving an accepted peer reuses the exact
 //! `router::route_message` inbound path that outbound-initiated peers use.
 //!
-//! This is the C1 analogue of `live_node.rs`: instead of DREAM dialing OTP, an
-//! initiator dials DREAM. Both ends are in-process here (no EPMD, no external
-//! `erl`), so the test runs everywhere and is not gated behind an env var.
+//! This is the analogue of `live_node.rs`: instead of DREAM dialing OTP, an
+//! initiator dials DREAM. Both ends are in-process; since v0.5 C2 the acceptor's
+//! `bind` registers with EPMD, so a private `epmd` (from the pinned OTP) is
+//! started in-test. The initiator still dials the acceptor directly via
+//! `connect_at` (no EPMD lookup). The test self-skips when `epmd` is absent on
+//! PATH, matching the crate's headless convention.
 //!
 //! # OTP reference
 //!
@@ -22,9 +25,10 @@
 //! validate the reply digest against the cookie -> send_challenge_ack. A
 //! cookie mismatch fails the digest check (`gen_digest`, `dist_util.erl:546`).
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::process::{Child, Command};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::DistServer;
@@ -36,6 +40,91 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::NodeName;
 
 const COOKIE: &str = "loopbackcookie";
+
+// ---------------------------------------------------------------------------
+// Private-epmd harness
+// ---------------------------------------------------------------------------
+//
+// Since v0.5 C2, `DistServer::bind` registers with EPMD (the public erly
+// `bind`), so even an otherwise-local acceptor needs a daemon to bind. We run a
+// private `epmd` on an ephemeral port; the initiator still dials the acceptor
+// directly via `connect_at` (no EPMD lookup), so the handshake + SEND routing
+// assertions are unchanged from C1. The tests self-skip when `epmd` is absent
+// on PATH, matching the crate's `live_node.rs` headless convention.
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .expect("bind 0")
+        .local_addr()
+        .expect("local_addr")
+        .port()
+}
+
+fn otp_command(program: &str) -> Command {
+    match std::env::var("ERLY_OTP_VERSION") {
+        Ok(version) if !version.trim().is_empty() => {
+            let mut cmd = Command::new("mise");
+            cmd.arg("exec")
+                .arg(format!("erlang@{}", version.trim()))
+                .arg("--")
+                .arg(program);
+            cmd
+        }
+        _ => Command::new(program),
+    }
+}
+
+struct EpmdGuard {
+    child: Child,
+    port: u16,
+}
+
+impl EpmdGuard {
+    fn start(port: u16) -> Option<Self> {
+        let child = otp_command("epmd")
+            .arg("-daemon")
+            .arg("-relaxed_command_check")
+            .arg("-port")
+            .arg(port.to_string())
+            .spawn()
+            .ok()?;
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Some(Self { child, port })
+    }
+
+    fn addr(&self) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, self.port))
+    }
+}
+
+impl Drop for EpmdGuard {
+    fn drop(&mut self) {
+        let _ = otp_command("epmd")
+            .arg("-port")
+            .arg(self.port.to_string())
+            .arg("-kill")
+            .output();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn epmd_available() -> bool {
+    match otp_command("epmd").arg("-version").output() {
+        Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
+        Err(_) => false,
+    }
+}
 
 /// Build the initiator-side identity used by the erly client to dial DREAM.
 fn initiator_identity(node: &str) -> HandshakeIdentity {
@@ -55,20 +144,40 @@ fn initiator_identity(node: &str) -> HandshakeIdentity {
 /// Full loopback: DREAM accepts an inbound handshake, then routes a SEND.
 #[tokio::test]
 async fn dream_accepts_inbound_handshake_and_routes_send() {
+    if !epmd_available() {
+        eprintln!("hint: `epmd` not on PATH; skipping loopback acceptor test");
+        return;
+    }
+    let epmd_port = free_port();
+    let daemon = match EpmdGuard::start(epmd_port) {
+        Some(d) => d,
+        None => {
+            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            return;
+        }
+    };
+
     let atom_table = Arc::new(AtomTable::default());
     let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
 
     // A live local process to receive the inbound SEND.
     let target_pid = proc_table.spawn(SpawnOpts::default());
 
-    // DREAM acceptor: hidden node (C1 default), ephemeral port.
-    let mut server = DistServer::new("dream_acc@localhost", COOKIE, Arc::clone(&atom_table))
-        .expect("valid local node name");
+    // DREAM acceptor: hidden node, ephemeral port, registered with the private
+    // epmd (C2's `bind` performs the ALIVE2_REQ).
+    let mut server = DistServer::with_epmd(
+        "dream_acc@localhost",
+        COOKIE,
+        Arc::clone(&atom_table),
+        false,
+        daemon.addr(),
+    )
+    .expect("valid local node name");
     let mut listener = server
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
-        .expect("bind must succeed");
-    let addr: SocketAddr = format!("127.0.0.1:{}", listener.listen_port())
+        .expect("bind + EPMD registration must succeed");
+    let addr: SocketAddr = format!("127.0.0.1:{}", listener.epmd_registered_port())
         .parse()
         .unwrap();
 
@@ -133,15 +242,34 @@ async fn dream_accepts_inbound_handshake_and_routes_send() {
 /// A peer presenting the wrong cookie fails the acceptor-side digest check.
 #[tokio::test]
 async fn dream_rejects_bad_cookie_peer() {
+    if !epmd_available() {
+        eprintln!("hint: `epmd` not on PATH; skipping bad-cookie acceptor test");
+        return;
+    }
+    let epmd_port = free_port();
+    let daemon = match EpmdGuard::start(epmd_port) {
+        Some(d) => d,
+        None => {
+            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            return;
+        }
+    };
+
     let atom_table = Arc::new(AtomTable::default());
 
-    let mut server = DistServer::new("dream_acc2@localhost", COOKIE, Arc::clone(&atom_table))
-        .expect("valid local node name");
+    let mut server = DistServer::with_epmd(
+        "dream_acc2@localhost",
+        COOKIE,
+        Arc::clone(&atom_table),
+        false,
+        daemon.addr(),
+    )
+    .expect("valid local node name");
     let mut listener = server
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
-        .expect("bind must succeed");
-    let addr: SocketAddr = format!("127.0.0.1:{}", listener.listen_port())
+        .expect("bind + EPMD registration must succeed");
+    let addr: SocketAddr = format!("127.0.0.1:{}", listener.epmd_registered_port())
         .parse()
         .unwrap();
 

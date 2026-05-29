@@ -39,6 +39,12 @@ pub enum NodeCoordError {
         peer: String,
     },
 
+    /// An accept was requested before the node started listening.
+    ///
+    /// `DreamNode::accept_one` requires a bound listener; call `listen` first.
+    #[error("node is not listening; call `listen` before accepting inbound connections")]
+    NotListening,
+
     /// A distribution transport error propagated up from `DistClient`.
     #[error("distribution transport error: {0}")]
     Transport(#[from] dreamvm_distribution::DistError),

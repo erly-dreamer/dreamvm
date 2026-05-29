@@ -72,10 +72,12 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::DistError;
 use dreamvm_distribution::client::DistClient;
+use dreamvm_distribution::server::DistServer;
 use dreamvm_distribution::term_conv::dream_to_etf;
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{ExitReason, ProcessTable};
 use dreamvm_term::{Pid as DreamPid, Term};
+use erly_erldist_tokio::DistListener;
 use erly_symbols::{NodeName, Pid as ErlPid};
 
 use crate::error::NodeCoordError;
@@ -86,6 +88,18 @@ use crate::error::NodeCoordError;
 /// cookie) and the per-peer `DistClient` pool. It routes incoming distribution
 /// signals and messages to the appropriate local process and encodes outbound
 /// sends.
+///
+/// # Visible-node mode (v0.5 C2)
+///
+/// `DreamNode::listen` makes the node a *discoverable* BEAM node: it constructs
+/// a [`DistServer`] acceptor, binds a TCP listener, and registers the node name
+/// with EPMD (`ALIVE2_REQ`). The returned EPMD registration is held inside the
+/// `DistListener`, which the coordinator stores for the node's lifetime -- so
+/// `DreamNode` (the L9 lifecycle owner) is what keeps DREAM registered.
+/// `with_visibility(true)` advertises `DFLAG_PUBLISHED`, so peers list DREAM in
+/// `nodes/0` and `net_adm:ping` succeeds. The accept *loop* (continuously
+/// accepting peers into the pool) is C3; C2 ships `accept_one` for driving a
+/// single inbound handshake.
 ///
 /// # Usage
 ///
@@ -120,11 +134,29 @@ pub struct DreamNode {
     /// Defaults to `127.0.0.1:4369` (standard EPMD port). Override via
     /// `with_epmd` (useful in tests where EPMD runs on a non-standard port).
     epmd_addr: SocketAddr,
+    /// Whether this node advertises as visible (`DFLAG_PUBLISHED`).
+    ///
+    /// Set via `with_visibility`. A visible node is listed in `nodes/0`; a
+    /// hidden node only in `nodes(connected)`. Either way `listen` registers
+    /// with EPMD, so the node is discoverable by `port_please`.
+    published: bool,
     /// Per-peer connection pool.
     ///
     /// Keyed by the peer's node name string. At v0.3 there is at most one
     /// entry (single-peer constraint; multi-peer pool is v0.5).
     clients: HashMap<String, DistClient>,
+    /// The inbound acceptor, present once `listen` has bound a listener.
+    ///
+    /// Holds the accepted-peer connections and runs the receiver-side handshake.
+    acceptor: Option<DistServer>,
+    /// The bound distribution listener, present once `listen` has been called.
+    ///
+    /// This *owns* the live EPMD registration (an `EpmdRegistration` held inside
+    /// `DistListener`). Keeping it in the coordinator for the node's lifetime is
+    /// exactly what keeps DREAM registered with EPMD; dropping `DreamNode` (or
+    /// calling `stop_listening`) deregisters the node. The coordinator is the L9
+    /// lifecycle owner of this handle -- `dreamvm-distribution` only produces it.
+    listener: Option<DistListener>,
 }
 
 impl DreamNode {
@@ -180,13 +212,140 @@ impl DreamNode {
             cookie: cookie.to_owned(),
             atom_table,
             epmd_addr,
+            published: false,
             clients: HashMap::new(),
+            acceptor: None,
+            listener: None,
         })
+    }
+
+    /// Set whether this node advertises as visible (`DFLAG_PUBLISHED`).
+    ///
+    /// Visible mode (the C2 / Phoenix-clustered headline) lists the node in
+    /// `nodes/0`; hidden mode keeps it to `nodes(connected)`. Must be set before
+    /// `listen` for the choice to reach the acceptor handshake. Returns `self`
+    /// for builder-style chaining.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/dist_util.erl:148-155` (`publish_flag`) and `:915`
+    /// (`publish_type/1`): a node listed in `nodes/0` advertises
+    /// `?DFLAG_PUBLISHED`.
+    pub fn with_visibility(mut self, published: bool) -> Self {
+        self.published = published;
+        self
     }
 
     /// The local node name.
     pub fn local_name(&self) -> &NodeName {
         &self.local_name
+    }
+
+    /// Whether this node advertises as visible (`DFLAG_PUBLISHED`).
+    pub fn is_published(&self) -> bool {
+        self.published
+    }
+
+    // -----------------------------------------------------------------------
+    // Visible-node mode: EPMD registration + inbound acceptor (v0.5 C2)
+    // -----------------------------------------------------------------------
+
+    /// Bind a distribution listener on `listen_addr` and register with EPMD.
+    ///
+    /// This is what makes DREAM a *discoverable* node: it builds a [`DistServer`]
+    /// acceptor for the local identity, binds a TCP listener (pass port `0` for
+    /// an OS-assigned ephemeral port), and registers the node name with the EPMD
+    /// daemon (`ALIVE2_REQ`). After this returns, a peer doing `port_please` for
+    /// DREAM's name resolves the listen port; `net_adm:ping` and `nodes/0` work
+    /// (the latter only in visible mode -- see [`DreamNode::with_visibility`]).
+    ///
+    /// The EPMD registration is held inside the bound `DistListener`, which the
+    /// coordinator stores for the node's lifetime. `DreamNode` (L9) is therefore
+    /// the registration's lifecycle owner: dropping the node, or calling
+    /// [`DreamNode::stop_listening`], closes the registration socket and EPMD
+    /// unregisters the node.
+    ///
+    /// Returns the actual port registered with EPMD.
+    ///
+    /// Calling `listen` again replaces any existing listener (the old EPMD
+    /// registration is dropped, deregistering it first).
+    ///
+    /// # OTP citation
+    ///
+    /// EPMD registration: `lib/kernel/src/erl_epmd.erl:438` (`?EPMD_ALIVE2_REQ`).
+    /// Acceptor loop shape: `lib/kernel/src/inet_tcp_dist.erl`.
+    pub async fn listen(&mut self, listen_addr: SocketAddr) -> Result<u16, NodeCoordError> {
+        let server = DistServer::with_epmd(
+            self.local_name.as_str(),
+            &self.cookie,
+            Arc::clone(&self.atom_table),
+            self.published,
+            self.epmd_addr,
+        )?;
+        let listener = server.bind(listen_addr).await?;
+        let port = listener.epmd_registered_port();
+        // Replace any prior listener: dropping the old `DistListener` closes its
+        // EPMD registration socket, deregistering the previous registration.
+        self.acceptor = Some(server);
+        self.listener = Some(listener);
+        Ok(port)
+    }
+
+    /// The port registered with EPMD, if the node is listening.
+    pub fn listen_port(&self) -> Option<u16> {
+        self.listener.as_ref().map(|l| l.epmd_registered_port())
+    }
+
+    /// Whether the node has a bound listener (and thus a live EPMD registration).
+    pub fn is_listening(&self) -> bool {
+        self.listener.is_some()
+    }
+
+    /// Accept and complete the handshake for one inbound connection.
+    ///
+    /// Drives a single acceptor handshake to completion against the bound
+    /// listener, recording the accepted peer in the acceptor's connection set.
+    /// Returns the peer's node-name key on success.
+    ///
+    /// The continuous accept *loop* (folding accepted peers into the unified
+    /// cluster pool alongside the outbound `DistClient` connections) is C3; C2
+    /// ships this single-accept primitive so the round-trip can be tested and so
+    /// C3 has a building block to loop over.
+    ///
+    /// Returns `Err(NoListener)` if `listen` has not been called.
+    pub async fn accept_one(&mut self) -> Result<String, NodeCoordError> {
+        let (acceptor, listener) = match (&mut self.acceptor, &mut self.listener) {
+            (Some(a), Some(l)) => (a, l),
+            _ => return Err(NodeCoordError::NotListening),
+        };
+        acceptor.accept_one(listener).await.map_err(Into::into)
+    }
+
+    /// Poll all accepted inbound connections for incoming messages and route them.
+    ///
+    /// Complements [`DreamNode::poll_all`] (which polls outbound `DistClient`
+    /// peers): this drives the acceptor's accepted peers through the same
+    /// `router::route_message` path. Returns the number of messages routed; `0`
+    /// if the node is not listening.
+    pub async fn poll_accepted(
+        &mut self,
+        proc_table: &mut ProcessTable,
+    ) -> Result<usize, NodeCoordError> {
+        match &mut self.acceptor {
+            Some(acceptor) => acceptor.poll_all(proc_table).await.map_err(Into::into),
+            None => Ok(0),
+        }
+    }
+
+    /// Stop listening: drop the bound listener and its EPMD registration.
+    ///
+    /// Dropping the held `DistListener` closes the registration socket, which
+    /// EPMD treats as deregistration -- the node disappears from `port_please` /
+    /// `nodes/0`. Accepted inbound connections are dropped with the acceptor.
+    /// No-op if the node was not listening.
+    pub fn stop_listening(&mut self) {
+        self.listener = None;
+        self.acceptor = None;
     }
 
     // -----------------------------------------------------------------------

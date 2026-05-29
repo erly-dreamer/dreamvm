@@ -1,4 +1,4 @@
-//! Distribution server: inbound acceptor + handshake-as-receiver (v0.5 C1).
+//! Distribution server: inbound acceptor + EPMD-registered visible node (v0.5 C2).
 //!
 //! `DistServer` is the symmetric half of [`crate::client::DistClient`]. Where
 //! the client *dials out* and runs the initiator side of the handshake, the
@@ -8,27 +8,44 @@
 //! reuses the existing inbound control-message path
 //! (`router::route_message`) verbatim -- there is no acceptor-specific routing.
 //!
-//! # Scope boundary (what C1 is and is not)
+//! # Scope boundary (what C1/C2 are and are not)
 //!
-//! C1 is the *acceptor + receiver-handshake* only:
+//! C1 shipped the *acceptor + receiver-handshake* primitives; C2 makes DREAM a
+//! *visible, EPMD-registered* node so peers can discover it by name:
 //!
-//! - `DistServer::bind` -> a [`DistListener`](erly_erldist_tokio::DistListenerNoEpmd)
-//!   bound to a TCP port (no EPMD registration -- that is C2).
+//! - `DistServer::bind` -> a [`DistListener`](erly_erldist_tokio::DistListener)
+//!   bound to a TCP port **and registered with EPMD** (the `ALIVE2_REQ` that
+//!   makes DREAM resolvable by `net_adm:ping` / `nodes/0`). The `DistListener`
+//!   *holds* the [`EpmdRegistration`](erly_epmd_tokio::EpmdRegistration) for its
+//!   lifetime; dropping it unregisters the node from EPMD.
 //! - `DistServer::accept_one` -> run one acceptor handshake to completion,
 //!   producing a [`PeerConnection`] equivalent to `DistClient::connect`.
 //! - `DistServer::poll_all` -> drive accepted peers through the same router as
 //!   the client (shared via [`crate::client::poll_peer`]).
 //!
-//! C1 deliberately stops short of:
+//! # Where the EPMD registration handle lives (layer rationale)
 //!
-//! - **EPMD registration** (the `ALIVE2_REQ` that makes DREAM resolvable by
-//!   peers). That is C2. C1 binds via `bind_without_epmd` so the port is real
-//!   but unregistered; C2 swaps in `bind` + `DFlag::Published`.
+//! erly's public `bind` returns a `DistListener` that *owns* the
+//! `EpmdRegistration` internally; the registration stays alive exactly as long
+//! as the `DistListener` is held, and `Drop` deregisters. The `DistListener` is
+//! pure data plus a bound socket -- accepting is driven step-by-step by the
+//! caller (`accept_one`), there is no internal execution loop. `bind` therefore
+//! *returns* the `DistListener` to the caller, who owns it for the node's
+//! lifetime. The node coordinator (`dreamvm-node`, L9) is the lifecycle owner:
+//! it holds the `DistListener` for as long as the node is up, which keeps the
+//! EPMD registration alive. `dreamvm-distribution` (L8) stays a pure wire crate:
+//! it produces the handle as data and exposes the accept/poll primitives, but
+//! owns no loop and no node lifecycle. This mirrors C1's shape exactly -- only
+//! the listener type (now EPMD-registered) and the `DFLAG_PUBLISHED` flag
+//! changed.
+//!
+//! C2 deliberately stops short of:
+//!
 //! - **The accept loop / peer pool lifecycle** (spawning a task that loops on
 //!   `accept_one` and folds new peers into a shared pool with the outbound
 //!   connections, plus the reverse-exit hook on local process death). That is
 //!   the node-side coordinator's job (C3 / `dreamvm-node`); putting it here
-//!   would give a layer-8 wire crate an execution loop and upward deps. C1
+//!   would give a layer-8 wire crate an execution loop and upward deps. C2
 //!   exposes the primitives (`bind`, `accept_one`, `poll_all`) the coordinator
 //!   composes.
 //!
@@ -42,10 +59,19 @@
 //!   `run_acceptor_handshake` (`erly-erldist-tokio::listener`) drives exactly
 //!   this sequence; cookie authentication is performed inside the handshake
 //!   and a mismatch surfaces as `DistTokioError::AuthFailed`.
+//! - EPMD registration (`ALIVE2_REQ`): `lib/kernel/src/erl_epmd.erl:438`
+//!   (`?EPMD_ALIVE2_REQ` packet build) -> `:450` `wait_for_reg_reply` ->
+//!   `:489` (the daemon replies `ALIVE2_RESP` / `ALIVE2_X_RESP` carrying the
+//!   assigned creation). erly's `EpmdClient::register` (driven inside the
+//!   public `bind`) speaks exactly this transaction and holds the socket open;
+//!   EPMD treats socket-close as deregistration.
 //! - Acceptor loop shape: `lib/kernel/src/inet_tcp_dist.erl` (the listen/accept
 //!   driver the node coordinator mirrors in C3).
-//! - Publish vs hidden flag: `dist_util.erl:148` (`make_this_flags`);
-//!   `DFLAG_PUBLISHED` bit `0x01` in `erts/emulator/beam/dist.h`.
+//! - Publish vs hidden flag: `dist_util.erl:148-155` (`publish_flag`: a node
+//!   advertises `?DFLAG_PUBLISHED` unless it is hidden); `dist_util.erl:915`
+//!   (`publish_type/1`: a peer is `normal` -- listed in `nodes/0` -- iff it set
+//!   `?DFLAG_PUBLISHED`, otherwise `hidden` and only in `nodes(connected)`);
+//!   `DFLAG_PUBLISHED` bit `0x01` in `erts/emulator/beam/dist.h:30`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -54,8 +80,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::ProcessTable;
 use erly_erldist_tokio::{
-    AcceptOptions, DistConnection, DistListenerNoEpmd, HandshakeIdentity, HandshakeRole,
-    bind_without_epmd,
+    AcceptOptions, DistConnection, DistListener, HandshakeIdentity, HandshakeRole, bind,
 };
 use erly_symbols::NodeName;
 
@@ -63,18 +88,22 @@ use crate::client::{PeerConnection, default_dflags, poll_peer};
 use crate::dist_link_table::{DistLinkTable, DistMonitorTable};
 use crate::error::DistError;
 
-/// DREAM's distribution acceptor (v0.5 C1).
+/// DREAM's distribution acceptor (v0.5 C2: EPMD-registered visible node).
 ///
-/// Binds a TCP listener and runs the *receiver* side of the dist handshake for
-/// each inbound connection, producing established peer connections that route
-/// through the same machinery as outbound ones.
+/// Binds a TCP listener, registers the node name with EPMD (`ALIVE2_REQ`), and
+/// runs the *receiver* side of the dist handshake for each inbound connection,
+/// producing established peer connections that route through the same machinery
+/// as outbound ones.
 ///
 /// # Visibility
 ///
-/// `published` selects visible (`DFLAG_PUBLISHED`) vs hidden mode. Hidden is the
-/// safe default for C1 because the node is not yet EPMD-registered (a peer
-/// cannot look it up to connect); C2 flips it to `true` together with the EPMD
-/// `ALIVE2_REQ` so `erl -name` peers see DREAM in `nodes/0`.
+/// `published` selects visible (`DFLAG_PUBLISHED`) vs hidden mode. Visible mode
+/// (`with_visibility(true)`) is the C2 headline: combined with the EPMD
+/// registration that `bind` now performs, `erl -name` peers resolve DREAM via
+/// `port_please` and list it in `nodes/0` (a `net_adm:ping` succeeds). Hidden
+/// mode (`new`, the conservative default) still registers with EPMD -- so the
+/// node is discoverable -- but advertises as hidden, appearing only in
+/// `nodes(connected)`.
 ///
 /// # Usage
 ///
@@ -89,10 +118,13 @@ use crate::error::DistError;
 /// let atom_table = Arc::new(AtomTable::default());
 /// let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
 ///
-/// // Hidden node, ephemeral port (0 -> OS-assigned).
-/// let mut server = DistServer::new("dream@localhost", "secretcookie", Arc::clone(&atom_table))
-///     .expect("valid node name");
+/// // Visible node, ephemeral port (0 -> OS-assigned), registered with the
+/// // local EPMD daemon for the listener's lifetime.
+/// let mut server =
+///     DistServer::with_visibility("dream@localhost", "secretcookie", Arc::clone(&atom_table), true)
+///         .expect("valid node name");
 /// let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+/// // `listener` holds the EPMD registration; keep it alive for node lifetime.
 /// let mut listener = server.bind(addr).await.unwrap();
 ///
 /// // Accept one inbound peer and drive its inbound messages.
@@ -108,6 +140,13 @@ pub struct DistServer {
     cookie: String,
     /// Shared atom table for ETF <-> DREAM term conversion.
     atom_table: Arc<AtomTable>,
+    /// EPMD daemon address used by `bind` for the `ALIVE2_REQ` registration.
+    ///
+    /// Defaults to `127.0.0.1:4369` (the standard EPMD port). Override via
+    /// [`DistServer::with_epmd`] -- used by tests that run a private `epmd` on
+    /// an ephemeral port, and by the node coordinator when a non-default EPMD
+    /// address is configured.
+    epmd_addr: SocketAddr,
     /// Connections accepted by this server, keyed by peer node name string.
     ///
     /// Keyed the same way as `DistClient::connections` so a future unified pool
@@ -119,8 +158,11 @@ impl DistServer {
     /// Construct a hidden-mode `DistServer`.
     ///
     /// `local_node` is the full node name (`name@host`); `cookie` is the shared
-    /// dist secret. Hidden mode (`DFlag::Published` cleared) is the C1 default;
-    /// use [`DistServer::with_visibility`] to advertise as a visible node (C2).
+    /// dist secret. Hidden mode (`DFlag::Published` cleared) is the conservative
+    /// default; use [`DistServer::with_visibility`] to advertise as a visible
+    /// node (the C2 headline). Either way `bind` registers with EPMD, so the
+    /// node is discoverable; the flag only controls `nodes/0` vs
+    /// `nodes(connected)` membership.
     ///
     /// Returns `Err` if `local_node` is not a syntactically valid node name.
     pub fn new(
@@ -134,13 +176,38 @@ impl DistServer {
     /// Construct a `DistServer`, choosing visible (`published = true`) or
     /// hidden (`published = false`) mode.
     ///
-    /// Visible mode advertises `DFLAG_PUBLISHED`; C2 calls this with `true`
-    /// once EPMD registration makes the node resolvable.
+    /// Visible mode advertises `DFLAG_PUBLISHED`; C2 calls this with `true` so a
+    /// peer sees DREAM in `nodes/0` once `bind` performs the EPMD registration.
+    /// The EPMD address defaults to `127.0.0.1:4369`; use [`DistServer::with_epmd`]
+    /// to target a non-standard daemon.
     pub fn with_visibility(
         local_node: &str,
         cookie: &str,
         atom_table: Arc<AtomTable>,
         published: bool,
+    ) -> Result<Self, DistError> {
+        Self::with_epmd(
+            local_node,
+            cookie,
+            atom_table,
+            published,
+            SocketAddr::from(([127, 0, 0, 1], 4369)),
+        )
+    }
+
+    /// Construct a `DistServer` with an explicit EPMD daemon address.
+    ///
+    /// `published` selects visible vs hidden mode; `epmd_addr` is the daemon
+    /// `bind` registers against (useful in tests that run a private `epmd` on an
+    /// ephemeral port, and for the node coordinator when EPMD is non-default).
+    ///
+    /// Returns `Err` if `local_node` is not a syntactically valid node name.
+    pub fn with_epmd(
+        local_node: &str,
+        cookie: &str,
+        atom_table: Arc<AtomTable>,
+        published: bool,
+        epmd_addr: SocketAddr,
     ) -> Result<Self, DistError> {
         let node_name = NodeName::parse(local_node).map_err(|_| {
             DistError::Connection(erly_erldist_tokio::DistTokioError::PeerNotRegistered {
@@ -150,7 +217,15 @@ impl DistServer {
 
         let identity = HandshakeIdentity::new(
             node_name,
-            1, // creation=1 until EPMD assigns the real value at C2.
+            // creation=1 placeholder. EPMD assigns the authoritative creation in
+            // the ALIVE2_RESP, but erly's public `bind` does not thread that
+            // value back into the acceptor's `HandshakeIdentity` (it clones the
+            // identity verbatim). The handshake-advertised creation therefore
+            // stays 1 until erly exposes the assigned creation from
+            // `DistListener`; see the scope doc's "C2 boundary" note. This does
+            // not affect discovery (port_please / nodes/0), only the creation
+            // word a peer embeds in pids/refs minted for this node.
+            1,
             HandshakeRole::Acceptor,
             default_dflags(published),
         );
@@ -159,25 +234,36 @@ impl DistServer {
             identity,
             cookie: cookie.to_owned(),
             atom_table,
+            epmd_addr,
             accepted: std::collections::HashMap::new(),
         })
     }
 
-    /// Bind a distribution listener on `listen_addr`.
+    /// Bind a distribution listener on `listen_addr` and register with EPMD.
     ///
-    /// Pass port `0` to let the OS assign an ephemeral port; read it back with
-    /// [`DistListenerNoEpmd::listen_port`]. The listener is **not** registered
-    /// with EPMD -- C2 owns registration, which is what makes DREAM resolvable
-    /// by name. C1 binds the socket so the acceptor handshake can run and so C2
-    /// has a concrete port to register.
+    /// Pass port `0` to let the OS assign an ephemeral port; read the registered
+    /// port back with [`DistListener::epmd_registered_port`]. The listener
+    /// registers the node name with the EPMD daemon (`ALIVE2_REQ`) at the
+    /// server's configured `epmd_addr`, which is what makes DREAM resolvable by
+    /// `port_please` / `net_adm:ping`.
+    ///
+    /// The returned [`DistListener`] *holds the EPMD registration* (an
+    /// `EpmdRegistration` it owns internally) for its entire lifetime. The
+    /// caller must keep the `DistListener` alive for as long as the node should
+    /// be discoverable; dropping it closes the registration socket and EPMD
+    /// unregisters the node. The lifecycle owner is the node coordinator
+    /// (`dreamvm-node`, L9) -- this layer-8 crate only produces the handle.
     ///
     /// # OTP citation
     ///
+    /// EPMD registration: `lib/kernel/src/erl_epmd.erl:438` (`?EPMD_ALIVE2_REQ`).
     /// The listen/accept driver mirrors `lib/kernel/src/inet_tcp_dist.erl`.
-    pub async fn bind(&self, listen_addr: SocketAddr) -> Result<DistListenerNoEpmd, DistError> {
-        let options = AcceptOptions::default();
-        let listener =
-            bind_without_epmd(&self.identity, &self.cookie, listen_addr, options).await?;
+    pub async fn bind(&self, listen_addr: SocketAddr) -> Result<DistListener, DistError> {
+        let options = AcceptOptions {
+            epmd_address: self.epmd_addr,
+            ..AcceptOptions::default()
+        };
+        let listener = bind(&self.identity, &self.cookie, listen_addr, options).await?;
         Ok(listener)
     }
 
@@ -198,10 +284,7 @@ impl DistServer {
     /// This accepts exactly one connection and returns -- the loop that
     /// repeatedly accepts and folds peers into the cluster pool is the node
     /// coordinator's responsibility (C3), not this wire crate's.
-    pub async fn accept_one(
-        &mut self,
-        listener: &mut DistListenerNoEpmd,
-    ) -> Result<String, DistError> {
+    pub async fn accept_one(&mut self, listener: &mut DistListener) -> Result<String, DistError> {
         let conn = listener.accept().await?;
         Ok(self.register(conn))
     }
@@ -211,7 +294,7 @@ impl DistServer {
     /// Returns `Ok(None)` if no connection arrived before `timeout` elapsed.
     pub async fn accept_one_with_timeout(
         &mut self,
-        listener: &mut DistListenerNoEpmd,
+        listener: &mut DistListener,
         timeout: Duration,
     ) -> Result<Option<String>, DistError> {
         match listener.accept_with_timeout(timeout).await? {
@@ -301,7 +384,8 @@ mod tests {
             DistServer::new("dream@localhost", "cookie", atom_table).expect("valid node name");
         assert!(
             !server.is_published(),
-            "C1 default must be a hidden node (no DFLAG_PUBLISHED) until C2 wires EPMD"
+            "DistServer::new must default to a hidden node (no DFLAG_PUBLISHED); \
+             visible mode is opt-in via with_visibility(true)"
         );
         assert_eq!(server.connection_count(), 0);
     }
@@ -333,5 +417,21 @@ mod tests {
         let atom_table = Arc::new(AtomTable::default());
         let err = DistServer::new("not a node name", "cookie", atom_table);
         assert!(err.is_err(), "a malformed node name must be rejected");
+    }
+
+    #[test]
+    fn with_epmd_threads_address_and_visibility() {
+        let atom_table = Arc::new(AtomTable::default());
+        let epmd: SocketAddr = "127.0.0.1:14369".parse().unwrap();
+        let server =
+            DistServer::with_epmd("dream@localhost", "cookie", atom_table, true, epmd).unwrap();
+        assert_eq!(
+            server.epmd_addr, epmd,
+            "with_epmd must record the supplied EPMD daemon address for bind"
+        );
+        assert!(
+            server.is_published(),
+            "with_epmd(published = true) must advertise DFLAG_PUBLISHED"
+        );
     }
 }

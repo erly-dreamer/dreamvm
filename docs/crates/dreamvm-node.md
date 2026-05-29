@@ -2,7 +2,8 @@
 
 Status: ready
 Milestone: v0.3; post-v0.4 audit (forked registry removed, reverse dist exit hook,
-  REG_SEND via shared ProcessTable)
+  REG_SEND via shared ProcessTable);
+  v0.5 C2 (visible-node mode: EPMD registration + inbound acceptor)
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
 
 ## What this crate is
@@ -71,6 +72,31 @@ are NOT a `dreamvm-node` surface: they live on `dreamvm-process::ProcessTable`,
 shared with the BIF surface, and REG_SEND resolves against that table in the
 distribution router. See "Design background".
 
+### Added at v0.5 C2 (visible-node mode)
+
+The coordinator becomes a *discoverable* node by owning the EPMD registration
+and the inbound acceptor lifecycle (`dreamvm-distribution` stays a pure L8 wire
+crate; the L9 coordinator owns the lifecycle):
+
+- `DreamNode::with_visibility(published) -> Self` -- builder toggle for
+  `DFLAG_PUBLISHED` (visible vs hidden). Visible nodes appear in `nodes/0`.
+- `DreamNode::listen(listen_addr) -> u16` -- build a `DistServer` acceptor for
+  the local identity, bind a TCP listener, and register the node name with EPMD
+  (`ALIVE2_REQ`). Returns the registered port. The returned `DistListener` --
+  which *holds* the live `EpmdRegistration` -- is stored in the coordinator for
+  the node's lifetime; `DreamNode` is the L9 lifecycle owner of that handle.
+- `DreamNode::accept_one() -> String` -- complete one inbound acceptor handshake
+  (the receiver side, cookie-authenticated), recording the accepted peer.
+- `DreamNode::poll_accepted(proc_table) -> usize` -- drive accepted inbound
+  peers through the same `router::route_message` path as outbound peers.
+- `DreamNode::listen_port() / is_listening() / is_published()` -- accessors.
+- `DreamNode::stop_listening()` -- drop the held listener (and its EPMD
+  registration); the node deregisters from EPMD.
+
+The continuous accept *loop* (folding `accept_one` results into a unified
+multi-peer pool alongside outbound `DistClient` connections) is C3; C2 ships the
+single-accept primitive and the held registration.
+
 ## Out of scope
 
 ### Out of domain
@@ -90,12 +116,12 @@ distribution router. See "Design background".
   satisfies the v0.3 acceptance ("DREAM connects to a C BEAM node"). Multi-peer
   fan-out unlocks v0.5 Phoenix LiveView clustered acceptance. The pool map API
   (`HashMap<String, DistClient>`) is shaped for easy extension.
-- **Visible-node mode (EPMD-server registration + inbound acceptor).** Engineering
-  reason: v0.3 client-only. Inbound connection handling requires the acceptor
-  half of the dist handshake, which is available: `erly-erldist-tokio` ships
-  `DistListener`/`bind`/`accept_handshake` and `erly-node-tokio` ships
-  EPMD-registered inbound accept. Scheduled for v0.5 with the multi-peer work
-  (chunks C1/C2/C3).
+- **Visible-node mode (EPMD-server registration + inbound acceptor)** -- DONE at
+  v0.5 C2. `DreamNode::listen` binds an acceptor and registers with EPMD
+  (`ALIVE2_REQ`); the held `DistListener` keeps the registration alive for node
+  lifetime; `with_visibility(true)` advertises `DFLAG_PUBLISHED`; `accept_one`
+  completes one inbound handshake. See "Added at v0.5 C2" above. The continuous
+  accept loop + unified multi-peer pool remains C3.
 - **Node-down signal fan-out (peer disconnect).** Engineering reason: when a
   remote peer disconnects, DREAM should deliver exit signals to all local
   processes that are linked to remote processes on that peer, and DOWN signals
@@ -134,6 +160,18 @@ observable protocol consists of non-reproducible nonces and port assignments.
 - [x] `DreamNode::send` encodes and sends outbound messages.
 - [x] `DreamNode::exit_local_process` drives the reverse `DOP_EXIT` /
       `DOP_MONITOR_P_EXIT` on local process exit.
+- [x] (v0.5 C2) `DreamNode::listen` registers with EPMD (`ALIVE2_REQ`) and holds
+      the `DistListener` (and its `EpmdRegistration`) for node lifetime; the L9
+      coordinator owns the lifecycle, `dreamvm-distribution` stays a data-only L8
+      wire crate.
+- [x] (v0.5 C2) `with_visibility(true)` advertises `DFLAG_PUBLISHED`;
+      `accept_one` completes one inbound acceptor handshake; `poll_accepted`
+      routes accepted-peer messages; `stop_listening` deregisters.
+- [x] (v0.5 C2) Real-EPMD round-trip test (`tests/epmd_visible_node.rs`):
+      `listen` registers DREAM with a live private `epmd`, `port_please` resolves
+      the registered port, `stop_listening` deregisters; a full
+      peer-discovers-via-EPMD-then-connects round-trip drives the acceptor
+      handshake to completion. Self-skips when `epmd` is absent.
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean.
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 
@@ -158,6 +196,12 @@ observable protocol consists of non-reproducible nonces and port assignments.
   shared `ProcessTable`, drive `poll_all`, and confirm an inbound REG_SEND
   resolves and delivers. The distribution-crate `live_node` covers the
   handshake half; this covers the coordinator + name-resolution half.
+- **Visible-node EPMD round-trip (v0.5 C2)**: `tests/epmd_visible_node.rs` runs a
+  real private `epmd` (from the pinned OTP) and asserts `DreamNode::listen`
+  registers a discoverable node (`port_please` resolves the port),
+  `stop_listening` deregisters, and a peer discovers DREAM via EPMD then connects
+  with `accept_one` completing the handshake. Self-skips when `epmd` is absent on
+  PATH (headless CI never fails on it).
 - **Differential oracle**: N/A at v0.3 (protocol conformance tested via
   round-trip; documented in `lib.rs`).
 
@@ -177,9 +221,13 @@ Layer-9 crate (post-mortem #7 restructure; moved from 8); depends on
 - `dreamvm-atom-table` (path dep) -- shared atom table.
 - `dreamvm-error` (path dep) -- workspace error utilities.
 - `erly-node-tokio` (workspace dep) -- peer-connection lifecycle types.
+- `erly-erldist-tokio` (workspace dep, v0.5 C2) -- the `DistListener` type the
+  coordinator holds for the EPMD registration (`DreamNode::listen`).
 - `erly-symbols` (workspace dep) -- `NodeName`, `Atom`, `Pid`, `Ref`.
 - `tokio` (workspace dep) -- async runtime.
 - `thiserror` (workspace dep) -- `NodeCoordError` derive.
+- `erly-epmd-tokio` (dev-dep, v0.5 C2) -- EPMD client for the visible-node
+  round-trip test (`port_please` assertions).
 
 ## Open questions
 

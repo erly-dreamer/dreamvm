@@ -1096,6 +1096,8 @@ dependencies = [
  "dreamvm-mailbox",
  "dreamvm-process",
  "dreamvm-term",
+ "erly-epmd-tokio",
+ "erly-erldist-tokio",
  "erly-node-tokio",
  "erly-symbols",
  "thiserror",

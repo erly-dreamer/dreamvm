@@ -24,9 +24,18 @@
 //! # v0.3 scope
 //!
 //! - Single connection per peer (multi-peer pool is a v0.5 concern).
-//! - Initiator-only: DREAM connects out, does not accept inbound connections.
-//!   (Visible-node mode with EPMD registration defers to v0.5.)
 //! - REG_SEND routing enabled (resolved against `ProcessTable`'s name table).
+//!
+//! # v0.5 C2: visible-node mode (EPMD registration + inbound acceptor)
+//!
+//! `DreamNode::listen` binds a distribution listener and registers the node
+//! with EPMD (`ALIVE2_REQ`) via a `DistServer` acceptor, so peers discover
+//! DREAM by name (`port_please` / `net_adm:ping` / `nodes/0`). The coordinator
+//! holds the bound `DistListener` -- which owns the live EPMD registration --
+//! for the node's lifetime; it is the L9 lifecycle owner of that handle.
+//! `with_visibility(true)` advertises `DFLAG_PUBLISHED` (visible vs hidden). C2
+//! ships `accept_one` (one inbound handshake) + `poll_accepted`; the continuous
+//! accept loop folding peers into a unified multi-peer pool is C3.
 //!
 //! # Deferred
 //!
@@ -34,11 +43,8 @@
 //!   criterion is single-peer; pool fan-out is needed for v0.5 Phoenix
 //!   LiveView clustering. `DreamNode` stores at most one `DistClient` per
 //!   peer node name in a `HashMap`; the API is pool-shaped so the v0.5
-//!   upgrade is additive.
-//! - **Visible-node mode (EPMD server registration + inbound acceptor)**:
-//!   Engineering reason: inbound connection handling requires the acceptor
-//!   half of the dist handshake (`erly-erldist-tokio` async acceptor path),
-//!   which has an open bug at erly v0.1. Deferred to v0.5 with the pool.
+//!   upgrade is additive. The accept-loop side (C3) folds `accept_one` results
+//!   into the same pool.
 //! - **Cross-node monitor `{alias, demonitor}` semantics**: Engineering reason:
 //!   the alias table ships with F1's deferred `monitor/3 alias` work; they
 //!   land together at v0.4.
@@ -65,10 +71,14 @@
 //!
 //! # Layer
 //!
-//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Depends on:
+//! Layer 9 per `crates/xtask/src/main.rs::layer_map`. Depends on:
 //! `dreamvm-term` (4), `dreamvm-atom-table` (5), `dreamvm-mailbox` (5),
 //! `dreamvm-error` (5), `dreamvm-process` (6), `dreamvm-distribution` (8,
-//! same-layer DAG), `erly-node-tokio`, `erly-symbols`.
+//! downward), and the erly externals `erly-node-tokio`, `erly-erldist-tokio`
+//! (the `DistListener` type the coordinator holds for the EPMD registration),
+//! `erly-symbols`. As the L9 coordinator it owns the execution lifecycle (the
+//! held EPMD registration, the accept primitives); `dreamvm-distribution` (L8)
+//! stays a pure wire crate.
 //!
 //! See `docs/crates/dreamvm-node.md` for the canonical scope doc.
 

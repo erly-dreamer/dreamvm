@@ -10,10 +10,10 @@
 //!   handshake via `erly-erldist-tokio`, advertising mandatory flags
 //!   (`DFLAG_BIG_CREATION`, `DFLAG_MANDATORY_25_DIGEST`, `DFLAG_V4_NC`,
 //!   `DFLAG_UNLINK_ID`) per `erts/emulator/beam/erl_dflags.h`.  The initiator
-//!   side (`DistClient`) dials out; the acceptor side (`DistServer`, v0.5 C1)
-//!   binds a listener and runs the receiver-side handshake for inbound
-//!   connections, validating the peer's challenge-reply digest against the
-//!   cookie.
+//!   side (`DistClient`) dials out; the acceptor side (`DistServer`) binds a
+//!   listener, registers with EPMD (v0.5 C2 `ALIVE2_REQ`), and runs the
+//!   receiver-side handshake for inbound connections, validating the peer's
+//!   challenge-reply digest against the cookie.
 //! - **Connection lifecycle**: `DistClient::connect` dials a named node and
 //!   stores the live `DistConnection`; `DistServer::accept_one` accepts an
 //!   inbound connection and stores the equivalent `DistConnection`.  An accepted
@@ -35,13 +35,13 @@
 //!
 //! # Deferred (with engineering reasons)
 //!
-//! - EPMD registration + the node-side accept-loop / multi-peer pool: the C1
-//!   acceptor primitives (`DistServer::bind` / `accept_one` / `poll_all`) ship
-//!   here, but EPMD `ALIVE2_REQ` registration (C2) and the loop that folds
-//!   accepted peers into a cluster pool (C3, `dreamvm-node`) live in the node
-//!   coordinator -- a layer-8 wire crate gets no execution loop or upward deps.
-//!   Visible-node mode is `DistServer::with_visibility(true)`, flipped on by C2
-//!   alongside EPMD registration.
+//! - Node-side accept-loop / multi-peer pool: `DistServer::bind` now registers
+//!   with EPMD (v0.5 C2 `ALIVE2_REQ`) and returns a `DistListener` that *holds*
+//!   the registration for its lifetime; visible-node mode is
+//!   `DistServer::with_visibility(true)`. The loop that repeatedly accepts peers
+//!   and folds them into a cluster pool (C3, `dreamvm-node`) still lives in the
+//!   node coordinator -- a layer-8 wire crate gets no execution loop or upward
+//!   deps; this crate only produces the `DistListener` handle as data.
 //! - Auto-reconnect on net_tick timeout: v0.4; no production workload forces
 //!   this at v0.3.
 //! - `nodes/0` / `node()` BIFs: no stable local name in client-only mode;

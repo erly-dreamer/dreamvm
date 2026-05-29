@@ -14,9 +14,14 @@ dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 erly-node-tokio = { workspace = true }
+erly-erldist-tokio = { workspace = true }
 erly-symbols = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+# EPMD client for the visible-node round-trip test (port_please assertions).
+erly-epmd-tokio = { workspace = true }
 
 [lints]
 workspace = true
