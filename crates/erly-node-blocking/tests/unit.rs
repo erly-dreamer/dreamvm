@@ -3477,3 +3477,86 @@ fn custom_strategy_in_sync_on_init_connect_sends_ack_first() {
 
     node.shutdown().unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// NodePeerHandle drop fires outbound EXIT and cleans link/monitor registries
+// ---------------------------------------------------------------------------
+
+/// Dropping a hosted client's `NodePeerHandle` is that process terminating.
+/// In OTP a process exit fires exit signals to its linked processes -- local
+/// and remote (`erl_process.c:13981` `erts_proc_exit_handle_dist_link`). A
+/// remote pid linked to the dropped client must therefore receive a wire
+/// `DOP_EXIT` / `DOP_PAYLOAD_EXIT`.
+///
+/// Before the fix: `unregister_client_pid` only unsubscribed the mailbox; it
+/// left the link registry entry stale and never told the remote peer, so a
+/// reused pid could mis-fire and the peer never learned the process was gone.
+#[test]
+fn node_peer_handle_drop_fires_exit_to_remote_linked_pid() {
+    use erly_node_blocking::LinkTarget;
+
+    let cookie = "handle_drop_link_cookie";
+    let node_name_str = "handledropnode@127.0.0.1";
+    let peer_name_str = "handledroppeer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let peer = node_name(peer_name_str);
+    let (rpc, handle, client_pid, mailbox) = node.start_rpc(&peer, true).expect("start_rpc");
+
+    // Link the hosted client pid to a remote pid on the peer.
+    let remote_pid = make_pid_for_peer(peer_name_str, 42);
+    node.link(
+        client_pid.clone(),
+        LinkTarget::RemotePid(remote_pid.clone()),
+    )
+    .expect("link");
+
+    // Flush the outbound LINK so it does not get conflated with the EXIT.
+    let _ = drain_until_or_timeout(&mut node, &mut peer_conn, |_| false, 100);
+
+    // Drop the handle (and the rest of the client): the process terminates.
+    drop(handle);
+    drop(rpc);
+    drop(mailbox);
+
+    // Drive both sides; the peer must receive a trappable EXIT to its pid.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut got_exit = false;
+    while std::time::Instant::now() < deadline {
+        let _ = node.poll(Duration::from_millis(5));
+        let events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        for ev in events {
+            if let erly_erldist::DistEvent::Message(boxed) = ev {
+                match *boxed {
+                    DistMessage::Exit { from, to, .. }
+                    | DistMessage::PayloadExit { from, to, .. }
+                        if from == client_pid && to == remote_pid =>
+                    {
+                        got_exit = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if got_exit {
+            break;
+        }
+    }
+
+    assert!(
+        got_exit,
+        "dropping the NodePeerHandle must send a wire EXIT from the client pid \
+         to the remote linked pid"
+    );
+
+    node.shutdown().unwrap();
+}

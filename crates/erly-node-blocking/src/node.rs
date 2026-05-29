@@ -1333,9 +1333,33 @@ impl NodeCore {
         self.on_peer_disconnect(peer);
     }
 
-    /// Drop the mailbox slot a hosted client's pid was allocated. Called from
-    /// `NodePeerHandle`'s `Drop`.
+    /// Tear down a hosted client's pid when its `NodePeerHandle` is dropped.
+    /// Called from `NodePeerHandle`'s `Drop`.
+    ///
+    /// A dropped handle means the hosted process terminates. In OTP a process
+    /// exit fires exit signals to linked processes and DOWN to monitoring
+    /// processes -- local and remote alike -- and sends a demonitor to the
+    /// targets of the monitors the dying process itself held
+    /// (`erl_process.c:13551-13980`, `erts_proc_exit_*`). Mirror that with
+    /// reason `normal` (a clean handle drop is a graceful termination):
+    ///
+    /// 1. `propagate_exit_from_kill` fires EXIT to linked pids and DOWN to the
+    ///    processes monitoring this pid (delivering wire EXIT / MONITOR_P_EXIT
+    ///    to remote peers while the connection is still up), and removes the
+    ///    link entries and the monitors targeting this pid.
+    /// 2. Drop the outbound monitors this pid created, sending DEMONITOR_P to
+    ///    the remote target for pid-target monitors (per `demonitor`).
+    /// 3. Unsubscribe the mailbox slot.
+    ///
+    /// Without steps 1-2 the link and monitor registries accumulated stale
+    /// entries that could mis-fire if the pid were later reused, and remote
+    /// peers never learned the process was gone.
     pub(crate) fn unregister_client_pid(&mut self, pid: &Pid) {
+        let normal = Term::Atom(Atom::from_utf8(b"normal").expect("normal is valid UTF-8"));
+        self.propagate_exit_from_kill(pid, normal);
+        for ref_ in self.monitor_registry.refs_for_source_pid(pid) {
+            let _ = self.demonitor(pid.clone(), ref_);
+        }
         self.mailbox_manager.unsubscribe(pid);
     }
 

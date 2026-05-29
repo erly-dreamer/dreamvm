@@ -211,21 +211,6 @@ impl MonitorRegistry {
         self.by_target_pid.get(pid).cloned().unwrap_or_default()
     }
 
-    /// Remove all monitors whose `from` pid is `pid`. Returns the removed refs.
-    #[allow(dead_code)]
-    pub(crate) fn remove_all_from(&mut self, pid: &Pid) -> Vec<(Ref, MonitorEntry)> {
-        let refs_to_remove: Vec<Ref> = self
-            .monitors
-            .iter()
-            .filter(|(_, e)| &e.from == pid)
-            .map(|(r, _)| r.clone())
-            .collect();
-        refs_to_remove
-            .into_iter()
-            .filter_map(|r| self.remove(&r).map(|e| (r, e)))
-            .collect()
-    }
-
     /// All monitor references currently tracked.
     pub(crate) fn all_refs(&self) -> Vec<Ref> {
         self.monitors.keys().cloned().collect()

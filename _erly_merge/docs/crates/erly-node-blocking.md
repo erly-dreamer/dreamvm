@@ -1028,8 +1028,15 @@ RPC sees a real live entry; replies addressed at that pid land
 in the mailbox; IO traffic addressed at the same pid (via
 `group_leader: self_pid` on the wire) also lands in the same
 mailbox. When the client state machine is dropped, the Node
-unregisters the pid -- the registry treats client-allocated
-pids the same way it treats consumer-subscribed pids on the
+treats it as that process terminating (reason `normal`): it
+fires EXIT to linked pids and DOWN to monitoring pids -- local
+mailboxes and remote peers alike (wire `EXIT` / `MONITOR_P_EXIT`
+while the connection is up) -- sends `DEMONITOR_P` to the
+targets of the monitors the pid itself held, and clears the
+link / monitor registries. This mirrors OTP's process-exit
+signal fan-out (`erl_process.c:13551-13980`,
+`erts_proc_exit_*`). The registry treats client-allocated pids
+the same way it treats consumer-subscribed pids on the
 lifecycle axis.
 
 The hosting design lets `block_call`'s default `Gleader: self_pid`
