@@ -17,6 +17,7 @@
 //! | `undef`           | Error | atom `undef`                 | 9         |
 //! | `badfun(V)`       | Error | `{badfun, V}`                | 10        |
 //! | `badarity(F, A)`  | Error | `{badarity, {F, A}}`         | 11        |
+//! | `badmap(V)`       | Error | `{badmap, V}`                | 18        |
 //! | `nocatch(V)`      | Error | `{nocatch, V}` (see below)   | –         |
 //! | `error(R)`        | Error | `R` (generic)                | –         |
 //! | `exit(R)`         | Exit  | `R`                          | –         |
@@ -460,6 +461,24 @@ impl Exception {
         }
     }
 
+    /// `error:{badmap, V}` -- a map operation received a non-map argument.
+    ///
+    /// OTP: `EXC_BADMAP` (index 18); `beam_common.c:759-767` expands the
+    /// saved `fvalue` into `TUPLE2(am_badmap, Value)`. Raised by map BIFs and
+    /// the map instructions when their map operand is not a map.
+    /// `erts/emulator/beam/erl_map.c:152,241,1189` set `BIF_P->fvalue` then
+    /// `BIF_ERROR(BIF_P, BADMAP)`; `error.h:166` defines `EXC_BADMAP` index 18.
+    pub fn badmap_no_interner(val: Term) -> Self {
+        use std::sync::OnceLock;
+        static BADMAP_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = BADMAP_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"badmap").expect("valid ASCII atom"))
+            .clone();
+        let tag = dreamvm_term::Term::atom(atom);
+        let value = Term(Repr::Tuple(vec![tag, val]));
+        Self::error_with_code(value, 18)
+    }
+
     // -----------------------------------------------------------------------
     // Generic constructors
     // -----------------------------------------------------------------------
@@ -531,5 +550,33 @@ impl Exception {
         // dreamvm-interp's try/catch implementation.
         let stacktrace = Term(Repr::Nil);
         Term(Repr::Tuple(vec![class_atom, reason, stacktrace]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `badmap_no_interner` produces OTP's `error:{badmap, Val}` with reason
+    /// code index 18 (`EXC_BADMAP`).
+    #[test]
+    fn badmap_shape_matches_otp() {
+        let arg = Term(Repr::Int(42));
+        let exc = Exception::badmap_no_interner(arg.clone());
+
+        assert_eq!(exc.class, Class::Error);
+        assert_eq!(exc.flags.reason_code_index(), 18);
+
+        match &exc.value {
+            Term(Repr::Tuple(elems)) => {
+                assert_eq!(elems.len(), 2);
+                match &elems[0] {
+                    Term(Repr::Atom(a)) => assert_eq!(a.atom().as_str(), "badmap"),
+                    other => panic!("expected badmap tag atom, got {other:?}"),
+                }
+                assert_eq!(elems[1], arg);
+            }
+            other => panic!("expected 2-tuple, got {other:?}"),
+        }
     }
 }
