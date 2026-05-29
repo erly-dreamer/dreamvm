@@ -173,20 +173,26 @@ canonical identity remains in erly.
 
 ### Deferred (with engineering reason)
 
-- **f16 (half-precision float) construction rounds toward zero, not RNE
-  (v0.5 Z3 finding, routed to H1).** `binary_builder::f64_to_f16_bits`
-  computes the 10-bit half mantissa as `mantissa >> 42` -- a TRUNCATION
-  (round-toward-zero) -- where IEEE-754 (and OTP `erts_bs_put_float`) require
-  round-to-nearest-even. The bug only shows on a value that is an exact tie
-  between two representable halfs: `<<(1.0 + 1.5/1024):16/float>>` yields
-  `<<60,1>>` in DREAM but `<<60,2>>` in OTP 28.3 (RNE -> even mantissa). Pinned
-  by the `dreamvm-interp` `interp_oracle.toml` `bin_construct_f16_rne_tie_to_two`
-  entry (carries OTP's correct value; marked `known_divergence`, an xfail
-  tripwire). *Fix (H1):* add the round-to-nearest-even guard bits before the
-  shift (round half to even on the dropped low 42 bits, carrying into the
-  exponent on mantissa overflow). The 32/64-bit cases use Rust's `as f32` /
-  `to_be_bytes`, which already round correctly; only the hand-rolled 16-bit
-  path is affected.
+- **f16 (half-precision float) construction: single-rounding round-to-nearest-
+  even (FIXED in H1; was a Z3 truncation bug, then a rejected double-rounding
+  port).** `binary_builder::f64_to_f16_bits` now does a SINGLE f64->f16 rounding,
+  matching the path pinned OTP 28.3 uses on x86-64: `FP16_FROM_FP64(x)` =
+  `(_Float16) x` (`erts/emulator/beam/erl_bits.c` lines 45-53, 1404-1411). The
+  software fallback `f32_to_f16((float) x)` only runs when `_Float16` is
+  unavailable; its f64->f32->f16 *double*-rounding diverges from the hardware
+  path on values whose two roundings disagree (e.g. f64 `12.238281437831244`:
+  single `0x4a1f`, double `0x4a1e`), on subnormals (`3.05e-05`: `0x0200` vs
+  fallback `0x0001`), and on overflow (`100000.0`: `0x7c00` inf vs fallback NaN
+  `0x7e1a`). Rust's `f16` primitive is still nightly-only (1.92), so this is a
+  hand-rolled one-hop RNE: keep the top 10 mantissa bits, round on the FULL
+  dropped f64 tail (guard + sticky), ties-to-even; saturate to +/-inf at f16
+  exponent 31 (incl. rounding carry); correct subnormal handling; underflow to
+  signed zero. Differentially verified against LIVE OTP 28.3 over 2000 random
+  f64 values plus a boundary set (the unit test `f16_bits_matches_live_otp_
+  hardware_path`). Pinned by the `dreamvm-interp` `interp_oracle.toml`
+  float16(0..4) tie entries (the `known_divergence` marker removed) PLUS three
+  `float16_edge` entries (subnormal / overflow / double-rounding) whose expected
+  bytes come from live OTP and which fail against the old f32-hop code.
 - **Differential oracle for term ordering (`cargo xtask gen-term-oracle`).**
   Deferred to v0.2. *Engineering reason:* BEAM term ordering across
   mixed types (number vs atom vs ref vs pid vs tuple etc.) is transitively

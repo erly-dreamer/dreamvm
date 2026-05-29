@@ -1394,15 +1394,12 @@ expected_value = "<<129,5>>"
 # half conversion routes through the C runtime IEEE half encode, RNE) and
 # erts_bs_put_utf16 / erts_bs_put_utf32 (utf segments).
 #
-# KNOWN DIVERGENCE (Z3 finding, routed to H1): DREAM's f64->f16 conversion
-# (dreamvm-term::binary_builder::f64_to_f16_bits) TRUNCATES the mantissa
-# (`mantissa >> 42`) instead of rounding-to-nearest-even, so float16(3) yields
-# <<60,1>> where OTP yields <<60,2>>. The entry below carries OTP's correct
-# value (the committed proof, per ADR 0008 -- the oracle NEVER encodes DREAM's
-# wrong output). The interp oracle test marks it `known_divergence` so the
-# suite stays green while pinning the bug; when H1 implements RNE the entry
-# flips to a normal match (the test's xfail tripwire fires). float16(0/1/2/4)
-# happen to coincide between truncate and RNE, so they assert a plain match.
+# H1 FIXED: DREAM's f64->f16 conversion
+# (dreamvm-term::binary_builder::f64_to_f16_bits) now rounds-to-nearest, ties-
+# to-even (it ports OTP's `f32_to_f16`, erl_bits.c lines 426-492, via the
+# f64->f32->f16 hop OTP uses). float16(3) now yields <<60,2>> like OTP, so the
+# `known_divergence` marker is gone and this is a normal passing match. All five
+# float16(0..4) entries assert a plain match against OTP 28.3.
 [[entries]]
 name = "bin_construct_f16_one"
 fixture = "bin_construct"
@@ -1430,7 +1427,6 @@ fixture = "bin_construct"
 function = "float16"
 args = ["3"]
 expected_value = "<<60,2>>"
-known_divergence = "H1: f64_to_f16_bits truncates the mantissa instead of RNE; DREAM yields <<60,1>>, OTP 28.3 yields <<60,2>> (round-to-nearest-even tie)."
 
 [[entries]]
 name = "bin_construct_f16_exact_mantissa_two"
@@ -1438,6 +1434,38 @@ fixture = "bin_construct"
 function = "float16"
 args = ["4"]
 expected_value = "<<60,2>>"
+
+# f16 single-rounding edge cases (v0.5 H1 review). OTP 28.3 on x86-64 converts
+# Float:16 with `(_Float16) x` -- a SINGLE f64->f16 rounding (erl_bits.c:45-53).
+# These three values expose the f64->f32->f16 double-rounding software fallback:
+# a subnormal, an overflow-to-inf, and a double-rounding-sensitive normal. The
+# `float16_edge(N)` fixture selects the f64 by a `case` on the runtime arg, so
+# the compiler cannot constant-fold the bs_create_bin float segment. Expected
+# bytes verified against LIVE OTP 28.3 (<<F:16/float>>):
+#   N=0 3.0517578125e-05   -> <<2,0>>    (subnormal; fallback gives 0x0001)
+#   N=1 100000.0           -> <<124,0>>  (+inf; fallback gives NaN 0x7e1a)
+#   N=2 12.238281437831244 -> <<74,31>>  (f64 0x40287A00064D7546; single-round
+#                                          0x4a1f, double-round 0x4a1e)
+[[entries]]
+name = "bin_construct_f16_subnormal"
+fixture = "bin_construct"
+function = "float16_edge"
+args = ["0"]
+expected_value = "<<2,0>>"
+
+[[entries]]
+name = "bin_construct_f16_overflow_to_inf"
+fixture = "bin_construct"
+function = "float16_edge"
+args = ["1"]
+expected_value = "<<124,0>>"
+
+[[entries]]
+name = "bin_construct_f16_double_rounding"
+fixture = "bin_construct"
+function = "float16_edge"
+args = ["2"]
+expected_value = "<<74,31>>"
 
 [[entries]]
 name = "bin_construct_f16_little"

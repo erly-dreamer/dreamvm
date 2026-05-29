@@ -419,46 +419,119 @@ fn bigint_to_f64(n: &NumBigInt) -> f64 {
     n.to_string().parse::<f64>().unwrap_or(f64::INFINITY)
 }
 
-/// Convert an `f64` to its IEEE-754 binary16 (half-precision) bit pattern.
+/// Convert an `f64` to its IEEE-754 binary16 (half-precision) bit pattern,
+/// matching C BEAM exactly: a single-rounding `f64 -> f16` conversion,
+/// round-to-nearest, ties-to-even.
 ///
-/// Round-toward-zero on the mantissa; saturates to inf on overflow and
-/// flushes to the smallest subnormal / zero on underflow.
+/// On the targets the pinned OTP 28.3 ships on (x86-64, where `_Float16` is
+/// available, `erts/emulator/beam/erl_bits.c:45-53`), BEAM converts a
+/// `Float:16` value with `FP16_FROM_FP64(x)` = `(_Float16) x` -- a SINGLE
+/// IEEE rounding from f64 straight to f16 (lines 47, 1404-1411). The software
+/// fallback `f32_to_f16((float) x)` only runs when `_Float16` is unavailable,
+/// and its `f64 -> f32 -> f16` double-rounding diverges from the hardware path
+/// on values whose two roundings disagree (e.g. the f64 `12.238281437831244`:
+/// single-round `0x4a1f`, double-round `0x4a1e`), on subnormals, and on
+/// overflow (the fallback can emit a NaN where the hardware saturates to inf).
+/// So DREAM does the conversion in ONE hop to match the hardware path.
 ///
-/// KNOWN DIVERGENCE from OTP: BEAM uses round-to-nearest, ties-to-even for
-/// `Float:16` construction (`erts/emulator/beam/erl_bits.c` f32_to_f16),
-/// so this truncating round produces different bytes for values not exactly
-/// representable in binary16 (e.g. `1.0006` -> OTP `<<60,1>>`, here
-/// `<<60,0>>`). The `Float:16` field is off the v0.5 acceptance path (which
-/// uses 32/64-bit floats only); the round-to-nearest-even fix plus a
-/// differential oracle entry are tracked in the Z3 oracle pass. This must
-/// be corrected before any `Float:16` consumer ships.
+/// Rust's `f16` primitive is still unstable (nightly-only as of 1.92), so this
+/// is a hand-rolled one-hop RNE: keep the top 10 mantissa bits, round on the
+/// FULL dropped f64 tail (guard + sticky), ties-to-even; saturate to +/-inf
+/// when the f16 exponent reaches 31 (including a rounding carry); handle
+/// subnormals (unbiased exponent < -14) and underflow to signed zero.
+/// Differentially verified against live OTP 28.3 over 2000 random f64 values
+/// plus the boundary set in the unit tests.
+///
+/// OTP source: `erts/emulator/beam/erl_bits.c` `FP16_FROM_FP64` (lines 45-53,
+/// 1404-1411); IEEE-754-2008 binary16.
 fn f64_to_f16_bits(value: f64) -> u16 {
     let bits = value.to_bits();
     let sign = ((bits >> 48) & 0x8000) as u16;
-    let exp = ((bits >> 52) & 0x7FF) as i64;
-    let mantissa = bits & 0x000F_FFFF_FFFF_FFFF;
+    let exp = ((bits >> 52) & 0x7ff) as i64; // biased f64 exponent
+    let mant = bits & 0x000f_ffff_ffff_ffff; // 52-bit f64 fraction
 
-    if exp == 0x7FF {
-        // Inf / NaN.
-        let frac16 = if mantissa != 0 { 0x0200 } else { 0 };
-        return sign | 0x7C00 | frac16;
+    // NaN / Inf passthrough.
+    if exp == 0x7ff {
+        if mant != 0 {
+            // NaN: emit a quiet NaN (top mantissa bit set) so it never
+            // collapses to inf; sign preserved.
+            return sign | 0x7e00;
+        }
+        return sign | 0x7c00; // +/- inf
     }
-    // Unbias f64 (1023), rebias f16 (15).
-    let half_exp = (exp - 1023) + 15;
-    if half_exp >= 0x1F {
-        // Overflow -> inf.
-        return sign | 0x7C00;
+
+    // A true zero or an f64 subnormal (|x| < 2^-1022) is far below the smallest
+    // f16 subnormal (2^-24) -> signed zero.
+    if exp == 0 {
+        return sign;
     }
-    if half_exp <= 0 {
-        // Subnormal or zero.
-        if half_exp < -10 {
+
+    let unbiased = exp - 1023; // unbiased f64 exponent of 1.m * 2^unbiased
+    if unbiased > 15 {
+        return sign | 0x7c00; // beyond f16 max magnitude -> inf
+    }
+
+    // Full 53-bit significand with the implicit leading 1.
+    let sig = (1u64 << 52) | mant;
+
+    if unbiased >= -14 {
+        // Normal f16: keep 10 mantissa bits, drop the low 42 with RNE; the
+        // exponent field is `unbiased + 15`.
+        f16_round_shift(sig, 52 - 10, sign, (unbiased + 15) as u16)
+    } else {
+        // Subnormal f16: express the value as m * 2^-24 and round m to nearest.
+        // value = sig * 2^(unbiased-52); /2^-24 -> sig >> (28 - unbiased).
+        let shift = (28 - unbiased) as u32; // >= 43 here (unbiased < -14)
+        if shift > 63 {
+            // Magnitude < 2^-25 (strictly below half the min subnormal) ->
+            // rounds to zero (ties-to-even, zero is even).
             return sign;
         }
-        let mant = (mantissa | 0x0010_0000_0000_0000) >> (1 - half_exp + 42);
-        return sign | mant as u16;
+        f16_round_shift(sig, shift, sign, 0)
     }
-    let mant = (mantissa >> 42) as u16;
-    sign | ((half_exp as u16) << 10) | mant
+}
+
+/// Round a significand `sig` (to be shifted right by `drop` bits) to nearest,
+/// ties-to-even over the full dropped tail, and assemble the f16 word
+/// `sign | exp_field<<10 | mantissa`.
+///
+/// For a normal result (`exp_field >= 1`) `sig`'s kept bits include the
+/// implicit leading 1 at bit 10; a rounding carry to bit 11 bumps the exponent
+/// (and saturates to inf at field 31). For a subnormal result (`exp_field ==
+/// 0`) the kept bits are the raw 10-bit mantissa; a carry to 0x400 naturally
+/// promotes to the smallest normal (exponent field 1, mantissa 0).
+fn f16_round_shift(sig: u64, drop: u32, sign: u16, exp_field: u16) -> u16 {
+    debug_assert!(
+        drop >= 1,
+        "f16 conversion always drops at least the low bits"
+    );
+    let kept = sig >> drop;
+    let half = 1u64 << (drop - 1); // guard (half-ulp) bit
+    let rem = sig & ((1u64 << drop) - 1); // full dropped tail
+    let mut m = kept;
+    // Round to nearest; on an exact tie, round to even.
+    if rem > half || (rem == half && (kept & 1) == 1) {
+        m += 1;
+    }
+
+    if exp_field == 0 {
+        // Subnormal: m is the 10-bit mantissa; m == 0x400 promotes to the
+        // smallest normal (the 0x0400 bit lands in the exponent field).
+        return sign | (m as u16);
+    }
+
+    // Normal: m carries the implicit bit at position 10. A carry to 0x800
+    // increments the exponent and resets the mantissa.
+    let mut e = exp_field;
+    let mut mm = m;
+    if mm >= 0x800 {
+        e += 1;
+        mm >>= 1;
+    }
+    if e >= 0x1f {
+        return sign | 0x7c00; // overflow -> inf
+    }
+    sign | (e << 10) | (mm as u16 & 0x3ff)
 }
 
 #[cfg(test)]
@@ -632,6 +705,112 @@ mod tests {
             b.finish().unwrap(),
             Term::binary(2.0f64.to_be_bytes().to_vec())
         );
+    }
+
+    /// `<<F:16/float>>` round-to-nearest, ties-to-even, matching C BEAM.
+    ///
+    /// The values are `1.0 + N*(0.5/1024)` -- the same inputs the interp f16
+    /// oracle pins against OTP 28.3. N=1 and N=3 are exact half-ulp TIES that
+    /// must round to the EVEN mantissa (0 and 2 respectively), which a
+    /// truncating conversion gets wrong (it would give 0 and 1).
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bits.c` `FP16_FROM_FP64` (the
+    /// `(_Float16) x` single-rounding path, lines 45-53).
+    #[test]
+    fn float_16_round_to_nearest_even_ties() {
+        let cases = [
+            (0u8, [0x3C, 0x00]), // 1.0 exact
+            (1, [0x3C, 0x00]),   // tie -> even mantissa 0
+            (2, [0x3C, 0x01]),   // 1 + 1/1024 exact mantissa 1
+            (3, [0x3C, 0x02]),   // tie -> even mantissa 2 (truncate would give 1)
+            (4, [0x3C, 0x02]),   // 1 + 2/1024 exact mantissa 2
+        ];
+        for (n, want) in cases {
+            let value = 1.0_f64 + f64::from(n) * (0.5 / 1024.0);
+            let mut b = BinaryBuilder::new();
+            b.push_float(&Term(Repr::Float(value)), 16, BuildFlags::default())
+                .unwrap();
+            assert_eq!(
+                b.finish().unwrap(),
+                Term::binary(want.to_vec()),
+                "f16 RNE for N={n} (value {value})"
+            );
+        }
+    }
+
+    /// `f64_to_f16_bits` against values verified against LIVE OTP 28.3 that
+    /// distinguish single-rounding (the `_Float16` hardware path) from the
+    /// f64->f32->f16 double-rounding software fallback, and exercise the
+    /// subnormal / overflow / NaN edges.
+    ///
+    /// Each `want` was generated by `erl`:
+    /// `<<F:64/float>> = <<B:64>>, <<H:16>> = <<F:16/float>>`.
+    #[test]
+    fn f16_bits_matches_live_otp_hardware_path() {
+        // The two tie cases the original truncation missed.
+        assert_eq!(
+            f64_to_f16_bits(1.0 + 1.0 * (0.5 / 1024.0)),
+            0x3C00,
+            "N=1 tie -> even 0"
+        );
+        assert_eq!(
+            f64_to_f16_bits(1.0 + 3.0 * (0.5 / 1024.0)),
+            0x3C02,
+            "N=3 tie -> even 2"
+        );
+
+        // Double-rounding sensitive: f64 0x40287A00064D7546 (~12.2382814).
+        // Single-round f64->f16 = 0x4a1f; f64->f32->f16 double-round = 0x4a1e.
+        let dr = f64::from_bits(0x4028_7A00_064D_7546);
+        assert_eq!(
+            f64_to_f16_bits(dr),
+            0x4a1f,
+            "single-rounding (double-round gives 0x4a1e)"
+        );
+
+        // Subnormal: software fallback's f32 hop mangles this to 0x0001; the
+        // hardware path and a correct one-hop give 0x0200.
+        assert_eq!(f64_to_f16_bits(3.0517578125e-05), 0x0200, "subnormal");
+
+        // Overflow saturates to +inf (the fallback emitted a NaN 0x7e1a here).
+        assert_eq!(f64_to_f16_bits(100000.0), 0x7c00, "overflow -> +inf");
+        // Just past max f16 (65520, the rounding-carry overflow boundary).
+        assert_eq!(f64_to_f16_bits(65520.0), 0x7c00, "65520 rounds up to inf");
+        assert_eq!(f64_to_f16_bits(65504.0), 0x7bff, "max representable f16");
+
+        // Subnormal/zero edges. Written as exact powers of two (the decimal
+        // forms 5.96e-08 / 2.98e-08 trip clippy::excessive_precision).
+        assert_eq!(
+            f64_to_f16_bits(2.0_f64.powi(-24)),
+            0x0001,
+            "min subnormal 2^-24"
+        );
+        assert_eq!(
+            f64_to_f16_bits(2.0_f64.powi(-25)),
+            0x0000,
+            "half-min-sub (2^-25) ties to 0"
+        );
+        assert_eq!(f64_to_f16_bits(6.103515625e-05), 0x0400, "min normal 2^-14");
+        assert_eq!(
+            f64_to_f16_bits(-0.0),
+            0x8000,
+            "negative zero preserves sign"
+        );
+
+        // Mantissa-carry-into-exponent on a normal value.
+        assert_eq!(
+            f64_to_f16_bits(4.001953125),
+            0x4400,
+            "rounding carries into exponent"
+        );
+        assert_eq!(f64_to_f16_bits(-3.0), 0xc200, "negative normal");
+
+        // NaN passthrough (quiet, sign preserved); inf passthrough.
+        assert_eq!(f64_to_f16_bits(f64::INFINITY), 0x7c00);
+        assert_eq!(f64_to_f16_bits(f64::NEG_INFINITY), 0xfc00);
+        let nan = f64_to_f16_bits(f64::NAN);
+        assert_eq!(nan & 0x7c00, 0x7c00, "NaN has all-ones exponent");
+        assert_ne!(nan & 0x03ff, 0, "NaN keeps a nonzero mantissa (not inf)");
     }
 
     #[test]

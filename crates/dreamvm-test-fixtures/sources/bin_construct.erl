@@ -35,6 +35,8 @@
     %% v0.5 Z3 oracle-coverage pass: 16-bit float (RNE), LE floats, utf16/32.
     float16/1,
     float16_little/1,
+    %% v0.5 H1 review: f16 single-rounding edges (subnormal/overflow/double-round).
+    float16_edge/1,
     float64_little/1,
     utf16_char/1,
     utf16_char_little/1,
@@ -113,6 +115,26 @@ float16(N) ->
 %% relative to float16/1. Drives the little-flag on the 16-bit float segment.
 float16_little(N) ->
     <<(1.0 + N * (0.5 / 1024)):16/float-little>>.
+
+%% <<F:16/float>> for the f64->f16 EDGE cases the v0.5 H1 review caught: the
+%% conversion must be SINGLE-rounding (OTP's `(_Float16) x` path,
+%% erl_bits.c:45-53), not the f64->f32->f16 double-rounding software fallback.
+%% `N` selects the f64 via a `case` on the runtime arg, so the compiler cannot
+%% constant-fold the `<<F:16/float>>` (verified via `erlc -S`: a real
+%% bs_create_bin float segment remains) and DREAM's runtime f16 conversion
+%% actually runs. The float literals are exact:
+%%   N=0 -> 3.0517578125e-05      (subnormal)            -> <<2,0>>    0x0200
+%%   N=1 -> 100000.0              (overflow -> +inf)     -> <<124,0>>  0x7c00
+%%   N=2 -> 12.238281437831244    (f64 0x40287A00064D7546,
+%%          double-rounding-sensitive)                   -> <<74,31>>  0x4a1f
+%% The f32-hop fallback gets all three wrong (0x0001, 0x7e1a=NaN, 0x4a1e).
+float16_edge(N) ->
+    F = case N of
+        0 -> 3.0517578125e-05;
+        1 -> 100000.0;
+        _ -> 12.238281437831244
+    end,
+    <<F:16/float>>.
 
 %% <<F:64/float-little>> -- a little-endian 64-bit float. Arg-driven so the
 %% runtime float path runs. N=0 -> 1.0 -> the IEEE bytes reversed
