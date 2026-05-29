@@ -51,6 +51,23 @@ pub enum RouteOutcome {
         /// The pid that received the signal.
         to: ErlPid,
     },
+    /// A signal was pushed onto a local pid's signal queue AND a control
+    /// message must be sent back to the peer on the same connection.
+    ///
+    /// Used by the OTP-23 unlink protocol: receiving `UNLINK_ID` removes the
+    /// link on the local side (via `Signal::Unlink`) and replies with
+    /// `UNLINK_ID_ACK` so the originator can finalise its own unlink.  The
+    /// pure router cannot perform I/O, so it returns the reply for the async
+    /// caller (`DistClient::poll_all`) to flush over the connection.
+    ///
+    /// OTP: `erl_proc_sig_queue.c:2753` (`reply_dist_unlink_ack`) -- the ack
+    /// carries the same `id`, swapped pids, on the same connection.
+    SignalPushedWithReply {
+        /// The pid that received the signal.
+        to: ErlPid,
+        /// The control message to send back to the peer.
+        reply: Box<DistMessage>,
+    },
     /// The target pid was not in the local process table (process already
     /// exited). The message is silently dropped per BEAM semantics.
     ///
@@ -144,15 +161,40 @@ pub fn route_message(
         // OTP: `dist.c case DOP_REG_SEND` -- looks up the registered name via
         // `erts_whereis_name`; delivers to the found pid via `erts_queue_message`.
         //
-        // v0.3: registered-name lookup lives in `dreamvm-node::DreamNode`
-        // (introduced at C2).  Inbound REG_SEND from a remote peer is handled by
-        // `DreamNode::route_reg_send`; REG_SEND arriving here (via the low-level
-        // `DistClient::poll_all` path without a node coordinator) falls through
-        // with `Skipped`.  The integration test uses direct pid-targeted SEND.
+        // The registered-name table lives on `ProcessTable`
+        // (`whereis_name`).  We resolve `to_name` to a local pid and deliver
+        // the message exactly like a pid-targeted SEND.  A name that is not
+        // interned cannot name a live local process, so we look it up with
+        // `by_name` (no interning of peer-supplied bytes) and drop on miss,
+        // mirroring OTP's silent drop for an unresolved name
+        // (`dist.c:2462-2506`: `erts_whereis_process` returns NULL, the heap
+        // fragment is freed, no error to the sender).
         // -----------------------------------------------------------------------
-        DistMessage::RegSend { .. } => RouteOutcome::Skipped {
-            reason: "REG_SEND: registered-name lookup requires DreamNode coordinator (C2)",
-        },
+        DistMessage::RegSend {
+            to_name, message, ..
+        } => {
+            let Some(name_idx) = atom_table.by_name(to_name.as_str()) else {
+                // Name never interned locally -> no such registered process.
+                return RouteOutcome::Dropped;
+            };
+            let Some(target) = table.whereis_name(&name_idx) else {
+                // Name not registered -> silent drop per OTP.
+                return RouteOutcome::Dropped;
+            };
+            match etf_to_dream(&message, atom_table) {
+                Ok(dream_msg) => {
+                    if table.send(&target, dream_msg) {
+                        table.pending_wakeups.push(target.clone());
+                        RouteOutcome::Delivered { to: target }
+                    } else {
+                        RouteOutcome::Dropped
+                    }
+                }
+                Err(_) => RouteOutcome::Skipped {
+                    reason: "REG_SEND payload contains unsupported ETF shape at v0.3",
+                },
+            }
+        }
 
         // -----------------------------------------------------------------------
         // EXIT (op 3 / 13) -- deliver an exit signal to a local process.
@@ -164,42 +206,47 @@ pub fn route_message(
             from, to, reason, ..
         } => {
             let exit_reason = etf_term_to_exit_reason(&reason, atom_table);
-            push_exit_signal(table, &to, from, exit_reason)
+            // DOP_EXIT is link-propagated: OTP routes it through
+            // `erts_proc_sig_send_dist_link_exit` (`dist.c:2800`), which uses
+            // `ERTS_SIG_Q_OP_EXIT_LINKED`.  The drain removes the link.
+            push_exit_signal(table, &to, from, exit_reason, true)
         }
 
         // -----------------------------------------------------------------------
-        // EXIT2 (op 8 / 18) -- same exit signal shape, different opcode.
+        // EXIT2 (op 8 / 18) -- a direct `erlang:exit/2` exit signal.
         //
-        // OTP: `dist.c case DOP_EXIT2` (line 2808) -- same signal path as EXIT.
+        // OTP: `dist.c case DOP_EXIT2` (line 2808) -- routed through
+        // `erts_proc_sig_send_dist_exit` (`dist.c:2868`), using
+        // `ERTS_SIG_Q_OP_EXIT` (not link-propagated): no link is removed.
         // -----------------------------------------------------------------------
         DistMessage::Exit2 {
             from, to, reason, ..
         } => {
             let exit_reason = etf_term_to_exit_reason(&reason, atom_table);
-            push_exit_signal(table, &to, from, exit_reason)
+            push_exit_signal(table, &to, from, exit_reason, false)
         }
 
         // -----------------------------------------------------------------------
         // PAYLOAD_EXIT (op 24 / 25) -- exit with payload (DFLAG_EXIT_PAYLOAD).
         //
-        // OTP: `dist.c:2621-2640` -- identical semantic to EXIT; payload variant
-        // is a wire-format optimisation.
+        // OTP: `dist.c:2621-2640` -- identical semantic to DOP_EXIT (link-
+        // propagated), payload variant is a wire-format optimisation.
         // -----------------------------------------------------------------------
         DistMessage::PayloadExit {
             from, to, reason, ..
         } => {
             let exit_reason = etf_term_to_exit_reason(&reason, atom_table);
-            push_exit_signal(table, &to, from, exit_reason)
+            push_exit_signal(table, &to, from, exit_reason, true)
         }
 
         // -----------------------------------------------------------------------
-        // PAYLOAD_EXIT2 (op 26 / 27) -- payload exit2 variant.
+        // PAYLOAD_EXIT2 (op 26 / 27) -- payload exit2 variant (direct exit/2).
         // -----------------------------------------------------------------------
         DistMessage::PayloadExit2 {
             from, to, reason, ..
         } => {
             let exit_reason = etf_term_to_exit_reason(&reason, atom_table);
-            push_exit_signal(table, &to, from, exit_reason)
+            push_exit_signal(table, &to, from, exit_reason, false)
         }
 
         // -----------------------------------------------------------------------
@@ -220,17 +267,35 @@ pub fn route_message(
         //
         // OTP: `dist.c case DOP_MONITOR_P` (line 2340) -- `erts_proc_sig_send_monitor`.
         // -----------------------------------------------------------------------
-        DistMessage::MonitorP {
-            from: _, ref_: _, ..
-        } => {
-            // `to` field is `MonitorTarget` (may be Pid or Name); at v0.3 we
-            // only route to pid-targeted monitors.  Name-targeted defers to C2.
-            RouteOutcome::Skipped {
-                reason: "MONITOR_P routing requires registered-name table (deferred C2); \
-                         signal push for pid-only target deferred with the full signal queue",
+        DistMessage::MonitorP { from, to, ref_ } => {
+            // `from` is the remote watcher; `to` is the monitored target (a pid
+            // or a registered name); `ref_` is the monitor reference.
+            //
+            // OTP `dist.c:2340-2380`: `erts_proc_sig_send_monitor` delivers a
+            // monitor signal to the local target, which records the watcher in
+            // its `monitors_in` table.  When the target later exits, the
+            // dist-monitor entry drives the reverse `DOP_MONITOR_P_EXIT`.
+            //
+            // We push `Signal::Monitor { ref_id, by }`; the drain records
+            // `monitors_in[ref] = watcher`.  The reverse DOP_MONITOR_P_EXIT
+            // send is the node-side exit hook (see crate docs / report): the
+            // watcher pid is remote, so the local exit-cleanup path cannot
+            // deliver a local DOWN -- it must emit DOP_MONITOR_P_EXIT over the
+            // peer connection.  Name-targeted monitors stay deferred until the
+            // registered-name path drives them here too.
+            match to {
+                MonitorTarget::Pid(target_pid) => {
+                    let signal = Signal::Monitor {
+                        ref_id: ref_,
+                        by: DreamPid::new(from),
+                    };
+                    push_signal_to(table, &target_pid, signal)
+                }
+                MonitorTarget::Name(_) => RouteOutcome::Skipped {
+                    reason: "MONITOR_P with name target: registered-name resolution \
+                             handled by the node coordinator (REG_SEND path)",
+                },
             }
-            // NOTE: when the name table lands at C2, replace the Skipped above with:
-            //   push_signal_to(table, &target_pid, signal)
         }
 
         // -----------------------------------------------------------------------
@@ -316,14 +381,49 @@ pub fn route_message(
         }
 
         // -----------------------------------------------------------------------
-        // UNLINK_ID (op 35) / UNLINK_ID_ACK (op 36) -- OTP-23 unlink protocol.
+        // UNLINK_ID (op 35) -- OTP-23 unlink protocol, mandatory at OTP 26+.
         //
-        // OTP: `dist.c:2476-2499`.  At v0.3 DREAM accepts these from the peer
-        // but does not maintain unlink sequence state; deferred to C2 when the
-        // full bidirectional link table lands.
+        // OTP: `dist.c:2283-2311` enqueues an unlink signal to the local target
+        // (`erts_proc_sig_send_dist_unlink`); when the target drains it, OTP
+        // replies `UNLINK_ID_ACK` (`erl_proc_sig_queue.c:2753`,
+        // `reply_dist_unlink_ack`) on the same connection with the same `id`
+        // and swapped pids.  The pure router removes the link via
+        // `Signal::Unlink` and returns the ack for the async caller to send.
+        // A zero `id` means the peer does not expect an ack (OTP skips it).
         // -----------------------------------------------------------------------
-        DistMessage::UnlinkId { .. } | DistMessage::UnlinkIdAck { .. } => RouteOutcome::Skipped {
-            reason: "UNLINK_ID / UNLINK_ID_ACK: full unlink protocol deferred to C2",
+        DistMessage::UnlinkId { id, from, to } => {
+            let signal = Signal::Unlink {
+                from: DreamPid::new(from.clone()),
+            };
+            match push_signal_to(table, &to, signal) {
+                RouteOutcome::SignalPushed { to: pushed_to } if id != 0 => {
+                    // Ack flows local -> remote: from = our local pid (`to`),
+                    // to = the remote unlinker (`from`).
+                    let reply = Box::new(DistMessage::UnlinkIdAck {
+                        id,
+                        from: to,
+                        to: from,
+                    });
+                    RouteOutcome::SignalPushedWithReply {
+                        to: pushed_to,
+                        reply,
+                    }
+                }
+                other => other,
+            }
+        }
+
+        // -----------------------------------------------------------------------
+        // UNLINK_ID_ACK (op 36) -- the originator's confirmation that the peer
+        // processed our unlink.  At v0.4 single-link-per-pair the local unlink
+        // already completed when `unlink/1` ran; the ack needs no local action.
+        //
+        // OTP: `dist.c:2314-2337` -> `erts_proc_sig_send_dist_unlink_ack`
+        // finalises the pending-unlink state machine; DREAM has no pending
+        // state to clear at v0.4, so this is a no-op.
+        // -----------------------------------------------------------------------
+        DistMessage::UnlinkIdAck { .. } => RouteOutcome::Skipped {
+            reason: "UNLINK_ID_ACK: no pending unlink state to clear at v0.4",
         },
 
         // -----------------------------------------------------------------------
@@ -406,17 +506,25 @@ fn etf_term_to_exit_reason(reason: &erly_etf::Term, atom_table: &Arc<AtomTable>)
 }
 
 /// Push an exit signal onto a local process's signal queue.
+///
+/// `link_exit` distinguishes a link-propagated exit (DOP_EXIT /
+/// DOP_PAYLOAD_EXIT, OTP `ERTS_SIG_Q_OP_EXIT_LINKED`) from a direct
+/// `erlang:exit/2` (DOP_EXIT2 / DOP_PAYLOAD_EXIT2, `ERTS_SIG_Q_OP_EXIT`).
+/// The drain path consults the flag to remove the link from the receiver's
+/// link set on a link-propagated exit, mirroring
+/// `erl_proc_sig_queue.c:4714` (`erts_link_tree_delete`).
 fn push_exit_signal(
     table: &mut ProcessTable,
     to: &ErlPid,
     from: ErlPid,
     reason: ExitReason,
+    link_exit: bool,
 ) -> RouteOutcome {
     let from_dream = DreamPid::new(from);
     let signal = Signal::Exit {
         from: from_dream,
         reason,
-        link_exit: false,
+        link_exit,
     };
     push_signal_to(table, to, signal)
 }
@@ -562,6 +670,88 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// DOP_EXIT is link-propagated: the pushed signal must carry
+    /// `link_exit == true` so the drain removes the link.  DOP_EXIT2 is a
+    /// direct `exit/2` and must carry `link_exit == false`.
+    #[test]
+    fn exit_sets_link_exit_true_exit2_sets_false() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let from = make_erl_pid("sender@host");
+
+        // DOP_EXIT -> link_exit == true.
+        let pid_link = spawn_pid(&mut table);
+        route_message(
+            Box::new(DistMessage::Exit {
+                from: from.clone(),
+                to: pid_link.clone(),
+                reason: EtfTerm::Atom(ErlAtom::from_utf8(b"crash").unwrap()),
+                trace_token: None,
+            }),
+            &mut table,
+            &at,
+        );
+        let sig = table.get_mut(&pid_link).unwrap().next_signal().unwrap();
+        assert!(
+            matches!(
+                sig,
+                Signal::Exit {
+                    link_exit: true,
+                    ..
+                }
+            ),
+            "DOP_EXIT must set link_exit=true (ERTS_SIG_Q_OP_EXIT_LINKED)"
+        );
+
+        // DOP_EXIT2 -> link_exit == false.
+        let pid_exit2 = spawn_pid(&mut table);
+        route_message(
+            Box::new(DistMessage::Exit2 {
+                from: from.clone(),
+                to: pid_exit2.clone(),
+                reason: EtfTerm::Atom(ErlAtom::from_utf8(b"crash").unwrap()),
+                trace_token: None,
+            }),
+            &mut table,
+            &at,
+        );
+        let sig = table.get_mut(&pid_exit2).unwrap().next_signal().unwrap();
+        assert!(
+            matches!(
+                sig,
+                Signal::Exit {
+                    link_exit: false,
+                    ..
+                }
+            ),
+            "DOP_EXIT2 must set link_exit=false (ERTS_SIG_Q_OP_EXIT)"
+        );
+
+        // DOP_PAYLOAD_EXIT follows DOP_EXIT (link-propagated).
+        let pid_payload = spawn_pid(&mut table);
+        route_message(
+            Box::new(DistMessage::PayloadExit {
+                from,
+                to: pid_payload.clone(),
+                reason: EtfTerm::Atom(ErlAtom::from_utf8(b"crash").unwrap()),
+                trace_token: None,
+            }),
+            &mut table,
+            &at,
+        );
+        let sig = table.get_mut(&pid_payload).unwrap().next_signal().unwrap();
+        assert!(
+            matches!(
+                sig,
+                Signal::Exit {
+                    link_exit: true,
+                    ..
+                }
+            ),
+            "DOP_PAYLOAD_EXIT must set link_exit=true"
+        );
     }
 
     #[test]
@@ -732,18 +922,197 @@ mod tests {
     // Skipped / deferred paths
     // -----------------------------------------------------------------------
 
+    /// REG_SEND to a name that is not registered locally is silently
+    /// dropped, matching OTP `dist.c:2462-2506` (unresolved name -> heap
+    /// fragment freed, no error to sender).
     #[test]
-    fn reg_send_is_skipped() {
+    fn reg_send_to_unregistered_name_is_dropped() {
         let at = atom_table();
         let mut table = process_table(&at);
         let from = make_erl_pid("sender@host");
-        let to_name = ErlAtom::from_utf8(b"shell").unwrap();
+        let to_name = ErlAtom::from_utf8(b"no_such_name").unwrap();
 
         let msg = Box::new(DistMessage::RegSend {
             from,
             to_name,
             message: EtfTerm::Nil,
             trace_token: None,
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(matches!(outcome, RouteOutcome::Dropped));
+    }
+
+    /// REG_SEND to a registered name resolves via the name table and
+    /// delivers to the resolved pid's mailbox, recording a wakeup.
+    #[test]
+    fn reg_send_to_registered_name_delivers() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let pid = spawn_pid(&mut table);
+        let name_idx = at.intern("worker").unwrap();
+        table.register_name(name_idx, pid.clone()).unwrap();
+        let from = make_erl_pid("sender@host");
+
+        let msg = Box::new(DistMessage::RegSend {
+            from,
+            to_name: ErlAtom::from_utf8(b"worker").unwrap(),
+            message: EtfTerm::Integer(123),
+            trace_token: None,
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(matches!(outcome, RouteOutcome::Delivered { .. }));
+
+        let proc = table.get(&pid).unwrap();
+        assert_eq!(proc.mailbox.len(), 1, "message must reach the named pid");
+        assert!(
+            !table.pending_wakeups.is_empty(),
+            "REG_SEND delivery must record a wakeup"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // MONITOR_P routing
+    // -----------------------------------------------------------------------
+
+    /// MONITOR_P with a pid target pushes a `Signal::Monitor` so the local
+    /// target records the remote watcher in `monitors_in`.
+    #[test]
+    fn monitor_p_pid_target_pushes_monitor_signal() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let pid = spawn_pid(&mut table);
+        let watcher = make_erl_pid("watcher@host");
+        let ref_ = make_erl_ref(55);
+
+        let msg = Box::new(DistMessage::MonitorP {
+            from: watcher.clone(),
+            to: MonitorTarget::Pid(pid.clone()),
+            ref_,
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(matches!(outcome, RouteOutcome::SignalPushed { .. }));
+
+        let sig = table.get_mut(&pid).unwrap().next_signal().unwrap();
+        match sig {
+            Signal::Monitor { by, .. } => {
+                assert_eq!(by.inner(), &watcher, "watcher must be the remote pid");
+            }
+            other => panic!("expected Signal::Monitor; got {other:?}"),
+        }
+    }
+
+    /// MONITOR_P with a name target stays deferred (Skipped).
+    #[test]
+    fn monitor_p_name_target_is_skipped() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let watcher = make_erl_pid("watcher@host");
+        let ref_ = make_erl_ref(56);
+
+        let msg = Box::new(DistMessage::MonitorP {
+            from: watcher,
+            to: MonitorTarget::Name(ErlAtom::from_utf8(b"some_name").unwrap()),
+            ref_,
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(matches!(outcome, RouteOutcome::Skipped { .. }));
+    }
+
+    // -----------------------------------------------------------------------
+    // UNLINK_ID / UNLINK_ID_ACK routing
+    // -----------------------------------------------------------------------
+
+    /// UNLINK_ID to a live local pid pushes a `Signal::Unlink` and returns an
+    /// UNLINK_ID_ACK reply with swapped pids and the same id.
+    #[test]
+    fn unlink_id_pushes_unlink_and_replies_ack() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let pid = spawn_pid(&mut table);
+        let remote = make_erl_pid("remote@host");
+
+        let msg = Box::new(DistMessage::UnlinkId {
+            id: 42,
+            from: remote.clone(),
+            to: pid.clone(),
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        match outcome {
+            RouteOutcome::SignalPushedWithReply { to, reply } => {
+                assert_eq!(to, pid);
+                match *reply {
+                    DistMessage::UnlinkIdAck { id, from, to } => {
+                        assert_eq!(id, 42, "ack must echo the unlink id");
+                        assert_eq!(from, pid, "ack from must be the local pid");
+                        assert_eq!(to, remote, "ack to must be the remote unlinker");
+                    }
+                    other => panic!("expected UnlinkIdAck reply; got {other:?}"),
+                }
+            }
+            other => panic!("expected SignalPushedWithReply; got {other:?}"),
+        }
+
+        // The pushed signal is a Signal::Unlink from the remote pid.
+        let sig = table.get_mut(&pid).unwrap().next_signal().unwrap();
+        assert!(matches!(sig, Signal::Unlink { .. }));
+    }
+
+    /// UNLINK_ID with id == 0 means the peer expects no ack (OTP skips it).
+    #[test]
+    fn unlink_id_zero_id_no_ack() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let pid = spawn_pid(&mut table);
+        let remote = make_erl_pid("remote@host");
+
+        let msg = Box::new(DistMessage::UnlinkId {
+            id: 0,
+            from: remote,
+            to: pid.clone(),
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(
+            matches!(outcome, RouteOutcome::SignalPushed { .. }),
+            "id==0 must push the unlink but produce no ack"
+        );
+    }
+
+    /// UNLINK_ID to a dead pid is dropped, with no ack.
+    #[test]
+    fn unlink_id_to_dead_pid_dropped() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let dead = make_erl_pid("nonode@nohost");
+        let remote = make_erl_pid("remote@host");
+
+        let msg = Box::new(DistMessage::UnlinkId {
+            id: 7,
+            from: remote,
+            to: dead,
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(matches!(outcome, RouteOutcome::Dropped));
+    }
+
+    /// UNLINK_ID_ACK is a no-op at v0.4 (no pending unlink state to clear).
+    #[test]
+    fn unlink_id_ack_is_noop() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let a = make_erl_pid("a@host");
+        let b = make_erl_pid("b@host");
+
+        let msg = Box::new(DistMessage::UnlinkIdAck {
+            id: 1,
+            from: a,
+            to: b,
         });
 
         let outcome = route_message(msg, &mut table, &at);

@@ -29,27 +29,41 @@ use dreamvm_process::ProcessTable;
 use dreamvm_term::{Pid as DreamPid, Term};
 use erly_erldist_tokio::{
     AsyncAdapter, ConnectOptions, DFlag, DFlags, DistConnection, DistEvent, DistMessage,
-    HandshakeIdentity, HandshakeRole, connect,
+    HandshakeIdentity, HandshakeRole, MonitorTarget, connect,
 };
 use erly_symbols::{NodeName, Pid as ErlPid};
 
+use crate::dist_link_table::{DistLinkTable, DistMonitorTable};
 use crate::error::DistError;
 use crate::router::{RouteOutcome, route_message};
 use crate::term_conv::dream_to_etf;
 
 /// Default OTP-26 mandatory flags advertised in the dist handshake.
 ///
-/// OTP-26 mandates `DFLAG_BIG_CREATION` and `DFLAG_MANDATORY_25_DIGEST` in every
-/// handshake.  We also advertise `DFLAG_DIST_HDR_ATOM_CACHE` (the atom-cache
-/// distribution header) and `DFLAG_EXIT_PAYLOAD` (separate ETF payload for
-/// EXIT signals) because they are negotiated automatically by `erly-erldist`.
+/// OTP 26 made two flags mandatory beyond the OTP-25 set: `DFLAG_V4_NC`
+/// (64-bit node containers -- pids/ports/refs with a full creation word) and
+/// `DFLAG_UNLINK_ID` (the OTP-23 unlink protocol).  Both live in
+/// `DFLAG_DIST_MANDATORY_26`.  An OTP 26+ peer rejects any initiator whose
+/// advertised flags lack a mandatory bit (`dist.c:5175`:
+/// `if (~flags & DFLAG_DIST_MANDATORY) ... goto badarg`), replying
+/// `not_allowed`.  The pinned reference node is OTP 28.3, so `DFLAG_V4_NC`
+/// is required for any handshake in the development environment.
 ///
-/// OTP reference: `erts/emulator/beam/erl_dflags.h` `DFLAG_MANDATORY_25_DIGEST`
-/// (bit `0x400000000`) and `DFLAG_BIG_CREATION` (bit `0x40000`).
+/// We also advertise `DFLAG_DIST_HDR_ATOM_CACHE` (the atom-cache distribution
+/// header), `DFLAG_EXIT_PAYLOAD` (separate ETF payload for EXIT signals), and
+/// `DFLAG_SEND_SENDER` because they are negotiated automatically by
+/// `erly-erldist`.
+///
+/// OTP reference: `erts/emulator/beam/dist.h:66` `DFLAG_V4_NC`
+/// (`((Uint64)0x4) << 32`, bit 34); `dist.h:92-98` `DFLAG_DIST_MANDATORY_26`
+/// / `DFLAG_DIST_MANDATORY`; `dist.c:5175` (mandatory-flag rejection);
+/// `DFLAG_MANDATORY_25_DIGEST` (bit `0x4000000`) and `DFLAG_BIG_CREATION`
+/// (bit `0x40000`).
 fn default_dflags() -> DFlags {
     DFlags::from_bits(
         DFlag::BigCreation.bits()
             | DFlag::Mandatory25Digest.bits()
+            | DFlag::V4Nc.bits()
             | DFlag::DistHdrAtomCache.bits()
             | DFlag::ExitPayload.bits()
             | DFlag::UnlinkId.bits()
@@ -65,6 +79,15 @@ pub struct PeerConnection {
     pub peer_creation: u32,
     /// The capability flags negotiated during the handshake.
     pub negotiated_flags: DFlags,
+    /// Distribution-level link table for this connection: `(local_pid,
+    /// remote_pid)` pairs that the node walks on local process exit to send
+    /// the reverse `DOP_EXIT`.  Populated from inbound `LINK`; consumed by the
+    /// node coordinator's exit path (see `DistLinkTable::links_to_notify`).
+    pub dist_links: DistLinkTable,
+    /// Distribution-level monitor table for this connection: `(ref, local_pid,
+    /// remote_watcher)` for the reverse `DOP_MONITOR_P_EXIT` on local exit.
+    /// Populated from inbound `MONITOR_P`; consumed by the node exit path.
+    pub dist_monitors: DistMonitorTable,
 }
 
 /// DREAM's initiator-only Erlang distribution client (v0.3).
@@ -202,6 +225,8 @@ impl DistClient {
                 conn,
                 peer_creation,
                 negotiated_flags,
+                dist_links: DistLinkTable::new(),
+                dist_monitors: DistMonitorTable::new(),
             },
         );
 
@@ -283,10 +308,45 @@ impl DistClient {
                 for event in events {
                     match event {
                         DistEvent::Message(msg) => {
+                            // Record connection-level link/monitor state before
+                            // routing, so the node coordinator can drive the
+                            // reverse DOP_EXIT / DOP_MONITOR_P_EXIT when the
+                            // local target later exits (F-0007 / F-0008).  The
+                            // local-side recording (links / monitors_in) happens
+                            // in the signal drain via route_message.
+                            match msg.as_ref() {
+                                DistMessage::Link { from, to } => {
+                                    peer.dist_links.insert(to.clone(), from.clone());
+                                }
+                                DistMessage::UnlinkId { from, to, .. } => {
+                                    peer.dist_links.remove(to, from);
+                                }
+                                DistMessage::MonitorP {
+                                    from,
+                                    to: MonitorTarget::Pid(target),
+                                    ref_,
+                                } => {
+                                    peer.dist_monitors.insert(
+                                        ref_.clone(),
+                                        target.clone(),
+                                        from.clone(),
+                                    );
+                                }
+                                DistMessage::DemonitorP { ref_, .. } => {
+                                    peer.dist_monitors.remove(ref_);
+                                }
+                                _ => {}
+                            }
                             let outcome = route_message(msg, proc_table, &self.atom_table);
                             match outcome {
                                 RouteOutcome::Delivered { .. }
                                 | RouteOutcome::SignalPushed { .. } => {
+                                    routed += 1;
+                                }
+                                RouteOutcome::SignalPushedWithReply { reply, .. } => {
+                                    // E.g. UNLINK_ID_ACK: flush the reply back
+                                    // to the peer on the same connection.
+                                    peer.conn.send(*reply).await?;
                                     routed += 1;
                                 }
                                 RouteOutcome::Dropped | RouteOutcome::Skipped { .. } => {}
@@ -336,5 +396,33 @@ impl DistClient {
         if let Some(peer) = self.connections.remove(peer_node) {
             let _ = peer.conn.close().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The advertised handshake flags must include every bit OTP 26+ marks
+    /// mandatory.  `DFLAG_DIST_MANDATORY = DFLAG_DIST_MANDATORY_25 |
+    /// DFLAG_DIST_MANDATORY_26`; the OTP-26 additions are `DFLAG_V4_NC` and
+    /// `DFLAG_UNLINK_ID`.  An OTP 26+ node rejects an initiator missing any
+    /// mandatory bit (`dist.c:5175`).
+    #[test]
+    fn default_dflags_includes_otp26_mandatory_flags() {
+        let flags = default_dflags();
+        assert!(
+            flags.contains(DFlag::V4Nc),
+            "DFLAG_V4_NC is mandatory in OTP 26+; the pinned OTP 28.3 node \
+             rejects an initiator that omits it"
+        );
+        assert!(
+            flags.contains(DFlag::UnlinkId),
+            "DFLAG_UNLINK_ID is mandatory in OTP 26+"
+        );
+        assert!(
+            flags.contains(DFlag::BigCreation),
+            "DFLAG_BIG_CREATION is mandatory (OTP 25 set)"
+        );
     }
 }

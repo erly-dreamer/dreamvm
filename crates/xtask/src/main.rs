@@ -33,6 +33,11 @@
 //!   single-node pg scope on the pinned OTP. Verifies get_members,
 //!   get_local_members, which_groups, and the non-atom/unknown-scope error
 //!   shapes (badarg vs function_clause).
+//! - `gen-distribution-oracle` -- run the committed ETF round-trip suite, the
+//!   reproducible half of the distribution oracle. Handshake nonces are not
+//!   reproducible, so no static wire-byte oracle is generated; live-node
+//!   conformance is the `tests/live_node.rs` integration test (gated on
+//!   `TEST_ERL_SNAME`).
 //! - `gen-all-oracles`    -- run every individual gen-X-oracle spot-check and
 //!   aggregate results into a single pass/fail report. All OTP-backed oracles
 //!   are attempted regardless of earlier failures. Useful for pre-tag
@@ -69,6 +74,7 @@ fn main() {
         Some("gen-ets-oracle") => exit_on_err(oracle::gen_ets_oracle()),
         Some("gen-crypto-oracle") => exit_on_err(oracle::gen_crypto_oracle()),
         Some("gen-pg-oracle") => exit_on_err(oracle::gen_pg_oracle()),
+        Some("gen-distribution-oracle") => exit_on_err(oracle::gen_distribution_oracle()),
         Some("gen-all-oracles") => exit_on_err(oracle::gen_all_oracles()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
@@ -111,6 +117,10 @@ fn usage() {
     eprintln!("  gen-crypto-oracle  spot-check the crypto:hash oracle against pinned OTP");
     eprintln!(
         "  gen-pg-oracle      spot-check the pg oracle against a live pg scope on pinned OTP"
+    );
+    eprintln!(
+        "  gen-distribution-oracle  run the ETF round-trip suite (reproducible \
+         distribution oracle; nonces are non-reproducible so no static wire oracle)"
     );
     eprintln!("  gen-all-oracles    run every gen-X-oracle and aggregate results");
     eprintln!("  verify-fixtures    verify .erl sha256 matches provenance (read-only; CI-safe)");

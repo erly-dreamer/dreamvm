@@ -59,6 +59,21 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 
 ### Deferred (with engineering reason)
 
+- **Node-side reverse-signal hook on local process exit.** When a local
+  process that a remote peer linked to or monitored exits, the peer must be
+  told via `DOP_EXIT` / `DOP_MONITOR_P_EXIT`. The connection-level state to
+  drive this lives in `PeerConnection::{dist_links, dist_monitors}` and the
+  outbound messages are produced by `DistLinkTable::links_to_notify` /
+  `DistMonitorTable::monitors_to_notify`. The *trigger* -- walking those tables
+  when a local process exits and flushing the messages over the peer
+  connection -- belongs in the node coordinator (`dreamvm-node::DreamNode`),
+  which owns both the process exit lifecycle and the `DistClient` pool.
+  Engineering reason: `dreamvm-distribution` is a pure layer-8 wire crate with
+  no exit-lifecycle visibility; the hook cannot live here without inverting the
+  layer dependency. The exact node-side hook: on `exit_process(pid, reason)`,
+  for each `DistClient`/`PeerConnection`, call `links_to_notify(pid, reason)`
+  and `monitors_to_notify(pid, reason)` and `conn.send(...)` each result, then
+  drop the matching entries.
 - **Acceptor (inbound connection handling).** v0.4. Engineering reason: v0.3
   requires DREAM to initiate connections for distributed tests and RPC; fully
   symmetric distribution (both ends initiating) is v0.4 when the cluster topology
@@ -87,8 +102,16 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 - [x] Outbound distribution handshake completing against a live OTP node.
 - [x] Incoming SEND and SEND_SENDER routed to process mailboxes.
 - [x] Incoming EXIT / EXIT2 / PAYLOAD_EXIT routed as `Signal::Exit`.
-- [x] Incoming LINK routed as `Signal::Link`.
+- [x] Incoming LINK routed as `Signal::Link`; the `(local, remote)` pair is
+      recorded in the per-connection `DistLinkTable` for the reverse exit.
+- [x] Incoming MONITOR_P (pid target) routed as `Signal::Monitor`; the
+      `(ref, local, watcher)` triple is recorded in the per-connection
+      `DistMonitorTable` for the reverse DOWN.
 - [x] Incoming MONITOR_P_EXIT / PAYLOAD_MONITOR_P_EXIT routed as `Signal::Down`.
+- [x] DOP_EXIT vs DOP_EXIT2 set `link_exit` correctly; the interp drain removes
+      the link on a link-propagated exit (matches `erl_proc_sig_queue.c:4714`).
+- [x] Incoming UNLINK_ID routed as `Signal::Unlink` + UNLINK_ID_ACK reply.
+- [x] Incoming REG_SEND resolved via the registered-name table and delivered.
 - [x] ETF <-> DREAM term conversion for the common term shapes.
 - [x] All workspace gates green.
 
@@ -104,10 +127,11 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 - [x] Wakeup propagation for remote SEND to Waiting processes: SEND, SEND_SENDER,
       and REG_SEND now push to `pending_wakeups` after delivery.  See
       BEAM-compat deviations section (resolved at C2 fix-pass).
-- [ ] Live-node integration test: deferred to v0.4 with engineering reason --
-      requires a sibling-`erl`-spawn test harness (spawn an OTP node in the test
-      process, run the handshake, verify receipt).  The test structure lands at v0.4
-      with G1 OTP-acceptance integration.  `dreamvm-node.md` matches this deferral.
+- [x] Live-node integration test: `tests/live_node.rs` connects DREAM to an
+      `erl -sname` node and asserts the handshake completes. Gated on
+      `TEST_ERL_SNAME` so it self-skips headless. The mandatory-dflag set
+      (incl. `DFLAG_V4_NC`) is also asserted directly in the `client` unit
+      tests, which run everywhere.
 
 ### C3 deferred to v0.4
 
@@ -131,23 +155,32 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 
 ## Test strategy
 
-- **Differential oracle**: no static TOML oracle file. The OTP distribution
-  protocol is the oracle by construction; conformance is tested via live-node
-  round-trips against the pinned OTP node. A static oracle file would capture
-  snapshot byte sequences from a single handshake session, but the EPMD port
-  assignment and challenge nonces are not reproducible, so the committed-TOML
-  pattern from ADR 0008 does not apply to the transport layer. The live-node
-  integration test ("DREAM connects to a C BEAM node") is the acceptance gate;
-  it is gated behind the `TEST_ERL_SNAME` environment variable and runs against
-  the pinned OTP. Oracle entries (26 oracle count = 0 static; full conformance
-  via round-trip).
-- **Oracle gap**: no static oracle gap to document; the protocol is the oracle.
-  The live-node integration test at C2 is the functional replacement.
-- **Integration tests**: spin up an OTP node (`erl -name ...`), connect from DREAM,
-  exchange messages, verify receipt. Requires a running OTP; gated by `mise` pinned
-  OTP. The live-node integration test lands at C2 as the "DREAM connects to a C
-  BEAM node" acceptance criterion; no `tests/` directory exists yet at C1.
-- **Unit tests**: 19 unit tests at C1 (10 router, 9 term_conv) + 1 doc-test.
+- **Differential oracle**: two complementary halves, no static wire-byte TOML.
+  1. *Reproducible half* -- the `gen-distribution-oracle` xtask subcommand runs
+     the committed ETF round-trip suite
+     (`tests/etf_cross_version_roundtrip.rs`, 41 tests). ETF term encoding is
+     deterministic, so this is a real committed oracle: every supported term
+     shape encodes to the exact OTP wire tag and round-trips losslessly.
+  2. *Non-reproducible half* -- the transport handshake. EPMD port assignment
+     and the handshake challenge nonces differ on every connection, so a
+     committed byte-for-byte wire oracle would assert on noise. A static
+     wire-level oracle is intentionally NOT generated (a valid engineering
+     carve-out from ADR 0008's "captured byte streams" text for the transport
+     layer). Conformance is instead the live-node integration test.
+- **Oracle gap**: the static wire-byte gap is principled (non-reproducible
+  nonces) and covered by the live-node round-trip; the ETF half is a real
+  committed oracle exercised by `cargo xtask gen-distribution-oracle`.
+- **Integration tests**: `tests/live_node.rs` -- connect from DREAM to an
+  `erl -sname` node and assert the handshake completes (the test that catches a
+  missing mandatory dflag such as `DFLAG_V4_NC`). Gated behind the
+  `TEST_ERL_SNAME` environment variable; self-skips when unset so headless CI
+  never fails on it. Requires a running OTP + EPMD; run against the `mise`
+  pinned OTP. The mandatory-flag set itself is also asserted directly in the
+  `client` unit tests (reproducible, runs everywhere).
+- **Unit tests**: router (link_exit threading, REG_SEND name resolution,
+  UNLINK_ID ack, MONITOR_P pid routing), `dist_link_table` / `dist_monitor_table`
+  (reverse DOP_EXIT / DOP_MONITOR_P_EXIT construction), `client` (mandatory
+  dflags), and `term_conv` + 1 doc-test.
 
 ## Runtime stance
 

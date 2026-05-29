@@ -14,9 +14,17 @@
 //!   stores the live `DistConnection`.  One connection per peer at v0.3.
 //! - **Outgoing SEND**: encodes a DREAM `Term` into ETF and dispatches a
 //!   `DOP_SEND` (or `DOP_SEND_SENDER`) control message.
-//! - **Incoming control-message routing**: SEND -> mailbox; EXIT / EXIT2 /
-//!   PAYLOAD_EXIT -> `Signal::Exit`; LINK -> `Signal::Link`; MONITOR_P_EXIT /
-//!   PAYLOAD_MONITOR_P_EXIT -> `Signal::Down`.  All via `router::route_message`.
+//! - **Incoming control-message routing**: SEND / SEND_SENDER -> mailbox;
+//!   REG_SEND -> registered-name lookup -> mailbox; EXIT / PAYLOAD_EXIT ->
+//!   `Signal::Exit { link_exit: true }`; EXIT2 / PAYLOAD_EXIT2 ->
+//!   `Signal::Exit { link_exit: false }`; LINK -> `Signal::Link`; UNLINK_ID ->
+//!   `Signal::Unlink` + UNLINK_ID_ACK reply; MONITOR_P (pid) ->
+//!   `Signal::Monitor`; MONITOR_P_EXIT / PAYLOAD_MONITOR_P_EXIT ->
+//!   `Signal::Down`.  All via `router::route_message`.
+//! - **Per-connection dist link/monitor tables** (`DistLinkTable`,
+//!   `DistMonitorTable`): record the `(local, remote)` link and
+//!   `(ref, local, watcher)` monitor pairs so the node coordinator can send the
+//!   reverse `DOP_EXIT` / `DOP_MONITOR_P_EXIT` when a local process exits.
 //! - **Atom cache**: handled automatically by `erly-erldist-tokio`'s codec.
 //!
 //! # Deferred to v0.5 (with engineering reasons)
@@ -51,10 +59,12 @@
 //! See `docs/crates/dreamvm-distribution.md` for the canonical scope doc.
 
 pub mod client;
+pub mod dist_link_table;
 pub mod error;
 pub mod router;
 pub mod term_conv;
 
 pub use client::DistClient;
+pub use dist_link_table::{DistLinkTable, DistMonitorTable};
 pub use error::DistError;
 pub use router::{RouteOutcome, route_message};
