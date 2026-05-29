@@ -576,6 +576,24 @@ impl Node {
         self.core.borrow_mut().spawn_local_named(name, options)
     }
 
+    /// Terminate a process this node spawned locally, freeing its per-process
+    /// resources: unregister any name it held, fire exit signals to linked
+    /// pids and DOWN to monitoring processes, demonitor what it monitored, and
+    /// unsubscribe its mailbox slot.
+    ///
+    /// This is the teardown counterpart to [`Self::spawn_local_named`]. A host
+    /// crate that spawns a process and then fails to bring it fully up -- e.g.
+    /// `erly-genserver-blocking::spawn_genserver` when `G::init` returns `Err`
+    /// -- calls this so the mailbox slot does not leak. It mirrors OTP, where a
+    /// failed `gen_server:init_it/6` unregisters the name and exits the process
+    /// (`gen_server.erl:2249-2272`), and process exit frees the mailbox.
+    ///
+    /// A no-op for a pid this node never subscribed (foreign or already torn
+    /// down): the underlying registries tolerate absent entries.
+    pub fn terminate_local(&mut self, pid: &Pid) {
+        self.core.borrow_mut().terminate_local(pid);
+    }
+
     // -----------------------------------------------------------------------
     // Send
     // -----------------------------------------------------------------------
@@ -1428,6 +1446,28 @@ impl NodeCore {
         self.mailbox_manager.unsubscribe(pid);
     }
 
+    /// Terminate a process THIS node spawned locally: unregister any name it
+    /// held, then run the full per-process teardown via
+    /// [`Self::unregister_client_pid`] (exit signals, demonitors, mailbox
+    /// unsubscribe).
+    ///
+    /// This mirrors OTP's process-exit cleanup. `gen_server:init_it/6`
+    /// (`gen_server.erl:2249-2272`) unregisters the name BEFORE exiting on every
+    /// init-failure path, then `exit(Reason)` frees the mailbox and all
+    /// per-process resources. The name unregistration is ordered first so a
+    /// parent can immediately re-register without `already_started`; we keep
+    /// that order.
+    pub(crate) fn terminate_local(&mut self, pid: &Pid) {
+        self.named_processes.unregister_pid(pid);
+        self.unregister_client_pid(pid);
+    }
+
+    /// Number of currently-subscribed mailbox slots. Test observability for the
+    /// teardown paths; not part of the production surface.
+    pub(crate) fn subscribed_pid_count(&self) -> usize {
+        self.mailbox_manager.all_pids().len()
+    }
+
     /// Whether an inbound message is an RPC reply for the hosted client whose
     /// pid is `self_pid` (return it to the client's `Rpc`), vs Node traffic to
     /// route normally.
@@ -1699,6 +1739,15 @@ impl Node {
     #[doc(hidden)]
     pub fn _test_process_info_reply(&self, pid: &Pid, item_arg: &Term) -> Term {
         self.core.borrow().build_process_info_reply(pid, item_arg)
+    }
+
+    /// Test seam: number of currently-subscribed mailbox slots.
+    ///
+    /// Lets tests assert that a teardown path (e.g. `terminate_local` on a
+    /// failed gen_server init) frees the mailbox slot rather than leaking it.
+    #[doc(hidden)]
+    pub fn _test_subscribed_pid_count(&self) -> usize {
+        self.core.borrow().subscribed_pid_count()
     }
 
     /// Disconnect from `peer`.
