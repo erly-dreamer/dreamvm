@@ -254,13 +254,13 @@ pub enum DFlag {
 
     /// Peer supports the `ALTACT_SIG_SEND` signal family (op 37, OTP 28+).
     ///
-    /// Set in [`DFlags::default`]. OTP 28+ includes this in
-    /// `DFLAG_DIST_HOPEFULLY` / `DFLAG_DIST_DEFAULT`; OTP 26-27 defines the
-    /// flag (`DFLAG_ALTACT_SIG = 0x20 << 32`) but does NOT include it in
-    /// `DFLAG_DIST_HOPEFULLY` -- that addition was made in OTP 28. Setting it
-    /// in our outgoing set is harmless against OTP 26-27 peers because it is a
-    /// rejectable flag (masked out by the AND negotiation if the peer does not
-    /// set it). When negotiated, op 37 decodes to
+    /// Set in [`DFlags::default`]. Introduced in OTP 28, which defines
+    /// `DFLAG_ALTACT_SIG = 0x20 << 32` and includes it in
+    /// `DFLAG_DIST_HOPEFULLY` / `DFLAG_DIST_DEFAULT`. OTP 26-27 have no such
+    /// flag and no op 37; setting it in our outgoing set is harmless against
+    /// them because it is a rejectable flag (masked out by the AND
+    /// negotiation when the peer does not set it). When negotiated, op 37
+    /// decodes to
     /// [`crate::DistMessage::AltactSigSend`] and a modern peer delivers
     /// alias-targeted and priority signals (e.g. `gen_server:call` replies)
     /// via this op rather than `ALIAS_SEND`.

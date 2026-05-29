@@ -246,28 +246,28 @@ pub enum MsaccClientError {
    single-node CI exercises the happy path but cannot
    reliably interrupt the BIF mid-window to verify
    self-cleanup on error.)*
-2. **`stats()` is non-mutating, but crashes when accounting is
-   disabled.** The `msacc:stats/0` BIF reads
-   `erlang:statistics(microstate_accounting)`, normalises
+2. **`stats()` is non-mutating and works whether or not
+   accounting is currently enabled.** The `msacc:stats/0` BIF
+   reads `erlang:statistics(microstate_accounting)`, normalises
    counter units, and returns. It does not start, stop, or
-   reset accounting. However, when microstate accounting is
-   *disabled* on the remote node,
-   `erlang:statistics(microstate_accounting)` returns the atom
-   `undefined` rather than a list
+   reset accounting. On any standard OTP build (compiled with
+   `ERTS_ENABLE_MSACC`, the default since OTP 19), a `GATHER`
+   request never returns `undefined`: when a thread's TSD is
+   NULL (accounting disabled via `stop/0`), `reply_msacc`
+   fetches the thread's frozen `ErtsMsAcc` struct via
+   `get_msacc()` and replies with its last counter values
+   (`erts/emulator/beam/erl_msacc.c:297-303`). Counters are
+   zeroed only by an explicit `RESET`, never by disable or
+   gather. So `stats()` after a `sample()` (which ends with
+   accounting disabled) returns real measurement data -- the
+   integration test exercises exactly this sequence. The
+   `undefined` return documented in the type spec
    (`erts/preloaded/src/erlang.erl:9388` --
-   `(microstate_accounting) -> [MSAcc_Thread] | undefined`).
-   `msacc:stats/0` then calls `lists:map(Fun, undefined)`
-   (`lib/runtime_tools/src/msacc.erl:307-319`) with no guard,
-   which crashes the remote worker process with `badarg`. The
-   dist transport surfaces this as a `Decode` / `UnexpectedReply`
-   shape (the remote process dies before sending a reply);
-   it is *not* an empty list and is *not* a `NotAvailable`
-   short-circuit. Consumers who cannot guarantee the remote
-   has microstate accounting enabled SHOULD call `available()`
-   before `stats()` -- this is the documented two-call
-   composition. `msacc:available/0` itself wraps the inner
-   call in `try/catch` precisely because the inner call can
-   crash (`lib/runtime_tools/src/msacc.erl:148-154`).
+   `(microstate_accounting) -> [MSAcc_Thread] | undefined`) is
+   the *compile-time* `--disable-microstate-accounting` build
+   case, not runtime disable-via-`stop/0`. `available()` stays
+   useful to detect that compile-time-disabled build, but is
+   not required to avoid a crash on a standard node.
 3. **Window timeouts scale with `duration`.** The internal
    per-call envelope timeout (5s default) is added to the
    `duration` argument for `sample` calls, so the consumer's

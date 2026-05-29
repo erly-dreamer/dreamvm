@@ -664,16 +664,14 @@ subsection above. `AltactSigSend` (op 37) is also in scope
 and implemented; its trace token is carried as a flag bit on
 the opcode rather than a separate `_TT` variant.
 
-The reject list is precise: an unsupported op decodes to
-`DistEvent::UnsupportedOp { op: u8 }` rather than failing the
-connection (e.g. op 4, `DOP_UNLINK`, obsolete since OTP 26),
-so a peer emitting an unrecognised op gets the message ignored
-rather than a closed channel. We do not *emit* unsupported ops.
-Op 5 (`NodeLink`) is the exception: it is not in OTP's
-`enum dop` at dist.h (the comment reads "was here, can be
-reused"), so the implementation surfaces it as
-`DistError::BadOp { op: 5 }` (unknown opcode) rather than
-`UnsupportedOp` (known-but-out-of-scope).
+Unknown and obsolete opcodes are fatal, matching OTP. An
+unrecognised op decodes to `DistError::BadOp { op }`, which the
+`feed_bytes` loop surfaces as `DistEvent::BadFrame` and marks the
+connection failed -- OTP routes the same ops through `goto
+invalid_message` -> `erts_kill_dist_connection`. This covers op 4
+(`DOP_UNLINK`, obsolete since OTP 26's mandatory unlink-id
+protocol) and op 5 (`NodeLink`, marked "was here, can be reused"
+in OTP's `enum dop` at `dist.h`). We do not *emit* unsupported ops.
 
 ### Atom cache support (`DFLAG_DIST_HDR_ATOM_CACHE`)
 
@@ -905,10 +903,6 @@ Events emerging from `Connection::feed_bytes`:
 - `Tick` -- a 4-byte zero-length frame (`dist_util.erl`'s
   tick convention). The adapter resets its inbound-tick
   deadline; the state machine itself owns no clock.
-- `UnsupportedOp { op: u8, raw: Vec<u8> }` -- a
-  control-tuple op outside our v0.1 set. `raw` is the
-  full-frame bytes for forensics; consumers can log and
-  ignore.
 - `BadFrame { source: DistError }` -- a frame that did not
   decode. The state transitions to `Failed`; the adapter
   closes the socket. EOF / socket closure is the adapter's
