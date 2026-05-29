@@ -48,6 +48,31 @@ use crate::{AtomIndex, Pid, Port, Ref};
 // FunClosure
 // ---------------------------------------------------------------------------
 
+/// Distinguishes a local closure from an external `fun M:F/A` reference.
+///
+/// OTP stores this as a bit in the `ErlFunThing` header word; the
+/// `is_local_fun` / `is_external_fun` macros read it
+/// (`erts/emulator/beam/erl_fun.h:87`). The kind drives three observable
+/// behaviours:
+///
+/// - **`erlang:fun_info/2` `type` key**: `local` vs `external`.
+/// - **Display**: local funs print `#Fun<module.index.old_uniq>`; external
+///   funs print `fun module:function/arity`
+///   (`erts/emulator/beam/erl_printf_term.c` FUN_DEF case).
+/// - **Term ordering and `=:=`**: external funs are compared by
+///   module -> function -> arity (not index/old_uniq/env), local funs by
+///   module -> index -> old_uniq -> env, and external funs sort *after*
+///   local funs (`erts/emulator/beam/utils.c:2157-2210`,
+///   `:1257-1278`). Local and external funs are never `=:=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FunKind {
+    /// A closure created by `make_fun3` (NEW_FUN_EXT on the wire).
+    Local,
+    /// An external `fun M:F/A` reference (EXPORT_EXT on the wire), produced
+    /// by an `Export` literal or `erlang:make_fun/3`.
+    External,
+}
+
 /// A BEAM closure term, produced by `make_fun3` and called by `call_fun` /
 /// `call_fun2`.
 ///
@@ -118,6 +143,24 @@ pub struct FunClosure {
     /// (`ErlFunEntry.uniq`), but `#Fun<>` Display uses `old_uniq`, not the
     /// MD5, so DREAM does not need to compute the MD5 for faithful display.
     pub old_uniq: u32,
+    /// Whether this is a local closure or an external `fun M:F/A` reference.
+    ///
+    /// Drives `fun_info/2` `type`, Display, and term ordering / `=:=`. See
+    /// [`FunKind`]. OTP source: `erts/emulator/beam/erl_fun.h:87`
+    /// (`is_external_fun`).
+    pub kind: FunKind,
+    /// Pid of the process that created this closure.
+    ///
+    /// OTP's NEW_FUN_EXT (local funs) carries the creating process's pid,
+    /// stamped at `make_fun` *runtime* -- not compile time
+    /// (`erts/emulator/beam/external.c` `enc_term` NEW_FUN_EXT). DREAM
+    /// populates it in the `make_fun3` interpreter arm from the running
+    /// process's pid. It is `None` for funs that have not (yet) been created
+    /// by a running process: compile-time `Export` literals (external funs,
+    /// EXPORT_EXT, which carry no creator) and funs built by
+    /// `erlang:make_fun/3`. ETF NEW_FUN_EXT encoding requires this pid, so a
+    /// `None` creator means the fun cannot be faithfully encoded.
+    pub creator: Option<Pid>,
 }
 
 // ---------------------------------------------------------------------------
@@ -780,20 +823,32 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         }
 
         // --- fun ---
-        // OTP source: `erts/emulator/beam/erl_printf_term.c` FUN_DEF case (line ~682):
-        // local fun: `#Fun<module_atom.old_index.old_uniq>`.
+        // OTP source: `erts/emulator/beam/erl_printf_term.c` FUN_DEF case (line ~674):
+        //   - local fun:    `#Fun<module_atom.old_index.old_uniq>`.
+        //   - external fun: `fun module:function/arity`.
+        // The branch is `is_local_fun(funp)` -- DREAM keys it off `FunKind`.
         //
-        // OTP prints `ErlFunEntry.old_index` (the FunT table position `i`, set in
-        // `emu_load.c:645-650`). DREAM carries only the chunk `fun_index`
-        // (`FunClosure.index`); the two coincide for compiler-emitted funs. The
-        // divergence (and why we do not thread the table position through the IR
-        // for a print-only field) is documented on `FunClosure.index`.
-        Repr::Fun(c) => {
-            let mod_str = c.module.atom().as_str();
-            write!(f, "#Fun<")?;
-            display_atom(mod_str, f)?;
-            write!(f, ".{}.{}>", c.index, c.old_uniq)
-        }
+        // For local funs OTP prints `ErlFunEntry.old_index` (the FunT table
+        // position `i`, set in `emu_load.c:645-650`). DREAM carries only the
+        // chunk `fun_index` (`FunClosure.index`); the two coincide for
+        // compiler-emitted funs. The divergence (and why we do not thread the
+        // table position through the IR for a print-only field) is documented
+        // on `FunClosure.index`.
+        Repr::Fun(c) => match c.kind {
+            FunKind::Local => {
+                let mod_str = c.module.atom().as_str();
+                write!(f, "#Fun<")?;
+                display_atom(mod_str, f)?;
+                write!(f, ".{}.{}>", c.index, c.old_uniq)
+            }
+            FunKind::External => {
+                write!(f, "fun ")?;
+                display_atom(c.module.atom().as_str(), f)?;
+                write!(f, ":")?;
+                display_atom(c.function.atom().as_str(), f)?;
+                write!(f, "/{}", c.arity)
+            }
+        },
 
         // --- resource ---
         // OTP stores NIF resources as magic references and prints them as `#Ref<...>`.
@@ -1402,10 +1457,66 @@ mod display_tests {
             env: vec![],
             index: 3,
             old_uniq: 99,
+            kind: crate::FunKind::Local,
+            creator: None,
         };
         let t = Term::fun(c);
         // Expected: #Fun<mymod.3.99>
         assert_eq!(display(&t), "#Fun<mymod.3.99>");
+    }
+
+    /// External `fun M:F/A` reference Display: OTP prints `fun module:function/arity`.
+    /// OTP source: erl_printf_term.c FUN_DEF external branch (line ~696).
+    #[test]
+    fn display_fun_external() {
+        use crate::{FunClosure, FunKind};
+        let c = FunClosure {
+            module: atom_idx("lists"),
+            function: atom_idx("map"),
+            arity: 2,
+            fun_label: u32::MAX,
+            env: vec![],
+            index: 0,
+            old_uniq: 0,
+            kind: FunKind::External,
+            creator: None,
+        };
+        assert_eq!(display(&Term::fun(c)), "fun lists:map/2");
+    }
+
+    /// A local fun and an external fun with the same MFA are never `=:=`,
+    /// and the external one sorts after the local one (OTP `utils.c:2209`).
+    #[test]
+    fn fun_local_vs_external_distinct() {
+        use crate::{FunClosure, FunKind};
+        let local = Term::fun(FunClosure {
+            module: atom_idx("m"),
+            function: atom_idx("f"),
+            arity: 1,
+            fun_label: 0,
+            env: vec![],
+            index: 0,
+            old_uniq: 0,
+            kind: FunKind::Local,
+            creator: None,
+        });
+        let external = Term::fun(FunClosure {
+            module: atom_idx("m"),
+            function: atom_idx("f"),
+            arity: 1,
+            fun_label: u32::MAX,
+            env: vec![],
+            index: 0,
+            old_uniq: 0,
+            kind: FunKind::External,
+            creator: None,
+        });
+        assert_ne!(local, external, "local and external funs are never =:=");
+        assert_eq!(
+            local.cmp(&external),
+            Ordering::Less,
+            "external funs sort after local funs"
+        );
     }
 
     /// Repr::Resource Display: DREAM-specific form `#Resource<type_name>`.
@@ -1454,6 +1565,8 @@ mod display_tests {
             env: vec![],
             index: 1,
             old_uniq: 0,
+            kind: FunKind::Local,
+            creator: None,
         });
         let hi = Term::fun(FunClosure {
             module: atom_idx("m"),
@@ -1464,6 +1577,8 @@ mod display_tests {
             env: vec![],
             index: 2,
             old_uniq: 0,
+            kind: FunKind::Local,
+            creator: None,
         });
         // index 1 < index 2, regardless of function/arity.
         assert_eq!(lo.cmp(&hi), Ordering::Less);
@@ -1480,6 +1595,8 @@ mod display_tests {
             env: vec![],
             index: 5,
             old_uniq: 1,
+            kind: FunKind::Local,
+            creator: None,
         });
         let hi = Term::fun(FunClosure {
             module: atom_idx("m"),
@@ -1489,6 +1606,8 @@ mod display_tests {
             env: vec![],
             index: 5,
             old_uniq: 2,
+            kind: FunKind::Local,
+            creator: None,
         });
         assert_eq!(lo.cmp(&hi), Ordering::Less);
     }
@@ -1505,6 +1624,8 @@ mod display_tests {
             env: vec![],
             index: 3,
             old_uniq: 7,
+            kind: FunKind::Local,
+            creator: None,
         });
         let b = Term::fun(FunClosure {
             module: atom_idx("m"),
@@ -1514,6 +1635,8 @@ mod display_tests {
             env: vec![],
             index: 3,
             old_uniq: 7,
+            kind: FunKind::Local,
+            creator: None,
         });
         assert_eq!(a.cmp(&b), Ordering::Equal);
     }
@@ -1638,18 +1761,27 @@ impl PartialEq for Term {
             // Identity types: use cmp() == Equal (normalised comparison
             // matching BEAM =:= for refs/pids/ports).
             (Repr::Ref(_), Repr::Ref(_)) => self.cmp(other) == Ordering::Equal,
-            // Fun: OTP `=:=` on local funs compares the `entry.fun` pointer
-            // (keyed by module + index + old_uniq) plus num_free and the env
-            // elements (`utils.c:1257-1269`). The function name and arity are
-            // derived from the entry, so they do not participate. DREAM mirrors
-            // that identity: equal iff module, index, old_uniq, and env match.
+            // Fun: OTP `=:=` keys off the fun kind (`utils.c:1257-1278`):
+            //   - local funs compare the `entry.fun` pointer (module + index +
+            //     old_uniq) plus num_free and the env elements; the function
+            //     name and arity are derived from the entry, so they do not
+            //     participate.
+            //   - external funs compare the `entry.exp` pointer (module +
+            //     function + arity); they carry no env.
+            //   - a local fun is never `=:=` an external fun (different kinds).
             // This keeps `=:=` consistent with `cmp` (Ord/Eq contract).
-            (Repr::Fun(a), Repr::Fun(b)) => {
-                a.module == b.module
-                    && a.index == b.index
-                    && a.old_uniq == b.old_uniq
-                    && a.env == b.env
-            }
+            (Repr::Fun(a), Repr::Fun(b)) => match (a.kind, b.kind) {
+                (FunKind::Local, FunKind::Local) => {
+                    a.module == b.module
+                        && a.index == b.index
+                        && a.old_uniq == b.old_uniq
+                        && a.env == b.env
+                }
+                (FunKind::External, FunKind::External) => {
+                    a.module == b.module && a.function == b.function && a.arity == b.arity
+                }
+                _ => false,
+            },
             (Repr::Port(_), Repr::Port(_)) => self.cmp(other) == Ordering::Equal,
             (Repr::Pid(_), Repr::Pid(_)) => self.cmp(other) == Ordering::Equal,
             // Resource: identity equality (same Arc allocation).
@@ -1789,18 +1921,31 @@ impl Ord for Term {
             // ordering to Erlang comparison operators.
             (Repr::Ref(_), Repr::Resource(_)) => Ordering::Less,
             (Repr::Resource(_), Repr::Ref(_)) => Ordering::Greater,
-            // Fun: OTP compares local funs by module -> index -> old_uniq ->
-            // num_free -> env elements (`utils.c:2164-2191`). The fun's
-            // function name and arity do NOT participate -- they are derived
-            // from the entry, which is keyed by (module, index, old_uniq).
-            // DREAM mirrors that chain exactly; `env.len()` is `num_free`.
-            (Repr::Fun(a), Repr::Fun(b)) => a
-                .module
-                .cmp(&b.module)
-                .then_with(|| a.index.cmp(&b.index))
-                .then_with(|| a.old_uniq.cmp(&b.old_uniq))
-                .then_with(|| a.env.len().cmp(&b.env.len()))
-                .then_with(|| a.env.iter().cmp(b.env.iter())),
+            // Fun: OTP keys comparison off the fun kind (`utils.c:2157-2210`):
+            //   - local vs local:    module -> index -> old_uniq -> num_free
+            //     -> env elements. The function name and arity do NOT
+            //     participate -- they are derived from the entry, which is
+            //     keyed by (module, index, old_uniq). `env.len()` is num_free.
+            //   - external vs external: module -> function -> arity.
+            //   - local vs external: external funs sort *after* local funs
+            //     (`is_external_fun(f1) - is_external_fun(f2)`).
+            (Repr::Fun(a), Repr::Fun(b)) => match (a.kind, b.kind) {
+                (FunKind::Local, FunKind::Local) => a
+                    .module
+                    .cmp(&b.module)
+                    .then_with(|| a.index.cmp(&b.index))
+                    .then_with(|| a.old_uniq.cmp(&b.old_uniq))
+                    .then_with(|| a.env.len().cmp(&b.env.len()))
+                    .then_with(|| a.env.iter().cmp(b.env.iter())),
+                (FunKind::External, FunKind::External) => a
+                    .module
+                    .cmp(&b.module)
+                    .then_with(|| a.function.cmp(&b.function))
+                    .then_with(|| a.arity.cmp(&b.arity)),
+                // External funs compare greater than local ones.
+                (FunKind::Local, FunKind::External) => Ordering::Less,
+                (FunKind::External, FunKind::Local) => Ordering::Greater,
+            },
             (Repr::Port(a), Repr::Port(b)) => compare_ports(a, b),
             // Resource: order by Arc pointer address for a deterministic total order.
             // Two Resources from the same Arc compare Equal (consistent with Eq).

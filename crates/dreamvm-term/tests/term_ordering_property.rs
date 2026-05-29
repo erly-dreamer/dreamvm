@@ -26,7 +26,7 @@
 //! comparisons. Do not block the current tests on the oracle -- they check
 //! algebraic invariants that hold regardless of the BEAM reference.
 
-use dreamvm_term::{AtomIndex, FunClosure, Pid, Port, Ref, Repr, Term};
+use dreamvm_term::{AtomIndex, FunClosure, FunKind, Pid, Port, Ref, Repr, Term};
 use proptest::prelude::*;
 
 // ---------------------------------------------------------------------------
@@ -77,6 +77,11 @@ fn make_fun_term(
         env,
         index,
         old_uniq,
+        // The ordering property generator exercises local closures; external
+        // funs follow a distinct (module -> function -> arity) chain covered
+        // by the unit tests in `term.rs`.
+        kind: FunKind::Local,
+        creator: None,
     })
 }
 
