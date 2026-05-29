@@ -97,10 +97,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
 use dreamvm_process::{
-    ExitReason, MonitorRef, NameRegError, ProcessPriority, ProcessStatus, ProcessTable, Signal,
-    SignalDispatch, SpawnIntent, SpawnOpts,
+    ExitReason, MonitorRef, NameRegError, ProcessPriority, ProcessStatus, ProcessTable, RegName,
+    Signal, SignalDispatch, SpawnIntent, SpawnOpts,
 };
-use dreamvm_term::{Pid, Ref, Repr, Term};
+use dreamvm_term::{Pid, Port, Ref, Repr, Term};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
 // ---------------------------------------------------------------------------
@@ -295,7 +295,10 @@ fn bif_send(
             // `erts_whereis_name` to get the target PID, then delivers
             // to the mailbox. Unregistered names silently drop (no error)
             // on a single node with no distribution.
-            if let Some(target_pid) = table.whereis_name(name_idx)
+            // Only a pid target has a process mailbox; a name bound to a port
+            // has no mailbox in this single-node path, so it drops like an
+            // unregistered name.
+            if let Some(RegName::Pid(target_pid)) = table.whereis_name(name_idx)
                 && table.send(&target_pid, msg.clone())
             {
                 table.pending_wakeups.push(target_pid);
@@ -412,8 +415,9 @@ fn bif_send_3(
             }
         }
         Repr::Atom(name_idx) => {
-            // Send-by-registered-name: same resolution as send/2.
-            if let Some(target_pid) = table.whereis_name(name_idx)
+            // Send-by-registered-name: same resolution as send/2. Only a pid
+            // target has a mailbox; a port-bound name drops here.
+            if let Some(RegName::Pid(target_pid)) = table.whereis_name(name_idx)
                 && table.send(&target_pid, msg)
             {
                 table.pending_wakeups.push(target_pid);
@@ -2087,23 +2091,25 @@ pub const WHEREIS_COST: u32 = 1;
 /// Reduction cost for `erlang:registered/0`.
 pub const REGISTERED_COST: u32 = 2;
 
-/// `erlang:register/2` -- register a local name for a process.
+/// `erlang:register/2` -- register a local name for a process or port.
 ///
-/// Arguments: `Name` (atom), `Pid`.
+/// Arguments: `Name` (atom), `PidOrPort`.
 /// Returns `true` on success.
 ///
 /// Raises `error:badarg` if:
 /// - `Name` is not an atom.
 /// - `Name` is the atom `undefined`.
 /// - `Name` is already registered.
-/// - `Pid` is not a live local process.
-/// - The process identified by `Pid` already has a registered name.
+/// - `PidOrPort` is neither a (live, local) pid nor a port.
+/// - The pid/port identified by `PidOrPort` already has a registered name.
 ///
 /// OTP source: `erts/emulator/beam/bif.c::register_2` -- calls
 /// `erts_register_name`; raises `BADARG | EXF_HAS_EXT_INFO` on failure.
 /// `erts/emulator/beam/register.c::erts_register_name` -- validates
-/// `is_not_atom(name) || name == am_undefined` and checks
-/// `proc->common.u.alive.reg` for the already-named guard.
+/// `is_not_atom(name) || name == am_undefined`, accepts an internal pid OR
+/// an internal port (`is_not_internal_pid(id) && is_not_internal_port(id)`
+/// rejects everything else), and checks `proc->common.u.alive.reg` /
+/// `r.pt->common.u.alive.reg` for the already-named guard.
 #[bif(
     module = "erlang",
     name = "register",
@@ -2127,13 +2133,16 @@ fn bif_register(
     if is_atom_named(&name, "undefined") {
         return Err(Exception::badarg_no_interner());
     }
-    // Pid must be a local Pid.
-    let target_erl: ErlPid = match &pid_term.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    // OTP `register.c::erts_register_name` accepts an internal pid OR an
+    // internal port (`is_not_internal_pid(id) && is_not_internal_port(id)`
+    // rejects anything else).
+    let result = match &pid_term.0 {
+        Repr::Pid(p) => table.register_name(name_idx, p.inner().clone()),
+        Repr::Port(p) => table.register_port(name_idx, p.inner().clone()),
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    match table.register_name(name_idx, target_erl) {
+    match result {
         Ok(()) => Ok(cached_atom!("true")),
         Err(NameRegError::NameAlreadyRegistered)
         | Err(NameRegError::PidAlreadyNamed)
@@ -2182,13 +2191,14 @@ fn bif_unregister_name(
 // erlang:whereis/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:whereis/1` -- return the Pid registered under `Name`.
+/// `erlang:whereis/1` -- return the pid or port registered under `Name`.
 ///
-/// Returns the `Pid` if registered, or the atom `undefined` if not.
+/// Returns the `Pid` or `Port` if registered, or the atom `undefined` if not.
 /// Does NOT raise `badarg` for an unregistered name; only for a non-atom arg.
 ///
 /// OTP source: `erts/emulator/beam/bif.c::whereis_1` -- `is_not_atom` check
-/// then `erts_whereis_name_to_id`; returns `am_undefined` when not found
+/// then `erts_whereis_name_to_id`, which returns either `rp->p->common.id`
+/// (a pid) or `rp->pt->common.id` (a port), or `am_undefined` when not found
 /// (`register.c::erts_whereis_name_to_id` initialises `res = am_undefined`).
 #[bif(
     module = "erlang",
@@ -2202,8 +2212,11 @@ fn bif_whereis(_caller: &Pid, name: Term, table: &mut ProcessTable) -> Result<Te
         Repr::Atom(a) => a.clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
+    // OTP `erts_whereis_name_to_id` returns either a pid (`rp->p->common.id`)
+    // or a port (`rp->pt->common.id`); `am_undefined` when not registered.
     match table.whereis_name(&name_idx) {
-        Some(erl_pid) => Ok(Term(Repr::Pid(Pid::new(erl_pid)))),
+        Some(RegName::Pid(erl_pid)) => Ok(Term(Repr::Pid(Pid::new(erl_pid)))),
+        Some(RegName::Port(erl_port)) => Ok(Term(Repr::Port(Port::new(erl_port)))),
         None => Ok(cached_atom!("undefined")),
     }
 }
@@ -4090,6 +4103,34 @@ mod tests {
         assert!(
             matches!(&where_result.0, Repr::Pid(p) if p.inner() == &target_erl),
             "whereis/1 must return the registered pid"
+        );
+    }
+
+    /// register/2 accepts a PORT (OTP register.c::erts_register_name) and
+    /// whereis/1 returns it. Ports were previously rejected as `badarg`.
+    #[test]
+    fn register_whereis_port_roundtrip() {
+        use erly_symbols::Port as ErlPort;
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let node = "nonode@nohost".parse::<Atom>().unwrap();
+        let erl_port = ErlPort::new(node, 42, 0);
+        let port_term = Term(Repr::Port(Port::new(erl_port.clone())));
+        let name = Term(Repr::Atom(at.intern("my_port").unwrap()));
+
+        // register/2 with a port returns true.
+        let reg_result = bif_register_inner(&caller, name.clone(), port_term, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&reg_result, "true"),
+            "register/2 must accept a port and return true"
+        );
+
+        // whereis/1 returns the port.
+        let where_result = bif_whereis_inner(&caller, name, &mut pt).unwrap();
+        assert!(
+            matches!(&where_result.0, Repr::Port(p) if p.inner() == &erl_port),
+            "whereis/1 must return the registered port"
         );
     }
 
