@@ -151,11 +151,22 @@ fn integer_small_big_boundary() {
     // OTP's MAX_SMALL = 2^59 - 1, MIN_SMALL = -2^59 (64-bit). Values inside
     // hash via the small path; outside via the bignum path. DREAM stores
     // all of these as Repr::Int(i64); the classification is value-based.
+    //
+    // 2^31 and 2^63 are pinned alongside 2^59 to lock the value-based-boundary
+    // invariant at every OTP small/big transition that matters (K2): the
+    // term_to_binary ETF encoding flips to a bignum tag at 2^31 (see
+    // term_to_binary_small_big_boundary below), while phash2's small/big
+    // classification flips at 2^59. phash2 must agree with OTP at both
+    // regardless of DREAM's i64 storage.
+    assert_golden(&int(1 << 31), 14246037, 2832818325); // 2^31
     assert_golden(&int((1 << 59) - 1), 27520264, 1638133000); // max small
     assert_golden(&int(-(1 << 59)), 35173814, 2316875190); // min small
     assert_golden(&int(1 << 59), 26969617, 2442888721); // first bignum
     assert_golden(&int(i64::MAX), 28179613, 2712534173); // i64::MAX
     assert_golden(&int(i64::MIN), 126213383, 1736826119);
+    // 2^63 exceeds i64::MAX, so DREAM stores it as a BigInt; the bignum-path
+    // hash must still match OTP.
+    assert_golden(&bignum("9223372036854775808"), 39852678, 710941318); // 2^63
 }
 
 #[test]
@@ -423,4 +434,52 @@ fn port_hashes_64bit_number() {
     let term = Term(Repr::Port(p.into()));
     assert_eq!(full_hash(&term), 2167609773);
     assert_eq!(phash2_1(&term), 20126125);
+}
+
+// ---------------------------------------------------------------------------
+// term_to_binary at the small/big ETF encoding boundary (K2)
+//
+// OTP's term_to_binary classifies integers by VALUE, not by runtime storage:
+// an integer in INTEGER_EXT range (signed 32-bit, |n| <= 2^31 - 1) is encoded
+// with tag 98 (INTEGER_EXT); anything larger -- even a value DREAM still keeps
+// in a single i64 -- is encoded as SMALL_BIG_EXT (tag 110). This locks the
+// value-based-boundary invariant on the encode side, complementing the phash2
+// boundary entries above. Every byte sequence here is what OTP-28.3 actually
+// emitted for `erlang:term_to_binary(N)`; if any assertion fails, DREAM's ETF
+// encoder has diverged from C BEAM -- fix the encoder, never the golden bytes.
+// ---------------------------------------------------------------------------
+
+fn term_to_binary_bytes(t: &Term) -> Vec<u8> {
+    let r =
+        (find_bif("term_to_binary", 1).func)(std::slice::from_ref(t)).expect("term_to_binary/1 ok");
+    match r.0 {
+        Repr::Binary(bytes) => bytes,
+        other => panic!("term_to_binary/1 returned non-binary: {other:?}"),
+    }
+}
+
+#[test]
+fn term_to_binary_small_big_boundary() {
+    // 2^31 - 1 = 2147483647: last value that fits INTEGER_EXT (tag 98).
+    assert_eq!(
+        term_to_binary_bytes(&int((1 << 31) - 1)),
+        vec![131, 98, 127, 255, 255, 255],
+    );
+    // 2^31 = 2147483648: crosses the INTEGER_EXT range, so OTP emits
+    // SMALL_BIG_EXT (tag 110, 4 value bytes, sign 0), even though DREAM still
+    // stores it in an i64. This is the encode-side value boundary.
+    assert_eq!(
+        term_to_binary_bytes(&int(1 << 31)),
+        vec![131, 110, 4, 0, 0, 0, 0, 128],
+    );
+    // 2^59 (first phash2 "big"): SMALL_BIG_EXT, 8 value bytes.
+    assert_eq!(
+        term_to_binary_bytes(&int(1 << 59)),
+        vec![131, 110, 8, 0, 0, 0, 0, 0, 0, 0, 0, 8],
+    );
+    // 2^63 exceeds i64::MAX -> DREAM BigInt; SMALL_BIG_EXT, 8 value bytes.
+    assert_eq!(
+        term_to_binary_bytes(&bignum("9223372036854775808")),
+        vec![131, 110, 8, 0, 0, 0, 0, 0, 0, 0, 0, 128],
+    );
 }
