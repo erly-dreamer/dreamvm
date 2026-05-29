@@ -289,16 +289,17 @@ Decoders: `parse_suspend_reply(term, call) -> Result<(), SysError>`,
 
 ```text
 pub enum SysError {
-    UnexpectedReply { call: &'static str, term: Box<Term> },
-    DecodeStatus    { call: &'static str, got: TermDescription },
-    DecodeStatistics { call: &'static str, got: TermDescription },
+    BadRpc              { call: &'static str, reason: Box<Term> },
+    UnexpectedReply     { call: &'static str, term: Box<Term> },
+    DecodeStatus        { call: &'static str, got: TermDescription },
+    DecodeStatistics    { call: &'static str, got: TermDescription },
     MissingStatisticsKey { call: &'static str, key: &'static str },
 }
 ```
 
 The blocking wrapping (`erly-sys-blocking::SysClientError`) re-surfaces all
-four variants verbatim and adds four blocking-only variants
-(`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
+five variants verbatim and adds five blocking-only variants
+(`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).
 `From<SysError>` lets blocking methods `?`-propagate.
 
 `TermDescription` is defined in `erly-etf` and re-exported from
