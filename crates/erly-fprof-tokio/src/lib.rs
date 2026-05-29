@@ -76,5 +76,8 @@ pub use erly_erldist_tokio::ConnectOptions;
 /// Internal helpers, exposed for tests only.
 #[doc(hidden)]
 pub mod _internals {
-    pub use crate::client::{DEFAULT_RPC_TIMEOUT, DEFAULT_TRACE_FILE, fprof_sample_sleep_timeout};
+    pub use crate::client::{
+        DEFAULT_RPC_TIMEOUT, DEFAULT_TRACE_FILE, bootstrap_gleader_on_rpc,
+        fprof_sample_sleep_timeout,
+    };
 }

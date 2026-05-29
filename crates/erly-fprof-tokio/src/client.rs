@@ -85,8 +85,16 @@ impl FprofTokioClient<erly_erldist_tokio::DistConnection> {
         // Bootstrap: run one synchronous whereis(user) RPC against the raw
         // adapter before handing it to AsyncClient. This must happen before
         // the driver task owns the adapter.
+        //
+        // The bootstrap is bounded by fprof's 30s budget. The driver task --
+        // and with it the per-call timeout installed by `set_rpc_timeout`
+        // below -- does not exist yet, so the bound has to live here; without
+        // it a slow or overloaded peer that never answers `whereis(user)`
+        // would hang `connect` forever. The blocking sibling sets its
+        // round-trip deadline before the bootstrap for the same reason
+        // (`erly-fprof-blocking::FprofClient::connect`).
         let mut conn = conn;
-        bootstrap_gleader_on_rpc(&mut conn, &mut rpc).await?;
+        bootstrap_gleader_on_rpc(&mut conn, &mut rpc, DEFAULT_RPC_TIMEOUT).await?;
         // Override the default timeout to fprof's 30s budget before spawning.
         let inner = AsyncClient::spawn(conn, rpc);
         let mut client = Self(inner, peer_info);
@@ -279,11 +287,19 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
 /// Mirroring `erly-fprof-blocking::bootstrap_default_gleader` but driving
 /// the adapter asynchronously via its `send` + `poll` methods rather than
 /// through `BlockingClient`.
-async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
+///
+/// Bounded by `timeout`: the `AsyncClient` driver task (which owns the
+/// per-call deadline) does not exist yet, so the bound is applied here.
+/// On elapse a [`FprofTokioClientError::RpcTimeout`] is returned. Dropping
+/// the inner future on timeout is safe -- it owns `adapter`/`rpc` locally
+/// via `&mut` borrows, so cancellation leaves no half-built client state.
+#[doc(hidden)]
+pub async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
     adapter: &mut A,
     rpc: &mut Rpc,
+    timeout: Duration,
 ) -> Result<(), FprofTokioClientError> {
-    const WHEREIS_LABEL: &str = "erlang:whereis(user)";
+    const WHEREIS_LABEL: &str = "erlang:whereis(user) (gleader bootstrap)";
 
     let user_atom = Atom::from_utf8(b"user").expect("statically-known atom");
     let erlang_atom = Atom::from_utf8(b"erlang").expect("statically-known atom");
@@ -299,7 +315,19 @@ async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
         .await
         .map_err(|e| FprofTokioClientError::Adapter(Box::new(e)))?;
 
-    let reply = drive_one_rpc(adapter, rpc, pending_id, WHEREIS_LABEL).await?;
+    let reply = match tokio::time::timeout(
+        timeout,
+        drive_one_rpc(adapter, rpc, pending_id, WHEREIS_LABEL),
+    )
+    .await
+    {
+        Ok(result) => result?,
+        Err(_elapsed) => {
+            return Err(FprofTokioClientError::RpcTimeout {
+                call: WHEREIS_LABEL,
+            });
+        }
+    };
 
     if let Some(reason) = is_badrpc(&reply) {
         return Err(FprofTokioClientError::BadRpc {
