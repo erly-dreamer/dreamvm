@@ -29,8 +29,8 @@ use erly_node_blocking::{
     NodeConfig, NodeMode,
 };
 use erly_supervisor_host_blocking::{
-    ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown, StartFn, SupervisorHost,
-    SupervisorHostError,
+    ChildSpec, ChildStatus, ChildType, Modules, RestartStrategy, RestartType, Shutdown, StartFn,
+    SupervisorHost, SupervisorHostError,
 };
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
@@ -229,7 +229,7 @@ fn one_for_one_permanent_restarts_on_abnormal() {
     // To get the actual ref we'd need to expose it or go through the mailbox.
     // Instead: call handle_mailbox_event with an Exit signal for the child's pid.
     let which = sup.which_children();
-    let child_pid = which[0].pid.clone().expect("child is running");
+    let child_pid = which[0].pid().expect("child is running").clone();
 
     let exit_event = MailboxEvent::Exit {
         from: child_pid,
@@ -259,7 +259,7 @@ fn one_for_one_permanent_restarts_on_normal() {
     };
     sup.start_child(&mut node, spec).unwrap();
     let which = sup.which_children();
-    let child_pid = which[0].pid.clone().unwrap();
+    let child_pid = which[0].pid().unwrap().clone();
 
     let exit_event = MailboxEvent::Exit {
         from: child_pid,
@@ -290,7 +290,7 @@ fn transient_restarts_on_abnormal() {
     };
     sup.start_child(&mut node, spec).unwrap();
     let which = sup.which_children();
-    let child_pid = which[0].pid.clone().unwrap();
+    let child_pid = which[0].pid().unwrap().clone();
 
     let exit_event = MailboxEvent::Exit {
         from: child_pid,
@@ -318,7 +318,7 @@ fn transient_not_restarted_on_normal() {
     };
     sup.start_child(&mut node, spec).unwrap();
     let which = sup.which_children();
-    let child_pid = which[0].pid.clone().unwrap();
+    let child_pid = which[0].pid().unwrap().clone();
 
     let exit_event = MailboxEvent::Exit {
         from: child_pid,
@@ -349,7 +349,7 @@ fn transient_not_restarted_on_shutdown() {
     };
     sup.start_child(&mut node, spec).unwrap();
     let which = sup.which_children();
-    let child_pid = which[0].pid.clone().unwrap();
+    let child_pid = which[0].pid().unwrap().clone();
 
     let exit_event = MailboxEvent::Exit {
         from: child_pid,
@@ -381,7 +381,7 @@ fn temporary_never_restarted_spec_removed() {
     };
     sup.start_child(&mut node, spec).unwrap();
     let which = sup.which_children();
-    let child_pid = which[0].pid.clone().unwrap();
+    let child_pid = which[0].pid().unwrap().clone();
 
     let exit_event = MailboxEvent::Exit {
         from: child_pid,
@@ -432,9 +432,9 @@ fn one_for_all_restarts_all_on_failure() {
         .iter()
         .find(|c| c.id == atom("worker_a"))
         .unwrap()
-        .pid
-        .clone()
-        .unwrap();
+        .pid()
+        .unwrap()
+        .clone();
 
     let exit_event = MailboxEvent::Exit {
         from: pid_a,
@@ -489,9 +489,9 @@ fn rest_for_one_restarts_rest() {
         .iter()
         .find(|c| c.id == atom("b"))
         .unwrap()
-        .pid
-        .clone()
-        .unwrap();
+        .pid()
+        .unwrap()
+        .clone();
 
     let exit_event = MailboxEvent::Exit {
         from: pid_b,
@@ -547,7 +547,7 @@ fn simple_one_for_one_dynamic_child_restarts() {
     assert_eq!(*counter.lock().unwrap(), 1);
 
     let which = sup.which_children();
-    let child_pid = which[0].pid.clone().unwrap();
+    let child_pid = which[0].pid().unwrap().clone();
 
     let exit_event = MailboxEvent::Exit {
         from: child_pid,
@@ -583,7 +583,7 @@ fn intensity_exceeded_stops_supervisor() {
     let mut exceeded = false;
     for _ in 0..5 {
         let which = sup.which_children();
-        let Some(Some(pid)) = which.first().map(|c| c.pid.clone()) else {
+        let Some(pid) = which.first().and_then(|c| c.pid().cloned()) else {
             break;
         };
         let event = MailboxEvent::Exit {
@@ -668,7 +668,7 @@ fn which_children_returns_full_snapshot() {
     assert_eq!(nested.child_type, ChildType::Supervisor);
     // OTP's which_children 4th element is the modules list, not restart_type.
     assert_eq!(nested.modules, Modules::List(vec![atom("nested_sup_mod")]));
-    assert!(nested.pid.is_some());
+    assert!(nested.pid().is_some());
 
     let tmp = which.iter().find(|c| c.id == atom("temp_worker")).unwrap();
     assert_eq!(tmp.child_type, ChildType::Worker);
@@ -765,9 +765,9 @@ fn one_for_all_temporary_sibling_removed_not_restarted() {
         .iter()
         .find(|c| c.id == atom("perm"))
         .unwrap()
-        .pid
-        .clone()
-        .unwrap();
+        .pid()
+        .unwrap()
+        .clone();
     sup.handle_mailbox_event(
         MailboxEvent::Exit {
             from: pid_perm,
@@ -823,9 +823,9 @@ fn rest_for_one_temporary_after_failed_removed_not_restarted() {
         .iter()
         .find(|c| c.id == atom("b"))
         .unwrap()
-        .pid
-        .clone()
-        .unwrap();
+        .pid()
+        .unwrap()
+        .clone();
     sup.handle_mailbox_event(
         MailboxEvent::Exit {
             from: pid_b,
@@ -1114,7 +1114,7 @@ fn one_for_all_group_restart_waits_for_each_death() {
     assert_eq!(*restart_count.lock().unwrap(), 3); // 3 initial starts
 
     // Kill child `a` directly; the supervisor sees its DOWN and restarts all.
-    let a_pid = sup.which_children()[0].pid.clone().unwrap();
+    let a_pid = sup.which_children()[0].pid().unwrap().clone();
     node.exit(a_pid, Term::Atom(atom("crash"))).unwrap();
     let down = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
     sup.handle_mailbox_event(down, &mut node).unwrap();
@@ -1126,5 +1126,117 @@ fn one_for_all_group_restart_waits_for_each_death() {
     assert_eq!(
         counts.active, 3,
         "all three children alive after group restart"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// try_again_restart (OTP supervisor.erl:1536-1569)
+// ---------------------------------------------------------------------------
+
+/// A `start_fn` whose first `fail_until` (re-)start attempts return an error;
+/// subsequent attempts subscribe a real child and succeed. The INITIAL start is
+/// always allowed to succeed so the supervisor can be populated.
+fn flaky_start_fn(fail_window: Arc<Mutex<u32>>) -> StartFn {
+    let calls = Arc::new(Mutex::new(0u32));
+    Arc::new(move |node: &mut Node| {
+        let mut n = calls.lock().unwrap();
+        *n += 1;
+        let nth = *n;
+        drop(n);
+        // First call: initial start, always succeeds.
+        if nth == 1 {
+            return subscribed_start_fn(node);
+        }
+        let mut remaining = fail_window.lock().unwrap();
+        if *remaining > 0 {
+            *remaining -= 1;
+            return Err(SupervisorHostError::ChildStartFailed {
+                id: atom("flaky"),
+                source: Box::new(SupervisorHostError::ChildNotFound { id: atom("flaky") }),
+            });
+        }
+        drop(remaining);
+        subscribed_start_fn(node)
+    })
+}
+
+/// A transient start failure does NOT tear the supervisor down: the child
+/// enters the `Restarting` state, the supervisor stays responsive, and a
+/// subsequent `drive_retries` recovers it (OTP `try_again_restart`).
+#[test]
+fn start_failure_defers_retry_instead_of_collapsing() {
+    let fail_window = Arc::new(Mutex::new(1u32)); // fail the first RESTART once
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 10, 60);
+
+    let spec = ChildSpec {
+        id: atom("flaky"),
+        start_fn: flaky_start_fn(Arc::clone(&fail_window)),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::Timeout(5_000),
+        child_type: ChildType::Worker,
+        modules: test_modules(),
+    };
+    let pid = sup.start_child(&mut node, spec).unwrap();
+
+    // Crash the child: the restart attempt fails once. The supervisor must NOT
+    // return Err (no collapse); the child enters Restarting.
+    node.exit(pid, Term::Atom(atom("crash"))).unwrap();
+    let down = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
+    sup.handle_mailbox_event(down, &mut node)
+        .expect("a transient start failure must not collapse the supervisor");
+
+    assert!(
+        sup.has_pending_retries(),
+        "child must be awaiting a deferred retry"
+    );
+    let which = sup.which_children();
+    assert_eq!(
+        which[0].status,
+        ChildStatus::Restarting,
+        "which_children must report the child as Restarting"
+    );
+
+    // The consumer drives the retry; this time the start succeeds.
+    sup.drive_retries(&mut node).unwrap();
+    assert!(!sup.has_pending_retries(), "retry should have succeeded");
+    assert_eq!(sup.count_children().active, 1);
+    assert!(matches!(
+        sup.which_children()[0].status,
+        ChildStatus::Running(_)
+    ));
+}
+
+/// A child that keeps failing to start eventually trips the intensity limit
+/// across repeated `drive_retries` calls, rather than retrying forever.
+#[test]
+fn repeated_retry_failures_trip_intensity() {
+    let fail_window = Arc::new(Mutex::new(100u32)); // effectively always fail
+    let mut node = test_node();
+    // Allow one restart in the window; the retries past that trip intensity.
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 1, 60);
+
+    let spec = ChildSpec {
+        id: atom("flaky"),
+        start_fn: flaky_start_fn(Arc::clone(&fail_window)),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::Timeout(5_000),
+        child_type: ChildType::Worker,
+        modules: test_modules(),
+    };
+    let pid = sup.start_child(&mut node, spec).unwrap();
+
+    node.exit(pid, Term::Atom(atom("crash"))).unwrap();
+    let down = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
+    // First restart attempt (records 1 restart) fails -> Restarting, no error.
+    sup.handle_mailbox_event(down, &mut node).unwrap();
+    assert!(sup.has_pending_retries());
+
+    // The retry records another restart; with max_restarts=1 the window is
+    // already full, so the retry trips the intensity limit.
+    let err = sup.drive_retries(&mut node).unwrap_err();
+    assert!(
+        matches!(err, SupervisorHostError::MaxRestartIntensityExceeded { .. }),
+        "repeated start failures must eventually trip intensity, got {err:?}"
     );
 }

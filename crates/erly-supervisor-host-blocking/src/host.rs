@@ -138,6 +138,7 @@ impl SupervisorHost {
         self.children.push(ChildEntry {
             spec,
             pid: Some(pid.clone()),
+            restarting: false,
         });
         self.set_monitor(node, idx)?;
         Ok(pid)
@@ -161,6 +162,7 @@ impl SupervisorHost {
         self.children.push(ChildEntry {
             spec,
             pid: Some(pid.clone()),
+            restarting: false,
         });
         self.set_monitor(node, idx)?;
         Ok(pid)
@@ -214,7 +216,11 @@ impl SupervisorHost {
                 } else {
                     e.spec.id.clone()
                 },
-                pid: e.pid.clone(),
+                status: match (&e.pid, e.restarting) {
+                    (Some(pid), _) => ChildStatus::Running(pid.clone()),
+                    (None, true) => ChildStatus::Restarting,
+                    (None, false) => ChildStatus::NotRunning,
+                },
                 child_type: e.spec.child_type,
                 modules: e.spec.modules.clone(),
             })
@@ -324,6 +330,59 @@ impl SupervisorHost {
         let _ = events;
         let _ = node;
         Ok(())
+    }
+
+    /// Whether any child is in the `restarting` state awaiting a deferred retry.
+    ///
+    /// When `true`, the consumer should call [`SupervisorHost::drive_retries`]
+    /// on its next loop tick to attempt the pending (re-)starts. This is the
+    /// blocking-host analogue of OTP's `{try_again_restart, ...}` cast sitting
+    /// in the supervisor's own mailbox (`supervisor.erl:1567-1569`).
+    pub fn has_pending_retries(&self) -> bool {
+        self.children.iter().any(|e| e.restarting)
+    }
+
+    /// Retry the deferred (re-)starts of every child currently in the
+    /// `restarting` state, in insertion order.
+    ///
+    /// OTP yields control back to its `gen_server` loop between a failed start
+    /// and the retry so the supervisor stays responsive (`supervisor.erl:1476-
+    /// 1483`); the blocking host has no self-mailbox, so the consumer drives
+    /// the retry by calling this on each loop tick while
+    /// [`SupervisorHost::has_pending_retries`] holds. Each successful retry
+    /// clears the child's `restarting` flag and re-monitors it; a retry that
+    /// fails again leaves the child `restarting` for the next tick.
+    ///
+    /// Each `drive_retries` call records ONE restart against the intensity
+    /// tracker (matching OTP's single `add_restart` per `restart/2` retry pass,
+    /// `supervisor.erl:1473`), so a child that keeps failing to start eventually
+    /// trips `MaxRestartIntensityExceeded`.
+    ///
+    /// The retry resumes the forward start pass (`start_children_from`) from the
+    /// first non-running child: for a group strategy this re-starts the failed
+    /// child AND the not-yet-started tail of the group (OTP re-runs the whole
+    /// `restart(Strategy, Child, State)` on the `try_again_restart` cast,
+    /// `supervisor.erl:1263-1264`); for `one_for_one` only the single child is
+    /// non-running.
+    pub fn drive_retries(&mut self, node: &mut Node) -> Result<(), SupervisorHostError> {
+        if !self.has_pending_retries() {
+            return Ok(());
+        }
+        if self.intensity.record_restart() {
+            return Err(SupervisorHostError::MaxRestartIntensityExceeded {
+                max_restarts: self.intensity.max_restarts(),
+                max_seconds: self.intensity.max_seconds(),
+            });
+        }
+        let Some(from) = self.children.iter().position(|e| e.pid.is_none()) else {
+            // Defensive: a restarting child must have pid None, so this is
+            // unreachable; clear stale restarting flags and return.
+            for entry in &mut self.children {
+                entry.restarting = false;
+            }
+            return Ok(());
+        };
+        self.start_children_from(node, from)
     }
 
     // -----------------------------------------------------------------------
@@ -573,12 +632,27 @@ impl SupervisorHost {
     }
 
     /// Restart a single child in-place.
+    ///
+    /// On a `start_fn` failure the child enters the `restarting` state and a
+    /// deferred retry is scheduled, mirroring OTP `restart(one_for_one, ...)`
+    /// (`supervisor.erl:1536-1539`): the child pid becomes `{restarting, _}`
+    /// and `try_again_restart` is cast to self rather than tearing the
+    /// supervisor down. `simple_one_for_one` (`supervisor.erl:1519-1525`) and
+    /// `one_for_one` share this path.
     fn restart_one(&mut self, node: &mut Node, idx: usize) -> Result<(), SupervisorHostError> {
-        let pid = self.do_start_at(node, idx)?;
-        self.children[idx].pid = Some(pid.clone());
-        let ref_ = node.monitor(self.self_pid.clone(), MonitorTarget::Pid(pid))?;
-        self.monitor_map.insert(ref_, idx);
-        Ok(())
+        match self.do_start_at(node, idx) {
+            Ok(pid) => {
+                self.children[idx].pid = Some(pid.clone());
+                self.children[idx].restarting = false;
+                let ref_ = node.monitor(self.self_pid.clone(), MonitorTarget::Pid(pid))?;
+                self.monitor_map.insert(ref_, idx);
+                Ok(())
+            }
+            Err(_) => {
+                self.children[idx].restarting = true;
+                Ok(())
+            }
+        }
     }
 
     /// Stop all children (in reverse order), then restart the non-temporary
@@ -657,6 +731,14 @@ impl SupervisorHost {
     ///
     /// Used by the group-restart strategies after the terminate-and-confirm
     /// pass. Each started child is re-monitored.
+    ///
+    /// A `start_fn` failure does NOT tear the supervisor down: the failed child
+    /// enters the `restarting` state and a deferred retry is scheduled, mirroring
+    /// OTP `restart_multiple_children` (`supervisor.erl:1550-1561`), which sets
+    /// the child pid to `{restarting, _}` and `try_again_restart`-casts to self
+    /// rather than propagating the error. The remaining children in the group
+    /// are NOT started in this pass (OTP's `start_children` stops at the first
+    /// failure); they stay un-started and are picked up by the retry.
     fn start_children_from(
         &mut self,
         node: &mut Node,
@@ -666,10 +748,20 @@ impl SupervisorHost {
             if self.children[i].pid.is_some() {
                 continue;
             }
-            let pid = self.do_start_at(node, i)?;
-            self.children[i].pid = Some(pid.clone());
-            let ref_ = node.monitor(self.self_pid.clone(), MonitorTarget::Pid(pid))?;
-            self.monitor_map.insert(ref_, i);
+            match self.do_start_at(node, i) {
+                Ok(pid) => {
+                    self.children[i].pid = Some(pid.clone());
+                    self.children[i].restarting = false;
+                    let ref_ = node.monitor(self.self_pid.clone(), MonitorTarget::Pid(pid))?;
+                    self.monitor_map.insert(ref_, i);
+                }
+                Err(_) => {
+                    // Enter the restarting state and stop the start pass; the
+                    // deferred retry (`drive_retries`) resumes from here.
+                    self.children[i].restarting = true;
+                    return Ok(());
+                }
+            }
         }
         Ok(())
     }
@@ -688,6 +780,24 @@ impl SupervisorHost {
     }
 }
 
+/// The running state of a child in a [`WhichChild`] snapshot.
+///
+/// OTP's `which_children/1` reports the child-record pid slot, which is a
+/// `pid()`, the atom `undefined`, or the atom `restarting` when a deferred
+/// `try_again_restart` is pending (`supervisor.erl:1162-1180`, child-record pid
+/// type `pid() | undefined | {restarting, _}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildStatus {
+    /// The child is running with this pid (OTP reports the `pid()`).
+    Running(Pid),
+    /// A (re-)start failed and a deferred retry is pending (OTP's
+    /// `{restarting, _}`, reported as the atom `restarting`). Driven by
+    /// [`SupervisorHost::drive_retries`].
+    Restarting,
+    /// The child is not running and no retry is pending (OTP's `undefined`).
+    NotRunning,
+}
+
 /// A snapshot entry from [`SupervisorHost::which_children`].
 ///
 /// Matches OTP's `supervisor:which_children/1` 4-tuple
@@ -698,12 +808,26 @@ impl SupervisorHost {
 pub struct WhichChild {
     /// The child id. For `simple_one_for_one` this is the atom `undefined`.
     pub id: Atom,
-    /// The current pid, if the child is running.
-    pub pid: Option<Pid>,
+    /// The child's running state (OTP's pid slot: a pid, `undefined`, or
+    /// `restarting`).
+    pub status: ChildStatus,
     /// Whether this is a worker or nested supervisor.
     pub child_type: ChildType,
     /// The modules the child uses (OTP's fourth tuple element).
     pub modules: Modules,
+}
+
+impl WhichChild {
+    /// The child's pid if it is currently running, else `None`.
+    ///
+    /// Convenience for callers that only care about the running pid and treat
+    /// both `Restarting` and `NotRunning` as "no pid".
+    pub fn pid(&self) -> Option<&Pid> {
+        match &self.status {
+            ChildStatus::Running(pid) => Some(pid),
+            ChildStatus::Restarting | ChildStatus::NotRunning => None,
+        }
+    }
 }
 
 /// Counts returned by [`SupervisorHost::count_children`].

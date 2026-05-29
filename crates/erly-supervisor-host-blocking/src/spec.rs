@@ -161,4 +161,9 @@ pub(crate) struct ChildEntry {
     pub spec: ChildSpec,
     /// The currently running pid, if the child is alive.
     pub pid: Option<Pid>,
+    /// `true` when a (re-)start failed and a deferred `try_again_restart` is
+    /// pending for this child (OTP's `{restarting, _}` child-record state,
+    /// `supervisor.erl:1556-1561`). The pid is `None` while restarting; the
+    /// child is retried on the next [`SupervisorHost::drive_retries`] tick.
+    pub restarting: bool,
 }
