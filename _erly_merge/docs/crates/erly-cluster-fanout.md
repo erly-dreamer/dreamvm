@@ -64,7 +64,10 @@ fingerprints), and three result / error types.
 ```text
 pub struct FleetSession<'a, A: erly_erldist::Adapter> {
     pool: &'a mut erly_dist_pool::Pool<A>,
-    rpcs: HashMap<NodeName, erly_rpc::Rpc>,
+    // Each cached Rpc is tagged with the peer's connection
+    // generation (pool failure_count) so a same-window reconnect
+    // resets stale state before reuse -- see behavioral guarantees.
+    rpcs: HashMap<NodeName, erly_rpc::Rpc /* + generation */>,
 }
 
 impl<'a, A: erly_erldist::Adapter> FleetSession<'a, A> {
@@ -191,6 +194,21 @@ impl PartitionView {
    `FleetSession` cleans up per-peer state via
    `Rpc::on_disconnect` when a peer transitions to a non-`Up`
    state observed during fan-out.
+
+   The cached `Rpc` is tagged with the peer's connection
+   generation -- the pool's `PeerSnapshot::failure_count`, which
+   increments on every disconnect. A peer that cycles
+   Up->Down->Up entirely between two `fan_out` calls is `Up`
+   again at the post-fan-out cleanup, so the "no longer Up"
+   sweep cannot see the drop; its `failure_count` advanced,
+   though. Before reusing a cached `Rpc`, `fan_out` compares the
+   recorded generation against the current snapshot and, on a
+   mismatch, resets the state machine via `Rpc::on_disconnect`
+   so stale `alias_index` / `spawn_index` / `outbound` / pending
+   entries from the dead connection do not leak into the fresh
+   one. This mirrors OTP's per-connection session reset, where a
+   new distribution connection establishes an independent
+   session.
 
 ### `fan_out`
 

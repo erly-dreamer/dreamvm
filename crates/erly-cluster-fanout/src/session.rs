@@ -26,8 +26,25 @@ use erly_cluster::system::{StatisticsKey, StatisticsValue, SystemInfoKey, System
 /// `Mutex<Pool<A>>` and rebuilds a `FleetSession` per access.
 pub struct FleetSession<'a, A: erly_erldist::Adapter> {
     pool: &'a mut Pool<A>,
-    rpcs: HashMap<NodeName, Rpc>,
+    rpcs: HashMap<NodeName, CachedRpc>,
     local_caller: LocalCaller,
+}
+
+/// A cached per-peer [`Rpc`] tagged with the connection generation it was
+/// built against.
+///
+/// `generation` is the peer's `PeerSnapshot::failure_count` observed when the
+/// `Rpc` was last (re)used. The pool increments `failure_count` on every
+/// disconnect, so a change between two `fan_out` calls means the peer's
+/// underlying connection was replaced (an Up->Down->Up cycle that completed
+/// between calls, which the post-fan-out "no longer Up" cleanup cannot see
+/// because the peer is Up again). When the generation changes, the cached
+/// `Rpc` carries stale `alias_index` / `spawn_index` / `outbound` / pending
+/// state from the dead connection; we reset it via [`Rpc::on_disconnect`]
+/// before reuse, mirroring OTP's per-connection session reset.
+struct CachedRpc {
+    rpc: Rpc,
+    generation: u32,
 }
 
 impl<'a, A> FleetSession<'a, A>
@@ -71,15 +88,41 @@ where
     where
         F: FnMut(&mut Session<'_, A>) -> Result<R, SessionError<A::Error>>,
     {
+        // Snapshot each peer's connection generation (the pool's per-peer
+        // disconnect counter) before fanning out. A peer that cycled
+        // Up->Down->Up entirely between this call and the previous one is Up
+        // again now, so the post-fan-out "no longer Up" cleanup never sees the
+        // drop -- but its `failure_count` advanced. Comparing the recorded
+        // generation against this snapshot detects that connection
+        // replacement and lets us reset the stale cached `Rpc` before reuse.
+        let generations: HashMap<NodeName, u32> = self
+            .pool
+            .peers()
+            .into_iter()
+            .map(|s| (s.node, s.failure_count))
+            .collect();
+
         let rpcs = &mut self.rpcs;
         let local = self.local_caller.clone();
 
         let pool_result: FanOutResult<R, SessionError<A::Error>> =
             self.pool.fan_out(|node, adapter| {
-                let rpc = rpcs
-                    .entry(node.clone())
-                    .or_insert_with(|| Rpc::new(local.clone(), false));
-                let mut session = Session::new(rpc, adapter);
+                // `fan_out` only invokes the closure for `Up` peers, so the
+                // generation snapshot always has an entry for `node`.
+                let current_gen = generations.get(node).copied().unwrap_or(0);
+                let cached = rpcs.entry(node.clone()).or_insert_with(|| CachedRpc {
+                    rpc: Rpc::new(local.clone(), false),
+                    generation: current_gen,
+                });
+                if cached.generation != current_gen {
+                    // The peer reconnected since we last used this `Rpc`; the
+                    // old connection's pending/index state is dead. Reset the
+                    // state machine before reusing it against the fresh
+                    // connection.
+                    let _ = cached.rpc.on_disconnect();
+                    cached.generation = current_gen;
+                }
+                let mut session = Session::new(&mut cached.rpc, adapter);
                 op(&mut session)
             });
 
@@ -100,8 +143,8 @@ where
             .collect();
 
         for node in disconnected {
-            if let Some(rpc) = self.rpcs.get_mut(&node) {
-                let _ = rpc.on_disconnect();
+            if let Some(cached) = self.rpcs.get_mut(&node) {
+                let _ = cached.rpc.on_disconnect();
             }
             self.rpcs.remove(&node);
         }
@@ -366,5 +409,158 @@ where
             result.successes.into_iter().collect();
 
         Ok(PartitionView::compute(views_by_node))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! In-crate tests for per-peer `Rpc` lifecycle that need access to the
+    //! private `rpcs` cache. Public-API routing tests live in
+    //! `tests/mock_pool.rs`.
+
+    use super::*;
+    use erly_dist_pool_blocking::{ConnectError, PoolConfig, PoolEvent, ReconnectPolicy};
+    use erly_etf::Term;
+    use erly_otp_harness::mock::{MockAdapter, mock_local_caller};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn node(s: &str) -> NodeName {
+        NodeName::parse(s).expect("valid node name in test")
+    }
+
+    fn small_atom(bytes: &[u8]) -> Atom {
+        Atom::from_utf8(bytes).expect("valid atom")
+    }
+
+    /// Up->Down->Up between two `fan_out` calls leaves the cached `Rpc` Up at
+    /// post-fan-out cleanup, so the "no longer Up" sweep never resets it. The
+    /// fix detects the connection-generation bump (`PeerSnapshot::failure_count`)
+    /// and resets the stale state machine before reusing it.
+    ///
+    /// Failing-test-first: before the fix, the pending entry seeded against the
+    /// dead connection survives into the second fan_out (poll returns
+    /// `Status::Pending`); after the fix, `on_disconnect` clears it (poll
+    /// returns `Status::Unknown`).
+    #[test]
+    fn reconnect_within_window_resets_cached_rpc() {
+        let peer = node("recycle_a@127.0.0.1");
+
+        // Connector hands out a self-closing adapter first (comes Up, then its
+        // first poll emits Closed -> Down), then a healthy adapter for the
+        // reconnect.
+        let queue: Rc<RefCell<std::collections::VecDeque<MockAdapter>>> = Rc::new(RefCell::new(
+            vec![MockAdapter::closing().0, MockAdapter::new(vec![]).0]
+                .into_iter()
+                .collect(),
+        ));
+        let queue_c = queue.clone();
+        let config = PoolConfig {
+            // Reconnect immediately so the Down->Up cycle completes between the
+            // two fan_out calls without a real delay.
+            reconnect: ReconnectPolicy::FixedDelay {
+                delay: Duration::ZERO,
+                max_attempts: None,
+            },
+            tick_interval: Duration::from_millis(1),
+            max_pending_events: 64,
+            fan_out_wait_connecting: false,
+            jitter_rng: None,
+        };
+        let mut pool = Pool::with_connector(config, move |_node| {
+            queue_c
+                .borrow_mut()
+                .pop_front()
+                .ok_or_else(|| ConnectError::Underlying("queue empty".to_owned()))
+        });
+        pool.add_peer(peer.clone());
+
+        // Drive to the first Up.
+        drain_until_up(&mut pool, &peer);
+
+        let local = mock_local_caller();
+        let mut fleet = FleetSession::new(&mut pool, local);
+
+        // fan_out #1: caches an Rpc at generation 0.
+        let r1 = fleet.fan_out::<_, u32>(|_s| Ok(1));
+        assert_eq!(r1.success_count(), 1, "first fan_out should reach the peer");
+
+        // Seed a pending entry against the (about-to-die) connection so we can
+        // observe whether it survives the reconnect.
+        let seeded_id = {
+            let cached = fleet
+                .rpcs
+                .get_mut(&peer)
+                .expect("cached Rpc after first fan_out");
+            assert_eq!(cached.generation, 0, "first connection is generation 0");
+            let (id, _msg) = cached
+                .rpc
+                .call(small_atom(b"erlang"), small_atom(b"node"), Term::Nil);
+            assert!(
+                matches!(cached.rpc.poll(id), erly_rpc::Status::Pending),
+                "seeded call should be pending before the reconnect"
+            );
+            id
+        };
+
+        // Now drive the Up->Down->Up cycle: a tick polls the closing adapter
+        // (Down, failure_count -> 1), the immediate reconnect brings the
+        // healthy adapter Up. This all happens between fan_out #1 and #2.
+        drain_through_reconnect(fleet.pool, &peer);
+
+        // fan_out #2: the generation bumped (failure_count 0 -> 1), so the fix
+        // resets the cached Rpc before reuse.
+        let r2 = fleet.fan_out::<_, u32>(|_s| Ok(2));
+        assert_eq!(
+            r2.success_count(),
+            1,
+            "second fan_out should reach the reconnected peer"
+        );
+
+        let cached = fleet
+            .rpcs
+            .get_mut(&peer)
+            .expect("cached Rpc after reconnect");
+        assert_eq!(
+            cached.generation, 1,
+            "cached generation should track the post-reconnect failure_count"
+        );
+        assert!(
+            matches!(cached.rpc.poll(seeded_id), erly_rpc::Status::Unknown),
+            "stale pending entry from the dead connection must be cleared by the \
+             on_disconnect reset"
+        );
+    }
+
+    /// Tick until the peer reaches Up at least once.
+    fn drain_until_up(pool: &mut Pool<MockAdapter>, peer: &NodeName) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            for e in pool.tick(Duration::from_millis(1)) {
+                if let PoolEvent::PeerUp { node, .. } = e
+                    && &node == peer
+                {
+                    return;
+                }
+            }
+        }
+        panic!("peer did not come Up");
+    }
+
+    /// Tick until the peer goes Down and comes back Up (a full reconnect),
+    /// observed via the pool's events.
+    fn drain_through_reconnect(pool: &mut Pool<MockAdapter>, peer: &NodeName) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_down = false;
+        while Instant::now() < deadline {
+            for e in pool.tick(Duration::from_millis(1)) {
+                match e {
+                    PoolEvent::PeerDown { node, .. } if &node == peer => saw_down = true,
+                    PoolEvent::PeerUp { node, .. } if &node == peer && saw_down => return,
+                    _ => {}
+                }
+            }
+        }
+        panic!("peer did not complete a Down->Up reconnect (saw_down={saw_down})");
     }
 }
