@@ -159,7 +159,7 @@ fn port_info_reply_with_os_pid() {
     let info = parse_port_info_reply(reply, "erlang:port_info/1")
         .unwrap()
         .unwrap();
-    assert_eq!(info.os_pid, Some(Some(12345)));
+    assert_eq!(info.os_pid, Some(12345));
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn port_info_reply_with_os_pid_undefined() {
     let info = parse_port_info_reply(reply, "erlang:port_info/1")
         .unwrap()
         .unwrap();
-    assert_eq!(info.os_pid, Some(None));
+    assert_eq!(info.os_pid, None);
 }
 
 #[test]

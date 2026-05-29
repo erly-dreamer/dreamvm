@@ -77,9 +77,13 @@ type). An empty list returns `Ok(vec![])`.
 OTP returns either the atom `undefined` (port not open) or a proplist
 containing at minimum `id`, `connected`, `links`, `name`, `input`,
 `output`. The item `registered_name` appears only when the port is
-registered; `os_pid` appears only for ports opened via `spawn` or
-`spawn_executable`. All other keys are silently ignored (forward-
-compatibility).
+registered. All other keys are silently ignored (forward-compatibility).
+
+`os_pid` is always present in the OTP 26-29 proplist: `ERTS_PORT_INFO_1_ITEMS`
+(`erl_port.h:100-108`) unconditionally includes `am_os_pid`, and
+`erts_bld_port_info` (`erl_bif_info.c:3801-3804`) always emits a value.
+The value is `undefined` for non-spawned ports (fd, spawn_fd) and a
+non-negative integer for ports opened via `spawn` or `spawn_executable`.
 
 Decoded to `Option<PortInfo>`: `None` for a dead port, `Some(info)` for
 a live port.
@@ -92,8 +96,8 @@ a live port.
 - `input: Option<u64>` -- always present.
 - `output: Option<u64>` -- always present.
 - `registered_name: Option<Atom>` -- absent when the port has no name.
-- `os_pid: Option<Option<u64>>` -- outer `None` if key absent; inner
-  `None` if OTP returned `{os_pid, undefined}` (non-spawned ports).
+- `os_pid: Option<u64>` -- `None` when OTP returned `{os_pid, undefined}`
+  (non-spawned ports); `Some(n)` for the OS pid of spawned ports.
 
 All fields are `Option` or `Vec` rather than `T`; the decoder populates
 from the proplist and leaves absent keys at their `Default` value.

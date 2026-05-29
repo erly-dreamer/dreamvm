@@ -52,8 +52,14 @@ pub enum Locking {
 /// OTP guarantees the following items appear in the proplist:
 /// `id`, `connected`, `links`, `name`, `input`, `output`.
 /// The item `registered_name` only appears if the port has a name;
-/// absent in the proplist when the port is anonymous. `os_pid` appears
-/// only for ports opened with `spawn` or `spawn_executable`.
+/// absent in the proplist when the port is anonymous.
+///
+/// `os_pid` is always emitted by OTP 26-29: `ERTS_PORT_INFO_1_ITEMS`
+/// (`erl_port.h:100-108`) includes `am_os_pid` unconditionally, and
+/// `erts_bld_port_info` (`erl_bif_info.c:3801-3804`) always returns a
+/// value. The VALUE differs: `undefined` for non-spawned ports, a
+/// non-negative integer for ports opened with `spawn` or
+/// `spawn_executable`.
 ///
 /// The decoder populates each field from the proplist; unknown keys are
 /// silently ignored (forward-compatibility for newer OTP versions).
@@ -77,10 +83,13 @@ pub struct PortInfo {
     /// OTP omits this tuple entirely from the proplist when the port has no
     /// registered name.
     pub registered_name: Option<Atom>,
-    /// `{os_pid, non_neg_integer() | undefined}` -- OS pid for spawned ports.
-    /// Field is `None` when the `os_pid` item is absent from the proplist;
-    /// `Some(None)` when the item is present with value `undefined`.
-    pub os_pid: Option<Option<u64>>,
+    /// `{os_pid, non_neg_integer() | undefined}` -- OS-level process id.
+    ///
+    /// OTP always emits this key in the `port_info/1` proplist (OTP 26-29).
+    /// The value is `None` when OTP returned `{os_pid, undefined}` (non-spawned
+    /// ports such as `fd` or `spawn_fd` ports); `Some(n)` when OTP returned a
+    /// non-negative integer (ports opened via `spawn` or `spawn_executable`).
+    pub os_pid: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------

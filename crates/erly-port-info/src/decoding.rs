@@ -245,11 +245,12 @@ fn apply_port_info_entry(
         }
         "os_pid" => {
             // OTP: `{os_pid, non_neg_integer() | 'undefined'}`.
-            let inner = match value {
+            // The key is always emitted (OTP 26-29); only the value differs:
+            // `undefined` for non-spawned ports, a non-neg integer otherwise.
+            info.os_pid = match value {
                 Term::Atom(a) if a.as_str() == "undefined" => None,
                 other => Some(require_nonneg_integer(other, "os_pid", call)?),
             };
-            info.os_pid = Some(inner);
         }
         // Unknown keys: silently skip for forward-compatibility.
         _ => {}
