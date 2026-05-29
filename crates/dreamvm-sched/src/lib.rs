@@ -53,6 +53,7 @@ pub use task::Task;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use dreamvm_application::ApplicationController;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
@@ -198,6 +199,15 @@ pub struct Scheduler {
     /// The scheduler holds the authoritative `PortTable`; callers that need
     /// to open ports should obtain a `&mut PortTable` via `port_table_mut()`.
     port_table: PortTable,
+    /// The node's `application_controller` (B1).
+    ///
+    /// Owns the `ac_tab` env table and tracks loaded/started applications.
+    /// Threaded into each slot's `ProcessBifCtx` so the dispatch loop can
+    /// intercept `application_controller:*` calls. The controller's pid is a
+    /// registered (`application_controller`) placeholder process in the table;
+    /// it owns `ac_tab` and is the link target for application masters but
+    /// never executes BEAM code itself.
+    application_controller: ApplicationController,
 }
 
 impl Scheduler {
@@ -209,9 +219,25 @@ impl Scheduler {
     /// would arise if the two subsystems had separate tables.
     pub fn new(atom_table: AtomTable, bif_table: BifTable) -> Self {
         let atom_table = Arc::new(atom_table);
+        let mut table = ProcessTable::new(Arc::clone(&atom_table));
+
+        // Spawn + register the application_controller placeholder process. OTP
+        // starts `application_controller` as a registered process at boot
+        // (kernel's first child); DREAM spawns a non-runnable placeholder that
+        // owns `ac_tab` and is the link target for application masters. It
+        // carries no spawn_intent, so `drain_spawn_intents` never gives it a
+        // Task -- it exists only as a registered pid + ETS owner.
+        let controller_pid = table.spawn(SpawnOpts::default());
+        let ac_name = atom_table
+            .intern("application_controller")
+            .expect("atom table cap exceeded interning application_controller");
+        table
+            .register_name(ac_name, controller_pid.clone())
+            .expect("application_controller name must be free at scheduler init");
+
         Self {
             pool: Pool::new(),
-            table: ProcessTable::new(Arc::clone(&atom_table)),
+            table,
             atom_table,
             bif_table,
             process_bif_table: ProcessBifTable::new(),
@@ -222,6 +248,7 @@ impl Scheduler {
             ets_registry: EtsRegistry::new(),
             module_table: Arc::new(HashMap::new()),
             port_table: PortTable::new(),
+            application_controller: ApplicationController::new(controller_pid),
         }
     }
 
@@ -421,6 +448,7 @@ impl Scheduler {
                 ets_registry: Some(&mut self.ets_registry),
                 ets_ho_bif_table: Some(&self.ets_ho_bif_table),
                 module_table: Some(Arc::clone(&self.module_table)),
+                application: Some(&mut self.application_controller),
             };
             let dispatcher = Dispatcher::<LatencyPolicy>::new();
             let outcome = dispatcher.run(
@@ -1408,16 +1436,21 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn new_scheduler_is_empty() {
+    fn new_scheduler_has_no_runnable_tasks_but_hosts_the_application_controller() {
+        // B1: the scheduler boots with the application_controller registered as
+        // a placeholder process (matching OTP, where it is kernel's first
+        // child). It carries no spawn_intent, so it is not a runnable Task --
+        // process_count (the run queue) is 0 -- but it does occupy a registered
+        // pid in the process table so whereis(application_controller) resolves.
         let sched = make_scheduler_with_atom_table(AtomTable::default());
         assert_eq!(
             sched.process_count(),
             0,
-            "fresh scheduler must have no tasks"
+            "fresh scheduler must have no runnable tasks"
         );
         assert!(
-            sched.process_table().is_empty(),
-            "process table must be empty on init"
+            !sched.process_table().is_empty(),
+            "process table hosts the application_controller placeholder on init"
         );
     }
 

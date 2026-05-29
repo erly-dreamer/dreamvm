@@ -7,6 +7,7 @@ license.workspace = true
 description = "DREAM bytecode interpreter -- the v0.1 execution engine"
 
 [dependencies]
+dreamvm-application = { path = "../dreamvm-application" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }

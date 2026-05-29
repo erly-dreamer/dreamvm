@@ -1572,10 +1572,9 @@ mod tests {
     #[test]
     fn g1d_application_loads_and_lowers_to_ir() {
         // Priority 3 (application) structural sanity: the OTP application
-        // module loads and lowers to IR. Full application:start/1
-        // end-to-end depends on application_controller (a registered named
-        // process started at runtime init) which DREAM does not yet
-        // host -- routed to v0.5 per the dreamvm-application scope note.
+        // module loads and lowers to IR. The application boot path through
+        // the (B1, v0.5) application_controller is exercised end-to-end by
+        // `b1_application_boot_end_to_end` below.
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("application").unwrap())
             .expect("otp/application.beam must load and lower to IR");
@@ -1605,6 +1604,61 @@ mod tests {
                 name, "pass",
                 "g1d_sup_driver:run/0 must return `pass`, got atom `{name}`"
             );
+        }
+    }
+
+    /// Load the module set the B1 application-boot driver needs: the OTP
+    /// `application` shim (whose `application:*` API delegates into the
+    /// intercepted `application_controller:*` surface), `lists` (for the
+    /// driver's `keyfind`), and the `b1_simple_app` callback the application
+    /// starts.
+    fn build_application_vm() -> Vm {
+        let mut vm = build_gen_server_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("b1_app_driver"))
+            .expect("b1_app_driver.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("b1_simple_app"))
+            .expect("b1_simple_app.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("lists").unwrap())
+            .expect("otp/lists.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("application").unwrap())
+            .expect("otp/application.beam must load");
+        vm
+    }
+
+    #[test]
+    fn b1_application_boot_end_to_end() {
+        // B1 DoD: an OTP application boots through the application_controller.
+        //   1. application:load({application, b1_simple_app, [...]}) -> ok
+        //      (real otp/application.beam -> intercepted load_application/1;
+        //       env seeded into ac_tab).
+        //   2. application_controller:start_application(b1_simple_app, temporary)
+        //      -> ok (runs the real b1_simple_app:start/2 callback via
+        //      interpreter re-entry, recording the {ok, Pid} it returns).
+        //   3. application:which_applications() lists b1_simple_app.
+        //   4. application:get_env(b1_simple_app, greeting, missing) -> hello
+        //      (reads ac_tab through the intercepted get_env/3).
+        //   5. application:stop(b1_simple_app) deregisters it.
+        // The driver returns `pass` only if every step matches; any failure
+        // returns a {fail, Step, Got} tuple that surfaces here.
+        //
+        // The callback returns {ok, self()} without a supervisor spawn-and-sync
+        // handshake: the controller runs the callback via synchronous apply_fun
+        // re-entry, which cannot park the caller to drive a spawned child's
+        // init ack. The application-master-as-scheduler-process protocol that
+        // drives a real supervisor tree is deferred (see the scope doc).
+        let vm = build_application_vm();
+        let result = vm
+            .run_scheduled("b1_app_driver", "run", &[])
+            .expect("b1_app_driver:run/0 must complete without error");
+
+        if let Repr::Atom(idx) = &result.0 {
+            assert_eq!(
+                idx.atom().as_str(),
+                "pass",
+                "b1_app_driver:run/0 must return `pass`"
+            );
+        } else {
+            panic!("b1_app_driver:run/0 must return atom `pass`, got: {result:?}");
         }
     }
 

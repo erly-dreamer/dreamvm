@@ -701,6 +701,15 @@ dependencies = [
 [[package]]
 name = "dreamvm-application"
 version = "0.4.0"
+dependencies = [
+ "dreamvm-atom-table",
+ "dreamvm-error",
+ "dreamvm-ets",
+ "dreamvm-process",
+ "dreamvm-term",
+ "dreamvm-test-harness",
+ "erly-symbols",
+]
 
 [[package]]
 name = "dreamvm-atom-table"
@@ -1021,6 +1030,7 @@ name = "dreamvm-interp"
 version = "0.4.0"
 dependencies = [
  "criterion",
+ "dreamvm-application",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-bif-lists",
@@ -1204,6 +1214,7 @@ dependencies = [
 name = "dreamvm-sched"
 version = "0.4.0"
 dependencies = [
+ "dreamvm-application",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-bif-lists",

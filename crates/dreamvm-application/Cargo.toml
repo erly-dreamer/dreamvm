@@ -6,5 +6,16 @@ publish.workspace = true
 license.workspace = true
 description = "OTP application_controller and application:start/1 boot path for DREAM (v0.5 B1)"
 
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-ets = { path = "../dreamvm-ets" }
+dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+erly-symbols = { workspace = true }
+
+[dev-dependencies]
+dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+
 [lints]
 workspace = true

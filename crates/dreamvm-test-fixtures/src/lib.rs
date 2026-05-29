@@ -73,6 +73,12 @@ static G1D_SUP_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/g1d_sup_smoke.bea
 static G1D_SUP_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/g1d_sup_probe.beam");
 // G1d gen_statem two-state on/off FSM callback (priority 2).
 static G1D_STATEM_BEAM: &[u8] = include_bytes!("../fixtures/g1d_statem.beam");
+// v0.5 B1 application boot driver: load + start an OTP application through
+// the application_controller, asserting which_applications + get_env.
+static B1_APP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/b1_app_driver.beam");
+// v0.5 B1 minimal application callback (start/2 -> {ok, self()}; no supervisor
+// spawn-and-sync handshake).
+static B1_SIMPLE_APP_BEAM: &[u8] = include_bytes!("../fixtures/b1_simple_app.beam");
 
 // ---------------------------------------------------------------------------
 // v0.4 A1a opcode-coverage fixtures.
@@ -253,6 +259,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g1d_sup_smoke" => G1D_SUP_SMOKE_BEAM,
         "g1d_sup_probe" => G1D_SUP_PROBE_BEAM,
         "g1d_statem" => G1D_STATEM_BEAM,
+        // v0.5 B1 application boot driver + minimal callback.
+        "b1_app_driver" => B1_APP_DRIVER_BEAM,
+        "b1_simple_app" => B1_SIMPLE_APP_BEAM,
         // v0.4 A1a opcode-coverage fixtures.
         "jump_test" => JUMP_TEST_BEAM,
         "function_clause_test" => FUNCTION_CLAUSE_TEST_BEAM,
@@ -340,6 +349,8 @@ pub fn fixture_path(name: &str) -> PathBuf {
 pub fn list_fixtures() -> &'static [&'static str] {
     &[
         "arith",
+        "b1_app_driver",
+        "b1_simple_app",
         "bignum_arith",
         "bignum_inline",
         "bignum_literal",
@@ -549,6 +560,8 @@ mod tests {
         // OTP fixtures are accessed via otp_fixture_bytes() directly.
         for &name in &[
             "arith",
+            "b1_app_driver",
+            "b1_simple_app",
             "bignum_arith",
             "bignum_literal",
             "compare",

@@ -16,6 +16,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
+use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::Exception;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_ir::{DreamModule, FReg, Instruction, Label, Operand, Register};
@@ -150,6 +151,20 @@ pub struct ProcessBifCtx<'a> {
     /// a per-module export table. DREAM's `Arc<HashMap>` is the single-
     /// generation equivalent for v0.4.
     pub module_table: Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
+    /// The node's `application_controller` (B1).
+    ///
+    /// When `Some`, the dispatch loop intercepts `application_controller:*`
+    /// external calls and routes them into this Rust controller (the analogue
+    /// of the `ets:*` interception). The controller tracks loaded/started
+    /// applications and owns the `ac_tab` env table. `None` disables the
+    /// interception (e.g. unit-test call paths with no controller).
+    ///
+    /// `start_application` re-enters the interpreter here -- the controller is
+    /// a pure state machine (it cannot call back into the interpreter; see the
+    /// `dreamvm-application` crate docs), so the dispatch loop runs the callback
+    /// `Mod:start/2` via `apply_fun` and feeds the result back through
+    /// `ApplicationController::record_started`.
+    pub application: Option<&'a mut dreamvm_application::ApplicationController>,
 }
 
 // ---------------------------------------------------------------------------
@@ -758,6 +773,419 @@ fn system_limit_exception() -> Exception {
         })
         .clone();
     dreamvm_error::Exception::error(Term::atom(atom))
+}
+
+// ---------------------------------------------------------------------------
+// application_controller:* interception (B1)
+// ---------------------------------------------------------------------------
+
+/// Intercept an `application_controller:Func/Arity` external call and route it
+/// into the Rust [`dreamvm_application::ApplicationController`] held in `ctx`.
+///
+/// Returns `Some(Ok(term))` / `Some(Err(exc))` when the MFA is one this
+/// controller handles (the call must complete; the dispatch loop stores `term`
+/// in `X[0]` and advances, or raises `exc`). Returns `None` when the function
+/// is not an `application_controller:*` we recognise, so the dispatch loop
+/// falls through to the normal `module_table` path (e.g. OTP's
+/// `application_controller.beam` if it were loaded).
+///
+/// The arguments are read from `X[0..arity]`. This is the synchronous Rust
+/// realization of OTP's `application_controller` `gen_server` `handle_call`
+/// clauses (`~/github/erlang/otp/lib/kernel/src/application_controller.erl`).
+///
+/// ## `start_application` re-entry
+///
+/// The controller cannot run the callback `Mod:start/2` itself (it is a pure
+/// state machine -- see the `dreamvm-application` crate docs). When
+/// `start_application` decides a callback must run, this function builds an
+/// external fun `fun Mod:start/2` and invokes it via [`BifProcess::apply_fun`]
+/// -- the same re-entry primitive the higher-order `lists`/`ets` BIFs use, so
+/// the callback's own `supervisor:start_link` etc. run with the full
+/// `ProcessBifCtx`. The `{ok, SupPid}` result is parsed and recorded via
+/// `ApplicationController::record_started`, mirroring OTP's
+/// `application_master:start_link` + `gen_server:cast({application_started,...})`.
+fn dispatch_application_controller<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    ctx: &mut ProcessBifCtx<'_>,
+    func_name: &str,
+    arity: u32,
+) -> Option<Result<Term, Exception>> {
+    // The controller must be present for any interception. Without it we let
+    // the call fall through to module_table (returns None).
+    ctx.application.as_ref()?;
+
+    let args: Vec<Term> = (0..arity as usize)
+        .map(|i| process.x_regs[i].clone())
+        .collect();
+
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+    let ok = || atom("ok");
+
+    match (func_name, arity) {
+        ("which_applications", 0) => {
+            let ctrl = ctx.application.as_ref().unwrap();
+            Some(Ok(ctrl.which_applications(ctx.atom_table)))
+        }
+        ("loaded_applications", 0) => {
+            let ctrl = ctx.application.as_ref().unwrap();
+            Some(Ok(ctrl.loaded_applications(ctx.atom_table)))
+        }
+        ("is_running", 1) => {
+            let name = atom_name_of(&args[0])?;
+            let ctrl = ctx.application.as_ref().unwrap();
+            Some(Ok(atom(if ctrl.is_running(&name) {
+                "true"
+            } else {
+                "false"
+            })))
+        }
+        ("load_application", 1) => Some(handle_load_application(ctx, &args[0])),
+        ("unload_application", 1) => {
+            let name = atom_name_of(&args[0])?;
+            let ets = ctx.ets_registry.as_deref_mut()?;
+            let ctrl = ctx.application.as_mut().unwrap();
+            ctrl.unload(&name, ets, ctx.atom_table);
+            Some(Ok(ok()))
+        }
+        ("get_env", 2) => {
+            let name = atom_name_of(&args[0])?;
+            let ets = ctx.ets_registry.as_deref()?;
+            let ctrl = ctx.application.as_ref().unwrap();
+            Some(Ok(
+                match ctrl.get_env(&name, &args[1], ets, ctx.atom_table) {
+                    Some(val) => Term(Repr::Tuple(vec![ok(), val])),
+                    None => atom("undefined"),
+                },
+            ))
+        }
+        ("get_env", 3) => {
+            let name = atom_name_of(&args[0])?;
+            let ets = ctx.ets_registry.as_deref()?;
+            let ctrl = ctx.application.as_ref().unwrap();
+            Some(Ok(ctrl
+                .get_env(&name, &args[1], ets, ctx.atom_table)
+                .unwrap_or_else(|| args[2].clone())))
+        }
+        ("set_env", 3) => {
+            let name = atom_name_of(&args[0])?;
+            let ets = ctx.ets_registry.as_deref_mut()?;
+            let ctrl = ctx.application.as_mut().unwrap();
+            ctrl.set_env(&name, args[1].clone(), args[2].clone(), ets, ctx.atom_table);
+            Some(Ok(ok()))
+        }
+        ("unset_env", 2) => {
+            let name = atom_name_of(&args[0])?;
+            let ets = ctx.ets_registry.as_deref_mut()?;
+            let ctrl = ctx.application.as_mut().unwrap();
+            ctrl.unset_env(&name, &args[1], ets, ctx.atom_table);
+            Some(Ok(ok()))
+        }
+        ("stop_application", 1) => {
+            let name = atom_name_of(&args[0])?;
+            let ctrl = ctx.application.as_mut().unwrap();
+            // Deregister; OTP also shuts the master/top-sup down. The link to
+            // the controller means the top supervisor will receive the exit on
+            // a full implementation; B1 records the deregistration so
+            // which_applications no longer lists it. Returns ok per OTP.
+            ctrl.stop_application(&name);
+            Some(Ok(ok()))
+        }
+        ("start_application", 2) => {
+            Some(handle_start_application(process, ctx, &args[0], &args[1]))
+        }
+        _ => None,
+    }
+}
+
+/// `application_controller:load_application/1` (B1).
+///
+/// Accepts the OTP `.app` resource term `{application, Name, Keys}` (the shape
+/// `application:load/1` passes through after reading the `.app` file) or a bare
+/// `Name` atom for an application whose keys were pre-registered out of band.
+/// OTP `application_controller.erl` `load_application` -> `make_appl` parses
+/// the same `{application, Name, Opts}` shape.
+fn handle_load_application(ctx: &mut ProcessBifCtx<'_>, arg: &Term) -> Result<Term, Exception> {
+    let ok = Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("atom"));
+    let already = |name: &str| {
+        let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+        Term(Repr::Tuple(vec![
+            atom("error"),
+            Term(Repr::Tuple(vec![atom("already_loaded"), atom(name)])),
+        ]))
+    };
+
+    let (name, keys) = match parse_app_resource(arg) {
+        Some(parsed) => parsed,
+        None => {
+            // Bare atom name with no resource handed in -> not loadable here.
+            // OTP would read the .app file (dreamvm-code-server / D1 territory);
+            // B1 surfaces a structured error rather than fabricating keys.
+            let nm = match atom_name_of(arg) {
+                Some(n) => n,
+                None => return Err(Exception::badarg_no_interner()),
+            };
+            return Ok(Term(Repr::Tuple(vec![
+                Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("atom")),
+                Term(Repr::Tuple(vec![
+                    Term::atom(erly_symbols::Atom::from_utf8(b"no_app_resource").expect("atom")),
+                    Term::atom(erly_symbols::Atom::from_utf8(nm.as_bytes()).expect("atom")),
+                ])),
+            ])));
+        }
+    };
+
+    let Some(ets) = ctx.ets_registry.as_deref_mut() else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let ctrl = ctx.application.as_mut().expect("controller present");
+    let newly = ctrl.load(&name, keys, ets, ctx.atom_table);
+    if newly { Ok(ok) } else { Ok(already(&name)) }
+}
+
+/// `application_controller:start_application/2` (B1). Drives the callback
+/// `Mod:start/2` via `apply_fun` re-entry; see [`dispatch_application_controller`].
+fn handle_start_application<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    ctx: &mut ProcessBifCtx<'_>,
+    app_arg: &Term,
+    type_arg: &Term,
+) -> Result<Term, Exception> {
+    use dreamvm_application::{StartOutcome, StartType};
+
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+    let ok = atom("ok");
+
+    let Some(app) = atom_name_of(app_arg) else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let start_type = atom_str(type_arg)
+        .and_then(StartType::from_atom)
+        .unwrap_or(StartType::Temporary);
+
+    // Phase 1: ask the controller what to do (releases the controller borrow
+    // before we re-enter the interpreter for the callback).
+    let outcome = {
+        let ctrl = ctx.application.as_mut().expect("controller present");
+        // `application:start` requires deps already running (OTP returns
+        // {error,{not_started,Dep}}); ensure_all_started recursion is the
+        // caller's job and is not modelled here at B1.
+        ctrl.start_application(&app, start_type, true)
+    };
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(e) => return Ok(e.to_error_term(ctx.atom_table)),
+    };
+
+    let (module, start_args) = match outcome {
+        StartOutcome::AlreadyRunning => {
+            // OTP: {error, {already_started, App}}.
+            return Ok(Term(Repr::Tuple(vec![
+                atom("error"),
+                Term(Repr::Tuple(vec![atom("already_started"), atom(&app)])),
+            ])));
+        }
+        StartOutcome::NoCallback => return Ok(ok),
+        StartOutcome::RunCallback {
+            module, start_args, ..
+        } => (module, start_args),
+    };
+
+    // Phase 2: run `Mod:start(Type, StartArgs)` via apply_fun (interpreter
+    // re-entry). `apply_fun` resolves a closure by its entry *label*, not by
+    // MFA (external-fun MFA resolution lives only in the `call_fun` opcode), so
+    // we resolve the callback module's `start/2` entry label from the module
+    // table and build a local-style closure pointing at it.
+    let start_atom = ctx
+        .atom_table
+        .intern("start")
+        .expect("atom table cap interning start/2");
+    let entry_label = ctx
+        .module_table
+        .as_ref()
+        .and_then(|mt| mt.get(&module))
+        .and_then(|m| {
+            m.functions
+                .iter()
+                .find(|f| f.name == start_atom && f.arity == 2)
+                .map(|f| f.entry.0)
+        });
+    let Some(fun_label) = entry_label else {
+        // The callback module is not loaded or has no start/2 -> undef
+        // (OTP raises `undef` when the application callback module's start/2
+        // is missing). Surface as {error, {Mod, ...}} would mask the cause;
+        // raise undef so the failure is loud, matching C BEAM.
+        return Err(Exception::error(atom("undef")));
+    };
+    let callback_fun = Term::fun(FunClosure {
+        module: module.clone(),
+        function: start_atom,
+        arity: 2,
+        fun_label,
+        env: Vec::new(),
+        index: 0,
+        old_uniq: 0,
+        kind: dreamvm_term::FunKind::Local,
+        creator: None,
+    });
+    let type_atom = atom(start_type.as_atom_str());
+    let call_args = [type_atom, start_args];
+
+    let ret = process.apply_fun(&callback_fun, &call_args, Some(ctx))?;
+
+    // Phase 3: parse {ok, SupPid} | {ok, SupPid, _State}; record the started
+    // app. OTP's application_master links SupPid to the controller and casts
+    // {application_started,...}; B1 records the link target (controller pid)
+    // and the top supervisor pid.
+    let top_sup = match parse_start_ok(&ret) {
+        Some(pid) => pid,
+        None => {
+            // {error, Reason} from the callback propagates verbatim; any other
+            // shape is a bad return (OTP: {error,{bad_return,...}}).
+            if is_error_tuple(&ret) {
+                return Ok(ret);
+            }
+            return Ok(Term(Repr::Tuple(vec![
+                atom("error"),
+                Term(Repr::Tuple(vec![atom("bad_return"), ret])),
+            ])));
+        }
+    };
+
+    let ctrl = ctx.application.as_mut().expect("controller present");
+    let master = ctrl.controller_pid().clone();
+    ctrl.record_started(&app, start_type, master, top_sup);
+    Ok(ok)
+}
+
+/// Parse an OTP `.app` resource term `{application, Name, Opts}` into the name
+/// and the [`dreamvm_application::AppKeys`] B1 needs. Returns `None` for any
+/// other shape. OTP `application_controller.erl` `make_appl_i` parses the same
+/// `{application, Name, Opts}` proplist.
+fn parse_app_resource(term: &Term) -> Option<(String, dreamvm_application::AppKeys)> {
+    let Repr::Tuple(elems) = &term.0 else {
+        return None;
+    };
+    if elems.len() != 3 || atom_str(&elems[0]) != Some("application") {
+        return None;
+    }
+    let name = atom_name_of(&elems[1])?;
+    let mut keys = dreamvm_application::AppKeys::default();
+
+    for opt in proper_list_iter(&elems[2]) {
+        let Repr::Tuple(kv) = &opt.0 else { continue };
+        if kv.len() != 2 {
+            continue;
+        }
+        match atom_str(&kv[0]) {
+            Some("vsn") => keys.vsn = term_to_string(&kv[1]),
+            Some("description") => keys.description = term_to_string(&kv[1]),
+            Some("applications") => {
+                keys.dependencies = proper_list_iter(&kv[1])
+                    .filter_map(|d| atom_name_of(&d))
+                    .collect();
+            }
+            Some("env") => {
+                keys.env = proper_list_iter(&kv[1])
+                    .filter_map(|e| {
+                        if let Repr::Tuple(pair) = &e.0
+                            && pair.len() == 2
+                        {
+                            Some((pair[0].clone(), pair[1].clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+            }
+            Some("mod") => {
+                // {Mod, StartArgs}
+                if let Repr::Tuple(m) = &kv[1].0
+                    && m.len() == 2
+                    && let Repr::Atom(modidx) = &m[0].0
+                {
+                    keys.callback = Some(dreamvm_application::AppCallback {
+                        module: modidx.clone(),
+                        start_args: m[1].clone(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((name, keys))
+}
+
+/// `{ok, Pid}` / `{ok, Pid, _State}` -> the `Pid`, else `None`.
+fn parse_start_ok(term: &Term) -> Option<erly_symbols::Pid> {
+    let Repr::Tuple(elems) = &term.0 else {
+        return None;
+    };
+    if elems.len() < 2 || atom_str(&elems[0]) != Some("ok") {
+        return None;
+    }
+    match &elems[1].0 {
+        Repr::Pid(p) => Some(p.inner().clone()),
+        _ => None,
+    }
+}
+
+/// Whether `term` is an `{error, _}` tuple.
+fn is_error_tuple(term: &Term) -> bool {
+    matches!(&term.0, Repr::Tuple(e) if e.len() == 2 && atom_str(&e[0]) == Some("error"))
+}
+
+/// The atom name of `term` as a `&str`, if it is an atom.
+fn atom_str(term: &Term) -> Option<&str> {
+    match &term.0 {
+        Repr::Atom(a) => Some(a.atom().as_str()),
+        _ => None,
+    }
+}
+
+/// The atom name of `term` as an owned `String`, if it is an atom.
+fn atom_name_of(term: &Term) -> Option<String> {
+    atom_str(term).map(str::to_owned)
+}
+
+/// A `Term` rendered as a UTF-8 string when it is an atom, a binary, or a
+/// string-shaped charlist. Used for `.app` `vsn`/`description` values, which
+/// OTP carries as strings.
+fn term_to_string(term: &Term) -> Option<String> {
+    match &term.0 {
+        Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
+        Repr::Binary(b) => String::from_utf8(b.clone()).ok(),
+        Repr::Nil => Some(String::new()),
+        Repr::Cons(_) => {
+            // charlist -> String
+            let mut s = String::new();
+            for ch in proper_list_iter(term) {
+                if let Repr::Int(c) = ch.0
+                    && (0..=0x10FFFF).contains(&c)
+                    && let Some(ch) = char::from_u32(c as u32)
+                {
+                    s.push(ch);
+                } else {
+                    return None;
+                }
+            }
+            Some(s)
+        }
+        _ => None,
+    }
+}
+
+/// Iterate the elements of a proper list term (stops at the first non-cons).
+fn proper_list_iter(list: &Term) -> impl Iterator<Item = Term> + '_ {
+    let mut cur = list.clone();
+    std::iter::from_fn(move || {
+        if let Repr::Cons(pair) = &cur.0 {
+            let head = pair.0.clone();
+            cur = pair.1.clone();
+            Some(head)
+        } else {
+            None
+        }
+    })
 }
 
 /// The default process type, using the BEAM-compatible [`LatencyPolicy`].
@@ -1994,6 +2422,25 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         let exc = Exception::badarg_no_interner();
                         raise_exc!(exc);
                     }
+                } else if module_name == "application_controller"
+                    && let Some(ac_result) = proc_ctx.as_mut().and_then(|ctx| {
+                        dispatch_application_controller(process, ctx, func_name, dest.arity)
+                    })
+                {
+                    // application_controller:* interception (B1, call path).
+                    // Routes into the Rust ApplicationController held in the
+                    // ProcessBifCtx. `None` (unhandled function) falls through
+                    // to the module_table path below so OTP's
+                    // application_controller.beam clauses still resolve.
+                    match ac_result {
+                        Ok(result) => {
+                            process.x_regs[0] = result;
+                            process.ip += 1;
+                        }
+                        Err(exc) => {
+                            raise_exc!(exc);
+                        }
+                    }
                 } else {
                     match bif_table.lookup(module_name, func_name, dest.arity) {
                         Some(bif_ref) => {
@@ -2553,6 +3000,31 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     if !dispatched {
                         let exc = Exception::badarg_no_interner();
                         raise_exc!(exc);
+                    }
+                } else if module_name == "application_controller"
+                    && let Some(ac_result) = proc_ctx.as_mut().and_then(|ctx| {
+                        dispatch_application_controller(process, ctx, func_name, dest.arity)
+                    })
+                {
+                    // application_controller:* interception (B1, tail-call path).
+                    // See the call-path arm for the rationale; the difference here
+                    // is the tail-return (pop the current frame, no new frame).
+                    match ac_result {
+                        Ok(result) => {
+                            process.x_regs[0] = result;
+                            match process.call_stack.pop() {
+                                Some(frame) => {
+                                    process.ip = frame.return_ip;
+                                    if let Some(cm) = frame.return_module {
+                                        cur_module = cm;
+                                    }
+                                }
+                                None => return Ok(process.x_regs[0].clone()),
+                            }
+                        }
+                        Err(exc) => {
+                            raise_exc!(exc);
+                        }
                     }
                 } else {
                     match bif_table.lookup(module_name, func_name, dest.arity) {
@@ -6579,6 +7051,7 @@ mod tests {
             ets_registry: None,
             ets_ho_bif_table: None,
             module_table: None,
+            application: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -7140,6 +7613,7 @@ mod tests {
             ets_registry: None,
             ets_ho_bif_table: None,
             module_table: Some(module_table),
+            application: None,
         };
 
         dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
@@ -8923,6 +9397,7 @@ mod tests {
             ets_registry: None,
             ets_ho_bif_table: None,
             module_table: None,
+            application: None,
         };
 
         let result = run(&mut process, &module, &bif_table, Some(&mut ctx))
@@ -8984,6 +9459,7 @@ mod tests {
             ets_registry: None,
             ets_ho_bif_table: None,
             module_table: None,
+            application: None,
         };
 
         let err = run(&mut process, &module, &bif_table, Some(&mut ctx)).unwrap_err();
@@ -9120,6 +9596,7 @@ mod tests {
             ets_registry: None,
             ets_ho_bif_table: None,
             module_table: None,
+            application: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -9201,6 +9678,7 @@ mod tests {
             ets_registry: None,
             ets_ho_bif_table: None,
             module_table: None,
+            application: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -9282,6 +9760,7 @@ mod tests {
             ets_registry: None,
             ets_ho_bif_table: None,
             module_table: None,
+            application: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -9427,6 +9906,7 @@ mod tests {
             ets_registry: None,
             ets_ho_bif_table: None,
             module_table: None,
+            application: None,
         };
 
         // Return value is X(0) -- the first message received.
@@ -9547,6 +10027,7 @@ mod tests {
                 ets_registry: None,
                 ets_ho_bif_table: None,
                 module_table: None,
+                application: None,
             };
 
             dispatch_loop::<LatencyPolicy>(
@@ -9636,6 +10117,7 @@ mod tests {
             ets_registry: None,
             ets_ho_bif_table: None,
             module_table: None,
+            application: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -9892,6 +10374,7 @@ mod tests {
                 ets_registry: None,
                 ets_ho_bif_table: None,
                 module_table: None,
+                application: None,
             };
 
             let result = dispatch_loop::<LatencyPolicy>(
@@ -10036,6 +10519,7 @@ mod tests {
             ets_registry: None,
             ets_ho_bif_table: None,
             module_table: None,
+            application: None,
         };
         dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
     }
