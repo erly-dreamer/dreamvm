@@ -253,7 +253,7 @@ pub struct Vm {
     atom_table: dreamvm_atom_table::AtomTable,
     bif_table: dreamvm_bif_erlang::BifTable,
     modules: ModuleStore,
-    /// Multi-thread tokio runtime kept alive for the VM's lifetime.
+    /// Current-thread tokio runtime kept alive for the VM's lifetime.
     ///
     /// The async BIFs (`gen_tcp:*`, `ssl:*`) resolve the ambient runtime via
     /// `tokio::runtime::Handle::current()` and `block_on` their futures. The
@@ -261,8 +261,16 @@ pub struct Vm {
     /// runtime worker task), so we enter this runtime's handle around the
     /// execution paths (`call`, `run_scheduled`) with `handle().enter()`.
     /// That makes `Handle::current()` resolve while keeping the executing
-    /// thread a non-worker thread, where `block_on` is valid. Entering the
-    /// handle on a worker thread instead would make `block_on` panic.
+    /// thread a non-worker thread, where `block_on` is valid.
+    ///
+    /// A `current_thread` runtime (not `multi_thread`) is deliberate: DREAM's
+    /// scheduler is single-threaded cooperative, and every async BIF drives
+    /// its own leaf future to completion via `block_on` on the scheduler
+    /// thread. There is no `tokio::spawn` onto this runtime, so a worker pool
+    /// would sit idle -- pure thread churn, and a CI thread-limit risk when
+    /// dozens of `Vm`s exist (mostly in tests). `block_on` on a
+    /// `current_thread` runtime entered via its `Handle` is valid on this
+    /// non-worker thread and drives the future inline.
     runtime: tokio::runtime::Runtime,
 }
 
@@ -280,7 +288,7 @@ impl Vm {
         // Build the runtime once at construction. A failure here is an
         // unrecoverable init fault (no OS threads / fd exhaustion), so
         // fail-fast is correct: there is no VM to run without it.
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("failed to build tokio runtime for DREAM VM");
