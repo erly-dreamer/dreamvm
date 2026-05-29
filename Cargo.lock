@@ -869,8 +869,10 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pemfile",
+ "serde",
  "tokio",
  "tokio-rustls",
+ "toml 0.8.23",
 ]
 
 [[package]]

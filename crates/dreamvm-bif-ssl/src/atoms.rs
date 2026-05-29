@@ -29,3 +29,7 @@ cached_atom!(atom_true, "true");
 cached_atom!(atom_false, "false");
 cached_atom!(atom_timeout, "timeout");
 cached_atom!(atom_no_runtime, "no_runtime");
+cached_atom!(atom_nooptions, "nooptions");
+cached_atom!(atom_options, "options");
+cached_atom!(atom_not_a_proplist, "not_a_proplist");
+cached_atom!(atom_socket_options, "socket_options");

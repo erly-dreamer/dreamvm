@@ -66,8 +66,8 @@ use tokio::sync::Mutex;
 use tokio_rustls::TlsAcceptor;
 
 use crate::atoms::{
-    atom_badarg, atom_closed, atom_einval, atom_enoent, atom_error, atom_no_runtime, atom_ok,
-    atom_timeout,
+    atom_badarg, atom_closed, atom_einval, atom_enoent, atom_error, atom_no_runtime,
+    atom_nooptions, atom_not_a_proplist, atom_ok, atom_options, atom_socket_options, atom_timeout,
 };
 use crate::resource::{
     TlsListenerState, TlsSocketState, tls_listener_accept, tls_listener_close, tls_socket_close,
@@ -131,6 +131,26 @@ fn badarg() -> Exception {
     Exception::error(Term::atom(atom_badarg()))
 }
 
+/// Build `error:function_clause` exception.
+///
+/// OTP's `ssl:*` functions carry Erlang guards (e.g. `when is_integer(Port)`),
+/// so an argument of the wrong type matches no clause and raises
+/// `error:function_clause` -- distinct from `badarg` and observable from a
+/// `try/catch`. Use this for type-guard positions where OTP would have no
+/// matching clause. OTP: `lib/ssl/src/ssl.erl:2353` (`listen/2` guard).
+fn function_clause() -> Exception {
+    Exception::function_clause_no_interner()
+}
+
+/// Build `{error, {options, Detail}}`.
+///
+/// OTP's option-error tuples nest a `{options, ...}` term as the reason.
+/// OTP: `lib/ssl/src/ssl.erl:3291,3321` (`setopts/2`),
+/// `lib/ssl/src/ssl.erl:3241,3260` (`getopts/2`).
+fn options_error(detail: Term) -> Term {
+    error_tuple(Term(Repr::Tuple(vec![Term::atom(atom_options()), detail])))
+}
+
 /// Map an `std::io::Error` to an OTP-style error atom term.
 fn io_error_term(e: &std::io::Error) -> Term {
     let atom = match e.kind() {
@@ -153,7 +173,15 @@ fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
         .map_err(|_| Exception::error(Term::atom(atom_no_runtime())))
 }
 
-/// Extract a binary or character-list as `Vec<u8>`.
+/// Extract `iodata()` (`iolist() | binary()`) as a flat `Vec<u8>`.
+///
+/// OTP's `ssl:send/2` accepts `Data :: iodata()` and flattens it via
+/// `erlang:iolist_to_iovec/1`. An `iolist()` is an arbitrarily nested,
+/// possibly improper list whose elements are bytes (`0..255`), binaries, or
+/// nested iolists, and whose tail may be a binary. We flatten the whole
+/// structure to bytes; any element of a disallowed type raises `badarg`,
+/// matching `iolist_to_iovec`. OTP: `erts/preloaded/src/erlang.erl` `iolist()`
+/// type; `lib/ssl/src/ssl.erl:2672`.
 fn extract_binary_or_list(t: &Term) -> Result<Vec<u8>, Exception> {
     match &t.0 {
         Repr::Binary(b) => Ok(b.clone()),
@@ -162,24 +190,53 @@ fn extract_binary_or_list(t: &Term) -> Result<Vec<u8>, Exception> {
     }
 }
 
-/// Flatten a proper Erlang list of integers 0..=255 to a `Vec<u8>`.
+/// Flatten an Erlang `iolist()` to a `Vec<u8>`.
+///
+/// Recurses into nested lists and binaries. Handles improper lists whose tail
+/// is a binary (a valid `iolist()` shape). A non-`iolist()` element raises
+/// `badarg`. OTP: `erlang:iolist_to_iovec/1`.
 fn collect_list_bytes(list: &Term) -> Result<Vec<u8>, Exception> {
     let mut bytes = Vec::new();
-    let mut current = list;
+    flatten_iolist(list, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// Append the bytes of an `iolist()` node to `out`.
+fn flatten_iolist(node: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
+    let mut current = node;
     loop {
         match &current.0 {
             Repr::Nil => break,
+            // Improper-list tail: a binary is a valid `iolist()` tail.
+            Repr::Binary(b) => {
+                out.extend_from_slice(b);
+                break;
+            }
             Repr::Cons(cell) => {
-                match &cell.0.0 {
-                    Repr::Int(n) if (0..=255).contains(n) => bytes.push(*n as u8),
-                    _ => return Err(badarg()),
-                }
+                flatten_iolist_elem(&cell.0, out)?;
                 current = &cell.1;
             }
             _ => return Err(badarg()),
         }
     }
-    Ok(bytes)
+    Ok(())
+}
+
+/// Append the bytes of a single `iolist()` element (a byte, a binary, or a
+/// nested iolist) to `out`.
+fn flatten_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
+    match &elem.0 {
+        Repr::Int(n) if (0..=255).contains(n) => {
+            out.push(*n as u8);
+            Ok(())
+        }
+        Repr::Binary(b) => {
+            out.extend_from_slice(b);
+            Ok(())
+        }
+        Repr::Cons(_) | Repr::Nil => flatten_iolist(elem, out),
+        _ => Err(badarg()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -303,9 +360,16 @@ fn load_server_config(cert_path: &str, key_path: &str) -> Result<ServerConfig, T
 ///
 /// OTP: `lib/ssl/src/ssl.erl:listen/2`.
 pub(crate) fn bif_listen_2_inner(port_term: Term, opts_term: Term) -> Result<Term, Exception> {
+    // OTP's first clause `listen(_Port, []) -> {error, nooptions}` matches
+    // before the `is_integer(Port)` guard, so empty options short-circuit
+    // regardless of the port term. OTP: `lib/ssl/src/ssl.erl:2351`.
+    if matches!(&opts_term.0, Repr::Nil) {
+        return Ok(error_tuple(Term::atom(atom_nooptions())));
+    }
+
     let port: u16 = match &port_term.0 {
         Repr::Int(n) if (0..=65535).contains(n) => *n as u16,
-        _ => return Err(badarg()),
+        _ => return Err(function_clause()),
     };
 
     // Extract cert/key paths.  Missing paths return {error, einval} (not badarg).
@@ -352,7 +416,7 @@ pub(crate) fn bif_listen_2_inner(port_term: Term, opts_term: Term) -> Result<Ter
 pub(crate) fn bif_transport_accept_1_inner(listener_term: Term) -> Result<Term, Exception> {
     let rref = match &listener_term.0 {
         Repr::Resource(r) => r.clone(),
-        _ => return Err(badarg()),
+        _ => return Err(function_clause()),
     };
 
     let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
@@ -395,7 +459,7 @@ pub(crate) fn bif_transport_accept_1_inner(listener_term: Term) -> Result<Term, 
 pub(crate) fn bif_handshake_1_inner(socket_term: Term) -> Result<Term, Exception> {
     match &socket_term.0 {
         Repr::Resource(_) => Ok(ok_tuple(socket_term)),
-        _ => Err(badarg()),
+        _ => Err(function_clause()),
     }
 }
 
@@ -412,11 +476,11 @@ pub(crate) fn bif_handshake_2_inner(
     match &timeout_term.0 {
         Repr::Int(n) if *n >= 0 => {}
         Repr::Atom(a) if a.atom().as_str() == "infinity" => {}
-        _ => return Err(badarg()),
+        _ => return Err(function_clause()),
     }
     match &socket_term.0 {
         Repr::Resource(_) => Ok(ok_tuple(socket_term)),
-        _ => Err(badarg()),
+        _ => Err(function_clause()),
     }
 }
 
@@ -448,12 +512,12 @@ pub(crate) fn bif_accept_2_inner(
     let timeout_ms: Option<u64> = match &timeout_term.0 {
         Repr::Int(n) if *n >= 0 => Some(*n as u64),
         Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
-        _ => return Err(badarg()),
+        _ => return Err(function_clause()),
     };
 
     let rref = match &listener_term.0 {
         Repr::Resource(r) => r.clone(),
-        _ => return Err(badarg()),
+        _ => return Err(function_clause()),
     };
 
     let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
@@ -500,13 +564,15 @@ pub(crate) fn bif_accept_2_inner(
 
 /// `ssl:send(Socket, Data) -> ok | {error, Reason}`
 ///
-/// Send bytes over a TLS connection.  `Data` must be a binary.
+/// Send bytes over a TLS connection.  `Data` is `iodata()` (a binary or an
+/// arbitrarily nested, possibly improper iolist), flattened to bytes before
+/// the write -- matching OTP's `erlang:iolist_to_iovec/1`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:send/2`.
 pub(crate) fn bif_send_2_inner(socket_term: Term, data_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
-        _ => return Err(badarg()),
+        _ => return Err(function_clause()),
     };
 
     let data = extract_binary_or_list(&data_term)?;
@@ -540,12 +606,12 @@ pub(crate) fn bif_send_2_inner(socket_term: Term, data_term: Term) -> Result<Ter
 pub(crate) fn bif_recv_2_inner(socket_term: Term, length_term: Term) -> Result<Term, Exception> {
     let length: usize = match &length_term.0 {
         Repr::Int(n) if *n >= 0 => *n as usize,
-        _ => return Err(badarg()),
+        _ => return Err(function_clause()),
     };
 
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
-        _ => return Err(badarg()),
+        _ => return Err(function_clause()),
     };
 
     let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
@@ -574,18 +640,18 @@ pub(crate) fn bif_recv_3_inner(
 ) -> Result<Term, Exception> {
     let length: usize = match &length_term.0 {
         Repr::Int(n) if *n >= 0 => *n as usize,
-        _ => return Err(badarg()),
+        _ => return Err(function_clause()),
     };
 
     let timeout_ms: Option<u64> = match &timeout_term.0 {
         Repr::Int(n) if *n >= 0 => Some(*n as u64),
         Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
-        _ => return Err(badarg()),
+        _ => return Err(function_clause()),
     };
 
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
-        _ => return Err(badarg()),
+        _ => return Err(function_clause()),
     };
 
     let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
@@ -620,19 +686,22 @@ pub(crate) fn bif_recv_3_inner(
 // ssl:close/1
 // ---------------------------------------------------------------------------
 
-/// `ssl:close(Socket) -> ok`
+/// `ssl:close(Socket) -> ok | {error, Reason}`
 ///
-/// Close a TLS socket or a TLS listening socket.  Always returns `ok`,
-/// matching OTP's `ssl:close/1` which returns `ok` even if the socket was
-/// already closed.
+/// Close a TLS socket or a TLS listening socket.  Sends a TLS `close_notify`
+/// alert before dropping the socket.
 ///
-/// Sends a TLS `close_notify` alert before dropping the socket.
-///
-/// OTP: `lib/ssl/src/ssl.erl:close/1`.
+/// OTP's `ssl:close/1` can return `{error, Reason}`: the listener-close path
+/// (`Transport:close/1`) and the connection-close path (`ssl_gen_statem:close/2`)
+/// both surface transport errors other than `{error, closed}` (which OTP itself
+/// maps to `ok`). At v0.4 DREAM's close is best-effort -- the rustls shutdown
+/// errors are discarded -- so it cannot replicate the `{error, Reason}` returns
+/// without the gen_statem process model. That replication is a v0.5 deferral;
+/// at v0.4 close always returns `ok`. OTP: `lib/ssl/src/ssl.erl:2596-2604`.
 pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
-        _ => return Err(badarg()),
+        _ => return Err(function_clause()),
     };
 
     let key = rref.as_ptr() as usize;
@@ -662,7 +731,9 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
         TLS_LISTENER_TABLE.with(|t| t.borrow_mut().remove(&key));
     }
 
-    // OTP always returns ok, even for unknown / already-closed handles.
+    // Unknown / already-closed handles return ok at v0.4 (best-effort close).
+    // OTP can return {error, Reason} from the transport/gen_statem close paths;
+    // replicating that is a v0.5 deferral (see the doc comment above).
     Ok(Term::atom(atom_ok()))
 }
 
@@ -683,7 +754,7 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
 pub(crate) fn bif_peercert_1_inner(socket_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
-        _ => return Err(badarg()),
+        _ => return Err(function_clause()),
     };
 
     let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
@@ -725,7 +796,7 @@ pub(crate) fn bif_controlling_process_2_inner(
 ) -> Result<Term, Exception> {
     match (&socket_term.0, &pid_term.0) {
         (Repr::Resource(_), Repr::Pid(_)) => Ok(Term::atom(atom_ok())),
-        _ => Err(badarg()),
+        _ => Err(function_clause()),
     }
 }
 
@@ -736,13 +807,27 @@ pub(crate) fn bif_controlling_process_2_inner(
 /// `ssl:setopts(Socket, Opts) -> ok | {error, Reason}`
 ///
 /// Set options on a TLS socket.  At v0.4 recognised options are accepted and
-/// ignored (no kernel-level application).  Deferred to v0.5.
+/// ignored (no kernel-level application; full enforcement deferred to v0.5).
 ///
-/// OTP: `lib/ssl/src/ssl.erl:setopts/2`.
+/// Error shapes match OTP rather than raising `badarg`:
+/// - A non-list `Opts` returns `{error, {options, {not_a_proplist, Opts}}}`,
+///   matching OTP's catch-all clause `setopts(#sslsocket{}, Options)`.
+/// - A malformed option entry (neither an atom nor a 2-tuple) returns
+///   `{error, {options, {socket_options, Entry, badarg}}}`, matching the
+///   `{options, {socket_options, ...}}` error OTP surfaces for rejected options.
+///
+/// OTP: `lib/ssl/src/ssl.erl:3281-3321`.
 pub(crate) fn bif_setopts_2_inner(socket_term: Term, opts_term: Term) -> Result<Term, Exception> {
+    // Non-#sslsocket{} socket argument: no clause matches in OTP.
     match &socket_term.0 {
         Repr::Resource(_) => {}
-        _ => return Err(badarg()),
+        _ => return Err(function_clause()),
+    }
+
+    // A non-list options argument falls through to OTP's catch-all clause:
+    // `setopts(#sslsocket{}, Options) -> {error, {options, {not_a_proplist, Options}}}`.
+    if !matches!(&opts_term.0, Repr::Nil | Repr::Cons(_)) {
+        return Ok(not_a_proplist_error(opts_term));
     }
 
     let mut current = &opts_term;
@@ -750,21 +835,41 @@ pub(crate) fn bif_setopts_2_inner(socket_term: Term, opts_term: Term) -> Result<
         match &current.0 {
             Repr::Nil => break,
             Repr::Cons(cell) => {
-                validate_opt_entry(&cell.0)?;
+                if let Some(err) = validate_opt_entry(&cell.0) {
+                    return Ok(err);
+                }
                 current = &cell.1;
             }
-            _ => return Err(badarg()),
+            // Improper list: not a proplist.
+            _ => return Ok(not_a_proplist_error(opts_term)),
         }
     }
 
     Ok(Term::atom(atom_ok()))
 }
 
-fn validate_opt_entry(opt: &Term) -> Result<(), Exception> {
+/// Build `{error, {options, {not_a_proplist, Options}}}`.
+fn not_a_proplist_error(options: Term) -> Term {
+    options_error(Term(Repr::Tuple(vec![
+        Term::atom(atom_not_a_proplist()),
+        options,
+    ])))
+}
+
+/// Validate a single `setopts/2` option entry.
+///
+/// Returns `Some(error_term)` for a malformed entry (matching OTP's
+/// `{options, {socket_options, ...}}` shape), or `None` if the entry has a
+/// well-formed shape (an option atom or a `{Key, Value}` 2-tuple).
+fn validate_opt_entry(opt: &Term) -> Option<Term> {
     match &opt.0 {
-        Repr::Atom(_) => Ok(()),
-        Repr::Tuple(elems) if elems.len() == 2 => Ok(()),
-        _ => Err(badarg()),
+        Repr::Atom(_) => None,
+        Repr::Tuple(elems) if elems.len() == 2 => None,
+        _ => Some(options_error(Term(Repr::Tuple(vec![
+            Term::atom(atom_socket_options()),
+            opt.clone(),
+            Term::atom(atom_badarg()),
+        ])))),
     }
 }
 
@@ -774,14 +879,20 @@ fn validate_opt_entry(opt: &Term) -> Result<(), Exception> {
 
 /// `ssl:getopts(Socket, OptNames) -> {ok, OptList} | {error, Reason}`
 ///
-/// Get TLS socket options.  At v0.4 recognised option names return placeholder
-/// default values; the actual state is not read.
+/// Get TLS socket options.  At v0.4 the recognised option names (`active`,
+/// `binary`, `packet`) return placeholder default values; the actual socket
+/// state is not read.
 ///
-/// OTP: `lib/ssl/src/ssl.erl:getopts/2`.
+/// An unknown option name returns `{error, {options, {socket_options, OptNames,
+/// einval}}}` rather than being silently dropped, matching the error OTP's
+/// transport `getopts` surfaces for an unsupported option name.
+///
+/// OTP: `lib/ssl/src/ssl.erl:3230-3260`.
 pub(crate) fn bif_getopts_2_inner(socket_term: Term, names_term: Term) -> Result<Term, Exception> {
+    // Non-#sslsocket{} socket argument: no clause matches in OTP.
     match &socket_term.0 {
         Repr::Resource(_) => {}
-        _ => return Err(badarg()),
+        _ => return Err(function_clause()),
     }
 
     let mut pairs: Vec<Term> = Vec::new();
@@ -790,12 +901,21 @@ pub(crate) fn bif_getopts_2_inner(socket_term: Term, names_term: Term) -> Result
         match &current.0 {
             Repr::Nil => break,
             Repr::Cons(cell) => {
-                if let Some(pair) = getopts_pair(&cell.0) {
-                    pairs.push(pair);
+                match getopts_pair(&cell.0) {
+                    Some(pair) => pairs.push(pair),
+                    // Unknown option name: surface OTP's socket_options error
+                    // carrying the requested name list, instead of dropping it.
+                    None => {
+                        return Ok(options_error(Term(Repr::Tuple(vec![
+                            Term::atom(atom_socket_options()),
+                            names_term,
+                            Term::atom(atom_einval()),
+                        ]))));
+                    }
                 }
                 current = &cell.1;
             }
-            _ => return Err(badarg()),
+            _ => return Err(function_clause()),
         }
     }
 
@@ -1397,6 +1517,177 @@ mod tests {
 
         let _ = bif_close_1_inner(server_rref_t);
         let _ = bif_close_1_inner(listener_rref_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // iodata() acceptance (no socket / runtime required)
+    // -----------------------------------------------------------------------
+
+    /// `ssl:send/2` accepts `iodata()`, i.e. arbitrarily nested iolists.
+    /// `extract_binary_or_list` must flatten `[<<"he">>, [<<"ll">>, "o"]]` to
+    /// `"hello"` rather than raising `badarg` on the inner binary. OTP flattens
+    /// via `erlang:iolist_to_iovec/1`. OTP: `lib/ssl/src/ssl.erl:2672`.
+    #[test]
+    fn extract_binary_or_list_flattens_nested_iolist() {
+        // [<<"he">>, [<<"ll">>, [111]], <<"!">>]  -> "hello!"
+        let inner = list(vec![binary(b"ll"), list(vec![int(111)])]);
+        let nested = list(vec![binary(b"he"), inner, binary(b"!")]);
+        let flat = extract_binary_or_list(&nested).expect("nested iolist must flatten");
+        assert_eq!(flat, b"hello!", "nested iolist must flatten to bytes");
+    }
+
+    /// An improper iolist whose tail is a binary is a valid `iodata()` shape.
+    #[test]
+    fn extract_binary_or_list_accepts_binary_tail() {
+        // [104 | <<"i">>]  -> "hi"
+        let improper = Term(Repr::Cons(Box::new((int(104), binary(b"i")))));
+        let flat = extract_binary_or_list(&improper).expect("binary-tail iolist must flatten");
+        assert_eq!(flat, b"hi");
+    }
+
+    /// A non-iodata element (e.g. an atom) inside the list still raises badarg,
+    /// matching `iolist_to_iovec`.
+    #[test]
+    fn extract_binary_or_list_rejects_non_iodata_element() {
+        let bad = list(vec![binary(b"a"), atom_term("nope")]);
+        assert!(
+            extract_binary_or_list(&bad).is_err(),
+            "atom element is not iodata -- must raise"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Error-shape fixes (no socket / runtime required)
+    // -----------------------------------------------------------------------
+
+    /// `ssl:listen(Port, [])` returns `{error, nooptions}`, not `{error, einval}`.
+    /// OTP first clause `listen(_Port, []) -> {error, nooptions}`.
+    /// OTP: `lib/ssl/src/ssl.erl:2351`.
+    #[test]
+    fn listen_empty_options_returns_nooptions() {
+        let result = bif_listen_2_inner(int(443), nil()).expect("listen must not raise");
+        assert_eq!(
+            result,
+            error_tuple(Term::atom(atom_nooptions())),
+            "empty options must return {{error, nooptions}}"
+        );
+    }
+
+    /// The empty-options clause matches before the integer-port guard, so a
+    /// non-integer port with `[]` still returns `{error, nooptions}`.
+    #[test]
+    fn listen_empty_options_precedes_port_guard() {
+        let result =
+            bif_listen_2_inner(atom_term("not_a_port"), nil()).expect("listen must not raise");
+        assert_eq!(result, error_tuple(Term::atom(atom_nooptions())));
+    }
+
+    /// A non-integer port with non-empty options raises `function_clause`
+    /// (OTP guard `when is_integer(Port)`), not `badarg`.
+    /// OTP: `lib/ssl/src/ssl.erl:2353`.
+    #[test]
+    fn listen_non_integer_port_raises_function_clause() {
+        let opts = list(vec![atom_term("some_opt")]);
+        let exc = bif_listen_2_inner(atom_term("not_a_port"), opts)
+            .expect_err("non-integer port must raise");
+        match &exc.value.0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "function_clause"),
+            other => panic!("expected function_clause, got {other:?}"),
+        }
+    }
+
+    /// `ssl:setopts/2` with a non-list options argument returns
+    /// `{error, {options, {not_a_proplist, Options}}}` rather than raising.
+    /// OTP: `lib/ssl/src/ssl.erl:3320-3321`.
+    #[test]
+    fn setopts_non_list_returns_not_a_proplist() {
+        // Socket arg must be a Resource shape to pass the clause guard; build a
+        // listener resource and use its rref (setopts does not touch the table).
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-setopts-nl", &cert_pem);
+        let key_path = write_temp_pem("key-setopts-nl", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let socket_t = rref_term(&listen_result);
+
+        let bad_opts = atom_term("not_a_list");
+        let result = bif_setopts_2_inner(socket_t.clone(), bad_opts.clone())
+            .expect("setopts must not raise");
+        let expected = error_tuple(Term(Repr::Tuple(vec![
+            Term::atom(atom_options()),
+            Term(Repr::Tuple(vec![
+                Term::atom(atom_not_a_proplist()),
+                bad_opts,
+            ])),
+        ])));
+        assert_eq!(
+            result, expected,
+            "non-list setopts must return {{error, {{options, {{not_a_proplist, _}}}}}}"
+        );
+
+        let _ = bif_close_1_inner(socket_t);
+    }
+
+    /// `ssl:setopts/2` with a malformed entry (a 3-tuple) returns
+    /// `{error, {options, {socket_options, Entry, badarg}}}` rather than raising.
+    #[test]
+    fn setopts_bad_entry_returns_socket_options_error() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-setopts-be", &cert_pem);
+        let key_path = write_temp_pem("key-setopts-be", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let socket_t = rref_term(&listen_result);
+
+        let bad_entry = Term(Repr::Tuple(vec![atom_term("a"), int(1), int(2)]));
+        let set_opts = list(vec![bad_entry.clone()]);
+        let result =
+            bif_setopts_2_inner(socket_t.clone(), set_opts).expect("setopts must not raise");
+        let expected = error_tuple(Term(Repr::Tuple(vec![
+            Term::atom(atom_options()),
+            Term(Repr::Tuple(vec![
+                Term::atom(atom_socket_options()),
+                bad_entry,
+                Term::atom(atom_badarg()),
+            ])),
+        ])));
+        assert_eq!(result, expected);
+
+        let _ = bif_close_1_inner(socket_t);
+    }
+
+    /// `ssl:getopts/2` with an unknown option name returns
+    /// `{error, {options, {socket_options, Names, einval}}}` instead of
+    /// silently dropping it. OTP: `lib/ssl/src/ssl.erl:3259`.
+    #[test]
+    fn getopts_unknown_name_returns_socket_options_error() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-getopts-un", &cert_pem);
+        let key_path = write_temp_pem("key-getopts-un", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let socket_t = rref_term(&listen_result);
+
+        let names = list(vec![atom_term("active"), atom_term("totally_unknown")]);
+        let result =
+            bif_getopts_2_inner(socket_t.clone(), names.clone()).expect("getopts must not raise");
+        let expected = error_tuple(Term(Repr::Tuple(vec![
+            Term::atom(atom_options()),
+            Term(Repr::Tuple(vec![
+                Term::atom(atom_socket_options()),
+                names,
+                Term::atom(atom_einval()),
+            ])),
+        ])));
+        assert_eq!(result, expected);
+
+        let _ = bif_close_1_inner(socket_t);
     }
 
     // -----------------------------------------------------------------------

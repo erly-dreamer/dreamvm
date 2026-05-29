@@ -87,8 +87,36 @@ Integration tests exercise the full server-side TLS path:
 - `setopts_and_getopts_on_tls_socket` -- setopts/getopts smoke.
 
 Test certificates are generated at runtime via `rcgen` (self-signed,
-`localhost` SAN). No differential oracle at v0.4 scope; TLS handshake
-is not deterministically reproducible against OTP. Oracle deferred to Z1.
+`localhost` SAN).
+
+### Differential oracle
+
+`tests/oracle.rs` + `tests/oracles/ssl_oracle.toml` carry a partial
+differential oracle (ADR 0008). It dispatches `ssl:*` BIFs directly via
+`BifTable` and asserts DREAM's output against OTP-verified shapes for the
+deterministic, handshake-free surface:
+
+- `ssl:listen/2` with empty options -> `{error, nooptions}`
+  (OTP `ssl.erl:2351`).
+- `ssl:listen/2` with a non-integer port and non-empty options ->
+  `error:function_clause` (OTP general-clause `is_integer(Port)` guard).
+- `ssl:setopts/2` / `ssl:getopts/2` with a non-`#sslsocket{}` socket
+  argument -> `error:function_clause` (no matching clause in OTP).
+
+What the oracle deliberately does NOT cover, and why:
+
+- **The TLS handshake itself** (`transport_accept/1`, `handshake/1,2`,
+  `accept/1,2` success paths). The handshake is non-deterministic against
+  OTP (live network + crypto state); it is exercised by the round-trip
+  integration test in `src/tls.rs` with a real client instead.
+- **`setopts/2` / `getopts/2` error shapes that require a live socket**
+  (`{options, {not_a_proplist, _}}`, `{options, {socket_options, ...}}`).
+  These need a constructed `Repr::Resource` socket handle that is not
+  reachable from an integration test, so they are covered by the lib-level
+  unit tests in `src/tls.rs`, which build a real listener resource.
+- **`send/2` iolist acceptance.** Successful sends need a connected socket;
+  the nested-iolist flattening is covered by the round-trip test and by the
+  `extract_binary_or_list_*` unit tests.
 
 ## Runtime stance
 

@@ -219,8 +219,16 @@ pub async fn tls_socket_send(
 
 /// Receive bytes via a cloned `TlsSocketInner` arc.
 ///
-/// - `length == 0`: read up to 4096 bytes.
+/// - `length == 0`: block until some data arrives, then return all data the
+///   TLS stream has already decrypted into its internal buffer (draining
+///   across TLS-record boundaries).
 /// - `length > 0`: read exactly `length` bytes.
+///
+/// For `length == 0`, OTP's `ssl_gen_statem:recv` returns all buffered data,
+/// accumulating across multiple TLS records. A single `read()` can return only
+/// the first decrypted record's bytes when data spans several records, leaving
+/// the rest in the rustls plaintext buffer; the drain loop below collects them
+/// without blocking on new network bytes.
 ///
 /// OTP: `ssl:recv/2,3` -- `lib/ssl/src/ssl.erl:recv/2,3`.
 pub async fn tls_socket_recv(
@@ -232,16 +240,32 @@ pub async fn tls_socket_recv(
     match &mut guard.stream {
         Some(s) => {
             if length == 0 {
-                let mut buf = vec![0u8; 4096];
-                let n = s.read(&mut buf).await?;
+                // First read blocks until at least one byte (or EOF) arrives.
+                let mut out = vec![0u8; 4096];
+                let n = s.read(&mut out).await?;
                 if n == 0 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "connection closed",
                     ));
                 }
-                buf.truncate(n);
-                Ok(buf)
+                out.truncate(n);
+
+                // Drain any further bytes the TLS stream has already decrypted
+                // into its plaintext buffer. A zero-duration timeout polls the
+                // read once: ready bytes are appended, a pending read (no more
+                // buffered data) ends the drain without waiting on the network.
+                let mut chunk = vec![0u8; 4096];
+                loop {
+                    match tokio::time::timeout(std::time::Duration::ZERO, s.read(&mut chunk)).await
+                    {
+                        Ok(Ok(0)) => break, // EOF -- nothing more buffered.
+                        Ok(Ok(m)) => out.extend_from_slice(&chunk[..m]),
+                        Ok(Err(e)) => return Err(e), // Real read error.
+                        Err(_elapsed) => break,      // No more immediately-ready bytes.
+                    }
+                }
+                Ok(out)
             } else {
                 let mut buf = vec![0u8; length];
                 s.read_exact(&mut buf).await?;
