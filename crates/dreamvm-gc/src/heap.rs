@@ -21,9 +21,17 @@
 //!
 //! Follows BEAM's defaults from `erl_vm.h`:
 //! - Initial heap: 233 words. DREAM maps "words" to "term slots" (one
-//!   term per slot at v0.2).
-//! - Growth factor: 1.5x (OTP uses a table of Fibonacci-like sizes that
-//!   approaches 1.5x; DREAM uses 1.5x directly for simplicity).
+//!   term per slot at v0.2). 233 is `heap_sizes[5]`, an exact entry in
+//!   OTP's growth table.
+//! - Growth: OTP's precomputed `heap_sizes[]` table from `erl_gc.c:265-291`.
+//!   Stage 1 (indices 2..22) is Fibonacci+1 (`s[i] = s[i-1] + s[i-2] + 1`,
+//!   seeded `s[0]=12, s[1]=38`); stage 2 (index 23+) is 20% growth
+//!   (`s[i] = s[i-1] + s[i-1]/5`), capped at the 64-bit max-heap ceiling.
+//!   A generation that fills grows to the next-larger table entry via
+//!   [`next_heap_size`], the binary search mirroring `erts_next_heap_size`
+//!   (`erl_gc.c:310-337`). This keeps the process_info-observable
+//!   `heap_size`/`total_heap_size` sequence in lockstep with C BEAM rather
+//!   than the old flat 1.5x approximation.
 //! - Full sweep trigger: after `max_minor_gcs` minor collections with
 //!   surviving terms (OTP default: `u16::MAX`, effectively "never unless
 //!   heap pressure requires it"). A full sweep is also triggered when the
@@ -41,7 +49,8 @@
 //! OTP citations:
 //! - `H_DEFAULT_SIZE = 233` -- `erts/emulator/beam/erl_vm.h:66`.
 //! - `MAX_GEN_GCS` default `u16::MAX` -- `erts/emulator/beam/erl_init.c:839`.
-//! - Growth table and the 1.3MW inflection -- `erts/emulator/beam/erl_gc.c:282`.
+//! - Growth table and the 1.3MW inflection -- `erts/emulator/beam/erl_gc.c:265-291`.
+//! - `erts_next_heap_size` binary search -- `erts/emulator/beam/erl_gc.c:310-337`.
 
 use std::time::Instant;
 
@@ -60,14 +69,47 @@ use crate::stats::GcStats;
 /// BEAM "words" to "term slots" at v0.2 (one term per slot).
 pub const INITIAL_HEAP_SIZE: usize = 233;
 
-/// Growth factor applied when a generation runs out of capacity.
+/// Number of entries in [`HEAP_SIZES`] on a 64-bit target.
 ///
-/// OTP uses a Fibonacci-like table (`heap_sizes[]` in `erl_gc.c`) that
-/// approaches 1.5x for large heaps. DREAM uses 1.5x directly (rounding
-/// up) for clarity; the performance delta is immaterial at v0.2 scale.
-/// The criterion benchmark harness (C4) will flag any observable difference.
-const GROWTH_FACTOR_NUM: usize = 3;
-const GROWTH_FACTOR_DEN: usize = 2;
+/// OTP computes `num_heap_sizes` at startup by filling the table until the
+/// next 20%-growth entry would exceed `max_heap_size` (`((Uint64)1 << 53) /
+/// sizeof(Eterm)` words on 64-bit). DREAM models the 64-bit BEAM, so the
+/// table runs to the same 138-entry length. See `erl_gc.c:276-289`.
+const NUM_HEAP_SIZES: usize = 138;
+
+/// OTP's precomputed heap-size growth table (`heap_sizes[]`).
+///
+/// Mirrors `erl_gc.c:265-291` for the 64-bit BEAM:
+/// - `s[0] = 12`, `s[1] = 38` (seeds).
+/// - indices 2..=22: Fibonacci+1 (`s[i] = s[i-1] + s[i-2] + 1`).
+/// - indices 23..: 20% growth (`s[i] = s[i-1] + s[i-1] / 5`).
+///
+/// The interpreter's `process_info(heap_size)` / `total_heap_size` results
+/// are read straight off these sizes, so the sequence must match C BEAM
+/// exactly.
+const HEAP_SIZES: [usize; NUM_HEAP_SIZES] = build_heap_sizes();
+
+/// Build [`HEAP_SIZES`] at compile time, mirroring `erl_gc.c:265-291`.
+const fn build_heap_sizes() -> [usize; NUM_HEAP_SIZES] {
+    let mut sizes = [0usize; NUM_HEAP_SIZES];
+    sizes[0] = 12;
+    sizes[1] = 38;
+
+    // Stage 1 (indices 2..=22): Fibonacci + 1.
+    let mut i = 2;
+    while i < 23 {
+        sizes[i] = sizes[i - 1] + sizes[i - 2] + 1;
+        i += 1;
+    }
+
+    // Stage 2 (indices 23..): 20% growth.
+    while i < NUM_HEAP_SIZES {
+        sizes[i] = sizes[i - 1] + sizes[i - 1] / 5;
+        i += 1;
+    }
+
+    sizes
+}
 
 /// Maximum number of minor GCs before a major GC is forced.
 ///
@@ -441,16 +483,51 @@ fn is_live(term: &Term, roots: &[Term]) -> bool {
     roots.iter().any(|r| r == term)
 }
 
-/// Apply the growth factor to a generation limit.
+/// Find the next heap size equal to or greater than `size`.
 ///
-/// Uses integer arithmetic: `new = old * 3 / 2` (1.5x), rounded up.
-/// Minimum growth is 1 to prevent infinite loops at tiny sizes.
+/// Faithful port of `erts_next_heap_size` (`erl_gc.c:310-337`):
+/// - `offset == 0` returns the smallest table entry `>= size`.
+/// - `offset == 1` returns the entry one step beyond that (the next
+///   strictly-larger size; used when a full generation must grow).
+///
+/// Sizes above the largest table entry saturate at the top of the table
+/// rather than panicking as C BEAM's `erts_exit` does -- DREAM degrades
+/// gracefully on user-supplied bytecode (resilience.md) and a heap that
+/// large is already past the multi-tenant ceiling handled at v0.5+.
+fn next_heap_size(size: usize, offset: usize) -> usize {
+    if size < HEAP_SIZES[0] {
+        return HEAP_SIZES[0];
+    }
+
+    // Binary search mirroring the C pointer walk over `heap_sizes`.
+    let mut low = 0usize;
+    let mut high = NUM_HEAP_SIZES;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if size < HEAP_SIZES[mid] {
+            high = mid;
+        } else if size == HEAP_SIZES[mid] {
+            return HEAP_SIZES[(mid + offset).min(NUM_HEAP_SIZES - 1)];
+        } else if mid + 1 < NUM_HEAP_SIZES && size < HEAP_SIZES[mid + 1] {
+            // HEAP_SIZES[mid] < size <= HEAP_SIZES[mid + 1].
+            return HEAP_SIZES[(mid + offset + 1).min(NUM_HEAP_SIZES - 1)];
+        } else {
+            low = mid + 1;
+        }
+    }
+
+    // size exceeds the largest table entry: saturate at the top.
+    HEAP_SIZES[NUM_HEAP_SIZES - 1]
+}
+
+/// Grow a generation limit to the next-larger OTP heap size.
+///
+/// Mirrors C BEAM growing a full heap via `erts_next_heap_size(size, 1)`.
+/// `current` is expected to be a table entry (DREAM's limits always land on
+/// one), so this returns the next index up; the `.max(current + 1)` guard
+/// keeps growth monotonic for any off-table input.
 fn grow(current: usize) -> usize {
-    let grown = current
-        .saturating_mul(GROWTH_FACTOR_NUM)
-        .saturating_add(GROWTH_FACTOR_DEN - 1)
-        / GROWTH_FACTOR_DEN;
-    grown.max(current + 1)
+    next_heap_size(current, 1).max(current + 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -781,14 +858,69 @@ mod tests {
     fn grow_increases_capacity() {
         assert!(grow(100) > 100);
         assert!(grow(233) > 233);
-        // 233 * 3 / 2 = 349 (integer, rounded).
-        assert_eq!(grow(233), 350); // ceil(233 * 3 / 2) = ceil(349.5) = 350
+        // 233 is HEAP_SIZES[5]; the next table entry up is HEAP_SIZES[6] = 376.
+        assert_eq!(grow(233), 376);
     }
 
     #[test]
     fn grow_minimum_is_plus_one() {
         // Even at size 1, grow() must return at least 2.
         assert!(grow(1) >= 2);
+    }
+
+    // ------------------------------------------------------------------
+    // OTP heap-size growth table (erl_gc.c:265-291, 310-337)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn heap_sizes_table_matches_otp() {
+        // First entries from `erl_gc.c:265-291`: seeds 12, 38, then
+        // Fibonacci+1 through index 22, then 20% growth.
+        // These are the exact values C BEAM computes at startup on 64-bit.
+        let expected: [usize; 24] = [
+            12, 38, 51, 90, 142, 233, 376, 610, 987, 1598, 2586, 4185, 6772, 10958, 17731, 28690,
+            46422, 75113, 121536, 196650, 318187, 514838, 833026, 999631,
+        ];
+        for (i, &want) in expected.iter().enumerate() {
+            assert_eq!(HEAP_SIZES[i], want, "HEAP_SIZES[{i}] diverges from OTP");
+        }
+        // 233 -- the BEAM default initial heap -- is an exact table entry.
+        assert_eq!(HEAP_SIZES[5], INITIAL_HEAP_SIZE);
+        // Stage-2 entries are ~20% growth.
+        assert_eq!(HEAP_SIZES[24], 999631 + 999631 / 5);
+    }
+
+    #[test]
+    fn next_heap_size_finds_smallest_ceiling() {
+        // offset 0: smallest table entry >= size.
+        assert_eq!(next_heap_size(0, 0), 12, "below floor returns first entry");
+        assert_eq!(next_heap_size(12, 0), 12, "exact match returns itself");
+        assert_eq!(next_heap_size(100, 0), 142, "90 < 100 <= 142");
+        assert_eq!(next_heap_size(233, 0), 233);
+        assert_eq!(next_heap_size(234, 0), 376);
+    }
+
+    #[test]
+    fn next_heap_size_offset_one_steps_up() {
+        // offset 1: the next strictly-larger size. On an exact table entry
+        // this is the following entry.
+        assert_eq!(next_heap_size(233, 1), 376);
+        assert_eq!(next_heap_size(12, 1), 38);
+        // Off-table: 90 < 100 <= 142, so offset 1 yields the entry after 142.
+        assert_eq!(next_heap_size(100, 1), 233);
+    }
+
+    #[test]
+    fn grow_walks_the_otp_table_in_order() {
+        // Starting from the BEAM default, repeated growth follows the OTP
+        // table entry-by-entry -- the heap-size sequence process_info would
+        // report. Previously the flat 1.5x factor diverged after the first step.
+        let mut size = INITIAL_HEAP_SIZE; // 233 == HEAP_SIZES[5]
+        let want = [376usize, 610, 987, 1598, 2586, 4185];
+        for &expected in &want {
+            size = grow(size);
+            assert_eq!(size, expected, "growth sequence diverges from OTP table");
+        }
     }
 
     // ------------------------------------------------------------------
