@@ -531,6 +531,10 @@ impl ProcessTable {
                     from: exit_pid_term.clone(),
                     reason: signal_reason,
                     link_exit: true,
+                    // Link propagation never sets NORMAL_KILLS: a normal exit
+                    // from a dying linked process is inert against a
+                    // non-trapping partner (`erl_proc_sig_queue.c:4758`).
+                    normal_kills: false,
                 });
                 // Only a Waiting (parked) process needs an explicit wakeup: it
                 // is not on the run queue, so without `pool.wake` it would never
@@ -818,13 +822,18 @@ mod tests {
     /// enqueues; the receiver decides at drain time -- A.15).
     fn drain_one_exit(t: &mut ProcessTable, pid: &ErlPid) -> bool {
         let sig = t.get_mut(pid).and_then(|p| p.next_signal());
-        let (from, reason) = match sig {
-            Some(Signal::Exit { from, reason, .. }) => (from, reason),
+        let (from, reason, link_exit, normal_kills) = match sig {
+            Some(Signal::Exit {
+                from,
+                reason,
+                link_exit,
+                normal_kills,
+            }) => (from, reason, link_exit, normal_kills),
             other => panic!("expected a queued Exit signal, got {other:?}"),
         };
         let at = Arc::clone(&t.atom_table);
         let proc = t.get_mut(pid).expect("process must still be present");
-        SignalDispatch::deliver_exit_signal(proc, &from, reason, &at)
+        SignalDispatch::deliver_exit_signal(proc, &from, reason, link_exit, normal_kills, &at)
     }
 
     // -----------------------------------------------------------------------
@@ -1377,13 +1386,25 @@ mod tests {
             "queued signal must be a link exit"
         );
         // Apply it now that trap_exit is set: it must become a message, not kill.
-        let (from, reason) = match sig {
-            crate::Signal::Exit { from, reason, .. } => (from, reason),
+        let (from, reason, link_exit, normal_kills) = match sig {
+            crate::Signal::Exit {
+                from,
+                reason,
+                link_exit,
+                normal_kills,
+            } => (from, reason, link_exit, normal_kills),
             _ => unreachable!(),
         };
         let at = Arc::clone(&t.atom_table);
         let p_proc = t.get_mut(&p).unwrap();
-        let died = SignalDispatch::deliver_exit_signal(p_proc, &from, reason, &at);
+        let died = SignalDispatch::deliver_exit_signal(
+            p_proc,
+            &from,
+            reason,
+            link_exit,
+            normal_kills,
+            &at,
+        );
         assert!(
             !died,
             "with trap_exit set, the EXIT must convert to a message"

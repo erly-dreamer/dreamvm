@@ -24,18 +24,25 @@
 //! #define F_TRAP_EXIT (1 << 22) /* Trapping exit */
 //! ```
 //!
-//! Normal exit propagation rule (from `handle_exit_signal`, line 4741):
-//! - If reason == normal AND target is NOT trap_exit: signal is silently
+//! Normal exit propagation rule (from `handle_exit_signal`, line 4758):
+//! - If reason == normal AND target is NOT trap_exit AND the
+//!   `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag is clear: signal is silently
 //!   consumed (the linked process does NOT die and does NOT receive a message).
+//! - If reason == normal AND target is NOT trap_exit AND NORMAL_KILLS is set
+//!   (the `exit(self(), normal)` quirk): target dies with reason `normal`.
 //! - If reason == normal AND target IS trap_exit: signal becomes
 //!   `{'EXIT', From, normal}` in the mailbox.
 //! - If reason != normal AND target is NOT trap_exit: target dies with same reason.
 //! - If reason != normal AND target IS trap_exit: signal becomes
 //!   `{'EXIT', From, Reason}` in the mailbox.
 //!
-//! `kill` reason is special: it bypasses trap_exit and cannot be caught.
-//! The receiving process exits with reason `killed` (not `kill`). This is
-//! implemented faithfully here.
+//! `kill` reason is special only for a DIRECT `exit/2` (`op == EXIT`): it
+//! bypasses trap_exit and cannot be caught, and the recipient exits with
+//! reason `killed` (not `kill`). A `kill` arriving via LINK propagation
+//! (`op == EXIT_LINKED`) is an ordinary trappable abnormal exit whose reason
+//! stays `kill` -- the trap-exit bypass and the kill->killed rewrite are both
+//! guarded by `op == EXIT` (`erl_proc_sig_queue.c:4738`, `:4767`). See
+//! `deliver_exit_signal` for the full table.
 
 use std::sync::OnceLock;
 
@@ -70,10 +77,17 @@ pub enum ExitReason {
     /// Propagates to linked processes; bypassed by `trap_exit`.
     Abnormal(Term),
 
-    /// The `kill` signal -- bypasses `trap_exit` entirely.
+    /// The `kill` signal.
     ///
-    /// The recipient dies with reason `killed` (not `kill`). BEAM semantics:
-    /// a process cannot catch a `kill` exit signal even with `trap_exit = true`.
+    /// For a DIRECT `exit/2` kill (`op == EXIT`) this bypasses `trap_exit`
+    /// entirely and the recipient dies with reason `killed` (not `kill`): a
+    /// process cannot catch such a signal even with `trap_exit = true`. The
+    /// `term_clone` / `as_exit_status` helpers encode this default mapping.
+    ///
+    /// A `kill` arriving via LINK propagation (`op == EXIT_LINKED`) is instead
+    /// a trappable abnormal exit whose reason stays `kill`;
+    /// `deliver_exit_signal` and the interpreter drain handle that override at
+    /// the call site (gated on `link_exit`), not in these helpers.
     Kill,
 }
 
@@ -317,18 +331,38 @@ impl SignalDispatch {
 
     /// Deliver an exit signal to `target` from `from_pid`.
     ///
-    /// Applies BEAM-faithful signal routing:
+    /// Applies BEAM-faithful signal routing. `link_exit` is `true` when the
+    /// signal originated from link propagation (`ERTS_SIG_Q_OP_EXIT_LINKED`)
+    /// and `false` for a direct `exit/2` BIF call (`ERTS_SIG_Q_OP_EXIT`).
+    /// `normal_kills` is the `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag: it is set
+    /// only by the `exit/2` self-exit quirk (a process sending an exit signal
+    /// with reason `normal` to itself while not trapping exits).
     ///
-    /// | reason   | trap_exit | outcome                                  |
-    /// |----------|-----------|------------------------------------------|
-    /// | normal   | false     | silently consumed (no effect)            |
-    /// | normal   | true      | `{'EXIT', From, normal}` into mailbox    |
-    /// | kill     | any       | process dies with reason `killed`        |
-    /// | abnormal | false     | process transitions to `Exiting(reason)` |
-    /// | abnormal | true      | `{'EXIT', From, Reason}` into mailbox    |
+    /// | reason   | link_exit | trap_exit | outcome                                            |
+    /// |----------|-----------|-----------|----------------------------------------------------|
+    /// | normal   | n/a       | false     | silently consumed unless `normal_kills` is set     |
+    /// | normal   | n/a       | true      | `{'EXIT', From, normal}` into mailbox              |
+    /// | kill     | false     | any       | process dies with reason `killed` (untrappable)    |
+    /// | kill     | true      | false     | process dies with reason `kill` (NOT `killed`)     |
+    /// | kill     | true      | true      | `{'EXIT', From, kill}` into mailbox (trappable)    |
+    /// | abnormal | n/a       | false     | process transitions to `Exiting(reason)`           |
+    /// | abnormal | n/a       | true      | `{'EXIT', From, Reason}` into mailbox              |
     ///
-    /// OTP citation: `erl_proc_sig_queue.c::handle_exit_signal` (line 4633);
-    /// specifically the `trap_exit` check at line 4741.
+    /// The kill rows encode OTP `handle_exit_signal`
+    /// (`erl_proc_sig_queue.c:4738-4769`):
+    ///
+    /// - The trap-exit conversion guard is
+    ///   `(op != ERTS_SIG_Q_OP_EXIT || reason != am_kill) && trap_exit`
+    ///   (line 4738). A `kill` only bypasses `trap_exit` when `op == EXIT`
+    ///   (a direct `exit/2`); a `kill` arriving via link propagation
+    ///   (`op == EXIT_LINKED`) is a trappable abnormal exit.
+    /// - The `kill` -> `killed` reason rewrite is guarded by
+    ///   `if (op == ERTS_SIG_Q_OP_EXIT && reason == am_kill)` (line 4767), so
+    ///   a link-propagated `kill` keeps the reason `kill`.
+    /// - The normal-exit silent-consume guard is
+    ///   `reason == am_normal && !(flags & ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS)`
+    ///   (line 4758): a normal exit terminates a non-trapping target only when
+    ///   `normal_kills` is set (the `exit(self(), normal)` quirk).
     ///
     /// Returns `true` if the process is now dying (status set to `Exiting`);
     /// `false` if the signal was absorbed (normal/silenced or mailbox delivery).
@@ -336,15 +370,21 @@ impl SignalDispatch {
         target: &mut Process,
         from_pid: &Pid,
         reason: ExitReason,
+        link_exit: bool,
+        normal_kills: bool,
         atom_table: &AtomTable,
     ) -> bool {
-        // kill bypasses trap_exit entirely.
-        if reason.is_kill() {
+        // A direct `exit/2` kill (op == EXIT) bypasses trap_exit and converts
+        // to reason `killed`. A link-propagated kill (op == EXIT_LINKED) is a
+        // trappable abnormal exit whose reason stays `kill`; it falls through
+        // to the abnormal arm below.
+        if reason.is_kill() && !link_exit {
             target.status = ProcessStatus::Exiting(ExitStatusReason { is_normal: false });
             return true;
         }
 
-        // Normal exit: silently consumed unless trap_exit is set.
+        // Normal exit: silently consumed unless trap_exit is set or the
+        // `normal_kills` flag (the exit/2 self-exit quirk) demands termination.
         if reason.is_normal() {
             if target.flags.trap_exit {
                 let reason_term = reason.term_clone(atom_table);
@@ -354,15 +394,32 @@ impl SignalDispatch {
                 if target.status == ProcessStatus::Waiting {
                     target.status = ProcessStatus::Runnable;
                 }
+                return false;
             }
-            // trap_exit = false: silently consumed; process continues.
+            if normal_kills {
+                // exit(self(), normal) on a non-trapping process terminates it
+                // with reason `normal` (OTP `erl_proc_sig_queue.c:4758-4763`;
+                // flag set in `bif.c` `send_exit_signal_bif`'s `exit2_suicide`).
+                target.status = ProcessStatus::Exiting(ExitStatusReason { is_normal: true });
+                return true;
+            }
+            // trap_exit = false and no normal_kills: silently consumed.
             return false;
         }
 
-        // Abnormal exit.
+        // Abnormal exit (including a link-propagated kill, which reaches here
+        // because the kill early-return above is gated on `!link_exit`).
         if target.flags.trap_exit {
-            // Convert to a message.
-            let reason_term = reason.term_clone(atom_table);
+            // Convert to a message. A link-propagated `Kill` reason delivers as
+            // the atom `kill`, NOT `killed`: the kill->killed rewrite is guarded
+            // by `op == EXIT` (`erl_proc_sig_queue.c:4767`), and a link
+            // propagation is `op == EXIT_LINKED`.
+            let reason_term = if reason.is_kill() {
+                let idx = atom_table.intern("kill").expect("atom table cap exceeded");
+                Term(Repr::Atom(idx))
+            } else {
+                reason.term_clone(atom_table)
+            };
             let msg = exit_message(from_pid, reason_term, atom_table);
             target.mailbox.push(msg);
             if target.status == ProcessStatus::Waiting {
@@ -370,8 +427,14 @@ impl SignalDispatch {
             }
             false
         } else {
-            // Non-trapping process dies.
-            target.status = ProcessStatus::Exiting(reason.as_exit_status());
+            // Non-trapping process dies. A link-propagated kill records an
+            // abnormal (non-normal) status to match its `kill` reason term.
+            let status = if reason.is_kill() {
+                ExitStatusReason { is_normal: false }
+            } else {
+                reason.as_exit_status()
+            };
+            target.status = ProcessStatus::Exiting(status);
             true
         }
     }
@@ -745,7 +808,14 @@ mod tests {
         let a_pid = a.pid.clone();
         SignalDispatch::link(&mut a, &mut b);
 
-        let died = SignalDispatch::deliver_exit_signal(&mut b, &a_pid, ExitReason::Normal, &at);
+        let died = SignalDispatch::deliver_exit_signal(
+            &mut b,
+            &a_pid,
+            ExitReason::Normal,
+            true,
+            false,
+            &at,
+        );
 
         assert!(
             !died,
@@ -778,7 +848,14 @@ mod tests {
         // Park b in a receive (Waiting) before the normal exit arrives.
         b.status = ProcessStatus::Waiting;
 
-        let died = SignalDispatch::deliver_exit_signal(&mut b, &a_pid, ExitReason::Normal, &at);
+        let died = SignalDispatch::deliver_exit_signal(
+            &mut b,
+            &a_pid,
+            ExitReason::Normal,
+            true,
+            false,
+            &at,
+        );
 
         assert!(!died, "normal exit must not kill a non-trapping process");
         assert_eq!(
@@ -799,7 +876,14 @@ mod tests {
         // b does NOT trap exits.
         let a_pid = a.pid.clone();
 
-        let died = SignalDispatch::deliver_exit_signal(&mut b, &a_pid, ExitReason::Kill, &at);
+        let died = SignalDispatch::deliver_exit_signal(
+            &mut b,
+            &a_pid,
+            ExitReason::Kill,
+            false,
+            false,
+            &at,
+        );
 
         assert!(died, "kill must always kill the target");
         assert!(
@@ -817,7 +901,14 @@ mod tests {
         let a_pid = a.pid.clone();
         SignalDispatch::link(&mut a, &mut b);
 
-        let died = SignalDispatch::deliver_exit_signal(&mut b, &a_pid, ExitReason::Normal, &at);
+        let died = SignalDispatch::deliver_exit_signal(
+            &mut b,
+            &a_pid,
+            ExitReason::Normal,
+            true,
+            false,
+            &at,
+        );
 
         assert!(!died, "trap_exit=true must absorb the signal as a message");
         assert_eq!(b.mailbox.len(), 1, "one EXIT message must be in mailbox");
@@ -832,7 +923,7 @@ mod tests {
         SignalDispatch::link(&mut a, &mut b);
         let reason = ExitReason::Abnormal(Term::from(99i64));
 
-        let died = SignalDispatch::deliver_exit_signal(&mut b, &a_pid, reason, &at);
+        let died = SignalDispatch::deliver_exit_signal(&mut b, &a_pid, reason, true, false, &at);
 
         assert!(died, "abnormal exit must kill non-trapping process");
         assert!(
@@ -851,7 +942,7 @@ mod tests {
         SignalDispatch::link(&mut a, &mut b);
         let reason = ExitReason::Abnormal(Term::from(42i64));
 
-        let died = SignalDispatch::deliver_exit_signal(&mut b, &a_pid, reason, &at);
+        let died = SignalDispatch::deliver_exit_signal(&mut b, &a_pid, reason, true, false, &at);
 
         assert!(!died, "trap_exit=true converts abnormal exit to a message");
         assert_eq!(b.mailbox.len(), 1);
@@ -865,12 +956,165 @@ mod tests {
         b.flags.trap_exit = true; // even with trap_exit on, kill is lethal
         let a_pid = a.pid.clone();
 
-        let died = SignalDispatch::deliver_exit_signal(&mut b, &a_pid, ExitReason::Kill, &at);
+        let died = SignalDispatch::deliver_exit_signal(
+            &mut b,
+            &a_pid,
+            ExitReason::Kill,
+            false,
+            false,
+            &at,
+        );
 
         assert!(died, "kill must bypass trap_exit and kill the process");
         assert!(
             b.mailbox.is_empty(),
             "kill must NOT deliver an EXIT message"
+        );
+    }
+
+    #[test]
+    fn link_propagated_kill_is_trappable_not_converted_to_killed() {
+        // F-0001: a `kill` reason arriving via LINK propagation
+        // (ERTS_SIG_Q_OP_EXIT_LINKED) is NOT the untrappable exit/2 kill.
+        // OTP `erl_proc_sig_queue.c:4738` guards the trap-exit bypass with
+        // `op != ERTS_SIG_Q_OP_EXIT || reason != am_kill`, so a kill from
+        // EXIT_LINKED is converted to an `{'EXIT', From, kill}` message for a
+        // trapping process. The kill->killed rewrite at line 4767 is gated on
+        // `op == EXIT`, so the reason term stays `kill`.
+        let a = make_process();
+        let mut b = make_process();
+        let at = atom_table();
+        b.flags.trap_exit = true;
+        let a_pid = a.pid.clone();
+
+        let died = SignalDispatch::deliver_exit_signal(
+            &mut b,
+            &a_pid,
+            ExitReason::Kill,
+            true, // link_exit
+            false,
+            &at,
+        );
+
+        assert!(
+            !died,
+            "a link-propagated kill must be trappable: trap_exit converts it to a message"
+        );
+        assert_eq!(
+            b.mailbox.len(),
+            1,
+            "link-propagated kill to a trapping process must queue one EXIT message"
+        );
+        // The EXIT message must carry reason `kill`, not `killed`.
+        let kill_idx = at.intern("kill").expect("intern kill");
+        let msg = b.mailbox.drain().next().expect("one message");
+        let Repr::Tuple(elems) = msg.0 else {
+            panic!("EXIT message must be a tuple");
+        };
+        assert!(
+            matches!(&elems[2].0, Repr::Atom(a) if a == &kill_idx),
+            "link-propagated kill must keep reason `kill` (not `killed`); got {:?}",
+            elems[2]
+        );
+    }
+
+    #[test]
+    fn link_propagated_kill_to_non_trapping_dies_with_reason_kill() {
+        // F-0001 counterpart: a link-propagated kill to a NON-trapping process
+        // kills it as an ordinary abnormal exit. The status must record an
+        // abnormal (non-normal) exit -- it is reason `kill`, not `killed`, but
+        // either way `is_normal = false`.
+        let a = make_process();
+        let mut b = make_process();
+        let at = atom_table();
+        // b does NOT trap exits.
+        let a_pid = a.pid.clone();
+
+        let died = SignalDispatch::deliver_exit_signal(
+            &mut b,
+            &a_pid,
+            ExitReason::Kill,
+            true, // link_exit
+            false,
+            &at,
+        );
+
+        assert!(
+            died,
+            "link-propagated kill still kills a non-trapping process"
+        );
+        assert_eq!(
+            b.status,
+            ProcessStatus::Exiting(crate::process::ExitStatusReason { is_normal: false }),
+            "link-propagated kill is an abnormal exit"
+        );
+    }
+
+    #[test]
+    fn self_exit_normal_kills_non_trapping_process() {
+        // F-0002: the exit/2 self-exit quirk. `exit(self(), normal)` on a
+        // non-trapping process terminates it with reason `normal`. OTP
+        // `erl_proc_sig_queue.c:4758-4763` ignores a normal exit ONLY when the
+        // ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS flag is clear; `bif.c`
+        // `send_exit_signal_bif` sets that flag (`exit2_suicide`) when the
+        // sender and receiver are the same process and the receiver is not
+        // trapping. DREAM models the flag as `normal_kills`.
+        let mut b = make_process();
+        let at = atom_table();
+        let self_pid = b.pid.clone();
+
+        let died = SignalDispatch::deliver_exit_signal(
+            &mut b,
+            &self_pid,
+            ExitReason::Normal,
+            false,
+            true, // normal_kills (the self-exit quirk)
+            &at,
+        );
+
+        assert!(
+            died,
+            "exit(self(), normal) on a non-trapping process must terminate it"
+        );
+        assert_eq!(
+            b.status,
+            ProcessStatus::Exiting(crate::process::ExitStatusReason { is_normal: true }),
+            "the self-exit quirk terminates with reason `normal`"
+        );
+        assert!(
+            b.mailbox.is_empty(),
+            "the self-exit quirk delivers no EXIT message"
+        );
+    }
+
+    #[test]
+    fn self_exit_normal_with_trap_exit_delivers_message() {
+        // F-0002 boundary: even with the normal_kills flag set, a trapping
+        // process converts `exit(self(), normal)` into an `{'EXIT', From,
+        // normal}` message rather than dying. OTP checks `trap_exit` first
+        // (`erl_proc_sig_queue.c:4738`), before the normal_kills branch.
+        let mut b = make_process();
+        let at = atom_table();
+        b.flags.trap_exit = true;
+        let self_pid = b.pid.clone();
+
+        let died = SignalDispatch::deliver_exit_signal(
+            &mut b,
+            &self_pid,
+            ExitReason::Normal,
+            false,
+            true, // normal_kills
+            &at,
+        );
+
+        assert!(
+            !died,
+            "a trapping process must absorb exit(self(), normal) as a message"
+        );
+        assert_eq!(
+            b.mailbox.len(),
+            1,
+            "trap_exit converts the self-normal-exit into one EXIT message"
         );
     }
 

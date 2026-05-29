@@ -39,7 +39,7 @@ redefine it.
 - **mailbox** (`dreamvm_mailbox::Mailbox`): FIFO with BEAM selective-receive.
 - **links** (`HashSet<erly_symbols::Pid>`): bidirectional link set (local PIDs only at v0.2).
 - **monitors_out** (`HashMap<ErlRef, ErlPid>`): monitors this process placed on others. Keyed by the ref issued at `monitor` time; lookup is by ref.
-- **monitors_in** (`HashMap<ErlPid, ErlRef>`): monitors others placed on this process. Keyed by observer PID; one entry per observer at v0.2 (multi-ref-per-observer deferred with the signal queue, v0.3+).
+- **monitors_in** (`HashMap<ErlRef, ErlPid>`): monitors others placed on this process. Keyed by monitor ref; supports multiple monitors from the same observer (each with a distinct ref).
 - **flags** (`ProcessFlags`): `trap_exit`, `min_heap_size`, `priority`.
 - **status** (`ProcessStatus`): `Created | Runnable | Running | Waiting | Hibernated | Exiting(reason) | Exited`.
 
@@ -52,8 +52,21 @@ Typed signals (`Exit`, `Down`, `Monitor`, `Link`, `Unlink`) arrive via
 `Process::push_signal` and are drained preemptively at `LoopRec` dispatch
 boundaries by the interpreter before the message scan. Conversion rules:
 
-- `Exit` (kill): bypasses trap_exit; process dies with reason `killed`.
-- `Exit` (normal, trap_exit=false): silently consumed.
+The `Exit` signal carries two flags that gate the conversion: `link_exit`
+(`true` for link propagation, `ERTS_SIG_Q_OP_EXIT_LINKED`; `false` for a
+direct `exit/2`, `ERTS_SIG_Q_OP_EXIT`) and `normal_kills`
+(`ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS`, set only by the `exit(self(), normal)`
+quirk).
+
+- `Exit` (kill, direct exit/2): bypasses trap_exit; process dies with reason
+  `killed`. (`op == EXIT && reason == am_kill`.)
+- `Exit` (kill, link-propagated): a trappable abnormal exit whose reason stays
+  `kill` -- `{'EXIT', From, kill}` into a trapping mailbox, otherwise the
+  process dies with reason `kill`. The kill->killed rewrite is gated on
+  `op == EXIT`, so it does NOT apply here.
+- `Exit` (normal, trap_exit=false, normal_kills=false): silently consumed.
+- `Exit` (normal, trap_exit=false, normal_kills=true): process dies with
+  reason `normal` (the `exit(self(), normal)` quirk).
 - `Exit` (normal, trap_exit=true): `{'EXIT', From, normal}` into mailbox.
 - `Exit` (abnormal, trap_exit=false): process transitions to `Exiting`.
 - `Exit` (abnormal, trap_exit=true): `{'EXIT', From, Reason}` into mailbox.
@@ -62,10 +75,16 @@ boundaries by the interpreter before the message scan. Conversion rules:
 - `Link`: insert from-pid into `links`.
 - `Unlink`: remove from-pid from `links`.
 
-OTP citations: `handle_exit_signal` line 4633, line 4741 (trap_exit gate),
-`erl_proc_sig_queue.c:1762` (EXIT shape), `erl_proc_sig_queue.c:1767`
-(DOWN shape), `erl_process.h:1643` (F_TRAP_EXIT). Signal taxonomy:
-`erl_proc_sig_queue.h:176-182` (ERTS_SIG_Q_OP_* constants).
+OTP citations: `handle_exit_signal` -- the trap-exit conversion guard
+`(op != ERTS_SIG_Q_OP_EXIT || reason != am_kill) && trap_exit`
+(`erl_proc_sig_queue.c:4738`), the normal-exit silent-consume guard
+`reason == am_normal && !(flags & ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS)` (:4758),
+the kill->killed rewrite `op == ERTS_SIG_Q_OP_EXIT && reason == am_kill`
+(:4767); the NORMAL_KILLS flag set in `bif.c` `send_exit_signal_bif`
+(`exit2_suicide`); `erl_proc_sig_queue.c:1762` (EXIT shape),
+`erl_proc_sig_queue.c:1767` (DOWN shape), `erl_process.h:1643` (F_TRAP_EXIT).
+Signal taxonomy: `erl_proc_sig_queue.h:176-182` (ERTS_SIG_Q_OP_* constants);
+flag def `erl_proc_sig_queue.h:61`.
 
 The v0.2 synchronous dispatch path (`ProcessTable::exit_process` calling
 `SignalDispatch::deliver_exit_signal` directly) continues to serve the
@@ -275,18 +294,6 @@ crates.
 - **Concurrent `ProcessTable`.** v0.2 table uses a plain `HashMap`
   (single-scheduler). v0.3+ multi-pool operation needs a sharded
   concurrent map or per-process `RwLock`. Flag for the v0.3 kickoff.
-- **`ProcessTable::monitors_in` single-ref-per-observer limitation.**
-  Multiple monitors from the same observer (each with distinct refs)
-  are collapsed to the last ref. The v0.3 E2 signal queue landed without
-  addressing this: `monitors_in` remains `HashMap<ErlPid, ErlRef>` (one ref
-  per observer). Multi-ref tracking requires changing the map to
-  `HashMap<ErlPid, Vec<ErlRef>>` and teaching the DOWN delivery path to
-  iterate all refs for an observer. Deferred to v0.4, where
-  `dreamvm-distribution` cross-node monitor refs introduce a concrete
-  forcing consumer: a process monitored by the same remote node twice with
-  different refs would silently drop one DOWN today. The single-scheduler
-  v0.3 workload is bounded (gen_server does not monitor itself more than
-  once), so the gap is low-risk until v0.4.
 - **Exit-propagation order is non-deterministic at v0.2.**
   `links` is a `HashSet<ErlPid>`, so propagation order across the link
   set is hash-randomised. BEAM uses `erts_link_tree` (an AA-tree keyed
@@ -298,18 +305,6 @@ crates.
   section -- only acceptable if the oracle's framing is broad enough that
   order-randomised iteration is within tolerance.
   Decision deferred to C3 when the oracle runs.
-- **Multi-monitor partial tracking.**
-  If observer X calls `monitor(Y)` twice (refs R1 then R2),
-  `observer.monitors_out` ends up with `{R1->Y, R2->Y}` but
-  `target.monitors_in` has only `X->R2`. On Y's exit, the observer
-  gets one DOWN (with R2). Demonitor of R1 leaves a stale
-  `monitors_out` entry pointing to a no-longer-tracked ref. v0.2
-  declares one-ref-per-observer, but the partial tracking is worse
-  than either fully tracking (v0.3+ signal queue) or fully refusing
-  the second monitor. Fix at v0.3 when the signal queue lands; for
-  v0.2 the impact is bounded to the observer's view of its own
-  `monitors_out` (no BEAM-observable misbehaviour in the single-
-  scheduler context).
 - **`spawn` vs `spawn_link` return type asymmetry.**
   `spawn` returns `ErlPid`; `spawn_link` returns `Option<ErlPid>`.
   The `None` case is "parent not in table" -- a programmer error inside

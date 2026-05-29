@@ -110,6 +110,8 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
                 &mut b,
                 &a_pid,
                 ExitReason::Abnormal(Term::from(99i64)),
+                true,  // link_exit
+                false, // normal_kills
                 at,
             );
             assert!(
@@ -142,6 +144,8 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
                 &mut b,
                 &a_pid,
                 ExitReason::Abnormal(Term::from(42i64)),
+                true,  // link_exit
+                false, // normal_kills
                 at,
             );
             assert!(
@@ -171,7 +175,14 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
             let mut b = make_process(make_pid());
             let a_pid = a.pid.clone();
             SignalDispatch::link(&mut a, &mut b);
-            let died = SignalDispatch::deliver_exit_signal(&mut b, &a_pid, ExitReason::Normal, at);
+            let died = SignalDispatch::deliver_exit_signal(
+                &mut b,
+                &a_pid,
+                ExitReason::Normal,
+                true,  // link_exit
+                false, // normal_kills
+                at,
+            );
             assert!(
                 !died,
                 "oracle entry {:?}: normal exit must not kill non-trapping process; {}",
@@ -280,6 +291,80 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
                 entry.name,
                 expected_len,
                 observer.mailbox.len(),
+                entry.description
+            );
+        }
+
+        "kill_signal_bypasses_trap_exit" => {
+            let a = make_process(make_pid());
+            let mut b = make_process(make_pid());
+            b.flags.trap_exit = true; // even trapping, a direct kill is lethal
+            let a_pid = a.pid.clone();
+            let died = SignalDispatch::deliver_exit_signal(
+                &mut b,
+                &a_pid,
+                ExitReason::Kill,
+                false, // direct exit/2 kill (op == EXIT)
+                false, // normal_kills
+                at,
+            );
+            assert!(
+                died,
+                "oracle entry {:?}: a direct kill must terminate even a trapping process; {}",
+                entry.name, entry.description
+            );
+            assert!(
+                matches!(b.status, ProcessStatus::Exiting(_)),
+                "oracle entry {:?}: expected status Exiting, got {:?}; {}",
+                entry.name,
+                b.status,
+                entry.description
+            );
+            assert!(
+                b.mailbox.is_empty(),
+                "oracle entry {:?}: a kill must NOT deliver an EXIT message; {}",
+                entry.name,
+                entry.description
+            );
+            assert_eq!(
+                entry.expected_value, "Exiting",
+                "oracle entry {:?}: expected_value must be 'Exiting'",
+                entry.name
+            );
+        }
+
+        "normal_exit_with_trap_exit_delivers_message" => {
+            let mut a = make_process(make_pid());
+            let mut b = make_process(make_pid());
+            b.flags.trap_exit = true;
+            let a_pid = a.pid.clone();
+            SignalDispatch::link(&mut a, &mut b);
+            let died = SignalDispatch::deliver_exit_signal(
+                &mut b,
+                &a_pid,
+                ExitReason::Normal,
+                true,  // link-propagated
+                false, // normal_kills
+                at,
+            );
+            assert!(
+                !died,
+                "oracle entry {:?}: trap_exit=true must convert a normal exit to a message; {}",
+                entry.name, entry.description
+            );
+            let expected_len: usize = entry.expected_value.parse().unwrap_or_else(|_| {
+                panic!(
+                    "oracle entry {:?}: expected_value is not a usize: {:?}",
+                    entry.name, entry.expected_value
+                )
+            });
+            assert_eq!(
+                b.mailbox.len(),
+                expected_len,
+                "oracle entry {:?}: mailbox_len expected {}, got {}; {}",
+                entry.name,
+                expected_len,
+                b.mailbox.len(),
                 entry.description
             );
         }

@@ -529,6 +529,7 @@ mod tests {
                 from,
                 reason: ExitReason::Normal,
                 link_exit: false,
+                normal_kills: false,
             },
             &mut pt,
         );

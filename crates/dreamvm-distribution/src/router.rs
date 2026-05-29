@@ -525,6 +525,9 @@ fn push_exit_signal(
         from: from_dream,
         reason,
         link_exit,
+        // A cross-node exit signal is never a self-exit (sender and receiver
+        // live on different nodes), so the NORMAL_KILLS quirk never applies.
+        normal_kills: false,
     };
     push_signal_to(table, to, signal)
 }

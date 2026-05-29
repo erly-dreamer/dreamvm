@@ -126,8 +126,19 @@ pub enum Signal {
     /// `link_exit = true` means this was triggered by link propagation
     /// (`ERTS_SIG_Q_OP_EXIT_LINKED`); `false` means a direct `exit/2` call
     /// (`ERTS_SIG_Q_OP_EXIT`). The distinction matters for the `kill` bypass:
-    /// `kill` from `exit/2` bypasses `trap_exit`; from link propagation the
-    /// kill-conversion to `killed` reason applies in the same way.
+    /// a `kill` from `exit/2` (`op == EXIT`) bypasses `trap_exit` and is
+    /// rewritten to reason `killed`; a `kill` arriving via link propagation
+    /// (`op == EXIT_LINKED`) is a trappable abnormal exit whose reason stays
+    /// `kill` (`erl_proc_sig_queue.c:4738`, `:4767`).
+    ///
+    /// `normal_kills` mirrors the `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag
+    /// (`erl_proc_sig_queue.h:61`). It is set only by the `exit/2` self-exit
+    /// quirk: a process sending an exit signal with reason `normal` to itself
+    /// while not trapping exits terminates with reason `normal`
+    /// (`bif.c` `send_exit_signal_bif`, the `exit2_suicide` argument). Every
+    /// other producer (link propagation, `exit/2` to another process) leaves
+    /// it `false`, so a normal exit is silently consumed by a non-trapping
+    /// target.
     ///
     /// OTP: `erl_proc_sig_queue.h:176` -- `ERTS_SIG_Q_OP_EXIT` (0) and
     /// `ERTS_SIG_Q_OP_EXIT_LINKED` (1).
@@ -139,6 +150,10 @@ pub enum Signal {
         /// Whether this signal originated from link propagation (true) or a
         /// direct `exit/2` BIF call (false).
         link_exit: bool,
+        /// The `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag: a normal-reason exit
+        /// terminates a non-trapping target only when this is set (the
+        /// `exit(self(), normal)` quirk).
+        normal_kills: bool,
     },
 
     /// A monitor-down notification: the monitored process exited.
@@ -391,6 +406,7 @@ mod tests {
                 from: pid.clone(),
                 reason: ExitReason::Normal,
                 link_exit: false,
+                normal_kills: false,
             },
             Signal::Down {
                 ref_id: r.clone(),
@@ -417,6 +433,7 @@ mod tests {
             from: pid.clone(),
             reason: ExitReason::Kill,
             link_exit: false,
+            normal_kills: false,
         };
         assert!(matches!(
             sig,

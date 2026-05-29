@@ -748,6 +748,7 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
                 from: target_pid,
                 reason: ExitReason::Abnormal(noproc_reason),
                 link_exit: true,
+                normal_kills: false,
             });
             // Wake caller if it was Waiting so the signal drain fires.
             if caller_proc.status == ProcessStatus::Waiting {
@@ -849,12 +850,24 @@ pub fn do_exit_2(
 ) -> Result<Term, Exception> {
     let exit_reason = term_to_exit_reason(&reason_term);
 
+    // The exit/2 self-exit quirk: when a process sends an exit signal to
+    // itself, OTP sets the ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS flag
+    // (`bif.c` `send_exit_signal_bif`, `exit2_suicide`). The drain then treats
+    // a `normal` reason as lethal for a non-trapping target -- matching the
+    // documented behaviour that `exit(self(), normal)` terminates a
+    // non-trapping process with reason `normal`, while `exit(OtherPid, normal)`
+    // is a no-op. The trap_exit / non-normal cases are handled by
+    // `deliver_exit_signal` regardless, so it is sufficient to flag the
+    // self-exit case here.
+    let normal_kills = caller.inner() == target;
+
     // Push the exit signal into the target's signal queue.
     if let Some(target_proc) = table.get_mut(target) {
         target_proc.push_signal(Signal::Exit {
             from: caller.clone(),
             reason: exit_reason,
             link_exit: false,
+            normal_kills,
         });
         // Add to signal_wakeups so the scheduler wakes the target.
         signal_wakeups.push(target.clone());

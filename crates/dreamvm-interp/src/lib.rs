@@ -1308,17 +1308,28 @@ fn drain_signals(
                 from,
                 reason,
                 link_exit,
+                normal_kills,
             }) => {
                 // Capture the actual exit reason as a Term before
                 // `deliver_exit_signal` consumes the `ExitReason`. OTP
                 // preserves `xsigd->reason` through `erts_set_self_exiting`
-                // and only rewrites `kill` to `killed`
-                // (`erl_proc_sig_queue.c:4768-4779`); `ExitReason::term_clone`
-                // performs exactly that mapping. The scheduler reads the
-                // recorded status reason, not this term, but link/monitor
-                // observers must see the real reason -- a hardcoded `killed`
-                // would mislabel `exit(Pid, die)` and similar abnormal exits.
-                let reason_term = reason.term_clone(ctx.atom_table);
+                // and only rewrites `kill` to `killed` when the op is a direct
+                // `exit/2` (`op == ERTS_SIG_Q_OP_EXIT`,
+                // `erl_proc_sig_queue.c:4767`). A link-propagated kill
+                // (`op == EXIT_LINKED`) keeps reason `kill`, so observers see
+                // the real reason. The scheduler reads the recorded status
+                // reason, not this term, but link/monitor observers must see
+                // the right one -- a hardcoded `killed` would mislabel both
+                // `exit(Pid, die)` and a link-propagated `kill`.
+                let reason_term = if reason.is_kill() && link_exit {
+                    let idx = ctx
+                        .atom_table
+                        .intern("kill")
+                        .expect("atom table cap exceeded");
+                    Term(Repr::Atom(idx))
+                } else {
+                    reason.term_clone(ctx.atom_table)
+                };
                 let died = if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     // A link-propagated exit (DOP_EXIT or local link death,
                     // ERTS_SIG_Q_OP_EXIT_LINKED) removes the link from this
@@ -1329,7 +1340,14 @@ fn drain_signals(
                     if link_exit {
                         proc.links.remove(from.inner());
                     }
-                    SignalDispatch::deliver_exit_signal(proc, &from, reason, ctx.atom_table)
+                    SignalDispatch::deliver_exit_signal(
+                        proc,
+                        &from,
+                        reason,
+                        link_exit,
+                        normal_kills,
+                        ctx.atom_table,
+                    )
                 } else {
                     false
                 };
@@ -8632,6 +8650,7 @@ mod tests {
                 from: make_signal_sender_pid(),
                 reason: ExitReason::Kill,
                 link_exit: false,
+                normal_kills: false,
             });
         }
 
@@ -8712,6 +8731,7 @@ mod tests {
                 from: make_signal_sender_pid(),
                 reason: ExitReason::Abnormal(Term(Repr::Atom(die_idx.clone()))),
                 link_exit: false,
+                normal_kills: false,
             });
         }
 
@@ -8937,6 +8957,7 @@ mod tests {
                 from: sender.clone(),
                 reason: ExitReason::Abnormal(Term::from(99i64)),
                 link_exit: false,
+                normal_kills: false,
             });
         }
 
@@ -9056,6 +9077,7 @@ mod tests {
                     from: sender.clone(),
                     reason: ExitReason::Abnormal(Term::from(7i64)),
                     link_exit,
+                    normal_kills: false,
                 });
             }
 

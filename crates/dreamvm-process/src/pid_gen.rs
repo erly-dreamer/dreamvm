@@ -4,10 +4,12 @@
 //! number wraps around; after wrapping the serial is incremented. For v0.2
 //! (single-node, no distribution) we use a simple `u32` counter.
 //!
-//! OTP citation: `erl_process.h` -- `ERTS_MAX_PID_NUMBER` (0x7fff, 15-bit for
-//! internal layout) and `erl_process.c` -- `create_process` which increments
-//! `erts_proc.r.res.pid_count` and wraps to 0 after exceeding the limit.
-//! DREAM uses a wider 28-bit counter matching `NEW_PID_EXT`'s `id` field range.
+//! OTP citation: the internal pid number is 28 bits -- `_PID_NUM_SIZE` is `28`
+//! (`erl_term.h:646`) and `ERTS_MAX_INTERNAL_PID_NUMBER` is
+//! `(1 << _PID_NUM_SIZE) - 1` (`erl_node_container_utils.h:182`).
+//! `erl_process.c` -- `create_process` increments the per-node pid counter and
+//! wraps after exceeding the limit. DREAM uses a 28-bit `id` counter matching
+//! both the internal layout and `NEW_PID_EXT`'s `id` field range.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -16,8 +18,10 @@ use erly_symbols::{Atom, Pid as ErlPid};
 /// Maximum pid id value before the counter wraps. BEAM's `NEW_PID_EXT` carries
 /// a 28-bit id field; we cap there to stay compatible with the wire format.
 ///
-/// OTP: the internal `pid_number` is 28 bits in `NEW_PID_EXT` (tag 88);
-/// see `erl_message.h` / `erts_proc_sig_queue.h` for layout.
+/// OTP: the internal pid number field is 28 bits (`_PID_NUM_SIZE`,
+/// `erl_term.h:646`); `ERTS_MAX_INTERNAL_PID_NUMBER` is `(1 << 28) - 1`
+/// (`erl_node_container_utils.h:182`). `NEW_PID_EXT` (tag 88) carries the same
+/// 28-bit id on the wire.
 const PID_ID_MAX: u32 = (1 << 28) - 1;
 
 /// Monotonically-increasing PID generator for a single DREAM node.
