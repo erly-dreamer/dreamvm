@@ -2,10 +2,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use erly_etf::Term;
 use erly_node_blocking::{
-    Mailbox, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeEvent,
+    Mailbox, MailboxError, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeEvent,
 };
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
@@ -54,6 +55,12 @@ pub struct SupervisorHost {
     children: Vec<ChildEntry>,
     /// Monitor ref -> child index, for fast dispatch of `MonitorDown` events.
     monitor_map: HashMap<Ref, usize>,
+    /// Events buffered during a synchronous shutdown wait (a different child's
+    /// DOWN, an `Exit`, a stray message), re-dispatched once the top-level
+    /// event is fully handled. Deferring keeps `children` indices stable across
+    /// the in-progress group-restart loop while preserving OTP's
+    /// process-one-signal-to-completion ordering.
+    pending_redispatch: Vec<MailboxEvent>,
 }
 
 impl SupervisorHost {
@@ -92,6 +99,7 @@ impl SupervisorHost {
             intensity: IntensityTracker::new(max_restarts, max_seconds),
             children: Vec::new(),
             monitor_map: HashMap::new(),
+            pending_redispatch: Vec::new(),
         }
     }
 
@@ -182,6 +190,11 @@ impl SupervisorHost {
         self.do_terminate_one(node, idx)?;
         // Remove monitor from map then remove the entry.
         self.remove_child_at(node, idx);
+        // A DOWN for another child may have arrived while we waited; re-dispatch
+        // it so the explicit terminate does not swallow an unrelated crash.
+        while let Some(buffered) = self.next_pending_redispatch() {
+            self.dispatch_one(buffered, node)?;
+        }
         Ok(())
     }
 
@@ -232,6 +245,33 @@ impl SupervisorHost {
     /// Returns `Err(SupervisorHostError::MaxRestartIntensityExceeded)` if the
     /// supervisor should stop (intensity exceeded).
     pub fn handle_mailbox_event(
+        &mut self,
+        event: MailboxEvent,
+        node: &mut Node,
+    ) -> Result<(), SupervisorHostError> {
+        self.dispatch_one(event, node)?;
+        // Re-dispatch any events buffered during a synchronous shutdown wait.
+        // Draining at the top level (rather than inline inside
+        // `do_terminate_one`) keeps `children` indices stable across an
+        // in-progress group restart. A re-dispatched DOWN may buffer more
+        // events; loop until the queue is drained.
+        while let Some(buffered) = self.next_pending_redispatch() {
+            self.dispatch_one(buffered, node)?;
+        }
+        Ok(())
+    }
+
+    /// Pop the next buffered re-dispatch event (FIFO, preserving arrival order).
+    fn next_pending_redispatch(&mut self) -> Option<MailboxEvent> {
+        if self.pending_redispatch.is_empty() {
+            None
+        } else {
+            Some(self.pending_redispatch.remove(0))
+        }
+    }
+
+    /// Dispatch a single mailbox event (no pending-queue draining).
+    fn dispatch_one(
         &mut self,
         event: MailboxEvent,
         node: &mut Node,
@@ -331,25 +371,131 @@ impl SupervisorHost {
         }
     }
 
-    /// Terminate a single child (send exit, do NOT remove from children vec).
+    /// Synchronously terminate a single child, OTP `shutdown/1`
+    /// (`supervisor.erl:1609-1657`).
     ///
-    /// The exit reason is chosen from the child's [`Shutdown`]:
-    /// `BrutalKill` sends `kill`, every other variant sends `shutdown`,
-    /// mirroring OTP's `shutdown/1` first signal (`supervisor.erl:1609-1657`).
+    /// The child's monitor is the supervisor's existing per-child monitor (set
+    /// at start); its ref is looked up in `monitor_map`. The signal and the
+    /// escalation follow the child's [`Shutdown`]:
     ///
-    /// This send is currently fire-and-forget; the synchronous monitor + wait
-    /// for `{'DOWN', ...}` and the timeout/infinity escalation are tracked as
-    /// the synchronous-shutdown buildout item in the scope doc.
+    /// - [`Shutdown::BrutalKill`] -> `exit(child, kill)`, then wait for the
+    ///   child's `MonitorDown` with no deadline. `kill` is untrappable, so the
+    ///   DOWN is already queued by the time `Node::exit` returns.
+    /// - [`Shutdown::Timeout`] -> `exit(child, shutdown)`, wait up to `ms` for
+    ///   the DOWN; on deadline escalate to `exit(child, kill)` and wait for the
+    ///   now-guaranteed DOWN.
+    /// - [`Shutdown::Infinity`] -> `exit(child, shutdown)`, wait with no
+    ///   deadline.
+    ///
+    /// `pid` is cleared and the monitor ref removed ONLY after the child's DOWN
+    /// is consumed -- never before the child is confirmed dead (OTP sets
+    /// `pid=undefined` only after `do_terminate` returns,
+    /// `supervisor.erl:1583`). This closes the zombie/leak window.
+    ///
+    /// While waiting, any non-target mailbox event (another child's DOWN, an
+    /// `Exit`, a stray message) is buffered onto `self.pending_redispatch` and
+    /// re-dispatched once the top-level event is fully handled (see
+    /// [`SupervisorHost::handle_mailbox_event`]), mirroring OTP's selective
+    /// receive on the child's monitor ref. Deferring rather than re-dispatching
+    /// inline keeps `children` indices stable across an in-progress
+    /// group-restart loop.
     fn do_terminate_one(&mut self, node: &mut Node, idx: usize) -> Result<(), SupervisorHostError> {
-        if let Some(pid) = self.children[idx].pid.clone() {
-            let reason = match self.children[idx].spec.shutdown {
-                Shutdown::BrutalKill => kill_term(),
-                Shutdown::Timeout(_) | Shutdown::Infinity => shutdown_term(),
-            };
-            let _ = node.exit(pid, reason);
+        let Some(pid) = self.children[idx].pid.clone() else {
+            return Ok(());
+        };
+        let Some(mon_ref) = self.monitor_ref_for(idx) else {
+            // No monitor for a live child should be impossible (set_monitor
+            // always records one for a Some pid). Defensively clear and return.
             self.children[idx].pid = None;
+            return Ok(());
+        };
+
+        match self.children[idx].spec.shutdown {
+            Shutdown::BrutalKill => {
+                let _ = node.exit(pid.clone(), kill_term());
+                self.wait_for_target_down(&mon_ref, None)?;
+            }
+            Shutdown::Infinity => {
+                let _ = node.exit(pid.clone(), shutdown_term());
+                self.wait_for_target_down(&mon_ref, None)?;
+            }
+            Shutdown::Timeout(ms) => {
+                let _ = node.exit(pid.clone(), shutdown_term());
+                let deadline = Duration::from_millis(ms);
+                if !self.wait_for_target_down(&mon_ref, Some(deadline))? {
+                    // Grace period elapsed: escalate to an untrappable kill and
+                    // wait for the guaranteed DOWN.
+                    let _ = node.exit(pid.clone(), kill_term());
+                    self.wait_for_target_down(&mon_ref, None)?;
+                }
+            }
         }
+
+        // The child is confirmed dead. Drop its monitor and clear the pid.
+        self.monitor_map.remove(&mon_ref);
+        self.children[idx].pid = None;
         Ok(())
+    }
+
+    /// The monitor ref currently registered for the child at `idx`, if any.
+    fn monitor_ref_for(&self, idx: usize) -> Option<Ref> {
+        self.monitor_map
+            .iter()
+            .find(|&(_, &i)| i == idx)
+            .map(|(r, _)| r.clone())
+    }
+
+    /// Drain the supervisor mailbox until the `MonitorDown` matching
+    /// `target_ref` arrives, or `deadline` (relative duration) elapses.
+    ///
+    /// Returns `Ok(true)` when the target DOWN was consumed, `Ok(false)` when
+    /// the deadline elapsed first (caller escalates). With `deadline = None`
+    /// the wait is unbounded -- the kill path always produces a DOWN, so this
+    /// terminates.
+    ///
+    /// Every event that is NOT the target DOWN is pushed onto
+    /// `self.pending_redispatch` for later re-dispatch by
+    /// [`SupervisorHost::handle_mailbox_event`]. The target's own `MonitorDown`
+    /// is consumed here and not buffered (the caller clears the pid / removes
+    /// the ref).
+    fn wait_for_target_down(
+        &mut self,
+        target_ref: &Ref,
+        deadline: Option<Duration>,
+    ) -> Result<bool, SupervisorHostError> {
+        let started = Instant::now();
+        loop {
+            let event = match deadline {
+                None => self.mailbox.recv(Duration::from_millis(50)),
+                Some(d) => {
+                    let elapsed = started.elapsed();
+                    if elapsed >= d {
+                        return Ok(false);
+                    }
+                    self.mailbox.recv(d - elapsed)
+                }
+            };
+            match event {
+                Ok(Some(MailboxEvent::MonitorDown { ref_, .. })) if &ref_ == target_ref => {
+                    return Ok(true);
+                }
+                Ok(Some(other)) => self.pending_redispatch.push(other),
+                Ok(None) => {
+                    // Timed out on this poll slice. For an unbounded wait, keep
+                    // looping (the DOWN is coming); for a bounded wait the
+                    // deadline check at the top closes it.
+                    if deadline.is_none() {
+                        continue;
+                    }
+                }
+                Err(MailboxError::Killed { .. }) => {
+                    // The supervisor's own subscription was torn down; the
+                    // child's DOWN can no longer arrive. Treat as confirmed
+                    // dead so termination does not spin forever.
+                    return Ok(true);
+                }
+            }
+        }
     }
 
     /// React to a `MonitorDown` event for a child.
@@ -373,8 +519,16 @@ impl SupervisorHost {
         reason: Term,
         node: &mut Node,
     ) -> Result<(), SupervisorHostError> {
-        // Mark the child as not running.
+        // Mark the child as not running and drop any lingering monitor ref. For
+        // the `MonitorDown` path the ref was already removed in
+        // `on_monitor_down`; for the `Exit` pid-scan path it is still present,
+        // and a group restart would otherwise leave a stale ref pointing at the
+        // (about to be restarted) index. Removal here keeps `monitor_map` in
+        // one-ref-per-live-child shape.
         self.children[idx].pid = None;
+        if let Some(stale) = self.monitor_ref_for(idx) {
+            self.monitor_map.remove(&stale);
+        }
 
         let should_restart = self.should_restart(idx, &reason);
 
@@ -440,14 +594,16 @@ impl SupervisorHost {
         _failed_idx: usize,
     ) -> Result<(), SupervisorHostError> {
         let len = self.children.len();
-        // Stop all alive children (reverse order, excluding already-dead failed).
+        // Stop all alive children (reverse order, excluding the already-dead
+        // failed child). Each `do_terminate_one` waits for the child's DOWN and
+        // removes its monitor ref before returning, so by the end of this loop
+        // every terminated child is confirmed dead (OTP `terminate_children`,
+        // `supervisor.erl:1571-1586`).
         for i in (0..len).rev() {
             if self.children[i].pid.is_some() {
                 self.do_terminate_one(node, i)?;
             }
         }
-        // Clear all monitors; the surviving children re-monitor below.
-        self.monitor_map.clear();
         // Drop temporary children (reverse order so indices stay valid). They
         // were terminated above and OTP does not restart them.
         for i in (0..len).rev() {
@@ -455,14 +611,8 @@ impl SupervisorHost {
                 self.children.remove(i);
             }
         }
-        // Restart the surviving children in forward order.
-        for i in 0..self.children.len() {
-            let pid = self.do_start_at(node, i)?;
-            self.children[i].pid = Some(pid.clone());
-            let ref_ = node.monitor(self.self_pid.clone(), MonitorTarget::Pid(pid))?;
-            self.monitor_map.insert(ref_, i);
-        }
-        Ok(())
+        // Restart the surviving children in forward order (OTP `start_children`).
+        self.start_children_from(node, 0)
     }
 
     /// Stop the failed child and every child started after it (in reverse),
@@ -480,21 +630,13 @@ impl SupervisorHost {
         failed_idx: usize,
     ) -> Result<(), SupervisorHostError> {
         let len = self.children.len();
-        // Stop children after the failed one (reverse).
+        // Stop children after the failed one (reverse). The synchronous
+        // `do_terminate_one` waits for each child's DOWN and removes its monitor
+        // ref before returning -- no manual demonitor needed. The failed child's
+        // own monitor was already removed in `on_monitor_down`.
         for i in (failed_idx + 1..len).rev() {
             if self.children[i].pid.is_some() {
                 self.do_terminate_one(node, i)?;
-            }
-            // Drop the after-children's monitors; they re-monitor below if
-            // they survive (the failed child's own monitor was already
-            // removed in `on_monitor_down`).
-            let demonitor_ref = self
-                .monitor_map
-                .iter()
-                .find(|&(_, &j)| j == i)
-                .map(|(r, _)| r.clone());
-            if let Some(ref_) = demonitor_ref {
-                self.monitor_map.remove(&ref_);
             }
         }
         // Drop temporary children in the affected range [failed_idx, len)
@@ -507,7 +649,23 @@ impl SupervisorHost {
             }
         }
         // Restart the surviving children from `failed_idx` forward.
-        for i in failed_idx..self.children.len() {
+        self.start_children_from(node, failed_idx)
+    }
+
+    /// Restart every child from `from` to the end of the children vector that
+    /// is not currently running, in forward order (OTP `start_children`).
+    ///
+    /// Used by the group-restart strategies after the terminate-and-confirm
+    /// pass. Each started child is re-monitored.
+    fn start_children_from(
+        &mut self,
+        node: &mut Node,
+        from: usize,
+    ) -> Result<(), SupervisorHostError> {
+        for i in from..self.children.len() {
+            if self.children[i].pid.is_some() {
+                continue;
+            }
             let pid = self.do_start_at(node, i)?;
             self.children[i].pid = Some(pid.clone());
             let ref_ = node.monitor(self.self_pid.clone(), MonitorTarget::Pid(pid))?;

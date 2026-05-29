@@ -25,14 +25,14 @@ use std::time::Duration;
 
 use erly_etf::Term;
 use erly_node_blocking::{
-    GlobalStrategy, MailboxEvent, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig,
-    NodeMode,
+    GlobalStrategy, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, NetKernelStrategy, Node,
+    NodeConfig, NodeMode,
 };
 use erly_supervisor_host_blocking::{
     ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown, StartFn, SupervisorHost,
     SupervisorHostError,
 };
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -79,6 +79,34 @@ fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn {
         *counter.lock().unwrap() += 1;
         Ok(node.local_pid())
     })
+}
+
+/// A `start_fn` that allocates a local pid AND subscribes a mailbox for it, so
+/// `Node::exit` delivers real DOWN signals. The mailbox handle is dropped (the
+/// node's manager keeps the subscription alive), so the child stays a live,
+/// non-trapping process that dies on `shutdown` or `kill`.
+fn subscribed_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError> {
+    let pid = node.local_pid();
+    let _mb = node
+        .subscribe(pid.clone())
+        .expect("fresh pid subscribes cleanly");
+    Ok(pid)
+}
+
+/// A `start_fn` that subscribes a `trap_exit: true` mailbox. A trapping child
+/// SURVIVES `exit(pid, shutdown)` (delivered as a trappable `Exit`); only
+/// `exit(pid, kill)` terminates it. Used to exercise the timeout -> kill
+/// escalation path.
+fn trap_exit_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError> {
+    let pid = node.local_pid();
+    let options = MailboxOptions {
+        policy: MailboxOverflowPolicy::Unbounded,
+        trap_exit: true,
+    };
+    let _mb = node
+        .subscribe_with_options(pid.clone(), options)
+        .expect("fresh pid subscribes cleanly");
+    Ok(pid)
 }
 
 /// Modules list used by the test specs (single placeholder module).
@@ -940,5 +968,163 @@ fn simple_one_for_one_which_children_id_is_undefined() {
         which[0].id,
         atom("undefined"),
         "simple_one_for_one which_children id must be the atom undefined"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Synchronous shutdown (OTP shutdown/1, supervisor.erl:1609-1657)
+// ---------------------------------------------------------------------------
+
+/// `terminate_child` on a live subscribed child waits for the child's DOWN
+/// before returning, and the child is confirmed gone (no zombie / leak).
+///
+/// The supervisor's mailbox must NOT still hold the child's DOWN after the
+/// terminate returns -- the synchronous wait consumes it.
+#[test]
+fn terminate_child_waits_for_down_and_consumes_it() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+
+    let spec = ChildSpec {
+        id: atom("worker"),
+        start_fn: Arc::new(subscribed_start_fn),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::Timeout(5_000),
+        child_type: ChildType::Worker,
+        modules: test_modules(),
+    };
+    sup.start_child(&mut node, spec).unwrap();
+    assert_eq!(sup.count_children().active, 1);
+
+    sup.terminate_child(&mut node, &atom("worker")).unwrap();
+
+    // Entry removed, and no leftover DOWN sits in the supervisor mailbox: the
+    // synchronous wait consumed it. Under fire-and-forget the DOWN would still
+    // be sitting unconsumed in the supervisor mailbox.
+    assert_eq!(sup.which_children().len(), 0);
+    assert!(
+        matches!(sup.mailbox().try_recv(), Ok(None)),
+        "the child's DOWN must have been consumed by the synchronous wait"
+    );
+}
+
+/// A `trap_exit` child SURVIVES `exit(pid, shutdown)`. With `Shutdown::Timeout`,
+/// the supervisor must escalate to `exit(pid, kill)` after the grace period and
+/// then observe the guaranteed DOWN -- the terminate must complete, not hang.
+#[test]
+fn shutdown_timeout_escalates_to_kill_for_trapping_child() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+
+    let spec = ChildSpec {
+        id: atom("trapper"),
+        start_fn: Arc::new(trap_exit_start_fn),
+        restart_type: RestartType::Permanent,
+        // Short grace period: shutdown is trapped (ignored), so the deadline
+        // fires and the supervisor escalates to kill.
+        shutdown: Shutdown::Timeout(50),
+        child_type: ChildType::Worker,
+        modules: test_modules(),
+    };
+    let trapper_pid = sup.start_child(&mut node, spec).unwrap();
+
+    // Independent test-side observer monitor: it fires DOWN iff the child is
+    // actually terminated. With fire-and-forget `shutdown` a trapping child
+    // survives and the observer never sees a DOWN -- this asserts the kill
+    // escalation ran.
+    let observer = node.local_pid();
+    let mut obs_mb = node.subscribe(observer.clone()).unwrap();
+    let obs_ref = node
+        .monitor(observer.clone(), MonitorTarget::Pid(trapper_pid.clone()))
+        .unwrap();
+
+    sup.terminate_child(&mut node, &atom("trapper")).unwrap();
+    assert_eq!(sup.which_children().len(), 0);
+
+    let down = obs_mb.recv(Duration::from_secs(1)).unwrap();
+    assert!(
+        matches!(down, Some(MailboxEvent::MonitorDown { ref_, .. }) if ref_ == obs_ref),
+        "observer must see the trapping child's DOWN after kill escalation"
+    );
+}
+
+/// `BrutalKill` sends `kill` (untrappable) and waits; even a trapping child
+/// dies immediately and the terminate completes.
+#[test]
+fn brutal_kill_terminates_trapping_child() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+
+    let spec = ChildSpec {
+        id: atom("trapper"),
+        start_fn: Arc::new(trap_exit_start_fn),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::BrutalKill,
+        child_type: ChildType::Worker,
+        modules: test_modules(),
+    };
+    let pid = sup.start_child(&mut node, spec).unwrap();
+
+    let observer = node.local_pid();
+    let mut obs_mb = node.subscribe(observer.clone()).unwrap();
+    let obs_ref = node
+        .monitor(observer.clone(), MonitorTarget::Pid(pid.clone()))
+        .unwrap();
+
+    sup.terminate_child(&mut node, &atom("trapper")).unwrap();
+    assert_eq!(sup.which_children().len(), 0);
+
+    let down = obs_mb.recv(Duration::from_secs(1)).unwrap();
+    assert!(
+        matches!(down, Some(MailboxEvent::MonitorDown { ref_, .. }) if ref_ == obs_ref),
+        "brutal_kill must kill even a trapping child"
+    );
+}
+
+/// `one_for_all` waits for each terminated child's DOWN before restarting the
+/// group. With real subscribed children the group restart completes: all
+/// children end up alive again with fresh pids.
+#[test]
+fn one_for_all_group_restart_waits_for_each_death() {
+    let restart_count = Arc::new(Mutex::new(0u32));
+    let counter = Arc::clone(&restart_count);
+    let start = move |node: &mut Node| -> Result<Pid, SupervisorHostError> {
+        *counter.lock().unwrap() += 1;
+        subscribed_start_fn(node)
+    };
+    let start: StartFn = Arc::new(start);
+
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForAll, 10, 60);
+
+    for id in ["a", "b", "c"] {
+        sup.start_child(
+            &mut node,
+            ChildSpec {
+                id: atom(id),
+                start_fn: Arc::clone(&start),
+                restart_type: RestartType::Permanent,
+                shutdown: Shutdown::Timeout(5_000),
+                child_type: ChildType::Worker,
+                modules: test_modules(),
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(*restart_count.lock().unwrap(), 3); // 3 initial starts
+
+    // Kill child `a` directly; the supervisor sees its DOWN and restarts all.
+    let a_pid = sup.which_children()[0].pid.clone().unwrap();
+    node.exit(a_pid, Term::Atom(atom("crash"))).unwrap();
+    let down = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
+    sup.handle_mailbox_event(down, &mut node).unwrap();
+
+    // a crashed (1) + b,c terminated-and-restarted (2 starts) + a restarted (1)
+    // = 3 initial + 3 restarts.
+    assert_eq!(*restart_count.lock().unwrap(), 6);
+    let counts = sup.count_children();
+    assert_eq!(
+        counts.active, 3,
+        "all three children alive after group restart"
     );
 }
