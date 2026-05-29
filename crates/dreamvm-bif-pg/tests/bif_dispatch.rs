@@ -691,6 +691,8 @@ fn dream_to_etf_group_fun_is_unsupported() {
         env: vec![],
         index: 0,
         old_uniq: 0,
+        kind: dreamvm_term::FunKind::Local,
+        creator: None,
     };
     let t = Term(Repr::Fun(Box::new(closure)));
     let err = dream_to_etf_group(&t).unwrap_err();
