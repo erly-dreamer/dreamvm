@@ -159,6 +159,18 @@ pub struct RelSpec {
     /// we surface that requirement as a parse error (see
     /// `ReleaseError::RelMissingCoreApp`).
     pub applications: Vec<RelApplication>,
+    /// Non-fatal structural warnings. Empty when the .rel is fully
+    /// valid for both release assembly and relup generation.
+    pub warnings: Vec<RelWarning>,
+}
+
+pub enum RelWarning {
+    /// The application list does not include `sasl`. OTP's
+    /// `systools_make:mandatory_applications/4` returns
+    /// `{ok, [{warning, missing_sasl}]}` in this case. Hot-code
+    /// upgrade generation via `systools:make_relup` treats this as
+    /// a hard error; plain release assembly proceeds with the warning.
+    MissingSasl,
 }
 
 pub struct RelApplication {
@@ -198,6 +210,11 @@ pub enum ReleaseError {
     /// The .rel file's mandatory core applications (kernel, stdlib)
     /// were not in the application list.
     RelMissingCoreApp { app: Atom },
+    /// A mandatory OTP core application (kernel or stdlib) was present
+    /// but with a start type other than `permanent`. OTP's
+    /// `systools_make:mandatory_applications/4` rejects non-permanent
+    /// start types for kernel and stdlib.
+    RelMandatoryAppType { app: Atom, start_type: ApplicationStartType },
     /// A path under `lib/` did not match the `lib/<App>-<Vsn>/`
     /// pattern, or the `<App>` / `<Vsn>` parts could not be parsed.
     BadLibPath { path: String, detail: String },
