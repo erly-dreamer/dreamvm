@@ -306,11 +306,13 @@ where
 
             let rq_val = s.statistics(StatisticsKey::RunQueue, timeout)?;
             let run_queue = match rq_val {
-                // OTP's `statistics(run_queue)` returns the sum of per-scheduler
-                // run-queue lengths -- bounded in practice by the process count
-                // (~2^27) and so well below `u32::MAX`. Use `try_from` to make
-                // that bound explicit at the type-system level rather than rely
-                // on an implicit OTP-side cap.
+                // OTP specifies `statistics(run_queue)` as `non_neg_integer()`
+                // (erlang.erl ~9072) -- mathematically unbounded; the practical
+                // ceiling is an emergent property of scheduler and process-table
+                // sizing, not a documented contract. We narrow to `u32` and
+                // guard with `try_from` so a future or exotic OTP value that
+                // exceeds `u32::MAX` surfaces as a typed `BadReply` rather than
+                // silently truncating.
                 StatisticsValue::Integer(n) => {
                     u32::try_from(n).map_err(|_| SessionError::BadReply {
                         reason: erly_cluster::ReplyParseError::UnexpectedShape {
