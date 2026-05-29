@@ -102,6 +102,16 @@ static RECV_MARKER_TEST_BEAM: &[u8] = include_bytes!("../fixtures/recv_marker_te
 static ETS_BASIC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_basic_test.beam");
 
 // ---------------------------------------------------------------------------
+// BigInt literal coverage fixture.
+// `pair/0` returns a tuple of two bignums, which the OTP compiler emits into
+// the LitT chunk as an ETF term carrying SMALL_BIG_EXT / LARGE_BIG_EXT
+// entries. Loading this module exercises the IR loader's `E::BigInt` literal
+// path (`erly_etf_term_to_dream_term`).
+// ---------------------------------------------------------------------------
+
+static BIGNUM_LITERAL_BEAM: &[u8] = include_bytes!("../fixtures/bignum_literal.beam");
+
+// ---------------------------------------------------------------------------
 // v0.4 G3: hot reload polish fixture.
 // Exercises code_change/3 callback via sys:suspend + sys:change_code +
 // sys:resume; validates the full gen_server system_code_change/4 chain.
@@ -209,6 +219,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "map_ops_test" => MAP_OPS_TEST_BEAM,
         // v0.4 A5 fix-pass: ETS basic round-trip.
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
+        // BigInt ETF-literal loader coverage.
+        "bignum_literal" => BIGNUM_LITERAL_BEAM,
         // v0.4 G3: hot reload polish (code_change/3 callback chain).
         "g3_cc_error_test" => G3_CC_ERROR_TEST_BEAM,
         "g3_cc_exception_test" => G3_CC_EXCEPTION_TEST_BEAM,
@@ -275,6 +287,7 @@ pub fn fixture_path(name: &str) -> PathBuf {
 pub fn list_fixtures() -> &'static [&'static str] {
     &[
         "arith",
+        "bignum_literal",
         "compare",
         "cons_ops_test",
         "ets_basic_test",
@@ -393,8 +406,9 @@ mod tests {
         // + 15 OTP + 8 A1a + 1 A1b (try_catch_test) + 1 A1c (fun_call_test)
         // + 1 A1d (recv_marker_test) + 1 A5 (ets_basic_test)
         // + 1 G3 (g3_code_change_test) + 3 C3 (g3_cc_{error,exception,undef}_test)
-        // + 2 C4 (g4_max_restart_{sup,driver}) = 50.
-        assert_eq!(names.len(), 50, "expected 50 fixtures; got {names:?}");
+        // + 2 C4 (g4_max_restart_{sup,driver})
+        // + 1 bignum_literal (BigInt ETF-literal loader coverage) = 51.
+        assert_eq!(names.len(), 51, "expected 51 fixtures; got {names:?}");
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
@@ -471,6 +485,7 @@ mod tests {
         // OTP fixtures are accessed via otp_fixture_bytes() directly.
         for &name in &[
             "arith",
+            "bignum_literal",
             "compare",
             "cons_ops_test",
             "ets_basic_test",
