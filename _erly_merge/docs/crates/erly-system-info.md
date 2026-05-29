@@ -134,6 +134,7 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
 
 ```text
 pub enum SystemInfoError {
+    BadRpc { call: &'static str, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
     DecodeKey {
         call: &'static str,
@@ -154,8 +155,8 @@ pub enum ErrorKey {
 ```
 
 The blocking wrapping (`erly-system-info-blocking::SystemInfoClientError`)
-re-surfaces these variants and adds the four blocking-only variants
-(`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`). The former
+re-surfaces these five variants and adds the five blocking-only variants
+(`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`). The former
 `RpcEncode` variant is gone: `Rpc::new` is infallible
 (`LocalCaller::creation` is `NonZeroU32`; ADR 0012).
 
