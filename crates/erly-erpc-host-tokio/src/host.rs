@@ -193,10 +193,10 @@ impl ErpcHost {
                             Ok(future) => {
                                 match std::panic::AssertUnwindSafe(future).catch_unwind().await {
                                     Ok(result) => build_return_term(&entry.call.ref_, result),
-                                    Err(_) => build_panic_term(&entry.call.ref_),
+                                    Err(_) => build_panic_term(&entry.call),
                                 }
                             }
-                            Err(_) => build_panic_term(&entry.call.ref_),
+                            Err(_) => build_panic_term(&entry.call),
                         };
                         let _ = results_tx.send((pid, reply_term));
                     });
@@ -271,17 +271,198 @@ fn build_return_term(ref_: &Ref, return_value: Term) -> Term {
     ])
 }
 
-fn build_panic_term(ref_: &Ref) -> Term {
+fn build_panic_term(call: &ErpcCall) -> Term {
     let reason = Atom::from_utf8(b"erpc_panic").expect("static atom");
-    build_error_term(ref_, reason)
+    build_error_term(call, reason)
 }
 
-fn build_error_term(ref_: &Ref, reason: Atom) -> Term {
+/// Build `{Ref, error, Reason, [{M, F, A, []}]}` -- the OTP erpc error exit
+/// reason with a single synthetic stack frame.
+///
+/// The stack is never empty: OTP's `trim_stack/4` collapses the
+/// `erpc:execute_call` cut frame to a single synthetic frame `[{M, F, A, []}]`
+/// (`erpc.erl` lines 1322-1323), where `A` is the original argument list.
+/// Emitting `[]` here diverges from every reason `execute_call/4` can produce
+/// and would feed `result/4`'s `error({exception, Error, Stack})` clause
+/// (`erpc.erl` line 1379) an unrepresentable empty stack.
+///
+/// Reference: `erpc.erl::execute_call/4` lines 1271-1276 (the
+/// `{Ref, error, Reason, ErpcStack}` shape) and `trim_stack/4` lines
+/// 1322-1331 (the one-frame minimum).
+fn build_error_term(call: &ErpcCall, reason: Atom) -> Term {
     let error_atom = Atom::from_utf8(b"error").expect("static atom");
+    let frame = Term::Tuple(vec![
+        Term::Atom(call.module.clone()),
+        Term::Atom(call.function.clone()),
+        call.args.clone(),
+        Term::Nil,
+    ]);
+    let stack = Term::List {
+        elements: vec![frame],
+        tail: Box::new(Term::Nil),
+    };
     Term::Tuple(vec![
-        Term::Reference(ref_.clone()),
+        Term::Reference(call.ref_.clone()),
         Term::Atom(error_atom),
         Term::Atom(reason),
-        Term::Nil,
+        stack,
     ])
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_symbols::{NodeName, Pid};
+
+    fn atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("valid atom")
+    }
+
+    fn test_ref() -> Ref {
+        let node_atom = atom("test@127.0.0.1");
+        Ref::new(node_atom, 1, &[1, 0, 0]).expect("valid ref")
+    }
+
+    fn test_pid() -> Pid {
+        let node_atom = atom("peer@127.0.0.1");
+        Pid::new(node_atom, 1, 0, 1)
+    }
+
+    fn test_call(module: &str, function: &str, args: Term) -> ErpcCall {
+        ErpcCall {
+            ref_: test_ref(),
+            module: atom(module),
+            function: atom(function),
+            args,
+            from: test_pid(),
+        }
+    }
+
+    fn assert_error_stack_is_one_frame_mfa(
+        term: &Term,
+        expected_module: &str,
+        expected_function: &str,
+    ) {
+        let elements = match term {
+            Term::Tuple(els) => els,
+            other => panic!("expected Tuple, got {other:?}"),
+        };
+        assert_eq!(elements.len(), 4, "error tuple must have 4 elements");
+
+        // 4th element: [{M, F, Args, []}]
+        let stack = &elements[3];
+        let stack_elements = match stack {
+            Term::List { elements, tail } => {
+                assert!(
+                    matches!(tail.as_ref(), Term::Nil),
+                    "stack list tail must be Nil"
+                );
+                elements
+            }
+            Term::Nil => panic!(
+                "stack is Term::Nil -- pre-fix bug: 4th element must be \
+                 [{{M,F,Args,[]}}], not []"
+            ),
+            other => panic!("stack must be a list, got {other:?}"),
+        };
+        assert_eq!(stack_elements.len(), 1, "stack must have exactly one frame");
+
+        let frame = match &stack_elements[0] {
+            Term::Tuple(els) => els,
+            other => panic!("stack frame must be a Tuple, got {other:?}"),
+        };
+        assert_eq!(
+            frame.len(),
+            4,
+            "stack frame must be a 4-tuple {{M, F, A, []}}"
+        );
+
+        let module = match &frame[0] {
+            Term::Atom(a) => a.as_str().to_owned(),
+            other => panic!("frame[0] (module) must be Atom, got {other:?}"),
+        };
+        let function = match &frame[1] {
+            Term::Atom(a) => a.as_str().to_owned(),
+            other => panic!("frame[1] (function) must be Atom, got {other:?}"),
+        };
+        assert_eq!(module, expected_module, "frame module mismatch");
+        assert_eq!(function, expected_function, "frame function mismatch");
+        assert!(
+            matches!(&frame[3], Term::Nil),
+            "frame[3] (location) must be Nil, got {:?}",
+            frame[3]
+        );
+    }
+
+    /// `build_error_term` produces `{Ref, error, Reason, [{M, F, Args, []}]}`.
+    ///
+    /// The 4th element is a one-element list whose frame carries the called
+    /// MFA, matching OTP erpc.erl trim_stack/4 lines 1322-1323.
+    #[test]
+    fn build_error_term_has_one_frame_stack_with_called_mfa() {
+        let call = test_call("mymod", "my_func", Term::Nil);
+        let reason = atom("some_error");
+        let term = build_error_term(&call, reason);
+        assert_error_stack_is_one_frame_mfa(&term, "mymod", "my_func");
+    }
+
+    /// `build_panic_term` produces `{Ref, error, erpc_panic, [{M, F, Args, []}]}`.
+    ///
+    /// Same shape as `build_error_term`; panic is just a specific reason atom.
+    #[test]
+    fn build_panic_term_has_one_frame_stack_with_called_mfa() {
+        let call = test_call("panic_mod", "panic_fn", Term::Nil);
+        let term = build_panic_term(&call);
+        assert_error_stack_is_one_frame_mfa(&term, "panic_mod", "panic_fn");
+
+        // Confirm the reason is erpc_panic
+        let elements = match &term {
+            Term::Tuple(els) => els,
+            other => panic!("expected Tuple, got {other:?}"),
+        };
+        let reason = match &elements[2] {
+            Term::Atom(a) => a.as_str().to_owned(),
+            other => panic!("reason must be Atom, got {other:?}"),
+        };
+        assert_eq!(reason, "erpc_panic");
+    }
+
+    /// `build_error_term` threads the args term into the stack frame.
+    #[test]
+    fn build_error_term_frame_carries_args() {
+        let args = Term::List {
+            elements: vec![Term::Atom(atom("arg1")), Term::Atom(atom("arg2"))],
+            tail: Box::new(Term::Nil),
+        };
+        let call = test_call("mymod", "my_func", args.clone());
+        let reason = atom("badarg");
+        let term = build_error_term(&call, reason);
+
+        let elements = match &term {
+            Term::Tuple(els) => els,
+            other => panic!("expected Tuple, got {other:?}"),
+        };
+        let stack_list = match &elements[3] {
+            Term::List { elements, .. } => elements,
+            other => panic!("stack must be a list, got {other:?}"),
+        };
+        let frame = match &stack_list[0] {
+            Term::Tuple(els) => els,
+            other => panic!("frame must be Tuple, got {other:?}"),
+        };
+        // frame[2] must be the args term
+        assert_eq!(
+            format!("{:?}", frame[2]),
+            format!("{args:?}"),
+            "frame args mismatch"
+        );
+    }
+
+    // Confirm the NodeName constructor used in tests compiles (it's visible
+    // only under #[cfg(test)] and must stay importable).
+    fn _use_node_name(_: NodeName) {}
 }
