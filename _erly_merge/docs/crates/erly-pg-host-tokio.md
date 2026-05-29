@@ -4,17 +4,28 @@
 
 **Layer:** 8 (depends on `erly-node-tokio` at layer 7; ADR 0031)
 
-**Purpose:** Local pg scope participant hosted by `erly-node-tokio`. Async
-sibling of `erly-pg-host-blocking`. A `PgHost` tracks process-group
-memberships on the local node, monitors member pids via `Node::monitor`, and
-automatically removes a pid from all its groups when the pid exits.
+**Purpose:** pg scope participant hosted by `erly-node-tokio`. Async sibling
+of `erly-pg-host-blocking`. A `PgHost` tracks process-group memberships on the
+local node, monitors member pids via `Node::monitor`, automatically removes a
+pid from all its groups when the pid exits, and -- after
+`enable_peer_broadcast` -- participates in the cross-node pg overlay: it
+discovers peer scopes, exchanges full snapshots, broadcasts join/leave deltas,
+maintains a per-node remote membership view, and removes a departed peer's
+members on disconnect.
 
-**Local-node surface only:** `erly-node-tokio` now has Mode B/C peer
-connections, but `PgHost` still implements local-node membership semantics
-only. The peer-broadcast path in this host crate remains deferred.
+**Cross-node peer broadcast (landed):** `PgHost` implements the full OTP `pg`
+scope peer-broadcast protocol -- the discover / local_data / update exchange
+between scope processes on different nodes. Both the OTP-29 `data_publisher`
+wire form (version 1) and the OTP 23-28 legacy `sync` / `join` / `leave` form
+(version 0) are supported, negotiated per peer. A host stays single-node
+(`get_members` == `get_local_members`) until `enable_peer_broadcast` is
+called.
 
-**Peer-OTP range:** OTP 23+. See `docs/crates/erly-pg-host-blocking.md` for
-the protocol history. This crate implements local-node semantics only.
+**Peer-OTP range:** OTP 23+. The wire protocol is version-negotiated: a v1
+host (our version, matching OTP 29's `pg:version/0`) speaks the
+`data_publisher` form to v1 peers and the legacy `sync`/`join`/`leave` form to
+v0 (OTP 23-28) peers. The protocol state machine mirrors OTP's
+`data_publisher.erl` + `pg.erl` callbacks; see the Protocol section below.
 
 ---
 
@@ -42,8 +53,10 @@ the protocol history. This crate implements local-node semantics only.
   `NotJoined` only when none removed.
 - `get_local_members(group: &Term) -> Vec<Pid>` -- local members; empty for
   unknown group.
-- `get_members(group: &Term) -> Vec<Pid>` -- local view only (peer-broadcast
-  deferred; same as `get_local_members`).
+- `get_members(group: &Term) -> Vec<Pid>` -- the overlay view: local members
+  plus every connected peer's contribution (`pg.erl::get_members/2` lines
+  357-375). Equals `get_local_members` until `enable_peer_broadcast` is called
+  and a peer has synced.
 - `which_groups() -> Vec<Term>` -- non-empty groups.
 - Multi-join: same pid may join same group multiple times.
 - `handle_mailbox_event(MailboxEvent, &Node) -> Result<(), PgHostError>` (async)
@@ -61,27 +74,47 @@ the protocol history. This crate implements local-node semantics only.
   `true` if a subscription was removed, `false` for an unknown `Ref`
   (mirrors OTP `pg:demonitor/2` returning `ok | false`). See the flush
   contract below.
-- `PgHostError`: `Node`, `PidNotLocal`, `NotJoined { group: Term }`.
+- `enable_peer_broadcast(node) -> Result<(), PgHostError>` (async) -- register
+  this scope under the scope atom (so peers' `{Scope, Node}` sends reach it)
+  and broadcast `discover` to every currently-connected peer. OTP
+  `data_publisher:start_link` registration + `init/1` broadcast
+  (`data_publisher.erl` lines 145, 173).
+- `handle_peer_connected(node, peer_node: &NodeName) -> Result<(), PgHostError>`
+  (async) -- send a `discover` probe to a peer that connected after startup.
+  OTP `{nodeup, Node}` handler (`data_publisher.erl` line 257). Drive from
+  `NodeEvent::PeerConnected`.
+- `handle_peer_disconnected(node, peer_node: &NodeName)` (async) -- drop a
+  departed peer and remove its whole contribution from the remote view. OTP
+  `{'DOWN', peer}` handler (`data_publisher.erl` lines 263-274). Also driven
+  implicitly by the peer-node `MonitorDown` routed through
+  `handle_mailbox_event`.
+- `handle_peer_message(term: &Term, node) -> Result<bool, PgHostError>` (async)
+  -- feed an inbound protocol term (`discover` / `local_data` / `update` and
+  their v0 legacy forms) through the state machine; returns `true` if it was a
+  recognised protocol message. `handle_mailbox_event` routes
+  `MailboxEvent::Message` here automatically.
+- `peers() -> Vec<Pid>` -- the connected peer scope pids in the overlay.
+- `PgHostError`: `Node`, `PidNotLocal`, `NotJoined { group: Term }`,
+  `PeerPidNotRemote { pid: Pid }` (a peer scope pid whose node component is
+  not a valid node name -- a typed error on malformed peer input, never a
+  coerced value).
 
 ### Out of scope
 
-Same axes as `erly-pg-host-blocking`:
-
-- **Peer-broadcast protocol** (deferred; same engineering-bounded reason as
-  the blocking sibling): `join`/`leave`/`sync`/`discover` exchange with
-  remote pg scope processes; `data_publisher` update envelopes (OTP 29+);
-  per-node remote membership view; disconnect handling. Trigger: a consumer
-  that needs cross-node pg membership from a Rust-side scope server.
-- **`get_members` remote view** (deferred; follows from peer-broadcast).
-- **`which_local_groups`** (deferred; equivalent to `which_groups` in
-  local-only mode).
-- **Scope process registration under the scope atom** (deferred; depends on
-  peer-broadcast).
-- **Tokio peer-broadcast integration** (deferred): the node substrate can
-  accept peers, but this host has not implemented the remote pg exchange
-  loop.
+- **`which_local_groups`** (out-of-domain; marked `-doc false` / `@private`
+  in `pg.erl` lines 416-426 -- OTP treats it as an internal API. `which_groups`
+  covers the public surface.)
 - **pg2 (legacy) protocol** (out-of-domain; removed in OTP 24).
 - **Task ownership** (out-of-domain; consumers drive from their task).
+- **Outbound remote `MonitorP` / `DemonitorP` wire-send** (deferred at the
+  node tier, not this crate): `erly-node-tokio` Mode A records remote monitors
+  locally and fires `DOWN` on nodedown rather than sending `MonitorP` to the
+  peer (per `Node::monitor_named`). Peer removal is therefore driven by
+  nodedown, which is when the peer scope process dies -- the same trigger OTP
+  uses via its peer-pid monitor. When the node tier wires outbound `MonitorP`,
+  peer-scope-process exit *without* nodedown would also remove the peer; the
+  host already routes the resulting `MonitorDown` through
+  `handle_peer_disconnected`, so no host change is needed.
 
 ---
 
@@ -89,6 +122,68 @@ Same axes as `erly-pg-host-blocking`:
 
 Same monitor strategy and local-pid enforcement as the blocking sibling. See
 `docs/crates/erly-pg-host-blocking.md` Design notes.
+
+### Peer-broadcast protocol state machine
+
+OTP 29 refactored `pg` into a `data_publisher` callback module: the generic
+eventually-consistent broadcast gen_server lives in `data_publisher.erl`, and
+`pg.erl` supplies the concrete callbacks (`version/0` = 1, `data_diff/2`,
+`update_local_data/2`, the `translate_*` legacy bridges). `PgHost` folds both
+into a single state machine. The transitions (all citing
+`~/github/erlang/otp/lib/kernel/src/data_publisher.erl` unless noted):
+
+- **Start / `enable_peer_broadcast`.** Register under the scope atom and
+  broadcast `{discover, self(), 1}` to `{Scope, Node}` for every connected
+  peer (`init/1` line 173; `start_link/3` registration line 145).
+- **Inbound `{discover, Peer, Version}`** (line 208). Reply with our local
+  snapshot, version-negotiated: `{local_data, self(), Version, Map}` for a v1
+  peer, `{sync, self(), Proplist}` for a v0 peer (`pg.erl::translate_local_data`
+  lines 589-591). If the peer is new, monitor it and send our own `discover`
+  back (mutual discovery, lines 214-216).
+- **Inbound `{local_data, Peer, Version, LocalData}`** (line 218; the v0
+  `{sync, ...}` form is normalised to this by `pg.erl::translate_message`
+  line 622). Diff the new snapshot against the peer's last-known one
+  (`pg.erl::data_diff/2` lines 529-550), apply the delta to the remote view,
+  notify subscribers. Unknown peer: monitor and diff against empty.
+  **Wire detail:** OTP delivers `local_data` via `gen_server:cast` (line 209),
+  so it arrives wrapped in `{'$gen_cast', ...}`; the decoder peels that
+  envelope (a real `data_publisher` peer unwraps it in `handle_cast/2`,
+  line 193).
+- **Inbound `{update, Peer, [{Group, Add, Remove}]}`** (line 236; the v0
+  `{join, ...}` / `{leave, ...}` forms normalise to this,
+  `pg.erl::translate_message` lines 603-612). Apply to the remote view and to
+  the peer's stored local data (`pg.erl::update_local_data/2` lines 454-468).
+  An update from an *unknown* peer is dropped -- the disconnect race guard at
+  lines 245-252.
+- **Local join / leave / member exit.** Broadcast a version-translated
+  `update` to every peer: `{update, self(), [{Group, Add, Remove}]}` for v1,
+  or split `{leave, ...}` + `{join, ...}` plain messages for v0
+  (`do_update` line 333; `pg.erl::translate_update/3` lines 563-583). A member
+  exit detected via the local monitor broadcasts the resulting leave
+  (`pg.erl` module-doc lines 55-57).
+- **Peer disconnect.** Drop the peer and diff its last-known local data
+  against empty, removing its whole contribution (`{{'DOWN', peer}, ...}`
+  handler lines 263-274). Driven by a node-name monitor that fires on nodedown
+  (see the Out-of-scope `MonitorP` note).
+
+The `erly-etf::Term` wire codec lives in this crate's `protocol` module
+(`PeerVersion`, `GroupDelta`, `PeerMessage`, `decode_peer_message`,
+`encode_*`), re-exported from the crate root. It consumes `erly-etf` `Term`
+directly; the upstream `erly-pg` codec is the *query*-only RPC surface
+(`which_groups` / `get_members`) and does not cover the discover/sync wire,
+so this protocol codec is local to the host crate. (Were a second consumer to
+need the same discover/sync wire shapes sans-io, the obvious refactor is to
+lift `protocol` into a layer-4 `erly-pg`-sibling codec; no such consumer
+exists yet, so the single-user split stays in the host crate per the
+simplicity discipline.)
+
+The peer index is keyed by peer scope pid (matching OTP's
+`peers :: #{pid() => ...}`), with a `NodeName -> Pid` reverse index used only
+to resolve a nodedown `MonitorDown` (which carries the node, not the pid) back
+to the departing peer. That reverse index assumes one scope pid per
+`{scope, node}` -- which holds by construction: a scope is a registered name,
+unique per node (`pg.erl` module-doc note on scope registration). Disconnect
+removal therefore drops exactly the one peer on the downed node.
 
 ### Group key type
 
@@ -165,11 +260,25 @@ peek-and-requeue mechanism the channel does not support.
 `PgHost` does not own a task. The consumer drives it from their async loop:
 
 ```rust
+pg.enable_peer_broadcast(&node).await?; // join the cross-node overlay
 loop {
+    // Discover peers that connect after startup.
+    for ev in node.take_pending_events().await {
+        if let NodeEvent::PeerConnected { node: peer, .. } = ev {
+            pg.handle_peer_connected(&node, &peer).await?;
+        }
+    }
     let event = pg.mailbox().recv().await.expect("mailbox alive");
     pg.handle_mailbox_event(event, &node).await?;
 }
 ```
+
+`handle_mailbox_event` routes inbound protocol messages
+(`MailboxEvent::Message`) and peer-node disconnects
+(`MailboxEvent::MonitorDown` on a peer-node monitor) into the state machine,
+so a consumer that only drives the mailbox loop still gets peer-message
+handling and nodedown-driven removal; the explicit `NodeEvent` pump above is
+needed only to discover peers that connect *after* `enable_peer_broadcast`.
 
 ---
 
@@ -184,11 +293,13 @@ pre-v0.1, all paths `O(n)` over group or member count.
 
 | Crate | Layer | Role |
 |-------|-------|------|
-| `erly-node-tokio` | 7 | Async node substrate: pid allocation, mailbox, monitor, exit |
-| `erly-symbols` | 1 | `Atom`, `Pid`, `Ref`, `MonitorTarget` |
-| `erly-etf` | 2 | `Term`: group key type (`group() :: term()`) and mailbox event payloads |
+| `erly-node-tokio` | 7 | Async node substrate: pid allocation, mailbox, monitor, named-monitor, register_name, peers, remote send, exit |
+| `erly-symbols` | 1 | `Atom`, `Pid`, `Ref`, `NodeName`, `MonitorTarget` |
+| `erly-etf` | 2 | `Term`: group key type (`group() :: term()`), mailbox event payloads, and the peer-broadcast wire codec |
 | `thiserror` | -- | error derive |
 | `tokio` | -- | `sync`, `rt`, `macros` features |
+
+Test-only: `serde` + `toml` (oracle TOML parsing).
 
 ---
 
@@ -220,3 +331,30 @@ pre-v0.1, all paths `O(n)` over group or member count.
 - `join_many_notifies_with_full_add_set` -- single notification for a batch join
 - `monitor_down_notifies_subscribers` -- exit fires a `leave` to subscribers
 - `demonitor_stops_notifications` -- unsubscribe halts notifications; `true`/`false` return
+
+`get_members_matches_get_local_members` covers the single-node case (no peers
+enabled), where the overlay view degenerates to the local view.
+
+`tests/peer_broadcast.rs` -- peer-broadcast state-machine + codec unit tests:
+
+- `discover_decodes_with_version` -- v1 and v0 discover decode
+- `legacy_sync_decodes_as_v0_local_data` -- OTP 23-28 `{sync,...}` normalises
+- `legacy_join_and_leave_decode_as_update` -- OTP 23-28 `{join,...}`/`{leave,...}`
+- `non_protocol_term_decodes_to_none` -- unrecognised terms are ignored
+- `local_data_populates_remote_view` -- discover + snapshot builds the remote view
+- `update_applies_incremental_delta` -- join then leave delta math
+- `update_from_unknown_peer_is_dropped` -- the disconnect-race guard
+- `two_peers_merge_into_overlay_view` -- per-peer partition merges
+- `peer_disconnect_removes_its_members_only` -- one peer's removal leaves others
+- `mailbox_message_routes_through_state_machine` -- `MailboxEvent::Message` routing
+
+`tests/oracle.rs` -- differential oracle against real OTP 29 `pg`
+(`tests/fixtures/pg_host_oracle.toml`, regenerated by
+`cargo xtask gen-pg-host-oracle`):
+
+- `pg_host_matches_otp_protocol` -- feeds the captured discover/local_data/
+  update terms a real OTP A scope emitted through `PgHost` and asserts the
+  overlay-membership cardinality matches a real OTP B scope's `get_members`
+  (and `get_local_members` is empty for the remote pids).
+- `pg_host_reproduces_captured_member_pids` -- asserts `PgHost`'s members are
+  exactly the pid set carried in the captured wire bytes.

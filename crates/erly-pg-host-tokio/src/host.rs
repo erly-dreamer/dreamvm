@@ -4,17 +4,36 @@ use std::collections::HashMap;
 
 use erly_etf::Term;
 use erly_node_tokio::{
-    AsyncMailbox, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, SendTarget,
+    AsyncMailbox, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, MonitorTarget, Node,
+    SendTarget,
 };
-use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
+use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use crate::error::PgHostError;
+use crate::protocol::{self, GroupDelta, PeerMessage, PeerVersion};
 
 /// Local state for a single group.
 #[derive(Default)]
 struct GroupEntry {
     /// Member pids (with duplicates; OTP multi-join semantics).
     members: Vec<Pid>,
+}
+
+/// What we know about one peer pg scope process on another node.
+///
+/// Mirrors OTP `data_publisher`'s per-peer entry
+/// `#{pid() => {reference(), version(), local_data()}}`
+/// (`data_publisher.erl` line 78): the monitor ref, the negotiated version,
+/// and the peer's last-known local membership snapshot.
+struct PeerState {
+    /// The node the peer scope process runs on.
+    node: NodeName,
+    /// The monitor ref watching the peer node for disconnect.
+    monitor_ref: Ref,
+    /// The peer's negotiated protocol version.
+    version: PeerVersion,
+    /// The peer's last-known local membership: group -> member pids.
+    last_local: HashMap<Term, Vec<Pid>>,
 }
 
 /// What a subscription is watching.
@@ -51,20 +70,16 @@ struct Subscription {
 /// pattern), integers, pids, and so on. `erly_etf::Term` derives
 /// `Hash + Eq`, so it is directly usable as a `HashMap` key.
 ///
-/// # Mode A only
+/// # Cross-node peer broadcast
 ///
-/// `erly-node-tokio` at v0.1 ships Mode A (initiator-only with local
-/// mailboxes). `PgHost` composes against the Mode A surface: it allocates
-/// a local pid and monitors member pids. Mode B/C extensions (inbound
-/// peer connections) are deferred per ADR 0028; this host crate's
-/// peer-broadcast path is equally deferred.
-///
-/// # Peer broadcast: not implemented
-///
-/// The full OTP pg protocol broadcasts join/leave/sync/discover messages to
-/// remote pg scope servers. This implementation is local-node only. See
-/// `docs/crates/erly-pg-host-tokio.md` Out-of-scope for the engineering
-/// reasons and deferred trigger.
+/// `PgHost` implements the full OTP `pg` scope protocol. After
+/// [`PgHost::enable_peer_broadcast`] it registers under the scope name,
+/// discovers connected peers, replies to inbound `discover` with its local
+/// snapshot, broadcasts join/leave deltas to peered scopes, maintains a
+/// per-node remote membership view, and removes a departed peer's members on
+/// disconnect. Both the OTP-29 `data_publisher` wire form (version 1) and the
+/// OTP 23-28 legacy form (version 0) are supported, negotiated per peer.
+/// See `docs/crates/erly-pg-host-tokio.md` for the protocol design.
 ///
 /// # Drive loop integration
 ///
@@ -93,6 +108,21 @@ pub struct PgHost {
     /// Membership-change subscriptions keyed on a locally-allocated `Ref`.
     /// OTP `pg`'s `data_publisher` subscription table (`pg.erl::notify/4`).
     subscriptions: HashMap<Ref, Subscription>,
+    /// Per-peer protocol state: peer scope pid -> what we know about it.
+    /// OTP `data_publisher`'s `peers` map (`data_publisher.erl` line 78).
+    peers: HashMap<Pid, PeerState>,
+    /// Reverse index: peer node name -> peer scope pid, so a node-down
+    /// `MonitorDown` (keyed on node) can find the peer to remove.
+    peer_node_to_pid: HashMap<NodeName, Pid>,
+    /// Peer-node monitor ref -> peer node name. Lets `handle_mailbox_event`
+    /// tell a peer-node `MonitorDown` apart from a member-pid one.
+    peer_monitor_refs: HashMap<Ref, NodeName>,
+    /// Remote membership view: group -> (peer scope pid -> member pids).
+    /// The cluster overlay OTP keeps in its ETS `global_view` table; here it
+    /// is partitioned by peer so a single peer's disconnect removes exactly
+    /// its contribution (`data_publisher.erl::update_global_view_and_notify`
+    /// non-local branch, lines 518-526).
+    remote: HashMap<Term, HashMap<Pid, Vec<Pid>>>,
 }
 
 impl PgHost {
@@ -121,6 +151,10 @@ impl PgHost {
             monitor_map: HashMap::new(),
             pid_to_ref: HashMap::new(),
             subscriptions: HashMap::new(),
+            peers: HashMap::new(),
+            peer_node_to_pid: HashMap::new(),
+            peer_monitor_refs: HashMap::new(),
+            remote: HashMap::new(),
         }
     }
 
@@ -215,6 +249,109 @@ impl PgHost {
         self.subscriptions.remove(&ref_).is_some()
     }
 
+    // -----------------------------------------------------------------------
+    // Peer-broadcast protocol (cross-node sync)
+    // -----------------------------------------------------------------------
+
+    /// Register this scope under the scope atom and broadcast `discover` to
+    /// every currently-connected peer, joining the cross-node overlay.
+    ///
+    /// This is the cross-node counterpart to OTP `data_publisher:start_link`,
+    /// which registers the scope gen_server under the scope name
+    /// (`data_publisher.erl::start_link/3` line 145) and, on init, broadcasts
+    /// `{discover, self(), Version}` to `{Scope, Node}` for every node in the
+    /// cluster (`data_publisher.erl::init/1` line 173).
+    ///
+    /// Call once after [`PgHost::with_node`] to make the host a real scope
+    /// participant. A local-only host that never calls this stays a
+    /// single-node participant (`get_members` == `get_local_members`).
+    ///
+    /// Registration uses the scope atom as the registered name so peers'
+    /// `{Scope, Node}` sends reach this host's mailbox.
+    pub async fn enable_peer_broadcast(&mut self, node: &Node) -> Result<(), PgHostError> {
+        node.register_name(self.scope.clone(), self.self_pid.clone())
+            .await?;
+        for peer_node in node.peers().await {
+            self.send_discover_to_node(node, &peer_node).await?;
+        }
+        Ok(())
+    }
+
+    /// Handle a peer node connecting: send it a `discover` probe.
+    ///
+    /// Drive this from the consumer's [`NodeEvent::PeerConnected`] handling.
+    /// Mirrors OTP `data_publisher`'s `{nodeup, Node}` handler, which sends
+    /// `{discover, self(), Version}` to `{Scope, Node}`
+    /// (`data_publisher.erl` line 257).
+    ///
+    /// [`NodeEvent::PeerConnected`]: erly_node_tokio::NodeEvent::PeerConnected
+    pub async fn handle_peer_connected(
+        &mut self,
+        node: &Node,
+        peer_node: &NodeName,
+    ) -> Result<(), PgHostError> {
+        self.send_discover_to_node(node, peer_node).await
+    }
+
+    /// Handle a peer node disconnecting: drop that peer and remove every
+    /// member it contributed from the remote view.
+    ///
+    /// OTP drives this from the `{'DOWN', peer}` monitor on the peer scope
+    /// process, diffing the peer's last-known local data against empty and
+    /// applying the resulting removals to the global view
+    /// (`data_publisher.erl::handle_info({{'DOWN', peer},...})` lines
+    /// 263-274). In `erly-node-tokio` Mode A a node-name monitor fires on
+    /// nodedown, which is also when the peer scope process dies, so this is
+    /// the faithful disconnect trigger.
+    ///
+    /// Drive this either from the consumer's [`NodeEvent::PeerDisconnected`]
+    /// handling, or implicitly via the node-name `MonitorDown` delivered to
+    /// the host's own mailbox (see [`PgHost::handle_mailbox_event`]).
+    ///
+    /// [`NodeEvent::PeerDisconnected`]: erly_node_tokio::NodeEvent::PeerDisconnected
+    pub async fn handle_peer_disconnected(&mut self, node: &Node, peer_node: &NodeName) {
+        let peer_pid = match self.peer_node_to_pid.remove(peer_node) {
+            Some(p) => p,
+            None => return,
+        };
+        self.drop_peer(node, &peer_pid).await;
+    }
+
+    /// Feed an inbound protocol term (delivered as `MailboxEvent::Message`)
+    /// through the peer-broadcast state machine.
+    ///
+    /// Returns `true` if the term was a recognised pg protocol message and
+    /// was handled, `false` if it was not a protocol message (the caller may
+    /// then treat it as an ordinary application message). Unrecognised terms
+    /// are dropped by OTP's `data_publisher` catch-all
+    /// (`data_publisher.erl` line 275).
+    pub async fn handle_peer_message(
+        &mut self,
+        term: &Term,
+        node: &Node,
+    ) -> Result<bool, PgHostError> {
+        let msg = match protocol::decode_peer_message(term) {
+            Some(m) => m,
+            None => return Ok(false),
+        };
+        match msg {
+            PeerMessage::Discover { peer, version } => {
+                self.on_discover(node, peer, version).await?;
+            }
+            PeerMessage::LocalData {
+                peer,
+                version,
+                local,
+            } => {
+                self.on_local_data(node, peer, version, local).await?;
+            }
+            PeerMessage::Update { peer, deltas } => {
+                self.on_update(node, peer, deltas).await;
+            }
+        }
+        Ok(true)
+    }
+
     /// Join `pid` to `group`.
     ///
     /// The pid must be local to this node. Returns `Err(PgHostError::PidNotLocal)`
@@ -235,7 +372,17 @@ impl PgHost {
             .or_default()
             .members
             .push(pid.clone());
-        self.notify(node, &group, &[pid], &[]).await;
+        self.notify(node, &group, std::slice::from_ref(&pid), &[])
+            .await;
+        self.broadcast_update(
+            node,
+            &[GroupDelta {
+                group,
+                add: vec![pid],
+                remove: vec![],
+            }],
+        )
+        .await;
         Ok(())
     }
 
@@ -267,8 +414,18 @@ impl PgHost {
         }
         // OTP's pg:join/3 with a list issues a single data_publisher:update
         // carrying the full add set (pg.erl::join/3 lines 236-241), so we
-        // notify once with all added pids rather than per-pid.
+        // notify once with all added pids rather than per-pid, and broadcast
+        // a single delta to peers.
         self.notify(node, &group, &pids, &[]).await;
+        self.broadcast_update(
+            node,
+            &[GroupDelta {
+                group,
+                add: pids,
+                remove: vec![],
+            }],
+        )
+        .await;
         Ok(())
     }
 
@@ -315,6 +472,15 @@ impl PgHost {
 
         self.notify(node, group, &[], std::slice::from_ref(pid))
             .await;
+        self.broadcast_update(
+            node,
+            &[GroupDelta {
+                group: group.clone(),
+                add: vec![],
+                remove: vec![pid.clone()],
+            }],
+        )
+        .await;
 
         Ok(())
     }
@@ -378,34 +544,68 @@ impl PgHost {
         }
     }
 
-    /// Return all members of `group` (local view only; remote view deferred).
+    /// Return all members of `group` across the overlay: local members plus
+    /// every connected peer's contribution.
+    ///
+    /// OTP keeps the merged "all members" set per group in the scope's ETS
+    /// `global_view` table; `get_members` returns it
+    /// (`pg.erl::get_members/2` lines 357-375,
+    /// `data_publisher.erl::update_global_view_and_notify` maintains it).
+    /// Here the local members are concatenated with the per-peer remote view.
+    /// Order is unspecified, matching OTP (`pg.erl` "no specific order").
     ///
     /// OTP `group() :: term()` (pg.erl:168): any term value is a valid
     /// group key.
-    ///
-    /// Reference: `pg.erl::get_members/2` lines 357-375.
     pub fn get_members(&self, group: &Term) -> Vec<Pid> {
-        self.get_local_members(group)
+        let mut all = self.get_local_members(group);
+        if let Some(per_peer) = self.remote.get(group) {
+            for pids in per_peer.values() {
+                all.extend(pids.iter().cloned());
+            }
+        }
+        all
+    }
+
+    /// Return the connected peer scope pids in the overlay.
+    ///
+    /// Empty until [`PgHost::enable_peer_broadcast`] is called and at least
+    /// one peer has completed the discover exchange.
+    pub fn peers(&self) -> Vec<Pid> {
+        self.peers.keys().cloned().collect()
     }
 
     /// Process a single mailbox event from the host's own mailbox.
     ///
-    /// Handles `MonitorDown` events (automatic pid removal on exit) and
-    /// ignores all other event types.
+    /// Handles:
+    /// - `Message(Term)` carrying an inbound pg protocol message
+    ///   (`discover` / `local_data` / `update` and their v0 legacy forms) by
+    ///   driving the peer-broadcast state machine. Non-protocol messages are
+    ///   ignored.
+    /// - `MonitorDown` for a monitored member pid (automatic removal on exit).
+    /// - `MonitorDown` for a monitored peer node (peer disconnect: remove the
+    ///   peer's whole contribution). In `erly-node-tokio` Mode A a node-name
+    ///   monitor fires on nodedown, which is when the peer scope process dies.
+    ///
+    /// All other event types are ignored.
     pub async fn handle_mailbox_event(
         &mut self,
         event: MailboxEvent,
         node: &Node,
     ) -> Result<(), PgHostError> {
-        if let MailboxEvent::MonitorDown {
-            ref_,
-            target: _,
-            reason: _,
-        } = event
-        {
-            self.on_monitor_down(ref_, node).await;
+        match event {
+            MailboxEvent::Message(term) => {
+                self.handle_peer_message(&term, node).await?;
+            }
+            MailboxEvent::MonitorDown { ref_, .. } => {
+                if let Some(peer_node) = self.peer_monitor_refs.remove(&ref_) {
+                    self.handle_peer_disconnected(node, &peer_node).await;
+                } else {
+                    self.on_monitor_down(ref_, node).await;
+                }
+            }
+            // Exit / Killed signals are not part of the pg host contract.
+            _ => {}
         }
-        // All other events are silently ignored by the pg host.
         Ok(())
     }
 
@@ -464,6 +664,22 @@ impl PgHost {
         for (group, removed) in &affected {
             self.notify(node, group, &[], removed).await;
         }
+
+        // OTP's pg detects a local member exit and broadcasts the resulting
+        // leave delta to every peer (pg.erl module-doc lines 55-57:
+        // "when process exits ... local instance ... sends 'leave' to all
+        // nodes"). Mirror that: one delta per affected group.
+        if !affected.is_empty() {
+            let deltas = affected
+                .into_iter()
+                .map(|(group, removed)| GroupDelta {
+                    group,
+                    add: vec![],
+                    remove: removed,
+                })
+                .collect::<Vec<_>>();
+            self.broadcast_update(node, &deltas).await;
+        }
     }
 
     /// Send `{Ref, join, Group, Add}` / `{Ref, leave, Group, Remove}` to
@@ -503,6 +719,213 @@ impl PgHost {
             }
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Peer-broadcast internals
+    // -----------------------------------------------------------------------
+
+    /// Our full local membership snapshot as `[(Group, [Pid])]`, the payload
+    /// of an outgoing `local_data` / `sync`.
+    fn local_snapshot(&self) -> Vec<(Term, Vec<Pid>)> {
+        self.groups
+            .iter()
+            .map(|(g, e)| (g.clone(), e.members.clone()))
+            .collect()
+    }
+
+    /// Send `{discover, Self, Version}` to the scope on `peer_node`.
+    ///
+    /// Targets the scope's registered name on the peer (`{Scope, Node}`),
+    /// matching OTP's `do_send({Scope, Node}, {discover, self(), Version})`
+    /// (`data_publisher.erl::init/1` line 173, `{nodeup,...}` line 257).
+    async fn send_discover_to_node(
+        &self,
+        node: &Node,
+        peer_node: &NodeName,
+    ) -> Result<(), PgHostError> {
+        node.send(
+            SendTarget::RemoteName {
+                node: peer_node.clone(),
+                name: self.scope.clone(),
+            },
+            protocol::encode_discover(&self.self_pid),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Handle an inbound `{discover, Peer, Version}`.
+    ///
+    /// Replies with our local snapshot (`local_data` for a v1 peer, `sync`
+    /// for a v0 peer) and, if the peer is new, monitors it and sends our own
+    /// `discover` back so the peer learns our state too -- the mutual
+    /// discovery in `data_publisher.erl::handle_info({discover,...})`
+    /// lines 208-217.
+    async fn on_discover(
+        &mut self,
+        node: &Node,
+        peer: Pid,
+        version: PeerVersion,
+    ) -> Result<(), PgHostError> {
+        // Reply with our local snapshot, version-negotiated for the peer.
+        let snapshot = self.local_snapshot();
+        let reply = protocol::encode_local_data(&self.self_pid, version, &snapshot);
+        node.send(SendTarget::RemotePid(peer.clone()), reply)
+            .await?;
+
+        if self.peers.contains_key(&peer) {
+            // Already known: refresh the negotiated version but do not
+            // re-monitor or re-probe (data_publisher.erl line 211).
+            if let Some(state) = self.peers.get_mut(&peer) {
+                state.version = version;
+            }
+            return Ok(());
+        }
+
+        self.register_peer(node, peer.clone(), version).await?;
+        // Send our own discover back so the peer replies with its snapshot.
+        node.send(
+            SendTarget::RemotePid(peer),
+            protocol::encode_discover(&self.self_pid),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Handle an inbound `{local_data, Peer, Version, LocalData}` (or v0
+    /// `sync`): diff the peer's new snapshot against its last-known one, apply
+    /// the delta to the remote view, and notify subscribers.
+    ///
+    /// Mirrors `data_publisher.erl::handle_info({local_data,...})`
+    /// lines 218-235: an unknown peer is monitored and diffed against empty.
+    async fn on_local_data(
+        &mut self,
+        node: &Node,
+        peer: Pid,
+        version: PeerVersion,
+        local: Vec<(Term, Vec<Pid>)>,
+    ) -> Result<(), PgHostError> {
+        if !self.peers.contains_key(&peer) {
+            self.register_peer(node, peer.clone(), version).await?;
+        }
+        let new_local: HashMap<Term, Vec<Pid>> = local.into_iter().collect();
+        let old_local = self
+            .peers
+            .get(&peer)
+            .map(|s| s.last_local.clone())
+            .unwrap_or_default();
+        let deltas = data_diff(&old_local, &new_local);
+        self.apply_remote_deltas(node, &peer, &deltas).await;
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.version = version;
+            state.last_local = new_local;
+        }
+        Ok(())
+    }
+
+    /// Handle an inbound `{update, Peer, Update}` (or v0 `join`/`leave`):
+    /// apply the delta to the remote view and to the peer's stored local
+    /// data. An update from an unknown peer is dropped (the disconnect race
+    /// in `data_publisher.erl::handle_info({update,...})` lines 236-253).
+    async fn on_update(&mut self, node: &Node, peer: Pid, deltas: Vec<GroupDelta>) {
+        if !self.peers.contains_key(&peer) {
+            return;
+        }
+        self.apply_remote_deltas(node, &peer, &deltas).await;
+        if let Some(state) = self.peers.get_mut(&peer) {
+            apply_deltas_to_local(&mut state.last_local, &deltas);
+        }
+    }
+
+    /// Register a new peer: record it, monitor its node for disconnect, and
+    /// index it for node-down lookup. The monitor is on the peer *node*
+    /// (Mode A fires `MonitorDown` on nodedown, the moment the peer scope
+    /// process dies), mirroring OTP's monitor of the peer scope pid
+    /// (`data_publisher.erl` line 214).
+    async fn register_peer(
+        &mut self,
+        node: &Node,
+        peer: Pid,
+        version: PeerVersion,
+    ) -> Result<(), PgHostError> {
+        let peer_node = NodeName::parse(peer.node().as_str())
+            .map_err(|_| PgHostError::PeerPidNotRemote { pid: peer.clone() })?;
+        let monitor_ref = node
+            .monitor_named(self.self_pid.clone(), self.scope.clone(), peer_node.clone())
+            .await?;
+        self.peer_monitor_refs
+            .insert(monitor_ref.clone(), peer_node.clone());
+        self.peer_node_to_pid
+            .insert(peer_node.clone(), peer.clone());
+        self.peers.insert(
+            peer,
+            PeerState {
+                node: peer_node,
+                monitor_ref,
+                version,
+                last_local: HashMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Drop a peer and remove every member it contributed, notifying
+    /// subscribers of the removals. Diffs the peer's last-known local data
+    /// against empty (`data_publisher.erl::handle_info({{'DOWN', peer},...})`
+    /// lines 263-274).
+    async fn drop_peer(&mut self, node: &Node, peer: &Pid) {
+        let state = match self.peers.remove(peer) {
+            Some(s) => s,
+            None => return,
+        };
+        self.peer_node_to_pid.remove(&state.node);
+        self.peer_monitor_refs.remove(&state.monitor_ref);
+        let _ = node
+            .demonitor(self.self_pid.clone(), state.monitor_ref)
+            .await;
+        // Removing the peer's contribution: diff its last local against empty.
+        let deltas = data_diff(&state.last_local, &HashMap::new());
+        self.apply_remote_deltas(node, peer, &deltas).await;
+    }
+
+    /// Apply a set of remote deltas (from `peer`) to the per-peer remote view
+    /// and notify local subscribers, exactly as OTP's non-local branch of
+    /// `update_global_view_and_notify` updates the global view and calls
+    /// `notify/4` (`data_publisher.erl` lines 518-526).
+    async fn apply_remote_deltas(&mut self, node: &Node, peer: &Pid, deltas: &[GroupDelta]) {
+        for delta in deltas {
+            let per_peer = self.remote.entry(delta.group.clone()).or_default();
+            let members = per_peer.entry(peer.clone()).or_default();
+            for pid in &delta.remove {
+                if let Some(pos) = members.iter().position(|p| p == pid) {
+                    members.remove(pos);
+                }
+            }
+            members.extend(delta.add.iter().cloned());
+            if members.is_empty() {
+                per_peer.remove(peer);
+            }
+            if per_peer.is_empty() {
+                self.remote.remove(&delta.group);
+            }
+            self.notify(node, &delta.group, &delta.add, &delta.remove)
+                .await;
+        }
+    }
+
+    /// Broadcast a set of local deltas to every connected peer, version-
+    /// translated per peer.
+    ///
+    /// Mirrors OTP's `do_update` peer fan-out: for each peer, send
+    /// `translate_update(Update, PeerVersion)` (`data_publisher.erl`
+    /// line 333). No-op when there are no peers (the local-only case).
+    async fn broadcast_update(&self, node: &Node, deltas: &[GroupDelta]) {
+        for (peer, state) in &self.peers {
+            for msg in protocol::encode_update(&self.self_pid, state.version, deltas) {
+                let _ = node.send(SendTarget::RemotePid(peer.clone()), msg).await;
+            }
+        }
+    }
 }
 
 /// Build the `{Ref, join|leave, Group, Pids}` notification tuple.
@@ -523,5 +946,63 @@ fn pid_list(pids: &[Pid]) -> Term {
     Term::List {
         elements: pids.iter().cloned().map(Term::Pid).collect(),
         tail: Box::new(Term::Nil),
+    }
+}
+
+/// Compute the per-group delta between an old and a new local snapshot.
+///
+/// Mirrors OTP `pg:data_diff/2` (`pg.erl` lines 529-550): for every group in
+/// either map, `Add = New -- Old` and `Remove = Old -- New`; groups with no
+/// change are omitted. `New -- Old` and `Old -- New` are multiset differences
+/// (`lists:subtract` semantics), so a pid that joined a group twice and left
+/// once nets a single occurrence.
+fn data_diff(old: &HashMap<Term, Vec<Pid>>, new: &HashMap<Term, Vec<Pid>>) -> Vec<GroupDelta> {
+    let mut groups: Vec<&Term> = old.keys().chain(new.keys()).collect();
+    groups.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    groups.dedup();
+
+    let mut deltas = Vec::new();
+    for group in groups {
+        let empty = Vec::new();
+        let old_pids = old.get(group).unwrap_or(&empty);
+        let new_pids = new.get(group).unwrap_or(&empty);
+        let add = multiset_sub(new_pids, old_pids);
+        let remove = multiset_sub(old_pids, new_pids);
+        if !add.is_empty() || !remove.is_empty() {
+            deltas.push(GroupDelta {
+                group: group.clone(),
+                add,
+                remove,
+            });
+        }
+    }
+    deltas
+}
+
+/// Multiset difference `a -- b` with `lists:subtract/2` semantics: each
+/// element of `b` removes the first matching occurrence in `a`.
+fn multiset_sub(a: &[Pid], b: &[Pid]) -> Vec<Pid> {
+    let mut result = a.to_vec();
+    for pid in b {
+        if let Some(pos) = result.iter().position(|p| p == pid) {
+            result.remove(pos);
+        }
+    }
+    result
+}
+
+/// Apply deltas to a peer's stored local-data map in place.
+///
+/// Mirrors OTP `pg:update_local_data/2` (`pg.erl` lines 454-468): for each
+/// `{Group, Add, Remove}`, the new pid list is `Add ++ (Pids -- Remove)`; a
+/// group that empties out is dropped.
+fn apply_deltas_to_local(local: &mut HashMap<Term, Vec<Pid>>, deltas: &[GroupDelta]) {
+    for delta in deltas {
+        let current = local.remove(&delta.group).unwrap_or_default();
+        let mut next = delta.add.clone();
+        next.extend(multiset_sub(&current, &delta.remove));
+        if !next.is_empty() {
+            local.insert(delta.group.clone(), next);
+        }
     }
 }

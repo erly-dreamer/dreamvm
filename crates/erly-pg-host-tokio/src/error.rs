@@ -1,6 +1,7 @@
 //! Error type for `erly-pg-host-tokio`.
 
 use erly_etf::Term;
+use erly_symbols::Pid;
 
 /// Errors returned by [`PgHost`](crate::PgHost) operations.
 #[derive(Debug, thiserror::Error)]
@@ -23,5 +24,18 @@ pub enum PgHostError {
     NotJoined {
         /// The group term.
         group: Term,
+    },
+
+    /// A peer scope pid arriving in a `discover` / `local_data` / `update`
+    /// message carried a node component that is not a valid node name.
+    ///
+    /// A well-formed peer pid always carries a parseable node name; this
+    /// surfaces a malformed peer pid as a typed error rather than panicking
+    /// (the protocol-crate resilience discipline: typed error on malformed
+    /// peer input, never a coerced or fabricated value).
+    #[error("peer scope pid {pid:?} carries an invalid node name")]
+    PeerPidNotRemote {
+        /// The offending peer pid.
+        pid: Pid,
     },
 }

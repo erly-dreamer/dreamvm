@@ -1,8 +1,509 @@
-//! Protocol constants and notes for the OTP `pg` scope protocol.
+//! OTP `pg` scope peer-broadcast protocol: wire shapes and pure codec.
 //!
-//! See `crates/erly-pg-host-blocking/src/protocol.rs` for the full
-//! description of the OTP 23-28 and OTP 29+ wire shapes.
+//! This module is the sans-io heart of the cross-node sync protocol. It
+//! encodes and decodes the `discover` / `local_data` / `update` exchange
+//! between `pg` scope processes on different nodes, plus the OTP 23-28
+//! legacy `sync` / `join` / `leave` forms, so that [`crate::PgHost`] can
+//! drive the protocol state machine over an `erly-node-tokio` [`Node`] without
+//! the wire details leaking into the state logic.
 //!
-//! This module is the tokio-sibling equivalent; the peer-broadcast
-//! path is equally deferred here. The engineering reasons are identical to
-//! those documented in the blocking crate's scope doc.
+//! [`Node`]: erly_node_tokio::Node
+//!
+//! # OTP source
+//!
+//! The protocol lives in two OTP-29 modules:
+//!
+//! - `data_publisher.erl` -- the generic eventually-consistent broadcast
+//!   gen_server. It owns the peer map, sync-on-connect, disconnect-driven
+//!   removal, and the version-translated broadcast
+//!   (`~/github/erlang/otp/lib/kernel/src/data_publisher.erl`).
+//! - `pg.erl` -- the `data_publisher` callback module. It defines the
+//!   concrete `version/0` (= 1), `data_diff/2`, `update_local_data/2`, and
+//!   the `translate_*` legacy bridges
+//!   (`~/github/erlang/otp/lib/kernel/src/pg.erl`).
+//!
+//! # Versions
+//!
+//! - **Version 1** -- OTP 29+, the `data_publisher` wire form: `discover`,
+//!   `local_data`, `update` (`pg.erl::version/0` line 434).
+//! - **Version 0** -- OTP 23-28, the legacy gen_server form: `sync`, `join`,
+//!   `leave`. A v1 node negotiates down to a v0 peer via `pg`'s
+//!   `translate_local_data/3` (line 589) and `translate_update/3` (line 563).
+//!   `discover` itself is version-agnostic; the version field rides inside
+//!   it so each side learns the other's version on first contact
+//!   (`data_publisher.erl::init/1` line 173, `handle_info({discover,...})`
+//!   line 208).
+//!
+//! # Wire shapes (version 1, OTP 29+)
+//!
+//! - `{discover, Peer :: pid(), Version :: 0 | 1}` -- discovery probe
+//!   broadcast on start / nodeup (`data_publisher.erl` lines 173, 257).
+//! - `{local_data, Peer :: pid(), Version, LocalData :: #{group() => [pid()]}}`
+//!   -- full local snapshot, the reply to `discover`
+//!   (`data_publisher.erl` line 218; built by `translate_local_data/3`
+//!   line 318). `LocalData` is a map on the wire for a v1 peer.
+//! - `{update, Peer :: pid(), Update :: [{group(), Add :: [pid()],
+//!   Remove :: [pid()]}]}` -- a membership delta broadcast to peers on a
+//!   local join/leave (`data_publisher.erl` line 308 builds `{update,
+//!   self(), TranslatedUpdate}`; consumed at line 236).
+//!
+//! # Wire shapes (version 0, OTP 23-28 legacy)
+//!
+//! - `{sync, Peer :: pid(), [{group(), [pid()]}]}` -- the v0 equivalent of
+//!   `local_data`; a proplist rather than a map (`pg.erl::translate_message`
+//!   line 622, `translate_local_data` line 590).
+//! - `{join, Peer :: pid(), Group :: group(), PidOrPids}` -- a v0 join
+//!   delta (`pg.erl::translate_message` line 603, `translate_update`
+//!   line 575).
+//! - `{leave, Peer :: pid(), PidOrPids, Groups :: [group()]}` -- a v0 leave
+//!   delta (`pg.erl::translate_message` line 606, `translate_update`
+//!   line 569).
+//!
+//! `discover` carries the version field in both directions, so even a v0
+//! peer's `discover` is `{discover, Peer, 0}` once translated
+//! (`pg.erl::translate_message` line 625).
+
+use std::collections::BTreeMap;
+
+use erly_etf::Term;
+use erly_symbols::{Atom, Pid};
+
+/// The protocol version a peer speaks.
+///
+/// `Self::v1` is the OTP-29 `data_publisher` form; `Self::v0` is the
+/// OTP 23-28 legacy gen_server form. Our own version is always
+/// [`PeerVersion::V1`] (`pg.erl::version/0` line 434 returns `1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerVersion {
+    /// OTP 23-28 legacy form: `sync` / `join` / `leave`.
+    V0,
+    /// OTP 29+ `data_publisher` form: `discover` / `local_data` / `update`.
+    V1,
+}
+
+impl PeerVersion {
+    /// Our own protocol version. OTP `pg:version/0` returns `1`
+    /// (`pg.erl` line 434).
+    pub const OURS: PeerVersion = PeerVersion::V1;
+
+    /// Encode the version as the integer term carried in `discover`.
+    fn to_term(self) -> Term {
+        match self {
+            PeerVersion::V0 => Term::SmallInteger(0),
+            PeerVersion::V1 => Term::SmallInteger(1),
+        }
+    }
+
+    /// Decode the integer version field. Any value other than `0` is treated
+    /// as `1`, matching OTP's `translate_update(1, _, Update)` /
+    /// `translate_local_data(1, _, LocalState)` catch-all clauses
+    /// (`pg.erl` lines 582, 591) which treat every non-zero peer version the
+    /// same as a current peer.
+    fn from_term(term: &Term) -> PeerVersion {
+        match term_to_i64(term) {
+            Some(0) => PeerVersion::V0,
+            _ => PeerVersion::V1,
+        }
+    }
+}
+
+/// A single per-group membership delta: pids added and removed.
+///
+/// Mirrors OTP's `{group(), Add :: [pid()], Remove :: [pid()]}` update tuple
+/// (`pg.erl::update_local_data/2` line 457, `data_diff/2` line 530).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupDelta {
+    /// The group key. OTP `group() :: term()` (`pg.erl:168`).
+    pub group: Term,
+    /// Pids joining the group.
+    pub add: Vec<Pid>,
+    /// Pids leaving the group.
+    pub remove: Vec<Pid>,
+}
+
+/// An inbound protocol message decoded from a peer.
+///
+/// The legacy v0 shapes (`sync` / `join` / `leave`) are normalised into the
+/// same three logical variants as the v1 shapes, exactly as OTP's
+/// `pg:translate_message/2` rewrites them before `data_publisher` handles
+/// them (`pg.erl` lines 603-626). The state machine therefore handles three
+/// cases, not six.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerMessage {
+    /// `{discover, Peer, Version}` -- a peer announced itself.
+    Discover {
+        /// The peer's scope pid.
+        peer: Pid,
+        /// The peer's protocol version.
+        version: PeerVersion,
+    },
+    /// `{local_data, Peer, Version, LocalData}` (v1) or `{sync, Peer, ...}`
+    /// (v0) -- a peer's full local snapshot.
+    LocalData {
+        /// The peer's scope pid.
+        peer: Pid,
+        /// The peer's protocol version.
+        version: PeerVersion,
+        /// The peer's per-group local membership.
+        local: Vec<(Term, Vec<Pid>)>,
+    },
+    /// `{update, Peer, Update}` (v1) or `{join,...}` / `{leave,...}` (v0) --
+    /// a membership delta from a peer.
+    Update {
+        /// The peer's scope pid.
+        peer: Pid,
+        /// The per-group deltas.
+        deltas: Vec<GroupDelta>,
+    },
+}
+
+/// Decode an inbound mailbox term into a [`PeerMessage`], if it is one.
+///
+/// Returns `None` for any term that is not a recognised pg protocol message
+/// -- the state machine ignores those, matching `data_publisher.erl`'s
+/// catch-all `handle_info(Message, State)` which drops unrecognised input
+/// (line 275, falling through to `{noreply, State}` when `translate_message`
+/// is absent or returns nothing).
+pub fn decode_peer_message(term: &Term) -> Option<PeerMessage> {
+    // OTP sends the `local_data` / `sync` reply to a discover via
+    // `gen_server:cast` (`data_publisher.erl::handle_info({discover,...})`
+    // line 209), so on the wire it arrives wrapped in a `{'$gen_cast', Msg}`
+    // envelope. A real `data_publisher` peer unwraps it in `handle_cast/2`
+    // (line 193). We peel the same envelope here so the inner message decodes
+    // uniformly. `discover` and `update` are sent via `erlang:send`
+    // (`data_publisher.erl::do_send` line 327) and arrive bare.
+    let term = unwrap_gen_cast(term);
+    let elems = match term {
+        Term::Tuple(elems) => elems.as_slice(),
+        _ => return None,
+    };
+    let tag = match elems.first() {
+        Some(Term::Atom(a)) => a.as_str(),
+        _ => return None,
+    };
+    match (tag, elems.len()) {
+        // {discover, Peer, Version}
+        ("discover", 3) => {
+            let peer = as_pid(&elems[1])?;
+            let version = PeerVersion::from_term(&elems[2]);
+            Some(PeerMessage::Discover { peer, version })
+        }
+        // {local_data, Peer, Version, LocalData} (v1)
+        ("local_data", 4) => {
+            let peer = as_pid(&elems[1])?;
+            let version = PeerVersion::from_term(&elems[2]);
+            let local = decode_local_data_map(&elems[3])?;
+            Some(PeerMessage::LocalData {
+                peer,
+                version,
+                local,
+            })
+        }
+        // {sync, Peer, [{Group, [Pid]}]} (v0 legacy; pg.erl:622)
+        ("sync", 3) => {
+            let peer = as_pid(&elems[1])?;
+            let local = decode_local_data_proplist(&elems[2])?;
+            Some(PeerMessage::LocalData {
+                peer,
+                version: PeerVersion::V0,
+                local,
+            })
+        }
+        // {update, Peer, [{Group, Add, Remove}]} (v1)
+        ("update", 3) => {
+            let peer = as_pid(&elems[1])?;
+            let deltas = decode_update_list(&elems[2])?;
+            Some(PeerMessage::Update { peer, deltas })
+        }
+        // {join, Peer, Group, PidOrPids} (v0 legacy; pg.erl:603)
+        ("join", 4) => {
+            let peer = as_pid(&elems[1])?;
+            let group = elems[2].clone();
+            let add = as_pid_or_pids(&elems[3])?;
+            Some(PeerMessage::Update {
+                peer,
+                deltas: vec![GroupDelta {
+                    group,
+                    add,
+                    remove: vec![],
+                }],
+            })
+        }
+        // {leave, Peer, PidOrPids, Groups} (v0 legacy; pg.erl:606)
+        ("leave", 4) => {
+            let peer = as_pid(&elems[1])?;
+            let remove = as_pid_or_pids(&elems[2])?;
+            let groups = as_term_list(&elems[3])?;
+            let deltas = groups
+                .into_iter()
+                .map(|group| GroupDelta {
+                    group,
+                    add: vec![],
+                    remove: remove.clone(),
+                })
+                .collect();
+            Some(PeerMessage::Update { peer, deltas })
+        }
+        _ => None,
+    }
+}
+
+/// Build a `{discover, Peer, Version}` term.
+///
+/// `Version` is always our own version on the wire -- the version field
+/// announces *our* version to the peer (`data_publisher.erl::init/1` line 173
+/// sends `State#state.version`).
+pub fn encode_discover(self_pid: &Pid) -> Term {
+    Term::Tuple(vec![
+        atom_term("discover"),
+        Term::Pid(self_pid.clone()),
+        PeerVersion::OURS.to_term(),
+    ])
+}
+
+/// Build the `local_data` (v1) or `sync` (v0) reply for a peer of the given
+/// version, carrying our full local membership snapshot.
+///
+/// Version-negotiated per OTP `pg:translate_local_data/3`: a v1 peer gets the
+/// map-shaped `{local_data, Self, PeerVersion, #{Group => Pids}}`
+/// (`data_publisher.erl::translate_local_data/3` line 318); a v0 peer gets the
+/// proplist-shaped `{sync, Self, [{Group, Pids}]}` (`pg.erl` line 590).
+pub fn encode_local_data(
+    self_pid: &Pid,
+    peer_version: PeerVersion,
+    local: &[(Term, Vec<Pid>)],
+) -> Term {
+    match peer_version {
+        PeerVersion::V1 => Term::Tuple(vec![
+            atom_term("local_data"),
+            Term::Pid(self_pid.clone()),
+            // OTP echoes the *peer's* version in the local_data envelope
+            // (data_publisher.erl::translate_local_data/3 line 318 passes the
+            // peer Version straight through).
+            peer_version.to_term(),
+            encode_local_data_map(local),
+        ]),
+        PeerVersion::V0 => Term::Tuple(vec![
+            atom_term("sync"),
+            Term::Pid(self_pid.clone()),
+            encode_local_data_proplist(local),
+        ]),
+    }
+}
+
+/// Build the `update` (v1) or legacy `join`/`leave` (v0) broadcast for a peer
+/// of the given version, carrying a set of per-group deltas.
+///
+/// Returns one or more terms: a v1 peer receives a single
+/// `{update, Self, [{Group, Add, Remove}]}`; a v0 peer receives a list of
+/// `{leave, Self, Remove, Groups}` then `{join, Self, Group, Add}` plain
+/// messages, exactly as OTP's `pg:translate_update/3` splits a v1 update for
+/// a v0 peer (`pg.erl` lines 563-581; `data_publisher.erl::translate_update/3`
+/// line 305 sends the `$plain_messages` list verbatim).
+pub fn encode_update(
+    self_pid: &Pid,
+    peer_version: PeerVersion,
+    deltas: &[GroupDelta],
+) -> Vec<Term> {
+    match peer_version {
+        PeerVersion::V1 => vec![Term::Tuple(vec![
+            atom_term("update"),
+            Term::Pid(self_pid.clone()),
+            encode_update_list(deltas),
+        ])],
+        PeerVersion::V0 => encode_update_legacy(self_pid, deltas),
+    }
+}
+
+/// Split a v1 update into v0 `{leave,...}` + `{join,...}` plain messages.
+///
+/// Mirrors `pg:translate_update(1, 0, Update)` (`pg.erl` lines 563-581):
+/// the leave messages are grouped by the removed pid set, the join messages
+/// are emitted per group, and leaves precede joins.
+fn encode_update_legacy(self_pid: &Pid, deltas: &[GroupDelta]) -> Vec<Term> {
+    // Group leaves by their removed-pid set, so a single {leave, Self,
+    // Remove, Groups} covers every group sharing that removal -- the
+    // maps:groups_from_list keyed on Remove in pg.erl line 564.
+    let mut leaves: BTreeMap<Vec<Pid>, Vec<Term>> = BTreeMap::new();
+    for d in deltas {
+        if !d.remove.is_empty() {
+            leaves
+                .entry(d.remove.clone())
+                .or_default()
+                .push(d.group.clone());
+        }
+    }
+    let mut out: Vec<Term> = Vec::new();
+    for (remove, groups) in leaves {
+        out.push(Term::Tuple(vec![
+            atom_term("leave"),
+            Term::Pid(self_pid.clone()),
+            pid_list(&remove),
+            term_list(&groups),
+        ]));
+    }
+    for d in deltas {
+        if !d.add.is_empty() {
+            out.push(Term::Tuple(vec![
+                atom_term("join"),
+                Term::Pid(self_pid.clone()),
+                d.group.clone(),
+                pid_list(&d.add),
+            ]));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Term encode/decode helpers (pure)
+// ---------------------------------------------------------------------------
+
+fn atom_term(s: &str) -> Term {
+    Term::Atom(Atom::from_utf8(s.as_bytes()).expect("static protocol atom"))
+}
+
+/// Encode a per-group local snapshot as a v1 `#{Group => [Pid]}` map term.
+fn encode_local_data_map(local: &[(Term, Vec<Pid>)]) -> Term {
+    Term::Map(
+        local
+            .iter()
+            .map(|(g, pids)| (g.clone(), pid_list(pids)))
+            .collect(),
+    )
+}
+
+/// Encode a per-group local snapshot as a v0 `[{Group, [Pid]}]` proplist term.
+fn encode_local_data_proplist(local: &[(Term, Vec<Pid>)]) -> Term {
+    let elements = local
+        .iter()
+        .map(|(g, pids)| Term::Tuple(vec![g.clone(), pid_list(pids)]))
+        .collect::<Vec<_>>();
+    list_from(elements)
+}
+
+/// Encode a list of deltas as a v1 `[{Group, Add, Remove}]` list term.
+fn encode_update_list(deltas: &[GroupDelta]) -> Term {
+    let elements = deltas
+        .iter()
+        .map(|d| Term::Tuple(vec![d.group.clone(), pid_list(&d.add), pid_list(&d.remove)]))
+        .collect::<Vec<_>>();
+    list_from(elements)
+}
+
+fn decode_local_data_map(term: &Term) -> Option<Vec<(Term, Vec<Pid>)>> {
+    match term {
+        Term::Map(pairs) => pairs
+            .iter()
+            .map(|(g, pids)| Some((g.clone(), as_pid_list(pids)?)))
+            .collect(),
+        _ => None,
+    }
+}
+
+fn decode_local_data_proplist(term: &Term) -> Option<Vec<(Term, Vec<Pid>)>> {
+    let elements = as_term_list(term)?;
+    elements
+        .iter()
+        .map(|e| match e {
+            Term::Tuple(t) if t.len() == 2 => Some((t[0].clone(), as_pid_list(&t[1])?)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn decode_update_list(term: &Term) -> Option<Vec<GroupDelta>> {
+    let elements = as_term_list(term)?;
+    elements
+        .iter()
+        .map(|e| match e {
+            Term::Tuple(t) if t.len() == 3 => Some(GroupDelta {
+                group: t[0].clone(),
+                add: as_pid_list(&t[1])?,
+                remove: as_pid_list(&t[2])?,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Build a proper Erlang list term from a slice of pids; `[]` for empty.
+fn pid_list(pids: &[Pid]) -> Term {
+    list_from(pids.iter().cloned().map(Term::Pid).collect())
+}
+
+/// Build a proper Erlang list term from a slice of group terms; `[]` for empty.
+fn term_list(terms: &[Term]) -> Term {
+    list_from(terms.to_vec())
+}
+
+fn list_from(elements: Vec<Term>) -> Term {
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+fn as_pid(term: &Term) -> Option<Pid> {
+    match term {
+        Term::Pid(p) => Some(p.clone()),
+        _ => None,
+    }
+}
+
+/// Decode a proper list of pids. `Term::Nil` decodes to an empty vector.
+fn as_pid_list(term: &Term) -> Option<Vec<Pid>> {
+    match term {
+        Term::Nil => Some(vec![]),
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+            elements.iter().map(as_pid).collect()
+        }
+        _ => None,
+    }
+}
+
+/// Decode a `pid() | [pid()]` term (OTP `to_list/1`, pg.erl:648): a single
+/// pid widens to a one-element vector; a proper list decodes element-wise.
+fn as_pid_or_pids(term: &Term) -> Option<Vec<Pid>> {
+    match term {
+        Term::Pid(p) => Some(vec![p.clone()]),
+        _ => as_pid_list(term),
+    }
+}
+
+/// Decode a proper list of arbitrary terms. `Term::Nil` decodes to empty.
+fn as_term_list(term: &Term) -> Option<Vec<Term>> {
+    match term {
+        Term::Nil => Some(vec![]),
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => Some(elements.clone()),
+        _ => None,
+    }
+}
+
+/// Peel a `{'$gen_cast', Msg}` envelope, returning the inner `Msg`.
+///
+/// OTP delivers the `local_data` / `sync` reply via `gen_server:cast`
+/// (`data_publisher.erl` line 209), which wraps it in this two-tuple. Any
+/// other term is returned unchanged.
+fn unwrap_gen_cast(term: &Term) -> &Term {
+    if let Term::Tuple(elems) = term
+        && elems.len() == 2
+        && let Term::Atom(a) = &elems[0]
+        && a.as_str() == "$gen_cast"
+    {
+        return &elems[1];
+    }
+    term
+}
+
+fn term_to_i64(term: &Term) -> Option<i64> {
+    match term {
+        Term::SmallInteger(n) => Some(*n as i64),
+        Term::Integer(n) => Some(*n as i64),
+        _ => None,
+    }
+}

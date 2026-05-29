@@ -1868,8 +1868,10 @@ dependencies = [
  "erly-etf",
  "erly-node-tokio",
  "erly-symbols",
+ "serde",
  "thiserror",
  "tokio",
+ "toml 0.8.23",
 ]
 
 [[package]]

@@ -22,3 +22,5 @@ tokio = { workspace = true, features = ["sync", "rt", "macros"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

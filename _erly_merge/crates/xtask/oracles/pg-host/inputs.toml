@@ -1,0 +1,33 @@
+# Curated scenarios for the erly-pg-host peer-broadcast differential oracle.
+#
+# Each scenario drives a join/leave op sequence on node A's OTP `pg` scope.
+# `ops` is a `;`-separated list of `join:GROUP:N` / `leave:GROUP:N`, where N
+# indexes a per-scenario pool of member pids spawned on node A (1-based).
+#
+# The probe captures the protocol terms A broadcasts to a peer scope plus the
+# membership a real OTP B scope converges to. See
+# crates/xtask/src/oracle/pg_host.rs and ADR 0008.
+
+[[input]]
+description = "single_join"
+ops = "join:g:1"
+
+[[input]]
+description = "join_then_leave"
+ops = "join:g:1;leave:g:1"
+
+[[input]]
+description = "two_members_one_group"
+ops = "join:g:1;join:g:2"
+
+[[input]]
+description = "two_groups"
+ops = "join:g1:1;join:g2:2"
+
+[[input]]
+description = "multi_join_same_pid"
+ops = "join:g:1;join:g:1"
+
+[[input]]
+description = "join_leave_one_of_two"
+ops = "join:g:1;join:g:2;leave:g:1"

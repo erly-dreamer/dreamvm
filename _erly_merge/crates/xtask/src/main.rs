@@ -344,6 +344,16 @@
 //!                              VALUES drift run-to-run and are not compared. Writes
 //!                              `msacc_oracle.toml` under `crates/erly-msacc/tests/fixtures/`.
 //!                              Requires OTP (`escript`) on PATH. See ADR 0008.
+//!   gen-pg-host-oracle         Regenerate the erly-pg-host peer-broadcast oracle by driving
+//!                              `oracles/pg-host/probe.erl`: two `peer`-started OTP nodes run
+//!                              the real `pg` / `data_publisher` protocol; captures the
+//!                              discover/local_data/update terms node A emits plus the
+//!                              get_members view a real OTP B scope converges to. Runs under
+//!                              the mise-pinned OTP (29+; the data_publisher form is OTP 29+).
+//!                              Writes `pg_host_oracle.toml` under
+//!                              `crates/erly-pg-host-tokio/tests/fixtures/`. Requires `mise`
+//!                              and a reachable `epmd` (the probe launches a daemon). See
+//!                              ADR 0008.
 //!   gen-instrument-fixtures    Regenerate the erly-instrument fixture ETF files. Drives an
 //!                              `erl +Muatags true` runtime to enable allocator-block tagging,
 //!                              then captures `term_to_binary` of
@@ -475,6 +485,7 @@ fn main() {
         Some("gen-cover-oracle") => exit_on_err(oracle::gen_cover_oracle()),
         Some("gen-msacc-fixtures") => exit_on_err(oracle::gen_msacc_fixtures()),
         Some("gen-msacc-oracle") => exit_on_err(oracle::gen_msacc_oracle()),
+        Some("gen-pg-host-oracle") => exit_on_err(oracle::gen_pg_host_oracle()),
         Some("gen-instrument-fixtures") => exit_on_err(oracle::gen_instrument_fixtures()),
         Some("gen-instrument-oracle") => exit_on_err(oracle::gen_instrument_oracle()),
         Some("gen-io-lib-oracle") => exit_on_err(oracle::gen_io_lib_oracle()),
@@ -525,6 +536,7 @@ fn usage() {
          gen-ets-snapshot-fixtures, gen-ets-snapshot-oracle, \
          gen-cover-fixtures, gen-cover-oracle, \
          gen-msacc-fixtures, gen-msacc-oracle, \
+         gen-pg-host-oracle, \
          gen-instrument-fixtures, gen-instrument-oracle, \
          gen-io-lib-oracle, \
          gen-behaviours-fixtures, \

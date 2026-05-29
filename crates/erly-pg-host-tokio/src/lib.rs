@@ -4,20 +4,25 @@
 //! monitors member pids via `Node::monitor`, and automatically removes a
 //! pid from all its groups when the pid exits.
 //!
-//! # Mode A only
+//! # Cross-node peer broadcast
 //!
-//! `erly-node-tokio` at v0.1 ships Mode A (initiator-only with local
-//! mailboxes). `PgHost` composes against the Mode A surface. Mode B/C
-//! extensions and the peer-broadcast path are both deferred.
+//! `PgHost` implements the full OTP `pg` scope protocol: the
+//! discover / local_data / update exchange between scope processes on
+//! different nodes. A scope broadcasts `discover` on connect, replies to a
+//! peer's `discover` with its full local snapshot (`local_data`), broadcasts
+//! join/leave deltas (`update`) to peered scopes, maintains a per-node remote
+//! membership view, syncs on peer-connect, and removes a departed peer's
+//! members on disconnect. Both the OTP-29 `data_publisher` wire form
+//! (version 1) and the OTP 23-28 legacy `sync` / `join` / `leave` form
+//! (version 0) are supported, negotiated per peer.
 //!
-//! # Local-only limitation
+//! A host stays single-node until [`PgHost::enable_peer_broadcast`] is
+//! called; before that, `get_members` returns the same list as
+//! `get_local_members`. After it, `get_members` returns the merged overlay
+//! view (local plus every connected peer's contribution).
 //!
-//! The full OTP pg protocol broadcasts join/leave/sync/discover messages to
-//! remote pg scope servers. This crate implements the local-node surface
-//! only. `get_members` returns the same list as `get_local_members`.
-//!
-//! See `docs/crates/erly-pg-host-tokio.md` Out-of-scope for the
-//! engineering reasons and deferred trigger.
+//! See `docs/crates/erly-pg-host-tokio.md` for the protocol design and the
+//! OTP source citations.
 //!
 //! # Group keys
 //!
@@ -39,12 +44,22 @@
 //!     let group = Term::Atom(Atom::from_utf8(b"workers").unwrap());
 //!
 //!     let mut pg = PgHost::with_node(&node, scope).await;
+//!     // Register under the scope name and probe connected peers.
+//!     pg.enable_peer_broadcast(&node).await.unwrap();
 //!
 //!     let (member_pid, _mb) = node.spawn_local(opts).await;
 //!     pg.join(&node, group.clone(), member_pid).await.unwrap();
 //!
-//!     // Drive loop:
+//!     // Drive loop. handle_mailbox_event routes inbound protocol messages
+//!     // (discover / local_data / update) and member / peer-node monitor
+//!     // downs. Feed NodeEvent::PeerConnected into handle_peer_connected to
+//!     // discover peers that join after startup.
 //!     loop {
+//!         for ev in node.take_pending_events().await {
+//!             if let NodeEvent::PeerConnected { node: peer, .. } = ev {
+//!                 pg.handle_peer_connected(&node, &peer).await.unwrap();
+//!             }
+//!         }
 //!         let event = pg.mailbox().recv().await.expect("mailbox alive");
 //!         pg.handle_mailbox_event(event, &node).await.unwrap();
 //!     }
@@ -64,3 +79,4 @@ mod protocol;
 
 pub use error::PgHostError;
 pub use host::PgHost;
+pub use protocol::{GroupDelta, PeerMessage, PeerVersion, decode_peer_message};
