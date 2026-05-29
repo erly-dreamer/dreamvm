@@ -234,7 +234,7 @@ where
             module,
             function,
             args,
-            ..
+            label,
         } = env;
         let deadline = Instant::now() + self.timeout();
         let mut inner = self.inner.lock().await;
@@ -289,7 +289,7 @@ where
                             call,
                         ));
                     }
-                    return parse(reply, call).map_err(|reason| {
+                    return parse(reply, label).map_err(|reason| {
                         map_session_error(SessionError::<A::Error>::BadReply { reason }, call)
                     });
                 }
