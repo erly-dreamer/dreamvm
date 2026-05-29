@@ -1919,6 +1919,178 @@ fn spawn_request_handle_new_and_deferred_flags() {
 }
 
 // ---------------------------------------------------------------------------
+// Accepted-spawn monitor: local pid exit emits a wire MONITOR_P_EXIT
+// ---------------------------------------------------------------------------
+//
+// When an inbound SPAWN_REQUEST carries the monitor flag and is accepted,
+// the requesting REMOTE pid becomes a monitor of the accepted local pid.
+// When that local pid later exits, the peer must receive a wire
+// MONITOR_P_EXIT (or PAYLOAD_MONITOR_P_EXIT when ExitPayload was negotiated)
+// carrying the exit reason. This is how OTP's `erpc:call/4` reads its result
+// from the spawned process's `'DOWN'` reason (erpc.erl:305-310). Before the
+// fix, node-blocking recorded no such monitor and `propagate_exit_from_kill`
+// fired DOWN only to LOCAL monitors, so the OTP caller never saw a result.
+//
+// Mirrors `erly-node-tokio`'s accepted-spawn-monitor path
+// (core.rs:463-475 record, 725-755 fire, 781-808 send_remote_monitor_down).
+#[test]
+fn accepted_spawn_monitor_fires_remote_monitor_p_exit_on_exit() {
+    use erly_erldist::{DistEvent, MonitorTarget, SpawnOption};
+    use erly_node_blocking::SpawnHandler;
+
+    // Handler that defers; the test accepts via reply_spawn_request with a
+    // real subscribed local pid, mirroring the erpc-host-blocking consumer.
+    struct DeferAll;
+    impl SpawnHandler for DeferAll {
+        fn handle(&self, req: SpawnRequest) -> SpawnDecision {
+            let peer_node =
+                NodeName::parse(req.from.node().as_str()).expect("peer pid node should parse");
+            let handle = SpawnRequestHandle::new(
+                peer_node,
+                req.ref_.clone(),
+                req.from.clone(),
+                req.opts.link,
+                req.opts.monitor,
+            );
+            SpawnDecision::Defer(handle)
+        }
+    }
+
+    let cookie = "spawn_mon_cookie";
+    let node_name_str = "spawnmon@127.0.0.1";
+    let peer_name_str = "spawnmonpeer@127.0.0.1";
+
+    let mut config = make_config_named(node_name_str, 1, cookie);
+    config.spawn_handler = Some(Box::new(DeferAll));
+
+    let mut node = Node::start_no_epmd(config).expect("start");
+    let reply_h = node.reply_handle();
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    // SPAWN_REQUEST with monitor=true (erpc always requests monitor).
+    let spawner_pid = make_pid_for_peer(peer_name_str, 1);
+    let req_ref = make_ref_for_peer(peer_name_str);
+    let group_leader = make_pid_for_peer(peer_name_str, 2);
+
+    peer_conn
+        .send(DistMessage::SpawnRequest {
+            request_id: req_ref.clone(),
+            from: spawner_pid.clone(),
+            group_leader,
+            module: atom("erpc"),
+            function: atom("execute_call"),
+            arity: 0,
+            options: vec![SpawnOption::Monitor],
+            arg_list: Term::Nil,
+            trace_token: None,
+        })
+        .expect("send spawn request");
+
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::SpawnRequestDeferred { .. }),
+        500,
+    );
+
+    // Accept with a real local pid. Deliberately NOT subscribed: an
+    // erpc-hosted process never subscribes a mailbox (it is a logical process
+    // whose only observable behaviour is its exit reason). The monitor-down
+    // must still fire to the remote watcher on exit -- mirroring
+    // `erly-node-tokio::exit`, which propagates monitors regardless of mailbox
+    // subscription.
+    let peer_node = NodeName::parse(peer_name_str).unwrap();
+    let spawned_pid = node.local_pid();
+    let handle = SpawnRequestHandle::new(
+        peer_node,
+        req_ref.clone(),
+        spawner_pid.clone(),
+        false, // no link
+        true,  // monitor
+    );
+    reply_h.reply_spawn_request(
+        handle,
+        SpawnResponse::Accepted {
+            pid: spawned_pid.clone(),
+        },
+    );
+
+    // Flush the deferred SPAWN_REPLY (also records the monitor).
+    let deadline = std::time::Instant::now() + Duration::from_millis(300);
+    while std::time::Instant::now() < deadline {
+        let _ = peer_conn.poll(Duration::from_millis(5));
+        let _ = node.poll(Duration::from_millis(5));
+    }
+
+    // The accepted local pid exits with the erpc-style result reason.
+    let result_reason = Term::Tuple(vec![
+        Term::Reference(req_ref.clone()),
+        Term::Atom(atom("return")),
+        Term::Atom(atom("blocking_ok")),
+    ]);
+    node.exit(spawned_pid.clone(), result_reason.clone())
+        .expect("exit accepted-spawn pid");
+
+    // Read the wire MONITOR_P_EXIT / PAYLOAD_MONITOR_P_EXIT off the peer.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut monitor_exit: Option<(MonitorTarget, Pid, Ref, Term)> = None;
+    while std::time::Instant::now() < deadline {
+        let peer_events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        for ev in peer_events {
+            if let DistEvent::Message(boxed) = ev {
+                match *boxed {
+                    DistMessage::MonitorPExit {
+                        from,
+                        to,
+                        ref_,
+                        reason,
+                    }
+                    | DistMessage::PayloadMonitorPExit {
+                        from,
+                        to,
+                        ref_,
+                        reason,
+                    } => {
+                        monitor_exit = Some((from, to, ref_, reason));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if monitor_exit.is_some() {
+            break;
+        }
+        let _ = node.poll(Duration::from_millis(5));
+    }
+
+    node.shutdown().ok();
+
+    let (from, to, ref_, reason) =
+        monitor_exit.expect("peer must receive a MONITOR_P_EXIT for the accepted-spawn monitor");
+    assert_eq!(
+        from,
+        MonitorTarget::Pid(spawned_pid),
+        "MONITOR_P_EXIT `from` must be the exited local pid"
+    );
+    assert_eq!(
+        to, spawner_pid,
+        "MONITOR_P_EXIT `to` must be the requesting remote pid"
+    );
+    assert_eq!(ref_, req_ref, "monitor ref must be the spawn request_id");
+    assert_eq!(
+        reason, result_reason,
+        "MONITOR_P_EXIT reason must carry the exit reason verbatim"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // SpawnRequest.args is a single Term, not Vec<Term>
 // ---------------------------------------------------------------------------
 

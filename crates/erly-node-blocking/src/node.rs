@@ -2221,12 +2221,28 @@ impl NodeCore {
         monitor_requested: bool,
     ) {
         let (result, flags) = match &response {
-            SpawnResponse::Accepted { pid } => (
-                SpawnResult::Spawned(pid.clone()),
-                SpawnReplyFlags::from_raw(
-                    (link_requested as u64) | ((monitor_requested as u64) << 1),
-                ),
-            ),
+            SpawnResponse::Accepted { pid } => {
+                // Record the accepted-spawn monitor: the requesting REMOTE pid
+                // (`to`) becomes a monitor of the accepted local pid (`pid`),
+                // keyed by the spawn request_id (which OTP's `spawn_request`
+                // also uses as the monitor ref -- erpc.erl:305-310). When the
+                // local pid exits, `propagate_exit_from_kill` fires a wire
+                // MONITOR_P_EXIT to the peer, which is how `erpc:call/4` reads
+                // its result from the `'DOWN'` reason (erpc.erl:310, 543-545).
+                if monitor_requested {
+                    self.monitor_registry.add(
+                        request_id.clone(),
+                        to.clone(),
+                        MonitorTarget::Pid(pid.clone()),
+                    );
+                }
+                (
+                    SpawnResult::Spawned(pid.clone()),
+                    SpawnReplyFlags::from_raw(
+                        (link_requested as u64) | ((monitor_requested as u64) << 1),
+                    ),
+                )
+            }
             SpawnResponse::Refused { reason } => (
                 SpawnResult::Error(reason.clone()),
                 SpawnReplyFlags::from_raw(0),
@@ -2775,11 +2791,29 @@ impl NodeCore {
         reason: Term,
         from_link: bool,
     ) {
+        let is_kill = matches!(&reason, Term::Atom(a) if a.as_str() == "kill");
+
+        // A local pid with no mailbox slot is still a real process to the rest
+        // of the cluster: it may have links and monitors (e.g. an erpc-hosted
+        // process spawned via SPAWN_REQUEST never subscribes a mailbox, yet the
+        // OTP caller monitors it and reads its result from the exit reason).
+        // Mirror `erly-node-tokio::exit`, which fires monitor-down regardless
+        // of mailbox subscription. There is no slot to kill and no
+        // `SubscriptionKilled` event in this case, so go straight to
+        // propagation -- modulo the link-broken `normal` rule below.
         if !self.mailbox_manager.is_subscribed(to) {
+            let is_normal = matches!(&reason, Term::Atom(a) if a.as_str() == "normal");
+            if from_link && is_normal {
+                return;
+            }
+            let kill_reason = if is_kill {
+                Term::Atom(Atom::from_utf8(b"killed").expect("static atom"))
+            } else {
+                reason
+            };
+            self.propagate_exit_from_kill(to, kill_reason);
             return;
         }
-
-        let is_kill = matches!(&reason, Term::Atom(a) if a.as_str() == "kill");
 
         // Check trap_exit.
         let trap = if let Some(arc) = self.mailbox_manager.slot_arc(to) {
@@ -2885,22 +2919,74 @@ impl NodeCore {
         }
 
         // Fire DOWN to all monitors watching killed_pid.
+        //
+        // A LOCAL watcher receives a `MonitorDown` mailbox event. A REMOTE
+        // watcher (e.g. an OTP `erpc:call/4` caller that issued a
+        // monitoring spawn_request, or any peer that sent MONITOR_P) must
+        // instead receive a wire MONITOR_P_EXIT / PAYLOAD_MONITOR_P_EXIT --
+        // the payload variant when the peer negotiated `DFlag::ExitPayload`.
+        // This mirrors `erly-node-tokio::send_remote_monitor_down`
+        // (core.rs:781-808) and is how erpc reads its result from the
+        // `'DOWN'` reason (erpc.erl:310, 543-545).
         let monitor_refs = self.monitor_registry.refs_for_target_pid(killed_pid);
         for ref_ in &monitor_refs {
             if let Some(entry) = self.monitor_registry.remove(ref_) {
-                let target_term = Term::Pid(killed_pid.clone());
-                let down_reason = reason.clone();
-                if self.is_local_pid(&entry.from) && self.mailbox_manager.is_subscribed(&entry.from)
-                {
-                    let event = MailboxEvent::MonitorDown {
-                        ref_: ref_.clone(),
-                        target: target_term,
-                        reason: down_reason,
-                    };
-                    let _ = self.mailbox_manager.enqueue(&entry.from, event, None);
+                if self.is_local_pid(&entry.from) {
+                    if self.mailbox_manager.is_subscribed(&entry.from) {
+                        let event = MailboxEvent::MonitorDown {
+                            ref_: ref_.clone(),
+                            target: Term::Pid(killed_pid.clone()),
+                            reason: reason.clone(),
+                        };
+                        let _ = self.mailbox_manager.enqueue(&entry.from, event, None);
+                    }
+                } else if let Some(peer) = entry.from.node_as_node_name() {
+                    self.send_remote_monitor_down(
+                        &peer,
+                        MonitorTarget::Pid(killed_pid.clone()),
+                        entry.from,
+                        ref_.clone(),
+                        reason.clone(),
+                    );
                 }
             }
         }
+    }
+
+    /// Emit a wire MONITOR_P_EXIT (or PAYLOAD_MONITOR_P_EXIT when the peer
+    /// negotiated `DFlag::ExitPayload`) to a remote watcher of an exited pid.
+    ///
+    /// `from` is the monitored target (a `MonitorTarget::Pid` for the
+    /// accepted-spawn / pid-monitor case); `to` is the remote watching pid;
+    /// `ref_` is the monitor reference. Mirrors
+    /// `erly-node-tokio::send_remote_monitor_down` (core.rs:781-808).
+    fn send_remote_monitor_down(
+        &mut self,
+        peer: &NodeName,
+        from: MonitorTarget,
+        to: Pid,
+        ref_: Ref,
+        reason: Term,
+    ) {
+        let Some(entry) = self.peer_registry.get_mut(peer) else {
+            return;
+        };
+        let msg = if entry.dflags.contains(DFlag::ExitPayload) {
+            DistMessage::PayloadMonitorPExit {
+                from,
+                to,
+                ref_,
+                reason,
+            }
+        } else {
+            DistMessage::MonitorPExit {
+                from,
+                to,
+                ref_,
+                reason,
+            }
+        };
+        let _ = entry.connection.send(msg);
     }
 
     /// Clean up links and monitors when a peer node disconnects.
@@ -3033,6 +3119,20 @@ impl NodeCore {
         for reply in replies {
             match reply {
                 DeferredReply::Spawn { handle, response } => {
+                    // Record the accepted-spawn monitor before sending the
+                    // reply, mirroring the immediate-reply path in
+                    // `send_spawn_reply`. erpc uses this deferred path: the
+                    // requesting remote pid (`handle.to`) monitors the accepted
+                    // local pid, keyed by the spawn request_id (erpc.erl:305-310).
+                    if let SpawnResponse::Accepted { pid } = &response
+                        && handle.monitor
+                    {
+                        self.monitor_registry.add(
+                            handle.request_id.clone(),
+                            handle.to.clone(),
+                            MonitorTarget::Pid(pid.clone()),
+                        );
+                    }
                     if let Some(entry) = self.peer_registry.get_mut(&handle.peer) {
                         let (result, flags) = match &response {
                             SpawnResponse::Accepted { pid } => (
