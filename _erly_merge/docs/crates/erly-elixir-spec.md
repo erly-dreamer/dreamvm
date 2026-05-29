@@ -87,6 +87,8 @@ For each `dbgi.specs` / `dbgi.types` / `dbgi.callbacks` entry:
   declaration order -- no body-walk reconstruction.
 - Carry `Callback.is_macro` (the `MACRO-` macrocallback distinction
   dbgi already surfaces).
+- Populate `SpecDb.optional_callbacks` from `Callback.is_optional`,
+  which dbgi sets via the `:optional_callbacks` attribute cross-ref.
 
 ### Error type
 
@@ -137,10 +139,6 @@ pub enum ElixirSpecError {
 
 ### Deferred (with engineering reason)
 
-- **`@optional_callbacks` population.** `SpecDb.optional_callbacks`
-  stays empty until `erly-elixir-dbgi` surfaces the optional-callbacks
-  attribute (dbgi deferred that cross-ref). *Engineering reason:* the
-  input is not yet available; lands when dbgi adds it.
 - **Elixir-flavored type shapes (the ~5%).** If real fixtures surface a
   type form Elixir emits that the Erlang parser does not handle as-is
   (candidates: struct types, `dynamic()` lowering), handle it here as a
