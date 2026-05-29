@@ -226,12 +226,14 @@ pub enum EpmdBlockingError {
     Read { source: io::Error },
     Timeout { stage: TimeoutStage },
     Closed { stage: CloseStage },
+    Encode { source: erly_epmd::EpmdError },
     Decode { source: erly_epmd::EpmdError },
     RegistrationRejected { raw_result: u8 },
     InvalidEnv { var: &'static str, value: String },
+    EpmdPortMismatch { got: u32, expected: u16 },
 }
 
-pub enum TimeoutStage { Connect, Write, Read }
+pub enum TimeoutStage { Resolve, Connect, Write, Read }
 pub enum CloseStage { BeforeReply, MidReply }
 ```
 
@@ -242,6 +244,16 @@ daemon closes the socket immediately. This flips the
 `accepted()` check the sans-io crate exposes into a typed
 error at the adapter boundary so consumers cannot forget to
 check it.
+
+`Encode` covers request-building failures (empty name, name
+too long, etc.) that surface before any bytes reach the wire.
+`Decode` covers state-machine failures on the reply side.
+
+`EpmdPortMismatch` fires when the NAMES_RESP port header
+disagrees with the port we connected to. OTP's client
+cross-checks this field (`erl_epmd.erl:664-671`) and returns
+`{error, address}` on mismatch; we surface the same
+condition as a typed error.
 
 `InvalidEnv` fires when `ConnectOptions::from_env()` reads a
 malformed `ERL_EPMD_PORT` or `ERL_EPMD_ADDRESS`. OTP's
