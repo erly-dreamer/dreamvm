@@ -766,3 +766,10 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
   reason:* no forcing function; finishing the split for its own sake is
   net-negative per simplicity.md. Continue when a v0.5 opcode addition
   forces it.
+- **f16 `bs_get_float2` decode direction unmodelled (G1 de-risk).** Binary
+  *construction* of 16-bit floats (`bs_create_bin` float segment, 16-bit)
+  is implemented (RNE rounding pending H1); the *match* side -- `bs_get_float2`
+  extracting a 16-bit float from a binary -- is a separate opcode not yet
+  dispatched. Engineering reason: no Phoenix/Bandit/Tracker path matches a 16-bit
+  float segment; the WebSocket frame header parse uses integer/binary sub-byte
+  fields, not floats. A-tier feature work, not a G1 blocker.

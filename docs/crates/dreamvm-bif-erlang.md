@@ -382,6 +382,39 @@ RPC-style callers observing `NoConnection` via other paths are unaffected.
   reason:* finish against the oracle before any code relies on their
   phash2. BEAM-compat gap for those two shapes. v0.5.
 
+### Deferred at v0.5 G1 de-risk audit (with engineering reasons)
+
+- **`term_to_binary(self())` encodes `nonode@nohost` instead of the
+  registered node name.** `term_to_binary/1,2` calls `dreamvm_etf::term_to_binary`
+  directly, bypassing the C4c `LocalNodeIdentity` pid-rewrite that only runs on
+  the dist wire path. Engineering reason: Phoenix.Tracker's CRDT does not route
+  pids through `term_to_binary` for identity/dedup/clock -- replica identity is
+  the node-name atom + an integer clock, and member pids ride the dist wire.
+  No headline path observes the `nonode` pid in a serialised binary. v0.6
+  OTP-parity sweep; promote if a consumer term_to_binary's a pid and compares
+  it cross-node.
+- **`Repr::Resource` sent over dist: error shape may not match OTP.** Sending
+  a resource term (e.g. a counters ref) over distribution correctly errors (OTP
+  cannot serialise counters either), but the error term DREAM returns may not be
+  OTP's exact shape. Engineering reason: no acceptance path ships a resource over
+  dist; a resource would fail ETF encoding before reaching the wire. Spot-check
+  the error shape during dist work.
+- **`convert_time_unit/3` clamps to `i64` on absurd custom-Hz overflow where
+  OTP returns a bignum.** DREAM computes in `i128` and the result fits `i64` for
+  every practical time-unit pair; the edge case only triggers on a
+  never-in-practice custom Hz value so large that the `TU*Time` product overflows
+  `i128`. Engineering reason: unreachable on the Phoenix acceptance path; Phoenix
+  uses standard units (second, millisecond, native). Fix if a consumer passes
+  an absurdly large custom Hz.
+- **`counters:info/1` `memory` value is `size * 8` bytes, not OTP's
+  magic-binary-allocation size.** The shape matches (`#{memory, size}` for
+  `write_concurrency`; `#{max, memory, min, size}` for atomics); the value
+  differs because OTP reports the internal allocator's padded slot whereas DREAM
+  reports the backing `Vec<AtomicI64>` byte size. Engineering reason: OTP
+  documents `memory` as "approximate"; shape match is the observable contract,
+  exact-byte match is not asserted by the oracle. Fix with the backing allocator
+  once one exists.
+
 ## v0.5 B4: counters + time + unique_integer BIFs
 
 A G1-readiness audit (read-only, traced the Phoenix 1.8.7 / LiveView

@@ -147,6 +147,14 @@ is deferred.
   the same way, for 26 regular + 2 HO. Full `#[bif]` macro rewrite deferred to
   v0.5 alongside the macro extension for context-bearing BIFs
   (`#[bif(wants_ets = true)]`). The wired dispatch is sufficient for acceptance.
+- **`parse_dollar_var` accepts arbitrarily large `$N` variable indices
+  (G1 de-risk).** OTP caps match-spec variable indices at `$255`; DREAM allocates
+  a per-object `Vec` sized to the largest `$N` seen, so a pathological spec with
+  a huge index would allocate unbounded memory in a single match-spec compile.
+  Engineering reason: a single-tenant node only receives match-specs from its own
+  BEAM code; the Tracker/PubSub specs are small and well-formed. Multi-tenant
+  hardening (per-tenant quotas, match-spec size caps) is the v0.5+ roadmap item
+  that addresses this class of per-object allocation risk.
 
 ## Definition of done
 

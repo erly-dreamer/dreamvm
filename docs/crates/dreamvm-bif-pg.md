@@ -197,6 +197,18 @@ Mode-A erly node, which has no transport):
 - Process lifecycle. Lives in `dreamvm-process`.
 - Atom table. Lives in `dreamvm-atom-table`.
 
+### Deferred (with engineering reason)
+
+- **`pg:monitor_scope/1` and `pg:monitor/2` caller-pid sentinel.** The
+  subscription is recorded under a per-scope self-pid sentinel; the real
+  caller pid is not threaded through the `fn(&[Term])` BIF surface (same
+  root cause as the inet A7 step-5 owner-check). Engineering reason:
+  Phoenix.Presence/Tracker does not call `pg:monitor` -- it rides PubSub
+  for membership and uses pg only via join/leave/get_members. The sentinel
+  is a latent correctness gap for direct `pg:monitor` users, off the
+  headline path. Fix is `#[bif(wants_process = true)]` caller-pid threading;
+  promote when a real consumer needs it. Post-G1.
+
 ## Dependencies (v0.4 C3)
 
 - `dreamvm-term` (workspace, layer 4). `Term`, `Repr`, `AtomIndex`.

@@ -569,3 +569,27 @@ the tokio runtime context. Per ADR 0002.
   scope. The fix shape (validate against atom / `{atom, [stack entries]}`
   / binary; substitute `{error, malformed_reason}`) is documented here
   for the v0.5 implementor.
+
+### v0.5 G1 de-risk audit deferrals
+
+- **Distribution message fragmentation (`DOP_*_FRAG`, `DFLAG_FRAGMENTS`).** erly
+  declares `DFLAG_FRAGMENTS` rejected and refuses `'E'`/`'F'` fragment headers;
+  OTP only fragments when the flag is negotiated, so with DREAM not advertising
+  it, peers send unfragmented frames. Engineering reason: the acceptance payloads
+  (a counter int + small presence roster tuples) are kilobytes, far under any
+  fragmentation threshold. NOT a 3-node-small-roster blocker. Latent scale gap --
+  a large-cluster Presence state exceeding one frame would be silently dropped.
+  v0.6 scale. Verify during G1b that the negotiated dflags exclude FRAGMENTS on
+  both legs.
+- **C5 TLS `poll_with_timeout` full-tick fallback.** When the TLS dist poll
+  path finds no ready events it falls back to a full scheduler tick of latency.
+  Engineering reason: a correctness-neutral perf characteristic; the 3-node
+  acceptance cluster has low dist traffic and the tick cost is latency, not
+  function. Folds into Z4/v0.6 perf work.
+- **C4c `resolve()` fun-over-dist gap.** `NewFun.free_vars` and
+  `NativeRecord.fields` are not walked by the local-identity pid-rewrite, so a
+  fun or resource shipped over dist with a captured `nonode@nohost` pid in a free
+  variable would not be rewritten. Engineering reason: the Phoenix/Tracker
+  cross-node path ships plain terms (tuples, pids, maps) over PubSub, not funs
+  with captured pids; telemetry handler funs stay node-local. Promote only if a
+  captured-pid-in-fun crosses a node boundary on the acceptance path.

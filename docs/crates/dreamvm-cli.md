@@ -229,6 +229,17 @@ later `run-release` / `migrate` surface is still future work.
   + dist handshake). Reading a *running* `daemon`'s full pool needs a
   node-local control socket the daemon does not expose yet; deferred until
   that IPC surface exists.
+- **Daemon-outliving-EPMD and two-daemons-racing-to-deregister-the-same-name
+  corner cases untested (G1 de-risk).** If the EPMD process dies while a daemon
+  is running, or two daemon instances start/stop with the same node name in rapid
+  succession, the deregistration races are unobserved. Engineering reason:
+  single-daemon single-EPMD is the v0.5 acceptance topology; the race only
+  surfaces under ops failure scenarios outside the acceptance harness.
+- **`dream.toml` `[dist]` has no port-range scan (G1 de-risk).** If the
+  configured dist port is already taken the daemon fails immediately rather than
+  scanning to the next available port in a range. Engineering reason: cosmetic UX
+  gap with no correctness impact; the acceptance cluster uses a fixed, known port
+  allocation. Fix when a port-range config knob has a real consumer.
 - **ring.beam end-to-end correctness (v0.3 D1).** `ring.beam` runs via
   `dreamvm-cli run` but returns a Pid instead of the integer hop count.
   Root cause is a register-convention or receive-resume issue in the

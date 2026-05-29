@@ -127,6 +127,13 @@ The original OTP severity is preserved as a `tracing` field
   metadata is recorded, stating the metadata is not yet merged into emitted
   events. The full per-process read stays deferred until the `wants_process`
   BIF surface lands.
+- **Z2 crashdump populates only `recent_log`; process/scheduler/ETS/module/
+  dist sections are empty.** The schema models all OTP sections; population
+  of the per-process, scheduler, ETS, module, and distribution sections needs
+  introspection accessors on the owning crates plus a capture site holding the
+  live `Vm`. Engineering reason: crashdump richness is an ops-debugging nicety;
+  the headline acceptance asserts function, not post-mortem fidelity. v0.6
+  ops-hardening.
 
 ## Dependencies (v0.5 -- as landed in B3)
 
