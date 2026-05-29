@@ -216,7 +216,7 @@ pub struct Callback {
 }
 
 pub enum DbgiError {
-    UnknownVersion { version: Atom, raw: Term },
+    UnknownVersion { version: Atom, raw: Box<Term> },
     UnexpectedShape { reason: &'static str, payload: TermDescription },
     MissingKey { key: &'static str },
 }
