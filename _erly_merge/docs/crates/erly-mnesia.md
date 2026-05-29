@@ -158,6 +158,23 @@ pub struct Cstruct {
     /// that mnesia maintains a secondary index for). Empty when
     /// no indexes are declared.
     pub index: Vec<IndexSpec>,
+    /// Startup sort key. OTP `load_order` (default `0`).
+    pub load_order: i64,
+    /// `read_write` (default) or `read_only`.
+    pub access_mode: AccessMode,
+    /// Majority-write requirement (default `false`).
+    pub majority: bool,
+    /// Each node holds an independent copy (default `false`).
+    pub local_content: bool,
+    /// SNMP ustruct (`[]` or `[{key, Types}]`); raw `Term`.
+    pub snmp: erly_etf::Term,
+    /// User-defined `[Record]` properties (sorted); raw `Term`.
+    pub user_properties: erly_etf::Term,
+    /// Fragmentation `[{Key, Val}]` proplist (sorted); raw `Term`.
+    pub frag_properties: erly_etf::Term,
+    /// Backend `[{Key, Val}]` (ets/dets) proplist (sorted); raw
+    /// `Term`.
+    pub storage_properties: erly_etf::Term,
     /// Replica-conflict version: `{{Major, Minor}, [Node]}`.
     /// Surfaced as raw `Term` to avoid coupling to mnesia's
     /// version arithmetic.
@@ -169,6 +186,15 @@ pub struct Cstruct {
     /// Preserved verbatim so a future OTP that adds a key does
     /// not silently drop it.
     pub extras: Vec<(Atom, erly_etf::Term)>,
+}
+
+/// Table access mode (OTP `access_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessMode {
+    /// `read_write` (default).
+    ReadWrite,
+    /// `read_only`.
+    ReadOnly,
 }
 
 /// Mnesia table type.

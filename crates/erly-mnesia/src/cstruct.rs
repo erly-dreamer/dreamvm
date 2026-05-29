@@ -32,6 +32,42 @@ pub struct Cstruct {
     pub attributes: Vec<Atom>,
     pub record_name: Atom,
     pub index: Vec<IndexSpec>,
+    /// Table load order. OTP `load_order` (default `0`); a sort key
+    /// used during startup. mnesia.hrl:90, list2cs/2 default at
+    /// mnesia_schema.erl:810.
+    pub load_order: i64,
+    /// Read/write vs read-only access. OTP `access_mode`
+    /// (default `read_write`). mnesia.hrl:91, list2cs/2 at
+    /// mnesia_schema.erl:811.
+    pub access_mode: AccessMode,
+    /// Majority-write requirement. OTP `majority` (default `false`).
+    /// mnesia.hrl:92, list2cs/2 at mnesia_schema.erl:812.
+    pub majority: bool,
+    /// Local-content flag: when `true`, each node holds its own
+    /// independent copy. OTP `local_content` (default `false`).
+    /// mnesia.hrl:95, list2cs/2 at mnesia_schema.erl:813.
+    pub local_content: bool,
+    /// SNMP ustruct. OTP `snmp` (default `[]`). The shape is either
+    /// `[]` or `[{key, Types}]` per `mnesia_snmp_hook:check_ustruct/1`
+    /// (mnesia_snmp_hook.erl:38-42); surfaced verbatim as a `Term`
+    /// since it is a ustruct, not a general proplist. mnesia.hrl:94.
+    pub snmp: Term,
+    /// User-defined properties. OTP `user_properties`, a `[Record]`
+    /// list of arbitrary tuples sorted by `lists:sort/1`
+    /// (mnesia_schema.erl:863); default `[]`. Surfaced verbatim as a
+    /// `Term` because the elements are arbitrary records, not a fixed
+    /// key/value shape. mnesia.hrl:97.
+    pub user_properties: Term,
+    /// Fragmentation properties. OTP `frag_properties`, a
+    /// `[{Key, Val}]` proplist sorted by `lists:sort/1`
+    /// (mnesia_schema.erl:864); default `[]`. Surfaced verbatim as a
+    /// `Term`. mnesia.hrl:98.
+    pub frag_properties: Term,
+    /// Backend storage properties (ets/dets options). OTP
+    /// `storage_properties`, a `[{Key, Val}]` proplist sorted by
+    /// `lists:sort/1` (mnesia_schema.erl:865); default `[]`. Surfaced
+    /// verbatim as a `Term`. mnesia.hrl:99.
+    pub storage_properties: Term,
     pub version: Term,
     /// The cookie identifying this schema generation.
     ///
@@ -55,6 +91,14 @@ pub enum TableType {
     Set,
     Bag,
     OrderedSet,
+}
+
+/// Table access mode. OTP `access_mode` (`mnesia.hrl:91`):
+/// `read_write` (default) or `read_only`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessMode {
+    ReadWrite,
+    ReadOnly,
 }
 
 /// Where a table's data lives.
@@ -100,6 +144,15 @@ pub(crate) fn cstruct_from_proplist(
     ];
     let mut record_name: Option<Atom> = None;
     let mut index: Vec<IndexSpec> = Vec::new();
+    // OTP defaults per list2cs/2 (mnesia_schema.erl:810-865).
+    let mut load_order: i64 = 0;
+    let mut access_mode: AccessMode = AccessMode::ReadWrite;
+    let mut majority: bool = false;
+    let mut local_content: bool = false;
+    let mut snmp: Term = Term::Nil;
+    let mut user_properties: Term = Term::Nil;
+    let mut frag_properties: Term = Term::Nil;
+    let mut storage_properties: Term = Term::Nil;
     // OTP default: {{2,0},[]} per mnesia_schema.erl::list2cs/2 line 816.
     let mut version: Term = Term::Tuple(vec![
         Term::Tuple(vec![Term::SmallInteger(2), Term::SmallInteger(0)]),
@@ -136,6 +189,30 @@ pub(crate) fn cstruct_from_proplist(
             }
             "index" => {
                 index = decode_index_list(val)?;
+            }
+            "load_order" => {
+                load_order = decode_integer(val, "load_order")?;
+            }
+            "access_mode" => {
+                access_mode = decode_access_mode(val)?;
+            }
+            "majority" => {
+                majority = decode_bool(val, "majority")?;
+            }
+            "local_content" => {
+                local_content = decode_bool(val, "local_content")?;
+            }
+            "snmp" => {
+                snmp = val.clone();
+            }
+            "user_properties" => {
+                user_properties = val.clone();
+            }
+            "frag_properties" => {
+                frag_properties = val.clone();
+            }
+            "storage_properties" => {
+                storage_properties = val.clone();
             }
             "version" => {
                 version = val.clone();
@@ -176,6 +253,14 @@ pub(crate) fn cstruct_from_proplist(
         attributes,
         record_name,
         index,
+        load_order,
+        access_mode,
+        majority,
+        local_content,
+        snmp,
+        user_properties,
+        frag_properties,
+        storage_properties,
         version,
         cookie,
         extras,
@@ -201,6 +286,48 @@ fn decode_atom(term: &Term, key: &'static str) -> Result<Atom, MnesiaError> {
         other => Err(MnesiaError::CstructFieldShape {
             key,
             detail: format!("expected atom, got {}", term_kind(other)),
+        }),
+    }
+}
+
+fn decode_integer(term: &Term, key: &'static str) -> Result<i64, MnesiaError> {
+    match term {
+        Term::SmallInteger(n) => Ok(i64::from(*n)),
+        Term::Integer(n) => Ok(i64::from(*n)),
+        // A mnesia load_order is a small startup sort key; a value that
+        // only fits in a BigInt is not a shape OTP produces here. Fail
+        // loud rather than fabricate a truncated value.
+        Term::BigInt(_) => Err(MnesiaError::CstructFieldShape {
+            key,
+            detail: "integer out of supported range (bignum)".into(),
+        }),
+        other => Err(MnesiaError::CstructFieldShape {
+            key,
+            detail: format!("expected integer, got {}", term_kind(other)),
+        }),
+    }
+}
+
+fn decode_bool(term: &Term, key: &'static str) -> Result<bool, MnesiaError> {
+    let atom = decode_atom(term, key)?;
+    match atom.as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(MnesiaError::CstructFieldShape {
+            key,
+            detail: format!("expected boolean atom `true`/`false`, got `{other}`"),
+        }),
+    }
+}
+
+fn decode_access_mode(term: &Term) -> Result<AccessMode, MnesiaError> {
+    let atom = decode_atom(term, "access_mode")?;
+    match atom.as_str() {
+        "read_write" => Ok(AccessMode::ReadWrite),
+        "read_only" => Ok(AccessMode::ReadOnly),
+        other => Err(MnesiaError::CstructFieldShape {
+            key: "access_mode",
+            detail: format!("expected `read_write`/`read_only`, got `{other}`"),
         }),
     }
 }
@@ -644,6 +771,144 @@ mod tests {
             cs.attributes,
             vec![atom("key"), atom("val")],
             "absent attributes must default to [key, val] per OTP list2cs/2"
+        );
+    }
+
+    // ----- F-0002: well-known typed fields --------------------------------
+
+    fn list_of_pairs(pairs: Vec<(Term, Term)>) -> Term {
+        list_of(
+            pairs
+                .into_iter()
+                .map(|(k, v)| Term::Tuple(vec![k, v]))
+                .collect(),
+        )
+    }
+
+    // The 8 well-known OTP cstruct fields (load_order, access_mode,
+    // majority, snmp, local_content, user_properties, frag_properties,
+    // storage_properties) must surface as typed fields, NOT be buried in
+    // the untyped `extras` catch-all. Before this fix every one fell into
+    // `_ => extras.push(...)`.
+    #[test]
+    fn cstruct_surfaces_well_known_fields_typed() {
+        let snmp = list_of_pairs(vec![(Term::Atom(atom("key")), Term::Atom(atom("integer")))]);
+        let user_props =
+            list_of_pairs(vec![(Term::Atom(atom("owner")), Term::Atom(atom("alice")))]);
+        let frag = list_of_pairs(vec![(
+            Term::Atom(atom("n_fragments")),
+            Term::SmallInteger(4),
+        )]);
+        let storage = list_of_pairs(vec![(Term::Atom(atom("ets")), Term::Nil)]);
+
+        let mut props = minimal_proplist();
+        props.push((atom("load_order"), Term::SmallInteger(7)));
+        props.push((atom("access_mode"), Term::Atom(atom("read_only"))));
+        props.push((atom("majority"), Term::Atom(atom("true"))));
+        props.push((atom("local_content"), Term::Atom(atom("true"))));
+        props.push((atom("snmp"), snmp.clone()));
+        props.push((atom("user_properties"), user_props.clone()));
+        props.push((atom("frag_properties"), frag.clone()));
+        props.push((atom("storage_properties"), storage.clone()));
+
+        let cs = cstruct_from_proplist(atom("t"), &props).expect("valid proplist");
+
+        assert_eq!(cs.load_order, 7);
+        assert_eq!(cs.access_mode, AccessMode::ReadOnly);
+        assert!(cs.majority);
+        assert!(cs.local_content);
+        assert_eq!(cs.snmp, snmp);
+        assert_eq!(cs.user_properties, user_props);
+        assert_eq!(cs.frag_properties, frag);
+        assert_eq!(cs.storage_properties, storage);
+        // None of the eight leaked into extras.
+        for (k, _) in &cs.extras {
+            assert!(
+                ![
+                    "load_order",
+                    "access_mode",
+                    "majority",
+                    "snmp",
+                    "local_content",
+                    "user_properties",
+                    "frag_properties",
+                    "storage_properties",
+                ]
+                .contains(&k.as_str()),
+                "well-known field `{}` leaked into extras",
+                k.as_str()
+            );
+        }
+    }
+
+    // Absent well-known fields default to the OTP list2cs/2 values
+    // (mnesia_schema.erl:810-865): load_order=0, access_mode=read_write,
+    // majority=false, local_content=false, snmp/user/frag/storage=[].
+    #[test]
+    fn cstruct_well_known_fields_default_when_absent() {
+        let cs = cstruct_from_proplist(atom("t"), &minimal_proplist()).expect("valid");
+        assert_eq!(cs.load_order, 0);
+        assert_eq!(cs.access_mode, AccessMode::ReadWrite);
+        assert!(!cs.majority);
+        assert!(!cs.local_content);
+        assert_eq!(cs.snmp, Term::Nil);
+        assert_eq!(cs.user_properties, Term::Nil);
+        assert_eq!(cs.frag_properties, Term::Nil);
+        assert_eq!(cs.storage_properties, Term::Nil);
+    }
+
+    // access_mode only accepts read_write / read_only; anything else is a
+    // typed format error, never a silent fallback.
+    #[test]
+    fn cstruct_rejects_unknown_access_mode() {
+        let mut props = minimal_proplist();
+        props.push((atom("access_mode"), Term::Atom(atom("sideways"))));
+        let err = cstruct_from_proplist(atom("t"), &props).expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                MnesiaError::CstructFieldShape {
+                    key: "access_mode",
+                    ..
+                }
+            ),
+            "expected access_mode shape error, got {err:?}"
+        );
+    }
+
+    // majority is a boolean atom; a non-boolean is a typed error.
+    #[test]
+    fn cstruct_rejects_non_boolean_majority() {
+        let mut props = minimal_proplist();
+        props.push((atom("majority"), Term::SmallInteger(1)));
+        let err = cstruct_from_proplist(atom("t"), &props).expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                MnesiaError::CstructFieldShape {
+                    key: "majority",
+                    ..
+                }
+            ),
+            "expected majority shape error, got {err:?}"
+        );
+    }
+
+    // load_order must be an integer; a bignum is out of supported range.
+    #[test]
+    fn cstruct_rejects_non_integer_load_order() {
+        let mut props = minimal_proplist();
+        props.push((atom("load_order"), Term::Atom(atom("first"))));
+        let err = cstruct_from_proplist(atom("t"), &props).expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                MnesiaError::CstructFieldShape {
+                    key: "load_order",
+                    ..
+                }
+            ),
+            "expected load_order shape error, got {err:?}"
         );
     }
 
