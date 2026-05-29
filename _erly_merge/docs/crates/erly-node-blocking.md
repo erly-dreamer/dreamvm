@@ -820,7 +820,7 @@ pub struct SpawnRequest {
     pub from: Pid,
     pub ref_: Reference,
     pub mfa: SpawnMfa,
-    pub args: Vec<Term>,
+    pub args: Term,                                // single payload term (OTP wire shape)
     pub opts: SpawnOpts,
     pub trace_token: Option<Term>,                 // SPAWN_REQUEST_TT (op 30)
 }
