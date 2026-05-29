@@ -1279,10 +1279,12 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
 ///     honours `trap_exit` (abnormal exit becomes an `{'EXIT', From, Reason}`
 ///     mailbox message for trap processes; a kill bypasses `trap_exit`; a
 ///     `normal`-reason exit to a non-trap process is silently consumed). When
-///     it reports the process died, this returns `Err(Exception::exit(killed))`
-///     so the caller propagates the termination via the normal exception path
-///     (the scheduler reads the recorded exit reason from process status, not
-///     this sentinel term).
+///     it reports the process died, this returns `Err(Exception::exit(reason))`
+///     carrying the actual exit reason (`kill` mapped to `killed`, matching
+///     `erl_proc_sig_queue.c:4768-4779`), so the caller propagates the
+///     termination via the normal exception path. The scheduler reads the
+///     recorded exit reason from process status; link/monitor observers read
+///     this term.
 ///   - `Down`: converted to a `{'DOWN', Ref, process, Pid, Reason}` mailbox
 ///     message regardless of `trap_exit`.
 ///   - `Monitor` / `Link` / `Unlink`: update the process's monitor/link sets.
@@ -1307,6 +1309,16 @@ fn drain_signals(
                 reason,
                 link_exit,
             }) => {
+                // Capture the actual exit reason as a Term before
+                // `deliver_exit_signal` consumes the `ExitReason`. OTP
+                // preserves `xsigd->reason` through `erts_set_self_exiting`
+                // and only rewrites `kill` to `killed`
+                // (`erl_proc_sig_queue.c:4768-4779`); `ExitReason::term_clone`
+                // performs exactly that mapping. The scheduler reads the
+                // recorded status reason, not this term, but link/monitor
+                // observers must see the real reason -- a hardcoded `killed`
+                // would mislabel `exit(Pid, die)` and similar abnormal exits.
+                let reason_term = reason.term_clone(ctx.atom_table);
                 let died = if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     // A link-propagated exit (DOP_EXIT or local link death,
                     // ERTS_SIG_Q_OP_EXIT_LINKED) removes the link from this
@@ -1322,12 +1334,8 @@ fn drain_signals(
                     false
                 };
                 if died {
-                    let killed_idx = ctx
-                        .atom_table
-                        .intern("killed")
-                        .expect("atom table cap exceeded");
                     return Err(InterpError::Exception(dreamvm_error::Exception::exit(
-                        Term(Repr::Atom(killed_idx)),
+                        reason_term,
                     )));
                 }
             }
@@ -8649,6 +8657,87 @@ mod tests {
                  got Ok({term:?}) instead of an Exception"
             ),
             Err(other) => panic!("Kill signal must surface as Exception(exit), not {other:?}"),
+        }
+    }
+
+    /// An abnormal exit signal kills a non-trapping process with the SIGNAL'S
+    /// reason, not a hardcoded `killed`.
+    ///
+    /// `exit(Pid, die)` to a non-trapping process must terminate it with
+    /// reason `die`. OTP preserves `xsigd->reason` through
+    /// `erts_set_self_exiting` and only rewrites the `kill` reason to
+    /// `killed` (`erl_proc_sig_queue.c:4768-4779`). Linked processes and
+    /// monitors observe the real reason; mislabelling every signal death as
+    /// `killed` would corrupt that propagation.
+    #[test]
+    fn abnormal_exit_signal_preserves_reason_not_killed() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_error::Class;
+        use dreamvm_process::{ExitReason, ProcessTable, Signal, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let die_idx = atom_table.intern("die").expect("intern die");
+        let killed_idx = atom_table.intern("killed").expect("intern killed");
+        let module = single_receive_module();
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        // trap_exit remains false (default): an abnormal exit kills the process.
+
+        // Queue an abnormal exit signal carrying the atom `die`.
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            proc.push_signal(Signal::Exit {
+                from: make_signal_sender_pid(),
+                reason: ExitReason::Abnormal(Term(Repr::Atom(die_idx.clone()))),
+                link_exit: false,
+            });
+        }
+
+        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
+        process.ip = 0;
+
+        let mut ctx = ProcessBifCtx {
+            table: &mut process_table,
+            process_bif_table: &process_bif_table,
+            atom_table: &atom_table,
+            spawn_requests: Vec::new(),
+            wakeups: Vec::new(),
+            signal_wakeups: Vec::new(),
+            lists_ho_bif_table: None,
+            maps_ho_bif_table: None,
+            ets_bif_table: None,
+            ets_registry: None,
+            ets_ho_bif_table: None,
+            module_table: None,
+        };
+
+        let result = dispatch_loop::<LatencyPolicy>(
+            &mut process,
+            &module,
+            &bif_table,
+            Some(&mut ctx),
+            false,
+        );
+
+        match result {
+            Err(InterpError::Exception(exc)) => {
+                assert_eq!(exc.class, Class::Exit, "abnormal exit is exit-class");
+                assert_eq!(
+                    exc.value,
+                    Term(Repr::Atom(die_idx)),
+                    "exit reason must be the signal's reason `die`, not `killed`"
+                );
+                assert_ne!(
+                    exc.value,
+                    Term(Repr::Atom(killed_idx)),
+                    "must not hardcode `killed` for non-kill abnormal exits"
+                );
+            }
+            Ok(term) => panic!("abnormal exit must kill the process; got Ok({term:?})"),
+            Err(other) => panic!("abnormal exit must surface as Exception(exit), not {other:?}"),
         }
     }
 
