@@ -422,6 +422,38 @@ on which constructor was used.
   the underlying connection closes (nodedown). Consumers iterate
   the returned ids and clean up application-side state; polling
   a drained id returns `Status::Unknown`.
+- `pub fn Rpc::with_self_pid(local: LocalCaller, spawn_negotiated: bool, self_pid: Pid) -> Rpc`
+  -- the Node-bound constructor. Binds the state machine to a
+  caller-supplied `self_pid` (a real local pid from the Node's
+  `ProcessRegistry`) rather than synthesising one. Used by
+  `erly-node-blocking`'s `Node::start_X` family per ADR 0025.
+  The reference namespace is drawn from the same global counter
+  as `Rpc::new`, so references never collide across `Rpc`s.
+- `pub fn Rpc::set_default_gleader(&mut self, gleader: Option<Pid>)`
+  -- sets the default group-leader pid used for the Gleader slot
+  in `call` / `block_call` when the caller does not supply one
+  explicitly. Wrappers that produce IO (profilers, etc.) point
+  this at the peer-side `user` pid after connecting so profiler
+  output is routed to the right destination. `None` restores the
+  synthesised `self_pid` as the Gleader.
+- `pub fn Rpc::take_outbound(&mut self) -> Option<DistMessage>`
+  -- pull the next outbound auto-reply queued by the state machine.
+  Driver loops call this after every `on_event` and feed each
+  returned message to the adapter's `send`. The only shape
+  produced today is a `MONITOR_P_EXIT` answering a peer
+  `MONITOR_P` against the synthesised `self_pid`. FIFO drain.
+- `pub fn Rpc::has_pending_alias(&self, alias: &Ref) -> bool`
+  -- whether `alias` maps to an outstanding (not-yet-resolved)
+  RPC call. Used by transport routers (e.g.
+  `erly-node-blocking`'s `is_rpc_reply`) to decide whether an
+  inbound `AliasSend` is an RPC reply for this client or
+  unrelated alias traffic.
+- `pub fn Rpc::close_reason(&self) -> Option<&NodeDownReason>`
+  -- the reason the underlying connection closed, if known.
+  Set by `on_event(DistEvent::Closed)`. Drive loops check this
+  after processing a batch to short-circuit before feeding
+  further adapter errors; post-close calls surface a consistent
+  `NodeDown`-shaped error.
 
 ### Identity types
 
