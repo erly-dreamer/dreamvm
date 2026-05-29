@@ -1,4 +1,8 @@
 //! `dreamvm-bif-erlang`: `erlang:` module BIFs, v0.2.
+// Per ADR 0009: safe Rust is the default; `unsafe` requires a per-crate
+// feature gate with benchmark evidence (>=20% on a realistic workload).
+// This crate has no unsafe code and enforces that at compile time.
+#![forbid(unsafe_code)]
 //!
 //! ## What this crate is
 //!

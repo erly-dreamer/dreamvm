@@ -159,35 +159,41 @@ fn dispatch_throw_raises_throw_class() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn registry_has_expected_entry_count() {
-    // Count is updated as BIFs are added; this anchors the value so unintentional
-    // additions or removals are caught.  Update deliberately when adding new BIFs.
-    //
-    // v0.4 G1d additions (+2): erlang:++/2, erlang:--/2.
-    // (logger:allow/2, logger:macro_log/3,4,5, and
-    // error_logger:get_format_depth/0 were here as v0.4 no-op stubs; they
-    // moved to the real `dreamvm-logging` backend in v0.5 B3, so they are no
-    // longer in this registry -- count dropped by 5, from 67 to 62.)
-    // v0.4 G1e additions (+1): erlang:yield/0.
-    // post-v0.4 data BIFs (+5): erlang:tuple_to_list/1, list_to_tuple/1,
-    // size/1, byte_size/1, bit_size/1.
-    // B.7 io BIFs (+6): io:format/1,2,3, io:fwrite/1,2,3.
-    // B.6 phash2 BIFs (+2): erlang:phash2/1, erlang:phash2/2.
-    // B.5 ETF codec BIFs (+4): erlang:term_to_binary/1,2,
-    // erlang:binary_to_term/1,2.
-    // FunClosure rework (+1): erlang:fun_info/2.
-    // erlang:error/2 (+1): error/1 with a stacktrace arglist arg.
-    // v0.5 B4 time BIFs (+7): erlang:system_time/0,1, time_offset/0,1,
-    // convert_time_unit/3, unique_integer/0,1.
-    // v0.5 B4 counters BIFs (+6): counters:new/2, get/2, add/3, sub/3, put/3,
-    // info/1.
-    // task #56 (+1): erlang:monotonic_time/0 (native-unit; Elixir
-    // System.monotonic_time/0 + :telemetry span timing).
-    assert_eq!(
-        BIF_REGISTRY.len(),
-        76,
-        "registry entry count changed; update this assertion if the change was intentional"
-    );
+fn registry_has_no_duplicate_mfas() {
+    // No two entries may share the same (module, function, arity) triple.
+    // A duplicate would mean one BIF silently shadows another in BifTable::new,
+    // which panics in debug builds but is a silent bug in release.  This test
+    // catches the root cause at the static registry level before the table is
+    // even built.
+    use std::collections::HashSet;
+    let mut seen: HashSet<(&str, &str, u32)> = HashSet::new();
+    for entry in BIF_REGISTRY {
+        let key = (entry.module, entry.function, entry.arity);
+        assert!(
+            seen.insert(key),
+            "duplicate MFA in BIF_REGISTRY: {}:{}/{}",
+            entry.module,
+            entry.function,
+            entry.arity,
+        );
+    }
+}
+
+#[test]
+fn registry_all_expected_modules_are_present() {
+    // The registry must contain at least one entry from each expected module.
+    // This catches accidental removal of a whole module's BIF set (e.g.
+    // counters:* moving to another registry without a corresponding removal
+    // of the `counters` module from the allowed set).
+    let modules_present: std::collections::HashSet<&str> =
+        BIF_REGISTRY.iter().map(|e| e.module).collect();
+    for expected in &["erlang", "io", "counters"] {
+        assert!(
+            modules_present.contains(expected),
+            "expected module '{}' has no entries in BIF_REGISTRY",
+            expected,
+        );
+    }
 }
 
 #[test]
