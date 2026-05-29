@@ -141,6 +141,21 @@ pub enum PeerDirection {
     Inbound,
 }
 
+/// The result of one [`DreamNode::dial_seeds`] sweep.
+///
+/// `connected` holds the seed names a new connection was established to on this
+/// call (an already-connected seed is omitted -- it was not re-dialed). `failed`
+/// pairs each unreachable seed with the dial error string. A daemon logs both:
+/// the connects as cluster-join events, the failures at a low level (an
+/// unreachable seed during bring-up is expected, not an error).
+#[derive(Debug, Default, Clone)]
+pub struct SeedDialOutcome {
+    /// Seeds a connection was newly established to on this sweep.
+    pub connected: Vec<String>,
+    /// `(seed_name, error)` for each seed whose dial failed this sweep.
+    pub failed: Vec<(String, String)>,
+}
+
 /// A `net_kernel:monitor_nodes/2` subscription: which local process wants node
 /// up/down events and with which info options.
 ///
@@ -175,6 +190,46 @@ struct PooledPeer {
     conn: PeerConnection,
     /// Whether DREAM dialed this peer (`Outbound`) or accepted it (`Inbound`).
     direction: PeerDirection,
+}
+
+/// The bound acceptor + listener, detached from a [`DreamNode`] so the daemon
+/// can run one inbound handshake to completion on its own task, off the
+/// scheduler's per-tick budget (v0.5 C8).
+///
+/// Owned and `'static` (the `DistServer` and `DistListenerHandle` hold only
+/// owned data + tokio sockets), so the caller can move it into a
+/// `tokio::spawn`. [`accept`](Self::accept) consumes and returns it alongside
+/// the handshake result, so the drive loop hands ownership to the task and gets
+/// it back when the task finishes -- the listener is never aliased.
+///
+/// See [`DreamNode::detach_acceptor`] for the rationale (a TLS dist handshake
+/// cannot complete inside the loop's per-tick accept budget).
+pub struct InboundAcceptor {
+    acceptor: DistServer,
+    listener: DistListenerHandle,
+}
+
+impl InboundAcceptor {
+    /// Accept and fully handshake the next inbound peer, returning `self` so the
+    /// caller can reattach it to the node.
+    ///
+    /// Blocks until a peer connects and its handshake (TLS, if configured, then
+    /// the dist acceptor handshake) completes -- bounded by the transport's own
+    /// `handshake_timeout`, never the loop tick. On a transport / handshake
+    /// error (bad cookie, TLS verify failure, peer hangup mid-handshake) the
+    /// error is returned and no peer is produced; the caller logs it and loops.
+    ///
+    /// Returns `(self, Ok((node, conn)))` on success, `(self, Err(..))` on a
+    /// handshake failure. Either way `self` comes back so the listener (and its
+    /// EPMD registration) is restored to the node.
+    pub async fn accept(mut self) -> (Self, Result<(String, PeerConnection), NodeCoordError>) {
+        let result = self
+            .acceptor
+            .accept_peer(&mut self.listener)
+            .await
+            .map_err(Into::into);
+        (self, result)
+    }
 }
 
 /// The per-DREAM-node coordinator.
@@ -273,6 +328,16 @@ pub struct DreamNode {
     /// A [`DistListenerHandle`] so the node can listen over plaintext TCP or TLS
     /// (v0.5 C5) behind one type; the arm is chosen by [`DreamNode::tls`].
     listener: Option<DistListenerHandle>,
+    /// The registered local-node identity, cached at [`listen`](Self::listen).
+    ///
+    /// `local_identity` reads this rather than the listener directly so the
+    /// identity survives an [`detach_acceptor`](Self::detach_acceptor) /
+    /// reattach cycle: the off-tick accept (C8) moves the listener out of the
+    /// node while a handshake runs on its own task, and during that window
+    /// `poll_all`'s send paths still need the node + creation to resolve a local
+    /// pid's wire identity (C4c). Set at `listen`, cleared at `stop_listening`.
+    /// `None` before the node has registered with EPMD.
+    registered_identity: Option<LocalNodeIdentity>,
     /// TLS material for node-to-node dist (v0.5 C5).
     ///
     /// `None` = plaintext dist (the C1-C4 default). `Some` = the node both
@@ -369,6 +434,7 @@ impl DreamNode {
             dialer,
             acceptor: None,
             listener: None,
+            registered_identity: None,
             tls: None,
             node_monitors: Vec::new(),
             pg_host: None,
@@ -584,6 +650,11 @@ impl DreamNode {
         }
         let listener = server.bind(listen_addr).await?;
         let port = listener.epmd_registered_port();
+        // Cache the registered identity (node name + EPMD-assigned creation) so
+        // it survives a detach/reattach of the listener during the off-tick
+        // accept (C8). `local_identity` reads this, not the listener directly.
+        self.registered_identity =
+            LocalNodeIdentity::new(self.local_name.as_str(), listener.creation());
         self.acceptor = Some(server);
         self.listener = Some(listener);
         Ok(port)
@@ -645,11 +716,11 @@ impl DreamNode {
     /// set by `net_kernel:set_node(Node, Creation)` -> `erlang:setnode/2` after
     /// EPMD registration (`lib/kernel/src/net_kernel.erl`).
     fn local_identity(&self) -> Option<LocalNodeIdentity> {
-        if self.is_listening() {
-            LocalNodeIdentity::new(self.local_name.as_str(), self.node_creation())
-        } else {
-            None
-        }
+        // Read the cache, not the listener: the off-tick accept (C8) detaches
+        // the listener while a handshake runs, and the send paths still need the
+        // identity during that window. The cache is set at `listen` and cleared
+        // at `stop_listening`, so it tracks "registered with EPMD" exactly.
+        self.registered_identity.clone()
     }
 
     /// Whether the node has a bound listener (and thus a live EPMD registration).
@@ -770,6 +841,92 @@ impl DreamNode {
     pub fn stop_listening(&mut self) {
         self.listener = None;
         self.acceptor = None;
+        self.registered_identity = None;
+    }
+
+    // -----------------------------------------------------------------------
+    // Off-tick inbound accept (v0.5 C8 -- TLS handshake completion)
+    // -----------------------------------------------------------------------
+
+    /// Detach the bound acceptor + listener into a self-contained
+    /// [`InboundAcceptor`] the caller can drive on its own task, off the
+    /// scheduler's per-tick budget (v0.5 C8).
+    ///
+    /// # Why this exists
+    ///
+    /// The daemon drive loop interleaves BEAM reductions, dist polling, and
+    /// inbound accept. The C3 `accept_loop` bounds the *whole* acceptor handshake
+    /// with the loop's short per-iteration timeout (`accept_peer_with_timeout`
+    /// wraps `accept().complete()` in `time::timeout`). A plaintext dist
+    /// handshake squeaks through a 1ms window on loopback, but a multi-round-trip
+    /// **TLS** handshake never finishes inside it, so the acceptor cancels the
+    /// future and the peer sees a TLS EOF -- no TLS dist link ever forms via
+    /// inbound connect.
+    ///
+    /// `detach_acceptor` hands the acceptor + listener to the caller as an owned,
+    /// `'static` value it can `tokio::spawn`. The spawned [`InboundAcceptor::accept`]
+    /// runs the full handshake to completion (bounded only by the transport's own
+    /// `handshake_timeout`, ~30s, not the loop tick), and the drive loop keeps
+    /// driving reductions + the dist tick meanwhile. On completion the loop calls
+    /// [`reattach_acceptor`](Self::reattach_acceptor) to restore the parts and
+    /// [`register_inbound_peer`](Self::register_inbound_peer) to fold the peer in.
+    ///
+    /// Returns `None` if the node is not listening (or the acceptor is already
+    /// detached). The node's registered identity stays cached (see
+    /// [`local_identity`](Self::local_identity)), so send paths keep working while
+    /// the acceptor is out.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/inet_tcp_dist.erl` runs the acceptor in its own process so
+    /// a slow handshake never blocks the node; `erly-node-tokio`'s
+    /// `spawn_accept_loop` mirrors this (accept the socket, then spawn
+    /// `handshake.complete()`). This is DREAM's single-scheduler-friendly take:
+    /// the handshake I/O runs on a task, the established connection folds back
+    /// into the single-threaded pool.
+    pub fn detach_acceptor(&mut self) -> Option<InboundAcceptor> {
+        match (self.acceptor.take(), self.listener.take()) {
+            (Some(acceptor), Some(listener)) => Some(InboundAcceptor { acceptor, listener }),
+            // Not both present: put back whatever we took so state is unchanged.
+            (acceptor, listener) => {
+                self.acceptor = acceptor;
+                self.listener = listener;
+                None
+            }
+        }
+    }
+
+    /// Restore the acceptor + listener detached by [`detach_acceptor`](Self::detach_acceptor).
+    ///
+    /// Returns the parts to the node so the next iteration can detach + accept
+    /// again. A no-op-safe pairing with `detach_acceptor`: the loop always
+    /// reattaches before the next detach.
+    pub fn reattach_acceptor(&mut self, acceptor: InboundAcceptor) {
+        self.acceptor = Some(acceptor.acceptor);
+        self.listener = Some(acceptor.listener);
+    }
+
+    /// Fold an inbound-accepted peer (from [`InboundAcceptor::accept`]) into the
+    /// unified pool, tagged [`PeerDirection::Inbound`], firing the pg-host
+    /// peer-connected hook + flushing any queued pg outbound.
+    ///
+    /// The off-tick twin of the pool insert in [`accept_one`](Self::accept_one):
+    /// the handshake already ran on the task, so this only does the
+    /// single-threaded pool bookkeeping. Call after `reattach_acceptor`.
+    pub async fn register_inbound_peer(
+        &mut self,
+        node: String,
+        conn: PeerConnection,
+    ) -> Result<(), NodeCoordError> {
+        self.pool.insert(
+            node.clone(),
+            PooledPeer {
+                conn,
+                direction: PeerDirection::Inbound,
+            },
+        );
+        self.notify_pg_peer_connected(&node);
+        self.flush_pg_outbound().await
     }
 
     // -----------------------------------------------------------------------
@@ -818,6 +975,55 @@ impl DreamNode {
         // asynchronously and lands on a later `poll_all` drain.
         self.flush_pg_outbound().await?;
         Ok(())
+    }
+
+    /// Dial each seed node not already in the pool, folding every successful
+    /// connection in. The cluster-mesh formation + reconnect primitive (C9).
+    ///
+    /// This is the OUTBOUND half of mesh formation: a daemon configured with
+    /// `[cluster] seed_nodes` calls this on boot to dial its peers, and again on
+    /// a timer to re-dial any that have since dropped out of the pool -- the
+    /// distributed-Elixir / `libcluster` static-seed pattern, and the BEAM
+    /// analogue of `-kernel sync_nodes_optional`. A peer already in the pool
+    /// (dialed earlier, or one that dialed *us* first) is skipped, so repeated
+    /// calls converge to "connected to every reachable seed" without churning a
+    /// live connection. A seed equal to this node's own name is skipped (a node
+    /// does not dial itself).
+    ///
+    /// A failed dial is not fatal: an unreachable seed (still booting, or
+    /// transiently down) is the normal case during cluster bring-up, and the
+    /// next periodic call retries it. Returns the names newly connected on this
+    /// call plus the per-seed dial errors, so the caller can log "connected to
+    /// N, M still unreachable".
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl` `connect_node/1` is the per-peer dial;
+    /// the seed-list-on-boot loop is `kernel`'s `sync_nodes` handling
+    /// (`sync_nodes_optional` / `sync_nodes_mandatory` in `kernel`'s app env):
+    /// the node connects to each configured node at startup. `libcluster`'s
+    /// `Cluster.Strategy.Epmd` reduces to the same "for each configured node,
+    /// `Node.connect/1`, retry the failures on a poll interval".
+    pub async fn dial_seeds(
+        &mut self,
+        seeds: &[String],
+        proc_table: &mut ProcessTable,
+    ) -> SeedDialOutcome {
+        let mut connected = Vec::new();
+        let mut failed = Vec::new();
+        let local = self.local_name.as_str().to_owned();
+        for seed in seeds {
+            // Skip self and peers already in the pool (either direction). A live
+            // connection is never torn down to re-dial -- convergence, not churn.
+            if seed == &local || self.is_connected(seed) {
+                continue;
+            }
+            match self.connect(seed, proc_table).await {
+                Ok(()) => connected.push(seed.clone()),
+                Err(e) => failed.push((seed.clone(), e.to_string())),
+            }
+        }
+        SeedDialOutcome { connected, failed }
     }
 
     /// Tell the attached pg host (if any) that `peer_node` joined the pool, so

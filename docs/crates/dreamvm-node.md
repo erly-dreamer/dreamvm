@@ -13,7 +13,13 @@ Milestone: v0.3; post-v0.4 audit (forked registry removed, reverse dist exit hoo
   node adopts at listen time);
   v0.5 C4c (DreamNode::local_identity threads the registered node + creation into
   the L8 send primitives so a local pid/port/ref resolves to the registered
-  identity at wire-encode time -- OTP erts_this_node model)
+  identity at wire-encode time -- OTP erts_this_node model);
+  v0.5 C8 (off-tick inbound accept: detach_acceptor + InboundAcceptor::accept run
+  one handshake -- including a multi-round-trip TLS handshake -- to completion on
+  the caller's own task, off the daemon tick budget; the registered identity is
+  cached so send paths keep working while the listener is detached);
+  v0.5 C9 (DreamNode::dial_seeds: dial each unconnected seed + reconnect, the
+  cluster-mesh formation primitive the daemon drives on boot + on a timer)
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
 
 ## What this crate is
@@ -105,10 +111,33 @@ crate; the L9 coordinator owns the lifecycle):
 - `DreamNode::listen_port() / is_listening() / is_published()` -- accessors.
 - `DreamNode::stop_listening()` -- drop the held listener (and its EPMD
   registration); the node deregisters from EPMD.
+- `DreamNode::dial_seeds(seeds, proc_table) -> SeedDialOutcome` (C9) -- dial each
+  seed not already in the pool (skipping self + live connections), returning the
+  newly-connected names + per-seed dial errors. The cluster-mesh formation +
+  reconnect primitive: the daemon calls it on boot and on a timer. Failed dials
+  are not fatal (a still-booting seed is the normal bring-up case; the next sweep
+  retries). OTP `net_kernel:connect_node/1` per peer; the seed-list loop is
+  `kernel`'s `sync_nodes_optional` handling.
+- `DreamNode::detach_acceptor() -> Option<InboundAcceptor>` /
+  `reattach_acceptor(acceptor)` / `register_inbound_peer(node, conn)` (C8) -- the
+  off-tick inbound-accept seam. The daemon detaches the acceptor + listener into
+  an owned, `'static` `InboundAcceptor`, spawns `InboundAcceptor::accept` (which
+  runs the FULL handshake -- TLS included -- to completion, bounded by the
+  transport's own `handshake_timeout`, not the loop tick), then reattaches +
+  folds the peer in. This is the single-scheduler-friendly take on
+  `erly-node-tokio`'s `accept_handshake`/`complete` split: the handshake I/O runs
+  on a task while the loop keeps driving reductions + the net-tick. The fix for
+  the G1 finding that a multi-round-trip TLS handshake could not complete inside
+  the prior 1ms-per-tick `accept_loop` budget. The node's registered identity is
+  cached (set at `listen`, cleared at `stop_listening`) so `local_identity`'s
+  send-path resolution keeps working while the listener is detached.
 
-The continuous accept *loop* (folding `accept_one` results into a unified
-multi-peer pool alongside outbound `DistClient` connections) is C3; C2 ships the
-single-accept primitive and the held registration.
+The continuous accept *loop* (`accept_loop`, folding `accept_one` results into a
+unified multi-peer pool alongside outbound `DistClient` connections) is C3; C2
+ships the single-accept primitive and the held registration. `accept_loop` bounds
+the whole handshake with its per-call timeout, so it is unsuitable for a TLS
+handshake under a tight per-tick budget -- the daemon uses the C8 off-tick
+`detach_acceptor`/`InboundAcceptor::accept` path instead.
 
 ### pg-scope wiring (C7 + ERLY-4 cross-node convergence)
 

@@ -49,6 +49,15 @@ primitives the coordinator composes, so this layer-8 wire crate owns no
 execution loop. The `DistListener` (and its EPMD registration) is held by the
 L9 coordinator (`dreamvm-node`) for the node's lifetime.
 
+`accept_peer` runs the full receiver handshake (TLS, if configured, then the
+dist acceptor handshake) to completion; `accept_peer_with_timeout` wraps the
+*whole* thing in a `time::timeout`, so a short timeout cancels a TLS handshake
+mid-flight. Driving an inbound handshake *off* a tight per-tick budget (so a
+multi-round-trip TLS handshake completes) is the L9 coordinator's concern, not
+this wire crate's: `dreamvm-node`'s C8 `detach_acceptor` /
+`InboundAcceptor::accept` moves the listener onto the caller's own task and calls
+the untimed `accept_peer` there. This crate stays the data-only primitive.
+
 ### Design background
 
 Erlang distribution (`erts/emulator/beam/dist.c`, `erts/emulator/beam/erl_dflags.h`)

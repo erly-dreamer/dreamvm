@@ -97,4 +97,4 @@ pub mod error;
 pub mod node;
 
 pub use error::NodeCoordError;
-pub use node::{DreamNode, PeerDirection};
+pub use node::{DreamNode, InboundAcceptor, PeerDirection, SeedDialOutcome};
