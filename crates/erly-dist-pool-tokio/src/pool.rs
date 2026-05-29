@@ -559,14 +559,19 @@ where
         let (reply_tx, reply_rx) = oneshot::channel::<R>();
         let request = make_with_peer_request(f, reply_tx);
 
+        // The peer was registered and `Up` at lookup. A failed send or a
+        // dropped reply channel from here means the actor exited between the
+        // lookup and now (the peer left mid-call), not that the name was
+        // never known -- surface `PeerExited` so the caller can distinguish
+        // churn from a stale node name.
         cmd_tx
             .send(request)
             .await
-            .map_err(|_| PoolError::NoSuchPeer { node: node.clone() })?;
+            .map_err(|_| PoolError::PeerExited { node: node.clone() })?;
 
         reply_rx
             .await
-            .map_err(|_| PoolError::NoSuchPeer { node: node.clone() })
+            .map_err(|_| PoolError::PeerExited { node: node.clone() })
     }
 
     // -----------------------------------------------------------------------
@@ -626,8 +631,23 @@ where
                     })
                     .await;
                     match result {
+                        // Closure ran to completion.
                         Ok(Ok(r)) => (node, Ok(r)),
-                        Ok(Err(_)) | Err(_) => (node, Err(FanOutError::Timeout)),
+                        // `with_peer` failed to deliver: the peer was either
+                        // not `Up` at dispatch (`NoSuchPeer`) or its actor
+                        // exited mid-call (`PeerExited`). Both mean the peer
+                        // left between the start-of-call `Up` snapshot and
+                        // dispatch -- report as churn, not a timeout.
+                        Ok(Err(PoolError::NoSuchPeer { .. } | PoolError::PeerExited { .. })) => {
+                            (node, Err(FanOutError::PeerGone))
+                        }
+                        // `with_peer` only returns the two delivery-failure
+                        // variants above; any other is an internal invariant
+                        // break. Map to `PeerGone` rather than masking it as
+                        // a timeout (the caller still learns delivery failed).
+                        Ok(Err(_)) => (node, Err(FanOutError::PeerGone)),
+                        // The per-peer deadline elapsed.
+                        Err(_elapsed) => (node, Err(FanOutError::Timeout)),
                     }
                 }
             })

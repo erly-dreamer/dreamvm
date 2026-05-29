@@ -383,6 +383,12 @@ pub struct FanOutResult<R, E> {
 pub enum FanOutError {
     /// The per-peer deadline elapsed before the operation completed.
     Timeout,
+    /// The peer left the pool between the start-of-call `Up` snapshot and
+    /// dispatch (it was removed, or its actor exited mid-call). This is
+    /// peer churn, not a timeout: a cluster losing and regaining peers
+    /// produces `PeerGone`, and a consumer tuning `per_peer_timeout` to
+    /// chase these is chasing the wrong signal.
+    PeerGone,
     /// An adapter-level transport error prevented delivery.
     AdapterError(String),
     /// The user-supplied closure returned an error (boxed for object safety).
@@ -393,6 +399,7 @@ impl std::fmt::Display for FanOutError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FanOutError::Timeout => write!(f, "fan-out timed out"),
+            FanOutError::PeerGone => write!(f, "peer left the pool before dispatch"),
             FanOutError::AdapterError(e) => write!(f, "adapter error: {e}"),
             FanOutError::ClosureError(e) => write!(f, "closure error: {e}"),
         }

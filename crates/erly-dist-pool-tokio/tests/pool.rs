@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use erly_dist_pool_tokio::{
-    ConnectError, LocalCaller, PeerDownReason, Pool, PoolConfig, PoolEvent, PoolLayout,
+    ConnectError, FanOutError, LocalCaller, PeerDownReason, Pool, PoolConfig, PoolEvent, PoolLayout,
 };
 use erly_dist_pool_types::ReconnectPolicy;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_local_caller};
@@ -183,6 +183,42 @@ both_layouts!(fan_out_runs_on_all_up_peers, |pool: Pool<
     assert!(result.skipped.is_empty());
     assert!(result.successes.iter().all(|(_, v)| *v == 1u32));
 });
+
+// ---------------------------------------------------------------------------
+// fan_out: a genuinely slow closure maps to FanOutError::Timeout (and NOT to
+// PeerGone). Guards the F-0002 split: timeout and peer-churn are distinct
+// failure kinds.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn fan_out_slow_closure_reports_timeout_not_peer_gone() {
+    let pool = mock_pool();
+    let node = test_node("slow@localhost");
+    pool.add_peer(node.clone()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(pool.healthy_count(), 1);
+
+    let result = pool
+        .fan_out(
+            |_adapter, _rpc| {
+                Box::pin(async move {
+                    // Outlast the per-peer deadline below.
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    1u32
+                })
+            },
+            Duration::from_millis(30),
+        )
+        .await;
+
+    assert!(result.successes.is_empty());
+    assert_eq!(result.failures.len(), 1, "got: {result:?}");
+    assert!(
+        matches!(result.failures[0].1, FanOutError::Timeout),
+        "slow closure must be Timeout, not PeerGone; got: {:?}",
+        result.failures[0].1
+    );
+}
 
 // ---------------------------------------------------------------------------
 // poll_events: PeerUp emitted on connect
