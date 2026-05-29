@@ -316,7 +316,7 @@ fn build_error_term(call: &ErpcCall, reason: Atom) -> Term {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_symbols::{NodeName, Pid};
+    use erly_symbols::Pid;
 
     fn atom(s: &str) -> Atom {
         Atom::from_utf8(s.as_bytes()).expect("valid atom")
@@ -461,8 +461,4 @@ mod tests {
             "frame args mismatch"
         );
     }
-
-    // Confirm the NodeName constructor used in tests compiles (it's visible
-    // only under #[cfg(test)] and must stay importable).
-    fn _use_node_name(_: NodeName) {}
 }
