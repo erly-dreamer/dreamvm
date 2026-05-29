@@ -1,7 +1,86 @@
+%% Exercises the type-test guard opcodes. Each BEAM type-test (is_integer,
+%% is_atom, is_number, is_float, is_list, is_tuple, is_binary, is_pid,
+%% is_reference, is_boolean, is_map, is_port) is a distinct opcode; testing
+%% only two of them lets a wrong dispatch on the rest go undetected.
+%%
+%% OTP source: erts/emulator/beam/emu/instrs.tab:927-1050 (the is_* test
+%% instructions). beam_common.c:1015-1019 (function_clause when no clause's
+%% guards hold).
+%%
+%% The original is_int/1, is_atom_/1, classify/1 are kept. Each new guard is
+%% exposed as a pair of nullary functions returning the guard's boolean result
+%% against an internally-constructed positive and negative term. Nullary
+%% functions keep the interp oracle (integer-only arg parser) able to drive
+%% every case, including those whose positive value is not an integer.
 -module(guards).
--export([is_int/1, is_atom_/1, classify/1]).
+-export([
+    is_int/1,
+    is_atom_/1,
+    classify/1,
+    classify_strict/1,
+    is_number_true/0,
+    is_number_false/0,
+    is_float_true/0,
+    is_float_false/0,
+    is_list_true/0,
+    is_list_false/0,
+    is_tuple_true/0,
+    is_tuple_false/0,
+    is_binary_true/0,
+    is_binary_false/0,
+    is_pid_true/0,
+    is_pid_false/0,
+    is_reference_true/0,
+    is_reference_false/0,
+    is_boolean_true/0,
+    is_boolean_false/0,
+    is_map_true/0,
+    is_map_false/0,
+    is_port_false/0
+]).
+
 is_int(X) -> is_integer(X).
 is_atom_(X) -> is_atom(X).
+
 classify(X) when is_integer(X) -> integer;
 classify(X) when is_atom(X) -> atom;
 classify(_) -> other.
+
+%% Strict variant: no catch-all clause. A non-integer, non-atom argument
+%% raises error:function_clause instead of being silently classified `other`,
+%% which is what exposes a guard-evaluation bug (the catch-all in classify/1
+%% masks the difference between "guard failed" and "guard succeeded wrongly").
+classify_strict(X) when is_integer(X) -> integer;
+classify_strict(X) when is_atom(X) -> atom.
+
+is_number_true() -> is_number(1.5).
+is_number_false() -> is_number(x).
+
+is_float_true() -> is_float(1.5).
+is_float_false() -> is_float(7).
+
+is_list_true() -> is_list([1, 2, 3]).
+is_list_false() -> is_list({1, 2}).
+
+is_tuple_true() -> is_tuple({1, 2}).
+is_tuple_false() -> is_tuple([1, 2]).
+
+is_binary_true() -> is_binary(<<"hi">>).
+is_binary_false() -> is_binary(x).
+
+is_pid_true() -> is_pid(self()).
+is_pid_false() -> is_pid(x).
+
+is_reference_true() -> is_reference(make_ref()).
+is_reference_false() -> is_reference(x).
+
+is_boolean_true() -> is_boolean(true).
+is_boolean_false() -> is_boolean(x).
+
+is_map_true() -> is_map(#{a => 1}).
+is_map_false() -> is_map(x).
+
+%% No positive case for is_port: constructing a live port needs a driver and
+%% is not stable across compiles. The false case still exercises the is_port
+%% test opcode against a non-port term.
+is_port_false() -> is_port(x).

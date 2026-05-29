@@ -9,6 +9,13 @@
 //! The v0.3 `gc_stress.beam` fixture runs an integer-arithmetic loop over
 //! 500 iterations to exercise the scheduler's slot-boundary GC trigger.
 //!
+//! Arithmetic coverage fixtures: `bignum_arith.beam` exercises bignum
+//! promotion and bignum-to-bignum limb-level arithmetic (small args whose
+//! results overflow i64); `float_arith.beam` exercises the float-arithmetic
+//! opcode family (a separate instruction set from integer arithmetic). The
+//! `guards.beam` fixture now exercises all ten type-test guard opcodes and a
+//! catch-all-free `classify_strict/1` that surfaces guard-failure semantics.
+//!
 //! ## v0.3 G1 fixtures: OTP behaviour acceptance
 //!
 //! The G1 set adds user-written callback-module fixtures and committed copies
@@ -110,6 +117,17 @@ static ETS_BASIC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_basic_test.b
 // ---------------------------------------------------------------------------
 
 static BIGNUM_LITERAL_BEAM: &[u8] = include_bytes!("../fixtures/bignum_literal.beam");
+
+// ---------------------------------------------------------------------------
+// Arithmetic coverage fixtures.
+// `bignum_arith` exercises bignum promotion (small operands -> bignum result)
+// and bignum-to-bignum limb-level arithmetic. `float_arith` exercises the
+// float-arithmetic opcode family (fadd/fsub/fmul/fdiv/trunc/round/float), an
+// instruction set entirely separate from the integer arithmetic path.
+// ---------------------------------------------------------------------------
+
+static BIGNUM_ARITH_BEAM: &[u8] = include_bytes!("../fixtures/bignum_arith.beam");
+static FLOAT_ARITH_BEAM: &[u8] = include_bytes!("../fixtures/float_arith.beam");
 
 // ---------------------------------------------------------------------------
 // v0.4 G3: hot reload polish fixture.
@@ -221,6 +239,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
         // BigInt ETF-literal loader coverage.
         "bignum_literal" => BIGNUM_LITERAL_BEAM,
+        // Arithmetic coverage: bignum promotion + bignum-to-bignum, floats.
+        "bignum_arith" => BIGNUM_ARITH_BEAM,
+        "float_arith" => FLOAT_ARITH_BEAM,
         // v0.4 G3: hot reload polish (code_change/3 callback chain).
         "g3_cc_error_test" => G3_CC_ERROR_TEST_BEAM,
         "g3_cc_exception_test" => G3_CC_EXCEPTION_TEST_BEAM,
@@ -287,12 +308,14 @@ pub fn fixture_path(name: &str) -> PathBuf {
 pub fn list_fixtures() -> &'static [&'static str] {
     &[
         "arith",
+        "bignum_arith",
         "bignum_literal",
         "compare",
         "cons_ops_test",
         "ets_basic_test",
         "exceptions",
         "factorial",
+        "float_arith",
         "fun_call_test",
         "function_clause_test",
         "g1_app",
@@ -407,8 +430,9 @@ mod tests {
         // + 1 A1d (recv_marker_test) + 1 A5 (ets_basic_test)
         // + 1 G3 (g3_code_change_test) + 3 C3 (g3_cc_{error,exception,undef}_test)
         // + 2 C4 (g4_max_restart_{sup,driver})
-        // + 1 bignum_literal (BigInt ETF-literal loader coverage) = 51.
-        assert_eq!(names.len(), 51, "expected 51 fixtures; got {names:?}");
+        // + 1 bignum_literal (BigInt ETF-literal loader coverage)
+        // + 2 arithmetic coverage (bignum_arith, float_arith) = 53.
+        assert_eq!(names.len(), 53, "expected 53 fixtures; got {names:?}");
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
@@ -485,12 +509,14 @@ mod tests {
         // OTP fixtures are accessed via otp_fixture_bytes() directly.
         for &name in &[
             "arith",
+            "bignum_arith",
             "bignum_literal",
             "compare",
             "cons_ops_test",
             "ets_basic_test",
             "exceptions",
             "factorial",
+            "float_arith",
             "fun_call_test",
             "function_clause_test",
             "g1_app",
