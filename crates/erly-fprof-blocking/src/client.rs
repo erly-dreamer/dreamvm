@@ -384,10 +384,14 @@ impl<A: Adapter> FprofClient<A> {
 
 /// Expect an `ok` atom reply from a BIF call.
 ///
-/// fprof's `trace/1` and `profile/0,1` return `ok` on success.
-/// `{badrpc, Reason}` is surfaced as `BadRpc` before any other pattern
-/// match so remote crashes are not conflated with legitimate reply shapes.
-/// Any other term is `UnexpectedReply`.
+/// fprof's `trace/1` and `profile/0,1` are specified as
+/// `ok | {error, Reason} | {'EXIT', Pid, Reason}` (`fprof.erl`).
+/// `{badrpc, Reason}` (including the `{'EXIT', _}` leg, which `rpc:call/4`
+/// wraps) is surfaced as `BadRpc` before any other pattern match so remote
+/// crashes are not conflated with legitimate reply shapes. The documented
+/// `{error, Reason}` contract leg becomes `OperationFailed` rather than
+/// being lumped in with malformed shapes; only genuinely unexpected terms
+/// are `UnexpectedReply`.
 fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofClientError> {
     if let Some(reason) = is_badrpc(&reply) {
         return Err(FprofClientError::BadRpc {
@@ -397,6 +401,18 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofClientError> {
     }
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        Term::Tuple(elements) => match elements.as_slice() {
+            [Term::Atom(tag), reason] if tag.as_str() == "error" => {
+                Err(FprofClientError::OperationFailed {
+                    call,
+                    reason: Box::new(reason.clone()),
+                })
+            }
+            _ => Err(FprofClientError::UnexpectedReply {
+                call,
+                term: Box::new(reply),
+            }),
+        },
         _ => Err(FprofClientError::UnexpectedReply {
             call,
             term: Box::new(reply),

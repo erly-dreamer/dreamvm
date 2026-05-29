@@ -40,9 +40,32 @@ pub enum FprofTokioClientError {
         reason: Box<Term>,
     },
 
+    /// fprof returned a documented `{error, Reason}` contract value.
+    ///
+    /// `fprof:trace/1` and `fprof:profile/0,1` are specified to return
+    /// `ok | {error, Reason} | {'EXIT', Pid, Reason}` (`fprof.erl`). The
+    /// `{error, Reason}` leg carries documented reasons such as
+    /// `already_tracing`, `not_tracing`, `already_profiling`,
+    /// `profiling_file`, `not_profiling`, `not_supported`, `empty_trace`,
+    /// `unknown_request`, and file-open failures -- these are the
+    /// function's contract, not malformed replies, so they get their own
+    /// variant rather than collapsing into [`UnexpectedReply`]. The reason
+    /// stays a [`Term`] because fprof's reason set is open (`result/1`
+    /// wraps arbitrary reasons). The `{'EXIT', _}` leg is surfaced as
+    /// [`BadRpc`](Self::BadRpc) by `rpc:call/4`'s exit wrapping.
+    #[error("fprof operation {call} failed: {reason:?}")]
+    OperationFailed {
+        /// The call site name (e.g. "fprof:trace/1 start").
+        call: &'static str,
+        /// The documented `{error, Reason}` reason term. Boxed so this
+        /// variant stays small.
+        reason: Box<Term>,
+    },
+
     /// RPC reply was an unexpected shape.
     ///
-    /// Fired when a call expected to return `ok` returns something else.
+    /// Fired when a call expected to return `ok` returns something other
+    /// than `ok` or the documented `{error, Reason}` contract leg.
     #[error("unexpected reply to {call}: {term:?}")]
     UnexpectedReply {
         /// The remote function whose reply was malformed.
@@ -160,6 +183,17 @@ mod tests {
         };
         let msg = err.to_string();
         assert!(msg.contains("fprof:trace/1"), "{msg}");
+    }
+
+    #[test]
+    fn operation_failed_displays_call_and_reason() {
+        let err = FprofTokioClientError::OperationFailed {
+            call: "fprof:trace/1 start",
+            reason: Box::new(Term::Atom(known_atom("already_tracing"))),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("fprof:trace/1 start"), "{msg}");
+        assert!(msg.contains("already_tracing"), "{msg}");
     }
 
     #[test]

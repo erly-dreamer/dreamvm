@@ -48,22 +48,23 @@ fn trace_start_ok_reply_returns_unit() {
 }
 
 #[test]
-fn trace_start_error_tuple_is_unexpected() {
-    let bad = Term::Tuple(vec![atom_term("error"), atom_term("noproc")]);
-    let (mut live, _sent) = build_live(vec![bad]);
+fn trace_start_error_tuple_is_operation_failed() {
+    // fprof's documented `{error, already_tracing}` contract value must
+    // surface as OperationFailed carrying the reason -- not collapse into
+    // UnexpectedReply, which would discard that the call hit a known,
+    // documented failure mode (`fprof.erl` spec: ok | {error, Reason}).
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("already_tracing")]);
+    let (mut live, _sent) = build_live(vec![reply]);
     let err = live
         .trace_start("test.trace", &FprofProcs::CallerSpawned)
         .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            FprofClientError::UnexpectedReply {
-                call: "fprof:trace/1 start",
-                ..
-            }
-        ),
-        "expected UnexpectedReply, got {err:?}"
-    );
+    match err {
+        FprofClientError::OperationFailed { call, reason } => {
+            assert_eq!(call, "fprof:trace/1 start");
+            assert_eq!(*reason, atom_term("already_tracing"));
+        }
+        other => panic!("expected OperationFailed, got {other:?}"),
+    }
 }
 
 #[test]
@@ -129,9 +130,26 @@ fn profile_ok_reply_returns_unit() {
 }
 
 #[test]
-fn profile_non_ok_is_unexpected() {
-    let bad = Term::Tuple(vec![atom_term("error"), atom_term("no_profile")]);
-    let (mut live, _sent) = build_live(vec![bad]);
+fn profile_error_tuple_is_operation_failed() {
+    // `{error, Reason}` from profile/0 is the documented contract leg, not
+    // an unexpected shape -- it surfaces as OperationFailed.
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("not_supported")]);
+    let (mut live, _sent) = build_live(vec![reply]);
+    let err = live.profile().unwrap_err();
+    match err {
+        FprofClientError::OperationFailed { call, reason } => {
+            assert_eq!(call, "fprof:profile/0");
+            assert_eq!(*reason, atom_term("not_supported"));
+        }
+        other => panic!("expected OperationFailed for profile/0, got {other:?}"),
+    }
+}
+
+#[test]
+fn profile_non_tuple_non_ok_is_unexpected() {
+    // A genuinely unexpected shape (neither `ok` nor a 2-tuple tagged
+    // `error`) still surfaces as UnexpectedReply.
+    let (mut live, _sent) = build_live(vec![atom_term("surprise")]);
     let err = live.profile().unwrap_err();
     assert!(
         matches!(

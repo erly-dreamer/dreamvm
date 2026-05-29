@@ -384,6 +384,13 @@ async fn drive_one_rpc<A: AsyncAdapter>(
 // ---------------------------------------------------------------------------
 
 /// Expect an `ok` atom reply from a BIF call.
+///
+/// fprof's `trace/1` and `profile/0,1` are specified as
+/// `ok | {error, Reason} | {'EXIT', Pid, Reason}` (`fprof.erl`).
+/// `{badrpc, Reason}` (including the `{'EXIT', _}` leg, which `rpc:call/4`
+/// wraps) is surfaced as `BadRpc` first. The documented `{error, Reason}`
+/// contract leg becomes `OperationFailed`; only genuinely unexpected terms
+/// are `UnexpectedReply`.
 fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofTokioClientError> {
     if let Some(reason) = is_badrpc(&reply) {
         return Err(FprofTokioClientError::BadRpc {
@@ -393,6 +400,18 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofTokioClientErro
     }
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        Term::Tuple(elements) => match elements.as_slice() {
+            [Term::Atom(tag), reason] if tag.as_str() == "error" => {
+                Err(FprofTokioClientError::OperationFailed {
+                    call,
+                    reason: Box::new(reason.clone()),
+                })
+            }
+            _ => Err(FprofTokioClientError::UnexpectedReply {
+                call,
+                term: Box::new(reply),
+            }),
+        },
         _ => Err(FprofTokioClientError::UnexpectedReply {
             call,
             term: Box::new(reply),

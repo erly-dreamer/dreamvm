@@ -38,6 +38,10 @@ fn badrpc(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("badrpc"), reason])
 }
 
+fn error_tuple(reason: &str) -> Term {
+    Term::Tuple(vec![atom_term("error"), atom_term(reason)])
+}
+
 fn build_live(replies: Vec<Term>) -> FprofTokioClient<MockAsyncAdapter> {
     let (adapter, _sent) = MockAsyncAdapter::new(replies);
     FprofTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
@@ -78,6 +82,25 @@ async fn trace_start_non_ok_atom_is_unexpected() {
         ),
         "expected UnexpectedReply, got {err:?}"
     );
+}
+
+#[tokio::test]
+async fn trace_start_error_tuple_is_operation_failed() {
+    // fprof's documented `{error, already_tracing}` contract value must
+    // surface as OperationFailed carrying the reason -- not collapse into
+    // UnexpectedReply, which discards that the call hit a known failure.
+    let live = build_live(vec![error_tuple("already_tracing")]);
+    let err = live
+        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .await
+        .unwrap_err();
+    match err {
+        FprofTokioClientError::OperationFailed { call, reason } => {
+            assert_eq!(call, "fprof:trace/1 start");
+            assert_eq!(*reason, atom_term("already_tracing"));
+        }
+        other => panic!("expected OperationFailed, got {other:?}"),
+    }
 }
 
 #[tokio::test]
