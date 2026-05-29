@@ -115,13 +115,13 @@ pub struct EprofPattern {
 }
 
 pub enum PatternPart { Any, Atom(Atom) }
-pub enum PatternArity { Any, Exact(u32) }
+pub enum PatternArity { Any, Exact(u8) }
 
 impl EprofPattern {
     pub const ANY: Self;
     pub fn module(name: Atom) -> Self;
     pub fn module_function(module: Atom, function: Atom) -> Self;
-    pub fn mfa(module: Atom, function: Atom, arity: u32) -> Self;
+    pub fn mfa(module: Atom, function: Atom, arity: u8) -> Self;
 }
 
 pub struct EprofClient<A: Adapter = DistConnection> { /* private */ }
