@@ -88,7 +88,7 @@ type system enforces it.
 ### Error type
 
 `CodeClientError` wraps `CodeError` via an explicit `From<CodeError>` impl
-and adds blocking-layer failure modes. Six variants:
+and adds blocking-layer failure modes. Seven variants:
 
 - `Connect(DistBlockingError)` -- dist handshake failed.
 - `Adapter(Box<dyn Error + Send + Sync>)` -- mid-call control-plane
@@ -101,6 +101,8 @@ and adds blocking-layer failure modes. Six variants:
   non-BadRpc codec error.
 - `RpcTimeout { call }` -- round-trip exceeded the 5-second budget.
 - `NodeDown { call }` -- dist channel closed before reply arrived.
+- `ZeroCreation(erly_rpc::ZeroCreation)` -- the supplied
+  `HandshakeIdentity` carried `creation == 0`, which is invalid per ADR 0012.
 
 No `ModuleNotLoaded` or similar BIF-specific error variants: BIF-side
 outcomes (module not found, blocked by process) are typed reply values in
