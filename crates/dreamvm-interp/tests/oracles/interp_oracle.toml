@@ -318,6 +318,43 @@ function = "badfun_raises"
 args = []
 expected_value = "badfun_caught"
 
+# apply_nonfun/0: erlang:apply/2 with a non-fun target.
+#
+# Locks in the apply badarg contract DREAM mirrors from OTP bif.c apply_2:
+# applying a non-fun raises error:{badfun, NotAFun}. The fixture catches
+# {Class, Reason} and returns it, so the oracle pins the full reason term.
+#
+# Verified against OTP 28.3:
+#   erlang:apply(42, []) -> error:{badfun, 42}  (caught as {error, {badfun, 42}})
+#
+# OTP source: erts/emulator/beam/bif.c apply_2; error.h BADFUN.
+[[entries]]
+name = "fun_call_test_apply_nonfun"
+fixture = "fun_call_test"
+function = "apply_nonfun"
+args = []
+expected_value = "{error, {badfun, 42}}"
+
+# apply_badarity/0: erlang:apply/2 with a fun applied at the wrong arity.
+#
+# Applying a 1-arity fun with 2 args raises error:{badarity, {Fun, Args}}.
+# The fun term inside the reason is opaque (carries a closure value that is
+# not stable across compiles), so the fixture catches error:{badarity, _}
+# precisely and returns an atom -- the catch pattern itself asserts the
+# class and the {badarity, _} reason tag.
+#
+# Verified against OTP 28.3:
+#   erlang:apply(fun(X) -> X end, [1, 2])
+#     -> error:{badarity, {Fun, [1, 2]}}  (caught as badarity_caught)
+#
+# OTP source: erts/emulator/beam/bif.c apply_2; beam_common.c call_fun badarity.
+[[entries]]
+name = "fun_call_test_apply_badarity"
+fixture = "fun_call_test"
+function = "apply_badarity"
+args = []
+expected_value = "badarity_caught"
+
 # ---------------------------------------------------------------------------
 # wait_timeout_test fixture: poll/0 (v0.4 A1a -- wait_timeout opcode)
 #

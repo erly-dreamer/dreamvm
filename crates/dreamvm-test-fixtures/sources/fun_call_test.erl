@@ -7,9 +7,12 @@
 %%   compose/2            -- call_fun2: higher-order; apply a fun to a value.
 %%   apply_local/2        -- apply opcode: erlang:apply/3 lowered to apply.
 %%   badfun_raises/0      -- error:badfun raised when non-fun is called.
+%%   apply_nonfun/0       -- erlang:apply/2 with a non-fun -> error:{badfun, _}.
+%%   apply_badarity/0     -- erlang:apply/2 with a wrong-arity fun -> error:{badarity, _}.
 -module(fun_call_test).
 -export([make_fun/0, make_fun_env/1, call_local_fun/1,
-         compose/2, apply_local/2, badfun_raises/0]).
+         compose/2, apply_local/2, badfun_raises/0,
+         apply_nonfun/0, apply_badarity/0]).
 
 %% make_fun/0
 %% Creates a fun with no captured variables and calls it.
@@ -53,4 +56,30 @@ badfun_raises() ->
         NotAFun()
     catch
         error:{badfun, _} -> badfun_caught
+    end.
+
+%% apply_nonfun/0
+%% erlang:apply/2 with a non-fun target raises error:{badfun, NotAFun}.
+%% This is the apply badarg contract DREAM's apply path mirrors from OTP
+%% bif.c apply_2. Returns the caught {Class, Reason} so the differential
+%% oracle can assert the exact class and reason against C BEAM.
+%% Verified OTP 28.3: erlang:apply(42, []) -> error:{badfun, 42}.
+apply_nonfun() ->
+    NotAFun = 42,
+    try erlang:apply(NotAFun, [])
+    catch
+        Class:Reason -> {Class, Reason}
+    end.
+
+%% apply_badarity/0
+%% erlang:apply/2 with a fun applied at the wrong arity raises
+%% error:{badarity, {Fun, Args}}. Verified OTP 28.3:
+%% erlang:apply(fun(X) -> X end, [1, 2]) -> error:{badarity, {Fun, [1, 2]}}.
+%% The oracle asserts the class and the reason tag; the fun term inside the
+%% reason tuple is opaque and not pinned.
+apply_badarity() ->
+    F = fun(X) -> X end,
+    try erlang:apply(F, [1, 2])
+    catch
+        error:{badarity, _} -> badarity_caught
     end.
