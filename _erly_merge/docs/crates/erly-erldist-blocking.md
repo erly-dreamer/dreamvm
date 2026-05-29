@@ -224,8 +224,9 @@ A single call performs the full setup:
      `DistBlockingError::AuthFailed { stage }`.
    - `HandshakeEvent::UnsupportedVersion { peer_supports }` ->
      `DistBlockingError::PeerVersionTooOld { peer_supports }`.
-   - `HandshakeEvent::MissingMandatoryFlag { flag }` ->
-     `DistBlockingError::MissingMandatoryFlag { flag }`.
+   - `HandshakeEvent::MissingMandatoryFlag { flag }` (one per
+     absent flag) accumulate into a single
+     `DistBlockingError::MissingMandatoryFlags { missing }`.
    - `HandshakeEvent::Closed { reason }` ->
      `DistBlockingError::ClosedDuringHandshake { reason }`.
 4. **Promote.** Calls `Handshake::into_connection` to get the
@@ -752,7 +753,7 @@ pub enum DistBlockingError {
     ClosedDuringHandshake { reason: erly_erldist::CloseReason },
     AuthFailed { stage: erly_erldist::AuthStage },
     PeerVersionTooOld { peer_supports: Option<u16> },
-    MissingMandatoryFlag { flag: erly_erldist::DFlag },
+    MissingMandatoryFlags { missing: erly_erldist::DFlags },
     DecodeAfterHandshake { source: erly_erldist::DistError },
     WriteBufferFull { pending_bytes: usize },
     PeerNotResponding,
