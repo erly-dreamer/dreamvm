@@ -110,6 +110,29 @@ The continuous accept *loop* (folding `accept_one` results into a unified
 multi-peer pool alongside outbound `DistClient` connections) is C3; C2 ships the
 single-accept primitive and the held registration.
 
+### pg-scope wiring (C7 + ERLY-4 cross-node convergence)
+
+The coordinator optionally owns a `dreamvm-host-runtime` pg host and drives its
+cross-node lifecycle and protocol I/O (downward L9 -> L8):
+
+- `DreamNode::attach_pg_host(handle, outbound)` -- attach a supervised pg host's
+  `PgHostHandle` plus its `PgOutboundEvents` receiver. After this, a peer joining
+  the pool fires `peer_connected` (the host probes it with `discover`) and a
+  peer's nodedown fires `peer_disconnected` (the host drops that peer's overlay
+  contribution).
+- `DreamNode::send_pg_protocol(peer, scope, term, from)` -- directed REG_SEND to
+  the scope name on one peer; `broadcast` fans out to all. The transport the
+  host's protocol messages ride.
+- **Outbound capture re-emission (ERLY-4).** The host's *self-initiated*
+  `discover` / `local_data` / `update` sends are produced inside its Mode-A erly
+  node (no peer transport) and would otherwise be dropped. The host task
+  captures them (erly `Node::enable_outbound_capture`) and surfaces them as
+  `PgOutbound`s; the coordinator drains the `PgOutboundEvents` receiver in its
+  drive paths (`connect` / `accept_one` / `accept_loop` / `poll_all`,
+  `flush_pg_outbound`) and re-emits each as a REG_SEND to the scope name on the
+  peer. This is the leg that closes the two-live-node convergence loop
+  (`tests/pg_cross_node_convergence.rs`).
+
 ### Added at v0.5 C3 (unified multi-peer cluster pool + accept loop)
 
 The coordinator now holds ONE pool keyed by node name that merges

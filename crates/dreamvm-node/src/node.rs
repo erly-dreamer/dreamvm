@@ -94,11 +94,11 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::client::DistClient;
 use dreamvm_distribution::server::DistServer;
-use dreamvm_distribution::term_conv::dream_to_etf;
+use dreamvm_distribution::term_conv::{dream_to_etf, etf_to_dream};
 use dreamvm_distribution::{
     DistError, DistListenerHandle, DistTlsConfig, LocalNodeIdentity, NodeDownCause, PeerConnection,
 };
-use dreamvm_host_runtime::PgHostHandle;
+use dreamvm_host_runtime::{PgHostHandle, PgOutboundEvents};
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{ExitReason, ProcessTable};
 use dreamvm_term::{Pid as DreamPid, Repr, Term};
@@ -299,6 +299,15 @@ pub struct DreamNode {
     /// removes that peer's overlay contribution). `None` for a node with no pg
     /// host -- the hooks are then no-ops.
     pg_host: Option<PgHostHandle>,
+    /// The pg host's outbound-protocol receiver, paired with `pg_host`.
+    ///
+    /// The host's self-initiated `discover` / `local_data` / `update` sends are
+    /// captured off its Mode-A erly node and surface here as `PgOutbound`s. The
+    /// coordinator drains this in its drive paths (`connect` / `accept*` /
+    /// `poll_all`) and re-emits each as a REG_SEND to the scope name on the peer
+    /// over DREAM's distribution -- the leg that closes cross-node convergence
+    /// (ERLY-4 / G1). `None` whenever `pg_host` is `None`.
+    pg_outbound: Option<PgOutboundEvents>,
 }
 
 impl DreamNode {
@@ -363,6 +372,7 @@ impl DreamNode {
             tls: None,
             node_monitors: Vec::new(),
             pg_host: None,
+            pg_outbound: None,
         })
     }
 
@@ -433,7 +443,7 @@ impl DreamNode {
     }
 
     /// Attach a supervised pg host so the coordinator drives its cross-node
-    /// peer lifecycle (v0.5 C7).
+    /// peer lifecycle and outbound protocol re-emission (v0.5 C7 / ERLY-4).
     ///
     /// After this, every peer that joins the pool fires `peer_connected` on the
     /// host (the host probes the peer with `discover`), and a peer's nodedown
@@ -444,11 +454,21 @@ impl DreamNode {
     /// (`dreamvm_distribution::router`), and for calling
     /// `PgHostHandle::enable_peer_broadcast` once at start.
     ///
+    /// `outbound` is the host's [`PgOutboundEvents`] receiver (returned by
+    /// `PgHostHandle::spawn`). The coordinator drains it in its drive paths
+    /// (`connect` / `accept*` / `poll_all`) and re-emits each captured
+    /// `discover` / `local_data` / `update` send as a REG_SEND to the scope name
+    /// on the peer -- the OUTBOUND leg that closes cross-node convergence. The
+    /// host's own Mode-A erly node cannot carry these (DREAM owns the wire), so
+    /// without draining this receiver a peer never learns this node's pg members
+    /// and `get_members` stays local-only.
+    ///
     /// The host runs at layer 8; the coordinator (layer 9) owning this handle is
     /// a downward dependency, the same direction as the C4 nodedown seam note
     /// in `docs/crates/dreamvm-host-runtime.md`.
-    pub fn attach_pg_host(&mut self, handle: PgHostHandle) {
+    pub fn attach_pg_host(&mut self, handle: PgHostHandle, outbound: PgOutboundEvents) {
         self.pg_host = Some(handle);
+        self.pg_outbound = Some(outbound);
     }
 
     /// Whether a pg host is attached (tests / diagnostics).
@@ -665,6 +685,7 @@ impl DreamNode {
         // The acceptor/listener &mut borrows end here; the pg-host hook borrows
         // `&self`, so it must run after the match-bound borrows are released.
         self.notify_pg_peer_connected(&node);
+        self.flush_pg_outbound().await?;
         Ok(node)
     }
 
@@ -729,6 +750,7 @@ impl DreamNode {
                         },
                     );
                     self.notify_pg_peer_connected(&node);
+                    self.flush_pg_outbound().await?;
                     accepted.push(node);
                 }
                 // idle_timeout elapsed with no peer: stop this loop invocation.
@@ -791,6 +813,10 @@ impl DreamNode {
             },
         );
         self.notify_pg_peer_connected(peer_node);
+        // Flush any outbound sends already queued by the host (e.g. from a
+        // prior peer's exchange). The discover probe just fired is produced
+        // asynchronously and lands on a later `poll_all` drain.
+        self.flush_pg_outbound().await?;
         Ok(())
     }
 
@@ -802,6 +828,60 @@ impl DreamNode {
         if let Some(host) = &self.pg_host {
             let _ = host.peer_connected(peer_node);
         }
+    }
+
+    /// Drain the attached pg host's captured outbound sends and re-emit each as
+    /// a REG_SEND to the scope name on the target peer.
+    ///
+    /// This is the OUTBOUND half of the cross-node convergence loop (ERLY-4):
+    /// the host's self-initiated `discover` / `local_data` / `update` sends ride
+    /// DREAM's distribution here, because the host's own Mode-A erly node has no
+    /// peer transport. Called in the coordinator's drive paths (`connect` /
+    /// `accept*` / `poll_all`).
+    ///
+    /// The host produces these asynchronously (a `peer_connected` probe, an
+    /// inbound discover's reply, a local join/leave delta), so the queue is
+    /// usually populated a cycle or two after the triggering event; driving this
+    /// from the repeated `poll_all` is what lets the exchange converge. A send
+    /// to a peer no longer in the pool is dropped (the peer left between the
+    /// host producing the send and us draining it -- the overlay reconciles on
+    /// the next sync); any other send error is surfaced.
+    ///
+    /// No-op when no pg host is attached.
+    ///
+    /// # OTP citation
+    ///
+    /// `data_publisher.erl::do_send/2` addresses every outbound protocol message
+    /// to `{Scope, Node}` via `erlang:send/2`, encoded as `DOP_REG_SEND`
+    /// (`dist.c` `DOP_REG_SEND`).
+    async fn flush_pg_outbound(&mut self) -> Result<(), NodeCoordError> {
+        let sends = match &self.pg_outbound {
+            Some(outbound) => outbound.drain(),
+            None => return Ok(()),
+        };
+        for send in sends {
+            // The host emits ETF; convert to a DREAM term against the shared
+            // atom table (the same table C7's inbound path converts against).
+            let term = match etf_to_dream(&send.term, &self.atom_table) {
+                Ok(t) => t,
+                // A term we cannot represent is not a protocol message we can
+                // re-emit; the host would not have produced one, so this is a
+                // belt-and-braces drop rather than a hard error.
+                Err(_) => continue,
+            };
+            let from = DreamPid::new(send.from);
+            match self
+                .send_pg_protocol(&send.peer_node, &send.scope_name, &term, &from)
+                .await
+            {
+                Ok(()) => {}
+                // The peer left the pool between the host producing this send
+                // and us draining it; the overlay reconciles on the next sync.
+                Err(NodeCoordError::NoConnection { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// Returns `true` if the pool holds a connection to the given peer.
@@ -1249,6 +1329,14 @@ impl DreamNode {
             }
             self.pool.remove(&node);
         }
+
+        // --- Phase 4: flush the pg host's self-initiated outbound sends. ---
+        // The host produces discover / local_data / update asynchronously in
+        // response to peer connects and inbound protocol; draining here each
+        // cycle re-emits them over the wire, closing the convergence loop
+        // (ERLY-4). Done after pool removals so a send never targets a peer we
+        // just dropped.
+        self.flush_pg_outbound().await?;
 
         Ok(total)
     }

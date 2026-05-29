@@ -1,0 +1,269 @@
+//! ERLY-4 / G1: two live DREAM nodes converge pg membership over the wire.
+//!
+//! # What this proves (the closed loop C7 could not)
+//!
+//! C7 proved each seam in isolation: an inbound REG_SEND to the scope name
+//! reaches `handle_peer_message`, and `send_pg_protocol` flushes a REG_SEND to a
+//! peer. But it could not prove the *self-initiated* outbound leg -- the host's
+//! `discover` / `local_data` / `update` sends -- because those are produced
+//! inside the host's Mode-A erly node, which has no peer transport, so erly
+//! dropped them silently. The fix (ERLY-4) captures them off the Mode-A node and
+//! re-emits them over DREAM's distribution.
+//!
+//! This test runs TWO real `DreamNode`s against a real private `epmd` over real
+//! dist, each hosting a real `erly-pg-host-tokio` `PgHost` (no mocking). It
+//! asserts the headline G1 property: a pid joined to a group on one node appears
+//! in the *other* node's `get_members` for that group -- observed over the wire,
+//! in both directions.
+//!
+//! Two scenarios, mirroring OTP `pg`'s two convergence paths:
+//!
+//! 1. **join-then-connect** -- node A joins a member, *then* B connects. A's
+//!    `local_data` reply to B's discover carries the member (the full-snapshot
+//!    sync-on-connect path).
+//! 2. **connect-then-join** -- B joins a member *after* the cluster is formed.
+//!    B's `update` delta broadcast carries it (the incremental path).
+//!
+//! Self-skips when `epmd` is absent on PATH (headless CI convention). Run:
+//!   cargo test -p dreamvm-node --test pg_cross_node_convergence
+//!
+//! # OTP reference
+//!
+//! `pg.erl` / `data_publisher.erl`: a scope process broadcasts `discover` on
+//! nodeup, replies to a peer's `discover` with its full `local_data` snapshot,
+//! and broadcasts `update` deltas on local join/leave. `get_members/2` returns
+//! the merged local + remote overlay (`pg.erl::get_members/2` lines 357-375).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_host_runtime::{PgHostHandle, SupervisedPgHost};
+use dreamvm_node::DreamNode;
+use dreamvm_process::ProcessTable;
+use dreamvm_rust_process::{RustProcessHost, spawn_rust_process};
+use erly_etf::Term as EtfTerm;
+use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
+
+mod common;
+use common::{EpmdGuard, epmd_available, free_port};
+
+const COOKIE: &str = "pg_converge_cookie";
+const SCOPE: &str = "pg";
+const GROUP: &str = "g";
+
+fn erl_atom(name: &str) -> ErlAtom {
+    ErlAtom::from_utf8(name.as_bytes()).expect("valid atom")
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime builds")
+}
+
+/// A local member pid on `node`: its node part is `node`, so the host's
+/// `ensure_local` check (`pid.node() == host_node.name()`) passes. Creation 1
+/// matches the host node's creation (`host_node_config`).
+fn local_member(node: &str, id: u32) -> ErlPid {
+    ErlPid::new(erl_atom(node), id, 0, 1)
+}
+
+/// Everything a DREAM node needs to participate in the pg overlay: the
+/// coordinator, its shared process table, the supervising host process (driven
+/// each cycle so inbound REG_SENDs are fed into the host), and the host handle
+/// (for `join` / `get_members`).
+struct PgNode {
+    node: DreamNode,
+    table: ProcessTable,
+    host_drive: RustProcessHost<SupervisedPgHost>,
+    handle: PgHostHandle,
+}
+
+impl PgNode {
+    /// One cluster service cycle: drive the wire (route inbound REG_SENDs into
+    /// the host process mailbox + flush the host's outbound sends) then drive
+    /// the host process (feed routed terms into `handle_peer_message`).
+    async fn pump(&mut self) {
+        let _ = self
+            .node
+            .poll_all(&mut self.table)
+            .await
+            .expect("poll_all drives every peer");
+        self.host_drive.drive(&mut self.table);
+    }
+
+    fn members(&self) -> Vec<ErlPid> {
+        self.handle
+            .get_members(EtfTerm::Atom(erl_atom(GROUP)))
+            .expect("get_members")
+    }
+}
+
+/// Build a DREAM node hosting a pg scope: spawn the host task, register the
+/// scope name -> the supervised host process in the shared table, attach the
+/// host (handle + outbound receiver) to the coordinator, and enable peer
+/// broadcast. `runtime` is the tokio runtime the host task runs on; this is
+/// called from the sync test body (PgHostHandle::spawn block_ons internally).
+fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Handle) -> PgNode {
+    let atom_table = Arc::new(AtomTable::new(1024));
+    let mut table = ProcessTable::new(Arc::clone(&atom_table));
+
+    let (handle, _events, outbound) =
+        PgHostHandle::spawn(node_name, COOKIE, erl_atom(SCOPE), rt.clone())
+            .expect("pg host task spawns");
+    handle
+        .enable_peer_broadcast()
+        .expect("enable_peer_broadcast");
+
+    // The supervised host process: registered under the scope name so inbound
+    // REG_SENDs to the scope resolve to it, and driven each cycle to feed terms
+    // into the host. Its drive handle is held by the PgNode.
+    let supervised = SupervisedPgHost::new(handle.clone(), Arc::clone(&atom_table));
+    let (host_pid, host_drive) = spawn_rust_process(
+        supervised,
+        dreamvm_process::SpawnOpts::default(),
+        &mut table,
+    );
+    let scope_idx = atom_table.intern(SCOPE).expect("intern scope");
+    table
+        .register_name(scope_idx, host_pid)
+        .expect("register scope name");
+
+    let mut node = DreamNode::with_epmd(node_name, COOKIE, Arc::clone(&atom_table), epmd_addr)
+        .expect("valid node name")
+        .with_visibility(true);
+    node.attach_pg_host(handle.clone(), outbound);
+
+    PgNode {
+        node,
+        table,
+        host_drive,
+        handle,
+    }
+}
+
+#[test]
+fn two_dream_nodes_converge_pg_membership_over_the_wire() {
+    if !epmd_available() {
+        return;
+    }
+    let epmd_port = free_port();
+    let daemon = match EpmdGuard::start(epmd_port) {
+        Some(d) => d,
+        None => {
+            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            return;
+        }
+    };
+    let epmd_addr = daemon.addr();
+
+    let node_a_name = "dream_pg_a@127.0.0.1";
+    let node_b_name = "dream_pg_b@127.0.0.1";
+
+    let rt = runtime();
+    // The query/join handle methods block the calling thread on a oneshot via
+    // the runtime (`block_on`), so they MUST run on the test thread, never from
+    // inside an async context. The coordinator's async work (listen / connect /
+    // accept / poll_all) runs via `rt.block_on` in small steps; the sync
+    // `join` / `get_members` calls sit between those steps on this thread. That
+    // split is exactly how a real DREAM scheduler drives it: the BIF surface is
+    // synchronous, the wire is async.
+    let mut a = build_pg_node(node_a_name, epmd_addr, rt.handle());
+    let mut b = build_pg_node(node_b_name, epmd_addr, rt.handle());
+
+    // --- Scenario 1: join-then-connect (sync-on-connect via local_data). ---
+    // A joins a local member BEFORE the cluster is formed. When B connects, A's
+    // local_data reply to B's discover must carry the member.
+    let a_member = local_member(node_a_name, 100);
+    a.handle
+        .join(EtfTerm::Atom(erl_atom(GROUP)), vec![a_member.clone()])
+        .expect("A joins its local member");
+
+    // Form the cluster: B listens + registers with EPMD, A dials B while B
+    // accepts concurrently.
+    let b_port = rt
+        .block_on(b.node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap()))
+        .expect("B listens + registers with EPMD");
+    assert!(b_port > 0, "B got a real listen port");
+
+    rt.block_on(async {
+        let connect_a = a.node.connect(node_b_name, &mut a.table);
+        let accept_b = b.node.accept_one();
+        let (ca, ab) = tokio::join!(connect_a, accept_b);
+        ca.expect("A dials B via EPMD");
+        let accepted = ab.expect("B accepts A");
+        assert_eq!(accepted, node_a_name, "B accepted A");
+    });
+    assert!(a.node.is_connected(node_b_name), "A holds B in its pool");
+    assert!(b.node.is_connected(node_a_name), "B holds A in its pool");
+
+    // Converge: B must learn A's member through the discover/local_data
+    // exchange, observed over the wire.
+    for _ in 0..100 {
+        rt.block_on(async {
+            a.pump().await;
+            b.pump().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        });
+        if b.members().contains(&a_member) {
+            break;
+        }
+    }
+    assert!(
+        b.members().contains(&a_member),
+        "node B's get_members must converge to include node A's joined pid \
+         (the cross-node sync-on-connect leg). B sees: {:?}",
+        b.members()
+    );
+
+    // --- Scenario 2: connect-then-join (incremental update delta). ---
+    // B joins a NEW local member now that the cluster is formed. A must learn it
+    // through B's update broadcast.
+    let b_member = local_member(node_b_name, 200);
+    b.handle
+        .join(EtfTerm::Atom(erl_atom(GROUP)), vec![b_member.clone()])
+        .expect("B joins its local member after cluster formation");
+
+    for _ in 0..100 {
+        rt.block_on(async {
+            a.pump().await;
+            b.pump().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        });
+        if a.members().contains(&b_member) {
+            break;
+        }
+    }
+    assert!(
+        a.members().contains(&b_member),
+        "node A's get_members must converge to include node B's post-connect \
+         join (the incremental update leg). A sees: {:?}",
+        a.members()
+    );
+
+    // Both directions hold simultaneously: the overlay is symmetric. A sees its
+    // own local member plus B's; B sees its own plus A's.
+    assert!(
+        a.members().contains(&a_member) && a.members().contains(&b_member),
+        "A's overlay = local + remote: {:?}",
+        a.members()
+    );
+    assert!(
+        b.members().contains(&a_member) && b.members().contains(&b_member),
+        "B's overlay = local + remote: {:?}",
+        b.members()
+    );
+
+    // Clean teardown.
+    rt.block_on(async {
+        a.node.disconnect(node_b_name).await;
+        b.node.disconnect(node_a_name).await;
+    });
+    b.node.stop_listening();
+    a.handle.shutdown();
+    b.handle.shutdown();
+}

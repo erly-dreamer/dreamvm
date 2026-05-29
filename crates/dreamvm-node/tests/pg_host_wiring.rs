@@ -88,7 +88,7 @@ fn inbound_reg_send_to_scope_reaches_handle_peer_message() {
 
     // Spawn the supervised pg host and register the scope name -> its pid, so
     // an inbound REG_SEND to the scope name resolves to it (as the router does).
-    let (handle, _events) =
+    let (handle, _events, _outbound) =
         PgHostHandle::spawn(HOST_NODE, COOKIE, erl_atom(SCOPE), rt.handle().clone())
             .expect("host task spawns");
     handle
@@ -182,7 +182,7 @@ fn host_bif_get_members_reads_the_inbound_overlay() {
     let rt = runtime();
     let atom_table = Arc::new(AtomTable::new(1024));
 
-    let (handle, _events) =
+    let (handle, _events, _outbound) =
         PgHostHandle::spawn(HOST_NODE, COOKIE, erl_atom(SCOPE), rt.handle().clone())
             .expect("host task spawns");
     handle.enable_peer_broadcast().expect("enable");
@@ -273,7 +273,7 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
     // block_on internally, which panics if called from within an executor. The
     // host runs on `rt`; the node work below runs inside `rt.block_on`.
     let rt = runtime();
-    let (handle, _events) =
+    let (handle, _events, outbound) =
         PgHostHandle::spawn(HOST_NODE, COOKIE, erl_atom(SCOPE), rt.handle().clone())
             .expect("host spawns");
     handle.enable_peer_broadcast().expect("enable");
@@ -286,7 +286,7 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
         let mut node = DreamNode::with_epmd(HOST_NODE, COOKIE, Arc::clone(&atom_table), epmd_addr)
             .expect("valid node name")
             .with_visibility(true);
-        node.attach_pg_host(handle.clone());
+        node.attach_pg_host(handle.clone(), outbound);
         assert!(node.has_pg_host(), "pg host attached");
 
         // An erly acceptor DREAM dials out to.

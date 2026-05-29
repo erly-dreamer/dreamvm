@@ -131,29 +131,35 @@ Mode-A erly node, which has no transport):
   and feeds it into `PgHost::handle_peer_message` (the discover / local_data /
   update state machine). Proven end to end in
   `dreamvm-node/tests/pg_host_wiring.rs`.
-- **Outbound:** `DreamNode::send_pg_protocol` (single-peer) and `broadcast`
-  (fan-out) flush a REG_SEND to the scope name on a peer -- the leg the host's
-  protocol messages ride. The outbound test in `pg_host_wiring.rs` proves a
-  REG_SEND to the scope name reaches a real erly peer over the wire.
+- **Outbound (directed):** `DreamNode::send_pg_protocol` (single-peer) and
+  `broadcast` (fan-out) flush a REG_SEND to the scope name on a peer -- the leg
+  the host's protocol messages ride. The outbound test in `pg_host_wiring.rs`
+  proves a REG_SEND to the scope name reaches a real erly peer over the wire.
+- **Outbound (self-initiated) -- convergence closed (ERLY-4):** the host's own
+  `discover` / `local_data` / `update` sends are produced inside its Mode-A
+  erly node (no peer transport). They are captured via the erly
+  `Node::enable_outbound_capture` seam, surfaced to the coordinator as
+  `PgOutbound`s (`dreamvm-host-runtime`'s `PgOutboundEvents`), and re-emitted by
+  `DreamNode` as REG_SENDs to the scope name on the peer in its drive paths
+  (`connect` / `accept*` / `poll_all`). This is the leg C7 left dropping
+  silently; it now closes the loop.
 - **Peer lifecycle:** `DreamNode` (L9) owns an optional `PgHostHandle` and
   drives `peer_connected` on dial/accept and `peer_disconnected` on nodedown
   (the C4 seam), downward L9 -> L8.
 
-### Deferred to G1 (engineering reason, not "later")
+### Two-live-DREAM-node convergence (closed, ERLY-4)
 
-- **Full two-live-DREAM-node convergence over the socket.** The host's
-  *self-initiated* outbound sends (its `on_discover` reply, `broadcast_update`
-  fan-out) are produced *inside* `PgHost` via its Mode-A erly `node.send`,
-  which has no transport, and `erly-pg-host-tokio`'s protocol *encoders* are
-  private to that crate (only `decode_peer_message` is exported). So DREAM
-  cannot capture or re-encode those self-initiated terms without an erly hook
-  (a peer-outbound seam on the host node). C7 proves both legs DREAM owns
-  (inbound REG_SEND -> `handle_peer_message`; outbound REG_SEND -> peer) and
-  the merged-overlay reads; the full 3-node acceptance (a join on node A
-  observed in `get_members` on node B over the socket) is G1's harness, which
-  also exercises the erly outbound seam once it lands. Engineering reason: the
-  missing piece is an upstream erly capability, not DREAM wiring, and the
-  acceptance harness is the right place to assert the live round-trip.
+The full cross-node round-trip -- a pid joined to a group on node A appears in
+node B's `get_members` over the wire, and vice versa -- is proven by the
+load-bearing two-node test `dreamvm-node/tests/pg_cross_node_convergence.rs`
+(real private EPMD, real dist, two real `DreamNode`s each hosting a real
+`erly-pg-host-tokio` `PgHost`, no mocking). It covers both convergence paths:
+join-then-connect (the host's `local_data` snapshot reply to a peer's discover)
+and connect-then-join (the incremental `update` delta broadcast). The 3-node
+acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
+
+### Notes
+
 - **Differential oracle**: committed at `tests/oracles/pg_oracle.toml`,
   spot-checked by `cargo xtask gen-pg-oracle` against a live single-node pg
   scope on the pinned OTP. OTP's `pg` is a local-ETS module, so one node fully

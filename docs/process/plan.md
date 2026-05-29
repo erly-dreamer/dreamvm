@@ -138,6 +138,17 @@ C-tier (dist/cluster; C1->C2->C3 sequential; C4,C5 parallel):
   See `docs/crates/dreamvm-host-runtime.md`.
 - **C7** -- pg host-side scope server + peer-broadcast wiring + local
   pg BIFs; depends on C6 + C4. See `docs/crates/dreamvm-bif-pg.md`.
+- **ERLY-4** -- close the pg cross-node convergence loop. erly adds a Mode-A
+  outbound-capture seam (`Node::enable_outbound_capture` /
+  `drain_captured_outbound`, `CapturedSend`) + `PgHost::self_pid`;
+  `dreamvm-host-runtime` drains it each cycle and surfaces `PgOutbound` over a
+  new `PgOutboundEvents` channel; `dreamvm-node` re-emits each as a REG_SEND to
+  the scope name on the peer in its drive paths (`flush_pg_outbound` in
+  `connect` / `accept*` / `poll_all`). Closes the leg C7 left dropping silently
+  (the host's self-initiated `discover`/`local_data`/`update` sends had no
+  Mode-A transport). Two-live-DREAM-node convergence proven over the wire in
+  `dreamvm-node/tests/pg_cross_node_convergence.rs` (both join-then-connect and
+  connect-then-join). Unblocks G1 (Phoenix.PubSub + Presence cross-node).
 
 D-tier (code loading + reload):
 - **D1** -- runtime code search path + on-disk lazy loading +
