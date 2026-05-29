@@ -355,10 +355,12 @@ pub enum Repr {
     /// Like `NonValue`, this is an internal interpreter value, not a BEAM
     /// term ordinary code can observe. OTP's match context (`ErlSubBits`
     /// flagged `ERL_SUB_BITS_FLAGS_MATCH_CONTEXT`) is likewise opaque to
-    /// Erlang comparison operators. `term_rank`, `Ord`, and `Hash` therefore
-    /// treat it as unreachable / sentinel: the dispatch loop never compares,
-    /// orders, sends, or ETF-encodes a match context. It is boxed so the
-    /// common `Repr` variants stay small.
+    /// Erlang comparison operators. `term_rank` and `Ord` panic on it (the
+    /// dispatch loop never orders or compares a match context); `Hash` and
+    /// `PartialEq` are total -- they fold it to a sentinel discriminant -- but
+    /// no path ever sends, orders, or ETF-encodes a match context, so those
+    /// are never exercised in practice. It is boxed so the common `Repr`
+    /// variants stay small.
     MatchContext(Box<BinaryMatchContext>),
 }
 
