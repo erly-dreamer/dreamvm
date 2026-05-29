@@ -100,9 +100,9 @@ What this crate adds on top of the codec:
 
 - The `PersistentTermClient` type and its `connect` constructor.
 - The four blocking methods that drive each BIF round trip through an `Adapter`.
-- The four blocking-only `PersistentTermClientError` variants (`Connect`, `Adapter`,
-  `RpcTimeout`, `NodeDown`) plus `BadRpc` lifted from the codec for top-level
-  visibility.
+- The five blocking-only `PersistentTermClientError` variants (`Connect`, `Adapter`,
+  `RpcTimeout`, `NodeDown`, `ZeroCreation`) plus `BadRpc` lifted from the codec
+  for top-level visibility.
 - `From<PersistentTermError>` so codec errors flatten naturally into the live
   error during `?` propagation.
 
