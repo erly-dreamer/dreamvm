@@ -1,0 +1,180 @@
+use erly_etf::{EtfFloat, Term};
+use erly_io_lib::{format, write};
+
+fn f(v: f64) -> Term {
+    Term::Float(EtfFloat::try_from(v).unwrap())
+}
+fn i(v: i32) -> Term {
+    Term::Integer(v)
+}
+fn atom(s: &str) -> Term {
+    Term::Atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+}
+
+#[test]
+fn floats_shortest() {
+    for (v, want) in [
+        (0.0, "0.0"),
+        (1.0, "1.0"),
+        (2.75, "2.75"),
+        (-2.5, "-2.5"),
+        (1.0e10, "1.0e10"),
+        (1.5e-10, "1.5e-10"),
+        (100000.0, "1.0e5"),
+        (0.1, "0.1"),
+        (123456789.0, "123456789.0"),
+        (0.0001, "0.0001"),
+        (1.0e15, "1.0e15"),
+        (123456789012345.0, "123456789012345.0"),
+        (12345678901234567.0, "1.2345678901234568e16"),
+    ] {
+        assert_eq!(write(&f(v)), want, "value {v}");
+    }
+}
+
+#[test]
+fn float_e_f_g() {
+    assert_eq!(format("~e", &[f(2.75)]).unwrap(), "2.75000e+0");
+    assert_eq!(format("~f", &[f(2.75)]).unwrap(), "2.750000");
+    assert_eq!(format("~g", &[f(2.75)]).unwrap(), "2.75000");
+    assert_eq!(format("~.2f", &[f(2.755)]).unwrap(), "2.75");
+    assert_eq!(format("~e", &[f(0.0)]).unwrap(), "0.00000e+0");
+}
+
+#[test]
+fn integers_and_radix() {
+    assert_eq!(format("~w", &[i(-42)]).unwrap(), "-42");
+    assert_eq!(format("~.16b", &[i(255)]).unwrap(), "ff");
+    assert_eq!(format("~.16B", &[i(255)]).unwrap(), "FF");
+    assert_eq!(format("~.2b", &[i(5)]).unwrap(), "101");
+    assert_eq!(format("~.16#", &[i(255)]).unwrap(), "16#FF");
+    assert_eq!(format("~.16+", &[i(255)]).unwrap(), "16#ff");
+}
+
+#[test]
+fn strings_and_fields() {
+    assert_eq!(format("~s", &[atom("hello")]).unwrap(), "hello");
+    assert_eq!(format("~10s", &[atom("hi")]).unwrap(), "        hi");
+    assert_eq!(format("~-10s", &[atom("hi")]).unwrap(), "hi        ");
+    assert_eq!(
+        format("~5..*s", &[i('x' as i32), atom("ab")]).unwrap(),
+        "xxxab"
+    );
+    assert_eq!(format("~c", &[i(65)]).unwrap(), "A");
+    assert_eq!(format("~3c", &[i(65)]).unwrap(), "AAA");
+    assert_eq!(format("~~", &[]).unwrap(), "~");
+    assert_eq!(format("~n", &[]).unwrap(), "\n");
+}
+
+#[test]
+fn write_vs_print() {
+    let charlist = Term::List {
+        elements: vec![Term::SmallInteger(104), Term::SmallInteger(105)],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(
+        format("~w", std::slice::from_ref(&charlist)).unwrap(),
+        "[104,105]"
+    );
+    assert_eq!(format("~p", &[charlist]).unwrap(), "\"hi\"");
+}
+
+#[test]
+fn error_paths() {
+    assert!(matches!(
+        format("~w", &[]),
+        Err(erly_io_lib::IoLibError::NotEnoughArguments { .. })
+    ));
+    assert!(matches!(
+        format("hi", &[i(1)]),
+        Err(erly_io_lib::IoLibError::TooManyArguments { .. })
+    ));
+    assert!(matches!(
+        format("~", &[]),
+        Err(erly_io_lib::IoLibError::UnterminatedControl { .. })
+    ));
+    assert!(matches!(
+        format("~z", &[i(1)]),
+        Err(erly_io_lib::IoLibError::UnknownControl { .. })
+    ));
+}
+
+fn si(v: u8) -> Term {
+    Term::SmallInteger(v)
+}
+fn list(elems: Vec<Term>) -> Term {
+    Term::List {
+        elements: elems,
+        tail: Box::new(Term::Nil),
+    }
+}
+fn tuple(elems: Vec<Term>) -> Term {
+    Term::Tuple(elems)
+}
+
+#[test]
+fn depth_limited_write_and_print() {
+    // io_lib:write({1,[2],[3],[4,5],6,7,8,9}, 5) => "{1,[2],[3],[...],...}"
+    let t = tuple(vec![
+        i(1),
+        list(vec![i(2)]),
+        list(vec![i(3)]),
+        list(vec![i(4), i(5)]),
+        i(6),
+        i(7),
+        i(8),
+        i(9),
+    ]);
+    assert_eq!(erly_io_lib::write_limited(&t, 5), "{1,[2],[3],[...],...}");
+
+    // ~W / ~P depth 2 of {a,[1,2,3],{b,c}} => "{a,...}"
+    let nested = tuple(vec![
+        atom("a"),
+        list(vec![i(1), i(2), i(3)]),
+        tuple(vec![atom("b"), atom("c")]),
+    ]);
+    assert_eq!(format("~W", &[nested.clone(), i(2)]).unwrap(), "{a,...}");
+    assert_eq!(format("~P", &[nested, i(2)]).unwrap(), "{a,...}");
+}
+
+#[test]
+fn structural_terms() {
+    let m = Term::Map(vec![(atom("a"), i(1)), (atom("b"), i(2))]);
+    assert_eq!(format("~w", &[m]).unwrap(), "#{a => 1,b => 2}");
+    assert_eq!(
+        format("~w", &[tuple(vec![i(1), i(2), i(3)])]).unwrap(),
+        "{1,2,3}"
+    );
+    let improper = Term::List {
+        elements: vec![i(1)],
+        tail: Box::new(i(2)),
+    };
+    assert_eq!(format("~w", &[improper]).unwrap(), "[1|2]");
+    assert_eq!(
+        format("~w", &[atom("hello world")]).unwrap(),
+        "'hello world'"
+    );
+}
+
+#[test]
+fn printable_binary() {
+    assert_eq!(
+        format("~p", &[Term::Binary(b"hi".to_vec())]).unwrap(),
+        "<<\"hi\">>"
+    );
+    assert_eq!(
+        format("~p", &[Term::Binary(vec![0, 1])]).unwrap(),
+        "<<0,1>>"
+    );
+    assert_eq!(
+        format("~w", &[Term::Binary(vec![1, 2, 255])]).unwrap(),
+        "<<1,2,255>>"
+    );
+}
+
+#[test]
+fn p_with_l_modifier_disables_strings() {
+    // ~lp on a charlist keeps it as integers.
+    let cl = list(vec![si(104), si(105)]);
+    assert_eq!(format("~lp", &[cl]).unwrap(), "[104,105]");
+}

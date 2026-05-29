@@ -1941,6 +1941,10 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-elixir-dbgi", 2),
         ("erly-erl-term", 2),
         ("erly-etf", 2),
+        // Sans-io io_lib output-formatting port (format / write / print).
+        // Same-layer DAG above erly-etf per ADR 0009 (consumes Term and
+        // erly-symbols atom-quoting); siblings with erly-erl-term.
+        ("erly-io-lib", 2),
         ("erly-gleam-cache", 2),
         ("erly-source", 2),
         ("erly-types", 2),

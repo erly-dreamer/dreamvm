@@ -1,0 +1,324 @@
+//! Float rendering, ported from OTP.
+//!
+//! Two distinct paths, exactly as OTP splits them:
+//!
+//! - **shortest round-trip** (`~w`/`~p`/`~g`-default float): OTP calls
+//!   `float_to_list(F, [short])`, which is the Ryū shortest representation
+//!   with Erlang's own notation-choice logic (fixed vs scientific). Ported
+//!   from `erts/emulator/ryu/to_chars.h::to_chars`. The shortest decimal
+//!   digit sequence and its power-of-ten exponent come from Rust's
+//!   `{:e}` formatter (also a shortest round-trip), then Erlang's
+//!   fixed-vs-scientific decision and layout are applied byte-for-byte.
+//!
+//! - **fixed precision** (`~e`/`~f`/`~g` with an explicit precision): OTP's
+//!   `io_lib_format:fwrite_e`/`fwrite_f`/`fwrite_g` operate on the *full*
+//!   20-significant-digit form (`float_to_list(F)` = `%.20e`). Rust's
+//!   `{:.20e}` produces the identical mantissa digits, so `float_data`
+//!   parses that into `(digits, exponent)` and the `float_e`/`float_f`
+//!   rounding helpers are ported directly from `io_lib_format.erl`.
+
+/// `io_lib_format:fwrite_g/1` -- the shortest round-trip form
+/// (`float_to_list(F, [short])`). Used by `~w`, `~p`, and `~g` default.
+pub(crate) fn fwrite_g_shortest(f: f64) -> String {
+    debug_assert!(f.is_finite(), "Term::Float is constructed finite");
+    let sign = f.is_sign_negative();
+    let abs = f.abs();
+
+    // Rust `{:e}` gives the shortest scientific form: "<d>[.<digits>]e<exp>".
+    let sci = format!("{abs:e}");
+    let (digits, sci_exp) = split_scientific(&sci);
+    // `digits` is the shortest significant-digit string (no dot, no leading
+    // zeros beyond a single "0" for zero); olength is its length.
+    let olength = digits.len() as i32;
+    let output_high_bit = digits.parse::<u64>().ok();
+    // Ryu exponent: power of ten multiplying the integer `digits`.
+    let ryu_exponent = sci_exp - (olength - 1);
+    let scientific_exponent = sci_exp;
+
+    let fmt = choose_format(olength, ryu_exponent, scientific_exponent, output_high_bit);
+
+    let mut out = String::new();
+    if sign {
+        out.push('-');
+    }
+    match fmt {
+        Fmt::Fixed => render_fixed(&mut out, digits.as_bytes(), olength, ryu_exponent),
+        Fmt::Scientific => {
+            render_scientific(&mut out, digits.as_bytes(), olength, scientific_exponent)
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fmt {
+    Fixed,
+    Scientific,
+}
+
+/// Port of the fixed-vs-scientific decision in `to_chars.h`.
+fn choose_format(
+    olength: i32,
+    ryu_exponent: i32,
+    scientific_exponent: i32,
+    output: Option<u64>,
+) -> Fmt {
+    let (lower, upper) = if olength == 1 {
+        (-4, 2)
+    } else if scientific_exponent >= 10 {
+        (-(olength + 2), 2)
+    } else {
+        (-(olength + 2), 1)
+    };
+
+    if lower <= ryu_exponent && ryu_exponent <= upper {
+        // Edge cases around the 2^53 integer boundary (to_chars.h lines 83-86).
+        if let Some(o) = output {
+            let two53 = 1u64 << 53;
+            let hit = (o >= two53 && ryu_exponent == 0)
+                || (o > ((1u64 << 52) / 5) && ryu_exponent == 1)
+                || (o > ((1u64 << 51) / 25) && ryu_exponent == 2);
+            if hit {
+                return Fmt::Scientific;
+            }
+        }
+        Fmt::Fixed
+    } else {
+        Fmt::Scientific
+    }
+}
+
+/// Render the fixed form. `digits` is the significant-digit ASCII slice.
+fn render_fixed(out: &mut String, digits: &[u8], olength: i32, ryu_exponent: i32) {
+    let whole_digits = olength + ryu_exponent;
+    if ryu_exponent >= 0 {
+        // "1729.0" / "172900.0": digits, then ryu_exponent zeros, then ".0".
+        out.push_str(std::str::from_utf8(digits).unwrap());
+        for _ in 0..ryu_exponent {
+            out.push('0');
+        }
+        out.push_str(".0");
+    } else if whole_digits > 0 {
+        // "17.29": split at whole_digits.
+        let wd = whole_digits as usize;
+        out.push_str(std::str::from_utf8(&digits[..wd]).unwrap());
+        out.push('.');
+        out.push_str(std::str::from_utf8(&digits[wd..]).unwrap());
+    } else {
+        // "0.001729": "0." then -whole_digits leading zeros, then digits.
+        out.push_str("0.");
+        for _ in 0..(-whole_digits) {
+            out.push('0');
+        }
+        out.push_str(std::str::from_utf8(digits).unwrap());
+    }
+}
+
+/// Render the scientific form. Erlang always writes ".0" for a single digit
+/// and omits the "+" on a positive exponent.
+fn render_scientific(out: &mut String, digits: &[u8], olength: i32, scientific_exponent: i32) {
+    out.push(digits[0] as char);
+    out.push('.');
+    if olength == 1 {
+        out.push('0');
+    } else {
+        out.push_str(std::str::from_utf8(&digits[1..]).unwrap());
+    }
+    out.push('e');
+    if scientific_exponent < 0 {
+        out.push('-');
+        out.push_str(&(-scientific_exponent).to_string());
+    } else {
+        out.push_str(&scientific_exponent.to_string());
+    }
+}
+
+/// Split Rust `{:e}` output "<int>[.<frac>]e<exp>" into the joined
+/// significant digits and the scientific exponent.
+fn split_scientific(s: &str) -> (String, i32) {
+    let (mantissa, exp) = s.split_once('e').expect("{:e} always has an exponent");
+    let exp: i32 = exp.parse().expect("exponent is an integer");
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    (digits, exp)
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-precision path: float_data + float_e / float_f
+// ---------------------------------------------------------------------------
+
+/// `io_lib_format:float_data/1`: returns `(digits, exponent)` where `digits`
+/// is the 20-significant-digit string from `float_to_list(F)` (full form,
+/// i.e. `%.20e`) and `exponent` is the decimal exponent **plus one** (OTP's
+/// `list_to_integer(E) + 1`).
+fn float_data(abs: f64) -> (Vec<u8>, i32) {
+    // Rust `{:.20e}` matches OTP's `%.20e` mantissa digits exactly.
+    let s = format!("{abs:.20e}");
+    let (mantissa, exp) = s.split_once('e').expect("scientific form");
+    let digits: Vec<u8> = mantissa.bytes().filter(|b| *b != b'.').collect();
+    let exp: i32 = exp.parse().expect("exponent");
+    (digits, exp + 1)
+}
+
+/// `signbit/1`.
+fn signbit(f: f64) -> &'static str {
+    if f.is_sign_negative() { "-" } else { "" }
+}
+
+/// `io_lib_format:fwrite_e` core (`float_e`): scientific form with `p`
+/// significant figures. `p >= 2`.
+pub(crate) fn float_e(f: f64, p: i32) -> String {
+    let abs = f.abs();
+    let (ds, e) = float_data(abs);
+    let mut out = String::from(signbit(f));
+    out.push_str(&abs_float_e(&ds, e, p));
+    out
+}
+
+fn abs_float_e(ds: &[u8], e: i32, p: i32) -> String {
+    // float_man(Ds, 1, P-1)
+    let (mantissa, carry) = float_man_i(ds, 1, p - 1);
+    if carry && mantissa.first() == Some(&b'0') {
+        // {[$0|Fs], true} -> [[$1|Fs] | float_exp(E)]
+        let mut s = String::from("1");
+        s.push_str(std::str::from_utf8(&mantissa[1..]).unwrap());
+        s.push_str(&float_exp(e));
+        s
+    } else {
+        // {Fs, false} -> [Fs | float_exp(E-1)]
+        let mut s = String::from_utf8(mantissa).unwrap();
+        s.push_str(&float_exp(e - 1));
+        s
+    }
+}
+
+/// `io_lib_format:fwrite_f` core (`float_f`): fixed-point with `p` decimals.
+/// `p >= 1`.
+pub(crate) fn float_f(f: f64, p: i32) -> String {
+    let abs = f.abs();
+    let (ds, e) = float_data(abs);
+    let mut out = String::from(signbit(f));
+    out.push_str(&abs_float_f(&ds, e, p));
+    out
+}
+
+fn abs_float_f(ds: &[u8], e: i32, p: i32) -> String {
+    if e <= 0 {
+        // Prepend (-E + 1) zeros and set E to 1.
+        let mut new_ds = vec![b'0'; (-e + 1) as usize];
+        new_ds.extend_from_slice(ds);
+        return abs_float_f(&new_ds, 1, p);
+    }
+    let (fs, carry) = float_man_i(ds, e, p);
+    if carry {
+        let mut s = String::from("1");
+        s.push_str(std::str::from_utf8(&fs).unwrap());
+        s
+    } else {
+        String::from_utf8(fs).unwrap()
+    }
+}
+
+/// `float_man(Ds, I, Dc)` -- integer-part form: `I` digits before the dot,
+/// `Dc` decimals. Returns `(chars, carry)`.
+fn float_man_i(ds: &[u8], i: i32, dc: i32) -> (Vec<u8>, bool) {
+    if i == 0 {
+        let (cs, c) = float_man_d(ds, dc);
+        let mut v = vec![b'.'];
+        v.extend_from_slice(&cs);
+        return (v, c);
+    }
+    match ds.split_first() {
+        Some((&d, rest)) => {
+            let (cs, carry) = float_man_i(rest, i - 1, dc);
+            apply_carry(d, cs, carry)
+        }
+        None => {
+            // Pad with 0's: duplicate(I, $0) ++ [$.|duplicate(Dc, $0)]
+            let mut v = vec![b'0'; i as usize];
+            v.push(b'.');
+            v.extend(std::iter::repeat_n(b'0', dc.max(0) as usize));
+            (v, false)
+        }
+    }
+}
+
+/// `float_man(Ds, Dc)` -- decimals-only form. Returns `(chars, carry)`.
+fn float_man_d(ds: &[u8], dc: i32) -> (Vec<u8>, bool) {
+    if dc == 0 {
+        return match ds.first() {
+            Some(&d) if d >= b'5' => (Vec::new(), true),
+            Some(_) => (Vec::new(), false),
+            None => (Vec::new(), false),
+        };
+    }
+    match ds.split_first() {
+        Some((&d, rest)) => {
+            let (cs, carry) = float_man_d(rest, dc - 1);
+            apply_carry(d, cs, carry)
+        }
+        None => (vec![b'0'; dc.max(0) as usize], false),
+    }
+}
+
+/// Shared carry-propagation: `{Cs,true} when D=$9 -> {[$0|Cs],true}`;
+/// `{Cs,true} -> {[D+1|Cs],false}`; `{Cs,false} -> {[D|Cs],false}`.
+fn apply_carry(d: u8, cs: Vec<u8>, carry: bool) -> (Vec<u8>, bool) {
+    let mut v = Vec::with_capacity(cs.len() + 1);
+    if carry {
+        if d == b'9' {
+            v.push(b'0');
+            v.extend_from_slice(&cs);
+            (v, true)
+        } else {
+            v.push(d + 1);
+            v.extend_from_slice(&cs);
+            (v, false)
+        }
+    } else {
+        v.push(d);
+        v.extend_from_slice(&cs);
+        (v, false)
+    }
+}
+
+/// `float_exp(E)`: `"e+N"` for `E >= 0`, `"eN"` (with embedded minus) for
+/// `E < 0` -- i.e. `integer_to_list(E)` carries the sign for negatives.
+fn float_exp(e: i32) -> String {
+    if e >= 0 {
+        format!("e+{e}")
+    } else {
+        format!("e{e}")
+    }
+}
+
+/// `io_lib_format:fwrite_g` with explicit precision `p >= 1`. Chooses the
+/// `f` form for `0.1 <= |F| < 1.0e4` (and where it prints correctly), else
+/// the `e` form. Returns the unpadded body; field padding is applied by the
+/// caller.
+pub(crate) fn float_g(f: f64, p: i32) -> String {
+    let a = f.abs();
+    // E classification per fwrite_g/5.
+    let e = if a < 1.0e-1 {
+        -2
+    } else if a < 1.0e0 {
+        -1
+    } else if a < 1.0e1 {
+        0
+    } else if a < 1.0e2 {
+        1
+    } else if a < 1.0e3 {
+        2
+    } else if a < 1.0e4 {
+        3
+    } else {
+        i32::MAX // sentinel for the `fwrite_f`-disqualifying branch
+    };
+
+    if (p <= 1 && e == -1) || (p - 1 > e && e >= -1) {
+        float_f(f, p - 1 - e)
+    } else if p <= 1 {
+        float_e(f, 2)
+    } else {
+        float_e(f, p)
+    }
+}

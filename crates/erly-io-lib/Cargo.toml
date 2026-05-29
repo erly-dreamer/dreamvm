@@ -1,0 +1,22 @@
+[package]
+name = "erly-io-lib"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Sans-io port of OTP io_lib output-formatting: format/fwrite (control sequences), write, and the ~p pretty path over erly_etf::Term."
+
+# Layer 2: sans-io output-formatter (see crates/xtask/src/main.rs::layer_map).
+# Sans-io per ADR 0002 (pure functions over data, no runtime). Depends on
+# erly-symbols (atom quoting, identity types) and erly-etf (Term). Public
+# surface declared in docs/crates/erly-io-lib.md. Differential oracle against
+# OTP io_lib:format/2 + io_lib:write/1 per ADR 0008.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

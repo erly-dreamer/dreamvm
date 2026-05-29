@@ -1,0 +1,713 @@
+//! The `io_lib:format/2` (= `fwrite/2`) control-sequence interpreter.
+//!
+//! Ported from `io_lib_format.erl`: `scan`/`collect_cseq` (parse a control
+//! sequence into width / adjust / precision / pad / modifiers / control
+//! char), then `control_small`/`control_limited` (render each directive).
+//!
+//! The interpreter is a single linear pass over the format string. Unlike
+//! OTP's two-pass `build` (which exists to apportion a `chars_limit` budget
+//! across `~p`/`~s` fields), we render directly: `chars_limit` is out of
+//! scope (see scope doc), so the budget machinery is unnecessary and the
+//! single pass is both simpler and faithful for the unlimited case.
+
+use erly_etf::Term;
+
+use crate::error::IoLibError;
+use crate::float;
+use crate::write;
+
+/// Field-width adjustment.
+#[derive(Clone, Copy, PartialEq)]
+enum Adjust {
+    Left,
+    Right,
+}
+
+/// A parsed control sequence (OTP's `format_spec` map, minus the
+/// out-of-scope `maps_order`).
+struct Spec {
+    width: Option<i32>,
+    adjust: Adjust,
+    precision: Option<i32>,
+    pad: char,
+    /// `true` for the `t` (unicode) modifier. Affects `~c` byte-masking and
+    /// `~s`/`~p` string handling; the renderer is otherwise codepoint-based.
+    unicode: bool,
+    /// `false` when the `l` modifier disables `~p` string detection.
+    strings: bool,
+    control: char,
+}
+
+/// Render `format` against `args`. Entry point for `io_lib:format/2`.
+pub fn format(format: &str, args: &[Term]) -> Result<String, IoLibError> {
+    let bytes = format.as_bytes();
+    let mut out = String::new();
+    let mut arg_idx = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c != b'~' {
+            // Format strings are valid UTF-8 (`&str`); copy the full char.
+            let ch = next_char(format, i);
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        // Control sequence beginning at the `~`.
+        let cseq_start = i;
+        i += 1; // consume `~`
+        let (spec, next_i) = collect_cseq(format, i, args, &mut arg_idx, cseq_start)?;
+        i = next_i;
+        render_control(&mut out, &spec, args, &mut arg_idx)?;
+    }
+
+    if arg_idx != args.len() {
+        return Err(IoLibError::TooManyArguments {
+            extra: args.len() - arg_idx,
+        });
+    }
+    Ok(out)
+}
+
+/// Parse one control sequence (everything after the `~`). Mirrors
+/// `collect_cseq`: field width, precision, pad char, modifiers, control char.
+fn collect_cseq(
+    fmt: &str,
+    mut i: usize,
+    args: &[Term],
+    arg_idx: &mut usize,
+    cseq_start: usize,
+) -> Result<(Spec, usize), IoLibError> {
+    let bytes = fmt.as_bytes();
+
+    // Field width: optional leading `-`, then `*` (argument) or digits.
+    let (width, adjust);
+    let mut neg = false;
+    if i < bytes.len() && bytes[i] == b'-' {
+        neg = true;
+        i += 1;
+    }
+    let (fw, ni) = field_value(fmt, i, args, arg_idx)?;
+    i = ni;
+    match fw {
+        Some(v) => {
+            let signed = if neg { -v } else { v };
+            if signed < 0 {
+                width = Some(-signed);
+                adjust = Adjust::Left;
+            } else {
+                width = Some(signed);
+                adjust = Adjust::Right;
+            }
+        }
+        None => {
+            width = None;
+            adjust = Adjust::Right;
+        }
+    }
+
+    // Precision: `.` then `*` or digits.
+    let mut precision = None;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let (p, ni) = field_value(fmt, i, args, arg_idx)?;
+        i = ni;
+        precision = p;
+    }
+
+    // Pad char: `.` then `*` (argument) or a literal char.
+    let mut pad = ' ';
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        if i < bytes.len() && bytes[i] == b'*' {
+            i += 1;
+            let arg = take_arg(args, arg_idx, '.')?;
+            pad = int_arg(arg, '.')? as u8 as char;
+        } else {
+            let ch = next_char(fmt, i);
+            pad = ch;
+            i += ch.len_utf8();
+        }
+    }
+
+    // Modifiers: `t` (unicode), `l` (no string detection). `k`/`K` are
+    // out of scope (maps_order); reject `K` since it consumes an argument we
+    // cannot interpret, and treat `k` as a no-op default (decode order).
+    let mut unicode = false;
+    let mut strings = true;
+    loop {
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b't' => {
+                unicode = true;
+                i += 1;
+            }
+            b'l' => {
+                strings = false;
+                i += 1;
+            }
+            b'k' => {
+                // maps_order => ordered; Term::Map is already in decode order
+                // and we do not reorder. No-op.
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+
+    // Control char.
+    if i >= bytes.len() {
+        return Err(IoLibError::UnterminatedControl { offset: cseq_start });
+    }
+    let control = next_char(fmt, i);
+    i += control.len_utf8();
+
+    Ok((
+        Spec {
+            width,
+            adjust,
+            precision,
+            pad,
+            unicode,
+            strings,
+            control,
+        },
+        i,
+    ))
+}
+
+/// `field_value`: `*` consumes an integer argument; a digit run is a literal;
+/// otherwise no field value.
+fn field_value(
+    fmt: &str,
+    i: usize,
+    args: &[Term],
+    arg_idx: &mut usize,
+) -> Result<(Option<i32>, usize), IoLibError> {
+    let bytes = fmt.as_bytes();
+    if i < bytes.len() && bytes[i] == b'*' {
+        let arg = take_arg(args, arg_idx, '*')?;
+        let v = int_arg(arg, '*')?;
+        return Ok((Some(v as i32), i + 1));
+    }
+    if i < bytes.len() && bytes[i].is_ascii_digit() {
+        let mut j = i;
+        let mut v: i64 = 0;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            v = 10 * v + i64::from(bytes[j] - b'0');
+            j += 1;
+        }
+        return Ok((Some(v as i32), j));
+    }
+    Ok((None, i))
+}
+
+/// Dispatch and render a single control sequence.
+fn render_control(
+    out: &mut String,
+    spec: &Spec,
+    args: &[Term],
+    arg_idx: &mut usize,
+) -> Result<(), IoLibError> {
+    let c = spec.control;
+    match c {
+        '~' => {
+            out.push_str(&char_field('~', spec));
+        }
+        'n' => {
+            out.push_str(&newline_field(spec));
+        }
+        'i' => {
+            // Ignore the next argument.
+            take_arg(args, arg_idx, 'i')?;
+        }
+        'c' => {
+            let arg = take_arg(args, arg_idx, 'c')?;
+            let code = int_arg(arg, 'c')?;
+            let ch = if spec.unicode {
+                char::from_u32(code as u32).unwrap_or('\u{FFFD}')
+            } else {
+                ((code & 0xFF) as u8) as char
+            };
+            out.push_str(&char_field(ch, spec));
+        }
+        's' => {
+            let arg = take_arg(args, arg_idx, 's')?;
+            let s = string_arg(arg)?;
+            out.push_str(&string_field(&s, spec));
+        }
+        'w' => {
+            let arg = take_arg(args, arg_idx, 'w')?;
+            let s = write::write_limited(arg, -1);
+            out.push_str(&term_field(&s, spec));
+        }
+        'W' => {
+            let arg = take_arg(args, arg_idx, 'W')?;
+            let depth_arg = take_arg(args, arg_idx, 'W')?;
+            let depth = int_arg(depth_arg, 'W')? as i32;
+            let s = write::write_limited(arg, depth);
+            out.push_str(&term_field(&s, spec));
+        }
+        'p' => {
+            let arg = take_arg(args, arg_idx, 'p')?;
+            let s = write::print_single_line(arg, -1, spec.strings);
+            out.push_str(&term_field(&s, spec));
+        }
+        'P' => {
+            let arg = take_arg(args, arg_idx, 'P')?;
+            let depth_arg = take_arg(args, arg_idx, 'P')?;
+            let depth = int_arg(depth_arg, 'P')? as i32;
+            let s = write::print_single_line(arg, depth, spec.strings);
+            out.push_str(&term_field(&s, spec));
+        }
+        'e' => {
+            let arg = take_arg(args, arg_idx, 'e')?;
+            let f = float_arg(arg, 'e')?;
+            let p = spec.precision.unwrap_or(6);
+            // OTP guard: P >= 2 for ~e.
+            if p < 2 {
+                return Err(IoLibError::BadPrecision {
+                    control: 'e',
+                    value: i64::from(p),
+                    expected: ">= 2",
+                });
+            }
+            let body = float::float_e(f, p);
+            out.push_str(&fixed_float_field(&body, spec));
+        }
+        'f' => {
+            let arg = take_arg(args, arg_idx, 'f')?;
+            let f = float_arg(arg, 'f')?;
+            let p = spec.precision.unwrap_or(6);
+            if p < 1 {
+                return Err(IoLibError::BadPrecision {
+                    control: 'f',
+                    value: i64::from(p),
+                    expected: ">= 1",
+                });
+            }
+            let body = float::float_f(f, p);
+            out.push_str(&fixed_float_field(&body, spec));
+        }
+        'g' => {
+            let arg = take_arg(args, arg_idx, 'g')?;
+            let f = float_arg(arg, 'g')?;
+            let p = spec.precision.unwrap_or(6);
+            if p < 1 {
+                return Err(IoLibError::BadPrecision {
+                    control: 'g',
+                    value: i64::from(p),
+                    expected: ">= 1",
+                });
+            }
+            let body = float::float_g(f, p);
+            out.push_str(&fixed_float_field(&body, spec));
+        }
+        'b' => integer_radix(out, spec, args, arg_idx, 'b', None, true)?,
+        'B' => integer_radix(out, spec, args, arg_idx, 'B', None, false)?,
+        'x' => {
+            let arg = take_arg(args, arg_idx, 'x')?;
+            let prefix_arg = take_arg(args, arg_idx, 'x')?;
+            let prefix = prefix_arg_to_string(prefix_arg, 'x')?;
+            integer_with_prefix(out, spec, arg, 'x', &prefix, true)?;
+        }
+        'X' => {
+            let arg = take_arg(args, arg_idx, 'X')?;
+            let prefix_arg = take_arg(args, arg_idx, 'X')?;
+            let prefix = prefix_arg_to_string(prefix_arg, 'X')?;
+            integer_with_prefix(out, spec, arg, 'X', &prefix, false)?;
+        }
+        '+' => integer_radix(out, spec, args, arg_idx, '+', Some(true), true)?,
+        '#' => integer_radix(out, spec, args, arg_idx, '#', Some(true), false)?,
+        other => {
+            return Err(IoLibError::UnknownControl {
+                control: other,
+                // Offset is approximate (the control char position).
+                offset: 0,
+            });
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Integer directives
+// ---------------------------------------------------------------------------
+
+/// `~b`/`~B`/`~+`/`~#`: render an integer in the precision-supplied base.
+/// `self_prefix` true means prepend "<base>#" (the `~+`/`~#` forms).
+fn integer_radix(
+    out: &mut String,
+    spec: &Spec,
+    args: &[Term],
+    arg_idx: &mut usize,
+    control: char,
+    self_prefix: Option<bool>,
+    lowercase: bool,
+) -> Result<(), IoLibError> {
+    let arg = take_arg(args, arg_idx, control)?;
+    let n = int_arg(arg, control)?;
+    let base = base_from_precision(spec.precision, control)?;
+    let mut digits = render_radix(n, base, lowercase);
+    if self_prefix.is_some() {
+        let prefix = format!("{base}#");
+        if let Some(stripped) = digits.strip_prefix('-') {
+            digits = format!("-{prefix}{stripped}");
+        } else {
+            digits = format!("{prefix}{digits}");
+        }
+    }
+    out.push_str(&term_field_no_precision(&digits, spec));
+    Ok(())
+}
+
+/// `~x`/`~X`: integer with a caller-supplied prefix.
+fn integer_with_prefix(
+    out: &mut String,
+    spec: &Spec,
+    arg: &Term,
+    control: char,
+    prefix: &str,
+    lowercase: bool,
+) -> Result<(), IoLibError> {
+    let n = int_arg(arg, control)?;
+    let base = base_from_precision(spec.precision, control)?;
+    let digits = render_radix(n, base, lowercase);
+    let s = if let Some(stripped) = digits.strip_prefix('-') {
+        format!("-{prefix}{stripped}")
+    } else {
+        format!("{prefix}{digits}")
+    };
+    out.push_str(&term_field_no_precision(&s, spec));
+    Ok(())
+}
+
+fn base_from_precision(precision: Option<i32>, control: char) -> Result<u32, IoLibError> {
+    let base = precision.unwrap_or(10);
+    if !(2..=36).contains(&base) {
+        return Err(IoLibError::BadPrecision {
+            control,
+            value: i64::from(base),
+            expected: "base in 2..=36",
+        });
+    }
+    Ok(base as u32)
+}
+
+/// `erlang:integer_to_list(Int, Base)` with optional lowercasing.
+fn render_radix(n: i64, base: u32, lowercase: bool) -> String {
+    if n == 0 {
+        return "0".to_string();
+    }
+    let negative = n < 0;
+    let mut v = (n as i128).unsigned_abs();
+    let mut buf = Vec::new();
+    while v > 0 {
+        let digit = (v % u128::from(base)) as u32;
+        let ch = std::char::from_digit(digit, base).unwrap();
+        // integer_to_list/2 emits uppercase; cond_lowercase lowercases.
+        buf.push(if lowercase {
+            ch
+        } else {
+            ch.to_ascii_uppercase()
+        });
+        v /= u128::from(base);
+    }
+    if negative {
+        buf.push('-');
+    }
+    buf.iter().rev().collect()
+}
+
+fn prefix_arg_to_string(arg: &Term, control: char) -> Result<String, IoLibError> {
+    match arg {
+        Term::Atom(a) => Ok(a.as_str().to_string()),
+        // A character list (deep-char-list per OTP). Reuse the string decoder.
+        Term::List { .. } | Term::Nil | Term::Binary(_) => string_arg(arg).map_err(|e| match e {
+            IoLibError::WrongArgumentType { got, .. } => IoLibError::WrongArgumentType {
+                control,
+                expected: "an atom or character-list prefix",
+                got,
+            },
+            other => other,
+        }),
+        _ => Err(IoLibError::wrong_type(
+            control,
+            "an atom or character-list prefix",
+            arg,
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Field formatting (term/string/char/float padding + adjust)
+// ---------------------------------------------------------------------------
+
+/// `io_lib_format:term/6`: pad/truncate a pre-rendered term to the field.
+fn term_field(s: &str, spec: &Spec) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len() as i32;
+    match (spec.width, spec.precision) {
+        (None, None) => s.to_string(),
+        (None, Some(p)) => term_pad(&chars, len, p, p, spec.pad, spec.adjust),
+        (Some(f), p0) => {
+            let p = match p0 {
+                None => f,
+                Some(pp) => pp.min(f),
+            }
+            .min(len);
+            term_pad(&chars, len, f, p, spec.pad, spec.adjust)
+        }
+    }
+}
+
+/// Integer directives (`~b`/`~B`/`~x`/`~X`/`~#`/`~+`) consume the precision
+/// as the radix, so OTP's `unprefixed_integer`/`prefixed_integer` pass
+/// precision `none` to `term`. Only the field width pads.
+fn term_field_no_precision(s: &str, spec: &Spec) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len() as i32;
+    match spec.width {
+        None => s.to_string(),
+        Some(f) => {
+            let p = f.min(len);
+            term_pad(&chars, len, f, p, spec.pad, spec.adjust)
+        }
+    }
+}
+
+fn term_pad(chars: &[char], len: i32, f: i32, p: i32, pad: char, adjust: Adjust) -> String {
+    if len > p {
+        // Overflow: P pad chars (the `chars($*, P)` -- `*` overflow marker).
+        let stars: String = "*".repeat(p.max(0) as usize);
+        adjust_str(&stars, f - p, pad, adjust)
+    } else {
+        let s: String = chars.iter().collect();
+        adjust_str(&s, f - len, pad, adjust)
+    }
+}
+
+/// `io_lib_format:string/6`.
+fn string_field(s: &str, spec: &Spec) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len() as i32;
+    match (spec.width, spec.precision) {
+        (None, None) => s.to_string(),
+        (Some(f), None) => string_field_pad(&chars, f, n, spec.pad, spec.adjust),
+        (None, Some(p)) => string_field_pad(&chars, p, n, spec.pad, Adjust::Left),
+        (Some(f), Some(p)) if f >= p => {
+            if f > p {
+                if n > p {
+                    adjust_str(&truncate(&chars, p), f - p, spec.pad, spec.adjust)
+                } else if n < p {
+                    let mut s: String = chars.iter().collect();
+                    s.extend(std::iter::repeat_n(spec.pad, (p - n) as usize));
+                    adjust_str(&s, f - p, spec.pad, spec.adjust)
+                } else {
+                    let s: String = chars.iter().collect();
+                    adjust_str(&s, f - p, spec.pad, spec.adjust)
+                }
+            } else {
+                string_field_pad(&chars, f, n, spec.pad, spec.adjust)
+            }
+        }
+        // f < p: OTP guard requires F >= P; treat as the f==p clamp.
+        (Some(f), Some(_)) => string_field_pad(&chars, f, n, spec.pad, spec.adjust),
+    }
+}
+
+fn string_field_pad(chars: &[char], f: i32, n: i32, pad: char, adjust: Adjust) -> String {
+    if n > f {
+        truncate(chars, f)
+    } else if n < f {
+        let s: String = chars.iter().collect();
+        adjust_str(&s, f - n, pad, adjust)
+    } else {
+        chars.iter().collect()
+    }
+}
+
+fn truncate(chars: &[char], n: i32) -> String {
+    chars.iter().take(n.max(0) as usize).collect()
+}
+
+/// `io_lib_format:char/5`.
+fn char_field(c: char, spec: &Spec) -> String {
+    match (spec.width, spec.precision) {
+        (None, None) => c.to_string(),
+        (Some(f), None) => repeat_char(c, f),
+        (None, Some(p)) => repeat_char(c, p),
+        (Some(f), Some(p)) if f >= p => {
+            adjust_str(&repeat_char(c, p), f - p, spec.pad, spec.adjust)
+        }
+        (Some(f), Some(_)) => repeat_char(c, f),
+    }
+}
+
+/// `io_lib_format:newline/4`.
+fn newline_field(spec: &Spec) -> String {
+    match spec.width {
+        None => "\n".to_string(),
+        Some(f) => repeat_char('\n', f),
+    }
+}
+
+/// Float `~e`/`~f`/`~g` field: OTP passes `F` as the precision to `term`
+/// (`term(Body, F, Adj, F, Pad, latin1)`), so the field both pads and
+/// truncates at the field width.
+fn fixed_float_field(body: &str, spec: &Spec) -> String {
+    match spec.width {
+        None => body.to_string(),
+        Some(f) => {
+            let chars: Vec<char> = body.chars().collect();
+            let len = chars.len() as i32;
+            let p = f.min(len);
+            term_pad(&chars, len, f, p, spec.pad, spec.adjust)
+        }
+    }
+}
+
+fn repeat_char(c: char, n: i32) -> String {
+    std::iter::repeat_n(c, n.max(0) as usize).collect()
+}
+
+/// `io_lib_format:adjust/3`: pad on the right for left-adjust, left for
+/// right-adjust.
+fn adjust_str(data: &str, pad_count: i32, pad: char, adjust: Adjust) -> String {
+    if pad_count <= 0 {
+        return data.to_string();
+    }
+    let padding: String = std::iter::repeat_n(pad, pad_count as usize).collect();
+    match adjust {
+        Adjust::Left => format!("{data}{padding}"),
+        Adjust::Right => format!("{padding}{data}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument extraction + type checks
+// ---------------------------------------------------------------------------
+
+fn take_arg<'a>(
+    args: &'a [Term],
+    arg_idx: &mut usize,
+    control: char,
+) -> Result<&'a Term, IoLibError> {
+    if *arg_idx >= args.len() {
+        return Err(IoLibError::NotEnoughArguments {
+            control,
+            supplied: args.len(),
+        });
+    }
+    let a = &args[*arg_idx];
+    *arg_idx += 1;
+    Ok(a)
+}
+
+/// Extract an integer value (the modifier `*`, `~c` codepoint, depth, radix
+/// integers). Handles SmallInteger/Integer/BigInt(within i64).
+fn int_arg(arg: &Term, control: char) -> Result<i64, IoLibError> {
+    match arg {
+        Term::SmallInteger(v) => Ok(i64::from(*v)),
+        Term::Integer(v) => Ok(i64::from(*v)),
+        Term::BigInt(_) => bigint_to_i64(arg)
+            .ok_or_else(|| IoLibError::wrong_type(control, "an integer that fits in i64", arg)),
+        _ => {
+            if control == '*' || control == '.' {
+                Err(IoLibError::BadModifierArgument {
+                    got: erly_etf::describe_term(arg),
+                })
+            } else {
+                Err(IoLibError::wrong_type(control, "an integer", arg))
+            }
+        }
+    }
+}
+
+fn bigint_to_i64(arg: &Term) -> Option<i64> {
+    let Term::BigInt(b) = arg else { return None };
+    let mut mag: i128 = 0;
+    let mut shift = 0u32;
+    for (i, &d) in b.digits.iter().enumerate() {
+        if i >= 16 {
+            return None;
+        }
+        mag |= i128::from(d) << shift;
+        shift += 8;
+    }
+    let signed = match b.sign {
+        erly_etf::Sign::Negative => -mag,
+        erly_etf::Sign::Positive => mag,
+    };
+    i64::try_from(signed).ok()
+}
+
+fn float_arg(arg: &Term, control: char) -> Result<f64, IoLibError> {
+    match arg {
+        Term::Float(f) => Ok(f.value()),
+        _ => Err(IoLibError::wrong_type(control, "a float", arg)),
+    }
+}
+
+/// `~s` argument: an atom, a character list (codepoints), or a binary.
+fn string_arg(arg: &Term) -> Result<String, IoLibError> {
+    match arg {
+        Term::Atom(a) => Ok(a.as_str().to_string()),
+        Term::Nil => Ok(String::new()),
+        Term::Binary(bytes) => {
+            // OTP ~s on a binary decodes it as a (latin1/utf8) string.
+            match std::str::from_utf8(bytes) {
+                Ok(s) => Ok(s.to_string()),
+                Err(_) => Ok(bytes.iter().map(|&b| b as char).collect()),
+            }
+        }
+        Term::List { .. } => charlist_to_string(arg)
+            .ok_or_else(|| IoLibError::wrong_type('s', "a string (chardata)", arg)),
+        _ => Err(IoLibError::wrong_type('s', "a string (chardata)", arg)),
+    }
+}
+
+/// Flatten an Erlang chardata list to a String. Elements are codepoint
+/// integers, nested char lists, or binaries (iolist).
+fn charlist_to_string(term: &Term) -> Option<String> {
+    let mut out = String::new();
+    flatten_chardata(term, &mut out)?;
+    Some(out)
+}
+
+fn flatten_chardata(term: &Term, out: &mut String) -> Option<()> {
+    match term {
+        Term::Nil => Some(()),
+        Term::SmallInteger(v) => {
+            out.push(char::from_u32(u32::from(*v))?);
+            Some(())
+        }
+        Term::Integer(v) if *v >= 0 => {
+            out.push(char::from_u32(*v as u32)?);
+            Some(())
+        }
+        Term::Binary(bytes) => {
+            match std::str::from_utf8(bytes) {
+                Ok(s) => out.push_str(s),
+                Err(_) => out.extend(bytes.iter().map(|&b| b as char)),
+            }
+            Some(())
+        }
+        Term::List { elements, tail } => {
+            for el in elements {
+                flatten_chardata(el, out)?;
+            }
+            flatten_chardata(tail, out)
+        }
+        _ => None,
+    }
+}
+
+/// Decode the next UTF-8 char at byte offset `i` (which is on a char
+/// boundary because the caller advances by `len_utf8()`).
+fn next_char(s: &str, i: usize) -> char {
+    s[i..].chars().next().expect("offset is within bounds")
+}

@@ -39,6 +39,7 @@ members = [
     "crates/erly-cluster-fanout",
     "crates/erly-release",
     "crates/erly-erl-term",
+    "crates/erly-io-lib",
     "crates/erly-code-server-model",
     "crates/erly-app-resource",
     "crates/erly-app-runtime",
