@@ -11,10 +11,16 @@
 //! - `join` adds a pid to a group.
 //! - `join_many` adds multiple pids in one call.
 //! - `join` increments membership (pid in same group twice).
-//! - `leave` removes one occurrence; second occurrence remains.
+//! - `leave` removes one occurrence; second occurrence remains (OTP 23-29:
+//!   both `lists:delete` in OTP 23-28 and `Pids -- [Pid]` in OTP 29 remove
+//!   exactly one occurrence per call for a single-pid leave).
 //! - `leave` returns `NotJoined` when pid is not a member.
 //! - `leave_many` returns `NotJoined` when no pid in list is a member.
 //! - `leave_many` returns `Ok` when at least one pid was removed.
+//! - `leave_many` with a mixed local/remote pid list returns `PidNotLocal`
+//!   without modifying state (two-pass: validate all pids upfront, mutate
+//!   only after all pass; mirrors OTP `pg.erl::ensure_local/1` throwing
+//!   before any ETS write).
 //! - `which_groups` returns only non-empty groups.
 //! - `get_local_members` returns empty list for unknown group.
 //! - Monitor-down event removes pid from all groups automatically.
@@ -264,6 +270,43 @@ fn leave_many_returns_ok_when_at_least_one_removed() {
     // p2 is not a member, but p1 is -- should return Ok.
     let result = pg.leave_many(&mut node, &group("workers"), &[p1, p2]);
     assert!(result.is_ok(), "expected Ok, got {result:?}");
+}
+
+#[test]
+fn leave_many_mixed_local_remote_is_atomic() {
+    // A leave_many call with a local pid followed by a remote pid must
+    // return PidNotLocal and leave state completely unchanged.
+    //
+    // OTP's pg:leave/3 calls ensure_local/1 on the entire pid list before
+    // any ETS write (pg.erl:260-261). We must validate all pids upfront
+    // before mutating any group state.
+    let mut node = test_node();
+    let mut pg = PgHost::with_node(&mut node, scope());
+
+    let local_pid = node.local_pid();
+    pg.join(&mut node, group("workers"), local_pid.clone())
+        .expect("join ok");
+
+    // Fabricate a remote pid that will fail ensure_local.
+    let remote_pid = Pid::new(atom("other@127.0.0.1"), 42, 0, 1);
+
+    let result = pg.leave_many(
+        &mut node,
+        &group("workers"),
+        &[local_pid.clone(), remote_pid],
+    );
+    assert!(
+        matches!(result, Err(PgHostError::PidNotLocal)),
+        "expected PidNotLocal, got {result:?}"
+    );
+
+    // State must be completely unchanged: local_pid is still a member.
+    let members = pg.get_local_members(&group("workers"));
+    assert_eq!(
+        members,
+        vec![local_pid],
+        "local pid must not have been removed before remote pid validation"
+    );
 }
 
 // ---------------------------------------------------------------------------

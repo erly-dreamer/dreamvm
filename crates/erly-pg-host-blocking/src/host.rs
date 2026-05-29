@@ -227,17 +227,25 @@ impl PgHost {
     /// OTP's behaviour where `leave/3` returns `not_joined` only when none of
     /// the pids in the list are members.
     ///
-    /// Reference: `pg.erl::leave/3` list path, lines 248-257.
+    /// Validation is two-pass: all pids are checked via `ensure_local` before
+    /// any state mutation. This mirrors OTP `pg.erl::ensure_local/1` which
+    /// iterates the entire list and throws at the first non-local pid before
+    /// any ETS write occurs (`pg.erl:260-261`).
+    ///
+    /// Reference: `pg.erl::leave/3` list path, lines 258-267.
     pub fn leave_many(
         &mut self,
         node: &mut Node,
         group: &Atom,
         pids: &[Pid],
     ) -> Result<(), PgHostError> {
+        // Pass 1: validate all pids before touching state.
+        for pid in pids {
+            self.ensure_local(node, pid)?;
+        }
+        // Pass 2: mutate only after all pids have passed validation.
         let mut any_removed = false;
         for pid in pids {
-            // PidNotLocal always propagates (not silenced by "any_removed").
-            self.ensure_local(node, pid)?;
             if let Ok(()) = self.leave(node, group, pid) {
                 any_removed = true;
             }

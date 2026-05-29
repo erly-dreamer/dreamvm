@@ -38,7 +38,10 @@ the peer-broadcast path is deferred (see Out of scope below).
   monitor when the pid has no remaining group memberships.
 - `leave_many(node, group: &Atom, pids: &[Pid]) -> Result<(), PgHostError>`
   -- remove multiple pids; returns `NotJoined` only when none were removed
-  (mirrors OTP's `leave/3` list-path semantics in `pg.erl` lines 248-257).
+  (mirrors OTP's `leave/3` list-path semantics in `pg.erl` lines 258-267).
+  Two-pass: all pids are validated via `ensure_local` before any state
+  mutation. OTP's `ensure_local/1` (`pg.erl:657-669`) iterates the whole
+  list and throws at the first non-local pid before any ETS write.
 - `get_local_members(group: &Atom) -> Vec<Pid>` -- local members of
   `group`; empty list for unknown group (mirrors OTP `get_local_members/2`
   catching ETS `badarg`).
@@ -49,7 +52,11 @@ the peer-broadcast path is deferred (see Out of scope below).
   Empty groups are pruned (mirrors OTP's ETS row deletion when member
   list drops to zero).
 - Multi-join: a pid may join the same group multiple times; `leave` removes
-  one occurrence per call (OTP `pg.erl` multi-join semantics preserved).
+  one occurrence per call. This matches both OTP 23-28 (`lists:delete`
+  removes the first occurrence) and OTP 29 (`Pids -- [Pid]` via Erlang's
+  `--` operator, which removes one occurrence per element in the right
+  operand, so `[p,p,p] -- [p] = [p,p]`). OTP `pg.erl` multi-join
+  semantics are consistent across the supported range.
 - `handle_mailbox_event(MailboxEvent, &mut Node) -> Result<(), PgHostError>`
   -- consumer drives the host from their poll loop; handles `MonitorDown`
   events (automatic pid removal on exit).
@@ -157,19 +164,22 @@ Dev: `erly-epmd-blocking` (test `NodeConfig` construction),
 
 ## Test coverage
 
-`tests/membership.rs` -- 15 unit tests:
+`tests/membership.rs` -- 16 unit tests:
 
 - `join_adds_pid_to_group` -- basic join, get_local_members.
 - `which_groups_lists_non_empty_groups` -- two groups, sorted assertion.
 - `get_local_members_returns_empty_for_unknown_group` -- unknown group.
 - `get_members_matches_get_local_members` -- local-only equivalence.
 - `multi_join_increments_membership` -- same pid joined twice, two occurrences.
-- `leave_removes_one_occurrence` -- multi-join, leave removes one.
+- `leave_removes_one_occurrence` -- multi-join, leave removes one (OTP 23-29
+  consistent: one occurrence per call regardless of `data_publisher` backend).
 - `leave_final_occurrence_removes_group` -- group pruned on empty.
 - `leave_not_joined_error` -- `NotJoined` for non-member.
 - `join_many_adds_all_pids` -- three pids in one join_many.
 - `leave_many_returns_not_joined_when_all_absent` -- all absent.
 - `leave_many_returns_ok_when_at_least_one_removed` -- partial success.
+- `leave_many_mixed_local_remote_is_atomic` -- mixed local/remote list:
+  `PidNotLocal` returned, state unchanged (two-pass validation).
 - `monitor_down_removes_pid_from_all_groups` -- real `node.exit()` fires
   `MonitorDown`; pid removed from two groups.
 - `stale_monitor_down_ref_is_silently_ignored` -- unknown ref ignored.
