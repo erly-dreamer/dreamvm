@@ -2664,11 +2664,21 @@ impl NodeCore {
             None => return, // not a recognised RPC call shape; drop
         };
 
-        // Only intercept erlang:process_info/2.
+        // `erlang:process_info/2` is the one MFA erly-node-blocking can answer
+        // (it introspects its own registries). Every other MFA cannot be
+        // executed -- erly-node-blocking does not run Erlang code -- so we must
+        // NOT silently drop it: rex always replies (rpc.erl:173-204, replying
+        // the result or `{badrpc, _}`), and a caller blocked in `rpc:call`
+        // would otherwise hang until its timeout. Reply
+        // `{badrpc, {'EXIT', {undef, [{M, F, Args, []}]}}}` -- the exact shape
+        // a real node returns when the function is not loaded
+        // (rpc.erl:306-323, `erpc:execute_call` on an undefined MFA) -- so the
+        // caller fails fast with a faithful `undef`.
         if call.module.as_str() != "erlang"
             || call.function.as_str() != "process_info"
             || call.args.len() != 2
         {
+            let _ = self.reply_gen_call(&env, undef_badrpc(&call));
             return;
         }
 
@@ -3610,6 +3620,42 @@ fn try_decode_rpc_call(request: &Term) -> Option<RpcCall> {
         function,
         args,
     })
+}
+
+/// Build the `{badrpc, {'EXIT', {undef, [{Module, Function, Args, []}]}}}`
+/// reply for an rex `{call, ...}` whose MFA erly-node-blocking cannot execute.
+///
+/// This is the term a real OTP node returns when the requested function is
+/// not loaded: `rpc:execute_call/3` (rpc.erl:306-323) wraps the `undef`
+/// `error:` exception from `erpc:execute_call` into `{badrpc, {'EXIT', _}}`.
+/// `undef`'s reason carries the `[{M, F, ArgsOrArity, Location}]` stack frame
+/// (`erl_bif.c` / the loader); we use the actual argument list and an empty
+/// location, the shape a caller expects.
+fn undef_badrpc(call: &RpcCall) -> Term {
+    let frame = Term::Tuple(vec![
+        Term::Atom(call.module.clone()),
+        Term::Atom(call.function.clone()),
+        Term::List {
+            elements: call.args.clone(),
+            tail: Box::new(Term::Nil),
+        },
+        Term::Nil,
+    ]);
+    let undef = Term::Tuple(vec![
+        Term::Atom(Atom::from_utf8(b"undef").expect("valid atom")),
+        Term::List {
+            elements: vec![frame],
+            tail: Box::new(Term::Nil),
+        },
+    ]);
+    let exit = Term::Tuple(vec![
+        Term::Atom(Atom::from_utf8(b"EXIT").expect("valid atom")),
+        undef,
+    ]);
+    Term::Tuple(vec![
+        Term::Atom(Atom::from_utf8(b"badrpc").expect("valid atom")),
+        exit,
+    ])
 }
 
 // ---------------------------------------------------------------------------

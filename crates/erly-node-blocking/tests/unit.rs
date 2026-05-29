@@ -3584,6 +3584,128 @@ fn custom_strategy_in_sync_on_init_connect_sends_ack_first() {
 }
 
 // ---------------------------------------------------------------------------
+// rex must reply badrpc/undef for an unsupported MFA (never hang the caller)
+// ---------------------------------------------------------------------------
+
+/// A `gen_server:call({rex, Node}, {call, M, F, A, GL})` for any MFA other
+/// than `erlang:process_info/2` must get a reply, not silence. OTP's rex
+/// always replies (rpc.erl:173-204) with the result or a `{badrpc, _}`; a
+/// caller blocked in `rpc:call` would otherwise hang until timeout.
+///
+/// erly-node-blocking cannot execute arbitrary Erlang, so it replies the
+/// faithful `{badrpc, {'EXIT', {undef, [{M, F, Args, []}]}}}` -- the same term
+/// a real node returns for a function it cannot load (rpc.erl:306-323).
+///
+/// Before the fix: `dispatch_rex` silently `return`ed for any non-process_info
+/// call, hanging the caller.
+#[test]
+fn rex_unsupported_mfa_replies_badrpc_undef() {
+    let cookie = "rex_undef_cookie";
+    let node_name_str = "rexundefnode@127.0.0.1";
+    let peer_name_str = "rexundefpeer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    // {'$gen_call', {PeerPid, Mref}, {call, code, which, [foo], PeerPid}}
+    let peer_pid = make_pid_for_peer(peer_name_str, 1);
+    let mref = make_ref_for_peer(peer_name_str);
+    let request = Term::Tuple(vec![
+        Term::Atom(atom("call")),
+        Term::Atom(atom("code")),
+        Term::Atom(atom("which")),
+        Term::List {
+            elements: vec![Term::Atom(atom("foo"))],
+            tail: Box::new(Term::Nil),
+        },
+        Term::Pid(peer_pid.clone()),
+    ]);
+    let gen_call = Term::Tuple(vec![
+        Term::Atom(atom("$gen_call")),
+        Term::Tuple(vec![
+            Term::Pid(peer_pid.clone()),
+            Term::Reference(mref.clone()),
+        ]),
+        request,
+    ]);
+
+    peer_conn
+        .send(DistMessage::RegSend {
+            from: peer_pid.clone(),
+            to_name: atom("rex"),
+            message: gen_call,
+            trace_token: None,
+        })
+        .expect("send rex gen_call");
+
+    // Drive both sides until the reply lands at the peer (or time out).
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut reply: Option<Term> = None;
+    while std::time::Instant::now() < deadline {
+        let _ = peer_conn.poll(Duration::from_millis(5));
+        let _ = node.poll(Duration::from_millis(5));
+        for ev in peer_conn.poll(Duration::from_millis(5)).unwrap_or_default() {
+            if let erly_erldist::DistEvent::Message(boxed) = ev {
+                match *boxed {
+                    DistMessage::Send { message, .. } | DistMessage::SendSender { message, .. } => {
+                        // {Mref, Reply}
+                        if let Term::Tuple(els) = &message
+                            && els.len() == 2
+                            && matches!(&els[0], Term::Reference(r) if *r == mref)
+                        {
+                            reply = Some(els[1].clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if reply.is_some() {
+            break;
+        }
+    }
+
+    // Expected: {badrpc, {'EXIT', {undef, [{code, which, [foo], []}]}}}
+    let frame = Term::Tuple(vec![
+        Term::Atom(atom("code")),
+        Term::Atom(atom("which")),
+        Term::List {
+            elements: vec![Term::Atom(atom("foo"))],
+            tail: Box::new(Term::Nil),
+        },
+        Term::Nil,
+    ]);
+    let expected = Term::Tuple(vec![
+        Term::Atom(atom("badrpc")),
+        Term::Tuple(vec![
+            Term::Atom(atom("EXIT")),
+            Term::Tuple(vec![
+                Term::Atom(atom("undef")),
+                Term::List {
+                    elements: vec![frame],
+                    tail: Box::new(Term::Nil),
+                },
+            ]),
+        ]),
+    ]);
+
+    assert_eq!(
+        reply,
+        Some(expected),
+        "rex must reply badrpc/undef for an unsupported MFA; got {reply:?}"
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
 // NodePeerHandle drop fires outbound EXIT and cleans link/monitor registries
 // ---------------------------------------------------------------------------
 

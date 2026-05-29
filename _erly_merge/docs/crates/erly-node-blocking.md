@@ -1794,6 +1794,26 @@ OTP-documented shape; consumer code on the peer that
 gracefully tolerates absent keys (the way `observer` and
 `recon` do) continues to work.
 
+**Unsupported MFAs.** `erlang:process_info/2` is the only MFA
+`dispatch_rex` answers; erly-node-blocking does not execute
+arbitrary Erlang. For any other recognised `{call | block_call,
+M, F, A, GL}` request, the responder replies
+`{badrpc, {'EXIT', {undef, [{M, F, A, []}]}}}` -- the exact term
+a real node returns when the function is not loaded
+(`rpc.erl:306-323`, `erpc:execute_call` on an undefined MFA) --
+so a peer blocked in `rpc:call` fails fast with a faithful
+`undef` instead of hanging until its timeout (rex always
+replies, `rpc.erl:173-204`). This is the minimal correct
+behaviour; a richer design -- a **consumer-supplied rex / RPC
+handler hook** (analogous to `SpawnHandler` per ADR 0023) that
+lets a consumer answer additional MFAs while `process_info`
+stays the built-in -- is the natural next step if a consumer
+needs to serve more than `process_info` over rex. Deferred
+until such a consumer surfaces: the API shape (sync reply vs
+deferred reply, per-MFA dispatch vs catch-all) wants a real
+workload to anchor it, and the `undef` reply keeps callers
+honest in the meantime.
+
 ## Out of scope
 
 ### Out of domain
