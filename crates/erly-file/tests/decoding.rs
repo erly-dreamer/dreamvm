@@ -5,7 +5,7 @@
 //! `parse_read_file_info_reply`. Per ADR 0017's test-allocation discipline,
 //! these tests are pure-function sans-io; no `Adapter`, no live client.
 
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_file::{
     Access, FileError, FileInfo, FileTime, FileType, PosixError, parse_list_dir_reply,
     parse_read_file_info_reply, parse_read_file_reply,
@@ -794,6 +794,76 @@ fn calendar_tuple_decodes_to_calendar_variant() {
         matches!(info.atime, FileTime::Calendar { year: 2025, .. }),
         "expected Calendar(2025), got {:?}",
         info.atime
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BigInt POSIX timestamps -- post-2038 range
+//
+// OTP uses enif_make_int64 for file time fields
+// (prim_file_nif.c:996-1016), clamped to
+// EFILE_MIN_FILETIME (-2145916800) and EFILE_MAX_FILETIME (253402300799).
+// Any value exceeding i32::MAX is encoded as SMALL_BIG_EXT over the
+// distribution wire and decoded by erly-etf as Term::BigInt.  The
+// decoder must handle this variant; falling through to the calendar-tuple
+// branch produces WrongFieldType instead.
+// ---------------------------------------------------------------------------
+
+fn bigint_term(sign: Sign, digits: Vec<u8>) -> Term {
+    Term::BigInt(BigInt { sign, digits })
+}
+
+/// EFILE_MAX_FILETIME (253402300799) arrives as BigInt; must decode to
+/// FileTime::Posix with the correct seconds value.
+#[test]
+fn posix_timestamp_bigint_max_filetime_decodes() {
+    // 253402300799 in little-endian base-256: [127, 65, 244, 255, 58]
+    let time_term = bigint_term(Sign::Positive, vec![127, 65, 244, 255, 58]);
+    let reply = ok_reply(file_info_with_raw_time(time_term));
+    let info = parse_read_file_info_reply(reply).expect("BigInt max filetime");
+    match info.atime {
+        FileTime::Posix { seconds } => assert_eq!(seconds, 253_402_300_799_i64),
+        other => panic!("expected Posix(253402300799), got {other:?}"),
+    }
+}
+
+/// A timestamp just above i32::MAX (2147483648) arrives as BigInt.
+#[test]
+fn posix_timestamp_bigint_just_above_i32_max_decodes() {
+    // 2147483648 = i32::MAX + 1; little-endian bytes [0, 0, 0, 128].
+    let time_term = bigint_term(Sign::Positive, vec![0, 0, 0, 128]);
+    let reply = ok_reply(file_info_with_raw_time(time_term));
+    let info = parse_read_file_info_reply(reply).expect("BigInt just above i32::MAX");
+    match info.atime {
+        FileTime::Posix { seconds } => assert_eq!(seconds, 2_147_483_648_i64),
+        other => panic!("expected Posix(2147483648), got {other:?}"),
+    }
+}
+
+/// EFILE_MIN_FILETIME (-2145916800) arrives as a negative BigInt.
+#[test]
+fn posix_timestamp_bigint_min_filetime_decodes() {
+    // -2145916800: magnitude little-endian bytes [128, 23, 232, 127]
+    let time_term = bigint_term(Sign::Negative, vec![128, 23, 232, 127]);
+    let reply = ok_reply(file_info_with_raw_time(time_term));
+    let info = parse_read_file_info_reply(reply).expect("BigInt min filetime");
+    match info.atime {
+        FileTime::Posix { seconds } => assert_eq!(seconds, -2_145_916_800_i64),
+        other => panic!("expected Posix(-2145916800), got {other:?}"),
+    }
+}
+
+/// A BigInt that overflows i64 must surface a typed error, never silently
+/// truncate.
+#[test]
+fn posix_timestamp_bigint_overflow_i64_is_wrong_field_type() {
+    // 9-byte BigInt -- magnitude does not fit in i64.
+    let time_term = bigint_term(Sign::Positive, vec![1, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let reply = ok_reply(file_info_with_raw_time(time_term));
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::WrongFieldType { .. }),
+        "expected WrongFieldType for overflowing BigInt, got {err:?}"
     );
 }
 

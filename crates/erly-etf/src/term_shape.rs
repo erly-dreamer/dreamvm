@@ -192,6 +192,61 @@ fn bigint_to_u64(b: &BigInt) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------------
+// term_to_i64
+// ---------------------------------------------------------------------------
+
+/// Extract a signed integer from a `Term`, returning `None` for any other
+/// shape or for values that do not fit in `i64`.
+///
+/// Handles all three integer variants:
+/// - `SmallInteger(u8)` -- always fits in `i64`.
+/// - `Integer(i32)` -- always fits in `i64`.
+/// - `BigInt` -- positive or negative, fits in the `i64` signed range.
+///
+/// `None` is returned for a `BigInt` whose magnitude exceeds `i64::MAX`
+/// (for positive values) or `2^63` (for negative values -- `i64::MIN`
+/// has magnitude `2^63`), or for any non-integer term shape.
+pub fn term_to_i64(t: &Term) -> Option<i64> {
+    match t {
+        Term::SmallInteger(n) => Some(i64::from(*n)),
+        Term::Integer(n) => Some(i64::from(*n)),
+        Term::BigInt(b) => bigint_to_i64(b),
+        _ => None,
+    }
+}
+
+/// Convert a [`BigInt`] to `i64` if the magnitude fits in the signed range.
+fn bigint_to_i64(b: &BigInt) -> Option<i64> {
+    // Reconstruct magnitude as u64 first; bail if it does not fit in 8 bytes.
+    if b.digits.len() > 8 {
+        return None;
+    }
+    let mut mag: u64 = 0;
+    for (i, &byte) in b.digits.iter().enumerate() {
+        mag |= u64::from(byte) << (i * 8);
+    }
+    match b.sign {
+        Sign::Positive => {
+            // Positive BigInt fits in i64 iff magnitude <= i64::MAX.
+            if mag <= i64::MAX as u64 {
+                Some(mag as i64)
+            } else {
+                None
+            }
+        }
+        Sign::Negative => {
+            // Negative BigInt fits in i64 iff magnitude <= 2^63.
+            // i64::MIN = -2^63, whose abs is 2^63 = i64::MAX as u64 + 1.
+            if mag <= (i64::MAX as u64) + 1 {
+                Some(mag.wrapping_neg() as i64)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shape-asserting decode helpers
 // ---------------------------------------------------------------------------
 //
@@ -622,6 +677,108 @@ mod tests {
     fn term_to_u64_non_integer_is_none() {
         assert_eq!(term_to_u64(&Term::Nil), None);
         assert_eq!(term_to_u64(&Term::Atom(known_atom("foo"))), None);
+    }
+
+    // ---- term_to_i64 ----
+
+    #[test]
+    fn term_to_i64_small_integer() {
+        assert_eq!(term_to_i64(&Term::SmallInteger(0)), Some(0));
+        assert_eq!(term_to_i64(&Term::SmallInteger(255)), Some(255));
+    }
+
+    #[test]
+    fn term_to_i64_positive_integer() {
+        assert_eq!(term_to_i64(&Term::Integer(0)), Some(0));
+        assert_eq!(
+            term_to_i64(&Term::Integer(i32::MAX)),
+            Some(i64::from(i32::MAX))
+        );
+    }
+
+    #[test]
+    fn term_to_i64_negative_integer() {
+        assert_eq!(term_to_i64(&Term::Integer(-1)), Some(-1));
+        assert_eq!(
+            term_to_i64(&Term::Integer(i32::MIN)),
+            Some(i64::from(i32::MIN))
+        );
+    }
+
+    #[test]
+    fn term_to_i64_positive_bigint() {
+        // 253402300799 = EFILE_MAX_FILETIME; little-endian bytes [127, 65, 244, 255, 58].
+        let big = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![127, 65, 244, 255, 58],
+        });
+        assert_eq!(term_to_i64(&big), Some(253_402_300_799_i64));
+    }
+
+    #[test]
+    fn term_to_i64_negative_bigint() {
+        // -2145916800 = EFILE_MIN_FILETIME; magnitude bytes [128, 23, 232, 127].
+        let big = Term::BigInt(BigInt {
+            sign: Sign::Negative,
+            digits: vec![128, 23, 232, 127],
+        });
+        assert_eq!(term_to_i64(&big), Some(-2_145_916_800_i64));
+    }
+
+    #[test]
+    fn term_to_i64_bigint_i64_min() {
+        // i64::MIN = -2^63; magnitude is 2^63 = 0x80_00_00_00_00_00_00_00.
+        let big = Term::BigInt(BigInt {
+            sign: Sign::Negative,
+            digits: vec![0, 0, 0, 0, 0, 0, 0, 0x80],
+        });
+        assert_eq!(term_to_i64(&big), Some(i64::MIN));
+    }
+
+    #[test]
+    fn term_to_i64_bigint_i64_max() {
+        // i64::MAX = 2^63 - 1 = 0x7F_FF_FF_FF_FF_FF_FF_FF.
+        let big = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F],
+        });
+        assert_eq!(term_to_i64(&big), Some(i64::MAX));
+    }
+
+    #[test]
+    fn term_to_i64_positive_bigint_overflow_is_none() {
+        // i64::MAX + 1 = 2^63 = 0x80_00_00_00_00_00_00_00 -- does not fit.
+        let big = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0, 0, 0, 0, 0, 0, 0, 0x80],
+        });
+        assert_eq!(term_to_i64(&big), None);
+    }
+
+    #[test]
+    fn term_to_i64_negative_bigint_overflow_is_none() {
+        // Magnitude > 2^63 -- does not fit in i64.
+        let big = Term::BigInt(BigInt {
+            sign: Sign::Negative,
+            digits: vec![1, 0, 0, 0, 0, 0, 0, 0x80],
+        });
+        assert_eq!(term_to_i64(&big), None);
+    }
+
+    #[test]
+    fn term_to_i64_too_many_digits_is_none() {
+        // 9 digits -- does not fit in i64.
+        let big = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![1, 0, 0, 0, 0, 0, 0, 0, 1],
+        });
+        assert_eq!(term_to_i64(&big), None);
+    }
+
+    #[test]
+    fn term_to_i64_non_integer_is_none() {
+        assert_eq!(term_to_i64(&Term::Nil), None);
+        assert_eq!(term_to_i64(&Term::Atom(known_atom("foo"))), None);
     }
 
     // ---- expect_atom ----

@@ -11,7 +11,7 @@
 //! Unknown file-type atoms surface as `FileType::Unknown(atom)` rather than
 //! an error; unknown posix atoms surface as `PosixError::Other(atom)`.
 
-use erly_etf::{Term, term_to_u64};
+use erly_etf::{Term, term_to_i64, term_to_u64};
 use erly_rpc::is_badrpc;
 
 use crate::error::{FileError, PosixError, describe_term};
@@ -433,21 +433,26 @@ fn decode_file_time(
     field: &'static str,
     call: &'static str,
 ) -> Result<FileTime, FileError> {
-    // POSIX integer: OTP encodes posix timestamps as SmallInteger or Integer
-    // (i32). Current epoch values fit in i32 through at least 2038; OTP does
-    // not produce larger integer terms for file timestamps in practice.
-    match t {
-        Term::SmallInteger(n) => {
-            return Ok(FileTime::Posix {
-                seconds: i64::from(*n),
-            });
-        }
-        Term::Integer(n) => {
-            return Ok(FileTime::Posix {
-                seconds: i64::from(*n),
-            });
-        }
-        _ => {}
+    // POSIX integer: OTP uses enif_make_int64 for file time fields
+    // (prim_file_nif.c:996-1016), clamped to EFILE_MIN_FILETIME
+    // (-2145916800) and EFILE_MAX_FILETIME (253402300799).  Values that
+    // exceed i32::MAX (timestamps from 2038-01-19 onwards) encode as
+    // SMALL_BIG_EXT over the distribution wire and arrive here as
+    // Term::BigInt.  All three integer wire shapes must be handled.
+    if let Some(seconds) = term_to_i64(t) {
+        return Ok(FileTime::Posix { seconds });
+    }
+    // term_to_i64 returned None: the term is either a non-integer shape
+    // (fall through to the calendar-tuple branch below) or a BigInt whose
+    // magnitude does not fit in i64 (surface WrongFieldType -- OTP's
+    // EFILE_MAX_FILETIME fits comfortably in i64; an out-of-range BigInt
+    // is a malformed reply).
+    if matches!(t, Term::BigInt(_)) {
+        return Err(FileError::WrongFieldType {
+            field,
+            call,
+            got: describe_term(t),
+        });
     }
 
     // Calendar tuple: {{Y, M, D}, {H, Mi, S}}
