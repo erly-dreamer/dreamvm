@@ -7,7 +7,7 @@ use erly_symbols::{Atom, Pid};
 
 use crate::ModuleVersion;
 
-/// Errors returned by [`Snapshot::validate`].
+/// Errors returned by [`Snapshot::validate`](crate::Snapshot::validate).
 ///
 /// Both variants represent construction-time inconsistencies that the
 /// `would_*` operations assume can never occur. Hand-built snapshots

@@ -68,7 +68,7 @@ pub enum LoadOutcome {
 ///
 /// `code:load_file/1` differs in that it returns `not_purged` when both slots
 /// are full; consumers wanting strict load_file semantics should call
-/// `would_load` only after verifying [`is_safe_to_load`] is true.
+/// `would_load` only after verifying [`is_safe_to_load`](crate::is_safe_to_load) is true.
 ///
 /// Returns the new snapshot and a [`LoadOutcome`] describing what the OTP
 /// code server would do:
