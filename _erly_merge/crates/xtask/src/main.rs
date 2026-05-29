@@ -550,6 +550,7 @@ fn cmd_preflight() -> Result<(), String> {
                 "warnings",
             ],
         ),
+        ("doc", &["doc", "--workspace", "--no-deps"]),
         (
             "test",
             &["nextest", "run", "--workspace", "--profile", "ci"],
@@ -604,11 +605,18 @@ fn cmd_preflight() -> Result<(), String> {
 
         let stage_start = Instant::now();
         eprintln!("preflight: {label} ...");
-        let status = Command::new("mise")
+        let mut command = Command::new("mise");
+        command
             .args(["exec", "--", "cargo"])
             .args(*args)
             .env_remove("ERLY_OTP_VERSION")
-            .env_remove("ERLY_ELIXIR_VERSION")
+            .env_remove("ERLY_ELIXIR_VERSION");
+        // The doc stage gates rustdoc: any unresolved intra-doc link,
+        // redundant link target, or malformed doc block fails preflight.
+        if *label == "doc" {
+            command.env("RUSTDOCFLAGS", "-D warnings");
+        }
+        let status = command
             .status()
             .map_err(|e| format!("failed to spawn cargo for stage `{label}`: {e}"))?;
         if !status.success() {
