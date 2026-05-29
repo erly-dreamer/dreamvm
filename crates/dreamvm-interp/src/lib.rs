@@ -3260,9 +3260,8 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // ------------------------------------------------------------------
             Instruction::CaseEnd { src } => {
                 let v = eval_operand(src, process)?;
-                return Err(InterpError::Exception(
-                    dreamvm_error::Exception::case_clause_no_interner(v),
-                ));
+                let exc = dreamvm_error::Exception::case_clause_no_interner(v);
+                raise_exc!(exc);
             }
 
             // ------------------------------------------------------------------
@@ -6914,6 +6913,57 @@ mod tests {
         }
     }
 
+    // CaseEnd inside a catch frame must be caught, not escape to the scheduler.
+    // OTP routes case_clause through handle_error / the catch stack like any
+    // other in-loop exception (beam_emu.c handle_error). A case_clause raised
+    // inside try/catch is therefore catchable.
+    #[test]
+    fn case_end_routes_through_catch_frame() {
+        let bif_table = BifTable::new();
+        // Layout:
+        //   ip 0: Allocate(1, 0)            -- one Y slot for catch
+        //   ip 1: Catch { y: 0, fail: L1 }  -- push catch frame; handler at L1
+        //   ip 2: CaseEnd { src: 99 }        -- raises {case_clause, 99}; -> L1
+        //   ip 3: Return                     -- unreachable
+        //   ip 4: Label(1)                   -- handler entry
+        //   ip 5: Move X[1] -> X[0]          -- surface caught reason
+        //   ip 6: Return
+        let module = minimal_module(vec![
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 0,
+            },
+            Instruction::Catch {
+                y: 0,
+                fail: Label(1),
+            },
+            Instruction::CaseEnd {
+                src: Operand::Literal(Term::from(99i64)),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.ip = 0;
+        // Must NOT escape as Err -- the catch frame handles it.
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(_)),
+                    "first elem must be atom case_clause"
+                );
+                assert_eq!(elems[1], Term::from(99i64));
+            }
+            other => panic!("expected {{case_clause, 99}} caught tuple, got {other:?}"),
+        }
+    }
+
     // GetHd: extracts head from a cons cell
     #[test]
     fn get_hd_extracts_cons_head() {
@@ -7061,6 +7111,67 @@ mod tests {
             Term::from(0i64),
             "non-tuple: should branch to fail"
         );
+    }
+
+    // is_reference/1 returns true for NIF resources. In OTP a resource is a
+    // magic reference (carries _TAG_HEADER_REF), so is_ref() -- and the
+    // is_reference guard -- accept it. OTP ref: erl_term.h:1001-1002,1024.
+    #[test]
+    fn is_reference_accepts_resource() {
+        use dreamvm_term::resource::{ErasedResource, ResourceRef};
+        use std::any::Any;
+        use std::sync::Arc;
+
+        struct DummyResource;
+        impl ErasedResource for DummyResource {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn force_close(&self) {}
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let bif_table = BifTable::new();
+        let module = minimal_module(vec![
+            Instruction::IsReference {
+                fail: Label(1),
+                src: Operand::Register(Register::X(0)),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(1i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(0i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+
+        let resource = Term::resource(ResourceRef::from_erased(
+            Arc::new(DummyResource),
+            "test_resource",
+        ));
+        let mut process = make_process();
+        process.x_regs[0] = resource;
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        assert_eq!(
+            result,
+            Term::from(1i64),
+            "resource: is_reference should fall through (true)"
+        );
+
+        // Sanity: a non-reference still branches to fail.
+        let mut process2 = make_process();
+        process2.x_regs[0] = Term::from(42i64);
+        process2.ip = 0;
+        let result2 = run(&mut process2, &module, &bif_table, None).unwrap();
+        assert_eq!(result2, Term::from(0i64), "integer: is_reference is false");
     }
 
     // SelectTupleArity: dispatches on tuple arity

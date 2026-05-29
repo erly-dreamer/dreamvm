@@ -260,6 +260,12 @@ pub(crate) fn is_number<P: SchedulingPolicy>(
 }
 
 /// is_reference {fail, src}. OTP opcode 50.
+///
+/// Accepts both ordinary references and NIF resources: in OTP a resource is a
+/// magic reference (`_TAG_HEADER_REF`), so `is_ref()` -- which backs the
+/// `is_reference/1` guard -- returns true for it.
+/// OTP ref: `erl_term.h:1001-1002` (`is_ref_thing_header`), `erl_term.h:1024`
+/// (magic ref header = `_TAG_HEADER_REF`).
 pub(crate) fn is_reference<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -267,7 +273,12 @@ pub(crate) fn is_reference<P: SchedulingPolicy>(
     src: &Operand,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.0, Repr::Ref(_)))
+    branch_on(
+        process,
+        module,
+        fail,
+        matches!(v.0, Repr::Ref(_) | Repr::Resource(_)),
+    )
 }
 
 /// is_port {fail, src}. OTP opcode 51.
