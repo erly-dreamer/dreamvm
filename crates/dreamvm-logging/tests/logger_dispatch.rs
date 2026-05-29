@@ -40,6 +40,13 @@ fn beam_logger_calls_reach_the_ring_buffer_and_respect_the_gate() {
     h.load_fixture("logger_calls")
         .expect("logger_calls fixture loads");
 
+    // Baseline the gated substrings: the ring buffer is process-global and
+    // shared with sibling tests (e.g. `raising_the_threshold_lets_info_through`
+    // emits "user logged in"), so assert a delta rather than an absolute count.
+    // A dropped event must not increase its substring's count.
+    let info_before = count_with_substring("user logged in");
+    let debug_before = count_with_substring("noisy debug line");
+
     // error/2: above threshold -> emitted.
     let r = h.call("logger_calls", "emit_error", &[]);
     let _ = r.expect_ok(); // logger:error/2 returns ok
@@ -66,15 +73,16 @@ fn beam_logger_calls_reach_the_ring_buffer_and_respect_the_gate() {
         err_event.message
     );
 
-    // The below-threshold info/debug events were dropped before render.
+    // The below-threshold info/debug events were dropped before render: their
+    // substring counts must not have increased over the pre-emit baseline.
     assert_eq!(
         count_with_substring("user logged in"),
-        0,
+        info_before,
         "info/2 is below the notice threshold and must be dropped"
     );
     assert_eq!(
         count_with_substring("noisy debug line"),
-        0,
+        debug_before,
         "debug/1 is below the notice threshold and must be dropped"
     );
 }
