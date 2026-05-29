@@ -100,6 +100,27 @@ The original OTP severity is preserved as a `tracing` field
   formatter swap).** Engineering reason: the acceptance run uses one default
   formatter; a user-pluggable formatter registry has no triggering consumer
   this milestone and would be unexercised surface.
+- **KNOWN DIVERGENCE (loud, not silent) -- process metadata is stored but
+  NOT read on the emit path.** `set/update_process_metadata/1` write a
+  thread-local store and `get_process_metadata/0` reads it back, but `do_log`
+  does NOT merge process metadata into emitted events (OTP merges
+  `'$logger_metadata$'` from the per-process dictionary into every event --
+  `logger.erl:1893`). Consequence: Phoenix `request_id` correlation is
+  silently absent from logs. This is observability-only (the acceptance test
+  functions without it) and the correct fix needs the `wants_process` BIF
+  surface to thread a process handle so metadata lives in the per-process
+  dictionary (a thread-local read under M:N would LEAK one process's metadata
+  onto another's events -- worse than dropping it). Wiring the read is
+  deliberately deferred until that substrate exists. Tracked as B3b. Until
+  then `set_process_metadata` should emit a one-time `tracing::warn!` so the
+  drop is not silent at runtime.
+- **Logger config/handler MFAs for Elixir `Logger.App` boot.**
+  `:logger.add_handlers/1`, `get_config/0`, `update_primary_config/1`,
+  `set_application_level/2`, `add_handler/3`, and
+  `error_logger:add_report_handler/1` are not yet in the BIF registry. Elixir's
+  `Logger.App` calls `add_handlers` at application start, so this is on the
+  Phoenix BOOT path (an undef there crashes the Logger app). Tracked as B3b;
+  needed before B1/G1 actually boots Phoenix's Logger application.
 
 ## Dependencies (v0.5 -- as landed in B3)
 
