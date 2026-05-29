@@ -176,7 +176,7 @@ of `erly-erldist` (see `02-roadmap.md` phase 3).
   Those live with the source crate that produces them, keyed on
   `Atom` where they need cross-crate equality. Function and type
   references earn their place here because known consumers
-  (`erly-spec`, and signature-diff tools in rizer-tools) exist,
+  (`erly-spec`, and higher-layer signature-diff tools) exist,
   satisfying ADR 0004's identity-once trigger. Other source-language
   names remain out of domain unless and until the same identity-once
   trigger fires for them.

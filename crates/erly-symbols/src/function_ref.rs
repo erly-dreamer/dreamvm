@@ -2,7 +2,7 @@
 //!
 //! Identity type for an Erlang/Elixir/Gleam function. Per ADR 0004,
 //! identity types live once in `erly-symbols`; consumers like
-//! `erly-spec` and `rizer-spec-diff` (in rizer-tools) key on this type
+//! `erly-spec` and higher-layer spec-diff tools key on this type
 //! rather than defining a parallel shape.
 //!
 //! Functions and types share neither namespace nor lookup semantics
@@ -169,8 +169,8 @@ mod tests {
     #[test]
     fn ord_across_module_variants_follows_enum_order() {
         // ModuleRef variants: Erlang < Elixir < Gleam (declaration order).
-        // A cross-language SpecDb aggregate (none today; but rizer-spec-diff
-        // in rizer-tools could surface one) should iterate in that order.
+        // A cross-language SpecDb aggregate (none today; but a higher-layer
+        // spec-diff consumer could surface one) should iterate in that order.
         let erl = fr(erlang("foo"), "f", 0);
         let elx = fr(ModuleRef::elixir(&["Foo"]), "f", 0);
         let glm = fr(ModuleRef::gleam(&["foo"]), "f", 0);

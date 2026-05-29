@@ -3,7 +3,7 @@
 //!
 //! Identity type for a declared type. Per ADR 0004, identity types
 //! live once in `erly-symbols`; consumers like `erly-spec` and
-//! `rizer-spec-diff` (in rizer-tools) key on this type rather than
+//! higher-layer spec-diff tools key on this type rather than
 //! defining a parallel shape.
 //!
 //! [`TypeRef`] is a distinct type from [`FunctionRef`](crate::FunctionRef)
