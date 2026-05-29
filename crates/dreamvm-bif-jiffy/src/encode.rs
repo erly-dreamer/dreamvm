@@ -14,6 +14,8 @@
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
+use crate::jiffy_error;
+
 /// Reduction cost for `jiffy:encode/1`.
 ///
 /// JSON encoding involves iterating the term tree and calling `serde_json`.
@@ -30,13 +32,17 @@ pub const ENCODE_COST: u32 = 10;
 /// Called by the `#[bif]`-generated wrapper in `lib.rs`. Converts the term to
 /// a `serde_json::Value` and serialises to a `Binary` containing UTF-8 JSON.
 ///
-/// Returns `Err(Exception::badarg)` for un-encodable terms (maps with non-string
-/// keys, improper lists, non-UTF-8 binaries).
+/// Returns a structured jiffy error for un-encodable terms: maps with
+/// non-string keys (`{invalid_object_member_key, Key}`), non-UTF-8 binaries
+/// (`{invalid_string, Bin}`), and any other un-encodable shape
+/// (`{invalid_ejson, Term}`). See `crate::jiffy_error`.
 pub fn encode_term(term: Term) -> Result<Term, Exception> {
-    let value = term_to_json(term)?;
+    let value = term_to_json(term.clone())?;
     // serde_json::to_string produces compact JSON. JSON is always UTF-8 by
-    // spec, so converting the String to bytes is safe.
-    let json_str = serde_json::to_string(&value).map_err(|_| Exception::badarg_no_interner())?;
+    // spec, so converting the String to bytes is safe. Serialising a Value we
+    // built ourselves cannot fail except under allocation faults; jiffy treats
+    // an encoder fault as `{invalid_ejson, Term}`.
+    let json_str = serde_json::to_string(&value).map_err(|_| jiffy_error::invalid_ejson(term))?;
     Ok(Term(Repr::Binary(json_str.into_bytes())))
 }
 
@@ -46,45 +52,48 @@ pub fn encode_term(term: Term) -> Result<Term, Exception> {
 
 /// Convert an Erlang `Term` to a `serde_json::Value`.
 ///
-/// Improper lists (tail is not Nil or Cons) and non-UTF-8 binaries raise
-/// `error:badarg`.
+/// Improper lists (tail is not Nil or Cons) raise `error:{invalid_ejson, Tail}`
+/// and non-UTF-8 binaries raise `error:{invalid_string, Bin}`.
 fn term_to_json(term: Term) -> Result<serde_json::Value, Exception> {
     match term.0 {
         Repr::Int(n) => Ok(serde_json::Value::Number(serde_json::Number::from(n))),
         Repr::Float(v) => {
             // serde_json::Number::from_f64 returns None for NaN / infinity,
-            // neither of which is a valid JSON number.
-            let num = serde_json::Number::from_f64(v).ok_or_else(Exception::badarg_no_interner)?;
-            Ok(serde_json::Value::Number(num))
+            // neither of which is a valid JSON number. jiffy emits non-standard
+            // tokens (NaN, Infinity) here; DREAM rejects them as un-encodable
+            // EJSON (the safer of the two non-standard answers).
+            match serde_json::Number::from_f64(v) {
+                Some(num) => Ok(serde_json::Value::Number(num)),
+                None => Err(jiffy_error::invalid_ejson(Term(Repr::Float(v)))),
+            }
         }
         Repr::Atom(a) => atom_to_json(a.atom().as_str()),
         Repr::Binary(bytes) => {
             // Encode as a JSON string. The binary must be valid UTF-8.
-            let s = std::str::from_utf8(&bytes).map_err(|_| Exception::badarg_no_interner())?;
-            Ok(serde_json::Value::String(s.to_string()))
+            match std::str::from_utf8(&bytes) {
+                Ok(s) => Ok(serde_json::Value::String(s.to_string())),
+                Err(_) => Err(jiffy_error::invalid_string(bytes)),
+            }
         }
         Repr::Nil => Ok(serde_json::Value::Array(vec![])),
         Repr::Cons(cell) => cons_to_json_array(*cell),
-        Repr::Tuple(_) => {
-            // Tuples: proplist encoding ({K, V} in a list) is deferred to
-            // a follow-up sub-chunk.
-            Err(Exception::badarg_no_interner())
-        }
+        // Tuples: proplist encoding ({K, V} in a list) is deferred to a
+        // follow-up sub-chunk; until then a tuple has no JSON representation.
+        Repr::Tuple(items) => Err(jiffy_error::invalid_ejson(Term(Repr::Tuple(items)))),
         Repr::Map(pairs) => map_to_json(pairs),
-        // BigInt: raise badarg. JSON has no native arbitrary-precision integer
-        // type; encoding a BigInt as a JSON number would silently lose precision
-        // on most JSON parsers. jiffy's upstream behaviour for bignums is to
-        // raise badarg unless `force_utf8` is set, which encodes as a string.
-        // DREAM's safe default is badarg; string-encoding support lands with the
-        // jiffy options surface in a future chunk.
-        Repr::BigInt(_) => Err(Exception::badarg_no_interner()),
-        // Fun: not JSON-serialisable. jiffy's upstream raises badarg for fun
-        // terms (no JSON representation exists for a closure).
-        Repr::Fun(_) => Err(Exception::badarg_no_interner()),
+        // BigInt: no JSON representation. JSON has no native arbitrary-precision
+        // integer type; encoding a BigInt as a JSON number would silently lose
+        // precision on most JSON parsers. String-encoding (jiffy's `force_utf8`)
+        // lands with the option surface in a future chunk.
+        Repr::BigInt(n) => Err(jiffy_error::invalid_ejson(Term(Repr::BigInt(n)))),
+        // Fun: not JSON-serialisable (no representation for a closure).
+        Repr::Fun(f) => Err(jiffy_error::invalid_ejson(Term(Repr::Fun(f)))),
         // Ref, Port, Pid, Resource, NonValue: no JSON representation.
-        Repr::Ref(_) | Repr::Port(_) | Repr::Resource(_) | Repr::Pid(_) | Repr::NonValue => {
-            Err(Exception::badarg_no_interner())
-        }
+        other @ (Repr::Ref(_)
+        | Repr::Port(_)
+        | Repr::Resource(_)
+        | Repr::Pid(_)
+        | Repr::NonValue) => Err(jiffy_error::invalid_ejson(Term(other))),
     }
 }
 
@@ -104,17 +113,18 @@ fn atom_to_json(name: &str) -> Result<serde_json::Value, Exception> {
 /// Convert a `Repr::Map` to a JSON object.
 ///
 /// Keys must be string-like: `Binary` (UTF-8) or `Atom`. Numeric, list, tuple,
-/// or other key types are not valid JSON object keys and raise `badarg`. Values
-/// are encoded recursively.
+/// or other key types are not valid JSON object keys and raise
+/// `error:{invalid_object_member_key, Key}`. Values are encoded recursively.
 fn map_to_json(pairs: Vec<(Term, Term)>) -> Result<serde_json::Value, Exception> {
     let mut obj = serde_json::Map::new();
     for (k, v) in pairs {
         let key_str = match k.0 {
-            Repr::Binary(bytes) => std::str::from_utf8(&bytes)
-                .map_err(|_| Exception::badarg_no_interner())?
-                .to_string(),
+            Repr::Binary(bytes) => match std::str::from_utf8(&bytes) {
+                Ok(s) => s.to_string(),
+                Err(_) => return Err(jiffy_error::invalid_string(bytes)),
+            },
             Repr::Atom(a) => a.atom().as_str().to_string(),
-            _ => return Err(Exception::badarg_no_interner()),
+            other => return Err(jiffy_error::invalid_object_member_key(Term(other))),
         };
         let val_json = term_to_json(v)?;
         obj.insert(key_str, val_json);
@@ -124,8 +134,8 @@ fn map_to_json(pairs: Vec<(Term, Term)>) -> Result<serde_json::Value, Exception>
 
 /// Convert a Cons cell (and its tail chain) into a JSON array.
 ///
-/// Iterates the proper-list spine. Raises `badarg` on an improper list
-/// (any non-Cons, non-Nil tail).
+/// Iterates the proper-list spine. Raises `error:{invalid_ejson, Tail}` on an
+/// improper list (any non-Cons, non-Nil tail).
 fn cons_to_json_array(first_cell: (Term, Term)) -> Result<serde_json::Value, Exception> {
     let mut items = Vec::new();
     let mut head = first_cell.0;
@@ -141,9 +151,10 @@ fn cons_to_json_array(first_cell: (Term, Term)) -> Result<serde_json::Value, Exc
                 tail = cell.1;
                 items.push(term_to_json(head)?);
             }
-            _ => {
-                // Improper list: tail is not Nil or Cons.
-                return Err(Exception::badarg_no_interner());
+            other => {
+                // Improper list: tail is not Nil or Cons. The offending tail
+                // has no JSON representation.
+                return Err(jiffy_error::invalid_ejson(Term(other)));
             }
         }
     }

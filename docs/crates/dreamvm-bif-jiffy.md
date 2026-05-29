@@ -13,8 +13,8 @@ in, a JSON string comes out (encode), or a JSON string flows in and an Erlang te
 comes out (decode).
 
 This is a pure data-conversion NIF; it does not perform I/O, does not need process context,
-and carries no side effects. Errors (malformed JSON on decode, un-encodable types on encode)
-raise `error:badarg` matching jiffy's own convention.
+and carries no side effects. Errors raise structured jiffy-faithful reasons (see the error
+shapes below), matching the inner reason terms jiffy's wrapper raises -- never a bare `badarg`.
 
 ## Scope
 
@@ -69,19 +69,34 @@ the `atom_keys` option, which is deferred with the option matrix).
   back to JSON raises `badarg` (safe default; string-encoding option deferred with
   the jiffy option matrix).
 
-- **Tuple error reasons.** jiffy raises `{error, {Reason, Detail}}` tuples for structured
-  errors (e.g. `{error, {invalid_json, <<>>}}`). DREAM raises plain `badarg` at v0.3.
-  Engineering reason: v0.3 simplification; tuple error reasons land in a v0.4 sub-chunk
-  when error-classification consumers (e.g. Phoenix's JSON pipeline) exercise the
-  distinction.
+### Error reasons (v0.4)
+
+jiffy's Erlang wrapper (`src/jiffy.erl`) unwraps the `{error, Reason}` tuple the
+C NIF returns and raises `error(Reason)` -- so pure-BEAM code doing
+`try jiffy:encode(X) catch error:{invalid_string, _} -> ...` matches the inner
+reason term, never `badarg`. DREAM matches these shapes (verified against
+davisp/jiffy `c_src/encoder.c` and `c_src/decoder.c`):
+
+| Failure                                   | DREAM reason term                |
+|-------------------------------------------|----------------------------------|
+| encode non-UTF-8 binary (value or key)    | `{invalid_string, Bin}`          |
+| encode non-string-like map key            | `{invalid_object_member_key, Key}` |
+| encode tuple / fun / pid / ref / port / resource / bignum / improper-list tail / NaN / Inf | `{invalid_ejson, Term}` |
+| decode non-binary argument                | `invalid_argument`               |
+| decode malformed or non-UTF-8 JSON        | `{Position, invalid_json}`       |
+
+Position note: DREAM is `serde_json`-backed, so the decode `Position` integer is
+serde_json's column, not jiffy's exact byte offset. The reason atom and the
+`{Position, invalid_json}` shape are the stable contract a `try/catch` matches
+on; the position value is best-effort and the oracle pins only the shape.
 
 - **Non-UTF-8 binaries.** jiffy can force-encode non-UTF-8 bytes with `force_utf8`; that
-  option is deferred with the option matrix above. v0.3 raises `badarg` on non-UTF-8 input
-  binaries and on binaries that cannot be validated as UTF-8 JSON input.
+  option is deferred with the option matrix above. Without it, a non-UTF-8 binary raises
+  `error:{invalid_string, Bin}` (see the error-reasons table above).
 
 - **Improper and cyclic lists.** BEAM terms can be improper (non-Nil tail) or cyclic (via
-  `ets` or driver tricks). v0.3 raises `badarg` on improper lists, matching jiffy's
-  behaviour. Cyclic terms are not detectable without a visited-set; out of scope.
+  `ets` or driver tricks). An improper list raises `error:{invalid_ejson, Tail}`. Cyclic
+  terms are not detectable without a visited-set; out of scope.
 
 ## Out of scope
 
@@ -97,18 +112,19 @@ the `atom_keys` option, which is deferred with the option matrix).
 
 ## Test strategy
 
-- **Unit tests** (in `src/lib.rs`): 35 tests covering each mapping rule (integer, float,
-  true/false/null, atom-as-string, binary-as-string, list, nil, map encode/decode) for
-  both encode and decode. Round-trip tests for symmetric cases. Error path tests for
-  invalid JSON and un-encodable types (integer map key, improper list, non-UTF-8 binary,
-  non-binary decode arg). Map-specific: empty map encode/decode, binary-key map, atom-key
-  map, atom-key-becomes-binary round-trip.
-- **Differential oracle**: 22 hand-curated entries in `tests/oracles/jiffy_oracle.toml`.
-  Coverage: all `encode/1` mapping rules (integer, negative integer, true, false, null,
-  empty list, float, atom-as-string, binary-as-string, list of integers, empty map,
-  map with binary key), and all `decode/1` mapping rules (integer, true, false, null,
-  float, string-to-binary, JSON object to map, empty object to empty map), plus 2 error
-  cases (invalid JSON, non-binary argument).
+- **Unit tests** (in `src/lib.rs`): mapping-rule tests (integer, float, true/false/null,
+  atom-as-string, binary-as-string, list, nil, map encode/decode) for both encode and
+  decode; round-trip tests for symmetric cases; BigInt decode-boundary tests. Error-path
+  tests assert the structured reason term (`{invalid_string, _}`,
+  `{invalid_object_member_key, _}`, `{invalid_ejson, _}`, `{Pos, invalid_json}`,
+  `invalid_argument`) -- not merely that an error was raised -- so a regression back to
+  `badarg` or a wrong reason atom is caught.
+- **Differential oracle**: hand-curated entries in `tests/oracles/jiffy_oracle.toml`.
+  Coverage: all `encode/1` and `decode/1` mapping rules; number boundaries (`0`, `1.0`
+  stays Float, `-0.0`, `1e10`, i64 max/min stay Int, one-past-i64-max -> BigInt, negative
+  integer decode); and the encode/decode error paths, each pinning the exception class
+  (`error`) and -- where deterministic -- the reason term. The oracle harness in
+  `tests/oracle.rs` asserts the class and reason, not merely that an error occurred.
 - **Oracle gap**: `gen-jiffy-oracle` xtask spot-check is deferred to v0.4. jiffy is a
   community NIF, not OTP-bundled; generating the oracle against a real jiffy install
   requires building jiffy as part of the OTP toolchain (via rebar3 or mix), which is
@@ -135,11 +151,12 @@ same-layer DAGs are allowed (per ADR 0001).
 ## Definition of done (v0.3 B5)
 
 - `jiffy:encode/1` and `jiffy:decode/1` implemented via `#[bif]`.
-- All term-JSON mapping rules exercised by unit tests (35 test cases: 27 original
-  + 8 map-specific).
+- All term-JSON mapping rules exercised by unit tests, including structured
+  error-reason assertions for every encode/decode failure path.
 - Differential oracle for hand-curated values committed under
-  `crates/dreamvm-bif-jiffy/tests/oracles/jiffy_oracle.toml` (22 entries);
-  `tests/oracle.rs` asserts DREAM's BIF output matches every entry.
+  `crates/dreamvm-bif-jiffy/tests/oracles/jiffy_oracle.toml`; `tests/oracle.rs`
+  asserts DREAM's BIF output (value, exception class, and reason term) matches
+  every entry.
 - All five preflight gates green: `cargo fmt --check --all`, `cargo clippy --workspace
   --all-targets -- -D warnings`, `cargo build --workspace`, `cargo test --workspace`,
   `cargo xtask check-layers`.
@@ -153,11 +170,11 @@ Items surfaced during the v0.3 buildout that don't block v0.3
 release but need v0.4 attention.
 
 - **`serde_json` number-handling divergence from Erlang on edge
-  cases** (post-mortem U). `serde_json::Value::Number` doesn't
-  distinguish int-vs-float at parse-time the way Erlang does.
-  `jiffy:decode("1.0")` in DREAM could return `1` (Repr::Int)
-  where OTP returns `1.0` (Repr::Float). Untested at the edge.
-  v0.4 fix: add oracle entries exercising `1` vs `1.0`, `1.0e10`
-  vs `10000000000`, negative zero, and the i64-overflow path
-  (currently silently lossy to f64). If divergence is real, fork
-  the parse path to preserve Erlang's int-when-no-decimal rule.
+  cases** (post-mortem U). RESOLVED at v0.4. With the
+  `arbitrary_precision` feature, `serde_json` classifies int-vs-float
+  by the source token (`.`/`e` present -> float, else integer),
+  matching jiffy's parse-time distinction. Verified by oracle entries:
+  `decode("1.0")` -> `Float(1.0)`, `decode("0")` -> `Int(0)`,
+  `decode("-0.0")` -> `Float(-0.0)`, `decode("1e10")` -> `Float(1.0e10)`,
+  i64 max/min stay `Int`, and one-past-i64-max decodes to exact `BigInt`
+  (no silent f64 fallback). No parse-path fork was needed.

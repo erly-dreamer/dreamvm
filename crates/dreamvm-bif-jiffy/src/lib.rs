@@ -46,6 +46,7 @@
 
 mod decode;
 mod encode;
+mod jiffy_error;
 
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
@@ -66,9 +67,12 @@ pub use encode::ENCODE_COST;
 ///
 /// ## Errors
 ///
-/// Raises `error:badarg` for terms that cannot be represented in JSON at v0.3
-/// scope: map keys that are not string-like (non-Binary, non-Atom), improper
-/// lists, non-UTF-8 binaries, and other un-encodable term shapes.
+/// Raises structured jiffy-faithful `error:Reason` terms for terms that cannot
+/// be represented in JSON: `{invalid_string, Bin}` for a non-UTF-8 binary,
+/// `{invalid_object_member_key, Key}` for a non-string-like map key, and
+/// `{invalid_ejson, Term}` for any other un-encodable term (tuple, fun, pid,
+/// ref, port, bignum, improper-list tail). These match the inner reason terms
+/// `jiffy`'s wrapper raises (see `jiffy_error`); never a bare `badarg`.
 ///
 /// ## v0.3 deferral
 ///
@@ -86,8 +90,9 @@ pub fn bif_encode(term: Term) -> Result<Term, Exception> {
 ///
 /// ## Input
 ///
-/// The argument must be a `Binary` containing valid UTF-8 JSON. Passing a
-/// non-binary or a binary with invalid UTF-8 raises `error:badarg`.
+/// The argument must be a `Binary` containing valid UTF-8 JSON. A non-binary
+/// argument raises `error:invalid_argument`; malformed or non-UTF-8 JSON raises
+/// `error:{Position, invalid_json}` (see `jiffy_error`).
 ///
 /// ## Mapping
 ///
@@ -97,7 +102,8 @@ pub fn bif_encode(term: Term) -> Result<Term, Exception> {
 ///
 /// ## Errors
 ///
-/// Raises `error:badarg` for non-binary input, non-UTF-8 bytes, or malformed JSON.
+/// Raises `error:invalid_argument` for non-binary input and
+/// `error:{Position, invalid_json}` for non-UTF-8 bytes or malformed JSON.
 ///
 /// ## v0.3 deferral
 ///
@@ -166,6 +172,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
 
 #[cfg(test)]
 mod tests {
+    use dreamvm_error::Exception;
     use dreamvm_term::{Repr, Term};
 
     use super::{bif_decode_inner, bif_encode_inner};
@@ -219,6 +226,24 @@ mod tests {
 
     fn json_str(t: Term) -> String {
         String::from_utf8(expect_binary(t)).expect("valid UTF-8 JSON output")
+    }
+
+    /// Extract the reason term from an `error`-class exception, asserting the
+    /// class is `error` (jiffy never raises `throw` or `exit`).
+    fn error_reason(result: Result<Term, Exception>) -> Term {
+        let exc = result.expect_err("expected an error-class exception");
+        assert_eq!(
+            exc.class.as_str(),
+            "error",
+            "jiffy errors are always class `error`, got {:?}",
+            exc.class.as_str()
+        );
+        exc.value
+    }
+
+    /// `{atom_name, detail}` reason term.
+    fn reason_tuple(atom_name: &str, detail: Term) -> Term {
+        Term(Repr::Tuple(vec![atom(atom_name), detail]))
     }
 
     // -----------------------------------------------------------------------
@@ -294,7 +319,7 @@ mod tests {
         // An improper list has a non-Nil tail; jiffy rejects this.
         let improper = Term(Repr::Cons(Box::new((Term::from(1i64), Term::from(2i64)))));
         let result = bif_encode_inner(improper);
-        assert!(result.is_err(), "improper list should raise badarg");
+        assert!(result.is_err(), "improper list should raise an error");
     }
 
     #[test]
@@ -302,7 +327,7 @@ mod tests {
         // A binary that is not valid UTF-8 cannot be serialised as a JSON string.
         let bad = binary(&[0xFF, 0xFE]);
         let result = bif_encode_inner(bad);
-        assert!(result.is_err(), "non-UTF-8 binary should raise badarg");
+        assert!(result.is_err(), "non-UTF-8 binary should raise an error");
     }
 
     // -----------------------------------------------------------------------
@@ -355,13 +380,13 @@ mod tests {
     #[test]
     fn decode_invalid_json_is_badarg() {
         let result = bif_decode_inner(binary(b"not json"));
-        assert!(result.is_err(), "invalid JSON should raise badarg");
+        assert!(result.is_err(), "invalid JSON should raise an error");
     }
 
     #[test]
     fn decode_non_binary_arg_is_badarg() {
         let result = bif_decode_inner(Term::from(42i64));
-        assert!(result.is_err(), "non-binary arg should raise badarg");
+        assert!(result.is_err(), "non-binary arg should raise an error");
     }
 
     #[test]
@@ -459,7 +484,7 @@ mod tests {
     fn encode_map_with_integer_key_is_badarg() {
         let m = map(vec![(Term::from(1i64), Term::from(2i64))]);
         let result = bif_encode_inner(m);
-        assert!(result.is_err(), "integer map key should raise badarg");
+        assert!(result.is_err(), "integer map key should raise an error");
     }
 
     #[test]
@@ -567,7 +592,108 @@ mod tests {
         let result = bif_encode_inner(big);
         assert!(
             result.is_err(),
-            "encoding a BigInt to JSON should raise badarg"
+            "encoding a BigInt to JSON should raise an error"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Structured error-shape tests
+    //
+    // jiffy's Erlang wrapper raises `error(Reason)` where Reason is the inner
+    // detail term, never a bare `badarg`. A `try/catch error:{invalid_string,_}`
+    // in pure-BEAM code must match. These tests pin the exact reason term so a
+    // regression back to `badarg` (or a wrong reason atom) is caught.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn encode_non_utf8_binary_reason_is_invalid_string() {
+        let bad_bytes = vec![0xFFu8, 0xFE];
+        let reason = error_reason(bif_encode_inner(binary(&bad_bytes)));
+        assert_eq!(
+            reason,
+            reason_tuple("invalid_string", binary(&bad_bytes)),
+            "non-UTF-8 binary should raise error:{{invalid_string, Bin}}"
+        );
+    }
+
+    #[test]
+    fn encode_integer_map_key_reason_is_invalid_object_member_key() {
+        let m = map(vec![(Term::from(1i64), Term::from(2i64))]);
+        let reason = error_reason(bif_encode_inner(m));
+        assert_eq!(
+            reason,
+            reason_tuple("invalid_object_member_key", Term::from(1i64)),
+            "integer map key should raise error:{{invalid_object_member_key, Key}}"
+        );
+    }
+
+    #[test]
+    fn encode_improper_list_reason_is_invalid_ejson() {
+        // Tail of the improper list is the offending term.
+        let improper = Term(Repr::Cons(Box::new((Term::from(1i64), Term::from(2i64)))));
+        let reason = error_reason(bif_encode_inner(improper));
+        assert_eq!(
+            reason,
+            reason_tuple("invalid_ejson", Term::from(2i64)),
+            "improper list should raise error:{{invalid_ejson, Tail}}"
+        );
+    }
+
+    #[test]
+    fn encode_tuple_reason_is_invalid_ejson() {
+        let tup = Term(Repr::Tuple(vec![Term::from(1i64), Term::from(2i64)]));
+        let reason = error_reason(bif_encode_inner(tup.clone()));
+        assert_eq!(
+            reason,
+            reason_tuple("invalid_ejson", tup),
+            "tuple should raise error:{{invalid_ejson, Term}}"
+        );
+    }
+
+    #[test]
+    fn encode_bigint_reason_is_invalid_ejson() {
+        use num_bigint::BigInt as NumBigInt;
+        use std::str::FromStr;
+        let big = Term::bigint(NumBigInt::from_str("123456789012345678901234567890").unwrap());
+        let reason = error_reason(bif_encode_inner(big.clone()));
+        assert_eq!(
+            reason,
+            reason_tuple("invalid_ejson", big),
+            "BigInt should raise error:{{invalid_ejson, Term}}"
+        );
+    }
+
+    #[test]
+    fn decode_invalid_json_reason_is_invalid_json_tuple() {
+        // The reason is {Position, invalid_json}: a 2-tuple whose second
+        // element is the atom `invalid_json`. Position is serde_json's column
+        // and is not byte-identical to jiffy, so we pin only the shape.
+        let reason = error_reason(bif_decode_inner(binary(b"not json")));
+        match reason.0 {
+            Repr::Tuple(elems) => {
+                assert_eq!(elems.len(), 2, "invalid_json reason is a 2-tuple");
+                assert!(
+                    matches!(elems[0].0, Repr::Int(_)),
+                    "position element should be an integer, got {:?}",
+                    elems[0]
+                );
+                assert_eq!(
+                    elems[1],
+                    atom("invalid_json"),
+                    "second element should be the atom invalid_json"
+                );
+            }
+            other => panic!("expected {{Pos, invalid_json}} tuple, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_non_binary_arg_reason_is_invalid_argument() {
+        let reason = error_reason(bif_decode_inner(Term::from(42i64)));
+        assert_eq!(
+            reason,
+            atom("invalid_argument"),
+            "non-binary decode arg should raise error:invalid_argument"
         );
     }
 }

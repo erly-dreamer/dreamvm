@@ -163,16 +163,136 @@ function = "decode"
 args = ["{}"]
 expected_value = "map_empty"
 
+# ---------------------------------------------------------------------------
+# Number boundary cases (decode)
+#
+# serde_json with `arbitrary_precision` classifies int-vs-float by the source
+# token (`.`/`e` -> float, else integer), matching jiffy's parse-time
+# distinction. Verified by inspection:
+#   "1.0"  -> as_i64=None, as_f64=Some(1.0)        -> Float(1.0)
+#   "0"    -> as_i64=Some(0)                        -> Int(0)
+#   "-0.0" -> as_i64=None, as_f64=Some(-0.0)        -> Float(-0.0)
+#   "1e10" -> as_i64=None, as_f64=Some(1.0e10)      -> Float(1.0e10)
+#   i64::MAX/MIN stay Int; one past i64::MAX -> BigInt (exact).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "decode_integer_negative"
+function = "decode"
+args = ["-7"]
+expected_value = "-7"
+
+[[entries]]
+name = "decode_zero"
+function = "decode"
+args = ["0"]
+expected_value = "0"
+
+[[entries]]
+name = "decode_1_0_is_float"
+function = "decode"
+args = ["1.0"]
+expected_value = "float:1.0"
+
+[[entries]]
+name = "decode_neg_zero_float"
+function = "decode"
+args = ["-0.0"]
+expected_value = "float:-0.0"
+
+[[entries]]
+name = "decode_1e10_is_float"
+function = "decode"
+args = ["1e10"]
+expected_value = "float:1e10"
+
+[[entries]]
+name = "decode_i64_max_stays_int"
+function = "decode"
+args = ["9223372036854775807"]
+expected_value = "9223372036854775807"
+
+[[entries]]
+name = "decode_i64_min_stays_int"
+function = "decode"
+args = ["-9223372036854775808"]
+expected_value = "-9223372036854775808"
+
+[[entries]]
+name = "decode_bigint_over_i64_max"
+function = "decode"
+args = ["9223372036854775808"]
+expected_value = "9223372036854775808"
+
+# ---------------------------------------------------------------------------
+# Number boundary cases (encode)
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "encode_zero"
+function = "encode"
+args = ["0"]
+expected_value = "0"
+
+# ---------------------------------------------------------------------------
 # Error cases.
+#
+# jiffy's wrapper raises `error(Reason)` where Reason is the inner NIF detail
+# (never `badarg`). `expected_exception = "error"` pins the class; the optional
+# `expected_reason` pins the reason term shape. Reason atoms verified against
+# davisp/jiffy `c_src/encoder.c` (`invalid_string`, `invalid_object_member_key`,
+# generic `invalid_ejson`) and `c_src/decoder.c` (`{Pos, invalid_json}`). The
+# decode position is serde_json's column and is not byte-identical to jiffy, so
+# those entries pin only the `{Int, invalid_json}` shape.
+# ---------------------------------------------------------------------------
 
 [[entries]]
 name = "decode_invalid_json"
 function = "decode"
 args = ["not json"]
-expected_exception = "badarg"
+expected_exception = "error"
+expected_reason = "invalid_json_shape"
 
 [[entries]]
 name = "decode_non_binary_arg"
 function = "decode"
 args = ["integer_arg:99"]
-expected_exception = "badarg"
+expected_exception = "error"
+expected_reason = "atom:invalid_argument"
+
+# Encode error paths (F-0005): every un-encodable term shape.
+
+[[entries]]
+name = "encode_non_utf8_binary"
+function = "encode"
+args = ["binary_bytes:255.254"]
+expected_exception = "error"
+expected_reason = "tuple_atom_binbytes:invalid_string=255.254"
+
+[[entries]]
+name = "encode_integer_map_key"
+function = "encode"
+args = ["map_int_key:1=2"]
+expected_exception = "error"
+expected_reason = "tuple_atom_int:invalid_object_member_key=1"
+
+[[entries]]
+name = "encode_improper_list"
+function = "encode"
+args = ["improper_list"]
+expected_exception = "error"
+expected_reason = "tuple_atom_int:invalid_ejson=2"
+
+[[entries]]
+name = "encode_tuple"
+function = "encode"
+args = ["tuple_ints:1,2"]
+expected_exception = "error"
+expected_reason = "tuple_atom_tuple_ints:invalid_ejson=1,2"
+
+[[entries]]
+name = "encode_bigint"
+function = "encode"
+args = ["bigint:9223372036854775808"]
+expected_exception = "error"
+expected_reason = "tuple_atom_bigint:invalid_ejson=9223372036854775808"

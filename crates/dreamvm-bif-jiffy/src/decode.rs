@@ -29,6 +29,8 @@ use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 use num_bigint::BigInt as NumBigInt;
 
+use crate::jiffy_error;
+
 /// Reduction cost for `jiffy:decode/1`.
 ///
 /// JSON decoding parses the input bytes and constructs a term tree. A flat
@@ -44,20 +46,29 @@ pub const DECODE_COST: u32 = 10;
 ///
 /// Called by the `#[bif]`-generated wrapper in `lib.rs`.
 ///
-/// Returns `Err(Exception::badarg)` for:
-/// - Non-binary input.
-/// - Input bytes that are not valid UTF-8.
-/// - Malformed JSON.
+/// Returns a structured jiffy error for:
+/// - Non-binary input: `error:invalid_argument`.
+/// - Input bytes that are not valid UTF-8: `error:{0, invalid_json}`.
+/// - Malformed JSON: `error:{Position, invalid_json}`.
 pub fn decode_term(term: Term) -> Result<Term, Exception> {
     let bytes = match term.0 {
         Repr::Binary(b) => b,
-        _ => return Err(Exception::badarg_no_interner()),
+        // jiffy's decode requires iodata; a non-binary argument fails the
+        // NIF input check rather than producing a parse error.
+        _ => return Err(jiffy_error::invalid_argument()),
     };
 
-    let json_str = std::str::from_utf8(&bytes).map_err(|_| Exception::badarg_no_interner())?;
+    // Non-UTF-8 input bytes never reach the JSON grammar; jiffy reports a
+    // position-0 parse fault for a leading-byte problem.
+    let json_str = std::str::from_utf8(&bytes).map_err(|_| jiffy_error::invalid_json_at_start())?;
 
-    let value: serde_json::Value =
-        serde_json::from_str(json_str).map_err(|_| Exception::badarg_no_interner())?;
+    let value: serde_json::Value = serde_json::from_str(json_str).map_err(|e| {
+        // serde_json's column is 1-based; jiffy reports a byte position. The
+        // exact integer cannot match jiffy without its parser, but the
+        // `{Position, invalid_json}` shape and reason atom are the contract a
+        // try/catch pattern matches on.
+        jiffy_error::invalid_json(e.column() as i64)
+    })?;
 
     json_to_term(value)
 }
@@ -101,7 +112,8 @@ fn make_atom(s: &str) -> Term {
 ///    integers; BigInt is integer-only.
 /// 3. If the number is an out-of-i64-range integer, parse its string
 ///    representation as a `BigInt` and return `Term::BigInt`.
-/// 4. Raises `badarg` if none of the above applies.
+/// 4. Raises `error:{0, invalid_json}` if none of the above applies (not
+///    reachable for grammatically-valid JSON).
 ///
 /// Post-mortem #C cross-ref: the previous implementation silently fell back
 /// to `Float` for out-of-range integers, losing precision. This is corrected
@@ -118,11 +130,14 @@ fn json_number_to_term(n: serde_json::Number) -> Result<Term, Exception> {
         if let Some(f) = n.as_f64() {
             return Ok(Term::from(f));
         }
-        return Err(Exception::badarg_no_interner());
+        // serde_json accepted a fractional token it cannot realise as f64.
+        // This is not reachable for grammatically-valid JSON, but if it
+        // happens the token is effectively un-parseable.
+        return Err(jiffy_error::invalid_json(0));
     }
     // No decimal point or exponent: it is an integer that doesn't fit in i64.
     // Parse as BigInt. serde_json preserves the exact decimal string.
-    let big = NumBigInt::from_str(&s).map_err(|_| Exception::badarg_no_interner())?;
+    let big = NumBigInt::from_str(&s).map_err(|_| jiffy_error::invalid_json(0))?;
     Ok(Term::bigint(big))
 }
 

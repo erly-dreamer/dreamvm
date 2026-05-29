@@ -34,6 +34,8 @@
 //! For decode entries the arg is the JSON binary bytes to decode (as a string
 //! that represents the JSON text, with `"` escaped in TOML where needed).
 
+use std::str::FromStr;
+
 use dreamvm_bif_jiffy::{bif_decode_inner, bif_encode_inner};
 use dreamvm_term::{Repr, Term};
 
@@ -49,6 +51,11 @@ struct JiffyOracleEntry {
     args: Vec<String>,
     expected_value: Option<String>,
     expected_exception: Option<String>,
+    /// Expected exception reason in jiffy reason-notation (see
+    /// `parse_expected_reason`). Asserted against `Exception::value` when set.
+    /// Optional: entries that only pin the class omit it. Defaults to `None`.
+    #[serde(default)]
+    expected_reason: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -136,6 +143,53 @@ fn parse_encode_arg(s: &str) -> Term {
             Term(Repr::Cons(Box::new((head, tail))))
         });
     }
+    if let Some(rest) = s.strip_prefix("binary_bytes:") {
+        // Non-UTF-8 binary: decimal byte values separated by '.'.
+        let bytes: Vec<u8> = rest
+            .split('.')
+            .map(|b| {
+                b.trim()
+                    .parse()
+                    .unwrap_or_else(|_| panic!("invalid byte in binary_bytes: {s}"))
+            })
+            .collect();
+        return Term(Repr::Binary(bytes));
+    }
+    if let Some(rest) = s.strip_prefix("tuple_ints:") {
+        let ints: Vec<Term> = rest
+            .split(',')
+            .map(|t| {
+                Term::from(
+                    t.trim()
+                        .parse::<i64>()
+                        .unwrap_or_else(|_| panic!("invalid int in tuple_ints: {s}")),
+                )
+            })
+            .collect();
+        return Term(Repr::Tuple(ints));
+    }
+    if let Some(rest) = s.strip_prefix("bigint:") {
+        let big = num_bigint::BigInt::from_str(rest)
+            .unwrap_or_else(|_| panic!("invalid bigint arg: {s}"));
+        return Term::bigint(big);
+    }
+    if s == "improper_list" {
+        // [1 | 2]: a single cons whose tail is a non-list term.
+        return Term(Repr::Cons(Box::new((Term::from(1i64), Term::from(2i64)))));
+    }
+    if let Some(rest) = s.strip_prefix("map_int_key:") {
+        // Format: "K=V" with an integer key (invalid JSON object key).
+        let (k, v) = rest
+            .split_once('=')
+            .unwrap_or_else(|| panic!("invalid map_int_key notation: {s}"));
+        let key: i64 = k
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid key in map_int_key: {s}"));
+        let val: i64 = v
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid val in map_int_key: {s}"));
+        return Term(Repr::Map(vec![(Term::from(key), Term::from(val))]));
+    }
     if s == "map_empty" {
         return Term(Repr::Map(vec![]));
     }
@@ -168,6 +222,124 @@ fn parse_encode_arg(s: &str) -> Term {
 fn make_atom(s: &str) -> Term {
     let a: erly_symbols::Atom = s.parse().expect("valid atom");
     Term::atom(a)
+}
+
+// ---------------------------------------------------------------------------
+// Expected-reason parsing (F-0008: the harness now compares the reason term).
+// ---------------------------------------------------------------------------
+
+/// How to check the raised exception's reason term against an oracle entry.
+enum ExpectedReason {
+    /// The reason must equal this exact term.
+    Exact(Term),
+    /// The reason must be a 2-tuple `{Integer, invalid_json}`. The position
+    /// integer is serde_json's column and is not byte-identical to jiffy, so
+    /// only the shape and the reason atom are pinned.
+    InvalidJsonShape,
+}
+
+/// Parse a jiffy reason-notation string into an [`ExpectedReason`].
+///
+/// jiffy's wrapper raises `error(Reason)` with the inner NIF detail. The
+/// supported notations cover the reason shapes DREAM produces:
+///
+/// - `"atom:NAME"` -> the atom `NAME` (e.g. `invalid_argument`).
+/// - `"tuple_atom_binary:ATOM=TEXT"` -> `{ATOM, <<"TEXT">>}`
+///   (e.g. `{invalid_string, <<255,254>>}` is expressed via raw bytes below).
+/// - `"tuple_atom_binbytes:ATOM=B1.B2..."` -> `{ATOM, <<B1,B2,...>>}` with
+///   decimal byte values (for non-UTF-8 binaries that have no text form).
+/// - `"tuple_atom_int:ATOM=N"` -> `{ATOM, N}`.
+/// - `"tuple_atom_tuple_ints:ATOM=N1,N2,..."` -> `{ATOM, {N1, N2, ...}}`.
+/// - `"invalid_json_shape"` -> the `{Position, invalid_json}` shape check.
+fn parse_expected_reason(s: &str) -> ExpectedReason {
+    let s = s.trim();
+    if s == "invalid_json_shape" {
+        return ExpectedReason::InvalidJsonShape;
+    }
+    if let Some(name) = s.strip_prefix("atom:") {
+        return ExpectedReason::Exact(make_atom(name));
+    }
+    if let Some(rest) = s.strip_prefix("tuple_atom_binary:") {
+        let (atom_name, text) = rest
+            .split_once('=')
+            .unwrap_or_else(|| panic!("invalid tuple_atom_binary reason: {s}"));
+        let detail = Term(Repr::Binary(text.as_bytes().to_vec()));
+        return ExpectedReason::Exact(Term(Repr::Tuple(vec![make_atom(atom_name), detail])));
+    }
+    if let Some(rest) = s.strip_prefix("tuple_atom_binbytes:") {
+        let (atom_name, bytes_str) = rest
+            .split_once('=')
+            .unwrap_or_else(|| panic!("invalid tuple_atom_binbytes reason: {s}"));
+        let bytes: Vec<u8> = bytes_str
+            .split('.')
+            .map(|b| {
+                b.trim()
+                    .parse()
+                    .unwrap_or_else(|_| panic!("invalid byte in tuple_atom_binbytes: {s}"))
+            })
+            .collect();
+        let detail = Term(Repr::Binary(bytes));
+        return ExpectedReason::Exact(Term(Repr::Tuple(vec![make_atom(atom_name), detail])));
+    }
+    if let Some(rest) = s.strip_prefix("tuple_atom_int:") {
+        let (atom_name, int_str) = rest
+            .split_once('=')
+            .unwrap_or_else(|| panic!("invalid tuple_atom_int reason: {s}"));
+        let n: i64 = int_str
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid int in tuple_atom_int: {s}"));
+        return ExpectedReason::Exact(Term(Repr::Tuple(vec![make_atom(atom_name), Term::from(n)])));
+    }
+    if let Some(rest) = s.strip_prefix("tuple_atom_bigint:") {
+        let (atom_name, big_str) = rest
+            .split_once('=')
+            .unwrap_or_else(|| panic!("invalid tuple_atom_bigint reason: {s}"));
+        let big = num_bigint::BigInt::from_str(big_str)
+            .unwrap_or_else(|_| panic!("invalid bigint in tuple_atom_bigint: {s}"));
+        return ExpectedReason::Exact(Term(Repr::Tuple(vec![
+            make_atom(atom_name),
+            Term::bigint(big),
+        ])));
+    }
+    if let Some(rest) = s.strip_prefix("tuple_atom_tuple_ints:") {
+        let (atom_name, ints_str) = rest
+            .split_once('=')
+            .unwrap_or_else(|| panic!("invalid tuple_atom_tuple_ints reason: {s}"));
+        let ints: Vec<Term> = ints_str
+            .split(',')
+            .map(|t| {
+                Term::from(
+                    t.trim()
+                        .parse::<i64>()
+                        .unwrap_or_else(|_| panic!("invalid int in tuple_atom_tuple_ints: {s}")),
+                )
+            })
+            .collect();
+        let inner = Term(Repr::Tuple(ints));
+        return ExpectedReason::Exact(Term(Repr::Tuple(vec![make_atom(atom_name), inner])));
+    }
+    panic!("unsupported expected_reason notation {s:?} in jiffy oracle");
+}
+
+/// Assert the raised exception is `error`-class and its reason matches.
+fn assert_reason(name: &str, reason: &Term, expected: &ExpectedReason) {
+    match expected {
+        ExpectedReason::Exact(want) => {
+            assert_eq!(
+                reason, want,
+                "oracle entry {name:?}: expected exception reason {want:?}, got {reason:?}"
+            );
+        }
+        ExpectedReason::InvalidJsonShape => match &reason.0 {
+            Repr::Tuple(elems)
+                if elems.len() == 2
+                    && matches!(elems[0].0, Repr::Int(_))
+                    && elems[1] == make_atom("invalid_json") => {}
+            other => panic!(
+                "oracle entry {name:?}: expected {{Position, invalid_json}} reason, got {other:?}"
+            ),
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -224,6 +396,9 @@ fn parse_expected_for_function(function: &str, s: &str) -> ExpectedOutcome {
                 other => {
                     if let Ok(n) = other.parse::<i64>() {
                         ExpectedOutcome::Term(Term::from(n))
+                    } else if let Ok(big) = num_bigint::BigInt::from_str(other) {
+                        // Out-of-i64-range integer literal -> BigInt expected term.
+                        ExpectedOutcome::Term(Term::bigint(big))
                     } else {
                         panic!(
                             "unsupported decode expected_value notation {:?} in oracle",
@@ -316,8 +491,25 @@ fn jiffy_oracle_passes() {
             }
 
             // Exception expected.
-            (Err(_), None, Some(_class_str)) => {
-                // BIF raised an exception as expected.
+            (Err(exc), None, Some(class_str)) => {
+                // F-0008: actually check the exception class (jiffy errors are
+                // always class `error`), and -- when the entry sets it -- the
+                // reason term. The pre-fix harness discarded both, approving any
+                // error unconditionally.
+                assert_eq!(
+                    exc.class.as_str(),
+                    class_str.as_str(),
+                    "oracle entry {:?}: jiffy:{}/{} -- expected exception class {:?}, got {:?}",
+                    entry.name,
+                    entry.function,
+                    entry.args[0],
+                    class_str,
+                    exc.class.as_str(),
+                );
+                if let Some(reason_str) = &entry.expected_reason {
+                    let expected = parse_expected_reason(reason_str);
+                    assert_reason(&entry.name, &exc.value, &expected);
+                }
             }
 
             // Mismatch: expected Ok but got Err.
