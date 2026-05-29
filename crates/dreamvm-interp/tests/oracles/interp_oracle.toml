@@ -329,9 +329,21 @@ expected_value = "badfun_caught"
 #
 # OTP source: erts/emulator/beam/emu/msg_instrs.tab wait_timeout_*
 #
-# Deferred: poll/0 calls erlang:self/0 which compiles to bif0; bif0 is not yet
-# implemented in dreamvm-interp. Add once bif0 (erlang:self/0) lands.
+# Requires `scheduled = true`: poll/0 calls erlang:self/0 (bif0 -> process BIF
+# table) and sends `hello` to its own mailbox before entering receive.  The
+# plain call_function path has no process table; the send is a no-op and the
+# receive always falls through to the timeout arm. run_scheduled supplies a
+# live ProcessTable so the self-send lands in the mailbox and the message arm
+# fires correctly.
 # ---------------------------------------------------------------------------
+
+[[entries]]
+name = "wait_timeout_test_poll_returns_got_hello"
+fixture = "wait_timeout_test"
+function = "poll"
+args = []
+expected_value = "got_hello"
+scheduled = true
 
 # ---------------------------------------------------------------------------
 # recv_marker_test fixture (v0.4 A1a -- recv_marker_* opcodes)
@@ -356,9 +368,19 @@ function = "recv_with_timeout"
 args = []
 expected_value = "timeout"
 
-# recv_and_match/1 deferred: calls make_ref/0 which compiles to bif0; bif0 is
-# not yet implemented in dreamvm-interp. Add once bif0 (erlang:make_ref/0) lands.
-# Expected: recv_marker_test:recv_and_match(42) -> 42  (OTP 28.3 verified)
+# recv_and_match/1: requires scheduled = true (same reasoning as poll/0 above).
+# make_ref/0 is a pure BIF (stdlib.rs) and resolves via the regular BIF table;
+# self/0 is a process BIF and needs proc_ctx; the self-send needs a live mailbox.
+# Verified against OTP 28.3:
+#   2> recv_marker_test:recv_and_match(42). -> 42
+
+[[entries]]
+name = "recv_marker_test_recv_and_match_42_returns_42"
+fixture = "recv_marker_test"
+function = "recv_and_match"
+args = ["42"]
+expected_value = "42"
+scheduled = true
 
 # ---------------------------------------------------------------------------
 # function_clause_test fixture (v0.4 A1a -- select_val + function_clause)

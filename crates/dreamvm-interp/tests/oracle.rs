@@ -26,6 +26,10 @@
 //! - Exception entries: asserted via `assert_matches_oracle` (exception path).
 //! - Integer args only: `parse_arg` parses integer literals. Entries with
 //!   atom/list args are not yet supported in the interp oracle driver.
+//! - Scheduled entries (opt-in via `scheduled = true`): driven via
+//!   `Harness::run_scheduled` instead of `Harness::call`. Required for
+//!   functions that use `self() ! Msg` / `receive` (e.g. `wait_timeout`,
+//!   `recv_marker:recv_and_match`). Omitting the field defaults to `false`.
 
 use dreamvm_term::Term;
 use dreamvm_test_harness::{CallResult, OracleEntry, assert_matches_oracle, load_oracle};
@@ -42,6 +46,12 @@ struct InterpOracleEntry {
     args: Vec<String>,
     expected_value: Option<String>,
     expected_exception: Option<String>,
+    /// When `true`, drive this entry via `Harness::run_scheduled` instead of
+    /// `Harness::call`. Required for functions that send messages to self and
+    /// then receive them (e.g. `wait_timeout:poll/0`,
+    /// `recv_marker_test:recv_and_match/1`). Defaults to `false` if absent.
+    #[serde(default)]
+    scheduled: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -131,7 +141,14 @@ fn interp_oracle_passes() {
 
         for entry in entries {
             let args: Vec<Term> = entry.args.iter().map(|a| parse_arg(a)).collect();
-            let call_result: CallResult = harness.call(fixture_name, &entry.function, &args);
+            // Scheduled entries (self-send / receive) require the multi-process
+            // scheduler so the mailbox is live. Plain call_function drops sends
+            // because there is no process table; the receive always times out.
+            let call_result: CallResult = if entry.scheduled {
+                harness.run_scheduled(fixture_name, &entry.function, &args)
+            } else {
+                harness.call(fixture_name, &entry.function, &args)
+            };
             let oracle_entry = to_oracle_entry(entry);
             assert_matches_oracle(&call_result, &oracle_entry);
             total_verified += 1;

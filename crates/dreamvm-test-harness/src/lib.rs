@@ -119,6 +119,18 @@ impl Harness {
         CallResult { result }
     }
 
+    /// Call a function via the multi-process scheduler; returns a rich [`CallResult`].
+    ///
+    /// Wraps [`Vm::run_scheduled`]. Use this instead of [`Harness::call`] when the
+    /// function uses `self() ! Msg` / `receive` patterns that require a live mailbox
+    /// and process table (e.g. `wait_timeout` or `recv_marker` fixtures).
+    ///
+    /// The module must already be loaded via [`Harness::load_fixture`].
+    pub fn run_scheduled(&self, module: &str, function: &str, args: &[Term]) -> CallResult {
+        let result = self.vm.run_scheduled(module, function, args);
+        CallResult { result }
+    }
+
     /// BDD-shaped entry point: assert that `name` is loaded and return a
     /// [`ModuleContext`] to build a call chain.
     ///
