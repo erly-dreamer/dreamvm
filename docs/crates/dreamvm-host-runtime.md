@@ -147,11 +147,19 @@ that the handle/task surfaces speak, so they are direct, not transitive-only.
       `join` / `leave` / `monitor_scope` / `monitor` / `demonitor` /
       `get_members` / `which_groups` / `get_local_members`; peer-broadcast via
       `peer_connected` / `peer_disconnected`).
-- [x] Peer connect/disconnect (C3/C4) drives remote-view sync: `peer_connected`
-      -> `PgHost::handle_peer_connected`, `peer_disconnected` ->
-      `PgHost::handle_peer_disconnected`. C6 ships the *wiring* (the handle entry
-      points + the host commands); the node coordinator (C3 pool / C4 nodedown)
-      calls them. See the C4 seam note below.
+- [~] Peer connect/disconnect *receive-end wiring* only: `peer_connected` ->
+      `PgHost::handle_peer_connected`, `peer_disconnected` ->
+      `PgHost::handle_peer_disconnected`, as handle entry points the node
+      coordinator (C3 pool / C4 nodedown) calls. **NOT yet remote-view sync:**
+      C6 never calls `enable_peer_broadcast`, and the host's erly `Node` is
+      Mode-A (no listener / EPMD / transport), so the host has no wire of its
+      own. The actual cross-node sync rides over `dreamvm-distribution` (the pg
+      scope is a registered process; discover/local_data/update cross via
+      REG_SEND), which is **C7's job**: C7 calls `enable_peer_broadcast`,
+      registers the scope name, routes the host's outbound protocol messages
+      over the C3 broadcast/`send_reg` primitive, and feeds inbound scope
+      messages into `PgHost::handle_peer_message`. C6 ships only the adapter +
+      the local-membership receive end. See the C4 seam note below.
 - [x] Depends on ERLY-1 (peer-broadcast in `erly-pg-host-tokio`) and C3
       (multi-peer pool); sequenced after both.
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
