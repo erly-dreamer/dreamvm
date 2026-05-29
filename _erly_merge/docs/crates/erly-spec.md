@@ -166,8 +166,6 @@ pub enum SpecError {
     DuplicateType { type_ref: TypeRef, first: Box<Anno>, second: Box<Anno> },
     DuplicateCallback { function: FunctionRef, first: Box<Anno>, second: Box<Anno> },
     InvalidArity { actual: u32, anno: Box<Anno> },
-    UnboundTypeVar { name: Atom, anno: Box<Anno> },
-    OptionalCallbackNotDeclared { function: FunctionRef, anno: Box<Anno> },
 }
 ```
 
@@ -188,19 +186,8 @@ choose to skip-and-continue. `DuplicateSpec` / `DuplicateType` /
 attribute error class -- in normal compilation these never reach
 us (the compiler would have rejected the source), but a
 manually-constructed form list might violate the constraint, and
-typed errors are better than panics.
-
-`OptionalCallbackNotDeclared` covers `-optional_callbacks([f/1])`
-listing a function that has no `-callback f/1.` declaration.
-
-`UnboundTypeVar` is a soft-validation: if a type body references
-a variable not in `params`, that's a malformed type declaration
-even if the absform decoded cleanly. We surface it because
-consumers cannot meaningfully diff malformed types. The
-anonymous wildcard `_` is exempt: it is Erlang's "any unconstrained
-value" placeholder (each occurrence independent), pervasive in OTP
-stdlib parameterised types (`gb_trees:tree(_, _)`, `sets`, `dict`, ...),
-and is never treated as unbound.
+typed errors are better than panics. `InvalidArity` guards the
+OTP-documented arity bound of 255 against malformed form lists.
 
 ### Ill-founded type detection
 
