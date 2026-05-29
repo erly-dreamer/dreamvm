@@ -77,4 +77,4 @@ mod spec;
 pub use error::SupervisorHostError;
 pub use host::{ChildCounts, SupervisorHost, WhichChild};
 pub use restart::RestartStrategy;
-pub use spec::{ChildSpec, ChildType, RestartType, StartFn};
+pub use spec::{ChildSpec, ChildType, Modules, RestartType, Shutdown, StartFn};

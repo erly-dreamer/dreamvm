@@ -32,13 +32,58 @@ pub enum RestartType {
 /// Maps to OTP `supervisor:child_type()`: `worker | supervisor`.
 /// The value is informational for the blocking host; `supervisor` children
 /// receive a `{shutdown, TimeoutMs}` reason before being killed,
-/// while `worker` children receive the configured `shutdown_timeout_ms`.
+/// while `worker` children receive the configured `shutdown`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildType {
     /// A regular worker process.
     Worker,
     /// A nested supervisor (receives shutdown-reason with timeout semantics).
     Supervisor,
+}
+
+/// How a child process must be terminated.
+///
+/// Maps to OTP `supervisor:shutdown()`: `brutal_kill | timeout()` where
+/// `timeout() = infinity | non_neg_integer()` (`supervisor.erl:354`).
+///
+/// OTP's `shutdown/1` (`supervisor.erl:1609-1657`) uses this to choose the
+/// exit signal and the escalation behaviour:
+///
+/// - [`Shutdown::BrutalKill`] sends `exit(Pid, kill)` immediately.
+/// - [`Shutdown::Timeout`] sends `exit(Pid, shutdown)`, waits up to the given
+///   duration for the child to die, then escalates to `exit(Pid, kill)`.
+/// - [`Shutdown::Infinity`] sends `exit(Pid, shutdown)` and waits without a
+///   deadline (the canonical default for `supervisor` children).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shutdown {
+    /// Send `exit(Pid, kill)` immediately, no `shutdown` grace period.
+    BrutalKill,
+    /// Send `exit(Pid, shutdown)`, wait up to this many milliseconds, then
+    /// escalate to `exit(Pid, kill)`.
+    Timeout(u64),
+    /// Send `exit(Pid, shutdown)` and wait indefinitely for the child to die.
+    Infinity,
+}
+
+/// The set of modules a child uses.
+///
+/// Maps to OTP `supervisor:modules()`: `[module()] | dynamic`
+/// (`supervisor.erl:351`). The value is surfaced as the fourth element of
+/// `which_children` entries (`supervisor.erl:1169-1180`) and, in OTP, is used
+/// by the release-handler to decide whether a child must be suspended during
+/// a code change.
+///
+/// OTP derives the default `[M]` from the start MFA's module
+/// (`supervisor.erl:2182-2184`). `SupervisorHost` children start from an
+/// opaque closure with no MFA, so the consumer states the modules explicitly;
+/// there is no module name to derive a default from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Modules {
+    /// The explicit list of modules the child uses.
+    List(Vec<Atom>),
+    /// The child has a dynamic set of callback modules (e.g. a `gen_event`
+    /// manager); OTP's atom `dynamic`.
+    Dynamic,
 }
 
 /// Specification for a child process managed by [`SupervisorHost`][crate::SupervisorHost].
@@ -63,14 +108,17 @@ pub struct ChildSpec {
     /// When the child should be restarted.
     pub restart_type: RestartType,
 
-    /// How long (in milliseconds) to wait for the child to shut down before
-    /// sending a kill signal.
+    /// How the child is terminated (exit signal and escalation behaviour).
     ///
-    /// `0` means the child is killed immediately without waiting.
-    pub shutdown_timeout_ms: u64,
+    /// Maps to OTP's `#child.shutdown`. See [`Shutdown`].
+    pub shutdown: Shutdown,
 
     /// Whether the child is a worker or a nested supervisor.
     pub child_type: ChildType,
+
+    /// The modules the child uses; surfaced in `which_children`. See
+    /// [`Modules`].
+    pub modules: Modules,
 }
 
 impl std::fmt::Debug for ChildSpec {
@@ -78,8 +126,9 @@ impl std::fmt::Debug for ChildSpec {
         f.debug_struct("ChildSpec")
             .field("id", &self.id)
             .field("restart_type", &self.restart_type)
-            .field("shutdown_timeout_ms", &self.shutdown_timeout_ms)
+            .field("shutdown", &self.shutdown)
             .field("child_type", &self.child_type)
+            .field("modules", &self.modules)
             .field("start_fn", &"<Arc<dyn Fn>>")
             .finish()
     }

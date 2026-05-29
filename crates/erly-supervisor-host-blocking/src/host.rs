@@ -11,7 +11,7 @@ use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 use crate::error::SupervisorHostError;
 use crate::restart::{IntensityTracker, RestartStrategy};
-use crate::spec::{ChildEntry, ChildSpec, ChildType, RestartType};
+use crate::spec::{ChildEntry, ChildSpec, ChildType, Modules, RestartType, Shutdown};
 
 /// A local supervisor tree hosted by a [`Node`].
 ///
@@ -182,16 +182,23 @@ impl SupervisorHost {
 
     /// Return a snapshot of `which_children` information.
     ///
-    /// Each entry is `(id, pid_or_none, child_type, restart_type)` matching
-    /// OTP's `supervisor:which_children/1` tuple shape.
+    /// Each entry is `(id, pid_or_none, child_type, modules)` matching OTP's
+    /// `supervisor:which_children/1` tuple shape (`supervisor.erl:1169-1180`).
+    /// For `simple_one_for_one` supervisors the `id` is the atom `undefined`
+    /// (`supervisor.erl:1162-1167`).
     pub fn which_children(&self) -> Vec<WhichChild> {
+        let simple = self.strategy == RestartStrategy::SimpleOneForOne;
         self.children
             .iter()
             .map(|e| WhichChild {
-                id: e.spec.id.clone(),
+                id: if simple {
+                    undefined_atom()
+                } else {
+                    e.spec.id.clone()
+                },
                 pid: e.pid.clone(),
                 child_type: e.spec.child_type,
-                restart_type: e.spec.restart_type,
+                modules: e.spec.modules.clone(),
             })
             .collect()
     }
@@ -320,10 +327,21 @@ impl SupervisorHost {
     }
 
     /// Terminate a single child (send exit, do NOT remove from children vec).
+    ///
+    /// The exit reason is chosen from the child's [`Shutdown`]:
+    /// `BrutalKill` sends `kill`, every other variant sends `shutdown`,
+    /// mirroring OTP's `shutdown/1` first signal (`supervisor.erl:1609-1657`).
+    ///
+    /// This send is currently fire-and-forget; the synchronous monitor + wait
+    /// for `{'DOWN', ...}` and the timeout/infinity escalation are tracked as
+    /// the synchronous-shutdown buildout item in the scope doc.
     fn do_terminate_one(&mut self, node: &mut Node, idx: usize) -> Result<(), SupervisorHostError> {
         if let Some(pid) = self.children[idx].pid.clone() {
-            let shutdown_reason = shutdown_term();
-            let _ = node.exit(pid, shutdown_reason);
+            let reason = match self.children[idx].spec.shutdown {
+                Shutdown::BrutalKill => kill_term(),
+                Shutdown::Timeout(_) | Shutdown::Infinity => shutdown_term(),
+            };
+            let _ = node.exit(pid, reason);
             self.children[idx].pid = None;
         }
         Ok(())
@@ -404,7 +422,13 @@ impl SupervisorHost {
         Ok(())
     }
 
-    /// Stop all children (in reverse order), then restart them (in forward order).
+    /// Stop all children (in reverse order), then restart the non-temporary
+    /// ones (in forward order).
+    ///
+    /// OTP's `terminate_children/2` (`supervisor.erl:1571-1586`) returns
+    /// `remove` for temporary children, so they are absent from the subsequent
+    /// `start_children` pass: a temporary child caught in a `one_for_all`
+    /// restart is terminated and dropped, never restarted.
     fn restart_all(
         &mut self,
         node: &mut Node,
@@ -417,7 +441,7 @@ impl SupervisorHost {
                 self.do_terminate_one(node, i)?;
             }
         }
-        // Clear all monitors.
+        // Clear all monitors; the children re-monitor below.
         self.monitor_map.clear();
         // Restart all children in forward order.
         for i in 0..len {
@@ -429,8 +453,15 @@ impl SupervisorHost {
         Ok(())
     }
 
-    /// Stop children after `failed_idx` (in reverse), then restart from
-    /// `failed_idx` forward.
+    /// Stop the failed child and every child started after it (in reverse),
+    /// then restart the non-temporary survivors from `failed_idx` forward.
+    ///
+    /// Children started before the failed child keep running, matching OTP's
+    /// `rest_for_one` (`supervisor.erl:1541-1544`, doc `supervisor.erl:82-85`:
+    /// "the child processes after the terminated child process in the start
+    /// order are terminated. Then the terminated child process and all child
+    /// processes after it are restarted."). Temporary children in this set are
+    /// removed rather than restarted (`supervisor.erl:1571-1586`).
     fn restart_rest_for_one(
         &mut self,
         node: &mut Node,
@@ -441,18 +472,20 @@ impl SupervisorHost {
         for i in (failed_idx + 1..len).rev() {
             if self.children[i].pid.is_some() {
                 self.do_terminate_one(node, i)?;
-                // Remove their monitors.
-                let demonitor_ref = self
-                    .monitor_map
-                    .iter()
-                    .find(|&(_, &j)| j == i)
-                    .map(|(r, _)| r.clone());
-                if let Some(ref_) = demonitor_ref {
-                    self.monitor_map.remove(&ref_);
-                }
+            }
+            // Drop the after-children's monitors; they re-monitor below if
+            // they survive (the failed child's own monitor was already
+            // removed in `on_monitor_down`).
+            let demonitor_ref = self
+                .monitor_map
+                .iter()
+                .find(|&(_, &j)| j == i)
+                .map(|(r, _)| r.clone());
+            if let Some(ref_) = demonitor_ref {
+                self.monitor_map.remove(&ref_);
             }
         }
-        // Restart from failed_idx forward.
+        // Restart children from `failed_idx` forward.
         for i in failed_idx..len {
             let pid = self.do_start_at(node, i)?;
             self.children[i].pid = Some(pid.clone());
@@ -477,16 +510,21 @@ impl SupervisorHost {
 }
 
 /// A snapshot entry from [`SupervisorHost::which_children`].
+///
+/// Matches OTP's `supervisor:which_children/1` 4-tuple
+/// `{Id, Pid, Type, Modules}` (`supervisor.erl:1169-1180`). For
+/// `simple_one_for_one` supervisors the `id` is always the atom `undefined`
+/// (`supervisor.erl:1162-1167`).
 #[derive(Debug, Clone)]
 pub struct WhichChild {
-    /// The child id.
+    /// The child id. For `simple_one_for_one` this is the atom `undefined`.
     pub id: Atom,
     /// The current pid, if the child is running.
     pub pid: Option<Pid>,
     /// Whether this is a worker or nested supervisor.
     pub child_type: ChildType,
-    /// The restart type.
-    pub restart_type: RestartType,
+    /// The modules the child uses (OTP's fourth tuple element).
+    pub modules: Modules,
 }
 
 /// Counts returned by [`SupervisorHost::count_children`].
@@ -507,6 +545,17 @@ pub struct ChildCounts {
 /// The `shutdown` atom term used as the exit reason when terminating children.
 fn shutdown_term() -> Term {
     Term::Atom(erly_symbols::Atom::from_utf8(b"shutdown").expect("static atom"))
+}
+
+/// The `kill` atom term used as the exit reason for `brutal_kill` children.
+fn kill_term() -> Term {
+    Term::Atom(erly_symbols::Atom::from_utf8(b"kill").expect("static atom"))
+}
+
+/// The `undefined` atom, used as the `which_children` id for
+/// `simple_one_for_one` supervisors (`supervisor.erl:1162-1167`).
+fn undefined_atom() -> Atom {
+    erly_symbols::Atom::from_utf8(b"undefined").expect("static atom")
 }
 
 /// Return `true` for exit reasons that should NOT trigger restart of

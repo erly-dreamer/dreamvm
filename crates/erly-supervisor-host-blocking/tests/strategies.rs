@@ -29,7 +29,7 @@ use erly_node_blocking::{
     NodeMode,
 };
 use erly_supervisor_host_blocking::{
-    ChildSpec, ChildType, RestartStrategy, RestartType, StartFn, SupervisorHost,
+    ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown, StartFn, SupervisorHost,
     SupervisorHostError,
 };
 use erly_symbols::{Atom, Pid, Ref};
@@ -81,14 +81,20 @@ fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn {
     })
 }
 
+/// Modules list used by the test specs (single placeholder module).
+fn test_modules() -> Modules {
+    Modules::List(vec![atom("test_worker")])
+}
+
 /// Construct a basic `ChildSpec` with `Permanent` restart and a simple start_fn.
 fn permanent_spec(id: &str) -> ChildSpec {
     ChildSpec {
         id: atom(id),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Permanent,
-        shutdown_timeout_ms: 5_000,
+        shutdown: Shutdown::Timeout(5_000),
         child_type: ChildType::Worker,
+        modules: test_modules(),
     }
 }
 
@@ -98,8 +104,9 @@ fn temporary_spec(id: &str) -> ChildSpec {
         id: atom(id),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Temporary,
-        shutdown_timeout_ms: 5_000,
+        shutdown: Shutdown::Timeout(5_000),
         child_type: ChildType::Worker,
+        modules: test_modules(),
     }
 }
 
@@ -177,8 +184,9 @@ fn one_for_one_permanent_restarts_on_abnormal() {
         id: atom("worker"),
         start_fn: counting_start_fn(Arc::clone(&counter)),
         restart_type: RestartType::Permanent,
-        shutdown_timeout_ms: 0,
+        shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
+        modules: test_modules(),
     };
     sup.start_child(&mut node, spec).unwrap();
     assert_eq!(*counter.lock().unwrap(), 1); // initial start
@@ -217,8 +225,9 @@ fn one_for_one_permanent_restarts_on_normal() {
         id: atom("worker"),
         start_fn: counting_start_fn(Arc::clone(&counter)),
         restart_type: RestartType::Permanent,
-        shutdown_timeout_ms: 0,
+        shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
+        modules: test_modules(),
     };
     sup.start_child(&mut node, spec).unwrap();
     let which = sup.which_children();
@@ -247,8 +256,9 @@ fn transient_restarts_on_abnormal() {
         id: atom("transient_worker"),
         start_fn: counting_start_fn(Arc::clone(&counter)),
         restart_type: RestartType::Transient,
-        shutdown_timeout_ms: 0,
+        shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
+        modules: test_modules(),
     };
     sup.start_child(&mut node, spec).unwrap();
     let which = sup.which_children();
@@ -274,8 +284,9 @@ fn transient_not_restarted_on_normal() {
         id: atom("transient_worker"),
         start_fn: counting_start_fn(Arc::clone(&counter)),
         restart_type: RestartType::Transient,
-        shutdown_timeout_ms: 0,
+        shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
+        modules: test_modules(),
     };
     sup.start_child(&mut node, spec).unwrap();
     let which = sup.which_children();
@@ -304,8 +315,9 @@ fn transient_not_restarted_on_shutdown() {
         id: atom("transient_worker"),
         start_fn: counting_start_fn(Arc::clone(&counter)),
         restart_type: RestartType::Transient,
-        shutdown_timeout_ms: 0,
+        shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
+        modules: test_modules(),
     };
     sup.start_child(&mut node, spec).unwrap();
     let which = sup.which_children();
@@ -335,8 +347,9 @@ fn temporary_never_restarted_spec_removed() {
         id: atom("temp_worker"),
         start_fn: counting_start_fn(Arc::clone(&counter)),
         restart_type: RestartType::Temporary,
-        shutdown_timeout_ms: 0,
+        shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
+        modules: test_modules(),
     };
     sup.start_child(&mut node, spec).unwrap();
     let which = sup.which_children();
@@ -369,15 +382,17 @@ fn one_for_all_restarts_all_on_failure() {
         id: atom("worker_a"),
         start_fn: counting_start_fn(Arc::clone(&counter_a)),
         restart_type: RestartType::Permanent,
-        shutdown_timeout_ms: 0,
+        shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
+        modules: test_modules(),
     };
     let spec_b = ChildSpec {
         id: atom("worker_b"),
         start_fn: counting_start_fn(Arc::clone(&counter_b)),
         restart_type: RestartType::Permanent,
-        shutdown_timeout_ms: 0,
+        shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
+        modules: test_modules(),
     };
     sup.start_child(&mut node, spec_a).unwrap();
     sup.start_child(&mut node, spec_b).unwrap();
@@ -423,8 +438,9 @@ fn rest_for_one_restarts_rest() {
         id: atom(id),
         start_fn: counting_start_fn(counter),
         restart_type: RestartType::Permanent,
-        shutdown_timeout_ms: 0,
+        shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
+        modules: test_modules(),
     };
 
     // children: [A(0), B(1), C(2)]
@@ -495,8 +511,9 @@ fn simple_one_for_one_dynamic_child_restarts() {
         id: atom("dyn_worker"),
         start_fn: counting_start_fn(Arc::clone(&counter)),
         restart_type: RestartType::Permanent,
-        shutdown_timeout_ms: 0,
+        shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
+        modules: test_modules(),
     };
     sup.start_dynamic_child(&mut node, spec).unwrap();
     assert_eq!(*counter.lock().unwrap(), 1);
@@ -528,8 +545,9 @@ fn intensity_exceeded_stops_supervisor() {
         id: atom("crashy"),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Permanent,
-        shutdown_timeout_ms: 0,
+        shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
+        modules: test_modules(),
     };
     sup.start_child(&mut node, spec).unwrap();
 
@@ -607,8 +625,9 @@ fn which_children_returns_full_snapshot() {
         id: atom("nested_sup"),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Transient,
-        shutdown_timeout_ms: 10_000,
+        shutdown: Shutdown::Infinity,
         child_type: ChildType::Supervisor,
+        modules: Modules::List(vec![atom("nested_sup_mod")]),
     };
     sup.start_child(&mut node, sup_spec).unwrap();
     sup.start_child(&mut node, temporary_spec("temp_worker"))
@@ -619,12 +638,13 @@ fn which_children_returns_full_snapshot() {
 
     let nested = which.iter().find(|c| c.id == atom("nested_sup")).unwrap();
     assert_eq!(nested.child_type, ChildType::Supervisor);
-    assert_eq!(nested.restart_type, RestartType::Transient);
+    // OTP's which_children 4th element is the modules list, not restart_type.
+    assert_eq!(nested.modules, Modules::List(vec![atom("nested_sup_mod")]));
     assert!(nested.pid.is_some());
 
     let tmp = which.iter().find(|c| c.id == atom("temp_worker")).unwrap();
     assert_eq!(tmp.child_type, ChildType::Worker);
-    assert_eq!(tmp.restart_type, RestartType::Temporary);
+    assert_eq!(tmp.modules, test_modules());
 }
 
 /// `count_children` distinguishes workers from supervisors.
@@ -637,8 +657,9 @@ fn count_children_distinguishes_types() {
         id: atom("nested_sup"),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Permanent,
-        shutdown_timeout_ms: 0,
+        shutdown: Shutdown::Infinity,
         child_type: ChildType::Supervisor,
+        modules: Modules::List(vec![atom("nested_sup_mod")]),
     };
     sup.start_child(&mut node, sup_spec).unwrap();
     sup.start_child(&mut node, permanent_spec("worker_a"))
@@ -669,4 +690,55 @@ fn stale_monitor_down_ignored() {
     sup.handle_mailbox_event(event, &mut node).unwrap();
     // Child still alive.
     assert_eq!(sup.count_children().active, 1);
+}
+
+// ---------------------------------------------------------------------------
+// which_children data model (modules, simple_one_for_one undefined id)
+// ---------------------------------------------------------------------------
+
+/// `which_children` reports the spec's `modules`, with `dynamic` preserved.
+#[test]
+fn which_children_reports_modules() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+
+    let dyn_mods_spec = ChildSpec {
+        id: atom("evt_mgr"),
+        start_fn: Arc::new(simple_start_fn),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::Infinity,
+        child_type: ChildType::Worker,
+        modules: Modules::Dynamic,
+    };
+    sup.start_child(&mut node, dyn_mods_spec).unwrap();
+
+    let which = sup.which_children();
+    let evt = which.iter().find(|c| c.id == atom("evt_mgr")).unwrap();
+    assert_eq!(evt.modules, Modules::Dynamic);
+}
+
+/// `simple_one_for_one`: `which_children` reports the id as the atom
+/// `undefined` (`supervisor.erl:1162-1167`), not the spec id.
+#[test]
+fn simple_one_for_one_which_children_id_is_undefined() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
+
+    let spec = ChildSpec {
+        id: atom("dyn_worker"),
+        start_fn: Arc::new(simple_start_fn),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::Timeout(0),
+        child_type: ChildType::Worker,
+        modules: test_modules(),
+    };
+    sup.start_dynamic_child(&mut node, spec).unwrap();
+
+    let which = sup.which_children();
+    assert_eq!(which.len(), 1);
+    assert_eq!(
+        which[0].id,
+        atom("undefined"),
+        "simple_one_for_one which_children id must be the atom undefined"
+    );
 }
