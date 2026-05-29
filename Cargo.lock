@@ -698,6 +698,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-application"
+version = "0.4.0"
+
+[[package]]
 name = "dreamvm-atom-table"
 version = "0.4.0"
 dependencies = [
@@ -924,6 +928,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-config"
+version = "0.4.0"
+
+[[package]]
 name = "dreamvm-distribution"
 version = "0.4.0"
 dependencies = [
@@ -985,6 +993,10 @@ dependencies = [
  "criterion",
  "dreamvm-term",
 ]
+
+[[package]]
+name = "dreamvm-host-runtime"
+version = "0.4.0"
 
 [[package]]
 name = "dreamvm-interp"
@@ -1059,6 +1071,10 @@ dependencies = [
  "erly-symbols",
  "thiserror",
 ]
+
+[[package]]
+name = "dreamvm-logging"
+version = "0.4.0"
 
 [[package]]
 name = "dreamvm-mailbox"

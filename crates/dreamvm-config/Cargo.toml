@@ -1,0 +1,10 @@
+[package]
+name = "dreamvm-config"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "DREAM configuration surface: dream.toml/VmConfig + OTP application-env BIFs (v0.5 B2)"
+
+[lints]
+workspace = true

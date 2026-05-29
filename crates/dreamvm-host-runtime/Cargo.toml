@@ -1,0 +1,10 @@
+[package]
+name = "dreamvm-host-runtime"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Supervised erly-pg-host-tokio adapter for DREAM (pg integration Option A) (v0.5 C6)"
+
+[lints]
+workspace = true

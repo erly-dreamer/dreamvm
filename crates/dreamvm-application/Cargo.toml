@@ -1,0 +1,10 @@
+[package]
+name = "dreamvm-application"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "OTP application_controller and application:start/1 boot path for DREAM (v0.5 B1)"
+
+[lints]
+workspace = true
