@@ -106,6 +106,38 @@ Definition of done for this chunk:
   node-blocking-hosted pid and expects an inbound peer exit to
   fire `DOWN`.
 
+### Discovered follow-ups (2026-05-29 sweep -- investigate; pursue if they improve the design)
+These came out of the runtime-sibling sweep after the audit + follow-up wave.
+Work them alongside the next findings batch. Per-crate detail lands in the
+relevant scope doc when each is picked up.
+- **`erly-erpc-host-tokio` empty error-stack (CONFIRMED bug).**
+  `build_error_term` emits `{Ref, error, Reason, []}`; OTP `trim_stack`
+  minimum is `[{M, F, A, []}]` (the F-0004 fix already landed in the
+  `-blocking` sibling but was never swept to tokio -- only its blocking
+  findings file was audited). Mirror the fix: thread the called MFA, emit
+  the one-frame stack, and add the error/panic-path test the success-only
+  realotp test misses.
+- **`erly-erpc-host-blocking` pool-death observability.** If all worker
+  threads die, the host accepts + refuses forever with no signal;
+  `JoinHandle`s are never observed. Investigate a health / closed signal.
+- **`Node` local-pid liveness primitive (both runtimes).** No cheap
+  synchronous "is this local pid alive" exists (surfaced via supervisor
+  F-0003). Investigate `Node::is_local_pid_alive`; would close F-0003 and
+  other small fidelity gaps -- weigh against the sync/async `count_children`
+  cost recorded in the F-0003 decline.
+- **`erly-io-lib` consolidation sweep.** Now a faithful `io_lib:format` /
+  `write` renderer exists, sweep for hand-rolled partial term-formatters
+  (crashdump / trace / profiler output) that could delegate; pursue only
+  where it improves clarity (3rd-use rule, not a forced migration).
+- **Scheduled deep lattice proptest run.** `ERLY_TYPES_PROPTEST_CASES`
+  exists but no high-count run exercises the long-standing atoms
+  (Function / Map) at depth -- two `ImproperList` soundness bugs hid below
+  2000 cases. Add a periodic / `preflight-matrix` deep run.
+- **`erly-types` `ImproperList` raw-atom invariant.** Soundness depends on
+  the raw atom always being wrapped by the ctx constructors (convention,
+  not structure); investigate enforcing it structurally (crate-private raw
+  ctor / a `SpawnedPid`-style newtype).
+
 ## Last completed
 
 **Async deferred spawn and refusal cleanup.** `erly-node-tokio`
@@ -153,17 +185,6 @@ when the peer name is unavailable.
   erly-crashdump, erly-etf, erly-trace-events, plus
   fprof's siblings. Remaining candidates wait for a non-test
   consumer.
-- **`erly-project-probe/gleam_demo` third-party drift.** *Resolved.*
-  A fetched (gitignored, not committed) `build/packages/glisten`
-  transitively uses `gleam/list.range`, removed from the pinned
-  `gleam_stdlib`. `check-fixtures-compile` now decides gleam-fixture
-  eligibility from committed metadata (`manifest.toml` / `gleam.toml`
-  deps), not the fetch-populated `build/packages/`, so a project
-  pulling any package beyond `gleam_stdlib` is skipped regardless of
-  fetch state -- the fixture exists to test dependency-metadata
-  parsing, not third-party compilation. No deps regeneration needed;
-  if `gleam_demo` ever needs to compile, its manifest can be re-pinned
-  to a `gleam_stdlib`-compatible closure as a separate task.
 - **Analysis substrate.** `erly-types` + `erly-spec-lower` +
   `erly-types-stdlib` are ready. The tier above (`erly-ir`,
   IR-callgraph, signature inference) is shaped-now / built-at-

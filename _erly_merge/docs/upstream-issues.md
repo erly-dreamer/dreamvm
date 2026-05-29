@@ -268,3 +268,19 @@ supported OTP versions. `erly-erldist-tls-blocking` implements
 `check_ip` correctly (uses `peer_addr.ip()` from
 `TcpListener::accept`), so the crate is not affected; this is a
 report to file upstream.
+
+## OTP `erl_internal:guard_bif/2` lists a phantom `is_integer/3`
+
+`lib/stdlib/src/erl_internal.erl` (line 89 at the inspected revision)
+contains `guard_bif(is_integer, 3) -> true;`. There is no `is_integer/3`
+BIF -- `is_integer` exists only at arity 1 (a type test). The arity-3
+entry reads like a long-standing typo (a sibling such as `is_record/3`
+was likely intended). It is effectively harmless: no real call site
+produces `is_integer/3`, and classifying such a call as a guard test
+only affects guard-test detection, never runtime behaviour.
+
+Surfaced while porting `erl_lint:is_guard_test/1` for
+`erly-erl-rewrite`'s `guard.rs`, which mirrors the table faithfully and
+therefore carries the same phantom entry (documented inward in
+`docs/upstream-footguns.md`). A one-line OTP fix would remove or correct
+the entry; we keep ours byte-faithful until upstream changes it.
