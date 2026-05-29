@@ -42,7 +42,7 @@
 //! where `JitFrame` holds pointers to the register file slabs and the
 //! reduction counter.
 //!
-//! ## Safety and `unsafe` (ADR 0009 §4)
+//! ## Safety and `unsafe` (ADR 0009 section 4)
 //!
 //! The default build (`no unsafe-jit`) enforces `#![forbid(unsafe_code)]`.
 //! JIT compilation (Cranelift IR generation and symbol registration) is fully
@@ -80,7 +80,7 @@
 //! Layer 8. Depends on `dreamvm-ir` (layer 6), `dreamvm-term` (layer 4),
 //! `dreamvm-bif-erlang` (layer 6), `dreamvm-interp` (layer 7).
 
-// Per ADR 0009 §4: forbid unsafe_code in the default build.
+// Per ADR 0009 section 4: forbid unsafe_code in the default build.
 // The `unsafe-jit` feature enables the unsafe shim implementations in
 // `shims::shims_impl`. Allowing it there keeps the unsafe blast-radius minimal.
 #![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]

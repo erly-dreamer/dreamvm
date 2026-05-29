@@ -972,16 +972,16 @@ fn is_erlang_reserved_word(s: &str) -> bool {
 /// Escape table for characters inside single-quoted atoms matches the OTP C
 /// implementation's `write_string1` loop:
 ///
-/// - `'` → `\'`
-/// - `\\` → `\\\\`
-/// - `\n` (LF, 10) → `\\n`
-/// - `\r` (CR, 13) → `\\r`
-/// - `\t` (TAB, 9) → `\\t`
-/// - `\v` (VT, 11) → `\\v`
-/// - `\f` (FF, 12) → `\\f`
-/// - `\b` (BS, 8) → `\\b`
+/// - `'` -> `\'`
+/// - `\\` -> `\\\\`
+/// - `\n` (LF, 10) -> `\\n`
+/// - `\r` (CR, 13) -> `\\r`
+/// - `\t` (TAB, 9) -> `\\t`
+/// - `\v` (VT, 11) -> `\\v`
+/// - `\f` (FF, 12) -> `\\f`
+/// - `\b` (BS, 8) -> `\\b`
 /// - Any other byte `< 32` (other ASCII control) or `128..=159`
-///   (extended ASCII control) → `\<3-digit-octal>`.
+///   (extended ASCII control) -> `\<3-digit-octal>`.
 ///
 /// OTP source: `erts/emulator/beam/erl_printf_term.c`
 /// `write_string1` loop, lines 307-322 (OTP 28.x).
@@ -1871,7 +1871,7 @@ impl Ord for Term {
                 let b_big = NumBigInt::from(*b);
                 a.cmp(&b_big)
             }
-            // Float/Float: numeric order first; on IEEE tie (covers ±0.0),
+            // Float/Float: numeric order first; on IEEE tie (covers +/-0.0),
             // use bit-pattern ordering to stay consistent with Eq (which
             // is bit-exact). This ensures cmp == Equal iff bits equal.
             (Repr::Float(a), Repr::Float(b)) => compare_float_terms(*a, *b),
@@ -2343,7 +2343,7 @@ fn compare_float_terms(a: f64, b: f64) -> Ordering {
     match compare_floats(a, b) {
         Ordering::Equal => {
             // compare_floats is Equal. Check if bits actually match.
-            // If not (the only case: ±0.0), use bit-pattern ordering
+            // If not (the only case: +/-0.0), use bit-pattern ordering
             // as deterministic tiebreak.
             a.to_bits().cmp(&b.to_bits())
         }
@@ -2861,7 +2861,7 @@ mod tests {
         // (0x0 vs 0x8000_0000_0000_0000). Under =:= Eq they are NOT equal.
         // Ord must also be non-Equal (contract: cmp == Equal iff == true).
         // compare_float_terms falls back to to_bits() ordering when IEEE
-        // 754 partial_cmp returns Equal for ±0.0.
+        // 754 partial_cmp returns Equal for +/-0.0.
         let pos = float(0.0_f64);
         let neg = float(-0.0_f64);
         let cmp = pos.cmp(&neg);

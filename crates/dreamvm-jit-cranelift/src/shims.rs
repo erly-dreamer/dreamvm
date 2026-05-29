@@ -4,14 +4,14 @@
 //! implements one BEAM-level operation. Shims are registered as symbols in
 //! the `JITBuilder` so Cranelift can resolve them at link time.
 //!
-//! ## Feature gating (ADR 0009 §4)
+//! ## Feature gating (ADR 0009 section 4)
 //!
 //! The real shim implementations use `unsafe` raw-pointer access to `JitFrame`
 //! fields and are only compiled when the `unsafe-jit` feature is enabled. The
 //! default build compiles safe no-op stubs with the same signatures: they are
 //! addressable for JIT symbol registration but will never be called at runtime
 //! (execution is also gated on `unsafe-jit`). This keeps `#![forbid(unsafe_code)]`
-//! intact in the default build per ADR 0009 §4.
+//! intact in the default build per ADR 0009 section 4.
 //!
 //! ## Calling convention
 //!
@@ -55,7 +55,7 @@ mod shims_impl {
     //! Real shim implementations. This module is the only place in
     //! `dreamvm-jit-cranelift` that contains unsafe code. All unsafe blocks are
     //! minimal and documented. The module is the blast-radius boundary required
-    //! by ADR 0009 §4.
+    //! by ADR 0009 section 4.
 
     #![allow(unsafe_code)]
 

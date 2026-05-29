@@ -1627,7 +1627,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 // Always save cur_module so that cross-module tail calls inside
                 // the callee (CallExtOnly) do not corrupt the module context
                 // on return. In a purely same-module world `return_module: None`
-                // would be safe; in the OTP stdlib gen_server ↔ gen mutually
+                // would be safe; in the OTP stdlib gen_server <-> gen mutually
                 // recursive tail-call pattern it is not.
                 process.call_stack.push(ReturnFrame {
                     return_ip: process.ip + 1,
