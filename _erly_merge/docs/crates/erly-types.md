@@ -108,6 +108,10 @@ impl TypeCtx {
     pub fn cons(&self, head: Type, tail: Type) -> Type;
     pub fn proper_list(&self, element: Type) -> Type;
     pub fn nonempty_list(&self, element: Type) -> Type;
+    pub fn improper_list_tail(&self, head: Type, term: Type) -> Type;
+    pub fn improper_list(&self, head: Type, term: Type) -> Type;
+    pub fn maybe_improper_list(&self, head: Type, term: Type) -> Type;
+    pub fn nonempty_maybe_improper_list(&self, head: Type, term: Type) -> Type;
 
     // maps
     pub fn map_with_shape(&self, shape: MapShape) -> Type;
@@ -116,6 +120,7 @@ impl TypeCtx {
     // functions
     pub fn function(&self, domain: Vec<Type>, range: Type) -> Type;
     pub fn function_any(&self) -> Type;
+    pub fn function_any_arity(&self, range: Type) -> Type;
 
     // pids / ports / references / type parameters
     pub fn pid(&self) -> Type; pub fn port(&self) -> Type; pub fn reference(&self) -> Type;
@@ -126,6 +131,11 @@ impl TypeCtx {
     pub fn opaque(&self, r: TypeRef, args: Vec<Type>) -> Type;
     pub fn define_body(&self, r: &TypeRef, arity: usize, body: Type);
     pub fn define_opaque_body(&self, r: &TypeRef, arity: usize, body: Type);
+    pub fn resolve_user_type_body(&self, r: &TypeRef, arity: usize) -> Option<Type>;
+
+    // ctx forks (isolated type graph for a sub-computation)
+    pub fn fork(&self) -> Self;
+    pub fn fork_with_widening(&self, widening: WideningParams) -> Self;
 
     // ctx-level algebra conveniences (n-ary; delegate to `ops`)
     pub fn union(&self, types: Vec<Type>) -> Type;
