@@ -140,6 +140,19 @@ relevant scope doc when each is picked up.
   the raw atom always being wrapped by the ctx constructors (convention,
   not structure); investigate enforcing it structurally (crate-private raw
   ctor / a `SpawnedPid`-style newtype).
+- **`erly-erldist-tls-tokio` `VerifyError` stringifies its cause (sibling
+  sweep owed).** The `-blocking` sibling now preserves a typed source on
+  `VerifyError` (`Arc<dyn Error + Send + Sync>` + `source()` override, kept
+  `Clone` for the rustls `OtherError` recovery path). `erly-erldist-tls-tokio`
+  defines its OWN `VerifyError` (separate type, its own `config.rs`) that still
+  collapses the cert-verification cause to a `String`. Mirror the blocking fix
+  so transport-agnostic consumers get the same structured error on both tiers.
+- **`erly-elixir-quoted` drops bare-name arity-0 `def` short-form.**
+  `def a, do: 1` (no parens) parses its head as a plain `identifier`, not a
+  `call`, so `try_extract_function` misses it -- a completeness gap in the
+  already-claimed `do:` short-form support (`def f(x), do: ...` IS captured).
+  Bounded fix: extend `try_extract_function` to handle the identifier + `do:`
+  keyword head. Not a principled deferral; a to-build.
 
 ### Discovered follow-ups (2026-05-29 design-review sweep)
 Surfaced while reconsidering this batch's design decisions.

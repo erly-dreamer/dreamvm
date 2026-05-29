@@ -116,7 +116,18 @@ impl EpmdRegistration {
   has no need for the extra surface.
 
 #### Deferred
-- None at v0.1.
+- **Registration auto-reconnect on daemon disconnect.** OTP's `erl_epmd`
+  gen_server detects `{tcp_closed, Socket}` on the registration socket and
+  reconnects with a 2-second backoff (`erl_epmd.erl` ~335-346, `?RECONNECT_TIME`
+  = 2000ms). `EpmdRegistration` is a passive handle: when the daemon restarts
+  (e.g. `epmd -kill` then relaunch) it silently holds a dead socket and keeps
+  reporting stale `creation()` / `name()` / `listen_port()`; the consumer only
+  learns of the disconnect when an unrelated distribution operation fails.
+  Deferred because transparent reconnect needs a background task (or a
+  poll/liveness API) whose runtime-ownership model the consumer should choose,
+  not have imposed by the handle. Trigger: a long-running consumer that needs
+  the registration to survive a daemon restart -> add either a consumer-driven
+  liveness probe (`is_alive()`) or an opt-in background reconnect task.
 
 ## Definition of done
 
