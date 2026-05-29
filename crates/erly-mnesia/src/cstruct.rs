@@ -27,7 +27,16 @@ impl Schema {
 pub struct Cstruct {
     pub name: Atom,
     pub table_type: TableType,
+    /// Table-level *dominant* storage class (first non-empty list in
+    /// OTP's `cs_to_storage_type/2` priority order). A lossy
+    /// convenience for the common homogeneous case and the basis for
+    /// picking the on-disk reader; for heterogeneous clusters use
+    /// [`Cstruct::storage_for_node`], which reads the full
+    /// [`StorageLayout`].
     pub storage: Storage,
+    /// Every per-class node list, retained verbatim. Drives
+    /// [`Cstruct::storage_for_node`].
+    pub storage_layout: StorageLayout,
     pub keypos: u32,
     pub attributes: Vec<Atom>,
     pub record_name: Atom,
@@ -85,6 +94,51 @@ pub struct Cstruct {
     pub extras: Vec<(Atom, Term)>,
 }
 
+impl Cstruct {
+    /// Classify a single node's storage for this table, mirroring
+    /// OTP's `mnesia_lib:cs_to_storage_type(Node, Cs)`
+    /// (`mnesia_lib.erl:344-348`).
+    ///
+    /// OTP checks the lists in priority order -- `disc_copies`,
+    /// `ram_copies`, `disc_only_copies`, then each external backend
+    /// (`wrap_external/1` at `mnesia_lib.erl:368-369`) -- and returns
+    /// the first whose node list contains `node` (`search_key/2`,
+    /// `mnesia_lib.erl:377-380`, via `lists:member/2`). A node that
+    /// holds no replica yields `None` (OTP's `unknown`).
+    ///
+    /// Unlike [`Cstruct::storage`], this answers correctly for
+    /// heterogeneous clusters (e.g. `ram_copies=[a@h]`,
+    /// `disc_copies=[b@h]` classifies `b@h` as disc and `a@h` as ram)
+    /// and reaches every declared external backend.
+    pub fn storage_for_node(&self, node: &Atom) -> Option<Storage> {
+        let layout = &self.storage_layout;
+        if layout.disc_copies.contains(node) {
+            return Some(Storage::DiscCopies {
+                nodes: layout.disc_copies.clone(),
+            });
+        }
+        if layout.ram_copies.contains(node) {
+            return Some(Storage::RamCopies {
+                nodes: layout.ram_copies.clone(),
+            });
+        }
+        if layout.disc_only_copies.contains(node) {
+            return Some(Storage::DiscOnlyCopies {
+                nodes: layout.disc_only_copies.clone(),
+            });
+        }
+        for (backend, nodes) in &layout.external_copies {
+            if nodes.contains(node) {
+                return Some(Storage::External {
+                    backend: backend.clone(),
+                    nodes: nodes.clone(),
+                });
+            }
+        }
+        None
+    }
+}
+
 /// Mnesia table type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableType {
@@ -108,6 +162,27 @@ pub enum Storage {
     DiscCopies { nodes: Vec<Atom> },
     DiscOnlyCopies { nodes: Vec<Atom> },
     External { backend: Atom, nodes: Vec<Atom> },
+}
+
+/// The full set of per-class node lists for one table, retained
+/// verbatim from the cstruct proplist.
+///
+/// Mnesia concatenates all storage node lists without enforcing
+/// mutual exclusivity, so a table can hold replicas of different
+/// classes on different nodes (`ram_copies=[a@h]`,
+/// `disc_copies=[b@h]`). [`Cstruct::storage`] reports a single
+/// table-level *dominant* class for the common homogeneous case;
+/// this layout retains every list so [`Cstruct::storage_for_node`]
+/// can answer the per-node question faithfully.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StorageLayout {
+    pub ram_copies: Vec<Atom>,
+    pub disc_copies: Vec<Atom>,
+    pub disc_only_copies: Vec<Atom>,
+    /// External backends as `[(Alias, [Node])]`, preserving every
+    /// `{Backend, [Node]}` entry (a table may declare more than
+    /// one external backend).
+    pub external_copies: Vec<(Atom, Vec<Atom>)>,
 }
 
 /// One secondary-index declaration on a cstruct.
@@ -235,13 +310,13 @@ pub(crate) fn cstruct_from_proplist(
         detail: "missing".into(),
     })?;
 
-    let storage = dominant_storage(
-        &name,
+    let storage_layout = StorageLayout {
         ram_copies,
         disc_copies,
         disc_only_copies,
         external_copies,
-    )?;
+    };
+    let storage = dominant_storage(&name, &storage_layout)?;
 
     let record_name = record_name.unwrap_or_else(|| name.clone());
 
@@ -249,6 +324,7 @@ pub(crate) fn cstruct_from_proplist(
         name,
         table_type,
         storage,
+        storage_layout,
         keypos,
         attributes,
         record_name,
@@ -499,30 +575,33 @@ fn decode_index_list(term: &Term) -> Result<Vec<IndexSpec>, MnesiaError> {
 /// `cs_to_storage_type/2` check order (`mnesia_lib.erl:344-348`
 /// via `search_key/2` at `:377-380`): `disc_copies` ->
 /// `ram_copies` -> `disc_only_copies` -> `external_copies`.
-/// Lower-priority non-empty lists are discarded. The
-/// simplification is sufficient for single-node and
-/// homogeneous-cluster schemas but does not model per-node
-/// mixed-storage configurations.
-fn dominant_storage(
-    name: &Atom,
-    ram_copies: Vec<Atom>,
-    disc_copies: Vec<Atom>,
-    disc_only_copies: Vec<Atom>,
-    external_copies: Vec<(Atom, Vec<Atom>)>,
-) -> Result<Storage, MnesiaError> {
-    if !disc_copies.is_empty() {
-        return Ok(Storage::DiscCopies { nodes: disc_copies });
-    }
-    if !ram_copies.is_empty() {
-        return Ok(Storage::RamCopies { nodes: ram_copies });
-    }
-    if !disc_only_copies.is_empty() {
-        return Ok(Storage::DiscOnlyCopies {
-            nodes: disc_only_copies,
+/// Lower-priority non-empty lists, and external backends past the
+/// first, are discarded -- this is the lossy table-level
+/// convenience, sufficient for single-node and homogeneous-cluster
+/// schemas. [`Cstruct::storage_for_node`] is the faithful per-node
+/// accessor; it reads the full [`StorageLayout`] and so models both
+/// heterogeneous clusters and multiple external backends.
+fn dominant_storage(name: &Atom, layout: &StorageLayout) -> Result<Storage, MnesiaError> {
+    if !layout.disc_copies.is_empty() {
+        return Ok(Storage::DiscCopies {
+            nodes: layout.disc_copies.clone(),
         });
     }
-    if let Some((backend, nodes)) = external_copies.into_iter().next() {
-        return Ok(Storage::External { backend, nodes });
+    if !layout.ram_copies.is_empty() {
+        return Ok(Storage::RamCopies {
+            nodes: layout.ram_copies.clone(),
+        });
+    }
+    if !layout.disc_only_copies.is_empty() {
+        return Ok(Storage::DiscOnlyCopies {
+            nodes: layout.disc_only_copies.clone(),
+        });
+    }
+    if let Some((backend, nodes)) = layout.external_copies.first() {
+        return Ok(Storage::External {
+            backend: backend.clone(),
+            nodes: nodes.clone(),
+        });
     }
     Err(MnesiaError::CstructNoStorage { name: name.clone() })
 }
@@ -560,6 +639,20 @@ mod tests {
         s.parse().unwrap()
     }
 
+    fn layout(
+        ram: Vec<Atom>,
+        disc: Vec<Atom>,
+        disc_only: Vec<Atom>,
+        external: Vec<(Atom, Vec<Atom>)>,
+    ) -> StorageLayout {
+        StorageLayout {
+            ram_copies: ram,
+            disc_copies: disc,
+            disc_only_copies: disc_only,
+            external_copies: external,
+        }
+    }
+
     // OTP's cs_to_storage_type/2 priority: disc_copies > ram_copies
     // > disc_only_copies > external.  When a table has both
     // disc_copies and ram_copies populated, dominant_storage must
@@ -568,10 +661,7 @@ mod tests {
     fn dominant_storage_disc_copies_beats_ram_copies() {
         let result = dominant_storage(
             &atom("t"),
-            vec![atom("b@host")], // ram_copies
-            vec![atom("a@host")], // disc_copies
-            vec![],
-            vec![],
+            &layout(vec![atom("b@host")], vec![atom("a@host")], vec![], vec![]),
         )
         .expect("should pick a storage");
         assert!(
@@ -585,10 +675,7 @@ mod tests {
     fn dominant_storage_disc_copies_beats_disc_only_copies() {
         let result = dominant_storage(
             &atom("t"),
-            vec![],
-            vec![atom("a@host")], // disc_copies
-            vec![atom("b@host")], // disc_only_copies
-            vec![],
+            &layout(vec![], vec![atom("a@host")], vec![atom("b@host")], vec![]),
         )
         .expect("should pick a storage");
         assert!(
@@ -602,10 +689,7 @@ mod tests {
     fn dominant_storage_ram_copies_beats_disc_only_copies() {
         let result = dominant_storage(
             &atom("t"),
-            vec![atom("a@host")], // ram_copies
-            vec![],
-            vec![atom("b@host")], // disc_only_copies
-            vec![],
+            &layout(vec![atom("a@host")], vec![], vec![atom("b@host")], vec![]),
         )
         .expect("should pick a storage");
         assert!(
@@ -619,16 +703,125 @@ mod tests {
     fn dominant_storage_disc_copies_beats_external() {
         let result = dominant_storage(
             &atom("t"),
-            vec![],
-            vec![atom("a@host")], // disc_copies
-            vec![],
-            vec![(atom("my_backend"), vec![atom("b@host")])], // external
+            &layout(
+                vec![],
+                vec![atom("a@host")],
+                vec![],
+                vec![(atom("my_backend"), vec![atom("b@host")])],
+            ),
         )
         .expect("should pick a storage");
         assert!(
             matches!(result, Storage::DiscCopies { .. }),
             "expected DiscCopies, got {result:?}"
         );
+    }
+
+    // ----- F-0005 / F-0001: per-node classification -----------------------
+
+    fn cstruct_with_layout(layout: StorageLayout) -> Cstruct {
+        // Storage (dominant) is required to be non-empty for construction;
+        // it is irrelevant to storage_for_node, which reads the layout.
+        let storage = dominant_storage(&atom("t"), &layout).expect("non-empty layout");
+        Cstruct {
+            name: atom("t"),
+            table_type: TableType::Set,
+            storage,
+            storage_layout: layout,
+            keypos: 2,
+            attributes: vec![atom("key"), atom("val")],
+            record_name: atom("t"),
+            index: vec![],
+            load_order: 0,
+            access_mode: AccessMode::ReadWrite,
+            majority: false,
+            local_content: false,
+            snmp: Term::Nil,
+            user_properties: Term::Nil,
+            frag_properties: Term::Nil,
+            storage_properties: Term::Nil,
+            version: Term::Nil,
+            cookie: Term::Atom(atom("undefined")),
+            extras: vec![],
+        }
+    }
+
+    // OTP's cs_to_storage_type(Node, Cs) is per-NODE. For a
+    // heterogeneous table ram_copies=[a@h], disc_copies=[b@h], node
+    // b@h is disc_copies and node a@h is ram_copies. The lossy
+    // table-level `storage` (dominant) returns only DiscCopies, losing
+    // a@h's classification entirely -- so the per-node accessor is the
+    // only faithful answer.
+    #[test]
+    fn storage_for_node_classifies_heterogeneous_cluster() {
+        let cs = cstruct_with_layout(layout(
+            vec![atom("a@host")],
+            vec![atom("b@host")],
+            vec![],
+            vec![],
+        ));
+
+        // The faithful per-node answer.
+        assert!(
+            matches!(
+                cs.storage_for_node(&atom("b@host")),
+                Some(Storage::DiscCopies { .. })
+            ),
+            "b@host should classify as disc_copies"
+        );
+        assert!(
+            matches!(
+                cs.storage_for_node(&atom("a@host")),
+                Some(Storage::RamCopies { .. })
+            ),
+            "a@host should classify as ram_copies"
+        );
+
+        // The lossy table-level dominant loses a@host's ram classification:
+        // it reports DiscCopies regardless of which node is asked. This is
+        // what the per-node accessor exists to fix.
+        assert!(
+            matches!(cs.storage, Storage::DiscCopies { .. }),
+            "dominant storage collapses to disc_copies, dropping a@host"
+        );
+    }
+
+    // A node holding no replica yields None (OTP's `unknown`).
+    #[test]
+    fn storage_for_node_unknown_node_is_none() {
+        let cs = cstruct_with_layout(layout(vec![atom("a@host")], vec![], vec![], vec![]));
+        assert_eq!(cs.storage_for_node(&atom("ghost@host")), None);
+    }
+
+    // F-0001: a table may declare more than one external backend.
+    // dominant_storage takes only the first; the per-node accessor must
+    // reach every backend by membership.
+    #[test]
+    fn storage_for_node_reaches_every_external_backend() {
+        let cs = cstruct_with_layout(layout(
+            vec![],
+            vec![],
+            vec![],
+            vec![
+                (atom("leveldb_copies"), vec![atom("a@host")]),
+                (atom("rocksdb_copies"), vec![atom("b@host")]),
+            ],
+        ));
+
+        match cs.storage_for_node(&atom("a@host")) {
+            Some(Storage::External { backend, .. }) => assert_eq!(backend, atom("leveldb_copies")),
+            other => panic!("expected leveldb_copies External for a@host, got {other:?}"),
+        }
+        match cs.storage_for_node(&atom("b@host")) {
+            Some(Storage::External { backend, .. }) => assert_eq!(backend, atom("rocksdb_copies")),
+            other => panic!("expected rocksdb_copies External for b@host, got {other:?}"),
+        }
+
+        // dominant_storage only ever surfaces the first backend.
+        match &cs.storage {
+            Storage::External { backend, .. } => assert_eq!(backend, &atom("leveldb_copies")),
+            other => panic!("expected first External backend as dominant, got {other:?}"),
+        }
     }
 
     // ----- decode_index_list ------------------------------------------

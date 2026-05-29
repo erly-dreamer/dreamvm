@@ -22,7 +22,7 @@ mod disc_only;
 mod error;
 mod schema;
 
-pub use cstruct::{AccessMode, Cstruct, IndexSpec, Schema, Storage, TableType};
+pub use cstruct::{AccessMode, Cstruct, IndexSpec, Schema, Storage, StorageLayout, TableType};
 pub use dcd::parse_dcd;
 pub use dcl::{DclOp, parse_dcl};
 pub use directory::{DirectoryState, MnesiaDirectory, TableView, open};

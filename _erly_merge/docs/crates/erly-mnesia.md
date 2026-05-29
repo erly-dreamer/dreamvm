@@ -142,8 +142,12 @@ pub struct Cstruct {
     pub name: Atom,
     /// Set / bag / ordered_set.
     pub table_type: TableType,
-    /// Storage location: where this table's data lives.
+    /// Table-level *dominant* storage class (lossy convenience; see
+    /// `storage_for_node` for the faithful per-node answer).
     pub storage: Storage,
+    /// Every per-class node list, retained verbatim. Drives
+    /// `storage_for_node`.
+    pub storage_layout: StorageLayout,
     /// Tuple field at which the key sits. 1-based, mirrors
     /// mnesia's record convention. Default is 2 (record name at
     /// position 1, key at 2).
@@ -188,6 +192,18 @@ pub struct Cstruct {
     pub extras: Vec<(Atom, erly_etf::Term)>,
 }
 
+impl Cstruct {
+    /// Classify a single node's storage for this table, mirroring
+    /// OTP's `mnesia_lib:cs_to_storage_type(Node, Cs)`
+    /// (`mnesia_lib.erl:344-348`): check `disc_copies`, `ram_copies`,
+    /// `disc_only_copies`, then each external backend, returning the
+    /// first whose node list contains `node`. `None` means the node
+    /// holds no replica (OTP's `unknown`). This is the faithful
+    /// per-node answer; unlike `storage` it models heterogeneous
+    /// clusters and reaches every external backend.
+    pub fn storage_for_node(&self, node: &Atom) -> Option<Storage>;
+}
+
 /// Table access mode (OTP `access_mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessMode {
@@ -230,6 +246,17 @@ pub enum Storage {
         backend: Atom,
         nodes: Vec<Atom>,
     },
+}
+
+/// The full per-class node lists for one table, retained verbatim.
+/// Drives `Cstruct::storage_for_node`. `external_copies` keeps every
+/// `{Backend, [Node]}` entry (a table may declare more than one).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StorageLayout {
+    pub ram_copies: Vec<Atom>,
+    pub disc_copies: Vec<Atom>,
+    pub disc_only_copies: Vec<Atom>,
+    pub external_copies: Vec<(Atom, Vec<Atom>)>,
 }
 
 /// One secondary-index declaration on a cstruct.
@@ -497,17 +524,30 @@ defaults supply (`mnesia_schema:list2cs/2`):
 key in slot 2). v0.1 surfaces it on `Cstruct` for parity with
 DETS-style consumers.
 
-The `Storage` enum is derived from the four node lists. Mnesia
-concatenates all storage node lists without enforcing mutual
-exclusivity (`mnesia_schema.erl:1256-1262`: `Ram ++ Disc ++
-DiscOnly ++ Ext`), so a table can legitimately have nodes in
-more than one class. The dominant storage class is selected by
-the first non-empty list in OTP's `cs_to_storage_type/2` check
-order (`mnesia_lib.erl:344-348` via `search_key/2` at `:377-380`):
-`disc_copies` -> `ram_copies` -> `disc_only_copies` ->
-`external_copies`, discarding the rest (sufficient for single-node
-and homogeneous-cluster schemas). An empty table-with-no-storage
-is rejected.
+Storage is exposed two ways. Mnesia concatenates all storage node
+lists without enforcing mutual exclusivity
+(`mnesia_schema.erl:1256-1262`: `Ram ++ Disc ++ DiscOnly ++ Ext`),
+so a table can legitimately have nodes in more than one class, and
+storage is fundamentally a *per-node* property:
+`mnesia_lib:cs_to_storage_type(Node, Cs)` (`mnesia_lib.erl:344-348`
+via `search_key/2` at `:377-380`) answers it per node.
+
+- `Cstruct::storage_for_node(node)` is the faithful accessor: it
+  reads the full `StorageLayout` (every per-class node list,
+  retained verbatim) and returns the node's class -- `disc_copies`
+  -> `ram_copies` -> `disc_only_copies` -> external backends (each
+  checked in turn), first membership match wins, `None` for a node
+  that holds no replica. This is correct for heterogeneous clusters
+  (`ram_copies=[a@h]`, `disc_copies=[b@h]` classifies `b@h` as disc
+  and `a@h` as ram) and reaches every declared external backend.
+- `Cstruct::storage` is a lossy table-level convenience: the
+  highest-priority non-empty list (same order), discarding the rest
+  and any external backend past the first. Sufficient for
+  single-node and homogeneous-cluster schemas, and the basis for
+  picking the on-disk reader; it cannot represent per-node
+  divergence. Prefer `storage_for_node` for cluster topology.
+
+An empty table-with-no-storage is rejected.
 
 Forward-compat keys not in the recognised set above are preserved
 in `Cstruct.extras` verbatim.
