@@ -14,7 +14,7 @@ abstractions that look like layered code but secretly couple at
 runtime through `From<X> for Y` impls.
 
 erly resolves this with `erly-symbols`: every identity type
-(`AtomId`, `Pid`, `Ref`, `Port`, `NodeName`, `Mfa`) lives in that
+(`Atom`, `Pid`, `Ref`, `Port`, `NodeName`, `Mfa`) lives in that
 crate and is consumed by every other erly crate as-is.
 
 DREAM has a slightly different shape: in-VM term representation
@@ -28,7 +28,7 @@ erly.
 Identity types are canonical in `erly-symbols`. DREAM **wraps**
 them in `dreamvm-term` for in-VM packing but **does not fork** them:
 
-- `dreamvm_term::AtomIndex` wraps `erly_symbols::AtomId`. The
+- `dreamvm_term::AtomIndex` wraps `erly_symbols::Atom`. The
   wrapper carries the in-VM packed shape (24-bit index + 16-bit
   generation); the wrapped value is the canonical identity.
 - `dreamvm_term::Pid` wraps `erly_symbols::Pid` similarly.
@@ -37,13 +37,13 @@ them in `dreamvm-term` for in-VM packing but **does not fork** them:
 
 The wrapper types implement `From<erly_symbols::X>` and `Into<...>`
 for the lossless directions. A `dreamvm_term::AtomIndex` is always
-convertible to `erly_symbols::AtomId`; the reverse direction may
+convertible to `erly_symbols::Atom`; the reverse direction may
 require an atom-table lookup (because the in-VM index is assigned
-at intern time, not derivable from the canonical AtomId alone).
+at intern time, not derivable from the canonical Atom alone).
 
 Identity comparisons are delegated to the canonical type. Two
 `dreamvm_term::AtomIndex` values are equal if their wrapped
-`erly_symbols::AtomId` values are equal. The in-VM packing is for
+`erly_symbols::Atom` values are equal. The in-VM packing is for
 storage / dispatch efficiency; it is not the identity.
 
 Forking is rejected. A new identity type (a DREAM-specific
@@ -60,7 +60,7 @@ If DREAM needs a new identity primitive, it goes upstream to
   where the layouts match.
 - Identity types are defined in one place; the dist protocol
   encoder, the loader, the interpreter, and the BIF surface all
-  see the same `erly_symbols::AtomId` underneath.
+  see the same `erly_symbols::Atom` underneath.
 - A DREAM-specific representation question (the packing layout)
   lives in DREAM's crate, not in erly's. erly remains a toolbox
   shape; DREAM remains a runtime shape.
@@ -76,7 +76,7 @@ If DREAM needs a new identity primitive, it goes upstream to
   observable; representation is not.
 - erly is not the home for DREAM-specific subsystems. The
   `dreamvm-atom-table` (in-VM atom GC, table sharding, generation-
-  counter ABA detection) lives in DREAM; the `AtomId` identity it
+  counter ABA detection) lives in DREAM; the `Atom` identity it
   partitions lives in erly.
 - This ADR does not preclude type-state extensions on the wrapper
   (a phantom-typed `AtomIndex<Tenant>` for the v0.5+ multi-tenant

@@ -243,6 +243,19 @@ impl AtomTable {
             "v0.1 only supports TenantId(0); multi-tenant lands v0.5+"
         );
 
+        // Length guard before any table mutation. OTP caps atom names at 255
+        // characters (MAX_ATOM_CHARACTERS in erts/emulator/beam/atom.h); names
+        // beyond that are rejected with a typed error, never a panic. Without
+        // this guard, pack_index's `name.parse::<Atom>().expect(...)` panics on
+        // an overlong name. Match the Latin-1 path's reporting convention:
+        // `len` is the byte length, `max` is the 255-character limit.
+        if name.chars().count() > 255 {
+            return Err(AtomTableError::NameTooLong {
+                len: name.len(),
+                max: 255,
+            });
+        }
+
         let shard_id = shard_id_for(name);
         let shard = &self.shards[shard_id];
 
@@ -288,16 +301,14 @@ impl AtomTable {
         let arc_name: Arc<str> = Arc::from(name);
 
         // ord0: pack the first up-to-4 bytes of the UTF-8 name for fast
-        // lexicographic comparison (BEAM's ord0-then-memcmp ordering). At v0.1
-        // this is assigned in intern-time order; the field is populated
-        // correctly here so v0.2+ can rely on it without a migration.
-        let ord0 = {
-            let b = name.as_bytes();
-            let len = b.len().min(4);
-            let mut v = [0u8; 4];
-            v[..len].copy_from_slice(&b[..len]);
-            u32::from_be_bytes(v)
-        };
+        // lexicographic comparison (BEAM's ord0-then-memcmp ordering). The
+        // field is populated correctly here so v0.2+ can rely on it without a
+        // migration. The staggered-shift formula mirrors OTP exactly so that a
+        // signed `aa->ord0 - bb->ord0` subtraction yields the correct sort
+        // order; OTP leaves the sign bit clear and spaces the bytes to avoid
+        // byte-boundary aliasing (atom.c:173-184, erts_cmp_atoms in
+        // erl_utils.h:193-220).
+        let ord0 = ord0_of(name);
 
         // Pop a recycled index or allocate a fresh one.
         let local_idx: u32 = if let Some(idx) = state.freelist.pop() {
@@ -504,6 +515,20 @@ fn shard_id_for(name: &str) -> usize {
     (h.finish() & SHARD_MASK) as usize
 }
 
+/// Compute the OTP-compatible `ord0` collation key for an atom name.
+///
+/// Packs the first up-to-4 bytes with OTP's staggered-shift formula
+/// `(c[0] << 23) + (c[1] << 15) + (c[2] << 7) + (c[3] >> 1)` (missing bytes
+/// treated as `0`). The shifts space the bytes so a signed difference of two
+/// ord0 values reproduces lexicographic order without byte-boundary aliasing,
+/// and leave the sign bit clear so the subtraction never overflows into it.
+/// Verified against OTP `erts/emulator/beam/atom.c:173-184`.
+fn ord0_of(name: &str) -> u32 {
+    let b = name.as_bytes();
+    let byte = |i: usize| -> u32 { u32::from(if i < b.len() { b[i] } else { 0 }) };
+    (byte(0) << 23) + (byte(1) << 15) + (byte(2) << 7) + (byte(3) >> 1)
+}
+
 /// Pack a global `AtomIndex` from shard id, shard-local index, generation,
 /// and the canonical atom name string.
 ///
@@ -661,11 +686,58 @@ mod tests {
     }
 
     #[test]
-    fn ord0_returns_packed_first_bytes() {
+    fn intern_utf8_too_long_returns_name_too_long_error() {
+        // 256 single-byte chars: one over the OTP 255-character atom cap.
+        // The UTF-8 intern path must return NameTooLong, never panic.
+        let too_long: String = "a".repeat(256);
+        let table = AtomTable::default();
+        let result = table.intern(&too_long);
+        assert!(
+            matches!(
+                result,
+                Err(AtomTableError::NameTooLong { len: 256, max: 255 })
+            ),
+            "expected NameTooLong(256, 255), got {result:?}"
+        );
+    }
+
+    #[test]
+    fn ord0_uses_otp_staggered_shift_formula() {
         let table = AtomTable::default();
         let idx = table.intern("abcd").unwrap();
-        // "abcd" -> ord0 should be big-endian 0x61626364.
-        let expected = u32::from_be_bytes([b'a', b'b', b'c', b'd']);
+        // OTP packs "abcd" (0x61,0x62,0x63,0x64) as
+        // (0x61<<23) + (0x62<<15) + (0x63<<7) + (0x64>>1) = 0x30B131B2.
+        // Verified against erts/emulator/beam/atom.c:173-184. A plain
+        // big-endian pack (0x61626364) would be wrong and would sort atoms
+        // differently from C BEAM once the ord0 fast-path activates at v0.2+.
+        let expected = (u32::from(b'a') << 23)
+            + (u32::from(b'b') << 15)
+            + (u32::from(b'c') << 7)
+            + (u32::from(b'd') >> 1);
+        assert_eq!(expected, 0x30B1_31B2, "OTP ord0 formula for \"abcd\"");
+        assert_eq!(table.ord0(idx).unwrap(), expected);
+    }
+
+    #[test]
+    fn ord0_byte3_lands_in_low_seven_bits() {
+        // OTP's formula shifts byte 3 right by one, so the last byte's high bit
+        // is dropped and it occupies only the low 7 bits. This regression test
+        // pins that staggered layout: "abca" and "abcb" differ only in byte 3,
+        // and the difference must be exactly (b - a) >> 1 in the low bits, not a
+        // full-byte difference as a naive big-endian pack would produce.
+        let table = AtomTable::default();
+        let a = table.ord0(table.intern("abca").unwrap()).unwrap();
+        let b = table.ord0(table.intern("abcb").unwrap()).unwrap();
+        assert_eq!(b - a, (u32::from(b'b') >> 1) - (u32::from(b'a') >> 1));
+    }
+
+    #[test]
+    fn ord0_short_name_zero_pads_missing_bytes() {
+        // Names shorter than 4 bytes pad the missing positions with 0, matching
+        // OTP's `for(; i < 4; ++i) c[i] = '\0';` loop.
+        let table = AtomTable::default();
+        let idx = table.intern("ab").unwrap();
+        let expected = (u32::from(b'a') << 23) + (u32::from(b'b') << 15);
         assert_eq!(table.ord0(idx).unwrap(), expected);
     }
 
