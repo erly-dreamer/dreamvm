@@ -133,6 +133,19 @@ stable across the supported range.
   thread pool (an internal implementation detail) but does not own the
   drive loop that calls `handle_node_events` / `drain_results`; consumers
   drive from their `Node::poll` loop on the node's owning thread.
+- **Pool-death observability** (deferred-with-engineering-reason): if all
+  worker threads exit unexpectedly (panic + unwind or OS thread failure) the
+  pool's `work_tx` sender becomes disconnected; subsequent `work_tx.send`
+  returns `Err`, which the host surfaces as `ErpcEvent::PoolShutdown`. However
+  the host has no proactive health signal: it never joins or polls the worker
+  `JoinHandle`s, so a pool collapse is only observable the next time a work
+  item arrives (at `handle_node_events` time). A consumer that needs a
+  closed / health signal before the next inbound request would require either
+  background `JoinHandle` monitoring (its own task / thread) or a watchdog
+  channel that the workers ping. The `JoinHandle`-monitor shape is
+  straightforward but the right deployment (separate task vs consumer-threaded)
+  depends on the consumer's drive-loop topology. *Trigger:* a consumer that
+  needs to detect and recover from pool collapse between incoming requests.
 
 ### End-to-end round-trip against real OTP
 

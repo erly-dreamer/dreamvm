@@ -110,24 +110,24 @@ Definition of done for this chunk:
 These came out of the runtime-sibling sweep after the audit + follow-up wave.
 Work them alongside the next findings batch. Per-crate detail lands in the
 relevant scope doc when each is picked up.
-- **`erly-erpc-host-tokio` empty error-stack (CONFIRMED bug).**
+- ~~**`erly-erpc-host-tokio` empty error-stack (CONFIRMED bug).**
   `build_error_term` emits `{Ref, error, Reason, []}`; OTP `trim_stack`
   minimum is `[{M, F, A, []}]` (the F-0004 fix already landed in the
   `-blocking` sibling but was never swept to tokio -- only its blocking
   findings file was audited). Mirror the fix: thread the called MFA, emit
   the one-frame stack, and add the error/panic-path test the success-only
-  realotp test misses.
+  realotp test misses.~~ Resolved: `fix(erly-erpc-host-tokio): thread ErpcCall into build_error_term for OTP-faithful stack`.
 - **`erly-erpc-host-blocking` pool-death observability.** If all worker
   threads die, the host accepts + refuses forever with no signal;
   `JoinHandle`s are never observed. Investigate a health / closed signal.
-- **`Node` local-pid liveness primitive -- BLOCKING DONE; tokio remains.**
+- ~~**`Node` local-pid liveness primitive -- BLOCKING DONE; tokio remains.**
   `erly-node-blocking` now exposes `Node::is_local_pid` (creation-aware) and
   `Node::is_process_alive` (local -> mailbox-subscription; remote -> true),
   wired into `erly-global-host-blocking`'s `whereis_name`/`send`. The tokio
   half is open: `erly-node-tokio` needs the async equivalent (`.lock().await`
   on the `Arc<Mutex<NodeCore>>`), which would close supervisor-host-tokio
   F-0003 -- weigh against the async `count_children` API-break cost recorded
-  in that decline.
+  in that decline.~~ Resolved: `feat(erly-node-tokio): add creation-aware local-pid liveness`.
 - **`erly-io-lib` consolidation sweep.** Now a faithful `io_lib:format` /
   `write` renderer exists, sweep for hand-rolled partial term-formatters
   (crashdump / trace / profiler output) that could delegate; pursue only
@@ -140,19 +140,19 @@ relevant scope doc when each is picked up.
   the raw atom always being wrapped by the ctx constructors (convention,
   not structure); investigate enforcing it structurally (crate-private raw
   ctor / a `SpawnedPid`-style newtype).
-- **`erly-erldist-tls-tokio` `VerifyError` stringifies its cause (sibling
+- ~~**`erly-erldist-tls-tokio` `VerifyError` stringifies its cause (sibling
   sweep owed).** The `-blocking` sibling now preserves a typed source on
   `VerifyError` (`Arc<dyn Error + Send + Sync>` + `source()` override, kept
   `Clone` for the rustls `OtherError` recovery path). `erly-erldist-tls-tokio`
   defines its OWN `VerifyError` (separate type, its own `config.rs`) that still
   collapses the cert-verification cause to a `String`. Mirror the blocking fix
-  so transport-agnostic consumers get the same structured error on both tiers.
-- **`erly-elixir-quoted` drops bare-name arity-0 `def` short-form.**
+  so transport-agnostic consumers get the same structured error on both tiers.~~ Resolved: `fix(erly-erldist-tls-tokio): preserve typed VerifyError source via Arc`.
+- ~~**`erly-elixir-quoted` drops bare-name arity-0 `def` short-form.**
   `def a, do: 1` (no parens) parses its head as a plain `identifier`, not a
   `call`, so `try_extract_function` misses it -- a completeness gap in the
   already-claimed `do:` short-form support (`def f(x), do: ...` IS captured).
   Bounded fix: extend `try_extract_function` to handle the identifier + `do:`
-  keyword head. Not a principled deferral; a to-build.
+  keyword head. Not a principled deferral; a to-build.~~ Resolved: `fix(erly-elixir-quoted): capture bare-name arity-0 def/defp short-forms`.
 - **`erly-mnesia` differential-oracle coverage for `snmp` + external
   backends (residual).** The `cstruct-fields` fixture + the `kind =
   "cstruct"` / `kind = "node"` oracle entries now differentially cover
@@ -188,17 +188,21 @@ Surfaced while reconsidering this batch's design decisions.
   buffer held just the tick); if it needs a write-architecture change it is
   deferred with that engineering reason. Until closed, the tokio adapter
   cannot produce the `PeerDownReason::SendNetTickFailed` the pool map handles.
-- **Duplicated node-level `NodeDownReason`.** `erly-node-blocking` and
-  `erly-node-tokio` each define a byte-identical `NodeDownReason`
-  (`Closed`/`PeerNotResponding`/`TickTimeout`/`Error(Arc<dyn Error>)`) plus an
-  identical `From<erly_erldist::NodeDownReason>` impl plus a duplicated inline
-  `SendNetTickFailed` error-struct. Three types now share the name
-  `NodeDownReason` (these two + the distinct dist-level one in `erly-erldist`),
-  a real readability hazard. Consolidation needs a shared home: the two node
-  crates are siblings (neither depends on the other) and the node-level reason
-  is a different concern from the dist-level one, so it wants either a small
-  shared `erly-node-*types*` crate or a rename to disambiguate. Design call,
-  not mechanical. Clarity/DRY, no correctness impact.
+- **Duplicated node-level `NodeDownReason` -- DECIDED, deferred.**
+  `erly-node-blocking` and `erly-node-tokio` each define a byte-identical
+  `NodeDownReason` (`Closed`/`PeerNotResponding`/`TickTimeout`/
+  `Error(Arc<dyn Error>)`) plus an identical `From<erly_erldist::NodeDownReason>`
+  impl plus a duplicated inline `SendNetTickFailed` error-struct. Three types
+  share the name `NodeDownReason` (these two + the distinct dist-level one in
+  `erly-erldist`), a real readability hazard.
+  **Decision:** rename the node-level type in both `erly-node-blocking` and
+  `erly-node-tokio` to **`NodeDownCause`**, leaving `erly-erldist::NodeDownReason`
+  as-is. The two node crates are siblings (neither depends on the other) and
+  the node-level variant set is a different concern from the dist-level one;
+  a new shared crate for a single enum trips the shapeless-new-crates non-goal,
+  so the accepted shape is intentional duplication with a disambiguated name.
+  This is a public-API rename (workspace-tested, no backcompat obligation
+  pre-1.0). Deferred to a future session; detail in the node scope docs.
 - **Sibling-repo references in committed docs/rustdoc (POLICY CALL).** ~10
   `crates/*/src` rustdoc comments and ~11 `docs/` files (ADRs 0010/0011,
   design 01/02, several scope docs, by-design, companion, plan) name
@@ -231,6 +235,63 @@ Surfaced while reconsidering this batch's design decisions.
   preflight gate to stop the bleed. Sweep is mechanical but sizable
   (per-crate triage of real-link vs false-positive); gate cannot land until
   the existing warnings are cleared.
+
+### Deferred to a future session (real remaining features)
+
+Substantial, bounded work items that did not land this session. Each has
+a concrete scope-doc home; pull it when picking the item up.
+
+- **`erly-supervisor-host-blocking` buildout to `ready`.** Six
+  must-build-before-ready items: synchronous shutdown + escalation,
+  observable `SupervisorEvent` surface, `auto_shutdown`, `try_again_restart`
+  deferred-retry, the restarting sentinel, and the ADR-0008 differential
+  oracle against OTP `supervisor`. Home: `docs/crates/erly-supervisor-host-blocking.md`
+  "Must build before ready" section.
+- **`erly-node-tokio` alias registry + cluster alias path.** Alias minting,
+  alias -> pid routing, and `AltactSigSend`/`AliasSend` delivery through the
+  registry; unblocks OTP-28+ alias-targeted replies on the node-hosted mailbox
+  path. Home: `docs/crates/erly-node-tokio.md` Deferred "Alias-targeted signal
+  delivery" entry. The cluster-wide alias path co-homes there; pull the cluster
+  scope doc when that side surfaces.
+- **`erly-erpc-host-blocking` pool-death observability.** If all worker threads
+  exit, the host accepts + refuses forever with no signal; `JoinHandle`s are
+  never observed. Trigger: a consumer needing a health / closed signal. Home:
+  `docs/crates/erly-erpc-host-blocking.md` Out of scope (see the deferred entry
+  added this session).
+- **`erly-io-lib` consolidation sweep.** Sweep hand-rolled partial term-formatters
+  (crashdump / trace / profiler output) that could delegate to the now-complete
+  `io_lib:format` / `write` renderer; pursue where it improves clarity (3rd-use
+  rule, not a forced migration). Cross-cutting; plan.md is the natural home.
+- **`erly-types` `ImproperList` structural invariant + scheduled deep proptest
+  run.** (a) Soundness depends on the raw atom always being wrapped by the ctx
+  constructors (convention, not structure); investigate enforcing it structurally
+  (crate-private raw ctor / newtype). (b) No high-count proptest run exercises
+  `Function` / `Map` atoms at depth; add a periodic / `preflight-matrix` deep run.
+  Home: `docs/crates/erly-types.md` Deferred section (see entries added this
+  session).
+- **ADR-0005 readiness walks for `anticipated`-but-implemented crates.** The
+  scope-doc accuracy sweep found `erly-global-tokio`, `erly-global-host-blocking`,
+  `erly-global-host-tokio`, `erly-genserver-blocking`, and likely more carrying
+  `Status: anticipated` despite having real `src/`. This is NOT a bulk status
+  flip: each crate needs the full ADR-0005 release-readiness checklist walk (DoD,
+  oracle, scope-doc accuracy, performance framing). Per-crate; the relevant scope
+  doc is the home for each.
+- **Completeness audit.** The sibling of the just-landed accuracy sweep: verify
+  each `ready` crate actually covers its declared domain (over-claimed readiness),
+  and determine which of the ~36 `anticipated`-with-`src/` crates are mid-buildout
+  vs actually-complete-but-mislabeled. Cross-cutting;
+  `docs/process/periodic-audit.md` is the natural runner.
+- **`NodeDownCause` rename.** Rename the node-level `NodeDownReason` in
+  `erly-node-blocking` and `erly-node-tokio` to `NodeDownCause` to disambiguate
+  from `erly-erldist::NodeDownReason`. Public-API rename; workspace-tested;
+  pre-1.0 churn is free. See the NodeDownReason decision entry above for
+  rationale.
+
+Carried-forward deferred features still in the "Carried-forward follow-ups
+(gated)" section above: `erly-node-tokio` inbound LINK subsystem + outbound
+monitor/link wire-send; `erly-node-blocking` inbound-Exit2 monitor propagation;
+`erly-io-lib` `~p`/`~P` multi-line layout (if separate from the consolidation
+sweep above).
 
 ## Last completed
 

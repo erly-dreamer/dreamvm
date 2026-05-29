@@ -785,6 +785,8 @@ pub enum GlobalPhaseKind {
 
 pub enum PeerDirection { Inbound, Outbound }
 
+// Planned rename to NodeDownCause to disambiguate from
+// erly-erldist::NodeDownReason; deferred to a future session.
 pub enum NodeDownReason {
     Closed,
     PeerNotResponding,

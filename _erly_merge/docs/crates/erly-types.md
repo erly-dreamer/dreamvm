@@ -222,6 +222,26 @@ rendering is `erly-dialect`'s job, not this crate's.
   cross-implementation check, but `Descr` is not a stable public API and
   wiring it is its own infra task. The lattice laws (property tests) are
   the v0.1 correctness spine; this is a future hardening option.
+- **`ImproperList` raw-atom structural invariant.** `improper_list`,
+  `improper_list_tail`, `maybe_improper_list`, and
+  `nonempty_maybe_improper_list` each encode the tail as a raw BDD atom
+  internally; soundness depends on that atom always being allocated through
+  `TypeCtx` (convention enforced by the constructor, not by the type
+  system). A soundness-via-construction enforcement would make the raw atom
+  crate-private and expose only a validated newtype (analogous to the
+  `SpawnedPid` pattern elsewhere in the workspace). *Engineering reason:*
+  the refactor is mechanical but touches the BDD encoding layer and its
+  round-trip tests; the convention holds today and the existing lattice
+  proptests (4096+ cases) surface violations. *Trigger:* the parallel
+  lattice solver or any consumer that constructs `TypeCtx` BDD nodes
+  directly (not through the public constructor API).
+- **Scheduled deep lattice proptest run.** Two `ImproperList` soundness
+  bugs surfaced only above 2000 cases; the default 4096-case run exercises
+  known-deep atoms but no extended run covers `Function` / `Map` at depth
+  in CI. Adding a periodic or `preflight-matrix` deep run
+  (`ERLY_TYPES_PROPTEST_CASES=20000`) would harden the correctness spine
+  further. *Trigger:* before promoting `erly-types` to a post-1.0 release
+  or before wiring a parallel solver that exercises novel BDD paths.
 
 ## Definition of done for v0.1
 
