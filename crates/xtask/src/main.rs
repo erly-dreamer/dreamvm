@@ -152,6 +152,35 @@ fn cmd_preflight() -> Result<(), String> {
             ],
         ),
         ("test", &["test", "--workspace"]),
+        // The dreamvm-jit-cranelift execution path (execute_jit, shims) and
+        // its interp-vs-JIT equivalence tests sit behind the `unsafe-jit`
+        // feature, which is off by default (ADR 0009). The workspace stages
+        // above never compile them, so the JIT can rot silently. Build,
+        // lint, and test the crate with the feature on so CI exercises it.
+        (
+            "jit unsafe-jit clippy",
+            &[
+                "clippy",
+                "-p",
+                "dreamvm-jit-cranelift",
+                "--features",
+                "unsafe-jit",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        ),
+        (
+            "jit unsafe-jit test",
+            &[
+                "test",
+                "-p",
+                "dreamvm-jit-cranelift",
+                "--features",
+                "unsafe-jit",
+            ],
+        ),
         ("xtask check-layers", &["xtask", "check-layers"]),
     ];
 
