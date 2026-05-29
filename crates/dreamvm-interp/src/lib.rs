@@ -3557,15 +3557,25 @@ fn dispatch_loop<P: SchedulingPolicy>(
             }
 
             // ------------------------------------------------------------------
-            // timeout -- receive-timeout expiry marker; fall through.
+            // timeout -- receive-timeout expiry marker.
             //
-            // DREAM treats this as a no-op (IP += 1). The scheduler's timer
-            // delivery is responsible for resuming at the instruction *after*
-            // the wait_timeout block, which is where `timeout` sits.
+            // Resets the mailbox save pointer to the head so the next receive
+            // rescans the whole queue. The scheduler's timer delivery is
+            // responsible for resuming at the instruction *after* the
+            // wait_timeout block, which is where `timeout` sits.
             //
-            // OTP source: erts/emulator/beam/emu/msg_instrs.tab timeout/0.
+            // OTP source: erts/emulator/beam/emu/msg_instrs.tab timeout/0 --
+            // `timeout()` calls `erts_msgq_set_save_first(c_p)` ("Reset the
+            // save pointer so that the next receive statement will examine the
+            // first message first").
             // ------------------------------------------------------------------
             Instruction::Timeout => {
+                if let Some(ctx) = proc_ctx.as_mut() {
+                    let caller_erl_pid = process.pid.inner().clone();
+                    if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                        proc.mailbox.reset_save();
+                    }
+                }
                 process.ip += 1;
             }
 

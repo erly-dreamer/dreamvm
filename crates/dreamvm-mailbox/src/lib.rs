@@ -281,6 +281,22 @@ impl Mailbox {
         }
     }
 
+    /// Reset the save pointer to the head of the queue.
+    ///
+    /// Called when a `receive` times out. After a timeout the next receive
+    /// must rescan the whole queue from the front, so any messages that
+    /// arrived before the timeout (and were skipped during the timed-out
+    /// scan) are reconsidered. Without this reset the save pointer would
+    /// remain at the queue tail and a subsequent receive would miss every
+    /// pre-timeout message.
+    ///
+    /// OTP reference: `msg_instrs.tab` `timeout()` and `TIMEOUT_VALUE()` --
+    /// both call `erts_msgq_set_save_first(c_p)` before any message is
+    /// consumed.
+    pub fn reset_save(&mut self) {
+        self.save_ptr = 0;
+    }
+
     /// Return a snapshot of all messages in the mailbox (arrival order).
     ///
     /// Does NOT consume the messages or advance the save pointer. Intended
@@ -540,6 +556,51 @@ mod tests {
             })
             .collect();
         assert_eq!(remaining, vec![1, 2]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Timeout reset -- reset_save rescans from the head
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn reset_save_after_timeout_rescans_skipped_messages() {
+        // BEAM semantics: a receive that times out resets the save pointer to
+        // the head (erts_msgq_set_save_first). A subsequent receive must then
+        // reconsider messages that were skipped during the timed-out scan.
+        //
+        // Queue: [1, 2]. A failed scan (the timed-out receive) advances the
+        // save pointer to 2. Without reset_save, a second receive starts at
+        // index 2 and never sees 1 or 2 -- BEAM-compat divergence. After
+        // reset_save the second receive matches 1 from the head.
+        let mut mb = Mailbox::new();
+        mb.push(int(1));
+        mb.push(int(2));
+
+        // Timed-out scan: nothing matched, save pointer advanced to the tail.
+        let timed_out = mb.try_receive(|_| false);
+        assert_eq!(timed_out, RecvResult::Suspend);
+        assert_eq!(
+            mb.save_ptr(),
+            2,
+            "failed scan advances save pointer to tail"
+        );
+
+        // Timeout fires: rescan from the head on the next receive.
+        mb.reset_save();
+        assert_eq!(
+            mb.save_ptr(),
+            0,
+            "reset_save returns the save pointer to the head"
+        );
+
+        // The next receive now sees the pre-timeout messages again.
+        let result = mb.try_receive(|t| matches!(&t.0, Repr::Int(n) if *n == 1));
+        assert_eq!(
+            result,
+            RecvResult::Consumed(int(1)),
+            "after timeout reset the receive must reconsider pre-timeout messages"
+        );
+        assert_eq!(mb.len(), 1, "only the matched message is removed");
     }
 
     // -----------------------------------------------------------------------

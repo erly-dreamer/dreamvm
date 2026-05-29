@@ -6,12 +6,14 @@
 //!
 //! # Design
 //!
-//! Mailbox selective-receive semantics are pure single-process state: no
-//! concurrency is involved. Oracle values are derived from BEAM's documented
-//! algorithm (OTP `msg_instrs.tab` and `erl_proc_sig_queue.h`) rather than
-//! live `erl -noshell` output, because the state transitions (save-pointer
-//! position, ordering after selective removal) are internal and not directly
-//! observable from a shell session.
+//! Mailbox selective-receive semantics are pure single-process state, and the
+//! save-pointer behaviour is fully observable from a plain headless node: it
+//! manifests in the order messages emerge from a sequence of `receive`
+//! expressions and in the rescan-from-head behaviour after a `receive ...
+//! after` timeout. `cargo xtask gen-mailbox-oracle` drives `erl -noshell` per
+//! scenario and asserts the captured output; the entries below replay the same
+//! scenarios against DREAM's `Mailbox`. OTP authority: `msg_instrs.tab` and
+//! `erl_proc_sig_queue.h`.
 //!
 //! Each oracle entry carries a `predicate` field and optional `sequence` field:
 //!
@@ -186,20 +188,17 @@ fn run_save_ptr_advance(entry: &MailboxOracleEntry) {
 
     let is_even = |t: &Term| matches!(&t.0, Repr::Int(n) if n % 2 == 0);
 
-    // First receive: no even numbers -> Suspend. save_ptr advances to 2.
+    // First receive: no even numbers -> Suspend.
     let r1 = mb.try_receive(is_even);
     assert_eq!(
         r1,
         RecvResult::Suspend,
         "save_ptr_advance pre-step: first scan must Suspend"
     );
-    assert_eq!(
-        mb.save_ptr(),
-        2,
-        "save_ptr_advance: save_ptr must be 2 after failed scan"
-    );
 
-    // Push a new even number. It lands at index 2 (beyond save_ptr).
+    // Push a new even number. After the failed scan it is the only message
+    // the next scan sees (the save-pointer optimisation skips the rejected
+    // prefix); the BEAM-observable outcome is asserted below.
     mb.push(int(2));
 
     // Second receive: scan from save_ptr=2; only int(2) is new; it matches.
@@ -265,15 +264,10 @@ fn run_save_ptr_reset(entry: &MailboxOracleEntry) {
         "oracle entry {:?}: first receive expected {:?}, got {:?}; {}",
         entry.name, exp1, r1, entry.description
     );
-    // save_ptr must be 0 after successful consume.
-    assert_eq!(
-        mb.save_ptr(),
-        0,
-        "oracle entry {:?}: save_ptr must reset to 0 after consume",
-        entry.name
-    );
 
-    // Second receive: odd from remaining [1, 3, 4] -> 1.
+    // Second receive: odd from remaining [1, 3, 4] -> 1. After a successful
+    // consume BEAM restarts the scan from the head, so the odd match below
+    // finds 1 -- the BEAM-observable proof the save pointer reset.
     let r2 = mb.try_receive(is_odd);
 
     let expected_second = entry.expected_second_consumed.as_deref().unwrap_or("1");
@@ -296,6 +290,56 @@ fn run_save_ptr_reset(entry: &MailboxOracleEntry) {
     );
 }
 
+/// Run the `timeout_reset` scenario:
+///
+/// Push [1, 2]. A selective receive that finds no match (the timed-out scan)
+/// advances the save pointer to the tail. `reset_save` -- BEAM's
+/// `erts_msgq_set_save_first` on timeout -- returns it to the head, so the
+/// next receive reconsiders the pre-timeout messages and matches 1.
+///
+/// erl -noshell proof: `Self ! 1, Self ! 2, receive 99 -> .. after 50 ->
+/// timed_out end, receive A -> .. end, receive B -> .. end` yields
+/// `timed_out 1 2`.
+fn run_timeout_reset(entry: &MailboxOracleEntry) {
+    let mut mb = Mailbox::new();
+    mb.push(int(1));
+    mb.push(int(2));
+
+    // Timed-out scan: nothing matched (selective receive for an absent term).
+    let timed_out = mb.try_receive(|t| matches!(&t.0, Repr::Int(n) if *n == 99));
+    assert_eq!(
+        timed_out,
+        RecvResult::Suspend,
+        "oracle entry {:?}: the timed-out scan must Suspend",
+        entry.name
+    );
+
+    // Timeout fires: rescan from the head on the next receive.
+    mb.reset_save();
+
+    // The next receive sees the pre-timeout messages from the head and
+    // matches 1.
+    let r = mb.try_receive(|_| true);
+    let expected_consumed = entry.expected_consumed.as_deref().unwrap_or("1");
+    let expected = parse_expected_consumed(expected_consumed);
+    assert_eq!(
+        r, expected,
+        "oracle entry {:?}: expected {:?}, got {:?}; {}",
+        entry.name, expected, r, entry.description
+    );
+
+    let expected_remaining = entry.expected_remaining_len.unwrap_or(1);
+    assert_eq!(
+        mb.len(),
+        expected_remaining,
+        "oracle entry {:?}: remaining_len expected {}, got {}; {}",
+        entry.name,
+        expected_remaining,
+        mb.len(),
+        entry.description
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Entry dispatcher
 // ---------------------------------------------------------------------------
@@ -305,6 +349,7 @@ fn run_entry(entry: &MailboxOracleEntry) {
         match seq.as_str() {
             "save_ptr_advance" => run_save_ptr_advance(entry),
             "save_ptr_reset" => run_save_ptr_reset(entry),
+            "timeout_reset" => run_timeout_reset(entry),
             other => panic!(
                 "oracle entry {:?}: unknown sequence {:?}",
                 entry.name, other

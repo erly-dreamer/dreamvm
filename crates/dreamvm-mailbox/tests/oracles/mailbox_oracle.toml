@@ -8,13 +8,13 @@
 # oracle, fix DREAM. If OTP behaviour changed (version bump), regenerate
 # with the xtask command and review the diff. See ADR 0008.
 #
-# BEAM's selective-receive semantics are pure single-process state: no
-# concurrency is involved in the scan logic itself, making the observable
-# output fully deterministic from BEAM's documented algorithm. Oracle
-# values are derived from OTP source rather than erl -noshell capture
-# because the state transitions (message ordering, save-pointer position)
-# are internal and cannot be observed from a running node without
-# introspection not available in a one-liner eval.
+# BEAM's selective-receive save-pointer behaviour IS observable from a plain
+# headless node -- no internal introspection is required. The save pointer
+# manifests in the order messages emerge from a sequence of `receive`
+# expressions and in the rescan-from-head behaviour after a `receive ... after`
+# timeout. The `cargo xtask gen-mailbox-oracle` command drives `erl -noshell`
+# per scenario (FIFO, selective skip, save-pointer reset, timeout rescan) and
+# asserts the captured output matches the behaviour each entry below encodes.
 #
 # OTP references:
 # - erts/emulator/beam/emu/msg_instrs.tab: loop_rec, remove_message,
@@ -31,7 +31,7 @@
 
 [provenance]
 otp_version = "28.3"
-generated_at = "2026-05-26T00:00:00Z"
+generated_at = "2026-05-29T00:00:00Z"
 xtask_command = "cargo xtask gen-mailbox-oracle"
 
 # ---------------------------------------------------------------------------
@@ -138,3 +138,29 @@ sequence = "save_ptr_reset"
 expected_first_consumed = "2"
 expected_second_consumed = "1"
 expected_remaining_len = 2
+
+# ---------------------------------------------------------------------------
+# Save-pointer reset on receive-after timeout
+#
+# BEAM: timeout() / TIMEOUT_VALUE() call erts_msgq_set_save_first(c_p) ("Reset
+# the save pointer so that the next receive statement will examine the first
+# message first"). A selective receive that times out must therefore leave the
+# save pointer at the head; the next receive reconsiders pre-timeout messages.
+#
+# erl -noshell proof (gen-mailbox-oracle "timeout-rescan"):
+#   Self ! 1, Self ! 2,
+#   receive 99 -> got99 after 50 -> timed_out end,  %% times out
+#   receive A -> ok end, receive B -> ok end        %% A=1, B=2
+# Output: "timed_out 1 2".
+#
+# Scenario: push [1, 2]. A failed scan (the timed-out receive) advances the
+# save pointer to 2. reset_save returns it to 0. The next receive matches 1
+# from the head; survivor [2] remains.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "timeout_resets_save_ptr_to_head"
+description = "push [1,2]; scan miss -> save_ptr=2; timeout reset -> save_ptr=0; receive -> 1"
+sequence = "timeout_reset"
+expected_consumed = "1"
+expected_remaining_len = 1
