@@ -27,8 +27,11 @@ and deferred.
   the name is already taken.
 - `unregister_name(name: &Atom) -> Result<(), GlobalHostError>`
   -- remove a name. Returns `NotRegistered` if absent.
-- `whereis_name(name: &Atom) -> Option<&Pid>`
-  -- local lookup. Returns `None` if the name is not in the local registry.
+- `whereis_name(&self, node: &Node, name: &Atom) -> Option<Pid>`
+  -- local lookup with liveness check: local pids are checked via
+  `Node::is_process_alive`; dead local pids return `None` even if still
+  in the registry. Remote pids are returned as-is. Returns `None` if the
+  name is not registered.
 - `send(node: &mut Node, name: &Atom, message: Term) -> Result<(), GlobalHostError>`
   -- send a message to the pid registered under `name`. Returns `NotRegistered`
   if the name is absent.
@@ -37,7 +40,10 @@ and deferred.
 - `handle_node_events(&[NodeEvent], &mut Node) -> Result<(), GlobalHostError>`
   -- no-op at v0.1; the node's `GlobalStrategy::HonestStub` handles
   `GlobalProtocol` handshake messages.
-- `GlobalHostError`: `Node`, `AlreadyRegistered`, `NotRegistered`.
+- `GlobalHostError`: `Node`, `AlreadyRegistered`, `NotRegistered`,
+  `PidAlreadyRegistered` (returned when the pid is already registered under
+  a different name; mirrors OTP `global:register_name/2`'s `check_dupname`
+  at `global.erl:452-482`).
 
 ### Out of scope
 
