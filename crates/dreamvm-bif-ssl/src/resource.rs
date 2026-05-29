@@ -78,11 +78,24 @@ pub struct TlsListenerState {
     inner: Arc<Mutex<TlsListenerInner>>,
     /// Local address the listener is bound to, captured at construction.
     local_addr: SocketAddr,
+    /// The owning process pid -- the process that called `ssl:listen/2`.
+    ///
+    /// A listener is not handed off via `controlling_process/2`; its owner is
+    /// fixed at creation. Recorded so the owner-EOL sweep
+    /// (`close_owned_sockets_for_owner`) can release the listen fd if the
+    /// listening process exits without `ssl:close/1`. `None` only for listeners
+    /// created off a scheduler slot (unit tests), which the sweep never runs
+    /// against.
+    owner: Option<Pid>,
 }
 
 impl TlsListenerState {
-    /// Wrap a `TcpListener` + `TlsAcceptor` in `TlsListenerState`.
-    pub fn new(listener: TcpListener, acceptor: TlsAcceptor) -> Self {
+    /// Wrap a `TcpListener` + `TlsAcceptor` in `TlsListenerState`, recording the
+    /// owning pid.
+    ///
+    /// `owner` is the process that called `ssl:listen/2` (captured from the
+    /// scheduler slot). `None` for off-slot construction (unit tests).
+    pub fn new(listener: TcpListener, acceptor: TlsAcceptor, owner: Option<Pid>) -> Self {
         let local_addr = listener
             .local_addr()
             .expect("TcpListener::local_addr must succeed on a bound listener");
@@ -92,12 +105,18 @@ impl TlsListenerState {
                 acceptor,
             })),
             local_addr,
+            owner,
         }
     }
 
     /// Return the local address (bound address) of this listener.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Return the owning process pid, if one was recorded at creation.
+    pub(crate) fn owner(&self) -> Option<Pid> {
+        self.owner.clone()
     }
 
     /// Clone the inner `Arc` for async driving outside a `with_value` closure.
@@ -207,10 +226,16 @@ impl TlsSocketState {
     ///
     /// `peer_cert_der` is the DER-encoded peer certificate extracted from the
     /// handshake state, if the client presented one.
+    ///
+    /// `owner` is the process that created the socket (the accepting/connecting
+    /// process), captured from the scheduler slot at BIF entry. It seeds the
+    /// owner for the owner-EOL sweep; `controlling_process/2` re-targets it
+    /// later. `None` for off-slot construction (unit tests).
     pub fn new(
         stream: TlsStream<tokio::net::TcpStream>,
         peer_addr: SocketAddr,
         peer_cert_der: Option<Vec<u8>>,
+        owner: Option<Pid>,
     ) -> Self {
         let local_addr = stream
             .get_ref()
@@ -227,7 +252,7 @@ impl TlsSocketState {
             },
             peer_addr,
             local_addr,
-            owner: std::sync::Mutex::new(None),
+            owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
         }
     }

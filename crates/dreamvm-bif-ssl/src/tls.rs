@@ -70,11 +70,13 @@ use crate::atoms::{
     atom_badarg, atom_closed, atom_einval, atom_enoent, atom_error, atom_no_runtime,
     atom_nooptions, atom_not_a_proplist, atom_ok, atom_options, atom_socket_options, atom_timeout,
 };
+use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
-    TlsListenerState, TlsSocketState, spawn_tls_socket_reader, tls_listener_accept,
-    tls_listener_close, tls_socket_close, tls_socket_peercert, tls_socket_recv, tls_socket_send,
+    TlsListenerInner, TlsListenerState, TlsSocketInner, TlsSocketState, spawn_tls_socket_reader,
+    tls_listener_accept, tls_listener_close, tls_socket_close, tls_socket_peercert,
+    tls_socket_recv, tls_socket_send,
 };
 // K1 blocking-I/O trap helper, shared from `dreamvm-bif-inet`.
 use dreamvm_bif_inet::trap_io;
@@ -421,7 +423,10 @@ pub(crate) fn bif_listen_2_inner(port_term: Term, opts_term: Term) -> Result<Ter
 
     match listener_result {
         Ok(listener) => {
-            let state = Resource::new(TlsListenerState::new(listener, acceptor));
+            // Record the owning pid (the `listen/2` caller, from the scheduler
+            // slot) for the owner-EOL sweep.
+            let owner = async_bif::current_pid();
+            let state = Resource::new(TlsListenerState::new(listener, acceptor, owner));
             let (_key, rref) = register_tls_listener(state);
             Ok(ok_tuple(Term::resource(rref)))
         }
@@ -454,6 +459,10 @@ pub(crate) fn bif_transport_accept_1_inner(listener_term: Term) -> Result<Term, 
         .with_value(|ls| ls.clone_inner())
         .map_err(|_| badarg())?;
 
+    // Capture the accepting pid on the scheduler slot before the trap task runs
+    // on a tokio worker thread; it seeds the new socket's owner for the sweep.
+    let owner = async_bif::current_pid();
+
     // K1: trap (the TCP accept + TLS handshake is the multi-round-trip wait that
     // would otherwise wedge the scheduler). The driver task registers the new
     // TLS socket + builds the result on completion. Shares the inet trap helper.
@@ -468,8 +477,12 @@ pub(crate) fn bif_transport_accept_1_inner(listener_term: Term) -> Result<Term, 
                     .and_then(|certs| certs.first())
                     .map(|cert| cert.to_vec());
 
-                let state =
-                    Resource::new(TlsSocketState::new(tls_stream, peer_addr, peer_cert_der));
+                let state = Resource::new(TlsSocketState::new(
+                    tls_stream,
+                    peer_addr,
+                    peer_cert_der,
+                    owner,
+                ));
                 let (_key, rref) = register_tls_socket(state);
                 ok_tuple(Term::resource(rref))
             }
@@ -558,6 +571,9 @@ pub(crate) fn bif_accept_2_inner(
         .with_value(|ls| ls.clone_inner())
         .map_err(|_| badarg())?;
 
+    // Capture the accepting pid on the scheduler slot (see transport_accept/1).
+    let owner = async_bif::current_pid();
+
     // K1: trap (timeout applied inside the driver future).
     trap_io(async move {
         let result = match timeout_ms {
@@ -578,8 +594,12 @@ pub(crate) fn bif_accept_2_inner(
                     .peer_certificates()
                     .and_then(|certs| certs.first())
                     .map(|cert| cert.to_vec());
-                let state =
-                    Resource::new(TlsSocketState::new(tls_stream, peer_addr, peer_cert_der));
+                let state = Resource::new(TlsSocketState::new(
+                    tls_stream,
+                    peer_addr,
+                    peer_cert_der,
+                    owner,
+                ));
                 let (_key, rref) = register_tls_socket(state);
                 ok_tuple(Term::resource(rref))
             }
@@ -781,6 +801,109 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
     // OTP can return {error, Reason} from the transport/gen_statem close paths;
     // replicating that is a v0.5 deferral (see the doc comment above).
     Ok(Term::atom(atom_ok()))
+}
+
+// ---------------------------------------------------------------------------
+// Owner-EOL cleanup (process exit)
+// ---------------------------------------------------------------------------
+
+/// Close and deregister every TLS socket and listener owned by `owner`,
+/// returning the number of resources released.
+///
+/// The TLS counterpart of `dreamvm_bif_inet::close_owned_sockets_for_owner`,
+/// called from the same scheduler process-exit path. A process that opened a
+/// TLS socket or listener and exits *without* `ssl:close/1` would otherwise leak
+/// the OS fd, the `TlsSocketState`/`TlsListenerState`, and -- for an active
+/// socket -- its `socket_delivery` reader task, because the resource tables hold
+/// a `Resource<T>` clone the GC drop hook (correctly) never collects while the
+/// table entry is live.
+///
+/// For each matching entry it deregisters active-mode delivery, closes the fd
+/// via the inner halves (the `ssl:close/1` path), and removes the table entry.
+///
+/// ## Leak-direction safety
+///
+/// - A socket already closed via `ssl:close/1` is no longer in the table, so the
+///   sweep does not find it (no double-close; the close fns are idempotent
+///   regardless).
+/// - Only entries whose recorded owner equals `owner` are touched. A socket
+///   handed off via `ssl:controlling_process/2` is attributed to the new owner,
+///   so the original process's exit does not tear down a live connection.
+///
+/// ## Performance
+///
+/// O(n) scan per process exit (n = live TLS sockets + listeners); the tables are
+/// keyed by `Arc`-pointer, not owner. Fine for v0.5 connection counts; an
+/// owner->keys index is the perf follow-up if it shows up in a profile.
+///
+/// OTP: `lib/ssl/src/ssl_connection.erl` owner-monitor terminate path; the fd is
+/// released when the owning process goes down.
+pub fn close_owned_sockets_for_owner(
+    owner: &dreamvm_term::Pid,
+    handle: &tokio::runtime::Handle,
+) -> usize {
+    let mut closed = 0usize;
+
+    // Sockets: snapshot (key, inner-handle, delivery_id) for owner matches under
+    // the lock, then close + remove outside it (do not hold the table lock
+    // across `block_on`).
+    let socket_victims: Vec<(usize, TlsSocketInner, Option<u64>)> = tls_socket_table()
+        .lock()
+        .expect("tls socket table poisoned")
+        .iter()
+        .filter_map(|(key, res)| {
+            res.with_value(|ss| {
+                if ss.owner().as_ref() == Some(owner) {
+                    Some((*key, ss.clone_inner(), ss.delivery_id()))
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten()
+        })
+        .collect();
+
+    for (key, inner, delivery_id) in socket_victims {
+        if let Some(id) = delivery_id {
+            socket_delivery::deregister(id);
+        }
+        handle.block_on(tls_socket_close(&inner));
+        tls_socket_table()
+            .lock()
+            .expect("tls socket table poisoned")
+            .remove(&key);
+        closed += 1;
+    }
+
+    // Listeners: same shape, no delivery registration to clear.
+    let listener_victims: Vec<(usize, Arc<Mutex<TlsListenerInner>>)> = tls_listener_table()
+        .lock()
+        .expect("tls listener table poisoned")
+        .iter()
+        .filter_map(|(key, res)| {
+            res.with_value(|ls| {
+                if ls.owner().as_ref() == Some(owner) {
+                    Some((*key, ls.clone_inner()))
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten()
+        })
+        .collect();
+
+    for (key, inner) in listener_victims {
+        handle.block_on(tls_listener_close(&inner));
+        tls_listener_table()
+            .lock()
+            .expect("tls listener table poisoned")
+            .remove(&key);
+        closed += 1;
+    }
+
+    closed
 }
 
 // ---------------------------------------------------------------------------
@@ -2218,5 +2341,193 @@ mod tests {
 
         let _ = bif_close_1_inner(server);
         let _ = bif_close_1_inner(listener);
+    }
+
+    // -----------------------------------------------------------------------
+    // Task #63: owner-EOL sweep (close_owned_sockets_for_owner)
+    // -----------------------------------------------------------------------
+
+    /// Extract the inner `dreamvm_term::Pid` from a `Repr::Pid` term.
+    fn pid_of(pid_t: &Term) -> dreamvm_term::Pid {
+        match &pid_t.0 {
+            Repr::Pid(p) => p.clone(),
+            _ => panic!("expected a pid term"),
+        }
+    }
+
+    /// Bind a fresh TLS listener on an ephemeral port and register it owned by
+    /// `owner`. Returns the listener resource term and its bound port. Uses the
+    /// real `register_tls_listener` path, so the entry lands in
+    /// `TLS_LISTENER_TABLE` exactly as production does.
+    fn register_tls_listener_owned(owner: dreamvm_term::Pid) -> (Term, u16) {
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-sweep", &cert_pem);
+        let key_path = write_temp_pem("key-sweep", &key_pem);
+        let server_config =
+            load_server_config(&cert_path, &key_path).expect("server config from self-signed");
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+        let listener = rt()
+            .block_on(async {
+                TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await
+            })
+            .expect("bind ephemeral listener");
+        let port = listener.local_addr().expect("local_addr").port();
+        let state = Resource::new(TlsListenerState::new(listener, acceptor, Some(owner)));
+        let (_key, rref) = register_tls_listener(state);
+        (Term::resource(rref), port)
+    }
+
+    fn tls_listener_in_table(listener_term: &Term) -> bool {
+        let Repr::Resource(rref) = &listener_term.0 else {
+            panic!("expected resource term");
+        };
+        let key = rref.as_ptr() as usize;
+        tls_listener_table()
+            .lock()
+            .expect("tls listener table poisoned")
+            .contains_key(&key)
+    }
+
+    fn tls_socket_in_table(socket_term: &Term) -> bool {
+        let Repr::Resource(rref) = &socket_term.0 else {
+            panic!("expected resource term");
+        };
+        let key = rref.as_ptr() as usize;
+        tls_socket_table()
+            .lock()
+            .expect("tls socket table poisoned")
+            .contains_key(&key)
+    }
+
+    /// A bound port is re-bindable iff its fd was actually closed -- the
+    /// user-visible proof the listen fd was reaped (no `eaddrinuse`).
+    fn port_is_rebindable(port: u16) -> bool {
+        rt().block_on(async {
+            TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)).await
+        })
+        .is_ok()
+    }
+
+    #[test]
+    fn sweep_reaps_tls_listener_owned_by_dying_pid() {
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let worker = pid_term(63101);
+        let (listener, port) = register_tls_listener_owned(pid_of(&worker));
+        assert!(
+            tls_listener_in_table(&listener),
+            "TLS listener must be registered"
+        );
+        assert!(
+            !port_is_rebindable(port),
+            "port is still bound while the listener is live"
+        );
+
+        let closed = close_owned_sockets_for_owner(&pid_of(&worker), rt.handle());
+
+        assert_eq!(closed, 1, "exactly the worker's TLS listener was closed");
+        assert!(
+            !tls_listener_in_table(&listener),
+            "table entry must be removed on owner exit"
+        );
+        assert!(
+            port_is_rebindable(port),
+            "TLS listen fd must be closed -- the port must be re-bindable"
+        );
+    }
+
+    #[test]
+    fn sweep_reaps_tls_socket_owned_by_dying_pid() {
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let (listener, server, _data_tx) = tls_connected_server();
+
+        // Hand the accepted TLS socket to a worker pid, then the worker dies
+        // without ssl:close/1.
+        let worker = pid_term(63102);
+        assert!(
+            is_ok_atom(
+                &bif_controlling_process_2_inner(server.clone(), worker.clone())
+                    .expect("controlling_process")
+            ),
+            "controlling_process must succeed"
+        );
+        assert!(
+            tls_socket_in_table(&server),
+            "TLS socket must be registered"
+        );
+
+        let closed = close_owned_sockets_for_owner(&pid_of(&worker), rt.handle());
+
+        assert_eq!(closed, 1, "exactly the worker's TLS socket was closed");
+        assert!(
+            !tls_socket_in_table(&server),
+            "TLS socket table entry must be removed on owner exit"
+        );
+
+        let _ = bif_close_1_inner(listener);
+    }
+
+    #[test]
+    fn sweep_spares_tls_listeners_owned_by_other_live_processes() {
+        // Leak-direction guard: do NOT close another live process's TLS socket.
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let dying = pid_term(63103);
+        let survivor = pid_term(63104);
+        let (dying_listener, dying_port) = register_tls_listener_owned(pid_of(&dying));
+        let (survivor_listener, survivor_port) = register_tls_listener_owned(pid_of(&survivor));
+
+        let closed = close_owned_sockets_for_owner(&pid_of(&dying), rt.handle());
+
+        assert_eq!(closed, 1, "only the dying pid's TLS listener was closed");
+        assert!(
+            !tls_listener_in_table(&dying_listener),
+            "dying pid's TLS listener is reaped"
+        );
+        assert!(
+            port_is_rebindable(dying_port),
+            "dying pid's TLS listen fd is closed"
+        );
+        assert!(
+            tls_listener_in_table(&survivor_listener),
+            "survivor's TLS listener must NOT be swept"
+        );
+        assert!(
+            !port_is_rebindable(survivor_port),
+            "survivor's TLS listen fd must stay open"
+        );
+
+        let _ = bif_close_1_inner(survivor_listener);
+    }
+
+    #[test]
+    fn sweep_after_explicit_tls_close_is_a_noop() {
+        // No double-close: a TLS listener already closed via ssl:close/1 is gone
+        // from the table, so the sweep finds nothing.
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let worker = pid_term(63105);
+        let (listener, port) = register_tls_listener_owned(pid_of(&worker));
+
+        assert!(is_ok_atom(
+            &bif_close_1_inner(listener.clone()).expect("close")
+        ));
+        assert!(
+            !tls_listener_in_table(&listener),
+            "ssl:close/1 removed the entry"
+        );
+        assert!(port_is_rebindable(port), "ssl:close/1 freed the fd");
+
+        let closed = close_owned_sockets_for_owner(&pid_of(&worker), rt.handle());
+        assert_eq!(
+            closed, 0,
+            "nothing left to close after explicit ssl:close/1"
+        );
     }
 }

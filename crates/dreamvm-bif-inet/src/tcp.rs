@@ -44,6 +44,7 @@ use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
 use dreamvm_resources::Resource;
+use dreamvm_resources::async_bif;
 use dreamvm_term::{Repr, Term};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -55,8 +56,9 @@ use crate::atoms::{
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
-    ListenerState, SocketState, listener_accept, listener_close, socket_close, socket_local_addr,
-    socket_peer_addr, socket_recv, socket_send, spawn_socket_reader,
+    ListenerInner, ListenerState, SocketInner, SocketState, listener_accept, listener_close,
+    socket_close, socket_local_addr, socket_peer_addr, socket_recv, socket_send,
+    spawn_socket_reader,
 };
 use crate::trap::trap_io;
 
@@ -310,7 +312,11 @@ pub(crate) fn bif_listen_2_inner(port_term: Term, _opts: Term) -> Result<Term, E
 
     match listener_result {
         Ok(listener) => {
-            let state = Resource::new(ListenerState::new(listener));
+            // Record the owning pid (the process calling `listen/2`, captured
+            // from the scheduler slot) so the owner-EOL sweep can release the
+            // listen fd if this process exits without `gen_tcp:close/1`.
+            let owner = async_bif::current_pid();
+            let state = Resource::new(ListenerState::new(listener, owner));
             let (_key, rref) = register_listener(state);
             Ok(ok_tuple(Term::resource(rref)))
         }
@@ -344,6 +350,11 @@ pub(crate) fn bif_accept_1_inner(listener_term: Term) -> Result<Term, Exception>
         .with_value(|ls| ls.clone_inner())
         .map_err(|_| badarg())?;
 
+    // Capture the accepting process pid here, on the scheduler slot, before the
+    // trap task runs on a tokio worker thread (where `current_pid()` is not the
+    // caller). It seeds the new socket's owner for the owner-EOL sweep.
+    let owner = async_bif::current_pid();
+
     // K1: trap instead of `block_on`. The driver task awaits the accept, and on
     // completion registers the new socket resource (the tables are now global)
     // and builds the `{ok, Socket}` / `{error, Reason}` term itself. The
@@ -351,7 +362,7 @@ pub(crate) fn bif_accept_1_inner(listener_term: Term) -> Result<Term, Exception>
     trap_io(async move {
         match listener_accept(&inner_arc).await {
             Ok((stream, _peer)) => {
-                let state = Resource::new(SocketState::new(stream));
+                let state = Resource::new(SocketState::new(stream, owner));
                 let (_key, rref) = register_socket(state);
                 ok_tuple(Term::resource(rref))
             }
@@ -385,6 +396,9 @@ pub(crate) fn bif_accept_2_inner(
         .with_value(|ls| ls.clone_inner())
         .map_err(|_| badarg())?;
 
+    // Capture the accepting pid on the scheduler slot (see accept/1).
+    let owner = async_bif::current_pid();
+
     // K1: trap (with the optional timeout applied inside the driver future).
     trap_io(async move {
         let result = match timeout_ms {
@@ -399,7 +413,7 @@ pub(crate) fn bif_accept_2_inner(
         };
         match result {
             Ok((stream, _peer)) => {
-                let state = Resource::new(SocketState::new(stream));
+                let state = Resource::new(SocketState::new(stream, owner));
                 let (_key, rref) = register_socket(state);
                 ok_tuple(Term::resource(rref))
             }
@@ -439,6 +453,9 @@ pub(crate) fn bif_connect_3_inner(
         Repr::Int(n) if (1..=65535).contains(n) => *n as u16,
         _ => return Err(badarg()),
     };
+
+    // Capture the connecting pid on the scheduler slot (see accept/1).
+    let owner = async_bif::current_pid();
 
     // K1: trap. The driver future resolves the host (DNS may block), connects,
     // and on success registers the socket + builds `{ok, Socket}`.
@@ -490,7 +507,7 @@ pub(crate) fn bif_connect_3_inner(
 
         match result {
             Ok(stream) => {
-                let state = Resource::new(SocketState::new(stream));
+                let state = Resource::new(SocketState::new(stream, owner));
                 let (_key, rref) = register_socket(state);
                 ok_tuple(Term::resource(rref))
             }
@@ -781,6 +798,119 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
 
     // OTP always returns ok, even for unknown/already-closed handles.
     Ok(Term::atom(atom_ok()))
+}
+
+// ---------------------------------------------------------------------------
+// Owner-EOL cleanup (process exit)
+// ---------------------------------------------------------------------------
+
+/// Close and deregister every TCP socket and listener owned by `owner`,
+/// returning the number of resources released.
+///
+/// Called from the scheduler's process-exit path (the same site as
+/// `dreamvm_port::PortTable::close_ports_for_owner`) when a process dies. A
+/// process that opened a socket or listener and exits *without* calling
+/// `gen_tcp:close/1` (a crash, an `exit/2`, a kill signal, a link-propagated
+/// exit) would otherwise leak the OS fd, the `SocketState`/`ListenerState`, and
+/// -- for an active socket -- its `socket_delivery` reader task forever, because
+/// the resource tables hold a `Resource<T>` clone that the GC's
+/// last-reference drop hook (correctly) never collects while the table entry is
+/// live. This sweep is the missing `erts_do_exit_process` socket release that
+/// ports already have.
+///
+/// For each matching entry it: deregisters active-mode delivery (dropping the
+/// channel so the reader task stops), closes the fd via the inner halves (the
+/// same path as `gen_tcp:close/1`), and removes the table entry. The table entry
+/// removal drops the table's `Resource<T>` clone, so the genuinely-last user
+/// term can then be collected normally.
+///
+/// ## Leak-direction safety
+///
+/// - A socket the user already closed via `gen_tcp:close/1` is no longer in the
+///   table, so the sweep does not find it (no double-close). The underlying
+///   `socket_close` / `listener_close` are idempotent regardless.
+/// - Only entries whose recorded owner equals `owner` are touched. A connection
+///   socket handed to another process via `controlling_process/2` has its owner
+///   re-targeted, so the *original* (accepting) process's exit does not close
+///   it -- the new owner keeps it open. This is exactly the Bandit /
+///   Thousand-Island handoff: the acceptor exiting must not tear down a live
+///   connection.
+///
+/// ## Performance
+///
+/// O(n) scan of each table per process exit (n = live sockets + listeners),
+/// because the tables are keyed by `Arc`-pointer, not by owner. For v0.5
+/// connection counts this is fine; a future owner->keys index is the perf
+/// follow-up if exit-time scans show up in a profile.
+///
+/// OTP: `erts/emulator/beam/erl_process.c` `erts_do_exit_process` ->
+/// driver/port release; sockets follow the same owner-release discipline.
+pub fn close_owned_sockets_for_owner(
+    owner: &dreamvm_term::Pid,
+    handle: &tokio::runtime::Handle,
+) -> usize {
+    let mut closed = 0usize;
+
+    // Sockets: collect (key, inner-handle, delivery_id) for owner matches under
+    // the lock, then close + remove. We snapshot first so the fd close and the
+    // table mutation do not hold the table lock across `block_on`.
+    let socket_victims: Vec<(usize, SocketInner, Option<u64>)> = socket_table()
+        .lock()
+        .expect("socket table poisoned")
+        .iter()
+        .filter_map(|(key, res)| {
+            res.with_value(|ss| {
+                if ss.owner().as_ref() == Some(owner) {
+                    Some((*key, ss.clone_inner(), ss.delivery_id()))
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten()
+        })
+        .collect();
+
+    for (key, inner, delivery_id) in socket_victims {
+        if let Some(id) = delivery_id {
+            socket_delivery::deregister(id);
+        }
+        handle.block_on(socket_close(&inner));
+        socket_table()
+            .lock()
+            .expect("socket table poisoned")
+            .remove(&key);
+        closed += 1;
+    }
+
+    // Listeners: same shape, no delivery registration to clear.
+    let listener_victims: Vec<(usize, Arc<Mutex<ListenerInner>>)> = listener_table()
+        .lock()
+        .expect("listener table poisoned")
+        .iter()
+        .filter_map(|(key, res)| {
+            res.with_value(|ls| {
+                if ls.owner().as_ref() == Some(owner) {
+                    Some((*key, ls.clone_inner()))
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten()
+        })
+        .collect();
+
+    for (key, inner) in listener_victims {
+        handle.block_on(listener_close(&inner));
+        listener_table()
+            .lock()
+            .expect("listener table poisoned")
+            .remove(&key);
+        closed += 1;
+    }
+
+    closed
 }
 
 // ---------------------------------------------------------------------------
@@ -1408,7 +1538,7 @@ mod tests {
             .expect("set_nonblocking must succeed");
         let tokio_stream =
             tokio::net::TcpStream::from_std(std_stream).expect("from_std must succeed");
-        let state = Resource::new(SocketState::new(tokio_stream));
+        let state = Resource::new(SocketState::new(tokio_stream, None));
         let (_key, rref) = register_socket(state);
         Term::resource(rref)
     }
@@ -2427,5 +2557,190 @@ mod tests {
 
         let _ = bif_close_1_inner(server);
         let _ = bif_close_1_inner(lref);
+    }
+
+    // -----------------------------------------------------------------------
+    // Task #63: owner-EOL sweep (close_owned_sockets_for_owner)
+    // -----------------------------------------------------------------------
+
+    /// Extract the inner `dreamvm_term::Pid` from a `Repr::Pid` term.
+    fn pid_of(pid_t: &Term) -> dreamvm_term::Pid {
+        match &pid_t.0 {
+            Repr::Pid(p) => p.clone(),
+            _ => panic!("expected a pid term"),
+        }
+    }
+
+    /// Bind a fresh listener on an ephemeral port and register it owned by
+    /// `owner`. Returns the listener resource term and its bound port. Uses the
+    /// real `register_listener` path, so the entry lands in `LISTENER_TABLE`
+    /// exactly as production does.
+    fn register_listener_owned(owner: dreamvm_term::Pid) -> (Term, u16) {
+        let listener = rt()
+            .block_on(async {
+                TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await
+            })
+            .expect("bind ephemeral listener");
+        let port = listener.local_addr().expect("local_addr").port();
+        let state = Resource::new(ListenerState::new(listener, Some(owner)));
+        let (_key, rref) = register_listener(state);
+        (Term::resource(rref), port)
+    }
+
+    /// Is the listener handle still present in `LISTENER_TABLE`?
+    fn listener_in_table(listener_term: &Term) -> bool {
+        let Repr::Resource(rref) = &listener_term.0 else {
+            panic!("expected resource term");
+        };
+        let key = rref.as_ptr() as usize;
+        listener_table()
+            .lock()
+            .expect("listener table poisoned")
+            .contains_key(&key)
+    }
+
+    /// Is the socket handle still present in `SOCKET_TABLE`?
+    fn socket_in_table(socket_term: &Term) -> bool {
+        let Repr::Resource(rref) = &socket_term.0 else {
+            panic!("expected resource term");
+        };
+        let key = rref.as_ptr() as usize;
+        socket_table()
+            .lock()
+            .expect("socket table poisoned")
+            .contains_key(&key)
+    }
+
+    /// A bound port is re-bindable iff its fd was actually closed. This is the
+    /// user-visible proof that the listen fd was reaped (no `eaddrinuse`).
+    fn port_is_rebindable(port: u16) -> bool {
+        rt().block_on(async {
+            TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)).await
+        })
+        .is_ok()
+    }
+
+    #[test]
+    fn sweep_reaps_listener_owned_by_dying_pid() {
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let worker = pid_term(63001);
+        let (listener, port) = register_listener_owned(pid_of(&worker));
+        assert!(listener_in_table(&listener), "listener must be registered");
+        assert!(
+            !port_is_rebindable(port),
+            "port is still bound while the listener is live"
+        );
+
+        // The worker dies without gen_tcp:close/1 -- the scheduler's exit path
+        // calls this sweep.
+        let closed = close_owned_sockets_for_owner(&pid_of(&worker), rt.handle());
+
+        assert_eq!(closed, 1, "exactly the worker's listener was closed");
+        assert!(
+            !listener_in_table(&listener),
+            "table entry must be removed on owner exit"
+        );
+        assert!(
+            port_is_rebindable(port),
+            "listen fd must be closed -- the port must be immediately re-bindable"
+        );
+    }
+
+    #[test]
+    fn sweep_reaps_socket_owned_by_dying_pid() {
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+        let _client = raw_connect_and_register(port);
+        let server = rref_term(&bif_accept_1_inner(lref.clone()).expect("accept"));
+
+        // Hand the accepted socket to a worker pid (the acceptor -> handler
+        // handoff), then the worker dies without close/1.
+        let worker = pid_term(63002);
+        assert!(
+            is_ok_atom(
+                &bif_controlling_process_2_inner(server.clone(), worker.clone())
+                    .expect("controlling_process")
+            ),
+            "controlling_process must succeed"
+        );
+        assert!(socket_in_table(&server), "socket must be registered");
+
+        let closed = close_owned_sockets_for_owner(&pid_of(&worker), rt.handle());
+
+        assert_eq!(closed, 1, "exactly the worker's socket was closed");
+        assert!(
+            !socket_in_table(&server),
+            "socket table entry must be removed on owner exit"
+        );
+
+        let _ = bif_close_1_inner(lref);
+    }
+
+    #[test]
+    fn sweep_spares_listeners_owned_by_other_live_processes() {
+        // Leak-direction guard: the sweep for one pid must NOT close another live
+        // process's socket -- the Bandit acceptor-vs-connection-worker case.
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let dying = pid_term(63003);
+        let survivor = pid_term(63004);
+        let (dying_listener, dying_port) = register_listener_owned(pid_of(&dying));
+        let (survivor_listener, survivor_port) = register_listener_owned(pid_of(&survivor));
+
+        let closed = close_owned_sockets_for_owner(&pid_of(&dying), rt.handle());
+
+        assert_eq!(closed, 1, "only the dying pid's listener was closed");
+        assert!(
+            !listener_in_table(&dying_listener),
+            "dying pid's listener is reaped"
+        );
+        assert!(
+            port_is_rebindable(dying_port),
+            "dying pid's listen fd is closed"
+        );
+        // The survivor is untouched: still in the table, fd still bound.
+        assert!(
+            listener_in_table(&survivor_listener),
+            "survivor's listener must NOT be swept"
+        );
+        assert!(
+            !port_is_rebindable(survivor_port),
+            "survivor's listen fd must stay open"
+        );
+
+        // Clean up the survivor.
+        let _ = bif_close_1_inner(survivor_listener);
+    }
+
+    #[test]
+    fn sweep_after_explicit_close_is_a_noop() {
+        // No double-close: a listener the user already closed via close/1 is no
+        // longer in the table, so the sweep finds nothing to do.
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let worker = pid_term(63005);
+        let (listener, port) = register_listener_owned(pid_of(&worker));
+
+        // Explicit close removes the table entry and frees the fd.
+        assert!(is_ok_atom(
+            &bif_close_1_inner(listener.clone()).expect("close")
+        ));
+        assert!(!listener_in_table(&listener), "close/1 removed the entry");
+        assert!(port_is_rebindable(port), "close/1 freed the fd");
+
+        // The later owner-EOL sweep is a clean no-op.
+        let closed = close_owned_sockets_for_owner(&pid_of(&worker), rt.handle());
+        assert_eq!(closed, 0, "nothing left to close after explicit close/1");
     }
 }

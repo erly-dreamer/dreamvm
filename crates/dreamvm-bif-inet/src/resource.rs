@@ -110,11 +110,24 @@ pub struct ListenerState {
     inner: Arc<Mutex<ListenerInner>>,
     /// The local address the listener is bound to, captured at construction.
     local_addr: SocketAddr,
+    /// The owning process pid -- the process that called `gen_tcp:listen/2`.
+    ///
+    /// Unlike a connection socket, a listener is not handed off via
+    /// `controlling_process/2`; its owner is fixed at creation. Recorded so the
+    /// owner-EOL sweep (`close_owned_sockets_for_owner`) can release the listen
+    /// fd if the listening process exits without `gen_tcp:close/1`. `None` only
+    /// for listeners created off a scheduler slot (unit tests), which the sweep
+    /// never runs against.
+    owner: Option<Pid>,
 }
 
 impl ListenerState {
-    /// Wrap a `TcpListener` in `ListenerState`.
-    pub fn new(listener: TcpListener) -> Self {
+    /// Wrap a `TcpListener` in `ListenerState`, recording the owning pid.
+    ///
+    /// `owner` is the process that called `gen_tcp:listen/2` (captured from the
+    /// scheduler slot via `async_bif::current_pid()`). `None` for off-slot
+    /// construction (unit tests).
+    pub fn new(listener: TcpListener, owner: Option<Pid>) -> Self {
         let local_addr = listener
             .local_addr()
             .expect("TcpListener::local_addr must succeed on a bound listener");
@@ -123,12 +136,18 @@ impl ListenerState {
                 listener: Some(listener),
             })),
             local_addr,
+            owner,
         }
     }
 
     /// Return the local address (bound address) of this listener.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Return the owning process pid, if one was recorded at creation.
+    pub(crate) fn owner(&self) -> Option<Pid> {
+        self.owner.clone()
     }
 
     /// Clone the inner `Arc` so the caller can drive async operations outside
@@ -216,8 +235,16 @@ pub struct SocketState {
 }
 
 impl SocketState {
-    /// Wrap a `TcpStream` in `SocketState`, splitting it into read/write halves.
-    pub fn new(stream: tokio::net::TcpStream) -> Self {
+    /// Wrap a `TcpStream` in `SocketState`, splitting it into read/write halves
+    /// and recording the initial owning pid.
+    ///
+    /// `owner` is the process that created the socket (the `accept`ing or
+    /// `connect`ing process), captured from the scheduler slot at BIF entry. It
+    /// seeds the owner so the owner-EOL sweep can release the fd if that process
+    /// exits before any `controlling_process/2` handoff. `controlling_process/2`
+    /// later re-targets it via [`set_owner`][Self::set_owner]. `None` for
+    /// off-slot construction (unit tests), which the sweep never runs against.
+    pub fn new(stream: tokio::net::TcpStream, owner: Option<Pid>) -> Self {
         let (read_half, write_half) = stream.into_split();
         Self {
             inner: SocketInner {
@@ -225,7 +252,7 @@ impl SocketState {
                 write_half: Arc::new(Mutex::new(Some(write_half))),
                 shutdown: Arc::new(tokio::sync::Notify::new()),
             },
-            owner: std::sync::Mutex::new(None),
+            owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
         }
     }

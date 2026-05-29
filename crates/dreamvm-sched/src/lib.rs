@@ -777,33 +777,47 @@ impl Scheduler {
         }
     }
 
-    /// Close all ports owned by `pid` when that process exits (post-mortem #4).
+    /// Release the OS-level resources `pid` owns when it exits: ports, TCP/TLS
+    /// sockets and listeners, and any in-flight blocking-I/O trap.
     ///
-    /// OTP analogue: `erts_do_exit_process` -> `erts_port_release` for each
-    /// port where `port->connected == pid`. DREAM stores ownership in
-    /// `PortTable`; a single `close_ports_for_owner` call handles all of them.
+    /// OTP analogue: `erts_do_exit_process` releases every port/driver/socket
+    /// the dying process owns. DREAM mirrors that:
     ///
-    /// The call requires a tokio `Handle` because ports are backed by async
-    /// tasks. `Handle::try_current()` picks up whatever runtime is active (the
-    /// VM always runs under one). If no runtime is active (e.g. pure-Erlang
-    /// unit tests with no ports), the process owns no ports anyway so the
-    /// no-op path is correct.
+    /// - **Ports** (post-mortem #4): `PortTable::close_ports_for_owner` closes
+    ///   each port where `port->connected == pid`.
+    /// - **Sockets/listeners** (task #63): `close_owned_sockets_for_owner`
+    ///   (inet + ssl) closes the fd, removes the resource-table entry, and
+    ///   deregisters active-mode delivery for every socket/listener whose
+    ///   recorded owner is `pid`. Without this a process that crashes holding a
+    ///   socket leaks the fd forever -- the resource table holds a `Resource<T>`
+    ///   clone that keeps the GC's last-reference drop hook from ever collecting
+    ///   it. A socket handed off via `controlling_process/2` is attributed to
+    ///   the new owner, so this does not tear down a live connection.
+    /// - **Trap** (K1): cancel any blocking-I/O BIF trap this process parked on.
+    ///   A process exits while parked on a trap only via a signal (an exit/kill
+    ///   arriving while it waited on `accept`/`recv`); dropping the trap entry
+    ///   means a late-completing driver task pushes its result onto a channel
+    ///   nobody reads (harmless) rather than the scheduler later trying to
+    ///   resume a dead (or pid-reused) process.
+    ///
+    /// Ports and sockets are backed by async tasks, so their release needs a
+    /// tokio `Handle`. `Handle::try_current()` picks up whatever runtime is
+    /// active (the VM always runs under one). If no runtime is active (e.g.
+    /// pure-Erlang unit tests with no ports/sockets), the process owns none, so
+    /// the no-op path is correct. Called from the same exit cleanup path for all
+    /// exit sub-branches.
     fn close_owned_ports(&mut self, pid: &ErlPid) {
+        let term_pid = dreamvm_term::Pid::new(pid.clone());
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             self.port_table
                 .close_ports_for_owner(pid.id() as u64, &handle);
+            // Task #63: release sockets/listeners owned by the dying process.
+            dreamvm_bif_inet::close_owned_sockets_for_owner(&term_pid, &handle);
+            dreamvm_bif_ssl::close_owned_sockets_for_owner(&term_pid, &handle);
         }
-        // No tokio runtime: no ports can have been opened; nothing to close.
+        // No tokio runtime: no ports/sockets can have been opened; nothing to do.
 
-        // K1: cancel any in-flight blocking-I/O BIF trap this process parked on.
-        // A process can exit while parked on a trap only via a signal (an
-        // exit/kill arriving while it waited on `accept`/`recv`); dropping the
-        // trap entry here means a late-completing driver task pushes its result
-        // onto a channel nobody reads (harmless) rather than the scheduler later
-        // trying to resume a dead (or pid-reused) process. Called from the same
-        // exit cleanup path as the port release, so it covers all three exit
-        // sub-branches.
-        async_bif::cancel(&dreamvm_term::Pid::new(pid.clone()));
+        async_bif::cancel(&term_pid);
     }
 
     /// Apply the application start-type exit policy when a process exits (B1b).

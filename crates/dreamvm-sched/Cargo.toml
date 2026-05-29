@@ -21,6 +21,13 @@ dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-port = { path = "../dreamvm-port" }
 dreamvm-resources = { path = "../dreamvm-resources" }
+# Owner-EOL socket/listener cleanup: the scheduler's process-exit path calls
+# these crates' `close_owned_sockets_for_owner` (the socket counterpart of
+# `PortTable::close_ports_for_owner`). inet is layer 6, ssl layer 7 (same-layer
+# DAG, no cycle: neither depends on dreamvm-sched). The K1 trap/resume tests
+# also drive the real `gen_tcp:*` BIFs through these crates.
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
+dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl" }
 dreamvm-timer = { path = "../dreamvm-timer" }
 erly-symbols = { workspace = true }
 tokio = { workspace = true }
@@ -29,9 +36,6 @@ tokio = { workspace = true }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
-# K1 trap/resume integration tests drive the real `gen_tcp:*` blocking BIFs
-# through the scheduler against live localhost sockets.
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 serde = { workspace = true }
 toml = { workspace = true }
 

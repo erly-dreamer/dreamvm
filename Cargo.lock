@@ -1291,6 +1291,7 @@ dependencies = [
  "dreamvm-bif-inet",
  "dreamvm-bif-lists",
  "dreamvm-bif-maps",
+ "dreamvm-bif-ssl",
  "dreamvm-error",
  "dreamvm-ets",
  "dreamvm-gc",
