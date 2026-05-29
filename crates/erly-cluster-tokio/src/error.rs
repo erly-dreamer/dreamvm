@@ -17,9 +17,10 @@
 //! | `Timeout`                 | `RpcTimeout { call }`                     |
 //! | `BadReply { reason }`     | `Cluster(SessionError::BadReply { .. })`  |
 //! | `BadRpc(term)`            | `Cluster(SessionError::BadRpc(term))`     |
-//! | `NodeDown`                | `NodeDown { call }`                       |
+//! | `NodeDown { reason }`     | `NodeDown { call, reason }`               |
 
 use erly_cluster::SessionError;
+use erly_erldist::NodeDownReason;
 use erly_erldist_tokio::DistTokioError;
 
 /// Errors returned by [`crate::ClusterTokioClient`] methods.
@@ -63,10 +64,16 @@ pub enum ClusterTokioClientError {
     /// The underlying connection was lost while waiting for a reply.
     ///
     /// `call` names the `ClusterTokioClient` method that saw node-down.
+    /// `reason` mirrors `SessionError::NodeDown`'s payload: the OTP-
+    /// `nodedown_reason`-faithful coarse cause captured from the
+    /// `DistEvent::Closed` event that purged the pending entry, or `None`
+    /// if no `Closed` was observed in the same poll batch.
     #[error("node down during {call}")]
     NodeDown {
         /// Name of the method that saw the node-down event.
         call: &'static str,
+        /// Captured dist-layer close reason, if any.
+        reason: Option<NodeDownReason>,
     },
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
@@ -94,7 +101,7 @@ where
 {
     match err {
         SessionError::Timeout => ClusterTokioClientError::RpcTimeout { call },
-        SessionError::NodeDown { .. } => ClusterTokioClientError::NodeDown { call },
+        SessionError::NodeDown { reason } => ClusterTokioClientError::NodeDown { call, reason },
         SessionError::Adapter(e) => ClusterTokioClientError::Adapter(Box::new(e)),
         SessionError::Cluster(e) => ClusterTokioClientError::Cluster(SessionError::Cluster(e)),
         SessionError::BadReply { reason } => {

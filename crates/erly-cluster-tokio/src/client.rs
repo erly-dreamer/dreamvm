@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use erly_cluster::{ReplyParser, SessionError, app, code, ets, process, system};
-use erly_erldist::{AsyncAdapter, DistMessage, HandshakeIdentity, PeerInfo};
+use erly_erldist::{
+    AsyncAdapter, DistEvent, DistMessage, HandshakeIdentity, NodeDownReason, PeerInfo,
+};
 use erly_etf::Term;
 use erly_rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status};
 use erly_symbols::{Atom, NodeName, Pid};
@@ -148,7 +150,7 @@ where
         // Short-circuit on a once-closed connection.
         if inner.rpc.close_reason().is_some() {
             inner.rpc.cancel(pending_id);
-            return Err(ClusterTokioClientError::NodeDown { call });
+            return Err(ClusterTokioClientError::NodeDown { call, reason: None });
         }
 
         inner
@@ -172,6 +174,9 @@ where
                 })?
                 .map_err(|e| map_session_error(SessionError::Adapter(e), call))?;
 
+            // Capture the close reason before on_event purges the pending
+            // entry (which is what turns the next poll into Status::Unknown).
+            let close_reason = observe_close_reason(&events);
             for event in &events {
                 inner.rpc.on_event(event);
             }
@@ -202,7 +207,10 @@ where
                     }
                 }
                 Status::Unknown => {
-                    return Err(ClusterTokioClientError::NodeDown { call });
+                    return Err(ClusterTokioClientError::NodeDown {
+                        call,
+                        reason: close_reason,
+                    });
                 }
             }
         }
@@ -235,7 +243,7 @@ where
 
         if inner.rpc.close_reason().is_some() {
             inner.rpc.cancel(pending_id);
-            return Err(ClusterTokioClientError::NodeDown { call });
+            return Err(ClusterTokioClientError::NodeDown { call, reason: None });
         }
 
         inner
@@ -259,6 +267,9 @@ where
                 })?
                 .map_err(|e| map_session_error(SessionError::Adapter(e), call))?;
 
+            // Capture the close reason before on_event purges the pending
+            // entry (which is what turns the next poll into Status::Unknown).
+            let close_reason = observe_close_reason(&events);
             for event in &events {
                 inner.rpc.on_event(event);
             }
@@ -289,7 +300,10 @@ where
                     }
                 }
                 Status::Unknown => {
-                    return Err(ClusterTokioClientError::NodeDown { call });
+                    return Err(ClusterTokioClientError::NodeDown {
+                        call,
+                        reason: close_reason,
+                    });
                 }
             }
         }
@@ -804,6 +818,22 @@ where
         )
         .await
     }
+}
+
+/// Scan a poll's event batch for a `DistEvent::Closed` and return its
+/// `NodeDownReason`.
+///
+/// Called immediately before `rpc.on_event` so the reason can be captured
+/// before `on_disconnect` purges the pending entry (which is what turns the
+/// next `rpc.poll` into [`Status::Unknown`]). Mirrors the blocking sibling's
+/// `observe_close_reason` (`erly-cluster/src/lib.rs`): a poll typically yields
+/// at most one `Closed` per batch; if several were ever observed, the last
+/// one wins.
+fn observe_close_reason(events: &[DistEvent]) -> Option<NodeDownReason> {
+    events.iter().rev().find_map(|e| match e {
+        DistEvent::Closed { reason } => Some(*reason),
+        _ => None,
+    })
 }
 
 /// Check whether `reply` is a `{badrpc, Reason}` tuple.

@@ -9,7 +9,7 @@
 //! - Channel close after send surfaces as `NodeDown`.
 //! - `set_timeout` is callable (compile-time check).
 
-use erly_erldist::{DistEvent, DistMessage, MonitorTarget};
+use erly_erldist::{DistEvent, DistMessage, MonitorTarget, NodeDownReason};
 use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::{Pid, Ref};
@@ -187,9 +187,35 @@ async fn channel_close_after_send_surfaces_as_nodedown() {
     assert!(
         matches!(
             result,
-            Err(ClusterTokioClientError::NodeDown { call: "probe" })
+            Err(ClusterTokioClientError::NodeDown {
+                call: "probe",
+                reason: Some(NodeDownReason::ConnectionClosed)
+            })
         ),
-        "expected NodeDown {{ call: \"probe\" }}, got {result:?}"
+        "expected NodeDown with ConnectionClosed reason, got {result:?}"
+    );
+}
+
+/// A peer that closes with a known dist-layer reason surfaces that reason
+/// in `NodeDown { reason }` rather than dropping it.
+///
+/// Mirrors the blocking sibling, which captures `observe_close_reason`
+/// before the `on_event` loop and threads it into `NodeDown`
+/// (`erly-cluster/src/lib.rs`).
+#[tokio::test]
+async fn node_down_carries_net_tick_timeout_reason() {
+    let (adapter, _sent) = MockAsyncAdapter::closing_with_reason(NodeDownReason::NetTickTimeout);
+    let live = ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let result = live.probe().await;
+    assert!(
+        matches!(
+            result,
+            Err(ClusterTokioClientError::NodeDown {
+                call: "probe",
+                reason: Some(NodeDownReason::NetTickTimeout)
+            })
+        ),
+        "expected NodeDown {{ reason: Some(NetTickTimeout) }}, got {result:?}"
     );
 }
 
@@ -229,7 +255,10 @@ fn session_node_down_maps_to_node_down() {
     assert!(
         matches!(
             live_err,
-            ClusterTokioClientError::NodeDown { call: "probe" }
+            ClusterTokioClientError::NodeDown {
+                call: "probe",
+                reason: None
+            }
         ),
         "expected NodeDown, got {live_err:?}"
     );
