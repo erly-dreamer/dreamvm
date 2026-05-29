@@ -73,6 +73,7 @@ References:
 // Encoders -- one per BIF. Each returns an RpcEnvelope that the
 // caller hands to erly_rpc::Rpc::call.
 pub fn encode_which_applications_call() -> RpcEnvelope;
+pub fn encode_which_applications_with_timeout_call(timeout: AppTimeout) -> RpcEnvelope;
 pub fn encode_loaded_applications_call() -> RpcEnvelope;
 pub fn encode_get_all_env_call(app: Atom) -> RpcEnvelope;
 pub fn encode_get_all_key_call(app: Atom) -> RpcEnvelope;
@@ -86,9 +87,22 @@ pub struct RpcEnvelope {
     pub label: &'static str,   // diagnostic; not on the wire
 }
 
+/// Timeout for `application:which_applications/1`. Passed to the
+/// `application_controller` gen_server call as its internal deadline.
+pub enum AppTimeout {
+    /// A finite timeout in milliseconds.
+    Millis(u32),
+    /// The atom `infinity` -- no internal AC deadline.
+    Infinity,
+}
+
 // Decoders -- one per reply shape. Take the raw Term that came
 // back from rpc:call plus a label for error messages.
 pub fn parse_which_applications_reply(
+    term: Term, call: &'static str,
+) -> Result<Vec<ApplicationEntry>, AppRuntimeError>;
+
+pub fn parse_loaded_applications_reply(
     term: Term, call: &'static str,
 ) -> Result<Vec<ApplicationEntry>, AppRuntimeError>;
 
