@@ -16,6 +16,7 @@
 //! per-field first-`Some` fold over `[cli, env, file]`, falling back to the
 //! built-in default.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -47,6 +48,8 @@ pub struct VmConfig {
     pub scheduler: SchedulerConfig,
     /// Distribution knobs.
     pub dist: DistConfig,
+    /// Cluster-formation knobs (the seed nodes the daemon dials on boot).
+    pub cluster: ClusterConfig,
 }
 
 /// Logging knobs. Seeds `dreamvm-logging::configure(capacity, level)` at boot.
@@ -98,6 +101,31 @@ pub struct DistConfig {
     /// plain data rather than constructing the transport config itself --
     /// the same out-of-domain stance it takes for `[code] paths`.
     pub tls: Option<DistTlsParams>,
+    /// The EPMD daemon address (`[dist] epmd = "host:port"`; `--epmd-address`).
+    /// `None` (the default) -> the standard `127.0.0.1:4369`, matching OTP's
+    /// `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT` defaults. A non-default value lets a
+    /// node register with a private EPMD on an ephemeral port -- the knob the
+    /// acceptance harness and parallel dist tests use to stop contending for the
+    /// well-known port (#53). Carried forward as a resolved [`SocketAddr`] so the
+    /// boot path threads it straight into `DreamNode::with_epmd`.
+    pub epmd: Option<SocketAddr>,
+}
+
+/// Cluster-formation knobs.
+///
+/// `dream.toml`'s `[cluster]` table. Today it carries the seed-node list the
+/// daemon dials on boot (and reconnects to on drop) to form the dist mesh --
+/// the distributed-Elixir / `libcluster` static-seed pattern, and the BEAM
+/// analogue of `-kernel sync_nodes_optional`/`sync_nodes_mandatory`. An empty
+/// list (the default) is a node that forms no mesh on its own: it still
+/// *accepts* inbound peers, it just does not *dial* any.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClusterConfig {
+    /// Node names (`name@host`) the daemon dials on boot and keeps reconnecting
+    /// to while it runs. Order is preserved but not significant -- every seed is
+    /// dialed. A node's own name appearing here is dialed-and-ignored (the dial
+    /// resolves to self; OTP's `sync_nodes` lists likewise tolerate self).
+    pub seed_nodes: Vec<String>,
 }
 
 /// Verify posture for TLS distribution, parsed from `dream.toml`
@@ -176,6 +204,16 @@ pub struct DreamToml {
     pub scheduler: SchedulerTable,
     /// `[dist]` table.
     pub dist: DistTable,
+    /// `[cluster]` table.
+    pub cluster: ClusterTable,
+}
+
+/// `[cluster]` table: `seed_nodes = ["n1@h", "n2@h"]`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ClusterTable {
+    /// Seed node names the daemon dials on boot + reconnects to on drop.
+    pub seed_nodes: Vec<String>,
 }
 
 /// `[code]` table: `paths = ["a/ebin", "b/ebin"]`.
@@ -231,6 +269,10 @@ pub struct DistTable {
     /// `tls_verify = "mutual" | "server"` -- verify posture. Defaults to
     /// `mutual` when the cert/key/CA are present.
     pub tls_verify: Option<String>,
+    /// `epmd = "127.0.0.1:4369"` -- the EPMD daemon address. A bare `"host"`
+    /// (no `:port`) is rejected at parse time; supply `host:port`. Absent ->
+    /// the standard `127.0.0.1:4369`.
+    pub epmd: Option<String>,
 }
 
 /// Error parsing a `dream.toml`.
@@ -253,6 +295,9 @@ pub enum ConfigError {
     /// `[dist] tls_verify` was neither `mutual` nor `server`.
     #[error("dream.toml [dist]: tls_verify must be \"mutual\" or \"server\", got {0:?}")]
     BadTlsVerify(String),
+    /// `[dist] epmd` did not parse as a `host:port` socket address.
+    #[error("dream.toml [dist]: epmd must be a \"host:port\" address, got {0:?}")]
+    BadEpmdAddress(String),
 }
 
 impl DreamToml {
@@ -296,8 +341,22 @@ impl DreamToml {
             }
             _ => return Err(ConfigError::IncompleteTls),
         }
+        // Validate the EPMD address shape eagerly so a typo'd `host:port` is a
+        // parse-time error, not a surprise fall-back to the default at boot.
+        if let Some(epmd) = &parsed.dist.epmd
+            && parse_epmd_address(epmd).is_none()
+        {
+            return Err(ConfigError::BadEpmdAddress(epmd.clone()));
+        }
         Ok(parsed)
     }
+}
+
+/// Parse a `[dist] epmd` string into a [`SocketAddr`]. Returns `None` for a
+/// value that is not a `host:port` address (the caller maps that to
+/// [`ConfigError::BadEpmdAddress`]).
+fn parse_epmd_address(s: &str) -> Option<SocketAddr> {
+    s.parse().ok()
 }
 
 /// Parse a `[dist] tls_verify` string into a [`DistTlsVerify`]. Returns `None`
@@ -367,6 +426,11 @@ pub struct CliOverrides {
     pub cookie: Option<String>,
     /// `--log-level` -> primary log level.
     pub log_level: Option<String>,
+    /// `--epmd-address` -> the EPMD daemon `host:port`. Highest precedence;
+    /// beats the `dream.toml [dist] epmd`. A bad value is dropped at resolve
+    /// time (the file value, then the default, then takes over) -- the CLI
+    /// layer surfaces the parse error before it reaches here.
+    pub epmd_address: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -445,12 +509,31 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         _ => defaults.dist.tls,
     };
 
+    // EPMD address: CLI flag wins over the file value, else the default (None,
+    // which the boot path maps to the standard 127.0.0.1:4369). Both rungs are
+    // already-validated shapes by the time they reach here -- the CLI layer and
+    // `parse` reject a malformed `host:port` -- so a stray unparseable value
+    // falls through rather than poisoning the resolve.
+    let epmd = cli
+        .epmd_address
+        .as_deref()
+        .and_then(parse_epmd_address)
+        .or_else(|| file.dist.epmd.as_deref().and_then(parse_epmd_address))
+        .or(defaults.dist.epmd);
+
     let dist = DistConfig {
         port_range: match (file.dist.port_min, file.dist.port_max) {
             (Some(lo), Some(hi)) => Some((lo, hi)),
             _ => defaults.dist.port_range,
         },
         tls: dist_tls,
+        epmd,
+    };
+
+    // Seed nodes come only from dream.toml (a deployment-topology concern, like
+    // the code paths and TLS material -- no CLI/env rung).
+    let cluster = ClusterConfig {
+        seed_nodes: file.cluster.seed_nodes.clone(),
     };
 
     VmConfig {
@@ -464,6 +547,7 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         crashdump,
         scheduler,
         dist,
+        cluster,
     }
 }
 
@@ -483,6 +567,8 @@ mod tests {
         assert_eq!(cfg.crashdump.path, None);
         assert_eq!(cfg.scheduler.schedulers, None);
         assert_eq!(cfg.dist.port_range, None);
+        assert_eq!(cfg.dist.epmd, None);
+        assert!(cfg.cluster.seed_nodes.is_empty());
     }
 
     #[test]
@@ -722,5 +808,63 @@ mod tests {
             cfg.code_paths,
             vec![PathBuf::from("a/ebin"), PathBuf::from("b/ebin")]
         );
+    }
+
+    // -- cluster seed nodes (C9 #49) -----------------------------------------
+
+    #[test]
+    fn seed_nodes_come_from_file_in_order() {
+        let file =
+            DreamToml::parse("[cluster]\nseed_nodes = [\"n2@h\", \"n3@h\"]\n").expect("parses");
+        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        assert_eq!(
+            cfg.cluster.seed_nodes,
+            vec!["n2@h".to_string(), "n3@h".to_string()]
+        );
+    }
+
+    #[test]
+    fn no_cluster_section_means_no_seeds() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+        );
+        assert!(cfg.cluster.seed_nodes.is_empty());
+    }
+
+    // -- EPMD address knob (#53) ---------------------------------------------
+
+    #[test]
+    fn epmd_address_parses_from_file() {
+        let file = DreamToml::parse("[dist]\nepmd = \"127.0.0.1:9999\"\n").expect("parses");
+        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        assert_eq!(
+            cfg.dist.epmd,
+            Some("127.0.0.1:9999".parse::<SocketAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn epmd_address_cli_beats_file() {
+        let file = DreamToml::parse("[dist]\nepmd = \"127.0.0.1:9999\"\n").expect("parses");
+        let cli = CliOverrides {
+            epmd_address: Some("127.0.0.1:7000".into()),
+            ..CliOverrides::default()
+        };
+        let cfg = resolve(&cli, &EnvOverrides::default(), &file);
+        assert_eq!(
+            cfg.dist.epmd,
+            Some("127.0.0.1:7000".parse::<SocketAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn malformed_epmd_address_is_a_loud_parse_error() {
+        let err = DreamToml::parse("[dist]\nepmd = \"not-an-address\"\n").unwrap_err();
+        assert!(matches!(err, ConfigError::BadEpmdAddress(v) if v == "not-an-address"));
+        // A bare host without a port is also rejected.
+        let err = DreamToml::parse("[dist]\nepmd = \"127.0.0.1\"\n").unwrap_err();
+        assert!(matches!(err, ConfigError::BadEpmdAddress(_)));
     }
 }

@@ -47,6 +47,10 @@ impl CliOverrides {
             node: first_value("-name").or_else(|| first_value("-sname")),
             cookie: first_value("-setcookie"),
             log_level: None,
+            // No `vm.args` flag projects to the EPMD address (OTP carries it as
+            // the `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT` environment, not a `-flag`);
+            // the daemon's `--epmd-address` is the explicit CLI rung.
+            epmd_address: None,
         }
     }
 
@@ -59,6 +63,7 @@ impl CliOverrides {
             node: self.node.or(lower.node),
             cookie: self.cookie.or(lower.cookie),
             log_level: self.log_level.or(lower.log_level),
+            epmd_address: self.epmd_address.or(lower.epmd_address),
         }
     }
 }

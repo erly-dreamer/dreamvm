@@ -98,6 +98,19 @@ remain supported for OTP-release compatibility and are parsed here too.
   as plain data and does **not** construct the transport config -- building a
   `dreamvm_distribution::DistTlsConfig` and calling `DreamNode::with_tls` is
   the daemon's job (the same out-of-domain stance as `[code] paths`).
+- `[dist] epmd` (#53): the EPMD daemon `host:port`. Parsed into
+  `VmConfig::dist.epmd` (`Option<SocketAddr>`), validated as a socket address at
+  parse time. `None` -> the standard `127.0.0.1:4369`. The CLI rung is
+  `--epmd-address` (beats the file value). Lets a node register with a private
+  EPMD on an ephemeral port so parallel dist clusters (the acceptance harness,
+  sibling agents) stop contending for the well-known port.
+- `[cluster] seed_nodes` (C9): the node-name list the daemon dials on boot and
+  reconnects to on drop, parsed into `VmConfig::cluster.seed_nodes`
+  (`Vec<String>`). File-only (a deployment-topology concern, like the code
+  paths + TLS material -- no CLI/env rung). The distributed-Elixir / `libcluster`
+  static-seed pattern; the BEAM analogue of `-kernel sync_nodes_optional`. B2
+  carries the list forward; the daemon does the dialing via
+  `DreamNode::dial_seeds`.
 - The env BIF surface and its differential oracle coverage live with B1 (see
   the reconciliation note above) -- B2 owns ingestion, not the get/set BIFs.
 
