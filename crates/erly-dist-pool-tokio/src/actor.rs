@@ -208,11 +208,36 @@ enum StepOutcome {
 fn map_nodedown_reason(reason: NodeDownReason) -> PeerDownReason {
     match reason {
         NodeDownReason::NetTickTimeout => PeerDownReason::PeerNotResponding,
-        NodeDownReason::ConnectionClosed | NodeDownReason::ConnectionSetupFailed => {
+        NodeDownReason::ConnectionClosed => PeerDownReason::Closed,
+        NodeDownReason::SendNetTickFailed => PeerDownReason::SendNetTickFailed,
+        NodeDownReason::ConnectionSetupFailed => PeerDownReason::ConnectionSetupFailed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every `NodeDownReason` maps to its own distinct `PeerDownReason`; the
+    /// mapping is 1:1 so the OTP `nodedown_reason` identity survives the pool
+    /// boundary rather than collapsing into a generic bucket.
+    #[test]
+    fn nodedown_reason_maps_one_to_one() {
+        assert!(matches!(
+            map_nodedown_reason(NodeDownReason::NetTickTimeout),
+            PeerDownReason::PeerNotResponding
+        ));
+        assert!(matches!(
+            map_nodedown_reason(NodeDownReason::ConnectionClosed),
             PeerDownReason::Closed
-        }
-        NodeDownReason::SendNetTickFailed => {
-            PeerDownReason::AdapterError("failed to send net tick".into())
-        }
+        ));
+        assert!(matches!(
+            map_nodedown_reason(NodeDownReason::SendNetTickFailed),
+            PeerDownReason::SendNetTickFailed
+        ));
+        assert!(matches!(
+            map_nodedown_reason(NodeDownReason::ConnectionSetupFailed),
+            PeerDownReason::ConnectionSetupFailed
+        ));
     }
 }
