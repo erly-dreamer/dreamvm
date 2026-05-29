@@ -6,7 +6,7 @@ Layer: 4 (depends on `erly-symbols`, `erly-etf`, `erly-rpc`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
 the `supervisor` module has been part of stdlib since the earliest
 supported BEAM, so no version asymmetry within our range for the
-three v0.1 BIFs; see Deferred for `which_child/2`)
+eight v0.1 BIFs; see Deferred for `which_child/2`)
 
 ## What this crate is
 
@@ -72,7 +72,7 @@ pub struct RpcEnvelope {
 
 // Typed reply shapes.
 pub struct ChildInfo {
-    pub id: Option<Term>,       // None when atom `undefined` (simple_one_for_one)
+    pub id: Term,               // `undefined` atom passes through verbatim (simple_one_for_one sentinel)
     pub child: ChildState,
     pub child_type: ChildType,
     pub modules: ChildModules,
@@ -233,14 +233,17 @@ Result<StartChildResult, SupervisorError>`.
 
 ```text
 pub enum SupervisorError {
-    UnexpectedReply { call: &'static str, term: Box<Term> },
-    DecodeChild     { call: &'static str, got: TermDescription },
-    MissingCountKey { call: &'static str, key: &'static str },
+    BadRpc              { call: &'static str, reason: Box<Term> },
+    UnexpectedReply     { call: &'static str, term: Box<Term> },
+    DecodeChild         { call: &'static str, got: TermDescription },
+    MissingCountKey     { call: &'static str, key: &'static str },
+    MalformedCountValue { call: &'static str, key: &'static str, got: TermDescription },
+    ChildMutationFailed { call: &'static str, reason: ChildMutationReason },
 }
 ```
 
 The blocking wrapping (`erly-supervisor-blocking::SupervisorClientError`) re-surfaces
-all three variants verbatim and adds four blocking-only variants (`Connect`,
+all six variants verbatim and adds four blocking-only variants (`Connect`,
 `Adapter`, `RpcTimeout`, `NodeDown`). `From<SupervisorError>` lets blocking
 methods `?`-propagate.
 
@@ -256,9 +259,11 @@ cannot fail.
 
 1. **Pure functions.** Encoders and decoders are pure; same input always
    produces same output. No interior mutability, no I/O, no `Adapter`.
-2. **`undefined` id -> `None`.** The `simple_one_for_one` wire shape
-   uses `undefined` for child ids. The decoder translates to `None`;
-   it does not treat `undefined` as an error.
+2. **`undefined` id passes through verbatim.** The `simple_one_for_one`
+   wire shape uses the atom `undefined` for child ids. The decoder
+   preserves it as `Term::Atom("undefined")`; it does not map it to
+   `None` or treat it as an error. Consumers needing to distinguish
+   it from a named id should inspect the `Term` directly.
 3. **Unknown count keys tolerated.** `count_children` decoders skip
    unknown keys; only missing required keys surface as errors.
 4. **`{error, not_found}` -> `Ok(None)`.** `get_childspec` maps the
@@ -330,10 +335,11 @@ pid-not-sup_ref calling convention was correct, so the argument is typed
   struct and the `Term`-passthrough overload is deprecated.
 ## Definition of done for v0.1
 
-- All three encoders return correctly-shaped `RpcEnvelope`s per the
+- All eight encoders return correctly-shaped `RpcEnvelope`s per the
   OTP source citations above.
-- All three decoders implemented: `which_children`, `count_children`,
-  `get_childspec`.
+- All eight decoders implemented: `which_children`, `count_children`,
+  `get_childspec`, `get_callback_module`, `start_child`, `restart_child`,
+  `terminate_child`, `delete_child`.
 - `sup_local` and `sup_pid` helpers produce the expected wire terms.
 - Encoder unit tests pin the module / function / args shape
   (`tests/encoding.rs`).
