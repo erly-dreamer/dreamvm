@@ -1,0 +1,421 @@
+//! Wire-observed local-pid identity resolution (v0.5 C4c, G1-blocking).
+//!
+//! # What this proves
+//!
+//! DREAM's `PidGenerator` mints locally-created pids with node `nonode@nohost`
+//! and creation `0`. Once the node has registered with EPMD, a local pid DREAM
+//! puts on the wire (the `From` of a cross-node REG_SEND -- the G1
+//! PubSub/Presence path) MUST carry the registered node atom + the EPMD-assigned
+//! creation, not the boot sentinel, or a real OTP peer mis-routes replies,
+//! monitors, and links keyed on the sender pid's node.
+//!
+//! These tests observe the `From` pid ON THE WIRE at a real erly endpoint:
+//!
+//! 1. `registered_local_pid_resolves_on_wire` -- DREAM listens (adopts an
+//!    EPMD-assigned creation N), an erly initiator connects in, DREAM sends a
+//!    REG_SEND whose `From` is a freshly minted local pid, and the erly peer
+//!    observes that `From` with node = DREAM's registered name + creation = N
+//!    (NOT `nonode@nohost` / `0`).
+//! 2. `pre_registration_local_pid_stays_nonode` -- a DREAM node that has NOT
+//!    registered (no `listen`) dials an erly acceptor and sends a REG_SEND; the
+//!    erly peer observes the `From` unchanged at `nonode@nohost` / `0`, the
+//!    correct shape for a non-distributed node (OTP's `erts_this_node` init).
+//!
+//! Self-skips when `epmd` is absent on PATH (headless CI convention).
+//!
+//! # OTP reference
+//!
+//! A modern internal pid stores neither node nor creation; both resolve through
+//! the global `erts_this_node` at encode time (`erts/emulator/beam/external.c`
+//! `enc_internal_pid` writes `erts_this_node->sysname` / `->creation`;
+//! `erl_term.h` `_unchecked_internal_pid_node` -> `erts_this_node`). The node is
+//! set by `net_kernel:set_node(Node, Creation)` after `erl_epmd:register_node/3`
+//! (`lib/kernel/src/net_kernel.erl`). DREAM mirrors this at the dream->etf encode
+//! boundary in `dreamvm-distribution::local_identity`.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_node::DreamNode;
+use dreamvm_process::ProcessTable;
+use dreamvm_term::{Pid as DreamPid, Repr, Term};
+use erly_erldist_tokio::{
+    AcceptOptions, ConnectOptions, DFlags, DistEvent, DistMessage, HandshakeIdentity,
+    HandshakeRole, bind, connect,
+};
+use erly_etf::Term as EtfTerm;
+use erly_symbols::{NodeName, Pid as ErlPid};
+
+mod common;
+use common::{EpmdGuard, epmd_available, free_port, initiator_dflags, initiator_identity};
+
+const COOKIE: &str = "c4cwirecookie";
+
+/// A DREAM-minted local pid as the `PidGenerator` stamps it: boot sentinel node
+/// `nonode@nohost`, creation `0`.
+fn local_pid(id: u32) -> DreamPid {
+    DreamPid::new(ErlPid::new("nonode@nohost".parse().unwrap(), id, 0, 0))
+}
+
+/// A DREAM `Term` wrapping a local pid, for nesting in a payload.
+fn pid_term(pid: &DreamPid) -> Term {
+    Term(Repr::Pid(pid.clone()))
+}
+
+/// An interned atom `Term` (interning so the index resolves; `dream_to_etf`
+/// reads the name from the index directly per ADR 0004).
+fn atom_term(atom_table: &AtomTable, name: &str) -> Term {
+    Term(Repr::Atom(atom_table.intern(name).expect("intern atom")))
+}
+
+/// Poll an erly `DistConnection` until a REG_SEND arrives, returning its `From`
+/// pid. Fails the test if none arrives within a short deadline.
+async fn recv_reg_send_from(conn: &mut erly_erldist_tokio::DistConnection) -> ErlPid {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let events = conn
+            .poll_with_timeout(Duration::from_millis(100))
+            .await
+            .expect("peer poll must not error");
+        for event in events {
+            if let DistEvent::Message(msg) = event
+                && let DistMessage::RegSend { from, .. } = *msg
+            {
+                return from;
+            }
+        }
+    }
+    panic!("expected a REG_SEND to arrive at the erly peer within the deadline");
+}
+
+/// Poll an erly `DistConnection` until a REG_SEND arrives, returning its decoded
+/// `message` payload term (the ETF body the peer reads off the wire).
+async fn recv_reg_send_payload(conn: &mut erly_erldist_tokio::DistConnection) -> EtfTerm {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let events = conn
+            .poll_with_timeout(Duration::from_millis(100))
+            .await
+            .expect("peer poll must not error");
+        for event in events {
+            if let DistEvent::Message(msg) = event
+                && let DistMessage::RegSend { message, .. } = *msg
+            {
+                return message;
+            }
+        }
+    }
+    panic!("expected a REG_SEND to arrive at the erly peer within the deadline");
+}
+
+/// Assert an ETF pid carries DREAM's registered identity (not the boot sentinel).
+fn assert_resolved(pid: &ErlPid, node_name: &str, creation: u32, where_: &str) {
+    assert_eq!(
+        pid.node().as_str(),
+        node_name,
+        "{where_}: pid must carry DREAM's registered node on the wire, not nonode@nohost"
+    );
+    assert_eq!(
+        pid.creation(),
+        creation,
+        "{where_}: pid must carry DREAM's EPMD-assigned creation on the wire, not 0"
+    );
+}
+
+/// Mandatory OTP-26 dflag set for the erly acceptor side (mirrors the initiator
+/// set; both must advertise `SendSender` so DREAM picks a `From`-carrying op).
+fn acceptor_dflags() -> DFlags {
+    initiator_dflags()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// Registered node: a local `From` pid is resolved to the registered node atom
+/// + EPMD-assigned creation on the wire.
+#[tokio::test]
+async fn registered_local_pid_resolves_on_wire() {
+    if !epmd_available() {
+        return;
+    }
+    let epmd_port = free_port();
+    let daemon = match EpmdGuard::start(epmd_port) {
+        Some(d) => d,
+        None => {
+            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            return;
+        }
+    };
+
+    let atom_table = Arc::new(AtomTable::default());
+    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let node_name = "dream_c4c@127.0.0.1";
+
+    let mut node = DreamNode::with_epmd(node_name, COOKIE, atom_table, daemon.addr())
+        .expect("valid node name")
+        .with_visibility(true);
+    node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("listen must succeed");
+
+    let creation = node.node_creation();
+    assert_ne!(creation, 0, "node must adopt a non-zero EPMD creation");
+
+    // An erly initiator discovers DREAM via EPMD and connects in.
+    let initiator_epmd = daemon.addr();
+    let initiator = tokio::spawn(async move {
+        let id = initiator_identity("peer_c4c@127.0.0.1");
+        let peer = NodeName::parse("dream_c4c@127.0.0.1").unwrap();
+        let options = ConnectOptions {
+            epmd_address: initiator_epmd,
+            ..ConnectOptions::default()
+        };
+        connect(&id, &peer, COOKIE, &options)
+            .await
+            .expect("initiator must connect to DREAM")
+    });
+
+    let peer_key = node
+        .accept_one()
+        .await
+        .expect("DREAM must accept the inbound peer");
+    assert_eq!(peer_key, "peer_c4c@127.0.0.1");
+
+    let mut peer_conn = initiator.await.expect("initiator task must not panic");
+
+    // DREAM sends a REG_SEND to a registered name on the peer; the From is a
+    // freshly minted local pid (nonode@nohost / 0).
+    let from = local_pid(7);
+    let msg = Term(Repr::Int(4242));
+    node.send_reg(&peer_key, "peer_proc", &msg, &from)
+        .await
+        .expect("DREAM REG_SEND must flush");
+
+    // The erly peer observes the From resolved to DREAM's registered identity.
+    let observed = recv_reg_send_from(&mut peer_conn).await;
+    assert_eq!(
+        observed.node().as_str(),
+        node_name,
+        "the From pid must carry DREAM's registered node name on the wire, \
+         not the nonode@nohost boot sentinel"
+    );
+    assert_eq!(
+        observed.creation(),
+        creation,
+        "the From pid must carry DREAM's EPMD-assigned creation on the wire, \
+         not 0"
+    );
+    // id/serial are preserved from the minted pid.
+    assert_eq!(observed.id(), 7);
+    assert_eq!(observed.serial(), 0);
+
+    let _ = node.poll_all(&mut proc_table).await;
+    let _ = peer_conn.close().await;
+}
+
+/// Registered node: local pids nested in the *payload* -- as a map value (the
+/// Phoenix.Presence shape), a list element, and a tuple element -- are each
+/// resolved to the registered node + creation on the wire.
+///
+/// This is the headline use case the fix exists to serve: Phoenix.Presence
+/// publishes `{presence, #{Pid => Meta}}` cross-node, so the embedded pid must
+/// arrive at the peer carrying DREAM's node, not `nonode@nohost`. It exercises
+/// the `resolve()` Map / List / Tuple arms ON THE WIRE, which the scalar-body
+/// test above does not reach.
+#[tokio::test]
+async fn registered_payload_nested_pids_resolve_on_wire() {
+    if !epmd_available() {
+        return;
+    }
+    let epmd_port = free_port();
+    let daemon = match EpmdGuard::start(epmd_port) {
+        Some(d) => d,
+        None => {
+            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            return;
+        }
+    };
+
+    let atom_table = Arc::new(AtomTable::default());
+    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let node_name = "dream_c4c_pl@127.0.0.1";
+
+    let mut node = DreamNode::with_epmd(node_name, COOKIE, Arc::clone(&atom_table), daemon.addr())
+        .expect("valid node name")
+        .with_visibility(true);
+    node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("listen must succeed");
+    let creation = node.node_creation();
+    assert_ne!(creation, 0, "node must adopt a non-zero EPMD creation");
+
+    let initiator_epmd = daemon.addr();
+    let initiator = tokio::spawn(async move {
+        let id = initiator_identity("peer_c4c_pl@127.0.0.1");
+        let peer = NodeName::parse("dream_c4c_pl@127.0.0.1").unwrap();
+        let options = ConnectOptions {
+            epmd_address: initiator_epmd,
+            ..ConnectOptions::default()
+        };
+        connect(&id, &peer, COOKIE, &options)
+            .await
+            .expect("initiator must connect to DREAM")
+    });
+
+    let peer_key = node
+        .accept_one()
+        .await
+        .expect("DREAM must accept the inbound peer");
+    let mut peer_conn = initiator.await.expect("initiator task must not panic");
+
+    // Payload shaped like Phoenix.Presence's broadcast, with local pids nested
+    // three ways: a MAP VALUE (the Presence shape), a LIST element, and a TUPLE
+    // element. Each is a freshly minted local pid (nonode@nohost / 0).
+    //   {presence, #{<map_pid> => meta}, [<list_pid>], {tag, <tuple_pid>}}
+    let map_pid = local_pid(21);
+    let list_pid = local_pid(22);
+    let tuple_pid = local_pid(23);
+    let presence = atom_term(&atom_table, "presence");
+    let tag = atom_term(&atom_table, "tag");
+    let key = atom_term(&atom_table, "k"); // a non-pid map key, so the pid is the value
+
+    let payload = Term(Repr::Tuple(vec![
+        presence,
+        Term(Repr::Map(vec![(key, pid_term(&map_pid))])),
+        Term(Repr::Cons(Box::new((pid_term(&list_pid), Term(Repr::Nil))))),
+        Term(Repr::Tuple(vec![tag, pid_term(&tuple_pid)])),
+    ]));
+
+    let from = local_pid(20);
+    node.send_reg(&peer_key, "peer_proc", &payload, &from)
+        .await
+        .expect("DREAM REG_SEND must flush");
+
+    // Read the payload off the wire and assert every embedded pid resolved.
+    let observed = recv_reg_send_payload(&mut peer_conn).await;
+    let EtfTerm::Tuple(elems) = observed else {
+        panic!("expected a 4-tuple payload, got {observed:?}");
+    };
+    assert_eq!(elems.len(), 4);
+
+    // [1] map value pid (the Presence shape).
+    let EtfTerm::Map(pairs) = &elems[1] else {
+        panic!("expected a map at position 1, got {:?}", elems[1]);
+    };
+    let EtfTerm::Pid(mp) = &pairs[0].1 else {
+        panic!("expected a pid as the map value, got {:?}", pairs[0].1);
+    };
+    assert_resolved(mp, node_name, creation, "map value");
+    assert_eq!(mp.id(), 21);
+
+    // [2] list element pid.
+    let EtfTerm::List { elements, .. } = &elems[2] else {
+        panic!("expected a list at position 2, got {:?}", elems[2]);
+    };
+    let EtfTerm::Pid(lp) = &elements[0] else {
+        panic!("expected a pid as the list element, got {:?}", elements[0]);
+    };
+    assert_resolved(lp, node_name, creation, "list element");
+    assert_eq!(lp.id(), 22);
+
+    // [3] tuple element pid.
+    let EtfTerm::Tuple(inner) = &elems[3] else {
+        panic!("expected a tuple at position 3, got {:?}", elems[3]);
+    };
+    let EtfTerm::Pid(tp) = &inner[1] else {
+        panic!("expected a pid as the tuple element, got {:?}", inner[1]);
+    };
+    assert_resolved(tp, node_name, creation, "tuple element");
+    assert_eq!(tp.id(), 23);
+
+    let _ = node.poll_all(&mut proc_table).await;
+    let _ = peer_conn.close().await;
+}
+
+/// Pre-registration node: a local `From` pid stays `nonode@nohost` / `0` on the
+/// wire -- the correct non-distributed shape.
+#[tokio::test]
+async fn pre_registration_local_pid_stays_nonode() {
+    if !epmd_available() {
+        return;
+    }
+    let epmd_port = free_port();
+    let daemon = match EpmdGuard::start(epmd_port) {
+        Some(d) => d,
+        None => {
+            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            return;
+        }
+    };
+
+    // An erly acceptor registered with EPMD that DREAM will dial.
+    let acceptor_epmd = daemon.addr();
+    let acceptor = tokio::spawn(async move {
+        let id = HandshakeIdentity::new(
+            NodeName::parse("erlyacc_c4c@127.0.0.1").unwrap(),
+            1,
+            HandshakeRole::Acceptor,
+            acceptor_dflags(),
+        );
+        let options = AcceptOptions {
+            epmd_address: acceptor_epmd,
+            ..AcceptOptions::default()
+        };
+        let mut listener = bind(&id, COOKIE, "127.0.0.1:0".parse().unwrap(), options)
+            .await
+            .expect("erly acceptor bind + EPMD register must succeed");
+        listener
+            .accept()
+            .await
+            .expect("erly acceptor must complete the handshake")
+    });
+
+    // Give the acceptor a moment to register with EPMD before DREAM dials.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let atom_table = Arc::new(AtomTable::default());
+    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    // DREAM does NOT listen -- it is a non-distributed (client-only) node, so it
+    // has no registered identity and `local_identity()` is None.
+    let mut node = DreamNode::with_epmd(
+        "dream_unreg_c4c@127.0.0.1",
+        COOKIE,
+        atom_table,
+        daemon.addr(),
+    )
+    .expect("valid node name");
+    assert_eq!(
+        node.node_creation(),
+        0,
+        "an unregistered node reports creation 0"
+    );
+
+    node.connect("erlyacc_c4c@127.0.0.1", &mut proc_table)
+        .await
+        .expect("DREAM must dial the erly acceptor");
+
+    let mut peer_conn = acceptor.await.expect("acceptor task must not panic");
+
+    let from = local_pid(11);
+    let msg = Term(Repr::Int(99));
+    node.send_reg("erlyacc_c4c@127.0.0.1", "peer_proc", &msg, &from)
+        .await
+        .expect("DREAM REG_SEND must flush");
+
+    let observed = recv_reg_send_from(&mut peer_conn).await;
+    assert_eq!(
+        observed.node().as_str(),
+        "nonode@nohost",
+        "an unregistered node must leave a local From pid at the boot sentinel"
+    );
+    assert_eq!(
+        observed.creation(),
+        0,
+        "an unregistered node must leave a local From pid at creation 0"
+    );
+
+    let _ = peer_conn.close().await;
+}

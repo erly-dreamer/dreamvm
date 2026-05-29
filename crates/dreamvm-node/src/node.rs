@@ -96,7 +96,7 @@ use dreamvm_distribution::client::DistClient;
 use dreamvm_distribution::server::DistServer;
 use dreamvm_distribution::term_conv::dream_to_etf;
 use dreamvm_distribution::{
-    DistError, DistListenerHandle, DistTlsConfig, NodeDownCause, PeerConnection,
+    DistError, DistListenerHandle, DistTlsConfig, LocalNodeIdentity, NodeDownCause, PeerConnection,
 };
 use dreamvm_host_runtime::PgHostHandle;
 use dreamvm_process::signal_queue::Signal;
@@ -490,6 +490,7 @@ impl DreamNode {
         from: &DreamPid,
     ) -> Result<(), NodeCoordError> {
         let atom_table = Arc::clone(&self.atom_table);
+        let local_id = self.local_identity();
         let peer = self
             .pool
             .get_mut(peer_node)
@@ -497,7 +498,7 @@ impl DreamNode {
                 peer: peer_node.to_owned(),
             })?;
         peer.conn
-            .send_reg(scope_name, from, msg, &atom_table)
+            .send_reg(scope_name, from, msg, local_id.as_ref(), &atom_table)
             .await
             .map_err(Into::into)
     }
@@ -603,6 +604,32 @@ impl DreamNode {
     /// `0` (`erts/emulator/beam/erl_node_tables.c` `erts_this_node` init).
     pub fn node_creation(&self) -> u32 {
         self.listener.as_ref().map_or(0, |l| l.creation())
+    }
+
+    /// The registered local-node identity for wire-encode-time pid/port/ref
+    /// resolution (C4c), or `None` before the node has registered with EPMD.
+    ///
+    /// DREAM's stand-in for OTP's `erts_this_node`: once `listen` has registered
+    /// the node, this carries the node-name atom + the EPMD-assigned creation
+    /// ([`node_creation`](Self::node_creation)), which the L8 send primitives use
+    /// to rewrite a locally-minted pid/port/ref (still `nonode@nohost` / `0` from
+    /// the `PidGenerator`) to the registered identity before it goes on the wire.
+    /// Before registration there is no identity, so local terms encode as
+    /// `nonode@nohost` / `0` -- the correct shape for a non-distributed node.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/external.c` `enc_internal_pid` writes
+    /// `erts_this_node->sysname` / `->creation`; `erl_term.h`
+    /// `_unchecked_internal_pid_node` resolves to `erts_this_node`. The node is
+    /// set by `net_kernel:set_node(Node, Creation)` -> `erlang:setnode/2` after
+    /// EPMD registration (`lib/kernel/src/net_kernel.erl`).
+    fn local_identity(&self) -> Option<LocalNodeIdentity> {
+        if self.is_listening() {
+            LocalNodeIdentity::new(self.local_name.as_str(), self.node_creation())
+        } else {
+            None
+        }
     }
 
     /// Whether the node has a bound listener (and thus a live EPMD registration).
@@ -904,6 +931,7 @@ impl DreamNode {
     ) -> Result<(), NodeCoordError> {
         let peer_name = to.node().as_str().to_owned();
         let atom_table = Arc::clone(&self.atom_table);
+        let local_id = self.local_identity();
         let peer = self
             .pool
             .get_mut(&peer_name)
@@ -912,7 +940,7 @@ impl DreamNode {
             })?;
 
         peer.conn
-            .send_term(to, msg, from, &atom_table)
+            .send_term(to, msg, from, local_id.as_ref(), &atom_table)
             .await
             .map_err(Into::into)
     }
@@ -948,9 +976,12 @@ impl DreamNode {
         from: &DreamPid,
     ) -> Result<usize, NodeCoordError> {
         let atom_table = Arc::clone(&self.atom_table);
+        let local_id = self.local_identity();
         let mut sent = 0usize;
         for peer in self.pool.values_mut() {
-            peer.conn.send_reg(to_name, from, msg, &atom_table).await?;
+            peer.conn
+                .send_reg(to_name, from, msg, local_id.as_ref(), &atom_table)
+                .await?;
             sent += 1;
         }
         Ok(sent)
@@ -977,6 +1008,7 @@ impl DreamNode {
         from: &DreamPid,
     ) -> Result<(), NodeCoordError> {
         let atom_table = Arc::clone(&self.atom_table);
+        let local_id = self.local_identity();
         let peer = self
             .pool
             .get_mut(peer_node)
@@ -984,7 +1016,7 @@ impl DreamNode {
                 peer: peer_node.to_owned(),
             })?;
         peer.conn
-            .send_reg(to_name, from, msg, &atom_table)
+            .send_reg(to_name, from, msg, local_id.as_ref(), &atom_table)
             .await
             .map_err(Into::into)
     }
@@ -1101,15 +1133,20 @@ impl DreamNode {
         // reverse DOP_EXIT / DOP_MONITOR_P_EXIT carry the same reason term.
         let reason_term = reason.term_clone(&self.atom_table);
         let reason_etf = dream_to_etf(&reason_term, &self.atom_table)?;
+        let local_id = self.local_identity();
 
         // Local half: link/monitor propagation to local processes, name
         // cleanup, removal from the table.
         proc_table.exit_process(pid, reason);
 
         // Distribution half: notify each pool peer that linked to / monitored
-        // the dying process, then drop the per-connection entries.
+        // the dying process, then drop the per-connection entries. The reverse
+        // DOP_EXIT / DOP_MONITOR_P_EXIT carry the dying process's local `from`
+        // pid, resolved to the registered node + creation (C4c).
         for peer in self.pool.values_mut() {
-            peer.conn.notify_local_exit(pid, &reason_etf).await?;
+            peer.conn
+                .notify_local_exit(pid, &reason_etf, local_id.as_ref())
+                .await?;
         }
         Ok(())
     }

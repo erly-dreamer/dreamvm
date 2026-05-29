@@ -42,10 +42,11 @@ by that task list. This block is a periodic snapshot.
   oracle pass, perf, readiness walks, tag).
 - **Discovered mid-flight:** A7 (active socket->mailbox delivery -- hard
   blocker, landed), A8/B3b (tracked above). The C2 creation-word follow-up
-  landed as C4b (EPMD-assigned creation adopted into the handshake identity; the
-  local-pid encode-time node+creation wireup is the **G1-blocking C4c**
-  follow-up -- local pids still encode `nonode@nohost`+creation 0 on the wire,
-  which mis-routes cross-node replies/monitors).
+  landed as C4b (EPMD-assigned creation adopted into the handshake identity);
+  its local-pid encode-time node+creation wireup landed as **C4c** (resolve a
+  local pid/port/ref to the registered node + creation at wire-encode time, the
+  OTP `erts_this_node` model) -- the G1-blocking cross-node-`From` mis-route is
+  resolved.
 
 ## v0.5 chunk list
 
@@ -109,12 +110,17 @@ C-tier (dist/cluster; C1->C2->C3 sequential; C4,C5 parallel):
   `ALIVE2_X_RESP` creation into the handshake identity +
   `DistListener`/`TlsDistListener::creation()` accessors; dreamvm adds
   `DistListenerHandle::creation()` + `DreamNode::node_creation()`. Lands the
-  handshake-advertised / `local_creation` correctness; the local-pid encode-time
-  node+creation wireup is the **G1-blocking C4c** follow-up (local pids still
-  encode `nonode@nohost`+creation 0 on the wire -> mis-routed cross-node
-  replies/monitors; fix = resolve from the registered identity at encode time,
-  OTP `erts_this_node`-style). See `docs/crates/dreamvm-distribution.md` (v0.5 C4b) +
-  `dreamvm-node.md`.
+  handshake-advertised / `local_creation` correctness. See
+  `docs/crates/dreamvm-distribution.md` (v0.5 C4b) + `dreamvm-node.md`.
+- **C4c** -- resolve a local pid/port/ref's node + creation from the registered
+  node identity at wire-encode time (the C4b local-pid follow-up; was
+  G1-blocking, now landed). OTP `erts_this_node` model: a `LocalNodeIdentity`
+  (registered node atom + EPMD-assigned creation) rewrites any pid/port/ref whose
+  node is the `nonode@nohost` boot sentinel before erly serialises an outbound
+  frame; threaded from `DreamNode::local_identity()` (L9) into the
+  `PeerConnection` send primitives (L8). `dreamvm-process` untouched (encode-time
+  value rewrite, avoids the B1b seam). See `docs/crates/dreamvm-distribution.md`
+  (v0.5 C4c) + `dreamvm-node.md`.
 - **C6** -- `dreamvm-host-runtime` adapter; depends on ERLY-1 + C3.
   See `docs/crates/dreamvm-host-runtime.md`.
 - **C7** -- pg host-side scope server + peer-broadcast wiring + local
