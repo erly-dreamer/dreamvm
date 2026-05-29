@@ -422,9 +422,16 @@ fn bigint_to_f64(n: &NumBigInt) -> f64 {
 /// Convert an `f64` to its IEEE-754 binary16 (half-precision) bit pattern.
 ///
 /// Round-toward-zero on the mantissa; saturates to inf on overflow and
-/// flushes to the smallest subnormal / zero on underflow. Matches the
-/// behaviour of BEAM's 16-bit float construction closely enough for the
-/// rare `Float:16` field; the acceptance path uses 32/64.
+/// flushes to the smallest subnormal / zero on underflow.
+///
+/// KNOWN DIVERGENCE from OTP: BEAM uses round-to-nearest, ties-to-even for
+/// `Float:16` construction (`erts/emulator/beam/erl_bits.c` f32_to_f16),
+/// so this truncating round produces different bytes for values not exactly
+/// representable in binary16 (e.g. `1.0006` -> OTP `<<60,1>>`, here
+/// `<<60,0>>`). The `Float:16` field is off the v0.5 acceptance path (which
+/// uses 32/64-bit floats only); the round-to-nearest-even fix plus a
+/// differential oracle entry are tracked in the Z3 oracle pass. This must
+/// be corrected before any `Float:16` consumer ships.
 fn f64_to_f16_bits(value: f64) -> u16 {
     let bits = value.to_bits();
     let sign = ((bits >> 48) & 0x8000) as u16;
