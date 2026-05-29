@@ -44,6 +44,7 @@
 
 mod ber;
 mod dispatch;
+mod iolist;
 mod per;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};

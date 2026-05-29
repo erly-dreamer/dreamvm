@@ -27,6 +27,8 @@
 //!   dreamvm-code-server    -- gen-code-server-oracle (code_server_oracle.toml)
 //!   dreamvm-ets            -- gen-ets-oracle      (ets_oracle.toml)
 //!   dreamvm-bif-crypto     -- gen-crypto-oracle   (crypto_oracle.toml)
+//!   dreamvm-bif-asn1       -- gen-asn1-oracle     (asn1_ber_oracle.toml;
+//!                             full regeneration, not a spot-check)
 //!   dreamvm-bif-pg         -- gen-pg-oracle       (pg_oracle.toml)
 //!
 //! Hand-curated oracles (no OTP spot-check generator; documented reason):
@@ -40,8 +42,8 @@
 //! See ADR 0008 for the oracle curation policy.
 
 use super::{
-    gen_bif_oracle, gen_code_server_oracle, gen_crypto_oracle, gen_ets_oracle, gen_gc_oracle,
-    gen_interp_oracle, gen_lists_oracle, gen_mailbox_oracle, gen_maps_oracle,
+    gen_asn1_oracle, gen_bif_oracle, gen_code_server_oracle, gen_crypto_oracle, gen_ets_oracle,
+    gen_gc_oracle, gen_interp_oracle, gen_lists_oracle, gen_mailbox_oracle, gen_maps_oracle,
     gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle,
 };
 
@@ -86,6 +88,7 @@ pub fn gen_all_oracles() -> Result<(), String> {
         ),
         ("gen-ets-oracle", "dreamvm-ets", gen_ets_oracle),
         ("gen-crypto-oracle", "dreamvm-bif-crypto", gen_crypto_oracle),
+        ("gen-asn1-oracle", "dreamvm-bif-asn1", gen_asn1_oracle),
         ("gen-pg-oracle", "dreamvm-bif-pg", gen_pg_oracle),
     ];
 

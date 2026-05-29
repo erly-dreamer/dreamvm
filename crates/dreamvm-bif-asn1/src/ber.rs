@@ -34,27 +34,77 @@
 //! Returns `{TLV, RestBinary}` where `TLV = {TagUint, Value}`.
 //! OTP source: `ber_decode_begin`, lines 841-861.
 //!
+//! On error, OTP's `decode_ber_tlv_raw` NIF returns `{error, {Reason, Pos}}`
+//! (`make_ber_error_term`, lines 1233-1257), and the Erlang wrapper
+//! `decode_ber_tlv/1` (`asn1rt_nif.erl:97-103`) re-raises it as
+//! `exit({error, {asn1, {Reason, Pos}}})`. `Reason` is one of `invalid_tag`,
+//! `invalid_length`, `invalid_value`; `Pos` is the byte offset of the cursor
+//! when the error was detected.
+//!
 //! ### `encode_ber_tlv/1` input
 //!
 //! Takes a single `{TagUint, Value}` term.
 //! OTP source: `encode_ber_tlv` (NIF, lines 1276-1318) and `ber_encode`
-//! (lines 1027-1099).
+//! (lines 1027-1099). The exported `asn1rt_nif:encode_ber_tlv/1` IS the NIF
+//! (see the `-nifs` attribute), so on malformed input it returns `{error, -1}`
+//! as a normal value, NOT an exception.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
+use crate::iolist::flatten_iolist;
+
 // ---------------------------------------------------------------------------
-// Error constructor
+// Decode error model
 //
-// OTP wraps `decode_ber_tlv_raw` errors into:
-//   exit({error, {asn1, Reason}})
-// Source: asn1rt_nif.erl lines 55-65.
+// OTP threads a single integer error code (`ASN1_*_ERROR`) plus the cursor
+// position (`ib_index`) up the call stack. `make_ber_error_term` maps the
+// code to a reason atom and pairs it with the position. DREAM mirrors this:
+// `DecodeError` carries the reason atom name and the byte position, and the
+// public entry point builds the final exit term.
+//
+// OTP source: error codes lines 33-37; `make_ber_error_term` lines 1233-1257;
+// Erlang wrapper `asn1rt_nif.erl:97-103`.
 // ---------------------------------------------------------------------------
 
-fn exit_asn1(reason: &'static str) -> Exception {
-    let reason_atom = Term::atom(reason.parse().expect("static atom literal"));
+/// A BER decode error: the OTP reason atom plus the byte position.
+struct DecodeError {
+    reason: &'static str,
+    pos: usize,
+}
+
+impl DecodeError {
+    fn tag(pos: usize) -> Self {
+        DecodeError {
+            reason: "invalid_tag",
+            pos,
+        }
+    }
+    fn length(pos: usize) -> Self {
+        DecodeError {
+            reason: "invalid_length",
+            pos,
+        }
+    }
+    fn value(pos: usize) -> Self {
+        DecodeError {
+            reason: "invalid_value",
+            pos,
+        }
+    }
+}
+
+/// Build the `exit({error, {asn1, {Reason, Pos}}})` exception OTP raises.
+///
+/// OTP source: `make_ber_error_term` (lines 1233-1257) producing
+/// `{error, {Reason, Pos}}`, then the Erlang wrapper `decode_ber_tlv/1`
+/// (`asn1rt_nif.erl:100`) wrapping it as `exit({error, {asn1, {Reason, Pos}}})`.
+fn decode_exit(err: DecodeError) -> Exception {
+    let reason_atom = Term::atom(err.reason.parse().expect("static atom literal"));
+    let pos_int = Term(Repr::Int(err.pos as i64));
+    let reason_pos = Term(Repr::Tuple(vec![reason_atom, pos_int]));
     let asn1_atom = Term::atom("asn1".parse().expect("static atom literal"));
-    let inner = Term(Repr::Tuple(vec![asn1_atom, reason_atom]));
+    let inner = Term(Repr::Tuple(vec![asn1_atom, reason_pos]));
     let error_atom = Term::atom("error".parse().expect("static atom literal"));
     let outer = Term(Repr::Tuple(vec![error_atom, inner]));
     Exception::exit(outer)
@@ -64,14 +114,12 @@ fn exit_asn1(reason: &'static str) -> Exception {
 // Tag decode
 // ---------------------------------------------------------------------------
 
-/// Decode the BER tag field. Returns `(tag_uint, constructed, new_pos)`.
+/// Decode the BER tag field, advancing `ib_index`. Returns `(tag_uint, form)`
+/// where `form` is `true` for constructed.
 ///
 /// OTP source: `ber_decode_tag`, lines 895-939.
-///
-/// Tag uint formula (short form, tag_num < 31):
-///   `tag_uint = ((byte & 0xC0) << 10) | (byte & 0x1F)`
-fn decode_tag(buf: &[u8], mut pos: usize) -> Result<(u32, bool, usize), Exception> {
-    let first = buf[pos];
+fn decode_tag(buf: &[u8], ib_index: &mut usize) -> Result<(u32, bool), DecodeError> {
+    let first = buf[*ib_index];
     let class_bits = (first & 0xC0) as u32;
     let constructed = (first & 0x20) != 0;
     let tag_num_raw = (first & 0x1F) as u32;
@@ -79,35 +127,30 @@ fn decode_tag(buf: &[u8], mut pos: usize) -> Result<(u32, bool, usize), Exceptio
     if tag_num_raw < 31 {
         // Short form. OTP lines 905-907.
         let tag_uint = (class_bits << 10) | tag_num_raw;
-        pos += 1;
-        Ok((tag_uint, constructed, pos))
+        *ib_index += 1;
+        Ok((tag_uint, constructed))
     } else {
-        // Long form. OTP lines 908-937.
-        // Need at least 2 more bytes after the first.
-        if pos + 3 > buf.len() {
-            return Err(exit_asn1("invalid_value"));
+        // Long form. OTP lines 908-937: needs at least 3 bytes total.
+        if *ib_index + 3 > buf.len() {
+            return Err(DecodeError::value(*ib_index));
         }
-        pos += 1;
+        *ib_index += 1;
         let mut tag_no: u32 = class_bits << 10;
-        // First continuation byte: high bit signals a second continuation byte.
-        // OTP line 926-928.
-        let tmp = buf[pos] as u32;
+        // First continuation byte: high bit signals a second continuation.
+        // OTP lines 926-929.
+        let tmp = buf[*ib_index] as u32;
         if tmp >= 128 {
             tag_no |= (tmp & 0x7F) << 7;
-            pos += 1;
-            if pos >= buf.len() {
-                return Err(exit_asn1("invalid_value"));
-            }
+            *ib_index += 1;
         }
-        // Final continuation byte: high bit must be clear.
-        // OTP lines 930-935.
-        let tmp = buf[pos] as u32;
+        // Final continuation byte: high bit must be clear. OTP lines 930-935.
+        let tmp = buf[*ib_index] as u32;
         if tmp >= 128 {
-            return Err(exit_asn1("invalid_tag")); // tag number > 16K
+            return Err(DecodeError::tag(*ib_index)); // tag number > 16K
         }
         tag_no |= tmp;
-        pos += 1;
-        Ok((tag_no, constructed, pos))
+        *ib_index += 1;
+        Ok((tag_no, constructed))
     }
 }
 
@@ -115,118 +158,139 @@ fn decode_tag(buf: &[u8], mut pos: usize) -> Result<(u32, bool, usize), Exceptio
 // Value decode
 // ---------------------------------------------------------------------------
 
-/// Decode the BER length + value fields. Mutates `pos`. Returns `value_term`.
+/// Decode the BER length + value fields, advancing `ib_index`. `depth` bounds
+/// recursion (OTP uses an 8192-pointer-word stack heuristic, lines 954-958).
 ///
 /// OTP source: `ber_decode_value`, lines 946-1018.
 fn decode_value(
     buf: &[u8],
-    pos: &mut usize,
+    ib_index: &mut usize,
     constructed: bool,
     depth: usize,
-) -> Result<Term, Exception> {
-    // Recursion depth limit (mirrors OTP's 8192-pointer-word stack heuristic).
-    // OTP source: lines 955-958. Hard cap at 1024 levels -- no real DER
-    // structure nests that deep.
+    buf_len: usize,
+) -> Result<Term, DecodeError> {
+    // Recursion bound. OTP's heuristic caps at 8192 pointer words; a flat
+    // 1024-level cap is well beyond any real DER structure. OTP returns a bare
+    // ASN1_ERROR (-1) here, which `make_ber_error_term` maps to the "unknown"
+    // reason; DREAM uses invalid_value as the closest published reason.
     if depth > 1024 {
-        return Err(exit_asn1("invalid_value"));
-    }
-    if *pos >= buf.len() {
-        return Err(exit_asn1("invalid_length"));
+        return Err(DecodeError::value(*ib_index));
     }
 
-    let len_byte = buf[*pos];
+    let len_byte = buf[*ib_index];
 
     if len_byte & 0x80 == 0 {
-        // Short definite length. OTP lines 960-961.
+        // Short definite length. OTP lines 960-961, 993-995.
         let len = len_byte as usize;
-        *pos += 1;
-        decode_definite(buf, pos, constructed, len, depth)
+        // OTP line 993: len > buf_len - (ib_index + 1) -> VALUE_ERROR, BEFORE
+        // advancing past the length byte.
+        if len > buf_len.saturating_sub(*ib_index + 1) {
+            return Err(DecodeError::value(*ib_index));
+        }
+        *ib_index += 1;
+        decode_definite(buf, ib_index, constructed, len, depth, buf_len)
     } else if len_byte == 0x80 {
         // Indefinite length. OTP lines 962-980.
-        *pos += 1;
-        if !constructed {
-            // Primitive + indefinite is not valid. OTP: `ASN1_INDEF_LEN_ERROR`.
-            return Err(exit_asn1("invalid_length"));
-        }
-        if *pos + 1 >= buf.len() {
-            return Err(exit_asn1("invalid_length"));
+        *ib_index += 1;
+        // OTP line 965: ib_index+1 >= buf_len OR primitive -> INDEF_LEN_ERROR.
+        if *ib_index + 1 >= buf_len || !constructed {
+            return Err(DecodeError::length(*ib_index));
         }
         let mut items: Vec<Term> = Vec::new();
-        while !(*pos + 1 < buf.len() && buf[*pos] == 0 && buf[*pos + 1] == 0) {
-            if *pos >= buf.len() {
-                return Err(exit_asn1("invalid_length"));
-            }
-            let tlv = decode_tlv(buf, pos, depth + 1)?;
+        // OTP line 968: loop while not (buf[i]==0 && buf[i+1]==0).
+        while !(buf[*ib_index] == 0 && buf[*ib_index + 1] == 0) {
+            let tlv = decode_tlv(buf, ib_index, depth + 1, buf_len)?;
             items.push(tlv);
-            if *pos + 1 > buf.len() {
-                return Err(exit_asn1("invalid_length"));
+            // OTP line 974.
+            if *ib_index + 1 >= buf_len {
+                return Err(DecodeError::length(*ib_index));
             }
         }
-        *pos += 2; // skip 0x00 0x00 end-of-contents
+        *ib_index += 2; // skip 0x00 0x00 end-of-contents
         Ok(vec_to_list(items))
     } else {
-        // Long definite length. OTP lines 981-992.
-        let len_of_len = (len_byte & 0x7F) as usize;
-        if len_of_len > buf.len().saturating_sub(*pos + 1) {
-            return Err(exit_asn1("invalid_length"));
+        // Long definite length. OTP lines 981-995.
+        let lenoflen = (len_byte & 0x7F) as usize;
+        // OTP line 983: lenoflen > buf_len - (ib_index + 1) -> LEN_ERROR.
+        if lenoflen > buf_len.saturating_sub(*ib_index + 1) {
+            return Err(DecodeError::length(*ib_index));
         }
-        *pos += 1;
-        let mut len: u64 = 0;
-        for _ in 0..len_of_len {
-            // Overflow guard matching OTP line 988.
-            if len >= (1u64 << 56) {
-                return Err(exit_asn1("invalid_length"));
+        // OTP lines 986-991: read lenoflen bytes, advancing ib_index first.
+        // The overflow guard `len < (1 << 24)` (OTP's `sizeof(len)-1` quirk,
+        // line 988) is reproduced exactly for byte-position fidelity.
+        let mut len: u32 = 0;
+        for _ in 0..lenoflen {
+            *ib_index += 1;
+            if len >= (1u32 << 24) {
+                return Err(DecodeError::length(*ib_index));
             }
-            len = (len << 8) | (buf[*pos] as u64);
-            *pos += 1;
+            len = (len << 8) + buf[*ib_index] as u32;
         }
         let len = len as usize;
-        decode_definite(buf, pos, constructed, len, depth)
+        // OTP line 993: same value-length check.
+        if len > buf_len.saturating_sub(*ib_index + 1) {
+            return Err(DecodeError::value(*ib_index));
+        }
+        *ib_index += 1;
+        decode_definite(buf, ib_index, constructed, len, depth, buf_len)
     }
 }
 
-/// Decode a definite-length value. OTP lines 993-1017.
+/// Decode a definite-length value. The caller has already performed OTP's
+/// value-length check (line 993) and advanced past the length byte.
+/// OTP source: `ber_decode_value` definite-length tail, lines 996-1016.
 fn decode_definite(
     buf: &[u8],
-    pos: &mut usize,
+    ib_index: &mut usize,
     constructed: bool,
     len: usize,
     depth: usize,
-) -> Result<Term, Exception> {
-    if len > buf.len().saturating_sub(*pos) {
-        return Err(exit_asn1("invalid_value"));
-    }
+    buf_len: usize,
+) -> Result<Term, DecodeError> {
     if constructed {
-        let end = *pos + len;
-        if end > buf.len() {
-            return Err(exit_asn1("invalid_length"));
+        // OTP lines 996-1009.
+        let end_index = *ib_index + len;
+        if end_index > buf_len {
+            return Err(DecodeError::length(*ib_index));
         }
         let mut items: Vec<Term> = Vec::new();
-        while *pos < end {
-            let tlv = decode_tlv(buf, pos, depth + 1)?;
+        while *ib_index < end_index {
+            // OTP passes `end_index` as the buffer bound for children.
+            let tlv = decode_tlv(buf, ib_index, depth + 1, end_index)?;
             items.push(tlv);
         }
         Ok(vec_to_list(items))
     } else {
-        let bytes = buf[*pos..*pos + len].to_vec();
-        *pos += len;
+        // OTP lines 1010-1016.
+        if *ib_index + len > buf_len {
+            return Err(DecodeError::length(*ib_index));
+        }
+        let bytes = buf[*ib_index..*ib_index + len].to_vec();
+        *ib_index += len;
         Ok(Term(Repr::Binary(bytes)))
     }
 }
 
-/// Decode one TLV element from `buf[pos..]`, advancing `pos`.
+/// Decode one TLV element, advancing `ib_index`. `buf_len` is the active
+/// buffer bound (the whole input, or a constructed value's `end_index`).
 ///
 /// OTP source: `ber_decode`, lines 863-889.
-fn decode_tlv(buf: &[u8], pos: &mut usize, depth: usize) -> Result<Term, Exception> {
-    if *pos + 2 > buf.len() {
-        return Err(exit_asn1("invalid_value"));
+fn decode_tlv(
+    buf: &[u8],
+    ib_index: &mut usize,
+    depth: usize,
+    buf_len: usize,
+) -> Result<Term, DecodeError> {
+    // OTP line 870: buffer must hold at least two bytes.
+    if *ib_index + 2 > buf_len {
+        return Err(DecodeError::value(*ib_index));
     }
-    let (tag_uint, constructed, new_pos) = decode_tag(buf, *pos)?;
-    *pos = new_pos;
-    if *pos >= buf.len() {
-        return Err(exit_asn1("invalid_tag"));
+    let (tag_uint, constructed) = decode_tag(buf, ib_index)?;
+    // OTP line 877: after the tag, at least one length byte must remain.
+    if *ib_index >= buf_len {
+        return Err(DecodeError::tag(*ib_index));
     }
-    let value = decode_value(buf, pos, constructed, depth)?;
+    let value = decode_value(buf, ib_index, constructed, depth, buf_len)?;
     let tag_term = Term(Repr::Int(tag_uint as i64));
     Ok(Term(Repr::Tuple(vec![tag_term, value])))
 }
@@ -237,25 +301,28 @@ fn decode_tlv(buf: &[u8], pos: &mut usize, depth: usize) -> Result<Term, Excepti
 
 /// BIF implementation: `asn1rt_nif:decode_ber_tlv/1`.
 ///
-/// Decodes one BER TLV from the head of `bin_term`, returns
-/// `{TLV, RestBinary}`.
+/// Decodes one BER TLV from the head of `bin_term`, returns `{TLV, Rest}`.
+/// Accepts any `iolist()`/`binary()` (OTP uses `enif_inspect_iolist_as_binary`,
+/// line 1265). On a malformed TLV, raises `exit({error, {asn1, {Reason, Pos}}})`.
 ///
 /// OTP source: `decode_ber_tlv_raw` (NIF, lines 1259-1274) wrapped by
-/// Erlang `decode_ber_tlv/1` (lines 55-65) which converts `{error, Reason}`
-/// into `exit({error, {asn1, Reason}})`.
+/// `decode_ber_tlv/1` (`asn1rt_nif.erl:97-103`).
 pub fn decode_ber_tlv(bin_term: Term) -> Result<Term, Exception> {
-    let bytes = match bin_term.0 {
-        Repr::Binary(b) => b,
-        _ => return Err(Exception::badarg_no_interner()),
+    let bytes = match flatten_iolist(&bin_term) {
+        Some(b) => b,
+        // OTP: enif_inspect_iolist_as_binary false -> badarg (line 1266).
+        None => return Err(Exception::badarg_no_interner()),
     };
     let buf = bytes.as_slice();
-    if buf.len() < 2 {
-        return Err(exit_asn1("invalid_value"));
+    let buf_len = buf.len();
+    let mut ib_index: usize = 0;
+    match decode_tlv(buf, &mut ib_index, 0, buf_len) {
+        Ok(tlv) => {
+            let rest = buf[ib_index..].to_vec();
+            Ok(Term(Repr::Tuple(vec![tlv, Term(Repr::Binary(rest))])))
+        }
+        Err(e) => Err(decode_exit(e)),
     }
-    let mut pos: usize = 0;
-    let tlv = decode_tlv(buf, &mut pos, 0)?;
-    let rest = buf[pos..].to_vec();
-    Ok(Term(Repr::Tuple(vec![tlv, Term(Repr::Binary(rest))])))
 }
 
 // ---------------------------------------------------------------------------
@@ -264,27 +331,42 @@ pub fn decode_ber_tlv(bin_term: Term) -> Result<Term, Exception> {
 
 /// BIF implementation: `asn1rt_nif:encode_ber_tlv/1`.
 ///
-/// Encodes a `{TagUint, Value}` TLV term to a binary.
+/// Encodes a `{TagUint, Value}` TLV term to a binary, or returns `{error, -1}`
+/// on malformed input.
 ///
 /// OTP source: `encode_ber_tlv` (NIF lines 1276-1318) and `ber_encode`
-/// (lines 1027-1099).
+/// (lines 1027-1099). The NIF returns `{error, EncodeErr}` where `EncodeErr`
+/// is `ASN1_ERROR` (-1) on any structural failure; the exported function is
+/// the NIF itself, so this is a normal return value, not an exception.
 pub fn encode_ber_tlv(tlv_term: Term) -> Result<Term, Exception> {
     let mut out: Vec<u8> = Vec::with_capacity(64);
-    encode_tlv_into(&tlv_term, &mut out)?;
-    Ok(Term(Repr::Binary(out)))
+    match encode_tlv_into(&tlv_term, &mut out) {
+        Ok(()) => Ok(Term(Repr::Binary(out))),
+        Err(()) => Ok(encode_error_tuple()),
+    }
 }
 
-/// Encode one `{TagUint, Value}` TLV recursively into `out`.
+/// Build the `{error, -1}` tuple the encode NIF returns on failure.
+///
+/// OTP source: lines 1291-1293, 1315-1317 (`enif_make_int(env, encode_err)`
+/// where `encode_err == ASN1_ERROR == -1`).
+fn encode_error_tuple() -> Term {
+    let error_atom = Term::atom("error".parse().expect("static atom literal"));
+    Term(Repr::Tuple(vec![error_atom, Term(Repr::Int(-1))]))
+}
+
+/// Encode one `{TagUint, Value}` TLV recursively into `out`. Returns `Err(())`
+/// (= `ASN1_ERROR`) on malformed input.
 ///
 /// OTP source: `ber_encode`, lines 1027-1099.
-fn encode_tlv_into(tlv: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
+fn encode_tlv_into(tlv: &Term, out: &mut Vec<u8>) -> Result<(), ()> {
     let (tag_term, value_term) = match &tlv.0 {
         Repr::Tuple(elems) if elems.len() == 2 => (&elems[0], &elems[1]),
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(()),
     };
     let tag_uint = match &tag_term.0 {
         Repr::Int(n) if *n >= 0 => *n as u32,
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(()),
     };
 
     // Encode value to a scratch buffer so we know the content length.
@@ -305,7 +387,7 @@ fn encode_tlv_into(tlv: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
             }
             0x20
         }
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(()),
     };
 
     // Encode tag. OTP source: `ber_encode_tag`, lines 1102-1135.
@@ -363,13 +445,9 @@ fn encode_length(len: usize, out: &mut Vec<u8>) {
 // List helpers
 // ---------------------------------------------------------------------------
 
-/// Collect a proper Erlang list term into a `Vec<Term>`.
-///
-/// Traverses the cons chain iteratively via a shared borrow on each cell's
-/// tail. The borrow checker accepts `node = &cell.1` within the `Repr::Cons`
-/// arm because `cell` is borrowed from `node`, and `node` is immediately
-/// reassigned at the end of the arm -- no cross-iteration aliasing occurs.
-fn iter_list(list: &Term) -> Result<Vec<Term>, Exception> {
+/// Collect a proper Erlang list term into a `Vec<Term>`. Returns `Err(())` on
+/// an improper list (malformed encode input -> `ASN1_ERROR`).
+fn iter_list(list: &Term) -> Result<Vec<Term>, ()> {
     let mut result = Vec::new();
     let mut node = list;
     loop {
@@ -379,7 +457,7 @@ fn iter_list(list: &Term) -> Result<Vec<Term>, Exception> {
                 result.push(cell.0.clone());
                 node = &cell.1;
             }
-            _ => return Err(Exception::badarg_no_interner()),
+            _ => return Err(()),
         }
     }
     Ok(result)
@@ -405,14 +483,12 @@ mod tests {
     // -----------------------------------------------------------------------
     // DER test vectors
     //
-    // All vectors are verified against OTP 28.3 `asn1rt_nif:decode_ber_tlv/1`
-    // and committed to the oracle TOML. See `tests/oracles/asn1_ber_oracle.toml`.
-    //
-    // Additional bytes derived from OTP public_key test suite:
-    //   lib/public_key/test/public_key_SUITE_data/cacerts.pem (first cert).
+    // All decode/roundtrip vectors are verified against OTP 28.3
+    // `asn1rt_nif:decode_ber_tlv/1` and `asn1rt_nif:encode_ber_tlv/1` and
+    // committed to the oracle TOML. See `tests/oracles/asn1_ber_oracle.toml`.
     // -----------------------------------------------------------------------
 
-    /// Helper: extract `{Tag, Value}` pair from a `{TLV, Rest}` decode result.
+    /// Helper: extract `{Tag, Value, Rest}` from a `{TLV, Rest}` decode result.
     fn unwrap_decode(result: Term) -> (Term, Term, Term) {
         let outer = match result.0 {
             Repr::Tuple(e) => e,
@@ -428,9 +504,7 @@ mod tests {
     }
 
     /// UNIVERSAL PRIMITIVE INTEGER zero.
-    /// Input:  <<2, 1, 0>>  (tag=0x02, len=1, value=0x00)
-    /// Output: {{2, <<0>>}, <<>>}
-    /// OTP verified: `asn1rt_nif:decode_ber_tlv(<<2,1,0>>)` -> `{{2,<<0>>},<<>>}`
+    /// OTP: `decode_ber_tlv(<<2,1,0>>)` -> `{{2,<<0>>},<<>>}`.
     #[test]
     fn decode_integer_zero() {
         let input = Term(Repr::Binary(vec![0x02, 0x01, 0x00]));
@@ -441,116 +515,45 @@ mod tests {
         assert!(matches!(rest.0, Repr::Binary(ref b) if b.is_empty()));
     }
 
-    /// UNIVERSAL PRIMITIVE NULL.
-    /// Input:  <<5, 0>>  (tag=0x05, len=0)
-    /// Output: {{5, <<>>}, <<>>}
-    /// OTP verified: `asn1rt_nif:decode_ber_tlv(<<5,0>>)` -> `{{5,<<>>},<<>>}`
-    #[test]
-    fn decode_null() {
-        let input = Term(Repr::Binary(vec![0x05, 0x00]));
-        let result = decode_ber_tlv(input).expect("decode NULL");
-        let (tag, value, rest) = unwrap_decode(result);
-        assert_eq!(tag, Term(Repr::Int(5)), "NULL tag = 5");
-        assert!(matches!(value.0, Repr::Binary(ref b) if b.is_empty()));
-        assert!(matches!(rest.0, Repr::Binary(ref b) if b.is_empty()));
-    }
-
-    /// UNIVERSAL PRIMITIVE OID (Object Identifier), tag 6.
-    /// SHA-256 OID bytes: 60 86 48 01 65 03 04 02 01 (9 bytes).
-    /// Input:  <<6, 9, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01>>
-    /// Tag byte 0x06: class=0x00 (UNIVERSAL), form=0 (PRIMITIVE), tag_num=6.
-    ///   tag_uint = ((0x00) << 10) | 6 = 6.
-    /// OTP verified: tag = 6, value = <<96,134,72,1,101,3,4,2,1>>.
-    #[test]
-    fn decode_oid() {
-        let oid_bytes: Vec<u8> = vec![0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
-        let mut input = vec![0x06, oid_bytes.len() as u8];
-        input.extend_from_slice(&oid_bytes);
-        let result = decode_ber_tlv(Term(Repr::Binary(input))).expect("decode OID");
-        let (tag, value, _) = unwrap_decode(result);
-        assert_eq!(tag, Term(Repr::Int(6)), "OID tag = 6");
-        assert!(matches!(value.0, Repr::Binary(ref b) if b == &oid_bytes));
-    }
-
     /// UNIVERSAL CONSTRUCTED SEQUENCE containing two INTEGERs.
-    /// Bytes: 30 06  02 01 01  02 01 02
-    /// Tag 0x30: class=0x00 (UNIVERSAL), form=0x20 (CONSTRUCTED), tag_num=0x10=16.
-    ///   tag_uint = ((0x30 & 0xC0) << 10) | (0x30 & 0x1F) = (0 << 10) | 16 = 16.
-    /// OTP verified: {{16, [{2, <<1>>}, {2, <<2>>}]}, <<>>}
+    /// OTP: `decode_ber_tlv(<<48,6,2,1,1,2,1,2>>)` -> `{{16,[{2,<<1>>},{2,<<2>>}]},<<>>}`.
     #[test]
     fn decode_sequence_two_ints() {
         let input = Term(Repr::Binary(vec![
-            0x30, 0x06, // SEQUENCE, len=6
-            0x02, 0x01, 0x01, // INTEGER 1
-            0x02, 0x01, 0x02, // INTEGER 2
+            0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02,
         ]));
         let result = decode_ber_tlv(input).expect("decode SEQUENCE");
         let (tag, value, rest) = unwrap_decode(result);
         assert_eq!(tag, Term(Repr::Int(16)), "SEQUENCE tag = 16");
         assert!(matches!(rest.0, Repr::Binary(ref b) if b.is_empty()));
-        // Value must be list of 2 TLVs.
         let children = iter_list(&value).expect("value must be a list");
         assert_eq!(children.len(), 2);
-        // Child 0: {2, <<1>>}
-        let (c0_tag, c0_val, _) = unwrap_decode(Term(Repr::Tuple(vec![
-            children[0].clone(),
-            Term(Repr::Binary(vec![])), // dummy rest for unwrap helper
-        ])));
-        // unwrap_decode expects {{tag,val},rest} -- use inline match instead.
-        let c0_elems = match children[0].0 {
-            Repr::Tuple(ref e) => e.clone(),
-            _ => panic!(),
-        };
-        assert_eq!(c0_elems[0], Term(Repr::Int(2)));
-        assert!(matches!(c0_elems[1].0, Repr::Binary(ref b) if b == &[1u8]));
-        let c1_elems = match children[1].0 {
-            Repr::Tuple(ref e) => e.clone(),
-            _ => panic!(),
-        };
-        assert_eq!(c1_elems[0], Term(Repr::Int(2)));
-        assert!(matches!(c1_elems[1].0, Repr::Binary(ref b) if b == &[2u8]));
-
-        // suppress unused variable warnings from the unwrap_decode path
-        let _ = c0_tag;
-        let _ = c0_val;
     }
 
-    /// CONTEXT-SPECIFIC CONSTRUCTED [0], containing INTEGER 1.
-    /// Bytes: A0 03  02 01 01
-    /// Tag 0xA0: class=0x80 (CONTEXT), form=0x20 (CONSTRUCTED), tag_num=0.
-    ///   tag_uint = ((0xA0 & 0xC0) << 10) | (0xA0 & 0x1F)
-    ///            = (0x80 << 10) | 0x00 = 0x20000.
-    /// OTP verified: {{131072, [{2, <<1>>}]}, <<>>}
+    /// iolist input is accepted (F-0007).
+    /// OTP: `decode_ber_tlv([2,1,[0]])` -> `{{2,<<0>>},<<>>}`.
     #[test]
-    fn decode_context_specific_tag() {
-        let input = Term(Repr::Binary(vec![
-            0xA0, 0x03, // [0] EXPLICIT CONSTRUCTED, len=3
-            0x02, 0x01, 0x01, // INTEGER 1
-        ]));
-        let result = decode_ber_tlv(input).expect("decode context-specific [0]");
+    fn decode_accepts_iolist() {
+        // Build [2, 1, [0]] -- a nested iolist equivalent to <<2,1,0>>.
+        let inner = cons(Term(Repr::Int(0)), Term(Repr::Nil)); // [0]
+        let list = cons(
+            Term(Repr::Int(2)),
+            cons(Term(Repr::Int(1)), cons(inner, Term(Repr::Nil))),
+        );
+        let result = decode_ber_tlv(list).expect("decode iolist");
         let (tag, value, _) = unwrap_decode(result);
-        // 0x80 << 10 = 0x20000 = 131072
-        assert_eq!(tag, Term(Repr::Int(0x20000)), "context [0] constructed tag");
-        let children = iter_list(&value).expect("value must be a list");
-        assert_eq!(children.len(), 1);
-        let c_elems = match children[0].0 {
-            Repr::Tuple(ref e) => e.clone(),
-            _ => panic!(),
-        };
-        assert_eq!(c_elems[0], Term(Repr::Int(2))); // INTEGER
+        assert_eq!(tag, Term(Repr::Int(2)));
+        assert!(matches!(value.0, Repr::Binary(ref b) if b == &[0x00u8]));
+    }
+
+    fn cons(head: Term, tail: Term) -> Term {
+        Term(Repr::Cons(Box::new((head, tail))))
     }
 
     /// Roundtrip: decode then re-encode must be byte-equal.
-    ///
-    /// Bytes: 30 05  02 03 00 FF E1
-    /// SEQUENCE containing one 3-byte INTEGER (value bytes 00 FF E1).
-    /// OTP verified roundtrip.
     #[test]
     fn roundtrip_sequence_large_int() {
-        let original: Vec<u8> = vec![
-            0x30, 0x05, // SEQUENCE, len=5
-            0x02, 0x03, 0x00, 0xFF, 0xE1, // INTEGER, 3-byte value
-        ];
+        let original: Vec<u8> = vec![0x30, 0x05, 0x02, 0x03, 0x00, 0xFF, 0xE1];
         let decoded =
             decode_ber_tlv(Term(Repr::Binary(original.clone()))).expect("decode for roundtrip");
         let tlv = match decoded.0 {
@@ -558,101 +561,136 @@ mod tests {
             _ => panic!("expected {{TLV, Rest}}"),
         };
         let re_encoded = encode_ber_tlv(tlv).expect("encode for roundtrip");
-        let bytes = match re_encoded.0 {
-            Repr::Binary(b) => b,
-            _ => panic!("encode must return Binary"),
-        };
-        assert_eq!(bytes, original, "roundtrip must be byte-equal");
+        assert!(matches!(re_encoded.0, Repr::Binary(ref b) if b == &original));
     }
 
-    /// Roundtrip: context-specific [0] EXPLICIT.
-    #[test]
-    fn roundtrip_context_specific() {
-        let original: Vec<u8> = vec![0xA0, 0x03, 0x02, 0x01, 0x01];
-        let decoded =
-            decode_ber_tlv(Term(Repr::Binary(original.clone()))).expect("decode context-specific");
-        let tlv = match decoded.0 {
-            Repr::Tuple(ref e) => e[0].clone(),
-            _ => panic!(),
-        };
-        let re_encoded = encode_ber_tlv(tlv).expect("encode context-specific");
-        let bytes = match re_encoded.0 {
-            Repr::Binary(b) => b,
-            _ => panic!(),
-        };
-        assert_eq!(bytes, original, "context-specific roundtrip");
-    }
-
-    /// Roundtrip: PRIVATE CONSTRUCTED [1], a DER SET-like structure.
-    /// Bytes: E1 04  04 02 AA BB
-    /// Tag 0xE1: class=0xC0 (PRIVATE), form=0x20 (CONSTRUCTED), tag_num=1.
-    ///   tag_uint = ((0xC0 & 0xC0) << 10) | (0xE1 & 0x1F)
-    ///            = (0xC0 << 10) | 1 = 0x30000 | 1 = 0x30001.
-    #[test]
-    fn roundtrip_private_constructed() {
-        let original: Vec<u8> = vec![
-            0xE1, 0x04, // PRIVATE CONSTRUCTED [1], len=4
-            0x04, 0x02, 0xAA, 0xBB, // OCTET STRING, 2 bytes
-        ];
-        let decoded = decode_ber_tlv(Term(Repr::Binary(original.clone()))).expect("decode private");
-        let (tag, _, _) = unwrap_decode(decoded.clone());
-        // 0xC0 << 10 = 0x30000; tag_num = 1; tag_uint = 0x30001
-        assert_eq!(tag, Term(Repr::Int(0x30001)));
-        let tlv = match decoded.0 {
-            Repr::Tuple(ref e) => e[0].clone(),
-            _ => panic!(),
-        };
-        let re_encoded = encode_ber_tlv(tlv).expect("encode private");
-        let bytes = match re_encoded.0 {
-            Repr::Binary(b) => b,
-            _ => panic!(),
-        };
-        assert_eq!(bytes, original, "private constructed roundtrip");
-    }
-
-    /// Long-form definite length (> 127 bytes content).
-    /// Encodes OCTET STRING with 130 bytes.
-    #[test]
-    fn decode_long_form_length() {
-        let content: Vec<u8> = (0u8..130).collect();
-        let mut input = vec![
-            0x04, // OCTET STRING (UNIVERSAL PRIMITIVE, tag=4)
-            0x81, // long-form: 1 byte follows
-            130u8,
-        ];
-        input.extend_from_slice(&content);
-        let result = decode_ber_tlv(Term(Repr::Binary(input))).expect("decode long length");
-        let (tag, value, _) = unwrap_decode(result);
-        assert_eq!(tag, Term(Repr::Int(4)), "OCTET STRING tag = 4");
-        assert!(matches!(value.0, Repr::Binary(ref b) if b == &content));
-    }
-
-    /// Trailing bytes in input are returned as the rest binary.
+    /// Trailing bytes are returned as the rest binary.
     #[test]
     fn decode_with_trailing_bytes() {
-        let input = Term(Repr::Binary(vec![
-            0x02, 0x01, 0x07, // INTEGER 7
-            0xDE, 0xAD, // trailing (rest)
-        ]));
+        let input = Term(Repr::Binary(vec![0x02, 0x01, 0x07, 0xDE, 0xAD]));
         let result = decode_ber_tlv(input).expect("decode with trailing");
         let (_, _, rest) = unwrap_decode(result);
-        assert!(
-            matches!(rest.0, Repr::Binary(ref b) if b == &[0xDEu8, 0xAD]),
-            "trailing bytes must appear in rest"
+        assert!(matches!(rest.0, Repr::Binary(ref b) if b == &[0xDEu8, 0xAD]));
+    }
+
+    /// Truncated input returns the OTP exit shape with position (F-0005).
+    /// OTP: `decode_ber_tlv(<<2>>)` -> `exit({error,{asn1,{invalid_value,0}}})`.
+    #[test]
+    fn decode_truncated_carries_position() {
+        let input = Term(Repr::Binary(vec![0x02]));
+        let err = decode_ber_tlv(input).expect_err("truncated must error");
+        let reason = exit_reason(&err);
+        // {error, {asn1, {invalid_value, 0}}}
+        assert_error_asn1_reason_pos(&reason, "invalid_value", 0);
+    }
+
+    /// Length-overrun error reports the position of the length byte (F-0005).
+    /// OTP: `decode_ber_tlv(<<2,5,0>>)` -> `exit({error,{asn1,{invalid_value,1}}})`.
+    #[test]
+    fn decode_length_overrun_position() {
+        let input = Term(Repr::Binary(vec![0x02, 0x05, 0x00]));
+        let err = decode_ber_tlv(input).expect_err("length overrun must error");
+        let reason = exit_reason(&err);
+        assert_error_asn1_reason_pos(&reason, "invalid_value", 1);
+    }
+
+    /// Indefinite-length on a primitive errors with invalid_length at pos 2.
+    /// OTP: `decode_ber_tlv(<<2,16#80,0,0>>)` -> `exit({error,{asn1,{invalid_length,2}}})`.
+    #[test]
+    fn decode_indefinite_primitive_position() {
+        let input = Term(Repr::Binary(vec![0x02, 0x80, 0x00, 0x00]));
+        let err = decode_ber_tlv(input).expect_err("indefinite primitive must error");
+        let reason = exit_reason(&err);
+        assert_error_asn1_reason_pos(&reason, "invalid_length", 2);
+    }
+
+    /// Bad long-form tag errors with invalid_tag at pos 2.
+    /// OTP: `decode_ber_tlv(<<16#1F,16#FF,16#FF,16#FF>>)` ->
+    ///   `exit({error,{asn1,{invalid_tag,2}}})`.
+    #[test]
+    fn decode_bad_long_tag_position() {
+        let input = Term(Repr::Binary(vec![0x1F, 0xFF, 0xFF, 0xFF]));
+        let err = decode_ber_tlv(input).expect_err("bad long tag must error");
+        let reason = exit_reason(&err);
+        assert_error_asn1_reason_pos(&reason, "invalid_tag", 2);
+    }
+
+    /// Long length-of-length overflow reports invalid_length at pos 6.
+    /// OTP: `decode_ber_tlv(<<2,16#88,255,255,255,255,255,255,255,255>>)` ->
+    ///   `exit({error,{asn1,{invalid_length,6}}})`.
+    #[test]
+    fn decode_lenoflen_overflow_position() {
+        let input = Term(Repr::Binary(vec![
+            0x02, 0x88, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]));
+        let err = decode_ber_tlv(input).expect_err("lenoflen overflow must error");
+        let reason = exit_reason(&err);
+        assert_error_asn1_reason_pos(&reason, "invalid_length", 6);
+    }
+
+    /// `encode_ber_tlv` on malformed input returns `{error, -1}`, not an
+    /// exception (F-0006).
+    /// OTP: `encode_ber_tlv(foo)` -> `{error,-1}` (a value).
+    #[test]
+    fn encode_invalid_returns_error_tuple() {
+        let result = encode_ber_tlv(Term::atom("foo".parse().expect("static atom")))
+            .expect("encode must return a value, not raise");
+        match result.0 {
+            Repr::Tuple(ref e) if e.len() == 2 => {
+                assert_eq!(e[0], Term::atom("error".parse().unwrap()));
+                assert_eq!(e[1], Term(Repr::Int(-1)));
+            }
+            other => panic!("expected {{error, -1}}, got {other:?}"),
+        }
+    }
+
+    /// `encode_ber_tlv({2, 1})` (value is a bare int, not binary/list) also
+    /// returns `{error, -1}`.
+    /// OTP: `encode_ber_tlv({2,1})` -> `{error,-1}`.
+    #[test]
+    fn encode_bad_value_returns_error_tuple() {
+        let tlv = Term(Repr::Tuple(vec![Term(Repr::Int(2)), Term(Repr::Int(1))]));
+        let result = encode_ber_tlv(tlv).expect("encode must return a value");
+        match result.0 {
+            Repr::Tuple(ref e) if e.len() == 2 => {
+                assert_eq!(e[1], Term(Repr::Int(-1)));
+            }
+            other => panic!("expected {{error, -1}}, got {other:?}"),
+        }
+    }
+
+    // --- exit-term inspection helpers ------------------------------------
+
+    /// Extract the reason term from an exit exception.
+    fn exit_reason(exc: &Exception) -> Term {
+        exc.value.clone()
+    }
+
+    /// Assert the reason is `{error, {asn1, {ReasonAtom, Pos}}}`.
+    fn assert_error_asn1_reason_pos(reason: &Term, expected_reason: &str, expected_pos: i64) {
+        let outer = match &reason.0 {
+            Repr::Tuple(e) if e.len() == 2 => e,
+            other => panic!("expected {{error, _}}, got {other:?}"),
+        };
+        assert_eq!(outer[0], Term::atom("error".parse().unwrap()));
+        let asn1_tuple = match &outer[1].0 {
+            Repr::Tuple(e) if e.len() == 2 => e,
+            other => panic!("expected {{asn1, _}}, got {other:?}"),
+        };
+        assert_eq!(asn1_tuple[0], Term::atom("asn1".parse().unwrap()));
+        let reason_pos = match &asn1_tuple[1].0 {
+            Repr::Tuple(e) if e.len() == 2 => e,
+            other => panic!("expected {{Reason, Pos}}, got {other:?}"),
+        };
+        assert_eq!(
+            reason_pos[0],
+            Term::atom(expected_reason.parse().unwrap()),
+            "reason atom mismatch"
         );
-    }
-
-    /// Truncated input returns an error, not a panic.
-    #[test]
-    fn decode_truncated_returns_error() {
-        let input = Term(Repr::Binary(vec![0x02])); // tag only, no length
-        assert!(decode_ber_tlv(input).is_err(), "truncated must error");
-    }
-
-    /// Non-binary argument returns an error.
-    #[test]
-    fn decode_non_binary_returns_error() {
-        let input = Term(Repr::Int(42));
-        assert!(decode_ber_tlv(input).is_err(), "non-binary must error");
+        assert_eq!(
+            reason_pos[1],
+            Term(Repr::Int(expected_pos)),
+            "error position mismatch"
+        );
     }
 }

@@ -29,6 +29,10 @@
 //!   pinned OTP. Verifies new/insert/lookup/first/select/bag semantics.
 //! - `gen-crypto-oracle`  -- spot-check the committed crypto:hash oracle
 //!   against the pinned OTP.
+//! - `gen-asn1-oracle`    -- fully regenerate the committed dreamvm-bif-asn1
+//!   oracle by driving OTP's asn1rt_nif NIF (encode_per_complete/1,
+//!   decode_ber_tlv/1, encode_ber_tlv/1). Unlike the spot-check generators
+//!   this one writes the oracle TOML; the provenance carries the command.
 //! - `gen-pg-oracle`      -- spot-check the committed pg oracle against a live
 //!   single-node pg scope on the pinned OTP. Verifies get_members,
 //!   get_local_members, which_groups, and the non-atom/unknown-scope error
@@ -73,6 +77,7 @@ fn main() {
         Some("gen-code-server-oracle") => exit_on_err(oracle::gen_code_server_oracle()),
         Some("gen-ets-oracle") => exit_on_err(oracle::gen_ets_oracle()),
         Some("gen-crypto-oracle") => exit_on_err(oracle::gen_crypto_oracle()),
+        Some("gen-asn1-oracle") => exit_on_err(oracle::gen_asn1_oracle()),
         Some("gen-pg-oracle") => exit_on_err(oracle::gen_pg_oracle()),
         Some("gen-distribution-oracle") => exit_on_err(oracle::gen_distribution_oracle()),
         Some("gen-all-oracles") => exit_on_err(oracle::gen_all_oracles()),
@@ -115,6 +120,7 @@ fn usage() {
     eprintln!("  gen-code-server-oracle      spot-check the code-server oracle against pinned OTP");
     eprintln!("  gen-ets-oracle     spot-check the ETS oracle against pinned OTP");
     eprintln!("  gen-crypto-oracle  spot-check the crypto:hash oracle against pinned OTP");
+    eprintln!("  gen-asn1-oracle    regenerate the dreamvm-bif-asn1 oracle from pinned OTP");
     eprintln!(
         "  gen-pg-oracle      spot-check the pg oracle against a live pg scope on pinned OTP"
     );
