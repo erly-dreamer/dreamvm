@@ -1479,6 +1479,80 @@ pub fn run_or_interpret(
     call_function(module, function, args, bif_table)
 }
 
+/// Execute native code at `code_ptr` with the given arguments.
+///
+/// # Safety
+///
+/// `code_ptr` must be a valid JIT-compiled function pointer produced by
+/// `JitCompiler::compile_function`. The function must have the signature:
+/// `extern "C" fn(*mut JitFrame, *const ShimCtx) -> i64`.
+///
+/// This function is only available with the `unsafe-jit` feature enabled
+/// (per ADR 0009: unsafe code requires a feature gate + benchmark evidence).
+#[cfg(feature = "unsafe-jit")]
+#[allow(unsafe_code)]
+pub fn execute_jit(
+    code_ptr: *const u8,
+    name: AtomIndex,
+    _arity: u32,
+    module: &DreamModule,
+    args: &[Term],
+    bif_table: &BifTable,
+) -> Result<Term, InterpError> {
+    let mut x_regs: Vec<Term> = (0..X_REG_COUNT).map(|_| Term(Repr::Nil)).collect();
+    for (i, arg) in args.iter().enumerate().take(X_REG_COUNT) {
+        x_regs[i] = arg.clone();
+    }
+
+    let mut y_stack: Vec<Term> = vec![Term(Repr::Nil); 256];
+    let y_cap = y_stack.capacity();
+
+    let call_stack: Box<Vec<usize>> = Box::<Vec<usize>>::default();
+    let call_stack_ptr = Box::into_raw(call_stack);
+    let ctx = ShimCtx {
+        bif_table: bif_table as *const BifTable,
+        module: module as *const DreamModule,
+        call_stack: call_stack_ptr,
+    };
+
+    let mut frame = JitFrame {
+        x_regs: x_regs.as_mut_ptr(),
+        y_regs: y_stack.as_mut_ptr(),
+        y_len: 0,
+        y_cap,
+        fcalls: 4000,
+        status: JITFRAME_OK,
+        exception_ptr: std::ptr::null_mut(),
+    };
+
+    // SAFETY: code_ptr is a valid JIT'd function with the declared signature.
+    // The JitFrame and ShimCtx are valid for the duration of the call.
+    // This block requires the `unsafe-jit` feature gate (ADR 0009).
+    let status: i64 = unsafe {
+        let fn_ptr: extern "C" fn(*mut JitFrame, *const ShimCtx) -> i64 =
+            std::mem::transmute(code_ptr);
+        fn_ptr(&mut frame, &ctx)
+    };
+
+    // Clean up the call stack box.
+    // SAFETY: call_stack_ptr was produced by Box::into_raw.
+    unsafe {
+        drop(Box::from_raw(call_stack_ptr));
+    }
+
+    match status as u32 {
+        JITFRAME_OK => Ok(x_regs[0].clone()),
+        JITFRAME_DEOPT => call_function(module, name, args, bif_table),
+        JITFRAME_EXCEPTION => {
+            // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
+            let exc = unsafe { take_frame_exception(&mut frame) }
+                .unwrap_or_else(|| Exception::error(Term(Repr::Nil)));
+            Err(InterpError::Exception(exc))
+        }
+        _ => call_function(module, name, args, bif_table),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -1554,79 +1628,5 @@ mod tests {
             cache_key(&idx_bar, 1),
             "different atoms must produce different cache keys"
         );
-    }
-}
-
-/// Execute native code at `code_ptr` with the given arguments.
-///
-/// # Safety
-///
-/// `code_ptr` must be a valid JIT-compiled function pointer produced by
-/// `JitCompiler::compile_function`. The function must have the signature:
-/// `extern "C" fn(*mut JitFrame, *const ShimCtx) -> i64`.
-///
-/// This function is only available with the `unsafe-jit` feature enabled
-/// (per ADR 0009: unsafe code requires a feature gate + benchmark evidence).
-#[cfg(feature = "unsafe-jit")]
-#[allow(unsafe_code)]
-pub fn execute_jit(
-    code_ptr: *const u8,
-    name: AtomIndex,
-    _arity: u32,
-    module: &DreamModule,
-    args: &[Term],
-    bif_table: &BifTable,
-) -> Result<Term, InterpError> {
-    let mut x_regs: Vec<Term> = (0..X_REG_COUNT).map(|_| Term(Repr::Nil)).collect();
-    for (i, arg) in args.iter().enumerate().take(X_REG_COUNT) {
-        x_regs[i] = arg.clone();
-    }
-
-    let mut y_stack: Vec<Term> = vec![Term(Repr::Nil); 256];
-    let y_cap = y_stack.capacity();
-
-    let call_stack: Box<Vec<usize>> = Box::<Vec<usize>>::default();
-    let call_stack_ptr = Box::into_raw(call_stack);
-    let ctx = ShimCtx {
-        bif_table: bif_table as *const BifTable,
-        module: module as *const DreamModule,
-        call_stack: call_stack_ptr,
-    };
-
-    let mut frame = JitFrame {
-        x_regs: x_regs.as_mut_ptr(),
-        y_regs: y_stack.as_mut_ptr(),
-        y_len: 0,
-        y_cap,
-        fcalls: 4000,
-        status: JITFRAME_OK,
-        exception_ptr: std::ptr::null_mut(),
-    };
-
-    // SAFETY: code_ptr is a valid JIT'd function with the declared signature.
-    // The JitFrame and ShimCtx are valid for the duration of the call.
-    // This block requires the `unsafe-jit` feature gate (ADR 0009).
-    let status: i64 = unsafe {
-        let fn_ptr: extern "C" fn(*mut JitFrame, *const ShimCtx) -> i64 =
-            std::mem::transmute(code_ptr);
-        fn_ptr(&mut frame, &ctx)
-    };
-
-    // Clean up the call stack box.
-    // SAFETY: call_stack_ptr was produced by Box::into_raw.
-    unsafe {
-        drop(Box::from_raw(call_stack_ptr));
-    }
-
-    match status as u32 {
-        JITFRAME_OK => Ok(x_regs[0].clone()),
-        JITFRAME_DEOPT => call_function(module, name, args, bif_table),
-        JITFRAME_EXCEPTION => {
-            // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
-            let exc = unsafe { take_frame_exception(&mut frame) }
-                .unwrap_or_else(|| Exception::error(Term(Repr::Nil)));
-            Err(InterpError::Exception(exc))
-        }
-        _ => call_function(module, name, args, bif_table),
     }
 }
