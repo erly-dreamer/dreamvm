@@ -38,7 +38,7 @@ const MNESIA_FIXTURE_NAMES: &[&str] = &[
 ];
 
 /// Erlang escript that produces one mnesia fixture directory per
-/// invocation. argv[0] selects the scenario; argv[1] is the
+/// invocation. `argv[0]` selects the scenario; `argv[1]` is the
 /// destination directory (cleared by the caller before this runs).
 const MNESIA_GEN_ERL: &str = include_str!("../../oracles/mnesia/gen.erl");
 

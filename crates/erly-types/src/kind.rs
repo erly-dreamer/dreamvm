@@ -4,9 +4,9 @@
 //! per-decision leaf categories), the numeric helpers
 //! ([`FloatLit`], [`IntRange`], [`IntBound`]), the [`MapShape`], and the
 //! structural [`TypeKind`] view reconstructed on demand by the
-//! [`view`](crate::bdd::view) surface.
+//! `view` surface.
 //!
-//! [`Type`](crate::ctx::Type) handles and the per-kind constructors live
+//! [`Type`] handles and the per-kind constructors live
 //! on [`TypeCtx`](crate::ctx::TypeCtx) in `ctx.rs`; this module carries
 //! only the data shapes those constructors assemble.
 
@@ -110,7 +110,7 @@ pub struct MapShape {
 }
 
 /// The structural view of a type, reconstructed on demand from the BDD
-/// via [`view::to_kind`](crate::bdd::view::to_kind). Layered consumers
+/// via `view::to_kind`. Layered consumers
 /// match on this shape; the lattice itself works in BDD form.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TypeKind {

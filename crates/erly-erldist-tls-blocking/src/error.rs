@@ -81,8 +81,8 @@ impl std::error::Error for VerifyError {
 // ConfigError
 // ---------------------------------------------------------------------------
 
-/// Error produced by [`crate::tls_config_from_pem_files`] and related
-/// configuration helpers.
+/// Error produced by the `tls_config_*_from_pem_files` /
+/// `tls_config_*_from_pem_bytes` configuration helpers.
 #[derive(Debug)]
 pub enum ConfigError {
     /// File I/O failed reading a PEM file.

@@ -118,8 +118,8 @@ pub enum RelWarning {
 ///
 /// OTP requires that the application list contains `kernel` and `stdlib`
 /// both with start type `permanent`.  `from_rel_term` enforces this and
-/// returns [`ReleaseError::RelMissingCoreApp`] if either is absent or
-/// [`ReleaseError::RelMandatoryAppType`] if either has a non-permanent type.
+/// returns [`ReleaseError::RelMissingCoreApp`](crate::ReleaseError::RelMissingCoreApp) if either is absent or
+/// [`ReleaseError::RelMandatoryAppType`](crate::ReleaseError::RelMandatoryAppType) if either has a non-permanent type.
 ///
 /// Structural warnings (e.g. missing `sasl`) are collected in `warnings`
 /// rather than surfaced as errors so that callers can decide severity.

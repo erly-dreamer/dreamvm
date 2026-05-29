@@ -44,8 +44,8 @@ const DISK_LOG_FIXTURE_NAMES: &[&str] = &[
     "wrap-typical.siz",
 ];
 
-/// Erlang escript source that produces the fixtures. argv[0]
-/// selects the scenario; argv[1] is the destination directory.
+/// Erlang escript source that produces the fixtures. `argv[0]`
+/// selects the scenario; `argv[1]` is the destination directory.
 const DISK_LOG_GEN_ERL: &str = include_str!("../../oracles/disk-log/gen.erl");
 
 /// Generate all disk_log fixture files.

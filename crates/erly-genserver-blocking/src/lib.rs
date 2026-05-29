@@ -1,7 +1,7 @@
 //! `gen_server`-style callback model for blocking Rust-side BEAM processes.
 //!
 //! A [`GenServer`] callback implementation drives a message loop on a
-//! consumer-supplied worker thread. The thread receives from a [`Mailbox`]
+//! consumer-supplied worker thread. The thread receives from a [`Mailbox`](erly_node_blocking::Mailbox)
 //! and dispatches each event to the appropriate callback:
 //!
 //! - [`GenServer::handle_call`] for `MailboxEvent::GenCall` (inbound

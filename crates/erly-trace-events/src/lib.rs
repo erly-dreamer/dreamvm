@@ -137,7 +137,7 @@ pub fn events(bytes: &[u8]) -> Events<'_> {
 /// Op-1: [0x01] [drop_count:u32be]
 /// ```
 ///
-/// This function never panics, never allocates, and never calls [`parse`] or
+/// This function never panics, never allocates, and never calls [`parse_event`] or
 /// [`frames`].
 pub fn probe(bytes: &[u8]) -> bool {
     // ETF version byte per OTP external.h:84.

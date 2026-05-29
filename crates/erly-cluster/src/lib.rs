@@ -517,9 +517,9 @@ impl<'a, A: Adapter> Session<'a, A> {
     ///
     /// Returns the peer's own node name atom. Matches the `probe()`
     /// convention adopted across the `-blocking` family
-    /// ([`erly_trace_blocking::TraceClient::probe`],
-    /// [`erly_eprof_blocking::EprofClient::probe`],
-    /// [`erly_fprof_blocking::FprofClient::probe`]).
+    /// (`erly_trace_blocking::TraceClient::probe`,
+    /// `erly_eprof_blocking::EprofClient::probe`,
+    /// `erly_fprof_blocking::FprofClient::probe`).
     ///
     /// Useful for absorbing the fresh-connection `NodeDown` race: under
     /// load, BEAM's `net_kernel` accepts handshakes a beat before the

@@ -122,10 +122,10 @@ impl AtomCache {
     ///   `OutboundLookup::Hit { cix }`.
     /// - If the slot is vacant, returns `OutboundLookup::Miss { cix }`.
     ///   The caller should include a new-entry record in the header and call
-    ///   [`teach_outbound`] to install the atom after the header is built.
+    ///   [`teach_outbound`](Self::teach_outbound) to install the atom after the header is built.
     /// - If the slot is occupied by a *different* atom (hash collision),
     ///   returns `OutboundLookup::Full`.  The caller must encode this atom in
-    ///   full on the wire and must NOT call [`teach_outbound`]; the existing
+    ///   full on the wire and must NOT call [`teach_outbound`](Self::teach_outbound); the existing
     ///   entry is kept.
     ///
     /// This mirrors OTP's `insert_acache_map` (external.c:283-295): OTP only
@@ -218,7 +218,7 @@ pub enum OutboundLookup {
 
 /// An observability snapshot of the atom cache state.
 ///
-/// Returned by [`Connection::atom_cache_stats`].
+/// Returned by [`Connection::atom_cache_stats`](crate::Connection::atom_cache_stats).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtomCacheStats {
     /// Number of inbound cache slots currently populated (0..=2048).

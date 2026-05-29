@@ -7,7 +7,8 @@ use erly_etf::Term;
 /// An error that occurred while querying a single peer during a fleet
 /// operation.
 ///
-/// Returned in [`FleetResult::failures`] and from single-answer aggregation
+/// Returned in [`FleetResult`](crate::FleetResult)'s `failures` field and
+/// from single-answer aggregation
 /// helpers (`whereis_anywhere`, `partition_view`).
 ///
 /// Each variant preserves the typed source so consumers can distinguish

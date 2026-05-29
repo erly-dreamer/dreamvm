@@ -39,7 +39,7 @@ pub const REF_MAX_IDS: usize = 5;
 ///
 /// The fixed-size `[u32; REF_MAX_IDS]` array keeps the type allocation-free.
 ///
-/// With the `serde` feature, `Ref` round-trips through [`RefRepr`] so the
+/// With the `serde` feature, `Ref` round-trips through `RefRepr` so the
 /// `1..=REF_MAX_IDS` invariant on `ids.len()` is enforced via
 /// [`Ref::new`] on deserialize -- per ADR 0014.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

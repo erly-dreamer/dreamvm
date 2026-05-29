@@ -101,7 +101,7 @@ pub enum PatternScope {
 ///
 /// The named variants encode explicit single-clause match specs of
 /// the form `[{'_', [], Body}]` rather than dbg's shorthand atoms.
-/// See [`encode_action`] for the rationale.
+/// See `encode_action` for the rationale.
 #[derive(Debug, Clone)]
 pub enum PatternAction {
     /// `[{'_', [], []}]` -- bare call event, no extra metadata.

@@ -3,9 +3,9 @@
 use std::time::Duration;
 
 /// Why an [`AsyncRpcDriver::step`](crate::AsyncRpcDriver::step) call
-/// returned something other than [`StepResult::Continue`].
+/// returned something other than [`StepResult::Continue`](crate::StepResult::Continue).
 ///
-/// The async path does not fold this into [`StepResult`] directly; instead,
+/// The async path does not fold this into [`StepResult`](crate::StepResult) directly; instead,
 /// `StepResult::Closed` and `StepResult::AdapterError` carry the typed reason
 /// so callers can match without going through an extra wrapping layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

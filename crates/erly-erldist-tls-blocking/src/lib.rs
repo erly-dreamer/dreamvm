@@ -1,6 +1,6 @@
 //! TLS variant of `erly-erldist-blocking`.
 //!
-//! Drives the same sans-io [`Handshake`] and [`Connection`] state machines
+//! Drives the same sans-io [`Handshake`](erly_erldist::Handshake) and [`Connection`] state machines
 //! from `erly-erldist`, but the transport is
 //! `rustls::StreamOwned<_, TcpStream>` instead of a raw `TcpStream`.
 //! Wire-compatible with OTP's `inet_tls_dist`: TLS handshake completes first,

@@ -1,6 +1,6 @@
 //! Tokio TLS adapter for `erly-erldist`.
 //!
-//! Drives the sans-io [`Handshake`] and [`Connection`] state machines over
+//! Drives the sans-io [`Handshake`](erly_erldist::Handshake) and [`Connection`] state machines over
 //! `tokio-rustls` / `tokio::net::TcpStream`. TLS first, then the dist
 //! handshake, mirroring OTP's `inet_tls_dist` layering:
 //! `do_setup/7` (initiator) and `accept_one/3` (acceptor).

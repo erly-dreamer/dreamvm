@@ -200,7 +200,7 @@ impl BlockingTransport for TlsStream {
 ///
 /// Owns the `TlsStream` transport and delegates all post-handshake I/O loop
 /// logic to the shared `erly_erldist_blocking::driver` module via
-/// [`BlockingDistState`]. The TLS-specific snapshot fields
+/// [`BlockingDistState`](erly_erldist_blocking::BlockingDistState). The TLS-specific snapshot fields
 /// (`tls_version`, `cipher_suite`) are cached at construction from the
 /// post-handshake stream state.
 ///

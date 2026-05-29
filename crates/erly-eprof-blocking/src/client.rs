@@ -173,7 +173,7 @@ impl<A: Adapter> EprofClient<A> {
     /// for a reply before returning [`EprofClientError::RpcTimeout`]).
     /// Defaults to [`DEFAULT_RPC_TIMEOUT`] (5s).
     ///
-    /// Note: `stop_profiling` and `analyze` always use [`ANALYZE_RPC_TIMEOUT`]
+    /// Note: `stop_profiling` and `analyze` always use `ANALYZE_RPC_TIMEOUT`
     /// (30s) regardless of this setting, because their run-time is bounded by
     /// the size of the traced MFA set rather than the caller's latency budget.
     pub fn rpc_timeout(&self) -> Duration {
@@ -183,7 +183,7 @@ impl<A: Adapter> EprofClient<A> {
     /// Set the per-call RPC timeout. Tool builders tune this to their
     /// deployment. Applies to every subsequent query on this client,
     /// except `stop_profiling` and `analyze` which always use
-    /// [`ANALYZE_RPC_TIMEOUT`].
+    /// `ANALYZE_RPC_TIMEOUT`.
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
         self.0.set_rpc_timeout(timeout);
     }

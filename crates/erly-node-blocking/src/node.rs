@@ -204,13 +204,13 @@ fn accept_tls_with_timeout(
 /// A Rust-side BEAM distribution node.
 ///
 /// Owns the TCP listener, EPMD registration (via the held listener), and a
-/// shared [`NodeCore`] (behind `Rc<RefCell<>>`) that holds the process
+/// shared `NodeCore` (behind `Rc<RefCell<>>`) that holds the process
 /// registry, named-process registry, the peer registry, the mailbox manager,
 /// and the link and monitor registries. Drive the node's lifecycle via
 /// [`Node::poll`].
 ///
 /// The split between `Node` (listener / EPMD / lifecycle) and the shared
-/// [`NodeCore`] (routing + registries) exists so that Node-hosted client
+/// `NodeCore` (routing + registries) exists so that Node-hosted client
 /// state machines (ADR 0025 `Node::start_X`) can share access to the
 /// routing machinery through an internal `NodePeerHandle` without exclusively
 /// borrowing the whole `Node`. The `Rc<RefCell<>>` makes `Node` `!Send`,
@@ -511,13 +511,13 @@ impl Node {
     /// Whether `pid` refers to a live process from this node's perspective.
     ///
     /// This is erly's analog of OTP's `is_process_alive/1`. For a LOCAL pid
-    /// (see [`is_local_pid`]), returns whether it currently has a subscribed
+    /// (see [`is_local_pid`](Self::is_local_pid)), returns whether it currently has a subscribed
     /// mailbox. For a REMOTE pid, returns `true`: liveness is the owning
     /// node's responsibility. OTP's `global:where/1` returns remote pids
     /// without a liveness check (`global.erl:2070-2082`).
     ///
     /// NOTE: erly models a live local process as one with a subscribed
-    /// mailbox. A local pid that was allocated (via [`local_pid`]) but never
+    /// mailbox. A local pid that was allocated (via [`local_pid`](Self::local_pid)) but never
     /// subscribed reads as not alive.
     ///
     /// This is a read-only operation: it never mutates node state.

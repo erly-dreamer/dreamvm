@@ -38,7 +38,7 @@ pub enum StepResult {
 pub struct DriverConfig {
     /// Maximum outbound messages drained per [`AsyncRpcDriver::step`] call.
     /// Bounds command-intake latency under a large outbound burst.
-    /// Default: [`DEFAULT_MAX_OUTBOUND_PER_STEP`].
+    /// Default: `DEFAULT_MAX_OUTBOUND_PER_STEP`.
     pub max_outbound_per_step: usize,
     /// How proactively `step()` cleans up pending entries whose
     /// `oneshot::Receiver` has been dropped.

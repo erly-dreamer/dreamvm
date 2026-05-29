@@ -1,4 +1,4 @@
-//! `PipeWaker` -- eventfd / socketpair-based interrupt for [`Adapter::poll`].
+//! `PipeWaker` -- eventfd / socketpair-based interrupt for [`Adapter::poll`](erly_erldist::Adapter::poll).
 //!
 //! Implements the waker half of ADR 0030's `Adapter::waker()` contract.
 //!
@@ -201,7 +201,7 @@ mod platform {
 // select(2) helpers used in DistConnection::poll
 // ---------------------------------------------------------------------------
 
-/// Build a `nix` [`TimeVal`] from a [`Duration`].
+/// Build a `nix` `TimeVal` from a [`Duration`].
 ///
 /// Clamps to zero if the duration would be negative (impossible with
 /// `std::time::Duration` but explicit for clarity). Uses microseconds for

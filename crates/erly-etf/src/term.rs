@@ -77,7 +77,8 @@ pub enum Term {
     ///
     /// The payload byte is the per-message internal reference index
     /// (0..N-1 from the distribution header's ref list).  The decoders
-    /// ([`decode_term`] and [`decode_term_resolving_cache_refs`]) never
+    /// ([`decode_term`](crate::decode_term) and
+    /// [`decode_term_resolving_cache_refs`](crate::decode_term_resolving_cache_refs)) never
     /// produce this variant directly; it is available for callers that
     /// construct or inspect terms containing unresolved cache refs.
     AtomCacheRef(u8),

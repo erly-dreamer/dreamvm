@@ -33,7 +33,7 @@ const DETS_FIXTURE_NAMES: &[&str] = &[
 ];
 
 /// Erlang escript source that produces one fixture .dets file per
-/// invocation. Argv[0] selects the scenario; argv[1] is the output path.
+/// invocation. `argv[0]` selects the scenario; `argv[1]` is the output path.
 const DETS_GEN_ERL: &str = include_str!("../../oracles/dets/gen.erl");
 
 /// Generate all three DETS fixture files.

@@ -13,7 +13,7 @@ use erly_tracer_client::TracerError;
 /// [`TraceSession`](crate::TraceSession).
 #[derive(Debug, thiserror::Error)]
 pub enum TraceClientError {
-    /// Connect / dist-handshake failure during [`TraceClient::connect`].
+    /// Connect / dist-handshake failure during [`TraceClient::connect`](crate::TraceClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
     /// Mid-session control-plane error from the underlying [`Adapter`].

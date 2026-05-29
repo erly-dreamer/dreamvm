@@ -19,7 +19,7 @@ use crate::options::{AcceptDecision, AcceptOptions};
 /// A listening Erlang distribution node that accepts incoming connections.
 ///
 /// Created by [`crate::bind`]. Keeps the EPMD registration alive via the
-/// held [`EpmdRegistration`]; dropping `DistListener` deregisters the node.
+/// held [`EpmdRegistration`](erly_epmd_blocking::EpmdRegistration); dropping `DistListener` deregisters the node.
 ///
 /// Drive via [`DistListener::accept`] or [`DistListener::accept_with_timeout`].
 pub struct DistListener {

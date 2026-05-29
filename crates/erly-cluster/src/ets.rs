@@ -568,7 +568,7 @@ fn parse_fixation(t: Term) -> Result<Option<EtsFixation>, ReplyParseError> {
 /// # Companion requirement
 ///
 /// The `erly_companion` module must be loaded on the peer node before
-/// calling this verb. The [`Session::ets_first_keys`] ergonomics layer
+/// calling this verb. The [`Session::ets_first_keys`](crate::Session::ets_first_keys) ergonomics layer
 /// performs a `code:which/1` probe before issuing the call and surfaces
 /// [`ClusterError::CompanionRequired`] when the module is absent.
 ///

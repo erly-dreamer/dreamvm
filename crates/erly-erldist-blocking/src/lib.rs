@@ -1,6 +1,6 @@
 //! Synchronous TCP adapter for `erly-erldist`.
 //!
-//! Drives the sans-io [`Handshake`] and [`Connection`] state machines over
+//! Drives the sans-io [`Handshake`](erly_erldist::Handshake) and [`Connection`] state machines over
 //! `std::net::TcpStream`, owning the socket lifetime, the framing buffer,
 //! the keepalive (tick) timer, and write coalescing. No runtime, no async,
 //! no third-party socket abstractions.

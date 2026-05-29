@@ -207,7 +207,7 @@ pub enum HandshakeState {
     /// The machine is paused: the acceptor is asking whether to replace the
     /// existing connection. The consumer decides by calling `resolve_alive`:
     /// `true` claims the existing connection and continues with
-    /// [`AwaitingChallenge`]; `false` sends `"sfalse"` and transitions to
+    /// [`AwaitingChallenge`](Self::AwaitingChallenge); `false` sends `"sfalse"` and transitions to
     /// `Failed(ConnectionAliveDeclined)`.
     ///
     /// Reference: `dist_util.erl` `recv_status` ~line 1070 and
@@ -231,10 +231,11 @@ pub enum HandshakeState {
     /// Sent `send_status("alive")` to the initiator in the up_pending
     /// simultaneous-connect path; awaiting `recv_status_reply`.
     ///
-    /// Entered after the acceptor's consumer calls
-    /// [`Handshake::resolve_up_pending`]. The acceptor has sent `"alive"` on
-    /// the wire and is waiting for the initiator to reply `"true"` (proceed
-    /// with `send_challenge`) or `"false"` (abort with `PeerAbortedAlive`).
+    /// Entered automatically when the `recv_name` frame arrives on an
+    /// acceptor that was marked via [`Handshake::mark_up_pending`]. The
+    /// acceptor has sent `"alive"` on the wire and is waiting for the
+    /// initiator to reply `"true"` (proceed with `send_challenge`) or
+    /// `"false"` (abort with `PeerAbortedAlive`).
     ///
     /// Reference: `dist_util.erl` `do_alive/1` ~line 385-388 and
     /// `recv_status_reply/1` ~line 1092.
@@ -250,7 +251,7 @@ pub enum HandshakeState {
     /// needed, then calls `resolve_pending()` to emit `WriteBytes(ack)` +
     /// `HandshakeComplete`.
     ///
-    /// Entered after [`AwaitingChallengeReply`] processes a valid
+    /// Entered after [`AwaitingChallengeReply`](Self::AwaitingChallengeReply) processes a valid
     /// `recv_challenge_reply` when `up_pending` is set.
     ///
     /// Reference: `dist_util.erl:237-240` (up_pending branch before
@@ -371,19 +372,14 @@ pub enum HandshakeEvent {
         peer: NodeName,
     },
 
-    /// The acceptor determined a simultaneous-connect up_pending condition
-    /// and is waiting for the consumer to decide whether to enter the
-    /// up_pending path via [`Handshake::resolve_up_pending`].
+    /// The acceptor entered the simultaneous-connect up_pending path.
     ///
-    /// The state machine transitions to a paused state
-    /// ([`HandshakeState::AwaitingAliveDecision`] on the acceptor side).
-    /// The adapter must call [`Handshake::resolve_up_pending`]:
-    ///
-    /// - `resolve_up_pending(true)` -- enter the up_pending path; emits
-    ///   `WriteBytes("salive")` and transitions to
-    ///   [`HandshakeState::AwaitingAliveReply`].
-    /// - `resolve_up_pending(false)` -- send `"nok"` and fail with
-    ///   `PeerStatusNok`.
+    /// Emitted on an acceptor marked via [`Handshake::mark_up_pending`] when
+    /// the `recv_name` frame arrives. The state machine has already sent
+    /// `WriteBytes("salive")` (the `"alive"` status) and transitioned to
+    /// [`HandshakeState::AwaitingAliveReply`]; this event carries the peer's
+    /// identity for the consumer's bookkeeping. No further resolution call is
+    /// required -- the machine drives the initiator's reply automatically.
     ///
     /// Reference: `dist_util.erl` `mark_pending/1` ~line 326-368,
     /// `up_pending` branch, and `do_alive/1` ~line 385-388.

@@ -2,7 +2,7 @@
 
 use erly_etf::Term;
 
-/// The reply returned by [`AsyncGenServer::handle_call`].
+/// The reply returned by [`AsyncGenServer::handle_call`](crate::AsyncGenServer::handle_call).
 pub enum CallReply<S> {
     /// Reply immediately and continue with the new state.
     ///
@@ -35,7 +35,7 @@ pub enum CallReply<S> {
     },
 }
 
-/// The reply returned by [`AsyncGenServer::handle_cast`].
+/// The reply returned by [`AsyncGenServer::handle_cast`](crate::AsyncGenServer::handle_cast).
 pub enum CastReply<S> {
     /// Continue with the new state.
     Continue {
@@ -51,7 +51,7 @@ pub enum CastReply<S> {
     },
 }
 
-/// The reply returned by [`AsyncGenServer::handle_info`].
+/// The reply returned by [`AsyncGenServer::handle_info`](crate::AsyncGenServer::handle_info).
 pub enum InfoReply<S> {
     /// Continue with the new state.
     Continue {

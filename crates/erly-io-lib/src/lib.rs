@@ -7,12 +7,12 @@
 //!
 //! # Entry points
 //!
-//! - [`format`] -- `io_lib:format/2` / `fwrite/2`: interpret a format string
+//! - [`format`](fn@format) -- `io_lib:format/2` / `fwrite/2`: interpret a format string
 //!   against a list of term arguments. The full control-sequence set is
 //!   supported (`~c ~f ~e ~g ~s ~w ~p ~W ~P ~B ~b ~x ~X ~# ~+ ~n ~i ~~`)
 //!   with field-width / precision / pad-char / left-adjust modifiers, the
 //!   `~*` argument-supplied numeric modifier, and the `t` / `l` modifiers.
-//! - [`write`] -- `io_lib:write/1`: the canonical non-pretty term rendering.
+//! - [`write`](fn@write) -- `io_lib:write/1`: the canonical non-pretty term rendering.
 //! - [`write_limited`] -- `io_lib:write/2`: depth-limited `write`.
 //!
 //! # Faithfulness

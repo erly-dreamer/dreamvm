@@ -80,7 +80,7 @@ pub enum NodeError {
     /// A message or spawn-reply could not be dispatched.
     ///
     /// The typed [`PeerConnError`] source is preserved so callers can
-    /// downcast via [`Error::source`] to recover the underlying plaintext
+    /// downcast via [`Error::source`](std::error::Error::source) to recover the underlying plaintext
     /// or TLS error rather than reading a stringified summary.
     #[error("dispatch failed: {reason}")]
     DispatchFailed {

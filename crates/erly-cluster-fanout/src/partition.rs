@@ -4,7 +4,7 @@ use erly_symbols::NodeName;
 
 /// Point-in-time snapshot of cluster-membership agreement.
 ///
-/// Built by [`FleetSession::partition_view`] from each peer's
+/// Built by [`FleetSession::partition_view`](crate::FleetSession::partition_view) from each peer's
 /// `erlang:nodes()` view. `views_by_node` preserves the raw per-peer
 /// `nodes()` output verbatim (so consumers see exactly what each peer
 /// reported); the derived `consensus_set` and `disagreement` treat every

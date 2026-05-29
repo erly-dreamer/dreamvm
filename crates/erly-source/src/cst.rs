@@ -1,6 +1,6 @@
 //! Rowan green-tree construction from a tree-sitter parse.
 //!
-//! The entry point is [`build_green_tree`]. It walks the tree-sitter tree
+//! The entry point is `build_green_tree`. It walks the tree-sitter tree
 //! pre-order and produces:
 //!
 //! - A [`rowan::GreenNode`] whose structure mirrors the tree-sitter tree
@@ -26,7 +26,8 @@
 ///
 /// The numeric value is a stable hash of the corresponding tree-sitter kind
 /// string. Consumer code should not match on numeric values; use
-/// [`ParsedSource::kind_strings`] for grammar-level classification.
+/// [`ParsedSource`](crate::ParsedSource)'s `kind_strings` field for
+/// grammar-level classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SyntaxKind(pub u16);
 

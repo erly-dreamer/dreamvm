@@ -76,7 +76,7 @@ pub trait LocalAsyncAdapter {
     /// (`spawn_request`) entry points. A connection that did not negotiate
     /// `DFLAG_SPAWN` (`dist_util.erl`; mandatory for erpc since OTP 23) must
     /// not be handed to erpc methods, and the driver constructs its
-    /// [`Rpc`](erly_rpc::Rpc) state machine accordingly.
+    /// `erly_rpc::Rpc` state machine accordingly.
     ///
     /// This is a per-connection protocol fact every adapter already knows
     /// from its completed handshake; it does no I/O.

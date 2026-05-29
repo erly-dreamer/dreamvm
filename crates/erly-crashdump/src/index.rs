@@ -6,7 +6,7 @@ use std::collections::HashMap;
 /// Bloom-filter-based hints recording which atom names appear in each
 /// term-decoded section.
 ///
-/// Built during [`build_index`] at near-zero cost (one byte-scan per
+/// Built during `build_index` at near-zero cost (one byte-scan per
 /// section body for `A<hex_len>:<name>` tokens). Used by
 /// [`crate::CrashDump::sections_containing_atom`] to skip sections
 /// that provably do not contain a target atom.
@@ -205,7 +205,7 @@ impl<'a> SectionIndex<'a> {
 
     /// All sections with the given tag, in source order.
     ///
-    /// O(1) lookup via the secondary index built during [`build_index`].
+    /// O(1) lookup via the secondary index built during `build_index`.
     /// Returns an empty slice when no sections carry the tag.
     ///
     /// Contrast with [`SectionIndex::iter_sections`] which is O(n) per call

@@ -49,7 +49,7 @@ pub enum FprofTokioClientError {
     /// `profiling_file`, `not_profiling`, `not_supported`, `empty_trace`,
     /// `unknown_request`, and file-open failures -- these are the
     /// function's contract, not malformed replies, so they get their own
-    /// variant rather than collapsing into [`UnexpectedReply`]. The reason
+    /// variant rather than collapsing into [`UnexpectedReply`](Self::UnexpectedReply). The reason
     /// stays a [`Term`] because fprof's reason set is open (`result/1`
     /// wraps arbitrary reasons). The `{'EXIT', _}` leg is surfaced as
     /// [`BadRpc`](Self::BadRpc) by `rpc:call/4`'s exit wrapping.

@@ -77,7 +77,7 @@ where
     /// Build a `ClusterClient` from caller-supplied parts.
     ///
     /// Composition point for non-default adapters: tests substitute a
-    /// recording [`erly_otp_harness::mock::MockAdapter`]; Node-bound
+    /// recording `erly_otp_harness::mock::MockAdapter`; Node-bound
     /// constructors (per ADR 0025, on `erly-node-blocking`) build the adapter and
     /// `Rpc` themselves, then call this.
     ///

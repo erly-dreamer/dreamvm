@@ -5,7 +5,7 @@
 //! drives it by calling `session.next_event().await` in a loop.
 //!
 //! The async counterpart of `erly-trace-blocking`. Control-plane RPCs
-//! (setup and teardown) use [`AsyncClient`] from `erly-rpc-tokio`. The
+//! (setup and teardown) use [`AsyncClient`](erly_rpc_tokio::AsyncClient) from `erly-rpc-tokio`. The
 //! tracer data stream is a blocking `std::net::TcpStream` driven inside
 //! `tokio::task::spawn_blocking`; v0.1 does not require an async `Read`
 //! adapter for `erly-tracer-client`.

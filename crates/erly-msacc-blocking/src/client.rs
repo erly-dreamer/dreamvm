@@ -110,7 +110,7 @@ impl<A: Adapter> MsaccClient<A> {
     ///
     /// The remote BEAM blocks for `duration`; the per-call RPC timeout
     /// is the underlying envelope timeout (5s default) plus `duration`.
-    /// Returns [`MsaccData`] of kind [`MsaccKind::Data`].
+    /// Returns [`MsaccData`] of kind [`MsaccKind::Data`](crate::MsaccKind::Data).
     ///
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
     /// [`MsaccClientError::InvalidWindow`] without sending any RPC.
@@ -158,7 +158,7 @@ impl<A: Adapter> MsaccClient<A> {
     ///
     /// Useful when accounting was already running on the remote and the
     /// consumer just wants a snapshot. Returns [`MsaccData`] of kind
-    /// [`MsaccKind::Data`].
+    /// [`MsaccKind::Data`](crate::MsaccKind::Data).
     pub fn stats(&mut self) -> Result<MsaccData, MsaccClientError> {
         let reply = self.0.run_rpc(encode_stats_call())?;
         decode_stats_reply(reply)

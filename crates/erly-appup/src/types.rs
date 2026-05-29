@@ -227,7 +227,7 @@ pub enum SuspendTimeout {
     Infinity,
     /// Explicit milliseconds. OTP says `int() > 0`; we use [`NonZeroU64`]
     /// which makes the constraint structurally enforced. Erlang bignums that
-    /// overflow `u64` surface as [`AppupError::BadInstructionField`].
+    /// overflow `u64` surface as [`AppupError::BadInstructionField`](crate::AppupError::BadInstructionField).
     ///
     /// [`NonZeroU64`]: std::num::NonZeroU64
     Millis(std::num::NonZeroU64),

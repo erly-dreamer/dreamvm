@@ -19,12 +19,12 @@
 //!
 //! [`GlobalHost`] also handles the `global` protocol handshake messages that
 //! arrive via `NodeEvent::GlobalProtocol`. The node should be configured with
-//! [`GlobalStrategy::HonestStub`] (the default) so that peer `global:sync`
+//! [`GlobalStrategy::HonestStub`](erly_node_blocking::GlobalStrategy::HonestStub) (the default) so that peer `global:sync`
 //! requests are replied to with "no names", which is truthful for a local-only
-//! registry. Alternatively, configure [`GlobalStrategy::Refuse`] to decline
+//! registry. Alternatively, configure [`GlobalStrategy::Refuse`](erly_node_blocking::GlobalStrategy::Refuse) to decline
 //! cluster participation entirely.
 //!
-//! Do NOT configure [`GlobalStrategy::Custom`] alongside `GlobalHost` unless
+//! Do NOT configure [`GlobalStrategy::Custom`](erly_node_blocking::GlobalStrategy::Custom) alongside `GlobalHost` unless
 //! you understand the interaction: `GlobalHost::handle_node_events` will
 //! shadow any `GlobalProtocol` events already handled by a `Custom` strategy.
 //!

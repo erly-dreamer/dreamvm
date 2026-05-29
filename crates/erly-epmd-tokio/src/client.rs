@@ -240,7 +240,7 @@ impl EpmdClient {
     /// reads until EOF (the daemon closes after replying), and decodes the
     /// response.
     ///
-    /// Times out after [`REPLY_TIMEOUT`] if the daemon does not reply.
+    /// Times out after `REPLY_TIMEOUT` if the daemon does not reply.
     ///
     /// Cancellation-safe.
     pub async fn port_please(&self, name: &str) -> Result<PortResponse, EpmdTokioError> {
@@ -266,7 +266,7 @@ impl EpmdClient {
     /// with. Mirrors OTP's `get_epmd_port()` cross-check in
     /// `erl_epmd.erl:664-671`.
     ///
-    /// Times out after [`REPLY_TIMEOUT`] if the daemon does not reply.
+    /// Times out after `REPLY_TIMEOUT` if the daemon does not reply.
     ///
     /// Cancellation-safe.
     pub async fn names(&self) -> Result<NamesResponse, EpmdTokioError> {
@@ -296,7 +296,7 @@ impl EpmdClient {
     /// bytes, and decodes the response. The daemon replies `b"OK"` when it
     /// accepts the kill (no nodes registered) or `b"NO"` otherwise.
     ///
-    /// Times out after [`REPLY_TIMEOUT`] if the daemon does not reply.
+    /// Times out after `REPLY_TIMEOUT` if the daemon does not reply.
     ///
     /// Cancellation-safe.
     pub async fn kill(&self) -> Result<KillResponse, EpmdTokioError> {
@@ -324,7 +324,7 @@ impl EpmdClient {
     /// Returns `EpmdTokioError::RegistrationRejected` if the daemon refuses
     /// the name (typically a duplicate node name).
     ///
-    /// Times out after [`REPLY_TIMEOUT`] if the daemon does not reply.
+    /// Times out after `REPLY_TIMEOUT` if the daemon does not reply.
     ///
     /// Cancellation-safe.
     pub async fn register(

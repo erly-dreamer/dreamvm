@@ -17,7 +17,7 @@ use std::num::NonZeroUsize;
 pub enum PoolLayout {
     /// One tokio task per peer (default).
     ///
-    /// Each peer's [`crate::actor::PeerActor`] runs independently in
+    /// Each peer's `actor::PeerActor` runs independently in
     /// `tokio::spawn`. Per-peer memory is ~2-10KB (task header + state).
     /// Scales to ~100K peers/process before task-header overhead dominates.
     #[default]

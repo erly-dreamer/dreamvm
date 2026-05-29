@@ -90,7 +90,7 @@ impl std::error::Error for VerifyError {
 ///
 /// Called *after* rustls's built-in X.509 chain validation passes. An `Err`
 /// return or a `panic!` inside the implementation both surface as
-/// [`TlsDistTokioError::TlsCertVerification`]; the connection is dropped
+/// [`TlsDistTokioError::TlsCertVerification`](crate::TlsDistTokioError::TlsCertVerification); the connection is dropped
 /// before the dist handshake starts.
 pub trait ServerCertVerifier: Send + Sync {
     /// Verify the server's leaf certificate and intermediate chain.

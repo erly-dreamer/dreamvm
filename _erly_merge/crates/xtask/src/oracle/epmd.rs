@@ -3,10 +3,10 @@
 //! The probe starts a real epmd on a non-default port (14369) per scenario,
 //! executes the operation, captures the exact bytes exchanged, then kills the
 //! daemon. The xtask serialises the curated inputs to TSV and passes them to
-//! the probe; each output line is <description>\t<req_hex>\t<resp_hex>.
+//! the probe; each output line is `<description>\t<req_hex>\t<resp_hex>`.
 //!
 //! TSV format consumed by probe.erl:
-//!   <desc>\top=<op>\t<key=value>...\tpreregister:<name>:<port>,...
+//!   `<desc>\top=<op>\t<key=value>...\tpreregister:<name>:<port>,...`
 //! where the preregister token is always the last token and "preregister:"
 //! (no nodes) encodes an empty preregister list.
 

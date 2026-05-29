@@ -11,8 +11,8 @@
 //! # Arena BDD manager (ADR 0027)
 //!
 //! Every type is encoded as a binary decision diagram (BDD) over
-//! [`AtomKind`](kind::AtomKind) decisions. A [`Type`](ctx::Type) is a
-//! `Copy` newtype over a `u32` index into a [`TypeCtx`](ctx::TypeCtx)
+//! [`AtomKind`] decisions. A [`Type`] is a
+//! `Copy` newtype over a `u32` index into a [`TypeCtx`]
 //! arena; equality is index comparison and structural sharing is the
 //! unique-table's job. The ctx owns the unique-table (hash-cons), the
 //! computed-table (memoised apply results), the user-type / opaque body
@@ -26,8 +26,8 @@
 //! types (`Atom` / `Mfa` / `TypeRef`; ADR 0004). Sans-io, salsa-free,
 //! no logging (ADR 0002 / 0003).
 //!
-//! A [`Type`](ctx::Type) index is only meaningful against the
-//! [`TypeCtx`](ctx::TypeCtx) that minted it. Mixing indices from two
+//! A [`Type`] index is only meaningful against the
+//! [`TypeCtx`] that minted it. Mixing indices from two
 //! contexts is a construction bug; debug builds assert against it.
 
 #![forbid(unsafe_code)]

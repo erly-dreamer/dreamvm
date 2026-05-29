@@ -55,7 +55,7 @@ pub fn mix_deps_tree(root: &Path) -> Result<DepTree, ProbeError> {
 ///
 /// Accepts both real UTF-8 box-drawing characters and the `\x{NNNN}` literal
 /// escape form (produced when the Erlang VM runs in Latin-1 locale); both
-/// forms are decoded via [`crate::latin1_escape::decode_latin1_escapes`]
+/// forms are decoded via `latin1_escape::decode_latin1_escapes`
 /// before parsing.
 pub fn parse_mix_deps_tree(text: &str) -> Result<DepTree, ParseError> {
     // Strip ANSI escape sequences before decoding. Mix's interactive output

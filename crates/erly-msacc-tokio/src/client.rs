@@ -120,7 +120,7 @@ impl<A: AsyncAdapter + Send + 'static> MsaccTokioClient<A> {
     ///
     /// The remote BEAM blocks for `duration`; the per-call RPC timeout
     /// for the start leg is the underlying base timeout plus `duration`.
-    /// Returns [`MsaccData`] of kind [`MsaccKind::Data`].
+    /// Returns [`MsaccData`] of kind [`MsaccKind::Data`](crate::MsaccKind::Data).
     ///
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
     /// [`MsaccTokioClientError::InvalidWindow`] without sending any RPC.
@@ -171,7 +171,7 @@ impl<A: AsyncAdapter + Send + 'static> MsaccTokioClient<A> {
     ///
     /// Useful when accounting was already running on the remote and the
     /// consumer just wants a snapshot. Returns [`MsaccData`] of kind
-    /// [`MsaccKind::Data`].
+    /// [`MsaccKind::Data`](crate::MsaccKind::Data).
     pub async fn stats(&self) -> Result<MsaccData, MsaccTokioClientError> {
         let reply = self.0.run_rpc(encode_stats_call()).await?;
         decode_stats_reply(reply)

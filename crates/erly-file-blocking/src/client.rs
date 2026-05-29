@@ -98,7 +98,7 @@ impl<A: Adapter> FileClient<A> {
     /// Read a remote file via `file:read_file(Path)`.
     ///
     /// Returns the raw byte contents on success. Applies a default cap of
-    /// [`DEFAULT_MAX_BYTES`] (16 MiB). Use [`read_file_with_max`] to
+    /// `DEFAULT_MAX_BYTES` (16 MiB). Use [`read_file_with_max`] to
     /// override the cap.
     ///
     /// Returns `Err(FileClientError::Codec(FileError::Posix { reason: Enoent }))` when

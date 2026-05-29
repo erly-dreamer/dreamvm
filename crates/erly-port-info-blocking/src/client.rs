@@ -100,7 +100,7 @@ impl<A: Adapter> PortInfoClient<A> {
     /// Returns the typed proplist for the given port.
     ///
     /// Returns `Err(PortInfoClientError::PortDead { port })` when OTP returns
-    /// `undefined` (the port is not open). Use [`info_item`] if you only need
+    /// `undefined` (the port is not open). Use [`info_item`](Self::info_item) if you only need
     /// one key and prefer a `None` signal for dead ports.
     ///
     /// Reference: `erts/preloaded/src/erlang.erl:12248-12267`.

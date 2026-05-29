@@ -54,7 +54,7 @@ pub enum DecodeError {
     /// the input. The standalone `term_to_binary/1` form has a
     /// single term followed by EOF; trailing bytes signal a framing
     /// mistake or concatenated payload that the caller should
-    /// handle via [`decode_term`] instead.
+    /// handle via [`decode_term`](crate::decode_term) instead.
     TrailingBytes(usize),
     /// A `COMPRESSED` term's decompressed byte count exceeded the
     /// 32 MiB cap that OTP enforces.

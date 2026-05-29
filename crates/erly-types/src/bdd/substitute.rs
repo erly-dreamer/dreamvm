@@ -189,7 +189,7 @@ const SUBSTITUTE_DEPTH_LIMIT: u32 = 32;
 /// analysing module `M` sees `Opaque(M, ...)` as its body directly, so the
 /// emptiness machinery operates on the concrete shape rather than the
 /// nominal opaque atom. Out-of-module opaques pass through. Body-expansion
-/// depth is capped at [`SUBSTITUTE_DEPTH_LIMIT`].
+/// depth is capped at `SUBSTITUTE_DEPTH_LIMIT`.
 pub fn substitute_in_module_opaques(ctx: &TypeCtx, t: Type, current_module: &ModuleRef) -> Type {
     if ctx.no_active_body() {
         return t;

@@ -1,8 +1,8 @@
 //! `net_kernel` query host for `erly-node-blocking`.
 //!
-//! [`NetKernelHost`] processes [`NodeEvent::NetKernelQuery`] events from the
+//! [`NetKernelHost`] processes [`NodeEvent::NetKernelQuery`](erly_node_blocking::NodeEvent::NetKernelQuery) events from the
 //! consumer's drive loop and surfaces them as typed [`NetKernelEvent`] values.
-//! The node (configured with [`NetKernelStrategy::Participate`]) handles the
+//! The node (configured with [`NetKernelStrategy::Participate`](erly_node_blocking::NetKernelStrategy::Participate)) handles the
 //! actual wire replies; this crate provides the consumer with a typed view of
 //! each query for observability, logging, or custom post-processing.
 //!

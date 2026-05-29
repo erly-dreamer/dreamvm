@@ -104,7 +104,7 @@ pub enum SysReply<S> {
 
 /// Callback trait for a blocking gen_server-style process.
 ///
-/// Implement this trait and call [`spawn_genserver`] to host the process.
+/// Implement this trait and call [`spawn_genserver`](crate::spawn_genserver) to host the process.
 /// The drive loop runs on a thread you supply and calls these callbacks for
 /// each inbound event.
 ///

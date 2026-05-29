@@ -90,7 +90,7 @@ where
     /// Build a `ClusterTokioClient` from caller-supplied parts.
     ///
     /// Composition point for non-default adapters: tests substitute a
-    /// [`erly_otp_harness::mock_async::MockAsyncAdapter`]; Node-bound
+    /// `erly_otp_harness::mock_async::MockAsyncAdapter`; Node-bound
     /// constructors (per ADR 0025, on `erly-node-tokio`) build the adapter and
     /// `Rpc` themselves, then call this.
     ///

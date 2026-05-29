@@ -1,6 +1,6 @@
 //! Tokio async adapter for `erly-erldist`.
 //!
-//! Drives the sans-io [`Handshake`] and [`Connection`] state machines over
+//! Drives the sans-io [`Handshake`](erly_erldist::Handshake) and [`Connection`] state machines over
 //! `tokio::net::TcpStream`, owning the socket lifetime, the framing buffer,
 //! the keepalive (tick) timer, and write coalescing. No blocking I/O, no
 //! `std::net` socket types.

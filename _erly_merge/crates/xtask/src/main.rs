@@ -1,5 +1,6 @@
 //! xtask: repository maintenance commands for the erly workspace.
 //!
+//! ```text
 //! Usage: cargo xtask <subcommand>
 //!
 //! Subcommands:
@@ -394,6 +395,7 @@
 //!                              If `mise` is not on PATH the command prints a clear
 //!                              message and exits 0 so CI environments without mise
 //!                              are not hard-blocked.
+//! ```
 
 #![forbid(unsafe_code)]
 

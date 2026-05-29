@@ -22,7 +22,7 @@ use crate::spec::{ChildEntry, ChildSpec, ChildType, Modules, RestartType, Shutdo
 /// # Drive loop integration
 ///
 /// The supervisor does not own a thread. The consumer drives it by calling
-/// [`SupervisorHost::handle_mailbox_events`] from within their poll loop:
+/// [`SupervisorHost::handle_mailbox_event`] from within their poll loop:
 ///
 /// ```ignore
 /// loop {

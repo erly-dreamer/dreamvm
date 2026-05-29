@@ -385,7 +385,7 @@ pub struct EpmdGuard {
 impl EpmdGuard {
     /// Spawn `epmd -daemon -port <port>`. Returns `None` if the spawn
     /// itself fails (e.g. `epmd` not on PATH). The caller is expected
-    /// to follow up with [`poll_epmd_for_node`] (or any equivalent
+    /// to follow up with `poll_epmd_for_node` (or any equivalent
     /// EPMD round trip) to confirm the daemon is listening; this
     /// constructor does not block on readiness.
     pub fn start(port: u16) -> Option<Self> {

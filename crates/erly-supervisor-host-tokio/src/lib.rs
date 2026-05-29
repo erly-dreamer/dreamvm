@@ -1,7 +1,7 @@
 //! Local supervisor tree hosted by `erly-node-tokio`.
 //!
 //! A [`SupervisorHost`] manages a set of child processes living under a
-//! tokio [`Node`]. It monitors each child via `Node::monitor` and reacts to
+//! tokio [`Node`](erly_node_tokio::Node). It monitors each child via `Node::monitor` and reacts to
 //! `MonitorDown` events by restarting children according to the configured
 //! [`RestartStrategy`]. Restart intensity (max restarts in a sliding window)
 //! is enforced per OTP `supervisor.erl` semantics.
@@ -22,12 +22,12 @@
 //! - [`RestartStrategy::SimpleOneForOne`] -- all children share one spec;
 //!   dynamically started, each restarted independently (like `one_for_one`).
 //!
-//! # Child types
+//! # Restart types
 //!
-//! - [`ChildType::Permanent`] -- always restarted.
-//! - [`ChildType::Transient`] -- restarted only on abnormal exit
+//! - [`RestartType::Permanent`] -- always restarted.
+//! - [`RestartType::Transient`] -- restarted only on abnormal exit
 //!   (reason != `normal` and reason != `shutdown`).
-//! - [`ChildType::Temporary`] -- never restarted; the spec is removed on exit.
+//! - [`RestartType::Temporary`] -- never restarted; the spec is removed on exit.
 //!
 //! # Drive loop
 //!
