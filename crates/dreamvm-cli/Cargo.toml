@@ -14,6 +14,9 @@ path = "src/main.rs"
 dreamvm = { path = "../dreamvm" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+# Runtime code search path: -pa/-pz/ERL_LIBS resolve a module name to a .beam
+# on disk (ADR 0010). Layer 7 dep, downward from the CLI at layer 9.
+dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }

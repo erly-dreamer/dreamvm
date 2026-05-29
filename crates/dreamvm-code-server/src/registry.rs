@@ -40,6 +40,8 @@ use dreamvm_process::{ExitReason, ProcessTable, Signal};
 use erly_symbols::{Atom, Pid as ErlPid};
 use thiserror::Error;
 
+use crate::code_path::CodePath;
+
 // ---------------------------------------------------------------------------
 // ModuleGeneration
 // ---------------------------------------------------------------------------
@@ -123,6 +125,27 @@ pub enum LoadResult {
 }
 
 // ---------------------------------------------------------------------------
+// EnsureLoaded
+// ---------------------------------------------------------------------------
+
+/// Outcome of [`CodeServer::ensure_loaded`].
+///
+/// OTP: `code:ensure_loaded/1` returns `{module, Module}` whether the module
+/// was already loaded or freshly loaded; we distinguish the two for
+/// observability while preserving the BEAM-faithful "module is now loaded"
+/// post-condition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnsureLoaded {
+    /// The module was already loaded; no disk resolution was performed.
+    ///
+    /// OTP: `code:ensure_loaded/1` short-circuits when `is_loaded/1` is true
+    /// (`code.erl::ensure_loaded/1`, line 581).
+    AlreadyLoaded,
+    /// The module was resolved on the code path and lazily loaded from disk.
+    Loaded,
+}
+
+// ---------------------------------------------------------------------------
 // CodeServerError
 // ---------------------------------------------------------------------------
 
@@ -152,6 +175,41 @@ pub enum CodeServerError {
     /// Boot script parse or interpretation error.
     #[error("boot script error: {0}")]
     BootScript(String),
+
+    /// `code:ensure_loaded/1` could not find `<module>.beam` on the code path.
+    ///
+    /// OTP: `code:ensure_loaded/1` returns `{error, nofile}` when `which/1`
+    /// resolves to `non_existing` (`code.erl::ensure_loaded/1`, line 581;
+    /// `code_server.erl::try_load_module_*`).
+    #[error("no .beam file for module {0} on the code path")]
+    NoFile(String),
+
+    /// Reading the resolved `.beam` file from disk failed.
+    #[error("I/O error reading .beam for module {module}: {detail}")]
+    Io {
+        /// Module name being resolved.
+        module: String,
+        /// The underlying I/O error rendered as a string.
+        detail: String,
+    },
+
+    /// The resolved `.beam` bytes failed loader parsing.
+    #[error("BEAM parse error for module {module}: {detail}")]
+    Parse {
+        /// Module name being resolved.
+        module: String,
+        /// The loader's diagnostic.
+        detail: String,
+    },
+
+    /// IR lowering of the parsed module failed (unsupported opcode etc.).
+    #[error("IR lowering error for module {module}: {detail}")]
+    Lower {
+        /// Module name being resolved.
+        module: String,
+        /// The caller-supplied lowerer's diagnostic.
+        detail: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -224,6 +282,79 @@ impl CodeServer {
                 LoadResult::NotPurged
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Lazy on-disk loading (the code search path)
+    // -----------------------------------------------------------------------
+
+    /// Ensure `module` is loaded, resolving it lazily from the code path if
+    /// not already registered.
+    ///
+    /// This is DREAM's `code:ensure_loaded/1`. If the module already has a
+    /// `curr` generation, it returns [`EnsureLoaded::AlreadyLoaded`] without
+    /// touching the filesystem (OTP short-circuits on `is_loaded/1`,
+    /// `code.erl:581`). Otherwise it:
+    ///
+    /// 1. Resolves `<module>.beam` on `path` ([`CodePath::which`]). A miss is
+    ///    [`CodeServerError::NoFile`] (OTP `{error, nofile}`).
+    /// 2. Reads the file (synchronous `std::fs::read`).
+    /// 3. Parses it with `dreamvm_loader::parse_beam`.
+    /// 4. Lowers the `ModuleRepr` to a [`DreamModule`] via the caller-supplied
+    ///    `lower` closure. Lowering needs the VM's atom table and BIF resolver,
+    ///    which live above this crate; the closure threads them in without this
+    ///    crate depending on them.
+    /// 5. Registers both via [`CodeServer::load_module`].
+    ///
+    /// # Sync vs async I/O
+    ///
+    /// This path uses a synchronous file read. It is the eager-resolution
+    /// entry point (boot-time `primLoad`, `code:ensure_loaded/1` from a BIF).
+    /// The async, scheduler-friendly read for hot reload lives in
+    /// [`crate::async_loader::load_beam_file`]; callers on the scheduler hot
+    /// path use that and then call [`CodeServer::load_module`] directly.
+    ///
+    /// # The lowering closure error type
+    ///
+    /// `lower` returns `Result<DreamModule, E>` where `E: Display`. The
+    /// concrete error (typically `dreamvm_ir::IrError`) is rendered into
+    /// [`CodeServerError::Lower`] so this crate need not name the IR error
+    /// type in its public surface.
+    pub fn ensure_loaded<F, E>(
+        &mut self,
+        module: &Atom,
+        path: &CodePath,
+        lower: F,
+    ) -> Result<EnsureLoaded, CodeServerError>
+    where
+        F: FnOnce(&ModuleRepr) -> Result<DreamModule, E>,
+        E: std::fmt::Display,
+    {
+        if self.is_loaded(module) {
+            return Ok(EnsureLoaded::AlreadyLoaded);
+        }
+
+        let beam_path = path
+            .which(module)
+            .ok_or_else(|| CodeServerError::NoFile(module.as_str().to_string()))?;
+
+        let bytes = std::fs::read(&beam_path).map_err(|e| CodeServerError::Io {
+            module: module.as_str().to_string(),
+            detail: e.to_string(),
+        })?;
+
+        let repr = dreamvm_loader::parse_beam(&bytes).map_err(|e| CodeServerError::Parse {
+            module: module.as_str().to_string(),
+            detail: e.to_string(),
+        })?;
+
+        let dream_module = lower(&repr).map_err(|e| CodeServerError::Lower {
+            module: module.as_str().to_string(),
+            detail: e.to_string(),
+        })?;
+
+        self.load_module(Arc::new(dream_module), Arc::new(repr));
+        Ok(EnsureLoaded::Loaded)
     }
 
     // -----------------------------------------------------------------------

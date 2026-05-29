@@ -15,6 +15,12 @@ dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
+# Release-artifact parsers (ADR 0010): .boot via erly-boot-script (migration
+# off the hand-rolled reader), .app via erly-app-resource, sys.config/vm.args
+# via erly-config. DREAM consumes these; it does not reimplement them.
+erly-boot-script = { workspace = true }
+erly-config = { workspace = true }
+erly-app-resource = { workspace = true }
 thiserror = { workspace = true }
 # Async file I/O for non-blocking module loading (G3 Item 1).
 # tokio is an allowed dep at layer 7 per ADR 0002 (the sans-io discipline
@@ -25,6 +31,10 @@ tokio = { workspace = true }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+# Real on-disk loading tests lower a resolved ModuleRepr to a DreamModule;
+# dreamvm-ir::lower (already a runtime dep) needs an AtomLowerer (atom-table)
+# + a BifResolver, which dreamvm-bif-erlang's BifTable provides. Dev-only.
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 serde = { workspace = true }
 toml = { workspace = true }
 tokio = { workspace = true }

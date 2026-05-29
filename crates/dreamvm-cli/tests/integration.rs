@@ -301,3 +301,80 @@ fn run_help_exits_0() {
 fn inspect_help_exits_0() {
     dreamvm_cli().args(["inspect", "--help"]).assert().success();
 }
+
+// ---------------------------------------------------------------------------
+// `run` with the code search path (-pa / -pz / ERL_LIBS), ADR 0010 / D1.
+//
+// These prove the CLI resolves a bare module name to a `.beam` on disk via
+// the code path -- the on-disk loading the whole D1 chunk is about -- rather
+// than requiring an explicit file path.
+// ---------------------------------------------------------------------------
+
+/// Copy a committed fixture's bytes into a fresh temp dir as `<module>.beam`
+/// and return the dir. This is a genuine on-disk `ebin`-style directory the
+/// code path can search; the fixture bytes are real, loadable bytecode.
+fn ebin_dir_with(module: &str, fixture: &str) -> std::path::PathBuf {
+    let mut dir = std::env::temp_dir();
+    dir.push(format!(
+        "dreamvm-cli-pa-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bytes = dreamvm_test_fixtures::fixture_bytes(fixture);
+    std::fs::write(dir.join(format!("{module}.beam")), bytes).unwrap();
+    dir
+}
+
+#[test]
+fn run_resolves_module_from_pa_dir() {
+    // `factorial` lives only in the -pa dir; the positional arg is the bare
+    // module name, not a file path. The CLI must resolve it via the code path.
+    let ebin = ebin_dir_with("factorial", "factorial");
+    dreamvm_cli()
+        .args([
+            "run",
+            "--pa",
+            ebin.to_str().unwrap(),
+            "factorial",
+            "factorial:fact/1",
+            "20",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("2432902008176640000"));
+    let _ = std::fs::remove_dir_all(&ebin);
+}
+
+#[test]
+fn run_unresolvable_module_name_exits_3() {
+    // No file, no -pa dir holding it: load error.
+    dreamvm_cli()
+        .args(["run", "no_such_module", "no_such_module:f/0"])
+        .assert()
+        .failure()
+        .code(3);
+}
+
+#[test]
+fn run_explicit_file_still_works_with_pa_present() {
+    // An explicit existing file takes precedence over name resolution; the
+    // -pa flag is accepted but the file path wins (it exists).
+    let ebin = ebin_dir_with("factorial", "factorial");
+    dreamvm_cli()
+        .args([
+            "run",
+            "--pa",
+            ebin.to_str().unwrap(),
+            fixture_path("factorial").to_str().unwrap(),
+            "factorial:fact/1",
+            "5",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("120"));
+    let _ = std::fs::remove_dir_all(&ebin);
+}

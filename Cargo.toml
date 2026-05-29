@@ -69,6 +69,12 @@ erly-symbols = { path = "../erly/crates/erly-symbols" }
 erly-etf = { path = "../erly/crates/erly-etf" }
 erly-beam-format = { path = "../erly/crates/erly-beam-format" }
 erly-beam-disasm = { path = "../erly/crates/erly-beam-disasm" }
+# Release-artifact parsers consumed by dreamvm-code-server (ADR 0010): the
+# runtime code path migrates its hand-rolled .boot reader onto
+# erly-boot-script and ingests .app / sys.config / vm.args via these.
+erly-boot-script = { path = "../erly/crates/erly-boot-script" }
+erly-config = { path = "../erly/crates/erly-config" }
+erly-app-resource = { path = "../erly/crates/erly-app-resource" }
 
 # Build-time and runtime workspace deps. New entries land here as
 # crates require them; pinning is policy and the rationale belongs in

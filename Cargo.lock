@@ -898,6 +898,7 @@ dependencies = [
  "dreamvm",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
+ "dreamvm-code-server",
  "dreamvm-interp",
  "dreamvm-ir",
  "dreamvm-loader",
@@ -912,6 +913,7 @@ name = "dreamvm-code-server"
 version = "0.4.0"
 dependencies = [
  "dreamvm-atom-table",
+ "dreamvm-bif-erlang",
  "dreamvm-error",
  "dreamvm-ir",
  "dreamvm-loader",
@@ -920,6 +922,9 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
+ "erly-app-resource",
+ "erly-boot-script",
+ "erly-config",
  "erly-etf",
  "erly-symbols",
  "serde",
@@ -1287,6 +1292,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-app-resource"
+version = "0.0.0"
+dependencies = [
+ "erly-erl-term",
+ "erly-etf",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "erly-app-runtime"
 version = "0.0.0"
 dependencies = [
@@ -1330,6 +1345,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-boot-script"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-config"
+version = "0.0.0"
+dependencies = [
+ "erly-erl-term",
+ "erly-etf",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "erly-epmd"
 version = "0.0.0"
 
@@ -1347,6 +1381,15 @@ dependencies = [
  "erly-epmd",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "erly-erl-term"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "thiserror",
 ]
 
 [[package]]

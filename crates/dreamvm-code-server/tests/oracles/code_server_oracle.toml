@@ -101,10 +101,10 @@ oracle_tag = "boot_kernel_load_completed"
 expected_value = "ok"
 
 [[entries]]
-name = "boot_stop_instruction_parsed"
-description = "stop instruction round-trips through parser"
-oracle_tag = "boot_stop"
-expected_value = "ok"
+name = "boot_unknown_instruction_rejected"
+description = "a {stop,_} term (no eval_script clause; init.erl:1317-1358) is rejected, not parsed into a fabricated variant"
+oracle_tag = "boot_unknown_instruction_rejected"
+expected_value = "rejected"
 
 # ---------------------------------------------------------------------------
 # on_load detection entry

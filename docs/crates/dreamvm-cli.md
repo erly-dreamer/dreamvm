@@ -19,10 +19,23 @@ skin over the `dreamvm` library; it owns no VM logic itself.
 
 - **Binary target:** `dreamvm-cli` (hyphen, per ADR 0006).
 
-- **`dreamvm-cli run [OPTIONS] <BEAM_FILE> <MODULE>:<FUNCTION>[/<ARITY>] [ARGS...]`**
+- **`dreamvm-cli run [OPTIONS] <BEAM_OR_MODULE> <MODULE>:<FUNCTION>[/<ARITY>] [ARGS...]`**
   Load a `.beam` file and call the named export. v0.1 success criterion:
   `dreamvm-cli run factorial.beam factorial:fact/1 20` prints
   `2432902008176640000` and exits 0.
+
+  v0.5 D1 (ADR 0010): the first positional may be a `.beam` file path **or a
+  bare module name** resolved on the runtime code search path. Options:
+  - `--pa <DIR>` (repeatable) -- prepend a code-path dir (BEAM `-pa`,
+    `code:add_patha/1`; highest precedence).
+  - `--pz <DIR>` (repeatable) -- append a code-path dir (BEAM `-pz`,
+    `code:add_pathz/1`; lowest precedence).
+  - `ERL_LIBS` env -- each `<lib>/<app>/ebin` joins the path between `-pa`
+    and `-pz`, exactly as `erl` resolves it.
+
+  An existing file wins; otherwise the argument's stem is treated as a module
+  name and resolved via `code:which/1` semantics (first matching `ebin` on the
+  path). Example: `dreamvm-cli run --pa build/ebin myapp myapp:start/0`.
 
 - **`dreamvm-cli inspect <SUBCOMMAND>`**
   Analysis tools over module structure; do not run user code.
@@ -89,12 +102,14 @@ skin over the `dreamvm` library; it owns no VM logic itself.
   v0.1; full representation lands at v0.2 with `dreamvm-gc`. Coupling
   the CLI parser to an unstable layout is avoided.
 - **Forward-compat flags (`--pool`, `--reductions`, `--tenant`, `--jit`,
-  `--arg-format`, `--print-format`, `--format`, `-L/--library-path`,
+  `--arg-format`, `--print-format`, `--format`,
   `--no-banner`, `-v`/`-q`, `--log-format`, `--crashdump-path`)** --
   the underlying features (multi-pool at v0.2, multi-tenancy at v0.5,
   JIT at v0.4, structured JSON errors at v0.5, logging at v0.5) do not
   exist yet. Parsing dead flags now would mislead users about current
   capabilities. These flags land when the features they configure land.
+  (The code-path flags `--pa` / `--pz` -- BEAM's library-path lever -- landed
+  at v0.5 D1; see the `run` scope above.)
 - **Startup banner** -- banner output requires structured logging setup
   (`tracing-subscriber`) which lands with `dreamvm-logging` at v0.5.
 - **`--format json` for error output** -- structured error JSON requires
@@ -181,6 +196,8 @@ scoped.
 
 - `dreamvm` (workspace dep) -- `Vm`, `Term`, `VmError`.
 - `clap` (workspace dep) -- arg parsing and subcommand dispatch.
+- `dreamvm-code-server` (path dep, v0.5 D1) -- `CodePath` / `CodePathSources`
+  for the `--pa` / `--pz` / `ERL_LIBS` code search path. Layer 7, downward.
 - `dreamvm-atom-table`, `dreamvm-bif-erlang`, `dreamvm-interp`,
   `dreamvm-ir`, `dreamvm-loader`, `dreamvm-term` -- accessed directly
   by `inspect` subcommands (see Open questions).

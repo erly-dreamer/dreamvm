@@ -8,7 +8,7 @@
 
 use clap::{Parser, Subcommand};
 use dreamvm_term::Repr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 // ---------------------------------------------------------------------------
@@ -43,15 +43,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Load a .beam file and call an exported function.
+    /// Load a .beam file (or resolve a module on the code path) and call an
+    /// exported function.
     Run {
-        /// Path to the .beam file to load.
+        /// A `.beam` file path, OR a bare module name to resolve on the code
+        /// search path (`-pa` / `-pz` / `ERL_LIBS`). If the argument names an
+        /// existing file it is loaded directly; otherwise it is treated as a
+        /// module name and resolved against the code path the way `erl` does.
         beam_file: PathBuf,
         /// MFA in `module:function/arity` form (e.g. `factorial:fact/1`).
         mfa: String,
         /// Integer arguments to pass to the function.
         #[arg(num_args = 0..)]
         args: Vec<String>,
+        /// Prepend a directory to the code search path (highest precedence).
+        ///
+        /// BEAM-faithful `-pa` (`code:add_patha/1`). Repeatable; given order
+        /// preserved. Each directory is an `ebin` holding `.beam` files.
+        #[arg(long = "pa", value_name = "DIR")]
+        pa: Vec<PathBuf>,
+        /// Append a directory to the code search path (lowest precedence).
+        ///
+        /// BEAM-faithful `-pz` (`code:add_pathz/1`). Repeatable; given order
+        /// preserved.
+        #[arg(long = "pz", value_name = "DIR")]
+        pz: Vec<PathBuf>,
     },
     /// Inspect a .beam file (chunks, atoms, IR).
     Inspect {
@@ -92,7 +108,9 @@ fn main() -> ExitCode {
             beam_file,
             mfa,
             args,
-        } => cmd_run(beam_file, &mfa, &args),
+            pa,
+            pz,
+        } => cmd_run(beam_file, &mfa, &args, pa, pz),
         Command::Inspect { what } => cmd_inspect(what),
     }
 }
@@ -263,7 +281,47 @@ fn parse_tuple(inner: &str) -> Result<dreamvm::Term, String> {
 // cmd_run
 // ---------------------------------------------------------------------------
 
-fn cmd_run(beam_file: PathBuf, mfa: &str, raw_args: &[String]) -> ExitCode {
+/// Build the runtime code search path from CLI flags and the environment.
+///
+/// Precedence (BEAM-faithful, highest first): `-pa` (prepend), then
+/// `ERL_LIBS` (`<lib>/<app>/ebin`), then `-pz` (append). `dream.toml` and
+/// `.boot {path}` are the other ADR-0010 sources; the CLI does not parse
+/// those itself (the daemon / run-release modes own them), so it supplies
+/// only the flag + env sources here.
+fn build_code_path(pa: Vec<PathBuf>, pz: Vec<PathBuf>) -> dreamvm_code_server::CodePath {
+    use dreamvm_code_server::{CodePath, CodePathSources};
+    let sources = CodePathSources {
+        pa,
+        pz,
+        erl_libs: std::env::var("ERL_LIBS").ok(),
+        ..Default::default()
+    };
+    CodePath::from_sources(&sources)
+}
+
+/// Resolve the `run` target to a concrete `.beam` file path.
+///
+/// If `arg` names an existing file, it is used directly (the v0.1 behaviour).
+/// Otherwise `arg` is treated as a module name and resolved against `path`
+/// the way `code:which/1` does -- the first `ebin` on the path holding
+/// `<module>.beam` wins. Returns `None` if neither resolves.
+fn resolve_run_target(arg: &Path, path: &dreamvm_code_server::CodePath) -> Option<PathBuf> {
+    if arg.is_file() {
+        return Some(arg.to_path_buf());
+    }
+    // Treat the argument as a module name (its file stem, sans any extension).
+    let module_name = arg.file_stem().and_then(|s| s.to_str())?;
+    let atom = erly_symbols::Atom::from_utf8(module_name.as_bytes()).ok()?;
+    path.which(&atom)
+}
+
+fn cmd_run(
+    beam_file: PathBuf,
+    mfa: &str,
+    raw_args: &[String],
+    pa: Vec<PathBuf>,
+    pz: Vec<PathBuf>,
+) -> ExitCode {
     // 1. Parse MFA.
     let (module, function, arity) = match parse_mfa(mfa) {
         Ok(triple) => triple,
@@ -294,17 +352,33 @@ fn cmd_run(beam_file: PathBuf, mfa: &str, raw_args: &[String]) -> ExitCode {
         return ExitCode::from(EXIT_USAGE);
     }
 
-    // 4. Verify file exists before attempting to load (gives cleaner error).
-    if !beam_file.exists() {
-        eprintln!("error: file not found: {}", beam_file.display());
-        return ExitCode::from(EXIT_LOAD_ERROR);
-    }
+    // 4. Resolve the target to a concrete .beam file: an explicit path if it
+    //    exists, otherwise a module name looked up on the code search path
+    //    (`-pa` / `-pz` / `ERL_LIBS`), the way `erl` resolves modules.
+    let code_path = build_code_path(pa, pz);
+    let resolved = match resolve_run_target(&beam_file, &code_path) {
+        Some(p) => p,
+        None => {
+            if beam_file.exists() {
+                // Existed but is not a regular file (e.g. a directory).
+                eprintln!("error: not a .beam file: {}", beam_file.display());
+            } else {
+                eprintln!(
+                    "error: {} is neither a file nor a module resolvable on the \
+                     code path ({} dir(s) searched)",
+                    beam_file.display(),
+                    code_path.len()
+                );
+            }
+            return ExitCode::from(EXIT_LOAD_ERROR);
+        }
+    };
 
     // 5. Load and run.
     let mut vm = dreamvm::Vm::new();
 
-    if let Err(e) = vm.load(&beam_file) {
-        eprintln!("error: load failed for {}: {e}", beam_file.display());
+    if let Err(e) = vm.load(&resolved) {
+        eprintln!("error: load failed for {}: {e}", resolved.display());
         return ExitCode::from(EXIT_LOAD_ERROR);
     }
 

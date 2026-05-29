@@ -61,14 +61,24 @@
 //!
 //! See `docs/crates/dreamvm-code-server.md` for the canonical scope doc.
 
+pub mod artifacts;
 pub mod async_loader;
 pub mod boot;
+pub mod code_path;
 pub mod purger;
 pub mod registry;
 
+pub use artifacts::{
+    App, AppResourceError, SysConfig, SysConfigError, VmArgs, VmArgsError, parse_app_resource,
+    parse_sys_config, parse_vm_args, vm_args_code_dirs,
+};
 pub use async_loader::{AsyncLoaderError, load_beam_file};
 pub use boot::{
-    BootInstruction, BootScript, BootScriptError, interpret_boot_script, parse_boot_script,
+    BootContext, BootInstruction, BootScript, BootScriptError, interpret_boot_script,
+    parse_boot_script,
 };
+pub use code_path::{CodePath, CodePathSources, OBJFILE_EXTENSION};
 pub use purger::PurgerState;
-pub use registry::{CodeServer, CodeServerError, LoadResult, ModuleEntry, ModuleGeneration};
+pub use registry::{
+    CodeServer, CodeServerError, EnsureLoaded, LoadResult, ModuleEntry, ModuleGeneration,
+};

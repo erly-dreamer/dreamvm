@@ -45,3 +45,19 @@ lint:
 # Run the full test suite.
 test:
     cargo test --workspace
+
+# Provision the acceptance-app build tree (ADR 0010).
+#
+# Installs the mise-pinned OTP + Elixir, then builds the committed Phoenix-app
+# source under acceptance/phoenix_app/ into a gitignored `_build/.../lib/*/ebin`
+# tree. The G1 acceptance harness points DREAM's code path at the mise
+# OTP/Elixir `lib/*/ebin` dirs plus this app's built `ebin`. No third-party
+# bytecode is vendored into VCS; this recipe is the reproducible "build it"
+# step. Re-run after a dependency or toolchain bump.
+acceptance-fixtures:
+    mise install
+    cd acceptance/phoenix_app && mise exec -- mix local.hex --force --if-missing
+    cd acceptance/phoenix_app && mise exec -- mix local.rebar --force --if-missing
+    cd acceptance/phoenix_app && mise exec -- mix deps.get
+    cd acceptance/phoenix_app && MIX_ENV=prod mise exec -- mix compile
+    @echo "Built acceptance app ebin under acceptance/phoenix_app/_build/"

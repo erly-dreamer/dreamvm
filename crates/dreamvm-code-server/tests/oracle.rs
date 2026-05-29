@@ -108,10 +108,19 @@ fn list(elems: Vec<EtfTerm>) -> EtfTerm {
     }
 }
 
+/// A char-list string term (`Name` / `Vsn` slots are Erlang strings, not
+/// atoms, per the OTP `.boot` wire shape; erly-boot-script enforces this).
+fn string_etf(s: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: s.bytes().map(EtfTerm::SmallInteger).collect(),
+        tail: Box::new(EtfTerm::Nil),
+    }
+}
+
 fn build_boot(instructions: Vec<EtfTerm>) -> Vec<u8> {
     let term = EtfTerm::Tuple(vec![
         atom_etf("script"),
-        EtfTerm::Tuple(vec![atom_etf("mynode"), atom_etf("1.0")]),
+        EtfTerm::Tuple(vec![string_etf("mynode"), string_etf("1.0")]),
         list(instructions),
     ]);
     encode_with_prefix(&term)
@@ -264,14 +273,17 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
             }
         }
 
-        "boot_stop" => {
-            // {stop, Reason} -- halts boot sequence.
+        "boot_unknown_instruction_rejected" => {
+            // `{stop, Reason}` is NOT in OTP's closed `eval_script/2` set
+            // (init.erl:1317-1358 has no `stop` clause); a real boot file with
+            // it fires 'unexpected command in bootfile'. erly-boot-script
+            // rejects any tag outside the closed set, so the parse must error
+            // rather than yield a fabricated `Stop` variant.
             let instr = EtfTerm::Tuple(vec![atom_etf("stop"), atom_etf("shutdown")]);
             let bytes = build_boot(vec![instr]);
-            let script = parse_boot_script(&bytes).expect("parse");
-            match &script.instructions[0] {
-                BootInstruction::Stop(reason) if reason.as_str() == "shutdown" => "ok".to_string(),
-                other => format!("unexpected: {other:?}"),
+            match parse_boot_script(&bytes) {
+                Ok(_) => "unexpectedly_parsed".to_string(),
+                Err(_) => "rejected".to_string(),
             }
         }
 

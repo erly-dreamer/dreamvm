@@ -2,7 +2,9 @@
 
 Status: ready
 Milestone: v0.3; v0.4 (G3 async loader); post-v0.4 audit (on_load detection
-  from Code chunk, not Attr chunk -- beam_asm.erl:113-122)
+  from Code chunk, not Attr chunk -- beam_asm.erl:113-122); v0.5 D1 (runtime
+  code search path + on-disk lazy loading + release-artifact ingestion;
+  boot.rs migrated onto erly-boot-script -- ADR 0010)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -51,7 +53,32 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   requirement. The failure-rollback semantics (restoring the previous version on
   `Fail`, leaving the module `undef` on a fresh-load `Fail`) are implemented and
   tested at v0.3.
-- Boot-script interpreter: reads OTP `.boot` files to seed the initial module set.
+- Boot-script interpreter: reads OTP `.boot` files to seed the initial module
+  set. The ETF decode + closed-set instruction grammar is **consumed from
+  `erly-boot-script`** (ADR 0010); `boot.rs` is the DREAM-side projection +
+  interpreter (`BootContext`), no longer a hand-rolled ETF parser. The invented
+  `Stop` variant (no `eval_script/2` clause in OTP) was dropped in the
+  migration.
+- **Runtime code search path** (`code_path.rs`, v0.5 D1, ADR 0010): a real
+  on-disk resolver. `CodePath` holds an ordered list of `ebin` dirs;
+  `which(module)` returns the first `<dir>/<module>.beam` that exists
+  (`code:which/1` -> `where_is_file/2`); `get_path` / `add_patha` (prepend) /
+  `add_pathz` (append) / `add_paths` / `set_path` mirror `code.erl`.
+  `CodePath::from_sources` assembles the BEAM-faithful precedence:
+  `-pa` ++ `ERL_LIBS`(`*/ebin`) ++ `dream.toml [code] paths` ++ `.boot {path}`
+  ++ `-pz` (`code_server.erl::add_loader_path/2`). `ERL_LIBS` entries expand to
+  their `<app>/ebin` children (`get_user_lib_dirs_1/1`).
+- **Lazy on-disk loading** (`CodeServer::ensure_loaded`, v0.5 D1): `code:
+  ensure_loaded/1`. Short-circuits if already loaded; else resolves via the
+  code path, reads + parses (`dreamvm_loader::parse_beam`), lowers to IR via a
+  caller-supplied closure (the VM threads its atom table + BIF resolver), and
+  registers in the two-version model. A miss is `CodeServerError::NoFile` (OTP
+  `{error, nofile}`).
+- **Release-artifact ingestion** (`artifacts.rs`, v0.5 D1, ADR 0010): `.app` /
+  `.app.src` via `erly-app-resource`, `sys.config` / `vm.args` via
+  `erly-config`. Re-exported as DREAM-side entry points; `vm_args_code_dirs`
+  projects a parsed `vm.args` into `-pa` / `-pz` code-path dirs. DREAM consumes
+  erly's parsers; it does not reimplement them.
 - Core BIFs: `code:load_file/1`, `code:load_binary/3`, `code:purge/1`,
   `code:soft_purge/1`, `code:ensure_loaded/1`, `code:is_loaded/1`,
   `code:module_info/1-2`, `code:which/1`.
@@ -76,10 +103,13 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   for Phoenix startup. Full `.rel` / `.script` coverage defers to v0.4.
   Engineering reason: full coverage requires Mnesia and other apps not yet
   implemented.
-- **`.app`, `sys.config`, `vm.args` parsers.** Deferred to G1 when
-  `application:boot/1` integration drives the requirement. Engineering reason:
-  no internal consumer yet at v0.3; adding parsers without an integration test
-  produces dead code with no BEAM-compat oracle coverage.
+- **Full `.boot` `{path, [Dir]}` variable resolution.** `$ROOT` / `$<Var>`
+  placeholders in boot-script `path` entries are surfaced verbatim by
+  `BootScript::path_dirs`; OTP's `init.erl::patch_path` resolution of those
+  placeholders is deferred (erly-boot-script defers it too -- see its
+  path-variable note). Engineering reason: the resolution rules are
+  emulator-version-sensitive and no acceptance path needs the variable form
+  yet (the mise OTP install supplies absolute `ebin` dirs).
 
 ## Definition of done
 
@@ -98,9 +128,25 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 - [x] `code_change/3` callback wiring: `g3_code_change_test.erl` fixture exercises
   the full sys:suspend + sys:change_code + gen_server:system_code_change/4 +
   Module:code_change/3 chain end-to-end on DREAM (G3 Item 2).
+- [x] Runtime code search path (v0.5 D1, ADR 0010): `code_path::CodePath` with
+  `which` / `get_path` / `add_patha` / `add_pathz` / `add_paths` / `set_path`
+  and BEAM-faithful `from_sources` precedence (`-pa` / `ERL_LIBS` / `dream.toml`
+  / `.boot {path}` / `-pz`). Verified by `code_path` unit tests + the
+  `on_disk_loading` integration test, which loads a real OTP stdlib module
+  (`lists`) from the mise OTP `ebin` on disk -- NOT a committed fixture.
+- [x] Lazy on-disk loading (v0.5 D1): `CodeServer::ensure_loaded` resolves +
+  reads + parses + lowers + registers; `NoFile` on a miss.
+- [x] `boot.rs` migrated onto `erly-boot-script` (v0.5 D1): ~330 lines of
+  hand-rolled ETF parsing deleted; the typed projection + interpreter remain.
+  Boot `{path}` directives feed the code path via `BootScript::path_dirs`.
+- [x] Release-artifact ingestion (v0.5 D1): `.app` via `erly-app-resource`,
+  `sys.config` / `vm.args` via `erly-config`; `vm_args_code_dirs` projects
+  `-pa` / `-pz` from a parsed `vm.args`.
 - [ ] Core BIF set (code:load_file/1 etc.) wired to interpreter -- deferred to G1.
   Engineering reason: BIF dispatch requires the interpreter's BifTable surface;
-  landing at G1 when the interpreter opcode expansion is done.
+  landing at G1 when the interpreter opcode expansion is done. NOTE: the
+  resolver + lazy loader (`ensure_loaded`, `which`) the BIFs will call now
+  exist (D1); G1 wires the `#[bif]` shims on top.
 - [ ] Cluster-wide hot reload 2PC -- deferred to v0.5.
   Engineering reason: requires `dreamvm-distribution` multi-peer fan-out and a
   cluster-wide code_server coordination protocol. Neither exists at v0.4.
@@ -137,6 +183,17 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   `g3_code_change_full_lifecycle` in `dreamvm` (top-level VM). Exercises
   sys:suspend -> sys:change_code -> gen_server:system_code_change/4 ->
   Module:code_change/3 -> state verification.
+- **On-disk loading** (D1, `tests/on_disk_loading.rs`): the heart of the chunk.
+  `loads_a_real_otp_module_from_disk_via_the_code_path` builds a `CodePath`
+  from the mise OTP `lib` (treated as `ERL_LIBS`), resolves `lists` via
+  `which` (asserting the resolved path lives under the OTP install, not in
+  the repo), and loads it through `ensure_loaded` -- proving real lazy
+  on-disk loading end to end. `pa_dir_takes_precedence_and_loads_from_there`
+  proves `-pa` resolution; `ensure_loaded_reports_nofile_for_unresolvable_module`
+  proves the `NoFile` path. Skips cleanly if the pinned OTP is not installed.
+  `code_path` unit tests cover precedence assembly, `which` first-match, and
+  `ERL_LIBS` `*/ebin` expansion. The committed-fixture differential oracles are
+  unchanged (they continue to drive the opcode/differential discipline).
 
 ## Runtime stance
 
@@ -151,14 +208,21 @@ registry itself (`load_module`, soft/hard purge) remains synchronous;
 only the file-read step is async per ADR 0002 (the sans-io discipline
 applies to foundation layers 4-6, not layer 7).
 
-## Dependencies (v0.4)
+## Dependencies (v0.5)
 
 - `dreamvm-term` (path dep) -- `Term`, `AtomIndex`.
+- `dreamvm-loader` (path dep) -- `parse_beam`, `ModuleRepr` (lazy-load parse).
 - `dreamvm-ir` (path dep) -- `Module` IR type (the parsed module representation).
 - `dreamvm-process` (path dep) -- process-stack scanning hook; exit signaling.
-- `dreamvm-bif-traits` (path dep) -- `BifTable` + `#[bif]` dispatch.
-- `dreamvm-bif-macro` (proc-macro, compile-time only) -- `#[bif]` attribute.
+- `dreamvm-persistent-term` (path dep).
+- `erly-etf`, `erly-symbols` (workspace deps).
+- `erly-boot-script` (workspace dep, D1) -- `.boot` ETF decode + grammar; the
+  `boot.rs` migration consumes this.
+- `erly-config` (workspace dep, D1) -- `sys.config` / `vm.args` parsers.
+- `erly-app-resource` (workspace dep, D1) -- `.app` / `.app.src` parser.
 - `tokio` (workspace dep, G3) -- async file I/O for `async_loader::load_beam_file`.
+- `dreamvm-bif-erlang` (dev-dep, D1) -- supplies a `BifResolver` so the
+  on-disk-loading integration test can lower a resolved `ModuleRepr` to IR.
 
 ## Open questions
 
