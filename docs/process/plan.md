@@ -31,12 +31,20 @@ verify/record-declines/delete-file; expect heavy ALREADY-DONE overlap
 since it was filed 2026-05-28 19:27, before this cleanup). NOTE: the
 earlier "rizer" reference was a mistake -- it's `~/audits/dreamvm/`.
 
->>> PAUSED AT THE PHASE-2 GATE (2026-05-29). Phase 1 (the
-`~/dreamvm-post-v0.4.md` findings) is SUBSTANTIVELY COMPLETE. Next is
-Phase 2 -- the `~/audits/dreamvm/` triage -- which the user gated
-behind Phase 1. Read `~/dreamvm-post-v0.4.md` end-to-end on resume
-(Part 1 letter + completed-list + "Surfaced during the cleanup pass"
-section). No agents in flight; main is green.
+>>> BOTH PHASES COMPLETE (2026-05-29). Phase 1 (`~/dreamvm-post-v0.4.md`)
+and Phase 2 (the independent `~/audits/dreamvm/` audit) are done. Phase 2:
+all 27 findings files triaged AND resolved (~159 accepts implemented, 42
+declines recorded in `~/audits/dreamvm/false-positives.md`, deferrals
+documented); the findings dir is empty (the completion signal). 50 more
+commits since v0.4.0's post-ship pass; full `just preflight` green. The
+audit went deeper than Phase 1 on gc/sched/jit/asn1/distribution/node --
+notably it caught `DFLAG_V4_NC` missing (DREAM couldn't connect to any
+OTP 26+ node). See `~/audits/dreamvm/triage/_MASTER-REPORT.md` and memory
+`project_v0_4_phase2_audit_triage`. No agents in flight; main is green.
+Next: the v0.5 milestone plan -- fold in the deferred v0.5-substrate set
+below + the audit's documented deferrals (K3 reduction-accounting
+sub-project; no-.beam-float-execution; idle-process timer wakeup; >64-bit
+inline-literal loader; send-to-down-node node-layer contract).
 
 **LANDED this pass (49 commits, all gated, final preflight green):** every
 real bug and missing BIF closed -- erly drift fix; A.6 exact int/float;
