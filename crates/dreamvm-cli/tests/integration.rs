@@ -378,3 +378,87 @@ fn run_explicit_file_still_works_with_pa_present() {
         .stdout(predicate::str::contains("120"));
     let _ = std::fs::remove_dir_all(&ebin);
 }
+
+// ---------------------------------------------------------------------------
+// `run` with a dream.toml VM config (B2).
+//
+// These prove the CLI maps `--config` / `--log-level` onto VmConfig via
+// dreamvm-config and that `dream.toml [code] paths` feed the same code-path
+// resolver D1's flags do (ADR 0010 rung 3).
+// ---------------------------------------------------------------------------
+
+/// Write `contents` to a fresh temp `dream.toml` and return its path.
+fn dream_toml_file(contents: &str) -> std::path::PathBuf {
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "dreamvm-cli-cfg-{}-{:?}.toml",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&path, contents).unwrap();
+    path
+}
+
+#[test]
+fn dream_toml_code_paths_resolve_a_bare_module() {
+    // `factorial` lives only in the ebin dir; the dream.toml [code] paths point
+    // the resolver at it (no -pa flag). Proves the file-level code-path rung
+    // feeds the same code-server resolver.
+    let ebin = ebin_dir_with("factorial", "factorial");
+    let toml = dream_toml_file(&format!("[code]\npaths = [{:?}]\n", ebin.to_str().unwrap()));
+    dreamvm_cli()
+        .args([
+            "run",
+            "--config",
+            toml.to_str().unwrap(),
+            "factorial",
+            "factorial:fact/1",
+            "5",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("120"));
+    let _ = std::fs::remove_file(&toml);
+    let _ = std::fs::remove_dir_all(&ebin);
+}
+
+#[test]
+fn log_level_flag_is_accepted_and_run_succeeds() {
+    // The --log-level flag maps to VmConfig and configures the log backend;
+    // a recognised level must not affect the run's result.
+    dreamvm_cli()
+        .args([
+            "run",
+            "--log-level",
+            "debug",
+            fixture_path("factorial").to_str().unwrap(),
+            "factorial:fact/1",
+            "5",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("120"));
+}
+
+#[test]
+fn malformed_dream_toml_is_a_usage_error() {
+    // An unknown key is a loud parse error (deny_unknown_fields), surfaced as a
+    // usage-class exit (2), not a silent ignore.
+    let toml = dream_toml_file("nonsense_key = true\n");
+    dreamvm_cli()
+        .args([
+            "run",
+            "--config",
+            toml.to_str().unwrap(),
+            fixture_path("factorial").to_str().unwrap(),
+            "factorial:fact/1",
+            "5",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("dream.toml parse error"));
+    let _ = std::fs::remove_file(&toml);
+}

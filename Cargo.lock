@@ -908,9 +908,11 @@ dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-code-server",
+ "dreamvm-config",
  "dreamvm-interp",
  "dreamvm-ir",
  "dreamvm-loader",
+ "dreamvm-logging",
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "erly-symbols",
@@ -945,6 +947,20 @@ dependencies = [
 [[package]]
 name = "dreamvm-config"
 version = "0.4.0"
+dependencies = [
+ "dreamvm-application",
+ "dreamvm-atom-table",
+ "dreamvm-etf",
+ "dreamvm-ets",
+ "dreamvm-term",
+ "erly-app-resource",
+ "erly-config",
+ "erly-etf",
+ "erly-symbols",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
 
 [[package]]
 name = "dreamvm-distribution"

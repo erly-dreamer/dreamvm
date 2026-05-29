@@ -17,6 +17,12 @@ dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # Runtime code search path: -pa/-pz/ERL_LIBS resolve a module name to a .beam
 # on disk (ADR 0010). Layer 7 dep, downward from the CLI at layer 9.
 dreamvm-code-server = { path = "../dreamvm-code-server" }
+# Config surface (B2): the flag->VmConfig mapping + dream.toml parse +
+# precedence resolution live here so the CLI stays a thin shell.
+dreamvm-config = { path = "../dreamvm-config" }
+# Logging configure seam (B3): the resolved VmConfig logging knobs are applied
+# at startup via dreamvm_logging::configure.
+dreamvm-logging = { path = "../dreamvm-logging" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }

@@ -4,7 +4,25 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "DREAM configuration surface: dream.toml/VmConfig + OTP application-env BIFs (v0.5 B2)"
+description = "DREAM configuration surface: dream.toml/VmConfig + sys.config/.app/vm.args ingestion (v0.5 B2)"
 
 [lints]
 workspace = true
+
+[dependencies]
+# VM knobs + config-file ingestion.
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-application = { path = "../dreamvm-application" }
+dreamvm-ets = { path = "../dreamvm-ets" }
+# erly_etf::Term -> dreamvm Term conversion for seeding ac_tab (L5, downward).
+dreamvm-etf = { path = "../dreamvm-etf" }
+# sys.config / .app / vm.args term parsers (sans-io).
+erly-config = { workspace = true }
+erly-app-resource = { workspace = true }
+erly-etf = { workspace = true }
+erly-symbols = { workspace = true }
+# dream.toml parse.
+toml = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

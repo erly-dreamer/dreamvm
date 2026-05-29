@@ -68,6 +68,17 @@ enum Command {
         /// preserved.
         #[arg(long = "pz", value_name = "DIR")]
         pz: Vec<PathBuf>,
+        /// Path to a `dream.toml` VM-config file. Its `[code] paths` join the
+        /// code search path (ADR 0010 rung 3, below `-pa`/`ERL_LIBS`) and its
+        /// `[logging]` knobs configure the log backend. Absent: built-in
+        /// defaults layered under any env vars / flags.
+        #[arg(long = "config", value_name = "FILE")]
+        config: Option<PathBuf>,
+        /// Override the primary log level (`emergency`..`debug`, or
+        /// `none`/`all`). Highest precedence: beats `DREAM_LOG_LEVEL` and the
+        /// `dream.toml [logging] level`.
+        #[arg(long = "log-level", value_name = "LEVEL")]
+        log_level: Option<String>,
     },
     /// Inspect a .beam file (chunks, atoms, IR).
     Inspect {
@@ -110,7 +121,9 @@ fn main() -> ExitCode {
             args,
             pa,
             pz,
-        } => cmd_run(beam_file, &mfa, &args, pa, pz),
+            config,
+            log_level,
+        } => cmd_run(beam_file, &mfa, &args, pa, pz, config, log_level),
         Command::Inspect { what } => cmd_inspect(what),
     }
 }
@@ -281,22 +294,67 @@ fn parse_tuple(inner: &str) -> Result<dreamvm::Term, String> {
 // cmd_run
 // ---------------------------------------------------------------------------
 
-/// Build the runtime code search path from CLI flags and the environment.
+/// Build the runtime code search path from CLI flags, the environment, and the
+/// resolved `dream.toml` config.
 ///
-/// Precedence (BEAM-faithful, highest first): `-pa` (prepend), then
-/// `ERL_LIBS` (`<lib>/<app>/ebin`), then `-pz` (append). `dream.toml` and
-/// `.boot {path}` are the other ADR-0010 sources; the CLI does not parse
-/// those itself (the daemon / run-release modes own them), so it supplies
-/// only the flag + env sources here.
-fn build_code_path(pa: Vec<PathBuf>, pz: Vec<PathBuf>) -> dreamvm_code_server::CodePath {
+/// Precedence (BEAM-faithful, ADR 0010, highest first): `-pa` (prepend), then
+/// `ERL_LIBS` (`<lib>/<app>/ebin`), then `dream.toml [code] paths`
+/// (`VmConfig::code_paths`, supplied by B2's resolver), then the `.boot {path}`
+/// directives (not parsed by the single-shot `run` mode). `dreamvm-config`
+/// owns the `dream.toml` parse + precedence; the CLI just forwards the parsed
+/// path list into the one code-server resolver, so every source lands in the
+/// ADR-0010 order.
+fn build_code_path(
+    pa: Vec<PathBuf>,
+    pz: Vec<PathBuf>,
+    dream_toml_paths: Vec<PathBuf>,
+) -> dreamvm_code_server::CodePath {
     use dreamvm_code_server::{CodePath, CodePathSources};
     let sources = CodePathSources {
         pa,
         pz,
         erl_libs: std::env::var("ERL_LIBS").ok(),
+        dream_toml_paths,
         ..Default::default()
     };
     CodePath::from_sources(&sources)
+}
+
+/// Resolve the VM configuration for this `run` invocation, applying the
+/// precedence chain `CLI flag > env var > dream.toml > defaults` via
+/// `dreamvm-config`, and configure the logging backend from the result.
+///
+/// `dreamvm-config` owns the mapping (this keeps the CLI a thin shell): the
+/// CLI fills a `CliOverrides` from its flags, `dreamvm-config` reads the env
+/// and parses the file, and `resolve` folds them. Returns the resolved
+/// `VmConfig`, or an error string on a `dream.toml` parse failure.
+fn resolve_vm_config(
+    config: Option<&Path>,
+    log_level: Option<String>,
+) -> Result<dreamvm_config::VmConfig, String> {
+    use dreamvm_config::{CliOverrides, DreamToml, EnvOverrides, resolve};
+
+    let file = match config {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            DreamToml::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?
+        }
+        None => DreamToml::default(),
+    };
+    let cli = CliOverrides {
+        log_level,
+        ..CliOverrides::default()
+    };
+    let cfg = resolve(&cli, &EnvOverrides::from_env(), &file);
+
+    // Apply the resolved logging knobs to the backend (B3's configure seam).
+    // An unrecognised level keeps the backend default rather than failing the
+    // run -- the level string is operator-supplied config, not a hard invariant.
+    if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&cfg.logging.level) {
+        dreamvm_logging::configure(cfg.logging.ring_capacity, threshold);
+    }
+    Ok(cfg)
 }
 
 /// Resolve the `run` target to a concrete `.beam` file path.
@@ -321,7 +379,19 @@ fn cmd_run(
     raw_args: &[String],
     pa: Vec<PathBuf>,
     pz: Vec<PathBuf>,
+    config: Option<PathBuf>,
+    log_level: Option<String>,
 ) -> ExitCode {
+    // 0. Resolve VM config (dream.toml + env + flags) and configure logging.
+    //    The dream.toml [code] paths join the code search path below.
+    let vm_config = match resolve_vm_config(config.as_deref(), log_level) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+
     // 1. Parse MFA.
     let (module, function, arity) = match parse_mfa(mfa) {
         Ok(triple) => triple,
@@ -355,7 +425,7 @@ fn cmd_run(
     // 4. Resolve the target to a concrete .beam file: an explicit path if it
     //    exists, otherwise a module name looked up on the code search path
     //    (`-pa` / `-pz` / `ERL_LIBS`), the way `erl` resolves modules.
-    let code_path = build_code_path(pa, pz);
+    let code_path = build_code_path(pa, pz, vm_config.code_paths.clone());
     let resolved = match resolve_run_target(&beam_file, &code_path) {
         Some(p) => p,
         None => {
