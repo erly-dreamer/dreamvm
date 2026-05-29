@@ -892,23 +892,62 @@ fn compile_ex_fixtures(files: &[PathBuf], tmpdir: &Path) -> Result<usize, String
 
 /// True if a Gleam project root is eligible for `gleam check`.
 ///
-/// Projects with many external packages committed under `build/packages/`
-/// are fixture snapshots testing project-tree detection (e.g. erly-project-probe
-/// gleam_demo). Their downloaded third-party packages can drift independently
-/// of our toolchain pin and we do not control them. A project is eligible
-/// when its `build/packages/` directory has at most one entry (gleam_stdlib,
-/// which is part of the toolchain) or is absent entirely.
+/// Eligibility is decided from COMMITTED metadata (`manifest.toml`, else
+/// `gleam.toml`), NOT the `build/packages/` directory. `gleam check`
+/// *downloads* dependencies into `build/packages/` as it runs, so counting
+/// that directory is fetch-order-dependent: a many-package fixture whose deps
+/// were not pre-fetched reads as empty, is judged eligible, and then fails
+/// when `gleam check` pulls and compiles its third-party closure.
+///
+/// A project is INELIGIBLE when it pulls any third-party package beyond
+/// `gleam_stdlib`. Such fixtures (e.g. erly-project-probe's gleam_demo) are
+/// snapshots testing project-tree / dependency detection; their third-party
+/// packages drift independently of our toolchain pin and we do not control
+/// whether they keep up with `gleam_stdlib`. The committed `manifest.toml`
+/// (the resolved dependency closure) is the authority; without one, the
+/// declared `[dependencies]` in `gleam.toml` are used. A bare project with
+/// neither is eligible (nothing third-party to drift).
 fn gleam_project_is_eligible(root: &Path) -> bool {
-    let packages_dir = root.join("build/packages");
-    if !packages_dir.is_dir() {
-        return true;
+    if let Ok(text) = std::fs::read_to_string(root.join("manifest.toml")) {
+        return gleam_manifest_is_stdlib_only(&text);
     }
-    let count = std::fs::read_dir(&packages_dir)
-        .map(|rd| rd.flatten().filter(|e| e.path().is_dir()).count())
-        .unwrap_or(0);
-    // Allow up to 1 package (gleam_stdlib). Projects with more have
-    // committed third-party trees that may drift.
-    count <= 1
+    if let Ok(text) = std::fs::read_to_string(root.join("gleam.toml")) {
+        return gleam_toml_deps_stdlib_only(&text);
+    }
+    true
+}
+
+/// True when a Gleam `manifest.toml` resolves to nothing beyond `gleam_stdlib`.
+///
+/// An unparseable manifest is treated as ineligible: skipping a fixture is
+/// safer than risking a third-party-drift failure in CI.
+fn gleam_manifest_is_stdlib_only(text: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        #[serde(default)]
+        packages: Vec<Package>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Package {
+        name: String,
+    }
+    match toml::from_str::<Manifest>(text) {
+        Ok(m) => m.packages.iter().all(|p| p.name == "gleam_stdlib"),
+        Err(_) => false,
+    }
+}
+
+/// True when a Gleam `gleam.toml` declares no dependency beyond `gleam_stdlib`.
+fn gleam_toml_deps_stdlib_only(text: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct GleamToml {
+        #[serde(default)]
+        dependencies: toml::Table,
+    }
+    match toml::from_str::<GleamToml>(text) {
+        Ok(g) => g.dependencies.keys().all(|k| k == "gleam_stdlib"),
+        Err(_) => false,
+    }
 }
 
 /// Compile `.gleam` fixtures. Files that belong to a Gleam project
@@ -4344,5 +4383,72 @@ mod tests {
         let v = deferral_violation(entry);
         assert!(v.is_some(), "'API shape is uncertain' must fail");
         assert!(v.unwrap().contains("hard anti-pattern"));
+    }
+}
+
+#[cfg(test)]
+mod gleam_eligibility_tests {
+    use super::{gleam_manifest_is_stdlib_only, gleam_toml_deps_stdlib_only};
+
+    #[test]
+    fn manifest_stdlib_only_is_eligible() {
+        let m = r#"
+packages = [
+  { name = "gleam_stdlib", version = "0.71.0", build_tools = ["gleam"], requirements = [], otp_app = "gleam_stdlib", source = "hex", outer_checksum = "X" },
+]
+"#;
+        assert!(gleam_manifest_is_stdlib_only(m));
+    }
+
+    #[test]
+    fn manifest_with_third_party_is_ineligible() {
+        // gleam_demo-shaped: third-party packages (wisp) beyond stdlib that
+        // drift independently of our toolchain pin.
+        let m = r#"
+packages = [
+  { name = "gleam_stdlib", version = "0.71.0", build_tools = ["gleam"], requirements = [], otp_app = "gleam_stdlib", source = "hex", outer_checksum = "X" },
+  { name = "wisp", version = "1.8.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "wisp", source = "hex", outer_checksum = "Y" },
+]
+"#;
+        assert!(!gleam_manifest_is_stdlib_only(m));
+    }
+
+    #[test]
+    fn empty_manifest_is_eligible() {
+        assert!(gleam_manifest_is_stdlib_only("packages = []\n"));
+    }
+
+    #[test]
+    fn unparseable_manifest_is_ineligible() {
+        // Better to skip a fixture than risk a third-party-drift CI failure.
+        assert!(!gleam_manifest_is_stdlib_only("this is not = toml ["));
+    }
+
+    #[test]
+    fn gleam_toml_stdlib_only_is_eligible() {
+        let g = r#"
+name = "gleam_minimal"
+
+[dependencies]
+gleam_stdlib = ">= 0.34.0 and < 2.0.0"
+"#;
+        assert!(gleam_toml_deps_stdlib_only(g));
+    }
+
+    #[test]
+    fn gleam_toml_with_third_party_is_ineligible() {
+        let g = r#"
+name = "probe_demo"
+
+[dependencies]
+gleam_stdlib = ">= 0.34.0 and < 2.0.0"
+wisp = ">= 1.0.0 and < 2.0.0"
+"#;
+        assert!(!gleam_toml_deps_stdlib_only(g));
+    }
+
+    #[test]
+    fn gleam_toml_no_deps_is_eligible() {
+        assert!(gleam_toml_deps_stdlib_only("name = \"x\"\n"));
     }
 }
