@@ -101,9 +101,9 @@ What this crate adds on top of the codec:
 - The `NetKernelClient` type and its `connect` constructor.
 - The three blocking methods that drive each BIF round trip through an
   `Adapter`.
-- The four blocking-only `NetKernelClientError` variants (`Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`) plus `BadRpc` lifted from the
-  codec for top-level visibility.
+- The five blocking-only `NetKernelClientError` variants (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`) plus `BadRpc`
+  lifted from the codec for top-level visibility.
 - `From<NetKernelError>` so codec errors flatten naturally into the
   blocking error during `?` propagation.
 
