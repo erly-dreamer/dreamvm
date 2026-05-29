@@ -145,7 +145,12 @@ fn is_map_fields(entries: &[MapEntry]) -> bool {
 // erl_internal tables (ported faithfully)
 // ---------------------------------------------------------------------------
 
-/// `erl_internal:guard_bif/2` -- guard BIFs, falling through to `type_test/2`.
+/// `erl_internal:guard_bif/2` -- guard BIFs, falling through to
+/// `new_type_test/2` only (erl_internal.erl:104:
+/// `guard_bif(Name, A) -> new_type_test(Name, A).`). Old-style type tests
+/// (`integer/1`, `list/1`, ...) are NOT guard BIFs: they are accepted only at
+/// the top level of `is_guard_test` (mirroring `erl_lint:is_guard_test2`),
+/// never nested inside a guard expression via `is_gexpr`.
 fn is_guard_bif(name: &str, arity: usize) -> bool {
     matches!(
         (name, arity),
@@ -174,7 +179,7 @@ fn is_guard_bif(name: &str, arity: usize) -> bool {
             | ("tl", 1)
             | ("trunc", 1)
             | ("tuple_size", 1)
-    ) || is_type_test(name, arity)
+    ) || is_new_type_test(name, arity)
 }
 
 /// `erl_internal:type_test/2` (= `new_type_test` `orelse` `old_type_test`).
@@ -457,6 +462,53 @@ mod tests {
             var("Pid"),
             var("Msg")
         )));
+    }
+
+    #[test]
+    fn nested_old_type_test_is_not_a_guard_bif() {
+        // Old-style type tests (`integer/1`, `list/1`, ...) are valid only at
+        // the top level of is_guard_test (handled specially there), NEVER
+        // nested inside a guard expression. erl_internal:guard_bif/2 falls
+        // through to new_type_test/2 only (erl_internal.erl:104), so the
+        // nested-call path (is_gexpr_call -> is_guard_bif) must reject them.
+        //
+        // `not integer(X)` is a UnaryOp(Not) over a local call `integer(X)`.
+        // The inner call must NOT be a guard expression, so the whole thing is
+        // not a guard test.
+        let inner = local_call("integer", vec![var("X")]);
+        assert!(
+            !is_gexpr(&inner),
+            "old-style type test nested in a guard expression is not a gexpr"
+        );
+        let not_integer = Expr::UnaryOp {
+            op: UnaryOpKind::Not,
+            operand: Box::new(inner),
+            anno: Anno::new(1),
+        };
+        assert!(
+            !is_guard_test(&not_integer),
+            "`not integer(X)` is not a guard test (nested old-style type test)"
+        );
+
+        // New-style type tests ARE valid nested. `not is_integer(X)` is a
+        // guard test.
+        let not_is_integer = Expr::UnaryOp {
+            op: UnaryOpKind::Not,
+            operand: Box::new(local_call("is_integer", vec![var("X")])),
+            anno: Anno::new(1),
+        };
+        assert!(
+            is_guard_test(&not_is_integer),
+            "`not is_integer(X)` is a guard test (new-style type test nested)"
+        );
+    }
+
+    #[test]
+    fn top_level_old_type_test_remains_a_guard_test() {
+        // Regression guard: the top-level special-casing of type tests in
+        // is_guard_test still accepts a bare old-style type test.
+        assert!(is_guard_test(&local_call("integer", vec![var("X")])));
+        assert!(is_guard_test(&local_call("list", vec![var("L")])));
     }
 
     #[test]
