@@ -1358,6 +1358,108 @@ fn acceptor_handshake_refuse() {
     );
 }
 
+/// F-0009: `AcceptDecision::AlreadyPending` drops the connection silently --
+/// no status frame on the wire -- and surfaces `AcceptRefused(AlreadyPending)`
+/// with `status_write_error: None`.
+///
+/// Models OTP `dist_util.erl:361-364` `already_pending -> ?shutdown(Node)`:
+/// unlike `Refuse` (which sends `nok`) the socket is closed with no
+/// `send_status` call, so the initiator observes EOF, not a status byte.
+///
+/// Fail-when-reverted: without the silent-close arm the variant would not
+/// compile (non-exhaustive match) or, if routed through a status path, the
+/// peer would read status bytes instead of EOF.
+#[test]
+fn acceptor_already_pending_silent_close() {
+    use std::io::Read as _;
+    use std::net::TcpStream;
+
+    // A complete send_name frame with the full mandatory flag set, so the
+    // decision -- not a flag failure -- is what drives the close.
+    fn build_send_name_full_mandatory(name: &str) -> Vec<u8> {
+        // DFLAG_DIST_MANDATORY plus DFLAG_DIST_MANDATORY_25_DIGEST (0x40000000)
+        // so the peer presents a fully OTP-25/26-conformant flag set.
+        let flags: u64 = 0x04
+            | 0x10
+            | 0x100
+            | 0x1_0000
+            | 0x80
+            | 0x4_0000
+            | 0x800
+            | 0x2_0000
+            | 0x200
+            | 0x400
+            | 0x0100_0000
+            | 0x4_0000_0000
+            | 0x0200_0000
+            | 0x4000_0000;
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+        let creation: u32 = 1;
+        let mut body = Vec::new();
+        body.push(b'N');
+        body.extend_from_slice(&flags.to_be_bytes());
+        body.extend_from_slice(&creation.to_be_bytes());
+        body.extend_from_slice(&name_len.to_be_bytes());
+        body.extend_from_slice(name_bytes);
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&body);
+        framed
+    }
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::AlreadyPending));
+
+    let send_name_frame = build_send_name_full_mandatory("initiator@127.0.0.1");
+
+    // The peer reads after sending send_name; it must observe EOF (0 bytes),
+    // proving no status frame was written.
+    let peer = thread::spawn(move || {
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        stream.write_all(&send_name_frame).expect("write send_name");
+        let mut buf = [0u8; 64];
+        stream.read(&mut buf).unwrap_or(0)
+    });
+
+    let err = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect_err("AlreadyPending must refuse");
+
+    match &err {
+        DistBlockingError::AcceptRefused {
+            decision: AcceptDecision::AlreadyPending,
+            status_write_error,
+            ..
+        } => {
+            assert!(
+                status_write_error.is_none(),
+                "AlreadyPending must not write a status frame; status_write_error={status_write_error:?}"
+            );
+        }
+        other => panic!("expected AcceptRefused(AlreadyPending), got: {other}"),
+    }
+
+    let bytes_read = peer.join().expect("peer thread");
+    assert_eq!(
+        bytes_read, 0,
+        "AlreadyPending is a silent close: the peer must see EOF, not status bytes"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // health_check tests
 // ---------------------------------------------------------------------------

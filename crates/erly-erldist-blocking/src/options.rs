@@ -279,4 +279,22 @@ pub enum AcceptDecision {
     /// Reference: `dist_util.erl` `mark_pending/1` ~line 326-368,
     /// `up_pending` branch, and `do_alive/1` ~line 385-388.
     UpPending,
+
+    /// Silently drop the connection without sending any status frame.
+    ///
+    /// Models OTP's `mark_pending -> already_pending` outcome
+    /// (`dist_util.erl:361-364`), where `mark_pending/1` reentry finds the
+    /// node already marked pending and bails via `?shutdown(Node)` -- the
+    /// socket is closed with no `send_status` call. This is distinct from
+    /// [`Refuse`](Self::Refuse), which sends `nok`, and
+    /// [`NotAllowed`](Self::NotAllowed), which sends `not_allowed`: those put
+    /// a status byte on the wire so the initiator learns *why* it was
+    /// rejected, whereas `already_pending` just disappears.
+    ///
+    /// A consumer returns this when it wants faithful silent-close semantics
+    /// (e.g. it is already mid-handshake with the same peer on another
+    /// socket and wants the duplicate to vanish exactly as OTP would).
+    ///
+    /// Reference: `dist_util.erl:361-364` (`already_pending -> ?shutdown(Node)`).
+    AlreadyPending,
 }

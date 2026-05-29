@@ -290,6 +290,7 @@ pub enum AcceptDecision {
     AllowSimultaneous,                              // send status = ok_simultaneous
     NotAllowed,                                     // send status = not_allowed
     UpPending,                                      // send status = alive (simultaneous-connect path)
+    AlreadyPending,                                 // silent close, no status frame
 }
 ```
 
@@ -312,7 +313,13 @@ is symmetric with the outbound direction.
 Status selection follows `dist_util.erl:320-345` (the
 `KernelReply` branch of `handshake_other_started`): `Accept`
 -> `ok`, `AllowSimultaneous` -> `ok_simultaneous`,
-`Refuse` -> `nok`, `NotAllowed` -> `not_allowed`. Dynamic-name
+`Refuse` -> `nok`, `NotAllowed` -> `not_allowed`.
+`AlreadyPending` writes no status frame at all: it mirrors OTP's
+`mark_pending -> already_pending -> ?shutdown(Node)`
+(`dist_util.erl:361-364`), a silent socket close where the
+initiator observes EOF rather than a status byte. It surfaces as
+`AcceptRefused { decision: AlreadyPending, status_write_error: None }`.
+Dynamic-name
 inbound peers (`DFLAG_NAME_ME`) send only a host string; the
 listener calls `dynamic_name_assigner` to choose the full
 `name@host` plus creation. The assigned `NodeName` still passes
@@ -779,11 +786,14 @@ shape.
 
 `TooManyPendingHandshakes`, `Bind`, `Accept`, `EpmdRegister`,
 and `AcceptRefused` are acceptor-side variants. `AcceptRefused`
-fires when the consumer's accept-predicate returns `Refuse`
-(or `NotAllowed`) for an inbound peer; `peer` is populated only
-when the peer node name was parsed before refusal. The adapter
-still drives the protocol-level `send_status` exchange before
-surfacing the error, so the peer learns of the refusal cleanly.
+fires when the consumer's accept-predicate returns `Refuse`,
+`NotAllowed`, or `AlreadyPending` for an inbound peer; `peer` is
+populated only when the peer node name was parsed before refusal.
+For `Refuse` / `NotAllowed` the adapter drives the protocol-level
+`send_status` exchange before surfacing the error, so the peer
+learns of the refusal cleanly; for `AlreadyPending` the socket is
+dropped silently with no status frame (`status_write_error` is
+`None`), mirroring OTP's `already_pending -> ?shutdown(Node)`.
 `HealthCheckMismatch` is retained defensively for a malformed
 frame on the probe's reply slot; in practice `poll` converts
 that to `Closed` first, and `health_check` ignores non-matching

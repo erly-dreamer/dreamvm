@@ -485,6 +485,16 @@ pub(crate) fn run_acceptor_handshake_inner(
                 status_write_error,
             })
         }
+        AcceptDecision::AlreadyPending => {
+            // OTP `dist_util.erl:361-364`: `already_pending -> ?shutdown(Node)`.
+            // Silent close: drop the socket without any `send_status` frame.
+            drop(stream);
+            Err(DistBlockingError::AcceptRefused {
+                peer: peer_name_parsed,
+                decision: AcceptDecision::AlreadyPending,
+                status_write_error: None,
+            })
+        }
     }
 }
 

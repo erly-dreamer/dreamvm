@@ -258,6 +258,19 @@ impl DistListener {
                     status_write_error,
                 })
             }
+            AcceptDecision::AlreadyPending => {
+                // OTP `dist_util.erl:361-364`: `already_pending -> ?shutdown(Node)`.
+                // No `send_status` call -- the socket is closed silently. Drop
+                // `stream` without writing any status frame; `status_write_error`
+                // is None because nothing was sent. The initiator observes EOF,
+                // not a rejection status.
+                drop(stream);
+                Err(DistBlockingError::AcceptRefused {
+                    peer: peer_name_parsed,
+                    decision: AcceptDecision::AlreadyPending,
+                    status_write_error: None,
+                })
+            }
         }
     }
 
