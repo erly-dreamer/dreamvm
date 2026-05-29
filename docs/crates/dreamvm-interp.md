@@ -1,7 +1,7 @@
 # dreamvm-interp
 
 Status: ready
-Milestone: v0.2 (A1 substrate landed; grew at v0.3 D1 ring.beam fix, E2 signal queue drain); v0.4 (A1a-d 31 opcodes, A1c apply_fun real impl, G1c-f BIFs/fixes, G2-main stacktrace, A4-fixup BifCtx); v0.5 (A1 real binary pattern matching: bs_match command interpreter, bs_start_match3/4, bs_get_tail, bs_get/set_position)
+Milestone: v0.2 (A1 substrate landed; grew at v0.3 D1 ring.beam fix, E2 signal queue drain); v0.4 (A1a-d 31 opcodes, A1c apply_fun real impl, G1c-f BIFs/fixes, G2-main stacktrace, A4-fixup BifCtx); v0.5 (A1 real binary pattern matching: bs_match command interpreter, bs_start_match3/4, bs_get_tail, bs_get/set_position; A3 float-arithmetic opcode family: fconv/fmove/fadd/fsub/fmul/fdiv/fnegate + per-op finite-check badarith)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -103,6 +103,14 @@ interpreter stays as the fallback for un-JIT'd functions and unsupported opcodes
     against stale exceptions.
   - `ip: usize` -- instruction pointer into `DreamModule::instructions`.
   - `pid: Pid` -- process identity.
+  - `fr_regs: Vec<f64>` -- floating-point register bank (`FR0..FRn`), held
+    separate from `x_regs`/`y_stack`. Holds raw `f64` doubles, never boxed
+    `Term`s. Populated by `fconv`/`fmove`-into-FR, read/written by the
+    float-arith opcodes, drained to an X/Y register by `fmove`-from-FR.
+    **Grow-on-demand**: a write to `FRn` grows the bank to `n + 1` slots; a
+    fresh process (one that never runs float code) pays nothing. Transient
+    (live only within a float-expression instruction sequence), so never a GC
+    root and not snapshotted across yields. (v0.5 A3)
   - `_policy: PhantomData<P>` -- zero-sized marker; zero runtime cost.
 
   Methods:
@@ -551,6 +559,48 @@ byte boundaries and yields a normal byte-aligned binary.
   boundaries, so no acceptance-path build needs a sub-byte *result*.
   Verified by `erlc -S`: a true sub-byte build (`<<A:1,B:1,C:1>>`) is the
   only shape that hits this, and it is not on the acceptance path.
+
+### v0.5 A3: float-arithmetic opcode family
+
+BEAM evaluates float expressions in a dedicated float-register bank
+(`process.fr_regs`), separate from the X/Y register files. DREAM implements
+the full OTP-28 float-opcode family in the main dispatch loop:
+
+- **`fconv {src, dst}`** -- coerce a term into float register `dst`. Small
+  integer -> `(double)`, bignum -> nearest double (via decimal-string parse,
+  OTP's `big_to_double`), float -> identity, any other term -> `error:badarith`.
+- **`fmove`** -- DREAM splits OTP's single `fmove` opcode by direction at
+  lowering time (the OTP `ops.tab:1337-1338` `fload`/`fstore` split):
+  - `FmoveToFReg` (`fload`): float literal / float-holding register -> FR.
+  - `FmoveFromFReg` (`fstore`): FR -> X/Y register, boxing a `Repr::Float`.
+- **`fadd`/`fsub`/`fmul`/`fdiv`** -- FR op FR -> FR.
+- **`fnegate`** -- FR -> FR (no finite check; negating a finite float is
+  always finite, matching OTP).
+
+**FP-exception model (the load-bearing detail).** OTP 24+ does NOT use the
+old `fclearerror`/`fcheckerror` bracket (genop 94/95 are deprecated and never
+emitted -- `lib/compiler/src/genop.tab:405`). Instead the finite-check is
+**inline per arithmetic op**: `FLOAT_OP` in
+`erts/emulator/beam/emu/float_instrs.tab` computes the result and immediately
+checks `erts_isfinite`, raising `BADARITH0()` on a non-finite result. DREAM
+mirrors this exactly: the `float_op_result!` macro checks `f64::is_finite()`
+after each `fadd`/`fsub`/`fmul`/`fdiv` and raises `error:badarith` (through the
+catch/try stack) on overflow or division-by-zero. **DREAM never stores an IEEE
+infinity or NaN as a float result** -- `1.0 / 0.0` is `error:badarith`, not
+`+inf`, matching C BEAM. This is why the arith ops and the finite-check are a
+single coherent unit: shipping the arithmetic without the check would produce
+`inf`/`nan` where OTP produces `badarith`.
+
+The IR carries float registers as a dedicated `dreamvm_ir::FReg(u32)` operand
+kind (distinct from the X/Y `Register` enum, since FRs hold raw doubles, not
+`Term`s). The `erly-beam-disasm` decoder already surfaces `Operand::FloatReg`
+and `Operand::Float`; lowering maps them into the float-op variants.
+
+OTP source: `erts/emulator/beam/emu/float_instrs.tab` (`fconv` / `FLOAT_OP` /
+`i_fadd`..`i_fdiv` / `i_fnegate` / `fload` / `fstore`);
+`erts/emulator/beam/emu/ops.tab:1329-1338` (genop -> internal-op mapping).
+Differential coverage: the `float_arith` fixture's argument-taking functions
+(`fadd_args`..`foverflow`) in `interp_oracle.toml`.
 
 | Opcode                | What it does                                                   | OTP module that needs it           |
 | --------------------- | -------------------------------------------------------------- | ---------------------------------- |

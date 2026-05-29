@@ -15,6 +15,19 @@
 %%     path, reason = badarith).
 %% This keeps the fixture self-contained while still driving the real fadd/
 %% fsub/fmul/fdiv opcodes.
+%%
+%% The nullary functions above are constant-folded by the OTP compiler (the
+%% operands are literals), so they verify the float-result *value* but do not
+%% emit the fadd/fsub/fmul/fdiv/fconv opcodes. The arity-taking functions below
+%% (added for v0.5 A3) take integer arguments the compiler cannot fold, forcing
+%% the real float-opcode sequence: `fconv` coerces each integer argument into a
+%% float register, the arith op runs FR-to-FR, and the boxed result is folded
+%% back into an oracle-observable integer/boolean (the interp oracle's
+%% expected-value parser handles integers and atoms, not float literals).
+%%
+%% OTP source: erts/emulator/beam/emu/float_instrs.tab:38-86
+%% (fconv / FLOAT_OP / i_fadd..i_fdiv / i_fnegate); the finite-check in
+%% FLOAT_OP raises error:badarith on overflow / div-by-zero (no IEEE inf/nan).
 -module(float_arith).
 -export([
     fadd_ok/0,
@@ -30,7 +43,17 @@
     neg_zero_arith_eq/0,
     is_float_true/0,
     is_float_false/0,
-    fdiv_by_zero/0
+    fdiv_by_zero/0,
+    %% v0.5 A3: argument-taking variants that defeat constant folding.
+    fadd_args/2,
+    fsub_args/2,
+    fmul_args/2,
+    fdiv_args/2,
+    fneg_arg/1,
+    fconv_int/1,
+    fmixed/2,
+    fdiv_zero_args/2,
+    foverflow/2
 ]).
 
 %% 1.5 + 2.5 = 4.0
@@ -69,3 +92,48 @@ is_float_false() -> is_float(7).
 
 %% Float division by zero raises error:badarith (no IEEE infinity on the BEAM).
 fdiv_by_zero() -> 1.0 / element(1, {0.0}).
+
+%% ---------------------------------------------------------------------------
+%% v0.5 A3 argument-taking variants. Each takes integer args (which the
+%% interp oracle's arg parser supports) so the OTP compiler emits the real
+%% fconv + float-arith opcode sequence rather than folding a constant.
+%%
+%% The float result is folded into an oracle-observable BOOLEAN by comparing
+%% (`=:=`) the arg-driven LHS against a folded float-literal RHS. This avoids
+%% the trunc/round/float number BIFs (out of scope for the float-opcode work;
+%% they are separate gc_bif arith BIFs, not float_instrs.tab opcodes) while
+%% still driving fconv/fadd/fsub/fmul/fdiv/fnegate on the LHS.
+%% ---------------------------------------------------------------------------
+
+%% (A + 0.0) + (B + 0.0) =:= 5.0. Emits fconv A, fconv B, fadd, then `=:=`.
+fadd_args(A, B) -> ((A + 0.0) + (B + 0.0)) =:= 5.0.
+
+%% (A + 0.0) - (B + 0.0) =:= 5.0. fadd_args's sibling for fsub.
+fsub_args(A, B) -> ((A + 0.0) - (B + 0.0)) =:= 5.0.
+
+%% (A + 0.0) * (B + 0.0) =:= 6.0. Drives fmul.
+fmul_args(A, B) -> ((A + 0.0) * (B + 0.0)) =:= 6.0.
+
+%% (A + 0.0) / (B + 0.0) =:= 3.5. Drives fdiv.
+fdiv_args(A, B) -> ((A + 0.0) / (B + 0.0)) =:= 3.5.
+
+%% -(A + 0.0) =:= -5.0. Drives fnegate.
+fneg_arg(A) -> (-(A + 0.0)) =:= -5.0.
+
+%% fconv of an integer: (A + 0.0) coerces A into a float register via fconv,
+%% then =:= the same value as a literal proves the conversion ran.
+fconv_int(A) -> (A + 0.0) =:= 7.0.
+
+%% Mixed integer/float arithmetic: A is converted via fconv, multiplied by a
+%% float literal, then a second integer B is converted and added.
+%% (3 * 2.0 + 4) =:= 10.0.
+fmixed(A, B) -> ((A * 2.0) + (B + 0.0)) =:= 10.0.
+
+%% Float division by zero through arguments raises error:badarith.
+%% The compiler cannot fold this because B comes from a register.
+fdiv_zero_args(A, B) -> (A + 0.0) / (B + 0.0).
+
+%% Float overflow raises error:badarith (the finite-check, not +inf).
+%% 1.0e308 * 1.0e308 = inf -> badarith. Args are integers scaled into the
+%% overflow range by multiplication so the compiler cannot fold.
+foverflow(A, B) -> (A * 1.0e308) * (B * 1.0e308).

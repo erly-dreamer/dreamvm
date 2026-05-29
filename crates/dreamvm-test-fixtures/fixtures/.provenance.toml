@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "28.3"
-generated_at = "2026-05-29T07:48:19Z"
-git_commit   = "3c8c52697e5b0751ab00c4d6fd80af909ec85945"
+generated_at = "2026-05-29T08:08:20Z"
+git_commit   = "c2886a957d3051ff9afbb9b5117ff96e77f37392"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -19,7 +19,7 @@ cons_ops_test = "adf4f6247abd68212ed0c739949838dfe87557ad924e00740c1398cffe97ec7
 ets_basic_test = "a7e6b619ccad8dcfca5e10ce3403c85daec8ffb00f8e40787377966f2dfb0bc4"
 exceptions = "d41ac3ad5fdb23ce499eecf51353b627ef75515727bf7e95a6b6ec4b582dd204"
 factorial = "d7a3c4c3ba65ca7eac83c6693094057cb76fd96ac9ba43498356f2840f203432"
-float_arith = "97b1ffd44836ad31f541cfc8f9119694f7efcd61f057242de57b58fceccc7927"
+float_arith = "ba752240c6f39f237be07fdfa5c4d81b1c3596dbb0ab964cde8dbea1a5228316"
 fun_call_test = "e8e8ec9bb56d3960c1ce61096f1c599efd3f551f129e6f7d545941fc616af85c"
 function_clause_test = "220d6a77d9152fa669794801c64667166b3ddb796c78bd556111bc894c4bb5c5"
 g1_app = "a04ee3b9190397861ff4e07fd519d9ade311078326c97a3ef8eb511e5115c5a6"

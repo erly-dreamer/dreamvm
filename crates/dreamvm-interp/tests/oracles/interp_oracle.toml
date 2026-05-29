@@ -635,24 +635,197 @@ args = ["5000000000", "3037000500"]
 expected_value = "15776627962999750000"
 
 # ---------------------------------------------------------------------------
-# float_arith fixture: the float-arithmetic opcode family
+# float_arith fixture: the float-arithmetic opcode family (v0.5 A3)
 #
-# The float_arith.beam fixture is committed (compiled against OTP 28.3) but
-# has no oracle entries yet: it uses the fmove opcode (and the rest of the
-# float_instrs.tab family fadd/fsub/fmul/fdiv/fconv), which DREAM's IR lowering
-# does not yet support ("unsupported opcode in v0.1: fmove"). No .beam float
-# execution path exists in DREAM today -- this fixture is the coverage the
-# float-opcode implementer will drive once the family lands. Expected OTP-28.3
-# values, for the future entries:
-#   fadd_ok()=true fsub_ok()=true fmul_ok()=true fdiv_ok()=true
-#   ftrunc()=3 ftrunc_neg()=-3 fround_half_even_2()=3 fround_half_even_3()=4
-#   ffloat_of_7()=true neg_zero_exact_eq()=false neg_zero_arith_eq()=true
-#   is_float_true()=true is_float_false()=false
-#   fdiv_by_zero() -> error:badarith  (OTP raises badarith, no IEEE infinity)
-# See the surfaced-gap note in the implementation report.
+# Two groups of functions:
 #
-# OTP source: erts/emulator/beam/emu/float_instrs.tab:62-76.
+#   1. The nullary functions (fadd_ok .. is_float_false) are constant-folded
+#      by the OTP compiler, so they verify the float-result value (and the
+#      trunc/round/float BIFs) but do NOT emit float opcodes. fdiv_by_zero
+#      reaches a real fdiv via element/2 and verifies the badarith trap.
+#
+#   2. The arity-taking functions (fadd_args .. foverflow) take integer args
+#      the compiler cannot fold, forcing the real fconv + fadd/fsub/fmul/fdiv/
+#      fnegate + fmove opcode sequence. These are the entries that exercise
+#      DREAM's float-register bank and the per-op finite-check badarith model.
+#
+# All expected values verified against OTP 28.3 by running the committed
+# fixture. fdiv_by_zero / fdiv_zero_args (div-by-zero) and foverflow
+# (overflow) raise error:badarith -- OTP traps the non-finite result, it does
+# NOT produce an IEEE infinity.
+#
+# OTP source: erts/emulator/beam/emu/float_instrs.tab:38-86
+# (fconv / FLOAT_OP / i_fadd..i_fdiv / i_fnegate; the finite-check raises
+# BADARITH0 on a non-finite result).
 # ---------------------------------------------------------------------------
+
+# --- constant-folded results (value/BIF coverage; no float opcodes) ---
+
+[[entries]]
+name = "float_fadd_ok"
+fixture = "float_arith"
+function = "fadd_ok"
+args = []
+expected_value = "true"
+
+[[entries]]
+name = "float_fsub_ok"
+fixture = "float_arith"
+function = "fsub_ok"
+args = []
+expected_value = "true"
+
+[[entries]]
+name = "float_fmul_ok"
+fixture = "float_arith"
+function = "fmul_ok"
+args = []
+expected_value = "true"
+
+[[entries]]
+name = "float_fdiv_ok"
+fixture = "float_arith"
+function = "fdiv_ok"
+args = []
+expected_value = "true"
+
+[[entries]]
+name = "float_ftrunc"
+fixture = "float_arith"
+function = "ftrunc"
+args = []
+expected_value = "3"
+
+[[entries]]
+name = "float_ftrunc_neg"
+fixture = "float_arith"
+function = "ftrunc_neg"
+args = []
+expected_value = "-3"
+
+[[entries]]
+name = "float_fround_half_even_2"
+fixture = "float_arith"
+function = "fround_half_even_2"
+args = []
+expected_value = "3"
+
+[[entries]]
+name = "float_fround_half_even_3"
+fixture = "float_arith"
+function = "fround_half_even_3"
+args = []
+expected_value = "4"
+
+[[entries]]
+name = "float_ffloat_of_7"
+fixture = "float_arith"
+function = "ffloat_of_7"
+args = []
+expected_value = "true"
+
+[[entries]]
+name = "float_neg_zero_exact_eq"
+fixture = "float_arith"
+function = "neg_zero_exact_eq"
+args = []
+expected_value = "false"
+
+[[entries]]
+name = "float_neg_zero_arith_eq"
+fixture = "float_arith"
+function = "neg_zero_arith_eq"
+args = []
+expected_value = "true"
+
+[[entries]]
+name = "float_is_float_true"
+fixture = "float_arith"
+function = "is_float_true"
+args = []
+expected_value = "true"
+
+[[entries]]
+name = "float_is_float_false"
+fixture = "float_arith"
+function = "is_float_false"
+args = []
+expected_value = "false"
+
+[[entries]]
+name = "float_fdiv_by_zero_badarith"
+fixture = "float_arith"
+function = "fdiv_by_zero"
+args = []
+expected_exception = "error"
+expected_reason = "badarith"
+
+# --- argument-taking variants: real fconv/fadd/fsub/fmul/fdiv/fnegate ---
+
+[[entries]]
+name = "float_fadd_args"
+fixture = "float_arith"
+function = "fadd_args"
+args = ["2", "3"]
+expected_value = "true"
+
+[[entries]]
+name = "float_fsub_args"
+fixture = "float_arith"
+function = "fsub_args"
+args = ["7", "2"]
+expected_value = "true"
+
+[[entries]]
+name = "float_fmul_args"
+fixture = "float_arith"
+function = "fmul_args"
+args = ["2", "3"]
+expected_value = "true"
+
+[[entries]]
+name = "float_fdiv_args"
+fixture = "float_arith"
+function = "fdiv_args"
+args = ["7", "2"]
+expected_value = "true"
+
+[[entries]]
+name = "float_fneg_arg"
+fixture = "float_arith"
+function = "fneg_arg"
+args = ["5"]
+expected_value = "true"
+
+[[entries]]
+name = "float_fconv_int"
+fixture = "float_arith"
+function = "fconv_int"
+args = ["7"]
+expected_value = "true"
+
+[[entries]]
+name = "float_fmixed"
+fixture = "float_arith"
+function = "fmixed"
+args = ["3", "4"]
+expected_value = "true"
+
+[[entries]]
+name = "float_fdiv_zero_args_badarith"
+fixture = "float_arith"
+function = "fdiv_zero_args"
+args = ["1", "0"]
+expected_exception = "error"
+expected_reason = "badarith"
+
+[[entries]]
+name = "float_overflow_badarith"
+fixture = "float_arith"
+function = "foverflow"
+args = ["1", "1"]
+expected_exception = "error"
+expected_reason = "badarith"
 
 # ---------------------------------------------------------------------------
 # guards fixture: all ten type-test guard opcodes (true + false cases)

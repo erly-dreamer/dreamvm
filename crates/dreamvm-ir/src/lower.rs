@@ -12,7 +12,7 @@ use erly_beam_disasm::{Opcode, Operand as DisasmOperand};
 use erly_symbols::Atom;
 
 use crate::{
-    AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc,
+    AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg,
     FunctionIr, Instruction, IrError, Label, Operand, Register, term_nil,
 };
 
@@ -464,6 +464,72 @@ fn lower_instruction_into(
             let a = lower_operand(op, args, 2, "a", atom_table)?;
             let dst = require_dst_reg(op, args, 3, "dst")?;
             out.push(Instruction::Bif1 { fail, bif, a, dst });
+        }
+
+        // ------------------------------------------------------------------
+        // Float-arithmetic family (v0.5 A3).
+        //
+        // OTP genop: fmove/2 (96), fconv/2 (97), fadd/4 (98), fsub/4 (99),
+        // fmul/4 (100), fdiv/4 (101), fnegate/3 (102).
+        // ------------------------------------------------------------------
+        "fconv" => {
+            expect_arg_count(op, args, 2)?;
+            let src = lower_operand(op, args, 0, "src", atom_table)?;
+            let dst = require_freg(op, args, 1, "dst")?;
+            out.push(Instruction::Fconv { src, dst });
+        }
+
+        // fmove has two directions, distinguished by which side is a float
+        // register (OTP `ops.tab:1337-1338`: `fmove l d => fstore`,
+        // `fmove dq l => fload`).
+        "fmove" => {
+            expect_arg_count(op, args, 2)?;
+            let raw_src = get_arg(op, args, 0, "src")?;
+            let raw_dst = get_arg(op, args, 1, "dst")?;
+            match (is_float_reg(raw_src), is_float_reg(raw_dst)) {
+                (true, false) => {
+                    // FR -> term register: box the float (fstore).
+                    let src = require_freg(op, args, 0, "src")?;
+                    let dst = require_dst_reg(op, args, 1, "dst")?;
+                    out.push(Instruction::FmoveFromFReg { src, dst });
+                }
+                (false, true) => {
+                    // term/float-literal -> FR: load into the bank (fload).
+                    let src = lower_operand(op, args, 0, "src", atom_table)?;
+                    let dst = require_freg(op, args, 1, "dst")?;
+                    out.push(Instruction::FmoveToFReg { src, dst });
+                }
+                _ => {
+                    return Err(mismatch(
+                        op,
+                        "fmove",
+                        "exactly one operand must be a float register",
+                    ));
+                }
+            }
+        }
+
+        "fadd" | "fsub" | "fmul" | "fdiv" => {
+            expect_arg_count(op, args, 4)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let a = require_freg(op, args, 1, "a")?;
+            let b = require_freg(op, args, 2, "b")?;
+            let dst = require_freg(op, args, 3, "dst")?;
+            out.push(match op.name {
+                "fadd" => Instruction::Fadd { fail, a, b, dst },
+                "fsub" => Instruction::Fsub { fail, a, b, dst },
+                "fmul" => Instruction::Fmul { fail, a, b, dst },
+                "fdiv" => Instruction::Fdiv { fail, a, b, dst },
+                _ => unreachable!("matched on the four float-arith names above"),
+            });
+        }
+
+        "fnegate" => {
+            expect_arg_count(op, args, 3)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = require_freg(op, args, 1, "src")?;
+            let dst = require_freg(op, args, 2, "dst")?;
+            out.push(Instruction::Fnegate { fail, src, dst });
         }
 
         // ------------------------------------------------------------------
@@ -2274,6 +2340,7 @@ fn lower_operand_val(
             Ok(Operand::Literal(term_nil()))
         }
         DisasmOperand::Integer(n) => Ok(Operand::Literal(Term::from(*n))),
+        DisasmOperand::Float(v) => Ok(Operand::Literal(Term::from(*v))),
         DisasmOperand::U(n) => {
             // Bare unsigned integer in operand position: treat as integer literal.
             // (Rare in real code but valid for some opcodes like `line`.)
@@ -2398,6 +2465,44 @@ fn require_atom(
             op,
             name,
             &format!("expected Atom, got {:?}", std::mem::discriminant(other)),
+        )),
+    }
+}
+
+/// Returns `true` iff `raw` is a float register (`{fr,N}`), unwrapping a
+/// `TypedReg` annotation if present.
+fn is_float_reg(raw: &DisasmOperand) -> bool {
+    match raw {
+        DisasmOperand::FloatReg(_) => true,
+        DisasmOperand::TypedReg { reg, .. } => is_float_reg(reg),
+        _ => false,
+    }
+}
+
+/// Require a `FloatReg(n)` operand at `pos` and return it as an [`FReg`].
+///
+/// Used by the float-arithmetic family (`fconv`/`fmove`/`fadd`/`fsub`/`fmul`/
+/// `fdiv`/`fnegate`), whose float-register operands address BEAM's separate
+/// float-register bank rather than the X/Y register files.
+fn require_freg(
+    op: Opcode,
+    args: &[DisasmOperand],
+    pos: usize,
+    name: &'static str,
+) -> Result<FReg, IrError> {
+    match get_arg(op, args, pos, name)? {
+        DisasmOperand::FloatReg(n) => Ok(FReg(*n)),
+        DisasmOperand::TypedReg { reg, .. } => {
+            if let DisasmOperand::FloatReg(n) = reg.as_ref() {
+                Ok(FReg(*n))
+            } else {
+                Err(mismatch(op, name, "expected FloatReg inside TypedReg"))
+            }
+        }
+        other => Err(mismatch(
+            op,
+            name,
+            &format!("expected FloatReg, got {:?}", std::mem::discriminant(other)),
         )),
     }
 }

@@ -1,7 +1,7 @@
 # dreamvm-ir
 
 Status: ready
-Milestone: v0.2 (new opcodes for process model at C1); v0.4 (function_at_ip for stacktrace, G2-main); v0.5 (A1 binary-match lowering: BsMatch command list, BsStartMatch3, BsGetPosition/BsSetPosition, BsMatchCommand + BsFieldFlags; A2 binary-construction lowering: BsCreateBin + BsConstructSegment)
+Milestone: v0.2 (new opcodes for process model at C1); v0.4 (function_at_ip for stacktrace, G2-main); v0.5 (A1 binary-match lowering: BsMatch command list, BsStartMatch3, BsGetPosition/BsSetPosition, BsMatchCommand + BsFieldFlags; A2 binary-construction lowering: BsCreateBin + BsConstructSegment; A3 float-arithmetic lowering: FReg operand kind + Fconv/FmoveToFReg/FmoveFromFReg/Fadd/Fsub/Fmul/Fdiv/Fnegate)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -66,6 +66,33 @@ directly.
   - `Y(u16)` -- Y-register (stack-frame locals, allocate/deallocate)
   Wraps `erly_beam_disasm::Operand::XReg` and `Operand::YReg` after
   shape validation.
+
+- **`pub struct FReg(pub u32)`** -- a floating-point register reference
+  (`{fr,N}`). Distinct from `Register` because float registers address BEAM's
+  separate float-register bank and hold raw IEEE-754 doubles, not boxed
+  `Term`s. Used only by the float-arithmetic family (below). Wraps
+  `erly_beam_disasm::Operand::FloatReg` after shape validation. (v0.5 A3)
+
+- **Float-arithmetic instructions** (v0.5 A3). The OTP-28 float-opcode family,
+  lowered from the genop forms `fconv/2` (97), `fmove/2` (96), `fadd/4` (98),
+  `fsub/4` (99), `fmul/4` (100), `fdiv/4` (101), `fnegate/3` (102):
+  - `Fconv { src: Operand, dst: FReg }` -- term -> FR (badarith on non-number).
+  - `FmoveToFReg { src: Operand, dst: FReg }` -- the `fload` direction of
+    `fmove`: float literal / float-holding register -> FR.
+  - `FmoveFromFReg { src: FReg, dst: Register }` -- the `fstore` direction:
+    FR -> X/Y register, boxing a `Repr::Float`.
+  - `Fadd`/`Fsub`/`Fmul`/`Fdiv { fail: Label, a: FReg, b: FReg, dst: FReg }`.
+  - `Fnegate { fail: Label, src: FReg, dst: FReg }`.
+
+  `fmove` is one opcode in the bytecode with two directions; lowering
+  disambiguates by inspecting which operand is a `FloatReg` (OTP's
+  `ops.tab:1337-1338` `fload`/`fstore` split). A `fmove` with float registers
+  on both sides (or neither) is rejected with `IrError::OperandMismatch`.
+  Lowering also gained a `DisasmOperand::Float` arm in `lower_operand_val`
+  (float literals appear only as float-op sources). The per-op `badarith`
+  finite-check lives in the interpreter, not the IR; the `fail` labels are
+  always `Label::NO_FAIL` from the OTP 24+ compiler (float ops trap rather
+  than branch). See `docs/crates/dreamvm-interp.md` for the execution model.
 
 - **`pub struct Label(pub u32)`** -- a typed jump-target index. Labels
   appear in the flat instruction stream as `Instruction::Label` markers.

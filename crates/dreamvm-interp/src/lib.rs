@@ -18,7 +18,7 @@ use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
 use dreamvm_error::Exception;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
-use dreamvm_ir::{DreamModule, Instruction, Label, Operand, Register};
+use dreamvm_ir::{DreamModule, FReg, Instruction, Label, Operand, Register};
 use dreamvm_process::{ProcessTable, RegName, Signal, SignalDispatch};
 use dreamvm_term::{AtomIndex, FunClosure, Pid, Repr, Term};
 use thiserror::Error;
@@ -690,6 +690,28 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     ///
     /// Reset to 0 in [`ProcessImpl::new`].
     pub apply_fun_depth: u32,
+    /// Floating-point register bank (`FR0..FRn`).
+    ///
+    /// BEAM evaluates float expressions in a register bank held separate from
+    /// the X/Y register files; these hold raw `f64` doubles, never boxed
+    /// `Term`s. Populated by `fconv`/`fmove`-into-FR, read/written by
+    /// `fadd`/`fsub`/`fmul`/`fdiv`/`fnegate`, and drained back to an X/Y
+    /// register by `fmove`-from-FR. They are transient -- live only within a
+    /// single float-expression instruction sequence -- so they are never a GC
+    /// root and are not snapshotted across yields.
+    ///
+    /// **Grow-on-demand** rather than a fixed-size array: the modern OTP
+    /// compiler uses very few float registers per expression (the v0.5
+    /// fixtures touch FR0/FR1), and a fresh `Vec` costs nothing for processes
+    /// that never run float code. A write to `FRn` grows the bank to `n + 1`,
+    /// matching the access pattern of the loader-validated bytecode. OTP's
+    /// emulator uses a fixed bank sized at build time (`MAX_REG` float slots);
+    /// DREAM's grow-on-demand `Vec` is observationally identical for valid
+    /// bytecode and avoids a magic constant.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_process.h` (`freg` array on the
+    /// process struct); `float_instrs.tab` reads/writes via the `fr` operand.
+    pub fr_regs: Vec<f64>,
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
 }
@@ -769,6 +791,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             dispatch_module: None,
             pdict: Vec::new(),
             apply_fun_depth: 0,
+            fr_regs: Vec::new(),
             _policy: std::marker::PhantomData,
         }
     }
@@ -1541,6 +1564,29 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     continue;
                 }
                 Err(e) => return Err(e),
+            }
+        }};
+    }
+
+    // float_op_result!(process, dst, value) -- commit a float-arith result.
+    //
+    // Implements OTP's per-operation FP-exception check (`FLOAT_OP` in
+    // `float_instrs.tab`): if the computed result is not finite (overflow ->
+    // +/-inf, division-by-zero -> inf/NaN), raise `error:badarith` through the
+    // catch/try stack rather than storing a non-finite double. Otherwise write
+    // the result into `dst` and advance the IP.
+    //
+    // Like `raise_exc!`, this may expand to `continue`, so it must be used only
+    // inside the dispatch loop body.
+    macro_rules! float_op_result {
+        ($process:expr, $dst:expr, $value:expr) => {{
+            let value = $value;
+            if value.is_finite() {
+                write_freg($process, $dst, value);
+                $process.ip += 1;
+            } else {
+                let exc = Exception::badarith_no_interner();
+                raise_exc!(exc);
             }
         }};
     }
@@ -2997,6 +3043,98 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         raise_exc!(exc);
                     }
                 }
+            }
+
+            // ------------------------------------------------------------------
+            // Float-arithmetic family (v0.5 A3).
+            //
+            // BEAM evaluates float expressions in a separate float-register
+            // bank (`process.fr_regs`). `fconv` coerces a term into a float
+            // register; `fmove` boxes/unboxes between the bank and the X/Y
+            // files; `fadd`/`fsub`/`fmul`/`fdiv`/`fnegate` operate FR-to-FR.
+            //
+            // The FP-exception model is per-operation: each arithmetic op
+            // checks the result with `is_finite()` and raises `error:badarith`
+            // (NOT an IEEE inf/NaN) on overflow or division-by-zero. This
+            // matches OTP's inline `erts_isfinite` check in `FLOAT_OP`
+            // (`float_instrs.tab`). The deprecated `fclearerror`/`fcheckerror`
+            // bracket is not emitted by the OTP 24+ compiler, so DREAM does
+            // not implement it.
+            // ------------------------------------------------------------------
+
+            // fconv {src, dst} -- term (int/float) -> float register; badarith
+            // on a non-number. OTP: `float_instrs.tab` `fconv`.
+            Instruction::Fconv { src, dst } => {
+                let v = eval_operand(src, process)?;
+                match float_of_term(&v) {
+                    Some(d) => {
+                        write_freg(process, *dst, d);
+                        process.ip += 1;
+                    }
+                    None => {
+                        let exc = Exception::badarith_no_interner();
+                        raise_exc!(exc);
+                    }
+                }
+            }
+
+            // fmove (fload direction) -- float literal / float-holding register
+            // -> float register. No coercion or error check (the compiler only
+            // emits this for known-float operands). OTP: `float_instrs.tab`
+            // `fload`.
+            Instruction::FmoveToFReg { src, dst } => {
+                let v = eval_operand(src, process)?;
+                match v.0 {
+                    Repr::Float(d) => {
+                        write_freg(process, *dst, d);
+                        process.ip += 1;
+                    }
+                    // A non-float here is a miscompile rather than a runtime
+                    // badarith, but degrade gracefully (resilience.md: a typed
+                    // error beats a wrong silent result on user bytecode).
+                    _ => {
+                        let exc = Exception::badarith_no_interner();
+                        raise_exc!(exc);
+                    }
+                }
+            }
+
+            // fmove (fstore direction) -- float register -> X/Y register,
+            // boxing the double as a `Repr::Float` term. OTP: `float_instrs.tab`
+            // `fstore`.
+            Instruction::FmoveFromFReg { src, dst } => {
+                let d = read_freg(process, *src);
+                store_register(*dst, Term(Repr::Float(d)), process)?;
+                process.ip += 1;
+            }
+
+            // fadd / fsub / fmul / fdiv -- FR op FR -> FR, with the per-op
+            // finite check raising badarith. OTP: `float_instrs.tab`
+            // `i_fadd`/`i_fsub`/`i_fmul`/`i_fdiv` -> `FLOAT_OP`.
+            Instruction::Fadd { a, b, dst, .. } => {
+                let r = read_freg(process, *a) + read_freg(process, *b);
+                float_op_result!(process, *dst, r);
+            }
+            Instruction::Fsub { a, b, dst, .. } => {
+                let r = read_freg(process, *a) - read_freg(process, *b);
+                float_op_result!(process, *dst, r);
+            }
+            Instruction::Fmul { a, b, dst, .. } => {
+                let r = read_freg(process, *a) * read_freg(process, *b);
+                float_op_result!(process, *dst, r);
+            }
+            Instruction::Fdiv { a, b, dst, .. } => {
+                let r = read_freg(process, *a) / read_freg(process, *b);
+                float_op_result!(process, *dst, r);
+            }
+
+            // fnegate -- FR -> FR. OTP does no finite check (negating a finite
+            // float is always finite); DREAM matches.
+            // OTP: `float_instrs.tab` `i_fnegate`.
+            Instruction::Fnegate { src, dst, .. } => {
+                let r = -read_freg(process, *src);
+                write_freg(process, *dst, r);
+                process.ip += 1;
             }
 
             // ------------------------------------------------------------------
@@ -4775,6 +4913,53 @@ fn store_register<P: SchedulingPolicy>(
             process.y_stack[stack_len - 1 - idx] = v;
             Ok(())
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Float-register bank access
+// ---------------------------------------------------------------------------
+
+/// Read float register `fr`, returning `0.0` for a never-written slot.
+///
+/// Loader-validated bytecode always writes a float register (via `fconv` /
+/// `fmove` / a prior arith op) before reading it, so the `0.0` default is a
+/// defensive fallback that never fires for valid input.
+fn read_freg<P: SchedulingPolicy>(process: &ProcessImpl<P>, fr: FReg) -> f64 {
+    process.fr_regs.get(fr.0 as usize).copied().unwrap_or(0.0)
+}
+
+/// Write `value` into float register `fr`, growing the bank on demand.
+///
+/// The bank grows to `fr + 1` slots, zero-filling any gap. The modern OTP
+/// compiler addresses float registers densely from `FR0`, so growth is
+/// monotone and small (the v0.5 fixtures touch FR0/FR1).
+fn write_freg<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, fr: FReg, value: f64) {
+    let idx = fr.0 as usize;
+    if idx >= process.fr_regs.len() {
+        process.fr_regs.resize(idx + 1, 0.0);
+    }
+    process.fr_regs[idx] = value;
+}
+
+/// Coerce a term into an `f64` for `fconv`, or `None` for a non-number.
+///
+/// Mirrors OTP's `fconv` (`float_instrs.tab`): small integer -> `(double)`,
+/// bignum -> `big_to_double`, float -> identity, anything else -> `badarith`.
+fn float_of_term(t: &Term) -> Option<f64> {
+    match &t.0 {
+        Repr::Float(d) => Some(*d),
+        Repr::Int(n) => Some(*n as f64),
+        // Bignum -> double (OTP's `big_to_double`). Parsing the decimal string
+        // yields the correctly-rounded nearest double without pulling a
+        // `num-traits` dependency into the interpreter crate. An out-of-range
+        // bignum parses to +/-inf; OTP's `big_to_double` returns `< 0` (->
+        // badarith) in that case, so we reject a non-finite result.
+        Repr::BigInt(n) => {
+            let d: f64 = n.to_string().parse().ok()?;
+            d.is_finite().then_some(d)
+        }
+        _ => None,
     }
 }
 
@@ -9913,5 +10098,118 @@ mod tests {
             }
             other => panic!("`after -1` must raise error:timeout_value, got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Float-arithmetic family (v0.5 A3): fconv / fmove / fadd / fsub / fmul /
+    // fdiv / fnegate + the per-op finite-check badarith model.
+    //
+    // The float_arith fixture's arity-taking functions defeat constant folding
+    // (their operands come from registers), so these tests drive the real
+    // float-opcode sequence and the float-register bank. See
+    // sources/float_arith.erl and the float_arith oracle block.
+    // -----------------------------------------------------------------------
+
+    /// Assert a float-fixture function returns the atom `true`.
+    fn assert_float_true(function: &str, args: &[Term]) {
+        let result = run_fixture("float_arith", function, args)
+            .unwrap_or_else(|e| panic!("{function} must run: {e:?}"));
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            "{function}{args:?} must return true, got {result:?}"
+        );
+    }
+
+    /// Assert a float-fixture function raises `error:badarith`.
+    fn assert_float_badarith(function: &str, args: &[Term]) {
+        match run_fixture("float_arith", function, args) {
+            Err(InterpError::Exception(exc)) => {
+                assert_eq!(
+                    exc.class,
+                    dreamvm_error::Class::Error,
+                    "{function} must be error class"
+                );
+                assert!(
+                    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "badarith"),
+                    "{function}{args:?} must raise error:badarith, got reason {:?}",
+                    exc.value
+                );
+            }
+            other => panic!("{function}{args:?} must raise error:badarith, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn float_fadd_drives_fconv_and_fadd() {
+        // (2 + 0.0) + (3 + 0.0) =:= 5.0 -- fconv x2, fadd, =:=.
+        assert_float_true("fadd_args", &[Term::from(2i64), Term::from(3i64)]);
+    }
+
+    #[test]
+    fn float_fsub_drives_fsub() {
+        assert_float_true("fsub_args", &[Term::from(7i64), Term::from(2i64)]);
+    }
+
+    #[test]
+    fn float_fmul_drives_fmul() {
+        assert_float_true("fmul_args", &[Term::from(2i64), Term::from(3i64)]);
+    }
+
+    #[test]
+    fn float_fdiv_drives_fdiv() {
+        assert_float_true("fdiv_args", &[Term::from(7i64), Term::from(2i64)]);
+    }
+
+    #[test]
+    fn float_fnegate_drives_fnegate() {
+        // -(5 + 0.0) =:= -5.0 -- exercises the fnegate opcode.
+        assert_float_true("fneg_arg", &[Term::from(5i64)]);
+    }
+
+    #[test]
+    fn float_fconv_of_integer() {
+        // (7 + 0.0) =:= 7.0 -- fconv coerces the integer argument to a double.
+        assert_float_true("fconv_int", &[Term::from(7i64)]);
+    }
+
+    #[test]
+    fn float_mixed_int_and_float_arithmetic() {
+        // (3 * 2.0) + (4 + 0.0) =:= 10.0 -- fconv + fmul + fadd against a
+        // float literal loaded with fmove.
+        assert_float_true("fmixed", &[Term::from(3i64), Term::from(4i64)]);
+    }
+
+    #[test]
+    fn float_div_by_zero_raises_badarith_not_inf() {
+        // (1 + 0.0) / (0 + 0.0): OTP traps the non-finite result as badarith;
+        // DREAM must do the same, NOT return an IEEE infinity.
+        assert_float_badarith("fdiv_zero_args", &[Term::from(1i64), Term::from(0i64)]);
+    }
+
+    #[test]
+    fn float_overflow_raises_badarith_not_inf() {
+        // (1 * 1.0e308) * (1 * 1.0e308) overflows to +inf -> badarith.
+        assert_float_badarith("foverflow", &[Term::from(1i64), Term::from(1i64)]);
+    }
+
+    #[test]
+    fn float_register_bank_grows_on_demand() {
+        // A fresh process has an empty float-register bank; writing FR2 grows
+        // it to 3 slots, zero-filling FR0/FR1.
+        let mut process = Process::new(test_pid());
+        assert!(process.fr_regs.is_empty());
+        write_freg(&mut process, FReg(2), 3.5);
+        assert_eq!(process.fr_regs.len(), 3);
+        assert_eq!(read_freg(&process, FReg(0)), 0.0);
+        assert_eq!(read_freg(&process, FReg(2)), 3.5);
+    }
+
+    #[test]
+    fn float_of_term_rejects_non_number() {
+        // fconv of a non-number raises badarith; the coercion helper returns
+        // None for it.
+        assert_eq!(float_of_term(&Term::from(7i64)), Some(7.0));
+        assert_eq!(float_of_term(&Term::from(2.5f64)), Some(2.5));
+        assert_eq!(float_of_term(&Term::nil()), None);
     }
 }

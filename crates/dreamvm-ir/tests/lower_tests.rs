@@ -8,7 +8,9 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, Instruction, IrError, Label, Operand, Register, lower};
+use dreamvm_ir::{
+    AtomLowerer, DreamModule, FReg, Instruction, IrError, Label, Operand, Register, lower,
+};
 use dreamvm_loader::{Opcode, Operand as DisasmOperand, parse_beam};
 use dreamvm_term::{AtomIndex, Repr, Term};
 use erly_beam_disasm::Instruction as DisasmInstruction;
@@ -1736,4 +1738,189 @@ fn bignum_literal_fixture_lowers_with_correct_value() {
         Term::bigint(expected_b),
         "second element must be -(2^200)"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Float-arithmetic family lowering (v0.5 A3)
+//
+// fmove/2 (96), fconv/2 (97), fadd/4 (98), fsub/4 (99), fmul/4 (100),
+// fdiv/4 (101), fnegate/3 (102). The disassembler emits float registers as
+// DisasmOperand::FloatReg(n); the float-arith ops carry a leading fail label
+// (always {f,0}/NO_FAIL from the OTP 24+ compiler).
+// ---------------------------------------------------------------------------
+
+/// Build a single-function module wrapping `body` between the standard
+/// label/func_info/label prologue and a trailing `return`.
+fn float_module(body: Vec<DisasmInstruction>) -> dreamvm_loader::ModuleRepr {
+    use std::str::FromStr;
+    let mut instrs = vec![
+        instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+        instr(
+            opcode("func_info", 2, 3),
+            vec![
+                DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                DisasmOperand::U(2),
+            ],
+        ),
+        instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+    ];
+    instrs.extend(body);
+    instrs.push(instr(opcode("return", 19, 0), vec![]));
+    one_function_module("m", "f", 2, 2, instrs)
+}
+
+#[test]
+fn fconv_lowers_with_freg_dst() {
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = float_module(vec![instr(
+        opcode("fconv", 97, 2),
+        vec![DisasmOperand::XReg(0), DisasmOperand::FloatReg(0)],
+    )]);
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::Fconv { .. }))
+        .expect("fconv lowered");
+    if let Instruction::Fconv { src, dst } = found {
+        assert_eq!(*src, Operand::Register(Register::X(0)));
+        assert_eq!(*dst, FReg(0));
+    }
+}
+
+#[test]
+fn fmove_into_freg_lowers_to_fmove_to_freg() {
+    // fmove {float, 2.0} {fr,1}  -- the fload direction.
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = float_module(vec![instr(
+        opcode("fmove", 96, 2),
+        vec![DisasmOperand::Float(2.0), DisasmOperand::FloatReg(1)],
+    )]);
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::FmoveToFReg { .. }))
+        .expect("fmove-to-FR lowered");
+    if let Instruction::FmoveToFReg { src, dst } = found {
+        assert_eq!(*src, Operand::Literal(Term::from(2.0f64)));
+        assert_eq!(*dst, FReg(1));
+    }
+}
+
+#[test]
+fn fmove_from_freg_lowers_to_fmove_from_freg() {
+    // fmove {fr,0} {x,0}  -- the fstore direction.
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = float_module(vec![instr(
+        opcode("fmove", 96, 2),
+        vec![DisasmOperand::FloatReg(0), DisasmOperand::XReg(0)],
+    )]);
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::FmoveFromFReg { .. }))
+        .expect("fmove-from-FR lowered");
+    if let Instruction::FmoveFromFReg { src, dst } = found {
+        assert_eq!(*src, FReg(0));
+        assert_eq!(*dst, Register::X(0));
+    }
+}
+
+#[test]
+fn float_arith_ops_lower_with_freg_operands() {
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = float_module(vec![
+        instr(
+            opcode("fadd", 98, 4),
+            vec![
+                DisasmOperand::Label(0),
+                DisasmOperand::FloatReg(0),
+                DisasmOperand::FloatReg(1),
+                DisasmOperand::FloatReg(0),
+            ],
+        ),
+        instr(
+            opcode("fdiv", 101, 4),
+            vec![
+                DisasmOperand::Label(0),
+                DisasmOperand::FloatReg(0),
+                DisasmOperand::FloatReg(1),
+                DisasmOperand::FloatReg(2),
+            ],
+        ),
+        instr(
+            opcode("fnegate", 102, 3),
+            vec![
+                DisasmOperand::Label(0),
+                DisasmOperand::FloatReg(2),
+                DisasmOperand::FloatReg(2),
+            ],
+        ),
+    ]);
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+
+    let fadd = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::Fadd { .. }))
+        .expect("fadd lowered");
+    assert!(matches!(
+        fadd,
+        Instruction::Fadd {
+            fail: Label::NO_FAIL,
+            a: FReg(0),
+            b: FReg(1),
+            dst: FReg(0)
+        }
+    ));
+
+    let fdiv = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::Fdiv { .. }))
+        .expect("fdiv lowered");
+    assert!(matches!(
+        fdiv,
+        Instruction::Fdiv {
+            fail: Label::NO_FAIL,
+            a: FReg(0),
+            b: FReg(1),
+            dst: FReg(2)
+        }
+    ));
+
+    let fneg = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::Fnegate { .. }))
+        .expect("fnegate lowered");
+    assert!(matches!(
+        fneg,
+        Instruction::Fnegate {
+            fail: Label::NO_FAIL,
+            src: FReg(2),
+            dst: FReg(2)
+        }
+    ));
+}
+
+#[test]
+fn fmove_with_two_fregs_is_rejected() {
+    // A miscompiled fmove with float registers on both sides has no valid
+    // direction; lowering must reject it rather than silently pick one.
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = float_module(vec![instr(
+        opcode("fmove", 96, 2),
+        vec![DisasmOperand::FloatReg(0), DisasmOperand::FloatReg(1)],
+    )]);
+    let err = lower(&module, &lowerer, &make_bif_table()).expect_err("two-FR fmove must fail");
+    assert!(matches!(err, IrError::OperandMismatch { .. }));
 }

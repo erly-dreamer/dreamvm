@@ -48,6 +48,26 @@ pub enum Register {
 }
 
 // ---------------------------------------------------------------------------
+// FReg
+// ---------------------------------------------------------------------------
+
+/// A floating-point register reference (`{fr,N}` in the BEAM assembly).
+///
+/// BEAM keeps a small bank of float registers (`FR0..FRn`) entirely separate
+/// from the X/Y register files. They hold raw IEEE-754 doubles, not boxed
+/// `Term` values, and are live only within the `fconv`/`fmove`/`fadd`-family
+/// instruction sequence the compiler emits for a float expression. They are
+/// never a GC root: the boxed result is materialised back into an X/Y register
+/// by `fmove` before any allocation point (the `test_heap` the compiler emits
+/// after the float ops).
+///
+/// OTP source: `erts/emulator/beam/emu/float_instrs.tab` (the `fr` operand of
+/// `i_fadd`/`i_fsub`/`i_fmul`/`i_fdiv`/`i_fnegate`/`fconv`/`fload`/`fstore`);
+/// the `fr` register decode lives in `beam_disasm.erl` `decode_fr`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FReg(pub u32);
+
+// ---------------------------------------------------------------------------
 // Label
 // ---------------------------------------------------------------------------
 
@@ -1217,6 +1237,151 @@ pub enum Instruction {
         dst: Register,
         /// The construction segments, appended left-to-right.
         segments: Vec<BsConstructSegment>,
+    },
+
+    // -----------------------------------------------------------------------
+    // v0.5 A3: float-arithmetic opcode family
+    //
+    // BEAM evaluates float expressions in a separate float-register bank. The
+    // compiler emits `fconv`/`fmove` to load operands into float registers,
+    // runs `fadd`/`fsub`/`fmul`/`fdiv`/`fnegate` between them, then `fmove`s the
+    // boxed result back into an X/Y register. The FP-exception model is
+    // per-operation: each arithmetic op checks `erts_isfinite` on its result
+    // and raises `error:badarith` (NOT an IEEE infinity/NaN) on overflow,
+    // division-by-zero, or any non-finite result.
+    //
+    // OTP source: `erts/emulator/beam/emu/float_instrs.tab` (`fconv`, `fadd`,
+    // `i_fadd` `FLOAT_OP` + `BADARITH0`); `ops.tab:1329-1338` maps the genop
+    // forms to the internal ops. The deprecated `fclearerror`/`fcheckerror`
+    // bracket (genop 94/95) is NOT emitted by the OTP 24+ compiler -- the
+    // finite-check is inline per op -- so DREAM implements neither.
+    // -----------------------------------------------------------------------
+    /// `fconv {src, dst}` -- convert a term (`src`) into float register `dst`.
+    ///
+    /// `src` may be an integer (small or big), a float, or any other term.
+    /// A small/big integer is converted to a double; a float is loaded as-is;
+    /// any non-number raises `error:badarith`.
+    ///
+    /// OTP source: `float_instrs.tab` `fconv` (the `is_small`/`is_big`/
+    /// `is_float` cases, else `BADARITH0`).
+    Fconv {
+        /// Source term operand (register or literal).
+        src: Operand,
+        /// Destination float register.
+        dst: FReg,
+    },
+
+    /// `fmove {src, dst}` -- load a term/float-literal into a float register.
+    ///
+    /// This is the `fload` direction of BEAM's `fmove` (`ops.tab:1338`:
+    /// `fmove Arg=dq Dst=l => fload`). Unlike `fconv`, `fmove`-into-FR does no
+    /// type coercion or error checking: it is only emitted for operands the
+    /// compiler already knows are floats (float literals, or values already
+    /// guaranteed float). A non-float term here is a miscompile, not a runtime
+    /// `badarith`.
+    ///
+    /// OTP source: `float_instrs.tab` `fload` (`LOAD_DOUBLE`).
+    FmoveToFReg {
+        /// Source operand (a float literal, or a register holding a float).
+        src: Operand,
+        /// Destination float register.
+        dst: FReg,
+    },
+
+    /// `fmove {src, dst}` -- box a float register back into an X/Y register.
+    ///
+    /// This is the `fstore` direction of BEAM's `fmove` (`ops.tab:1337`:
+    /// `fmove Arg=l Dst=d => fstore`). It allocates a boxed float on the heap
+    /// (a `Repr::Float` term) and stores it into the destination register. The
+    /// compiler emits a `test_heap {floats, N}` before the `fmove`-out to
+    /// reserve heap, so this never fails for lack of space in DREAM's model.
+    ///
+    /// OTP source: `float_instrs.tab` `fstore` (`PUT_DOUBLE` + `make_float`).
+    FmoveFromFReg {
+        /// Source float register.
+        src: FReg,
+        /// Destination term register.
+        dst: Register,
+    },
+
+    /// `fadd {fail, a, b, dst}` -- `dst = a + b` between float registers.
+    ///
+    /// Raises `error:badarith` if the result is not finite (overflow ->
+    /// +/-inf). The `fail` operand is `Label::NO_FAIL` in practice (float ops
+    /// trap rather than branch); it is carried for shape fidelity.
+    ///
+    /// OTP source: `float_instrs.tab` `i_fadd` -> `FLOAT_OP(+)` -> `BADARITH0`
+    /// on `!erts_isfinite`.
+    Fadd {
+        /// Failure label (always `Label::NO_FAIL` from the OTP 24+ compiler).
+        fail: Label,
+        /// Left float-register operand.
+        a: FReg,
+        /// Right float-register operand.
+        b: FReg,
+        /// Destination float register.
+        dst: FReg,
+    },
+
+    /// `fsub {fail, a, b, dst}` -- `dst = a - b`. See [`Instruction::Fadd`].
+    ///
+    /// OTP source: `float_instrs.tab` `i_fsub`.
+    Fsub {
+        /// Failure label (always `Label::NO_FAIL` from the OTP 24+ compiler).
+        fail: Label,
+        /// Left float-register operand.
+        a: FReg,
+        /// Right float-register operand.
+        b: FReg,
+        /// Destination float register.
+        dst: FReg,
+    },
+
+    /// `fmul {fail, a, b, dst}` -- `dst = a * b`. See [`Instruction::Fadd`].
+    ///
+    /// OTP source: `float_instrs.tab` `i_fmul`.
+    Fmul {
+        /// Failure label (always `Label::NO_FAIL` from the OTP 24+ compiler).
+        fail: Label,
+        /// Left float-register operand.
+        a: FReg,
+        /// Right float-register operand.
+        b: FReg,
+        /// Destination float register.
+        dst: FReg,
+    },
+
+    /// `fdiv {fail, a, b, dst}` -- `dst = a / b`. See [`Instruction::Fadd`].
+    ///
+    /// Division by zero produces a non-finite result, which the finite-check
+    /// turns into `error:badarith` -- DREAM does NOT produce an IEEE infinity,
+    /// matching OTP (`1.0 / 0.0` -> `** exception error: badarith`).
+    ///
+    /// OTP source: `float_instrs.tab` `i_fdiv`.
+    Fdiv {
+        /// Failure label (always `Label::NO_FAIL` from the OTP 24+ compiler).
+        fail: Label,
+        /// Numerator float-register operand.
+        a: FReg,
+        /// Denominator float-register operand.
+        b: FReg,
+        /// Destination float register.
+        dst: FReg,
+    },
+
+    /// `fnegate {fail, src, dst}` -- `dst = -src`.
+    ///
+    /// OTP does no finite-check here (flipping the sign of a finite float is
+    /// always finite); DREAM matches.
+    ///
+    /// OTP source: `float_instrs.tab` `i_fnegate`.
+    Fnegate {
+        /// Failure label (always `Label::NO_FAIL` from the OTP 24+ compiler).
+        fail: Label,
+        /// Source float register.
+        src: FReg,
+        /// Destination float register.
+        dst: FReg,
     },
 
     // -----------------------------------------------------------------------
