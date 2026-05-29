@@ -170,18 +170,13 @@ pub(super) fn run_probe_blob(
 }
 
 pub(super) fn otp_release() -> Result<String, String> {
-    let mut cmd = Command::new("erl");
-    cmd.args([
-        "-noshell",
-        "-eval",
-        "io:format(\"~s~n\", [erlang:system_info(otp_release)]), init:stop().",
-    ]);
-    Ok(run_command(&mut cmd, "erl")?.trim().to_string())
+    let matrix = crate::otp_matrix::load()?;
+    otp_release_for(&matrix.canonical.erlang)
 }
 
-pub(super) fn canonical_elixir_version_prefix() -> Result<String, String> {
+pub(super) fn verify_elixir_version() -> Result<String, String> {
     let matrix = crate::otp_matrix::load()?;
-    let display = matrix
+    let elixir_display = matrix
         .canonical
         .elixir
         .split_once("-otp-")
@@ -192,12 +187,8 @@ pub(super) fn canonical_elixir_version_prefix() -> Result<String, String> {
                 matrix.canonical.elixir
             )
         })?;
-    Ok(format!("Elixir {display}"))
-}
-
-pub(super) fn verify_elixir_version() -> Result<String, String> {
-    let expected_prefix = canonical_elixir_version_prefix()?;
-    let mut cmd = Command::new("elixir");
+    let expected_prefix = format!("Elixir {elixir_display}");
+    let mut cmd = mise_exec_elixir(&matrix.canonical.erlang, &matrix.canonical.elixir, "elixir");
     cmd.args(["--version"]);
     let stdout = run_command(&mut cmd, "elixir --version")?;
     let line = stdout
@@ -236,13 +227,29 @@ pub(super) fn mise_exec(vsn: &str, program: &str) -> Command {
     cmd
 }
 
+/// Build a `Command` that runs `program` under the requested
+/// mise-managed Erlang + Elixir pair via
+/// `mise exec erlang@<erlang_vsn> elixir@<elixir_vsn> -- <program>`.
+///
+/// Both version specs are full mise version strings
+/// (e.g. `"29.0.1"`, `"1.20.0-rc.6-otp-29"`). Callers append
+/// further args after receiving the `Command`.
+pub(super) fn mise_exec_elixir(erlang_vsn: &str, elixir_vsn: &str, program: &str) -> Command {
+    let mut cmd = Command::new("mise");
+    cmd.arg("exec")
+        .arg(format!("erlang@{erlang_vsn}"))
+        .arg(format!("elixir@{elixir_vsn}"))
+        .arg("--")
+        .arg(program);
+    cmd
+}
+
 /// Resolve the OTP major-release string for a mise version.
 ///
 /// Runs `mise exec erlang@<vsn> -- erl -noshell -eval 'io:format("~s~n", [erlang:system_info(otp_release)]), init:stop().'`
 /// and returns the trimmed stdout. The major-release form (`"28"`,
 /// `"27"`) is what `otp-<major>/` fixture subdirectories use per
 /// the multi-otp-fixtures stewardship doc.
-#[allow(dead_code)] // used by future multi-OTP gen commands
 pub(super) fn otp_release_for(vsn: &str) -> Result<String, String> {
     let mut cmd = mise_exec(vsn, "erl");
     cmd.args([
