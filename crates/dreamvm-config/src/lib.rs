@@ -64,12 +64,14 @@
 //!
 //! ## Logging configure seam
 //!
-//! [`logging_threshold`] maps a resolved [`LoggingConfig`] level string to the
-//! `dreamvm-logging` threshold integer the backend's `configure` takes. The
-//! CLI/boot path calls `dreamvm_logging::configure(cfg.logging.ring_capacity,
-//! threshold)` at VM start. This crate does not depend on `dreamvm-logging`:
-//! the boot path owns the `configure` call and only needs the capacity
-//! (a `usize`) and the level string from [`VmConfig`].
+//! The CLI/boot path applies logging config by calling
+//! `dreamvm_logging::configure(cfg.logging.ring_capacity, threshold)` at VM
+//! start, where `threshold` is `dreamvm_logging::Threshold::from_atom_name`
+//! parsed from the resolved level string. This crate does not depend on
+//! `dreamvm-logging` and owns no level->int mapping: it surfaces the capacity
+//! (`usize`) and the level string from [`VmConfig`]; the boot path owns the
+//! `configure` call and `dreamvm-logging` owns the single canonical
+//! level->threshold mapping.
 //!
 //! ## Layer / dependencies
 //!
@@ -98,57 +100,16 @@ pub use vm_config::{
     VmConfig, resolve,
 };
 
-/// The `dreamvm-logging` threshold integer for a resolved log-level string,
-/// or `None` for an unrecognised level (the caller keeps the backend default).
-///
-/// The integer encodes OTP's primary-level threshold the way
-/// `dreamvm-logging`'s `Threshold` does: `none` = -1, `all` = 10, and the
-/// eight syslog levels by severity (`emergency` = 0 .. `debug` = 7). The boot
-/// path maps this onto `dreamvm_logging::Threshold` before calling
-/// `configure`, keeping this crate free of a `dreamvm-logging` dependency.
-///
-/// OTP source: `logger_internal.hrl:72-81` (the threshold integers) and
-/// `logger_server.erl:420` (default primary level `notice`).
-pub fn logging_threshold(level: &str) -> Option<i8> {
-    Some(match level {
-        "none" => -1,
-        "emergency" => 0,
-        "alert" => 1,
-        "critical" => 2,
-        "error" => 3,
-        "warning" => 4,
-        "notice" => 5,
-        "info" => 6,
-        "debug" => 7,
-        "all" => 10,
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn logging_threshold_maps_known_levels() {
-        assert_eq!(logging_threshold("notice"), Some(5));
-        assert_eq!(logging_threshold("debug"), Some(7));
-        assert_eq!(logging_threshold("none"), Some(-1));
-        assert_eq!(logging_threshold("all"), Some(10));
-    }
-
-    #[test]
-    fn logging_threshold_rejects_unknown_level() {
-        assert_eq!(logging_threshold("verbose"), None);
-    }
-
-    #[test]
     fn re_exports_compose_end_to_end() {
-        // Smoke test that the public surface composes: parse a file, resolve,
-        // and confirm the resolved level maps to a threshold.
+        // Smoke test that the public surface composes: parse a file and
+        // resolve, confirming the resolved level reflects the file.
         let file = DreamToml::parse("[logging]\nlevel = \"info\"\n").unwrap();
         let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
         assert_eq!(cfg.logging.level, "info");
-        assert_eq!(logging_threshold(&cfg.logging.level), Some(6));
     }
 }

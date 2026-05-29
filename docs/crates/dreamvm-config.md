@@ -1,6 +1,10 @@
 # dreamvm-config
 
-Status: ready
+Status: in progress (VmConfig parse/precedence/CLI is consumed end-to-end by
+`run`; the sys.config/.app/vm.args *ingestion* half is implemented + tested
+but has no production caller yet -- the daemon/node-boot (Z1) is the pending
+consumer that drives the seeders at boot order. Flips to ready when Z1 wires
+it. Per ADR 0005.)
 Milestone: v0.5 (B2)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -153,12 +157,16 @@ code-server resolver and `dreamvm_logging::configure`.
       resolver; integration tests drive the real binary).
 - [N/A] `application:get_env/...` BIFs -- subsumed by B1's interception (see the
       reconciliation note above). B2 defines no env BIF.
-- [x] `sys.config` + `.app` env ingestion seeding `ac_tab` at boot order
+- [~] `sys.config` + `.app` env ingestion seeding `ac_tab` at boot order
       through B1's API (`seed_sys_config` / `seed_app_env`), with the
       `set_env > sys.config > .app env` precedence; a harness test proves
-      `sys.config -> ac_tab -> get_env` (the read routes through B1).
-- [x] `vm.args` parsing feeding the precedence chain
-      (`CliOverrides::from_vm_args` + `vm_arg_value`).
+      `sys.config -> ac_tab -> get_env` (the read routes through B1). The seed
+      CAPABILITY is implemented + tested, but no production boot path calls it
+      yet -- the daemon/node-boot (Z1) is the pending consumer. Pending-consumer
+      per ADR 0005.
+- [~] `vm.args` parsing feeding the precedence chain
+      (`CliOverrides::from_vm_args` + `vm_arg_value`) -- same pending-consumer
+      status: parsed + tested, driven by the Z1 boot path.
 - [N/A] Differential oracle entries for the env BIFs -- with B1 (it owns the
       BIF surface and its end-to-end + controller oracle coverage). B2's
       sys.config-seeding equivalence is asserted via the seed-then-`get_env`
