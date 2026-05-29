@@ -156,6 +156,82 @@ both_layouts!(
 );
 
 // ---------------------------------------------------------------------------
+// Regression (F-0009): the shutdown signal must reach the actor even when its
+// bounded command channel is saturated. The actor is busy running a closure
+// (and has a backlog queued), so a teardown delivered over the command
+// channel could be dropped on a full channel. The dedicated notify path makes
+// remove_peer reliable: it returns promptly and emits PeerDown { Disconnect }.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_peer_tears_down_promptly_under_command_backlog() {
+    let pool = mock_pool();
+    let node = test_node("busy@localhost");
+    pool.add_peer(node.clone()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(pool.healthy_count(), 1);
+
+    // Drain the PeerUp so the post-remove poll is unambiguous.
+    let _ = pool.poll_events(Duration::from_millis(20)).await;
+
+    // Pile a backlog of with_peer requests onto the actor's bounded command
+    // channel. Each closure yields a few times (keeping the actor busy and
+    // the channel under pressure) but returns, so the only way to drain the
+    // whole backlog is to process all of them. The dedicated notify path
+    // lets remove_peer jump the queue: the actor's biased select observes
+    // the notify before the next queued WithPeer, so teardown does not wait
+    // for the backlog to clear (and the signal cannot be lost on a full
+    // channel the way a queued `Shutdown` command could).
+    let mut handles = Vec::new();
+    for _ in 0..200 {
+        let pool = pool.clone();
+        let node = node.clone();
+        handles.push(tokio::spawn(async move {
+            let _ = pool
+                .with_peer(&node, move |_a, _r| {
+                    Box::pin(async move {
+                        for _ in 0..50 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                })
+                .await;
+        }));
+    }
+
+    // Give the spawns a moment to enqueue and back the channel up.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // remove_peer must complete promptly via the dedicated notify path even
+    // though the actor is busy and its command channel is backed up.
+    tokio::time::timeout(Duration::from_secs(2), pool.remove_peer(&node))
+        .await
+        .expect("remove_peer hung under command backlog");
+
+    assert_eq!(pool.peer_count(), 0);
+
+    // The clean teardown event must survive the backlog.
+    let events = pool.poll_events(Duration::from_millis(200)).await;
+    let saw_disconnect = events.iter().any(|e| {
+        matches!(
+            e,
+            PoolEvent::PeerDown {
+                reason: PeerDownReason::Disconnect,
+                ..
+            }
+        )
+    });
+    assert!(
+        saw_disconnect,
+        "expected PeerDown(Disconnect) after remove under backlog; got: {events:?}"
+    );
+
+    for h in handles {
+        let _ = h.await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // fan_out: distributes to all Up peers
 // ---------------------------------------------------------------------------
 

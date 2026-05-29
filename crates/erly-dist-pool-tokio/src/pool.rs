@@ -38,6 +38,13 @@ enum PeerInternalState<A: AsyncAdapter> {
     Connecting,
     Up {
         cmd_tx: mpsc::Sender<ActorRequest<A>>,
+        /// Reliable teardown signal for this peer's actor. `remove_peer` /
+        /// `shutdown` call `notify_one()` here to ask the actor to exit
+        /// cleanly. Unlike `ActorRequest::Shutdown` over `cmd_tx`, this path
+        /// is not subject to the bounded command channel's capacity, so a
+        /// full channel (many in-flight `with_peer` requests) cannot drop
+        /// the teardown signal. See [`crate::actor::PeerActor::run`].
+        shutdown: Arc<tokio::sync::Notify>,
         host: PeerHost,
         connected_at: Instant,
         /// Monotonically-increasing per-pool counter stamped at spawn time
@@ -190,10 +197,12 @@ struct Inner<A: AsyncAdapter + Send + 'static> {
 
 /// Message sent from a peer-actor wrapper to the pool's supervisor on exit.
 ///
-/// `reason: None` means the actor exited because it received an explicit
-/// `ActorRequest::Shutdown` (or its command channel was dropped, which
-/// `remove_peer` / `shutdown` use). In that case the supervisor takes no
-/// action -- the originator has already removed the entry.
+/// `reason: None` means the actor exited cleanly because it observed the
+/// `shutdown` notify armed by `remove_peer` / `shutdown` (or, secondarily,
+/// because its command channel was dropped). In that case the supervisor
+/// takes no state-transition action -- the originator has already removed
+/// the entry -- but still emits a `PeerDown { Disconnect }` for consumers
+/// (subject to the epoch guard in [`run_supervisor`]).
 ///
 /// `reason: Some(_)` means the actor exited because of adapter close,
 /// adapter error, or a caught panic. The supervisor transitions the entry
@@ -472,8 +481,13 @@ where
             if let Some(entry) = inner.peers.remove(node) {
                 inner.peer_order.retain(|n| n != node);
                 match entry.state {
-                    PeerInternalState::Up { cmd_tx, host, .. } => {
-                        let _ = cmd_tx.try_send(ActorRequest::Shutdown);
+                    PeerInternalState::Up { shutdown, host, .. } => {
+                        // Reliable teardown: the notify is not bounded by the
+                        // command channel's capacity, so the signal cannot be
+                        // dropped under a backlog of in-flight `with_peer`
+                        // requests (the `try_send(Shutdown)` it replaces
+                        // could be).
+                        shutdown.notify_one();
                         Some(host)
                     }
                     _ => None,
@@ -779,8 +793,10 @@ where
                 .peers
                 .drain()
                 .filter_map(|(_, entry)| match entry.state {
-                    PeerInternalState::Up { cmd_tx, host, .. } => {
-                        let _ = cmd_tx.try_send(ActorRequest::Shutdown);
+                    PeerInternalState::Up { shutdown, host, .. } => {
+                        // Reliable teardown (see `remove_peer`): notify is not
+                        // subject to the bounded command-channel capacity.
+                        shutdown.notify_one();
                         Some(host)
                     }
                     _ => None,
@@ -930,13 +946,26 @@ async fn spawn_peer_task_inner<A>(
     let rpc = Rpc::new(local_caller, false);
     let actor = PeerActor::new(adapter, rpc);
 
+    // Reliable teardown signal: shared between the `Up` entry (armed by
+    // `remove_peer` / `shutdown`) and the actor's `run` loop. Not subject to
+    // the bounded command-channel capacity, so the signal cannot be dropped
+    // under a `with_peer` backlog.
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+
     // Build the per-peer body future once. Both layouts use the same wrapper
     // so panic-to-event and completion-signal semantics are identical
     // regardless of host. `epoch` is stamped into the eventual `ExitNotice`
     // so the supervisor can distinguish a stale notice (from a prior `Up`
     // generation that has since been removed and re-added) from a current
     // one.
-    let (body, completion_rx) = build_peer_body(node.clone(), epoch, actor, cmd_rx, exit_tx);
+    let (body, completion_rx) = build_peer_body(
+        node.clone(),
+        epoch,
+        actor,
+        cmd_rx,
+        Arc::clone(&shutdown),
+        exit_tx,
+    );
 
     let host = match layout {
         PoolLayout::TaskPerPeer => {
@@ -960,6 +989,7 @@ async fn spawn_peer_task_inner<A>(
     if let Some(entry) = inner_g.peers.get_mut(&node) {
         entry.state = PeerInternalState::Up {
             cmd_tx,
+            shutdown,
             host,
             connected_at: now,
             epoch,
@@ -1285,7 +1315,8 @@ async fn run_supervisor<A>(
             return;
         };
         let Some(reason) = reason else {
-            // Clean shutdown (peer received `ActorRequest::Shutdown`). The
+            // Clean shutdown (peer observed the `shutdown` notify armed by
+            // `remove_peer` / `shutdown`, or its command channel closed). The
             // `remove_peer` / pool-shutdown path has already removed the
             // entry, so no state transition is needed -- but we still emit
             // a `PoolEvent::PeerDown { reason: Disconnect }` so consumers
@@ -1499,11 +1530,11 @@ fn sample_jitter_rand(rng: &mut Option<Box<dyn rand::RngCore + Send>>) -> f32 {
 /// Build the per-peer body future and its completion signal.
 ///
 /// The wrapper:
-/// 1. Runs `actor.run(cmd_rx)` inside `AssertUnwindSafe(...).catch_unwind()`.
-///    Both layouts use this so a peer panic surfaces as a typed
-///    [`PeerDownReason::Panicked`] event and never propagates further.
-///    Under `Multiplexed`, this is what preserves per-peer isolation despite
-///    the shared coordinator task.
+/// 1. Runs `actor.run(cmd_rx, shutdown)` inside
+///    `AssertUnwindSafe(...).catch_unwind()`. Both layouts use this so a peer
+///    panic surfaces as a typed [`PeerDownReason::Panicked`] event and never
+///    propagates further. Under `Multiplexed`, this is what preserves
+///    per-peer isolation despite the shared coordinator task.
 /// 2. After the actor returns (normal exit, adapter close, or caught panic),
 ///    sends `()` on `completion_tx`. The `oneshot::Receiver<()>` is held by
 ///    `PeerHost::Coordinator` so `remove_peer` and `shutdown` can await the
@@ -1514,6 +1545,7 @@ fn build_peer_body<A>(
     epoch: u64,
     actor: PeerActor<A>,
     cmd_rx: mpsc::Receiver<ActorRequest<A>>,
+    shutdown: Arc<tokio::sync::Notify>,
     exit_tx: mpsc::UnboundedSender<ExitNotice>,
 ) -> (BoxFuture<'static, ()>, oneshot::Receiver<()>)
 where
@@ -1531,7 +1563,9 @@ where
         // truly gone, not just returning.
         let _completion = CompletionGuard(Some(completion_tx));
 
-        let result = AssertUnwindSafe(actor.run(cmd_rx)).catch_unwind().await;
+        let result = AssertUnwindSafe(actor.run(cmd_rx, shutdown))
+            .catch_unwind()
+            .await;
         let reason: Option<PeerDownReason> = match result {
             // Actor returned normally with its exit reason (or `None` for
             // an explicit `Shutdown`).

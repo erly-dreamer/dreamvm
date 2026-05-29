@@ -26,11 +26,12 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use erly_dist_pool_types::PeerDownReason;
 use erly_erldist::{AsyncAdapter, DistEvent, DistMessage, NodeDownReason};
 use erly_rpc::Rpc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 const MAX_OUTBOUND_PER_STEP: usize = 64;
 
@@ -59,11 +60,15 @@ pub(crate) type WorkFnBox<A> = Box<
 // ---------------------------------------------------------------------------
 
 /// Type-erased request sent to a peer actor over its command channel.
+///
+/// Teardown is *not* a request variant: the reliable shutdown path is the
+/// `Arc<Notify>` passed to [`PeerActor::run`] (armed by `remove_peer` /
+/// `shutdown`), which is not bounded by the command channel's capacity. A
+/// dropped command channel (every `cmd_tx` clone gone) is the secondary
+/// exit path.
 pub(crate) enum ActorRequest<A: AsyncAdapter> {
     /// Run a closure on `(&mut A, &mut Rpc)` and deliver result via oneshot.
     WithPeer { work: WorkFnBox<A> },
-    /// Graceful shutdown.
-    Shutdown,
 }
 
 /// Build an [`ActorRequest::WithPeer`] from a user-supplied closure `f` and
@@ -119,24 +124,34 @@ impl<A: AsyncAdapter + Send + 'static> PeerActor<A> {
         }
     }
 
-    /// Run the actor loop until the adapter closes or a `Shutdown` arrives.
+    /// Run the actor loop until the adapter closes, a `Shutdown` arrives, or
+    /// the `shutdown` notify fires.
     ///
     /// Returns `Some(reason)` if the actor exits because the adapter closed
-    /// or errored; `None` if it received `ActorRequest::Shutdown` or its
-    /// command channel was dropped. The wrapper (see
-    /// `crate::pool::build_peer_body`) forwards this to the pool's
-    /// supervisor task.
+    /// or errored; `None` if it observed the `shutdown` notify or its command
+    /// channel was dropped. The wrapper (see `crate::pool::build_peer_body`)
+    /// forwards this to the pool's supervisor task.
+    ///
+    /// The `shutdown` notify is the *reliable* teardown path: it is not
+    /// subject to the bounded command channel's capacity, so a full command
+    /// channel (many in-flight `with_peer` requests) cannot drop the
+    /// teardown signal. `remove_peer` / `shutdown` arm it directly.
+    /// Command-channel close (every `cmd_tx` clone dropped) is the secondary
+    /// exit path.
     pub(crate) async fn run(
         mut self,
         mut cmd_rx: mpsc::Receiver<ActorRequest<A>>,
+        shutdown: Arc<Notify>,
     ) -> Option<PeerDownReason> {
         loop {
             tokio::select! {
                 biased;
 
+                () = shutdown.notified() => return None,
+
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        None | Some(ActorRequest::Shutdown) => return None,
+                        None => return None,
                         Some(ActorRequest::WithPeer { work }) => {
                             work(&mut self.adapter, &mut self.rpc).await;
                         }
