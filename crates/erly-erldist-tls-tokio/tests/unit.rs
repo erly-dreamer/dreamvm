@@ -14,7 +14,10 @@ use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
-use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole};
+use erly_erldist::{
+    AsyncAdapter, DFlag, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
+    HandshakeRole,
+};
 use erly_erldist_tls_tokio::{
     ClientCertVerifier, TlsAcceptOptions, TlsClientMode, TlsConfig, TlsDistTokioError,
     TlsServerConfig, TlsServerMode, VerifyError, bind_without_epmd, connect_at,
@@ -504,5 +507,124 @@ fn default_tls_connect_options_allowed_versions_is_tls12_only() {
         opts.tls.allowed_versions[0].version,
         rustls::ProtocolVersion::TLSv1_2,
         "default allowed_versions must be TLS 1.2 only"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0002: DynamicNameAssigned captured on the initiator handshake path
+// ---------------------------------------------------------------------------
+
+/// Verifies that the sans-io `Handshake` layer emits `DynamicNameAssigned`
+/// when an initiator with `DFLAG_NAME_ME` receives a `named:` status, and
+/// that the event carries the acceptor-assigned name and creation.
+///
+/// This test drives both sides of the dist handshake through an in-memory
+/// byte-exchange loop (no TLS or TCP -- pure sans-io). It confirms the event
+/// the TLS initiator loop was previously dropping is actually emitted by the
+/// state machine, so that the fix in `handshake.rs` (capturing
+/// `assigned_identity`) has correct substrate to work with.
+///
+/// OTP reference: `dist_util.erl:recv_status` lines 1041-1050 -- handles the
+/// `"snamed:"` prefix, updates `HSData.this_node / this_creation`.
+///
+/// A full in-process TLS round-trip test for dynamic naming requires
+/// `dynamic_name_assigner` support in `TlsAcceptOptions`, which is not yet
+/// wired. Once that is added, mirror `erly-erldist-tokio`'s
+/// `listener_accept_dynamic_name_no_epmd` test here.
+#[test]
+fn dynamic_name_assigned_event_emitted_by_sans_io_handshake() {
+    use erly_symbols::NodeName;
+
+    let acceptor_name = NodeName::parse("acceptor@127.0.0.1").expect("valid");
+    let assigned_name = NodeName::parse("dyn1@127.0.0.1").expect("valid");
+    let assigned_creation = 42u32;
+    let cookie = "test_cookie";
+
+    // Initiator with DFLAG_NAME_ME: sends only the host part of a node name.
+    let mut initiator_flags = DFlags::default();
+    initiator_flags = initiator_flags.set(DFlag::NameMe);
+    let initiator_id = HandshakeIdentity::new(
+        NodeName::parse("undefined@127.0.0.1").expect("valid"),
+        0,
+        HandshakeRole::Initiator,
+        initiator_flags,
+    );
+
+    let acceptor_id = HandshakeIdentity::new(
+        acceptor_name.clone(),
+        1,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+
+    let (mut initiator_hs, init_bytes) =
+        Handshake::initiate(initiator_id, acceptor_name, cookie, 0, Framing::Packet4);
+    let mut acceptor_hs = Handshake::accept(acceptor_id, cookie, Framing::Packet4);
+
+    // Exchange bytes until HandshakeComplete fires on both sides (or a
+    // DynamicNameAssigned event fires on the initiator side).
+    let mut pending_to_acceptor: Vec<u8> = init_bytes;
+    let mut pending_to_initiator: Vec<u8> = Vec::new();
+    let mut dynamic_name_assigned: Option<(NodeName, u32)> = None;
+    let mut init_done = false;
+    let mut accept_done = false;
+
+    for _ in 0..100 {
+        if !pending_to_acceptor.is_empty() {
+            let events = acceptor_hs.feed_bytes(&pending_to_acceptor);
+            pending_to_acceptor.clear();
+            for event in events {
+                match event {
+                    HandshakeEvent::WriteBytes(b) => pending_to_initiator.extend(b),
+                    HandshakeEvent::DynamicPeerName { host, .. } => {
+                        // Acceptor assigns the name and feeds back the result.
+                        let assign_events = acceptor_hs
+                            .assign_dynamic_peer(assigned_name.clone(), assigned_creation);
+                        for e in assign_events {
+                            if let HandshakeEvent::WriteBytes(b) = e {
+                                pending_to_initiator.extend(b);
+                            }
+                        }
+                        assert_eq!(host, "127.0.0.1");
+                    }
+                    HandshakeEvent::HandshakeComplete { .. } => {
+                        accept_done = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !pending_to_initiator.is_empty() {
+            let events = initiator_hs.feed_bytes(&pending_to_initiator);
+            pending_to_initiator.clear();
+            for event in events {
+                match event {
+                    HandshakeEvent::WriteBytes(b) => pending_to_acceptor.extend(b),
+                    HandshakeEvent::DynamicNameAssigned { name, creation } => {
+                        dynamic_name_assigned = Some((name, creation));
+                    }
+                    HandshakeEvent::HandshakeComplete { .. } => {
+                        init_done = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if init_done && accept_done {
+            break;
+        }
+    }
+
+    assert!(init_done, "initiator handshake did not complete");
+    assert!(accept_done, "acceptor handshake did not complete");
+
+    let (got_name, got_creation) = dynamic_name_assigned
+        .expect("DynamicNameAssigned must be emitted by the sans-io state machine");
+    assert_eq!(got_name, assigned_name, "assigned name must match");
+    assert_eq!(
+        got_creation, assigned_creation,
+        "assigned creation must match"
     );
 }

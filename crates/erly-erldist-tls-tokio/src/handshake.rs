@@ -222,6 +222,12 @@ async fn run_initiator_dist_handshake(
 
     let mut read_buf = vec![0u8; 4096];
 
+    // Set by DynamicNameAssigned when the acceptor assigns us a name/creation
+    // (DFLAG_NAME_ME path). OTP's dist_util.erl:recv_status handles "snamed:"
+    // at lines 1041-1050: updates HSData.this_node / this_creation and passes
+    // the updated values to do_setnode. We mirror that here.
+    let mut assigned_identity: Option<(NodeName, u32)> = None;
+
     let (peer_info, negotiated_flags) = 'hs: loop {
         let n = time::timeout(hs_timeout, stream.read(&mut read_buf))
             .await
@@ -300,8 +306,10 @@ async fn run_initiator_dist_handshake(
                         }
                     }
                 }
-                HandshakeEvent::DynamicNameAssigned { .. }
-                | HandshakeEvent::EarlyStatus { .. }
+                HandshakeEvent::DynamicNameAssigned { name, creation } => {
+                    assigned_identity = Some((name, creation));
+                }
+                HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
                 | HandshakeEvent::FlagNegotiationFailed { .. }
                 | HandshakeEvent::AcceptorUpPending { .. }
@@ -316,6 +324,8 @@ async fn run_initiator_dist_handshake(
         .expect("HandshakeComplete was observed in loop");
 
     let now = Instant::now();
+    let (local_node_name, local_creation) =
+        assigned_identity.unwrap_or_else(|| (local.node_name.clone(), local.creation()));
     build_tls_connection(
         stream,
         connection,
@@ -323,8 +333,8 @@ async fn run_initiator_dist_handshake(
         negotiated_flags,
         options,
         now,
-        local.node_name.clone(),
-        local.creation(),
+        local_node_name,
+        local_creation,
         remainder,
     )
 }
