@@ -60,12 +60,19 @@ pub enum DisasmError {
         /// Byte offset of the operand in the stream.
         offset: usize,
     },
-    /// An inline `u`/`i` integer operand's value did not fit the
-    /// representation ([`i64`] for `i`, [`u64`] for `u`). Inline
-    /// integers are small in practice (large ones go via `LitT`); a
-    /// value this wide is either corrupt or a literal that should have
-    /// been routed through the literal table. Truncating would
-    /// fabricate a value, so it is a typed error.
+    /// A `u`-tagged operand's value did not fit its target
+    /// representation ([`u64`] for a count/flag, or [`u32`] for a
+    /// register / label / index position). `u` operands name counts,
+    /// arities, and table indices, none of which legitimately exceed
+    /// these widths; a value this wide is corrupt input. Truncating
+    /// would fabricate a value, so it is a typed error.
+    ///
+    /// Note: the `i` (inline signed integer) tag does NOT route here.
+    /// The compact-term `i` encoding is arbitrary precision (the
+    /// compiler emits inline bignums in arithmetic-BIF operand
+    /// positions), so an `i` value beyond [`i64`] is surfaced as
+    /// [`Operand::BigInteger`](crate::Operand::BigInteger), not an
+    /// error.
     IntegerTooWide {
         /// Number of value bytes the operand declared.
         byte_len: usize,

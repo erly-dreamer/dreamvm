@@ -28,3 +28,7 @@ path = "crates/erly-beam-disasm/tests/fixtures/disasm_corpus_bs_raise.beam"
 [[input]]
 description = "disasm_corpus_call_fun2.beam (call_fun2 with integer lambda-index tag -> {f,Label}; +debug_info Line chunk)"
 path = "crates/erly-beam-disasm/tests/fixtures/disasm_corpus_call_fun2.beam"
+
+[[input]]
+description = "disasm_corpus_bignum.beam (inline i-tag integers beyond i64 in gc_bif '+': +2^64 -> Operand::BigInteger(Positive), -2^64 -> BigInteger(Negative), and a small {integer,7} for the in-range path; +debug_info Line chunk)"
+path = "crates/erly-beam-disasm/tests/fixtures/disasm_corpus_bignum.beam"

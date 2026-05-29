@@ -495,6 +495,28 @@ lives in our code (or "N/A: documented only").
   guard test only leaves it un-rewritten). Candidate `docs/upstream-issues.md`
   entry (a one-line OTP typo fix).
 
+### Inline `i`-tag operands carry arbitrary-precision bignums, not just small ints
+
+- **Audit:** does your compact-term operand decoder assume an `i`
+  (inline integer) tag always fits a machine word because "large
+  integers go through `LitT`"?
+- **What bit us:** the assumption is half-true. Large *literal terms*
+  (`move {literal, 2^128}, {x,0}`) do route through `LitT`. But
+  arithmetic-BIF operands are emitted *inline* as `i`: `X + 2^64`
+  compiles to `gc_bif '+' {f,0} 1 [{x,0},{integer,18446744073709551616}]
+  {x,0}` -- an inline `i` operand whose value exceeds `i64` (and `u64`).
+  `beam_asm:encode/2` (`negative_to_bytes` / `to_bytes`) emits any
+  integer inline; `beam_disasm:decode_int` reconstructs it with
+  `build_arg` / `decode_negative` -- both are arbitrary precision, with
+  no width cap. A decoder that errors (or truncates) on a wide inline
+  `i` is wrong against real compiler output, not just adversarial input.
+- **Mitigation:** `crates/erly-beam-disasm/src/operand.rs`
+  `into_integer_operand` surfaces a wide inline `i` as
+  `Operand::BigInteger(erly_etf::BigInt)` (sign + little-endian
+  magnitude), reusing the canonical bignum shape rather than truncating;
+  values within `i64` stay `Operand::Integer`. Pinned by the
+  `disasm_corpus_bignum.beam` oracle fixture (`+/-2^64`).
+
 ---
 
 ## Elixir debug-info (`Dbgi`) shapes

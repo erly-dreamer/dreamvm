@@ -15,7 +15,7 @@
 //! Tag numbering (`beam_opcodes.hrl`): u=0, i=1, a=2, x=3, y=4, f=5,
 //! h=6, z=7.
 
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::Atom;
 
 use crate::error::DisasmError;
@@ -33,8 +33,20 @@ pub enum Operand {
     /// positions are upgraded to the variants below by the resolve
     /// pass; everything else stays `U`.
     U(u64),
-    /// `i` tag: inline signed integer literal.
+    /// `i` tag: inline signed integer literal that fits [`i64`].
     Integer(i64),
+    /// `i` tag: inline signed integer literal whose full-precision value
+    /// exceeds [`i64`]. The compact-term `i` encoding is arbitrary
+    /// precision (`beam_asm:encode/2` emits any integer inline via
+    /// `to_bytes` / `negative_to_bytes`; `beam_disasm:decode_int`
+    /// reconstructs it via `build_arg` / `decode_negative`), so a value
+    /// beyond `i64` is a legitimate operand, not corruption. It is
+    /// carried as the canonical [`BigInt`] wire shape (sign + little-
+    /// endian base-256 digits) rather than truncated. Values that fit
+    /// `i64` always stay [`Operand::Integer`]; this variant only appears
+    /// past that range, so consumers can match `Integer` for the common
+    /// case and `BigInteger` for the spill.
+    BigInteger(BigInt),
     /// `a` tag: atom-table reference, resolved to its [`Atom`].
     /// `None` is the nil atom (index 0).
     Atom(Option<Atom>),
@@ -214,7 +226,7 @@ impl<'a> Cursor<'a> {
     ) -> Result<Operand, DisasmError> {
         match tag {
             0 => Ok(Operand::U(raw.into_u64(offset)?)),
-            1 => Ok(Operand::Integer(raw.into_i64(offset)?)),
+            1 => Ok(raw.into_integer_operand()),
             2 => self.resolve_atom(raw.into_u64(offset)?),
             3 => Ok(Operand::XReg(raw.into_u32(offset)?)),
             4 => Ok(Operand::YReg(raw.into_u32(offset)?)),
@@ -417,25 +429,17 @@ enum IntValue {
 }
 
 impl IntValue {
+    /// `u`-tag magnitude as `u64`, erroring when it cannot fit.
+    ///
+    /// `u` operands name counts / arities / table indices, which never
+    /// legitimately exceed `u64`; truncating would fabricate a value, so
+    /// an over-wide `u` is a typed error (unlike the `i` tag, which
+    /// spills to [`Operand::BigInteger`]).
     fn magnitude_u64(bytes: &[u8], offset: usize) -> Result<u64, DisasmError> {
-        // The n==7 encoding path always emits at least 9 bytes, but the
-        // high bytes may be zero padding (a 9-byte encoding of a value
-        // that fits u64). Reject only when the *significant* bytes
-        // exceed 8 -- a true bignum, which inline operands never carry
-        // (large integers go via LitT). Truncating would fabricate a
-        // value, so a genuine bignum is a typed error.
-        let significant = bytes.iter().skip_while(|&&b| b == 0).count();
-        if significant > 8 {
-            return Err(DisasmError::IntegerTooWide {
-                byte_len: bytes.len(),
-                offset,
-            });
-        }
-        let mut v: u64 = 0;
-        for &byte in bytes.iter().skip(bytes.len() - significant) {
-            v = (v << 8) | byte as u64;
-        }
-        Ok(v)
+        Self::be_magnitude_to_u64(bytes).ok_or(DisasmError::IntegerTooWide {
+            byte_len: bytes.len(),
+            offset,
+        })
     }
 
     fn into_u64(self, offset: usize) -> Result<u64, DisasmError> {
@@ -453,52 +457,107 @@ impl IntValue {
         })
     }
 
-    fn into_i64(self, offset: usize) -> Result<i64, DisasmError> {
+    /// Convert an `i`-tag magnitude into the typed integer operand.
+    ///
+    /// The compact-term `i` encoding is arbitrary precision: `beam_asm:
+    /// encode/2` emits any integer inline (`to_bytes` /
+    /// `negative_to_bytes`) and `beam_disasm:decode_int` reconstructs it
+    /// (`build_arg` / `decode_negative`), so a value beyond `i64` is a
+    /// legitimate operand, not corruption. Values inside `i64` stay
+    /// [`Operand::Integer`]; the spill becomes [`Operand::BigInteger`]
+    /// carrying the canonical [`BigInt`] wire shape. Never errors -- the
+    /// value is always representable, in one variant or the other.
+    fn into_integer_operand(self) -> Operand {
         match self {
-            IntValue::Small(v) => Ok(v as i64),
-            // Positive `i`: same significant-byte magnitude as `u`.
+            // 4-bit / 11-bit encodings cap at 2047, always positive and
+            // inside i64.
+            IntValue::Small(v) => Operand::Integer(v as i64),
+            // Positive `i`: the value bytes are the big-endian magnitude
+            // (possibly with leading zero padding from the n==7 path).
             IntValue::Wide {
-                ref bytes,
+                bytes,
                 negative: false,
-            } => {
-                let v = Self::magnitude_u64(bytes, offset)?;
-                i64::try_from(v).map_err(|_| DisasmError::IntegerTooWide {
-                    byte_len: bytes.len(),
-                    offset,
-                })
-            }
-            // Negative `i`: two's complement over the *full* byte width
-            // (`decode_negative(N, Len)` in beam_disasm.erl uses the
-            // declared Len, since the high bytes are 0xFF sign
-            // extension, not zero padding). For width > 8 the value is a
-            // bignum we cannot hold; a value this wide is corrupt or
-            // belongs in LitT, so it is a typed error rather than a
-            // silent truncation.
+            } => match Self::be_magnitude_to_u64(&bytes) {
+                Some(v) if v <= i64::MAX as u64 => Operand::Integer(v as i64),
+                _ => Operand::BigInteger(be_bytes_to_bigint(Sign::Positive, &bytes)),
+            },
+            // Negative `i`: two's complement over the *full* declared byte
+            // width (`decode_negative(N, Len)` in beam_disasm.erl uses the
+            // declared Len, since the high bytes are 0xFF sign extension,
+            // not zero padding). The absolute value is `2^(8*len) - N`,
+            // which equals the two's-complement negation `(~N) + 1`. The
+            // variant is chosen by the *magnitude*, not the byte width: a
+            // redundantly-wide encoding of a small negative (e.g. 9 bytes
+            // of 0xFF == -1) still fits `i64` and must stay `Integer`, so
+            // it matches the actual integer `beam_disasm` reconstructs.
             IntValue::Wide {
                 bytes,
                 negative: true,
             } => {
-                if bytes.len() > 8 {
-                    return Err(DisasmError::IntegerTooWide {
-                        byte_len: bytes.len(),
-                        offset,
-                    });
-                }
-                let mut v: u64 = 0;
-                for &byte in &bytes {
-                    v = (v << 8) | byte as u64;
-                }
-                // N - 2^(8*len). At len == 8 the subtraction wraps,
-                // which `v as i64` already gives (the bit pattern is the
-                // signed value). At len < 8 do the explicit subtraction.
-                if bytes.len() == 8 {
-                    Ok(v as i64)
-                } else {
-                    Ok((v as i64) - (1i64 << (8 * bytes.len())))
+                let magnitude = twos_complement_magnitude_be(&bytes);
+                // i64::MIN has magnitude 2^63; anything at or below that
+                // fits i64 as a negative value.
+                match Self::be_magnitude_to_u64(&magnitude) {
+                    Some(m) if m <= i64::MIN.unsigned_abs() => {
+                        // -(m) without overflowing at m == 2^63 (i64::MIN):
+                        // wrapping_neg on the bit pattern yields i64::MIN.
+                        Operand::Integer((m as i64).wrapping_neg())
+                    }
+                    _ => Operand::BigInteger(be_bytes_to_bigint(Sign::Negative, &magnitude)),
                 }
             }
         }
     }
+
+    /// Interpret big-endian `bytes` as an unsigned magnitude, returning
+    /// `None` when the *significant* bytes exceed `u64`.
+    ///
+    /// The `n==7` encoding path always emits at least 9 bytes, but the
+    /// high bytes may be zero padding (a 9-byte encoding of a value that
+    /// fits `u64`), so leading zeros are skipped before the width check.
+    fn be_magnitude_to_u64(bytes: &[u8]) -> Option<u64> {
+        let significant = bytes.iter().skip_while(|&&b| b == 0).count();
+        if significant > 8 {
+            return None;
+        }
+        let mut v: u64 = 0;
+        for &byte in bytes.iter().skip(bytes.len() - significant) {
+            v = (v << 8) | byte as u64;
+        }
+        Some(v)
+    }
+}
+
+/// Build the canonical [`BigInt`] wire shape from a big-endian magnitude.
+///
+/// `erly-etf`'s `BigInt::digits` are little-endian base-256, so the
+/// big-endian wire bytes are reversed; leading-zero (i.e. trailing,
+/// post-reversal) digits are trimmed so the value is canonical.
+fn be_bytes_to_bigint(sign: Sign, be_magnitude: &[u8]) -> BigInt {
+    let mut digits: Vec<u8> = be_magnitude.iter().rev().copied().collect();
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    BigInt { sign, digits }
+}
+
+/// Magnitude of a negative two's-complement big-endian integer.
+///
+/// Given the declared-width value bytes of a negative `i` operand
+/// (`F > 127`), the absolute value is `2^(8*len) - N`, which equals the
+/// two's-complement negation `(~N) + 1`. Returns the big-endian
+/// magnitude bytes.
+fn twos_complement_magnitude_be(be_bytes: &[u8]) -> Vec<u8> {
+    let mut mag: Vec<u8> = be_bytes.iter().map(|&b| !b).collect();
+    // Add one, propagating carry from the least-significant (last) byte.
+    for byte in mag.iter_mut().rev() {
+        let (next, carry) = byte.overflowing_add(1);
+        *byte = next;
+        if !carry {
+            break;
+        }
+    }
+    mag
 }
 
 #[cfg(test)]
@@ -617,6 +676,86 @@ mod tests {
     fn positive_inline_integer() {
         // i=1, 4-bit value 7.
         assert_eq!(decode_one(&[tag4(1, 7)]), Operand::Integer(7));
+    }
+
+    #[test]
+    fn positive_inline_integer_beyond_i64_is_bigint() {
+        // i=1, multi-byte n=7 nested length 0 => 9 value bytes. Encode
+        // 2^64 = 0x01 followed by eight 0x00, which exceeds i64 (and
+        // u64). Expect a positive BigInt, not a typed error.
+        let b0 = 0b111_11_001; // tag i=1, n=7
+        let nested_len = tag4(0, 0); // u, value 0 => 0+9 = 9 bytes
+        let mut bytes = vec![b0, nested_len];
+        bytes.extend_from_slice(&[0x01, 0, 0, 0, 0, 0, 0, 0, 0]); // 2^64
+        assert_eq!(
+            decode_one(&bytes),
+            Operand::BigInteger(BigInt {
+                sign: Sign::Positive,
+                // 2^64 little-endian: eight zero digits then 0x01.
+                digits: vec![0, 0, 0, 0, 0, 0, 0, 0, 1],
+            })
+        );
+    }
+
+    #[test]
+    fn positive_inline_integer_at_i64_max_stays_integer() {
+        // i=1, n=7, 9 value bytes encoding i64::MAX (0x7FFF...FF over the
+        // low 8 bytes, high byte 0). Must stay Operand::Integer, not spill
+        // to BigInteger -- the variant boundary is exactly i64::MAX.
+        let b0 = 0b111_11_001;
+        let nested_len = tag4(0, 0);
+        let mut bytes = vec![b0, nested_len, 0x00];
+        bytes.extend_from_slice(&i64::MAX.to_be_bytes());
+        assert_eq!(decode_one(&bytes), Operand::Integer(i64::MAX));
+    }
+
+    #[test]
+    fn redundantly_wide_negative_minus_one_stays_integer() {
+        // i=1, n=7, 9 value bytes all 0xFF: a wastefully-wide encoding of
+        // -1. The variant is chosen by magnitude, not byte width, so this
+        // must stay Operand::Integer(-1) -- matching the integer
+        // beam_disasm reconstructs -- not spill to a BigInteger.
+        let b0 = 0b111_11_001;
+        let nested_len = tag4(0, 0);
+        let mut bytes = vec![b0, nested_len];
+        bytes.extend_from_slice(&[0xFF; 9]);
+        assert_eq!(decode_one(&bytes), Operand::Integer(-1));
+    }
+
+    #[test]
+    fn negative_i64_min_stays_integer() {
+        // i=1, n=7, 9 value bytes: 0xFF (sign extension) then 0x80,0*7 =
+        // i64::MIN. The magnitude is exactly 2^63 (== i64::MIN.abs()), the
+        // boundary that still fits i64.
+        let b0 = 0b111_11_001;
+        let nested_len = tag4(0, 0);
+        let mut bytes = vec![b0, nested_len, 0xFF, 0x80];
+        bytes.extend_from_slice(&[0; 7]);
+        assert_eq!(decode_one(&bytes), Operand::Integer(i64::MIN));
+    }
+
+    #[test]
+    fn negative_inline_integer_beyond_i64_is_bigint() {
+        // i=1, n=7, 9 value bytes, all 0xFF except a leading 0x80 sign
+        // byte: two's complement of a value whose magnitude is 2^71 (well
+        // beyond i64). High bit set => negative. Expect a negative
+        // BigInt carrying the magnitude, not a typed error.
+        //
+        // Bytes 0x80,0x00*8 as a 9-byte two's-complement integer:
+        // magnitude = 2^72 - 0x80<<64 = 2^72 - 2^71 = 2^71.
+        let b0 = 0b111_11_001;
+        let nested_len = tag4(0, 0);
+        let mut bytes = vec![b0, nested_len, 0x80];
+        bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]); // eight zero bytes
+        // 2^71 little-endian base-256: digit index 8 (byte 8*8=64 .. ) ->
+        // 2^71 = 0x80 << 64, i.e. digits[8] = 0x80.
+        assert_eq!(
+            decode_one(&bytes),
+            Operand::BigInteger(BigInt {
+                sign: Sign::Negative,
+                digits: vec![0, 0, 0, 0, 0, 0, 0, 0, 0x80],
+            })
+        );
     }
 
     #[test]

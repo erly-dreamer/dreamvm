@@ -106,11 +106,18 @@ pub enum Operand {
     /// the opcode interprets). Resolved positions are upgraded to the
     /// variants below; everything else stays `U`.
     U(u64),
-    /// `i` tag: inline signed integer literal. Large integers are
-    /// routed through `LitT` by the compiler, so inline `i` is small
-    /// in practice; a value exceeding `i64` is a typed error, not a
-    /// silent truncation.
+    /// `i` tag: inline signed integer literal that fits `i64`.
     Integer(i64),
+    /// `i` tag: inline signed integer literal whose value exceeds `i64`.
+    /// The compact-term `i` encoding is arbitrary precision; while large
+    /// *literal terms* route through `LitT`, the compiler emits inline
+    /// bignums in arithmetic-BIF operand positions (a `gc_bif '+'` with
+    /// a `2^64` argument carries an inline `{integer, 2^64}`, not a
+    /// `LitT` reference). Carried as the canonical `erly_etf::BigInt`
+    /// wire shape (reused, not forked) so a consumer can reconstruct the
+    /// full-precision value; values that fit `i64` always stay
+    /// `Integer`.
+    BigInteger(erly_etf::BigInt),
     /// `a` tag: atom-table reference. `None` is the nil atom (index 0).
     Atom(Option<Atom>),
     XReg(u32),
@@ -283,12 +290,15 @@ disassembles a whole release tree in a latency-sensitive loop.
   (`ExtFunc`), `select_val` lists, maps, binary construction
   (`bs_create_bin`) and matching (`bs_match`), `make_fun`,
   `init_yregs`, gc_bif, bif3, float ops, strings, native-record create /
-  update / match / access shapes, and a module with a `Line` chunk. A
-  decode-only oracle is correct here because there is no encode
-  direction (see Out of domain).
+  update / match / access shapes, inline `i`-tag integers beyond `i64`
+  (`gc_bif '+'` with a `+/-2^64` argument -> `Operand::BigInteger`), and
+  a module with a `Line` chunk. A decode-only oracle is correct here
+  because there is no encode direction (see Out of domain).
 - **Unit tests** for the operand decoder's size-encoding boundaries
-  (4-bit / 11-bit / multi-byte / `n==7` nested-length) and each
-  extended tag, on constructed bytes the corpus does not pin precisely.
+  (4-bit / 11-bit / multi-byte / `n==7` nested-length), each extended
+  tag, and the `i`-tag `i64`/`BigInteger` boundary (positive and
+  negative inline integers exactly at and beyond `i64`), on constructed
+  bytes the corpus does not pin precisely.
 - **Corrupt-input tests:** truncated operand, opcode past table, arity
   overrun, out-of-range string/literal/lambda index, non-label/line
   instruction before the first `func_info` -> each its typed error.

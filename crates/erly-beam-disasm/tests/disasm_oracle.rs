@@ -108,6 +108,13 @@ enum Cmp {
     /// Atom string, or the nil atom (`None`).
     Atom(Option<String>),
     Int(i64),
+    /// An inline integer beyond `i64`: our `Operand::BigInteger` and
+    /// `beam_disasm`'s `{integer, BigInt}` (or a bare `BigInt` in a
+    /// resolved-`u` position). Compared on the normalized
+    /// `(sign, little-endian magnitude)` so the two wire-derived shapes
+    /// agree. Sign is dropped for a zero magnitude (canonical zero is
+    /// `+0`).
+    Big(erly_etf::Sign, Vec<u8>),
     /// Float compared by bit pattern (both sides come from the same
     /// 8 wire bytes).
     Float(u64),
@@ -147,6 +154,7 @@ fn our_operand(op: &Operand) -> Cmp {
     match op {
         Operand::U(n) => Cmp::Int(*n as i64),
         Operand::Integer(n) => Cmp::Int(*n),
+        Operand::BigInteger(b) => normalize_bigint(b),
         Operand::Atom(Some(a)) => Cmp::Atom(Some(a.as_str().to_string())),
         Operand::Atom(None) => Cmp::Atom(None),
         Operand::XReg(n) => Cmp::X(*n),
@@ -199,25 +207,61 @@ fn our_lambda(l: &Lambda) -> Cmp {
     )
 }
 
+/// Extract an `i64` from a `BigInt` for positions that are structurally
+/// `i64`-bounded (function arity, Type-table numeric bound), panicking
+/// if a value somehow does not fit. Unlike an inline operand, these
+/// positions never legitimately carry a beyond-`i64` value, so a panic
+/// here is the correct fail-loud on an unexpected oracle shape.
+fn bigint_to_i64(b: &erly_etf::BigInt) -> i64 {
+    match normalize_bigint(b) {
+        Cmp::Int(v) => v,
+        other => panic!("BigInt out of i64 range in an i64-bounded position: {other:?}"),
+    }
+}
+
 fn encode_term(t: &Term) -> Vec<u8> {
     let mut out = Vec::new();
     erly_etf::encode_term(t, &mut out);
     out
 }
 
-/// Convert a `BigInt` (little-endian base-256 digits + sign) to `i64`,
-/// panicking if it does not fit. Inline BEAM operands are small (large
-/// integers route through `LitT`), so this only fires defensively.
-fn bigint_to_i64(b: &erly_etf::BigInt) -> i64 {
-    let mut mag: i128 = 0;
-    for (i, &d) in b.digits.iter().enumerate() {
-        mag += (d as i128) << (8 * i);
+/// Project an `erly_etf::BigInt` (sign + little-endian base-256 digits)
+/// onto a neutral [`Cmp`], normalizing so the two wire-derived shapes
+/// compare equal regardless of trailing-zero digit padding.
+///
+/// A `BigInt` whose magnitude fits `i64` is mapped to [`Cmp::Int`] so it
+/// compares equal to a `{u,N}` / small `{integer,N}` from the other
+/// side; only a genuine beyond-`i64` magnitude becomes [`Cmp::Big`].
+/// This matters because `beam_disasm` resolves some small `{u,N}`
+/// counts to bare integers that arrive here as `SmallInteger`, while a
+/// real bignum operand arrives as `Term::BigInt` -- both must line up
+/// against our side.
+fn normalize_bigint(b: &erly_etf::BigInt) -> Cmp {
+    // Trim trailing-zero (most-significant) digits to canonical form.
+    let mut digits = b.digits.clone();
+    while digits.last() == Some(&0) {
+        digits.pop();
     }
+    // A magnitude needing more than 8 digits cannot fit i64; compare it
+    // as a true bignum without risking i128 overflow on huge values.
+    if digits.len() > 8 {
+        return Cmp::Big(b.sign, digits);
+    }
+    let magnitude: i128 = digits
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| (d as i128) << (8 * i))
+        .sum();
     let signed = match b.sign {
-        erly_etf::Sign::Negative => -mag,
-        _ => mag,
+        erly_etf::Sign::Negative => -magnitude,
+        _ => magnitude,
     };
-    i64::try_from(signed).unwrap_or_else(|_| panic!("BigInt out of i64 range: {b:?}"))
+    match i64::try_from(signed) {
+        Ok(v) => Cmp::Int(v),
+        // 8-digit magnitude that still overflows i64 (e.g. 2^63..2^64).
+        // Zero fits i64, so sign is real here.
+        Err(_) => Cmp::Big(b.sign, digits),
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -237,7 +281,7 @@ fn ref_operand(t: &Term) -> Cmp {
         // count). Compared as an integer; our side carries U(n).
         Term::SmallInteger(n) => Cmp::Int(*n as i64),
         Term::Integer(n) => Cmp::Int(*n as i64),
-        Term::BigInt(b) => Cmp::Int(bigint_to_i64(b)),
+        Term::BigInt(b) => normalize_bigint(b),
         Term::Atom(a) => Cmp::Atom(Some(a.as_str().to_string())),
         // beam_disasm uses the bare atom `nil` for {a,0}; our decoder
         // produces Atom(None). term_to_binary encodes `nil` as an atom,
@@ -276,7 +320,7 @@ fn ref_tuple_operand(elems: &[Term]) -> Cmp {
         ("atom", [Term::Atom(a)]) => Cmp::Atom(Some(a.as_str().to_string())),
         ("integer", [Term::SmallInteger(n)]) => Cmp::Int(*n as i64),
         ("integer", [Term::Integer(n)]) => Cmp::Int(*n as i64),
-        ("integer", [Term::BigInt(b)]) => Cmp::Int(bigint_to_i64(b)),
+        ("integer", [Term::BigInt(b)]) => normalize_bigint(b),
         ("float", [Term::Float(f)]) => Cmp::Float(f.value().to_bits()),
         ("char", [Term::SmallInteger(n)]) => Cmp::Char(*n as u32),
         ("char", [Term::Integer(n)]) => Cmp::Char(*n as u32),
