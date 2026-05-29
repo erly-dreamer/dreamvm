@@ -593,6 +593,40 @@ async fn stale_exit_notice_does_not_tear_down_re_added_peer() {
 }
 
 // ---------------------------------------------------------------------------
+// Regression (F-0004): a clean-shutdown ExitNotice from a removed peer must
+// not emit a spurious PeerDown { Disconnect } for a freshly re-added peer of
+// the same name. The deterministic proof lives in the `emit_clean_disconnect`
+// unit test in `src/pool.rs` (the race window is too narrow for a reliable
+// black-box test); this integration test is a wiring smoke check that the
+// remove + immediate re-add cycle leaves the peer healthy.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_then_add_leaves_peer_healthy() {
+    let pool = mock_pool();
+    let node = test_node("readd@localhost");
+
+    for i in 0..16 {
+        pool.add_peer(node.clone()).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(pool.healthy_count(), 1, "iter {i}: peer should be Up");
+
+        pool.remove_peer(&node).await;
+        pool.add_peer(node.clone()).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            pool.healthy_count(),
+            1,
+            "iter {i}: re-added peer should be Up; peers: {:?}",
+            pool.peers()
+        );
+
+        pool.remove_peer(&node).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Reconnect: connector failure emits ReconnectFailed then ReconnectGaveUp
 // ---------------------------------------------------------------------------
 

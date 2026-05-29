@@ -1294,12 +1294,38 @@ async fn run_supervisor<A>(
             // `net_kernel:monitor_nodes`, which delivers `nodedown` with
             // reason `disconnect` when the local node calls
             // `net_kernel:disconnect/1`.
+            //
+            // Epoch guard (same discipline as `on_peer_exit_inner`): a
+            // `remove_peer(node)` immediately followed by `add_peer(node)`
+            // can re-insert a fresh entry that has already reached `Up`
+            // (under a new epoch) before this stale clean-shutdown notice is
+            // processed. Emitting `Disconnect` then would be a spurious
+            // `PeerDown` for that freshly-healthy peer -- a consumer
+            // mirroring state would mark a live peer as down.
+            //
+            // Suppress only when the current entry is `Up` under a
+            // *different* generation than the one this notice belongs to.
+            // The clean-removal case (entry absent) and the still-connecting
+            // re-add (entry present but not yet `Up`) both legitimately
+            // describe the removed generation's departure, so they still
+            // emit -- the matching `PeerUp` for the re-add follows on its
+            // own when the fresh generation reaches `Up`.
             let now = Instant::now();
-            inner_arc.lock().unwrap().push_event(PoolEvent::PeerDown {
-                node,
-                reason: PeerDownReason::Disconnect,
-                at: now,
-            });
+            let mut inner = inner_arc.lock().unwrap();
+            let current_up_epoch = match inner.peers.get(&node) {
+                Some(PeerEntry {
+                    state: PeerInternalState::Up { epoch: e, .. },
+                    ..
+                }) => Some(*e),
+                _ => None,
+            };
+            if emit_clean_disconnect(current_up_epoch, epoch) {
+                inner.push_event(PoolEvent::PeerDown {
+                    node,
+                    reason: PeerDownReason::Disconnect,
+                    at: now,
+                });
+            }
             continue;
         };
         on_peer_exit_inner(&inner_arc, node, epoch, reason);
@@ -1367,6 +1393,25 @@ fn skip_reason<A: AsyncAdapter>(entry: &PeerEntry<A>) -> SkipReason {
         PeerInternalState::Failed { since, .. } => SkipReason::Failed { since: *since },
         PeerInternalState::Up { .. } => unreachable!("skip_reason called on Up peer"),
     }
+}
+
+/// Decide whether a clean-shutdown [`ExitNotice`] (`reason: None`) should
+/// still emit a `PoolEvent::PeerDown { reason: Disconnect }`.
+///
+/// `current_up_epoch` is `Some(epoch)` when an entry for the node currently
+/// exists *and* is `Up` (carrying that generation's epoch); `None` when the
+/// node has no entry or its entry is not yet `Up` (e.g. a re-add still
+/// `Connecting`). `notice_epoch` is the epoch the clean-shutdown notice
+/// belongs to.
+///
+/// Suppress the event only when a *different* `Up` generation already holds
+/// the slot: that is the `remove_peer` + `add_peer` race where the fresh
+/// connection is healthy, and a `PeerDown` would mark a live peer as down.
+/// Every other case (no entry, still connecting, or -- defensively -- the
+/// same generation still `Up`) emits, describing the removed generation's
+/// departure. See the call site in [`run_supervisor`] for the full rationale.
+fn emit_clean_disconnect(current_up_epoch: Option<u64>, notice_epoch: u64) -> bool {
+    !matches!(current_up_epoch, Some(e) if e != notice_epoch)
 }
 
 enum NextState {
@@ -1530,5 +1575,32 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
         s.clone()
     } else {
         "<non-string panic payload>".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::emit_clean_disconnect;
+
+    /// The normal clean-removal case: no entry holds the slot when the
+    /// notice is processed, so the departure is emitted.
+    #[test]
+    fn clean_disconnect_emits_when_no_current_up_entry() {
+        assert!(emit_clean_disconnect(None, 7));
+    }
+
+    /// The `remove_peer` + `add_peer` race where the fresh connection has
+    /// already reached `Up` under a new epoch: the stale notice must be
+    /// suppressed so the live peer is not marked down.
+    #[test]
+    fn clean_disconnect_suppressed_when_fresh_up_generation_present() {
+        assert!(!emit_clean_disconnect(Some(8), 7));
+    }
+
+    /// Defensive: a same-generation `Up` entry still emits (the notice
+    /// describes that exact generation's clean shutdown).
+    #[test]
+    fn clean_disconnect_emits_when_same_generation_still_up() {
+        assert!(emit_clean_disconnect(Some(7), 7));
     }
 }
