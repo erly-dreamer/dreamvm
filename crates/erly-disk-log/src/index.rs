@@ -56,12 +56,24 @@ pub fn parse_index(bytes: &[u8]) -> Result<DiskLogIndex, DiskLogError> {
                 file_counters.push(read_u64(bytes, cursor));
                 cursor += 8;
             }
-            // Trailing bytes shorter than a u64 are ignored, matching
-            // OTP's `loop_index/3` final clause.
-            return Ok(DiskLogIndex {
-                version: 2,
-                cur_file,
-                file_counters,
+            // A torn write can leave residual bytes shorter than a full
+            // 8-byte counter. OTP's production reader treats EOF-with-
+            // residual as corruption: its final `parse_index/8` clause
+            // returns `{1, 0, 0, 0}` rather than the partial counter set
+            // (`disk_log_1.erl:1283-1292` -- clean EOF returns the parsed
+            // counters only `when 0 =:= byte_size(B)`; otherwise the
+            // `_ErrorOrEof -> {1, 0, 0, 0}` fallback discards everything).
+            // OTP's `case` commits to a version once its discriminator
+            // matches, so a residual here returns the default directly --
+            // it does NOT retry the buffer as a lower-version `.idx`.
+            return Ok(if cursor == bytes.len() {
+                DiskLogIndex {
+                    version: 2,
+                    cur_file,
+                    file_counters,
+                }
+            } else {
+                default_index()
             });
         }
     }
@@ -85,10 +97,17 @@ pub fn parse_index(bytes: &[u8]) -> Result<DiskLogIndex, DiskLogError> {
                 file_counters.push(u64::from(read_u32(bytes, cursor)));
                 cursor += 4;
             }
-            return Ok(DiskLogIndex {
-                version: 1,
-                cur_file,
-                file_counters,
+            // Residual bytes shorter than a 4-byte counter -> OTP's
+            // production `parse_index/8` discards all and returns the
+            // default (`disk_log_1.erl:1283-1292`). See the v2 path above.
+            return Ok(if cursor == bytes.len() {
+                DiskLogIndex {
+                    version: 1,
+                    cur_file,
+                    file_counters,
+                }
+            } else {
+                default_index()
             });
         }
     }
@@ -107,21 +126,36 @@ pub fn parse_index(bytes: &[u8]) -> Result<DiskLogIndex, DiskLogError> {
             file_counters.push(u64::from(read_u32(bytes, cursor)));
             cursor += 4;
         }
-        return Ok(DiskLogIndex {
-            version: 0,
-            cur_file,
-            file_counters,
+        // OTP reads v0 via `parse_index(CurF, 1, ...)`
+        // (`disk_log_1.erl:1260`), i.e. with 32-bit counters, so a torn
+        // v0 counter hits the same `{1, 0, 0, 0}` residual fallback.
+        return Ok(if cursor == bytes.len() {
+            DiskLogIndex {
+                version: 0,
+                cur_file,
+                file_counters,
+            }
+        } else {
+            default_index()
         });
     }
 
     // An empty or unrecognised .idx falls back to OTP's canonical
     // `read_index_file/1` return value of `{1, 0, 0, 0}` --
     // `CurFileNo = 1`, zero counters (`disk_log_1.erl:1262-1268`).
-    Ok(DiskLogIndex {
+    Ok(default_index())
+}
+
+/// OTP's canonical "no usable index" result: `{1, 0, 0, 0}` --
+/// `CurFileNo = 1` with zero counters. Returned for an empty or
+/// unrecognised `.idx` (`disk_log_1.erl:1262-1268`) and for any torn
+/// write that leaves a partial trailing counter (`disk_log_1.erl:1290`).
+fn default_index() -> DiskLogIndex {
+    DiskLogIndex {
         version: 0,
         cur_file: 1,
         file_counters: Vec::new(),
-    })
+    }
 }
 
 /// Read a 4-byte big-endian u32. Mirror of `segment.rs::read_u32`:

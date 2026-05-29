@@ -277,6 +277,95 @@ fn idx_corrupt_too_short_falls_back_to_otp_default_cur_file_1() {
     assert!(idx.file_counters.is_empty());
 }
 
+/// OTP's production `parse_index/8` (`disk_log_1.erl:1283-1292`)
+/// distinguishes clean EOF from EOF-with-residual:
+///
+/// ```erlang
+/// parse_index(CurF, V, N, B, Fd, CurSz, TotSz, NFiles) ->
+///     case file:read(Fd, ?MAX_CHUNK_SIZE) of
+///         eof when 0 =:= byte_size(B) ->
+///             {CurF, CurSz, TotSz, NFiles};
+///         {ok, Bin} -> ...;
+///         _ErrorOrEof ->
+///             {1, 0, 0, 0}
+///     end.
+/// ```
+///
+/// A torn write leaves residual bytes shorter than a full counter
+/// (8 for v2, 4 for v1/v0); the `<<Sz:64/Sz:32>>` clauses cannot
+/// match, so `B` is non-empty at EOF and OTP discards ALL parsed
+/// counters, returning the default `{1, 0, 0, 0}`. erly previously
+/// silently dropped the residual and returned the partial counter
+/// set as valid -- citing `loop_index/3`, which is the
+/// `print_index_file/1` debug helper (`disk_log_1.erl:1414-1421`),
+/// NOT the production reader.
+#[test]
+fn idx_v2_trailing_partial_counter_returns_default() {
+    // Valid v2 header + two full 8-byte counters + 3 residual bytes.
+    let mut bytes: Vec<u8> = vec![0, 0, 0, 0, 0, 2];
+    bytes.extend_from_slice(&3u32.to_be_bytes()); // cur_file = 3
+    bytes.extend_from_slice(&7u64.to_be_bytes());
+    bytes.extend_from_slice(&8u64.to_be_bytes());
+    bytes.extend_from_slice(&[0xaa, 0xbb, 0xcc]); // torn counter
+
+    let idx = parse_index(&bytes).expect("parses");
+    assert_eq!(
+        idx,
+        DiskLogIndex {
+            version: 0,
+            cur_file: 1,
+            file_counters: Vec::new(),
+        },
+        "v2 .idx with a torn trailing counter must discard all and \
+         return the OTP default {{1,0,0,0}}, not the partial set"
+    );
+}
+
+#[test]
+fn idx_v1_trailing_partial_counter_returns_default() {
+    // Valid v1 header + two full 4-byte counters + 2 residual bytes.
+    let mut bytes: Vec<u8> = vec![0];
+    bytes.extend_from_slice(&2u32.to_be_bytes()); // cur_file = 2
+    bytes.extend_from_slice(&100u32.to_be_bytes());
+    bytes.extend_from_slice(&200u32.to_be_bytes());
+    bytes.extend_from_slice(&[0xaa, 0xbb]); // torn counter
+
+    let idx = parse_index(&bytes).expect("parses");
+    assert_eq!(
+        idx,
+        DiskLogIndex {
+            version: 0,
+            cur_file: 1,
+            file_counters: Vec::new(),
+        },
+        "v1 .idx with a torn trailing counter must return the OTP \
+         default {{1,0,0,0}}"
+    );
+}
+
+/// v0 is read by OTP through `parse_index(CurF, 1, ...)`
+/// (`disk_log_1.erl:1260`), i.e. with 32-bit counters, so a torn
+/// v0 counter hits the same `{1,0,0,0}` residual fallback.
+#[test]
+fn idx_v0_trailing_partial_counter_returns_default() {
+    // Valid v0 header (CurF byte > 0) + one full 4-byte counter + 1 byte.
+    let mut bytes: Vec<u8> = vec![1]; // cur_file = 1
+    bytes.extend_from_slice(&50u32.to_be_bytes());
+    bytes.push(0xaa); // torn counter
+
+    let idx = parse_index(&bytes).expect("parses");
+    assert_eq!(
+        idx,
+        DiskLogIndex {
+            version: 0,
+            cur_file: 1,
+            file_counters: Vec::new(),
+        },
+        "v0 .idx with a torn trailing counter must return the OTP \
+         default {{1,0,0,0}}"
+    );
+}
+
 #[test]
 fn siz_v2_parses() {
     // <<2, MaxSize:64, MaxFiles:32>>
