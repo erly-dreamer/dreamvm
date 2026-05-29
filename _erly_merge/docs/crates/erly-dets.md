@@ -216,10 +216,12 @@ pub fn parse_permissive(bytes: &[u8])
 /// DETS parse / decode error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DetsError {
-    /// Input is shorter than the v9 header (312 bytes plus the
-    /// 4-byte trailer the strict parser also requires).
+    /// Input is shorter than the v9 header (312 bytes).
     #[error("input is too short for a v9 header ({len} bytes; need at least {needed})")]
     HeaderTruncated { len: usize, needed: usize },
+    /// Input is too short to hold the 4-byte trailer after the header.
+    #[error("input is too short for a v9 trailer ({len} bytes; need at least {needed})")]
+    TrailerTruncated { len: usize, needed: usize },
     /// Magic cookie did not match `?MAGIC`. Either the bytes
     /// are not a DETS file or the file is some other format
     /// (mnesia `.DCL` log, disk_log, ...).
