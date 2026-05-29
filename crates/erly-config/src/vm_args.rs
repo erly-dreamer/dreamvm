@@ -48,39 +48,159 @@ pub enum VmArgsError {
 }
 
 /// Parse a `vm.args` file into a typed [`VmArgs`] value.
+///
+/// Tokenisation mirrors OTP's `build_args_from_string` in
+/// `erts/etc/common/erlexec.c`, the routine `read_args_file` runs over
+/// `-args_file` content (`build_args_from_string(astr, !0)`, comments
+/// enabled). Within a line: whitespace (` `, `\t`, `\f`, `\v`) delimits
+/// tokens; an unquoted, unescaped `#` starts an end-of-line comment;
+/// `"..."` and `'...'` strip their quotes and take the content
+/// literally to the closing quote (or end of line); `\X` takes the next
+/// char literally.
+///
+/// Grouping stays line-based, the universal one-flag-per-line vm.args
+/// convention: the first token of a line is the flag name (it must
+/// start with `-` or `+`), the rest are its arguments. A value that
+/// legitimately begins with `-` stays an argument of its flag rather
+/// than starting a new one. Lines are split on `\n`, `\r\n`, and bare
+/// `\r` (classic-Mac endings); OTP treats every one of these as
+/// whitespace in its flat stream, so each ends a logical line here.
 pub fn parse_vm_args(bytes: &[u8]) -> Result<VmArgs, VmArgsError> {
     let text = std::str::from_utf8(bytes).map_err(|e| VmArgsError::InvalidUtf8 {
         offset: e.valid_up_to(),
     })?;
 
     let mut flags = Vec::new();
-    for (idx, raw) in text.lines().enumerate() {
+    for (idx, line) in split_logical_lines(text).into_iter().enumerate() {
         let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let tokens = tokenize_line(line);
+        let Some((name, args)) = tokens.split_first() else {
+            // Blank or comment-only line: elided, but it still
+            // occupies a source line number.
             continue;
-        }
-        let mut tokens = trimmed.split_whitespace();
-        // `trimmed.is_empty()` was checked above, so the tokeniser
-        // always yields at least one token here.
-        let name = tokens
-            .next()
-            .expect("non-empty trimmed line yields at least one token");
+        };
         if !name.starts_with('-') && !name.starts_with('+') {
             return Err(VmArgsError::MalformedFlag {
                 line: line_no,
-                token: name.to_string(),
+                token: name.clone(),
             });
         }
-        let args: Vec<String> = tokens.map(str::to_string).collect();
         flags.push(VmFlag {
             line: line_no,
-            name: name.to_string(),
-            args,
+            name: name.clone(),
+            args: args.to_vec(),
         });
     }
 
     Ok(VmArgs { flags })
+}
+
+/// Split `text` into logical lines on `\n`, `\r\n`, and bare `\r`.
+///
+/// `str::lines` recognises only `\n` and `\r\n`; a bare `\r` (classic
+/// Mac OS) would otherwise stay embedded in a token and pollute the
+/// line-level flag-name and comment checks. OTP's launcher treats `\r`
+/// as ordinary whitespace, so a bare `\r` ends a token (and here, a
+/// logical line) like any other line ending. A `\r\n` pair counts as a
+/// single line ending, not two empty lines.
+fn split_logical_lines(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                lines.push(&text[start..i]);
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                lines.push(&text[start..i]);
+                i += 1;
+                // Consume a following `\n` so `\r\n` is one line ending.
+                if i < bytes.len() && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < bytes.len() {
+        lines.push(&text[start..]);
+    }
+    lines
+}
+
+/// Tokenize one logical line into its flag name and argument tokens,
+/// applying OTP's quoting / escaping / comment rules.
+fn tokenize_line(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = line.chars().peekable();
+    loop {
+        // Skip leading intra-line whitespace before the next token.
+        while matches!(chars.peek(), Some(' ' | '\t' | '\x0c' | '\x0b')) {
+            chars.next();
+        }
+        match chars.peek() {
+            None => break,
+            // An unquoted, unescaped `#` comments out the rest of the
+            // line. No further tokens.
+            Some('#') => break,
+            _ => {}
+        }
+        tokens.push(read_token(&mut chars));
+    }
+    tokens
+}
+
+/// Read one token starting at the current position, consuming through
+/// quoted runs and escapes, stopping at unquoted whitespace, an
+/// unquoted `#`, or end of line.
+fn read_token(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut token = String::new();
+    while let Some(&c) = chars.peek() {
+        match c {
+            ' ' | '\t' | '\x0c' | '\x0b' | '#' => break,
+            '"' => {
+                chars.next();
+                read_quoted(chars, &mut token, '"');
+            }
+            '\'' => {
+                chars.next();
+                read_quoted(chars, &mut token, '\'');
+            }
+            '\\' => {
+                // AcceptNext: take the next char literally, if any.
+                chars.next();
+                if let Some(next) = chars.next() {
+                    token.push(next);
+                }
+            }
+            _ => {
+                token.push(c);
+                chars.next();
+            }
+        }
+    }
+    token
+}
+
+/// Collect a quoted run into `token`, stopping at the matching closing
+/// `quote` (consumed) or end of line (OTP's `\0`). Quote characters are
+/// stripped; the closing quote, if present, is consumed.
+fn read_quoted(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    token: &mut String,
+    quote: char,
+) {
+    for c in chars.by_ref() {
+        if c == quote {
+            return;
+        }
+        token.push(c);
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +296,53 @@ mod tests {
         assert_eq!(v.flags[0].name, "-name");
         assert_eq!(v.flags[1].name, "+K");
         assert_eq!(v.flags[2].name, "-noshell");
+    }
+
+    #[test]
+    fn double_quoted_arg_strips_quotes() {
+        // OTP's erlexec.c build_args_from_string BuildDQuoted state
+        // strips the surrounding quotes and takes the content literally.
+        let v = parse("-name \"node@host\"\n").unwrap();
+        assert_eq!(v.flags[0].name, "-name");
+        assert_eq!(v.flags[0].args, vec!["node@host".to_string()]);
+    }
+
+    #[test]
+    fn single_quoted_arg_preserves_inner_whitespace() {
+        // BuildSQuoted collects everything up to the closing quote,
+        // including spaces -- the quotes are stripped, the space stays.
+        let v = parse("-name 'a b'\n").unwrap();
+        assert_eq!(v.flags[0].name, "-name");
+        assert_eq!(v.flags[0].args, vec!["a b".to_string()]);
+    }
+
+    #[test]
+    fn mid_line_comment_is_dropped() {
+        // An unquoted `#` starts a comment to end-of-line; the rest of
+        // the line is discarded (Build -> Start -> BuildComment in OTP).
+        let v = parse("-pa lib/foo # comment\n").unwrap();
+        assert_eq!(v.flags[0].name, "-pa");
+        assert_eq!(v.flags[0].args, vec!["lib/foo".to_string()]);
+    }
+
+    #[test]
+    fn backslash_escape_takes_next_char_literally() {
+        // AcceptNext: `\X` yields a literal X. `\#` escapes the comment
+        // delimiter; `\ ` escapes the whitespace delimiter.
+        let v = parse("-name a\\#b\n-foo a\\ b\n").unwrap();
+        assert_eq!(v.flags[0].args, vec!["a#b".to_string()]);
+        assert_eq!(v.flags[1].args, vec!["a b".to_string()]);
+    }
+
+    #[test]
+    fn bare_cr_separates_lines() {
+        // Classic-Mac line endings: a bare `\r` ends a logical line.
+        let v = parse("-name n@h\r-K true\r").unwrap();
+        assert_eq!(v.flags.len(), 2);
+        assert_eq!(v.flags[0].name, "-name");
+        assert_eq!(v.flags[0].args, vec!["n@h".to_string()]);
+        assert_eq!(v.flags[1].name, "-K");
+        assert_eq!(v.flags[1].args, vec!["true".to_string()]);
     }
 
     #[test]
