@@ -475,10 +475,11 @@ The `Storage` enum is derived from the four node lists. Mnesia
 concatenates all storage node lists without enforcing mutual
 exclusivity (`mnesia_schema.erl:1256-1262`: `Ram ++ Disc ++
 DiscOnly ++ Ext`), so a table can legitimately have nodes in
-more than one class. v0.1 exposes the dominant storage class by
-selecting the first non-empty list in priority order
-`external_copies` -> `disc_only_copies` -> `disc_copies` ->
-`ram_copies` and discarding the rest (sufficient for single-node
+more than one class. The dominant storage class is selected by
+the first non-empty list in OTP's `cs_to_storage_type/2` check
+order (`mnesia_lib.erl:344-348` via `search_key/2` at `:377-380`):
+`disc_copies` -> `ram_copies` -> `disc_only_copies` ->
+`external_copies`, discarding the rest (sufficient for single-node
 and homogeneous-cluster schemas). An empty table-with-no-storage
 is rejected.
 
