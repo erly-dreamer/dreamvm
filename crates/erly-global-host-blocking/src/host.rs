@@ -92,21 +92,43 @@ impl GlobalHost {
         Ok(())
     }
 
-    /// Look up the pid registered under `name`.
+    /// Look up the pid registered under `name`, applying a liveness check for
+    /// local pids.
+    ///
+    /// Mirrors OTP `global:where/1` (`global.erl:2070-2082`): if the pid
+    /// belongs to this node incarnation (same node atom AND creation), it is
+    /// checked via `Node::is_process_alive`; a dead local pid returns `None`
+    /// even though the registry still holds the entry. Remote pids are returned
+    /// as-is -- liveness of remote pids is the responsibility of the owning
+    /// node.
+    ///
+    /// Erly models a live local process as one with a subscribed mailbox. A
+    /// pid that was allocated but never subscribed, or whose mailbox was
+    /// unsubscribed, reads as not alive.
     ///
     /// Returns `None` if the name is not registered locally.
     ///
-    /// OTP `global:whereis_name/1` searches the cluster-wide ETS table; this
-    /// implementation is local-only.
-    ///
-    /// Reference: `global.erl:267-270`.
-    pub fn whereis_name(&self, name: &Atom) -> Option<&Pid> {
-        self.registry.get(name)
+    /// Reference: `global.erl:267-270`, `global.erl:2070-2082`.
+    pub fn whereis_name(&self, node: &Node, name: &Atom) -> Option<Pid> {
+        let pid = self.registry.get(name)?;
+        if node.is_process_alive(pid) {
+            Some(pid.clone())
+        } else {
+            None
+        }
     }
 
     /// Send `message` to the pid registered under `name`.
     ///
     /// Returns `Err(NotRegistered)` if `name` is not in the local registry.
+    ///
+    /// Local-vs-remote routing uses `Node::is_local_pid`, which checks both
+    /// the node name atom AND the creation counter. A pid carrying this node's
+    /// name but a different creation (a previous incarnation) is NOT local and
+    /// routes via distribution. Creation-based identity is fundamental to OTP
+    /// distribution: the same name@host may be restarted, producing a new
+    /// creation value; pids from a previous incarnation must not be routed as
+    /// local.
     ///
     /// OTP `global:send/2` searches the cluster-wide ETS table; this
     /// implementation is local-only.
@@ -118,7 +140,7 @@ impl GlobalHost {
             .get(name)
             .ok_or_else(|| GlobalHostError::NotRegistered { name: name.clone() })?;
 
-        let target = if pid.node().as_str() == node.name().as_str() {
+        let target = if node.is_local_pid(pid) {
             SendTarget::LocalPid(pid.clone())
         } else {
             SendTarget::RemotePid(pid.clone())

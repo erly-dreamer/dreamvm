@@ -6,7 +6,9 @@
 //!
 //! Coverage:
 //! - `register_name` adds a name-pid mapping.
-//! - `whereis_name` returns the registered pid.
+//! - `whereis_name` returns a live registered local pid (subscribed mailbox).
+//! - `whereis_name` returns None for a dead local pid (unsubscribed).
+//! - `whereis_name` returns a remote pid without a liveness check.
 //! - `whereis_name` returns `None` for unknown name.
 //! - `register_name` returns `AlreadyRegistered` for a duplicate name.
 //! - `unregister_name` removes the mapping.
@@ -15,6 +17,8 @@
 //! - `registered_count` returns the correct count.
 //! - `send` to a local pid delivers the message.
 //! - `send` returns `NotRegistered` for an unknown name.
+//! - `send` routes stale-creation pids (same node name, different creation)
+//!   via RemotePid, confirmed via `Node::is_local_pid`.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -61,17 +65,20 @@ fn fake_pid() -> Pid {
 #[test]
 fn register_and_whereis() {
     let mut node = test_node();
-    let mut global = GlobalHost::with_node(&mut node).expect("host start");
 
+    // Use a real subscribed local pid so the liveness check passes.
+    let pid = node.local_pid();
+    let _mb = node.subscribe(pid.clone()).expect("subscribe");
+
+    let mut global = GlobalHost::with_node(&mut node).expect("host start");
     let name = atom("my_service");
-    let pid = fake_pid();
 
     global
         .register_name(name.clone(), pid.clone())
         .expect("register");
 
-    let found = global.whereis_name(&name);
-    assert_eq!(found, Some(&pid));
+    let found = global.whereis_name(&node, &name);
+    assert_eq!(found, Some(pid));
 }
 
 #[test]
@@ -79,7 +86,7 @@ fn whereis_unknown_returns_none() {
     let mut node = test_node();
     let global = GlobalHost::with_node(&mut node).expect("host start");
 
-    let result = global.whereis_name(&atom("no_such_name"));
+    let result = global.whereis_name(&node, &atom("no_such_name"));
     assert!(result.is_none());
 }
 
@@ -112,7 +119,7 @@ fn unregister_removes_name() {
 
     global.register_name(name.clone(), pid).expect("register");
     global.unregister_name(&name).expect("unregister");
-    assert!(global.whereis_name(&name).is_none());
+    assert!(global.whereis_name(&node, &name).is_none());
 }
 
 #[test]
@@ -231,4 +238,94 @@ fn register_two_different_pids_under_different_names_succeeds() {
         .expect("second register");
 
     assert_eq!(global.registered_count(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// whereis_name liveness check (F-0001)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn whereis_name_returns_none_for_dead_local_pid() {
+    // A local pid that was never subscribed (no mailbox) reads as dead.
+    // whereis_name must return None even though the registry entry exists.
+    // OTP global:where/1 calls is_process_alive for local pids and returns
+    // undefined for dead ones (global.erl:2070-2082).
+    let mut node = test_node();
+    let mut global = GlobalHost::with_node(&mut node).expect("host start");
+
+    let name = atom("dead_service");
+    // Allocate but do NOT subscribe: the pid has no mailbox.
+    let pid = node.local_pid();
+    global.register_name(name.clone(), pid).expect("register");
+
+    // Registry holds the entry, but the pid is not alive.
+    assert_eq!(global.registered_count(), 1);
+    assert!(
+        global.whereis_name(&node, &name).is_none(),
+        "dead local pid must not be returned by whereis_name"
+    );
+}
+
+#[test]
+fn whereis_name_returns_pid_after_subscribe() {
+    // Subscribing the mailbox makes the pid alive; whereis_name returns it.
+    let mut node = test_node();
+    let pid = node.local_pid();
+    let _mb = node.subscribe(pid.clone()).expect("subscribe");
+
+    let mut global = GlobalHost::with_node(&mut node).expect("host start");
+    let name = atom("live_service");
+    global
+        .register_name(name.clone(), pid.clone())
+        .expect("register");
+
+    let found = global.whereis_name(&node, &name);
+    assert_eq!(found, Some(pid), "live local pid must be returned");
+}
+
+#[test]
+fn whereis_name_returns_remote_pid_without_liveness_check() {
+    // A remote pid is returned as-is: liveness is the owning node's
+    // responsibility (OTP global:where/1, global.erl:2070-2082).
+    let mut node = test_node();
+    let mut global = GlobalHost::with_node(&mut node).expect("host start");
+
+    let name = atom("remote_service");
+    let remote = Pid::new(atom("other@host"), 1, 0, 1);
+    global
+        .register_name(name.clone(), remote.clone())
+        .expect("register");
+
+    let found = global.whereis_name(&node, &name);
+    assert_eq!(
+        found,
+        Some(remote),
+        "remote pid must be returned without liveness check"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// send creation-aware routing (F-0003)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn send_distinguishes_same_name_different_creation_as_remote() {
+    // A pid carrying this node's name but a different creation is NOT local
+    // (node was restarted; same name@host, new incarnation). send must use
+    // Node::is_local_pid (creation-aware), not a bare node-name string compare.
+    //
+    // We cannot drive the full remote-send path without a live peer, so we
+    // assert the routing decision: Node::is_local_pid returns false for a
+    // stale-creation pid, confirming that send would route it via RemotePid.
+    let mut node = test_node();
+    let pid = node.local_pid();
+    // Same node name, different creation: a "previous incarnation" pid.
+    let stale = Pid::new(pid.node().clone(), pid.id(), pid.serial(), 99);
+    assert!(
+        !node.is_local_pid(&stale),
+        "stale-creation pid must not be considered local"
+    );
+    // A genuinely local subscribed pid is local.
+    let _mb = node.subscribe(pid.clone()).expect("subscribe");
+    assert!(node.is_local_pid(&pid), "current-creation pid is local");
 }
