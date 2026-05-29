@@ -24,6 +24,14 @@
 //! -> `call(identifier="def", arguments(call(identifier="foo", arguments(...)), keywords(do:...)))`
 //! No `do_block`; `body_span` is `None`.
 //!
+//! Bare-name arity-0 short-form: `def a, do: body`
+//! -> `call(identifier="def", arguments(identifier="a", keywords(do:...)))`
+//! The head is a plain `identifier` (no wrapping `call`); arity is 0.
+//!
+//! Bare-name arity-0 long-form: `def a do ... end`
+//! -> `call(identifier="def", arguments(identifier="a"), do_block(...))`
+//! Same `identifier` head shape; body comes from the `do_block`.
+//!
 //! ### defguard / defguardp
 //! With `when` guard (no do block): `defguard is_pos(x) when x > 0`
 //! -> `call(identifier="defguard", arguments(binary_operator(call(identifier="is_pos", ...), when, ...)))`
@@ -343,6 +351,33 @@ fn try_extract_function(call: tree_sitter::Node<'_>, source: &str) -> Option<Fun
     // - `binary_operator(call(...), when, ...)` for defguard/defguardp with when guard
     // - `call(...)` for defguard/defguardp with do_block (same as def)
     let first_arg = arguments.named_child(0)?;
+
+    // Bare-name arity-0 short-form: `def a, do: 1` / `def a do...end`
+    //
+    // Tree-sitter parses `def a, do: 1` as:
+    //   call(identifier="def", arguments(identifier="a", keywords(do: 1)))
+    // and `def a do...end` as:
+    //   call(identifier="def", arguments(identifier="a"), do_block(...))
+    //
+    // In both cases the first named child of `arguments` is a plain
+    // `identifier` (no wrapping `call` node), giving arity 0.
+    if first_arg.kind() == "identifier" {
+        let name = source[first_arg.start_byte()..first_arg.end_byte()].to_owned();
+        let head_span = byte_range(first_arg);
+        let do_block_opt = call_do_block(call);
+        let body_span = do_block_opt.map(do_block_body_span);
+        return Some(FunctionDef {
+            name,
+            arity: 0,
+            kind,
+            visibility,
+            span: byte_range(call),
+            head_span,
+            body_span,
+            start_line: call.start_position().row as u32 + 1,
+            end_line: call.end_position().row as u32 + 1,
+        });
+    }
 
     let head_call = match first_arg.kind() {
         "call" => first_arg,

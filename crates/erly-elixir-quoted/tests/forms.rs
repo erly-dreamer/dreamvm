@@ -247,6 +247,74 @@ fn defguard_with_when_has_no_body_span() {
 }
 
 // ---------------------------------------------------------------------------
+// Bare-name arity-0 short-form (`def a, do: 1` / `defp b, do: :ok`)
+//
+// Tree-sitter parses `def a, do: 1` as:
+//   call(identifier="def", arguments(identifier="a", keywords(do: 1)))
+// The head is a plain `identifier`, not a `call`, so the function is arity 0.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bare_name_def_short_form_is_captured() {
+    let src = "defmodule M do\n  def a, do: 1\nend";
+    let result = extract(src);
+    assert_eq!(
+        result.modules[0].functions.len(),
+        1,
+        "bare-name def should be captured; got {:?}",
+        result.modules[0].functions
+    );
+    let f = &result.modules[0].functions[0];
+    assert_eq!(f.name, "a");
+    assert_eq!(f.arity, 0);
+    assert_eq!(f.kind, FunctionKind::Def);
+    assert_eq!(f.visibility, Visibility::Public);
+    assert!(
+        f.body_span.is_none(),
+        "short-form: expected body_span=None; got {:?}",
+        f.body_span
+    );
+}
+
+#[test]
+fn bare_name_defp_short_form_is_captured() {
+    let src = "defmodule M do\n  defp b, do: :ok\nend";
+    let result = extract(src);
+    assert_eq!(
+        result.modules[0].functions.len(),
+        1,
+        "bare-name defp should be captured; got {:?}",
+        result.modules[0].functions
+    );
+    let f = &result.modules[0].functions[0];
+    assert_eq!(f.name, "b");
+    assert_eq!(f.arity, 0);
+    assert_eq!(f.kind, FunctionKind::Def);
+    assert_eq!(f.visibility, Visibility::Private);
+}
+
+#[test]
+fn bare_name_short_form_does_not_affect_parens_forms() {
+    // Regression guard: with-parens short-form must keep working alongside
+    // the bare-name path.
+    let src = "defmodule M do\n  def a, do: 1\n  def c(), do: 2\nend";
+    let result = extract(src);
+    assert_eq!(
+        result.modules[0].functions.len(),
+        2,
+        "expected both bare-name and with-parens forms; got {:?}",
+        result.modules[0].functions
+    );
+    let names: Vec<_> = result.modules[0]
+        .functions
+        .iter()
+        .map(|f| &f.name)
+        .collect();
+    assert!(names.contains(&&"a".to_owned()), "missing bare-name def a");
+    assert!(names.contains(&&"c".to_owned()), "missing parens def c");
+}
+
+// ---------------------------------------------------------------------------
 // Default argument arity (syntactic)
 // ---------------------------------------------------------------------------
 
