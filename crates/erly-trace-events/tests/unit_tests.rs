@@ -1942,6 +1942,72 @@ fn gc_info_heap_block_size_is_typed() {
 }
 
 // ---------------------------------------------------------------------------
+// seq_serial and seq_trace label overflow
+// ---------------------------------------------------------------------------
+
+#[test]
+fn seq_serial_previous_bigint_overflow_is_integer_overflow_not_invalid_payload() {
+    // A BigInt exceeding u64 in the `previous` slot of {PrevSerial, ThisSerial}.
+    // Must produce IntegerOverflow, not InvalidTagPayload.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01], // 9 bytes > u64
+    });
+    let serial_pair = Term::Tuple(vec![big, Term::SmallInteger(0)]);
+    let info = tuple(vec![
+        atom("send"),
+        serial_pair,
+        atom("from"),
+        atom("to"),
+        atom("msg"),
+    ]);
+    let t = tuple(vec![atom("seq_trace"), Term::SmallInteger(1), info]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(err, TraceError::IntegerOverflow { .. }),
+        "expected IntegerOverflow for overflowing seq_serial previous, got {err:?}"
+    );
+}
+
+#[test]
+fn seq_serial_current_bigint_overflow_is_integer_overflow_not_invalid_payload() {
+    // A BigInt exceeding u64 in the `current` slot of {PrevSerial, ThisSerial}.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01],
+    });
+    let serial_pair = Term::Tuple(vec![Term::SmallInteger(0), big]);
+    let info = tuple(vec![
+        atom("send"),
+        serial_pair,
+        atom("from"),
+        atom("to"),
+        atom("msg"),
+    ]);
+    let t = tuple(vec![atom("seq_trace"), Term::SmallInteger(1), info]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(err, TraceError::IntegerOverflow { .. }),
+        "expected IntegerOverflow for overflowing seq_serial current, got {err:?}"
+    );
+}
+
+#[test]
+fn seq_trace_label_bigint_overflow_is_integer_overflow_not_invalid_payload() {
+    // A BigInt exceeding i64 as the seq_trace label.
+    // Must produce IntegerOverflow, not InvalidTagPayload.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80], // 2^63 overflows i64
+    });
+    let t = tuple(vec![atom("seq_trace"), big, atom("payload")]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(err, TraceError::IntegerOverflow { .. }),
+        "expected IntegerOverflow for overflowing seq_trace label, got {err:?}"
+    );
+}
+
 // SeqLabel Display
 // ---------------------------------------------------------------------------
 

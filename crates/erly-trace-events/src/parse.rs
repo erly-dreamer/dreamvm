@@ -721,10 +721,21 @@ fn parse_seq_trace(term: Term) -> Result<TraceEvent, TraceError> {
         });
     }
 
-    let label_val = term_to_i64(&tuple[1]).ok_or(TraceError::InvalidTagPayload {
-        tag: "seq_trace",
-        detail: "label is not an integer",
-    })?;
+    let label_val = match term_to_i64_strict(&tuple[1]) {
+        Ok(n) => n,
+        Err(TermConvertError::NotInteger) => {
+            return Err(TraceError::InvalidTagPayload {
+                tag: "seq_trace",
+                detail: "label is not an integer",
+            });
+        }
+        Err(TermConvertError::Overflow(desc)) => {
+            return Err(TraceError::IntegerOverflow {
+                context: "seq_trace label",
+                term: desc,
+            });
+        }
+    };
     let label = SeqLabel(label_val);
 
     let timestamp = if tuple.len() >= 4 {
@@ -824,14 +835,36 @@ fn parse_seq_serial(term: &Term) -> Result<SeqSerial, TraceError> {
     // {PreviousSerial, ThisSerial}
     match term {
         Term::Tuple(els) if els.len() == 2 => {
-            let previous = term_to_u64(&els[0]).ok_or(TraceError::InvalidTagPayload {
-                tag: "seq_serial",
-                detail: "previous serial is not an integer",
-            })?;
-            let current = term_to_u64(&els[1]).ok_or(TraceError::InvalidTagPayload {
-                tag: "seq_serial",
-                detail: "current serial is not an integer",
-            })?;
+            let previous = match term_to_u64_strict(&els[0]) {
+                Ok(n) => n,
+                Err(TermConvertError::NotInteger) => {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "seq_serial",
+                        detail: "previous serial is not an integer",
+                    });
+                }
+                Err(TermConvertError::Overflow(desc)) => {
+                    return Err(TraceError::IntegerOverflow {
+                        context: "seq_serial previous",
+                        term: desc,
+                    });
+                }
+            };
+            let current = match term_to_u64_strict(&els[1]) {
+                Ok(n) => n,
+                Err(TermConvertError::NotInteger) => {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "seq_serial",
+                        detail: "current serial is not an integer",
+                    });
+                }
+                Err(TermConvertError::Overflow(desc)) => {
+                    return Err(TraceError::IntegerOverflow {
+                        context: "seq_serial current",
+                        term: desc,
+                    });
+                }
+            };
             Ok(SeqSerial { previous, current })
         }
         _ => Err(TraceError::InvalidTagPayload {
@@ -947,12 +980,35 @@ fn term_to_u32_with_context(
     }
 }
 
-fn term_to_i64(term: &Term) -> Option<i64> {
+/// Decode an integer `Term` as `i64`, distinguishing a genuine non-integer
+/// term from a BigInt that overflows i64 range.
+fn term_to_i64_strict(term: &Term) -> Result<i64, TermConvertError> {
     match term {
-        Term::SmallInteger(n) => Some(*n as i64),
-        Term::Integer(n) => Some(*n as i64),
-        Term::BigInt(b) => bigint_to_i64(b),
-        _ => None,
+        Term::SmallInteger(n) => Ok(*n as i64),
+        Term::Integer(n) => Ok(*n as i64),
+        Term::BigInt(b) => {
+            bigint_to_i64(b).ok_or_else(|| TermConvertError::Overflow(describe_term(term)))
+        }
+        _ => Err(TermConvertError::NotInteger),
+    }
+}
+
+/// Like `term_to_u64` but distinguishes a genuine non-integer term from a
+/// BigInt that overflows u64 range (including negative BigInts).
+fn term_to_u64_strict(term: &Term) -> Result<u64, TermConvertError> {
+    match term {
+        Term::SmallInteger(n) => Ok(u64::from(*n)),
+        Term::Integer(n) => {
+            u64::try_from(*n).map_err(|_| TermConvertError::Overflow(describe_term(term)))
+        }
+        Term::BigInt(_) => {
+            // Delegate to erly-etf's term_to_u64; it returns None for negative
+            // values and for values with more than 8 magnitude bytes. Both are
+            // overflow, not "not an integer".
+            erly_etf::term_to_u64(term)
+                .ok_or_else(|| TermConvertError::Overflow(describe_term(term)))
+        }
+        _ => Err(TermConvertError::NotInteger),
     }
 }
 
@@ -961,11 +1017,10 @@ fn term_to_i64(term: &Term) -> Option<i64> {
 ///
 /// The two failure modes used to collapse onto a single
 /// `InvalidTagPayload { detail: "...not an integer" }` because
-/// `term_to_i64` returns `Option`; an overflowing BigInt looked the
-/// same as a non-integer term to the caller. Inlining the match here
-/// lets the BigInt overflow surface as `IntegerOverflow`, preserving
-/// the diagnostic that was added at the lower-level `bigint_to_i64`
-/// boundary.
+/// Decode an i64 component of the StrictMonotonic timestamp tuple,
+/// distinguishing "not an integer" from "BigInt does not fit i64."
+/// A BigInt that does not fit i64 surfaces as `IntegerOverflow`, not
+/// `InvalidTagPayload`.
 fn parse_strict_monotonic_i64(
     term: &Term,
     not_integer_detail: &'static str,
