@@ -41,6 +41,14 @@ use base64::Engine;
 
 pub use crate::types::{HeapEntry, MapData, TermValue};
 
+/// Pre-allocation cap for Vec::with_capacity on untrusted hex-parsed
+/// counts (tuple arity, map size, atom-table size). Mirrors the
+/// ATOM_COUNT_CAP discipline in atoms.rs: a corrupt entry that
+/// declares an absurdly large arity triggers this bound rather than
+/// an OOM. This is a correctness bound, not a security limit; the
+/// actual parse still fails clean when input is exhausted.
+const INLINE_COUNT_CAP: usize = 65536;
+
 /// Parse one inline term from the start of `input`.
 ///
 /// Returns `(term, remaining_input)` on success. Returns `None` when the
@@ -106,7 +114,7 @@ fn parse_heap_entry_payload(payload: &str) -> Option<HeapEntry> {
 }
 
 fn parse_inline_terms_separated(mut remaining: &str, count: usize) -> Option<Vec<TermValue>> {
-    let mut terms = Vec::with_capacity(count);
+    let mut terms = Vec::with_capacity(count.min(INLINE_COUNT_CAP));
     for i in 0..count {
         if i > 0 && remaining.starts_with(',') {
             remaining = &remaining[1..];
@@ -706,5 +714,54 @@ mod tests {
         assert_eq!(hex_decode("aabb").unwrap(), vec![0xAA, 0xBB]);
         assert!(hex_decode("0").is_none()); // odd length
         assert!(hex_decode("0G").is_none()); // bad nibble
+    }
+
+    // Allocation-cap tests: a corrupt arity/size field with an absurd
+    // hex value (FFFFFFFF) must not trigger a ~40GB pre-allocation.
+    // The parser returns None (input exhausted before declared arity)
+    // -- passing without OOM is the assertion.
+
+    #[test]
+    fn tuple_absurd_arity_returns_none_not_oom() {
+        // tFFFFFFFF: declares 2^32-1 elements; real payload has none.
+        let result = parse_heap_entry("AAAA:tFFFFFFFF:");
+        assert!(
+            result.is_none(),
+            "absurd arity tuple must fail clean, got {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn flatmap_absurd_size_returns_none_not_oom() {
+        // MfFFFFFFFF: declares ~4 billion values; real payload has none.
+        let result = parse_heap_entry("AAAA:MfFFFFFFFF:N:");
+        assert!(
+            result.is_none(),
+            "absurd size flatmap must fail clean, got {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn hashmap_head_absurd_arity_returns_none_not_oom() {
+        // MhFFFF:FFFFFFFF: large size, absurd node_arity.
+        let result = parse_heap_entry("AAAA:MhFFFF:FFFFFFFF:");
+        assert!(
+            result.is_none(),
+            "absurd arity hashmap head must fail clean, got {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn hashmap_node_absurd_arity_returns_none_not_oom() {
+        // MnFFFFFFFF: declares ~4 billion elements; real payload has none.
+        let result = parse_heap_entry("AAAA:MnFFFFFFFF:");
+        assert!(
+            result.is_none(),
+            "absurd arity hashmap node must fail clean, got {:?}",
+            result
+        );
     }
 }
