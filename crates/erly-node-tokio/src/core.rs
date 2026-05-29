@@ -33,6 +33,7 @@ use crate::mailbox::{
     AsyncMailbox, MailboxEvent, MailboxManager, MailboxOptions, MailboxOverflowPolicy,
 };
 use crate::names::NamedProcessRegistry;
+use crate::outbound_capture::{CapturedMessage, CapturedSend};
 use crate::spawn::{
     SpawnDecision, SpawnHandler, SpawnMfa, SpawnOpts, SpawnRequest, SpawnRequestHandle,
     SpawnResponse,
@@ -120,6 +121,12 @@ pub(crate) struct NodeCore {
     /// local watcher when that peer disconnects. Mirrors
     /// `erly-node-blocking`'s `MonitorRegistry::named_target_node`.
     named_target_node: HashMap<Ref, NodeName>,
+    /// Outbound-capture queue. `None` until a consumer calls
+    /// [`crate::Node::enable_outbound_capture`]; once `Some`, a remote send with
+    /// no live peer sender is queued here as a [`CapturedSend`] instead of being
+    /// dropped, so a consumer running its own transport under a Mode-A node can
+    /// re-emit it. See `outbound_capture.rs`.
+    outbound_capture: Option<VecDeque<CapturedSend>>,
 }
 
 impl NodeCore {
@@ -145,7 +152,59 @@ impl NodeCore {
             pending_events: VecDeque::new(),
             monitor_registry: HashMap::new(),
             named_target_node: HashMap::new(),
+            outbound_capture: None,
         }
+    }
+
+    /// Enable outbound capture: from now on a remote send with no live peer
+    /// sender is queued instead of dropped. Idempotent.
+    pub(crate) fn enable_outbound_capture(&mut self) {
+        if self.outbound_capture.is_none() {
+            self.outbound_capture = Some(VecDeque::new());
+        }
+    }
+
+    /// Drain every queued [`CapturedSend`]. Empty when capture is disabled or
+    /// nothing was captured.
+    pub(crate) fn drain_captured_outbound(&mut self) -> Vec<CapturedSend> {
+        match &mut self.outbound_capture {
+            Some(q) => q.drain(..).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Queue a captured send if capture is enabled and the message maps to a
+    /// supported shape (`Send` -> `ToPid`, `RegSend` -> `ToName`). Returns
+    /// `true` if it was captured. Other `DistMessage` shapes (spawn replies,
+    /// monitor / exit signals) have no peer transport on a Mode-A node either;
+    /// they are not part of the pg outbound seam and are left to drop, exactly
+    /// as before capture existed.
+    fn capture_outbound(&mut self, peer: &NodeName, msg: &DistMessage) -> bool {
+        let Some(queue) = self.outbound_capture.as_mut() else {
+            return false;
+        };
+        let message = match msg {
+            DistMessage::Send { to, message, .. } => CapturedMessage::ToPid {
+                to: to.clone(),
+                payload: message.clone(),
+            },
+            DistMessage::RegSend {
+                from,
+                to_name,
+                message,
+                ..
+            } => CapturedMessage::ToName {
+                from: from.clone(),
+                to_name: to_name.clone(),
+                payload: message.clone(),
+            },
+            _ => return false,
+        };
+        queue.push_back(CapturedSend {
+            peer: peer.clone(),
+            message,
+        });
+        true
     }
 
     // -----------------------------------------------------------------------
@@ -370,7 +429,7 @@ impl NodeCore {
     // -----------------------------------------------------------------------
 
     pub(crate) fn send_to_peer_tx(
-        &self,
+        &mut self,
         peer: &NodeName,
         msg: DistMessage,
     ) -> Result<(), NodeError> {
@@ -382,7 +441,14 @@ impl NodeCore {
                 .send(msg)
                 .map_err(|_| NodeError::PeerNotConnected { node: peer.clone() })
         } else {
-            Err(NodeError::PeerNotConnected { node: peer.clone() })
+            // No peer sender. On a Mode-A node with outbound capture enabled,
+            // queue the send for the consumer's own transport instead of
+            // dropping it; otherwise it stays peer-not-connected as before.
+            if self.capture_outbound(peer, &msg) {
+                Ok(())
+            } else {
+                Err(NodeError::PeerNotConnected { node: peer.clone() })
+            }
         }
     }
 

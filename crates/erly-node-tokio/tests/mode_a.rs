@@ -580,3 +580,109 @@ async fn is_process_alive_true_for_remote_pid() {
         "remote pid must be reported alive"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Outbound capture (Mode-A consumer-transport seam)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn remote_send_dropped_when_capture_disabled() {
+    // Without enabling capture, a remote send on a Mode-A node (no peer
+    // transport) is dropped: nothing is queued.
+    let node = Node::new(test_config("erly-cap@127.0.0.1")).unwrap();
+    let remote = erly_symbols::Pid::new(Atom::from_utf8(b"peer@other").unwrap(), 7, 0, 1);
+    node.send(
+        SendTarget::RemotePid(remote),
+        erly_etf::Term::SmallInteger(1),
+    )
+    .await
+    .expect("send is fire-and-forget");
+    assert!(
+        node.drain_captured_outbound().await.is_empty(),
+        "capture disabled => nothing queued"
+    );
+}
+
+#[tokio::test]
+async fn capture_records_remote_pid_and_name_sends_in_order() {
+    use erly_node_tokio::CapturedMessage;
+
+    let node = Node::new(test_config("erly-cap@127.0.0.1")).unwrap();
+    node.enable_outbound_capture().await;
+
+    // A directed pid send (DOP_SEND shape) and a registered-name send
+    // (DOP_REG_SEND shape) -- the two shapes a pg host produces.
+    let peer_pid = erly_symbols::Pid::new(Atom::from_utf8(b"peer@other").unwrap(), 9, 0, 1);
+    node.send(
+        SendTarget::RemotePid(peer_pid.clone()),
+        erly_etf::Term::SmallInteger(42),
+    )
+    .await
+    .expect("pid send captured");
+    node.send(
+        SendTarget::RemoteName {
+            node: NodeName::parse("peer@other").unwrap(),
+            name: Atom::from_utf8(b"pg").unwrap(),
+        },
+        erly_etf::Term::SmallInteger(7),
+    )
+    .await
+    .expect("name send captured");
+
+    let captured = node.drain_captured_outbound().await;
+    assert_eq!(captured.len(), 2, "both sends captured, in order");
+
+    // First: the pid send, addressed to the peer's node.
+    assert_eq!(captured[0].peer.as_str(), "peer@other");
+    match &captured[0].message {
+        CapturedMessage::ToPid { to, payload } => {
+            assert_eq!(to, &peer_pid);
+            assert_eq!(payload, &erly_etf::Term::SmallInteger(42));
+        }
+        other => panic!("expected ToPid, got {other:?}"),
+    }
+
+    // Second: the registered-name send.
+    assert_eq!(captured[1].peer.as_str(), "peer@other");
+    match &captured[1].message {
+        CapturedMessage::ToName {
+            to_name, payload, ..
+        } => {
+            assert_eq!(to_name.as_str(), "pg");
+            assert_eq!(payload, &erly_etf::Term::SmallInteger(7));
+        }
+        other => panic!("expected ToName, got {other:?}"),
+    }
+
+    // Drain is destructive: a second drain is empty.
+    assert!(node.drain_captured_outbound().await.is_empty());
+}
+
+#[tokio::test]
+async fn local_sends_are_never_captured() {
+    // Capture only intercepts the no-peer remote path; a local-name send that
+    // resolves stays local and is not queued.
+    let node = Node::new(test_config("erly-cap@127.0.0.1")).unwrap();
+    node.enable_outbound_capture().await;
+    let (pid, _mb) = node
+        .spawn_local_named(
+            Atom::from_utf8(b"worker").unwrap(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        )
+        .await
+        .expect("spawn_local_named");
+    let _ = pid;
+    node.send(
+        SendTarget::LocalName(Atom::from_utf8(b"worker").unwrap()),
+        erly_etf::Term::SmallInteger(1),
+    )
+    .await
+    .expect("local send delivers");
+    assert!(
+        node.drain_captured_outbound().await.is_empty(),
+        "local sends are never captured"
+    );
+}

@@ -27,6 +27,7 @@ mod mailbox;
 #[doc(hidden)]
 pub mod names;
 mod node;
+mod outbound_capture;
 mod send_target;
 mod spawn;
 
@@ -39,6 +40,7 @@ pub use mailbox::{
     AsyncMailbox, MailboxError, MailboxEvent, MailboxOptions, MailboxOverflowPolicy,
 };
 pub use node::{Node, NodePeerHandle};
+pub use outbound_capture::{CapturedMessage, CapturedSend};
 // Re-export MonitorTarget so callers can use it without depending on erly-erldist directly.
 pub use erly_erldist::MonitorTarget;
 pub use send_target::SendTarget;

@@ -59,6 +59,15 @@ loop.
   events (`PeerConnected`, `PeerDisconnected`,
   `InboundHandshakeFailed`).
 - `Node::peers()` / `Node::peer_count()` -- connected peer info.
+- `Node::enable_outbound_capture()` / `Node::drain_captured_outbound()`
+  -- the Mode-A consumer-transport seam. With capture enabled, a remote
+  `send` that finds no live peer sender is queued as a `CapturedSend`
+  (`ToPid` / `ToName`) instead of dropped, so a consumer running its own
+  distribution transport underneath a Mode-A node (e.g. DREAM hosting an
+  `erly-pg-host-tokio` `PgHost`) can re-emit the host's self-initiated
+  `discover` / `local_data` / `update` sends over that transport. Opt-in
+  and inert on Mode B/C (it only intercepts the no-peer path). See
+  `outbound_capture.rs`.
 - `Node::listen_addr()`: bound listener address for Mode B/C
   nodes.
 - `Node::reply_handle()`: cloneable side handle for deferred
@@ -72,7 +81,7 @@ loop.
   `SendTarget`, `MailboxEvent`, `MailboxOptions`, `MailboxOverflowPolicy`,
   `GenCallEnvelope`, `GenCallTag`, `decode_gen_call`, `SpawnHandler`,
   `SpawnRequest`, `SpawnRequestHandle`, `NodeReplyHandle`,
-  `SpawnDecision`, `SpawnResponse`.
+  `SpawnDecision`, `SpawnResponse`, `CapturedSend`, `CapturedMessage`.
 
 **Route from sans-io**: uses `erly_erldist_tokio::connect` /
 `connect_at` for outbound handshakes and

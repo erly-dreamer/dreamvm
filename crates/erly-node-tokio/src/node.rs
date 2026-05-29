@@ -270,7 +270,7 @@ impl Node {
     /// OTP `!` semantics). `LocalName` returns `Err` if the name is not
     /// registered.
     pub async fn send(&self, target: SendTarget, message: Term) -> Result<(), NodeError> {
-        let core = self.core.lock().await;
+        let mut core = self.core.lock().await;
         match target {
             SendTarget::LocalPid(pid) => {
                 core.deliver_local(&pid, MailboxEvent::Message(message));
@@ -402,6 +402,39 @@ impl Node {
     /// Drain and return any queued consumer-facing events.
     pub async fn take_pending_events(&self) -> Vec<NodeEvent> {
         self.core.lock().await.take_pending_events()
+    }
+
+    // -----------------------------------------------------------------------
+    // Outbound capture (Mode-A consumer transport seam)
+    // -----------------------------------------------------------------------
+
+    /// Enable outbound capture on a Mode-A node.
+    ///
+    /// After this, a `Node::send` to a `SendTarget::RemotePid` / `RemoteName`
+    /// that finds no live peer sender is queued as a [`CapturedSend`] instead of
+    /// being dropped. A consumer running its own distribution transport
+    /// underneath this node (e.g. DREAM hosting a `erly-pg-host-tokio` `PgHost`)
+    /// drains the queue with [`Node::drain_captured_outbound`] and re-emits each
+    /// entry over its transport.
+    ///
+    /// Idempotent. Capture only intercepts the no-peer path, so it is inert on a
+    /// Mode-B / Mode-C node with real peer connections: those sends route to the
+    /// peer as before. See `outbound_capture.rs` for the rationale.
+    ///
+    /// [`CapturedSend`]: crate::CapturedSend
+    pub async fn enable_outbound_capture(&self) {
+        self.core.lock().await.enable_outbound_capture();
+    }
+
+    /// Drain every [`CapturedSend`] queued since the last drain.
+    ///
+    /// Returns an empty `Vec` when capture is disabled or nothing was captured.
+    /// The consumer typically calls this once per service cycle and re-emits
+    /// each entry over its own transport.
+    ///
+    /// [`CapturedSend`]: crate::CapturedSend
+    pub async fn drain_captured_outbound(&self) -> Vec<crate::CapturedSend> {
+        self.core.lock().await.drain_captured_outbound()
     }
 
     // -----------------------------------------------------------------------
