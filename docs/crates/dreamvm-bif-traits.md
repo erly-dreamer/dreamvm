@@ -123,6 +123,85 @@ at its single call site where the concrete `P` is known.
   decided in B3c when the consumers exist; v0.2 lands the minimal
   set the macro currently emits against.
 
+- **Reduction-cost model (engineering reason: cross-crate sub-project).**
+  The full OTP-faithful reduction-accounting model is a single coherent
+  sub-project spanning interp, sched, gc, and the BIF surface. It is
+  deferred as a set rather than approximated piecemeal in this crate's
+  cost API, because a half-built cost model that scales the wrong number
+  on the wrong path is worse than the current honest-but-coarse one: it
+  reads as correct while diverging from C BEAM on reduction-sensitive
+  observables (yield timing, `process_info(reductions)`). The other
+  reduction items across the workspace (sched/gc/crypto/ir) are deferred
+  with the same reasoning, so they land together against one design.
+
+  The trait's current cost surface (`SchedulingPolicy::COST_MULTIPLIER_*`
+  plus the single `charge_reductions(cost)` the macro emits) intentionally
+  does NOT model the following OTP semantics. They are the design surface
+  of the deferred sub-project and are recorded here so the future work
+  starts from a settled target rather than re-deriving it:
+
+  - **Pre-charge, not post-charge.** C BEAM charges the body-BIF base
+    reduction BEFORE invoking the body: `c_p->fcalls = FCALLS - 1`
+    executes ahead of `result = (*bf)(...)` on every path, including the
+    error and trap paths. DREAM's macro emits `charge_reductions(__cost)`
+    after argument extraction but the *base* call cost is not separated
+    from the per-BIF variable cost, and the ordering relative to the body
+    is not the pre-charge OTP performs. The observable divergence is at
+    the last-reduction boundary (whether the BIF runs or context-switches
+    first). OTP source: `erts/emulator/beam/emu/bif_instrs.tab:227-246`
+    (`c_p->fcalls = FCALLS - 1;` before the call); `erts/emulator/beam/
+    bif.h:230-233` (`BIF_ERROR` sets `freason`, returns `THE_NON_VALUE`,
+    and does NOT touch `fcalls` -- the error path keeps the pre-charged
+    base cost, it is not refunded).
+
+  - **Guard-BIF vs body-BIF base cost.** Guard BIFs are free: C BEAM's
+    `CALL_GUARD_BIF` restores `c_p->fcalls = FCALLS` with no decrement,
+    while body BIFs pay the `-1` base. This is an opcode-level distinction
+    (which dispatch path invokes the BIF -- `GcBif*`/guard vs
+    `CallExt*`/body), NOT a property of the BIF or a multiplier value.
+    The trait currently has no `is_guard` flag and no base-cost hook; the
+    intended shape is a `charge_bif_call_base(is_guard: bool)` method that
+    is a no-op for guard and decrements one for body, called at the
+    dispatch site (not inside the macro wrapper, which cannot know which
+    opcode reached it). OTP source: `erts/emulator/beam/emu/
+    bif_instrs.tab:34-61` (guard, `c_p->fcalls = FCALLS`, no decrement)
+    vs `:246` (body, `FCALLS - 1`); per-call decrement in
+    `erts/emulator/beam/emu/macros.tab:154-165` (`DISPATCH` does `FCALLS--`).
+
+  - **The `COST_MULTIPLIER_DENOMINATOR = 0` "free BIF" sentinel conflates
+    two things.** Zeroing the denominator currently means "free BIF", but
+    guard/body is the opcode-level distinction above -- not a multiplier
+    property. A zero denominator also zeroes the variable
+    `BUMP_REDS`-equivalent costs, which is wrong: pool scaling should
+    apply only to the variable per-work cost, never to the fixed base 0/1.
+    The intended shape removes the sentinel and handles guard/body via the
+    `charge_bif_call_base` hook above, leaving the multiplier to scale only
+    `BUMP_REDS`-equivalent work. OTP source: `erts/emulator/beam/emu/
+    bif_instrs.tab:34-61`; `erts/emulator/beam/erl_vm.h:53`
+    (`CONTEXT_REDS 4000`, the reduction budget the scaling targets).
+
+  - **No yield/trap return convention.** `BifProcess::apply_fun` (and the
+    macro wrapper's `Term`/`NON_VALUE` convention) has no channel for a
+    BIF to yield or trap back to Erlang mid-execution. C BEAM long-running
+    BIFs trap by setting `freason = TRAP` and returning `THE_NON_VALUE`;
+    the dispatch loop tests for the trap bit after the call and reschedules
+    via the continuation pointer rather than treating `NON_VALUE` as an
+    exception. DREAM currently bounds long HO-BIF recursion with a depth
+    cap (`APPLY_FUN_MAX_DEPTH`, a crash-to-typed-error guard), which is a
+    correctness bound, not yield fidelity. The intended shape replaces the
+    bare `Term`/`Result<Term, Exception>` convention with a three-way
+    `BifOutcome` (`Return(Term)` / `Exception(Exception)` / `Yield(..)`)
+    that the interp dispatch loop pattern-matches. OTP source:
+    `erts/emulator/beam/error.h:182` (`TRAP` bit, `1 << EXC_OFFSET`);
+    `erts/emulator/beam/emu/bif_instrs.tab:260-303` (dispatch-loop trap
+    check and reschedule); `erts/emulator/beam/bif.h` (`ERTS_BIF_YIELD*`
+    trap macros).
+
+  When the sub-project lands, these become the acceptance target for this
+  crate's cost API. Until then the trait keeps the coarse single-charge
+  surface, which is honest about being approximate rather than silently
+  wrong on a per-path basis.
+
 ## Dependencies
 
 - `dreamvm-term` -- for the `Term` type referenced in macro output.
