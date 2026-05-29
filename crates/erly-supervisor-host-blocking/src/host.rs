@@ -446,10 +446,17 @@ impl SupervisorHost {
                 self.do_terminate_one(node, i)?;
             }
         }
-        // Clear all monitors; the children re-monitor below.
+        // Clear all monitors; the surviving children re-monitor below.
         self.monitor_map.clear();
-        // Restart all children in forward order.
-        for i in 0..len {
+        // Drop temporary children (reverse order so indices stay valid). They
+        // were terminated above and OTP does not restart them.
+        for i in (0..len).rev() {
+            if self.children[i].spec.restart_type == RestartType::Temporary {
+                self.children.remove(i);
+            }
+        }
+        // Restart the surviving children in forward order.
+        for i in 0..self.children.len() {
             let pid = self.do_start_at(node, i)?;
             self.children[i].pid = Some(pid.clone());
             let ref_ = node.monitor(self.self_pid.clone(), MonitorTarget::Pid(pid))?;
@@ -490,8 +497,17 @@ impl SupervisorHost {
                 self.monitor_map.remove(&ref_);
             }
         }
-        // Restart children from `failed_idx` forward.
-        for i in failed_idx..len {
+        // Drop temporary children in the affected range [failed_idx, len)
+        // (reverse order so indices stay valid). The failed child at
+        // `failed_idx` is included: a temporary child that triggered the
+        // restart is removed, not restarted.
+        for i in (failed_idx..len).rev() {
+            if self.children[i].spec.restart_type == RestartType::Temporary {
+                self.children.remove(i);
+            }
+        }
+        // Restart the surviving children from `failed_idx` forward.
+        for i in failed_idx..self.children.len() {
             let pid = self.do_start_at(node, i)?;
             self.children[i].pid = Some(pid.clone());
             let ref_ = node.monitor(self.self_pid.clone(), MonitorTarget::Pid(pid))?;

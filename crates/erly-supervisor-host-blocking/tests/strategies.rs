@@ -693,6 +693,133 @@ fn stale_monitor_down_ignored() {
 }
 
 // ---------------------------------------------------------------------------
+// Temporary children are removed (not restarted) in one_for_all / rest_for_one
+// ---------------------------------------------------------------------------
+
+/// Build a counting spec with a given restart type.
+fn counting_spec(id: &str, restart: RestartType, counter: Arc<Mutex<u32>>) -> ChildSpec {
+    ChildSpec {
+        id: atom(id),
+        start_fn: counting_start_fn(counter),
+        restart_type: restart,
+        shutdown: Shutdown::Timeout(0),
+        child_type: ChildType::Worker,
+        modules: test_modules(),
+    }
+}
+
+/// `one_for_all`: a temporary sibling caught in the restart is terminated and
+/// removed, not restarted. OTP's `terminate_children/2` returns `remove` for
+/// temporary children (`supervisor.erl:1571-1586`).
+#[test]
+fn one_for_all_temporary_sibling_removed_not_restarted() {
+    let counter_perm = Arc::new(Mutex::new(0u32));
+    let counter_temp = Arc::new(Mutex::new(0u32));
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForAll, 5, 60);
+
+    sup.start_child(
+        &mut node,
+        counting_spec("perm", RestartType::Permanent, Arc::clone(&counter_perm)),
+    )
+    .unwrap();
+    sup.start_child(
+        &mut node,
+        counting_spec("temp", RestartType::Temporary, Arc::clone(&counter_temp)),
+    )
+    .unwrap();
+    assert_eq!(*counter_perm.lock().unwrap(), 1);
+    assert_eq!(*counter_temp.lock().unwrap(), 1);
+
+    // The permanent child fails; one_for_all restarts the whole set.
+    let which = sup.which_children();
+    let pid_perm = which
+        .iter()
+        .find(|c| c.id == atom("perm"))
+        .unwrap()
+        .pid
+        .clone()
+        .unwrap();
+    sup.handle_mailbox_event(
+        MailboxEvent::Exit {
+            from: pid_perm,
+            reason: abnormal_reason(),
+        },
+        &mut node,
+    )
+    .unwrap();
+
+    // Permanent restarted once more; temporary terminated and dropped.
+    assert_eq!(*counter_perm.lock().unwrap(), 2);
+    assert_eq!(
+        *counter_temp.lock().unwrap(),
+        1,
+        "temporary child must NOT be restarted in one_for_all"
+    );
+    let counts = sup.count_children();
+    assert_eq!(counts.specs, 1, "temporary spec must be removed");
+    assert!(sup.which_children().iter().all(|c| c.id != atom("temp")));
+}
+
+/// `rest_for_one`: a temporary child started after the failed child is
+/// terminated and removed, not restarted.
+#[test]
+fn rest_for_one_temporary_after_failed_removed_not_restarted() {
+    let counter_a = Arc::new(Mutex::new(0u32));
+    let counter_b = Arc::new(Mutex::new(0u32));
+    let counter_c = Arc::new(Mutex::new(0u32));
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::RestForOne, 5, 60);
+
+    // [A(permanent), B(permanent), C(temporary)]
+    sup.start_child(
+        &mut node,
+        counting_spec("a", RestartType::Permanent, Arc::clone(&counter_a)),
+    )
+    .unwrap();
+    sup.start_child(
+        &mut node,
+        counting_spec("b", RestartType::Permanent, Arc::clone(&counter_b)),
+    )
+    .unwrap();
+    sup.start_child(
+        &mut node,
+        counting_spec("c", RestartType::Temporary, Arc::clone(&counter_c)),
+    )
+    .unwrap();
+
+    // B fails: rest_for_one restarts B and the children after it (C). C is
+    // temporary, so it is removed rather than restarted; A keeps running.
+    let pid_b = sup
+        .which_children()
+        .iter()
+        .find(|c| c.id == atom("b"))
+        .unwrap()
+        .pid
+        .clone()
+        .unwrap();
+    sup.handle_mailbox_event(
+        MailboxEvent::Exit {
+            from: pid_b,
+            reason: abnormal_reason(),
+        },
+        &mut node,
+    )
+    .unwrap();
+
+    assert_eq!(*counter_a.lock().unwrap(), 1, "A (before B) keeps running");
+    assert_eq!(*counter_b.lock().unwrap(), 2, "B restarts");
+    assert_eq!(
+        *counter_c.lock().unwrap(),
+        1,
+        "C is temporary: terminated and removed, not restarted"
+    );
+    let counts = sup.count_children();
+    assert_eq!(counts.specs, 2, "temporary C removed");
+    assert!(sup.which_children().iter().all(|c| c.id != atom("c")));
+}
+
+// ---------------------------------------------------------------------------
 // terminate_child guard for simple_one_for_one
 // ---------------------------------------------------------------------------
 
