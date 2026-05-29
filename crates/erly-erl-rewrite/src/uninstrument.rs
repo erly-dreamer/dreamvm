@@ -143,11 +143,28 @@ impl Uninstrument {
                 clauses,
                 after_clause,
                 anno,
-            } => Ok(Expr::Receive {
-                clauses: self.uninstrument_clauses(clauses, func)?,
-                after_clause,
-                anno,
-            }),
+            } => {
+                // Instrument descends into the `after T -> Body` body (EveryLine
+                // via `instrument_body_every_line`, EveryBranch via the bottom-up
+                // walker). Uninstrument must mirror that descent or leftover bumps
+                // remain in the after body and the round-trip contract breaks. The
+                // timeout expression and clauses also carry body-bearing sub-nodes,
+                // which `uninstrument_expr` / `uninstrument_clauses` strip.
+                let after_clause = after_clause
+                    .map(|ra| {
+                        Ok::<erly_erl_ast::ReceiveAfter, RewriteError>(erly_erl_ast::ReceiveAfter {
+                            timeout: Box::new(self.uninstrument_expr(*ra.timeout, func)?),
+                            body: self.remove_bumps(ra.body, func, &ra.anno)?,
+                            anno: ra.anno,
+                        })
+                    })
+                    .transpose()?;
+                Ok(Expr::Receive {
+                    clauses: self.uninstrument_clauses(clauses, func)?,
+                    after_clause,
+                    anno,
+                })
+            }
             Expr::Try {
                 body,
                 of_clauses,

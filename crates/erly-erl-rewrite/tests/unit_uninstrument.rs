@@ -387,3 +387,80 @@ fn round_trip_comprehension_every_branch() {
         "Uninstrument(Instrument(m)) must equal original for comprehensions (EveryBranch)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Uninstrument descends into the `receive ... after T -> Body` body
+// ---------------------------------------------------------------------------
+
+/// Round-trip for a module containing a `receive ... after T -> Body end`
+/// expression. Both EveryLine (per-line bump on the after body) and the
+/// EveryBranch walker descend into the after-clause body to place bumps.
+/// Uninstrument must strip them, or the round-trip contract
+/// `Uninstrument(Instrument(m)) == m` is broken.
+fn receive_after_module() -> Module {
+    // f() ->
+    //   receive
+    //     msg -> got      % line 3: receive clause body
+    //   after
+    //     1000 -> timed_out  % line 5: after-clause body
+    //   end.
+    Module {
+        name: "test".parse::<Atom>().unwrap(),
+        forms: vec![Form::Function {
+            name: "f".parse::<Atom>().unwrap(),
+            arity: 0,
+            clauses: vec![Clause {
+                patterns: vec![],
+                guards: vec![],
+                body: vec![Expr::Receive {
+                    clauses: vec![Clause {
+                        patterns: vec![Expr::Atom {
+                            value: "msg".parse::<Atom>().unwrap(),
+                            anno: Anno::new(3),
+                        }],
+                        guards: vec![],
+                        body: vec![Expr::Atom {
+                            value: "got".parse::<Atom>().unwrap(),
+                            anno: Anno::new(3),
+                        }],
+                        anno: Anno::new(3),
+                    }],
+                    after_clause: Some(erly_erl_ast::ReceiveAfter {
+                        timeout: Box::new(Expr::Integer {
+                            value: 1000,
+                            anno: Anno::new(5),
+                        }),
+                        body: vec![Expr::Atom {
+                            value: "timed_out".parse::<Atom>().unwrap(),
+                            anno: Anno::new(5),
+                        }],
+                        anno: Anno::new(5),
+                    }),
+                    anno: Anno::new(2),
+                }],
+                anno: Anno::new(1),
+            }],
+            anno: Anno::new(1),
+        }],
+    }
+}
+
+#[test]
+fn round_trip_receive_after_every_line() {
+    let module = receive_after_module();
+    let restored = round_trip_with(module.clone(), InstrumentSite::EveryLine);
+    assert_eq!(
+        module, restored,
+        "Uninstrument(Instrument(m)) must equal original for receive-after (EveryLine)"
+    );
+}
+
+#[test]
+fn round_trip_receive_after_every_branch() {
+    let module = receive_after_module();
+    let restored = round_trip_with(module.clone(), InstrumentSite::EveryBranch);
+    assert_eq!(
+        module, restored,
+        "Uninstrument(Instrument(m)) must equal original for receive-after (EveryBranch)"
+    );
+}
