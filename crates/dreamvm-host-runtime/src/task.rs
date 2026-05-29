@@ -1,0 +1,226 @@
+//! The async host task: owns the erly [`Node`] + [`PgHost`] and runs the
+//! event loop that services commands and harvests notifications.
+//!
+//! # Why the host needs its own erly `Node`
+//!
+//! [`PgHost`] is built on `erly_node_tokio::Node`: it monitors member pids via
+//! `Node::monitor` (auto-removing a pid from its groups when it exits), it
+//! delivers `{Ref, join|leave, Group, Pids}` notifications via `Node::send`,
+//! and it sends the cross-node discover / local_data / update protocol over
+//! `Node`. The DREAM coordinator (`dreamvm-node`, layer 9) wraps
+//! `dreamvm-distribution` for the *wire* transport, but the host's pg-scope
+//! membership bookkeeping needs a `Node` of its own. That `Node` is created
+//! Mode-A (`Node::new`: no listener, no EPMD) under the *DREAM node's identity*
+//! so the local DREAM pids the BIFs hand in pass `PgHost`'s `ensure_local`
+//! check (`pid.node() == node.name()`).
+//!
+//! # The notification sink
+//!
+//! `PgHost` notifications go to `SendTarget::LocalPid(subscriber)`. A DREAM
+//! subscriber pid has no `AsyncMailbox` subscribed inside this Node, so a
+//! direct send would silently drop (`Node::send` no-ops on an unknown local
+//! pid). The task therefore subscribes ONE dedicated *sink* mailbox and uses
+//! the sink pid as the `PgHost` subscriber for every DREAM subscription,
+//! recording `Ref -> DREAM-subscriber-pid`. Each loop turn the task drains the
+//! sink, looks up the DREAM destination by the notification's `Ref`, and emits
+//! a [`HostEvent`] over the std-mpsc the scheduler drains. This is the same
+//! "tokio task feeds a `std::sync::mpsc`" shape A7 uses for active-mode socket
+//! delivery (`dreamvm_resources::socket_delivery`).
+//!
+//! # Loop shape
+//!
+//! ```text
+//!   select! {
+//!     cmd  = command_rx.recv()  => service the command (mutate / reply)
+//!     ev   = pg.mailbox().recv() => peer protocol msg / member MonitorDown
+//!   }
+//!   drain the sink mailbox -> forward notifications out as HostEvents
+//! ```
+//!
+//! Mirrors OTP `pg`'s scope `gen_server` loop, which interleaves
+//! `handle_call` / `handle_cast` (the command side) with `handle_info`
+//! (inbound protocol + monitor downs) -- `lib/kernel/src/pg.erl`.
+
+use std::collections::HashMap;
+use std::sync::mpsc::Sender as StdSender;
+
+use erly_node_tokio::{MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node};
+use erly_pg_host_tokio::PgHost;
+use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::command::{HostCommand, HostEvent};
+
+/// Run the host event loop to completion.
+///
+/// Owns `node` and `pg`, drains `command_rx` (commands from the sync DREAM
+/// side), services `pg`'s own mailbox (inbound peer protocol + member monitor
+/// downs), and forwards membership notifications out over `event_tx`.
+///
+/// Returns when the command channel closes (every sender dropped) or a
+/// [`HostCommand::Shutdown`] arrives -- the supervising DREAM process owns both
+/// triggers, so the host's lifetime is tied to that process.
+pub(crate) async fn run(
+    node: Node,
+    mut pg: PgHost,
+    mut command_rx: UnboundedReceiver<HostCommand>,
+    event_tx: StdSender<HostEvent>,
+) {
+    // The dedicated notification sink: one mailbox that stands in as the
+    // PgHost subscriber for every DREAM subscription. Its pid never escapes
+    // this task; the per-subscription Ref maps it back to a DREAM pid.
+    let (sink_pid, mut sink_mb) = node
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+
+    // Ref -> DREAM subscriber pid. Populated on MonitorScope / Monitor, pruned
+    // on Demonitor, consulted when routing a harvested notification.
+    let mut subscribers: HashMap<ErlRef, ErlPid> = HashMap::new();
+
+    loop {
+        tokio::select! {
+            cmd = command_rx.recv() => {
+                match cmd {
+                    Some(HostCommand::Shutdown) | None => break,
+                    Some(cmd) => {
+                        service_command(&node, &mut pg, &sink_pid, &mut subscribers, cmd).await;
+                    }
+                }
+            }
+            event = pg.mailbox().recv() => {
+                match event {
+                    Ok(ev) => {
+                        // Inbound peer protocol or a member/peer MonitorDown.
+                        // Errors here are protocol decode failures on a single
+                        // message; log-free drop keeps the host alive (OTP's
+                        // data_publisher drops unrecognised info too).
+                        let _ = pg.handle_mailbox_event(ev, &node).await;
+                    }
+                    // Mailbox closed: the node core is gone. Nothing more can
+                    // arrive; end the loop.
+                    Err(_) => break,
+                }
+            }
+        }
+
+        // Harvest any notifications PgHost delivered to the sink during this
+        // turn and forward them to the scheduler keyed by DREAM subscriber.
+        drain_sink(&mut sink_mb, &subscribers, &event_tx);
+    }
+}
+
+/// Service one inbound command against the host, replying where required.
+async fn service_command(
+    node: &Node,
+    pg: &mut PgHost,
+    sink_pid: &ErlPid,
+    subscribers: &mut HashMap<ErlRef, ErlPid>,
+    cmd: HostCommand,
+) {
+    match cmd {
+        HostCommand::Join { group, pid, reply } => {
+            let result = pg.join(node, group, pid).await.map_err(|e| e.to_string());
+            let _ = reply.send(result);
+        }
+        HostCommand::Leave { group, pid, reply } => {
+            let result = pg
+                .leave(node, &group, &pid)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = reply.send(result);
+        }
+        HostCommand::MonitorScope { subscriber, reply } => {
+            // Subscribe the sink, not the DREAM pid: notifications land in the
+            // sink mailbox and the Ref maps them back to `subscriber`.
+            let (ref_, snapshot) = pg.monitor_scope(node, sink_pid.clone()).await;
+            subscribers.insert(ref_.clone(), subscriber);
+            let _ = reply.send((ref_, snapshot));
+        }
+        HostCommand::Monitor {
+            group,
+            subscriber,
+            reply,
+        } => {
+            let (ref_, members) = pg.monitor(node, group, sink_pid.clone()).await;
+            subscribers.insert(ref_.clone(), subscriber);
+            let _ = reply.send((ref_, members));
+        }
+        HostCommand::Demonitor { ref_, reply } => {
+            let removed = pg.demonitor(node, ref_.clone()).await;
+            subscribers.remove(&ref_);
+            let _ = reply.send(removed);
+        }
+        HostCommand::GetMembers { group, reply } => {
+            let _ = reply.send(pg.get_members(&group));
+        }
+        HostCommand::GetLocalMembers { group, reply } => {
+            let _ = reply.send(pg.get_local_members(&group));
+        }
+        HostCommand::WhichGroups { reply } => {
+            let _ = reply.send(pg.which_groups());
+        }
+        HostCommand::PeerConnected { peer_node } => {
+            if let Ok(peer) = NodeName::parse(&peer_node) {
+                let _ = pg.handle_peer_connected(node, &peer).await;
+            }
+        }
+        HostCommand::PeerDisconnected { peer_node } => {
+            if let Ok(peer) = NodeName::parse(&peer_node) {
+                pg.handle_peer_disconnected(node, &peer).await;
+            }
+        }
+        // Shutdown is handled in the loop (it breaks); reaching here is a
+        // construction error, but treat it as a no-op rather than panic.
+        HostCommand::Shutdown => {}
+    }
+}
+
+/// Drain the sink mailbox, mapping each `{Ref, action, Group, Pids}`
+/// notification to its DREAM subscriber and forwarding it as a [`HostEvent`].
+///
+/// A notification whose `Ref` is not in `subscribers` (a demonitor raced the
+/// notification) is dropped -- the subscription is gone, so there is no DREAM
+/// mailbox to deliver to. Non-`Message` events on the sink (the sink is never
+/// monitored or linked) are ignored.
+fn drain_sink(
+    sink_mb: &mut erly_node_tokio::AsyncMailbox,
+    subscribers: &HashMap<ErlRef, ErlPid>,
+    event_tx: &StdSender<HostEvent>,
+) {
+    while let Ok(Some(event)) = sink_mb.try_recv() {
+        let MailboxEvent::Message(term) = event else {
+            continue;
+        };
+        let Some(ref_) = notification_ref(&term) else {
+            continue;
+        };
+        let Some(subscriber) = subscribers.get(&ref_) else {
+            continue;
+        };
+        // The receiver is dropped only if the scheduler tore the bridge down;
+        // a send failure then means the host is shutting down anyway.
+        let _ = event_tx.send(HostEvent {
+            subscriber: subscriber.clone(),
+            notification: term,
+        });
+    }
+}
+
+/// Extract the leading `Ref` of a `{Ref, join|leave, Group, Pids}`
+/// notification tuple, or `None` if `term` is not that shape.
+///
+/// OTP `pg.erl::notify/5` always builds the notification as a 4-tuple whose
+/// first element is the subscription reference; matching on that shape lets the
+/// task route by `Ref` without re-decoding the whole tuple.
+fn notification_ref(term: &erly_etf::Term) -> Option<ErlRef> {
+    match term {
+        erly_etf::Term::Tuple(elems) if elems.len() == 4 => match &elems[0] {
+            erly_etf::Term::Reference(r) => Some(r.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}

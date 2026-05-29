@@ -1003,6 +1003,18 @@ dependencies = [
 [[package]]
 name = "dreamvm-host-runtime"
 version = "0.4.0"
+dependencies = [
+ "dreamvm-atom-table",
+ "dreamvm-process",
+ "dreamvm-rust-process",
+ "dreamvm-term",
+ "erly-etf",
+ "erly-node-tokio",
+ "erly-pg-host-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "dreamvm-interp"
@@ -1473,6 +1485,17 @@ dependencies = [
  "erly-rpc",
  "erly-symbols",
  "thiserror",
+]
+
+[[package]]
+name = "erly-pg-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

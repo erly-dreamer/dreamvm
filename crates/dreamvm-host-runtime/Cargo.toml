@@ -6,5 +6,29 @@ publish.workspace = true
 license.workspace = true
 description = "Supervised erly-pg-host-tokio adapter for DREAM (pg integration Option A) (v0.5 C6)"
 
+[dependencies]
+# The RustProcess trait whose lifecycle owns the host task (start/shutdown).
+dreamvm-rust-process = { path = "../dreamvm-rust-process" }
+# Term: the RustProcess::handle_message signature surface.
+dreamvm-term = { path = "../dreamvm-term" }
+# The host scope server being adapted, plus the erly types its API speaks
+# (Node, AsyncMailbox, MailboxEvent / etf::Term / symbols::Pid|Ref|Atom).
+erly-pg-host-tokio = { workspace = true }
+erly-node-tokio = { workspace = true }
+erly-etf = { workspace = true }
+erly-symbols = { workspace = true }
+# Runtime handle + channels for the async<->sync bridge.
+tokio = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# Multi-thread runtime so block_on inside spawn() does not deadlock the single
+# worker that also runs the host task.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+# Supervision lifecycle test: spawn the SupervisedPgHost into a real
+# ProcessTable and exercise the exit -> shutdown tie.
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-process = { path = "../dreamvm-process" }
+
 [lints]
 workspace = true

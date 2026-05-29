@@ -1,13 +1,62 @@
-//! `dreamvm-host-runtime`: supervised erly host-task adapter.
+//! `dreamvm-host-runtime`: supervised erly host-task adapter (pg, Option A).
 //!
-//! ## What this crate is
+//! # What this crate is
 //!
-//! Runs `erly-pg-host-tokio`'s host-side pg scope server as a tokio
-//! task supervised by a `dreamvm-rust-process`, so the host's lifecycle
-//! (start, link, monitor, shutdown, restart) is tied to a DREAM process
-//! like any other supervised child. This is the seam between the async
-//! erly host task and DREAM's synchronous process/scheduler world (pg
-//! integration Option A).
+//! Runs `erly-pg-host-tokio`'s host-side pg scope server as a tokio task
+//! supervised by a `dreamvm-rust-process`, so the host's lifecycle (start,
+//! link, monitor, shutdown, restart) is tied to a DREAM process like any other
+//! supervised child. This is the seam between the async erly host task and
+//! DREAM's synchronous process/scheduler world ("pg integration Option A").
 //!
-//! Stub crate: the scope contract is `docs/crates/dreamvm-host-runtime.md`;
-//! the implementation lands in v0.5 chunk C6.
+//! `dreamvm-bif-pg` (C7) consumes this crate: at v0.4 the pg BIFs are
+//! client-only (read-only RPC to a remote C BEAM pg host); v0.5 makes DREAM a
+//! real pg host, and the host-side scope server plus its cross-node
+//! peer-broadcast wiring live behind this adapter.
+//!
+//! # The moving parts
+//!
+//! - [`PgHostHandle`] -- the synchronous API the pg BIFs (C7) drive:
+//!   `join` / `leave` / `monitor_scope` / `monitor` / `demonitor` /
+//!   `get_members` / `which_groups` / `get_local_members`, plus the
+//!   peer-connect / peer-disconnect entry points the node coordinator drives.
+//!   Each query blocks the calling thread on a `oneshot` via a stored tokio
+//!   runtime handle, mirroring `dreamvm-bif-pg`'s `PgScope` client bridge.
+//! - The async host task ([`task::run`], private) -- owns an erly `Node` and a
+//!   `PgHost`, services commands, harvests `{Ref, join|leave, Group, Pids}`
+//!   notifications from a dedicated sink mailbox, and forwards them out.
+//! - [`PgHostEvents`] -- the scheduler-side `std::sync::mpsc` receiver the
+//!   scheduler drains each slot (the async-task-feeds-a-std-mpsc bridge A7
+//!   uses for active-mode socket delivery, `dreamvm_resources::socket_delivery`).
+//! - [`SupervisedPgHost`] -- the `RustProcess` whose lifecycle owns the task's:
+//!   on exit it sends `Shutdown`, dropping the erly node.
+//!
+//! # Async <-> sync bridge
+//!
+//! ```text
+//!   commands  : PgHostHandle  --tokio::mpsc-->  host task  (+ oneshot reply)
+//!   events    : host task     --std::mpsc-->    PgHostEvents (scheduler drains)
+//! ```
+//!
+//! Commands cross sync -> async over a `tokio::sync::mpsc`; query replies cross
+//! back over a per-call `oneshot` the handle `block_on`s. Notifications cross
+//! async -> sync over a `std::sync::mpsc`, the exact A7 socket_delivery shape.
+//!
+//! # Layer (8)
+//!
+//! Depends downward on `dreamvm-rust-process` / `dreamvm-sched` (layer 7) and
+//! `erly-pg-host-tokio`; consumed same-layer by `dreamvm-bif-pg` (8). See
+//! `docs/crates/dreamvm-host-runtime.md` for the full layer derivation.
+
+#![forbid(unsafe_code)]
+
+mod command;
+mod error;
+mod handle;
+mod task;
+
+pub use command::{HostCommand, HostEvent};
+pub use error::HostRuntimeError;
+pub use handle::{PgHostEvents, PgHostHandle, SupervisedPgHost};
+
+#[cfg(test)]
+mod tests;

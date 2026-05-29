@@ -1,0 +1,377 @@
+//! Integration tests for the supervised pg host adapter.
+//!
+//! These drive the *real* host task (a spawned tokio task owning a real
+//! `erly_pg_host_tokio::PgHost` on a real Mode-A erly `Node`) through the
+//! synchronous [`PgHostHandle`] -- no mocking of the host. They verify:
+//!
+//! - a join via the handle is observable via `get_members` / `get_local_members`
+//!   (the command-in / query bridge round-trips through the task);
+//! - a `monitor_scope` subscriber sees a `{Ref, join, Group, Pids}` event drained
+//!   from [`PgHostEvents`] when a member joins (the notification-out bridge);
+//! - a `monitor` (single-group) subscriber sees only its own group's joins;
+//! - `demonitor` stops further events;
+//! - a non-local pid join surfaces the host error through the bridge;
+//! - the peer connect/disconnect entry points are accepted by the bridge (the
+//!   C3/C4 wiring seam) -- the cross-node remote-view sync semantics themselves
+//!   are pinned by ERLY-1's own oracle in `erly-pg-host-tokio`;
+//! - the supervising `SupervisedPgHost`'s `Drop` shuts the task down, after
+//!   which the handle reports `HostGone`.
+//!
+//! The host's internal erly node is Mode-A (no socket); member/subscriber pids
+//! are fabricated under the host node's name, which is exactly what real DREAM
+//! pids carry (the host node is created under the DREAM node's identity).
+
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_process::{ProcessTable, SpawnOpts};
+use dreamvm_rust_process::spawn_rust_process;
+use erly_etf::Term as EtfTerm;
+use erly_symbols::{Atom, Pid as ErlPid};
+use tokio::runtime::Runtime;
+
+use crate::{HostEvent, HostRuntimeError, PgHostEvents, PgHostHandle, SupervisedPgHost};
+
+const HOST_NODE: &str = "dream@127.0.0.1";
+const COOKIE: &str = "test_cookie";
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn group(s: &str) -> EtfTerm {
+    EtfTerm::Atom(atom(s))
+}
+
+/// A local member pid: carries the host node's name so `PgHost::ensure_local`
+/// accepts it, exactly as a real DREAM pid on this node would.
+fn local_pid(id: u32) -> ErlPid {
+    ErlPid::new(atom(HOST_NODE), id, 0, 1)
+}
+
+/// A multi-thread runtime so the synchronous `block_on` inside the handle's
+/// query path does not deadlock the single worker that also runs the host task.
+fn runtime() -> Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime builds")
+}
+
+fn spawn_host(rt: &Runtime) -> (PgHostHandle, PgHostEvents) {
+    PgHostHandle::spawn(HOST_NODE, COOKIE, atom("pg"), rt.handle().clone())
+        .expect("host task spawns")
+}
+
+/// Poll the event receiver until it yields at least one event or `tries`
+/// short sleeps elapse. The notification crosses an async task boundary, so a
+/// bounded retry loop is the deterministic way to observe it from a sync test.
+fn await_events(events: &PgHostEvents, tries: usize) -> Vec<HostEvent> {
+    for _ in 0..tries {
+        let drained = events.drain();
+        if !drained.is_empty() {
+            return drained;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    events.drain()
+}
+
+/// Decode a `{Ref, join|leave, Group, [Pid...]}` notification into its parts.
+fn decode(term: &EtfTerm) -> (String, EtfTerm, Vec<ErlPid>) {
+    let EtfTerm::Tuple(elems) = term else {
+        panic!("expected 4-tuple notification, got {term:?}");
+    };
+    assert_eq!(elems.len(), 4, "notification must be a 4-tuple: {elems:?}");
+    let action = match &elems[1] {
+        EtfTerm::Atom(a) => a.as_str().to_string(),
+        other => panic!("element 1 must be an atom, got {other:?}"),
+    };
+    let g = elems[2].clone();
+    let pids = match &elems[3] {
+        EtfTerm::Nil => vec![],
+        EtfTerm::List { elements, tail } => {
+            assert_eq!(**tail, EtfTerm::Nil, "pid list must be proper");
+            elements
+                .iter()
+                .map(|e| match e {
+                    EtfTerm::Pid(p) => p.clone(),
+                    other => panic!("pid list element must be a pid, got {other:?}"),
+                })
+                .collect()
+        }
+        other => panic!("element 3 must be a list, got {other:?}"),
+    };
+    (action, g, pids)
+}
+
+// ---------------------------------------------------------------------------
+// Command-in / query bridge
+// ---------------------------------------------------------------------------
+
+#[test]
+fn join_is_observable_via_get_members() {
+    let rt = runtime();
+    let (handle, _events) = spawn_host(&rt);
+
+    let pid = local_pid(1);
+    handle.join(group("workers"), pid.clone()).expect("join ok");
+
+    assert_eq!(
+        handle.get_members(group("workers")).unwrap(),
+        vec![pid.clone()]
+    );
+    assert_eq!(
+        handle.get_local_members(group("workers")).unwrap(),
+        vec![pid]
+    );
+    assert_eq!(handle.which_groups().unwrap(), vec![group("workers")]);
+
+    handle.shutdown();
+}
+
+#[test]
+fn leave_removes_the_member() {
+    let rt = runtime();
+    let (handle, _events) = spawn_host(&rt);
+
+    let pid = local_pid(2);
+    handle.join(group("workers"), pid.clone()).expect("join");
+    handle.leave(group("workers"), pid).expect("leave");
+
+    assert!(handle.get_members(group("workers")).unwrap().is_empty());
+    assert!(handle.which_groups().unwrap().is_empty());
+
+    handle.shutdown();
+}
+
+#[test]
+fn join_of_non_local_pid_surfaces_host_error() {
+    let rt = runtime();
+    let (handle, _events) = spawn_host(&rt);
+
+    // A pid on a different node: PgHost::join rejects it (PidNotLocal). The
+    // error must cross the bridge as a typed HostRuntimeError::Host.
+    let foreign = ErlPid::new(atom("other@127.0.0.1"), 7, 0, 1);
+    let err = handle.join(group("workers"), foreign).unwrap_err();
+    assert!(
+        matches!(err, HostRuntimeError::Host { .. }),
+        "expected a host error, got {err:?}"
+    );
+
+    handle.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Notification-out bridge (monitor_scope / monitor / demonitor)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn monitor_scope_subscriber_receives_join_notification() {
+    let rt = runtime();
+    let (handle, events) = spawn_host(&rt);
+
+    let subscriber = local_pid(100);
+    let (ref_, snapshot) = handle
+        .monitor_scope(subscriber.clone())
+        .expect("monitor_scope");
+    assert!(snapshot.is_empty(), "fresh scope snapshot is empty");
+
+    let member = local_pid(101);
+    handle.join(group("workers"), member.clone()).expect("join");
+
+    let drained = await_events(&events, 50);
+    assert_eq!(drained.len(), 1, "exactly one notification: {drained:?}");
+    let event = &drained[0];
+    assert_eq!(
+        event.subscriber, subscriber,
+        "routed to the DREAM subscriber"
+    );
+    let (action, g, pids) = decode(&event.notification);
+    assert_eq!(action, "join");
+    assert_eq!(g, group("workers"));
+    assert_eq!(pids, vec![member]);
+    // The notification's Ref matches the subscription's.
+    let EtfTerm::Tuple(elems) = &event.notification else {
+        unreachable!()
+    };
+    assert_eq!(elems[0], EtfTerm::Reference(ref_));
+
+    handle.shutdown();
+}
+
+#[test]
+fn monitor_group_only_sees_its_own_group() {
+    let rt = runtime();
+    let (handle, events) = spawn_host(&rt);
+
+    let subscriber = local_pid(200);
+    let (_ref, members) = handle
+        .monitor(group("alpha"), subscriber.clone())
+        .expect("monitor");
+    assert!(members.is_empty());
+
+    // A join on a DIFFERENT group must not notify this group subscriber.
+    handle
+        .join(group("beta"), local_pid(201))
+        .expect("join beta");
+    assert!(
+        await_events(&events, 5).is_empty(),
+        "group subscriber must not see other-group joins"
+    );
+
+    // A join on the watched group DOES notify.
+    let watched = local_pid(202);
+    handle
+        .join(group("alpha"), watched.clone())
+        .expect("join alpha");
+    let drained = await_events(&events, 50);
+    assert_eq!(drained.len(), 1);
+    let (action, g, pids) = decode(&drained[0].notification);
+    assert_eq!(action, "join");
+    assert_eq!(g, group("alpha"));
+    assert_eq!(pids, vec![watched]);
+
+    handle.shutdown();
+}
+
+#[test]
+fn demonitor_stops_notifications() {
+    let rt = runtime();
+    let (handle, events) = spawn_host(&rt);
+
+    let subscriber = local_pid(300);
+    let (ref_, _snap) = handle.monitor_scope(subscriber).expect("monitor_scope");
+
+    assert!(handle.demonitor(ref_.clone()).unwrap(), "known ref removed");
+    assert!(
+        !handle.demonitor(ref_).unwrap(),
+        "unknown ref returns false"
+    );
+
+    handle.join(group("workers"), local_pid(301)).expect("join");
+    assert!(
+        await_events(&events, 5).is_empty(),
+        "no notification after demonitor"
+    );
+
+    handle.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Peer connect / disconnect wiring (C3/C4 seam)
+// ---------------------------------------------------------------------------
+
+/// The peer-event entry points are accepted by the bridge and drive
+/// `PgHost::handle_peer_connected` / `handle_peer_disconnected` without
+/// crashing the task. The cross-node remote-view SYNC semantics themselves are
+/// pinned by ERLY-1's oracle in `erly-pg-host-tokio`; here we verify the C6
+/// wiring (the command reaches the host and the host stays live afterward).
+#[test]
+fn peer_connect_disconnect_are_wired_and_keep_the_host_live() {
+    let rt = runtime();
+    let (handle, _events) = spawn_host(&rt);
+
+    handle
+        .peer_connected("dream2@127.0.0.1")
+        .expect("peer_connected accepted");
+    handle
+        .peer_disconnected("dream2@127.0.0.1")
+        .expect("peer_disconnected accepted");
+
+    // The host is still alive and serving queries after the peer events: a
+    // local join still round-trips. (A disconnect of an unknown peer is a
+    // no-op in PgHost, so local membership is unaffected.)
+    let pid = local_pid(400);
+    handle
+        .join(group("g"), pid.clone())
+        .expect("join after peer events");
+    assert_eq!(handle.get_members(group("g")).unwrap(), vec![pid]);
+
+    handle.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Supervision: the host task lives exactly as long as the DREAM process
+// ---------------------------------------------------------------------------
+
+/// Spawning `SupervisedPgHost` into the `ProcessTable` registers a real DREAM
+/// pid; the handle drives the host while the process lives. When the process
+/// exits (`RustProcessHost::exit` force-closes the wrapping resource, dropping
+/// the `SupervisedPgHost`, whose `Drop` sends `Shutdown`), the host task winds
+/// down -- observed via a separately-held BIF handle reporting `HostGone`.
+#[test]
+fn supervised_host_lifecycle_owns_the_task() {
+    let rt = runtime();
+    let (handle, _events) = spawn_host(&rt);
+
+    let atom_table = Arc::new(AtomTable::new(64));
+    let mut table = ProcessTable::new(Arc::clone(&atom_table));
+
+    let supervised = SupervisedPgHost::new(handle);
+    // The handle a BIF (C7) would hold, kept alive past the process exit so the
+    // test can observe the task winding down. The Shutdown is what stops the
+    // task; an outstanding handle clone does not keep it running.
+    let bif_handle = supervised.handle();
+
+    let (pid, host) = spawn_rust_process(supervised, SpawnOpts::default(), &mut table);
+    assert!(table.get(&pid).is_some(), "host process is in the table");
+
+    // While the process lives, the host serves queries through the BIF handle.
+    let member = local_pid(500);
+    bif_handle
+        .join(group("workers"), member.clone())
+        .expect("join while alive");
+    assert_eq!(
+        bif_handle.get_members(group("workers")).unwrap(),
+        vec![member]
+    );
+
+    // Exit the process: removes it from the table and force-closes the
+    // resource, dropping the SupervisedPgHost -> Drop sends Shutdown.
+    host.exit(&mut table);
+    assert!(
+        table.get(&pid).is_none(),
+        "exited process removed from table"
+    );
+
+    // The host task observes the Shutdown and ends; the surviving BIF handle
+    // then reports HostGone on its next query (retry to let the task wind down).
+    let mut last = Ok(vec![]);
+    for _ in 0..50 {
+        last = bif_handle.which_groups();
+        if last.is_err() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        matches!(last, Err(HostRuntimeError::HostGone)),
+        "after the supervising process exits, the host is gone; got {last:?}"
+    );
+}
+
+#[test]
+fn host_gone_after_shutdown() {
+    let rt = runtime();
+    let (handle, _events) = spawn_host(&rt);
+
+    handle.shutdown();
+
+    // After Shutdown the task breaks its loop and drops the command receiver.
+    // A query issued afterwards eventually observes HostGone. Retry to let the
+    // task wind down.
+    let mut last = Ok(vec![]);
+    for _ in 0..50 {
+        last = handle.which_groups();
+        if last.is_err() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        matches!(last, Err(HostRuntimeError::HostGone)),
+        "query after shutdown must report HostGone, got {last:?}"
+    );
+}

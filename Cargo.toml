@@ -105,6 +105,8 @@ erly-rpc-tokio = { path = "../erly/crates/erly-rpc-tokio" }
 erly-node-tokio = { path = "../erly/crates/erly-node-tokio" }
 # v0.4 C3: pg client-side BIFs (dreamvm-bif-pg).
 erly-pg-tokio = { path = "../erly/crates/erly-pg-tokio" }
+# v0.5 C6: host-side pg scope server adapter (dreamvm-host-runtime).
+erly-pg-host-tokio = { path = "../erly/crates/erly-pg-host-tokio" }
 erly-otp-harness = { path = "../erly/crates/erly-otp-harness" }
 tokio = { version = "1", features = ["net", "rt", "io-util", "time", "sync", "macros", "rt-multi-thread", "fs"] }
 # Lifted from per-crate pins at v0.4 W0 (#14).

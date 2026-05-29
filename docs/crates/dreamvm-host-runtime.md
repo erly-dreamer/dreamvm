@@ -1,6 +1,6 @@
 # dreamvm-host-runtime
 
-Status: in progress
+Status: ready
 Milestone: v0.5 (C6)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -96,30 +96,111 @@ wrapper) is the shape.
 
 ## Dependencies (v0.5)
 
-- `dreamvm-term` (workspace, layer 4) -- `Term` for the bridge surface.
-- `dreamvm-error` (workspace, layer 5) -- `Exception`.
-- `dreamvm-rust-process` (workspace, layer 7) -- the supervising DREAM process.
-- `dreamvm-sched` (workspace, layer 7) -- scheduler integration for the bridge.
-- `erly-pg-host-tokio` (workspace) -- the host scope server being adapted.
-- `tokio` (workspace) -- runtime/handle for the host task.
+- `dreamvm-term` (workspace, layer 4) -- `Term`, the `RustProcess::handle_message`
+  signature surface on `SupervisedPgHost`.
+- `dreamvm-rust-process` (workspace, layer 7) -- the supervising DREAM process
+  (`RustProcess` impl; `spawn_rust_process` registers it in the `ProcessTable`).
+- `erly-pg-host-tokio` (workspace) -- the host scope server being adapted, plus
+  the erly types its API speaks: `erly-node-tokio` (`Node`, `AsyncMailbox`,
+  `MailboxEvent`), `erly-etf` (`Term`), `erly-symbols` (`Pid` / `Ref` / `Atom`).
+- `tokio` (workspace) -- runtime handle (`block_on` for query replies, `spawn`
+  for the host task) + channels for the async<->sync bridge.
+- `thiserror` (workspace) -- the `HostRuntimeError` enum.
+
+### Reconciliation vs the S0 dep list
+
+The S0 scope listed `dreamvm-error` and `dreamvm-sched` as deps; the C6
+implementation drops both, per the simplicity discipline (no deps we do not
+use):
+
+- `dreamvm-error` (`Exception`) is not used: errors at this seam are the
+  crate-local `HostRuntimeError` (the host is a supervision/bridge adapter, not
+  an interpreter surface that raises `Exception`). Conversion to a BEAM
+  exception, if any, is C7's job at the BIF boundary.
+- `dreamvm-sched` is not used: the bridge is a `std::sync::mpsc` the scheduler
+  *drains* (`PgHostEvents::drain`), so the dependency edge runs scheduler ->
+  host-runtime (downward, the consumer side), not host-runtime -> sched. A
+  host-runtime -> sched edge would be a needless coupling and would not change
+  the layer (both at the consumer's reach). The scheduler holds the
+  `PgHostEvents` and drains it; this crate exposes the receiver and never names
+  `dreamvm-sched`.
+
+`erly-node-tokio` / `erly-etf` / `erly-symbols` are added as explicit deps: they
+appear in `erly-pg-host-tokio`'s public API (`Node`, `Term`, `Pid`/`Ref`/`Atom`)
+that the handle/task surfaces speak, so they are direct, not transitive-only.
 
 ## Definition of done
 
-- [ ] `erly-pg-host-tokio` host scope server runs as a supervised tokio task.
-- [ ] Host-task lifecycle owned by a `dreamvm-rust-process` (start/link/monitor/
-      shutdown/restart).
-- [ ] Async-host <-> sync-BIF bridge implemented.
-- [ ] Handle surface consumed by `dreamvm-bif-pg` C7 (host scope + local BIFs +
-      peer-broadcast).
-- [ ] Peer connect/disconnect (C3/C4) drives remote-view sync.
-- [ ] Depends on ERLY-1 (peer-broadcast in `erly-pg-host-tokio`) and C3
-      (multi-peer pool); sequence after both.
-- [ ] All workspace gates green (fmt, clippy, build, test, check-layers).
-- [ ] Scope doc flipped to `Status: ready` with the ADR-0005 release-readiness
+- [x] `erly-pg-host-tokio` host scope server runs as a supervised tokio task
+      (`PgHostHandle::spawn` builds a Mode-A `Node` + `PgHost` and spawns
+      `task::run` onto the runtime).
+- [x] Host-task lifecycle owned by a `dreamvm-rust-process`
+      (`SupervisedPgHost`: a `RustProcess` whose `Drop` sends `Shutdown`, tying
+      the task's lifetime to the DREAM process -- start via `spawn_rust_process`,
+      shutdown on exit; restart-on-crash is the standard `dreamvm-process`
+      respawn of the supervising process, which re-runs `spawn`).
+- [x] Async-host <-> sync-BIF bridge implemented (commands in over a
+      `tokio::sync::mpsc` + per-call `oneshot` reply the handle `block_on`s;
+      events out over a `std::sync::mpsc` the scheduler drains, modelled on A7's
+      `dreamvm_resources::socket_delivery`).
+- [x] Handle surface consumed by `dreamvm-bif-pg` C7 (host scope + local BIFs:
+      `join` / `leave` / `monitor_scope` / `monitor` / `demonitor` /
+      `get_members` / `which_groups` / `get_local_members`; peer-broadcast via
+      `peer_connected` / `peer_disconnected`).
+- [x] Peer connect/disconnect (C3/C4) drives remote-view sync: `peer_connected`
+      -> `PgHost::handle_peer_connected`, `peer_disconnected` ->
+      `PgHost::handle_peer_disconnected`. C6 ships the *wiring* (the handle entry
+      points + the host commands); the node coordinator (C3 pool / C4 nodedown)
+      calls them. See the C4 seam note below.
+- [x] Depends on ERLY-1 (peer-broadcast in `erly-pg-host-tokio`) and C3
+      (multi-peer pool); sequenced after both.
+- [x] All workspace gates green (fmt, clippy, build, test, check-layers).
+- [x] Scope doc flipped to `Status: ready` with the ADR-0005 release-readiness
       walk clean.
 
-## Open questions
+## C4 nodedown wiring seam (for C4 / C7)
 
-- Whether the supervising process should be a single host process or one per
-  pg scope. Lean: one host process owning the scope task; multi-scope is a
-  Phoenix.PubSub-shards concern with no acceptance driver. Confirm during C6.
+C6 is built off the C3 multi-peer pool; C4 (concurrent nodedown drive) may land
+concurrently. The host-runtime cannot depend on `dreamvm-node` (layer 9, above
+this crate at 8), so the wiring direction is L9 -> L8: the node coordinator (or
+C7's BIF glue) calls `PgHostHandle::peer_connected` /
+`peer_disconnected(node_name)` from its peer-connect / nodedown path. C3 exposes
+the peer-event surface (`DreamNode::poll_all`'s `closed` collection is the C4
+hook point); C4 / C7 thread each `closed` node name into
+`peer_disconnected(...)`. The handle takes a plain node-name `&str`, so it is
+agnostic to whether C4 has merged: the caller (coordinator) owns the
+`PeerConnection` -> name extraction. This crate ships and tests the receiving
+end (the commands reach the host and drive the remote-view sync) and leaves the
+L9 call sites to C4 / C7.
+
+## Monitor DOWN forwarding (member departure)
+
+Member-pid departure is handled *inside* the host task, not via DREAM-side DOWN
+plumbing: `PgHost::ensure_monitored` monitors each joined member via the host's
+own erly `Node`, and a member's exit fires a `MailboxEvent::MonitorDown` the
+task services (auto-removing the member + notifying subscribers). So no
+DREAM-supervisor -> host-task DOWN forwarding is required for member removal.
+The one remaining wire is delivering harvested `HostEvent` notifications into
+DREAM subscriber mailboxes: C7 drains `PgHostEvents` each scheduler slot,
+converts each `HostEvent.notification` (an `erly_etf::Term`) to a DREAM term,
+and enqueues it to `HostEvent.subscriber`'s mailbox.
+
+## Resolved questions
+
+- **Single host process vs one per pg scope** (confirmed during C6): one host
+  process owns one scope task. `PgHostHandle::spawn` takes the `scope` atom and
+  spawns one task / one `PgHost` / one erly `Node` per call, supervised by one
+  `SupervisedPgHost`. The acceptance workload (Phoenix.PubSub + Presence on the
+  default `pg` scope) needs exactly one scope; multi-scope (Phoenix.PubSub
+  shards) would be N independent `spawn` calls, each its own supervised process,
+  with no shared state to coordinate -- so the single-scope shape generalises
+  cleanly without a multi-scope abstraction here (which would be a single-user
+  costume today, per simplicity.md).
+- **Where the host's erly `Node` comes from** (decided during C6): the host task
+  builds its *own* Mode-A erly `Node` (`Node::new`: no listener, no EPMD) under
+  the DREAM node's name. `PgHost` is built on `erly_node_tokio::Node` (member
+  monitoring, subscriber-notification delivery, peer protocol sends), and the
+  DREAM coordinator (`dreamvm-node`) wraps `dreamvm-distribution` for the *wire*
+  transport rather than exposing an `erly-node-tokio::Node`. The host node's
+  identity matches the DREAM node's name so the local DREAM member pids the BIFs
+  hand in pass `PgHost`'s `ensure_local` check (`pid.node() == node.name()`).
