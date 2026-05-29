@@ -3,10 +3,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-use erly_erldist::{
-    CloseReason, Connection, DFLAG_DIST_MANDATORY, DFlags, Framing, Handshake, HandshakeEvent,
-    HandshakeIdentity, PeerInfo, expand_mandatory_25_flag, gen_challenge,
-};
+use erly_erldist::{CloseReason, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity};
 use erly_symbols::NodeName;
 
 use crate::check_ip::check_ip_for_peer_with_provider;
@@ -16,10 +13,7 @@ use crate::events::TimeoutStage;
 use crate::handshake::{
     build_dist_connection, handle_dynamic_peer_name, map_close_reason, run_acceptor_handshake_inner,
 };
-use crate::internal::{
-    build_challenge_ack_frame, build_send_challenge_frame, compute_digest, deadline_after,
-    encode_status_frame, is_timeout_error,
-};
+use crate::internal::{deadline_after, encode_status_frame, is_timeout_error};
 use crate::options::{AcceptDecision, AcceptOptions};
 
 /// A listening Erlang distribution node that accepts incoming connections.
@@ -223,7 +217,18 @@ impl DistListener {
                 self.run_acceptor_state_machine(stream, &full_frame)
             }
             AcceptDecision::AllowSimultaneous => {
-                self.run_manual_acceptor_handshake(stream, &frame_body, b"ok_simultaneous")
+                // Route through the single consolidated manual-handshake
+                // implementation (crate::handshake) shared with the
+                // DistListenerNoEpmd path, so the flag-negotiation logic
+                // cannot drift between the two acceptor call sites.
+                crate::handshake::run_manual_acceptor_handshake_inner(
+                    stream,
+                    &self.local,
+                    &self.cookie,
+                    &self.options,
+                    &frame_body,
+                    b"ok_simultaneous",
+                )
             }
             AcceptDecision::UpPending => {
                 // Simultaneous-connect up_pending path: reconstitute the full
@@ -476,204 +481,6 @@ impl DistListener {
             }
         }
         Ok(())
-    }
-
-    /// Manual handshake for `AllowSimultaneous` path.
-    ///
-    /// The state machine always emits status `ok`; for `ok_simultaneous` we
-    /// must drive the handshake manually. We re-use the same MD5-based
-    /// challenge-response protocol. The send_name frame body is already
-    /// available in `frame_body` (without the 2-byte length prefix).
-    fn run_manual_acceptor_handshake(
-        &self,
-        mut stream: TcpStream,
-        frame_body: &[u8],
-        status_bytes: &[u8],
-    ) -> Result<DistConnection, DistBlockingError> {
-        // Reject legacy 'n' (OTP 22 and older) before touching any other frame
-        // fields. The AllowSimultaneous path bypasses the Handshake state machine,
-        // so version detection must be explicit here.
-        if frame_body.first().copied() == Some(b'n') {
-            let peer_supports = if frame_body.len() >= 3 {
-                Some(u16::from_be_bytes([frame_body[1], frame_body[2]]))
-            } else {
-                None
-            };
-            return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
-        }
-
-        // Send custom status.
-        let status_frame = encode_status_frame(status_bytes);
-        stream.write_all(&status_frame).map_err(|e| {
-            if is_timeout_error(&e) {
-                DistBlockingError::Timeout {
-                    stage: TimeoutStage::AcceptHandshakeWrite,
-                }
-            } else {
-                DistBlockingError::Write { source: e }
-            }
-        })?;
-
-        // Parse peer flags and creation from send_name body (tag is frame_body[0]).
-        let peer_flags_bits = if frame_body.len() >= 9 {
-            u64::from_be_bytes(frame_body[1..9].try_into().unwrap_or([0u8; 8]))
-        } else {
-            DFlags::default().bits()
-        };
-        // Apply expand_mandatory_25_flag before intersecting, mirroring the main
-        // state-machine path (dist_util.erl:expand_mandatory_25_flag/1 ~248-256).
-        // A peer that sets DFLAG_MANDATORY_25_DIGEST without the individual flags
-        // is asserting they are all set; skipping expansion silently drops them.
-        // Expand BOTH sides so DFlags::default()'s Mandatory25Digest shorthand
-        // is normalised before the AND (dist_util.erl:248-256).
-        let expanded_peer_flags_bits = expand_mandatory_25_flag(peer_flags_bits);
-        let peer_flags = DFlags::from_bits(expanded_peer_flags_bits);
-        let expanded_local_bits = expand_mandatory_25_flag(self.local.dflags.bits());
-        let negotiated_flags = DFlags::from_bits(expanded_local_bits & peer_flags.bits());
-
-        // Validate that the peer advertises all mandatory flags before sending
-        // send_challenge. The main acceptor state machine performs this check at
-        // handle_recv_name (erly-erldist/src/handshake.rs) which mirrors OTP's
-        // dist_util.erl:222 `check_dflags(HSData1, EDF)` called BEFORE send_challenge.
-        // OTP's full mandatory set is DFLAG_DIST_MANDATORY (dist.h:80-98).
-        let missing_mandatory = DFLAG_DIST_MANDATORY & !expanded_peer_flags_bits;
-        if missing_mandatory != 0 {
-            let status_frame = encode_status_frame(b"not_allowed");
-            stream.write_all(&status_frame).ok();
-            return Err(DistBlockingError::MissingMandatoryFlags {
-                missing: DFlags::from_bits(missing_mandatory),
-            });
-        }
-
-        // Use the canonical challenge generator, matching the main state-machine path.
-        let challenge: u32 = gen_challenge();
-
-        let local_name = self.local.node_name.to_string();
-        // Send send_challenge with the FULL local flag set (pre-intersection).
-        // OTP sends PreThisFlags (full local set) in send_challenge; intersection
-        // (adjust_flags) happens AFTER recv_challenge on the initiator side.
-        // dist_util.erl:228 sends ThisFlags (full local), :232 does the AND.
-        let challenge_frame = build_send_challenge_frame(
-            self.local.dflags.bits(),
-            challenge,
-            self.local.creation(),
-            &local_name,
-        );
-        stream.write_all(&challenge_frame).map_err(|e| {
-            if is_timeout_error(&e) {
-                DistBlockingError::Timeout {
-                    stage: TimeoutStage::AcceptHandshakeWrite,
-                }
-            } else {
-                DistBlockingError::Write { source: e }
-            }
-        })?;
-
-        // Read challenge_reply: [2-byte len][body: 'r' + challenge:4 + digest:16]
-        let mut len_buf = [0u8; 2];
-        stream
-            .read_exact(&mut len_buf)
-            .map_err(|source| DistBlockingError::Read { source })?;
-        let reply_len = u16::from_be_bytes(len_buf) as usize;
-        let mut reply_body = vec![0u8; reply_len];
-        stream
-            .read_exact(&mut reply_body)
-            .map_err(|source| DistBlockingError::Read { source })?;
-
-        // Verify digest: MD5(cookie || challenge_decimal)
-        // challenge_reply body: tag(1) + Challenge(4) + Digest(16) = 21 bytes minimum.
-        // dist_util.erl:992 pattern-matches exactly 1+4+16 bytes.
-        if reply_body.len() < 21 || reply_body[0] != b'r' {
-            return Err(DistBlockingError::AuthFailed {
-                stage: erly_erldist::AuthStage::ChallengeReply,
-            });
-        }
-        let received_digest: [u8; 16] =
-            reply_body[5..21]
-                .try_into()
-                .map_err(|_| DistBlockingError::AuthFailed {
-                    stage: erly_erldist::AuthStage::ChallengeReply,
-                })?;
-        let expected_digest = compute_digest(
-            &self.cookie,
-            challenge,
-            erly_erldist::AuthStage::ChallengeReply,
-        )?;
-        if received_digest != expected_digest {
-            return Err(DistBlockingError::AuthFailed {
-                stage: erly_erldist::AuthStage::ChallengeReply,
-            });
-        }
-
-        // Extract initiator's challenge from reply_body[1..5].
-        let initiator_challenge =
-            u32::from_be_bytes(reply_body[1..5].try_into().unwrap_or([0u8; 4]));
-
-        // Send challenge_ack.
-        let ack_digest = compute_digest(
-            &self.cookie,
-            initiator_challenge,
-            erly_erldist::AuthStage::ChallengeAck,
-        )?;
-        let ack_frame = build_challenge_ack_frame(&ack_digest);
-        stream.write_all(&ack_frame).map_err(|e| {
-            if is_timeout_error(&e) {
-                DistBlockingError::Timeout {
-                    stage: TimeoutStage::AcceptHandshakeWrite,
-                }
-            } else {
-                DistBlockingError::Write { source: e }
-            }
-        })?;
-
-        // Determine peer creation from send_name body.
-        let peer_creation = if frame_body.len() >= 13 {
-            u32::from_be_bytes(frame_body[9..13].try_into().unwrap_or([0u8; 4]))
-        } else {
-            0
-        };
-
-        // Determine peer name.
-        let peer_node_name = if frame_body.len() >= 15 {
-            let name_len = u16::from_be_bytes([frame_body[13], frame_body[14]]) as usize;
-            if frame_body.len() >= 15 + name_len {
-                std::str::from_utf8(&frame_body[15..15 + name_len])
-                    .ok()
-                    .and_then(|s| NodeName::parse(s).ok())
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-        .unwrap_or_else(|| NodeName::parse("unknown@unknown").expect("static valid"));
-
-        let peer_info = PeerInfo {
-            name: peer_node_name,
-            creation: peer_creation,
-        };
-
-        let connection =
-            Connection::establish(negotiated_flags, self.local.creation(), peer_info.creation);
-
-        stream
-            .set_read_timeout(Some(self.options.tick.poll_interval))
-            .map_err(|source| DistBlockingError::Read { source })?;
-        stream
-            .set_write_timeout(Some(self.options.tick.poll_interval))
-            .map_err(|source| DistBlockingError::Write { source })?;
-
-        let now = self.options.tick.clock_now();
-        Ok(build_dist_connection(
-            stream,
-            connection,
-            peer_info,
-            negotiated_flags,
-            self.options.tick.clone(),
-            now,
-            self.local.node_name.clone(),
-            self.local.creation(),
-        ))
     }
 }
 

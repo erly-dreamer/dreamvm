@@ -2046,44 +2046,39 @@ fn allow_simultaneous_expands_mandatory_25_before_intersection() {
     );
 }
 
-/// The local side also requires expand_mandatory_25_flag on the AllowSimultaneous path.
+/// The local side must NOT be expanded via expand_mandatory_25_flag on the
+/// AllowSimultaneous path. OTP expands the PEER flags only.
 ///
-/// When the local (acceptor) has DFLAG_MANDATORY_25_DIGEST but not the individual
-/// mandatory-25 flags, AND the raw initiator sends individual bits explicitly
-/// (without the digest shorthand), the AND at line 584 of handshake.rs drops the
-/// individual bits that are absent from the unexpanded local word.
+/// OTP `dist_util.erl`:
+///   - `PreOtherFlags = expand_mandatory_25_flag(PreOtherFlags0)` (:210, peer)
+///   - `PreThisFlags  = make_this_flags(...)`                     (:212-213, local, NOT expanded)
+///   - `ChosenFlags   = adjust_flags(PreThisFlags, PreOtherFlags)` (:232, the AND)
 ///
-/// This is the mirror of `allow_simultaneous_expands_mandatory_25_before_intersection`,
-/// which tests peer-side expansion. This test targets local-side expansion.
+/// So if the local node carries `DFLAG_MANDATORY_25_DIGEST` but is missing an
+/// individual mandatory-25 bit (here `DFLAG_EXTENDED_REFERENCES = 0x04`), and
+/// the peer advertises that bit explicitly, the AND must DROP it: the local
+/// side never expands the digest into the individual bit, so it is not in
+/// `PreThisFlags` and `PreThisFlags band PreOtherFlags` clears it.
 ///
-/// Fail-when-reverted: if only peer bits are expanded in
-/// run_manual_acceptor_handshake_inner, the individual bits that the peer
-/// sends (e.g. DFLAG_EXTENDED_REFERENCES = 0x04) but that are absent from the
-/// local raw word are AND-ed away. The assertion on DFLAG_EXTENDED_REFERENCES
-/// catches the regression.
+/// Fail-when-reverted: the old manual path expanded BOTH sides
+/// (`expanded_local_bits = expand_mandatory_25_flag(local.dflags.bits())`),
+/// which would reintroduce `0x04` into the local set and let it survive the
+/// AND -- diverging from OTP. The assertion that `EXTENDED_REFERENCES` is
+/// ABSENT from the negotiated set fails against that pre-fix code.
+///
+/// A real OTP node never hits this divergence because `DFLAG_DIST_DEFAULT`
+/// carries every individual mandatory-25 bit alongside the digest; the test
+/// constructs the non-default config that exposes the protocol difference.
 #[test]
-fn allow_simultaneous_expands_mandatory_25_on_local_side() {
+fn allow_simultaneous_does_not_expand_local_mandatory_25() {
     use std::net::TcpStream;
 
-    const EXTENDED_REFERENCES: u64 = 0x04; // DFLAG_EXTENDED_REFERENCES (not in DFlags::default())
-    const FUN_TAGS: u64 = 0x10; // DFLAG_FUN_TAGS (not in DFlags::default())
+    const EXTENDED_REFERENCES: u64 = 0x04; // DFLAG_EXTENDED_REFERENCES
 
-    // Peer sends the individual mandatory-25 flags explicitly, without the digest.
-    // This simulates OTP-23/24 which has them individually in DFLAG_DIST_DEFAULT.
-    let raw_peer_flags: u64 = EXTENDED_REFERENCES
-        | FUN_TAGS
-        | DFlag::NewFunTags.bits()
-        | 0x100  // DFLAG_EXTENDED_PIDS_PORTS
-        | 0x200  // DFLAG_EXPORT_PTR_TAG
-        | 0x400  // DFLAG_BIT_BINARIES
-        | 0x800  // DFLAG_NEW_FLOATS
-        | 0x10000 // DFLAG_UTF8_ATOMS
-        | 0x20000 // DFLAG_MAP_TAG
-        | DFlag::BigCreation.bits()
-        | DFlag::Handshake23.bits()
-        | DFlag::UnlinkId.bits()
-        | DFlag::V4Nc.bits()
-        | DFlag::DistHdrAtomCache.bits();
+    // Peer advertises the full default set (every individual mandatory-25 bit
+    // present), so the peer-side mandatory check passes and the peer offers
+    // EXTENDED_REFERENCES (0x04) explicitly.
+    let raw_peer_flags: u64 = DFlags::default().bits();
 
     fn build_test_send_name(flags: u64, name: &str) -> Vec<u8> {
         let name_bytes = name.as_bytes();
@@ -2101,13 +2096,26 @@ fn allow_simultaneous_expands_mandatory_25_on_local_side() {
         framed
     }
 
-    // Local acceptor uses DFlags::default() which sets Mandatory25Digest but
-    // does NOT include EXTENDED_REFERENCES (0x04) or FUN_TAGS (0x10).
+    // Local acceptor: start from DFlags::default() (which carries
+    // Mandatory25Digest AND every individual mandatory-25 bit), then CLEAR the
+    // individual EXTENDED_REFERENCES (0x04) bit while leaving the digest set.
+    // This is the non-default config that distinguishes "expand local" (wrong)
+    // from "expand peer only" (OTP-faithful): the digest is still present, but
+    // the individual bit is gone, so a local expansion would resurrect it.
+    let local_flags = DFlags::default().clear(DFlag::ExtendedReferences);
+    assert!(
+        local_flags.contains(DFlag::Mandatory25Digest),
+        "test premise: local keeps the digest shorthand"
+    );
+    assert!(
+        !local_flags.contains(DFlag::ExtendedReferences),
+        "test premise: local does NOT carry the individual 0x04 bit"
+    );
     let local = HandshakeIdentity::new(
         NodeName::parse("acceptor@127.0.0.1").expect("valid"),
         HARNESS_CREATION,
         HandshakeRole::Acceptor,
-        DFlags::default(),
+        local_flags,
     );
     let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
     let opts = AcceptOptions {
@@ -2187,14 +2195,12 @@ fn allow_simultaneous_expands_mandatory_25_on_local_side() {
 
     let neg = accepted.negotiated_flags();
     assert!(
-        neg.bits() & EXTENDED_REFERENCES != 0,
-        "DFLAG_EXTENDED_REFERENCES (0x04) must survive negotiation: local has \
-         Mandatory25Digest (which implies it), peer sends it explicitly; \
+        neg.bits() & EXTENDED_REFERENCES == 0,
+        "DFLAG_EXTENDED_REFERENCES (0x04) must be DROPPED from the negotiated \
+         set: OTP expands the peer side only (dist_util.erl:210), not the local \
+         side, so a local node carrying the digest shorthand but missing the \
+         individual 0x04 bit does NOT negotiate it even when the peer offers it. \
          negotiated = {neg:?}"
-    );
-    assert!(
-        neg.bits() & FUN_TAGS != 0,
-        "DFLAG_FUN_TAGS (0x10) must survive negotiation; negotiated = {neg:?}"
     );
 }
 
@@ -3538,32 +3544,35 @@ fn up_pending_with_resolver_ok_completes_handshake() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0001: AllowSimultaneous must expand local flags via expand_mandatory_25_flag
+// AllowSimultaneous expands the PEER digest shorthand before intersection
 // ---------------------------------------------------------------------------
 
-/// The AllowSimultaneous path must expand BOTH the peer and local flags via
-/// `expand_mandatory_25_flag` before computing the AND intersection.
+/// The AllowSimultaneous path must expand the PEER flags via
+/// `expand_mandatory_25_flag` before the AND intersection so a peer that
+/// advertises the `Mandatory25Digest` shorthand (without the individual bits)
+/// still negotiates the individual mandatory-25 capabilities.
 ///
-/// When `DFlags::default()` sets `Mandatory25Digest` (the composite shorthand)
-/// but not the 8 individual mandatory-25 flag bits, the negotiated flag set
-/// must still include the individual bits after expansion (e.g. `Utf8Atoms`,
-/// `MapTag`). Without local-side expansion the AND silently produces a
-/// narrower-than-intended negotiated set.
+/// Here the peer sends `Mandatory25Digest` only (no individual OTP-25 bits),
+/// and the local acceptor is `DFlags::default()`, which carries BOTH the digest
+/// AND every individual mandatory-25 bit (mirroring OTP's `DFLAG_DIST_DEFAULT`,
+/// `dist.h:113-123`). After expanding the peer side the AND keeps `Utf8Atoms`
+/// (0x10000): peer-expanded has it, local default has it.
 ///
-/// The test sends `Mandatory25Digest` composite (not the individual bits) in
-/// both directions and verifies that the accepted connection's negotiated flags
-/// contain at least one mandatory-25 bit (0x10000 = Utf8Atoms).
+/// This exercises peer-side expansion only; the local side is intentionally NOT
+/// expanded (OTP `dist_util.erl:212-213` builds `this_flags` via
+/// `make_this_flags`, which never expands). `allow_simultaneous_does_not_expand_local_mandatory_25`
+/// is the companion that pins the local-no-expand behaviour.
 ///
-/// Fail-when-reverted: before the fix, local flags are not expanded; the AND
-/// of `Mandatory25Digest`-only with `Mandatory25Digest`-only produces a
-/// negotiated set that lacks the individual mandatory-25 bits.
+/// Fail-when-reverted: if the peer side is not expanded, the AND of a
+/// digest-only peer word with the local set drops every individual
+/// mandatory-25 bit, and the `Utf8Atoms` assertion fails.
 #[test]
-fn allow_simultaneous_expands_local_flags_via_mandatory_25() {
+fn allow_simultaneous_expands_peer_digest_before_intersection() {
     use std::net::TcpStream;
 
     // Build a send_name frame that sets Mandatory25Digest WITHOUT the individual
     // mandatory-25 bits -- exactly what a peer asserting the composite shorthand
-    // would send (expand_mandatory_25_flag handles the expansion on both sides).
+    // would send (expand_mandatory_25_flag recovers them on the peer side).
     fn build_send_name_mandatory25_composite(name: &str) -> Vec<u8> {
         // Include the full mandatory set via Mandatory25Digest + the OTP-26 bits
         // (UnlinkId, V4Nc) individually -- but NOT the OTP-25 individual bits.
@@ -3598,13 +3607,14 @@ fn allow_simultaneous_expands_local_flags_via_mandatory_25() {
         framed
     }
 
-    // Set up an acceptor whose local dflags also use Mandatory25Digest composite
-    // (DFlags::default() does this already).
+    // Local acceptor uses DFlags::default(), which carries Mandatory25Digest
+    // AND every individual mandatory-25 bit (including Utf8Atoms 0x10000),
+    // matching OTP's DFLAG_DIST_DEFAULT.
     let local = HandshakeIdentity::new(
         NodeName::parse("acceptor@127.0.0.1").expect("valid"),
         HARNESS_CREATION,
         HandshakeRole::Acceptor,
-        DFlags::default(), // sets Mandatory25Digest, not individual OTP-25 bits
+        DFlags::default(),
     );
     let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
     let opts = AcceptOptions {
@@ -3696,15 +3706,14 @@ fn allow_simultaneous_expands_local_flags_via_mandatory_25() {
         .accept_with_timeout(Duration::from_secs(5))
         .expect("AllowSimultaneous with Mandatory25Digest composite flags must succeed");
 
-    // The negotiated flags must include individual OTP-25 bits after expansion.
-    // Utf8Atoms = 0x10000 is one of the mandatory-25 flags that Mandatory25Digest
-    // expands to. Before the fix, the AND of two Mandatory25Digest-only sets
-    // produces a negotiated set that lacks 0x10000.
+    // Utf8Atoms = 0x10000 is one of the mandatory-25 flags the peer's
+    // Mandatory25Digest shorthand expands to. The local default already carries
+    // it, so after peer-side expansion the AND keeps it.
     let utf8_atoms_bit: u64 = 0x1_0000;
     assert!(
         conn.negotiated_flags().bits() & utf8_atoms_bit != 0,
-        "negotiated flags must include Utf8Atoms (0x{:x}) after expand_mandatory_25_flag on BOTH sides; \
-         negotiated={:#x}. Fail-when-reverted: without local-flag expansion the AND silently drops the bit.",
+        "negotiated flags must include Utf8Atoms (0x{:x}) after expand_mandatory_25_flag on the PEER side; \
+         negotiated={:#x}. Fail-when-reverted: without peer-flag expansion the AND drops the bit.",
         utf8_atoms_bit,
         conn.negotiated_flags().bits()
     );

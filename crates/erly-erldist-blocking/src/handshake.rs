@@ -1052,16 +1052,20 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
     } else {
         DFlags::default().bits()
     };
-    // Apply expand_mandatory_25_flag before intersecting, mirroring the main
-    // state-machine path (dist_util.erl:expand_mandatory_25_flag/1 ~248-256).
+    // Expand expand_mandatory_25_flag on the PEER flags only, then intersect
+    // with the local flags as-is. This mirrors OTP exactly:
+    //   PreOtherFlags = expand_mandatory_25_flag(PreOtherFlags0)  (dist_util.erl:210, peer)
+    //   PreThisFlags  = make_this_flags(...)                      (dist_util.erl:212-213, NOT expanded)
+    //   ChosenFlags   = adjust_flags(PreThisFlags, PreOtherFlags) (dist_util.erl:232, the AND)
     // A peer that sets DFLAG_MANDATORY_25_DIGEST without the individual flags
-    // is asserting they are all set; skipping expansion silently drops them.
-    // Expand BOTH sides so DFlags::default()'s Mandatory25Digest shorthand
-    // is normalised before the AND (dist_util.erl:248-256).
+    // is asserting they are all set; expanding the peer side recovers them.
+    // The local side is NOT expanded: OTP's `this_flags` come from
+    // `make_this_flags`, which never runs `expand_mandatory_25_flag`. Expanding
+    // it here would AND a mandatory-25 bit into existence that the local node
+    // never advertised (harmless with DFlags::default(), which already carries
+    // every individual mandatory-25 bit, but wrong for a non-default config).
     let expanded_peer_flags_bits = expand_mandatory_25_flag(peer_flags_bits);
-    let peer_flags = DFlags::from_bits(expanded_peer_flags_bits);
-    let expanded_local_bits = expand_mandatory_25_flag(local.dflags.bits());
-    let negotiated_flags = DFlags::from_bits(expanded_local_bits & peer_flags.bits());
+    let negotiated_flags = DFlags::from_bits(local.dflags.bits() & expanded_peer_flags_bits);
 
     // Validate that the peer advertises all mandatory flags before sending
     // send_challenge. Mirrors the main acceptor state machine (erly-erldist
@@ -1081,10 +1085,15 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
 
     let local_name = local.node_name.to_string();
     // Send send_challenge with the FULL local flag set (pre-intersection).
-    // OTP sends PreThisFlags (full local set) in send_challenge at dist_util.erl:228;
-    // adjust_flags (intersection) happens at :232 AFTER the frame is on the wire.
-    // Use local.dflags.bits() (the raw configured set, matching OTP's make_this_flags
-    // output) rather than expanded_local_bits (which is only used for the AND step).
+    // OTP sends PreThisFlags (the make_this_flags output) in send_challenge at
+    // dist_util.erl:228; adjust_flags (intersection with the peer) happens at
+    // :232 AFTER the frame is on the wire. In this crate's flag model the
+    // consumer pre-configures the complete advertised set in
+    // HandshakeIdentity.dflags (DFLAG_PUBLISHED / DFLAG_NAME_ME / the mandatory
+    // set are the consumer's responsibility per DFlags::default's docs), so
+    // local.dflags IS the make_this_flags analogue; send it raw. This matches
+    // the non-manual acceptor path, which also sends local.dflags.bits()
+    // verbatim (erly-erldist handshake.rs continue_acceptor_after_name).
     let challenge_frame = build_send_challenge_frame(
         local.dflags.bits(),
         challenge,
