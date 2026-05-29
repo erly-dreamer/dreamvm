@@ -53,6 +53,20 @@ impl HandshakeIdentity {
         self.creation
     }
 
+    /// Replace the creation counter.
+    ///
+    /// A node's creation is normally assigned by EPMD at registration time and
+    /// is not known when the `HandshakeIdentity` is first constructed (the
+    /// caller passes a placeholder). After registering, the adapter adopts the
+    /// EPMD-assigned value via this setter so that accepted handshakes advertise
+    /// the current incarnation's creation. This mirrors OTP's
+    /// `net_kernel:set_node(Node, Creation)` ->  `erlang:setnode(Node, Creation)`,
+    /// which sets the node's creation to the value `erl_epmd:register_node/3`
+    /// returned.
+    pub fn set_creation(&mut self, creation: u32) {
+        self.creation = creation;
+    }
+
     /// Replace this identity's node name and creation with the values an
     /// acceptor assigned during a `DFLAG_NAME_ME` (`'named:'`) dynamic-name
     /// handshake.

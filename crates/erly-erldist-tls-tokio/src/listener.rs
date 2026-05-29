@@ -152,6 +152,19 @@ impl TlsDistListener {
         self.epmd_port
     }
 
+    /// The creation value EPMD assigned to this registration.
+    ///
+    /// [`bind`] adopts the EPMD-assigned creation into the listener's
+    /// [`HandshakeIdentity`] (the TLS analogue of the plaintext
+    /// `erly-erldist-tokio` behaviour), so every accepted connection advertises
+    /// it and `TlsDistConnection::local_creation` reflects it. This accessor
+    /// exposes the same value for a consumer minting local pids/ports/refs.
+    /// Mirrors OTP's `net_kernel:set_node(Node, Creation)` ->
+    /// `erlang:setnode(Node, Creation)` (`lib/kernel/src/net_kernel.erl`).
+    pub fn creation(&self) -> u32 {
+        self.local.creation()
+    }
+
     /// Accept the next incoming TLS distribution connection, waiting indefinitely.
     ///
     /// Completes the TLS handshake (server side), then runs the dist acceptor
@@ -372,9 +385,17 @@ pub async fn bind(
         .await
         .map_err(TlsDistTokioError::EpmdRegister)?;
 
+    // Adopt the EPMD-assigned creation into the local identity (the TLS analogue
+    // of the plaintext `erly-erldist-tokio::bind`): EPMD hands back a fresh
+    // creation on every registration, and the node must use it so the
+    // pids/ports/refs it mints carry the current incarnation's value. Mirrors
+    // OTP's `net_kernel:set_node(Node, Creation)` -> `erlang:setnode(...)`.
+    let mut local = local.clone();
+    local.set_creation(epmd_reg.creation());
+
     Ok(TlsDistListener {
         listener,
-        local: local.clone(),
+        local,
         cookie: cookie.to_owned(),
         options,
         epmd_reg,

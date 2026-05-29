@@ -269,7 +269,12 @@ faithfully than a sequence of free functions could.
   non-zero and trusts the caller to pass an EPMD-assigned
   non-zero creation in distribution context. `role` is
   `Initiator` or `Acceptor`; the wire-shape rules differ
-  slightly between them.
+  slightly between them. `set_creation(u32)` replaces the
+  creation post-construction: the EPMD-assigned value is unknown
+  when the identity is first built, so an adapter constructs with
+  a placeholder and adopts the registration creation after the
+  `ALIVE2` round trip (the `net_kernel:set_node` analogue --
+  `erly-erldist-tokio::bind` is the caller).
 - `NodeName` from `erly-symbols`. Validates `name@host` shape
   at construction; the handshake never sees a malformed node
   name on the wire because the wire bytes are validated at

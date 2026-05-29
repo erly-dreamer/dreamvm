@@ -156,6 +156,7 @@ impl DistListener {
         -> Result<Option<DistConnection>, DistTokioError>;
     pub fn local_addr(&self) -> SocketAddr;
     pub fn epmd_registered_port(&self) -> u16;
+    pub fn creation(&self) -> u32; // EPMD-assigned creation adopted by `bind`
     pub fn set_accept_predicate(
         &mut self,
         predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
@@ -222,6 +223,15 @@ pub enum DistTokioError {
 - `DistListener` for accepting inbound dist connections
   (consumed by `erly-node-tokio`), including split
   socket-accept / handshake completion for spawned handshake tasks.
+- `bind` adopts the EPMD-assigned creation: after the `ALIVE2_REQ`
+  registration succeeds it overwrites the caller's placeholder
+  `HandshakeIdentity::creation` with the value EPMD returned, so every
+  accepted connection advertises the current incarnation's creation
+  (`DistConnection::local_creation` reflects it) and `DistListener::creation()`
+  exposes it for a consumer minting local pids/ports/refs. Mirrors OTP's
+  `net_kernel:set_node(Node, Creation)` -> `erlang:setnode(Node, Creation)`
+  (`lib/kernel/src/net_kernel.erl`), where the `erl_epmd:register_node/3`
+  creation becomes the node's own.
 - Acceptor policy parity with the blocking sibling for normal accept,
   `ok_simultaneous`, `not_allowed`, `nok`, and `up_pending`.
 - Inbound dynamic-name assignment through `dynamic_name_assigner`;

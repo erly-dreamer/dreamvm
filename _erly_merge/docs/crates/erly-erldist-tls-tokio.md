@@ -169,6 +169,11 @@ pub enum TlsDistTokioError {
   OTP's `check_ip/2` in `inet_tcp_dist.erl:559-589`.
 - mTLS via `TlsClientMode::MutualAuth` / `TlsServerMode::MutualAuth`.
 - Listener accepts inbound TLS connections.
+- `bind` adopts the EPMD-assigned creation into the local identity (TLS
+  analogue of the plaintext `erly-erldist-tokio::bind`), so accepted
+  connections advertise the current incarnation's creation and
+  `TlsDistListener::creation()` exposes it. Mirrors OTP's
+  `net_kernel:set_node(Node, Creation)`.
 - Pipelined bytes after the final handshake frame are preserved
   and surfaced as the first inbound events (no data loss).
 

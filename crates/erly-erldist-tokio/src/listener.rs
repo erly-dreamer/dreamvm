@@ -68,6 +68,31 @@ impl DistListener {
         self.epmd_port
     }
 
+    /// The creation value EPMD assigned to this registration.
+    ///
+    /// EPMD returns a fresh `creation` in the `ALIVE2_X_RESP` (or the legacy
+    /// 16-bit `ALIVE2_RESP`) for every registration of a given node name, so a
+    /// restarted node with the same name is distinguishable from its prior
+    /// incarnation. [`bind`] adopts this value into the listener's
+    /// [`HandshakeIdentity`], so every accepted connection advertises it and the
+    /// resulting [`DistConnection::local_creation`] reflects it. This accessor
+    /// exposes the same value for a consumer that mints local pids/ports/refs
+    /// and must stamp them with the node's creation (the creation field a
+    /// local pid carries into `NEW_PID_EXT` -- `internal_pid_creation` in OTP's
+    /// external term encoder).
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl` `set_node(Node, Creation)` ->
+    /// `erlang:setnode(Node, Creation)` adopts the EPMD-assigned creation as the
+    /// node's own; `erts_internal:get_creation()` then returns it for the
+    /// handshake (`lib/kernel/src/dist_util.erl` `send_challenge`) and the
+    /// external encoding of local identities
+    /// (`erts/emulator/beam/external.c` `enc_pid` / `NEW_PID_EXT`).
+    pub fn creation(&self) -> u32 {
+        self.local.creation()
+    }
+
     /// Set the accept predicate.
     ///
     /// The predicate is called with the peer's `NodeName` (parsed from the
@@ -180,11 +205,24 @@ pub async fn bind(
         .await
         .map_err(DistTokioError::EpmdRegister)?;
 
+    // Adopt the EPMD-assigned creation into the local identity. EPMD hands back
+    // a fresh creation on every registration of a node name; the node must use
+    // it as its own creation so that pids/ports/refs it mints carry the current
+    // incarnation's value and a peer can tell a stale reference (from a prior
+    // incarnation of the same node name) apart from a live one. This mirrors
+    // OTP's `net_kernel:set_node(Node, Creation)` ->
+    // `erlang:setnode(Node, Creation)`, which sets the node's creation to the
+    // value `erl_epmd:register_node/3` returned. The caller's `local.creation`
+    // (typically a placeholder, since the assigned value is unknown until after
+    // registration) is overwritten here.
+    let mut local = local.clone();
+    local.set_creation(epmd_reg.creation());
+
     let handshake_permits = Arc::new(Semaphore::new(options.max_simultaneous_handshakes as usize));
 
     Ok(DistListener {
         listener,
-        local: local.clone(),
+        local,
         cookie: cookie.to_owned(),
         options,
         epmd_reg,

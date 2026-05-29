@@ -225,6 +225,108 @@ async fn listener_accept_no_epmd() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Test: bind adopts the EPMD-assigned creation.
+//
+// `bind` registers with a real private `epmd` and must overwrite the
+// placeholder creation in the local identity with the value EPMD assigned in
+// the `ALIVE2_X_RESP`. This is the analogue of OTP's
+// `net_kernel:set_node(Node, Creation)` -> `erlang:setnode(Node, Creation)`
+// (`lib/kernel/src/net_kernel.erl`), where the EPMD `register_node/3` creation
+// becomes the node's own. A subsequently accepted connection's
+// `local_creation()` must reflect it. Self-skips when `epmd` is unavailable.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn bind_adopts_epmd_assigned_creation() {
+    use erly_erldist_tokio::{AcceptOptions, bind, connect_at};
+    use erly_otp_harness::{EpmdGuard, free_port};
+
+    let epmd_port = free_port();
+    let _epmd = match EpmdGuard::start(epmd_port) {
+        Some(g) => g,
+        None => return, // `epmd` not on PATH; skip.
+    };
+
+    // The placeholder creation a caller passes before registration. EPMD never
+    // assigns a small creation (OTP avoids 0..=3), so observing anything other
+    // than this placeholder proves the assigned value was adopted.
+    const PLACEHOLDER_CREATION: u32 = 1;
+    let local_acceptor = make_acceptor_identity("erly_creation@127.0.0.1", PLACEHOLDER_CREATION);
+
+    let listen_addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let accept_opts = AcceptOptions {
+        epmd_address: std::net::SocketAddr::from(([127, 0, 0, 1], epmd_port)),
+        ..AcceptOptions::default()
+    };
+
+    // Retry the registration briefly: `EpmdGuard::start` does not block on the
+    // daemon being ready to accept connections.
+    let mut listener = None;
+    for _ in 0..50 {
+        match bind(
+            &local_acceptor,
+            "erly_testcookie",
+            listen_addr,
+            accept_opts.clone(),
+        )
+        .await
+        {
+            Ok(l) => {
+                listener = Some(l);
+                break;
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(40)).await,
+        }
+    }
+    let mut listener = match listener {
+        Some(l) => l,
+        None => return, // epmd never came up; skip rather than flake.
+    };
+
+    let assigned = listener.creation();
+    assert_ne!(
+        assigned, PLACEHOLDER_CREATION,
+        "listener must adopt the EPMD-assigned creation, not the placeholder"
+    );
+    assert_ne!(assigned, 0, "EPMD assigns a non-zero creation");
+
+    // An accepted connection must carry the adopted creation as its
+    // local_creation (the value embedded in pids/ports/refs minted for this
+    // node over the wire -- external.c NEW_PID_EXT etc.).
+    let listen_port = listener.epmd_registered_port();
+    let connect_addr = std::net::SocketAddr::from(([127, 0, 0, 1], listen_port));
+    let peer_name = NodeName::parse("erly_creation@127.0.0.1").expect("static valid");
+    let local_initiator = make_static_initiator_identity("erly_creation_peer@127.0.0.1", 7);
+    let connect_opts = ConnectOptions::default();
+
+    let (accepted, initiated) = tokio::join!(
+        listener.accept(),
+        connect_at(
+            connect_addr,
+            &local_initiator,
+            &peer_name,
+            "erly_testcookie",
+            &connect_opts,
+        ),
+    );
+
+    let server_conn = match (accepted, initiated) {
+        (Ok(server_conn), Ok(_client_conn)) => server_conn,
+        (accepted, initiated) => panic!(
+            "loopback accept/connect failed: accept={:?}, initiate={:?}",
+            accepted.as_ref().err(),
+            initiated.as_ref().err()
+        ),
+    };
+
+    assert_eq!(
+        server_conn.local_creation(),
+        assigned,
+        "accepted connection must advertise the EPMD-assigned creation"
+    );
+}
+
 #[tokio::test]
 async fn listener_accept_allow_simultaneous_no_epmd() {
     use erly_erldist_tokio::{AcceptOptions, bind_without_epmd, connect_at};
