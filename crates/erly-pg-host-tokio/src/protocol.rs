@@ -261,19 +261,39 @@ pub fn encode_discover(self_pid: &Pid) -> Term {
     ])
 }
 
-/// Build the `local_data` (v1) or `sync` (v0) reply for a peer of the given
-/// version, carrying our full local membership snapshot.
+/// Build the `local_data` (v1) or `sync` (v0) discover-reply for a peer of the
+/// given version, carrying our full local membership snapshot, wrapped in the
+/// `{'$gen_cast', Msg}` envelope OTP puts on the wire for this reply.
 ///
 /// Version-negotiated per OTP `pg:translate_local_data/3`: a v1 peer gets the
 /// map-shaped `{local_data, Self, PeerVersion, #{Group => Pids}}`
 /// (`data_publisher.erl::translate_local_data/3` line 318); a v0 peer gets the
 /// proplist-shaped `{sync, Self, [{Group, Pids}]}` (`pg.erl` line 590).
+///
+/// # The `$gen_cast` envelope
+///
+/// Unlike `discover` and `update` -- which OTP sends bare via `erlang:send`
+/// (`data_publisher.erl::do_send` line 327) -- the discover *reply* is sent
+/// via `gen_server:cast(Peer, translate_local_data(...))`
+/// (`data_publisher.erl::handle_info({discover,...})` line 209). `gen_server:cast`
+/// wraps its payload in a `{'$gen_cast', Msg}` two-tuple on the wire, which the
+/// receiving `data_publisher` peels in `handle_cast/2` (line 193) before
+/// dispatching to `handle_info/2`. This holds for *both* versions: the v0
+/// `{sync, ...}` reply is the `{'$plain_message', Message}` that
+/// `translate_local_data/3` (line 315) returns bare and then casts, so it too
+/// rides inside `$gen_cast` on the wire.
+///
+/// We therefore wrap here so an OTP `data_publisher` peer's `handle_cast/2`
+/// actually sees our reply (a bare `{local_data, ...}` would fall through to
+/// the unrecognised-`handle_info` catch-all at line 275 and be dropped).
+/// [`decode_peer_message`] peels the same envelope on receive, so the
+/// DREAM<->DREAM round-trip is unaffected: we send wrapped, we peel wrapped.
 pub fn encode_local_data(
     self_pid: &Pid,
     peer_version: PeerVersion,
     local: &[(Term, Vec<Pid>)],
 ) -> Term {
-    match peer_version {
+    let reply = match peer_version {
         PeerVersion::V1 => Term::Tuple(vec![
             atom_term("local_data"),
             Term::Pid(self_pid.clone()),
@@ -288,7 +308,8 @@ pub fn encode_local_data(
             Term::Pid(self_pid.clone()),
             encode_local_data_proplist(local),
         ]),
-    }
+    };
+    wrap_gen_cast(reply)
 }
 
 /// Build the `update` (v1) or legacy `join`/`leave` (v0) broadcast for a peer
@@ -484,6 +505,16 @@ fn as_term_list(term: &Term) -> Option<Vec<Term>> {
     }
 }
 
+/// Wrap a term in the `{'$gen_cast', Msg}` envelope `gen_server:cast` puts on
+/// the wire.
+///
+/// The inverse of [`unwrap_gen_cast`]. Used for the discover reply, which OTP
+/// sends via `gen_server:cast` (`data_publisher.erl` line 209) rather than
+/// the bare `erlang:send` it uses for `discover` and `update`.
+fn wrap_gen_cast(msg: Term) -> Term {
+    Term::Tuple(vec![atom_term("$gen_cast"), msg])
+}
+
 /// Peel a `{'$gen_cast', Msg}` envelope, returning the inner `Msg`.
 ///
 /// OTP delivers the `local_data` / `sync` reply via `gen_server:cast`
@@ -505,5 +536,190 @@ fn term_to_i64(term: &Term) -> Option<i64> {
         Term::SmallInteger(n) => Some(*n as i64),
         Term::Integer(n) => Some(*n as i64),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom_of(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("valid atom")
+    }
+
+    fn pid(node: &str, id: u32) -> Pid {
+        Pid::new(atom_of(node), id, 0, 1)
+    }
+
+    fn group(s: &str) -> Term {
+        Term::Atom(atom_of(s))
+    }
+
+    /// Assert a term is the `{'$gen_cast', Inner}` envelope and return `Inner`.
+    ///
+    /// This is the wire-form check the bug was about: a real OTP
+    /// `data_publisher` reaches the `local_data` reply only via its
+    /// `handle_cast/2`, so the reply must carry the `$gen_cast` envelope on
+    /// the wire (`data_publisher.erl` line 209). A bare reply is dropped by
+    /// the receiver's unrecognised-`handle_info` catch-all (line 275).
+    fn expect_gen_cast(term: &Term) -> &Term {
+        match term {
+            Term::Tuple(elems)
+                if elems.len() == 2
+                    && matches!(&elems[0], Term::Atom(a) if a.as_str() == "$gen_cast") =>
+            {
+                &elems[1]
+            }
+            other => panic!("expected {{'$gen_cast', _}} envelope, got {other:?}"),
+        }
+    }
+
+    // -- The bug: encode_local_data must wrap in $gen_cast. ----------------
+
+    #[test]
+    fn encode_local_data_v1_wraps_in_gen_cast() {
+        let self_pid = pid("dream@h", 1);
+        let member = pid("dream@h", 2);
+        let local = vec![(group("g"), vec![member.clone()])];
+
+        let wire = encode_local_data(&self_pid, PeerVersion::V1, &local);
+
+        // Outer envelope is {'$gen_cast', _}: the bug was emitting the inner
+        // tuple bare, which a real OTP data_publisher would drop.
+        let inner = expect_gen_cast(&wire);
+
+        // Inner is the bare {local_data, Self, 1, #{g => [Member]}} tuple.
+        match inner {
+            Term::Tuple(elems) => {
+                assert_eq!(elems.len(), 4, "local_data is a 4-tuple");
+                assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "local_data"));
+            }
+            other => panic!("expected local_data tuple inside envelope, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn encode_local_data_v0_sync_wraps_in_gen_cast() {
+        // The legacy v0 reply is also cast on the wire: OTP's
+        // translate_local_data/3 (data_publisher.erl line 315) returns the
+        // {sync,...} as a bare $plain_message which handle_info then casts
+        // (line 209). So even sync rides inside $gen_cast.
+        let self_pid = pid("dream@h", 1);
+        let member = pid("dream@h", 2);
+        let local = vec![(group("g"), vec![member])];
+
+        let wire = encode_local_data(&self_pid, PeerVersion::V0, &local);
+        let inner = expect_gen_cast(&wire);
+
+        match inner {
+            Term::Tuple(elems) => {
+                assert_eq!(elems.len(), 3, "sync is a 3-tuple");
+                assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "sync"));
+            }
+            other => panic!("expected sync tuple inside envelope, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn discover_and_update_stay_bare() {
+        // discover and update are sent via erlang:send (do_send, line 327),
+        // not cast -- they must NOT be wrapped. Guards against a future
+        // over-eager "wrap everything" regression.
+        let self_pid = pid("dream@h", 1);
+        let discover = encode_discover(&self_pid);
+        assert!(
+            matches!(&discover, Term::Tuple(e) if matches!(&e[0], Term::Atom(a) if a.as_str() == "discover")),
+            "discover is bare, got {discover:?}"
+        );
+
+        let deltas = vec![GroupDelta {
+            group: group("g"),
+            add: vec![pid("dream@h", 2)],
+            remove: vec![],
+        }];
+        for term in encode_update(&self_pid, PeerVersion::V1, &deltas) {
+            assert!(
+                matches!(&term, Term::Tuple(e) if matches!(&e[0], Term::Atom(a) if a.as_str() == "update")),
+                "update is bare, got {term:?}"
+            );
+        }
+    }
+
+    // -- DREAM<->DREAM round-trip: encode wrapped, decode peels back. -------
+
+    #[test]
+    fn local_data_round_trips_through_decode_v1() {
+        // DREAM sends the wrapped reply; DREAM's own decoder peels $gen_cast
+        // and recovers the identical logical message. This is the
+        // DREAM<->DREAM convergence guarantee the wrap must not break.
+        let self_pid = pid("dream@h", 1);
+        let m1 = pid("dream@h", 2);
+        let m2 = pid("dream@h", 3);
+        let local = vec![(group("g"), vec![m1.clone(), m2.clone()])];
+
+        let wire = encode_local_data(&self_pid, PeerVersion::V1, &local);
+        match decode_peer_message(&wire) {
+            Some(PeerMessage::LocalData {
+                peer,
+                version,
+                local: decoded,
+            }) => {
+                assert_eq!(peer, self_pid);
+                assert_eq!(version, PeerVersion::V1);
+                assert_eq!(decoded, vec![(group("g"), vec![m1, m2])]);
+            }
+            other => panic!("expected LocalData after round-trip, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn local_data_round_trips_through_decode_v0() {
+        let self_pid = pid("dream@h", 1);
+        let m = pid("dream@h", 2);
+        let local = vec![(group("g"), vec![m.clone()])];
+
+        let wire = encode_local_data(&self_pid, PeerVersion::V0, &local);
+        match decode_peer_message(&wire) {
+            Some(PeerMessage::LocalData {
+                peer,
+                version,
+                local: decoded,
+            }) => {
+                assert_eq!(peer, self_pid);
+                assert_eq!(version, PeerVersion::V0);
+                assert_eq!(decoded, vec![(group("g"), vec![m])]);
+            }
+            other => panic!("expected LocalData after round-trip, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bare_local_data_still_decodes() {
+        // OTP's recorder peels $gen_cast before recording, and a DREAM peer's
+        // decode is a no-op peel on an already-bare term. The decoder must
+        // therefore accept the bare form too (passthrough), so the committed
+        // oracle fixture -- which stores the post-peel bare term -- still
+        // decodes.
+        let self_pid = pid("otp@h", 1);
+        let m = pid("otp@h", 2);
+        let bare = Term::Tuple(vec![
+            atom_term("local_data"),
+            Term::Pid(self_pid.clone()),
+            Term::SmallInteger(1),
+            Term::Map(vec![(
+                group("g"),
+                Term::List {
+                    elements: vec![Term::Pid(m.clone())],
+                    tail: Box::new(Term::Nil),
+                },
+            )]),
+        ]);
+        match decode_peer_message(&bare) {
+            Some(PeerMessage::LocalData { peer, local, .. }) => {
+                assert_eq!(peer, self_pid);
+                assert_eq!(local, vec![(group("g"), vec![m])]);
+            }
+            other => panic!("expected LocalData from bare term, got {other:?}"),
+        }
     }
 }
