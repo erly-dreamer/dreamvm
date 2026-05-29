@@ -286,7 +286,7 @@ impl<'a, A: erly_erldist::Adapter> ClusterCoverSession<'a, A> {
     /// instrument lands in the FleetResult's failures bucket;
     /// the survey continues on the rest.
     pub fn begin(
-        pool: &'a mut erly_dist_pool::Pool<A>,
+        pool: &'a mut erly_dist_pool_blocking::Pool<A>,
         local_caller: erly_rpc::LocalCaller,
         config: CoverConfig,
         timeout: Duration,
