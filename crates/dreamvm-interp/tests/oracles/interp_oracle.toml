@@ -551,11 +551,21 @@ args = ["5", "0"]
 expected_exception = "error"
 expected_reason = "badarith"
 
-# Note: the exceptions:raise_error_with_args/0 fixture (erlang:error/2) is
-# committed but has no oracle entry yet -- erlang:error/2 compiles to
-# call_ext_only against an unregistered BIF, which DREAM's interpreter cannot
-# yet resolve. The fixture is ready so the entry can be added once error/2 is
-# wired up; see the surfaced-gap note in the implementation report.
+# erlang:error/2 (now registered): the try/catch-visible reason is the first
+# argument (`my_reason`); the [1, 2] argument list shapes only the stacktrace,
+# not the reason. Verified against OTP 28.3:
+#   1> catch exceptions:raise_error_with_args().
+#   {'EXIT',{my_reason,[{exceptions,raise_error_with_args,0,...}]}}
+# OTP source: bif.c:1438 (error_2) sets fvalue = {Reason, Args}, raises
+# EXC_ERROR_2; build_stacktrace (beam_common.c:477-494) splits it so the caught
+# reason is Reason alone.
+[[entries]]
+name = "exceptions_raise_error_with_args_reason"
+fixture = "exceptions"
+function = "raise_error_with_args"
+args = []
+expected_exception = "error"
+expected_reason = "my_reason"
 
 # Pin the reason on the pre-existing raise_error/1 entry too (F-0009: the
 # harness now checks expected_reason). erlang:error(1) -> error:1.
