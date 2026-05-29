@@ -190,7 +190,7 @@ pub enum Repr {
     /// An Erlang port identifier. BEAM's `V4_PORT_EXT` (tag 120).
     Port(Port),
 
-    // --- resource (rank 4.5, between port and pid) ---
+    // --- resource (rank 2, with references) ---
     /// A resource term: an opaque, reference-counted handle to a Rust value.
     ///
     /// Resources are BEAM's equivalent of NIF resources (`enif_make_resource`).
@@ -210,16 +210,19 @@ pub enum Repr {
     ///
     /// ## Term ordering
     ///
-    /// Resources are assigned rank 4 (same as Port) in the BEAM term ordering.
-    /// The precise slot (between Port and Pid) is pragmatic; OTP does not define
-    /// a canonical position for resource terms in the total order because they
-    /// are not exposed to Erlang's comparison operators in OTP's C NIF model.
-    /// DREAM assigns them rank 4 alongside Port and uses Arc pointer address as
-    /// the tiebreaker within the Resource rank, which gives a deterministic
-    /// total order while satisfying DREAM's `Ord` contract.
+    /// Resources rank with references (rank 2). OTP implements NIF resources
+    /// as magic references: they carry the `_TAG_HEADER_REF` header
+    /// (`erl_term.h:1024`) and `tag_val_def` maps them to REF_DEF
+    /// (`erl_term.h:1452` = 0x0b) -- the same type tag ordinary references use
+    /// in `compare_terms` (`utils.c:2255`). They therefore sort with refs:
+    /// after atoms (rank 1) and before funs (rank 3).
     ///
-    /// Open question: if a future OTP release defines a canonical Resource rank,
-    /// revisit at G2 alongside the exception-class audit.
+    /// Within the reference rank, two resources from the same `Arc` compare
+    /// equal; resources from different `Arc`s order by pointer address; and an
+    /// ordinary reference sorts before a resource. OTP does not expose
+    /// resource-vs-ref ordering to Erlang comparison operators, so the
+    /// sub-rank tiebreak is a deterministic DREAM choice consistent with the
+    /// `Ord`/`Eq` contract.
     Resource(ResourceRef),
 
     // --- pid rank (rank 5) ---
@@ -1438,6 +1441,83 @@ mod display_tests {
         assert_eq!(display(&t), "#NonValue<sentinel>");
     }
 
+    /// OTP compares local funs by module -> index -> old_uniq -> num_free ->
+    /// env, NOT by function name or arity. Two funs that differ only in
+    /// `index` must order by `index`. OTP ref: `utils.c:2164-2191`.
+    #[test]
+    fn fun_ordering_uses_index_not_function() {
+        let lo = Term::fun(FunClosure {
+            module: atom_idx("m"),
+            function: atom_idx("zzz"),
+            arity: 9,
+            fun_label: 0,
+            env: vec![],
+            index: 1,
+            old_uniq: 0,
+        });
+        let hi = Term::fun(FunClosure {
+            module: atom_idx("m"),
+            // Smaller function name and arity than `lo`; OTP ignores both.
+            function: atom_idx("aaa"),
+            arity: 0,
+            fun_label: 0,
+            env: vec![],
+            index: 2,
+            old_uniq: 0,
+        });
+        // index 1 < index 2, regardless of function/arity.
+        assert_eq!(lo.cmp(&hi), Ordering::Less);
+    }
+
+    /// `old_uniq` breaks ties after `index`.
+    #[test]
+    fn fun_ordering_uses_old_uniq_after_index() {
+        let lo = Term::fun(FunClosure {
+            module: atom_idx("m"),
+            function: atom_idx("f"),
+            arity: 0,
+            fun_label: 0,
+            env: vec![],
+            index: 5,
+            old_uniq: 1,
+        });
+        let hi = Term::fun(FunClosure {
+            module: atom_idx("m"),
+            function: atom_idx("f"),
+            arity: 0,
+            fun_label: 0,
+            env: vec![],
+            index: 5,
+            old_uniq: 2,
+        });
+        assert_eq!(lo.cmp(&hi), Ordering::Less);
+    }
+
+    /// Funs identical in module/index/old_uniq/env are Equal even when
+    /// function name and arity differ (OTP ignores those fields).
+    #[test]
+    fn fun_ordering_ignores_function_and_arity() {
+        let a = Term::fun(FunClosure {
+            module: atom_idx("m"),
+            function: atom_idx("aaa"),
+            arity: 0,
+            fun_label: 0,
+            env: vec![],
+            index: 3,
+            old_uniq: 7,
+        });
+        let b = Term::fun(FunClosure {
+            module: atom_idx("m"),
+            function: atom_idx("zzz"),
+            arity: 99,
+            fun_label: 0,
+            env: vec![],
+            index: 3,
+            old_uniq: 7,
+        });
+        assert_eq!(a.cmp(&b), Ordering::Equal);
+    }
+
     /// Deeply nested 5-level tuple: `{1,{2,{3,{4,{5}}}}}`.
     /// Verifies recursive Display doesn't blow up and produces correct output.
     #[test]
@@ -1475,7 +1555,7 @@ mod display_tests {
 /// |------|----------------|
 /// | 0    | number (int/float) |
 /// | 1    | atom           |
-/// | 2    | ref            |
+/// | 2    | ref / resource |
 /// | 3    | fun (absent in v0.1) |
 /// | 4    | port           |
 /// | 5    | pid            |
@@ -1491,14 +1571,15 @@ fn term_rank(repr: &Repr) -> u8 {
         Repr::Ref(_) => 2,
         Repr::Fun(_) => 3,
         Repr::Port(_) => 4,
-        // Resources share rank 4 with Port. They are assigned a sub-rank slot
-        // between Port (4) and Pid (5). BEAM does not define a canonical term
-        // ordering position for NIF resources (they are not exposed to Erlang
-        // comparison operators in OTP's C NIF model). DREAM uses rank 4 as a
-        // pragmatic slot; the tiebreak within rank 4 (Port vs Resource) uses
-        // the variant discriminant (Port < Resource). Open question routed to
-        // G2 alongside the exception-class audit.
-        Repr::Resource(_) => 4,
+        // Resources rank with references (rank 2). OTP implements NIF
+        // resources as magic references: they carry the `_TAG_HEADER_REF`
+        // header (`erl_term.h:1024`) and `tag_val_def` maps them to REF_DEF
+        // (`erl_term.h:1452` = 0x0b), the same type tag ordinary references
+        // use in `compare_terms` (`utils.c:2255`). They therefore sort with
+        // refs -- after atoms (rank 1), before funs (rank 3). The within-rank
+        // tiebreak (resource vs ordinary ref) lives in the cmp arm below:
+        // resources sort after ordinary refs via Arc-pointer order.
+        Repr::Resource(_) => 2,
         Repr::Pid(_) => 5,
         Repr::Tuple(_) => 6,
         Repr::Map(_) => 7,
@@ -1557,12 +1638,18 @@ impl PartialEq for Term {
             // Identity types: use cmp() == Equal (normalised comparison
             // matching BEAM =:= for refs/pids/ports).
             (Repr::Ref(_), Repr::Ref(_)) => self.cmp(other) == Ordering::Equal,
-            // Fun: structural equality on all fields.
-            // OTP: two fun values are =:= iff they are the same closure object.
-            // DREAM uses structural field equality as a proxy for same-object
-            // identity (closures with identical module/function/arity/env/index
-            // are treated as equal, which is sound for single-module programs).
-            (Repr::Fun(a), Repr::Fun(b)) => a == b,
+            // Fun: OTP `=:=` on local funs compares the `entry.fun` pointer
+            // (keyed by module + index + old_uniq) plus num_free and the env
+            // elements (`utils.c:1257-1269`). The function name and arity are
+            // derived from the entry, so they do not participate. DREAM mirrors
+            // that identity: equal iff module, index, old_uniq, and env match.
+            // This keeps `=:=` consistent with `cmp` (Ord/Eq contract).
+            (Repr::Fun(a), Repr::Fun(b)) => {
+                a.module == b.module
+                    && a.index == b.index
+                    && a.old_uniq == b.old_uniq
+                    && a.env == b.env
+            }
             (Repr::Port(_), Repr::Port(_)) => self.cmp(other) == Ordering::Equal,
             (Repr::Pid(_), Repr::Pid(_)) => self.cmp(other) == Ordering::Equal,
             // Resource: identity equality (same Arc allocation).
@@ -1695,23 +1782,25 @@ impl Ord for Term {
             }
             (Repr::Atom(a), Repr::Atom(b)) => a.cmp(b),
             (Repr::Ref(a), Repr::Ref(b)) => compare_refs(a, b),
-            // Fun: compare by module atom, then function atom, then arity, then
-            // env length, then env elements. This gives a deterministic total
-            // order consistent with Eq.
-            // OTP: fun ordering uses the `ErlFunEntry` address for local funs
-            // (utils.c ~line 2300: comparing fun objects structurally). DREAM
-            // uses structural field comparison as the portable equivalent.
+            // Resources share the reference rank (rank 2). Within that rank an
+            // ordinary reference sorts before a resource: refs occupy the
+            // primary sub-slot, resources the secondary one. This is a
+            // deterministic DREAM tiebreak; OTP does not expose resource-vs-ref
+            // ordering to Erlang comparison operators.
+            (Repr::Ref(_), Repr::Resource(_)) => Ordering::Less,
+            (Repr::Resource(_), Repr::Ref(_)) => Ordering::Greater,
+            // Fun: OTP compares local funs by module -> index -> old_uniq ->
+            // num_free -> env elements (`utils.c:2164-2191`). The fun's
+            // function name and arity do NOT participate -- they are derived
+            // from the entry, which is keyed by (module, index, old_uniq).
+            // DREAM mirrors that chain exactly; `env.len()` is `num_free`.
             (Repr::Fun(a), Repr::Fun(b)) => a
                 .module
                 .cmp(&b.module)
-                .then_with(|| a.function.cmp(&b.function))
-                .then_with(|| a.arity.cmp(&b.arity))
+                .then_with(|| a.index.cmp(&b.index))
+                .then_with(|| a.old_uniq.cmp(&b.old_uniq))
                 .then_with(|| a.env.len().cmp(&b.env.len()))
                 .then_with(|| a.env.iter().cmp(b.env.iter())),
-            // Port and Resource share rank 4. Port < Resource (discriminant order).
-            // When the two discriminants differ, the rank is still 4 on both sides,
-            // so we fall through to the variant-type-mismatch arm below which
-            // handles Port-vs-Resource and Resource-vs-Port.
             (Repr::Port(a), Repr::Port(b)) => compare_ports(a, b),
             // Resource: order by Arc pointer address for a deterministic total order.
             // Two Resources from the same Arc compare Equal (consistent with Eq).
@@ -1728,10 +1817,6 @@ impl Ord for Term {
                     (a.as_ptr() as usize).cmp(&(b.as_ptr() as usize))
                 }
             }
-            // Port vs Resource: Port < Resource (Port has discriminant 4,
-            // Resource is a later variant; within same rank 4, Port < Resource).
-            (Repr::Port(_), Repr::Resource(_)) => Ordering::Less,
-            (Repr::Resource(_), Repr::Port(_)) => Ordering::Greater,
             (Repr::Pid(a), Repr::Pid(b)) => compare_pids(a, b),
             (Repr::Tuple(a), Repr::Tuple(b)) => compare_tuples(a, b),
             (Repr::Map(a), Repr::Map(b)) => compare_maps(a, b),
@@ -3078,12 +3163,17 @@ mod tests {
     }
 
     #[test]
-    fn resource_ordering_after_port_before_pid() {
-        // Resources share rank 4 with Port; Port < Resource < Pid.
+    fn resource_ranks_with_references() {
+        // OTP implements NIF resources as magic references (REF_DEF, rank 2).
+        // A resource sorts with refs: after an ordinary ref, and before funs,
+        // ports, and pids (which all rank higher than references).
+        // OTP ref: `erl_term.h:1452` (REF_DEF), `utils.c:2255`.
         let r = make_resource_term();
+        let reference = make_ref("nonode@nohost", 0, &[1]);
         let p = make_port("nonode@nohost", 1, 0);
         let pid = make_pid("nonode@nohost", 1, 0, 0);
-        assert!(p < r, "Port < Resource");
+        assert!(reference < r, "Ref < Resource (within reference rank)");
+        assert!(r < p, "Resource < Port");
         assert!(r < pid, "Resource < Pid");
     }
 
