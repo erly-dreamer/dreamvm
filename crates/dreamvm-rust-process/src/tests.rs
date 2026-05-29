@@ -206,43 +206,52 @@ fn drop_notifier_fires_on_exit() {
 }
 
 #[test]
-fn force_close_resource_drop_hook_fires_on_resource_term() {
-    // This test exercises ForceCloseResourceDropHook::on_term_dropped directly:
-    // create a ResourceRef, store it as a Repr::Resource term, pass it to the
-    // hook, and assert that the resource is closed.
+fn force_close_resource_drop_hook_gates_on_last_reference() {
+    // Exercises ForceCloseResourceDropHook::on_term_dropped against the real
+    // Resource / ResourceRef types (not a gc-crate test double). Task #61 gates
+    // the force-close on strong_count == 1: the destructor runs only when the
+    // dropped term is the LAST reference, matching OTP enif_release_resource.
+    // This test covers BOTH arms of that gate and fails against the pre-#61
+    // unconditional-close behaviour (which would close at strong_count == 2).
     use dreamvm_gc::{ForceCloseResourceDropHook, ResourceDropHook};
     use dreamvm_resources::Resource;
-    use dreamvm_term::ResourceRef;
+    use dreamvm_term::Repr;
 
     let dropped = Arc::new(AtomicBool::new(false));
     let notifier = DropNotifier {
         dropped: Arc::clone(&dropped),
     };
 
-    let resource = Resource::new(notifier);
-    let resource_ref: ResourceRef = resource.as_resource_ref();
-    let term = Term::resource(resource_ref.clone());
+    let resource = Resource::new(notifier); // strong_count 1
+    let term = Term::resource(resource.as_resource_ref()); // strong_count 2
+    let hook = ForceCloseResourceDropHook;
 
+    // Another holder (`resource`) is still live (strong_count == 2): the hook
+    // must NOT close -- the message-passing / controlling_process handoff case.
+    // `dropped` observes the destructor via an external Arc that does not count
+    // toward the resource's strong_count.
+    hook.on_term_dropped(&term);
     assert!(
         !dropped.load(Ordering::SeqCst),
-        "must not be dropped before hook fires"
+        "hook must not close while another holder is live (strong_count > 1)"
     );
 
-    // Simulate what the GC does: call on_term_dropped for each dead term.
-    let hook = ForceCloseResourceDropHook;
-    hook.on_term_dropped(&term);
-
-    assert!(
-        resource_ref.is_closed(),
-        "on_term_dropped must close the resource"
-    );
-    // Drop the resource to release the Arc (not required for the test to pass,
-    // but ensures the notifier fires and dropped flag is set).
+    // Drop the other holder so the term is now the last reference
+    // (strong_count == 1): the hook runs the destructor.
     drop(resource);
+    hook.on_term_dropped(&term);
     assert!(
         dropped.load(Ordering::SeqCst),
-        "DropNotifier must fire when the last Arc is dropped after force_close"
+        "hook closes the resource when collecting its last reference"
     );
+    if let Repr::Resource(ref r) = term.0 {
+        assert!(
+            r.is_closed(),
+            "the resource is observably closed after force_close"
+        );
+    } else {
+        panic!("term should be a resource term");
+    }
 }
 
 #[test]
