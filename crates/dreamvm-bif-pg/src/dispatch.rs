@@ -53,6 +53,7 @@ use crate::error::PgBifError;
 use crate::scope::PgScope;
 use crate::term_conv::{
     dream_to_etf_group, etf_groups_to_dream_list, etf_pids_to_dream_list, extract_scope_atom,
+    scope_atom_opt,
 };
 
 // ---------------------------------------------------------------------------
@@ -143,17 +144,27 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
 
     /// `pg:which_groups(Scope) -> [group()]`
     ///
-    /// Returns the list of non-empty group names known to `Scope`. Note the
-    /// asymmetric error behaviour inherited from OTP: an unknown scope raises
-    /// `error:{badarg, _}` (via `{badrpc, {EXIT, {badarg,_}}}`) because
-    /// `pg.erl` lines 412-413 call `ets:match` without a `try`/`catch`.
-    /// DREAM surfaces this as the `PgClientError::BadRpc` variant, which maps
-    /// to `error:{pg_error, Msg}` via `PgBifError::into_exception`.
+    /// Returns the list of non-empty group names known to `Scope`.
+    ///
+    /// Error behaviour inherited from OTP (`lib/kernel/src/pg.erl` line 412):
+    /// - A non-atom `Scope` misses the `when is_atom(Scope)` clause guard and
+    ///   raises `error:function_clause`.
+    /// - An atom `Scope` naming an unknown/stopped scope makes `ets:match`
+    ///   raise `error:badarg` (no `try`/`catch` at lines 412-413). On the RPC
+    ///   path this arrives as `{badrpc, {'EXIT', {badarg, _}}}`, which
+    ///   `PgBifError::into_exception` unwraps back to `error:badarg`.
     ///
     /// OTP reference: `lib/kernel/src/pg.erl` which_groups/1 lines 406-413.
     fn bif_which_groups(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 1, "pg:which_groups/1 needs exactly 1 arg");
-        let scope_atom = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
+        let scope_atom = extract_scope_atom(&args[0]).map_err(|e| {
+            // which_groups/1 has a `when is_atom(Scope)` clause guard, so a
+            // non-atom Scope is a function_clause error, not badarg.
+            match e {
+                PgBifError::ScopeNotAtom => PgBifError::ScopeNotAtomFunctionClause.into_exception(),
+                other => other.into_exception(),
+            }
+        })?;
 
         let groups = self
             .scope
@@ -170,13 +181,19 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
     /// `pg:get_members(Scope, Group) -> [pid()]`
     ///
     /// Returns all pids across the cluster that are members of `Group` in
-    /// `Scope`. Returns `[]` for unknown groups (OTP returns `[]` in both the
-    /// unknown-group and unknown-scope cases).
+    /// `Scope`. Returns `[]` for unknown groups and for an unknown/stopped
+    /// scope. A non-atom `Scope` also returns `[]`: `get_members/2` has no
+    /// `is_atom` guard, so OTP's `ets:lookup_element` raises `error:badarg`
+    /// which the surrounding `try`/`catch` swallows to `[]`
+    /// (`lib/kernel/src/pg.erl` lines 369-375).
     ///
     /// OTP reference: `lib/kernel/src/pg.erl` get_members/2 lines 357-375.
     fn bif_get_members(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_members/2 needs exactly 2 args");
-        let scope_atom = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
+        // No `is_atom(Scope)` guard in OTP: a non-atom Scope yields `[]`.
+        let Some(scope_atom) = scope_atom_opt(&args[0]) else {
+            return Ok(Term(dreamvm_term::Repr::Nil));
+        };
         let group_etf = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
 
         let pids = self
@@ -194,12 +211,17 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
     /// `pg:get_local_members(Scope, Group) -> [pid()]`
     ///
     /// Returns the pids on the peer node only that are members of `Group`.
-    /// Returns `[]` for unknown groups.
+    /// Returns `[]` for unknown groups, an unknown/stopped scope, and a
+    /// non-atom `Scope` -- same guard-free `try`/`catch` shape as
+    /// `get_members/2` (`lib/kernel/src/pg.erl` lines 392-398).
     ///
     /// OTP reference: `lib/kernel/src/pg.erl` get_local_members/2 lines 380-398.
     fn bif_get_local_members(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_local_members/2 needs exactly 2 args");
-        let scope_atom = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
+        // No `is_atom(Scope)` guard in OTP: a non-atom Scope yields `[]`.
+        let Some(scope_atom) = scope_atom_opt(&args[0]) else {
+            return Ok(Term(dreamvm_term::Repr::Nil));
+        };
         let group_etf = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
 
         let pids = self

@@ -4,24 +4,32 @@
 //! arguments (`Scope` atom, `Group` arbitrary term) and decode pg BIF results
 //! (pid lists, group-name lists).
 //!
-//! This converter covers only what the pg BIF surface requires at v0.4. It is
-//! NOT a general-purpose DREAM<->ETF converter; that lives in
-//! `dreamvm-distribution::term_conv`. The restricted scope is intentional:
-//! pg groups are `term()` in OTP, but in practice Phoenix.PubSub uses binary
-//! or atom group names, and pid lists are the only result shape.
+//! This converter is NOT a general-purpose DREAM<->ETF converter; that lives in
+//! `dreamvm-distribution::term_conv`. It covers the group-name argument shapes
+//! and the pid/group-name result shapes the pg BIF surface needs. OTP defines
+//! `-type group() :: term()` (`pg.erl` line 168), so any encodable term is a
+//! valid group name; in practice Phoenix.PubSub uses atom or binary names.
 //!
 //! ## Supported shapes (dream -> etf)
 //!
 //! - `Repr::Nil` -- `Term::Nil`
-//! - `Repr::Int(i64)` -- `Term::SmallInteger` or `Term::Integer`
+//! - `Repr::Int(i64)` -- `Term::Integer` or `Term::BigInt` (out of i32 range)
+//! - `Repr::BigInt` -- `Term::BigInt` (SMALL_BIG_EXT / LARGE_BIG_EXT)
+//! - `Repr::Float` -- `Term::Float` (NEW_FLOAT_EXT; non-finite is an error)
 //! - `Repr::Atom(AtomIndex)` -- `Term::Atom`
 //! - `Repr::Binary(Vec<u8>)` -- `Term::Binary`
 //! - `Repr::Tuple(Vec<Term>)` -- `Term::Tuple`
 //! - `Repr::Cons(Box<(Term, Term)>)` -- `Term::List`
+//! - `Repr::Map` -- `Term::Map` (MAP_EXT)
 //! - `Repr::Pid(Pid)` -- `Term::Pid`
+//! - `Repr::Ref(Ref)` -- `Term::Reference` (NEWER_REFERENCE_EXT)
+//! - `Repr::Port(Port)` -- `Term::Port` (V4_PORT_EXT)
 //!
-//! Unsupported shapes (Float, BigInt, Ref, Port, Fun, Resource, Map,
-//! NonValue) raise `PgBifError::UnsupportedGroupShape`.
+//! `Repr::Fun` is an error: NEW_FUN_EXT requires an MD5 `uniq` and creator pid
+//! that `FunClosure` does not carry, so a faithful encoding is impossible and
+//! fabrication would diverge from C BEAM. `Repr::Resource` and `Repr::NonValue`
+//! are DREAM-internal with no OTP ETF representation. All three raise
+//! `PgBifError::UnsupportedGroupShape`.
 //!
 //! ## Supported shapes (etf -> dream, result conversion)
 //!
@@ -135,15 +143,82 @@ pub fn dream_to_etf_group(term: &Term) -> Result<EtfTerm, PgBifError> {
 
         Repr::Pid(p) => Ok(EtfTerm::Pid(p.inner().clone())),
 
-        Repr::Float(_) => Err(PgBifError::UnsupportedGroupShape("Float")),
-        Repr::BigInt(_) => Err(PgBifError::UnsupportedGroupShape("BigInt")),
-        Repr::Ref(_) => Err(PgBifError::UnsupportedGroupShape("Ref")),
-        Repr::Port(_) => Err(PgBifError::UnsupportedGroupShape("Port")),
-        Repr::Map(_) => Err(PgBifError::UnsupportedGroupShape("Map")),
-        Repr::Resource(_) => Err(PgBifError::UnsupportedGroupShape("Resource")),
-        Repr::NonValue => Err(PgBifError::UnsupportedGroupShape("NonValue")),
+        // OTP defines `-type group() :: term()` (`pg.erl` line 168): any term
+        // is a valid group name. The shapes below have no `is_atom`/`is_*`
+        // guard at the pg layer and are valid ETS keys, so DREAM must encode
+        // them rather than rejecting with badarg.
+
+        // NEW_FLOAT_EXT (tag 70). `EtfFloat::try_from` rejects NaN/Infinity,
+        // which OTP's term graph never produces; a non-finite Repr::Float is a
+        // DREAM-internal anomaly with no faithful ETF encoding, so it stays an
+        // error. OTP source: `external.c` enc_term NEW_FLOAT_EXT arm.
+        Repr::Float(f) => erly_etf::EtfFloat::try_from(*f)
+            .map(EtfTerm::Float)
+            .map_err(|_| PgBifError::UnsupportedGroupShape("non-finite Float")),
+
+        // SMALL_BIG_EXT (tag 110) / LARGE_BIG_EXT (tag 111): sign byte plus
+        // little-endian base-256 magnitude. erly-etf selects the tag by digit
+        // count at encode time. OTP source: `external.c` enc_big.
+        Repr::BigInt(n) => Ok(num_bigint_to_etf(n)),
+
+        // NEWER_REFERENCE_EXT (tag 90). The canonical `erly_symbols::Ref` is
+        // carried verbatim (ADR 0004).
+        Repr::Ref(r) => Ok(EtfTerm::Reference(r.inner().clone())),
+
+        // V4_PORT_EXT (tag 120). The canonical `erly_symbols::Port` carried
+        // verbatim (ADR 0004).
+        Repr::Port(p) => Ok(EtfTerm::Port(p.inner().clone())),
+
+        // MAP_EXT (tag 116). Keys and values converted recursively. DREAM
+        // stores map pairs in term-sorted key order; OTP's map iteration order
+        // is implementation-defined, so the emitted pair order is a documented
+        // BEAM-safe choice. OTP source: `external.c` enc_term MAP_EXT arm.
+        Repr::Map(pairs) => {
+            let converted: Result<Vec<(EtfTerm, EtfTerm)>, PgBifError> = pairs
+                .iter()
+                .map(|(k, v)| Ok((dream_to_etf_group(k)?, dream_to_etf_group(v)?)))
+                .collect();
+            Ok(EtfTerm::Map(converted?))
+        }
+
+        // Funs are not faithfully ETF-encodable from DREAM's representation:
+        // NEW_FUN_EXT carries a 16-byte MD5 `uniq` over the compiled fun body
+        // and the creator pid (`external.c` enc_term NEW_FUN_EXT; erly-etf
+        // `write_new_fun`), neither of which `FunClosure` tracks. Fabricating
+        // them would emit bytes that diverge from C BEAM for the same fun, a
+        // silent BEAM-compat violation. A fun group name is exotic in practice
+        // (Phoenix.PubSub uses atoms/binaries), so this stays an error rather
+        // than a fabricated encoding.
         Repr::Fun(_) => Err(PgBifError::UnsupportedGroupShape("Fun")),
+
+        // Resources are DREAM-internal (NIF-style opaque handles) with no OTP
+        // ETF representation -- OTP's `erts_encode_ext` fails on them too.
+        Repr::Resource(_) => Err(PgBifError::UnsupportedGroupShape("Resource")),
+
+        // NonValue is an internal sentinel and must never be serialised.
+        Repr::NonValue => Err(PgBifError::UnsupportedGroupShape("NonValue")),
     }
+}
+
+/// Convert a `num_bigint::BigInt` to an `erly_etf::Term::BigInt`.
+///
+/// erly-etf's encoder selects SMALL_BIG_EXT (tag 110) when the digit count
+/// fits in u8, else LARGE_BIG_EXT (tag 111); the body is a sign byte plus
+/// little-endian base-256 magnitude in both cases.
+///
+/// OTP source: `erts/emulator/beam/external.c` enc_big.
+fn num_bigint_to_etf(n: &num_bigint::BigInt) -> EtfTerm {
+    use num_bigint::Sign as NumSign;
+    let (sign, bytes) = n.to_bytes_le();
+    let etf_sign = match sign {
+        NumSign::Minus => erly_etf::Sign::Negative,
+        // Plus and NoSign (zero) are both positive on the wire.
+        NumSign::Plus | NumSign::NoSign => erly_etf::Sign::Positive,
+    };
+    EtfTerm::BigInt(erly_etf::BigInt {
+        sign: etf_sign,
+        digits: bytes,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -282,5 +357,21 @@ pub fn extract_scope_atom(scope: &Term) -> Result<ErlAtom, PgBifError> {
     match &scope.0 {
         Repr::Atom(idx) => Ok(idx.atom().clone()),
         _ => Err(PgBifError::ScopeNotAtom),
+    }
+}
+
+/// Extract the scope atom, or `None` when the term is not an atom.
+///
+/// `pg:get_members/2` and `pg:get_local_members/2` carry no `is_atom(Scope)`
+/// guard. In OTP a non-atom Scope makes `ets:lookup_element` raise
+/// `error:badarg`, which the surrounding `try`/`catch` swallows, yielding `[]`
+/// (`lib/kernel/src/pg.erl` lines 369-375, 392-398). DREAM mirrors that: a
+/// non-atom Scope is not an error, it just means "no such table", so the
+/// dispatch arm returns `[]` rather than raising. `which_groups/1` does NOT
+/// use this helper -- it has a clause guard and raises `function_clause`.
+pub fn scope_atom_opt(scope: &Term) -> Option<ErlAtom> {
+    match &scope.0 {
+        Repr::Atom(idx) => Some(idx.atom().clone()),
+        _ => None,
     }
 }

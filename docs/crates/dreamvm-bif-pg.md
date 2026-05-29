@@ -92,9 +92,15 @@ the DREAM term-conversion and dispatch wiring.
   Defers to v0.5 alongside the `ThroughputPolicy` and full visible-node
   distribution. Engineering reason: requires dist acceptor + EPMD
   registration, not yet in scope.
-- **Differential oracle (Z2)**: live C BEAM pg node round-trip. The
-  `erly-pg-tokio` oracle covers the wire behaviour; `dreamvm-bif-pg`'s
-  oracle is the DREAM term output matching the C BEAM `pg:*` return values.
+- **Differential oracle**: committed at `tests/oracles/pg_oracle.toml`,
+  spot-checked by `cargo xtask gen-pg-oracle` against a live single-node pg
+  scope on the pinned OTP. OTP's `pg` is a local-ETS module, so one node fully
+  exercises the read-only BIF surface (`get_members`, `get_local_members`,
+  `which_groups`) and the divergent error shapes (non-atom Scope: `[]` for the
+  members BIFs, `function_clause` for `which_groups`; unknown scope: `badarg`).
+  The `erly-pg-tokio` oracle separately covers the client RPC wire behaviour
+  against a real OTP peer. The earlier deferral to a multi-node "Z2" round-trip
+  was unnecessary: nothing in the read-only surface requires a cluster.
 
 ## Out of scope
 

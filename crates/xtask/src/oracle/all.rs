@@ -27,6 +27,7 @@
 //!   dreamvm-code-server    -- gen-code-server-oracle (code_server_oracle.toml)
 //!   dreamvm-ets            -- gen-ets-oracle      (ets_oracle.toml)
 //!   dreamvm-bif-crypto     -- gen-crypto-oracle   (crypto_oracle.toml)
+//!   dreamvm-bif-pg         -- gen-pg-oracle       (pg_oracle.toml)
 //!
 //! Hand-curated oracles (no OTP spot-check generator; documented reason):
 //!   dreamvm-bif-jiffy      -- jiffy_oracle.toml   (jiffy is a community NIF,
@@ -41,7 +42,7 @@
 use super::{
     gen_bif_oracle, gen_code_server_oracle, gen_crypto_oracle, gen_ets_oracle, gen_gc_oracle,
     gen_interp_oracle, gen_lists_oracle, gen_mailbox_oracle, gen_maps_oracle,
-    gen_persistent_term_oracle, gen_process_oracle,
+    gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -85,6 +86,7 @@ pub fn gen_all_oracles() -> Result<(), String> {
         ),
         ("gen-ets-oracle", "dreamvm-ets", gen_ets_oracle),
         ("gen-crypto-oracle", "dreamvm-bif-crypto", gen_crypto_oracle),
+        ("gen-pg-oracle", "dreamvm-bif-pg", gen_pg_oracle),
     ];
 
     let mut runs: Vec<OracleRun> = Vec::with_capacity(generators.len());

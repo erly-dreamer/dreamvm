@@ -25,6 +25,7 @@ use dreamvm_bif_pg::term_conv::{
     dream_to_etf_group, etf_groups_to_dream_list, etf_pids_to_dream_list, extract_scope_atom,
 };
 use dreamvm_bif_pg::{PgBifDispatch, PgScope};
+use dreamvm_error::Class;
 use dreamvm_term::{AtomIndex, Repr, Term};
 use erly_etf::Term as EtfTerm;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
@@ -190,17 +191,21 @@ fn dream_to_etf_group_proper_list() {
     }
 }
 
-/// Unsupported shape (Float) returns UnsupportedGroupShape.
+/// DREAM-internal sentinel (NonValue) returns UnsupportedGroupShape.
+///
+/// Most term shapes are valid `group()` names and now convert (Float, BigInt,
+/// Ref, Port, Map -- see the F-0003 tests below). The `NonValue` sentinel has
+/// no OTP equivalent and must never be serialised, so it remains an error.
 #[test]
-fn dream_to_etf_group_float_is_unsupported() {
-    let t = Term(Repr::Float(1.234));
+fn dream_to_etf_group_non_value_is_unsupported() {
+    let t = Term(Repr::NonValue);
     let err = dream_to_etf_group(&t).unwrap_err();
     assert!(
         matches!(
             err,
-            dreamvm_bif_pg::PgBifError::UnsupportedGroupShape("Float")
+            dreamvm_bif_pg::PgBifError::UnsupportedGroupShape("NonValue")
         ),
-        "expected UnsupportedGroupShape(Float), got {err:?}"
+        "expected UnsupportedGroupShape(NonValue), got {err:?}"
     );
 }
 
@@ -489,4 +494,274 @@ fn pg_bif_dispatch_which_groups_returns_group_list() {
     assert_eq!(items.len(), 2, "which_groups must return two groups");
     assert_eq!(items[0], "workers");
     assert_eq!(items[1], "managers");
+}
+
+// ---------------------------------------------------------------------------
+// Non-atom Scope behaviour (OTP-faithful divergence between the BIFs)
+// ---------------------------------------------------------------------------
+
+/// `pg:get_members/2` with a non-atom Scope returns `[]`, not `error:badarg`.
+///
+/// OTP `get_members/2` has no `is_atom(Scope)` guard; a non-atom Scope makes
+/// `ets:lookup_element` raise `error:badarg`, which the surrounding
+/// `try`/`catch` swallows to `[]` (`lib/kernel/src/pg.erl` lines 369-375).
+/// The non-atom Scope short-circuits before any RPC, so no mock reply is
+/// consumed.
+#[test]
+fn pg_bif_dispatch_get_members_non_atom_scope_returns_empty() {
+    let (scope, _rt) = build_test_scope(vec![]);
+    let atom_table = Arc::new(fresh_atom_table());
+    let dispatch = PgBifDispatch::new(Arc::new(scope), atom_table);
+
+    let id = dispatch
+        .lookup("pg", "get_members", 2)
+        .expect("get_members/2 must be registered");
+
+    let result = dispatch
+        .dispatch(id, &[Term(Repr::Int(42)), atom_term("workers")])
+        .expect("non-atom Scope must return [] not raise");
+
+    assert!(
+        matches!(result.0, Repr::Nil),
+        "non-atom Scope must yield [], got {result:?}"
+    );
+}
+
+/// `pg:get_local_members/2` with a non-atom Scope also returns `[]`.
+///
+/// Same guard-free `try`/`catch` shape as `get_members/2`
+/// (`lib/kernel/src/pg.erl` lines 392-398).
+#[test]
+fn pg_bif_dispatch_get_local_members_non_atom_scope_returns_empty() {
+    let (scope, _rt) = build_test_scope(vec![]);
+    let atom_table = Arc::new(fresh_atom_table());
+    let dispatch = PgBifDispatch::new(Arc::new(scope), atom_table);
+
+    let id = dispatch
+        .lookup("pg", "get_local_members", 2)
+        .expect("get_local_members/2 must be registered");
+
+    let result = dispatch
+        .dispatch(
+            id,
+            &[Term(Repr::Binary(b"pg".to_vec())), atom_term("workers")],
+        )
+        .expect("non-atom Scope must return [] not raise");
+
+    assert!(
+        matches!(result.0, Repr::Nil),
+        "non-atom Scope must yield [], got {result:?}"
+    );
+}
+
+/// `pg:which_groups/1` with a non-atom Scope raises `error:function_clause`,
+/// not `error:badarg`.
+///
+/// OTP `which_groups(Scope) when is_atom(Scope)` (`lib/kernel/src/pg.erl`
+/// line 412) has a clause guard, so a non-atom argument misses every clause
+/// and raises `function_clause`.
+#[test]
+fn pg_bif_dispatch_which_groups_non_atom_scope_raises_function_clause() {
+    let (scope, _rt) = build_test_scope(vec![]);
+    let atom_table = Arc::new(fresh_atom_table());
+    let dispatch = PgBifDispatch::new(Arc::new(scope), atom_table);
+
+    let id = dispatch
+        .lookup("pg", "which_groups", 1)
+        .expect("which_groups/1 must be registered");
+
+    let exc = dispatch
+        .dispatch(id, &[Term(Repr::Int(42))])
+        .expect_err("non-atom Scope must raise");
+
+    assert_eq!(exc.class, Class::Error, "function_clause is error-class");
+    match &exc.value.0 {
+        Repr::Atom(idx) => assert_eq!(
+            idx.atom().as_str(),
+            "function_clause",
+            "reason must be the function_clause atom"
+        ),
+        other => panic!("expected function_clause atom reason, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// dream_to_etf_group: group() :: term() -- additional valid shapes (F-0003)
+// ---------------------------------------------------------------------------
+
+/// Float group name converts to ETF Float (NEW_FLOAT_EXT).
+#[test]
+fn dream_to_etf_group_float_converts() {
+    let t = Term(Repr::Float(1.5));
+    let etf = dream_to_etf_group(&t).expect("float group is a valid term()");
+    match etf {
+        EtfTerm::Float(f) => assert_eq!(f.value(), 1.5),
+        other => panic!("expected Float, got {other:?}"),
+    }
+}
+
+/// Non-finite Float has no faithful ETF encoding and stays an error.
+#[test]
+fn dream_to_etf_group_non_finite_float_is_unsupported() {
+    let t = Term(Repr::Float(f64::INFINITY));
+    let err = dream_to_etf_group(&t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            dreamvm_bif_pg::PgBifError::UnsupportedGroupShape("non-finite Float")
+        ),
+        "expected UnsupportedGroupShape(non-finite Float), got {err:?}"
+    );
+}
+
+/// BigInt group name converts to ETF BigInt.
+#[test]
+fn dream_to_etf_group_bigint_converts() {
+    use num_bigint::BigInt as NumBigInt;
+    let big = NumBigInt::parse_bytes(b"123456789012345678901234567890", 10).expect("bigint");
+    let t = Term(Repr::BigInt(big.clone()));
+    let etf = dream_to_etf_group(&t).expect("bigint group is a valid term()");
+    match etf {
+        EtfTerm::BigInt(b) => {
+            assert_eq!(b.sign, erly_etf::Sign::Positive);
+            let (_, le) = big.to_bytes_le();
+            assert_eq!(b.digits, le, "magnitude must match little-endian bytes");
+        }
+        other => panic!("expected BigInt, got {other:?}"),
+    }
+}
+
+/// Reference group name converts to ETF Reference.
+#[test]
+fn dream_to_etf_group_ref_converts() {
+    let node = ErlAtom::from_utf8(b"nonode@nohost").expect("test atom");
+    let erl_ref = erly_symbols::Ref::new(node, 0, &[1, 2, 3]).expect("test ref");
+    let t = Term(Repr::Ref(dreamvm_term::Ref::new(erl_ref.clone())));
+    let etf = dream_to_etf_group(&t).expect("ref group is a valid term()");
+    match etf {
+        EtfTerm::Reference(r) => assert_eq!(r, erl_ref),
+        other => panic!("expected Reference, got {other:?}"),
+    }
+}
+
+/// Port group name converts to ETF Port.
+#[test]
+fn dream_to_etf_group_port_converts() {
+    let node = ErlAtom::from_utf8(b"nonode@nohost").expect("test atom");
+    let erl_port = erly_symbols::Port::new(node, 7, 1);
+    let t = Term(Repr::Port(dreamvm_term::Port::new(erl_port.clone())));
+    let etf = dream_to_etf_group(&t).expect("port group is a valid term()");
+    match etf {
+        EtfTerm::Port(p) => assert_eq!(p, erl_port),
+        other => panic!("expected Port, got {other:?}"),
+    }
+}
+
+/// Map group name converts to ETF Map.
+#[test]
+fn dream_to_etf_group_map_converts() {
+    // #{workers => 1}
+    let key = atom_term("workers");
+    let val = Term(Repr::Int(1));
+    let t = Term(Repr::Map(vec![(key, val)]));
+    let etf = dream_to_etf_group(&t).expect("map group is a valid term()");
+    match etf {
+        EtfTerm::Map(pairs) => {
+            assert_eq!(pairs.len(), 1);
+            assert_eq!(pairs[0].0, etf_atom("workers"));
+            assert_eq!(pairs[0].1, EtfTerm::Integer(1));
+        }
+        other => panic!("expected Map, got {other:?}"),
+    }
+}
+
+/// Fun group name stays unsupported: NEW_FUN_EXT needs an MD5 uniq + creator
+/// pid that DREAM's FunClosure does not carry, so a faithful encoding is
+/// impossible.
+#[test]
+fn dream_to_etf_group_fun_is_unsupported() {
+    use dreamvm_term::FunClosure;
+    let module = atom_index("m");
+    let function = atom_index("f");
+    let closure = FunClosure {
+        module,
+        function,
+        arity: 0,
+        fun_label: 0,
+        env: vec![],
+        index: 0,
+        old_uniq: 0,
+    };
+    let t = Term(Repr::Fun(Box::new(closure)));
+    let err = dream_to_etf_group(&t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            dreamvm_bif_pg::PgBifError::UnsupportedGroupShape("Fun")
+        ),
+        "expected UnsupportedGroupShape(Fun), got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Error mapping: stopped-scope badrpc -> error:badarg (F-0004)
+// ---------------------------------------------------------------------------
+
+/// A `{badrpc, {'EXIT', {badarg, _}}}` envelope from a stopped/unknown scope
+/// re-raises `error:badarg`, matching OTP's uncaught `ets:match` failure --
+/// not the DREAM `{pg_error, _}` extension tuple.
+#[test]
+fn pg_bif_error_stopped_scope_badrpc_maps_to_badarg() {
+    use erly_symbols::Atom as ErlAtomTy;
+    // reason = {'EXIT', {badarg, []}}
+    let inner = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(ErlAtomTy::from_utf8(b"badarg").unwrap()),
+        EtfTerm::Nil,
+    ]);
+    let reason = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(ErlAtomTy::from_utf8(b"EXIT").unwrap()),
+        inner,
+    ]);
+    let client_err = erly_pg_tokio::PgClientError::BadRpc {
+        call: "pg:which_groups",
+        reason: Box::new(reason),
+    };
+    let exc = dreamvm_bif_pg::PgBifError::Client(client_err).into_exception();
+
+    assert_eq!(exc.class, Class::Error);
+    match &exc.value.0 {
+        Repr::Atom(idx) => assert_eq!(
+            idx.atom().as_str(),
+            "badarg",
+            "stopped scope must re-raise error:badarg"
+        ),
+        other => panic!("expected badarg atom reason, got {other:?}"),
+    }
+}
+
+/// A genuine connection failure (node-down) keeps the DREAM `{pg_error, _}`
+/// extension shape -- it has no OTP counterpart.
+#[test]
+fn pg_bif_error_node_down_maps_to_pg_error_tuple() {
+    let client_err = erly_pg_tokio::PgClientError::NodeDown {
+        call: "pg:which_groups",
+    };
+    let exc = dreamvm_bif_pg::PgBifError::Client(client_err).into_exception();
+
+    assert_eq!(exc.class, Class::Error);
+    match &exc.value.0 {
+        Repr::Tuple(elems) => {
+            assert_eq!(elems.len(), 2, "pg_error reason is a 2-tuple");
+            match &elems[0].0 {
+                Repr::Atom(idx) => assert_eq!(idx.atom().as_str(), "pg_error"),
+                other => panic!("expected pg_error tag atom, got {other:?}"),
+            }
+            assert!(
+                matches!(&elems[1].0, Repr::Binary(_)),
+                "second element is a message binary, got {:?}",
+                elems[1]
+            );
+        }
+        other => panic!("expected {{pg_error, Msg}} tuple, got {other:?}"),
+    }
 }

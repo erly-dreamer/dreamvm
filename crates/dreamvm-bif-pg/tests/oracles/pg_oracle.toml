@@ -1,0 +1,136 @@
+# Differential oracle for dreamvm-bif-pg.
+#
+# Curated input set verified against the mise-pinned OTP via a live
+# single-node pg scope.
+#
+# IMPORTANT: Do not hand-edit oracle values. If DREAM diverges from this
+# oracle, fix DREAM. If OTP behaviour changed (version bump), regenerate
+# with the xtask command and review the diff. See ADR 0008.
+#
+# Why a single node is enough: OTP's `pg` is a local-ETS module. A live
+# `pg:start_link(Scope)` plus `pg:join/3` on one node fully exercises the
+# read-only BIF surface DREAM mirrors (get_members, get_local_members,
+# which_groups) and the error shapes. DREAM's client RPC path is exercised
+# separately by erly-pg-tokio's wire-level tests against a real OTP peer.
+#
+# OTP sources:
+# - lib/kernel/src/pg.erl get_members/2        lines 357-375
+# - lib/kernel/src/pg.erl get_local_members/2  lines 380-398
+# - lib/kernel/src/pg.erl which_groups/1        lines 406-413
+#
+# Each entry carries a `bif` field naming the pg operation, an `args`
+# description (Erlang term notation), and `expected_value` or
+# `expected_exception` plus an `expected_reason` for exception entries.
+
+[provenance]
+otp_version = "28.3"
+generated_at = "2026-05-29T00:00:00Z"
+xtask_command = "cargo xtask gen-pg-oracle"
+
+# ---------------------------------------------------------------------------
+# get_members/2 -- members of a joined group
+#
+# Verified against OTP 28.3:
+#   {ok,_} = pg:start_link(s), ok = pg:join(s, g, self()),
+#   [P] = pg:get_members(s, g), true = (P =:= self()).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "get_members_joined_group"
+bif = "get_members"
+args = "s, g  (after pg:join(s, g, self()))"
+expected_value = "[<pid of joiner>]"
+description = "get_members/2 returns the pid list of a joined group"
+otp_verification = "{ok,_}=pg:start_link(s), ok=pg:join(s,g,self()), [P]=pg:get_members(s,g), true=(P=:=self())."
+
+# ---------------------------------------------------------------------------
+# get_local_members/2 -- local members of a joined group
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "get_local_members_joined_group"
+bif = "get_local_members"
+args = "s, g  (after pg:join(s, g, self()))"
+expected_value = "[<pid of joiner>]"
+description = "get_local_members/2 returns the local pid list of a joined group"
+otp_verification = "{ok,_}=pg:start_link(s), ok=pg:join(s,g,self()), [P]=pg:get_local_members(s,g), true=(P=:=self())."
+
+# ---------------------------------------------------------------------------
+# which_groups/1 -- atom and binary group names are both valid (group()::term())
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "which_groups_atom_and_binary"
+bif = "which_groups"
+args = "s  (after joining g_atom and <<\"g_bin\">>)"
+expected_value = "[g_atom, <<\"g_bin\">>]  (order unspecified; compare sorted)"
+description = "which_groups/1 lists joined groups; atom and binary names both valid"
+otp_verification = "ok=pg:join(s,g_atom,self()), ok=pg:join(s,<<\"g_bin\">>,self()), lists:sort(pg:which_groups(s)) =:= lists:sort([g_atom,<<\"g_bin\">>])."
+
+# ---------------------------------------------------------------------------
+# get_members/2 with a non-atom Scope -- returns [], NOT error:badarg.
+#
+# OTP get_members/2 has no is_atom(Scope) guard; ets:lookup_element raises
+# error:badarg which the surrounding try/catch swallows to [].
+# (pg.erl lines 369-375)
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "get_members_non_atom_scope_returns_empty"
+bif = "get_members"
+args = "42, g"
+expected_value = "[]"
+description = "non-atom Scope returns [] (no is_atom guard; ets badarg caught)"
+otp_verification = "[] = pg:get_members(42, g)."
+
+[[entries]]
+name = "get_local_members_non_atom_scope_returns_empty"
+bif = "get_local_members"
+args = "<<\"x\">>, g"
+expected_value = "[]"
+description = "non-atom Scope returns [] (no is_atom guard; ets badarg caught)"
+otp_verification = "[] = pg:get_local_members(<<\"x\">>, g)."
+
+# ---------------------------------------------------------------------------
+# get_members/2 for an unknown group -- returns [].
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "get_members_unknown_group_returns_empty"
+bif = "get_members"
+args = "s, no_such_group"
+expected_value = "[]"
+description = "get_members/2 for an unknown group returns []"
+otp_verification = "{ok,_}=pg:start_link(s), [] = pg:get_members(s, no_such_group)."
+
+# ---------------------------------------------------------------------------
+# which_groups/1 with a non-atom Scope -- raises error:function_clause.
+#
+# OTP which_groups(Scope) when is_atom(Scope) has a clause guard; a non-atom
+# argument misses every clause. (pg.erl line 412)
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "which_groups_non_atom_scope_raises_function_clause"
+bif = "which_groups"
+args = "42"
+expected_exception = "error"
+expected_reason = "function_clause"
+description = "non-atom Scope misses the is_atom clause guard -> function_clause"
+otp_verification = "{error, function_clause} = try pg:which_groups(42) catch C:E -> {C, E} end."
+
+# ---------------------------------------------------------------------------
+# which_groups/1 for an unknown/never-started scope -- raises error:badarg.
+#
+# OTP which_groups/1 calls ets:match with no try/catch; a missing ETS table
+# raises error:badarg straight to the caller. (pg.erl lines 412-413)
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "which_groups_unknown_scope_raises_badarg"
+bif = "which_groups"
+args = "never_started"
+expected_exception = "error"
+expected_reason = "badarg"
+description = "atom Scope naming a missing ETS table -> badarg (no try/catch on ets:match)"
+otp_verification = "{error, badarg} = try pg:which_groups(never_started) catch C:E -> {C, E} end."
