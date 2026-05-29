@@ -12,15 +12,20 @@
 //! - Fixture dependency caches have been primed once via
 //!   `just test-deps`.
 //!
-//! The tests self-skip when the tool is missing or the corresponding fixture
-//! cache has not been primed yet. They do not perform networked resolution
-//! themselves.
+//! The tests self-skip when the tool is missing, the corresponding fixture
+//! cache has not been primed yet, or the tool is present but cannot run to a
+//! usable result (e.g. Hex not installed so `mix deps.tree` cannot resolve a
+//! hex dependency, or fixture deps not fetched). They do not perform networked
+//! resolution themselves. A `ProbeError::Parse` -- the tool ran and emitted
+//! output our parser could not handle -- is the one failure that is a real
+//! regression and panics; every other failure is an environment gap and skips.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use erly_project_probe::{
-    SourceTag, VersionSpec, gleam_deps_list, gleam_deps_tree, mix_deps_tree, rebar3_tree,
+    ProbeError, SourceTag, VersionSpec, gleam_deps_list, gleam_deps_tree, mix_deps_tree,
+    rebar3_tree,
 };
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -58,6 +63,27 @@ fn fixture_cache_ready(root: &std::path::Path, relative: &str, hint: &str) -> bo
     }
 }
 
+/// Decide whether a tree-command failure is a real regression or an
+/// environment gap.
+///
+/// `ProbeError::Parse` is the only variant that indicts our own code: the tool
+/// ran and produced output our parser could not handle. That panics. Every
+/// other variant -- `Spawn` (not on PATH), `NonZeroExit` (e.g. Hex not
+/// installed so the hex SCM is unresolvable, or deps not fetched),
+/// `NotARebar3Project` -- means the tool could not run to a usable result in
+/// this environment, so the live smoke test skips rather than fails.
+///
+/// Returns `()` so call sites can `return skip_unless_parse_regression(...)`.
+fn skip_unless_parse_regression(test: &str, err: ProbeError) {
+    if let ProbeError::Parse { .. } = err {
+        panic!("{test}: parser regression on live tool output: {err}");
+    }
+    eprintln!(
+        "{test}: build tool could not produce a usable result ({err}) -- skipping \
+         (ensure `just test-deps` ran and the toolchain, including Hex, is installed)"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Mix live smoke
 // ---------------------------------------------------------------------------
@@ -72,7 +98,10 @@ fn live_mix() {
     if !fixture_cache_ready(&root, "deps/plug", "run `just test-deps`") {
         return;
     }
-    let tree = mix_deps_tree(&root).expect("mix deps.tree should succeed");
+    let tree = match mix_deps_tree(&root) {
+        Ok(t) => t,
+        Err(e) => return skip_unless_parse_regression("live_mix", e),
+    };
 
     assert_eq!(tree.root.name, "mix_demo");
     // At minimum: jason and plug as direct deps.
@@ -107,7 +136,10 @@ fn live_rebar3() {
     if !fixture_cache_ready(&root, "_build/default/lib/cowboy", "run `just test-deps`") {
         return;
     }
-    let tree = rebar3_tree(&root).expect("rebar3 tree should succeed");
+    let tree = match rebar3_tree(&root) {
+        Ok(t) => t,
+        Err(e) => return skip_unless_parse_regression("live_rebar3", e),
+    };
 
     assert_eq!(tree.root.name, "probe_demo");
     assert!(matches!(tree.root.source, SourceTag::ProjectApp));
@@ -140,7 +172,10 @@ fn live_gleam_tree() {
     if !fixture_cache_ready(&root, "build/packages/wisp", "run `just test-deps`") {
         return;
     }
-    let tree = gleam_deps_tree(&root).expect("gleam deps tree should succeed");
+    let tree = match gleam_deps_tree(&root) {
+        Ok(t) => t,
+        Err(e) => return skip_unless_parse_regression("live_gleam_tree", e),
+    };
 
     assert_eq!(tree.root.name, "probe_demo");
     let names: Vec<&str> = tree.root.children.iter().map(|n| n.name.as_str()).collect();
@@ -158,7 +193,10 @@ fn live_gleam_list() {
     if !fixture_cache_ready(&root, "build/packages/wisp", "run `just test-deps`") {
         return;
     }
-    let deps = gleam_deps_list(&root).expect("gleam deps list should succeed");
+    let deps = match gleam_deps_list(&root) {
+        Ok(d) => d,
+        Err(e) => return skip_unless_parse_regression("live_gleam_list", e),
+    };
 
     let names: Vec<&str> = deps.iter().map(|d| d.name.as_str()).collect();
     assert!(names.contains(&"gleam_stdlib"), "gleam_stdlib not found");
