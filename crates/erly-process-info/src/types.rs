@@ -277,19 +277,38 @@ pub struct BinaryRef {
 }
 
 // ---------------------------------------------------------------------------
-// LastCalls
+// LastCalls / LastCall
 // ---------------------------------------------------------------------------
+
+/// A single entry in the `last_calls` list.
+///
+/// OTP's `process_info(Pid, last_calls)` emits bare atoms `send`,
+/// `receive`, and `timeout` for the built-in pseudo-operations, and
+/// `{M, F, A}` tuples for ordinary function calls. The `mfa()` spec in
+/// `erlang.erl` is therefore incomplete; bare atoms are real wire shapes.
+/// See `erl_bif_info.c` lines 2216-2221.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LastCall {
+    /// An ordinary function call recorded as `{M, F, A}`.
+    Mfa(Mfa),
+    /// The built-in `send` pseudo-operation (atom `send` on the wire).
+    Send,
+    /// The built-in `receive` pseudo-operation (atom `receive` on the wire).
+    Receive,
+    /// The built-in `timeout` pseudo-operation (atom `timeout` on the wire).
+    Timeout,
+}
 
 /// Result of the `last_calls` process-info key.
 ///
 /// Returns `false` when call saving is disabled for the process, or a list
-/// of recent MFAs when enabled.
+/// of recent [`LastCall`] entries when enabled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LastCalls {
     /// Call saving is disabled (`last_calls` returned the atom `false`).
     Disabled,
-    /// Call saving is enabled; the list of recently executed MFAs.
-    Enabled(Vec<Mfa>),
+    /// Call saving is enabled; the list of recently executed calls.
+    Enabled(Vec<LastCall>),
 }
 
 // ---------------------------------------------------------------------------
@@ -406,8 +425,8 @@ pub struct ProcessInfo {
     /// `last_calls`: `Some(LastCalls::Disabled)` when call saving
     /// is off for this process (the `false` atom on the wire),
     /// `Some(LastCalls::Enabled(_))` when saving is on (a list of
-    /// recent MFAs, possibly empty), and `None` when the key was
-    /// not requested in this call.
+    /// recent [`LastCall`] entries, possibly empty), and `None` when
+    /// the key was not requested in this call.
     pub last_calls: Option<LastCalls>,
     /// `total_heap_size`: total heap size in words (includes off-heap).
     pub total_heap_size: Option<u64>,

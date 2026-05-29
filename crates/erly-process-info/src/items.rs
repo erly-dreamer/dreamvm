@@ -68,7 +68,7 @@ pub enum Item {
     Catchlevel,
     /// `backtrace` -- `binary()` (raw call stack; potentially expensive).
     Backtrace,
-    /// `last_calls` -- `false | [{M, F, A}]`.
+    /// `last_calls` -- `false | [send | receive | timeout | {M, F, A}]`.
     LastCalls,
     /// `total_heap_size` -- `non_neg_integer()` (words; includes off-heap).
     TotalHeapSize,

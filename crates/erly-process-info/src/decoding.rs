@@ -25,7 +25,7 @@ use erly_symbols::{Atom, Pid};
 
 use crate::error::TermDescription;
 use crate::types::{
-    BinaryRef, DictionaryEntry, GarbageCollection, LastCalls, LinkTarget, MaxHeapSize,
+    BinaryRef, DictionaryEntry, GarbageCollection, LastCall, LastCalls, LinkTarget, MaxHeapSize,
     MessageQueueData, Mfa, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo, ProcessPriority,
     ProcessStatus, StackFrame, StackFrameArity, Suspending,
 };
@@ -707,7 +707,12 @@ fn decode_binary_refs(t: &Term, call: &'static str) -> Result<Vec<BinaryRef>, Pr
     Ok(out)
 }
 
-/// `last_calls`: `false | [{M, F, A}]`.
+/// `last_calls`: `false | [send | receive | timeout | {M, F, A}]`.
+///
+/// OTP emits the bare atoms `send`, `receive`, and `timeout` for the
+/// built-in pseudo-operations alongside `{M, F, A}` tuples for ordinary
+/// calls. See `erl_bif_info.c` lines 2216-2221. The `mfa()` spec in
+/// `erlang.erl` is incomplete.
 fn decode_last_calls(t: &Term, call: &'static str) -> Result<LastCalls, ProcessInfoError> {
     match t {
         Term::Atom(a) if a.as_str() == "false" => Ok(LastCalls::Disabled),
@@ -715,7 +720,13 @@ fn decode_last_calls(t: &Term, call: &'static str) -> Result<LastCalls, ProcessI
             let frames = expect_list(t, Item::LastCalls, call)?;
             let mut v = Vec::with_capacity(frames.len());
             for f in frames {
-                v.push(decode_mfa(f, Item::LastCalls, call)?);
+                let entry = match f {
+                    Term::Atom(a) if a.as_str() == "send" => LastCall::Send,
+                    Term::Atom(a) if a.as_str() == "receive" => LastCall::Receive,
+                    Term::Atom(a) if a.as_str() == "timeout" => LastCall::Timeout,
+                    _ => LastCall::Mfa(decode_mfa(f, Item::LastCalls, call)?),
+                };
+                v.push(entry);
             }
             Ok(LastCalls::Enabled(v))
         }

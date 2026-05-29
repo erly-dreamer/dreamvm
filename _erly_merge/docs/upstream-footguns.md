@@ -747,6 +747,26 @@ lives in our code (or "N/A: documented only").
   guard rather than monitoring; Erlang's idiomatic answer is
   `monitor`, but the racy shape is what reaches for it first.
 
+### `erlang:process_info/1,2` `last_calls` emits bare atoms, not only `{M,F,A}`
+
+- **Audit:** are you decoding a `last_calls` reply and expecting only
+  `{M, F, A}` tuples in the list? Does your type representation admit
+  `send`, `receive`, and `timeout` as first-class entries?
+- **What bit us:** `erlang.erl` documents the type as `false | [mfa()]`,
+  but `erl_bif_info.c` lines 2216-2221 emit the bare atoms `send`,
+  `receive`, and `timeout` for the built-in pseudo-operations. Any
+  process with call saving enabled that performed a send, receive, or
+  timeout since `process_flag(save_calls, N)` was set will produce a
+  list containing these atoms; decoding only tuples makes the whole
+  reply fail.
+- **Mitigation:** represent each list entry as a union type
+  (`LastCall::Mfa | Send | Receive | Timeout`); in the decoder, match
+  the bare atom before falling through to `decode_mfa`. See
+  `crates/erly-process-info/src/types.rs` (`LastCall`) and
+  `crates/erly-process-info/src/decoding.rs` (`decode_last_calls`).
+- **Filed upstream?** The `erlang.erl` type spec is wrong; worth
+  filing an OTP doc clarification.
+
 ---
 
 ## OTP behaviour and supervision semantics

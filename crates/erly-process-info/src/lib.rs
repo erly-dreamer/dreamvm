@@ -37,7 +37,7 @@ pub use encoding::{
 pub use error::{ProcessInfoError, TermDescription};
 pub use items::Item;
 pub use types::{
-    BinaryRef, DictionaryEntry, GarbageCollection, LastCalls, LinkTarget, MaxHeapSize,
+    BinaryRef, DictionaryEntry, GarbageCollection, LastCall, LastCalls, LinkTarget, MaxHeapSize,
     MessageQueueData, Mfa, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo, ProcessPriority,
     ProcessStatus, StackFrame, StackFrameArity, Suspending,
 };

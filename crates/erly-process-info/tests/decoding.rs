@@ -17,7 +17,7 @@
 use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term};
 use erly_process_info::{
-    Item, LastCalls, MessageQueueData, ProcessInfo, ProcessInfoError, ProcessPriority,
+    Item, LastCall, LastCalls, MessageQueueData, ProcessInfo, ProcessInfoError, ProcessPriority,
     ProcessStatus, parse_process_info_reply, parse_processes_reply,
 };
 use erly_symbols::{Pid, Port};
@@ -1025,6 +1025,45 @@ fn last_calls_bad_frame() {
             ..
         }
     ));
+}
+
+#[test]
+fn last_calls_bare_atoms_decoded() {
+    // OTP emits bare atoms `send`, `receive`, `timeout` as well as `{M,F,A}`
+    // tuples; all must decode without error (erl_bif_info.c:2216-2221).
+    let frame = Term::Tuple(vec![atom_term("m"), atom_term("f"), Term::SmallInteger(1)]);
+    let list = Term::List {
+        elements: vec![atom_term("send"), frame, atom_term("receive")],
+        tail: Box::new(Term::Nil),
+    };
+    let reply = proplist_reply("last_calls", list);
+    let info = query_one(Item::LastCalls, reply).unwrap();
+    match &info.last_calls {
+        Some(LastCalls::Enabled(frames)) => {
+            assert_eq!(frames.len(), 3);
+            assert_eq!(frames[0], LastCall::Send);
+            assert!(matches!(frames[1], LastCall::Mfa(_)));
+            assert_eq!(frames[2], LastCall::Receive);
+        }
+        other => panic!("expected LastCalls::Enabled, got {other:?}"),
+    }
+}
+
+#[test]
+fn last_calls_timeout_bare_atom_decoded() {
+    let list = Term::List {
+        elements: vec![atom_term("timeout")],
+        tail: Box::new(Term::Nil),
+    };
+    let reply = proplist_reply("last_calls", list);
+    let info = query_one(Item::LastCalls, reply).unwrap();
+    match &info.last_calls {
+        Some(LastCalls::Enabled(frames)) => {
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0], LastCall::Timeout);
+        }
+        other => panic!("expected LastCalls::Enabled([Timeout]), got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
