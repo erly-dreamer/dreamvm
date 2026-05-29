@@ -746,16 +746,12 @@ impl DreamNode {
             _ => return Err(NodeCoordError::NotListening),
         };
         let (node, conn) = acceptor.accept_peer(listener).await?;
-        self.pool.insert(
-            node.clone(),
-            PooledPeer {
-                conn,
-                direction: PeerDirection::Inbound,
-            },
-        );
-        // The acceptor/listener &mut borrows end here; the pg-host hook borrows
-        // `&self`, so it must run after the match-bound borrows are released.
-        self.notify_pg_peer_connected(&node);
+        // The acceptor/listener &mut borrows end here; `fold_peer` + the pg-host
+        // hook borrow `&mut self`/`&self`, so they run after the match borrows
+        // are released. `fold_peer` applies the simultaneous-connect tiebreak.
+        if self.fold_peer(node.clone(), conn, PeerDirection::Inbound) {
+            self.notify_pg_peer_connected(&node);
+        }
         self.flush_pg_outbound().await?;
         Ok(node)
     }
@@ -813,14 +809,12 @@ impl DreamNode {
 
             match next {
                 Some((node, conn)) => {
-                    self.pool.insert(
-                        node.clone(),
-                        PooledPeer {
-                            conn,
-                            direction: PeerDirection::Inbound,
-                        },
-                    );
-                    self.notify_pg_peer_connected(&node);
+                    // `fold_peer` applies the simultaneous-connect tiebreak (it
+                    // returns false if the pooled connection won, in which case
+                    // we skip the pg hook but still record the accepted name).
+                    if self.fold_peer(node.clone(), conn, PeerDirection::Inbound) {
+                        self.notify_pg_peer_connected(&node);
+                    }
                     self.flush_pg_outbound().await?;
                     accepted.push(node);
                 }
@@ -913,20 +907,95 @@ impl DreamNode {
     /// The off-tick twin of the pool insert in [`accept_one`](Self::accept_one):
     /// the handshake already ran on the task, so this only does the
     /// single-threaded pool bookkeeping. Call after `reattach_acceptor`.
+    ///
+    /// Applies the simultaneous-connect tiebreak (see
+    /// [`fold_peer`](Self::fold_peer)): in a seeded mesh A-dials-B races
+    /// B-dials-A, so both an inbound and an outbound connection to the same peer
+    /// can complete at once. Folding deterministically keeps exactly one and
+    /// drops the loser cleanly -- no spurious nodedown.
     pub async fn register_inbound_peer(
         &mut self,
         node: String,
         conn: PeerConnection,
     ) -> Result<(), NodeCoordError> {
+        if self.fold_peer(node.clone(), conn, PeerDirection::Inbound) {
+            self.notify_pg_peer_connected(&node);
+        }
+        self.flush_pg_outbound().await
+    }
+
+    /// Fold a freshly-established connection into the pool, applying OTP's
+    /// deterministic simultaneous-connect tiebreak. Returns `true` if the
+    /// incoming connection was kept (so the caller fires the pg peer-connected
+    /// hook), `false` if it was dropped in favour of the one already pooled.
+    ///
+    /// # Simultaneous connect
+    ///
+    /// In a seeded mesh every node dials every other on boot, so A-dials-B races
+    /// B-dials-A: both handshakes complete and, without arbitration, the second
+    /// `pool.insert` would overwrite the first -- closing the loser's socket, so
+    /// the peer sees an EOF, fires a spurious `{nodedown, Node}`, and re-dials.
+    /// That nodedown churn would corrupt the cluster's nodedown/Presence view.
+    ///
+    /// OTP resolves this deterministically in `net_kernel` /
+    /// `dist_util:mark_pending`: when an inbound accept meets an already-pending
+    /// outbound for the same node, the node whose own name sorts GREATER keeps
+    /// its outgoing connection and rejects the incoming (`nok_pending`); the
+    /// lesser-named node switches to the incoming. Net effect: the surviving link
+    /// is always **the greater-named node's outbound = the lesser-named node's
+    /// inbound**. Both ends compute the same answer, so they keep the same
+    /// physical connection and the loser is the one *both* ends discard -- the
+    /// close is never observed on a surviving connection, so no nodedown fires.
+    ///
+    /// This mirrors that at fold time (DREAM has no `pending` state -- handshakes
+    /// complete before insert): when a connection to `node` already exists with
+    /// the *opposite* direction, keep the one whose dialer is the greater-named
+    /// node and drop the other. A same-direction collision is a stale-socket
+    /// reconnect (the old one is dead); the incoming replaces it. The dropped
+    /// `PooledPeer` closes its socket on drop, but it is never routed through
+    /// [`poll_all`](Self::poll_all)'s close path, so dropping it emits no
+    /// nodedown.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl` `handle_info({_, {accept_pending, ...}})`
+    /// (`MyNode > Node` -> `nok_pending`, else remark to the incoming) +
+    /// `lib/kernel/src/dist_util.erl` `mark_pending`/`ok_simultaneous`.
+    fn fold_peer(&mut self, node: String, conn: PeerConnection, incoming: PeerDirection) -> bool {
+        if let Some(existing) = self.pool.get(&node) {
+            // Same direction = stale-socket reconnect: the old connection is dead,
+            // the incoming supersedes it (OTP's `state=up` reconnect path). Keep
+            // the incoming.
+            if existing.direction != incoming && !self.incoming_wins_simultaneous(&node, incoming) {
+                // Lost the tiebreak: keep the pooled connection, drop the
+                // incoming `conn` here (its socket closes on drop -- the peer is
+                // discarding the same physical link, so no nodedown).
+                return false;
+            }
+        }
         self.pool.insert(
-            node.clone(),
+            node,
             PooledPeer {
                 conn,
-                direction: PeerDirection::Inbound,
+                direction: incoming,
             },
         );
-        self.notify_pg_peer_connected(&node);
-        self.flush_pg_outbound().await
+        true
+    }
+
+    /// The simultaneous-connect tiebreak: should the `incoming` connection (of a
+    /// direction opposite to the pooled one) win? Keeps the **greater-named
+    /// node's outbound** (= the lesser-named node's inbound), matching OTP's
+    /// `MyNode > Node` rule. Both ends compute the same surviving link.
+    fn incoming_wins_simultaneous(&self, peer_node: &str, incoming: PeerDirection) -> bool {
+        let i_am_greater = self.local_name.as_str() > peer_node;
+        match incoming {
+            // My outbound wins iff I am the greater-named node.
+            PeerDirection::Outbound => i_am_greater,
+            // My inbound (the peer dialed me) wins iff the peer is greater,
+            // i.e. I am the lesser-named node.
+            PeerDirection::Inbound => !i_am_greater,
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -942,9 +1011,12 @@ impl DreamNode {
     ///    tagged [`PeerDirection::Outbound`] for subsequent sends and polls --
     ///    the same pool that holds inbound-accepted peers.
     ///
-    /// If a connection to this peer already exists it is replaced (the old entry
-    /// is dropped, closing its socket). This matches OTP's reconnect semantics: a
-    /// new connection supersedes a stale one.
+    /// If a connection to this peer already exists, the simultaneous-connect
+    /// tiebreak decides which survives (see [`fold_peer`](Self::fold_peer)): an
+    /// opposite-direction collision (the peer dialed us at the same moment) keeps
+    /// the greater-named node's outbound and drops the loser cleanly; a
+    /// same-direction collision is a stale-socket reconnect the new connection
+    /// supersedes.
     ///
     /// # OTP citation
     ///
@@ -962,14 +1034,9 @@ impl DreamNode {
             }
         })?;
 
-        self.pool.insert(
-            peer_node.to_owned(),
-            PooledPeer {
-                conn,
-                direction: PeerDirection::Outbound,
-            },
-        );
-        self.notify_pg_peer_connected(peer_node);
+        if self.fold_peer(peer_node.to_owned(), conn, PeerDirection::Outbound) {
+            self.notify_pg_peer_connected(peer_node);
+        }
         // Flush any outbound sends already queued by the host (e.g. from a
         // prior peer's exchange). The discover probe just fired is produced
         // asynchronously and lands on a later `poll_all` drain.
@@ -1718,7 +1785,7 @@ mod tests {
 
     use dreamvm_distribution::NodeDownCause;
 
-    use super::DreamNode;
+    use super::{DreamNode, PeerDirection};
     use crate::error::NodeCoordError;
 
     // -----------------------------------------------------------------------
@@ -2193,5 +2260,68 @@ mod tests {
             }
             other => panic!("expected atom `{expected}`; got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Simultaneous-connect tiebreak (OTP MyNode > Node arbitration)
+    // -----------------------------------------------------------------------
+
+    fn named_node(name: &str, at: &Arc<AtomTable>) -> DreamNode {
+        DreamNode::start(name, "testcookie", Arc::clone(at)).expect("valid node name")
+    }
+
+    /// The greater-named node keeps its OUTBOUND and rejects an incoming
+    /// inbound; the lesser-named node keeps its INBOUND and would drop its own
+    /// outbound. The two ends therefore agree on the surviving physical link
+    /// (greater-node-outbound = lesser-node-inbound).
+    #[test]
+    fn simultaneous_tiebreak_is_symmetric_and_deterministic() {
+        let at = atom_table();
+        // a@h < b@h lexicographically.
+        let a = named_node("a@h", &at);
+        let b = named_node("b@h", &at);
+
+        // Greater node b@h: its OUTBOUND to a@h wins; an incoming INBOUND from
+        // a@h loses.
+        assert!(
+            b.incoming_wins_simultaneous("a@h", PeerDirection::Outbound),
+            "greater node keeps its outbound"
+        );
+        assert!(
+            !b.incoming_wins_simultaneous("a@h", PeerDirection::Inbound),
+            "greater node drops the incoming inbound"
+        );
+
+        // Lesser node a@h: its INBOUND (b dialed it) wins; its own OUTBOUND to
+        // b@h loses.
+        assert!(
+            a.incoming_wins_simultaneous("b@h", PeerDirection::Inbound),
+            "lesser node keeps the inbound the greater node dialed"
+        );
+        assert!(
+            !a.incoming_wins_simultaneous("b@h", PeerDirection::Outbound),
+            "lesser node drops its own outbound"
+        );
+
+        // Cross-check: both ends keep the SAME physical link (b -> a). b keeps
+        // its outbound (b -> a); a keeps its inbound (b -> a). Consistent.
+        let b_keeps_outbound = b.incoming_wins_simultaneous("a@h", PeerDirection::Outbound);
+        let a_keeps_inbound = a.incoming_wins_simultaneous("b@h", PeerDirection::Inbound);
+        assert!(
+            b_keeps_outbound && a_keeps_inbound,
+            "the surviving link is greater-node-outbound = lesser-node-inbound on both ends"
+        );
+    }
+
+    /// The tiebreak never depends on which name is `self` vs `peer` beyond the
+    /// ordering: equal-prefixed names still resolve by the full string compare,
+    /// matching OTP's `MyNode > Node` term order on the node-name atoms.
+    #[test]
+    fn simultaneous_tiebreak_orders_by_full_node_name() {
+        let at = atom_table();
+        let lo = named_node("node1@host", &at);
+        // "node1@host" < "node2@host": lo keeps its inbound from the greater peer.
+        assert!(lo.incoming_wins_simultaneous("node2@host", PeerDirection::Inbound));
+        assert!(!lo.incoming_wins_simultaneous("node2@host", PeerDirection::Outbound));
     }
 }

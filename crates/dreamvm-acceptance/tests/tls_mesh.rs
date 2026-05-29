@@ -7,13 +7,17 @@
 //! fires `{nodedown, Node}` at the dist-link (net_kernel) level rather than just
 //! disappearing from EPMD.
 //!
-//! This test upgrades the assertion to the MESH level, in-process, because the
+//! These tests upgrade the assertion to the MESH level, in-process, because the
 //! spawned daemons expose no control-plane RPC to read their pool from outside.
-//! It stands up three REAL [`DreamNode`]s -- mutual-TLS dist, visible, each
-//! registered with a private EPMD -- and connects them into a full mesh using
-//! the real dist primitives: a dialer's `connect` (the initiator side
-//! `dial_seeds` drives in the daemon) raced against the target's `accept_one`
-//! (the inbound TLS handshake the daemon runs off-tick). It then asserts:
+//! They stand up REAL [`DreamNode`]s -- mutual-TLS dist, visible, each
+//! registered with a private EPMD -- and connect them using the SAME primitives
+//! the daemon drives: `dial_seeds` for the outbound side, and the C8 off-tick
+//! path (`detach_acceptor` -> spawned `InboundAcceptor::accept` ->
+//! `reattach_acceptor` + `register_inbound_peer`) for the inbound TLS handshake
+//! -- NOT the older C3 `accept_one`, so the C8 seam has real default-test
+//! coverage here.
+//!
+//! `three_node_tls_mesh_forms_converges_and_nodedowns` asserts:
 //!
 //! 1. **`nodes/0` converges over the wire.** Each node's `nodes()` (the visible
 //!    set) lists the OTHER TWO, established over real loopback mutual-TLS dist
@@ -24,18 +28,25 @@
 //!    `{nodedown, m2@...}` to a `monitor_nodes` subscriber -- the net_kernel
 //!    nodedown (C4), distinct from the EPMD-level drop G1a observed.
 //!
+//! `simultaneous_connect_converges_to_one_link_no_spurious_nodedown` covers the
+//! seeded-mesh boot race: two nodes dialing each other AT THE SAME INSTANT
+//! converge to exactly ONE connection each, with NO spurious `{nodedown}`, via
+//! the OTP `MyNode > Node` tiebreak (`DreamNode::fold_peer`).
+//!
 //! Everything here is real: real TLS sockets, real EPMD, real dist handshakes,
 //! real `DreamNode` routing. No mocking (ADR 0008 spirit). Self-skips when
 //! `epmd` is not runnable (headless-CI convention).
 //!
-//! Run (single-threaded -- it binds dist sockets + a private EPMD):
+//! Run (single-threaded -- they bind dist sockets + a private EPMD):
 //!   cargo test -p dreamvm-acceptance --test tls_mesh -- --test-threads=1
 //!
 //! # OTP reference
 //!
 //! `lib/kernel/src/net_kernel.erl`: `nodes/0` enumerates the `connections`
 //! table (the dist mesh, not EPMD); `monitor_nodes` subscribers get `{nodedown,
-//! Node}` when a dist connection drops (`erts_do_net_exits`).
+//! Node}` when a dist connection drops (`erts_do_net_exits`); the
+//! simultaneous-connect tiebreak is the `accept_pending` handler's `MyNode >
+//! Node` arbitration + `dist_util:mark_pending`.
 
 mod harness;
 
@@ -113,6 +124,28 @@ impl MeshNode {
             _ => Vec::new(),
         }
     }
+
+    /// Accept ONE inbound peer through the real C8 off-tick path -- the exact
+    /// sequence `daemon_cmd::run_until_signal` drives: detach the acceptor onto
+    /// an owned task, run the full TLS handshake to completion there (off any
+    /// tick budget), then reattach + fold the peer in with the
+    /// simultaneous-connect tiebreak. Exercises the C8 seam under the default
+    /// test sweep (the old `accept_one` C3 path did not).
+    async fn accept_off_tick(&mut self) {
+        let Some(acceptor) = self.node.detach_acceptor() else {
+            return;
+        };
+        // Spawn it, exactly like the daemon (the handshake runs on its own task).
+        let handle = tokio::spawn(acceptor.accept());
+        let (acceptor, result) = handle.await.expect("accept task joins");
+        self.node.reattach_acceptor(acceptor);
+        if let Ok((peer, conn)) = result {
+            self.node
+                .register_inbound_peer(peer, conn)
+                .await
+                .expect("register inbound peer");
+        }
+    }
 }
 
 /// The triple of PEM paths for node `idx`.
@@ -124,10 +157,11 @@ fn leaf_paths(pki: &ClusterPki, idx: usize) -> (&Path, &Path, &Path) {
     )
 }
 
-/// Establish one mesh link: `dialer` dials `target` (the C9 outbound side)
-/// while `target` accepts (the C8 inbound TLS handshake), concurrently. The two
-/// `&mut MeshNode`s are disjoint, so `join!` drives both sides of the one
-/// handshake at once -- the dial would otherwise hang waiting for the acceptor.
+/// Establish one mesh link: `dialer` dials `target` (the C9 `dial_seeds`
+/// outbound side) while `target` accepts through the real C8 off-tick path,
+/// concurrently. The two `&mut MeshNode`s are disjoint, so `join!` drives both
+/// sides of the one handshake at once -- the dial would otherwise hang waiting
+/// for the acceptor.
 async fn link(dialer: &mut MeshNode, target: &mut MeshNode) {
     let target_name = target.name.clone();
     let dial = async {
@@ -136,8 +170,8 @@ async fn link(dialer: &mut MeshNode, target: &mut MeshNode) {
             .dial_seeds(std::slice::from_ref(&target_name), &mut dialer.proc_table)
             .await
     };
-    let accept = async { target.node.accept_one().await };
-    let (dial_out, accepted) = tokio::join!(dial, accept);
+    let accept = target.accept_off_tick();
+    let (dial_out, ()) = tokio::join!(dial, accept);
     assert!(
         dial_out.failed.is_empty(),
         "{} -> {} dial must succeed over TLS: {:?}",
@@ -145,7 +179,6 @@ async fn link(dialer: &mut MeshNode, target: &mut MeshNode) {
         target_name,
         dial_out.failed
     );
-    accepted.expect("target must accept the inbound TLS handshake");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -285,6 +318,124 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
 
     // Teardown.
     for mn in &mut nodes {
+        for peer in mn.node.nodes_connected() {
+            mn.node.disconnect(&peer).await;
+        }
+        mn.node.stop_listening();
+    }
+}
+
+/// Simultaneous connect: two nodes dial each other AND accept at the same
+/// instant (the seeded-mesh boot race). The OTP `MyNode > Node` tiebreak must
+/// converge them to EXACTLY ONE connection each, with NO spurious `{nodedown}`.
+///
+/// Routed through the real C8 off-tick path on both sides: each node detaches
+/// its acceptor onto a spawned task (so its `dial_seeds` can run concurrently),
+/// the two dials race the two accepts, then each node reattaches + folds its
+/// accepted peer in via `register_inbound_peer` (which applies the tiebreak in
+/// `fold_peer`). Both ends keep the greater-named node's outbound = the
+/// lesser-named node's inbound, so the loser link is the one *both* discard --
+/// its close is never seen on a survivor, so no nodedown fires.
+#[tokio::test(flavor = "multi_thread")]
+async fn simultaneous_connect_converges_to_one_link_no_spurious_nodedown() {
+    if !epmd_available() {
+        return;
+    }
+    let Some(epmd) = EpmdGuard::start() else {
+        eprintln!("SKIP: could not start a private epmd");
+        return;
+    };
+    let epmd_addr: SocketAddr = epmd.address().parse().expect("epmd addr parses");
+    let pki = ClusterPki::generate("simul", NODE_NAMES.len());
+
+    let (c0, k0, ca) = leaf_paths(&pki, 0);
+    let mut n1 = MeshNode::start(NODE_NAMES[0], epmd_addr, c0, k0, ca).await;
+    let (c1, k1, _) = leaf_paths(&pki, 1);
+    let mut n2 = MeshNode::start(NODE_NAMES[1], epmd_addr, c1, k1, ca).await;
+
+    // Subscribe each node's mesh_rx to node-down events so a spurious nodedown
+    // during the connect race would land in a mailbox we can inspect.
+    let rx1 = n1.spawn_registered("mesh_rx");
+    let rx2 = n2.spawn_registered("mesh_rx");
+    n1.node.monitor_nodes(&rx1, false, false);
+    n2.node.monitor_nodes(&rx2, false, false);
+
+    // Detach both acceptors onto spawned tasks so each node's dial can run
+    // concurrently with its own accept (the daemon's exact shape).
+    let acc1 = n1.node.detach_acceptor().expect("n1 listening");
+    let acc2 = n2.node.detach_acceptor().expect("n2 listening");
+    let accept1 = tokio::spawn(acc1.accept());
+    let accept2 = tokio::spawn(acc2.accept());
+
+    // Both nodes dial each other AT THE SAME TIME (the boot race).
+    let seed2 = vec![NODE_NAMES[1].to_string()];
+    let seed1 = vec![NODE_NAMES[0].to_string()];
+    let dial1 = n1.node.dial_seeds(&seed2, &mut n1.proc_table);
+    let dial2 = n2.node.dial_seeds(&seed1, &mut n2.proc_table);
+    let (out1, out2) = tokio::join!(dial1, dial2);
+    assert!(out1.failed.is_empty(), "n1 dial failed: {:?}", out1.failed);
+    assert!(out2.failed.is_empty(), "n2 dial failed: {:?}", out2.failed);
+
+    // Reattach + fold the accepted peers in (the tiebreak fires here).
+    let (a1, r1) = accept1.await.expect("accept1 joins");
+    n1.node.reattach_acceptor(a1);
+    if let Ok((peer, conn)) = r1 {
+        n1.node.register_inbound_peer(peer, conn).await.unwrap();
+    }
+    let (a2, r2) = accept2.await.expect("accept2 joins");
+    n2.node.reattach_acceptor(a2);
+    if let Ok((peer, conn)) = r2 {
+        n2.node.register_inbound_peer(peer, conn).await.unwrap();
+    }
+
+    // Each node converged to EXACTLY ONE connection to the other.
+    assert_eq!(
+        n1.node.nodes_connected(),
+        vec![NODE_NAMES[1].to_string()],
+        "n1 must hold exactly one connection (to n2) after the simultaneous connect"
+    );
+    assert_eq!(
+        n2.node.nodes_connected(),
+        vec![NODE_NAMES[0].to_string()],
+        "n2 must hold exactly one connection (to n1) after the simultaneous connect"
+    );
+
+    // Both ends agree on the surviving direction: NODE_NAMES[1] (n2) > [0] (n1),
+    // so the greater node n2 keeps its OUTBOUND and n1 keeps its INBOUND.
+    assert_eq!(
+        n2.node.peer_direction(NODE_NAMES[0]),
+        Some(dreamvm_node::PeerDirection::Outbound),
+        "greater-named n2 keeps its outbound"
+    );
+    assert_eq!(
+        n1.node.peer_direction(NODE_NAMES[1]),
+        Some(dreamvm_node::PeerDirection::Inbound),
+        "lesser-named n1 keeps the inbound n2 dialed"
+    );
+
+    // Drain both nodes for a while: the discarded loser link's close must NOT
+    // surface as a {nodedown} on either survivor. Poll generously so a stray
+    // close would have time to be observed if the tiebreak were wrong.
+    for _ in 0..50 {
+        let _ = n1.node.poll_all(&mut n1.proc_table).await;
+        let _ = n2.node.poll_all(&mut n2.proc_table).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for (mn, who) in [(&n1, NODE_NAMES[0]), (&n2, NODE_NAMES[1])] {
+        let down = mn.mailbox_of("mesh_rx").iter().any(|m| {
+            matches!(&m.0, Repr::Tuple(e) if !e.is_empty()
+                && matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "nodedown"))
+        });
+        assert!(
+            !down,
+            "node {who} must NOT see a spurious nodedown after a simultaneous connect"
+        );
+    }
+    // And the surviving link is alive: each still lists the other.
+    assert_eq!(n1.node.connection_count(), 1);
+    assert_eq!(n2.node.connection_count(), 1);
+
+    for mn in [&mut n1, &mut n2] {
         for peer in mn.node.nodes_connected() {
             mn.node.disconnect(&peer).await;
         }
