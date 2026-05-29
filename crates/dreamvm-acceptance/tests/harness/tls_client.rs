@@ -1,0 +1,166 @@
+//! Real TLS client helpers for the harness.
+//!
+//! Two uses:
+//!
+//! 1. **Dist-TLS liveness** (`dist_tls_handshake_ok`): bring up a real DREAM
+//!    TLS *initiator* (`DistClient::with_tls`) and dial a daemon by its
+//!    EPMD-registered node name over mutual TLS. DREAM's acceptor performs the
+//!    TLS handshake and the Erlang dist handshake as one atomic operation, so
+//!    only a genuine DREAM (or OTP) initiator can complete it -- a raw TLS-only
+//!    socket cannot. A successful `connect_peer` therefore proves the daemon is
+//!    serving `-proto_dist inet_tls` end to end into the real process: EPMD
+//!    `port_please` -> TLS handshake (mutual-auth, cert chains to the shared CA)
+//!    -> dist handshake. This is C5's `tls_mutual_auth_roundtrip` pattern,
+//!    carried across an OS-process boundary into the spawned daemon.
+//!
+//! 2. **Client-facing HTTPS connectivity** (`https_connect`): the G1b seam.
+//!    A raw `tokio-rustls` client that opens a TLS connection to a node's
+//!    client-facing HTTPS port (the Phoenix endpoint, once B1b boots it). Today
+//!    the endpoint runs `server: false`, so nothing listens -- `https_connect`
+//!    returns the connect error and the G1b test treats that as the documented
+//!    "endpoint not yet serving" pending state rather than faking a mount.
+//!
+//! Both paths use the `ring` rustls provider (matching the dist-TLS stack) so
+//! the harness and the VM agree on the crypto backend.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_distribution::{DistClient, DistTlsConfig};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
+
+use super::EPMD_PORT;
+
+/// Dial `peer_node` (an EPMD-registered daemon) as a real DREAM TLS initiator,
+/// over mutual TLS configured against the shared CA. Returns `true` if the full
+/// TLS + dist handshake completed -- the proof the daemon serves TLS dist.
+///
+/// `cert_pem` / `key_pem` are this initiator's client identity (any leaf that
+/// chains to `ca_pem`; the harness reuses a node dist leaf). The initiator's
+/// own node name is `dream_tls_probe@127.0.0.1`, a transient hidden node.
+pub async fn dist_tls_handshake_ok(
+    peer_node: &str,
+    ca_pem: &Path,
+    cert_pem: &Path,
+    key_pem: &Path,
+) -> bool {
+    let tls = DistTlsConfig::mutual_auth(cert_pem, key_pem, ca_pem);
+    let epmd = std::net::SocketAddr::from(([127, 0, 0, 1], EPMD_PORT));
+    let client = match DistClient::with_epmd(
+        "dream_tls_probe@127.0.0.1",
+        super::COOKIE,
+        Arc::new(AtomTable::default()),
+        epmd,
+    ) {
+        Ok(c) => c.with_tls(tls),
+        Err(e) => {
+            eprintln!("dist_tls_handshake_ok: building initiator failed: {e}");
+            return false;
+        }
+    };
+
+    // The daemon's accept loop budgets a short window per tick for the whole
+    // handshake, so a single dial may race the window. Retry a few times before
+    // concluding the node is unreachable; a dead node fails every attempt
+    // (EPMD `port_please` returns "not registered"), so retries do not mask a
+    // genuine crash.
+    let attempt = async {
+        for i in 0..8u32 {
+            match client.connect_peer(peer_node).await {
+                Ok(peer) => {
+                    let _ = peer.conn.close().await;
+                    return true;
+                }
+                Err(e) => {
+                    if i + 1 == 8 {
+                        eprintln!("dist_tls_handshake_ok: dialing {peer_node} failed: {e}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            }
+        }
+        false
+    };
+    match tokio::time::timeout(Duration::from_secs(15), attempt).await {
+        Ok(ok) => ok,
+        Err(_) => {
+            eprintln!("dist_tls_handshake_ok: dialing {peer_node} timed out");
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// G1b client-facing HTTPS seam
+// ---------------------------------------------------------------------------
+
+/// Build a mutual-capable `ClientConfig`: trust `ca_pem`, present `cert_pem` +
+/// `key_pem`. Returns `None` on any PEM/parse error.
+fn https_client_config(
+    ca_pem: &Path,
+    cert_pem: &Path,
+    key_pem: &Path,
+) -> Option<Arc<ClientConfig>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let mut roots = RootCertStore::empty();
+    let ca_bytes = std::fs::read(ca_pem).ok()?;
+    for cert in rustls_pemfile::certs(&mut ca_bytes.as_slice()) {
+        roots.add(cert.ok()?).ok()?;
+    }
+    let cert_bytes = std::fs::read(cert_pem).ok()?;
+    let chain: Vec<_> = rustls_pemfile::certs(&mut cert_bytes.as_slice())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let key_bytes = std::fs::read(key_pem).ok()?;
+    let key = rustls_pemfile::private_key(&mut key_bytes.as_slice())
+        .ok()
+        .flatten()?;
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key)
+        .ok()?;
+    Some(Arc::new(config))
+}
+
+/// G1b seam: attempt to open a TLS connection to a node's client-facing HTTPS
+/// port. Returns `Ok(())` if the TLS handshake completed (the Phoenix endpoint
+/// is serving over HTTPS), or `Err(reason)` otherwise.
+///
+/// Until B1b boots the Phoenix app, the endpoint runs `server: false` and
+/// nothing listens on the HTTPS port, so this returns `Err`. The G1b test
+/// records that as the documented pending state -- it does NOT fake a response.
+/// Once B1b lands, flip the endpoint to `server: true`, fill the `https:` cert
+/// block, and this helper begins returning `Ok`, at which point the HTTP /
+/// WebSocket request leg can be layered on top of the established TLS stream.
+pub async fn https_connect(
+    port: u16,
+    ca_pem: &Path,
+    client_cert: &Path,
+    client_key: &Path,
+) -> Result<(), String> {
+    let Some(config) = https_client_config(ca_pem, client_cert, client_key) else {
+        return Err("could not build TLS client config".to_string());
+    };
+    let connector = TlsConnector::from(config);
+    let server_name =
+        ServerName::try_from("localhost").map_err(|e| format!("bad server name: {e}"))?;
+    let attempt = async {
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map_err(|e| format!("tcp connect: {e}"))?;
+        connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| format!("tls handshake: {e}"))?;
+        Ok::<(), String>(())
+    };
+    match tokio::time::timeout(Duration::from_secs(5), attempt).await {
+        Ok(res) => res,
+        Err(_) => Err("timed out connecting to HTTPS port".to_string()),
+    }
+}

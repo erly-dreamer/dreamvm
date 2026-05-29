@@ -349,6 +349,11 @@ fn cmd_check_layers() -> Result<(), String> {
         "dreamvm-test-harness",
         "dreamvm-test-fixtures",
         "dreamvm-bif-macro",
+        // v0.5 G1: the whole-system acceptance harness. It links no runtime
+        // crate -- it drives the shipped `dreamvm-cli` binary as OS processes
+        // and speaks the wire over real sockets -- so it sits outside the
+        // runtime layer graph, like the other test-infra crates above.
+        "dreamvm-acceptance",
     ]
     .iter()
     .copied()

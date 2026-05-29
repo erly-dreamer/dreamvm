@@ -61,3 +61,20 @@ acceptance-fixtures:
     cd acceptance/phoenix_app && mise exec -- mix deps.get
     cd acceptance/phoenix_app && MIX_ENV=prod mise exec -- mix compile
     @echo "Built acceptance app ebin under acceptance/phoenix_app/_build/"
+
+# v0.5 G1 acceptance harness: spawn a 3-node DREAM cluster (real OS processes)
+# over TLS dist and assert cluster-formation + crash-handling.
+#
+# This is a GATED stage, not part of `cargo test` / `just preflight`: it spawns
+# OS processes and binds the standard EPMD port (4369), so it is unsuitable for
+# the per-commit gate. The `dreamvm-acceptance` cluster test is behind
+# `--cfg acceptance`; the default test run never compiles or runs it.
+#
+# Steps: build the release `dreamvm-cli` (the daemon the harness spawns x3),
+# then run the cluster test with the `acceptance` cfg. The harness self-skips
+# (reports green with a reason) when `epmd`/the mise OTP toolchain is absent.
+# Run `mise install` first on a fresh box. G1b assertions (LiveView/PubSub/
+# Presence/hot-reload over HTTPS) are `#[ignore]`d pending B1b application boot.
+acceptance:
+    cargo build --release -p dreamvm-cli
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test cluster -- --test-threads=1

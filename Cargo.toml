@@ -50,6 +50,9 @@ members = [
     "crates/dreamvm-host-runtime",
     # v0.5 D2: cross-node hot reload 2PC coordinator (layer-9 sans-io state machine).
     "crates/dreamvm-code-server-cluster",
+    # v0.5 G1: whole-system acceptance harness (test-infra; spawns the dreamvm-cli
+    # binary as OS processes, links no runtime crate -- excluded from the layer map).
+    "crates/dreamvm-acceptance",
     # All crates -- runtime, binary, test infra, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time
@@ -164,3 +167,8 @@ ciborium = "0.2"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+# `--cfg acceptance` gates the v0.5 G1 whole-system acceptance harness
+# (`dreamvm-acceptance`) so the default `cargo test` never spawns OS processes
+# or binds the EPMD port. Register it workspace-wide so `clippy -D warnings`
+# does not flag it as an unexpected cfg.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)'] }

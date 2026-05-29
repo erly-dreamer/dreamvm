@@ -33,10 +33,18 @@ on:
   pull_request:
     branches:
       - main
+  # The G1 acceptance job is a GATED stage (it spawns 3 OS-process daemons and
+  # binds EPMD), so it runs on a nightly schedule + on-demand, NOT on every push.
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch: {}
 
 jobs:
   preflight:
     name: preflight
+    # Skip the per-push preflight on the scheduled run (the acceptance job
+    # carries it); run it on push / PR / manual dispatch as before.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
 
     steps:
@@ -83,3 +91,53 @@ jobs:
       - name: Run just preflight
         run: mise exec -- just preflight
         working-directory: ${{ github.workspace }}
+
+  # v0.5 G1 acceptance: spawn a 3-node DREAM cluster (real OS processes) over
+  # TLS dist and assert cluster-formation + crash-handling. GATED: runs on the
+  # nightly schedule and on manual dispatch only -- it spawns OS-process daemons
+  # and binds the standard EPMD port, so it is unsuitable for the per-push gate.
+  # The default `cargo test` never compiles this (it is behind `--cfg
+  # acceptance`); `just acceptance` builds the release CLI and runs it. The
+  # harness self-skips green when `epmd`/the mise OTP toolchain is unavailable.
+  acceptance:
+    name: acceptance (3-node cluster)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out dreamvm
+        uses: actions/checkout@v4
+
+      - name: Check out erly as sibling path dep
+        run: |
+          if [ -z "${{ vars.ERLY_REPO_URL }}" ]; then
+            echo "ERROR: repository variable ERLY_REPO_URL is not set."
+            echo "Set it under Settings -> Variables -> Actions, e.g.:"
+            echo "  ERLY_REPO_URL = https://github.com/<org>/erly"
+            exit 1
+          fi
+          git clone --depth 1 \
+            "${{ vars.ERLY_REPO_URL }}" \
+            "${{ github.workspace }}/../erly"
+
+      # mise installs the pinned BEAM toolchain (Erlang 28.3 supplies the `epmd`
+      # the harness's private daemon runs) and just (1.51.0).
+      - name: Install mise and pinned toolchain
+        uses: jdx/mise-action@v2
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "${{ github.workspace }} -> target"
+
+      # Build the release CLI + run the gated 3-process cluster test. The
+      # harness routes `epmd` through `mise exec` when ERLY_OTP_VERSION is set,
+      # matching the dist-test convention.
+      - name: Run just acceptance
+        run: mise exec -- just acceptance
+        working-directory: ${{ github.workspace }}
+        env:
+          ERLY_OTP_VERSION: "28.3"

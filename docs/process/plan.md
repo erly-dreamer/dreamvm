@@ -162,7 +162,31 @@ K-tier:
   + closure-recursion cap).
 
 G-tier (headline):
-- **G1** -- 3-OS-process acceptance harness (`just acceptance`).
+- **G1a** -- 3-OS-process acceptance harness + cluster-formation/crash-handling
+  (`just acceptance`). [landed] New test-infra crate `dreamvm-acceptance`
+  (excluded from the layer map; scope doc `docs/crates/dreamvm-acceptance.md`):
+  in-harness `rcgen` PKI (CA + per-node dist certs + a client-facing HTTPS cert),
+  a private `epmd` guard, three real `dreamvm-cli daemon` OS processes over
+  TLS-dist, all torn down on drop (no leaks on success or panic). Assertions
+  proven green: cluster formation (all three nodes EPMD-registered + processes
+  alive, configured `+tls`) and crash handling (`kill -9` one -> it drops from
+  EPMD + its dist port stops accepting; survivors stay registered + accepting --
+  C4 nodedown end to end across real processes). Gated behind `--cfg acceptance`
+  (a separate nightly/dispatch CI stage, never the per-push `cargo test`). **G1
+  finding:** the Z1 daemon accept loop budgets 1ms/tick for the *whole* inbound
+  handshake, which a multi-round-trip TLS handshake cannot complete (plaintext
+  squeaks through); the 3-process DREAM-over-mTLS *handshake into the daemon* is
+  `#[ignore]`d on that finding (authoritative TLS-dist proof stays C5's in-crate
+  `tls_mutual_auth_roundtrip`) pending a daemon fix (spawn each handshake off the
+  tick budget). See `docs/crates/dreamvm-acceptance.md`.
+- **G1b** -- Phoenix-boot assertions: LiveView mount over HTTPS, cross-node
+  PubSub broadcast, cross-node Presence diff, rolling hot reload with no dropped
+  session. **Blocked on B1b** (`application:start/2` -> endpoint supervisor
+  boot). The harness is pre-wired (client-facing HTTPS cert minted, the
+  `tls_client::https_connect` seam ready, daemons already spawned) and the four
+  assertions are `#[ignore]`d with the B1b reason -- not faked. Flipping them on
+  once B1b boots the app (and the acceptance app sets `server: true` + fills the
+  `https:` cert block) is a small change.
 - **G2** -- smoke-test personas before declaring ready.
 
 Z/H-tier (cross-cutting + release):

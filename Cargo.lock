@@ -699,6 +699,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-acceptance"
+version = "0.4.0"
+dependencies = [
+ "dreamvm-atom-table",
+ "dreamvm-distribution",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "dreamvm-application"
 version = "0.4.0"
 dependencies = [

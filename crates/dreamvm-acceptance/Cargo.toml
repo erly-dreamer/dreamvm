@@ -1,0 +1,43 @@
+[package]
+name = "dreamvm-acceptance"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "v0.5 G1 acceptance harness: spawns a 3-node DREAM cluster (real OS processes) over TLS dist and asserts cluster-formation + crash-handling"
+
+# Test-infra crate (ADR 0005 justification in docs/crates/dreamvm-acceptance.md):
+# it links no runtime crate -- it drives the real `dreamvm-cli` *binary* as OS
+# processes and speaks the wire over real sockets. It is excluded from the
+# xtask layer map (the `excluded` set) the same way `dreamvm-test-harness` is.
+# The library half holds the reusable harness building blocks (PKI, EPMD guard,
+# daemon spawn/teardown); the assertions live in the integration tests under
+# `tests/`, gated behind the `acceptance` cfg so the default `cargo test` does
+# not spawn OS processes.
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# In-harness PKI: a CA + per-node dist certs + a client-facing HTTPS cert.
+rcgen = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["process", "time", "rt-multi-thread", "macros", "net", "io-util"] }
+# Dist-TLS liveness probe: a real DREAM TLS *initiator* dials a spawned daemon
+# by its EPMD-registered node name over mutual TLS. DREAM's acceptor does the
+# TLS + dist handshake atomically, so a raw TLS socket cannot prove it -- only a
+# genuine DREAM initiator can. These are runtime crates, but consumed strictly
+# as test-only dev-dependencies (no link into a shipped artifact), so the crate
+# stays test-infra and exempt from the layer map.
+dreamvm-distribution = { path = "../dreamvm-distribution" }
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+# The HTTPS client-driver scaffolding (G1b seam): a raw TLS client that connects
+# to a node's client-facing port. Uses the same rustls provider the dist TLS
+# path links (ring) so the harness and the VM agree on crypto backends.
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+
+[lints]
+workspace = true
