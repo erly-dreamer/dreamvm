@@ -14,6 +14,8 @@
 //! - `handle_mailbox_event` dispatches `{code_call, Pid, {get_object_code, Mod}}`.
 //! - `handle_mailbox_event` silently ignores unrecognised messages.
 //! - `handle_mailbox_event` sends no reply for unrecognised `{code_call, Pid, Req}`.
+//! - `handle_mailbox_event` sends no reply for `is_loaded` over code_call
+//!   (OTP does not serve it over that protocol).
 //! - `with_node` returns `AlreadyRegistered` when called twice.
 
 use std::net::SocketAddr;
@@ -233,6 +235,53 @@ async fn handle_mailbox_event_unrecognised_request_sends_no_reply() {
     assert!(
         received.is_none(),
         "expected no reply for unrecognised request; got {received:?}"
+    );
+}
+
+/// `{code_call, Pid, {is_loaded, Mod}}` produces no outbound reply.
+///
+/// OTP's `code_server` never serves `is_loaded` over the `{code_call, ...}`
+/// protocol: `code:is_loaded/1` is a direct ETS lookup
+/// (`code.erl:755` -> `code_server:is_loaded/1` at `code_server.erl:75-79`),
+/// and `{is_loaded, Mod}` has no `handle_call/3` clause, so it falls to the
+/// catch-all that logs and returns `{noreply, S}` (code_server.erl:373-375).
+/// The host stays faithful: `is_loaded` over code_call falls through to the
+/// no-reply path. The direct `CodeHost::is_loaded` API remains the way to
+/// query loaded status.
+#[tokio::test]
+async fn handle_mailbox_event_is_loaded_over_code_call_sends_no_reply() {
+    let node = test_node();
+    let mut host = CodeHost::with_node(&node, vec![test_module()])
+        .await
+        .expect("creates ok");
+
+    let (caller_pid, mut caller_mailbox) = node
+        .spawn_local(erly_node_tokio::MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+
+    // {code_call, Pid, {is_loaded, mymod}} -- mymod IS in the table, so a
+    // first-classed is_loaded arm would reply {code_server, {file, _}}.
+    let request = Term::Tuple(vec![
+        Term::Atom(atom("is_loaded")),
+        Term::Atom(atom("mymod")),
+    ]);
+    let msg = Term::Tuple(vec![
+        Term::Atom(atom("code_call")),
+        Term::Pid(caller_pid),
+        request,
+    ]);
+    let event = MailboxEvent::Message(msg);
+    host.handle_mailbox_event(event, &node)
+        .await
+        .expect("dispatch should not error");
+
+    let received = caller_mailbox.try_recv().expect("mailbox channel open");
+    assert!(
+        received.is_none(),
+        "OTP code_server does not reply to is_loaded over code_call; got {received:?}"
     );
 }
 

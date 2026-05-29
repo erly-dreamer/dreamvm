@@ -37,10 +37,14 @@ for the wire-protocol contract.
   types are silently ignored.
 - `CodeHost::handle_node_events(&[NodeEvent], &Node) -> Result<(), CodeHostError>`
   (async) -- no-op convenience wrapper; signals flow through the mailbox.
-- Request handlers (sync free functions on `&self`; no I/O):
+- Request handlers (sync methods on `&self`; no I/O):
   - `get_object_code(&Atom) -> Term` -- `{Module, Binary, Filename}` on hit,
-    `error` on miss.
+    `error` on miss. Served over the `{code_call, ...}` protocol AND
+    callable directly.
   - `is_loaded(&Atom) -> Term` -- `{file, Filename}` on hit, `false` on miss.
+    Direct-API only: OTP's `code_server` does not serve `is_loaded` over the
+    `{code_call, ...}` protocol (see design notes), so the host does not
+    either.
 - Internal protocol reply: `{code_server, Reply}` sent via `Node::send`
   using `LocalPid` / `RemotePid` routing based on the caller's node atom.
 - Filename encoding as OTP charlist (codepoint list).
@@ -78,11 +82,23 @@ Same axes as `erly-code-host-blocking`, plus the mailbox-event note below:
 
 ## Design notes
 
-Same dispatch pattern as the blocking sibling: a private
-`dispatch_request(&Term) -> Term` helper handles both `get_object_code` and
-`is_loaded` requests; the internal-protocol path wraps the reply in
-`{code_server, Reply}` before sending. See
-`docs/crates/erly-code-host-blocking.md` for the full design notes and
+A private `dispatch_request(&Term) -> Option<Term>` helper maps an inbound
+`{code_call, ...}` request to a reply; the internal-protocol path wraps the
+reply in `{code_server, Reply}` before sending. `None` means no reply (the
+caller must not be answered), matching OTP's `code_server` catch-all which
+returns `{noreply, S}` for unrecognised calls (code_server.erl:373-375).
+
+Only `get_object_code` is dispatched over `{code_call, ...}`. This mirrors
+OTP's `code_server:handle_call/3` (code_server.erl:358-375), which serves
+`get_object_code` / `get_object_code_for_loading` / `stop` / `finish_loading`
+and nothing else. `code:is_loaded/1` is deliberately NOT a code_call op in
+OTP: it is a direct ETS lookup (code.erl:755 -> code_server.erl:75-79), so a
+real `code_server` would log-and-drop a `{code_call, _, {is_loaded, Mod}}`
+message with no reply. The host stays faithful -- `is_loaded` over code_call
+falls through to the no-reply path. Loaded status is queried via the direct
+`CodeHost::is_loaded` method.
+
+See `docs/crates/erly-code-host-blocking.md` for the full design notes and
 filename-encoding rationale.
 
 ### Drive loop integration

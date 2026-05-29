@@ -199,9 +199,19 @@ impl CodeHost {
             _ => return None,
         };
 
+        // Only `get_object_code` is served over the `{code_call, ...}`
+        // protocol, matching OTP's `code_server:handle_call/3`
+        // (code_server.erl:358-375): it has clauses for `get_object_code`,
+        // `get_object_code_for_loading`, `stop`, and `finish_loading`, and a
+        // catch-all that logs and returns `{noreply, S}` (no reply) for
+        // everything else. `code:is_loaded/1` is NOT a code_call op -- it is a
+        // direct ETS lookup (code.erl:755 -> code_server.erl:75-79), so a real
+        // code_server would not reply to `{code_call, _, {is_loaded, Mod}}`.
+        // We stay faithful: `is_loaded` over code_call falls through to the
+        // no-reply path here. Consumers query loaded status via the direct
+        // `CodeHost::is_loaded` method.
         match op.as_str() {
             "get_object_code" => Some(self.get_object_code(&module)),
-            "is_loaded" => Some(self.is_loaded(&module)),
             _ => None,
         }
     }
