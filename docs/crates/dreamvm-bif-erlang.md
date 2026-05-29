@@ -462,8 +462,9 @@ non-negative integer.
 
 ### `erlang:` time + `unique_integer` (in `src/stdlib.rs`)
 
-`system_time/0,1`, `time_offset/0,1`, `convert_time_unit/3`,
-`unique_integer/0,1`. DREAM's native time unit is nanosecond
+`monotonic_time/1`, `system_time/0,1`, `time_offset/0,1`,
+`convert_time_unit/3`, `unique_integer/0,1`. DREAM's native time unit is
+nanosecond
 (`1_000_000_000` Hz, matching OTP 28 on a 64-bit host; verified live:
 `convert_time_unit(1, second, native) = 1000000000`, and
 `perf_counter` resolves to the same).
@@ -475,12 +476,24 @@ non-negative integer.
   `i128` so sub-native conversions of nanosecond-magnitude
   `system_time` values do not overflow `i64` (OTP would use a bignum;
   `i128` yields the identical value for every result that fits `i64`).
+- `monotonic_time/1` is backed by `std::time::Instant` captured once at
+  the VM time epoch (a `OnceLock<TimeEpoch>` on first use). `Instant` is
+  truly monotonic (POSIX `CLOCK_MONOTONIC`), so the clock never moves
+  backward across an NTP step -- OTP's hard guarantee for monotonic time
+  (`erl_time_sup.c`; time-warp docs). The earlier `SystemTime::now()`
+  backing could regress under a wall-clock adjustment, making elapsed
+  math (LiveView intervals, `gen_server` timeouts, `proc_lib:stop/3`)
+  compute negative durations -- the bug B4's sweep surfaced.
 - `system_time/*` reports OS wall-clock via `std::time::SystemTime`
   (legitimate in VM crate code; the no-wall-clock rule applies to
-  workflow scripts). `time_offset/*` is 0 in all units: DREAM derives
-  both clocks from the same OS wall-clock, so monotonic == system in
-  native units (a documented single-node simplification; OTP's offset
-  is nonzero).
+  workflow scripts). `time_offset/*` returns the fixed offset captured
+  at the VM epoch in the requested unit: the wall-clock time at epoch
+  (monotonic reads ~0 there), so OTP's invariant
+  `system_time == monotonic_time + time_offset`
+  (`erl_time_sup.c`: `erl_stime = erl_mtime + time_offset`) holds. DREAM
+  is a no-time-warp node: the offset is constant for the VM's life. This
+  replaces the earlier placeholder `0` offset, which violated OTP's
+  contract (a large real offset).
 - `unique_integer/*` is backed by one process-global `AtomicI64`
   starting at 1, `fetch_add(1)` per call. A single shared counter
   satisfies all modifier sets at once: uniqueness (each value emitted
@@ -490,6 +503,19 @@ non-negative integer.
   modifier list (proper list of `positive`/`monotonic`; `badarg`
   otherwise).
 
+### `erlang:make_ref/0` (in `src/stdlib.rs`)
+
+Backed by one process-global `AtomicU64` starting at 1, `fetch_add(1)`
+per call; the unique 64-bit value is split into two 32-bit ID words
+(`ids[0]` = low, `ids[1]` = high) for DISPLAY / `NEWER_REFERENCE_EXT`
+wire shape only (`ids[2]` stays 0). Ref uniqueness is load-bearing --
+`gen_server` call tags and monitor refs are minted here, so a duplicate
+would let one reply satisfy the wrong call. The single-counter design
+replaces an earlier two-`AtomicU32` scheme (lo + a separate hi
+load/add at the `u32::MAX` boundary), which had a race window plus an
+off-by-one carry that could mint duplicate or non-monotonic refs under
+the future multi-scheduler -- the second bug B4's sweep surfaced.
+
 ### Test + oracle
 
 `tests/counters_bifs.rs` and `tests/time_bifs.rs` dispatch through the
@@ -497,10 +523,16 @@ real `BifTable` (no mocking; the counters ref is a real `Repr::Resource`
 threaded between calls). Values are pinned to OTP 28.3 for the
 deterministic cases (counters arithmetic + wrap, `convert_time_unit`
 rounding, `info` map shapes); the inherently-nondeterministic BIFs
-(`system_time`, `unique_integer`) assert *properties* (plausible range,
-positivity, strict monotonicity, uniqueness). `cargo xtask
-gen-counters-oracle` (wired into `gen-all-oracles`) re-verifies all of
-these live against the pinned OTP (ADR 0008).
+assert *properties* since exact values are nondeterministic:
+`system_time` plausible range; `unique_integer` positivity / strict
+monotonicity / uniqueness; `monotonic_time` never decreases across a
+long sequential read loop; `system_time ~= monotonic_time + time_offset`
+within a small window; `time_offset` is a large wall-clock value;
+`make_ref/0` uniqueness across 100k calls plus a unit test that the
+lo/hi word split is injective across the `u32::MAX` boundary (no panic,
+no collision). `cargo xtask gen-counters-oracle` (wired into
+`gen-all-oracles`) re-verifies the deterministic cases live against the
+pinned OTP (ADR 0008).
 
 ## Dependencies
 

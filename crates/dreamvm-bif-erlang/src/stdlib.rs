@@ -25,7 +25,7 @@
 //! support lands at v0.5.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -515,15 +515,29 @@ pub fn bif_yield_0() -> Result<Term, Exception> {
 /// Global monotonic counter for `make_ref/0`.
 ///
 /// OTP uses a per-scheduler counter incremented under a lock; DREAM uses a
-/// global `AtomicU32` for simplicity at v0.4 single-scheduler. The three-word
+/// single global `AtomicU64` bumped with one `fetch_add(1)`. The three-word
 /// ref format (`{id0, id1, id2}`) is required by OTP's `NEWER_REFERENCE_EXT`
 /// wire format (REF_MAX_IDS = 5 since OTP 24; we use 3 words and zero-pad).
 ///
-/// Counter word layout: lower 32 bits of the 64-bit counter are `ids[0]`,
-/// upper 32 bits are `ids[1]`. `ids[2]` stays 0. This gives 2^64 unique refs,
-/// which is more than sufficient for v0.4 single-VM use.
-static MAKE_REF_COUNTER_LO: AtomicU32 = AtomicU32::new(1);
-static MAKE_REF_COUNTER_HI: AtomicU32 = AtomicU32::new(0);
+/// Uniqueness is load-bearing: `gen_server` call tags and monitor refs are
+/// minted here, and a duplicate ref would let one reply satisfy the wrong
+/// call. A single atomic counter (rather than two non-atomic words with a
+/// carry at the `u32::MAX` boundary) makes each ref a distinct `fetch_add`
+/// result -- no race window, no off-by-one at the wraparound. The counter
+/// starts at 1 so the first ref's `ids[0]` is non-zero (matching the prior
+/// behaviour). The 64-bit space is split into lo/hi words for DISPLAY only,
+/// the same shape `unique_integer` uses; the value never crosses a word
+/// boundary mid-mint. 2^64 refs is more than sufficient for single-VM use.
+static MAKE_REF_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Split a unique 64-bit ref counter into the two 32-bit ID words OTP's
+/// `NEWER_REFERENCE_EXT` wire format expects (`ids[0]` = low, `ids[1]` = high).
+/// This is a pure presentation split of an already-unique value: distinct
+/// counters always map to distinct `(lo, hi)` pairs, including across the
+/// `u32::MAX` boundary where the old two-counter scheme could race or skip.
+fn ref_counter_words(counter: u64) -> (u32, u32) {
+    (counter as u32, (counter >> 32) as u32)
+}
 
 /// `erlang:make_ref/0` -- create a globally unique reference.
 ///
@@ -533,13 +547,11 @@ static MAKE_REF_COUNTER_HI: AtomicU32 = AtomicU32::new(0);
 /// OTP source: `bif.c` `make_ref_0` / `erts_make_ref_inplace`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "make_ref", arity = 0, cost = 1)]
 pub fn bif_make_ref_0() -> Result<Term, Exception> {
-    // Increment the 64-bit counter (lo word wraps around with carry into hi).
-    let lo = MAKE_REF_COUNTER_LO.fetch_add(1, Ordering::Relaxed);
-    let hi = if lo == u32::MAX {
-        MAKE_REF_COUNTER_HI.fetch_add(1, Ordering::Relaxed) + 1
-    } else {
-        MAKE_REF_COUNTER_HI.load(Ordering::Relaxed)
-    };
+    // One atomic increment yields a globally unique 64-bit value. Split it into
+    // two 32-bit ID words for the wire shape; this is a pure presentation split
+    // of an already-unique number, so there is no carry race.
+    let counter = MAKE_REF_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let (lo, hi) = ref_counter_words(counter);
 
     static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
     let node = NONODE
@@ -548,9 +560,9 @@ pub fn bif_make_ref_0() -> Result<Term, Exception> {
         })
         .clone();
 
-    // 3-word ref: [lo+1, hi, 0]. OTP's `NEWER_REFERENCE_EXT` uses 3 words
+    // 3-word ref: [lo, hi, 0]. OTP's `NEWER_REFERENCE_EXT` uses 3 words
     // for regular refs since OTP 24 (5 words are for alias-pid-refs only).
-    let ids = [lo.wrapping_add(1), hi, 0u32];
+    let ids = [lo, hi, 0u32];
     let r = erly_symbols::Ref::new(node, 0, &ids)
         .expect("3-element ids array is valid ref (1 <= 3 <= REF_MAX_IDS)");
     Ok(Term(Repr::Ref(dreamvm_term::Ref::new(r))))
@@ -641,8 +653,55 @@ pub fn bif_make_fun_3(module: Term, function: Term, arity: Term) -> Result<Term,
 }
 
 // ---------------------------------------------------------------------------
-// erlang:monotonic_time/1
+// erlang:monotonic_time/1 + the time epoch backing it
 // ---------------------------------------------------------------------------
+
+/// VM time epoch: the reference point that anchors monotonic time and the
+/// monotonic-to-system time offset, captured once on first use (VM start).
+///
+/// OTP's monotonic clock starts at an arbitrary epoch (`ERTS_MONOTONIC_BEGIN`)
+/// and the time offset is fixed at boot as `offset = system_time - monotonic`
+/// (`erl_time_sup.c` `init_time_sup`: `offset = stime - ERTS_MONOTONIC_BEGIN`),
+/// so the invariant `system_time == monotonic_time + time_offset` holds for the
+/// life of a no-time-warp node. DREAM mirrors that single-offset model.
+///
+/// `mono` is a [`std::time::Instant`] -- truly monotonic, never moving backward
+/// across an NTP step or wall-clock adjustment (POSIX `CLOCK_MONOTONIC`). The
+/// previous implementation derived monotonic time from `SystemTime::now()`,
+/// which an NTP step can move backward, making elapsed-time math (LiveView
+/// intervals, `gen_server` timeouts, `proc_lib:stop/3`) compute negative
+/// durations. Anchoring on `Instant` removes that hazard.
+///
+/// `offset_ns` is the wall-clock nanoseconds captured at the same instant.
+/// Since monotonic time is measured as nanoseconds elapsed since `mono`
+/// (i.e. it reads 0 at the epoch), `offset_ns` is exactly the difference
+/// `system_time - monotonic_time` at the epoch, so
+/// `monotonic_time_ns() + offset_ns ~= os_system_time_ns()` thereafter.
+struct TimeEpoch {
+    mono: std::time::Instant,
+    offset_ns: i64,
+}
+
+fn time_epoch() -> &'static TimeEpoch {
+    static EPOCH: OnceLock<TimeEpoch> = OnceLock::new();
+    EPOCH.get_or_init(|| {
+        // Capture the monotonic anchor and the wall clock at the same point.
+        // Order is immaterial: any skew between the two reads is sub-microsecond
+        // and folds into the fixed offset, exactly as OTP's boot capture does.
+        let mono = std::time::Instant::now();
+        let offset_ns = os_system_time_ns();
+        TimeEpoch { mono, offset_ns }
+    })
+}
+
+/// Current monotonic time in nanoseconds: nanoseconds elapsed since the VM
+/// time epoch. Strictly non-decreasing across calls because it is backed by
+/// [`std::time::Instant`].
+fn monotonic_time_ns() -> i64 {
+    // `Instant::elapsed` returns a non-negative `Duration`; cast to i64 is
+    // safe for any realistic uptime (i64 ns overflows after ~292 years).
+    time_epoch().mono.elapsed().as_nanos() as i64
+}
 
 /// `erlang:monotonic_time/1` -- monotonic clock in the given time unit.
 ///
@@ -650,16 +709,17 @@ pub fn bif_make_fun_3(module: Term, function: Term, arity: Term) -> Result<Term,
 /// specified time unit. Accepts: `second`, `millisecond`, `microsecond`,
 /// `nanosecond`, `native` (treated as nanosecond).
 ///
-/// Used by `proc_lib:stop/3` to compute elapsed time against a stop timeout.
+/// Backed by [`std::time::Instant`] so it can never move backward, which OTP
+/// guarantees for monotonic time (`erts/emulator/beam/erl_time_sup.c`; the
+/// time-warp documentation: "Erlang monotonic time ... is a monotonically
+/// increasing time"). Used by `proc_lib:stop/3` to compute elapsed time
+/// against a stop timeout, and by `gen_server`/LiveView interval timers.
 ///
-/// OTP source: `erts/emulator/beam/time.c` `monotonic_time_1`.
+/// OTP source: `erts/emulator/beam/erl_time_sup.c` (`monotonic_time_1` in
+/// `bif.c` dispatches to `erts_get_monotonic_time`).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "monotonic_time", arity = 1, cost = 1)]
 pub fn bif_monotonic_time_1(unit: Term) -> Result<Term, Exception> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let now_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as i64;
+    let now_ns = monotonic_time_ns();
     let unit_name = match &unit.0 {
         Repr::Atom(idx) => idx.atom().as_str().to_owned(),
         _ => return Err(Exception::badarg_no_interner()),
@@ -792,29 +852,32 @@ pub fn bif_system_time_1(unit: Term) -> Result<Term, Exception> {
 
 /// `erlang:time_offset/0` -- offset between monotonic and system time, native units.
 ///
-/// DREAM derives both monotonic and system clocks from the same OS wall-clock,
-/// so the offset is 0 in native units. This is a single-node simplification:
-/// OTP's offset accounts for the difference between Erlang monotonic time
-/// (an arbitrary epoch) and POSIX time; DREAM's monotonic_time already returns
-/// wall-clock-derived nanoseconds, so `system_time - monotonic_time == 0`.
+/// Returns the fixed offset captured at the VM time epoch, in native units
+/// (nanoseconds). DREAM runs as a no-time-warp node: the offset is constant
+/// for the life of the VM and satisfies `system_time == monotonic_time +
+/// time_offset` (OTP `erl_time_sup.c`: `erl_stime = erl_mtime + time_offset`).
+/// Because DREAM's monotonic clock starts near 0 at the epoch, this offset is
+/// the wall-clock time at that epoch -- a large positive value (POSIX
+/// nanoseconds), matching OTP's contract rather than the prior placeholder 0.
 ///
-/// OTP source: `erl_time_sup.c` `time_offset_0`.
+/// OTP source: `erl_time_sup.c` `time_offset_0` / `get_time_offset`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "time_offset", arity = 0, cost = 1)]
 pub fn bif_time_offset_0() -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(0)))
+    Ok(Term(Repr::Int(time_epoch().offset_ns)))
 }
 
-/// `erlang:time_offset/1` -- time offset in the given unit (always 0).
+/// `erlang:time_offset/1` -- time offset in the given unit.
 ///
-/// `error:badarg` on an unrecognised unit. The offset is 0 in every unit (see
-/// `time_offset/0`).
+/// `error:badarg` on an unrecognised unit. The native-unit offset (see
+/// `time_offset/0`) converted to the requested unit with OTP's flooring
+/// division.
 ///
 /// OTP source: `erl_time_sup.c` `time_offset_1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "time_offset", arity = 1, cost = 1)]
 pub fn bif_time_offset_1(unit: Term) -> Result<Term, Exception> {
-    // Validate the unit (badarg on garbage), but the value is 0 in all units.
-    time_unit_hz(&unit).ok_or_else(Exception::badarg_no_interner)?;
-    Ok(Term(Repr::Int(0)))
+    let hz = time_unit_hz(&unit).ok_or_else(Exception::badarg_no_interner)?;
+    let offset = time_epoch().offset_ns;
+    Ok(Term(Repr::Int(convert_time(offset, NATIVE_TIME_UNIT, hz))))
 }
 
 /// `erlang:convert_time_unit/3` -- convert `Time` from `FromUnit` to `ToUnit`.
@@ -1224,5 +1287,32 @@ pub fn bif_bit_size(binary: Term) -> Result<Term, Exception> {
     match &binary.0 {
         Repr::Binary(bytes) => Ok(Term::from((bytes.len() as i64) * 8)),
         _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lo/hi split of the ref counter must be injective across the
+    /// `u32::MAX` boundary -- the exact place the old two-counter scheme could
+    /// mint a duplicate or skip via a non-atomic carry. A single 64-bit counter
+    /// split this way never collides: distinct counters -> distinct (lo, hi).
+    #[test]
+    fn ref_counter_words_are_distinct_across_u32_boundary() {
+        let around = u32::MAX as u64;
+        // Walk a window straddling 2^32 - 1 .. 2^32 + a few.
+        let mut seen = std::collections::HashSet::new();
+        for c in (around - 3)..=(around + 3) {
+            let words = ref_counter_words(c);
+            assert!(
+                seen.insert(words),
+                "ref_counter_words collided at counter={c}: {words:?}"
+            );
+        }
+        // Spot-check the exact boundary values.
+        assert_eq!(ref_counter_words(u32::MAX as u64), (u32::MAX, 0));
+        assert_eq!(ref_counter_words(u32::MAX as u64 + 1), (0, 1));
+        assert_eq!(ref_counter_words(u32::MAX as u64 + 2), (1, 1));
     }
 }

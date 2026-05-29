@@ -4,8 +4,16 @@
 //!   deterministic, so we assert exact equality).
 //! - `system_time/0,1`: a plausible-recent-value bound + unit-scaling sanity,
 //!   since the exact value is wall-clock and nondeterministic.
+//! - `monotonic_time/1` + `time_offset/0,1`: property assertions, since the
+//!   exact values are nondeterministic. Monotonic time never decreases across
+//!   calls; `system_time ~= monotonic_time + time_offset` holds within a small
+//!   window (OTP `erl_time_sup.c`: `erl_stime = erl_mtime + time_offset`);
+//!   conversions stay self-consistent.
 //! - `unique_integer/0,1`: property assertions -- uniqueness, positivity under
 //!   `[positive]`, strict monotonicity under `[monotonic]`.
+//! - `make_ref/0`: uniqueness across many calls and no panic at the 32-bit
+//!   word boundary (refs are gen_server call tags / monitor refs, so a
+//!   duplicate would be a correctness bug).
 //!
 //! OTP 28.3 reference values (captured live):
 //!   convert_time_unit(1, second, millisecond)      -> 1000
@@ -227,28 +235,124 @@ fn system_time_rejects_bad_unit() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn time_offset_is_zero_in_all_units() {
+fn time_offset_is_a_large_wallclock_offset() {
+    // DREAM is a no-time-warp node: the offset is fixed at the VM epoch and is
+    // the wall-clock time at that point (monotonic starts near 0). It must be a
+    // large positive POSIX-nanosecond value, NOT the old placeholder 0.
     let t = BifTable::new();
-    assert_eq!(as_int(&call(&t, "time_offset", &[]).unwrap()), 0);
-    for unit in [
-        "second",
-        "millisecond",
-        "microsecond",
-        "nanosecond",
-        "native",
-    ] {
-        assert_eq!(
-            as_int(&call(&t, "time_offset", &[atom_term(unit)]).unwrap()),
-            0,
-            "time_offset({unit}) must be 0"
-        );
-    }
+    // 2020-01-01 in nanoseconds since the Unix epoch -- a conservative lower
+    // bound that any plausibly-recent boot exceeds.
+    let lower_ns = 1_577_836_800i64 * 1_000_000_000;
+    let off_native = as_int(&call(&t, "time_offset", &[]).unwrap());
+    assert!(
+        off_native > lower_ns,
+        "time_offset/0 = {off_native} ns should be a large wall-clock offset (> {lower_ns})"
+    );
+    // time_offset/1 with native must agree with time_offset/0.
+    let off_native_1 = as_int(&call(&t, "time_offset", &[atom_term("native")]).unwrap());
+    assert_eq!(
+        off_native, off_native_1,
+        "time_offset/0 and time_offset(native) must agree"
+    );
+    // Unit scaling: the second-unit offset is the native offset / 1e9.
+    let off_sec = as_int(&call(&t, "time_offset", &[atom_term("second")]).unwrap());
+    assert_eq!(
+        off_sec,
+        off_native / 1_000_000_000,
+        "time_offset(second) must be time_offset(native) floored to seconds"
+    );
 }
 
 #[test]
 fn time_offset_rejects_bad_unit() {
     let t = BifTable::new();
     assert!(call(&t, "time_offset", &[atom_term("bogus")]).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// monotonic_time/1 + the system_time ~= monotonic + offset invariant
+// ---------------------------------------------------------------------------
+
+#[test]
+fn monotonic_time_never_decreases_across_calls() {
+    // OTP guarantees monotonic time never moves backward. Read it many times in
+    // sequence and assert each read is >= the previous (the prior wall-clock
+    // backing could regress under an NTP step).
+    let t = BifTable::new();
+    let mut prev = as_int(&call(&t, "monotonic_time", &[atom_term("nanosecond")]).unwrap());
+    for _ in 0..10_000 {
+        let now = as_int(&call(&t, "monotonic_time", &[atom_term("nanosecond")]).unwrap());
+        assert!(now >= prev, "monotonic_time went backward: {now} < {prev}");
+        prev = now;
+    }
+}
+
+#[test]
+fn monotonic_time_unit_scaling_is_consistent() {
+    let t = BifTable::new();
+    let ns = as_int(&call(&t, "monotonic_time", &[atom_term("nanosecond")]).unwrap());
+    let native = as_int(&call(&t, "monotonic_time", &[atom_term("native")]).unwrap());
+    // native == nanosecond on a 64-bit host; the two reads are moments apart.
+    assert!(
+        (native - ns).abs() < 1_000_000_000,
+        "monotonic_time(native)={native} and (nanosecond)={ns} should be ~equal"
+    );
+    // Millisecond reading is roughly nanoseconds / 1e6.
+    let ms = as_int(&call(&t, "monotonic_time", &[atom_term("millisecond")]).unwrap());
+    let ms_from_ns = ns / 1_000_000;
+    assert!(
+        (ms - ms_from_ns).abs() <= 1,
+        "monotonic_time(millisecond)={ms} should be ~ nanosecond/1e6 = {ms_from_ns}"
+    );
+}
+
+#[test]
+fn monotonic_time_rejects_bad_unit() {
+    let t = BifTable::new();
+    assert!(call(&t, "monotonic_time", &[atom_term("fortnight")]).is_err());
+}
+
+#[test]
+fn system_time_approximates_monotonic_plus_offset() {
+    // OTP invariant: system_time == monotonic_time + time_offset. DREAM keeps
+    // system_time on the wall clock and monotonic on Instant, so the two sides
+    // are not bit-identical, but they must agree within a small window (the
+    // gap is only the wall-vs-monotonic drift between the two reads). Use a
+    // 1-second tolerance, generous for sequential BIF calls.
+    let t = BifTable::new();
+    let mono = as_int(&call(&t, "monotonic_time", &[atom_term("nanosecond")]).unwrap());
+    let offset = as_int(&call(&t, "time_offset", &[]).unwrap());
+    let sys = as_int(&call(&t, "system_time", &[]).unwrap());
+    let reconstructed = mono + offset;
+    assert!(
+        (sys - reconstructed).abs() < 1_000_000_000,
+        "system_time={sys} should ~= monotonic({mono}) + offset({offset}) = {reconstructed}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// make_ref/0 -- uniqueness (gen_server call tags / monitor refs)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn make_ref_values_are_unique() {
+    let t = BifTable::new();
+    let mut seen = HashSet::new();
+    for _ in 0..100_000 {
+        let r = call(&t, "make_ref", &[]).expect("make_ref/0 must not error");
+        match &r.0 {
+            Repr::Ref(rf) => {
+                // The full ref identity (all id words) must be distinct. Render
+                // it to a stable string for set membership.
+                let key = format!("{rf:?}");
+                assert!(
+                    seen.insert(key),
+                    "make_ref/0 returned a duplicate ref: {rf:?}"
+                );
+            }
+            other => panic!("make_ref/0 returned a non-ref term: {other:?}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
