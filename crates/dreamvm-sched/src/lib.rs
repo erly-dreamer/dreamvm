@@ -60,7 +60,7 @@ use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
 use dreamvm_error::Class as ExceptionClass;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_gc::ForceCloseResourceDropHook;
-use dreamvm_interp::{Dispatcher, InterpError, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
+use dreamvm_interp::{Dispatcher, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
 use dreamvm_port::PortTable;
 use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
@@ -74,6 +74,12 @@ use erly_symbols::Pid as ErlPid;
 /// Re-export `LatencyPolicy` so callers don't need to import `dreamvm-interp`
 /// directly for the scheduler's concrete policy type.
 pub use dreamvm_interp::LatencyPolicy;
+
+/// Re-export `InterpError` so callers can match on `RunResult::Exception`'s
+/// payload without a direct `dreamvm-interp` dependency. The variant is part
+/// of the scheduler's public API surface (`RunResult::Exception(ErlPid,
+/// InterpError)`), so the type must be nameable.
+pub use dreamvm_interp::InterpError;
 
 /// Re-export `SpawnOpts` so callers can configure spawn options without a
 /// direct dependency on `dreamvm-process`.
@@ -260,7 +266,36 @@ impl Scheduler {
         // 1. Register in ProcessTable (sets status = Runnable).
         let erl_pid = self.table.spawn(opts);
 
-        // 2. Build the interpreter-side execution state.
+        // 2. Resolve entry function IP. If the function is not present in the
+        //    module, C BEAM raises `undef` rather than executing whatever
+        //    instruction sits at bytecode offset 0 (`beam_emu.c:547-558`
+        //    routes through `call_error_handler` with `am_undefined_function`;
+        //    `beam_common.c:1310-1314` sets `freason = EXC_UNDEF` when no
+        //    handler resolves). Mirror the `drain_spawn_intents` noproc path:
+        //    exit the freshly-registered process abnormally and return its pid
+        //    without enqueueing a Task, so no garbage runs.
+        let arity = entry.args.len() as u32;
+        let entry_ip = module
+            .functions
+            .iter()
+            .find(|f| f.name == entry.function && f.arity == arity)
+            .and_then(|f| module.label_offsets.get(&f.entry).copied());
+        let entry_ip = match entry_ip {
+            Some(ip) => ip,
+            None => {
+                self.table.exit_process(
+                    &erl_pid,
+                    ExitReason::Abnormal(Term(dreamvm_term::Repr::Atom(
+                        self.atom_table
+                            .intern("undef")
+                            .expect("atom table cap exceeded"),
+                    ))),
+                );
+                return erl_pid;
+            }
+        };
+
+        // 3. Build the interpreter-side execution state.
         let pid_term = self
             .table
             .get(&erl_pid)
@@ -269,15 +304,6 @@ impl Scheduler {
             .clone();
         let mut interp = ProcessImpl::<LatencyPolicy>::new(pid_term);
         interp.set_args(&entry.args);
-
-        // 3. Resolve entry function IP.
-        let arity = entry.args.len() as u32;
-        let entry_ip = module
-            .functions
-            .iter()
-            .find(|f| f.name == entry.function && f.arity == arity)
-            .and_then(|f| module.label_offsets.get(&f.entry).copied())
-            .unwrap_or(0);
         interp.ip = entry_ip;
 
         // 4. Build the Task and enqueue.
@@ -415,6 +441,7 @@ impl Scheduler {
                 if let Some(proc) = self.table.get_mut(&wake_pid) {
                     proc.status = ProcessStatus::Runnable;
                 }
+                self.sync_task_priority(&wake_pid);
                 self.pool.wake(wake_pid);
             }
         }
@@ -440,6 +467,7 @@ impl Scheduler {
                 if let Some(proc) = self.table.get_mut(&wake_pid) {
                     proc.status = ProcessStatus::Runnable;
                 }
+                self.sync_task_priority(&wake_pid);
                 self.pool.wake(wake_pid);
             }
         }
@@ -564,6 +592,8 @@ impl Scheduler {
                 if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                     task.interp.ip = resume_ip;
                 }
+                // Pick up any priority change made during the slot.
+                self.sync_task_priority(&erl_pid);
                 self.pool.reenqueue(erl_pid.clone());
                 RunResult::Yielded(erl_pid)
             }
@@ -579,16 +609,23 @@ impl Scheduler {
                 let is_normal_exit = exc.class == ExceptionClass::Exit
                     && matches!(&reason_term.0, dreamvm_term::Repr::Atom(a)
                         if a.atom().as_str() == "normal");
-                let exit_reason = if is_normal_exit {
-                    ExitReason::Normal
-                } else {
-                    ExitReason::Abnormal(reason_term)
-                };
                 self.pool.remove_task(&erl_pid);
                 // Post-mortem #4: close ports owned by this process.
                 self.close_owned_ports(&erl_pid);
-                self.table.exit_process(&erl_pid, exit_reason);
-                RunResult::Exception(erl_pid, InterpError::Exception(exc))
+                if is_normal_exit {
+                    // `exit(normal)` is a clean process termination, not an
+                    // exception: C BEAM's `op_normal_exit` calls
+                    // `erts_do_exit_process(c_p, am_normal)` and the scheduler
+                    // returns normally (`beam_emu.c:505-514`). Report it as
+                    // `Exited` so callers (e.g. `run_entry`) see a successful
+                    // exit rather than `Err`.
+                    self.table.exit_process(&erl_pid, ExitReason::Normal);
+                    RunResult::Exited(erl_pid, ExitReason::Normal, reason_term)
+                } else {
+                    self.table
+                        .exit_process(&erl_pid, ExitReason::Abnormal(reason_term));
+                    RunResult::Exception(erl_pid, InterpError::Exception(exc))
+                }
             }
             Err(other_err) => {
                 // Interpreter fault (framework invariant violation).
@@ -671,6 +708,7 @@ impl Scheduler {
                 })
                 .unwrap_or(false);
             if should_wake {
+                self.sync_task_priority(&pid);
                 self.pool.wake(pid);
             }
         }
@@ -912,6 +950,38 @@ impl Scheduler {
         self.pool.task_count()
     }
 
+    /// Sync a task's scheduler-side priority from the process's current
+    /// `flags.priority`.
+    ///
+    /// `process_flag(priority, P)` updates `Process.flags.priority` in the
+    /// `ProcessTable` (the authoritative record), but the run-queue placement
+    /// is driven by `Task.priority`. C BEAM has no such split: priority lives
+    /// in the process state word and is read at scheduling time
+    /// (`erts_set_process_priority`, `erl_process.c:9456-9470`). DREAM closes
+    /// the gap by copying the current flag priority into the task right before
+    /// it is (re-)enqueued, so a priority change made while the process was
+    /// running or parked takes effect on its next scheduling decision.
+    fn sync_task_priority(&mut self, pid: &ErlPid) {
+        let flag_prio = self.table.get(pid).map(|p| p.flags.priority);
+        if let (Some(prio), Some(task)) = (flag_prio, self.pool.get_task_mut(pid)) {
+            task.priority = Priority::from_process_priority(prio);
+        }
+    }
+
+    /// Set a process's scheduling priority and reflect it in the run queue.
+    ///
+    /// Updates the authoritative `Process.flags.priority` and syncs the
+    /// scheduler-side `Task.priority` so the next (re-)enqueue uses the new
+    /// level. This is the wiring point for `process_flag(priority, P)`.
+    ///
+    /// OTP: `erts_set_process_priority` (`erl_process.c:9456-9470`).
+    pub fn set_process_priority(&mut self, pid: &ErlPid, prio: dreamvm_process::ProcessPriority) {
+        if let Some(proc) = self.table.get_mut(pid) {
+            proc.flags.priority = prio;
+        }
+        self.sync_task_priority(pid);
+    }
+
     /// Re-enqueue a `Waiting` process that received a typed signal.
     ///
     /// In production this transition is driven by the `signal_wakeups` drain
@@ -936,6 +1006,7 @@ impl Scheduler {
             if let Some(proc) = self.table.get_mut(&pid) {
                 proc.status = ProcessStatus::Runnable;
             }
+            self.sync_task_priority(&pid);
             self.pool.wake(pid);
         }
     }
@@ -1568,6 +1639,208 @@ mod tests {
     // Park a PID -> dequeue returns None (it's blocked).
     // Wake it -> dequeue returns the PID again.
     // -----------------------------------------------------------------------
+
+    // -----------------------------------------------------------------------
+    // Test (F-0005): spawn of an undefined function does not run at offset 0
+    // -----------------------------------------------------------------------
+
+    /// Spawning an entry whose function is not present in the module must
+    /// exit the process with `undef` rather than silently executing whatever
+    /// instruction sits at bytecode offset 0. C BEAM raises `undef`
+    /// (`beam_emu.c:547-558`, `beam_common.c:1310-1314`); the old
+    /// `.unwrap_or(0)` enqueued a task that ran garbage.
+    #[test]
+    fn spawn_undefined_function_exits_undef_not_offset_zero() {
+        let atom_table = AtomTable::default();
+        let (module, _real_fn) = trivial_module(&atom_table, "has_run", 7);
+        // Resolve an atom that is NOT a function in the module.
+        let missing_fn = atom_table.intern("does_not_exist").unwrap();
+
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        let pid = sched.spawn(
+            module,
+            EntryPoint {
+                function: missing_fn,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        // No task may be enqueued -- the process must never run at offset 0.
+        // The old `.unwrap_or(0)` enqueued a Task here (process_count == 1).
+        assert_eq!(
+            sched.process_count(),
+            0,
+            "undefined-function spawn must not enqueue a runnable task"
+        );
+        // The process exited (abnormally, reason undef) and was removed from
+        // the table -- it never ran garbage at offset 0.
+        assert!(
+            !sched.process_table().contains(&pid),
+            "undefined-function spawn must exit the process, not leave it runnable"
+        );
+        // Driving the scheduler runs nothing and drains immediately.
+        assert!(matches!(sched.run_one(), RunResult::Drained));
+    }
+
+    // -----------------------------------------------------------------------
+    // Test (F-0010): exit(normal) is a clean exit, not an exception
+    // -----------------------------------------------------------------------
+
+    /// A module: `Label(1); Move normal X(0); CallExt erlang:exit/1`.
+    /// `erlang:exit(normal)` raises an exit-class exception with reason
+    /// `normal`, which the scheduler must surface as a clean `Exited`.
+    fn exit_normal_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
+        let erlang = atom_table.intern("erlang").unwrap();
+        let exit_fn = atom_table.intern("exit").unwrap();
+        let normal = atom_table.intern("normal").unwrap();
+        make_module(
+            atom_table,
+            "exiter",
+            "run",
+            0,
+            1,
+            vec![
+                Instruction::Label { n: 1 },
+                Instruction::Move {
+                    src: Operand::Literal(Term(dreamvm_term::Repr::Atom(normal))),
+                    dst: Register::X(0),
+                },
+                Instruction::CallExt {
+                    arity: 1,
+                    dest: ExtFunc {
+                        module: erlang,
+                        function: exit_fn,
+                        arity: 1,
+                    },
+                },
+            ],
+        )
+    }
+
+    /// `erlang:exit(normal)` from the entry process is a normal termination:
+    /// `run_one` returns `Exited(_, Normal, _)` and `run_entry` returns `Ok`.
+    /// C BEAM treats `exit(normal)` as a clean process exit, not an exception
+    /// (`beam_emu.c:505-514`).
+    #[test]
+    fn exit_normal_is_clean_exit_not_exception() {
+        let atom_table = AtomTable::default();
+        let (module, func_idx) = exit_normal_module(&atom_table);
+
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        let pid = sched.spawn(
+            module,
+            EntryPoint {
+                function: func_idx,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        let result = sched.run_one();
+        match result {
+            RunResult::Exited(p, ExitReason::Normal, _) => {
+                assert_eq!(p, pid, "the exiting process must be reported as Exited")
+            }
+            other => panic!("exit(normal) must surface as Exited(Normal); got {other:?}"),
+        }
+    }
+
+    /// `run_entry` must return `Ok` when the entry process calls
+    /// `exit(normal)` -- not `Err`.
+    #[test]
+    fn run_entry_returns_ok_when_entry_exits_normal() {
+        let atom_table = AtomTable::default();
+        let (module, func_idx) = exit_normal_module(&atom_table);
+
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        let pid = sched.spawn(
+            module,
+            EntryPoint {
+                function: func_idx,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        let result = sched.run_entry(&pid);
+        assert!(
+            result.is_ok(),
+            "run_entry must return Ok for exit(normal); got {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test (F-0011): process_flag(priority) change reflected in scheduling
+    // -----------------------------------------------------------------------
+
+    /// A priority change made while a process is runnable takes effect on its
+    /// next re-enqueue, matching C BEAM (`erts_set_process_priority` updates
+    /// the state word; `enqueue_process` reads it on the next requeue --
+    /// `erl_process.c:9456-9470`, `:3953-3971`). DREAM syncs `Task.priority`
+    /// from the process flags at the yield/wake re-enqueue.
+    ///
+    /// Two Normal spinners round-robin in the Normal queue. Once spinner_a is
+    /// raised to High, after its next yield it re-enqueues at High and is then
+    /// always picked before spinner_b. Without the flag->task sync, spinner_a
+    /// would stay in the Normal queue and keep round-robining with spinner_b.
+    #[test]
+    fn priority_change_reflected_on_next_reenqueue() {
+        use dreamvm_process::ProcessPriority;
+
+        let atom_table = AtomTable::default();
+        let (mod_a, fn_a) = infinite_loop_module(&atom_table, "spinner_a");
+        let (mod_b, fn_b) = infinite_loop_module(&atom_table, "spinner_b");
+
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        let spinner_a = sched.spawn(
+            mod_a,
+            EntryPoint {
+                function: fn_a,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        let spinner_b = sched.spawn(
+            mod_b,
+            EntryPoint {
+                function: fn_b,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        // Round-robin baseline: a then b then a ... (FIFO in Normal queue).
+        assert_eq!(yielder(&mut sched), spinner_a);
+        assert_eq!(yielder(&mut sched), spinner_b);
+
+        // Raise spinner_a to High. It is currently in the Normal queue (just
+        // re-enqueued after its yield); the change takes effect when it next
+        // re-enqueues.
+        sched.set_process_priority(&spinner_a, ProcessPriority::High);
+
+        // Next pick is spinner_a (it was at the front of Normal). When it
+        // yields it re-enqueues at High. From then on, High strict-priority
+        // means spinner_a is ALWAYS picked before spinner_b.
+        assert_eq!(yielder(&mut sched), spinner_a);
+        for _ in 0..4 {
+            assert_eq!(
+                yielder(&mut sched),
+                spinner_a,
+                "spinner_a raised to High must monopolise the scheduler over Normal spinner_b"
+            );
+        }
+    }
+
+    /// Drive one slot and return the PID that yielded (the spinners only
+    /// ever yield). Panics on any other outcome.
+    #[cfg(test)]
+    fn yielder(sched: &mut Scheduler) -> ErlPid {
+        match sched.run_one() {
+            RunResult::Yielded(p) => p,
+            other => panic!("expected a yield, got {other:?}"),
+        }
+    }
 
     #[test]
     fn park_blocks_process_wake_unblocks_it() {

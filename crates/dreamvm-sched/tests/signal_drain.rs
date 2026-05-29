@@ -33,7 +33,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_process::{ExitReason, ProcessStatus, Signal, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Repr, Term};
 use erly_symbols::Atom;
 
@@ -236,12 +236,24 @@ fn signal_drain_exit_kills_non_trapping_waiting_process() {
     );
 
     // Slot 2: process resumes at LoopRec, drains the Exit signal, dies.
+    // The exception must carry the SIGNAL's reason (`die`), not a hardcoded
+    // `killed` -- otherwise abnormal exits would mislabel link/monitor
+    // propagation. (`erl_proc_sig_queue.c:4768-4779` preserves the reason;
+    // only `kill` maps to `killed`.)
     let slot2 = sched.run_one();
-    assert!(
-        matches!(slot2, RunResult::Exception(ref p, _) if p == &pid),
-        "process must raise an exception after Exit signal drain; got: {:?}",
-        slot2
-    );
+    match slot2 {
+        RunResult::Exception(ref p, InterpError::Exception(ref exc)) if p == &pid => {
+            let die_idx = sched.atom_table().intern("die").expect("intern");
+            assert_eq!(
+                exc.value,
+                Term(Repr::Atom(die_idx)),
+                "exit reason must be the signal's `die`, not a hardcoded `killed`"
+            );
+        }
+        other => {
+            panic!("process must raise an exit-class exception with reason `die`; got: {other:?}")
+        }
+    }
 
     // The process must have been removed from the table by run_one's exit path.
     assert!(

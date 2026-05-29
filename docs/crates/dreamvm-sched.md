@@ -58,7 +58,9 @@ straightforward once the JIT machinery lands.
   `dreamvm_process::Process` (lifecycle) and
   `dreamvm_interp::ProcessImpl<P>` (execution) in one slot.
 - `PriorityQueue`: four-level run queue (max/high/normal/low, BEAM-
-  compatible). FIFO within each level.
+  compatible). Max and High are strict-priority FIFO queues; Normal and
+  Low share one queue with C BEAM's 1:8 fairness ratio
+  (`check_requeue_process`, `erl_process.c:4039-4054`).
 - `Priority`: the four BEAM priority levels, plus `from_process_priority`
   to map `ProcessPriority` flags.
 - `EntryPoint`: carries the function atom index and arguments for the
@@ -150,9 +152,12 @@ pub struct EntryPoint {
 pub enum RunResult {
     Drained,
     Yielded(ErlPid),
-    Exited(ErlPid, ExitReason),
+    Exited(ErlPid, ExitReason, Term),
     Exception(ErlPid, InterpError),
 }
+// The `Exited` `Term` field carries X[0] at normal exit; it is a
+// DREAM-specific additive extension (C BEAM discards top-level return
+// values per `beam_emu.c:505-514`). Pure-BEAM code observes no difference.
 
 pub struct Task<P: SchedulingPolicy> {
     // pid, entry_fn: pub(crate); interp, module, priority: pub
@@ -273,7 +278,7 @@ Dev-dependencies (test only):
 21 tests across 3 modules. All are constructed-input unit tests
 (no `.beam` fixtures at B2; `ring.beam` fixture deferred to C1).
 
-### `queue` (7 tests)
+### `queue` (10 tests)
 
 - `empty_queue_dequeues_none` -- dequeue on empty queue returns `None`.
 - `single_enqueue_dequeues_same_pid` -- enqueue/dequeue round-trip.
@@ -283,6 +288,13 @@ Dev-dependencies (test only):
 - `max_priority_before_high_and_normal` -- full priority ordering.
 - `len_tracks_total_count` -- `len()` reflects enqueue/dequeue.
 - `is_empty_reflects_state` -- `is_empty()` transitions correctly.
+- `low_priority_not_starved_under_sustained_normal_load` -- a Low process
+  runs within a bounded number of rounds despite continuous Normal load
+  (the 1:8 fairness ratio).
+- `normal_runs_before_low_when_both_present` -- a Normal process (count 1)
+  runs before a Low process (count 8) queued ahead of it.
+- `lone_low_priority_process_runs_immediately` -- an isolated Low process
+  runs on the first dequeue (`p == rpq->last` short-circuit).
 
 ### `pool` (6 tests)
 
@@ -296,7 +308,7 @@ Dev-dependencies (test only):
 - `empty_dequeue_returns_none` -- dequeue on pool with no runnable
   processes.
 
-### `lib` (8 tests, top-level `Scheduler`)
+### `lib` (12 tests, top-level `Scheduler`)
 
 - `new_scheduler_is_empty` -- `process_count == 0`, empty process table.
 - `spawn_enqueues_runnable_task` -- PID is in process table and pool
@@ -307,7 +319,17 @@ Dev-dependencies (test only):
   in spawn order (via `run_one()`).
 - `high_priority_strictly_preempts_normal_v0_2_limitation` -- `High`
   process exits before `Normal` even when normal was spawned first.
-  Pins v0.2 strict-drain behaviour; see BEAM-compat deviations.
+  High strict-priority over Normal matches C BEAM (the test name's
+  "limitation" suffix is historical; this ordering is correct).
+- `spawn_undefined_function_exits_undef_not_offset_zero` -- spawning a
+  missing function exits the process (`undef`) instead of enqueueing a
+  task that runs at bytecode offset 0.
+- `exit_normal_is_clean_exit_not_exception` -- `exit(normal)` surfaces as
+  `RunResult::Exited(Normal)`, not `Exception`.
+- `run_entry_returns_ok_when_entry_exits_normal` -- `run_entry` returns
+  `Ok` when the entry process calls `exit(normal)`.
+- `priority_change_reflected_on_next_reenqueue` -- a priority raised via
+  `set_process_priority` takes effect at the process's next re-enqueue.
 - `slot_budget_reset_on_each_run` -- trivial process exits cleanly,
   confirming the slot budget reset doesn't prevent normal termination.
 - `run_on_empty_scheduler_returns_drained` -- `run_one()` on empty
@@ -352,15 +374,18 @@ process correctness fixture with C BEAM differential).
 
 ## BEAM-compat deviations
 
-- **Strict priority drain (no schedule_count fairness ratio).** v0.2's
-  `PriorityQueue::dequeue` drains Max -> High -> Normal -> Low without
-  the BEAM 1:8 ratio (`erl_process.c::check_requeue_process` line ~4039).
-  Under sustained High-priority load this starves Normal. v0.2 single-
-  pool workloads (factorial, ring.beam) don't exercise the scenario;
-  C3's differential oracle will surface starvation if it shows up on
-  the v0.2 process-spawn fixtures. Fix lands in v0.3 alongside the
-  Wave-2 multi-scheduler work, which needs a schedule_count counter
-  per process anyway.
+- **Normal/Low fairness ratio (fixed).** `PriorityQueue` now merges Low
+  into the Normal queue with a per-entry `schedule_count` and follows C
+  BEAM's `check_requeue_process` 1:8 rotation (`erl_process.c:3953-3971`,
+  `:4039-4054`): a low-priority process gets `schedule_count =
+  RESCHEDULE_LOW` (8), a normal-priority process gets 1, and the front of
+  the queue rotates to the back until its count reaches 0 (or it is the
+  sole entry). Max and High remain strict-priority in both DREAM and C
+  BEAM (`pick_next_process` dequeues `MAX_BIT`/`HIGH_BIT` without the
+  fairness check, `erl_process.c:9993-10019`); the earlier note here
+  claimed sustained High-priority load starves Normal, which was wrong --
+  the only fairness ratio is between Normal and Low, and that is the one
+  now implemented.
 
 - **GC trigger fires every slot regardless of heap pressure** (D2
   v0.3 interim shape). C BEAM triggers GC from allocation-pressure
@@ -401,6 +426,34 @@ process correctness fixture with C BEAM differential).
   `ProcessBifCtx` enables the signal drain loop in `dispatch_loop` to
   construct EXIT/DOWN message terms without a separate parameter.
 
+- **`fcalls` reset every slot instead of carried forward** (deferred to
+  the reduction-accounting sub-project). `Scheduler::run_one` resets
+  `task.interp.fcalls = SLOT_BUDGET` at the top of every slot. C BEAM
+  sets `c_p->fcalls = CONTEXT_REDS` once at process init
+  (`beam_common.c:196-198`) and carries the remaining count forward on
+  scheduler re-entry; it does not refill the budget each slot. Engineering
+  reason: this is one half of the same reduction-accounting mechanism as
+  GC reduction charging (`dreamvm-gc` reduction-cost defer). With the
+  current run-to-yield slot model the difference is only observable once
+  GC and BIF work actually debit `fcalls` mid-slot and the budget is
+  carried across a preemption; charging cost while still refilling the
+  budget each slot would diverge from C BEAM in a different way than
+  today. Both land together so the reduction-count oracle validates the
+  whole path at once. OTP ref: `erl_vm.h:53` (`CONTEXT_REDS 4000`),
+  `beam_common.c:196-198`.
+
+- **No differential oracle for signal propagation** (deferred to the
+  oracle chunk). `signal_drain.rs` now asserts on the exit-reason term
+  (not just `Exception(pid, _)`), so the F-0004 "hardcoded killed" class
+  of bug is caught at the unit level. A full ADR-0008 differential oracle
+  -- `exit(Pid, die)` / `exit(Pid, kill)` / `exit(Pid, normal)` against
+  `erl -noshell`, checking the reason reaching monitors -- needs a new
+  `cargo xtask gen-signal-oracle` subcommand plus a committed
+  `signal_oracle.toml` and `.beam` fixture. That is oracle-chunk scope
+  (the same chunk that adds reduction-count coverage), not a cheap
+  add-on to this fix pass. OTP ref: `erl_proc_sig_queue.c:4768-4779`,
+  `erl_process.c:14265`.
+
 ## Definition of done
 
 - `Pool<LatencyPolicy>` and `Scheduler` types defined and building.
@@ -419,7 +472,7 @@ process correctness fixture with C BEAM differential).
 - `Scheduler::spawn` derives priority from `opts.priority`.
 - Framework invariant violations in `run_one` (task missing from map
   after dequeue) panic immediately per resilience.md.
-- 21 constructed-input unit tests passing.
+- 28 constructed-input unit tests passing.
 - Gates: `cargo fmt -p dreamvm-sched -p dreamvm-process`,
   `cargo build -p dreamvm-sched`,
   `cargo clippy -p dreamvm-sched --all-targets -- -D warnings`,

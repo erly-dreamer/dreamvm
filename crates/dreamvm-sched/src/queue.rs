@@ -1,21 +1,44 @@
 //! Run-queue with four BEAM-compatible priority levels.
 //!
-//! BEAM defines four priority levels: max, high, normal, low. At v0.2
-//! only `Normal` and `High` are exercised by tests; `Max` and `Low` are
-//! structurally present and semantically correct per the BEAM model.
+//! BEAM defines four priority levels: max, high, normal, low. `Max` and
+//! `High` are strict-priority: they always run before lower levels, in
+//! both C BEAM and DREAM (`erl_process.c::pick_next_process` dequeues
+//! `MAX_BIT`/`HIGH_BIT` without a fairness check). `Normal` and `Low`
+//! share a single physical queue with a 1:8 fairness ratio.
 //!
-//! Each level is a FIFO queue (`VecDeque`). The dequeue path tries levels
-//! in descending order: `Max` before `High`, `High` before `Normal`,
-//! `Normal` before `Low`. Within a level, processes run in the order they
-//! were enqueued (FIFO).
+//! ## Normal/Low fairness (`check_requeue_process`)
 //!
-//! OTP citation: `erl_process.h` -- `PRIORITY_MAX`, `PRIORITY_HIGH`,
-//! `PRIORITY_NORMAL`, `PRIORITY_LOW` and the run-queue selection in
-//! `erl_process.c::pick_next_process`.
+//! C BEAM places low-priority processes in the `PRIORITY_NORMAL` run
+//! queue with `schedule_count = RESCHEDULE_LOW` (8); normal-priority
+//! processes get `schedule_count = 1` (`erl_process.c:3953-3971`,
+//! `enqueue_process`). When the scheduler picks from that queue,
+//! `check_requeue_process` (`erl_process.c:4039-4054`) decrements the
+//! front process's count; if it is still `> 0` and another process waits
+//! behind it, the front rotates to the back and the scheduler retries.
+//! A normal process (count 1) therefore runs on its first visit; a low
+//! process runs only every ~8th time it reaches the front -- unless it is
+//! the sole process in the queue, in which case it runs immediately
+//! (`p == rpq->last`). This guarantees low processes are not starved by a
+//! steady stream of normal-priority work.
+//!
+//! DREAM mirrors this: `max` and `high` are separate strict FIFO queues;
+//! `normal` is a single FIFO carrying `(pid, schedule_count)` for both
+//! normal- and low-priority processes.
+//!
+//! OTP citation: `erl_process.h:373` (`RESCHEDULE_LOW 8`),
+//! `erl_process.h:1071` (`byte schedule_count`),
+//! `erl_process.c:3953-3971` (`enqueue_process`),
+//! `erl_process.c:4039-4054` (`check_requeue_process`).
 
 use std::collections::VecDeque;
 
 use erly_symbols::Pid as ErlPid;
+
+/// Reschedule count for a low-priority process sharing the normal queue.
+///
+/// Mirrors `RESCHEDULE_LOW` (`erl_process.h:373`): a low process runs once
+/// per 8 times it reaches the front of the normal/low queue.
+const RESCHEDULE_LOW: u8 = 8;
 
 // ---------------------------------------------------------------------------
 // Priority
@@ -60,16 +83,18 @@ impl Priority {
 // PriorityQueue
 // ---------------------------------------------------------------------------
 
-/// A four-level priority run queue.
+/// A four-level priority run queue with BEAM's Normal/Low fairness.
 ///
-/// Holds one `VecDeque<ErlPid>` per priority level. `dequeue()` yields
-/// PIDs in `Max > High > Normal > Low` order; within a level the order is
-/// FIFO (the order in which `enqueue` was called).
+/// `max` and `high` are strict FIFO queues, dequeued before anything
+/// lower. `normal` is a single FIFO carrying both normal- and
+/// low-priority PIDs together with their `schedule_count`, implementing
+/// C BEAM's 1:8 fairness ratio (see the module doc).
 pub struct PriorityQueue {
     max: VecDeque<ErlPid>,
     high: VecDeque<ErlPid>,
-    normal: VecDeque<ErlPid>,
-    low: VecDeque<ErlPid>,
+    /// Merged normal/low queue: `(pid, schedule_count)`. Normal processes
+    /// enter with count 1, low processes with `RESCHEDULE_LOW`.
+    normal: VecDeque<(ErlPid, u8)>,
 }
 
 impl PriorityQueue {
@@ -79,21 +104,34 @@ impl PriorityQueue {
             max: VecDeque::new(),
             high: VecDeque::new(),
             normal: VecDeque::new(),
-            low: VecDeque::new(),
         }
     }
 
     /// Enqueue `pid` at the given priority.
+    ///
+    /// Normal- and low-priority processes share the `normal` queue; the
+    /// low process carries `schedule_count = RESCHEDULE_LOW` so the
+    /// fairness rotation in `dequeue` runs it roughly every 8th turn.
     pub fn enqueue(&mut self, pid: ErlPid, priority: Priority) {
         match priority {
             Priority::Max => self.max.push_back(pid),
             Priority::High => self.high.push_back(pid),
-            Priority::Normal => self.normal.push_back(pid),
-            Priority::Low => self.low.push_back(pid),
+            Priority::Normal => self.normal.push_back((pid, 1)),
+            Priority::Low => self.normal.push_back((pid, RESCHEDULE_LOW)),
         }
     }
 
-    /// Dequeue the next runnable PID, respecting priority order.
+    /// Dequeue the next runnable PID, respecting priority order and the
+    /// Normal/Low fairness ratio.
+    ///
+    /// `Max` and `High` are strict: they are returned before any
+    /// normal/low process. For the merged normal/low queue this follows
+    /// C BEAM's `check_requeue_process` (`erl_process.c:4039-4054`):
+    /// decrement the front process's `schedule_count`; if it is still
+    /// `> 0` and another process waits behind it, rotate the front to the
+    /// back and retry; otherwise dequeue and run it. A lone process in the
+    /// queue always runs (the `p == rpq->last` short-circuit) so a single
+    /// low process is never stuck.
     ///
     /// Returns `None` if all queues are empty.
     pub fn dequeue(&mut self) -> Option<ErlPid> {
@@ -103,22 +141,36 @@ impl PriorityQueue {
         if let Some(pid) = self.high.pop_front() {
             return Some(pid);
         }
-        if let Some(pid) = self.normal.pop_front() {
-            return Some(pid);
+        // Normal/Low fairness rotation. At most `normal.len()` rotations
+        // happen before a process runs: a lone process runs immediately,
+        // and any process whose count reaches 0 runs. The loop therefore
+        // always terminates.
+        loop {
+            let (_, count) = self.normal.front_mut()?;
+            *count = count.saturating_sub(1);
+            let still_scheduled = *count > 0;
+            // `p != rpq->last`: another process waits behind the front.
+            let more_behind = self.normal.len() > 1;
+            if still_scheduled && more_behind {
+                // Rotate the front to the back and retry.
+                let entry = self.normal.pop_front().expect("front exists");
+                self.normal.push_back(entry);
+                continue;
+            }
+            return self.normal.pop_front().map(|(pid, _)| pid);
         }
-        self.low.pop_front()
     }
 
     /// Total number of entries across all priority levels.
     #[allow(dead_code)] // used in unit tests
     pub fn len(&self) -> usize {
-        self.max.len() + self.high.len() + self.normal.len() + self.low.len()
+        self.max.len() + self.high.len() + self.normal.len()
     }
 
     /// Returns `true` if all queues are empty.
     #[allow(dead_code)] // used in unit tests
     pub fn is_empty(&self) -> bool {
-        self.max.is_empty() && self.high.is_empty() && self.normal.is_empty() && self.low.is_empty()
+        self.max.is_empty() && self.high.is_empty() && self.normal.is_empty()
     }
 }
 
@@ -222,5 +274,70 @@ mod tests {
         assert!(!q.is_empty());
         q.dequeue();
         assert!(q.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Normal/Low fairness ratio (erl_process.c check_requeue_process)
+    // -----------------------------------------------------------------------
+
+    /// A low-priority process is NOT starved while a normal-priority process
+    /// keeps re-entering the queue. C BEAM's 1:8 ratio runs the low process
+    /// roughly every 8th time it reaches the front. Strict-drain (the old
+    /// behaviour) would never run the low process while any normal one is
+    /// runnable.
+    #[test]
+    fn low_priority_not_starved_under_sustained_normal_load() {
+        let mut q = PriorityQueue::new();
+        let low = make_pid(1);
+        // A normal process that "keeps running" is modelled by re-enqueueing
+        // a fresh normal PID every time we run one. Drive until the low PID
+        // is dequeued; cap iterations so a starvation regression fails fast.
+        q.enqueue(low.clone(), Priority::Low);
+        let mut ran_low = false;
+        for round in 0..64 {
+            // Keep a normal process waiting behind the low one.
+            q.enqueue(make_pid(1000 + round), Priority::Normal);
+            let next = q.dequeue().expect("queue is non-empty");
+            if next == low {
+                ran_low = true;
+                break;
+            }
+        }
+        assert!(
+            ran_low,
+            "low-priority process must run within a bounded number of rounds; \
+             strict drain would starve it forever"
+        );
+    }
+
+    /// Within the merged normal/low queue, a normal process at the front
+    /// runs immediately (schedule_count 1), even when a low process was
+    /// enqueued ahead of it.
+    #[test]
+    fn normal_runs_before_low_when_both_present() {
+        let mut q = PriorityQueue::new();
+        let low = make_pid(1);
+        let normal = make_pid(2);
+        q.enqueue(low.clone(), Priority::Low);
+        q.enqueue(normal.clone(), Priority::Normal);
+        assert_eq!(
+            q.dequeue(),
+            Some(normal),
+            "normal (count 1) runs before low (count 8) when both are queued"
+        );
+    }
+
+    /// A lone low-priority process runs immediately -- the `p == rpq->last`
+    /// short-circuit prevents an isolated low process from being stuck.
+    #[test]
+    fn lone_low_priority_process_runs_immediately() {
+        let mut q = PriorityQueue::new();
+        let low = make_pid(1);
+        q.enqueue(low.clone(), Priority::Low);
+        assert_eq!(
+            q.dequeue(),
+            Some(low),
+            "a low process alone in the queue must run on the first dequeue"
+        );
     }
 }
