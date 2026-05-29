@@ -490,11 +490,21 @@ impl Term {
     /// `Ord` / `Eq` consistency -- without it, `Term::bigint(BigInt::from(5))`
     /// would cmp-equal but not eq-equal to `Term::int(5)`, violating the
     /// `Ord` contract that `a.cmp(&b) == Equal => a == b`.
+    ///
+    /// A `debug_assert!` fires in debug builds if the value is in i64 range,
+    /// catching any caller that bypasses the demote logic and would silently
+    /// produce a non-normalised BigInt (which breaks all comparison paths).
     #[inline]
     pub fn bigint(n: NumBigInt) -> Term {
         if let Some(i) = n.to_i64() {
             Term(Repr::Int(i))
         } else {
+            debug_assert!(
+                n.to_i64().is_none(),
+                "Term::bigint called with i64-range value {n}; use Term::int instead. \
+                 A Repr::BigInt holding an i64-range value breaks Ord/Eq consistency \
+                 (BigInt(5) cmp-equals but does not eq-equal Int(5))."
+            );
             Term(Repr::BigInt(n))
         }
     }
@@ -527,6 +537,139 @@ impl Term {
     #[inline]
     pub fn is_integer(&self) -> bool {
         matches!(self.0, Repr::Int(_) | Repr::BigInt(_))
+    }
+
+    /// Returns `true` iff this term is a number (`Int`, `BigInt`, or `Float`).
+    ///
+    /// Matches BEAM's `is_number/1` BIF semantics: integers (both small and
+    /// bignum) and floats are all numbers.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_number_1`:
+    /// `if (is_number(BIF_ARG_1)) BIF_RET(am_true);` where `is_number` covers
+    /// `is_small`, `is_big`, and `is_float`.
+    #[inline]
+    pub fn is_number(&self) -> bool {
+        matches!(self.0, Repr::Int(_) | Repr::BigInt(_) | Repr::Float(_))
+    }
+
+    /// Returns `true` iff this term is a float (`Repr::Float`).
+    ///
+    /// Matches BEAM's `is_float/1` BIF semantics: only IEEE 754 double-precision
+    /// floats; integers do not qualify.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_float_1`:
+    /// `if (is_float(BIF_ARG_1)) BIF_RET(am_true);`
+    #[inline]
+    pub fn is_float(&self) -> bool {
+        matches!(self.0, Repr::Float(_))
+    }
+
+    /// Returns `true` iff this term is an atom (`Repr::Atom`).
+    ///
+    /// Matches BEAM's `is_atom/1` BIF semantics. The atom `'true'`, `'false'`,
+    /// and `'undefined'` are atoms; they do not have a separate boolean type.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_atom_1` line 133.
+    #[inline]
+    pub fn is_atom(&self) -> bool {
+        matches!(self.0, Repr::Atom(_))
+    }
+
+    /// Returns `true` iff this term is a binary (`Repr::Binary`).
+    ///
+    /// Matches BEAM's `is_binary/1` BIF for byte-aligned binaries.
+    ///
+    /// **Note:** OTP's `is_binary/1` returns `false` for non-byte-aligned
+    /// bitstrings; `is_bitstring/1` is the superset. DREAM's current
+    /// `Repr::Binary` is byte-granular only, so these agree today. When
+    /// sub-binary/bitstring representation lands, both `is_binary/1` and
+    /// `is_bitstring/1` need separate handling -- see dreamvm-ets.md deferred
+    /// note.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_binary_1`.
+    #[inline]
+    pub fn is_binary(&self) -> bool {
+        matches!(self.0, Repr::Binary(_))
+    }
+
+    /// Returns `true` iff this term is a list (either `Nil` or `Cons`).
+    ///
+    /// Matches BEAM's `is_list/1` BIF semantics: both `[]` (nil) and cons
+    /// cells (including improper lists) return `true`.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_list_1`:
+    /// `if (is_list(BIF_ARG_1) || is_nil(BIF_ARG_1)) BIF_RET(am_true);`
+    #[inline]
+    pub fn is_list(&self) -> bool {
+        matches!(self.0, Repr::Nil | Repr::Cons(_))
+    }
+
+    /// Returns `true` iff this term is a tuple (`Repr::Tuple`).
+    ///
+    /// Matches BEAM's `is_tuple/1` BIF semantics. The empty tuple `{}` and
+    /// tuples of any arity qualify.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_tuple_1`.
+    #[inline]
+    pub fn is_tuple(&self) -> bool {
+        matches!(self.0, Repr::Tuple(_))
+    }
+
+    /// Returns `true` iff this term is a map (`Repr::Map`).
+    ///
+    /// Matches BEAM's `is_map/1` BIF semantics. The empty map `#{}` qualifies.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_map_1`.
+    #[inline]
+    pub fn is_map(&self) -> bool {
+        matches!(self.0, Repr::Map(_))
+    }
+
+    /// Returns `true` iff this term is a pid (`Repr::Pid`).
+    ///
+    /// Matches BEAM's `is_pid/1` BIF semantics.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_pid_1`.
+    #[inline]
+    pub fn is_pid(&self) -> bool {
+        matches!(self.0, Repr::Pid(_))
+    }
+
+    /// Returns `true` iff this term is a reference (`Repr::Ref`).
+    ///
+    /// Matches BEAM's `is_reference/1` BIF semantics. Resource terms
+    /// (`Repr::Resource`) are NOT references for this predicate -- they are
+    /// an additive DREAM extension and are opaque to the BIF.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_reference_1`.
+    #[inline]
+    pub fn is_reference(&self) -> bool {
+        matches!(self.0, Repr::Ref(_))
+    }
+
+    /// Returns `true` iff this term is a port (`Repr::Port`).
+    ///
+    /// Matches BEAM's `is_port/1` BIF semantics.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_port_1`.
+    #[inline]
+    pub fn is_port(&self) -> bool {
+        matches!(self.0, Repr::Port(_))
+    }
+
+    /// Returns `true` iff this term is a fun/closure (`Repr::Fun`).
+    ///
+    /// Matches BEAM's `is_function/1` BIF semantics. Both local closures and
+    /// external `fun M:F/A` references qualify.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_function_1`.
+    ///
+    /// Note: the internal `is_fun()` predicate is an alias with a shorter name
+    /// retained for historical callers; prefer `is_function()` in new code
+    /// where the BEAM BIF correspondence should be obvious.
+    #[inline]
+    pub fn is_function(&self) -> bool {
+        matches!(self.0, Repr::Fun(_))
     }
 
     /// Construct a resource Term from a `ResourceRef`.
