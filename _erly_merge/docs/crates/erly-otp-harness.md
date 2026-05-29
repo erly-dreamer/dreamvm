@@ -105,6 +105,15 @@ pub fn epmd_available() -> bool;
 /// prints a `mise install` hint when it is not.
 pub fn erl_available() -> bool;
 
+/// Probes whether `elixirc` is available. Returns `false` and
+/// prints a `mise install` hint when it is not.
+pub fn elixirc_available() -> bool;
+
+/// Returns the ebin directory path for the active Elixir installation,
+/// or `None` when Elixir is not available. Used by tests that need to
+/// place the Elixir ebin directory on the peer's code path via `extra_pa`.
+pub fn elixir_ebin_path() -> Option<String>;
+
 /// Ephemeral `epmd -daemon -port <port>` child. Spawned with
 /// `start(port)`; killed via `epmd -kill` plus `Child::kill`
 /// on `Drop`.
@@ -112,6 +121,9 @@ pub struct EpmdGuard { /* private */ }
 
 impl EpmdGuard {
     pub fn start(port: u16) -> Option<Self>;
+    /// Like `start` but with an explicit OTP version override.
+    /// `None` preserves PATH lookup.
+    pub fn start_with_version(port: u16, otp_version: Option<&str>) -> Option<Self>;
     pub fn port(&self) -> u16;
 }
 
@@ -137,14 +149,18 @@ pub struct OtpNodeSpec {
     /// readiness probe. Default: 5 seconds. Polling cadence
     /// (50ms) is fixed; the budget is the user-visible knob.
     pub readiness_timeout: Duration,
-    /// Erlang/OTP version used for `epmd`, `erl`, and `erlc`
-    /// subprocesses. Defaults to `ERLY_OTP_VERSION` when set.
-    pub otp_version: Option<String>,
     /// `-kernel net_ticktime <secs>` override. `None` leaves
     /// OTP's default (60s). Set to 300 when running alongside
     /// the full workspace to avoid the peer being declared down
     /// due to scheduler starvation rather than real failure.
     pub net_ticktime: Option<u32>,
+    /// Extra `-pa <path>` entries appended to the `erl` command line.
+    /// Used when a test needs third-party ebin directories on the
+    /// peer's code path at boot (e.g. the Elixir ebin directory).
+    pub extra_pa: Vec<String>,
+    /// Erlang/OTP version used for `epmd`, `erl`, and `erlc`
+    /// subprocesses. Defaults to `ERLY_OTP_VERSION` when set.
+    pub otp_version: Option<String>,
 }
 
 impl OtpNodeSpec {
@@ -212,6 +228,11 @@ impl OtpFixture {
     /// the peer's own teardown of that atom.
     pub fn wait_for_registered_name(&self, name: &str, budget: Duration) -> bool;
 
+    /// Wait until all `required` OTP application names are running on
+    /// the peer (via `application:which_applications/0`), or `budget`
+    /// elapses. Returns `true` once all are present; `false` on timeout.
+    pub fn wait_for_applications(&self, required: &[&str], budget: Duration) -> bool;
+
     /// Compile Erlang `source` via the fixture-selected `erlc`
     /// and load the resulting `.beam` onto the running peer via
     /// `code:load_binary/3`. Returns the loaded module's atom.
@@ -236,6 +257,22 @@ impl OtpFixture {
     /// same fixture do not hit the fresh-connection NodeDown
     /// race documented across the realotp suites.
     pub fn compile_and_load(&self, source: &str) -> Result<Atom, CompileAndLoadError>;
+
+    /// Open a connection, run a sentinel RPC, and retry through transient
+    /// NodeDown / RpcTimeout / connect errors until the sentinel returns
+    /// [`SentinelStep::Ready`] or `budget` elapses. Returns `None` only
+    /// on budget exhaustion. Retires the fresh-connection NodeDown race:
+    /// the returned live has already proven itself with one round-trip.
+    pub fn connect_live_with_retry<L, C, S>(
+        &self,
+        client_name: &str,
+        budget: Duration,
+        connect: C,
+        sentinel: S,
+    ) -> Option<L>
+    where
+        C: FnMut(&HandshakeIdentity, &NodeName, &str, &ConnectOptions) -> Option<L>,
+        S: FnMut(&mut L) -> SentinelStep;
 }
 
 /// Failure modes for [`OtpFixture::compile_and_load`].
@@ -252,6 +289,18 @@ pub enum CompileAndLoadError {
     Rpc,
     LoadBinaryError(Term),
     UnexpectedReply(Term),
+}
+
+/// Classification returned by the `sentinel` closure passed to
+/// `OtpFixture::connect_live_with_retry`.
+pub enum SentinelStep {
+    /// Sentinel RPC succeeded; return the live to the caller.
+    Ready,
+    /// Known transient (peer still booting, fresh-connection NodeDown,
+    /// RpcTimeout). The helper drops the live and reconnects.
+    Transient,
+    /// Non-recoverable error. The helper panics with the message.
+    Fatal(String),
 }
 
 /// The OTP major-release prefix the selected or canonical
@@ -278,6 +327,21 @@ pub fn poll_until<T>(
     probe: impl FnMut() -> PollStep<T>,
     budget: Duration,
 ) -> Result<T, String>;
+
+/// Retry `op` up to `attempts` times, sleeping `delay` between each,
+/// as long as `classifier(&err)` returns `true` (i.e. the error is
+/// retryable). Returns the last `Result` produced -- either the first
+/// `Ok`, the first `Err` for which `classifier` returned `false`, or
+/// the last `Err` after all attempts are exhausted.
+pub fn try_with_retry<T, E, F, C>(
+    attempts: u32,
+    delay: Duration,
+    classifier: C,
+    op: F,
+) -> Result<T, E>
+where
+    F: FnMut() -> Result<T, E>,
+    C: Fn(&E) -> bool;
 
 /// Retry `op` until `predicate(&result)` is true OR `deadline`
 /// is reached. Returns the last result produced by `op` --
@@ -407,6 +471,39 @@ The harness deliberately does not construct the `Live` type
 itself: that constructor is consumer-specific (one per crate)
 and the rest of the scaffolding is what every crate was
 duplicating.
+
+### `mock_async` module (feature-gated)
+
+Enabled via `features = ["mock-tokio"]` on the consumer's dev-dep
+line. Async counterpart of the `mock` module; shapes mirror the
+sync `MockAdapter` but use `Arc<Mutex<...>>` and `AsyncAdapter`.
+
+```text
+pub struct MockAsyncAdapter { /* private; internal Mode enum */ }
+
+impl MockAsyncAdapter {
+    pub fn new(replies: Vec<Term>) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
+    pub fn failing() -> (Self, Arc<Mutex<Vec<DistMessage>>>);
+    pub fn dropping_after_send() -> (Self, Arc<Mutex<Vec<DistMessage>>>);
+    pub fn closing() -> (Self, Arc<Mutex<Vec<DistMessage>>>);
+    pub fn closing_with_reason(reason: NodeDownReason) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
+    pub fn replies_then_drop(replies: Vec<Term>) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
+    pub fn inject_then_reply(
+        inject: Vec<Term>,
+        replies: Vec<Term>,
+    ) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
+    /// Override the negotiated `DFlags` returned by `flags()`.
+    pub fn with_negotiated_flags(self, flags: DFlags) -> Self;
+}
+
+impl erly_erldist::AsyncAdapter for MockAsyncAdapter { /* dispatch on internal Mode */ }
+
+pub struct MockAsyncError(pub &'static str);
+
+pub fn mock_local_caller() -> erly_rpc::LocalCaller;
+pub fn mock_rpc() -> erly_rpc::Rpc;
+pub fn mock_peer_info() -> erly_erldist::PeerInfo;
+```
 
 ### Behavioural guarantees
 
