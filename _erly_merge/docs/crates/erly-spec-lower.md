@@ -63,7 +63,7 @@ pub fn lower_type_expr(ctx: &TypeCtx, expr: &TypeExpr, scope: &TypeParamScope) -
 /// Lower a single type form against an enclosing module, keeping an
 /// unresolved local user-type reference *nominal* (a `user_type` ref over
 /// its `TypeRef`) rather than widening to `any()`. Use this when comparing
-/// types nominally (e.g. `rizer-spec-diff`'s signature diffing (in rizer-tools),
+/// types nominally (e.g. signature diffing at a higher spec-diff layer,
 /// where an opaque unknown must not be treated as the top type). No bodies are
 /// registered, so the reference stays opaque. Distinct user-type names
 /// stay distinct (incomparable); the same name stays reflexively equal.
