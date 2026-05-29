@@ -832,7 +832,7 @@ fn decode_constant(reader: &constant::Reader<'_>) -> Result<Constant, GleamCache
                 Constant::BitArray(segments)
             }
             Which::Var(v) => {
-                let module = text_field(v.get_module()?, "Constant.Var.module")?;
+                let module = optional_text_field(v.get_module()?, "Constant.Var.module")?;
                 let name = text_field(v.get_name()?, "Constant.Var.name")?;
                 let type_ = decode_type(&v.get_type()?)?;
                 let constructor = Box::new(decode_value_constructor(&v.get_constructor()?)?);
@@ -905,4 +905,80 @@ fn decode_bit_array_segment_option(
             },
         },
     )
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::decode_constant;
+    use crate::cache_schema::schema_capnp::constant;
+    use crate::types::Constant;
+    use capnp::message::Builder;
+
+    /// Build a Constant::Var capnp message with the given module string
+    /// (empty string = local reference, non-empty = qualified reference)
+    /// and return it serialized to a byte vec.
+    fn build_var_constant_bytes(module: &str, name: &str) -> Vec<u8> {
+        let mut msg = Builder::new_default();
+        {
+            let root: constant::Builder<'_> = msg.init_root();
+            let mut var = root.init_var();
+            var.reborrow().set_module(module);
+            var.reborrow().set_name(name);
+            // type_, constructor: left as default (null pointers decode to
+            // zero-value structs; type_ defaults to Var{id:0}, constructor
+            // defaults to ModuleConstant with all empty fields, which
+            // decode_value_constructor handles cleanly).
+        }
+        let mut buf = Vec::new();
+        capnp::serialize::write_message(&mut buf, &msg)
+            .expect("write_message should not fail for a heap-backed builder");
+        buf
+    }
+
+    fn decode_constant_from_bytes(bytes: &[u8]) -> Constant {
+        let reader =
+            capnp::serialize::read_message(&mut &*bytes, capnp::message::ReaderOptions::new())
+                .expect("read_message should succeed on bytes we just wrote");
+        let root = reader
+            .get_root::<constant::Reader<'_>>()
+            .expect("get_root should succeed on a valid constant message");
+        decode_constant(&root).expect("decode_constant should succeed on a valid Var message")
+    }
+
+    /// An empty-string module field on a Var constant decodes to `None`
+    /// (local, same-module reference).
+    ///
+    /// Regression guard for the `optional_text_field` fix: the old
+    /// `text_field` call decoded "" as `Some("")`.
+    #[test]
+    fn constant_var_local_module_decodes_as_none() {
+        let bytes = build_var_constant_bytes("", "some_const");
+        let decoded = decode_constant_from_bytes(&bytes);
+        let Constant::Var { module, name, .. } = decoded else {
+            unreachable!("expected Constant::Var");
+        };
+        assert_eq!(module, None, "local ref: module must be None");
+        assert_eq!(name, "some_const");
+    }
+
+    /// A non-empty module field on a Var constant decodes to
+    /// `Some(module_name)` (qualified, cross-module reference).
+    #[test]
+    fn constant_var_qualified_module_decodes_as_some() {
+        let bytes = build_var_constant_bytes("themod", "some_const");
+        let decoded = decode_constant_from_bytes(&bytes);
+        let Constant::Var { module, name, .. } = decoded else {
+            unreachable!("expected Constant::Var");
+        };
+        assert_eq!(
+            module,
+            Some("themod".to_owned()),
+            "qualified ref: module must be Some"
+        );
+        assert_eq!(name, "some_const");
+    }
 }

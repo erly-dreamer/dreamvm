@@ -384,7 +384,11 @@ pub enum Constant {
     },
     BitArray(Vec<BitArraySegment>),
     Var {
-        module: String,
+        /// The qualifying module name, or `None` for a local (same-module)
+        /// reference. The capnp encoder maps `None` to an empty string on the
+        /// wire; the decoder restores the `None` convention via
+        /// `optional_text_field`.
+        module: Option<String>,
         name: String,
         type_: Type,
         constructor: Box<ValueConstructor>,
