@@ -43,16 +43,24 @@ pub enum LoadOutcome {
     /// the scope doc.
     AlreadyCurrent,
 
-    /// Load was attempted while the module was in the deleted state
-    /// (`current=None, old=Some(_)`) and `holders_of_old` was non-empty.
-    /// `erlang:finish_loading/1` returns `{not_purged, [Mod]}` in this case
-    /// (`code_server.erl:1348-1356`) because the BEAM-level refcount on old
-    /// code is non-zero; the load fails. Snapshot unchanged.
-    NotPurged {
-        /// The processes that hold a reference to the old version and prevent
-        /// the load from completing.
-        holders: BTreeSet<Pid>,
-    },
+    /// New code was loaded into the empty `current` slot of a module in the
+    /// deleted state (`current=None, old=Some(v_old)`), while the pre-existing
+    /// old version is preserved untouched. Holders of the old version are
+    /// carried forward; nothing is purged or killed.
+    ///
+    /// This is what `erlang:finish_loading/1` does in the deleted state,
+    /// *regardless of refcount*. Its `not_purged` guard is
+    /// `curr.code_hdr && old.code_hdr` (`beam_bif_load.c:446`); in the deleted
+    /// state `curr.code_hdr` is NULL, so the guard short-circuits to false and
+    /// the load succeeds unconditionally. `beam_make_current_old`
+    /// (`beam_bif_load.c:2468-2475`) skips the make-current-old block entirely
+    /// when `curr.code_hdr` is NULL and returns NIL, leaving the old slot
+    /// alone; `erts_finish_loading` then writes the new code into `curr` only
+    /// (`beam_load.c:307,315`).
+    ///
+    /// Post-state: `current=Some(new_version)`, `old=Some(v_old)`,
+    /// `holders_of_old` preserved.
+    LoadedIntoDeletedSlot,
 }
 
 /// Predict the outcome of loading new module bytes under auto-purge semantics
@@ -74,15 +82,15 @@ pub enum LoadOutcome {
 ///   new version becomes current.
 /// - Deleted state (`current=None, old=Some(v_old)`), new label equals v_old
 ///   -> [`LoadOutcome::AlreadyCurrent`] (model simplification; see scope doc).
-/// - Deleted state, new label differs, `holders_of_old` non-empty
-///   -> [`LoadOutcome::NotPurged`]; `erlang:finish_loading/1` returns
-///   `{not_purged, [Mod]}` because the BEAM-level refcount on old code is
-///   non-zero (`code_server.erl:1348-1356`). Snapshot unchanged.
-/// - Deleted state, new label differs, `holders_of_old` empty
-///   -> [`LoadOutcome::InitialLoad`]; with no holders the BEAM has cleaned up
-///   old code and `finish_loading` succeeds as a fresh load
-///   (`code_server.erl:1348-1356`). New snapshot has `current=Some(new_version)`,
-///   `old=None`, `holders_of_old` empty.
+/// - Deleted state, new label differs
+///   -> [`LoadOutcome::LoadedIntoDeletedSlot`]; the load succeeds
+///   unconditionally (regardless of `holders_of_old`). `finish_loading`'s
+///   `not_purged` guard is `curr.code_hdr && old.code_hdr`
+///   (`beam_bif_load.c:446`); `curr.code_hdr` is NULL in the deleted state, so
+///   it short-circuits and the load proceeds. New snapshot has
+///   `current=Some(new_version)`, `old=Some(v_old)`, `holders_of_old`
+///   preserved (`beam_make_current_old` at `beam_bif_load.c:2468-2475` leaves
+///   the old slot untouched when `curr.code_hdr` is NULL).
 pub fn would_load(
     snap: &Snapshot,
     module: &Atom,
@@ -130,30 +138,28 @@ pub fn would_load(
                 // do_purge; in the deleted state that returns false, so no
                 // auto-purge occurs for either load_binary (Purge=true) or
                 // load_file (Purge=false). The load then calls
-                // erlang:finish_loading/1, which checks the BEAM-level
-                // refcount on old code (code_server.erl:1348-1356). We use
-                // holders_of_old as the proxy for that refcount:
+                // erlang:finish_loading/1, whose `not_purged` guard is
+                // `curr.code_hdr && old.code_hdr` (beam_bif_load.c:446). In the
+                // deleted state curr.code_hdr is NULL, so the guard
+                // short-circuits to false: the load SUCCEEDS unconditionally,
+                // regardless of refcount / holders. beam_make_current_old
+                // (beam_bif_load.c:2468-2475) skips the make-current-old block
+                // when curr.code_hdr is NULL and returns NIL, leaving the OLD
+                // slot untouched; erts_finish_loading then writes the new code
+                // into `curr` only (beam_load.c:307,315).
                 //
-                // - holders non-empty: BEAM refcount > 0, finish_loading
-                //   returns {not_purged, [Mod]}, load fails. Snapshot unchanged.
-                // - holders empty: BEAM has cleaned up old code, finish_loading
-                //   proceeds as a fresh load. New snapshot: current=Some(new),
-                //   old=None, holders empty.
-                if !s.holders_of_old.is_empty() {
-                    return (
-                        snap.clone(),
-                        LoadOutcome::NotPurged {
-                            holders: s.holders_of_old.clone(),
-                        },
-                    );
-                }
+                // Post-state: current=Some(new), old=Some(v_old) preserved,
+                // holders_of_old carried forward. (holders_of_old gates the
+                // PURGE / soft-purge operations -- a valid refcount proxy
+                // there -- but finish_loading checks slot occupancy, not
+                // refcount, so it does not gate this load.)
                 let new_state = ModuleState {
                     current: Some(new_version),
-                    old: None,
-                    holders_of_old: BTreeSet::new(),
+                    old: Some(v_old.clone()),
+                    holders_of_old: s.holders_of_old.clone(),
                 };
                 let new_snap = with_module(snap, module.clone(), new_state);
-                (new_snap, LoadOutcome::InitialLoad)
+                (new_snap, LoadOutcome::LoadedIntoDeletedSlot)
             }
             (Some(current_ver), old_slot) => {
                 if current_ver == &new_version {
@@ -373,21 +379,24 @@ pub enum AtomicLoadOutcome {
         outcomes: Vec<(Atom, LoadOutcome)>,
     },
 
-    /// Aborted: at least one module cannot be loaded by `erlang:finish_loading/1`
-    /// because old code is still referenced. This covers two cases:
+    /// Aborted: at least one module has both version slots occupied
+    /// (`current=Some, old=Some`), so loading a new version would require
+    /// purging the existing old. `erlang:finish_loading/1`'s `not_purged`
+    /// guard fires precisely here (`curr.code_hdr && old.code_hdr`,
+    /// `beam_bif_load.c:446`), and unlike `code:load_binary/3`,
+    /// `code:atomic_load/1` does **not** auto-purge. This is exactly the
+    /// `LoadedWithAutoPurge` sub-outcome of [`would_load`].
     ///
-    /// - Both version slots occupied (`LoadedWithAutoPurge` sub-outcome):
-    ///   the prior `old` is still held and atomic_load refuses to purge it.
-    /// - Deleted state with live holders (`NotPurged` sub-outcome):
-    ///   the module has no current but old code is still held; the BEAM-level
-    ///   refcount is non-zero so `finish_loading` returns `{not_purged, [Mod]}`
-    ///   (`code_server.erl:1348-1356`).
+    /// A module in the deleted state (`current=None, old=Some`) does NOT
+    /// abort: `curr.code_hdr` is NULL so the guard short-circuits and the
+    /// load succeeds (the [`LoadOutcome::LoadedIntoDeletedSlot`] sub-outcome),
+    /// regardless of holders.
     ///
-    /// Unlike `code:load_binary/3`, `code:atomic_load/1` does **not** auto-purge.
-    /// The whole batch is rejected and the snapshot is unchanged.
-    /// Lists the offending modules.
+    /// The whole batch is rejected and the snapshot is unchanged. Lists the
+    /// offending modules.
     NotPurged {
-        /// Modules that could not be loaded because old code is still referenced.
+        /// Modules that could not be loaded because both version slots were
+        /// occupied (an auto-purge would be required).
         modules: BTreeSet<Atom>,
     },
 }
@@ -425,15 +434,14 @@ pub fn would_atomic_load(
 
     for (module, version) in modules {
         let (next, outcome) = would_load(&acc, module, version.clone());
-        if matches!(
-            outcome,
-            LoadOutcome::LoadedWithAutoPurge { .. } | LoadOutcome::NotPurged { .. }
-        ) {
-            // This module cannot be loaded atomically: either both slots are
-            // full and would need an auto-purge (LoadedWithAutoPurge), or the
-            // module is in the deleted state with live holders and
-            // finish_loading returns {not_purged, [Mod]} (NotPurged). In both
-            // cases atomic_load rejects the whole batch.
+        if matches!(outcome, LoadOutcome::LoadedWithAutoPurge { .. }) {
+            // This module cannot be loaded atomically: both version slots are
+            // full, so loading a new version would need an auto-purge of the
+            // existing old (LoadedWithAutoPurge). finish_loading's not_purged
+            // guard (curr.code_hdr && old.code_hdr, beam_bif_load.c:446) fires
+            // here, and atomic_load does not auto-purge, so the whole batch is
+            // rejected. A deleted-state module (LoadedIntoDeletedSlot) does NOT
+            // abort -- curr.code_hdr is NULL there, so the guard does not fire.
             not_purged.insert(module.clone());
         } else {
             acc = next;

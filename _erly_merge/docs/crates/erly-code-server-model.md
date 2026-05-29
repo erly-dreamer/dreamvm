@@ -131,13 +131,16 @@ pub enum LoadOutcome {
     /// case (see "Model simplifications" below).
     AlreadyCurrent,
 
-    /// Load attempted while the module is in the deleted state
-    /// (`current=None, old=Some(_)`) with `holders_of_old` non-empty.
-    /// `erlang:finish_loading/1` returns `{not_purged, [Mod]}` because the
-    /// BEAM-level refcount on old code is non-zero (`code_server.erl:1348-1356`).
-    /// The load fails; snapshot unchanged. When `holders_of_old` is empty the
-    /// BEAM has cleaned up old code and the load proceeds as `InitialLoad`.
-    NotPurged { holders: BTreeSet<Pid> },
+    /// New code loaded into the empty `current` slot of a module in the
+    /// deleted state (`current=None, old=Some(v_old)`), with a *different*
+    /// label. The load succeeds unconditionally -- regardless of
+    /// `holders_of_old` -- and the pre-existing old version is preserved
+    /// untouched. `erlang:finish_loading/1`'s `not_purged` guard is
+    /// `curr.code_hdr && old.code_hdr` (`beam_bif_load.c:446`); in the deleted
+    /// state `curr.code_hdr` is NULL, so the guard short-circuits and the load
+    /// proceeds. Post-state: `current=Some(new)`, `old=Some(v_old)`,
+    /// `holders_of_old` carried forward.
+    LoadedIntoDeletedSlot,
 }
 
 /// Predict the outcome of `code:purge/1`.
@@ -229,26 +232,32 @@ same-label reloads should soft-purge the old slot first, then load.
 
 **Deleted-state load semantics.** When a module is in the deleted
 state (`current=None, old=Some(_)`) and a new load arrives with a
-*different* label, OTP's behaviour depends on the BEAM-level refcount
-on old code (`code_server.erl:323-329`, `1348-1356`):
+*different* label, the load SUCCEEDS unconditionally and PRESERVES the
+old slot. This is not a refcount decision -- `finish_loading` checks
+*slot occupancy*, not the BEAM refcount:
 
 - `erlang:module_loaded(Mod)` returns false in the deleted state, so
   no auto-purge is triggered regardless of the purge flag. Both
   `code:load_binary/3` (Purge=true) and `code:load_file/1`
   (Purge=false) behave identically here.
-- `erlang:finish_loading/1` then checks the BEAM-level refcount. If
-  old code is still referenced (refcount > 0), it returns
-  `{not_purged, [Mod]}` and the load fails. The model uses
-  `holders_of_old` as the proxy for this refcount.
+- `erlang:finish_loading/1`'s `not_purged` guard is
+  `curr.code_hdr && old.code_hdr` (`beam_bif_load.c:446`). In the
+  deleted state `curr.code_hdr` is NULL, so the `&&` short-circuits to
+  false: there is no `not_purged`, and the load succeeds regardless of
+  how many processes hold the old version. `beam_make_current_old`
+  (`beam_bif_load.c:2468-2475`) confirms: `if (curr.code_hdr) { if
+  (old.code_hdr) return not_purged; delete_code; } return NIL;` --
+  when `curr.code_hdr` is NULL the whole block is skipped and it
+  returns NIL with the OLD slot untouched. `erts_finish_loading` then
+  writes the new code into `curr` only (`beam_load.c:307,315`).
 
-Consequently: `NotPurged` when `holders_of_old` is non-empty (load
-fails, snapshot unchanged); `InitialLoad` when `holders_of_old` is
-empty (BEAM has cleaned up old code, fresh load succeeds with
-`current=Some(new), old=None`). The previously-modelled
-`LoadedAlongsideOld` outcome (current=Some(new), old=Some(old) from
-a delete+load sequence) is unreachable in real OTP: no code path in
-`code_server.erl` produces that state from a delete followed by a
-load.
+Consequently: the deleted-state different-label load always yields
+`LoadedIntoDeletedSlot` with post-state `current=Some(new),
+old=Some(v_old)`, `holders_of_old` carried forward -- regardless of
+whether holders are present. The `holders_of_old` set is a valid
+refcount proxy for the PURGE / soft-purge operations (which DO gate on
+it), but it does NOT gate this load, because `finish_loading` checks
+slot occupancy rather than refcount here.
 
 ### Predicate queries
 
@@ -350,12 +359,15 @@ node satisfy these invariants by construction.
 `would_atomic_load(snap, &[(Atom, ModuleVersion)]) -> (Snapshot,
 AtomicLoadOutcome)`. **Refinement to the original framing:** atomic_load
 is *strict*, not auto-purging -- the underlying `erlang:finish_loading/1`
-returns `{not_purged, Ms}` for any module whose old slot is still
-occupied (`code_server.erl::do_finish_loading/2`), rather than purging
-it. That is exactly the case `would_load` reports as
-`LoadOutcome::LoadedWithAutoPurge`, so the operation runs `would_load`
-per module and aborts the whole batch (`AtomicLoadOutcome::NotPurged`,
-snapshot unchanged) if any module would auto-purge; otherwise it applies
+returns `{not_purged, Ms}` for any module with *both* version slots
+occupied (`curr.code_hdr && old.code_hdr`, `beam_bif_load.c:446`),
+rather than purging the old. That is exactly the case `would_load`
+reports as `LoadOutcome::LoadedWithAutoPurge`, so the operation runs
+`would_load` per module and aborts the whole batch
+(`AtomicLoadOutcome::NotPurged`, snapshot unchanged) if any module would
+auto-purge. A deleted-state module (`current=None`) does NOT abort:
+`curr.code_hdr` is NULL so the guard does not fire and the load yields
+`LoadedIntoDeletedSlot`. Otherwise it applies
 all and reports per-module `LoadOutcome`s (never `LoadedWithAutoPurge` on
 the success path). Failure conditions outside the version-slot model
 (`sticky_directory`, `pending_on_load`, `badfile`) are not represented --
@@ -407,9 +419,10 @@ the same boundary `would_load` already draws.
   - Load when new == current (no-op).
   - Load in deleted state, same label (`AlreadyCurrent`).
   - Load in deleted state, different label, holders non-empty
-    (`NotPurged`; snapshot unchanged; `finish_loading` fails).
+    (`LoadedIntoDeletedSlot`; load succeeds, old preserved,
+    holders carried forward).
   - Load in deleted state, different label, holders empty
-    (`InitialLoad`; fresh load, old cleared).
+    (`LoadedIntoDeletedSlot`; load succeeds, old preserved).
   - Purge with old + holders.
   - Purge with old + no holders.
   - Purge with no old.

@@ -170,13 +170,23 @@ fn load_deleted_state_same_label_is_already_current() {
 }
 
 #[test]
-fn would_load_in_deleted_state_with_holders_returns_not_purged() {
+fn would_load_in_deleted_state_with_holders_succeeds_and_preserves_old() {
     // current=None, old=Some("1.0.0"), holders={pid_a}, load "2.0.0".
     //
-    // OTP: erlang:finish_loading/1 returns {not_purged, [Mod]} because the
-    // BEAM-level refcount on old code is non-zero (code_server.erl:1348-1356).
-    // holders_of_old is the model's proxy for that refcount.
-    // Expected: NotPurged { holders: {pid_a} }, snapshot unchanged.
+    // OTP fidelity: erlang:finish_loading/1's not_purged guard is
+    // `curr.code_hdr && old.code_hdr` (beam_bif_load.c:446). In the deleted
+    // state curr.code_hdr is NULL, so the guard short-circuits to false: the
+    // load SUCCEEDS unconditionally, regardless of how many processes hold the
+    // old version. beam_make_current_old (beam_bif_load.c:2468-2475) confirms:
+    // when curr.code_hdr is NULL the make-current-old block is skipped entirely
+    // and it returns NIL, leaving the OLD slot untouched. erts_finish_loading
+    // then writes the new code into `curr` only (beam_load.c:307,315), never
+    // touching `old`.
+    //
+    // Correct post-state: current=Some("2.0.0"), old=Some("1.0.0"),
+    // holders_of_old preserved. (This is the state the now-deleted
+    // `load_from_deleted_state_with_holders_never_produces_forbidden_state`
+    // test wrongly called "forbidden".)
     let module = atom("myapp");
     let pid_a = pid("node@host", 7, 0);
     let mut holders = BTreeSet::new();
@@ -188,25 +198,43 @@ fn would_load_in_deleted_state_with_holders_returns_not_purged() {
     };
     let original = snap_with(module.clone(), state);
     let (new_snap, outcome) = would_load(&original, &module, ver("2.0.0"));
+
+    assert_eq!(outcome, LoadOutcome::LoadedIntoDeletedSlot);
+    let s = new_snap
+        .modules
+        .get(&module)
+        .expect("module present after deleted-state load");
     assert_eq!(
-        outcome,
-        LoadOutcome::NotPurged {
-            holders: holders.clone()
-        }
+        s.current,
+        Some(ver("2.0.0")),
+        "deleted-state load: new code occupies the current slot"
     );
     assert_eq!(
-        new_snap, original,
-        "snapshot must be unchanged on not_purged"
+        s.old,
+        Some(ver("1.0.0")),
+        "deleted-state load: the pre-existing old version is preserved"
     );
+    assert_eq!(
+        s.holders_of_old, holders,
+        "deleted-state load: holders of old are carried forward (no purge)"
+    );
+    new_snap
+        .validate()
+        .expect("valid after deleted-state load that preserves old");
 }
 
 #[test]
-fn would_load_in_deleted_state_without_holders_returns_initial_load() {
+fn would_load_in_deleted_state_without_holders_preserves_old() {
     // current=None, old=Some("1.0.0"), holders={}, load "2.0.0".
     //
-    // OTP: with no holders, the BEAM has cleaned up old code and
-    // erlang:finish_loading/1 proceeds as a fresh load (code_server.erl:1348-1356).
-    // Expected: InitialLoad, new snapshot: current=Some("2.0.0"), old=None,
+    // OTP fidelity: the deleted-state load succeeds and PRESERVES the old slot
+    // regardless of holders. finish_loading's not_purged guard is
+    // `curr.code_hdr && old.code_hdr` (beam_bif_load.c:446); curr.code_hdr is
+    // NULL in the deleted state, so the guard short-circuits and the load runs.
+    // erts_finish_loading writes the new code into `curr` only
+    // (beam_load.c:307,315); the old slot is untouched. The model previously
+    // (wrongly) returned InitialLoad with old=None here, dropping the old slot.
+    // Expected: LoadedIntoDeletedSlot, current=Some("2.0.0"), old=Some("1.0.0"),
     // holders empty.
     let module = atom("myapp");
     let state = ModuleState {
@@ -216,12 +244,13 @@ fn would_load_in_deleted_state_without_holders_returns_initial_load() {
     };
     let snap = snap_with(module.clone(), state);
     let (new_snap, outcome) = would_load(&snap, &module, ver("2.0.0"));
-    assert_eq!(outcome, LoadOutcome::InitialLoad);
+    assert_eq!(outcome, LoadOutcome::LoadedIntoDeletedSlot);
     let s = new_snap.modules.get(&module).unwrap();
     assert_eq!(s.current, Some(ver("2.0.0")));
-    assert!(
-        s.old.is_none(),
-        "old must be cleared after fresh load from deleted state"
+    assert_eq!(
+        s.old,
+        Some(ver("1.0.0")),
+        "old must be preserved after deleted-state load (BEAM leaves it untouched)"
     );
     assert!(s.holders_of_old.is_empty());
     new_snap
@@ -584,8 +613,8 @@ fn is_safe_to_load_deleted_state_with_holders_is_safe() {
     // Module is in deleted state: erlang:module_loaded returns false,
     // so no auto-purge can occur on load. is_safe_to_load returns true because
     // its contract is "would this load kill running processes via auto-purge?"
-    // -- the answer is no. The load would instead fail with NotPurged (no
-    // processes are killed), but that is a distinct concern from safety.
+    // -- the answer is no. The load itself succeeds (LoadedIntoDeletedSlot,
+    // old preserved, no processes killed); safety is a distinct concern.
     let module = atom("myapp");
     let holder = pid("node@host", 7, 0);
     let mut holders = BTreeSet::new();
@@ -599,7 +628,7 @@ fn is_safe_to_load_deleted_state_with_holders_is_safe() {
     assert!(
         is_safe_to_load(&snap, &module),
         "deleted state with holders: no auto-purge, so is_safe_to_load is true \
-         (load would fail with NotPurged, not kill processes)"
+         (load succeeds and preserves old, killing no processes)"
     );
 }
 

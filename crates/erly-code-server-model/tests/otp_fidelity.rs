@@ -243,21 +243,26 @@ proptest! {
                     "LoadedWithAutoPurge: newly-shifted old has no holders yet");
             }
 
-            // Deleted state with live holders: finish_loading returns
-            // {not_purged, [Mod]}. Snapshot must be unchanged, holders non-empty,
-            // and the input must have been in deleted state (current=None, old=Some).
-            // `code_server.erl:1348-1356`.
-            LoadOutcome::NotPurged { holders: blocked } => {
-                prop_assert_eq!(new_snap, snap,
-                    "NotPurged: snapshot must be unchanged");
-                prop_assert!(!blocked.is_empty(),
-                    "NotPurged: blocked holders must be non-empty");
+            // Deleted state, different label: new code loaded into the empty
+            // current slot; the old slot is preserved untouched, holders
+            // carried forward. finish_loading's not_purged guard is
+            // `curr.code_hdr && old.code_hdr` (beam_bif_load.c:446); curr is
+            // NULL in the deleted state so it short-circuits and the load
+            // succeeds regardless of holders. beam_make_current_old
+            // (beam_bif_load.c:2468-2475) leaves the old slot alone.
+            LoadOutcome::LoadedIntoDeletedSlot => {
                 prop_assert!(current.is_none(),
-                    "NotPurged: input must be in deleted state (current=None)");
-                prop_assert!(old.is_some(),
-                    "NotPurged: input must be in deleted state (old=Some(_))");
-                prop_assert_eq!(blocked, &holders,
-                    "NotPurged: reported holders must equal the prior holders_of_old");
+                    "LoadedIntoDeletedSlot: input must be in deleted state (current=None)");
+                let prev_old = old.as_ref()
+                    .expect("LoadedIntoDeletedSlot: input must be in deleted state (old=Some)");
+                let s = new_snap.modules.get(&module)
+                    .expect("module present after LoadedIntoDeletedSlot");
+                prop_assert_eq!(&s.current, &Some(new_version.clone()),
+                    "LoadedIntoDeletedSlot: current must equal new_version");
+                prop_assert_eq!(&s.old, &Some(prev_old.clone()),
+                    "LoadedIntoDeletedSlot: old must be preserved untouched");
+                prop_assert_eq!(&s.holders_of_old, &holders,
+                    "LoadedIntoDeletedSlot: holders_of_old carried forward (no purge)");
             }
         }
     }
