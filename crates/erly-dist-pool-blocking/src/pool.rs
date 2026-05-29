@@ -575,29 +575,13 @@ impl<A: Adapter> Pool<A> {
                 let had_activity = !events.is_empty();
                 for event in events {
                     if let DistEvent::Closed { reason } = event {
-                        // Map OTP's nodedown reason onto the pool's PeerDownReason
-                        // faithfully: a missed-tick close is "peer not responding",
-                        // not a generic close (which is what the pool reported
-                        // before the reason was carried on the event).
-                        let (peer_reason, detail) = match reason {
-                            NodeDownReason::NetTickTimeout => (
-                                PeerDownReason::PeerNotResponding,
-                                String::from("net tick timeout"),
-                            ),
-                            NodeDownReason::ConnectionClosed => {
-                                (PeerDownReason::Closed, String::from("connection closed"))
-                            }
-                            NodeDownReason::SendNetTickFailed => (
-                                PeerDownReason::AdapterError(String::from(
-                                    "failed to send net tick",
-                                )),
-                                String::from("send net tick failed"),
-                            ),
-                            NodeDownReason::ConnectionSetupFailed => (
-                                PeerDownReason::Closed,
-                                String::from("connection setup failed"),
-                            ),
-                        };
+                        // Map OTP's nodedown reason onto the pool's
+                        // PeerDownReason 1:1 so the OTP reason identity
+                        // survives the pool boundary (see
+                        // `map_nodedown_reason`). The detail string is a
+                        // separate human-readable diagnostic.
+                        let detail = String::from(nodedown_detail(reason));
+                        let peer_reason = map_nodedown_reason(reason);
                         self.transition_peer_down(node, peer_reason, now, detail);
                         return;
                     }
@@ -1036,6 +1020,31 @@ fn compute_next_state_after_failure(
     }
 }
 
+/// Map a sans-io [`NodeDownReason`] onto the pool's [`PeerDownReason`] 1:1.
+///
+/// Each OTP `nodedown_reason` the dist layer can report keeps its own
+/// distinct `PeerDownReason` rather than collapsing into a generic bucket,
+/// so a consumer mirroring peer state recovers the OTP reason identity.
+fn map_nodedown_reason(reason: NodeDownReason) -> PeerDownReason {
+    match reason {
+        NodeDownReason::NetTickTimeout => PeerDownReason::PeerNotResponding,
+        NodeDownReason::ConnectionClosed => PeerDownReason::Closed,
+        NodeDownReason::SendNetTickFailed => PeerDownReason::SendNetTickFailed,
+        NodeDownReason::ConnectionSetupFailed => PeerDownReason::ConnectionSetupFailed,
+    }
+}
+
+/// Human-readable diagnostic for a [`NodeDownReason`], passed alongside the
+/// mapped [`PeerDownReason`] as the peer-down detail string.
+fn nodedown_detail(reason: NodeDownReason) -> &'static str {
+    match reason {
+        NodeDownReason::NetTickTimeout => "net tick timeout",
+        NodeDownReason::ConnectionClosed => "connection closed",
+        NodeDownReason::SendNetTickFailed => "send net tick failed",
+        NodeDownReason::ConnectionSetupFailed => "connection setup failed",
+    }
+}
+
 /// Map an adapter error to a [`PeerDownReason`].
 ///
 /// The adapter error's `Display` output is inspected for the canonical
@@ -1053,5 +1062,34 @@ fn classify_adapter_error<E: std::error::Error>(e: &E) -> PeerDownReason {
         PeerDownReason::Closed
     } else {
         PeerDownReason::AdapterError(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every `NodeDownReason` maps to its own distinct `PeerDownReason`; the
+    /// mapping is 1:1 so the OTP `nodedown_reason` identity survives the pool
+    /// boundary rather than collapsing into a generic bucket. Mirrors the
+    /// tokio sibling's `nodedown_reason_maps_one_to_one`.
+    #[test]
+    fn nodedown_reason_maps_one_to_one() {
+        assert!(matches!(
+            map_nodedown_reason(NodeDownReason::NetTickTimeout),
+            PeerDownReason::PeerNotResponding
+        ));
+        assert!(matches!(
+            map_nodedown_reason(NodeDownReason::ConnectionClosed),
+            PeerDownReason::Closed
+        ));
+        assert!(matches!(
+            map_nodedown_reason(NodeDownReason::SendNetTickFailed),
+            PeerDownReason::SendNetTickFailed
+        ));
+        assert!(matches!(
+            map_nodedown_reason(NodeDownReason::ConnectionSetupFailed),
+            PeerDownReason::ConnectionSetupFailed
+        ));
     }
 }

@@ -780,10 +780,12 @@ fn peer_down_reason_net_tick_timeout_maps_to_not_responding() {
     }
 }
 
-/// A `Closed { SendNetTickFailed }` event maps to `PeerDownReason::AdapterError`
-/// (a failed tick write is a transport error, not a clean close or silence).
+/// A `Closed { SendNetTickFailed }` event maps to
+/// `PeerDownReason::SendNetTickFailed` (a failed tick write keeps its own
+/// distinct OTP reason, not a generic close or silence -- and no longer
+/// collapses into `AdapterError`).
 #[test]
-fn peer_down_reason_send_net_tick_failed_maps_to_adapter_error() {
+fn peer_down_reason_send_net_tick_failed_maps_to_send_net_tick_failed() {
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -811,8 +813,8 @@ fn peer_down_reason_send_net_tick_failed_maps_to_adapter_error() {
     assert!(down.is_some(), "expected PeerDown: {e2:?}");
     if let Some(PoolEvent::PeerDown { reason, .. }) = down {
         assert!(
-            matches!(reason, PeerDownReason::AdapterError(_)),
-            "send net tick failed should map to AdapterError, got {reason:?}"
+            matches!(reason, PeerDownReason::SendNetTickFailed),
+            "send net tick failed should map to SendNetTickFailed, got {reason:?}"
         );
     }
 }
