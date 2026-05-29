@@ -203,6 +203,21 @@ pub enum DistBlockingError {
         got: Vec<u8>,
     },
 
+    /// The peer's `recv_status` body was not one of the recognised status
+    /// strings (`ok`, `ok_simultaneous`, `nok`, `not_allowed`, `alive`, or the
+    /// `named:` prefix).
+    ///
+    /// OTP `dist_util.erl:1081-1083` surfaces the unknown status via
+    /// `?shutdown2({Node, Socket}, {recv_status_failed, unknown, Other})`. The
+    /// `status` field preserves the raw bytes the peer sent so a tool builder
+    /// debugging a rejected connection can see exactly what arrived.
+    ///
+    /// Surface of `DistError::UnknownStatus` at the blocking adapter boundary.
+    UnknownPeerStatus {
+        /// The raw status bytes (after the `'s'` tag was stripped).
+        status: Vec<u8>,
+    },
+
     /// The up_pending `wait_pending_resolver` closure returned an error;
     /// the handshake was aborted before challenge_ack was sent. The peer
     /// will observe the connection closing without an ack.
@@ -374,6 +389,13 @@ impl fmt::Display for DistBlockingError {
                     "unexpected reply to 'alive' status in up_pending path: \
                      expected 'true' or 'false', got {:?}",
                     got
+                )
+            }
+            Self::UnknownPeerStatus { status } => {
+                write!(
+                    f,
+                    "peer sent an unrecognised handshake status: {:?}",
+                    String::from_utf8_lossy(status)
                 )
             }
             Self::WaitPendingRejected { source } => {

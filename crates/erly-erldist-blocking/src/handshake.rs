@@ -141,6 +141,24 @@ pub(crate) fn map_close_reason(reason: CloseReason) -> DistBlockingError {
             DistError::BadAliveReply { got } => {
                 return DistBlockingError::BadAliveReply { got: got.clone() };
             }
+            // OTP `dist_util.erl` `check_dflags` surfaces the absent mandatory
+            // flags via `?shutdown2(Node, {check_dflags_failed, Missing})`; the
+            // `Missing` bitmask is the diagnostic. Route it to the typed variant
+            // so the bitmask survives instead of being buried in the generic
+            // `ClosedDuringHandshake` fallthrough.
+            DistError::MandatoryFlagsMissing { missing } => {
+                return DistBlockingError::MissingMandatoryFlags { missing: *missing };
+            }
+            // OTP `dist_util.erl:1081-1083` surfaces an unrecognised status via
+            // `?shutdown2({Node, Socket}, {recv_status_failed, unknown, Other})`;
+            // the raw status bytes are the diagnostic. Route them to the typed
+            // variant so they survive the close instead of being buried in
+            // `ClosedDuringHandshake`.
+            DistError::UnknownStatus { bytes } => {
+                return DistBlockingError::UnknownPeerStatus {
+                    status: bytes.clone(),
+                };
+            }
             _ => {}
         }
     }
@@ -276,7 +294,11 @@ fn run_handshake(
                 HandshakeEvent::DynamicNameAssigned { name, creation } => {
                     assigned_identity = Some((name, creation));
                 }
-                // EarlyStatus: unrecognised status string; Closed follows.
+                // EarlyStatus: unrecognised status string. The sans-io machine
+                // emits a `Closed { UnknownStatus { bytes } }` in the same
+                // batch; `map_close_reason` carries those bytes into
+                // `UnknownPeerStatus`, so the diagnostic survives without
+                // handling the informational event here.
                 HandshakeEvent::EarlyStatus { .. } => {}
                 // ChallengeReplyMismatch: extra diagnostics; AuthFailed follows.
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
@@ -1314,4 +1336,57 @@ pub(crate) fn resolve_peer(
             host: host.to_owned(),
             family: options.address_family,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_close_reason;
+    use crate::error::DistBlockingError;
+    use erly_erldist::{CloseReason, DFlags, DistError};
+
+    /// F-0001: a close caused by `DistError::MandatoryFlagsMissing` must route
+    /// to the typed `MissingMandatoryFlags` variant carrying the `missing`
+    /// bitmask, not the generic `ClosedDuringHandshake` fallthrough (which
+    /// discards the bitmask). Mirrors OTP `dist_util.erl` `check_dflags`
+    /// `?shutdown2(Node, {check_dflags_failed, Missing})`.
+    ///
+    /// Fail-when-reverted: before the routing arm, `MandatoryFlagsMissing` hits
+    /// the `_ => {}` fallthrough and surfaces as `ClosedDuringHandshake`.
+    #[test]
+    fn mandatory_flags_missing_routes_to_typed_bitmask() {
+        let missing = DFlags::from_bits(0x1_0000 | 0x0100_0000);
+        let reason =
+            CloseReason::ProtocolError(Box::new(DistError::MandatoryFlagsMissing { missing }));
+
+        match map_close_reason(reason) {
+            DistBlockingError::MissingMandatoryFlags { missing: got } => {
+                assert_eq!(got.bits(), missing.bits(), "bitmask must survive the close");
+            }
+            other => panic!("expected MissingMandatoryFlags, got: {other}"),
+        }
+    }
+
+    /// F-0006: a close caused by `DistError::UnknownStatus` must route to the
+    /// typed `UnknownPeerStatus` variant carrying the raw status bytes, not the
+    /// generic `ClosedDuringHandshake` fallthrough. Mirrors OTP
+    /// `dist_util.erl:1081-1083`
+    /// `?shutdown2({Node, Socket}, {recv_status_failed, unknown, Other})`.
+    ///
+    /// Fail-when-reverted: before the routing arm, `UnknownStatus` hits the
+    /// `_ => {}` fallthrough and the status bytes are buried in
+    /// `ClosedDuringHandshake.reason`.
+    #[test]
+    fn unknown_status_routes_to_typed_payload() {
+        let bytes = b"wat".to_vec();
+        let reason = CloseReason::ProtocolError(Box::new(DistError::UnknownStatus {
+            bytes: bytes.clone(),
+        }));
+
+        match map_close_reason(reason) {
+            DistBlockingError::UnknownPeerStatus { status } => {
+                assert_eq!(status, bytes, "raw status bytes must survive the close");
+            }
+            other => panic!("expected UnknownPeerStatus, got: {other}"),
+        }
+    }
 }
