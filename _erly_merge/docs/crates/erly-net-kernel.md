@@ -211,6 +211,7 @@ identical across OTP 26.0-29.0.
 
 ```text
 pub enum NetKernelError {
+    BadRpc { call: &'static str, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
     MissingStateKey { call: &'static str, key: &'static str },
     DecodeState { call: &'static str, field: &'static str, got: TermDescription },
@@ -218,9 +219,9 @@ pub enum NetKernelError {
 ```
 
 The blocking wrapping (`erly-net-kernel-blocking::NetKernelClientError`) re-surfaces
-all three variants verbatim and adds four blocking-only variants (`Connect`,
-`Adapter`, `RpcTimeout`, `NodeDown`). `From<NetKernelError>` lets blocking
-methods `?`-propagate.
+all four variants verbatim and adds five blocking-only variants (`Connect`,
+`Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`). `From<NetKernelError>` lets
+blocking methods `?`-propagate.
 
 The former `RpcEncode` variant is gone: `Rpc::new` is infallible
 (`LocalCaller::creation` is `NonZeroU32`; ADR 0012), so the encode path
