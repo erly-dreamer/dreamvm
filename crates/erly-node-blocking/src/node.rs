@@ -76,6 +76,14 @@ impl NodeListener {
         }
     }
 
+    /// Whether this is a TLS listener. The TLS accept path has no
+    /// pre-handshake predicate hook, so the simultaneous-connect tiebreak is
+    /// applied post-accept (see `accept_pending`); the plaintext listeners
+    /// apply it pre-handshake via `set_accept_predicate`.
+    fn is_tls(&self) -> bool {
+        matches!(self, Self::Tls(_, _))
+    }
+
     /// Accept one inbound connection, blocking for at most `timeout`.
     ///
     /// Returns a [`PeerConn`] wrapping whichever transport this listener uses.
@@ -89,12 +97,12 @@ impl NodeListener {
     /// handshake timeout). This keeps the hot-loop identical to the plaintext
     /// path.
     ///
-    /// The accept predicate for the TLS path is applied post-accept (see
-    /// `set_accept_predicate`). `TlsListener` has no pre-handshake predicate
-    /// hook; we check the negotiated peer name after the dist handshake and
-    /// return a synthetic `Timeout` error to the caller if the predicate
-    /// refused the peer (triggering the `InboundHandshakeFailed` event on the
-    /// node, which is the correct consumer-visible outcome).
+    /// `TlsListener` has no pre-handshake predicate hook, so the
+    /// simultaneous-connect tiebreak is applied post-accept in `accept_pending`
+    /// (it consults `pending_outbounds` against the negotiated peer name and
+    /// drops the just-accepted connection, emitting `InboundHandshakeFailed`,
+    /// when our name is greater). The plaintext listeners apply the same
+    /// tiebreak pre-handshake via `set_accept_predicate`.
     fn accept_with_timeout(&mut self, timeout: Duration) -> Result<PeerConn, NodeListenerError> {
         match self {
             Self::Epmd(l) => l
@@ -126,25 +134,18 @@ impl NodeListener {
         match self {
             Self::Epmd(l) => l.set_accept_predicate(predicate),
             Self::NoEpmd(l) => l.set_accept_predicate(predicate),
-            // TLS: predicate is applied post-accept; TlsListener has no hook.
-            // The predicate is discarded here because the simultaneous-connect
-            // tiebreak (the only predicate this node installs) fires when the
-            // node has an outbound handshake in flight to the same peer. For
-            // the TLS path the same tiebreak is applied after accept returns by
-            // checking the negotiated peer name; the caller (accept_pending)
-            // handles the case where the registry already has the peer.
+            // TLS: TlsListener has no pre-handshake predicate hook, so the
+            // predicate (the simultaneous-connect tiebreak this node installs)
+            // CANNOT be applied here and is discarded. The tiebreak is instead
+            // applied post-accept in `accept_pending`, which consults the same
+            // `pending_outbounds` set and refuses the just-completed inbound
+            // when our name is lexicographically greater.
+            //
+            // For any other caller: DO NOT rely on `set_accept_predicate` for a
+            // TLS listener -- arbitrary post-accept predicates would require
+            // restructuring the TLS accept path; see
+            // docs/crates/erly-node-blocking-blocking.md.
             Self::Tls(_, _) => {
-                // TlsListener has no pre-handshake predicate hook; the predicate
-                // CANNOT be applied and would be silently dropped here.
-                //
-                // The simultaneous-connect tiebreak (the only predicate installed
-                // by erly-node-blocking itself) is handled post-accept by accept_pending's
-                // "peer already in registry" guard (see `accept_pending`), so the
-                // tiebreak path does not need the hook.
-                //
-                // For any other caller: DO NOT call `set_accept_predicate` on a
-                // TLS listener. Full TLS predicate support requires restructuring
-                // the TLS accept path; see docs/crates/erly-node-blocking-blocking.md.
                 let _ = predicate;
             }
         }
@@ -1097,7 +1098,13 @@ impl NodeCore {
     /// borrow is held, so [`Node::poll`] owns the listener and hands each
     /// completed connection here under a fresh `borrow_mut`. Returns once the
     /// deadline is reached or no connection is pending.
-    fn accept_pending(&mut self, listener: &mut NodeListener, deadline: Instant) {
+    fn accept_pending(
+        &mut self,
+        listener: &mut NodeListener,
+        pending_outbounds: &Arc<Mutex<HashSet<NodeName>>>,
+        deadline: Instant,
+    ) {
+        let is_tls = listener.is_tls();
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -1110,13 +1117,48 @@ impl NodeCore {
                 Ok(conn) => {
                     let peer_info = conn.peer().clone();
                     let negotiated = conn.negotiated_flags();
+                    let node_name = peer_info.name.clone();
+
+                    // TLS simultaneous-connect tiebreak (OTP
+                    // net_kernel.erl:1500-1542). The plaintext listeners apply
+                    // this pre-handshake via the accept predicate, but the TLS
+                    // listener has no such hook, so we apply it post-accept:
+                    // when we have an outbound handshake in flight to this peer
+                    // AND our name is lexicographically greater, OTP refuses the
+                    // inbound (`nok_pending`). The TLS handshake has already
+                    // completed, so we refuse by dropping the just-accepted
+                    // connection and surfacing `InboundHandshakeFailed` rather
+                    // than displacing the outbound owner. The `my_name <= peer`
+                    // case (OTP `ok_pending`) falls through to the normal
+                    // displace-and-insert path below.
+                    if is_tls {
+                        let refuse = {
+                            let pending = match pending_outbounds.lock() {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            pending.contains(&node_name) && self.name > node_name
+                        };
+                        if refuse {
+                            self.pending_events
+                                .push_back(NodeEvent::InboundHandshakeFailed {
+                                    peer: Some(node_name.clone()),
+                                    error: "simultaneous-connect tiebreak: refused \
+                                            inbound (our name is greater)"
+                                        .to_string(),
+                                });
+                            // Drop `conn` (the just-accepted TLS connection)
+                            // without inserting it.
+                            continue;
+                        }
+                    }
+
                     let entry = PeerEntry {
                         direction: PeerDirection::Inbound,
                         creation: peer_info.creation,
                         dflags: negotiated,
                         connection: conn,
                     };
-                    let node_name = peer_info.name.clone();
                     // If the registry already has an entry for this peer name,
                     // clean it up before inserting the new one. Without this,
                     // the old PeerEntry is silently dropped (TCP closes), no
@@ -1467,7 +1509,7 @@ impl Node {
         // it -- the helper re-borrows internally only to mutate the registry.
         {
             let mut core = self.core.borrow_mut();
-            core.accept_pending(&mut self.listener, deadline);
+            core.accept_pending(&mut self.listener, &self.pending_outbounds, deadline);
         }
 
         // Snapshot the pollable peer set, then read each peer's socket in its

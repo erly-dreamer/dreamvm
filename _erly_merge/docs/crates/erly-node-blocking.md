@@ -2402,27 +2402,30 @@ trigger for revisiting.
    `_test_mark_outbound_pending` doc-hidden seam used by
    the tiebreak unit tests).
 
-   **TLS listener predicate gap.** The `set_accept_predicate`
+   **TLS listener predicate path.** The `set_accept_predicate`
    hook on a `NodeListener::Tls` variant is a no-op: the TLS
    accept path in `erly-erldist-tls-blocking` has no
    pre-handshake predicate surface, so the predicate is
    silently dropped. The only erly-node-blocking consumer of
    `set_accept_predicate` is the simultaneous-connect tiebreak
-   above; because that tiebreak fires post-accept in
-   `accept_pending`'s "peer already in registry" guard, the
-   no-op is safe for the current internal call-site -- the
-   correct outcome happens via the registry check regardless.
-   The performance gap: for TLS connections that will be refused
-   by the tiebreak, the full TLS handshake (cert verification,
-   key exchange) completes before `accept_pending` fires and
-   rejects the connection. OTP sidesteps this by applying its
-   tiebreak pre-handshake (`net_kernel.erl:1500-1542` calls the
-   handshake predicate before `dist_util:handshake_other_started`
-   completes the exchange). Lifting this gap requires
-   restructuring the TLS accept path to expose a
-   pre-handshake predicate hook analogous to the TCP path.
-   Trigger: a consumer encounters measurable handshake overhead
-   from rejected simultaneous-connect attempts over TLS.
+   above, and it IS applied to TLS -- post-accept, in
+   `accept_pending`: when an outbound handshake is in flight to
+   the inbound peer and our name is lexicographically greater,
+   the just-accepted TLS connection is dropped and
+   `InboundHandshakeFailed` is surfaced (the `nok_pending`
+   outcome); the `my_name <= peer` case falls through to the
+   displace-and-insert path (`ok_pending`). The remaining gap is
+   only performance: for a TLS connection that the tiebreak will
+   refuse, the full TLS handshake (cert verification, key
+   exchange) completes before `accept_pending` drops it. OTP
+   sidesteps this by applying its tiebreak pre-handshake
+   (`net_kernel.erl:1500-1542` calls the handshake predicate
+   before `dist_util:handshake_other_started` completes the
+   exchange). Lifting the performance gap requires restructuring
+   the TLS accept path to expose a pre-handshake predicate hook
+   analogous to the TCP path. Trigger: a consumer encounters
+   measurable handshake overhead from rejected
+   simultaneous-connect attempts over TLS.
 
 6. **Creation collision on restart.** EPMD assigns
    creation per `ALIVE2_REQ`: `epmd_srv.c:738-746` returns

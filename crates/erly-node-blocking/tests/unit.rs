@@ -1651,6 +1651,111 @@ fn tls_inbound_peer_connected_event() {
     node.shutdown().unwrap();
 }
 
+/// The simultaneous-connect tiebreak (OTP net_kernel.erl:1500-1542) must apply
+/// to the TLS accept path, not just plaintext. When the node has an outbound
+/// handshake in flight to a peer AND its name is lexicographically greater, an
+/// inbound TLS connection from that peer must be refused.
+///
+/// The plaintext path refuses pre-handshake via the accept predicate;
+/// `TlsListener` has no such hook, so the tiebreak is applied post-accept in
+/// `accept_pending`. The TLS handshake completes (the client sees success) but
+/// the node drops the connection rather than registering a duplicate / wrong
+/// peer.
+///
+/// Before the fix: the TLS arm of `set_accept_predicate` silently discarded
+/// the predicate and `accept_pending` blindly inserted, so two connections
+/// (or the wrong one) could survive a simultaneous TLS setup.
+#[test]
+fn tls_simultaneous_connect_tiebreak_refuses_when_my_name_greater() {
+    let certs = generate_test_certs();
+    let accept_opts = server_tls_accept_opts(&certs);
+
+    // MyName "zzz..." > Peer "aaa..." -> we refuse the inbound (nok_pending).
+    let node_name_str = "zzz_tls_acc@127.0.0.1";
+    let peer_name_str = "aaa_tls_init@127.0.0.1";
+    let cookie = "tls_tiebreak_cookie";
+
+    let config = NodeConfig {
+        name: node_name(node_name_str),
+        cookie: cookie.to_string(),
+        mode: NodeMode::Hidden,
+        bind: bind_addr(),
+        creation: 1,
+        epmd: erly_epmd_blocking::ConnectOptions::default(),
+        spawn_handler: None,
+        global_strategy: GlobalStrategy::HonestStub,
+        net_kernel_strategy: NetKernelStrategy::Minimal,
+        system_message_handler: None,
+        mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        net_ticktime: Duration::from_secs(60),
+        tls: Some(accept_opts),
+        tls_connect: None,
+    };
+
+    let mut node = Node::start_no_epmd(config).expect("Node::start_no_epmd with TLS");
+    let listen_addr = node.listen_addr();
+
+    // Pretend we have an outbound handshake in flight to peer_name.
+    node._test_mark_outbound_pending(node_name(peer_name_str));
+
+    let connect_opts = client_tls_connect_opts(&certs);
+    let peer_node_name = NodeName::parse(peer_name_str).unwrap();
+    let acceptor_node_name = NodeName::parse(node_name_str).unwrap();
+    let cookie_str = cookie.to_string();
+
+    let client_thread = std::thread::spawn(move || {
+        let peer_identity = HandshakeIdentity::new(
+            peer_node_name,
+            3,
+            HandshakeRole::Initiator,
+            DFlags::default().clear(DFlag::Published),
+        );
+        tls_connect_at(
+            listen_addr,
+            &peer_identity,
+            &acceptor_node_name,
+            &cookie_str,
+            &connect_opts,
+        )
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    let mut refused = false;
+    while std::time::Instant::now() < deadline {
+        let mut batch = node.poll(Duration::from_millis(10));
+        refused = refused
+            || batch
+                .iter()
+                .any(|e| matches!(e, NodeEvent::InboundHandshakeFailed { .. }));
+        events.append(&mut batch);
+        if refused {
+            break;
+        }
+    }
+
+    let _ = client_thread.join().expect("client thread panicked");
+
+    assert!(
+        refused,
+        "expected InboundHandshakeFailed from TLS tiebreak refusal; got {} events",
+        events.len()
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, NodeEvent::PeerConnected { .. })),
+        "no PeerConnected expected when TLS tiebreak refuses inbound"
+    );
+    assert_eq!(
+        node.peer_count(),
+        0,
+        "TLS peer registry should be empty after a refused inbound"
+    );
+
+    node.shutdown().unwrap();
+}
+
 /// F-0006: `NodeConfig::tls_connect` routes outbound connections through TLS.
 ///
 /// A Node with `tls_connect` set calls `connect_at_addr` to a raw
