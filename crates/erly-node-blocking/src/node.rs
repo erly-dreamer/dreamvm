@@ -1816,8 +1816,30 @@ impl NodeCore {
                 let _ = (from, to);
             }
             DistMessage::MonitorP { from, to, ref_ } => {
-                // Peer is monitoring one of our local pids.
-                self.monitor_registry.add(ref_, from, to);
+                // Peer is monitoring one of our local pids or names.
+                match to {
+                    MonitorTarget::Name(name) => {
+                        // OTP resolves the name to a local pid at monitor
+                        // creation (dist.c:2369, erts_whereis_name_to_id) and
+                        // records the monitor on that pid, so `monitored_by`
+                        // finds it and a DOWN fires when the resolved pid dies.
+                        // The name is kept for the DOWN object {Name, Node}.
+                        if let Some(resolved) = self.named_processes.whereis(&name) {
+                            self.monitor_registry
+                                .add_inbound_named(ref_, from, name, resolved);
+                        } else {
+                            // Unresolvable name: OTP replies noproc immediately
+                            // (dist.c:2405-2408) and records nothing. We record
+                            // nothing; the peer's monitor wire-reply handling
+                            // is out of the current inbound scope.
+                            self.monitor_registry
+                                .add(ref_, from, MonitorTarget::Name(name));
+                        }
+                    }
+                    pid_target => {
+                        self.monitor_registry.add(ref_, from, pid_target);
+                    }
+                }
             }
             DistMessage::DemonitorP { from, to, ref_ } => {
                 self.monitor_registry.remove(&ref_);
@@ -2990,9 +3012,13 @@ impl NodeCore {
                         let _ = self.mailbox_manager.enqueue(&entry.from, event, None);
                     }
                 } else if let Some(peer) = entry.from.node_as_node_name() {
+                    // The MONITOR_P_EXIT `watched` field carries the monitored
+                    // entity: the pid for a pid-target monitor, the registered
+                    // name for an inbound name-target monitor (dist.c:1496,
+                    // erts_dsig_send_m_exit uses the monitor's stored entity).
                     self.send_remote_monitor_down(
                         &peer,
-                        MonitorTarget::Pid(killed_pid.clone()),
+                        entry.target,
                         entry.from,
                         ref_.clone(),
                         reason.clone(),
@@ -3005,8 +3031,9 @@ impl NodeCore {
     /// Emit a wire MONITOR_P_EXIT (or PAYLOAD_MONITOR_P_EXIT when the peer
     /// negotiated `DFlag::ExitPayload`) to a remote watcher of an exited pid.
     ///
-    /// `from` is the monitored target (a `MonitorTarget::Pid` for the
-    /// accepted-spawn / pid-monitor case); `to` is the remote watching pid;
+    /// `from` is the monitored entity -- `MonitorTarget::Pid` for the
+    /// accepted-spawn / pid-monitor case, `MonitorTarget::Name` for an
+    /// inbound name-target monitor; `to` is the remote watching pid;
     /// `ref_` is the monitor reference. Mirrors
     /// `erly-node-tokio::send_remote_monitor_down` (core.rs:781-808).
     fn send_remote_monitor_down(

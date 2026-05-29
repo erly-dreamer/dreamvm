@@ -3137,6 +3137,89 @@ fn altact_sig_send_pid_target_exit_delivers_exit_signal() {
 }
 
 // ---------------------------------------------------------------------------
+// monitored_by must list name-targeted inbound monitors
+// ---------------------------------------------------------------------------
+
+/// A remote peer monitoring one of our local registered names via
+/// `DOP_MONITOR_P` (atom target) must appear in
+/// `process_info(LocalPid, monitored_by)`.
+///
+/// OTP resolves the name to a local pid AT MONITOR CREATION
+/// (`dist.c:2369`, `erts_whereis_name_to_id`) and records the monitor on
+/// that pid; `process_info(Pid, monitored_by)` then finds it.
+///
+/// Before the fix: the inbound `MonitorP` arm recorded the entry without
+/// resolving the name, so it was absent from the `by_target_pid` reverse
+/// index and invisible to `monitored_by`.
+#[test]
+fn monitored_by_lists_name_targeted_inbound_monitor() {
+    use erly_erldist::MonitorTarget;
+
+    let cookie = "mon_by_name_cookie";
+    let node_name_str = "monbyname@127.0.0.1";
+    let peer_name_str = "monbypeer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    // Register a local pid under a name; the peer will monitor that name.
+    let local_pid = node.local_pid();
+    let service_name = atom("my_monitored_service");
+    node.register_name(service_name.clone(), local_pid.clone())
+        .expect("register name");
+    let _mailbox = node
+        .subscribe(local_pid.clone())
+        .expect("subscribe local pid");
+
+    let watcher = make_pid_for_peer(peer_name_str, 7);
+    let mref = make_ref_for_peer(peer_name_str);
+
+    peer_conn
+        .send(DistMessage::MonitorP {
+            from: watcher.clone(),
+            to: MonitorTarget::Name(service_name),
+            ref_: mref,
+        })
+        .expect("send MonitorP name target");
+
+    // Drive both sides so the MonitorP reaches and routes through the node.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut found = false;
+    let key = Term::Atom(atom("monitored_by"));
+    let expected = Term::Tuple(vec![
+        Term::Atom(atom("monitored_by")),
+        Term::List {
+            elements: vec![Term::Pid(watcher.clone())],
+            tail: Box::new(Term::Nil),
+        },
+    ]);
+    while std::time::Instant::now() < deadline {
+        let _ = peer_conn.poll(Duration::from_millis(5));
+        let _ = node.poll(Duration::from_millis(5));
+        if node._test_process_info_reply(&local_pid, &key) == expected {
+            found = true;
+            break;
+        }
+    }
+
+    assert!(
+        found,
+        "process_info(Pid, monitored_by) must list a name-targeted inbound \
+         monitor; got {:?}",
+        node._test_process_info_reply(&local_pid, &key)
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
 // HonestStub init_connect_ack (global.erl:1849-1855 / 1597-1612)
 // ---------------------------------------------------------------------------
 

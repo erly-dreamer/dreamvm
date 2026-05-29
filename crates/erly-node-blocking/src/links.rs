@@ -137,16 +137,60 @@ impl MonitorRegistry {
         );
     }
 
+    /// Record an inbound name-targeted monitor (`DOP_MONITOR_P` with an atom
+    /// target) from a remote `from`, where `resolved` is the local pid the
+    /// registered name currently points to.
+    ///
+    /// OTP resolves the name to a pid at monitor creation
+    /// (`dist.c:2369`, `erts_whereis_name_to_id`) and records the monitor on
+    /// that pid. We mirror that: the entry keeps the `Name` target (so a DOWN
+    /// carries `{Name, Node}`) but is indexed by `resolved` in
+    /// `by_target_pid`, making it visible to `monitored_by` and firing on the
+    /// resolved pid's death.
+    pub(crate) fn add_inbound_named(
+        &mut self,
+        ref_: Ref,
+        from: Pid,
+        name: erly_symbols::Atom,
+        resolved: Pid,
+    ) {
+        self.by_target_pid
+            .entry(resolved)
+            .or_default()
+            .push(ref_.clone());
+        self.monitors.insert(
+            ref_,
+            MonitorEntry {
+                from,
+                target: MonitorTarget::Name(name),
+            },
+        );
+    }
+
     /// Remove a monitor by ref. Returns the entry if present.
     pub(crate) fn remove(&mut self, ref_: &Ref) -> Option<MonitorEntry> {
         self.named_target_node.remove(ref_);
         let entry = self.monitors.remove(ref_)?;
-        if let MonitorTarget::Pid(ref pid) = entry.target
-            && let Some(refs) = self.by_target_pid.get_mut(pid)
-        {
-            refs.retain(|r| r != ref_);
-            if refs.is_empty() {
-                self.by_target_pid.remove(pid);
+        match entry.target {
+            // Pid target: indexed by the target pid -- O(1) bucket lookup.
+            MonitorTarget::Pid(ref pid) => {
+                if let Some(refs) = self.by_target_pid.get_mut(pid) {
+                    refs.retain(|r| r != ref_);
+                    if refs.is_empty() {
+                        self.by_target_pid.remove(pid);
+                    }
+                }
+            }
+            // Name target: an inbound name monitor (`add_inbound_named`) is
+            // indexed in `by_target_pid` under the resolved pid, which the
+            // entry does not record. Scan buckets to evict the ref. Local /
+            // outbound name monitors are absent from the index, so the scan
+            // is a no-op for them.
+            MonitorTarget::Name(_) => {
+                self.by_target_pid.retain(|_, refs| {
+                    refs.retain(|r| r != ref_);
+                    !refs.is_empty()
+                });
             }
         }
         Some(entry)
