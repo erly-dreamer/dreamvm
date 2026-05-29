@@ -19,7 +19,7 @@ use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
 use dreamvm_error::Exception;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_ir::{DreamModule, Instruction, Label, Operand, Register};
-use dreamvm_process::{ProcessTable, Signal, SignalDispatch};
+use dreamvm_process::{ProcessTable, RegName, Signal, SignalDispatch};
 use dreamvm_term::{AtomIndex, FunClosure, Pid, Repr, Term};
 use thiserror::Error;
 
@@ -3131,11 +3131,16 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             // is registered under the name, `do_send` returns
                             // `SEND_BADARG` (bif.c:2526) -- sending to an
                             // unregistered local name is a badarg, NOT a silent drop.
+                            // `whereis_name` resolves to a pid OR a port
+                            // (OTP `erts_register_name` accepts both). Only a
+                            // pid target has a mailbox here; a port-bound name
+                            // has no process mailbox in this single-node path.
                             match ctx.table.whereis_name(name) {
-                                Some(target_pid) => {
+                                Some(RegName::Pid(target_pid)) => {
                                     ctx.table.send(&target_pid, msg_term.clone());
                                     ctx.wakeups.push(target_pid);
                                 }
+                                Some(RegName::Port(_)) => {}
                                 None => {
                                     return Err(InterpError::Exception(
                                         dreamvm_error::Exception::badarg_no_interner(),

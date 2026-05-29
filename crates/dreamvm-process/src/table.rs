@@ -29,21 +29,22 @@
 //!
 //! # Local name registry
 //!
-//! The local name registry (`name_to_pid` / `pid_to_name`) is the
+//! The local name registry (`name_to_id` / `id_to_name`) is the
 //! `erlang:register/2` / `erlang:whereis/1` registry -- entirely separate
 //! from the distributed REG_SEND routing in `dreamvm-node`. The two serve
 //! different purposes:
 //!
-//! - Local registry (this module): maps atom names to local PIDs for
-//!   `erlang:register/2`, `erlang:whereis/1`, `erlang:unregister/1`, and
-//!   `erlang:registered/0`. BEAM semantics per OTP
-//!   `erts/emulator/beam/register.c`.
+//! - Local registry (this module): maps atom names to a local target
+//!   ([`RegName`], a pid OR a port) for `erlang:register/2`,
+//!   `erlang:whereis/1`, `erlang:unregister/1`, and `erlang:registered/0`.
+//!   BEAM semantics per OTP `erts/emulator/beam/register.c`, whose
+//!   `erts_register_name` accepts an internal pid OR an internal port.
 //! - Distributed registry (`dreamvm-node::reg_names`): maps atom names to
 //!   PIDs for REG_SEND routing at the distribution layer (v0.3+ C1 chunk).
 //!
-//! OTP invariant: a name may be held by at most one live process, and a
-//! process may hold at most one registered name at a time (enforced via the
-//! reverse lookup `pid_to_name`). See `register.c::erts_register_name` for
+//! OTP invariant: a name may be held by at most one live target, and a
+//! target may hold at most one registered name at a time (enforced via the
+//! reverse lookup `id_to_name`). See `register.c::erts_register_name` for
 //! the `am_registered_name` guard.
 
 use std::collections::HashMap;
@@ -52,7 +53,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_term::{AtomIndex, Pid, Repr, Term};
 use dreamvm_timer::TimerWheel;
-use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
 use crate::pid_gen::PidGenerator;
 use crate::process::{Process, ProcessStatus, SpawnOpts};
@@ -85,6 +86,25 @@ pub enum NameRegError {
     /// OTP: `register.c::erts_register_name` sets `c_p->fvalue = am_notalive`
     /// when `erts_pid2proc` returns NULL.
     ProcessNotAlive,
+}
+
+/// A target in the local name registry: a process OR a port.
+///
+/// OTP `erts/emulator/beam/register.c::erts_register_name` accepts an
+/// internal pid OR an internal port (`is_not_internal_pid(id) &&
+/// is_not_internal_port(id)` rejects everything else), and
+/// `erts_whereis_name_to_id` returns either `rp->p->common.id` (a pid) or
+/// `rp->pt->common.id` (a port). The local registry therefore stores a
+/// pid-or-port identity rather than a bare pid.
+///
+/// Identity types are not forked here (ADR 0004): the variants wrap the
+/// canonical `erly_symbols::{Pid, Port}`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RegName {
+    /// A registered process.
+    Pid(ErlPid),
+    /// A registered port.
+    Port(ErlPort),
 }
 
 /// The process registry for a single DREAM node.
@@ -136,24 +156,25 @@ pub struct ProcessTable {
     /// (`erlang:unalias/1`) or when the monitor is demonitored with flush.
     pub alias_table: HashMap<ErlRef, ErlPid>,
 
-    /// Local name registry: atom name -> PID.
+    /// Local name registry: atom name -> pid-or-port.
     ///
     /// Implements `erlang:register/2`, `erlang:whereis/1`,
     /// `erlang:unregister/1`, and `erlang:registered/0` per OTP
-    /// `erts/emulator/beam/register.c`.
+    /// `erts/emulator/beam/register.c`. OTP `erts_register_name` accepts a
+    /// pid OR a port, so the value is a [`RegName`], not a bare pid.
     ///
     /// Distinct from `dreamvm-node::reg_names`, which handles distributed
     /// REG_SEND routing. This registry is strictly local and enforces:
-    /// - A name may be held by at most one live process at a time.
-    /// - A process may hold at most one registered name at a time.
-    name_to_pid: HashMap<AtomIndex, ErlPid>,
+    /// - A name may be held by at most one live target at a time.
+    /// - A target may hold at most one registered name at a time.
+    name_to_id: HashMap<AtomIndex, RegName>,
 
-    /// Reverse name registry: PID -> atom name.
+    /// Reverse name registry: pid-or-port -> atom name.
     ///
-    /// Used to enforce the single-name-per-process invariant (`erlang:register`
-    /// raises `badarg` if the pid already has a registered name), and to
-    /// clean up on process exit without a full scan of `name_to_pid`.
-    pid_to_name: HashMap<ErlPid, AtomIndex>,
+    /// Used to enforce the single-name-per-target invariant (`erlang:register`
+    /// raises `badarg` if the target already has a registered name), and to
+    /// clean up on process exit without a full scan of `name_to_id`.
+    id_to_name: HashMap<RegName, AtomIndex>,
 
     /// Per-node timer wheel backing `erlang:start_timer/3,4`,
     /// `erlang:cancel_timer/1,2`, and `erlang:read_timer/1,2`.
@@ -184,8 +205,8 @@ impl ProcessTable {
             atom_table,
             pending_wakeups: Vec::new(),
             alias_table: HashMap::new(),
-            name_to_pid: HashMap::new(),
-            pid_to_name: HashMap::new(),
+            name_to_id: HashMap::new(),
+            id_to_name: HashMap::new(),
             timers: TimerWheel::new(),
         }
     }
@@ -198,8 +219,8 @@ impl ProcessTable {
             atom_table,
             pending_wakeups: Vec::new(),
             alias_table: HashMap::new(),
-            name_to_pid: HashMap::new(),
-            pid_to_name: HashMap::new(),
+            name_to_id: HashMap::new(),
+            id_to_name: HashMap::new(),
             timers: TimerWheel::new(),
         }
     }
@@ -577,9 +598,9 @@ impl ProcessTable {
         // OTP: `erl_process.c::erts_continue_exit_process` calls
         // `erts_unregister_name` (via `unregister_process`) which clears
         // `proc->common.u.alive.reg`. We mirror this with a reverse-lookup
-        // via `pid_to_name` to avoid a full scan of `name_to_pid`.
-        if let Some(name) = self.pid_to_name.remove(pid) {
-            self.name_to_pid.remove(&name);
+        // via `id_to_name` to avoid a full scan of `name_to_id`.
+        if let Some(name) = self.id_to_name.remove(&RegName::Pid(pid.clone())) {
+            self.name_to_id.remove(&name);
         }
 
         // Remove the process from the table.
@@ -620,7 +641,7 @@ impl ProcessTable {
     /// Register `name` -> `pid` in the local name table.
     ///
     /// Raises `NameRegError` if:
-    /// - The name is already registered by any process.
+    /// - The name is already registered by any target.
     /// - The pid already holds a registered name (a process may hold at
     ///   most one name at a time; OTP `register.c::erts_register_name`
     ///   checks `proc->common.u.alive.reg`).
@@ -632,14 +653,40 @@ impl ProcessTable {
         if !self.processes.contains_key(&pid) {
             return Err(NameRegError::ProcessNotAlive);
         }
-        if self.name_to_pid.contains_key(&name) {
+        self.register_id(name, RegName::Pid(pid))
+    }
+
+    /// Register `name` -> `port` in the local name table.
+    ///
+    /// Raises `NameRegError` if:
+    /// - The name is already registered by any target.
+    /// - The port already holds a registered name.
+    ///
+    /// Unlike the pid path, `dreamvm-process` keeps no port-liveness table
+    /// (ports live outside this crate), so there is no `ProcessNotAlive`
+    /// precondition for ports; the caller passes a port it knows to be live.
+    /// OTP's `erts_register_name` checks `r.pt->common.u.alive.reg` for the
+    /// already-named guard and rejects a NULL `erts_id2port` lookup.
+    ///
+    /// OTP citation: `erts/emulator/beam/register.c::erts_register_name`
+    /// (the `is_internal_port(id)` branch).
+    pub fn register_port(&mut self, name: AtomIndex, port: ErlPort) -> Result<(), NameRegError> {
+        self.register_id(name, RegName::Port(port))
+    }
+
+    /// Shared registration body for pid-or-port targets.
+    ///
+    /// Enforces the two BEAM invariants common to both: a name is held by at
+    /// most one target, and a target holds at most one name.
+    fn register_id(&mut self, name: AtomIndex, id: RegName) -> Result<(), NameRegError> {
+        if self.name_to_id.contains_key(&name) {
             return Err(NameRegError::NameAlreadyRegistered);
         }
-        if self.pid_to_name.contains_key(&pid) {
+        if self.id_to_name.contains_key(&id) {
             return Err(NameRegError::PidAlreadyNamed);
         }
-        self.name_to_pid.insert(name.clone(), pid.clone());
-        self.pid_to_name.insert(pid, name);
+        self.name_to_id.insert(name.clone(), id.clone());
+        self.id_to_name.insert(id, name);
         Ok(())
     }
 
@@ -652,31 +699,32 @@ impl ProcessTable {
     /// `badarg` when the name is not registered (the BIF layer, not this
     /// method, is responsible for converting `false` to `badarg`).
     pub fn unregister_name(&mut self, name: &AtomIndex) -> bool {
-        if let Some(pid) = self.name_to_pid.remove(name) {
-            self.pid_to_name.remove(&pid);
+        if let Some(id) = self.name_to_id.remove(name) {
+            self.id_to_name.remove(&id);
             true
         } else {
             false
         }
     }
 
-    /// Look up the pid registered under `name`.
+    /// Look up the target (pid or port) registered under `name`.
     ///
     /// Returns `None` if the name is not registered.
     ///
-    /// OTP citation: `register.c::erts_whereis_name_to_id` -- returns
-    /// `am_undefined` when the name is not in the hash table. The BIF
-    /// layer (`bif.c::whereis_1`) converts `None` to the atom `undefined`.
-    pub fn whereis_name(&self, name: &AtomIndex) -> Option<ErlPid> {
-        self.name_to_pid.get(name).cloned()
+    /// OTP citation: `register.c::erts_whereis_name_to_id` -- returns either
+    /// `rp->p->common.id` (a pid) or `rp->pt->common.id` (a port), and
+    /// `am_undefined` when the name is not in the hash table. The BIF layer
+    /// (`bif.c::whereis_1`) converts `None` to the atom `undefined`.
+    pub fn whereis_name(&self, name: &AtomIndex) -> Option<RegName> {
+        self.name_to_id.get(name).cloned()
     }
 
     /// Look up the name registered by `pid`, if any.
     ///
     /// Used by `process_info/2` with key `registered_name` and by the
-    /// exit cleanup path to avoid a scan of `name_to_pid`.
+    /// exit cleanup path to avoid a scan of `name_to_id`.
     pub fn name_of_pid(&self, pid: &ErlPid) -> Option<AtomIndex> {
-        self.pid_to_name.get(pid).cloned()
+        self.id_to_name.get(&RegName::Pid(pid.clone())).cloned()
     }
 
     /// All currently-registered names, order unspecified.
@@ -684,7 +732,7 @@ impl ProcessTable {
     /// OTP citation: `register.c::registered_0` -- walks the hash table
     /// and builds a list of all registered atom names.
     pub fn registered_names(&self) -> Vec<AtomIndex> {
-        self.name_to_pid.keys().cloned().collect()
+        self.name_to_id.keys().cloned().collect()
     }
 
     // -----------------------------------------------------------------------
@@ -725,7 +773,14 @@ impl ProcessTable {
             // unregistered name, drops silently (dead-dest send is a no-op).
             let target = match &dest.0 {
                 Repr::Pid(p) => Some(p.inner().clone()),
-                Repr::Atom(name) => self.whereis_name(name),
+                // A registered name resolves to its target at fire time. Only a
+                // pid target has a process mailbox; a name bound to a port has
+                // no mailbox here, so the timeout drops silently (dead-dest
+                // send is a no-op).
+                Repr::Atom(name) => match self.whereis_name(name) {
+                    Some(RegName::Pid(p)) => Some(p),
+                    Some(RegName::Port(_)) | None => None,
+                },
                 _ => None,
             };
             let Some(target) = target else { continue };
@@ -1223,7 +1278,7 @@ mod tests {
 
         assert_eq!(
             t.whereis_name(&name),
-            Some(pid.clone()),
+            Some(RegName::Pid(pid.clone())),
             "whereis must return the registered pid"
         );
         assert_eq!(
@@ -1231,6 +1286,70 @@ mod tests {
             Some(name),
             "name_of_pid must return the registered name"
         );
+    }
+
+    #[test]
+    fn register_port_and_whereis_roundtrip() {
+        // OTP register.c::erts_register_name accepts an internal PORT as well
+        // as a pid; erts_whereis_name_to_id returns the port id. The live
+        // registry must round-trip a registered port name back to the port.
+        let at = Arc::new(AtomTable::default());
+        let mut t = ProcessTable::new(Arc::clone(&at));
+        let node = "nonode@nohost".parse::<Atom>().unwrap();
+        let port = ErlPort::new(node, 7, 0);
+        let name = at.intern("my_port").unwrap();
+
+        t.register_port(name.clone(), port.clone()).unwrap();
+
+        assert_eq!(
+            t.whereis_name(&name),
+            Some(RegName::Port(port)),
+            "whereis must return the registered port"
+        );
+    }
+
+    #[test]
+    fn register_port_duplicate_name_returns_error() {
+        // A name already held (by a pid here) cannot be re-registered to a port.
+        let at = Arc::new(AtomTable::default());
+        let mut t = ProcessTable::new(Arc::clone(&at));
+        let pid = t.spawn(SpawnOpts::default());
+        let node = "nonode@nohost".parse::<Atom>().unwrap();
+        let port = ErlPort::new(node, 11, 0);
+        let name = at.intern("contested").unwrap();
+
+        t.register_name(name.clone(), pid).unwrap();
+        let err = t.register_port(name, port).unwrap_err();
+        assert_eq!(err, NameRegError::NameAlreadyRegistered);
+    }
+
+    #[test]
+    fn register_port_already_named_returns_error() {
+        // OTP: a port that already holds a name (r.pt->common.u.alive.reg)
+        // cannot be registered under a second name.
+        let at = Arc::new(AtomTable::default());
+        let mut t = ProcessTable::new(Arc::clone(&at));
+        let node = "nonode@nohost".parse::<Atom>().unwrap();
+        let port = ErlPort::new(node, 13, 0);
+        let n1 = at.intern("port_one").unwrap();
+        let n2 = at.intern("port_two").unwrap();
+
+        t.register_port(n1, port.clone()).unwrap();
+        let err = t.register_port(n2, port).unwrap_err();
+        assert_eq!(err, NameRegError::PidAlreadyNamed);
+    }
+
+    #[test]
+    fn unregister_frees_port_name() {
+        let at = Arc::new(AtomTable::default());
+        let mut t = ProcessTable::new(Arc::clone(&at));
+        let node = "nonode@nohost".parse::<Atom>().unwrap();
+        let port = ErlPort::new(node, 17, 0);
+        let name = at.intern("ephemeral_port").unwrap();
+
+        t.register_port(name.clone(), port).unwrap();
+        assert!(t.unregister_name(&name));
+        assert_eq!(t.whereis_name(&name), None);
     }
 
     #[test]

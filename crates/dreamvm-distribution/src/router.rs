@@ -28,7 +28,7 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_process::{ExitReason, ProcessTable, signal_queue::Signal};
+use dreamvm_process::{ExitReason, ProcessTable, RegName, signal_queue::Signal};
 use dreamvm_term::{Pid as DreamPid, Repr, Term};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_symbols::Pid as ErlPid;
@@ -177,8 +177,11 @@ pub fn route_message(
                 // Name never interned locally -> no such registered process.
                 return RouteOutcome::Dropped;
             };
-            let Some(target) = table.whereis_name(&name_idx) else {
-                // Name not registered -> silent drop per OTP.
+            // `whereis_name` resolves to a pid OR a port. REG_SEND delivers
+            // only to processes (OTP `erts_whereis_process`); a name bound to
+            // a port has no mailbox here, so drop it like an unresolved name.
+            let Some(RegName::Pid(target)) = table.whereis_name(&name_idx) else {
+                // Name not registered (or bound to a port) -> silent drop per OTP.
                 return RouteOutcome::Dropped;
             };
             match etf_to_dream(&message, atom_table) {
