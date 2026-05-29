@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use erly_erldist::{AsyncAdapter, DistEvent, DistMessage, NodeDownReason};
+use erly_erldist::{AsyncAdapter, DFlags, DistEvent, DistMessage, NodeDownReason};
 use erly_etf::Term;
 use erly_symbols::{Pid, Ref};
 
@@ -92,6 +92,11 @@ enum Mode {
 /// - [`MockAsyncAdapter::replies_then_drop`] -- N replies then close.
 pub struct MockAsyncAdapter {
     sent: Arc<Mutex<Vec<DistMessage>>>,
+    /// Flags reported by [`AsyncAdapter::negotiated_flags`]. Defaults to
+    /// [`DFlags::default`] (which includes `DFLAG_SPAWN`); override via
+    /// [`MockAsyncAdapter::with_negotiated_flags`] to exercise consumers that
+    /// branch on the negotiated capability set (e.g. spawn-request gating).
+    negotiated_flags: DFlags,
     mode: Mode,
 }
 
@@ -104,6 +109,7 @@ impl MockAsyncAdapter {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
+            negotiated_flags: DFlags::default(),
             mode: Mode::Replies {
                 pending_alias: None,
                 replies: VecDeque::from(replies),
@@ -117,6 +123,7 @@ impl MockAsyncAdapter {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
+            negotiated_flags: DFlags::default(),
             mode: Mode::Failing,
         };
         (adapter, sent)
@@ -127,6 +134,7 @@ impl MockAsyncAdapter {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
+            negotiated_flags: DFlags::default(),
             mode: Mode::DroppingAfterSend {
                 closed_emitted: false,
             },
@@ -144,6 +152,7 @@ impl MockAsyncAdapter {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
+            negotiated_flags: DFlags::default(),
             mode: Mode::Closing {
                 closed_emitted: false,
                 reason,
@@ -158,6 +167,7 @@ impl MockAsyncAdapter {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
+            negotiated_flags: DFlags::default(),
             mode: Mode::RepliesThenDrop {
                 pending_alias: None,
                 replies: VecDeque::from(replies),
@@ -165,6 +175,18 @@ impl MockAsyncAdapter {
             },
         };
         (adapter, sent)
+    }
+
+    /// Override the flags reported by [`AsyncAdapter::negotiated_flags`].
+    ///
+    /// Tests exercising consumers that gate on a negotiated capability (for
+    /// example, the dist pool deciding whether erpc / `spawn_request` is
+    /// available) clear or set the relevant [`DFlag`](erly_erldist::DFlag)
+    /// here -- e.g. `flags.clear(DFlag::Spawn)` for a peer that did not
+    /// negotiate `DFLAG_SPAWN`.
+    pub fn with_negotiated_flags(mut self, flags: DFlags) -> Self {
+        self.negotiated_flags = flags;
+        self
     }
 }
 
@@ -269,6 +291,10 @@ impl AsyncAdapter for MockAsyncAdapter {
                 }
             }
         }
+    }
+
+    fn negotiated_flags(&self) -> DFlags {
+        self.negotiated_flags
     }
 }
 

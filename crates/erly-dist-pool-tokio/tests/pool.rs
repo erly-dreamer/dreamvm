@@ -297,6 +297,91 @@ async fn fan_out_slow_closure_reports_timeout_not_peer_gone() {
 }
 
 // ---------------------------------------------------------------------------
+// Regression (F-0011): the pool threads the handshake-negotiated DFLAG_SPAWN
+// capability into each peer's Rpc state machine. A connection that negotiated
+// DFLAG_SPAWN enables erpc (spawn_request); one that did not returns
+// SpawnNotNegotiated. Previously the pool hardcoded spawn_negotiated=false, so
+// erpc was always disabled regardless of the handshake.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn erpc_enabled_when_spawn_negotiated() {
+    use erly_etf::Term;
+    use erly_symbols::Atom;
+
+    // Default MockAsyncAdapter reports DFlags::default(), which includes
+    // DFLAG_SPAWN.
+    let pool = mock_pool();
+    let node = test_node("spawn-ok@localhost");
+    pool.add_peer(node.clone()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(pool.healthy_count(), 1);
+
+    let outcome = pool
+        .with_peer(&node, |_adapter, rpc| {
+            Box::pin(async move {
+                rpc.erpc_cast(
+                    Atom::from_utf8(b"erlang").unwrap(),
+                    Atom::from_utf8(b"now").unwrap(),
+                    Vec::<Term>::new(),
+                )
+                .is_ok()
+            })
+        })
+        .await
+        .expect("with_peer delivered");
+
+    assert!(
+        outcome,
+        "erpc_cast must succeed when DFLAG_SPAWN was negotiated"
+    );
+}
+
+#[tokio::test]
+async fn erpc_disabled_when_spawn_not_negotiated() {
+    use erly_erldist::{DFlag, DFlags};
+    use erly_etf::Term;
+    use erly_symbols::Atom;
+
+    // Connector hands back a mock whose negotiated flags have DFLAG_SPAWN
+    // cleared -- modelling a peer that did not negotiate spawn.
+    let pool: Pool<MockAsyncAdapter> = Pool::with_connector(
+        no_reconnect_config(),
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        move |_node| {
+            let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+            let adapter = adapter.with_negotiated_flags(DFlags::default().clear(DFlag::Spawn));
+            futures_util::future::ready(Ok::<MockAsyncAdapter, ConnectError>(adapter))
+        },
+    );
+
+    let node = test_node("spawn-no@localhost");
+    pool.add_peer(node.clone()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(pool.healthy_count(), 1);
+
+    let is_err = pool
+        .with_peer(&node, |_adapter, rpc| {
+            Box::pin(async move {
+                rpc.erpc_cast(
+                    Atom::from_utf8(b"erlang").unwrap(),
+                    Atom::from_utf8(b"now").unwrap(),
+                    Vec::<Term>::new(),
+                )
+                .is_err()
+            })
+        })
+        .await
+        .expect("with_peer delivered");
+
+    assert!(
+        is_err,
+        "erpc_cast must return SpawnNotNegotiated when DFLAG_SPAWN was absent"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // poll_events: PeerUp emitted on connect
 // ---------------------------------------------------------------------------
 

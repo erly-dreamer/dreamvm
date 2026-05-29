@@ -17,7 +17,7 @@ use erly_dist_pool_types::{
     ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerSnapshot, PeerState, PoolConfig,
     PoolError, PoolEvent, ReconnectPolicy, SkipReason,
 };
-use erly_erldist::AsyncAdapter;
+use erly_erldist::{AsyncAdapter, DFlag};
 use erly_rpc::{LocalCaller, Rpc};
 use erly_symbols::NodeName;
 use futures_util::future::BoxFuture;
@@ -942,8 +942,14 @@ async fn spawn_peer_task_inner<A>(
         )
     };
 
-    // Build a fresh Rpc for this peer connection.
-    let rpc = Rpc::new(local_caller, false);
+    // Build a fresh Rpc for this peer connection. Thread the handshake's
+    // negotiated `DFLAG_SPAWN` capability from the adapter into the state
+    // machine so erpc (`spawn_request`) entry points are enabled when -- and
+    // only when -- the connection negotiated it. `DFLAG_SPAWN` is mandatory
+    // for erpc since OTP 23 (`dist_util.erl`); hardcoding `false` here
+    // disabled erpc through the pool regardless of what the handshake agreed.
+    let spawn_negotiated = adapter.negotiated_flags().contains(DFlag::Spawn);
+    let rpc = Rpc::new(local_caller, spawn_negotiated);
     let actor = PeerActor::new(adapter, rpc);
 
     // Reliable teardown signal: shared between the `Up` entry (armed by

@@ -19,7 +19,7 @@
 //!    free. Allocation cost is trivial; consumers never touch `poll()`
 //!    directly (they go through typed client methods).
 
-use crate::{DistEvent, DistMessage};
+use crate::{DFlags, DistEvent, DistMessage};
 
 /// Async I/O adapter for the distribution state machine, non-`Send` variant.
 ///
@@ -67,4 +67,18 @@ pub trait LocalAsyncAdapter {
     /// timeout / cancellation). The [`DistEvent::Closed`] contract applies:
     /// emit exactly once when the transport closes.
     async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error>;
+
+    /// The capability flags negotiated for this connection at handshake time.
+    ///
+    /// Consumers driving the connection (the dist pool, RPC drivers) read
+    /// this to decide which protocol features the peer agreed to -- most
+    /// notably [`DFlag::Spawn`](crate::DFlag::Spawn), which gates the erpc
+    /// (`spawn_request`) entry points. A connection that did not negotiate
+    /// `DFLAG_SPAWN` (`dist_util.erl`; mandatory for erpc since OTP 23) must
+    /// not be handed to erpc methods, and the driver constructs its
+    /// [`Rpc`](erly_rpc::Rpc) state machine accordingly.
+    ///
+    /// This is a per-connection protocol fact every adapter already knows
+    /// from its completed handshake; it does no I/O.
+    fn negotiated_flags(&self) -> DFlags;
 }

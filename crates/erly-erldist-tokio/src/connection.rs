@@ -296,4 +296,8 @@ impl AsyncAdapter for DistConnection {
 
         Ok(out)
     }
+
+    fn negotiated_flags(&self) -> DFlags {
+        self.state.negotiated_flags()
+    }
 }

@@ -602,6 +602,10 @@ impl AsyncAdapter for TlsDistConnection {
 
         Ok(out)
     }
+
+    fn negotiated_flags(&self) -> DFlags {
+        self.state.negotiated_flags()
+    }
 }
 
 // ---------------------------------------------------------------------------
