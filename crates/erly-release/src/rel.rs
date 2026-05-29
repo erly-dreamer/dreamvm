@@ -14,8 +14,10 @@
 //!    {Application, AppVsn, Type, IncApps}]}.
 //! ```
 //!
-//! OTP requires `kernel` and `stdlib` in the application list;
-//! `from_rel_term` enforces this and returns [`ReleaseError::RelMissingCoreApp`].
+//! OTP requires `kernel` and `stdlib` in the application list with start type
+//! `permanent`; `from_rel_term` enforces this and returns
+//! [`ReleaseError::RelMissingCoreApp`] if either is absent or
+//! [`ReleaseError::RelMandatoryAppType`] if either has a non-permanent type.
 
 use erly_appup::ApplicationStartType;
 use erly_etf::Term;
@@ -34,8 +36,10 @@ use crate::types::{RelApplication, RelSpec};
 /// `{release, {Name, Vsn}, {erts, EVsn}, [Applications]}`.
 ///
 /// Enforces the OTP requirement that `kernel` and `stdlib` appear in the
-/// application list; returns [`ReleaseError::RelMissingCoreApp`] if either
-/// is absent.
+/// application list with start type `permanent`; returns
+/// [`ReleaseError::RelMissingCoreApp`] if either is absent, or
+/// [`ReleaseError::RelMandatoryAppType`] if either is present with a
+/// non-permanent start type.
 pub fn from_rel_term(term: &Term) -> Result<RelSpec, ReleaseError> {
     // Top-level must be a 4-tuple {release, {Name, Vsn}, {erts, EVsn}, Apps}.
     let elems = as_tuple(term).ok_or_else(|| ReleaseError::RelMalformed {
@@ -120,12 +124,22 @@ pub fn from_rel_term(term: &Term) -> Result<RelSpec, ReleaseError> {
         applications.push(app);
     }
 
-    // OTP mandates kernel and stdlib.
+    // OTP mandates kernel and stdlib with start type permanent.
+    // systools_make:mandatory_applications/4 (systools_make.erl:547-550) throws
+    // {error, {mandatory_app, App, Type}} when the resolved type is not permanent,
+    // and {error, {missing_mandatory_app, App}} when the app is absent entirely.
     for required in &["kernel", "stdlib"] {
         let atom =
             Atom::from_utf8(required.as_bytes()).expect("'kernel' and 'stdlib' are valid atoms");
-        if !applications.iter().any(|a| a.name == atom) {
-            return Err(ReleaseError::RelMissingCoreApp { app: atom });
+        match applications.iter().find(|a| a.name == atom) {
+            None => return Err(ReleaseError::RelMissingCoreApp { app: atom }),
+            Some(app) if app.start_type != ApplicationStartType::Permanent => {
+                return Err(ReleaseError::RelMandatoryAppType {
+                    app: atom,
+                    start_type: app.start_type,
+                });
+            }
+            Some(_) => {}
         }
     }
 

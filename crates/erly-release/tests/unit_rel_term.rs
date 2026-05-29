@@ -352,6 +352,81 @@ fn test_binary_non_utf8_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// Tests: mandatory core apps must have start type permanent
+// ---------------------------------------------------------------------------
+
+/// OTP's `systools_make:mandatory_applications/4` throws
+/// `{error, {mandatory_app, App, Type}}` when kernel or stdlib has a start
+/// type other than `permanent`.  Verify the Rust parser enforces the same rule.
+#[test]
+fn test_kernel_transient_is_error() {
+    let term = rel_term(
+        "myapp",
+        "1.0.0",
+        "14.0",
+        vec![
+            app3_type("kernel", "9.0", "transient"), // non-permanent
+            app2("stdlib", "5.0"),
+            app2("myapp", "1.0.0"),
+        ],
+    );
+
+    let err = from_rel_term(&term).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            ReleaseError::RelMandatoryAppType { app, start_type }
+                if app.as_str() == "kernel"
+                    && *start_type == ApplicationStartType::Transient
+        ),
+        "expected RelMandatoryAppType for kernel/transient, got: {err:?}"
+    );
+}
+
+/// Symmetric case: stdlib with a non-permanent start type must also fail.
+#[test]
+fn test_stdlib_temporary_is_error() {
+    let term = rel_term(
+        "myapp",
+        "1.0.0",
+        "14.0",
+        vec![
+            app2("kernel", "9.0"),
+            app3_type("stdlib", "5.0", "temporary"), // non-permanent
+            app2("myapp", "1.0.0"),
+        ],
+    );
+
+    let err = from_rel_term(&term).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            ReleaseError::RelMandatoryAppType { app, start_type }
+                if app.as_str() == "stdlib"
+                    && *start_type == ApplicationStartType::Temporary
+        ),
+        "expected RelMandatoryAppType for stdlib/temporary, got: {err:?}"
+    );
+}
+
+/// Baseline: permanent kernel + permanent stdlib must still parse Ok.
+#[test]
+fn test_permanent_kernel_stdlib_parses_ok() {
+    let term = rel_term(
+        "myapp",
+        "1.0.0",
+        "14.0",
+        vec![
+            app3_type("kernel", "9.0", "permanent"),
+            app3_type("stdlib", "5.0", "permanent"),
+            app2("myapp", "1.0.0"),
+        ],
+    );
+    let spec = from_rel_term(&term).expect("permanent kernel+stdlib should parse Ok");
+    assert_eq!(spec.applications.len(), 3);
+}
+
+// ---------------------------------------------------------------------------
 // Tests: empty included_apps list
 // ---------------------------------------------------------------------------
 

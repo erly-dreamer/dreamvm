@@ -3,6 +3,7 @@
 //! All variants surface structural problems in the tarball or `.rel` term.
 //! No source positions -- tarball entries have paths, not line numbers.
 
+use erly_appup::ApplicationStartType;
 use erly_symbols::Atom;
 use thiserror::Error;
 
@@ -69,6 +70,26 @@ pub enum ReleaseError {
     RelMissingCoreApp {
         /// The missing application atom (`kernel` or `stdlib`).
         app: Atom,
+    },
+
+    /// A mandatory OTP core application (`kernel` or `stdlib`) was present in
+    /// the `.rel` application list but with a start type other than
+    /// `permanent`.
+    ///
+    /// OTP's `systools_make:mandatory_applications/4` throws
+    /// `{error, {mandatory_app, App, Type}}` when the resolved start type for
+    /// `kernel` or `stdlib` is anything other than `permanent`.  See
+    /// `lib/sasl/src/systools_make.erl`, `mandatory_applications/4`, lines
+    /// 547-550.
+    #[error(
+        "mandatory core application {app} must have start type permanent, \
+         got {start_type:?}"
+    )]
+    RelMandatoryAppType {
+        /// The application atom (`kernel` or `stdlib`).
+        app: Atom,
+        /// The non-permanent start type that was found.
+        start_type: ApplicationStartType,
     },
 
     /// A path under `lib/` did not match the `lib/<App>-<Vsn>/` pattern, or
