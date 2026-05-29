@@ -523,3 +523,94 @@ fn fork_with_widening_overrides_widening_only() {
     // Arena identity preserved despite the widening override.
     assert_eq!(forked.integer(), int);
 }
+
+// --- Regression: FunctionAnyArity with a semantically-top range ----------
+//
+// `function_any_arity(R)` means "functions whose entire range is a subset
+// of R". When `R` is semantically `any` -- even when it is interned as a
+// distinct `Type` rather than `ctx.any()` -- the type IS the top of the
+// function lattice (`function_any`), and every concrete function is a
+// subtype of it.
+//
+// The `function_any_arity` constructor collapses the literal `ctx.any()`
+// case to `function_any`, but a range like `¬(empty tuple)` BDD-reduces to
+// `any` while interning at a different arena index, so it slips past that
+// identity check and reaches the BDD function-kind decision as a genuine
+// `FunctionAnyArity(¬empty)` atom. Before the fix, that atom decided
+// emptiness differently from `function_any`, so two equal types gave
+// different subtype answers against the same concrete function -- a
+// soundness break surfacing as a `subtype_is_transitive` proptest failure.
+
+#[test]
+fn function_any_arity_with_top_range_behaves_like_function_any() {
+    let ctx = TypeCtx::new();
+    let int = ctx.integer();
+
+    // A tuple with a `none` component is empty; its negation is `any`,
+    // interned as `¬empty_tuple` rather than the canonical `ctx.any()`.
+    let empty_tuple = ctx.tuple(vec![ctx.none(), ctx.binary()]);
+    assert!(
+        ops::is_empty(&ctx, empty_tuple),
+        "tuple with none component is empty"
+    );
+
+    let r = ops::negate(&ctx, empty_tuple);
+    assert!(
+        ops::is_subtype(&ctx, ctx.any(), r) && ops::is_subtype(&ctx, r, ctx.any()),
+        "negation of an empty type is semantically `any`"
+    );
+
+    let faa_r = ctx.function_any_arity(r);
+    let function_any = ctx.function_any();
+    let simple_fn = ctx.function(vec![int], int);
+
+    // `function_any_arity(top)` is the top of the function lattice.
+    assert!(ops::is_subtype(&ctx, faa_r, function_any));
+    assert!(ops::is_subtype(&ctx, function_any, faa_r));
+
+    // Every concrete function is a subtype of it -- the bug made this false.
+    assert!(
+        ops::is_subtype(&ctx, simple_fn, faa_r),
+        "(int -> int) must be a subtype of function_any_arity(top)"
+    );
+
+    // Equal types must give equal subtype answers against the same
+    // concrete function: the transitivity invariant the proptest enforces.
+    assert_eq!(
+        ops::is_subtype(&ctx, simple_fn, faa_r),
+        ops::is_subtype(&ctx, simple_fn, ctx.function_any_arity(ctx.any())),
+        "function_any_arity(¬empty) and function_any_arity(any) must agree"
+    );
+    assert_eq!(
+        ops::is_subtype(&ctx, simple_fn, faa_r),
+        ops::is_subtype(&ctx, simple_fn, function_any),
+        "function_any_arity(top) and function_any must agree"
+    );
+}
+
+#[test]
+fn function_any_arity_with_proper_range_still_constrains() {
+    // Guardrail: a clean positive (non-top) range must NOT be reclassified
+    // as `function_any`. `function_any_arity(integer)` is strictly narrower
+    // than `function_any` -- the former is a subtype, but not the reverse.
+    // (A concrete arrow `(int -> int)` is not a subtype of either
+    // `function_any_arity(integer)` or `function_any_arity(any)`, since it
+    // permits arbitrary behaviour on non-int inputs; that asymmetry is
+    // covered by `function_any_arity_is_not_subtype_of_concrete_function`
+    // and `function_any_arity_subtype_by_range_inclusion`.)
+    let ctx = TypeCtx::new();
+    let int = ctx.integer();
+
+    let faa_int = ctx.function_any_arity(int);
+    let function_any = ctx.function_any();
+
+    assert!(
+        ops::is_subtype(&ctx, faa_int, function_any),
+        "function_any_arity(integer) <: function_any"
+    );
+    assert!(
+        !ops::is_subtype(&ctx, function_any, faa_int),
+        "function_any is NOT a subtype of function_any_arity(integer): the \
+         proper range must not be treated as top"
+    );
+}

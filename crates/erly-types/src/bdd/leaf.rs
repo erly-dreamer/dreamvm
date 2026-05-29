@@ -465,6 +465,19 @@ fn check_function_kind(
     // (vacuous quantification on domain). We treat it as a separate
     // discriminator with its own subtype rules, applied alongside the
     // per-arity Frisch check.
+    // `FunctionAnyArity(R)` whose range is semantically top is exactly
+    // `FunctionAny` (every function has its range in `any`). The
+    // `function_any_arity` constructor collapses the literal `ctx.any()`
+    // case, but a range that is semantically top yet interned as a
+    // distinct `Type` -- e.g. `¬empty_tuple`, which BDD-reduces to `any`
+    // but is not the same arena index -- slips past that identity check.
+    // Recognise top semantically here so `FunctionAnyArity(¬empty)`
+    // decides emptiness identically to `FunctionAny`; otherwise two equal
+    // types give different subtype answers and transitivity breaks.
+    let range_is_top = |r: Type| -> bool {
+        is_empty_with_assumptions(ctx, bdd_not(ctx, r), assumptions, current_module)
+    };
+
     let mut pos_by_arity: BTreeMap<usize, Vec<(&Vec<Type>, Type)>> = BTreeMap::new();
     let mut has_function_any_pos = false;
     let mut pos_any_arity_ranges: Vec<Type> = Vec::new();
@@ -472,6 +485,7 @@ fn check_function_kind(
         match p {
             AtomKind::Function(d, r) => pos_by_arity.entry(d.len()).or_default().push((d, *r)),
             AtomKind::FunctionAny => has_function_any_pos = true,
+            AtomKind::FunctionAnyArity(r) if range_is_top(*r) => has_function_any_pos = true,
             AtomKind::FunctionAnyArity(r) => pos_any_arity_ranges.push(*r),
             _ => {}
         }
@@ -483,6 +497,7 @@ fn check_function_kind(
     for n in &line.negative {
         match n {
             AtomKind::FunctionAny => has_function_any_neg = true,
+            AtomKind::FunctionAnyArity(r) if range_is_top(*r) => has_function_any_neg = true,
             AtomKind::Function(d, r) => neg_by_arity.entry(d.len()).or_default().push((d, *r)),
             AtomKind::FunctionAnyArity(r) => neg_any_arity_ranges.push(*r),
             _ => {}
