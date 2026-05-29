@@ -628,7 +628,7 @@ pub(crate) fn accept_opts_as_connect_opts(
         tls: crate::config::TlsConfig {
             mode: crate::config::TlsClientMode::Insecure,
             server_name_override: None,
-            allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+            allowed_versions: vec![&rustls::version::TLS12],
             require_ocsp_staple: false,
         },
     }

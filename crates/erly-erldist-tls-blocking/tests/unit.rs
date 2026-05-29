@@ -1065,7 +1065,7 @@ fn tls_config_server_auth_from_pem_files_builds_server_auth_config() {
         matches!(cfg.mode, TlsClientMode::ServerAuth { .. }),
         "expected ServerAuth mode"
     );
-    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert_eq!(cfg.allowed_versions.len(), 1);
     assert!(cfg.server_name_override.is_none());
 }
 
@@ -1089,7 +1089,7 @@ fn tls_config_mutual_auth_from_pem_files_builds_mutual_auth_config() {
         matches!(cfg.mode, TlsClientMode::MutualAuth { .. }),
         "expected MutualAuth mode"
     );
-    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert_eq!(cfg.allowed_versions.len(), 1);
     assert!(cfg.server_name_override.is_none());
 }
 
@@ -1111,7 +1111,7 @@ fn tls_server_config_server_auth_from_pem_files_builds_server_auth_config() {
         matches!(cfg.mode, TlsServerMode::ServerAuth),
         "expected ServerAuth mode"
     );
-    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert_eq!(cfg.allowed_versions.len(), 1);
 }
 
 #[test]
@@ -1136,7 +1136,7 @@ fn tls_server_config_mutual_auth_from_pem_files_builds_mutual_auth_config() {
         matches!(cfg.mode, TlsServerMode::MutualAuth { .. }),
         "expected MutualAuth mode"
     );
-    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert_eq!(cfg.allowed_versions.len(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -1183,7 +1183,7 @@ fn tls_config_server_auth_from_pem_bytes_builds_server_auth_config() {
         matches!(cfg.mode, TlsClientMode::ServerAuth { .. }),
         "expected ServerAuth mode"
     );
-    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert_eq!(cfg.allowed_versions.len(), 1);
     assert!(cfg.server_name_override.is_none());
     assert!(!cfg.require_ocsp_staple);
 }
@@ -1212,7 +1212,7 @@ fn tls_config_mutual_auth_from_pem_bytes_builds_mutual_auth_config() {
         matches!(cfg.mode, TlsClientMode::MutualAuth { .. }),
         "expected MutualAuth mode"
     );
-    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert_eq!(cfg.allowed_versions.len(), 1);
     assert!(!cfg.require_ocsp_staple);
 }
 
@@ -1232,7 +1232,7 @@ fn tls_server_config_server_auth_from_pem_bytes_builds_server_auth_config() {
         matches!(cfg.mode, TlsServerMode::ServerAuth),
         "expected ServerAuth mode"
     );
-    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert_eq!(cfg.allowed_versions.len(), 1);
     assert!(cfg.ocsp_response.is_none());
 }
 
@@ -1255,7 +1255,7 @@ fn tls_server_config_mutual_auth_from_pem_bytes_builds_mutual_auth_config() {
         matches!(cfg.mode, TlsServerMode::MutualAuth { .. }),
         "expected MutualAuth mode"
     );
-    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert_eq!(cfg.allowed_versions.len(), 1);
     assert!(cfg.ocsp_response.is_none());
 }
 
@@ -2576,4 +2576,42 @@ fn pipelined_bytes_after_handshake_surface_on_initiator_first_poll() {
     );
 
     server_handle.join().expect("server thread join");
+}
+
+// ---------------------------------------------------------------------------
+// F-0001: helper defaults for allowed_versions are TLS 1.2 only
+// ---------------------------------------------------------------------------
+
+/// All config-builder helpers must produce `allowed_versions = [TLSv1.2]`,
+/// matching OTP's `inet_tls_dist` distribution default (dist_defaults/1,
+/// inet_tls_dist.erl:861-867, which injects `{versions, ['tlsv1.2']}` when
+/// the caller omits `versions`). TLS 1.3 is an explicit opt-in.
+#[test]
+fn helper_allowed_versions_default_is_tls12_only() {
+    use erly_erldist_tls_blocking::{
+        tls_config_server_auth_from_pem_bytes, tls_server_config_server_auth_from_pem_bytes,
+    };
+
+    let certs = generate_test_certs();
+    let ca_bytes = pem_cert_bytes(&certs.ca_cert_der);
+    let cert_bytes = pem_cert_bytes(&certs.server_cert_der);
+    let key_bytes = pem_key_bytes(&certs.server_key_der);
+
+    let client_cfg = tls_config_server_auth_from_pem_bytes(&ca_bytes)
+        .expect("tls_config_server_auth_from_pem_bytes");
+    assert_eq!(client_cfg.allowed_versions.len(), 1);
+    assert_eq!(
+        client_cfg.allowed_versions[0].version,
+        rustls::ProtocolVersion::TLSv1_2,
+        "client helper default must be TLS 1.2 only"
+    );
+
+    let server_cfg = tls_server_config_server_auth_from_pem_bytes(&cert_bytes, &key_bytes)
+        .expect("tls_server_config_server_auth_from_pem_bytes");
+    assert_eq!(server_cfg.allowed_versions.len(), 1);
+    assert_eq!(
+        server_cfg.allowed_versions[0].version,
+        rustls::ProtocolVersion::TLSv1_2,
+        "server helper default must be TLS 1.2 only"
+    );
 }

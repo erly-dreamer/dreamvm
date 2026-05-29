@@ -483,3 +483,26 @@ async fn check_ip_rejects_peer_outside_local_subnet() {
         "expected PeerOutsideLocalSubnet, got {accept_result:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// F-0001: default allowed_versions is TLS 1.2 only (matches OTP inet_tls_dist)
+// ---------------------------------------------------------------------------
+
+/// `TlsConnectOptions::default()` must produce `allowed_versions = [TLSv1.2]`,
+/// matching OTP's `inet_tls_dist` distribution default (dist_defaults/1,
+/// inet_tls_dist.erl:861-867, which injects `{versions, ['tlsv1.2']}` when
+/// the caller omits `versions`). TLS 1.3 is an explicit opt-in.
+#[test]
+fn default_tls_connect_options_allowed_versions_is_tls12_only() {
+    let opts = erly_erldist_tls_tokio::TlsConnectOptions::default();
+    assert_eq!(
+        opts.tls.allowed_versions.len(),
+        1,
+        "default allowed_versions must contain exactly one entry (TLS 1.2)"
+    );
+    assert_eq!(
+        opts.tls.allowed_versions[0].version,
+        rustls::ProtocolVersion::TLSv1_2,
+        "default allowed_versions must be TLS 1.2 only"
+    );
+}

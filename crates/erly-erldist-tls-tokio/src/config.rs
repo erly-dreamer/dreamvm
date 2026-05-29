@@ -182,7 +182,9 @@ pub struct TlsConfig {
     pub server_name_override: Option<ServerName<'static>>,
     /// Allowed TLS protocol versions.
     ///
-    /// Default: `[TLSv1.2, TLSv1.3]`.
+    /// Default: `[TLSv1.2]` (matches OTP `inet_tls_dist` distribution
+    /// default; TLS 1.3 is opt-in). Set explicitly to include
+    /// `&rustls::version::TLS13` to opt in.
     pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
     /// Require the server to staple an OCSP response during the TLS handshake.
     ///
@@ -214,7 +216,9 @@ pub struct TlsServerConfig {
     pub server_private_key: PrivateKeyDer<'static>,
     /// Allowed TLS protocol versions.
     ///
-    /// Default: `[TLSv1.2, TLSv1.3]`.
+    /// Default: `[TLSv1.2]` (matches OTP `inet_tls_dist` distribution
+    /// default; TLS 1.3 is opt-in). Set explicitly to include
+    /// `&rustls::version::TLS13` to opt in.
     pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
     /// DER-encoded OCSP response to staple to the server's certificate.
     ///
@@ -272,7 +276,7 @@ impl Default for TlsConnectOptions {
             tls: TlsConfig {
                 mode: TlsClientMode::Insecure,
                 server_name_override: None,
-                allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+                allowed_versions: vec![&rustls::version::TLS12],
                 require_ocsp_staple: false,
             },
         }
@@ -403,7 +407,7 @@ pub(crate) fn build_client_config(
     use rustls::ClientConfig;
 
     let versions = if tls.allowed_versions.is_empty() {
-        vec![&rustls::version::TLS12, &rustls::version::TLS13]
+        vec![&rustls::version::TLS12]
     } else {
         tls.allowed_versions.clone()
     };
@@ -497,7 +501,7 @@ pub(crate) fn build_server_config(
     use rustls::ServerConfig;
 
     let versions = if tls.allowed_versions.is_empty() {
-        vec![&rustls::version::TLS12, &rustls::version::TLS13]
+        vec![&rustls::version::TLS12]
     } else {
         tls.allowed_versions.clone()
     };
@@ -592,7 +596,7 @@ pub fn tls_config_server_auth_from_pem_files(ca_pem: &Path) -> Result<TlsConfig,
             additional_verifier: None,
         },
         server_name_override: None,
-        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        allowed_versions: vec![&rustls::version::TLS12],
         require_ocsp_staple: false,
     })
 }
@@ -614,7 +618,7 @@ pub fn tls_config_mutual_auth_from_pem_files(
             additional_verifier: None,
         },
         server_name_override: None,
-        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        allowed_versions: vec![&rustls::version::TLS12],
         require_ocsp_staple: false,
     })
 }
@@ -630,7 +634,7 @@ pub fn tls_server_config_server_auth_from_pem_files(
         mode: TlsServerMode::ServerAuth,
         server_cert_chain: chain,
         server_private_key: key,
-        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        allowed_versions: vec![&rustls::version::TLS12],
         ocsp_response: None,
     })
 }
