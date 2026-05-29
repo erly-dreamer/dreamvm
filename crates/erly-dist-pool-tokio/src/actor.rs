@@ -23,13 +23,12 @@
 //! emission, and reconnect scheduling. Centralising that in one place keeps
 //! the entry state and the observable event consistent.
 
-use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use erly_dist_pool_types::PeerDownReason;
-use erly_erldist::{AsyncAdapter, DistEvent, DistMessage, NodeDownReason};
+use erly_erldist::{AsyncAdapter, DistEvent, NodeDownReason};
 use erly_rpc::Rpc;
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -112,16 +111,11 @@ where
 pub(crate) struct PeerActor<A: AsyncAdapter> {
     adapter: A,
     rpc: Rpc,
-    pending_sends: VecDeque<DistMessage>,
 }
 
 impl<A: AsyncAdapter + Send + 'static> PeerActor<A> {
     pub(crate) fn new(adapter: A, rpc: Rpc) -> Self {
-        Self {
-            adapter,
-            rpc,
-            pending_sends: VecDeque::new(),
-        }
+        Self { adapter, rpc }
     }
 
     /// Run the actor loop until the adapter closes, a `Shutdown` arrives, or
@@ -182,19 +176,14 @@ impl<A: AsyncAdapter + Send + 'static> PeerActor<A> {
             }
         }
 
-        // Drain outbound: Rpc auto-replies then caller-enqueued sends.
+        // Drain outbound: the messages the Rpc state machine auto-generated
+        // in response to the inbound batch (RPC replies, monitor acks, etc.).
+        // Callers that need to send their own frames do so directly via the
+        // `&mut A` handed to their `with_peer` closure, so there is no
+        // separate caller-enqueued outbound queue here.
         let mut sent = 0;
         while sent < MAX_OUTBOUND_PER_STEP {
             let Some(msg) = self.rpc.take_outbound() else {
-                break;
-            };
-            if let Err(e) = self.adapter.send(msg).await {
-                return StepOutcome::Closed(PeerDownReason::AdapterError(e.to_string()));
-            }
-            sent += 1;
-        }
-        while sent < MAX_OUTBOUND_PER_STEP {
-            let Some(msg) = self.pending_sends.pop_front() else {
                 break;
             };
             if let Err(e) = self.adapter.send(msg).await {
