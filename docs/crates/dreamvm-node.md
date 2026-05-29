@@ -8,7 +8,9 @@ Milestone: v0.3; post-v0.4 audit (forked registry removed, reverse dist exit hoo
   v0.5 C4 (concurrent multi-peer drive loop + peer-disconnect nodedown fan-out);
   v0.5 C5 (TLS distribution: DreamNode::with_tls threads cert/key/CA so listen
   binds a TLS acceptor + connect dials over TLS; the held listener is a
-  DistListenerHandle wrapping plaintext or TLS)
+  DistListenerHandle wrapping plaintext or TLS);
+  v0.5 C4b (DreamNode::node_creation surfaces the EPMD-assigned creation the
+  node adopts at listen time)
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
 
 ## What this crate is
@@ -211,6 +213,25 @@ unchanged (the transport is selected one layer down in `dreamvm-distribution`):
   peer through the identical `PeerConnection` surface. C5 adds no new routing
   code at L9 -- only the config + listener-handle threading.
 
+### Added at v0.5 C4b (adopt the EPMD-assigned creation)
+
+- `DreamNode::node_creation() -> u32` -- the creation EPMD assigned at `listen`
+  time. erly's `bind` adopts the `ALIVE2_X_RESP` creation into the acceptor's
+  handshake identity (so accepted connections advertise it and a peer embeds it
+  in pids/refs minted for this node); this accessor reads it from the held
+  `DistListenerHandle` (`DistListenerHandle::creation()`). Returns `0` before
+  `listen` / on a non-distributed node, matching OTP's `nonode@nohost` creation.
+  OTP analogue: `net_kernel:set_node(Node, Creation)` ->
+  `erlang:setnode(Node, Creation)` after `erl_epmd:register_node/3`
+  (`lib/kernel/src/net_kernel.erl`). Honest scope note (**G1-blocking C4c
+  follow-up**): the `dreamvm-process` `PidGenerator` is not yet wired to this, so
+  local pids still encode on the wire with node `nonode@nohost` + creation `0`
+  (erly's ETF encoder writes a pid's stored node+creation verbatim). That is
+  wire-inconsistent with the advertised identity on the fresh-node cross-node
+  path, so it blocks G1. The fix mirrors OTP (`erts_this_node`): resolve a local
+  pid's node+creation from the registered identity at encode time. C4b lands the
+  handshake-advertised correctness + the `node_creation()` accessor C4c consumes.
+
 ## BEAM-compat
 
 - **Duplicate live connection to the same node.** When `connect` (or
@@ -350,6 +371,14 @@ observable protocol consists of non-reproducible nonces and port assignments.
       `dreamvm-distribution`'s `tests/tls_dist.rs` (the transport-level tests);
       the node-level threading is exercised by the build + the existing
       coordinator tests (transport-blind, unchanged).
+- [x] (v0.5 C4b) `DreamNode::node_creation()` returns the EPMD-assigned creation
+      after `listen` (`0` before). Real-epmd test
+      (`tests/epmd_visible_node.rs` `listen_adopts_epmd_creation_observed_by_peer`):
+      `node_creation()` is non-placeholder after `listen`, and an erly initiator
+      connecting to DREAM observes it as `peer().creation` on the wire. Self-skips
+      without `epmd`. The `PidGenerator` wireup is the G1-blocking C4c follow-up
+      (local pids still encode `nonode@nohost`+creation 0 on the wire) (see "Added
+      at v0.5 C4b").
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean.
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 

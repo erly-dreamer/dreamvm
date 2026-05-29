@@ -160,3 +160,91 @@ async fn peer_discovers_and_node_accepts() {
     let peer_conn = initiator.await.expect("initiator task must not panic");
     let _ = peer_conn.close().await;
 }
+
+/// v0.5 C4b: `DreamNode::listen` adopts the EPMD-assigned creation, and a peer
+/// connecting to DREAM observes it as the acceptor's creation on the wire.
+///
+/// EPMD hands back a fresh creation in the `ALIVE2_X_RESP` on every
+/// registration. erly's `bind` adopts that value into the acceptor's handshake
+/// identity, so the creation a peer embeds in pids/refs minted for THIS node
+/// reflects the current incarnation (not the `1` placeholder C2 advertised). We
+/// assert both the node-side accessor (`node_creation()`) and the wire-observed
+/// value (the erly initiator's `peer().creation` after the handshake).
+///
+/// OTP analogue: `net_kernel:set_node(Node, Creation)` after
+/// `erl_epmd:register_node/3` (`lib/kernel/src/net_kernel.erl`); the creation is
+/// advertised in `send_challenge` (`lib/kernel/src/dist_util.erl`).
+#[tokio::test]
+async fn listen_adopts_epmd_creation_observed_by_peer() {
+    if !epmd_available() {
+        return;
+    }
+    let epmd_port = free_port();
+    let daemon = match EpmdGuard::start(epmd_port) {
+        Some(d) => d,
+        None => {
+            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            return;
+        }
+    };
+
+    let atom_table = Arc::new(AtomTable::default());
+    let node_name = "dream_node_c4b@127.0.0.1";
+
+    let mut node = DreamNode::with_epmd(node_name, COOKIE, atom_table, daemon.addr())
+        .expect("valid node name")
+        .with_visibility(true);
+
+    // Before listen: a non-distributed node reports creation 0 (OTP's
+    // nonode@nohost convention).
+    assert_eq!(
+        node.node_creation(),
+        0,
+        "node_creation must be 0 before EPMD registration"
+    );
+
+    node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("listen must succeed");
+
+    let assigned = node.node_creation();
+    assert_ne!(
+        assigned, 0,
+        "after listen the node must adopt the EPMD-assigned (non-zero) creation"
+    );
+    assert_ne!(
+        assigned, 1,
+        "the adopted creation must not be the C2 placeholder"
+    );
+
+    // A peer connecting to DREAM must observe DREAM's adopted creation as the
+    // acceptor's creation on the wire -- the value it would stamp into any pid
+    // or ref it mints that references this node.
+    let initiator_epmd = daemon.addr();
+    let initiator = tokio::spawn(async move {
+        let id = initiator_identity("peer_node_c4b@127.0.0.1");
+        let peer = NodeName::parse("dream_node_c4b@127.0.0.1").unwrap();
+        let options = ConnectOptions {
+            epmd_address: initiator_epmd,
+            ..ConnectOptions::default()
+        };
+        connect(&id, &peer, COOKIE, &options)
+            .await
+            .expect("initiator must discover DREAM via EPMD and handshake")
+    });
+
+    let node_key = node
+        .accept_one()
+        .await
+        .expect("coordinator accept_one must complete the handshake");
+    assert_eq!(node_key, "peer_node_c4b@127.0.0.1");
+
+    let peer_conn = initiator.await.expect("initiator task must not panic");
+    assert_eq!(
+        peer_conn.peer().creation,
+        assigned,
+        "peer must observe DREAM's EPMD-assigned creation on the wire, \
+         not the placeholder"
+    );
+    let _ = peer_conn.close().await;
+}

@@ -175,6 +175,29 @@ impl DistListenerHandle {
         }
     }
 
+    /// The creation value EPMD assigned to this node at registration.
+    ///
+    /// `bind` adopts the EPMD-assigned creation into the listener's handshake
+    /// identity (so accepted connections advertise it); this accessor surfaces
+    /// the same value to the node coordinator (`dreamvm-node`). It is the
+    /// creation a peer embeds in pids/ports/refs minted for this node, so the
+    /// peer can tell a reference from this incarnation apart from one minted by a
+    /// prior incarnation of the same node name.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl` `set_node(Node, Creation)` ->
+    /// `erlang:setnode(Node, Creation)` adopts the `erl_epmd:register_node/3`
+    /// creation as the node's own; `erts/emulator/beam/external.c` `enc_pid`
+    /// writes it into `NEW_PID_EXT` (and the `NEWER_REFERENCE_EXT` /
+    /// `NEW_PORT_EXT` siblings carry it likewise).
+    pub fn creation(&self) -> u32 {
+        match self {
+            DistListenerHandle::Plain(l) => l.creation(),
+            DistListenerHandle::Tls(l) => l.creation(),
+        }
+    }
+
     /// Whether this listener accepts TLS connections.
     pub fn is_tls(&self) -> bool {
         matches!(self, DistListenerHandle::Tls(_))

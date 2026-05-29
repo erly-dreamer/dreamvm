@@ -223,14 +223,17 @@ impl DistServer {
 
         let identity = HandshakeIdentity::new(
             node_name,
-            // creation=1 placeholder. EPMD assigns the authoritative creation in
-            // the ALIVE2_RESP, but erly's public `bind` does not thread that
-            // value back into the acceptor's `HandshakeIdentity` (it clones the
-            // identity verbatim). The handshake-advertised creation therefore
-            // stays 1 until erly exposes the assigned creation from
-            // `DistListener`; see the scope doc's "C2 boundary" note. This does
-            // not affect discovery (port_please / nodes/0), only the creation
-            // word a peer embeds in pids/refs minted for this node.
+            // creation=1 is a pre-registration placeholder. EPMD assigns the
+            // authoritative creation in the ALIVE2_X_RESP; since v0.5 C4b erly's
+            // `bind` adopts that assigned value into this identity *after*
+            // registration (`HandshakeIdentity::set_creation`), so every accepted
+            // connection advertises the EPMD-assigned creation rather than this
+            // 1. The adopted value is readable via
+            // `DistListenerHandle::creation()` for the node coordinator's
+            // local-pid minting. This placeholder is only ever observable on a
+            // bind path that never reaches EPMD (none in the visible-node
+            // release). OTP analogue: `net_kernel:set_node(Node, Creation)` after
+            // `erl_epmd:register_node/3` (lib/kernel/src/net_kernel.erl).
             1,
             HandshakeRole::Acceptor,
             default_dflags(published),

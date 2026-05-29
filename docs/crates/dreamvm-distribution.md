@@ -11,7 +11,10 @@ Milestone: v0.3; v0.4 (P2 bignum wire format; C3 RPC deferred); post-v0.4 audit
   table + NodeDownCause for the coordinator's concurrent drive + nodedown fan-out);
   v0.5 C5 (TLS distribution transport: DistTransport enum wrapping plaintext +
   TLS connections, DistTlsConfig + plaintext-vs-TLS selector on client/server,
-  mTLS node auth via erly-erldist-tls-tokio)
+  mTLS node auth via erly-erldist-tls-tokio);
+  v0.5 C4b (adopt EPMD-assigned creation into the node identity:
+  DistListenerHandle::creation accessor; resolves the C2 placeholder boundary
+  via an erly bind-adoption fix)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`; stays at 8 -- pure wire-format, no execution loop)
 
 ## What this crate is
@@ -205,14 +208,13 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 - [x] Stays at layer 8: the registration handle is data; the lifecycle owner is
       `dreamvm-node` (L9). `check-layers` green.
 - [x] All workspace gates green.
-- Known boundary (C3 / erly follow-up): the EPMD-assigned creation in the
-      `ALIVE2_RESP` is not threaded back into the acceptor's `HandshakeIdentity`
-      (erly's public `bind` clones the identity verbatim and exposes no creation
-      accessor on `DistListener`), so the handshake-advertised creation stays the
-      `1` placeholder. This does not affect discovery (`port_please` / `nodes/0`);
-      it only affects the creation word a peer embeds in pids/refs minted for
-      this node. Threading the assigned creation needs an erly `DistListener`
-      accessor; tracked for C3.
+- C2 boundary -- RESOLVED at v0.5 C4b. C2 left the EPMD-assigned creation
+      unthreaded: erly's `bind` cloned the `HandshakeIdentity` verbatim, so the
+      handshake advertised the `1` placeholder. C4b is the dual-repo fix -- erly's
+      `bind` now adopts the EPMD-assigned creation into the identity after
+      registration (`HandshakeIdentity::set_creation`), and exposes it via
+      `DistListener::creation()` / `TlsDistListener::creation()`. See "v0.5 C4b"
+      below.
 
 ### v0.5 C4: gather/route split + nodedown primitives (done)
 
@@ -307,6 +309,65 @@ loop -- the listener lifecycle owner stays `dreamvm-node` L9).
 - [x] Stays at layer 8: the TLS variant is transport wiring, no exec loop;
       `check-layers` green. New erly dep `erly-erldist-tls-tokio`.
 - [x] All workspace gates green.
+
+### v0.5 C4b: adopt the EPMD-assigned creation into the node identity (done)
+
+The C2-boundary fix. EPMD returns a fresh creation in the `ALIVE2_X_RESP` (or
+the legacy 16-bit `ALIVE2_RESP`) on every registration of a node name; BEAM
+adopts it as the node's own so a reference minted by a prior incarnation of the
+same node (restarted -> new creation) is distinguishable from the current one.
+C2 advertised the `1` placeholder because erly's `bind` cloned the identity
+verbatim. C4b is a dual-repo fix:
+
+- **erly side** (`erly-erldist-tokio` + `erly-erldist-tls-tokio`): `bind` now
+  adopts the EPMD-assigned creation into the local `HandshakeIdentity` after
+  registration (new `HandshakeIdentity::set_creation` on the sans-io
+  `erly-erldist` base), so every accepted connection advertises it and
+  `DistConnection::local_creation` reflects it. New `DistListener::creation()` /
+  `TlsDistListener::creation()` accessors expose the adopted value.
+- **dreamvm side**: `DistListenerHandle::creation()` delegates to both arms; the
+  `DistServer::with_epmd` placeholder comment is updated (the `1` is now
+  overwritten inside erly's `bind`, only ever observable on a no-EPMD bind path,
+  which the visible-node release does not ship). `DreamNode::node_creation()`
+  surfaces the adopted creation to the coordinator (see `dreamvm-node`).
+- [x] BEAM-compat: the EPMD-assigned creation is what a peer embeds in pids/refs
+      minted for this node (`NEW_PID_EXT` / `NEWER_REFERENCE_EXT` / `NEW_PORT_EXT`
+      carry a 32-bit creation -- `erts/emulator/beam/external.c` `enc_pid`). OTP
+      adopts it via `net_kernel:set_node(Node, Creation)` ->
+      `erlang:setnode(Node, Creation)` (`lib/kernel/src/net_kernel.erl`), then
+      `erts_internal:get_creation()` feeds the handshake `send_challenge`
+      (`lib/kernel/src/dist_util.erl`).
+- [x] Tested in `dreamvm-node` (`tests/epmd_visible_node.rs`
+      `listen_adopts_epmd_creation_observed_by_peer`): registers against a real
+      private `epmd`, asserts `node_creation()` is non-placeholder after `listen`
+      (and `0` before), and that an erly initiator connecting to DREAM observes
+      the adopted creation as `peer().creation` on the wire. Self-skips without
+      `epmd`. The erly accessor + bind-adoption are covered by erly's own
+      `bind_adopts_epmd_assigned_creation` real-epmd test.
+- [x] Deferred (honest scope note) -- **G1-BLOCKING follow-up (chunk C4c)**:
+      DREAM's `PidGenerator` (`dreamvm-process`, L6) still mints locally-minted
+      pids with the `nonode@nohost` node atom and creation `0` -- it is
+      constructed at VM boot, before `listen`/EPMD registration. erly's ETF
+      encoder writes a pid's stored node+creation **verbatim** (no global-node
+      substitution at encode time), so after C4b a DREAM node's *handshake*
+      advertises the EPMD-assigned creation N, but every local pid it sends on
+      the wire still carries node `nonode@nohost` + creation `0`. A real OTP peer
+      keys replies/monitors/links on the sender pid's node, so a `From` pid that
+      says `nonode@nohost` mis-routes -- this is **wire-incorrect on the
+      fresh-node path** (cross-node PubSub/Presence), not merely the
+      restart-staleness case, so it blocks the G1 acceptance.
+      The OTP model to mirror: a modern internal pid stores **neither** node nor
+      creation in the term; both are resolved through the global `erts_this_node`
+      at encode time (`erts/emulator/beam/external.c` `enc_pid`,
+      `erl_term.h` `_unchecked_internal_pid_node`), so the instant
+      `erlang:setnode(Node, Creation)` runs, *every* local pid -- including those
+      minted while `nonode@nohost` -- encodes with the new node+creation. The fix
+      (C4c) is therefore "resolve a local pid's node+creation from the registered
+      node identity at encode/mint time," NOT "stamp creation N on new pids and
+      leave old ones at 0." C4b lands the authoritative *handshake-advertised* /
+      `local_creation` correctness and the `node_creation()` accessor that C4c
+      will consume.
+- [x] Stays at layer 8. `check-layers` green. All workspace gates green.
 
 ### C1 ships (done)
 

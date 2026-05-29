@@ -573,6 +573,38 @@ impl DreamNode {
         self.listener.as_ref().map(|l| l.epmd_registered_port())
     }
 
+    /// The node's creation, as assigned by EPMD at `listen` time.
+    ///
+    /// Once the node has registered (via [`listen`](Self::listen)), this returns
+    /// the creation EPMD handed back in the `ALIVE2_X_RESP`, which erly's `bind`
+    /// adopted into the handshake identity (so accepted connections advertise
+    /// it). Before registration -- or on a node that never calls `listen` -- this
+    /// returns `0`, matching how OTP reports a non-distributed node
+    /// (`nonode@nohost` has creation `0`).
+    ///
+    /// This is the value DREAM must resolve onto locally-minted pids/ports/refs
+    /// at wire-encode time so a peer can tell a reference from this incarnation
+    /// apart from one minted by a prior incarnation of the same node name.
+    ///
+    /// Today the value is correct on the *handshake-advertised* identity and on
+    /// `PeerConnection`'s `local_creation` (the OTP `erts_internal:get_creation()`
+    /// surface), but the `dreamvm-process` `PidGenerator` is NOT yet wired to it:
+    /// local pids still encode on the wire with node `nonode@nohost` + creation
+    /// `0`, which is wire-inconsistent with the advertised identity. Closing that
+    /// (resolving a local pid's node+creation from the registered identity at
+    /// encode time, OTP `erts_this_node`-style) is the G1-blocking C4c follow-up;
+    /// see `docs/crates/dreamvm-distribution.md`.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl` `set_node(Node, Creation)` ->
+    /// `erlang:setnode(Node, Creation)` adopts the EPMD `register_node/3`
+    /// creation as the node's own; a node with no distribution reports creation
+    /// `0` (`erts/emulator/beam/erl_node_tables.c` `erts_this_node` init).
+    pub fn node_creation(&self) -> u32 {
+        self.listener.as_ref().map_or(0, |l| l.creation())
+    }
+
     /// Whether the node has a bound listener (and thus a live EPMD registration).
     pub fn is_listening(&self) -> bool {
         self.listener.is_some()
