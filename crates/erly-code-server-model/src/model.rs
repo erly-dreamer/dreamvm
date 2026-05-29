@@ -102,8 +102,8 @@ pub struct ModuleState {
 /// An opaque version label for a loaded module.
 ///
 /// The strategy for deriving a label from BEAM bytes (vsn attribute, MD5 of
-/// the `Code` chunk, etc.) is a higher-layer policy decision belonging to
-/// `rizer-hcr-safety` (in rizer-tools). This crate treats versions as opaque strings: equality
-/// means "the same version", inequality means "different versions".
+/// the `Code` chunk, etc.) is a higher-layer HCR-safety policy decision, not
+/// this crate's concern. This crate treats versions as opaque strings:
+/// equality means "the same version", inequality means "different versions".
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct ModuleVersion(pub Cow<'static, str>);
