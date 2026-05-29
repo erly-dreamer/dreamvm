@@ -108,6 +108,10 @@ impl InstrumentClient<DistConnection> {
 }
 
 impl<A: Adapter> InstrumentClient<A> {
+    /// Test-only entry point: build a client from caller-supplied parts.
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
+
     /// Snapshot `instrument:allocations/0,1` per `opts`.
     /// Returns the same typed shape `erly_instrument::parse_allocations_term`
     /// produces from a saved ETF blob; surfaces the `{error, not_enabled}`
@@ -123,14 +127,18 @@ impl<A: Adapter> InstrumentClient<A> {
         opts: &CarriersOptions,
     ) -> Result<Carriers, InstrumentClientError>;
 
+    /// The per-call RPC timeout. Defaults to 5s.
+    pub fn rpc_timeout(&self) -> Duration;
+
+    /// Set the per-call RPC timeout. Applies to every subsequent query.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration);
+
     /// Peer info / negotiated dist flags, mirrored from the underlying
     /// `DistConnection` for diagnostic output.
     pub fn peer(&self) -> &PeerInfo;
 
     /// Explicit close. Equivalent to letting `InstrumentClient` drop;
-    /// a call-site marker only. Unlike `DistConnection::close`, this
-    /// does not return adapter-level teardown errors (the wrapper
-    /// holds no resources of its own).
+    /// a call-site marker only.
     pub fn close(self);
 }
 ```
@@ -238,6 +246,9 @@ pub enum InstrumentClientError {
         call: &'static str,
         source: InstrumentError,
     },
+    /// Remote `rpc:call/4` returned `{badrpc, Reason}` (remote-side
+    /// crash, nodedown, system_limit, etc.).
+    BadRpc { call: &'static str, reason: Box<Term> },
     /// The underlying connection did not negotiate `DFLAG_SPAWN`
     /// (erpc methods require it).
     SpawnNotNegotiated(SpawnNotNegotiated),
@@ -245,6 +256,8 @@ pub enum InstrumentClientError {
     RpcTimeout { call: &'static str },
     /// Dist channel closed before the reply arrived.
     NodeDown { call: &'static str },
+    /// `HandshakeIdentity` carried `creation == 0` (ADR 0012).
+    ZeroCreation(ZeroCreation),
 }
 ```
 
