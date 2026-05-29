@@ -157,6 +157,8 @@ the two OTP atoms `interactive` and `embedded`. Unknown atoms surface as
 
 `CodeError` covers codec-side failure modes:
 
+- `BadRpc { call, reason: Box<Term> }` -- the remote node returned
+  `{badrpc, Reason}`. Detected before any success-shape matching.
 - `UnexpectedReply { call, got: TermDescription }` -- the reply was not
   the shape this decoder expected for the named call.
 - `WrongElementType { call, got }` -- a list element (e.g. in the
@@ -167,6 +169,9 @@ the two OTP atoms `interactive` and `embedded`. Unknown atoms surface as
   a known status atom was expected (e.g. an unknown `module_status`
   value). Includes the `what` label ("module_status") so the caller can
   construct context-sensitive messages.
+- `UnknownCodeMode { value: Atom, call }` -- an unrecognised atom was
+  returned where `interactive` or `embedded` was expected from
+  `code:get_mode/0`.
 
 `TermDescription` is re-exported from `erly-etf`; no local copy per the
 consolidation discipline.
