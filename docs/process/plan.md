@@ -169,7 +169,60 @@ Z/H-tier (cross-cutting + release):
   modelled-optional pending introspection accessors on the owning crates. Z1
   absorbs the one-variant CLI seam (`crashdump_cmd`). See
   `docs/crates/dreamvm-logging.md` Z2 subsection.
-- **Z3** -- differential oracle coverage pass (ADR 0008).
+- **Z3** -- differential oracle coverage pass (ADR 0008). [built; scoped to
+  merged+stable surface]
+  Added oracle coverage for the already-merged BEAM-observable surface:
+  - **A1 (binary match):** `bin_match` `ws_header/1` (the carried entry: a WS
+    frame header parsed as five sub-byte fields + binary tail) and `skip_first/1`
+    (the `skip` bs_match command). NOTE: utf8/float SEGMENT MATCHING
+    (`bs_get_utf8` / `bs_get_float2`) is NOT covered -- A1 deliberately did not
+    model those standalone opcodes (dreamvm-ir bs_match command set is
+    integer/binary/=:=/skip/get_tail). Adding them is A-tier feature work, not Z3.
+  - **A2 (binary construct):** `bin_construct` `float16/1` (the carried f16
+    RNE-fix entry -- arg-driven so the runtime f64->f16 path actually runs),
+    `float16_little` / `float64_little` (LE float flag), `utf16_char` /
+    `utf16_char_little` / `utf32_char` (the carried LE/utf entries).
+  - **A3 (float opcodes):** `float_arith` `bignum_fconv_roundtrip/1` +
+    `bignum_fconv_arith/1` (the carried bignum-fconv entry -- `(B + 0.0)` drives
+    `fconv` on a >i64 bignum operand; avoids the unregistered float/1, trunc/1
+    BIFs).
+  - **B1 (application env):** new `dreamvm-application/tests/oracles/
+    application_env_oracle.toml` + test (drives the real `ApplicationController`):
+    get_env/2-3 (present / stored-undefined / absent / default), set_env
+    round-trip, get_key-vs-get_env distinction.
+  - **B3 (:logger level dispatch):** new `dreamvm-logging/tests/oracles/
+    logger_oracle.toml` + test: severity ordering (vs `logger:compare_levels/2`)
+    + the allow-gate set at notice/warning thresholds.
+  - **C7 (pg host BIFs):** extended `pg_oracle.toml` + `gen-pg-oracle`
+    spot-checks for the join/3 arg-validation reasons and demonitor/2.
+  New xtask spot-checkers: `gen-application-oracle`, `gen-logger-oracle` (both
+  wired into `gen-all-oracles`); `gen-pg-oracle` gained spot-checks 8-10.
+  **Two genuine DREAM-vs-OTP divergences exposed (routed to H1, oracles encode
+  OTP truth per ADR 0008, never DREAM's wrong output):**
+  - **pg join/3 non-pid arg:** DREAM raises `error:badarg`; OTP 28.3 raises
+    `error:function_clause` (join/3 head-guard miss, kernel-10.5 pg.erl). Pinned
+    in `pg_oracle.toml`; `host_bif_dispatch.rs`
+    `join_non_pid_arg_reason_matches_otp_function_clause` is `#[ignore]`d
+    pending H1.
+  - **pg join/3 non-local pid:** DREAM raises `error:badarg`; OTP raises
+    `error:{nolocal, Pid}` (`ensure_local/1`). Pinned; `..._matches_otp_nolocal`
+    is `#[ignore]`d pending H1.
+  - **f16 round-to-nearest-even:** `dreamvm-term::binary_builder::
+    f64_to_f16_bits` TRUNCATES the mantissa instead of RNE, so `float16(3)`
+    (a tie) yields `<<60,1>>` where OTP yields `<<60,2>>`. The interp oracle
+    entry carries OTP's value and is marked `known_divergence` (xfail tripwire:
+    flips to a normal match when H1 implements RNE).
+  - **(non-divergence) pg demonitor/2:** on the simple cancel-then-unknown path
+    DREAM matches OTP (ok then false); the `flush/1`-tied return only differs
+    with queued update messages, which the read-only single-node path has none
+    of -- recorded so a future change cannot silently regress it. The
+    flush-tied refinement stays a deferred open question.
+  **Deliberate Z3 boundary (deferred to a post-C5/D3 mini-pass, NOT an
+  omission):** the dist-acceptor-wire oracle and any cross-node hot-reload
+  oracle are OUT of this Z3. C5 (TLS dist) and D3 (canary/rollback) are
+  in flight on the same workspace; their wire/coordinator surface is not yet
+  merged-and-stable, so oracle coverage for it would churn against their
+  branches. A follow-on mini-pass picks them up once C5 + D3 land.
 - **Z4** -- perf chunk (gates the tag, not function): `<=1.5x` C BEAM
   + cold start; iterate on misses only.
 - **Z5** -- release-readiness walks (ADR 0005); flip statuses.

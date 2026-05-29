@@ -134,3 +134,84 @@ expected_exception = "error"
 expected_reason = "badarg"
 description = "atom Scope naming a missing ETS table -> badarg (no try/catch on ets:match)"
 otp_verification = "{error, badarg} = try pg:which_groups(never_started) catch C:E -> {C, E} end."
+
+# ---------------------------------------------------------------------------
+# join/3 ARGUMENT-VALIDATION error shapes (v0.5 Z3 coverage; these expose two
+# genuine DREAM-vs-OTP divergences -- see the KNOWN DIVERGENCE notes below).
+#
+# OTP 28.3 (mise-pinned kernel-10.5/src/pg.erl):
+#   join(Scope, Group, PidOrPids) when is_pid(PidOrPids); is_list(PidOrPids) ->
+#       ok = ensure_local(PidOrPids), ...
+# and
+#   ensure_local(Pid) when is_pid(Pid), node(Pid) =:= node() -> ok;
+#   ensure_local(Pids) when is_list(Pids) -> lists:foreach(... (Bad) ->
+#       erlang:error({nolocal, Bad}) ..., Pids);
+#   ensure_local(Bad) -> erlang:error({nolocal, Bad}).
+#
+# Two distinct error paths fall out:
+#   (a) a NON-PID, NON-LIST arg (e.g. an atom or integer) misses the join/3
+#       head guard `is_pid; is_list` entirely -> error:function_clause.
+#   (b) a non-local PID passes the head guard (it IS a pid), then ensure_local
+#       rejects it -> error:{nolocal, Pid}. A LIST containing a non-pid takes
+#       the same path -> error:{nolocal, Bad}.
+# ---------------------------------------------------------------------------
+
+# Verified against OTP 28.3 (live single-node pg scope):
+#   {error, function_clause} = try pg:join(s, g, notapid) catch C:E -> {C,E} end.
+#   {error, function_clause} = try pg:join(s, g, 42)       catch C:E -> {C,E} end.
+#
+# KNOWN DIVERGENCE (Z3 finding, routed to H1): DREAM's host `ensure_local`
+# maps a non-pid join arg to error:badarg (PgHostBifError::NotAPid ->
+# Exception::badarg_no_interner, dreamvm-bif-pg/src/error.rs). OTP raises
+# error:function_clause (the join/3 head-guard miss). The oracle below carries
+# OTP's CORRECT reason; the host_bif_dispatch test marks it
+# `#[ignore]` with the H1 routing note (do NOT change the oracle to match
+# DREAM's wrong reason -- ADR 0008).
+[[entries]]
+name = "join_non_pid_arg_raises_function_clause"
+bif = "join"
+args = "s, g, notapid"
+expected_exception = "error"
+expected_reason = "function_clause"
+description = "non-pid/non-list join arg misses the join/3 head guard -> function_clause (DREAM diverges: badarg -- H1)"
+otp_verification = "{error, function_clause} = try pg:join(s, g, notapid) catch C:E -> {C, E} end."
+
+# Verified against OTP 28.3:
+#   {error, {nolocal, notapid}} =
+#     try pg:join(s, g, [notapid]) catch C:E -> {C,E} end.
+#   (a non-local PID takes the same ensure_local path -> {nolocal, Pid}.)
+#
+# KNOWN DIVERGENCE (Z3 finding, routed to H1): DREAM maps a non-local pid (and
+# a list with a non-pid) to error:badarg (PgHostBifError::NotLocalPid ->
+# Exception::badarg_no_interner). OTP raises error:{nolocal, Bad}. The oracle
+# carries OTP's correct {nolocal, _} reason; the dispatch test is `#[ignore]`
+# pending the H1 fix.
+[[entries]]
+name = "join_non_local_pid_raises_nolocal"
+bif = "join"
+args = "s, g, <pid on other node>  (or [notapid])"
+expected_exception = "error"
+expected_reason = "{nolocal, _}"
+description = "non-local pid / list-with-non-pid -> error:{nolocal, Bad} (DREAM diverges: badarg -- H1)"
+otp_verification = "{error, {nolocal, notapid}} = try pg:join(s, g, [notapid]) catch C:E -> {C, E} end."
+
+# ---------------------------------------------------------------------------
+# demonitor/2 -- NO divergence on the simple ok-then-false path (recorded so a
+# future change cannot silently regress it).
+#
+# Verified against live OTP 28.3 (kernel-10.5):
+#   {ok,_}=pg:start_link(s), {Ref,_}=pg:monitor_scope(s),
+#   pg:demonitor(s, Ref) = ok,       (first cancels the subscription)
+#   pg:demonitor(s, Ref) = false.    (second: unknown ref)
+# DREAM's host returns the same ok/false. (OTP's `flush/1`-based return only
+# differs when queued {Ref, join|leave, ...} update messages are present in
+# the caller mailbox; the read-only single-node path here has none, so the
+# observable result coincides. The flush-tied return is the deferred refinement
+# the C7 note + plan open-question track; it is NOT exercised by this oracle.)
+[[entries]]
+name = "demonitor_ok_then_false"
+bif = "demonitor"
+args = "s, Ref  (Ref from monitor_scope/1)"
+expected_value = "ok"
+description = "first demonitor of a live subscription returns ok; a second of the same ref returns false"
+otp_verification = "{Ref,_}=pg:monitor_scope(s), ok=pg:demonitor(s,Ref), false=pg:demonitor(s,Ref)."

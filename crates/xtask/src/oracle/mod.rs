@@ -6,6 +6,7 @@
 //! See ADR 0008 for the oracle curation policy.
 
 mod all;
+mod application;
 mod asn1;
 mod bif;
 mod code_server;
@@ -15,6 +16,7 @@ mod ets;
 mod gc;
 mod interp;
 mod lists;
+mod logger;
 mod mailbox;
 mod maps;
 mod persistent_term;
@@ -22,6 +24,7 @@ mod pg;
 mod process;
 
 pub use all::gen_all_oracles;
+pub use application::gen_application_oracle;
 pub use asn1::gen_asn1_oracle;
 pub use bif::gen_bif_oracle;
 pub use code_server::gen_code_server_oracle;
@@ -31,6 +34,7 @@ pub use ets::gen_ets_oracle;
 pub use gc::gen_gc_oracle;
 pub use interp::gen_interp_oracle;
 pub use lists::gen_lists_oracle;
+pub use logger::gen_logger_oracle;
 pub use mailbox::gen_mailbox_oracle;
 pub use maps::gen_maps_oracle;
 pub use persistent_term::gen_persistent_term_oracle;

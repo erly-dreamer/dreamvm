@@ -72,7 +72,11 @@ The original OTP severity is preserved as a `tracing` field
   handlers via `gen_event`/`logger:add_handler` interoperates (drives the
   `gen_event` behaviour the way B1 drives `application`).
 - Differential oracle entries for the level mapping and the report-formatting
-  shapes that are BEAM-observable (ADR 0008).
+  shapes that are BEAM-observable (ADR 0008). Landed in v0.5 Z3 for the level
+  dispatch: `tests/oracles/logger_oracle.toml` + `tests/logger_oracle.rs` pin
+  the severity ordering (vs OTP `logger:compare_levels/2`) and the allow-gate
+  set at the notice/warning thresholds, spot-checked by
+  `cargo xtask gen-logger-oracle`.
 - **(Z2) CBOR crashdump writer + reader.** The `crashdump` module: a
   serde-derived `CrashDump` data model (general info + schedulers + processes +
   modules + ETS + distribution + recent-log sections, mirroring OTP's
@@ -269,14 +273,16 @@ move. See `docs/crates/dreamvm-cli.md`.
       `LogHandler` registry (`add_handler`/`remove_handler`/fan-out), unit
       tested end-to-end. (Implemented as an inline Rust trait registry, not a
       spawned gen_event process -- see Dependencies.)
-- [~] Differential oracle entries for level mapping + report shapes: the level
-      mapping and `allow/2` gate are DREAM-internal mechanisms (not
-      BEAM-bytecode semantics) and are covered by pure-Rust tests plus the
-      real `.beam` `logger_calls` fixture (info dropped / error emitted /
-      error_report framed). A curated differential oracle adds little over the
-      fixture here since the observable output is the emitted-vs-dropped
-      decision, which the fixture asserts directly against OTP's threshold
-      semantics. Noted rather than forced.
+- [x] **(v0.5 Z3)** Differential oracle for the level dispatch:
+      `tests/oracles/logger_oracle.toml` + `tests/logger_oracle.rs` pin the
+      severity ordering against OTP's canonical `logger:compare_levels/2` and
+      the derived allow-gate set at the notice + warning thresholds; the real
+      `.beam` `logger_calls` fixture (info dropped / error emitted /
+      error_report framed) covers the end-to-end emit path. The OTP comparison
+      is the canonical reference, so a comparison-direction or severity-map
+      regression is caught directly. Spot-checked by
+      `cargo xtask gen-logger-oracle`. (Report-formatting *byte* shapes stay on
+      the fixture; the level ordering is the load-bearing, drift-prone surface.)
 - [x] **(Z2) CBOR crashdump writer + reader (`crashdump` module).** A
       versioned, self-describing `CrashDump` serde model mirroring OTP's
       `erl_crash.dump` section set (general info, schedulers, processes,

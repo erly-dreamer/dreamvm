@@ -309,6 +309,23 @@ no catch point and the exception propagates. At v0.1 there is no
 - **`GcStrategy` trait methods** (v0.2 A6) -- currently a marker trait with no
   methods. Full GC hook methods land alongside `dreamvm-gc`. *Engineering reason:*
   trait methods without an implementation backing them add noise.
+- **v0.5 Z3 differential-oracle coverage pass.** `interp_oracle.toml` gained
+  entries for the merged binary/float surface: `bin_match` `ws_header/1` (WS
+  frame-header sub-byte field extraction) + `skip_first/1` (the `skip` bs_match
+  command); `bin_construct` `float16/1` (16-bit float, arg-driven so the runtime
+  f64->f16 path runs) + `float16_little` / `float64_little` + `utf16` / `utf32`;
+  `float_arith` `bignum_fconv_roundtrip/1` + `bignum_fconv_arith/1` (fconv on a
+  >i64 bignum operand). **Two scope boundaries:** (1) utf8/float SEGMENT
+  *matching* (`bs_get_utf8` / `bs_get_float2`) is NOT covered -- A1 deliberately
+  did not model those standalone opcodes (the `bs_match` command set is
+  integer/binary/=:=/skip/get_tail in `dreamvm-ir`); adding them is A-tier
+  feature work, not an oracle entry. (2) **KNOWN DIVERGENCE routed to H1:**
+  `dreamvm-term::binary_builder::f64_to_f16_bits` TRUNCATES the mantissa
+  (`mantissa >> 42`) instead of round-to-nearest-even, so the f16 tie case
+  `float16(3)` yields `<<60,1>>` where OTP 28.3 yields `<<60,2>>`. The oracle
+  entry carries OTP's value (ADR 0008) and the interp oracle test marks it
+  `known_divergence` -- an xfail tripwire that flips to a normal match once H1
+  implements RNE.
 
 ## Definition of done (v0.1)
 

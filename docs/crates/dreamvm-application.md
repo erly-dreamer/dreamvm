@@ -71,7 +71,10 @@ start order and drives `application:start/1` per entry.
   (`lib/kernel/src/application.erl` get_env clauses) which is an ETS lookup
   against the controller's `ac_tab`; DREAM mirrors that ownership.
 - Differential oracle entries for the started/loaded-application views and the
-  start-type exit policy (ADR 0008).
+  start-type exit policy (ADR 0008). The **environment accessors** (get_env/2-3,
+  set_env, get_key-vs-get_env) gained a committed differential oracle in v0.5 Z3:
+  `tests/oracles/application_env_oracle.toml` + `tests/application_env_oracle.rs`,
+  spot-checked by `cargo xtask gen-application-oracle` against the pinned OTP.
 
 ## Out of scope
 
@@ -189,11 +192,15 @@ master / link target. The start type drives `exit_takes_node_down`.
       start-type policy: the controller's observable shapes (`which_applications`
       `[{Name, Descr, Vsn}]`, `loaded_applications`, `get_env` `{ok,Val}`/
       `undefined`, the start-type policy table) match OTP and are asserted in
-      `controller.rs` unit tests + the `dreamvm` end-to-end test. (A standalone
-      xtask oracle generator is not added: the equivalence target is OTP's
-      *controller behaviour*, which the end-to-end test exercises against the
-      real `application.beam`; a constructed-term oracle would re-assert the same
-      shapes the unit tests already pin.)
+      `controller.rs` unit tests + the `dreamvm` end-to-end test.
+- [x] **(v0.5 Z3)** Committed differential oracle for the environment
+      accessors: `tests/oracles/application_env_oracle.toml` (OTP-28.3-captured
+      get_env/2-3, set_env round-trip, get_key-vs-get_env distinction) driven
+      against the real `ApplicationController` by `tests/application_env_oracle.rs`
+      and spot-checked live by `cargo xtask gen-application-oracle`. (The
+      started/loaded-view shapes stay on the unit + end-to-end tests above; the
+      env accessors are the surface where a committed term oracle adds value
+      over the constructed-term unit tests.)
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers,
       verify-fixtures).
 - [~] Scope doc flipped: kept `Status: in progress` because the application

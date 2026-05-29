@@ -36,7 +36,13 @@
 //! - `gen-pg-oracle`      -- spot-check the committed pg oracle against a live
 //!   single-node pg scope on the pinned OTP. Verifies get_members,
 //!   get_local_members, which_groups, and the non-atom/unknown-scope error
-//!   shapes (badarg vs function_clause).
+//!   shapes (badarg vs function_clause), plus the join/3 arg-validation reasons
+//!   (function_clause / {nolocal, _}) that expose two H1-routed divergences.
+//! - `gen-application-oracle` -- spot-check the committed dreamvm-application
+//!   env oracle against the pinned OTP. Verifies get_env/2-3, set_env, and the
+//!   get_key-vs-get_env distinction.
+//! - `gen-logger-oracle`  -- spot-check the committed dreamvm-logging level
+//!   oracle against the pinned OTP via logger:compare_levels/2 + the allow set.
 //! - `gen-distribution-oracle` -- run the committed ETF round-trip suite, the
 //!   reproducible half of the distribution oracle. Handshake nonces are not
 //!   reproducible, so no static wire-byte oracle is generated; live-node
@@ -80,6 +86,8 @@ fn main() {
         Some("gen-crypto-oracle") => exit_on_err(oracle::gen_crypto_oracle()),
         Some("gen-asn1-oracle") => exit_on_err(oracle::gen_asn1_oracle()),
         Some("gen-pg-oracle") => exit_on_err(oracle::gen_pg_oracle()),
+        Some("gen-application-oracle") => exit_on_err(oracle::gen_application_oracle()),
+        Some("gen-logger-oracle") => exit_on_err(oracle::gen_logger_oracle()),
         Some("gen-distribution-oracle") => exit_on_err(oracle::gen_distribution_oracle()),
         Some("gen-all-oracles") => exit_on_err(oracle::gen_all_oracles()),
         Some(unknown) => {
@@ -124,6 +132,10 @@ fn usage() {
     eprintln!("  gen-asn1-oracle    regenerate the dreamvm-bif-asn1 oracle from pinned OTP");
     eprintln!(
         "  gen-pg-oracle      spot-check the pg oracle against a live pg scope on pinned OTP"
+    );
+    eprintln!("  gen-application-oracle  spot-check the application-env oracle against pinned OTP");
+    eprintln!(
+        "  gen-logger-oracle  spot-check the :logger level-dispatch oracle against pinned OTP"
     );
     eprintln!(
         "  gen-distribution-oracle  run the ETF round-trip suite (reproducible \

@@ -149,6 +149,28 @@ Mode-A erly node, which has no transport):
   The `erly-pg-tokio` oracle separately covers the client RPC wire behaviour
   against a real OTP peer. The earlier deferral to a multi-node "Z2" round-trip
   was unnecessary: nothing in the read-only surface requires a cluster.
+- **v0.5 Z3 coverage + two KNOWN DREAM-vs-OTP divergences (routed to H1).** The
+  oracle gained the `join/3` argument-validation error reasons and a
+  `demonitor/2` non-divergence entry (`gen-pg-oracle` spot-checks 8-10, live
+  against OTP 28.3). Two genuine divergences surfaced; per ADR 0008 the oracle
+  encodes OTP's CORRECT reason (never DREAM's wrong one), and the
+  `host_bif_dispatch.rs` reason-checking tests are `#[ignore]`d until H1:
+  - `join(Scope, Group, NonPidNonList)` (e.g. an atom): DREAM raises
+    `error:badarg` (`PgHostBifError::NotAPid` -> `Exception::badarg_no_interner`,
+    `src/error.rs`); **OTP 28.3 raises `error:function_clause`** -- the join/3
+    head guard `when is_pid; is_list` misses (kernel-10.5 `pg.erl` join/3).
+  - `join(Scope, Group, NonLocalPid)` (or a list with a non-pid): DREAM raises
+    `error:badarg` (`NotLocalPid`); **OTP raises `error:{nolocal, Bad}`**
+    (`ensure_local/1`, kernel-10.5 `pg.erl`).
+  - `demonitor/2` on the simple cancel-then-unknown path matches OTP (`ok` then
+    `false`); the `flush/1`-tied return only differs with queued update
+    messages, which the read-only path has none of (deferred refinement, plan
+    open question). Recorded so a future change cannot silently regress it.
+- **Deferred (deliberate Z3 boundary):** the dist-acceptor-wire oracle and any
+  cross-node hot-reload oracle are NOT in Z3 -- they defer to a follow-on
+  mini-pass once C5 (TLS dist) and D3 (canary/rollback) land, since their wire/
+  coordinator surface is in flight on the same workspace and not yet
+  merged-and-stable. This is a scope boundary, not an omission.
 
 ## Out of scope
 

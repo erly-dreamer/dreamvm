@@ -58,6 +58,16 @@ struct InterpOracleEntry {
     /// `recv_marker_test:recv_and_match/1`). Defaults to `false` if absent.
     #[serde(default)]
     scheduled: bool,
+    /// When `Some(reason)`, this entry pins a KNOWN DREAM-vs-OTP divergence.
+    /// Per ADR 0008 the oracle still carries OTP's CORRECT value (never
+    /// DREAM's wrong output). Instead of asserting DREAM matches, the test
+    /// asserts DREAM does NOT match -- proving the divergence is still present
+    /// -- and prints the routing note. This is an xfail tripwire: once the bug
+    /// is fixed and DREAM matches OTP, this entry FAILS here, forcing whoever
+    /// fixed it to drop the flag so the entry becomes a normal match. `reason`
+    /// names the fix destination (e.g. H1). Defaults to `None`.
+    #[serde(default)]
+    known_divergence: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -94,6 +104,41 @@ fn to_oracle_entry(e: &InterpOracleEntry) -> OracleEntry {
         expected_exception: e.expected_exception.clone(),
         expected_reason: e.expected_reason.clone(),
     }
+}
+
+/// Assert a KNOWN DREAM-vs-OTP divergence is still present (the xfail path).
+///
+/// The oracle entry carries OTP's correct `expected_value` (ADR 0008: the
+/// oracle never encodes DREAM's wrong output). DREAM is known to differ, so we
+/// assert it does NOT produce the OTP value. If DREAM ever starts matching --
+/// i.e. the bug was fixed -- this panics, which is the intended tripwire:
+/// whoever fixed it must remove the `known_divergence` flag so the entry
+/// becomes a normal match. Only value entries carry known divergences today.
+fn assert_known_divergence(entry: &InterpOracleEntry, call_result: &CallResult, reason: &str) {
+    let expected_str = entry
+        .expected_value
+        .as_deref()
+        .expect("a known_divergence entry must carry an expected_value (OTP's correct value)");
+    let expected = dreamvm_test_harness::parse_term_notation(expected_str)
+        .unwrap_or_else(|e| panic!("oracle expected_value {expected_str:?} failed to parse: {e}"));
+    let got = match &call_result.result {
+        Ok(t) => t,
+        Err(e) => panic!(
+            "known-divergence entry {:?}: expected DREAM to return a value (it diverges in the \
+             VALUE, not by raising), but it errored: {e}",
+            entry.name
+        ),
+    };
+    assert_ne!(
+        got, &expected,
+        "known-divergence entry {:?} now MATCHES OTP ({expected:?}). The divergence was fixed \
+         ({reason}); drop `known_divergence` from this oracle entry so it asserts a normal match.",
+        entry.name
+    );
+    eprintln!(
+        "interp_oracle: KNOWN DIVERGENCE {:?}: DREAM={:?} vs OTP={:?} -- {reason}",
+        entry.name, got, expected
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -158,7 +203,10 @@ fn interp_oracle_passes() {
                 harness.call(fixture_name, &entry.function, &args)
             };
             let oracle_entry = to_oracle_entry(entry);
-            assert_matches_oracle(&call_result, &oracle_entry);
+            match &entry.known_divergence {
+                None => assert_matches_oracle(&call_result, &oracle_entry),
+                Some(reason) => assert_known_divergence(entry, &call_result, reason),
+            }
             total_verified += 1;
         }
     }

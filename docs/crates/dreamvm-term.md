@@ -173,6 +173,20 @@ canonical identity remains in erly.
 
 ### Deferred (with engineering reason)
 
+- **f16 (half-precision float) construction rounds toward zero, not RNE
+  (v0.5 Z3 finding, routed to H1).** `binary_builder::f64_to_f16_bits`
+  computes the 10-bit half mantissa as `mantissa >> 42` -- a TRUNCATION
+  (round-toward-zero) -- where IEEE-754 (and OTP `erts_bs_put_float`) require
+  round-to-nearest-even. The bug only shows on a value that is an exact tie
+  between two representable halfs: `<<(1.0 + 1.5/1024):16/float>>` yields
+  `<<60,1>>` in DREAM but `<<60,2>>` in OTP 28.3 (RNE -> even mantissa). Pinned
+  by the `dreamvm-interp` `interp_oracle.toml` `bin_construct_f16_rne_tie_to_two`
+  entry (carries OTP's correct value; marked `known_divergence`, an xfail
+  tripwire). *Fix (H1):* add the round-to-nearest-even guard bits before the
+  shift (round half to even on the dropped low 42 bits, carrying into the
+  exponent on mantissa overflow). The 32/64-bit cases use Rust's `as f32` /
+  `to_be_bytes`, which already round correctly; only the hand-rolled 16-bit
+  path is affected.
 - **Differential oracle for term ordering (`cargo xtask gen-term-oracle`).**
   Deferred to v0.2. *Engineering reason:* BEAM term ordering across
   mixed types (number vs atom vs ref vs pid vs tuple etc.) is transitively

@@ -31,7 +31,14 @@
     float64/1,
     greeting/1,
     append_byte/2,
-    ws_header/2
+    ws_header/2,
+    %% v0.5 Z3 oracle-coverage pass: 16-bit float (RNE), LE floats, utf16/32.
+    float16/1,
+    float16_little/1,
+    float64_little/1,
+    utf16_char/1,
+    utf16_char_little/1,
+    utf32_char/1
 ]).
 
 %% <<Len:16, Payload/binary>> -- the canonical length-tagged frame.
@@ -70,3 +77,60 @@ append_byte(Acc, B) ->
 %% boundaries; the result lands on a byte boundary, so it is a normal binary.
 ws_header(Fin, Opcode) ->
     <<Fin:1, 0:3, Opcode:4, 0:1, 5:7>>.
+
+%% --------------------------------------------------------------------------
+%% v0.5 Z3 oracle-coverage additions (the carried A2 entries).
+%% --------------------------------------------------------------------------
+
+%% <<F:16/float>> -- a 16-bit IEEE-754 half-precision float segment. This is
+%% the carried A2 "f16 RNE-fix" entry: the half-precision mantissa is 10 bits,
+%% so converting a wider double MUST round-to-nearest-even (the IEEE default),
+%% NOT round-toward-zero (truncate) and NOT round-half-up.
+%%
+%% The value is computed FROM the integer arg `N` as `1.0 + N * (0.5/1024)`,
+%% which the OTP compiler CANNOT constant-fold (N is a register) -- verified via
+%% `erlc -S`: it emits fconv N + fmul + fadd + a real bs_create_bin float
+%% segment. This matters: if the value were a literal the compiler would fold
+%% the whole `<<...:16/float>>` to a precomputed binary literal and the runtime
+%% f64->f16 path would never run. With N driving it, DREAM's own f16 conversion
+%% executes, so this entry actually tests it.
+%%
+%% N selects half-step offsets from 1.0 (step = 0.5/1024 of the mantissa LSB):
+%%   N=0 -> 1.0                    -> <<60,0>>  (exact, mantissa 0)
+%%   N=1 -> 1.0 + 0.5/1024 (TIE)   -> <<60,0>>  (RNE -> even mantissa 0)
+%%   N=2 -> 1.0 + 1.0/1024 (exact) -> <<60,1>>  (mantissa 1)
+%%   N=3 -> 1.0 + 1.5/1024 (TIE)   -> <<60,2>>  (RNE -> even mantissa 2)
+%%   N=4 -> 1.0 + 2.0/1024 (exact) -> <<60,2>>  (mantissa 2)
+%% The two TIE cases (N=1, N=3) are the RNE proof: a truncating implementation
+%% gets N=3 wrong (<<60,1>> instead of <<60,2>>).
+%% OTP source: erts/emulator/beam/erl_bits.c (erts_bs_put_float; the 16-bit
+%% case routes through the C runtime's IEEE half conversion which uses RNE).
+float16(N) ->
+    <<(1.0 + N * (0.5 / 1024)):16/float>>.
+
+%% <<F:16/float-little>> -- the little-endian half. Arg-driven (same as
+%% float16/1) so the runtime float path runs; the two bytes are byte-swapped
+%% relative to float16/1. Drives the little-flag on the 16-bit float segment.
+float16_little(N) ->
+    <<(1.0 + N * (0.5 / 1024)):16/float-little>>.
+
+%% <<F:64/float-little>> -- a little-endian 64-bit float. Arg-driven so the
+%% runtime float path runs. N=0 -> 1.0 -> the IEEE bytes reversed
+%% (<<0,0,0,0,0,0,240,63>>). Drives little-endian on the 64-bit float segment
+%% (float64/1 only covers big-endian).
+float64_little(N) ->
+    <<(1.0 + N * 0.0):64/float-little>>.
+
+%% <<C/utf16>> -- a UTF-16 (big-endian) codepoint segment. The Euro sign
+%% (U+20AC) encodes to <<32,172>>. Drives the utf16 bs_create_bin command.
+utf16_char(C) ->
+    <<C/utf16>>.
+
+%% <<C/utf16-little>> -- little-endian UTF-16. U+20AC -> <<172,32>>.
+utf16_char_little(C) ->
+    <<C/utf16-little>>.
+
+%% <<C/utf32>> -- a UTF-32 (big-endian) codepoint segment. U+20AC -> the
+%% four-byte big-endian encoding <<0,0,32,172>>. Drives the utf32 command.
+utf32_char(C) ->
+    <<C/utf32>>.

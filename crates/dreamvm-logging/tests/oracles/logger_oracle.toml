@@ -1,0 +1,184 @@
+# Differential oracle for dreamvm-logging (v0.5 B3 :logger level dispatch).
+#
+# Curated against the mise-pinned OTP 28.3 via `logger:compare_levels/2` (the
+# public, BEAM-observable severity comparison the `allow/2` gate is built on)
+# and the derived allow-set at a given primary threshold. The consuming test
+# (tests/logger_oracle.rs) drives DREAM's real `dreamvm_logging::level`
+# severity ordering + `Threshold::allows` gate -- no mock -- and asserts it
+# matches the OTP-captured shapes.
+#
+# IMPORTANT (ADR 0008): the values here are OTP's, never DREAM's. If DREAM
+# diverges, fix DREAM. The end-to-end `.beam` path (a fixture calling
+# logger:info/2 / logger:error/2 and the events reaching the ring buffer with
+# the gate applied) is covered by tests/logger_dispatch.rs; this oracle pins
+# the LEVEL ORDERING + GATE semantics -- the load-bearing behaviour that
+# decides which events render -- against the canonical OTP comparison.
+#
+# Two entry kinds:
+#   - `compare`  : pin logger:compare_levels(Level, notice) = lt | eq | gt.
+#                  `gt` means Level is MORE severe than the threshold (passes).
+#   - `allow`    : pin whether an event at Level is emitted at a given primary
+#                  threshold. OTP allows iff compare_levels(Level, T) in
+#                  [gt, eq]; DREAM's gate is Threshold::allows(Level)
+#                  (severity_int(Level) =< threshold_int).
+#
+# OTP sources (mise-pinned kernel-10.5):
+# - lib/kernel/src/logger.erl compare_levels/2.
+# - lib/kernel/src/logger_internal.hrl:72-81 (severity int per level; lower =
+#   more severe; the value the allow/2 gate compares).
+# - lib/kernel/src/logger_config.erl / logger.erl allow/2 gate.
+
+[provenance]
+otp_version = "28.3"
+generated_at = "2026-05-29T00:00:00Z"
+xtask_command = "cargo xtask gen-logger-oracle"
+
+# ---------------------------------------------------------------------------
+# compare_levels(Level, notice) for the eight standard levels.
+#
+# Verified against OTP 28.3:
+#   logger:compare_levels(emergency, notice) = gt   (and alert/critical/error/
+#                                                     warning = gt)
+#   logger:compare_levels(notice,    notice) = eq
+#   logger:compare_levels(info,       notice) = lt
+#   logger:compare_levels(debug,      notice) = lt
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "compare_emergency_vs_notice"
+kind = "compare"
+level = "emergency"
+threshold = "notice"
+expected = "gt"
+
+[[entries]]
+name = "compare_error_vs_notice"
+kind = "compare"
+level = "error"
+threshold = "notice"
+expected = "gt"
+
+[[entries]]
+name = "compare_warning_vs_notice"
+kind = "compare"
+level = "warning"
+threshold = "notice"
+expected = "gt"
+
+[[entries]]
+name = "compare_notice_vs_notice"
+kind = "compare"
+level = "notice"
+threshold = "notice"
+expected = "eq"
+
+[[entries]]
+name = "compare_info_vs_notice"
+kind = "compare"
+level = "info"
+threshold = "notice"
+expected = "lt"
+
+[[entries]]
+name = "compare_debug_vs_notice"
+kind = "compare"
+level = "debug"
+threshold = "notice"
+expected = "lt"
+
+[[entries]]
+name = "compare_debug_vs_info"
+kind = "compare"
+level = "debug"
+threshold = "info"
+expected = "lt"
+
+[[entries]]
+name = "compare_emergency_vs_debug"
+kind = "compare"
+level = "emergency"
+threshold = "debug"
+expected = "gt"
+
+# ---------------------------------------------------------------------------
+# The allow gate at threshold = notice (OTP's default primary level).
+#
+# Verified against OTP 28.3:
+#   allowed_at_notice = [emergency, alert, critical, error, warning, notice]
+#   (info and debug are dropped before render).
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "allow_emergency_at_notice"
+kind = "allow"
+level = "emergency"
+threshold = "notice"
+expected = "true"
+
+[[entries]]
+name = "allow_error_at_notice"
+kind = "allow"
+level = "error"
+threshold = "notice"
+expected = "true"
+
+[[entries]]
+name = "allow_warning_at_notice"
+kind = "allow"
+level = "warning"
+threshold = "notice"
+expected = "true"
+
+[[entries]]
+name = "allow_notice_at_notice"
+kind = "allow"
+level = "notice"
+threshold = "notice"
+expected = "true"
+
+[[entries]]
+name = "allow_info_at_notice"
+kind = "allow"
+level = "info"
+threshold = "notice"
+expected = "false"
+
+[[entries]]
+name = "allow_debug_at_notice"
+kind = "allow"
+level = "debug"
+threshold = "notice"
+expected = "false"
+
+# ---------------------------------------------------------------------------
+# The allow gate at threshold = warning (raised primary level).
+#
+# Verified against OTP 28.3:
+#   allowed_at_warning = [emergency, alert, critical, error, warning]
+#   (notice now drops too).
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "allow_error_at_warning"
+kind = "allow"
+level = "error"
+threshold = "warning"
+expected = "true"
+
+[[entries]]
+name = "allow_warning_at_warning"
+kind = "allow"
+level = "warning"
+threshold = "warning"
+expected = "true"
+
+[[entries]]
+name = "allow_notice_at_warning"
+kind = "allow"
+level = "notice"
+threshold = "warning"
+expected = "false"
+
+[[entries]]
+name = "allow_info_at_warning"
+kind = "allow"
+level = "info"
+threshold = "warning"
+expected = "false"

@@ -217,13 +217,16 @@ fn leave_removes_the_member_and_reports_not_joined() {
 }
 
 #[test]
-fn join_non_local_pid_raises_badarg() {
+fn join_non_local_pid_is_an_error() {
     let rt = runtime();
     let (d, handle, _at) = dispatch(&rt);
     let join = lookup(&d, "join", 3);
 
-    // A pid on another node fails the host's ensure_local check -> badarg
-    // (OTP `ensure_local/1`).
+    // A pid on another node fails the host's ensure_local check. DREAM raises
+    // error (currently with reason `badarg`; OTP raises error:{nolocal, Pid}
+    // -- see join_non_local_pid_reason_matches_otp_nolocal, the Z3 oracle
+    // finding routed to H1). This test pins only the class so it stays green
+    // either way.
     let foreign = Term(Repr::Pid(DreamPid::new(ErlPid::new(
         erl_atom("other@127.0.0.1"),
         9,
@@ -236,14 +239,61 @@ fn join_non_local_pid_raises_badarg() {
     assert_eq!(
         err.class,
         dreamvm_error::Class::Error,
-        "non-local pid raises error:badarg"
+        "non-local pid raises an error"
     );
 
     handle.shutdown();
 }
 
 #[test]
-fn join_non_pid_arg_raises_badarg() {
+fn join_non_pid_arg_is_an_error() {
+    let rt = runtime();
+    let (d, handle, _at) = dispatch(&rt);
+    let join = lookup(&d, "join", 3);
+
+    // A non-pid/non-list arg is an error. DREAM raises error:badarg; OTP raises
+    // error:function_clause (the join/3 head-guard miss) -- see
+    // join_non_pid_arg_reason_matches_otp_function_clause (Z3 finding -> H1).
+    let err = d
+        .dispatch(
+            join,
+            &[atom_term("pg"), atom_term("g"), atom_term("notapid")],
+        )
+        .expect_err("non-pid arg is an error");
+    assert_eq!(err.class, dreamvm_error::Class::Error);
+
+    handle.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// v0.5 Z3 oracle findings: two genuine DREAM-vs-OTP divergences in the join/3
+// argument-validation error REASONS. Per ADR 0008 the pg oracle
+// (tests/oracles/pg_oracle.toml) carries OTP's correct reasons; these tests
+// assert DREAM matches them and are #[ignore]d until H1 fixes the reasons.
+// When H1 lands, drop the #[ignore] and they become active regression guards.
+// Do NOT "fix" these by changing the oracle to DREAM's wrong reason.
+// ---------------------------------------------------------------------------
+
+/// True if the exception value is the given atom.
+fn reason_is_atom(exc: &dreamvm_error::Exception, name: &str) -> bool {
+    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == name)
+}
+
+/// True if the exception value is a `{nolocal, _}` tuple.
+fn reason_is_nolocal_tuple(exc: &dreamvm_error::Exception) -> bool {
+    match &exc.value.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "nolocal")
+        }
+        _ => false,
+    }
+}
+
+#[test]
+#[ignore = "Z3 finding routed to H1: DREAM raises error:badarg for a non-pid \
+            join arg; OTP 28.3 raises error:function_clause (join/3 head-guard \
+            miss). pg_oracle.toml pins OTP's reason. Un-ignore when H1 fixes it."]
+fn join_non_pid_arg_reason_matches_otp_function_clause() {
     let rt = runtime();
     let (d, handle, _at) = dispatch(&rt);
     let join = lookup(&d, "join", 3);
@@ -253,8 +303,41 @@ fn join_non_pid_arg_raises_badarg() {
             join,
             &[atom_term("pg"), atom_term("g"), atom_term("notapid")],
         )
-        .expect_err("non-pid arg is badarg");
+        .expect_err("non-pid arg is an error");
     assert_eq!(err.class, dreamvm_error::Class::Error);
+    assert!(
+        reason_is_atom(&err, "function_clause"),
+        "OTP 28.3: pg:join(s, g, notapid) -> error:function_clause; DREAM gave reason {:?}",
+        err.value
+    );
+
+    handle.shutdown();
+}
+
+#[test]
+#[ignore = "Z3 finding routed to H1: DREAM raises error:badarg for a non-local \
+            pid join arg; OTP 28.3 raises error:{nolocal, Pid} (ensure_local). \
+            pg_oracle.toml pins OTP's reason. Un-ignore when H1 fixes it."]
+fn join_non_local_pid_reason_matches_otp_nolocal() {
+    let rt = runtime();
+    let (d, handle, _at) = dispatch(&rt);
+    let join = lookup(&d, "join", 3);
+
+    let foreign = Term(Repr::Pid(DreamPid::new(ErlPid::new(
+        erl_atom("other@127.0.0.1"),
+        9,
+        0,
+        1,
+    ))));
+    let err = d
+        .dispatch(join, &[atom_term("pg"), atom_term("g"), foreign])
+        .expect_err("non-local pid is an error");
+    assert_eq!(err.class, dreamvm_error::Class::Error);
+    assert!(
+        reason_is_nolocal_tuple(&err),
+        "OTP 28.3: pg:join(s, g, NonLocalPid) -> error:{{nolocal, Pid}}; DREAM gave reason {:?}",
+        err.value
+    );
 
     handle.shutdown();
 }

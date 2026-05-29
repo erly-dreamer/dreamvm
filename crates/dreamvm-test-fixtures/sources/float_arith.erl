@@ -53,7 +53,10 @@
     fconv_int/1,
     fmixed/2,
     fdiv_zero_args/2,
-    foverflow/2
+    foverflow/2,
+    %% v0.5 Z3 oracle-coverage pass: the carried A3 bignum-fconv entry.
+    bignum_fconv_roundtrip/1,
+    bignum_fconv_arith/1
 ]).
 
 %% 1.5 + 2.5 = 4.0
@@ -137,3 +140,39 @@ fdiv_zero_args(A, B) -> (A + 0.0) / (B + 0.0).
 %% 1.0e308 * 1.0e308 = inf -> badarith. Args are integers scaled into the
 %% overflow range by multiplication so the compiler cannot fold.
 foverflow(A, B) -> (A * 1.0e308) * (B * 1.0e308).
+
+%% ---------------------------------------------------------------------------
+%% v0.5 Z3: the carried A3 "bignum-fconv" entry. The `fconv` opcode coerces an
+%% INTEGER register operand into a float register. fconv_int/1 above covers the
+%% small-int (i64) path; this pair covers the BIGNUM path -- an integer that
+%% does not fit i64 must still `fconv` to the nearest double. Both derive the
+%% bignum at runtime via X*X (X = 5000000000 -> 2.5e19, > i64::MAX and exactly
+%% representable as a double), so the compiler cannot constant-fold it and the
+%% loader's inline-literal guard never sees it -- the interp oracle's
+%% integer-only arg parser supplies X.
+%%
+%% These DELIBERATELY avoid float/1 and trunc/1: those are separate gc_bif
+%% number BIFs (erlang:float/1, erlang:trunc/1) that A3 did not register, so
+%% calling them would test unregistered-BIF surface rather than the fconv
+%% opcode. `(B + 0.0)` emits exactly `fconv {x},{fr}` on the bignum operand
+%% (verified via `erlc -S`: gc_bif '*' -> fconv -> fadd -> '=:='), which is the
+%% A3 surface under test.
+%%
+%% Verified against OTP 28.3:
+%%   B  = 5000000000 * 5000000000 = 25000000000000000000  (> i64::MAX)
+%%   B2 = 6000000000 * 6000000000 = 36000000000000000000
+%%   (B  + 0.0) =:= 2.5e19  -> true   (fconv of a bignum operand)
+%%   (B2 + 0.0) =:= 3.6e19  -> true   (a second magnitude, distinct mantissa)
+%% OTP source: float_instrs.tab fconv (coerces the boxed bignum operand into
+%% the FR bank via big_to_double, big.c).
+
+%% (X*X + 0.0) =:= 2.5e19, X = 5000000000. Drives fconv on a bignum operand.
+bignum_fconv_roundtrip(X) ->
+    B = X * X,
+    (B + 0.0) =:= 2.5e19.
+
+%% (X*X + 0.0) =:= 3.6e19, X = 6000000000. A second bignum magnitude so the
+%% oracle pins fconv precision at more than one point.
+bignum_fconv_arith(X) ->
+    B = X * X,
+    (B + 0.0) =:= 3.6e19.

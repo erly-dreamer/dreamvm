@@ -20,7 +20,14 @@
     fixed_prefix/1,
     sum_words/1,
     signed_byte/1,
-    little_word/1
+    little_word/1,
+    %% v0.5 Z3 oracle-coverage pass: sub-byte field extraction + a skip command.
+    %% (utf8/float SEGMENT MATCHING is deliberately NOT covered here: OTP emits
+    %% those as standalone bs_get_utf8 / bs_get_float2 opcodes, which A1 did not
+    %% model -- see dreamvm-ir/src/lib.rs and lower.rs. Adding them would be new
+    %% opcode support, an A-tier feature, not a Z3 oracle-coverage entry.)
+    ws_header/1,
+    skip_first/1
 ]).
 
 %% <<Len:16, Type:8, Rest/binary>> -- the canonical length-tagged frame.
@@ -57,4 +64,28 @@ signed_byte(_) ->
 little_word(<<W:16/little>>) ->
     W;
 little_word(_) ->
+    error.
+
+%% --------------------------------------------------------------------------
+%% v0.5 Z3 oracle-coverage additions (the carried A1 entries + gap fill).
+%% --------------------------------------------------------------------------
+
+%% A WebSocket frame header's first two bytes, the carried A1 entry. This is
+%% the SUB-BYTE field-extraction shape: five fields packed across two bytes
+%%   <<Fin:1, Rsv:3, Opcode:4, Mask:1, Len:7, Rest/binary>>
+%% 1 + 3 + 4 + 1 + 7 = 16 bits = 2 bytes, then a byte-aligned binary tail.
+%% Returns {Fin, Rsv, Opcode, Mask, Len, Rest}. This drives the sub-byte
+%% integer-extraction commands of bs_match (segment sizes that are not byte
+%% multiples) -- the case parse_header/1 (all byte-aligned) never reaches.
+ws_header(<<Fin:1, Rsv:3, Opcode:4, Mask:1, Len:7, Rest/binary>>) ->
+    {Fin, Rsv, Opcode, Mask, Len, Rest};
+ws_header(_) ->
+    nomatch.
+
+%% Skip the first byte, bind the rest. Drives a `skip` bs_match command
+%% (`_:8`) followed by get_tail -- the "drop a tag byte, keep the payload"
+%% shape. The original A1 fixture never drove a `skip` command.
+skip_first(<<_:8, Rest/binary>>) ->
+    Rest;
+skip_first(_) ->
     error.

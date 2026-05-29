@@ -101,6 +101,36 @@ pub fn gen_pg_oracle() -> Result<(), String> {
                   io:format(\"ok~n\"), halt(0).";
     run_spot_check(7, spot7, "ok", &otp_version)?;
 
+    // Spot-check 8 (Z3): join/3 with a NON-PID, NON-LIST arg misses the join/3
+    // head guard (`when is_pid; is_list`) -> error:function_clause. This pins
+    // the OTP truth behind the `join_non_pid_arg_raises_function_clause` oracle
+    // entry and the H1-routed DREAM divergence (DREAM raises badarg).
+    let spot8 = "{ok,_} = pg:start_link(s), \
+                  {error, function_clause} = \
+                    try pg:join(s, g, notapid) catch C:E -> {C, E} end, \
+                  io:format(\"ok~n\"), halt(0).";
+    run_spot_check(8, spot8, "ok", &otp_version)?;
+
+    // Spot-check 9 (Z3): join/3 with a LIST containing a non-pid passes the
+    // head guard, then ensure_local raises error:{nolocal, Bad}. (A non-local
+    // PID takes the same path.) Pins the OTP truth behind the
+    // `join_non_local_pid_raises_nolocal` oracle entry + H1 divergence.
+    let spot9 = "{ok,_} = pg:start_link(s), \
+                  {error, {nolocal, notapid}} = \
+                    try pg:join(s, g, [notapid]) catch C:E -> {C, E} end, \
+                  io:format(\"ok~n\"), halt(0).";
+    run_spot_check(9, spot9, "ok", &otp_version)?;
+
+    // Spot-check 10 (Z3): demonitor/2 returns ok then false on the simple
+    // cancel-then-unknown path (no divergence; recorded so a future change
+    // cannot silently regress it).
+    let spot10 = "{ok,_} = pg:start_link(s), \
+                   {Ref,_} = pg:monitor_scope(s), \
+                   ok = pg:demonitor(s, Ref), \
+                   false = pg:demonitor(s, Ref), \
+                   io:format(\"ok~n\"), halt(0).";
+    run_spot_check(10, spot10, "ok", &otp_version)?;
+
     eprintln!(
         "gen-pg-oracle: all spot-checks passed against OTP {otp_version}:\n\
          - get_members/2 returns joined pid list\n\
@@ -109,7 +139,10 @@ pub fn gen_pg_oracle() -> Result<(), String> {
          - get_members/2 non-atom Scope returns []\n\
          - get_members/2 unknown group returns []\n\
          - which_groups/1 non-atom Scope raises function_clause\n\
-         - which_groups/1 unknown scope raises badarg"
+         - which_groups/1 unknown scope raises badarg\n\
+         - join/3 non-pid arg raises function_clause (DREAM divergence -> H1)\n\
+         - join/3 list-with-non-pid raises {{nolocal, Bad}} (DREAM divergence -> H1)\n\
+         - demonitor/2 returns ok then false"
     );
     eprintln!("gen-pg-oracle: oracle still valid against OTP {otp_version}");
     eprintln!(

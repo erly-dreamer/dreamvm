@@ -22,6 +22,7 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+toml = { workspace = true }
 
 [lints]
 workspace = true

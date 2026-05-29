@@ -890,6 +890,37 @@ args = ["1", "1"]
 expected_exception = "error"
 expected_reason = "badarith"
 
+# --- v0.5 Z3: the carried A3 "bignum-fconv" entries ---
+#
+# The fconv opcode coerces an INTEGER register operand into a float register.
+# fconv_int above covers the small-int (i64) path; these cover the BIGNUM path
+# -- an integer that does not fit i64 must still fconv to the nearest double.
+# The bignum is derived at runtime via X*X (so the compiler cannot fold it and
+# the loader's inline-literal guard never sees it). `(B + 0.0)` emits exactly
+# fconv {x},{fr} on the bignum operand (verified via `erlc -S`), NOT a float/1
+# or trunc/1 BIF call (those are unregistered in A3 -- out of scope here).
+#
+# Verified against OTP 28.3 (running the committed fixture):
+#   B  = 5000000000 * 5000000000 = 25000000000000000000  (> i64::MAX)
+#   B2 = 6000000000 * 6000000000 = 36000000000000000000
+#   (B  + 0.0) =:= 2.5e19  -> true
+#   (B2 + 0.0) =:= 3.6e19  -> true
+#
+# OTP source: float_instrs.tab fconv (big_to_double, big.c).
+[[entries]]
+name = "float_bignum_fconv_roundtrip"
+fixture = "float_arith"
+function = "bignum_fconv_roundtrip"
+args = ["5000000000"]
+expected_value = "true"
+
+[[entries]]
+name = "float_bignum_fconv_arith"
+fixture = "float_arith"
+function = "bignum_fconv_arith"
+args = ["6000000000"]
+expected_value = "true"
+
 # ---------------------------------------------------------------------------
 # guards fixture: all ten type-test guard opcodes (true + false cases)
 #
@@ -1180,6 +1211,59 @@ function = "little_word"
 args = ["<<0,1>>"]
 expected_value = "256"
 
+# --- v0.5 Z3: the carried A1 "ws_header" entry + sub-byte/utf8/skip/float gap ---
+#
+# ws_header/1 is the carried A1 entry: a WebSocket frame header's first two
+# bytes parsed as five SUB-BYTE fields packed across two bytes, then a binary
+# tail: <<Fin:1, Rsv:3, Opcode:4, Mask:1, Len:7, Rest/binary>>. The other
+# byte-aligned bin_match entries never drive non-byte-multiple segment sizes;
+# this one does. skip_first fills the `skip` bs_match command the original A1
+# fixture did not exercise.
+#
+# NOTE (scope boundary): utf8/float SEGMENT MATCHING is intentionally NOT
+# covered here. OTP emits those as standalone bs_get_utf8 / bs_get_float2
+# opcodes, which A1 deliberately did not model (see dreamvm-ir/src/lib.rs and
+# lower.rs -- the bs_match command set is integer/binary/=:=/skip/get_tail).
+# Adding them would be new opcode support (an A-tier feature), not a Z3
+# oracle-coverage entry. The construct side (bin_construct below) DOES support
+# utf16/utf32 via bs_create_bin, so those entries are in scope there.
+#
+# Verified against OTP 28.3 (running the committed bin_match.beam):
+#   bin_match:ws_header(<<129,5,1,2,3>>)   = {1,0,1,0,5,<<1,2,3>>}
+#   bin_match:ws_header(<<136,128>>)       = {1,0,8,1,0,<<>>}   (close, masked)
+#   bin_match:ws_header(<<1>>)             = nomatch            (too short)
+#   bin_match:skip_first(<<9,1,2,3>>)      = <<1,2,3>>          (skip 8 + tail)
+#
+# OTP source: erts/emulator/beam/erl_bits.c:170 (get_integer_2 -- sub-byte),
+# erts/emulator/beam/emu/ops.tab:1102 (bs_match: skip / get_tail commands).
+[[entries]]
+name = "bin_match_ws_header_text_frame"
+fixture = "bin_match"
+function = "ws_header"
+args = ["<<129,5,1,2,3>>"]
+expected_value = "{1, 0, 1, 0, 5, <<1,2,3>>}"
+
+[[entries]]
+name = "bin_match_ws_header_close_frame"
+fixture = "bin_match"
+function = "ws_header"
+args = ["<<136,128>>"]
+expected_value = "{1, 0, 8, 1, 0, <<>>}"
+
+[[entries]]
+name = "bin_match_ws_header_too_short"
+fixture = "bin_match"
+function = "ws_header"
+args = ["<<1>>"]
+expected_value = "nomatch"
+
+[[entries]]
+name = "bin_match_skip_first"
+fixture = "bin_match"
+function = "skip_first"
+args = ["<<9,1,2,3>>"]
+expected_value = "<<1,2,3>>"
+
 # ---------------------------------------------------------------------------
 # bin_construct fixture: real binary construction (chunk A2).
 #
@@ -1283,3 +1367,109 @@ fixture = "bin_construct"
 function = "ws_header"
 args = ["1", "1"]
 expected_value = "<<129,5>>"
+
+# --- v0.5 Z3: the carried A2 "f16 RNE-fix + LE + utf" entries ---
+#
+# float16/1 is the carried A2 "f16 RNE-fix" entry. The IEEE-754 half mantissa
+# is 10 bits, so building <<F:16/float>> from a wider double MUST round-to-
+# nearest-even (the IEEE default), NOT round-toward-zero (truncate). The value
+# is computed FROM the integer arg N as 1.0 + N*(0.5/1024) so the OTP compiler
+# cannot fold it (verified via `erlc -S`: fconv + fmul + fadd + a real
+# bs_create_bin float segment), forcing DREAM's runtime f16 conversion to run.
+# Two TIE cases pin RNE: N=1 (tie -> even 0) and N=3 (tie -> even 2).
+#
+# Verified against OTP 28.3 (running the committed bin_construct.beam):
+#   bin_construct:float16(0)        = <<60,0>>   (1.0, exact)
+#   bin_construct:float16(1)        = <<60,0>>   (TIE -> even mantissa 0)
+#   bin_construct:float16(2)        = <<60,1>>   (1+1/1024, exact mantissa 1)
+#   bin_construct:float16(3)        = <<60,2>>   (TIE -> even mantissa 2)
+#   bin_construct:float16(4)        = <<60,2>>   (1+2/1024, exact mantissa 2)
+#   bin_construct:float16_little(0) = <<0,60>>
+#   bin_construct:float64_little(0) = <<0,0,0,0,0,0,240,63>>
+#   bin_construct:utf16_char(8364)        = <<32,172>>
+#   bin_construct:utf16_char_little(8364) = <<172,32>>
+#   bin_construct:utf32_char(8364)        = <<0,0,32,172>>
+#
+# OTP source: erts/emulator/beam/erl_bits.c (erts_bs_put_float -- the 16-bit
+# half conversion routes through the C runtime IEEE half encode, RNE) and
+# erts_bs_put_utf16 / erts_bs_put_utf32 (utf segments).
+#
+# KNOWN DIVERGENCE (Z3 finding, routed to H1): DREAM's f64->f16 conversion
+# (dreamvm-term::binary_builder::f64_to_f16_bits) TRUNCATES the mantissa
+# (`mantissa >> 42`) instead of rounding-to-nearest-even, so float16(3) yields
+# <<60,1>> where OTP yields <<60,2>>. The entry below carries OTP's correct
+# value (the committed proof, per ADR 0008 -- the oracle NEVER encodes DREAM's
+# wrong output). The interp oracle test marks it `known_divergence` so the
+# suite stays green while pinning the bug; when H1 implements RNE the entry
+# flips to a normal match (the test's xfail tripwire fires). float16(0/1/2/4)
+# happen to coincide between truncate and RNE, so they assert a plain match.
+[[entries]]
+name = "bin_construct_f16_one"
+fixture = "bin_construct"
+function = "float16"
+args = ["0"]
+expected_value = "<<60,0>>"
+
+[[entries]]
+name = "bin_construct_f16_rne_tie_to_zero"
+fixture = "bin_construct"
+function = "float16"
+args = ["1"]
+expected_value = "<<60,0>>"
+
+[[entries]]
+name = "bin_construct_f16_exact_mantissa_one"
+fixture = "bin_construct"
+function = "float16"
+args = ["2"]
+expected_value = "<<60,1>>"
+
+[[entries]]
+name = "bin_construct_f16_rne_tie_to_two"
+fixture = "bin_construct"
+function = "float16"
+args = ["3"]
+expected_value = "<<60,2>>"
+known_divergence = "H1: f64_to_f16_bits truncates the mantissa instead of RNE; DREAM yields <<60,1>>, OTP 28.3 yields <<60,2>> (round-to-nearest-even tie)."
+
+[[entries]]
+name = "bin_construct_f16_exact_mantissa_two"
+fixture = "bin_construct"
+function = "float16"
+args = ["4"]
+expected_value = "<<60,2>>"
+
+[[entries]]
+name = "bin_construct_f16_little"
+fixture = "bin_construct"
+function = "float16_little"
+args = ["0"]
+expected_value = "<<0,60>>"
+
+[[entries]]
+name = "bin_construct_f64_little"
+fixture = "bin_construct"
+function = "float64_little"
+args = ["0"]
+expected_value = "<<0,0,0,0,0,0,240,63>>"
+
+[[entries]]
+name = "bin_construct_utf16_euro"
+fixture = "bin_construct"
+function = "utf16_char"
+args = ["8364"]
+expected_value = "<<32,172>>"
+
+[[entries]]
+name = "bin_construct_utf16_little_euro"
+fixture = "bin_construct"
+function = "utf16_char_little"
+args = ["8364"]
+expected_value = "<<172,32>>"
+
+[[entries]]
+name = "bin_construct_utf32_euro"
+fixture = "bin_construct"
+function = "utf32_char"
+args = ["8364"]
+expected_value = "<<0,0,32,172>>"

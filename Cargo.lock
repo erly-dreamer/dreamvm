@@ -709,6 +709,8 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-harness",
  "erly-symbols",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -1161,6 +1163,7 @@ dependencies = [
  "erly-symbols",
  "serde",
  "serde_json",
+ "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
 ]
