@@ -514,6 +514,43 @@ pub enum InterpError {
         /// Instruction pointer to resume at when the async operation completes.
         resume_ip: usize,
     },
+
+    /// The process called `erlang:hibernate/3` (`Module:Function(Args)`): it
+    /// DISCARDS the call stack, GC-shrinks the heap, and becomes purely
+    /// message-driven. On the next message it re-enters at `Module:Function`
+    /// with a collapsed stack -- it never returns to the hibernate caller.
+    ///
+    /// Unlike [`Self::WaitingForMessage`] (which resumes at the instruction
+    /// after the call with the stack intact -- the `erlang:hibernate/0`
+    /// OTP-28 contract), the dispatch loop has already performed the stack
+    /// discard before raising this: `call_stack`, `y_stack`, and `catch_stack`
+    /// are emptied, `x_regs[0..arity]` hold the expanded resume arguments,
+    /// `ip` is the resolved `Module:Function/arity` entry, and
+    /// `dispatch_module` points at the resume module. The scheduler only needs
+    /// to (1) run the hibernate full-sweep GC with the resume args as live
+    /// roots, (2) set `task.interp.ip = resume_ip`, and (3) park the process
+    /// awaiting a message.
+    ///
+    /// `resume_ip` is the `Module:Function/arity` entry offset (NOT the
+    /// post-call instruction). `resume_args` are the expanded `Args` terms,
+    /// passed to the scheduler so the hibernate GC can root them (OTP
+    /// `garbage_collect_hibernate` full-sweeps with `p->arg_reg[0..arity]` as
+    /// roots, `erl_gc.c`).
+    ///
+    /// OTP: `erlang:hibernate/3` -> `erts_hibernate` (`beam_common.c`):
+    /// saves args to `arg_reg`, sets `c_p->stop = c_p->hend - CP_SIZE` (stack
+    /// discard), `c_p->catches = 0`, full-sweep GCs, and deschedules; the wake
+    /// path re-enters via `beam_run_process` applying the stored MFA. The BIF
+    /// never returns (`bif.c` `hibernate_3`).
+    #[error("process hibernating (resume ip: {resume_ip})")]
+    Hibernate {
+        /// Resolved `Module:Function/arity` entry-point offset to resume at
+        /// when a message arrives.
+        resume_ip: usize,
+        /// Expanded resume arguments (`Args`), passed so the scheduler's
+        /// hibernate full-sweep GC can root them.
+        resume_args: Vec<Term>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -800,6 +837,158 @@ fn system_limit_exception() -> Exception {
         })
         .clone();
     dreamvm_error::Exception::error(Term::atom(atom))
+}
+
+/// OTP's `MAX_ARG`: the maximum number of arguments a function may take, and
+/// the cap `hibernate/3` enforces on its `Args` list before raising
+/// `system_limit` (`erts/emulator/beam/erl_vm.h` `MAX_ARG`,
+/// `bif.c` `hibernate_3`).
+const MAX_ARG: usize = 255;
+
+/// Outcome of the `erlang:hibernate/3` argument-validation + MFA-resolution
+/// step.
+///
+/// `hibernate/3` discards the call stack and re-enters at `Module:Function`
+/// on the next message. The dispatch loop resolves the entry point eagerly
+/// (it needs the resume IP at park time), so MFA validation that OTP defers to
+/// the post-wake `apply/3` is performed here. The error variants mirror the
+/// exact reason atoms OTP raises so caught exceptions match C BEAM.
+enum HibernateSetup {
+    /// Validated: discard the stack and park, resuming via the MFA.
+    Ready {
+        /// Resolved `Module:Function/arity` entry offset.
+        entry_ip: usize,
+        /// Resume module (becomes `dispatch_module`).
+        module: Arc<DreamModule>,
+        /// Expanded `Args` (laid into `x_regs[0..arity]`; also GC roots).
+        args: Vec<Term>,
+    },
+    /// `Module`/`Function` not an atom, or `Args` not a proper list -> `badarg`
+    /// (OTP `bif.c` `hibernate_3`: `is_not_atom` / `is_not_nil` checks).
+    Badarg,
+    /// `Args` longer than [`MAX_ARG`] -> `system_limit` (OTP `hibernate_3`).
+    SystemLimit,
+    /// `Module:Function/arity` does not resolve -> `undef`. OTP defers this to
+    /// the post-wake `apply/3`, which raises `undef` for a missing export;
+    /// DREAM resolves eagerly and raises the same reason now rather than
+    /// parking into a context that can only crash on the next message.
+    Undef,
+}
+
+/// Validate and resolve an `erlang:hibernate(Module, Function, Args)` call.
+///
+/// Reads `x0 = Module`, `x1 = Function`, `x2 = Args` from `x_regs`, validates
+/// per OTP's `hibernate_3`, and resolves `Module:Function/length(Args)` through
+/// the module table. Pure: it does not mutate the process; the caller performs
+/// the stack discard and register setup once a [`HibernateSetup::Ready`] is
+/// returned.
+fn resolve_hibernate3(
+    x_regs: &[Term],
+    proc_ctx: &Option<&mut ProcessBifCtx<'_>>,
+) -> HibernateSetup {
+    let m = &x_regs[0];
+    let f = &x_regs[1];
+    let a = &x_regs[2];
+
+    let m_idx = match &m.0 {
+        Repr::Atom(idx) => idx.clone(),
+        _ => return HibernateSetup::Badarg,
+    };
+    let f_idx = match &f.0 {
+        Repr::Atom(idx) => idx.clone(),
+        _ => return HibernateSetup::Badarg,
+    };
+
+    // Expand Args; an improper list is badarg, an over-long list is
+    // system_limit (OTP `hibernate_3` checks arity against MAX_ARG before the
+    // improper-tail check).
+    let mut args: Vec<Term> = Vec::new();
+    let mut cur = a;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(pair) => {
+                if args.len() >= MAX_ARG {
+                    return HibernateSetup::SystemLimit;
+                }
+                args.push(pair.0.clone());
+                cur = &pair.1;
+            }
+            _ => return HibernateSetup::Badarg,
+        }
+    }
+    let arity = args.len() as u32;
+
+    // Resolve M:F/arity through the module table (the apply/3 path).
+    let Some(ctx) = proc_ctx.as_ref() else {
+        return HibernateSetup::Undef;
+    };
+    let Some(mt) = ctx.module_table.as_ref() else {
+        return HibernateSetup::Undef;
+    };
+    let Some(target_mod) = mt.get(&m_idx) else {
+        return HibernateSetup::Undef;
+    };
+    let entry_lbl = target_mod
+        .functions
+        .iter()
+        .find(|fun| fun.name == f_idx && fun.arity == arity)
+        .map(|fun| fun.entry);
+    let Some(lbl) = entry_lbl else {
+        return HibernateSetup::Undef;
+    };
+    let Some(&entry_ip) = target_mod.label_offsets.get(&lbl) else {
+        return HibernateSetup::Undef;
+    };
+
+    HibernateSetup::Ready {
+        entry_ip,
+        module: Arc::clone(target_mod),
+        args,
+    }
+}
+
+/// Perform the `erlang:hibernate/3` stack discard and resume-context setup.
+///
+/// Mirrors OTP `erts_hibernate` (`beam_common.c`): the call stack is discarded
+/// (so the resume function runs from an empty stack and the process terminates
+/// when it returns -- "never returns to its caller"), the catch/try frames are
+/// dropped (`c_p->catches = 0`), the expanded `Args` are laid into
+/// `x_regs[0..arity]` (OTP's `arg_reg`), and execution is pointed at the
+/// resolved `Module:Function/arity` entry. `dispatch_module` and the loop's
+/// live `cur_module` are switched to the resume module so the next slot resumes
+/// in the right instruction stream.
+///
+/// The heap full-sweep + shrink is NOT done here -- the heap lives on the
+/// scheduler's `Process`, not on `ProcessImpl` -- so the scheduler runs it when
+/// it handles [`InterpError::Hibernate`], rooting `resume_args`.
+fn do_hibernate3<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    cur_module: &mut Arc<DreamModule>,
+    entry_ip: usize,
+    target_mod: Arc<DreamModule>,
+    args: &[Term],
+) {
+    // Discard the call stack, locals, and catch/try frames (the OTP
+    // `c_p->stop = c_p->hend - CP_SIZE; c_p->catches = 0` stack discard).
+    process.call_stack.clear();
+    process.y_stack.clear();
+    process.catch_stack.clear();
+    process.module_catch_stack.clear();
+
+    // Lay the expanded Args into X[0..arity] (OTP's `arg_reg`).
+    if args.len() > process.x_regs.len() {
+        process.x_regs.resize(args.len(), Term(Repr::Nil));
+    }
+    for (i, arg) in args.iter().enumerate() {
+        process.x_regs[i] = arg.clone();
+    }
+
+    // Switch to the resume module and point at its entry. Persist
+    // `dispatch_module` so the parked process resumes in the right module.
+    *cur_module = Arc::clone(&target_mod);
+    process.dispatch_module = Some(target_mod);
+    process.ip = entry_ip;
 }
 
 // ---------------------------------------------------------------------------
@@ -2282,21 +2471,61 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 let module_name = dest.module.atom().as_str();
                 let func_name = dest.function.atom().as_str();
                 let arg_count = *arity as usize;
-                // erlang:hibernate/0 intercept (B1b). gen_server's
-                // `loop_hibernate` calls `erlang:hibernate()` then immediately
-                // `receive`s (gen_server.erl:2338). OTP `erlang:hibernate/0`
-                // suspends the process, GC-shrinks the heap, and waits for the
-                // next message, resuming after the call. DREAM models this as a
-                // park-on-receive at the instruction after the call: the
-                // following `loop_rec`/receive then matches when a message
-                // arrives. (Heap-shrink is an optimisation, not a correctness
-                // requirement; the scheduler GCs at slot boundaries anyway.)
-                // OTP: `erts/emulator/beam/bif.c` `hibernate_0` ->
-                // `erts_hibernate` parks the process awaiting a message.
+                // erlang:hibernate/0 intercept. Since OTP 28.0,
+                // `erlang:hibernate/0` does NOT discard the call stack: "control
+                // resumes normally to the caller" with return value `ok`
+                // (`erts/preloaded/src/erlang.erl` `hibernate/0` doc, since OTP
+                // 28.0). It parks the process awaiting a message and GC-shrinks
+                // the heap; on wake it resumes at the instruction after the call.
+                // DREAM's resume-at-ip+1 is therefore the FAITHFUL /0 contract,
+                // not a fixture-shaped hack: it resumes the caller regardless of
+                // what follows the call. We set X[0] = `ok` so the caller reads
+                // the documented return value (gen_server's `loop_hibernate`
+                // tail-`receive`s and ignores it, but a direct caller would
+                // observe a stale X[0] otherwise). The heap-shrink is a
+                // scheduler concern (it GCs at slot boundaries); /0 does not need
+                // the full-sweep stack-discard path that /3 uses.
+                // OTP: `bif.c` `hibernate_0` -> `erts_hibernate`.
                 if module_name == "erlang" && func_name == "hibernate" && dest.arity == 0 {
+                    process.x_regs[0] = Term::atom(
+                        erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"),
+                    );
                     return Err(InterpError::WaitingForMessage {
                         resume_ip: process.ip + 1,
                     });
+                }
+                // erlang:hibernate/3 intercept (Module, Function, Args). The
+                // faithful BEAM form: discard the call stack, GC-shrink the
+                // heap, become message-driven, and on the next message re-enter
+                // via `apply(Module, Function, Args)` from a collapsed stack.
+                // This is the form `proc_lib:hibernate/3` uses
+                // (`erlang:hibernate(proc_lib, wake_up, [M, F, A])`), which
+                // gen_server's `{ok, State, hibernate}` and gen_statem's
+                // hibernate paths route through. OTP: `bif.c` `hibernate_3` ->
+                // `erts_hibernate` (`beam_common.c`).
+                if module_name == "erlang" && func_name == "hibernate" && dest.arity == 3 {
+                    match resolve_hibernate3(&process.x_regs, &proc_ctx) {
+                        HibernateSetup::Ready {
+                            entry_ip,
+                            module: target_mod,
+                            args,
+                        } => {
+                            do_hibernate3(process, &mut cur_module, entry_ip, target_mod, &args);
+                            return Err(InterpError::Hibernate {
+                                resume_ip: process.ip,
+                                resume_args: args,
+                            });
+                        }
+                        HibernateSetup::Badarg => {
+                            raise_exc!(Exception::badarg_no_interner());
+                        }
+                        HibernateSetup::SystemLimit => {
+                            raise_exc!(system_limit_exception());
+                        }
+                        HibernateSetup::Undef => {
+                            raise_exc!(Exception::undef_no_interner());
+                        }
+                    }
                 }
                 // Pdict intercept: erlang:get/1, erlang:put/2, erlang:erase/1.
                 //
@@ -2976,12 +3205,42 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 let module_name = dest.module.atom().as_str();
                 let func_name = dest.function.atom().as_str();
                 let arg_count = *arity as usize;
-                // erlang:hibernate/0 intercept (B1b, tail-call form). See the
-                // CallExt arm for the rationale; park on receive at ip+1.
+                // erlang:hibernate/0 intercept (tail-call form). See the
+                // CallExt arm: OTP-28 /0 resumes normally to the caller with
+                // `ok`; park on receive at ip+1.
                 if module_name == "erlang" && func_name == "hibernate" && dest.arity == 0 {
+                    process.x_regs[0] = Term::atom(
+                        erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"),
+                    );
                     return Err(InterpError::WaitingForMessage {
                         resume_ip: process.ip + 1,
                     });
+                }
+                // erlang:hibernate/3 intercept (tail-call form). The stack
+                // discard makes tail vs non-tail identical: see the CallExt arm.
+                if module_name == "erlang" && func_name == "hibernate" && dest.arity == 3 {
+                    match resolve_hibernate3(&process.x_regs, &proc_ctx) {
+                        HibernateSetup::Ready {
+                            entry_ip,
+                            module: target_mod,
+                            args,
+                        } => {
+                            do_hibernate3(process, &mut cur_module, entry_ip, target_mod, &args);
+                            return Err(InterpError::Hibernate {
+                                resume_ip: process.ip,
+                                resume_args: args,
+                            });
+                        }
+                        HibernateSetup::Badarg => {
+                            raise_exc!(Exception::badarg_no_interner());
+                        }
+                        HibernateSetup::SystemLimit => {
+                            raise_exc!(system_limit_exception());
+                        }
+                        HibernateSetup::Undef => {
+                            raise_exc!(Exception::undef_no_interner());
+                        }
+                    }
                 }
                 // Pdict intercept (tail-call path): same as CallExt but acts
                 // as a tail call (pop call stack / return if empty).

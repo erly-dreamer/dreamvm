@@ -136,7 +136,15 @@ Exit signal semantics cited from OTP source:
 - Link / unlink: bidirectional; idempotent; self-link is no-op.
 - Monitor / demonitor: unidirectional; `demonitor(flush)` removes pending DOWN.
 - DOWN delivery: `{'DOWN', Ref, process, Pid, Reason}` to monitor observers on exit.
-- Hibernate: full GC (via `ProcessHeap::hibernate`), status -> `Hibernated`.
+- Hibernate (heap mechanics): full-sweep GC + shrink via `ProcessHeap::hibernate`,
+  rooting the resume args. `SignalDispatch::hibernate` wraps it and sets status ->
+  `Hibernated` (a direct, test-only API). The live `erlang:hibernate/3` resume path
+  (v0.5 task #55) lives in `dreamvm-interp` + `dreamvm-sched`: the interpreter
+  discards the stack and raises `InterpError::Hibernate`; the scheduler runs the
+  full-sweep shrink here and parks the process as `Waiting` (NOT `Hibernated` --
+  OTP reports a hibernating process as `waiting`, so reusing `Waiting` is faithful
+  and inherits the message-wake machinery). On the next message the process
+  re-enters via `apply(Module, Function, Args)` from the collapsed stack.
 - `process_flag/2`: `trap_exit` (BEAM-faithful), `min_heap_size` (sets initial heap), `priority` (accepted, no scheduling effect at v0.2).
 
 ## Out of scope

@@ -724,6 +724,45 @@ impl Scheduler {
                 self.pool.park(&erl_pid);
                 RunResult::Waiting(erl_pid)
             }
+            Err(InterpError::Hibernate {
+                resume_ip,
+                resume_args,
+            }) => {
+                // The process called `erlang:hibernate/3`. The interpreter has
+                // already discarded the call stack and set up the resume context
+                // (`x_regs[0..arity]` = args, `ip` = the MFA entry,
+                // `dispatch_module` = the resume module). Two scheduler steps
+                // remain:
+                //
+                //   1. The hibernate full-sweep GC: collapse both heap
+                //      generations to the minimal footprint, rooting the resume
+                //      args so the MFA's arguments survive (OTP
+                //      `erts_garbage_collect_hibernate` full-sweeps with
+                //      `p->arg_reg[0..arity]` as roots, `erl_gc.c`). `ProcessHeap`
+                //      lives on the `Process` (not the interpreter `Task`), so the
+                //      shrink happens here.
+                //   2. Park as `Waiting` and record `resume_ip` = the MFA entry.
+                //
+                // Parking as `Waiting` (not the distinct `Hibernated` status)
+                // reuses the existing message/signal wake machinery verbatim:
+                // OTP does not expose a separate "hibernated" process status to
+                // Erlang (`process_info(Pid, status)` reports `waiting` for a
+                // hibernating process), so this is BEAM-faithful and avoids
+                // teaching every `== Waiting` wake gate about a second parked
+                // state. On the next message the process is woken Waiting ->
+                // Runnable and re-enters at the MFA entry with the collapsed
+                // stack -- it never returns to the hibernate caller.
+                if let Some(proc) = self.table.get_mut(&erl_pid) {
+                    let hook = ForceCloseResourceDropHook;
+                    proc.heap.hibernate(&resume_args, Some(&hook));
+                    proc.status = ProcessStatus::Waiting;
+                }
+                if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                    task.interp.ip = resume_ip;
+                }
+                self.pool.park(&erl_pid);
+                RunResult::Waiting(erl_pid)
+            }
             Err(InterpError::Exception(exc)) => {
                 // Uncaught exception: extract the reason term and determine exit kind.
                 //
@@ -886,7 +925,7 @@ impl Scheduler {
     /// | `Running`    | no      | no           | executing this slot; drains the signal at its next `LoopRec` |
     /// | `Waiting`    | yes     | YES          | parked on `receive`; handled here + in the per-slot drains |
     /// | `TrapWaiting`| yes     | NO (K1)      | parked on a blocking-I/O BIF trap; a signal/DOWN must NOT wake it (its IP is past the call, X[0] is a placeholder). Only `resume_completed_traps` exits this state. The signal is still delivered to the mailbox; the wake is suppressed because every wake gates on `== Waiting`. An abnormal kill still sets `Exiting` (see below). |
-    /// | `Hibernated` | yes     | (moot)       | unreachable at runtime: `erlang:hibernate/3` is not wired as a BIF and there is no resume path, so no process can be in this state when a signal lands. When hibernate lands, its resume path must wake on signal arrival here. |
+    /// | `Hibernated` | (unused by the runtime resume path) | -- | `erlang:hibernate/3` now parks as `Waiting` (with the heap shrunk and the resume MFA set up), NOT `Hibernated`: OTP does not expose a separate "hibernated" status to Erlang (`process_info(Pid, status)` reports `waiting`), so reusing `Waiting` is BEAM-faithful and inherits the message/signal wake machinery verbatim. The `Hibernated` variant + `SignalDispatch::hibernate` remain for the (test-only) direct heap-shrink API; the interpreter's `InterpError::Hibernate` path is the live one. See the `Err(InterpError::Hibernate { .. })` arm in `run_one`. |
     /// | `Exiting`    | n/a     | YES          | dying; rescheduled so the scheduler can drive its own `exit_process` cascade |
     /// | `Exited`     | n/a     | no           | already removed from the table |
     ///
