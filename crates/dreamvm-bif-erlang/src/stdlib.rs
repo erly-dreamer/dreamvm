@@ -25,7 +25,7 @@
 //! support lands at v0.5.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -672,6 +672,238 @@ pub fn bif_monotonic_time_1(unit: Term) -> Result<Term, Exception> {
         _ => return Err(Exception::badarg_no_interner()),
     };
     Ok(Term(Repr::Int(result)))
+}
+
+// ---------------------------------------------------------------------------
+// Time BIFs: system_time, time_offset, convert_time_unit, unique_integer
+// ---------------------------------------------------------------------------
+//
+// Phoenix LiveView's mount path calls System.unique_integer([:positive]) ->
+// erlang:unique_integer/1 and System.system_time(:second) ->
+// erlang:system_time/1 (elixir system.ex). These were absent at v0.4 (only
+// monotonic_time/1 existed); the LiveView cannot mount without them.
+//
+// DREAM's "native" time unit is nanosecond (1_000_000_000 Hz), matching OTP 28
+// on a 64-bit host (`ERTS_MONOTONIC_TIME_UNIT`; verified live:
+// `erlang:convert_time_unit(1, second, native) = 1000000000`). `perf_counter`
+// resolves to the same unit (`erts_internal:perf_counter_unit() = 1000000000`).
+const NATIVE_TIME_UNIT: i64 = 1_000_000_000;
+
+/// Resolve a time-unit term to its frequency in Hz, per OTP's
+/// `convert_time_unit/3` unit table (`erlang.erl`):
+///
+/// - `native` / `perf_counter` -> `NATIVE_TIME_UNIT` (1e9 on 64-bit OTP 28).
+/// - `second` / `seconds` -> 1.
+/// - `millisecond` / `milli_seconds` -> 1000.
+/// - `microsecond` / `micro_seconds` -> 1_000_000.
+/// - `nanosecond` / `nano_seconds` -> 1_000_000_000.
+/// - a positive integer -> that integer (custom Hz).
+///
+/// Returns `None` (caller maps to `badarg`) for any other atom, a
+/// non-positive integer, or a non-integer / non-atom term -- matching OTP's
+/// `try ... catch _:_ -> error(badarg)` (the `case` clauses fail to match and
+/// the `_ when Unit > 0` guard rejects non-positive integers).
+fn time_unit_hz(unit: &Term) -> Option<i64> {
+    match &unit.0 {
+        Repr::Atom(idx) => match idx.atom().as_str() {
+            "native" | "perf_counter" => Some(NATIVE_TIME_UNIT),
+            "second" | "seconds" => Some(1),
+            "millisecond" | "milli_seconds" => Some(1_000),
+            "microsecond" | "micro_seconds" => Some(1_000_000),
+            "nanosecond" | "nano_seconds" => Some(1_000_000_000),
+            _ => None,
+        },
+        Repr::Int(n) if *n > 0 => Some(*n),
+        _ => None,
+    }
+}
+
+/// Convert `time` from `from_hz` to `to_hz` using OTP's flooring division.
+///
+/// OTP source: `erlang.erl` `convert_time_unit/3`:
+/// ```erlang
+/// case Time < 0 of
+///     true  -> TU*Time - (FU - 1);
+///     false -> TU*Time
+/// end div FU
+/// ```
+/// where Erlang `div` truncates toward zero. The `-(FU-1)` adjustment on
+/// negatives turns that truncation into floor (verified live:
+/// `convert_time_unit(-1500, millisecond, second) = -2`,
+/// `convert_time_unit(1500, millisecond, second) = 1`). Rust's `/` on i64
+/// truncates toward zero, so this is a line-for-line translation -- NOT
+/// `div_euclid`, which would floor a second time and corrupt the negative case.
+///
+/// The `TU*Time` product is computed in `i128`: for `system_time`, `Time` is
+/// nanosecond-magnitude (~1.8e18) and `TU` (e.g. 1000 for milliseconds) would
+/// overflow `i64` in the intermediate even though the *result* fits. OTP avoids
+/// this with bignums; `i128` is the cheap equivalent that yields the exact same
+/// value for every result that fits `i64` (which all realistic time values do).
+/// The final value is clamped into `i64` -- only reachable with absurd custom
+/// Hz that Phoenix never produces, where OTP would return a bignum (an
+/// acceptable additive difference at that extreme).
+fn convert_time(time: i64, from_hz: i64, to_hz: i64) -> i64 {
+    let product = (to_hz as i128) * (time as i128);
+    let numerator = if time < 0 {
+        product - (from_hz as i128 - 1)
+    } else {
+        product
+    };
+    let result = numerator / (from_hz as i128);
+    result.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+/// Current OS wall-clock time in nanoseconds since the Unix epoch.
+///
+/// `system_time` must return real OS time (OTP: `erts_os_system_time()`); a
+/// BIF body in ordinary crate code may call `std::time::SystemTime` (the
+/// no-wall-clock rule applies to workflow scripts, not VM crate code).
+fn os_system_time_ns() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+/// `erlang:system_time/0` -- OS system time in native units (nanoseconds).
+///
+/// OTP source: `erl_time_sup.c` `system_time_0` -- returns `mtime + offset` in
+/// native units. DREAM reports OS wall-clock nanoseconds directly (native unit
+/// == nanosecond), which is the value `system_time/0` denotes.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "system_time", arity = 0, cost = 1)]
+pub fn bif_system_time_0() -> Result<Term, Exception> {
+    Ok(Term(Repr::Int(os_system_time_ns())))
+}
+
+/// `erlang:system_time/1` -- OS system time in the given unit.
+///
+/// `error:badarg` on an unrecognised unit (mirrors OTP's `time_unit_conversion`
+/// badarg path). Phoenix calls `System.system_time(:second)` ->
+/// `erlang:system_time(second)` on the LiveView mount path.
+///
+/// OTP source: `erl_time_sup.c` `system_time_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "system_time", arity = 1, cost = 1)]
+pub fn bif_system_time_1(unit: Term) -> Result<Term, Exception> {
+    let hz = time_unit_hz(&unit).ok_or_else(Exception::badarg_no_interner)?;
+    let ns = os_system_time_ns();
+    Ok(Term(Repr::Int(convert_time(ns, NATIVE_TIME_UNIT, hz))))
+}
+
+/// `erlang:time_offset/0` -- offset between monotonic and system time, native units.
+///
+/// DREAM derives both monotonic and system clocks from the same OS wall-clock,
+/// so the offset is 0 in native units. This is a single-node simplification:
+/// OTP's offset accounts for the difference between Erlang monotonic time
+/// (an arbitrary epoch) and POSIX time; DREAM's monotonic_time already returns
+/// wall-clock-derived nanoseconds, so `system_time - monotonic_time == 0`.
+///
+/// OTP source: `erl_time_sup.c` `time_offset_0`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "time_offset", arity = 0, cost = 1)]
+pub fn bif_time_offset_0() -> Result<Term, Exception> {
+    Ok(Term(Repr::Int(0)))
+}
+
+/// `erlang:time_offset/1` -- time offset in the given unit (always 0).
+///
+/// `error:badarg` on an unrecognised unit. The offset is 0 in every unit (see
+/// `time_offset/0`).
+///
+/// OTP source: `erl_time_sup.c` `time_offset_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "time_offset", arity = 1, cost = 1)]
+pub fn bif_time_offset_1(unit: Term) -> Result<Term, Exception> {
+    // Validate the unit (badarg on garbage), but the value is 0 in all units.
+    time_unit_hz(&unit).ok_or_else(Exception::badarg_no_interner)?;
+    Ok(Term(Repr::Int(0)))
+}
+
+/// `erlang:convert_time_unit/3` -- convert `Time` from `FromUnit` to `ToUnit`.
+///
+/// Uses OTP's exact flooring-division algorithm (see [`convert_time`]).
+///
+/// `error:badarg` if either unit is unrecognised, a non-positive integer, or
+/// `Time` is not an integer.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `convert_time_unit/3`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "convert_time_unit", arity = 3, cost = 1)]
+pub fn bif_convert_time_unit_3(
+    time: Term,
+    from_unit: Term,
+    to_unit: Term,
+) -> Result<Term, Exception> {
+    let t = match &time.0 {
+        Repr::Int(n) => *n,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let from_hz = time_unit_hz(&from_unit).ok_or_else(Exception::badarg_no_interner)?;
+    let to_hz = time_unit_hz(&to_unit).ok_or_else(Exception::badarg_no_interner)?;
+    Ok(Term(Repr::Int(convert_time(t, from_hz, to_hz))))
+}
+
+/// Process-global, strictly-increasing source for `unique_integer`.
+///
+/// A single `AtomicI64` starting at 1, incremented by `fetch_add(1)` per call.
+/// One shared counter satisfies every modifier set simultaneously:
+///
+/// - **uniqueness** (`[]`, all sets): each value is emitted exactly once
+///   globally, so it is unique within any modifier set (OTP explicitly allows
+///   the sets to *overlap*, so sharing one counter is conformant).
+/// - **positivity** (`[positive]`): values start at 1 and only increase, so
+///   they are always strictly positive (until i64 overflow, ~9.2e18 calls
+///   away -- unreachable in any real run; OTP would migrate to bignums there,
+///   a non-observable difference at these magnitudes).
+/// - **monotonicity** (`[monotonic]`): `fetch_add` returns strictly increasing
+///   values, so later calls always return larger integers (OTP:
+///   "always larger than previously returned integers").
+static UNIQUE_INTEGER_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Pull the next unique integer from the global counter.
+fn next_unique_integer() -> i64 {
+    UNIQUE_INTEGER_COUNTER.fetch_add(1, Ordering::SeqCst) as i64
+}
+
+/// `erlang:unique_integer/0` -- a unique integer (no guarantees beyond uniqueness).
+///
+/// OTP source: `erlang.erl` `unique_integer/0`. DREAM returns a strictly
+/// increasing positive value (a superset of the `[]` contract -- still unique).
+#[dreamvm_bif_macro::bif(module = "erlang", name = "unique_integer", arity = 0, cost = 1)]
+pub fn bif_unique_integer_0() -> Result<Term, Exception> {
+    Ok(Term(Repr::Int(next_unique_integer())))
+}
+
+/// `erlang:unique_integer/1` -- a unique integer with the requested properties.
+///
+/// `ModifierList` is a proper list of `positive` / `monotonic` atoms; repeats
+/// are ignored. DREAM's single shared counter already satisfies all three
+/// property sets (see [`UNIQUE_INTEGER_COUNTER`]), so the modifiers are
+/// validated but do not change the value source.
+///
+/// `error:badarg` if `ModifierList` is not a proper list or contains a
+/// non-`positive`/`monotonic` element. Phoenix calls
+/// `System.unique_integer([:positive])` -> `erlang:unique_integer([positive])`
+/// on the LiveView mount path.
+///
+/// OTP source: `erlang.erl` `unique_integer/1` (badarg on improper list or
+/// bad modifier).
+#[dreamvm_bif_macro::bif(module = "erlang", name = "unique_integer", arity = 1, cost = 1)]
+pub fn bif_unique_integer_1(modifiers: Term) -> Result<Term, Exception> {
+    // Validate the modifier list: proper list of `positive` | `monotonic`.
+    let mut cur = modifiers;
+    loop {
+        match cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                match &head.0 {
+                    Repr::Atom(a) if matches!(a.atom().as_str(), "positive" | "monotonic") => {}
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    Ok(Term(Repr::Int(next_unique_integer())))
 }
 
 /// Used by `proc_lib:init_p/5` to record the initial call in the process

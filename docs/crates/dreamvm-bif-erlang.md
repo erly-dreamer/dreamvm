@@ -2,7 +2,8 @@
 
 Status: ready
 Milestone: v0.3 (F1: process BIF expansion landed); v0.4 (A5 sweep, G1b-G1f new BIFs);
-  post-v0.4 audit (error/2, badmap, raise/3 validation, port registration, fun_info/2)
+  post-v0.4 audit (error/2, badmap, raise/3 validation, port registration, fun_info/2);
+  v0.5 B4 (counters:* + erlang time/unique_integer BIFs for Phoenix LiveView)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -380,6 +381,93 @@ RPC-style callers observing `NoConnection` via other paths are unaffected.
   stable `uint32_hash(0, HCONST)` that is NOT OTP-verified. *Engineering
   reason:* finish against the oracle before any code relies on their
   phash2. BEAM-compat gap for those two shapes. v0.5.
+
+## v0.5 B4: counters + time + unique_integer BIFs
+
+A G1-readiness audit (read-only, traced the Phoenix 1.8.7 / LiveView
+1.1.30 dep tree) confirmed two BIF sets are hit on the LiveView
+acceptance path and were absent from DREAM:
+
+- **`counters:*`** -- the HEEx engine calls `counters:new/2`,
+  `counters:get/2`, `counters:add/3` on every template-compile / diff
+  pass (`phoenix_live_view/engine.ex`).
+- **`erlang:` time + `unique_integer`** -- the LiveView `mount/3` calls
+  `System.unique_integer([:positive])` -> `erlang:unique_integer/1` and
+  `System.system_time(:second)` -> `erlang:system_time/1`
+  (elixir `system.ex`). v0.4 had only `monotonic_time/1`.
+
+Both land here (same BIF registry) to avoid a registry self-conflict.
+
+### `counters:*` (module `counters`, `src/counters.rs`)
+
+`counters:new/2`, `get/2`, `add/3`, `sub/3`, `put/3`, `info/1`.
+
+OTP's `counters` is a *preloaded module* whose bytecode dispatches to
+`atomics:*` (for the `atomics` backend) or `erts_internal:counters_*`
+(for `write_concurrency`). DREAM has neither backend BIF set, so the
+public `counters` surface is implemented **natively** rather than by
+loading the preloaded bytecode. The opaque return value matches OTP's
+observable `counters_ref()` shape exactly: `{atomics, Ref}` or
+`{write_concurrency, Ref}` (`counters.erl`). The inner `Ref` is a
+`Repr::Resource` (an additive extension; the ref is opaque in OTP too).
+
+Backing representation: a `CountersResource` wrapping `Vec<AtomicI64>`,
+implementing `ErasedResource` directly (the crypto streaming-hash
+pattern) for typed downcast from a received `Repr::Resource` term. No
+`unsafe` (the crate is `unsafe_code = "forbid"`); atomics give correct
+behaviour under the future multi-scheduler. Counters are 64-bit signed,
+zero-initialised, 1-indexed; `add`/`sub`/`put` wrap two's-complement on
+overflow (matching OTP `erl_bif_counters.c`); out-of-range index and
+non-integer increment/value raise `badarg`. `new/2` validates the
+options list (`[]`/`[atomics]`/`[write_concurrency]`; anything else
+`badarg`). `info/1` returns the backend-specific map shape OTP produces:
+`#{max, memory, min, size}` for the atomics backend (signed range
+`min = -2^63`, `max = 2^63-1`), `#{memory, size}` for write_concurrency.
+`memory` is representation-dependent (OTP docs: "approximate"); DREAM
+reports its backing byte size and tests assert only that it is a
+non-negative integer.
+
+### `erlang:` time + `unique_integer` (in `src/stdlib.rs`)
+
+`system_time/0,1`, `time_offset/0,1`, `convert_time_unit/3`,
+`unique_integer/0,1`. DREAM's native time unit is nanosecond
+(`1_000_000_000` Hz, matching OTP 28 on a 64-bit host; verified live:
+`convert_time_unit(1, second, native) = 1000000000`, and
+`perf_counter` resolves to the same).
+
+- `convert_time_unit/3` implements OTP's exact flooring-division
+  (`erlang.erl`): the `-(FU-1)` pre-adjustment on negatives turns
+  truncating division into floor (`convert_time_unit(-1500,
+  millisecond, second) = -2`). The `TU*Time` product is computed in
+  `i128` so sub-native conversions of nanosecond-magnitude
+  `system_time` values do not overflow `i64` (OTP would use a bignum;
+  `i128` yields the identical value for every result that fits `i64`).
+- `system_time/*` reports OS wall-clock via `std::time::SystemTime`
+  (legitimate in VM crate code; the no-wall-clock rule applies to
+  workflow scripts). `time_offset/*` is 0 in all units: DREAM derives
+  both clocks from the same OS wall-clock, so monotonic == system in
+  native units (a documented single-node simplification; OTP's offset
+  is nonzero).
+- `unique_integer/*` is backed by one process-global `AtomicI64`
+  starting at 1, `fetch_add(1)` per call. A single shared counter
+  satisfies all modifier sets at once: uniqueness (each value emitted
+  once globally; OTP explicitly allows the sets to overlap), positivity
+  (`[positive]`: values start at 1 and only grow), and strict
+  monotonicity (`[monotonic]`). `unique_integer/1` validates the
+  modifier list (proper list of `positive`/`monotonic`; `badarg`
+  otherwise).
+
+### Test + oracle
+
+`tests/counters_bifs.rs` and `tests/time_bifs.rs` dispatch through the
+real `BifTable` (no mocking; the counters ref is a real `Repr::Resource`
+threaded between calls). Values are pinned to OTP 28.3 for the
+deterministic cases (counters arithmetic + wrap, `convert_time_unit`
+rounding, `info` map shapes); the inherently-nondeterministic BIFs
+(`system_time`, `unique_integer`) assert *properties* (plausible range,
+positivity, strict monotonicity, uniqueness). `cargo xtask
+gen-counters-oracle` (wired into `gen-all-oracles`) re-verifies all of
+these live against the pinned OTP (ADR 0008).
 
 ## Dependencies
 

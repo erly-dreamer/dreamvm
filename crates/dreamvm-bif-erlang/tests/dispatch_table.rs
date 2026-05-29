@@ -177,21 +177,27 @@ fn registry_has_expected_entry_count() {
     // erlang:binary_to_term/1,2.
     // FunClosure rework (+1): erlang:fun_info/2.
     // erlang:error/2 (+1): error/1 with a stacktrace arglist arg.
+    // v0.5 B4 time BIFs (+7): erlang:system_time/0,1, time_offset/0,1,
+    // convert_time_unit/3, unique_integer/0,1.
+    // v0.5 B4 counters BIFs (+6): counters:new/2, get/2, add/3, sub/3, put/3,
+    // info/1.
     assert_eq!(
         BIF_REGISTRY.len(),
-        62,
+        75,
         "registry entry count changed; update this assertion if the change was intentional"
     );
 }
 
 #[test]
-fn registry_all_entries_are_erlang_or_io_module() {
-    // The `erlang:*` BIFs plus the `io:*` formatting BIFs. logger:* and
-    // error_logger:* moved to the `dreamvm-logging` backend in v0.5 B3 and are
-    // no longer registered here. See `crate::io_format`.
+fn registry_all_entries_are_erlang_io_or_counters_module() {
+    // The `erlang:*` BIFs, the `io:*` formatting BIFs, and the `counters:*`
+    // BIFs (v0.5 B4 -- counters is implemented natively rather than loaded as
+    // preloaded bytecode; see `crate::counters`). logger:* and error_logger:*
+    // moved to the `dreamvm-logging` backend in v0.5 B3 and are no longer
+    // registered here. See `crate::io_format`.
     for entry in BIF_REGISTRY {
         assert!(
-            matches!(entry.module, "erlang" | "io"),
+            matches!(entry.module, "erlang" | "io" | "counters"),
             "unexpected module on entry {}:{}/{}",
             entry.module,
             entry.function,

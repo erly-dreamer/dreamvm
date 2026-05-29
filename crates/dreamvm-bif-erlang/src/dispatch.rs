@@ -29,6 +29,10 @@ use crate::cmp::{
     CMP_COST, bif_eq_inner, bif_exact_eq_inner, bif_exact_ne_inner, bif_gt_inner, bif_gte_inner,
     bif_lt_inner, bif_lte_inner, bif_ne_inner,
 };
+use crate::counters::{
+    COUNTERS_COST, bif_counters_add_inner, bif_counters_get_inner, bif_counters_info_inner,
+    bif_counters_new_inner, bif_counters_put_inner, bif_counters_sub_inner,
+};
 use crate::exc::{EXC_COST, bif_error_2_inner, bif_error_inner, bif_exit_inner, bif_throw_inner};
 use crate::io_format::{
     IO_FORMAT_COST, bif_io_format_1_inner, bif_io_format_2_inner, bif_io_format_3_inner,
@@ -37,13 +41,15 @@ use crate::io_format::{
 use crate::phash2::{PHASH2_COST, bif_phash2_1_inner, bif_phash2_2_inner};
 use crate::stdlib::{
     STDLIB_COST, bif_and_inner, bif_append_op_inner, bif_bit_size_inner, bif_byte_size_inner,
-    bif_element_inner, bif_fun_info_2_inner, bif_fun_info_mfa_1_inner, bif_get_1_inner,
-    bif_hd_inner, bif_is_map_key_inner, bif_length_inner, bif_list_to_tuple_inner,
-    bif_make_fun_3_inner, bif_make_ref_0_inner, bif_map_get_inner, bif_map_size_inner,
-    bif_max_inner, bif_min_inner, bif_monotonic_time_1_inner, bif_node_0_inner, bif_node_1_inner,
-    bif_or_inner, bif_put_2_inner, bif_raise_3_inner, bif_raise_inner, bif_size_inner,
-    bif_subtract_op_inner, bif_tl_inner, bif_tuple_size_inner, bif_tuple_to_list_inner,
-    bif_yield_0_inner,
+    bif_convert_time_unit_3_inner, bif_element_inner, bif_fun_info_2_inner,
+    bif_fun_info_mfa_1_inner, bif_get_1_inner, bif_hd_inner, bif_is_map_key_inner,
+    bif_length_inner, bif_list_to_tuple_inner, bif_make_fun_3_inner, bif_make_ref_0_inner,
+    bif_map_get_inner, bif_map_size_inner, bif_max_inner, bif_min_inner,
+    bif_monotonic_time_1_inner, bif_node_0_inner, bif_node_1_inner, bif_or_inner, bif_put_2_inner,
+    bif_raise_3_inner, bif_raise_inner, bif_size_inner, bif_subtract_op_inner,
+    bif_system_time_0_inner, bif_system_time_1_inner, bif_time_offset_0_inner,
+    bif_time_offset_1_inner, bif_tl_inner, bif_tuple_size_inner, bif_tuple_to_list_inner,
+    bif_unique_integer_0_inner, bif_unique_integer_1_inner, bif_yield_0_inner,
 };
 use crate::term_to_binary::{
     TERM_TO_BINARY_COST, bif_binary_to_term_1_inner, bif_binary_to_term_2_inner,
@@ -292,6 +298,81 @@ fn shim_fun_info_2(args: &[Term]) -> Result<Term, Exception> {
 fn shim_monotonic_time_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_monotonic_time_1_inner(args[0].clone())
+}
+
+// --- time + unique_integer BIFs needed by Phoenix LiveView mount (B4) ---
+// System.system_time/1 and System.unique_integer/1 route here. See
+// `crate::stdlib` time-BIF section.
+
+fn shim_system_time_0(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    let _ = args;
+    bif_system_time_0_inner()
+}
+
+fn shim_system_time_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_system_time_1_inner(args[0].clone())
+}
+
+fn shim_time_offset_0(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    let _ = args;
+    bif_time_offset_0_inner()
+}
+
+fn shim_time_offset_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_time_offset_1_inner(args[0].clone())
+}
+
+fn shim_convert_time_unit_3(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_convert_time_unit_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
+}
+
+fn shim_unique_integer_0(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    let _ = args;
+    bif_unique_integer_0_inner()
+}
+
+fn shim_unique_integer_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_unique_integer_1_inner(args[0].clone())
+}
+
+// --- counters:* BIFs needed by Phoenix LiveView HEEx engine (B4) ---
+// counters:new/2, get/2, add/3, sub/3, put/3, info/1. See `crate::counters`.
+
+fn shim_counters_new(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_counters_new_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_counters_get(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_counters_get_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_counters_add(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_counters_add_inner(args[0].clone(), args[1].clone(), args[2].clone())
+}
+
+fn shim_counters_sub(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_counters_sub_inner(args[0].clone(), args[1].clone(), args[2].clone())
+}
+
+fn shim_counters_put(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_counters_put_inner(args[0].clone(), args[1].clone(), args[2].clone())
+}
+
+fn shim_counters_info(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_counters_info_inner(args[0].clone())
 }
 
 // --- list operators surfaced as call_ext targets by OTP stdlib (G1d) ---
@@ -782,6 +863,104 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: STDLIB_COST,
         func: shim_monotonic_time_1,
+    },
+    // --- Time + unique_integer BIFs needed by Phoenix LiveView mount (B4) ---
+    BifEntry {
+        module: "erlang",
+        function: "system_time",
+        arity: 0,
+        cost: STDLIB_COST,
+        func: shim_system_time_0,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "system_time",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_system_time_1,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "time_offset",
+        arity: 0,
+        cost: STDLIB_COST,
+        func: shim_time_offset_0,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "time_offset",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_time_offset_1,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "convert_time_unit",
+        arity: 3,
+        cost: STDLIB_COST,
+        func: shim_convert_time_unit_3,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "unique_integer",
+        arity: 0,
+        cost: STDLIB_COST,
+        func: shim_unique_integer_0,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "unique_integer",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_unique_integer_1,
+    },
+    // --- counters:* BIFs needed by Phoenix LiveView HEEx engine (B4) ---
+    // counters is a preloaded module in OTP whose bytecode dispatches to
+    // atomics:* / erts_internal:counters_*; DREAM implements the public
+    // surface natively (no atomics / erts_internal BIFs needed). The opaque
+    // return value matches OTP's {atomics|write_concurrency, Ref} shape. See
+    // `crate::counters`.
+    BifEntry {
+        module: "counters",
+        function: "new",
+        arity: 2,
+        cost: COUNTERS_COST,
+        func: shim_counters_new,
+    },
+    BifEntry {
+        module: "counters",
+        function: "get",
+        arity: 2,
+        cost: COUNTERS_COST,
+        func: shim_counters_get,
+    },
+    BifEntry {
+        module: "counters",
+        function: "add",
+        arity: 3,
+        cost: COUNTERS_COST,
+        func: shim_counters_add,
+    },
+    BifEntry {
+        module: "counters",
+        function: "sub",
+        arity: 3,
+        cost: COUNTERS_COST,
+        func: shim_counters_sub,
+    },
+    BifEntry {
+        module: "counters",
+        function: "put",
+        arity: 3,
+        cost: COUNTERS_COST,
+        func: shim_counters_put,
+    },
+    BifEntry {
+        module: "counters",
+        function: "info",
+        arity: 1,
+        cost: COUNTERS_COST,
+        func: shim_counters_info,
     },
     // --- list operators surfaced as call_ext targets (G1d) ---
     BifEntry {

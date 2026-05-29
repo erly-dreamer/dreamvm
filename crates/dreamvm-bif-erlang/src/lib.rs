@@ -38,6 +38,7 @@
 
 mod arith;
 mod cmp;
+mod counters;
 mod dispatch;
 mod exc;
 pub(crate) mod io_format;

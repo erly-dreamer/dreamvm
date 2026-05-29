@@ -1,0 +1,340 @@
+//! Behavioural tests for the `counters:*` BIFs (v0.5 B4).
+//!
+//! These dispatch through the real `BifTable` and thread the opaque ref the
+//! way Erlang code does: `new/2` returns `{Tag, Resource}`, and that term is
+//! passed back into `get`/`add`/`sub`/`put`/`info`. No mocking -- the resource
+//! is a real `Repr::Resource` backed by `Vec<AtomicI64>`.
+//!
+//! The expected values are pinned against OTP 28.3 (captured live):
+//!   1> R = counters:new(3,[atomics]),
+//!      counters:add(R,1,10), counters:add(R,1,5), counters:get(R,1).  -> 15
+//!   2> counters:sub(R,2,7), counters:get(R,2).                        -> -7
+//!   3> counters:put(R,3,100), counters:get(R,3).                      -> 100
+//!   4> counters:put(R,1,16#7FFFFFFFFFFFFFFF), counters:add(R,1,1),
+//!      counters:get(R,1).            -> -9223372036854775808  (wrap)
+//!   5> counters:info(counters:new(5,[atomics])).
+//!         -> #{max=>..,memory=>..,min=>..,size=>5}
+//!   6> counters:info(counters:new(5,[write_concurrency])).
+//!         -> #{memory=>..,size=>5}
+
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_error::Class;
+use dreamvm_term::{Repr, Term};
+use erly_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn int(n: i64) -> Term {
+    Term::from(n)
+}
+
+fn atom_term(name: &str) -> Term {
+    Term::atom(Atom::from_utf8(name.as_bytes()).expect("valid atom"))
+}
+
+fn nil() -> Term {
+    Term(Repr::Nil)
+}
+
+fn list(elems: Vec<Term>) -> Term {
+    let mut acc = nil();
+    for e in elems.into_iter().rev() {
+        acc = Term(Repr::Cons(Box::new((e, acc))));
+    }
+    acc
+}
+
+/// Dispatch a `counters:Fn/arity` call through the real table.
+fn call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
+    let bif_ref = table
+        .lookup("counters", func, args.len() as u32)
+        .unwrap_or_else(|| panic!("counters:{func}/{} not registered", args.len()));
+    table.dispatch(bif_ref, args)
+}
+
+/// `counters:new(size, opts)` -> the opaque ref term (panics on error).
+fn new_counter(table: &BifTable, size: i64, opts: Term) -> Term {
+    call(table, "new", &[int(size), opts]).expect("counters:new must succeed")
+}
+
+fn get(table: &BifTable, r: &Term, ix: i64) -> i64 {
+    match call(table, "get", &[r.clone(), int(ix)]).expect("get").0 {
+        Repr::Int(n) => n,
+        other => panic!("get returned non-int: {other:?}"),
+    }
+}
+
+fn ok_atom() -> Term {
+    atom_term("ok")
+}
+
+// ---------------------------------------------------------------------------
+// new/2 -- shape + option validation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn new_default_opts_returns_atomics_tagged_resource() {
+    let t = BifTable::new();
+    let r = new_counter(&t, 3, nil());
+    let Repr::Tuple(elems) = &r.0 else {
+        panic!("new/2 must return a 2-tuple, got {r:?}");
+    };
+    assert_eq!(elems.len(), 2, "ref must be a 2-tuple");
+    assert_eq!(elems[0], atom_term("atomics"), "[] defaults to atomics tag");
+    assert!(
+        matches!(elems[1].0, Repr::Resource(_)),
+        "second element must be a resource"
+    );
+}
+
+#[test]
+fn new_atomics_and_write_concurrency_tags_echo_backend() {
+    let t = BifTable::new();
+    let a = new_counter(&t, 1, list(vec![atom_term("atomics")]));
+    let w = new_counter(&t, 1, list(vec![atom_term("write_concurrency")]));
+    let Repr::Tuple(ae) = &a.0 else { panic!() };
+    let Repr::Tuple(we) = &w.0 else { panic!() };
+    assert_eq!(ae[0], atom_term("atomics"));
+    assert_eq!(we[0], atom_term("write_concurrency"));
+}
+
+#[test]
+fn new_rejects_zero_and_negative_size() {
+    let t = BifTable::new();
+    for bad in [0i64, -1, -100] {
+        let err = call(&t, "new", &[int(bad), nil()])
+            .expect_err("size <= 0 must be badarg")
+            .class;
+        assert_eq!(err, Class::Error, "size {bad}: expected error class");
+    }
+}
+
+#[test]
+fn new_rejects_bad_options() {
+    let t = BifTable::new();
+    // Unknown atom option.
+    assert!(call(&t, "new", &[int(1), list(vec![atom_term("bogus")])]).is_err());
+    // Multi-element option list (OTP only accepts a single-element list).
+    assert!(
+        call(
+            &t,
+            "new",
+            &[
+                int(1),
+                list(vec![atom_term("atomics"), atom_term("write_concurrency")])
+            ]
+        )
+        .is_err()
+    );
+    // Non-list options.
+    assert!(call(&t, "new", &[int(1), atom_term("atomics")]).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// add / get / sub / put -- value semantics pinned to OTP 28.3
+// ---------------------------------------------------------------------------
+
+#[test]
+fn counters_start_at_zero() {
+    let t = BifTable::new();
+    let r = new_counter(&t, 4, nil());
+    for ix in 1..=4 {
+        assert_eq!(get(&t, &r, ix), 0, "counter {ix} must start at 0");
+    }
+}
+
+#[test]
+fn add_accumulates_and_get_reads() {
+    let t = BifTable::new();
+    let r = new_counter(&t, 3, list(vec![atom_term("atomics")]));
+    assert_eq!(
+        call(&t, "add", &[r.clone(), int(1), int(10)]).unwrap(),
+        ok_atom()
+    );
+    assert_eq!(
+        call(&t, "add", &[r.clone(), int(1), int(5)]).unwrap(),
+        ok_atom()
+    );
+    assert_eq!(get(&t, &r, 1), 15, "10 + 5 = 15 (OTP-pinned)");
+    // Other cells untouched.
+    assert_eq!(get(&t, &r, 2), 0);
+    assert_eq!(get(&t, &r, 3), 0);
+}
+
+#[test]
+fn sub_subtracts() {
+    let t = BifTable::new();
+    let r = new_counter(&t, 2, nil());
+    call(&t, "sub", &[r.clone(), int(2), int(7)]).unwrap();
+    assert_eq!(get(&t, &r, 2), -7, "0 - 7 = -7 (OTP-pinned)");
+}
+
+#[test]
+fn put_overwrites() {
+    let t = BifTable::new();
+    let r = new_counter(&t, 3, nil());
+    call(&t, "add", &[r.clone(), int(3), int(42)]).unwrap();
+    call(&t, "put", &[r.clone(), int(3), int(100)]).unwrap();
+    assert_eq!(get(&t, &r, 3), 100, "put replaces the value (OTP-pinned)");
+}
+
+#[test]
+fn add_wraps_at_64bit_overflow() {
+    let t = BifTable::new();
+    let r = new_counter(&t, 1, nil());
+    // put i64::MAX then add 1 -> wraps to i64::MIN, exactly like OTP.
+    call(&t, "put", &[r.clone(), int(1), int(i64::MAX)]).unwrap();
+    call(&t, "add", &[r.clone(), int(1), int(1)]).unwrap();
+    assert_eq!(
+        get(&t, &r, 1),
+        i64::MIN,
+        "MAX + 1 wraps to MIN (OTP: -9223372036854775808)"
+    );
+}
+
+#[test]
+fn sub_wraps_at_64bit_underflow() {
+    let t = BifTable::new();
+    let r = new_counter(&t, 1, nil());
+    call(&t, "put", &[r.clone(), int(1), int(i64::MIN)]).unwrap();
+    call(&t, "sub", &[r.clone(), int(1), int(1)]).unwrap();
+    assert_eq!(get(&t, &r, 1), i64::MAX, "MIN - 1 wraps to MAX");
+}
+
+// ---------------------------------------------------------------------------
+// index validation -- 1-based, out-of-range -> badarg
+// ---------------------------------------------------------------------------
+
+#[test]
+fn out_of_range_index_is_badarg() {
+    let t = BifTable::new();
+    let r = new_counter(&t, 3, nil());
+    // index 0 (below 1-based range), index 4 (above size 3), negative.
+    for bad in [0i64, 4, 100, -1] {
+        assert!(
+            call(&t, "get", &[r.clone(), int(bad)]).is_err(),
+            "get index {bad} must be badarg"
+        );
+        assert!(
+            call(&t, "add", &[r.clone(), int(bad), int(1)]).is_err(),
+            "add index {bad} must be badarg"
+        );
+    }
+    // In-range edges 1 and 3 must succeed.
+    assert!(call(&t, "get", &[r.clone(), int(1)]).is_ok());
+    assert!(call(&t, "get", &[r.clone(), int(3)]).is_ok());
+}
+
+#[test]
+fn non_counter_ref_is_badarg() {
+    let t = BifTable::new();
+    // A bare atom, a wrong-tag tuple, an int -- none are counters refs.
+    assert!(call(&t, "get", &[atom_term("not_a_ref"), int(1)]).is_err());
+    assert!(call(&t, "get", &[int(5), int(1)]).is_err());
+    let wrong_tag = Term(Repr::Tuple(vec![atom_term("bogus"), int(1)]));
+    assert!(call(&t, "get", &[wrong_tag, int(1)]).is_err());
+}
+
+#[test]
+fn non_integer_value_is_badarg() {
+    let t = BifTable::new();
+    let r = new_counter(&t, 1, nil());
+    assert!(call(&t, "add", &[r.clone(), int(1), atom_term("nope")]).is_err());
+    assert!(call(&t, "put", &[r.clone(), int(1), atom_term("nope")]).is_err());
+    assert!(call(&t, "sub", &[r.clone(), int(1), atom_term("nope")]).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// info/1 -- backend-specific map shape
+// ---------------------------------------------------------------------------
+
+/// Look up a key in a `Repr::Map` term.
+fn map_get<'a>(m: &'a Term, key: &str) -> Option<&'a Term> {
+    let Repr::Map(pairs) = &m.0 else {
+        return None;
+    };
+    let k = atom_term(key);
+    pairs.iter().find(|(pk, _)| *pk == k).map(|(_, v)| v)
+}
+
+#[test]
+fn info_atomics_exposes_min_max_size_memory() {
+    let t = BifTable::new();
+    let r = new_counter(&t, 5, list(vec![atom_term("atomics")]));
+    let info = call(&t, "info", &[r]).expect("info");
+    assert!(matches!(info.0, Repr::Map(_)), "info returns a map");
+    assert_eq!(map_get(&info, "size"), Some(&int(5)), "size must match");
+    assert_eq!(
+        map_get(&info, "max"),
+        Some(&int(i64::MAX)),
+        "atomics max = 2^63-1 (OTP-pinned)"
+    );
+    assert_eq!(
+        map_get(&info, "min"),
+        Some(&int(i64::MIN)),
+        "atomics min = -2^63 (OTP-pinned)"
+    );
+    // memory is representation-dependent; assert only it is a non-negative int.
+    match map_get(&info, "memory") {
+        Some(Term(Repr::Int(m))) => assert!(*m >= 0, "memory must be non-negative"),
+        other => panic!("memory key missing or non-int: {other:?}"),
+    }
+}
+
+#[test]
+fn info_write_concurrency_has_only_size_memory() {
+    let t = BifTable::new();
+    let r = new_counter(&t, 5, list(vec![atom_term("write_concurrency")]));
+    let info = call(&t, "info", &[r]).expect("info");
+    let Repr::Map(pairs) = &info.0 else {
+        panic!("info returns a map");
+    };
+    assert_eq!(
+        pairs.len(),
+        2,
+        "write_concurrency info has exactly size + memory (OTP-pinned)"
+    );
+    assert_eq!(map_get(&info, "size"), Some(&int(5)));
+    assert!(
+        map_get(&info, "min").is_none() && map_get(&info, "max").is_none(),
+        "write_concurrency info must NOT expose min/max"
+    );
+}
+
+#[test]
+fn info_map_keys_are_term_sorted() {
+    // BEAM stores map keys in canonical term order; the Repr::Map invariant
+    // requires the backing vec to be sorted by Term::cmp.
+    let t = BifTable::new();
+    let r = new_counter(&t, 1, list(vec![atom_term("atomics")]));
+    let info = call(&t, "info", &[r]).expect("info");
+    let Repr::Map(pairs) = &info.0 else { panic!() };
+    for w in pairs.windows(2) {
+        assert!(w[0].0 <= w[1].0, "map keys must be sorted by term order");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// cost registration
+// ---------------------------------------------------------------------------
+
+#[test]
+fn all_counters_bifs_registered_with_cost_one() {
+    let t = BifTable::new();
+    for (func, arity) in [
+        ("new", 2u32),
+        ("get", 2),
+        ("add", 3),
+        ("sub", 3),
+        ("put", 3),
+        ("info", 1),
+    ] {
+        let bif_ref = t
+            .lookup("counters", func, arity)
+            .unwrap_or_else(|| panic!("counters:{func}/{arity} must be registered"));
+        let view = t.entry_view(bif_ref).expect("entry_view");
+        assert_eq!(view.cost, 1, "counters:{func}/{arity} cost must be 1");
+    }
+}

@@ -9,6 +9,10 @@
 //! - `gen-bif-oracle`     -- spot-check the committed BIF oracle against the
 //!   pinned OTP and report whether the oracle is still valid. Does not
 //!   regenerate the file from scratch; the oracle is curated (see ADR 0008).
+//! - `gen-counters-oracle` -- spot-check the v0.5 B4 `counters:*` and
+//!   `erlang:` time / `unique_integer` BIFs against the pinned OTP (add/get/
+//!   sub/put + 64-bit wrap, info map shapes, convert_time_unit rounding,
+//!   system_time range, unique_integer properties).
 //! - `gen-interp-oracle`  -- spot-check the committed interp oracle against
 //!   the pinned OTP and report validity. Same regeneration policy as above.
 //! - `gen-process-oracle` -- spot-check the committed process-lifecycle oracle
@@ -74,6 +78,7 @@ fn main() {
         Some("verify-fixtures") => exit_on_err(fixtures::cmd_verify_fixtures()),
         Some("verify-otp-fixtures") => exit_on_err(fixtures::cmd_verify_otp_fixtures()),
         Some("gen-bif-oracle") => exit_on_err(oracle::gen_bif_oracle()),
+        Some("gen-counters-oracle") => exit_on_err(oracle::gen_counters_oracle()),
         Some("gen-interp-oracle") => exit_on_err(oracle::gen_interp_oracle()),
         Some("gen-process-oracle") => exit_on_err(oracle::gen_process_oracle()),
         Some("gen-mailbox-oracle") => exit_on_err(oracle::gen_mailbox_oracle()),
@@ -117,6 +122,9 @@ fn usage() {
     eprintln!("  check-layers      enforce the layered-architecture rule");
     eprintln!("  gen-fixtures      recompile .beam fixtures via the mise-pinned OTP");
     eprintln!("  gen-bif-oracle     spot-check the BIF oracle against pinned OTP");
+    eprintln!(
+        "  gen-counters-oracle spot-check counters:* + time/unique_integer BIFs against pinned OTP"
+    );
     eprintln!("  gen-interp-oracle  spot-check the interp oracle against pinned OTP");
     eprintln!("  gen-process-oracle spot-check the process-lifecycle oracle against pinned OTP");
     eprintln!("  gen-mailbox-oracle spot-check the mailbox oracle against pinned OTP");
