@@ -24,10 +24,14 @@
 - `RestartType`: `Permanent`, `Transient`, `Temporary`.
 - `ChildType`: `Worker`, `Supervisor`.
 - `Shutdown`: `BrutalKill`, `Timeout(ms)`, `Infinity` -- maps to OTP's
-  `shutdown() = brutal_kill | timeout()` (`supervisor.erl:354`). Selects
-  the termination exit reason (`kill` vs `shutdown`). The synchronous
-  monitor-and-wait plus timeout/infinity escalation it enables is a
-  must-build-before-ready item (see below).
+  `shutdown() = brutal_kill | timeout()` (`supervisor.erl:354`). Drives the
+  synchronous child termination in `do_terminate_one` (OTP `shutdown/1`,
+  `supervisor.erl:1609-1657`): `BrutalKill` sends `exit(child, kill)` and
+  waits for the child's DOWN; `Timeout(ms)` sends `exit(child, shutdown)`,
+  waits up to `ms`, then escalates to `kill`; `Infinity` sends
+  `exit(child, shutdown)` and waits with no deadline. The child's pid is
+  cleared and its monitor dropped only after the DOWN is consumed (never
+  before confirmed dead).
 - `Modules`: `List(Vec<Atom>)`, `Dynamic` -- maps to OTP's
   `modules() = [module()] | dynamic` (`supervisor.erl:351`); surfaced as
   the fourth `which_children` element. Stated explicitly per child because
@@ -43,10 +47,26 @@
 - `terminate_child` -- send exit + remove; demonitor before removal.
   Rejected by id on `SimpleOneForOne` with `SimpleOneForOneTerminateByPid`
   (OTP `{error, simple_one_for_one}`, `supervisor.erl:1098-1101`).
-- `which_children` -- snapshot of `(id, pid, child_type, modules)`
+- `which_children` -- snapshot of `(id, status, child_type, modules)`
   matching OTP's `{Id, Pid, Type, Modules}` 4-tuple
   (`supervisor.erl:1169-1180`); `id` is the atom `undefined` for
-  `SimpleOneForOne` children (`supervisor.erl:1162-1167`).
+  `SimpleOneForOne` children (`supervisor.erl:1162-1167`). `status` is a
+  `ChildStatus` (`Running(Pid)` / `Restarting` / `NotRunning`), mirroring
+  OTP's pid slot (`pid() | undefined | {restarting, _}`); `WhichChild::pid()`
+  is the running-pid convenience accessor.
+- `set_auto_shutdown(AutoShutdown)` -- the OTP 24+ `auto_shutdown` flag
+  (`never | any_significant | all_significant`, default `Never`). Rejects
+  the non-`Never` policies on `SimpleOneForOne` (`supervisor.erl:2080-2083`).
+- `ChildSpec::significant: bool` -- the OTP 24+ per-child `significant` flag.
+  `start_child` / `start_dynamic_child` reject a significant child under
+  `AutoShutdown::Never` or with a `Permanent` restart type
+  (`supervisor.erl:2207-2210`).
+- `has_pending_retries()` / `drive_retries(&mut Node)` -- the
+  consumer-driven `try_again_restart` (`supervisor.erl:1519-1569`). A
+  `start_fn` failure during a restart marks the child `Restarting` and keeps
+  the supervisor alive rather than collapsing; the consumer calls
+  `drive_retries` on its next loop tick. Each `drive_retries` records one
+  restart against the intensity tracker.
 - `count_children` -- `specs / workers / supervisors / active` counts,
   matching OTP `supervisor:count_children/1`.
 - Restart intensity: sliding-window tracker, `IntensityTracker`, over
@@ -58,7 +78,10 @@
   wrapper for `NodeEvent`s (supervisor signals flow through mailbox).
 - `SupervisorHostError`: `Node`, `ChildAlreadyRegistered`, `ChildNotFound`,
   `ChildStartFailed`, `MaxRestartIntensityExceeded`,
-  `SimpleOneForOneRequiresDynamic`, `SimpleOneForOneTerminateByPid`.
+  `SimpleOneForOneRequiresDynamic`, `SimpleOneForOneTerminateByPid`,
+  `InvalidChildSpec` (bad `significant` / `auto_shutdown` combination),
+  `AutoShutdownTriggered` (a significant child terminated and the
+  `auto_shutdown` condition was met -- consumer tears the tree down).
 
 ### Out of scope
 
@@ -80,84 +103,49 @@
 These are in-domain OTP supervisor behaviours that a tool builder
 hosting a supervisor tree would expect. Each is an engineering-bounded
 buildout item, not a permanent omission; they gate the `ready` flip
-(ADR 0005). The synchronous-shutdown items are sequenced first because
-several others depend on the wait-for-DOWN machinery they introduce.
-
-- **Synchronous child shutdown (wait for DOWN + escalation).**
-  `do_terminate_one` currently sends the exit signal fire-and-forget and
-  immediately clears the pid. OTP's `shutdown/1`
-  (`supervisor.erl:1609-1657`) monitors the child, blocks on
-  `{'DOWN', Mon, process, Pid, Reason}`, and escalates: `brutal_kill`
-  sends `exit(Pid, kill)` and waits; a `timeout()` sends
-  `exit(Pid, shutdown)`, waits up to `Time`, then sends
-  `exit(Pid, kill)`; `infinity` waits without a deadline. This is the
-  guarantee that a replacement child does not start before the old child
-  has released its resources. *Engineering shape:* the blocking host has
-  no mailbox blocking primitive of its own; the wait must drive the
-  `Node` (poll the supervisor mailbox for the child's `MonitorDown`)
-  until the DOWN arrives or the deadline fires, then proceed. The
-  `Shutdown` enum (already landed) supplies the per-child reason and
-  deadline. *Trigger:* before `ready`; foundational to the items below.
-
-- **Stale-DOWN handling across a group restart.** Subsumed by the
-  synchronous-shutdown item. Today `restart_all` clears `monitor_map`
-  before any DOWN is observed, so DOWN signals from the terminated
-  children are dropped at `on_monitor_down` (no map entry) and new
-  children may start while old ones are still dying. Once each
-  `do_terminate_one` waits for its child's DOWN before returning (as OTP
-  does per `terminate_children` -> `shutdown/1`), the clear-then-restart
-  window closes; the group-restart ordering becomes terminate-all-and-
-  confirm, then start. *Trigger:* lands with synchronous shutdown.
+(ADR 0005).
 
 - **Observable error/event surface.** Foundation and host crates do not
   log (stewardship: resilience -- foundations return data). OTP emits
   `?report_error(child_terminated | shutdown_error | start_error, ...)`
   and `?report_error(shutdown, reached_max_restart_intensity, ...)` at
   `supervisor.erl:1426-1444`, `1519-1539`, `1588-1597`, `1487-1490`. The
-  host currently returns `Result<(), SupervisorHostError>` from
-  `handle_*` and otherwise swallows child crashes, shutdown errors, and
-  start failures silently. *Engineering shape:* a designed
-  `SupervisorEvent` value surface (child terminated with reason, shutdown
-  error, start error, max-intensity reached) returned to / pollable by
-  the consumer -- an event stream, NOT a logger. The consumer decides
-  whether to log. *Trigger:* before `ready`; a tool builder cannot
-  monitor a crash-looping child without it.
+  host returns `Result<(), SupervisorHostError>` from `handle_*` and
+  otherwise swallows child crashes, shutdown errors, and start failures
+  silently. *Engineering shape:* a designed `SupervisorEvent` value
+  surface (child terminated with reason, shutdown error, start error,
+  max-intensity reached, retry-pending) returned to / pollable by the
+  consumer -- an event stream, NOT a logger. The consumer decides whether
+  to log. *Trigger:* before `ready`; a tool builder cannot monitor a
+  crash-looping child without it.
 
-- **`auto_shutdown` supervisor flag.** OTP 25+ flag
-  `never | any_significant | all_significant` (`supervisor.erl:1446-1470`,
-  `do_auto_shutdown/2`): when a `significant` child exits normally the
-  supervisor may shut itself down. In erly's supported OTP range
-  (26-29). Requires a `significant` field on `ChildSpec`, an
-  `auto_shutdown` field on `SupervisorHost`, and a self-shutdown signal
-  to the consumer's drive loop. *Trigger:* before `ready`; in-domain
-  for the supported range.
+#### Landed (no longer gating)
 
-- **`try_again_restart` deferred retry.** When a group restart's
-  `start_children` pass fails, OTP does not propagate the error: it sets
-  the child's pid to `{restarting, OldPid}` and `gen_server:cast`s
-  `{try_again_restart, ...}` to itself, yielding to the mailbox so other
-  API calls are served between retries (`supervisor.erl:1472-1491`,
-  `1549-1569`). The host instead returns the error up through `?`,
-  leaving a partially-restarted tree for the consumer's poll loop to
-  observe. *Architectural decision needed:* the blocking host owns no
-  self-mailbox / executor, so "cast to self and retry later" has no
-  direct analogue. Options: (a) a host-internal pending-retry queue the
-  consumer drains each drive-loop tick (closest to OTP's yield-to-mailbox
-  semantics within the driver-supplied model), or (b) surface the partial
-  failure as a `SupervisorEvent` and let the consumer re-drive. Decide
-  during the buildout; (a) preserves the OTP "supervisor stays
-  responsive during retry" property. *Trigger:* before `ready`.
+- **Synchronous child shutdown (wait for DOWN + escalation).**
+  `do_terminate_one` implements OTP `shutdown/1`
+  (`supervisor.erl:1609-1657`): monitor-and-wait with `brutal_kill` /
+  `timeout()` / `infinity` escalation, driving the supervisor's own
+  mailbox for the child's `MonitorDown`. The pid is cleared only after
+  the DOWN is consumed (no zombie/leak). Group restarts terminate-and-
+  confirm each child before restarting; the premature `monitor_map.clear`
+  is gone. Events for OTHER children arriving during a wait are buffered
+  on `pending_redispatch` and replayed once the top-level event finishes
+  (selective-receive ordering; deferred so `children` indices stay stable
+  across an in-progress group restart).
 
-- **`{restarting, Pid}` sentinel in `which_children`.** Depends on
-  `try_again_restart`. OTP's child record pid can be
-  `{restarting, pid() | undefined}` and `which_children` reports the atom
-  `restarting` in the pid slot (`supervisor.erl:1162-1180`). Today
-  `WhichChild::pid` is `Option<Pid>`, which cannot express the
-  intermediate restarting state -- but that state is only entered when a
-  deferred retry is pending, so the type gap and the feature gap close
-  together. When `try_again_restart` lands, widen the pid representation
-  (e.g. an enum `Running(Pid) | Restarting | Stopped`) to carry it.
-  *Trigger:* with `try_again_restart`.
+- **`try_again_restart` deferred retry.** A `start_fn` failure during a
+  restart marks the child `Restarting` (no collapse) and the consumer
+  drives the retry via `has_pending_retries()` / `drive_retries`
+  (scope-doc option (a): consumer-drained pending-retry, closest to OTP's
+  yield-to-mailbox). `which_children` reports the `{restarting, _}` state
+  via `ChildStatus::Restarting` (the `WhichChild` pid field was widened to
+  a `ChildStatus` enum).
+
+- **`auto_shutdown` supervisor flag.** `set_auto_shutdown(AutoShutdown)`
+  plus `ChildSpec::significant`, with OTP's `do_auto_shutdown/2`
+  (`supervisor.erl:1446-1470`) semantics and the `validSignificant` /
+  `validAutoShutdownForStrategy` validation (`supervisor.erl:2080-2083`,
+  `2207-2210`). Surfaced as `SupervisorHostError::AutoShutdownTriggered`.
 
 ---
 
@@ -187,8 +175,30 @@ loop {
     while let Ok(Some(event)) = sup.mailbox().try_recv() {
         sup.handle_mailbox_event(event, &mut node)?;
     }
+    if sup.has_pending_retries() {
+        sup.drive_retries(&mut node)?;
+    }
 }
 ```
+
+### Synchronous shutdown and selective-receive buffering
+
+`do_terminate_one` is synchronous: after sending the exit signal it drains
+the supervisor's own mailbox (`Mailbox::recv`) until the target child's
+`MonitorDown` (matched by the child's monitor ref) arrives, or the
+`Timeout` deadline elapses and it escalates to `kill`. Because the blocking
+`Node` enqueues a local pid's DOWN before `Node::exit` returns, the wait for
+a `kill`ed child completes immediately; the `Timeout` grace window is the
+only place it actually blocks (when a `trap_exit` child ignores `shutdown`).
+
+While waiting for the target's DOWN, other children's DOWNs / `Exit`s /
+stray messages are buffered onto `pending_redispatch` rather than dropped
+(a different child dying mid-shutdown is a real event -- OTP's `shutdown/1`
+selectively receives only the target's DOWN and leaves the rest in the
+mailbox). They are replayed through `handle_mailbox_event` AFTER the
+top-level event finishes, not inline, so `children` indices stay stable
+across an in-progress group-restart loop. A replayed DOWN may itself drive a
+restart; the replay loops until the queue drains.
 
 ### Monitor vs link for child tracking
 
@@ -273,8 +283,24 @@ unit tests in `src/restart.rs`:
 - `which_children` reports the `modules` 4-tuple element (including
   `Dynamic`); `count_children` worker/supervisor counts.
 - Stale `MonitorDown` ref silently ignored.
+- Synchronous shutdown: `terminate_child` waits for and consumes the
+  child's DOWN (no leftover in the supervisor mailbox); a `trap_exit` child
+  is killed after the `Timeout` grace period (kill escalation, confirmed by
+  an independent observer monitor); `brutal_kill` kills a trapping child;
+  `one_for_all` group restart waits for each death before restarting.
+- `try_again_restart`: a transient start failure marks the child
+  `Restarting` (no collapse) and recovers on `drive_retries`; repeated
+  retry failures trip the intensity limit.
+- `auto_shutdown`: `significant` validation rejections (under `Never`, under
+  `Permanent`, and `any/all_significant` on `simple_one_for_one`);
+  `AnySignificant` triggers on the first significant down; `AllSignificant`
+  triggers only on the last; `Never` never triggers.
+
+These run against a real `erly-node-blocking` `Node` with real child pids
+(the `start_fn` subscribes a child mailbox so `Node::exit` fires genuine
+DOWN signals).
 
 Differential oracle against OTP `supervisor` is a must-build-before-ready
-item alongside the synchronous-shutdown and event-surface work (ADR 0008
-applies to a protocol/state-machine crate of this kind); the constructed-
-input strategy tests above are necessary but not sufficient on their own.
+item alongside the event-surface work (ADR 0008 applies to a
+protocol/state-machine crate of this kind); the constructed-input strategy
+tests above are necessary but not sufficient on their own.
