@@ -11,7 +11,7 @@
 //! - `encode_nodes_with_info_call` -- `erlang:nodes(Filters, Options)` -- nodes/2
 //! - `encode_system_flag_call` -- `erlang:system_flag(Flag, Value)`
 
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 
 use crate::error::SystemInfoError;
 use crate::keys::{
@@ -161,11 +161,15 @@ pub fn encode_nodes_with_info_call(
 ///
 /// The reply is the previous value of the flag (not `{ok, PrevValue}`).
 ///
-/// Returns `Err(SystemInfoError::FlagValueOverflow)` if a `u32` flag value
-/// exceeds `i32::MAX` and cannot be encoded without silent truncation.
-/// OTP's `system_flag/2` BIF accepts small integers for all `u32`-typed
-/// variants; values above `i32::MAX` would wrap to a negative integer on the
-/// wire and result in `badarg` or wrong behaviour at the remote end.
+/// `backtrace_depth` and `fullsweep_after` are declared `non_neg_integer()`
+/// in the OTP spec (`erlang.erl:9912-9928`) and accept any non-negative
+/// integer. Values that fit in `i32` encode as `Term::Integer`; values
+/// above `i32::MAX` encode as `Term::BigInt` (SMALL_BIG_EXT on the wire).
+///
+/// `schedulers_online`, `dirty_cpu_schedulers_online`, and
+/// `outstanding_system_requests_limit` have OTP-level caps at or below
+/// `i32::MAX` and return `Err(SystemInfoError::FlagValueOverflow)` for
+/// values above that bound.
 ///
 /// Reference: `erts/preloaded/src/erlang.erl::system_flag/2`, lines 9912-9975.
 pub fn encode_system_flag_call(flag: &SystemFlag) -> Result<RpcEnvelope, SystemInfoError> {
@@ -230,14 +234,15 @@ fn node_filter_to_term(filter: &NodeFilter) -> Result<Term, SystemInfoError> {
 
 /// Convert the value portion of a `SystemFlag` to its wire term.
 ///
-/// u32 values are encoded as `Term::Integer(i32)`. Values above `i32::MAX`
-/// are rejected with `FlagValueOverflow` -- a silent `as i32` cast would
-/// produce a negative integer on the wire, which OTP would reject as `badarg`
-/// or silently misinterpret.
+/// `BacktraceDepth` and `FullsweepAfter` are declared `non_neg_integer()` in
+/// the OTP spec and accept values above `i32::MAX`. Values that fit in `i32`
+/// encode as `Term::Integer`; larger values encode as `Term::BigInt`
+/// (SMALL_BIG_EXT on the wire). The other `u32` flags have OTP-level caps
+/// at or below `i32::MAX` and are guarded by `u32_to_flag_i32`.
 fn system_flag_value_to_term(flag: &SystemFlag) -> Result<Term, SystemInfoError> {
     let term = match flag {
-        SystemFlag::BacktraceDepth(n) => Term::Integer(u32_to_flag_i32(*n, flag.flag_name())?),
-        SystemFlag::FullsweepAfter(n) => Term::Integer(u32_to_flag_i32(*n, flag.flag_name())?),
+        SystemFlag::BacktraceDepth(n) => u32_to_nonneg_integer_term(*n),
+        SystemFlag::FullsweepAfter(n) => u32_to_nonneg_integer_term(*n),
         SystemFlag::SchedulerWallTime(b) => {
             Term::Atom(known_atom(if *b { "true" } else { "false" }))
         }
@@ -254,11 +259,33 @@ fn system_flag_value_to_term(flag: &SystemFlag) -> Result<Term, SystemInfoError>
     Ok(term)
 }
 
+/// Encode a `non_neg_integer()` u32 flag value as the most compact integer term.
+///
+/// Values that fit in `i32` use `Term::Integer`; values above `i32::MAX`
+/// use `Term::BigInt` with little-endian base-256 digits (SMALL_BIG_EXT
+/// on the wire). OTP's `system_flag/2` BIF accepts both shapes for flags
+/// declared `non_neg_integer()` (`backtrace_depth`, `fullsweep_after`).
+fn u32_to_nonneg_integer_term(n: u32) -> Term {
+    match i32::try_from(n) {
+        Ok(i) => Term::Integer(i),
+        Err(_) => {
+            // Any u32 > i32::MAX has a non-zero high byte (bit 31 is set),
+            // so the full 4-byte little-endian representation has no trailing
+            // zero bytes to strip. Use all four bytes directly.
+            Term::BigInt(BigInt {
+                sign: Sign::Positive,
+                digits: n.to_le_bytes().to_vec(),
+            })
+        }
+    }
+}
+
 /// Guard a u32 flag value against overflow into i32.
 ///
-/// OTP's `system_flag/2` accepts small integers; values above `i32::MAX`
-/// would wrap silently to negative on the wire and produce `badarg` or
-/// wrong behaviour at the remote end.
+/// Used for flags whose OTP-level contract caps the accepted range at or
+/// below `i32::MAX` (`schedulers_online`, `dirty_cpu_schedulers_online`,
+/// `outstanding_system_requests_limit`). Values above `i32::MAX` are
+/// rejected rather than silently wrapped to a negative integer on the wire.
 fn u32_to_flag_i32(n: u32, flag: &'static str) -> Result<i32, SystemInfoError> {
     i32::try_from(n).map_err(|_| SystemInfoError::FlagValueOverflow { flag, value: n })
 }

@@ -4,7 +4,7 @@
 //! mapping verified, and every public method's encoder produces the
 //! right `(module, function, args)` tuple.
 
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term, encode_with_prefix};
 use erly_symbols::Atom;
 use erly_system_info::{
     CpuTopologyVariant, MemoryType, MicrostateAccountingAction, MultiSchedulingBlockState,
@@ -1194,20 +1194,53 @@ fn system_flag_outstanding_system_requests_limit() {
 }
 
 #[test]
-fn system_flag_u32_overflow_is_rejected() {
-    // Values above i32::MAX must not silently truncate to negative on the wire.
-    // Without the guard, BacktraceDepth(3_000_000_000u32) would encode as a
-    // negative Term::Integer and produce badarg or wrong behaviour at the remote.
-    let err = encode_system_flag_call(&SystemFlag::BacktraceDepth(3_000_000_000u32)).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            SystemInfoError::FlagValueOverflow {
-                flag: "backtrace_depth",
-                value: 3_000_000_000
-            }
-        ),
-        "expected FlagValueOverflow, got {err:?}"
+fn system_flag_backtrace_depth_above_i32_max_encodes_as_bigint() {
+    // OTP spec: backtrace_depth :: non_neg_integer() -- no upper cap.
+    // 3_000_000_000 (0xB2D05E00) exceeds i32::MAX and must encode as
+    // Term::BigInt (SMALL_BIG_EXT on the wire), not be rejected.
+    // Little-endian base-256: [0x00, 0x5E, 0xD0, 0xB2].
+    let env = encode_system_flag_call(&SystemFlag::BacktraceDepth(3_000_000_000u32)).unwrap();
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("backtrace_depth"));
+    assert_eq!(
+        val,
+        &Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0x00, 0x5E, 0xD0, 0xB2],
+        }),
+        "expected BigInt for 3_000_000_000, got {val:?}"
+    );
+}
+
+#[test]
+fn system_flag_fullsweep_after_above_i32_max_encodes_as_bigint() {
+    // OTP spec: fullsweep_after :: non_neg_integer() -- no upper cap.
+    // Same encoding path as BacktraceDepth; verify the second flag independently.
+    let env = encode_system_flag_call(&SystemFlag::FullsweepAfter(3_000_000_000u32)).unwrap();
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("fullsweep_after"));
+    assert_eq!(
+        val,
+        &Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0x00, 0x5E, 0xD0, 0xB2],
+        }),
+        "expected BigInt for 3_000_000_000, got {val:?}"
+    );
+}
+
+#[test]
+fn system_flag_nonneg_integer_bigint_round_trips_to_small_big_ext() {
+    // Verify the BigInt Term encodes to SMALL_BIG_EXT bytes: tag=110,
+    // n=4 (digit count), sign=0 (positive), then the four LE digits.
+    let env = encode_system_flag_call(&SystemFlag::BacktraceDepth(3_000_000_000u32)).unwrap();
+    let (_, val) = two_args(&env);
+    let bytes = encode_with_prefix(val);
+    // ETF version prefix (131) + SMALL_BIG_EXT (110) + n=4 + sign=0 + digits
+    assert_eq!(
+        bytes,
+        vec![131, 110, 4, 0, 0x00, 0x5E, 0xD0, 0xB2],
+        "unexpected ETF bytes: {bytes:?}"
     );
 }
 

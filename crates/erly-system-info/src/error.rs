@@ -85,14 +85,17 @@ pub enum SystemInfoError {
         got: TermDescription,
     },
 
-    /// A `SystemFlag` u32 value exceeds `i32::MAX` and cannot be encoded as
-    /// `Term::Integer` without truncation.
+    /// A `SystemFlag` u32 value exceeds `i32::MAX` for a flag whose OTP
+    /// contract caps the accepted range at or below `i32::MAX`.
     ///
-    /// OTP's `system_flag/2` BIF accepts small integers for all `u32`-typed
-    /// flag variants (backtrace_depth, fullsweep_after, schedulers_online,
-    /// dirty_cpu_schedulers_online, outstanding_system_requests_limit). Values
-    /// above `i32::MAX` (2 147 483 647) are rejected here rather than silently
-    /// wrapped to a negative integer on the wire.
+    /// Applies to `schedulers_online`, `dirty_cpu_schedulers_online`, and
+    /// `outstanding_system_requests_limit`. Values above `i32::MAX`
+    /// (2 147 483 647) are rejected rather than silently wrapped to a
+    /// negative integer on the wire.
+    ///
+    /// Note: `backtrace_depth` and `fullsweep_after` are declared
+    /// `non_neg_integer()` and accept values above `i32::MAX`; they
+    /// encode as `Term::BigInt` and never surface this error.
     #[error("system_flag value {value} for flag {flag} exceeds i32::MAX and cannot be encoded")]
     FlagValueOverflow {
         /// The flag atom name (e.g. `"backtrace_depth"`).
