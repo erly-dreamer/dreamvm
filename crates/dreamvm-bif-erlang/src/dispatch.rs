@@ -27,7 +27,7 @@ use crate::cmp::{
     CMP_COST, bif_eq_inner, bif_exact_eq_inner, bif_exact_ne_inner, bif_gt_inner, bif_gte_inner,
     bif_lt_inner, bif_lte_inner, bif_ne_inner,
 };
-use crate::exc::{EXC_COST, bif_error_inner, bif_exit_inner, bif_throw_inner};
+use crate::exc::{EXC_COST, bif_error_2_inner, bif_error_inner, bif_exit_inner, bif_throw_inner};
 use crate::io_format::{
     IO_FORMAT_COST, bif_io_format_1_inner, bif_io_format_2_inner, bif_io_format_3_inner,
     bif_io_fwrite_1_inner, bif_io_fwrite_2_inner, bif_io_fwrite_3_inner,
@@ -154,6 +154,11 @@ fn shim_is_atom(args: &[Term]) -> Result<Term, Exception> {
 fn shim_error(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_error_inner(args[0].clone())
+}
+
+fn shim_error_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_error_2_inner(args[0].clone(), args[1].clone())
 }
 
 fn shim_throw(args: &[Term]) -> Result<Term, Exception> {
@@ -598,6 +603,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: EXC_COST,
         func: shim_error,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "error",
+        arity: 2,
+        cost: EXC_COST,
+        func: shim_error_2,
     },
     BifEntry {
         module: "erlang",

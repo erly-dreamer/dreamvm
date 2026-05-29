@@ -83,6 +83,72 @@ fn error_1_cost_is_1() {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:error/2
+//
+// error/2 is like error/1 except the second argument (Args) is the argument
+// list associated with the current function in the stacktrace's top frame.
+// The try/catch-visible reason is exactly the first argument; OTP splits the
+// {Reason, Args} fvalue tuple back apart in build_stacktrace, so a catch sees
+// error:Reason identically to error/1. OTP source: bif.c:1438 (error_2),
+// error.h:122 (EXC_ERROR_2 = EXC_ERROR | EXF_ARGLIST), beam_common.c:477-494.
+// ---------------------------------------------------------------------------
+
+fn error_2(reason: Term, args: Term) -> dreamvm_error::Exception {
+    (find_bif("error", 2).func)(&[reason, args]).unwrap_err()
+}
+
+#[test]
+fn error_2_always_raises() {
+    let result = (find_bif("error", 2).func)(&[int(42), Term(Repr::Nil)]);
+    assert!(result.is_err(), "erlang:error/2 must always return Err");
+}
+
+#[test]
+fn error_2_class_is_error() {
+    let ex = error_2(int(42), Term(Repr::Nil));
+    assert_eq!(ex.class, Class::Error);
+}
+
+#[test]
+fn error_2_reason_is_first_arg_atom() {
+    // Mirrors exceptions:raise_error_with_args/0 -> erlang:error(my_reason, [1,2]).
+    let reason = atom_term("my_reason");
+    // [1, 2] as a proper cons chain terminated by nil.
+    let args = Term(Repr::Cons(Box::new((
+        int(1),
+        Term(Repr::Cons(Box::new((int(2), Term(Repr::Nil))))),
+    ))));
+    let ex = error_2(reason.clone(), args);
+    assert_eq!(ex.class, Class::Error);
+    assert_eq!(
+        ex.value, reason,
+        "error/2 reason visible to catch is the first arg, not the {{Reason, Args}} tuple"
+    );
+}
+
+#[test]
+fn error_2_reason_ignores_none_args() {
+    // Args may be the atom `none` (use arity in the stacktrace). Reason is
+    // still just the first argument.
+    let reason = atom_term("boom");
+    let ex = error_2(reason.clone(), atom_term("none"));
+    assert_eq!(ex.value, reason);
+}
+
+#[test]
+fn error_2_has_savetrace_and_log_flags() {
+    // Same flag shape as error/1: EXC_ERROR_2 carries EXF_SAVETRACE | EXF_LOG.
+    let ex = error_2(int(0), Term(Repr::Nil));
+    assert!(ex.flags.is_savetrace(), "error/2 must have SAVETRACE flag");
+    assert!(ex.flags.is_log(), "error/2 must have LOG flag");
+}
+
+#[test]
+fn error_2_cost_is_1() {
+    assert_eq!(find_bif("error", 2).cost, 1);
+}
+
+// ---------------------------------------------------------------------------
 // erlang:throw/1
 // ---------------------------------------------------------------------------
 
