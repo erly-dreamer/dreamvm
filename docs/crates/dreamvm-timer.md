@@ -36,10 +36,14 @@ A single public type, `TimerWheel`, plus a shared monotonic clock `now_ms()`:
   `start_abs(deadline, dest, msg) -> ErlRef`, `cancel(ref, now) -> Option<u64>`,
   `read(ref, now) -> Option<u64>`, `expire(now) -> Vec<(dest, msg, ref)>`,
   `next_deadline() -> Option<u64>`.
-- Timer-ref allocation: a global atomic counter mints
-  `nonode@nohost`/creation-0 refs (`[counter, 0, 0]`), the same shape as the
-  process/monitor refs in `dreamvm-bif-erlang`. A unified node-wide ref
-  counter is a v0.5 cleanup.
+- Timer-ref allocation: draws from the single node-wide ref counter in
+  `dreamvm-term` (`next_ref_counter` / `ref_counter_words`), shared with
+  `make_ref/0` and process/monitor refs in `dreamvm-bif-erlang`. The 64-bit
+  counter is split into `[lo, hi, 0]` id words (`nonode@nohost`/creation-0),
+  matching `make_ref/0`'s wire shape. This crate previously ran its own
+  `AtomicU32` starting at 1, so a timer ref could be byte-identical to an
+  early monitor ref; the unified counter (the v0.5 cleanup this crate's own
+  note anticipated, now landed) makes every minted ref globally unique.
 
 ### Time-source-agnostic by construction
 

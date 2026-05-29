@@ -59,7 +59,6 @@ use dreamvm_term::Term;
 use erly_symbols::{Atom, Ref as ErlRef};
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Delivery kind: controls the message shape that the scheduler sends on expiry.
 ///
@@ -161,16 +160,6 @@ fn nonode_atom() -> &'static Atom {
             .expect("static node name is valid")
     })
 }
-
-/// Global monotone counter for timer-ref allocation.
-///
-/// Refs minted here share the `nonode@nohost` node and creation 0 with the
-/// process / monitor refs minted in `dreamvm-bif-erlang`. The counters are
-/// distinct, so a timer ref and a monitor ref could in principle collide on
-/// the low word; at v0.4 single-node this is benign because timer refs are
-/// looked up only in this wheel and monitor refs only in the monitor table.
-/// A unified node-wide ref counter is a v0.5 cleanup.
-static TIMER_REF_COUNTER: AtomicU32 = AtomicU32::new(1);
 
 impl TimerWheel {
     /// Create an empty wheel.
@@ -325,10 +314,20 @@ pub fn now_ms() -> u64 {
     epoch.elapsed().as_millis() as u64
 }
 
-/// Mint a fresh timer ref (`nonode@nohost`, creation 0, `[counter, 0, 0]`).
+/// Mint a fresh timer ref (`nonode@nohost`, creation 0, `[lo, hi, 0]`).
+///
+/// Draws from the single node-wide ref counter in `dreamvm-term`
+/// ([`dreamvm_term::next_ref_counter`]) shared with `make_ref/0` and process
+/// monitor refs. Previously this crate ran its own counter starting at 1, so
+/// a timer ref could be byte-identical to a monitor ref minted in
+/// `dreamvm-bif-erlang`; the unified counter (anticipated by this crate's
+/// own "unify at v0.5" note, now pulled forward) guarantees every minted ref
+/// is globally unique. The 64-bit counter is split into low/high id words
+/// matching `make_ref/0`'s wire shape.
 fn fresh_timer_ref() -> ErlRef {
-    let n = TIMER_REF_COUNTER.fetch_add(1, Ordering::Relaxed);
-    ErlRef::new(nonode_atom().clone(), 0, &[n, 0, 0])
+    let counter = dreamvm_term::next_ref_counter();
+    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+    ErlRef::new(nonode_atom().clone(), 0, &[lo, hi, 0])
         .expect("fresh_timer_ref: ErlRef::new must succeed with valid inputs")
 }
 
