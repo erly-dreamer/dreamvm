@@ -228,9 +228,16 @@ pub enum VmArgsError {
 identical; v0.1 ships one parser and applies it to both. Per
 OTP's `check_conf_sys/4`:
 
-- The bytes are `file:consult/1`-shaped: zero or more
-  period-terminated Erlang terms. OTP only honours the *first*
-  term; subsequent terms are ignored. v0.1 follows the same rule.
+- The bytes are `file:consult/1`-shaped, but OTP's
+  `application_controller:scan_file/1` reads exactly *one* term
+  and then calls `only_ws/1` on the remainder. `only_ws/1`
+  accepts only ASCII control codes (<= 0x20) and `%` comments;
+  any other trailing content makes `config_error/0` return
+  `{error, {none, load_file, "configuration file must contain ONE
+  list ended by <dot>"}}`. So a second term is a hard error, not
+  a silently ignored tail. The crate matches this: it rejects
+  trailing non-whitespace, non-comment content via
+  `SysConfigError::TrailingTerm`.
 - The first term is a list. Each list element is one of:
   - A 2-tuple `{AppName::atom, EnvList::proplist}`.
   - A list-of-integers (Erlang string) -- an include directive.
@@ -243,17 +250,31 @@ OTP's `check_conf_sys/4`:
   unmentioned keys persist. Within a single `App` entry's env,
   duplicate keys retain the *first* per `proplists` semantics.
 
-**vm.args.** Per `erlexec.c`'s `args_file_parsing`:
+**vm.args.** OTP's launcher reads `-args_file` content through
+`build_args_from_string(astr, !0)` (`erts/etc/common/erlexec.c`,
+called from `read_args_file`) -- the full per-char state machine
+with comments enabled. The crate ports that machine, keeping
+line-based flag grouping (the universal one-flag-per-line vm.args
+convention):
 
-- UTF-8 line-oriented text.
-- `\r\n` and `\n` both end lines; `\r` alone does not.
-- Lines with leading `#` are comments.
-- Blank lines are skipped.
-- Each non-comment, non-blank line is split on ASCII whitespace
-  (` `, `\t`); the first token is the flag name, the remainder
-  are arguments. Quoting, escaping, and environment expansion
-  are out of domain -- the BEAM launcher does not perform them
-  on `-args_file` content.
+- UTF-8 text.
+- `\n`, `\r\n`, and a bare `\r` each end a logical line. OTP
+  treats all three as whitespace in its flat token stream;
+  recognising bare `\r` keeps classic-Mac line endings from
+  polluting the line-level flag-name and comment checks.
+- Within a line, whitespace (` `, `\t`, `\f`, `\v`) delimits
+  tokens. The first token is the flag name, the remainder are
+  its arguments.
+- An unquoted, unescaped `#` starts an end-of-line comment; the
+  rest of the line is dropped (OTP `Build` -> `Start` ->
+  `BuildComment`). A blank or comment-only line is elided.
+- `"..."` and `'...'` strip their quotes and take the content
+  literally to the closing quote or end of line (`BuildDQuoted`
+  / `BuildSQuoted`); `\X` takes the next char literally
+  (`AcceptNext`). So `-name "node@host"` yields arg `node@host`,
+  and `-name 'a b'` yields arg `a b`. Environment expansion is
+  out of domain -- the launcher does not perform it on
+  `-args_file` content.
 - Flag names start with `-` (atom-style) or `+` (numeric-tuning
   family). Anything else at the start of a non-comment,
   non-blank line is `MalformedFlag`.
@@ -477,9 +498,20 @@ Sans-io per ADR 0002. Pure data + pure parser. No salsa
    keys reach for `erly_symbols::ModuleRef::elixir`.
 4. **vm.args quoting in `-name foo@bar baz`.** Some tools
    write `-name "foo@bar with spaces"`. OTP's `erlexec.c`
-   does not interpret quotes; the literal token includes the
-   quote characters. v0.1 follows that rule; consumers who
-   want quote-stripping post-process.
+   DOES interpret quotes: `build_args_from_string` strips
+   surrounding `"`/`'`, processes `\` escapes, and honours `#`
+   comments on `-args_file` content (`build_args_from_string(astr,
+   !0)`). The crate matches this -- the parsed arg is
+   `foo@bar with spaces` with quotes stripped, no post-processing
+   required. The one deliberate divergence is bare-`\r`
+   handling: OTP's flat stream treats `\r` as whitespace and its
+   `BuildComment` state ends only on `\n`/`\0`, so a `#` comment
+   followed by a bare `\r` and more content would, in OTP, swallow
+   the rest as comment. The crate ends a logical line on bare
+   `\r` instead, so classic-Mac files parse sensibly rather than
+   collapsing into a single comment. Files mixing bare-`\r` line
+   endings with mid-line `#` comments are the only case where the
+   two differ.
 
 ## Notes on design choices
 
