@@ -25,6 +25,8 @@ the peer-broadcast path is deferred (see Out of scope below).
   -- constructs the host, allocating a local pid and a trap-exit-false
   mailbox for `MonitorDown` delivery.
 - `PgHost::scope() -> &Atom` -- returns the scope name.
+- `PgHost::mailbox(&mut self) -> &mut Mailbox` -- returns the host's
+  mailbox so the consumer can drain pending events manually.
 - `join(node, group: Atom, pid: Pid) -> Result<(), PgHostError>`
   -- add one local pid to a group. Enforces `node(Pid) == node()` per
   `pg.erl::ensure_local/1`. Establishes a monitor on first join of a pid.
