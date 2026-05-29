@@ -299,6 +299,148 @@ pub fn cmd_verify_fixtures() -> Result<(), String> {
     }
 }
 
+/// Verify each committed `fixtures/otp/<mod>.beam` against the byte-for-byte
+/// copy in the `mise.toml`-pinned OTP installation.
+///
+/// ## Purpose
+///
+/// The OTP behaviour modules (gen_server, supervisor, lists, ...) are copied
+/// verbatim from the pinned OTP install. Unlike the user-written `.erl`
+/// fixtures, there is no source in `sources/` to hash, so `verify-fixtures`
+/// cannot detect drift in them. If `mise.toml` is bumped to a new OTP version
+/// without re-copying these `.beam` files, DREAM would be testing against the
+/// wrong reference -- a silent OTP-version drift, exactly what
+/// ecosystem-citizenship.md forbids.
+///
+/// ## What it checks
+///
+/// For each `otp/<mod>` fixture: resolve the pinned OTP's copy via
+/// `mise exec -- erl -noshell -eval "io:put_chars(code:which(<mod>))"`, read
+/// both files, and compare bytes. Any mismatch (or a module the pinned OTP
+/// cannot locate) is an error.
+///
+/// Requires the pinned OTP toolchain (mise); errors with a clear message if
+/// mise is unavailable.
+pub fn cmd_verify_otp_fixtures() -> Result<(), String> {
+    if !mise_available() {
+        return Err(
+            "mise not found on PATH; verify-otp-fixtures needs the pinned \
+             OTP toolchain to locate the reference .beam files. Install via \
+             https://mise.jdx.dev/ then run `mise install`."
+                .to_string(),
+        );
+    }
+
+    let workspace_root = workspace_root()?;
+    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_dir = workspace_root
+        .join("crates")
+        .join("dreamvm-test-fixtures")
+        .join("fixtures")
+        .join("otp");
+
+    if !otp_dir.is_dir() {
+        return Err(format!(
+            "otp fixtures directory not found at {}",
+            otp_dir.display()
+        ));
+    }
+
+    // Enumerate the committed otp/<mod>.beam files.
+    let mut modules: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&otp_dir)
+        .map_err(|e| format!("reading otp fixtures dir {}: {e}", otp_dir.display()))?
+    {
+        let entry = entry.map_err(|e| format!("reading otp dir entry: {e}"))?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("beam")
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            modules.push(stem.to_string());
+        }
+    }
+    modules.sort();
+
+    if modules.is_empty() {
+        return Err(format!("no .beam files found in {}", otp_dir.display()));
+    }
+
+    let mut mismatches: Vec<String> = Vec::new();
+    let mut ok_count = 0usize;
+
+    for module in &modules {
+        let committed_path = otp_dir.join(format!("{module}.beam"));
+
+        // Resolve the pinned OTP's copy via code:which/1.
+        let eval = format!("io:put_chars(code:which({module})), halt().");
+        let out = Command::new("mise")
+            .args(["exec", "--", "erl", "-noshell", "-eval", &eval])
+            .current_dir(&workspace_root)
+            .output()
+            .map_err(|e| format!("spawning erl for code:which({module}): {e}"))?;
+
+        if !out.status.success() {
+            mismatches.push(format!(
+                "{module}: erl code:which/1 exited {}: {}",
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+            continue;
+        }
+
+        let which = String::from_utf8_lossy(&out.stdout);
+        let which = which.trim();
+        // code:which returns the atom `non_existing` when the module is not on
+        // the pinned OTP's path.
+        if which.is_empty() || which == "non_existing" {
+            mismatches.push(format!(
+                "{module}: not found in pinned OTP {otp_version} (code:which returned {which:?})"
+            ));
+            continue;
+        }
+
+        let pinned_bytes = match std::fs::read(which) {
+            Ok(b) => b,
+            Err(e) => {
+                mismatches.push(format!("{module}: reading pinned {which}: {e}"));
+                continue;
+            }
+        };
+        let committed_bytes = std::fs::read(&committed_path)
+            .map_err(|e| format!("reading committed {}: {e}", committed_path.display()))?;
+
+        if pinned_bytes == committed_bytes {
+            eprintln!("verify-otp-fixtures: ok  otp/{module}.beam");
+            ok_count += 1;
+        } else {
+            mismatches.push(format!(
+                "DRIFT: otp/{module}.beam differs from pinned OTP {otp_version}\n  \
+                 pinned:    {which} ({} bytes)\n  committed: {} ({} bytes)\n  \
+                 (re-copy the .beam from the pinned install, or the OTP pin was bumped \
+                 without regenerating fixtures)",
+                pinned_bytes.len(),
+                committed_path.display(),
+                committed_bytes.len(),
+            ));
+        }
+    }
+
+    if mismatches.is_empty() {
+        eprintln!(
+            "verify-otp-fixtures: all {ok_count} OTP fixture(s) match pinned OTP {otp_version} -- ok"
+        );
+        Ok(())
+    } else {
+        for m in &mismatches {
+            eprintln!("{m}");
+        }
+        Err(format!(
+            "verify-otp-fixtures: {} mismatch(es) detected (see above)",
+            mismatches.len()
+        ))
+    }
+}
+
 /// Compile a single `.erl` file into `out_dir` via `mise exec -- erlc`.
 ///
 /// The compilation is run with `sources_dir` as the working directory so

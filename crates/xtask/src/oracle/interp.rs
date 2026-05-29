@@ -1,29 +1,24 @@
-//! `gen-interp-oracle` subcommand: spot-check the committed interp oracle
-//! against the pinned OTP toolchain.
+//! `gen-interp-oracle` subcommand: a set of pre-flight probes (NOT a
+//! regenerator) for the committed interp oracle.
 //!
-//! # Oracle curation policy
+//! # Honest scope
 //!
-//! The oracle file (`crates/dreamvm-interp/tests/oracles/interp_oracle.toml`)
-//! is curated by the maintainer and verified manually against OTP. This command
-//! does NOT regenerate the file from scratch; per ADR 0008, the oracle is the
-//! committed proof.
+//! Despite the `gen-` name, this command does NOT regenerate
+//! `crates/dreamvm-interp/tests/oracles/interp_oracle.toml` from OTP. It runs a
+//! handful of representative inline `erl` evaluations to confirm the pinned
+//! BEAM toolchain is present and producing the values the oracle records. The
+//! oracle entries themselves are hand-captured (each carries the exact `erl`
+//! expression it was verified against in its comment block) and the
+//! differential test (`tests/oracle.rs`) re-checks every value against DREAM on
+//! each run.
 //!
-//! # Spot-checks
-//!
-//! v0.1 entries:
-//!   factorial:fact(20) = 2432902008176640000
-//!
-//! v0.4 A1a opcode entries:
-//!   jump_test:branch(1)           = yes
-//!   jump_test:branch(0)           = no
-//!   trim_test:f(3,4)              = 20
-//!   try_catch_test:safe_divide(10,2) = {ok,5}
-//!   try_catch_test:safe_divide(10,0) = {error,badarith}
-//!   fun_call_test:make_fun()      = 42
-//!   fun_call_test:call_local_fun(4) = 16
-//!   recv_marker_test:recv_with_timeout() = timeout
-//!   (wait_timeout_test:poll() deferred -- bif0/self not yet implemented)
-//!   (recv_and_match/1 deferred -- bif0/make_ref not yet implemented)
+//! This is a deliberate choice. A from-scratch generator would have to compile
+//! each fixture, drive `erl` per oracle entry, and serialise DREAM-shaped
+//! `Term` values back into the term-notation the harness parses -- significant
+//! machinery to reproduce values that are already committed with per-entry OTP
+//! citations as the proof (ADR 0008). The `gen-` prefix is kept for
+//! command-name consistency with the other oracle subcommands; the probes below
+//! are a representative sample, not the full entry set.
 
 use std::process::Command;
 
@@ -120,9 +115,7 @@ pub fn gen_interp_oracle() -> Result<(), String> {
                    io:format(\"~p~n\", [CallFun(4)]), halt(0).",
             expected: "16",
         },
-        // v0.4 A1a -- wait_timeout_test:poll/0
-        // Note: the oracle entry for this is deferred (bif0/self not implemented);
-        // the spot-check here confirms the OTP-side value is correct.
+        // v0.4 A1a -- wait_timeout_test:poll/0 (the message-already-present arm).
         SpotCheck {
             label: "wait_timeout_test:poll() = got_hello",
             expr: "self() ! hello, receive hello -> io:format(\"~p~n\", [got_hello]) end, halt(0).",
@@ -188,14 +181,15 @@ pub fn gen_interp_oracle() -> Result<(), String> {
     }
 
     eprintln!(
-        "gen-interp-oracle: all {} spot-checks PASS against OTP {otp_version}",
+        "gen-interp-oracle: all {} pre-flight probes PASS against OTP {otp_version}",
         checks.len()
     );
-    eprintln!("gen-interp-oracle: oracle still valid against OTP {otp_version}");
     eprintln!(
-        "gen-interp-oracle: to regenerate the oracle after an OTP bump, update \
-         crates/dreamvm-interp/tests/oracles/interp_oracle.toml manually \
-         and update the provenance block. See ADR 0008."
+        "gen-interp-oracle: these are toolchain probes (a representative sample), not a \
+         regenerator -- the oracle entries are hand-captured with per-entry OTP citations \
+         and the differential test re-checks every value against DREAM. To update after an \
+         OTP bump, edit crates/dreamvm-interp/tests/oracles/interp_oracle.toml by hand and \
+         bump the provenance block. See ADR 0008."
     );
     Ok(())
 }

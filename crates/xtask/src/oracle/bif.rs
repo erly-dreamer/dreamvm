@@ -1,19 +1,24 @@
-//! `gen-bif-oracle` subcommand: spot-check the committed BIF oracle against
-//! the pinned OTP toolchain.
+//! `gen-bif-oracle` subcommand: a pre-flight probe (NOT a regenerator) for the
+//! committed BIF oracle.
 //!
-//! # Oracle curation policy
+//! # Honest scope
 //!
-//! The oracle file (`crates/dreamvm-bif-erlang/tests/oracles/bif_oracle.toml`)
-//! is curated by the maintainer and verified manually against OTP. This command
-//! does NOT regenerate the file from scratch; per ADR 0008, the oracle is the
-//! committed proof and should only be updated via a deliberate regeneration
-//! when the OTP version is bumped.
+//! Despite the `gen-` name, this command does NOT regenerate
+//! `crates/dreamvm-bif-erlang/tests/oracles/bif_oracle.toml` from OTP. It runs
+//! a single representative probe (`20 + 22 = 42`) against the pinned `erl` to
+//! confirm the BEAM toolchain is present and answering as expected. The oracle
+//! values themselves are captured by hand: each entry's comment block records
+//! the exact `erl` expression it was verified against, and the differential
+//! test (`tests/oracle.rs`) re-checks every value against DREAM on each run.
 //!
-//! # Spot-check
-//!
-//! This command runs one representative call -- `20 + 22 = 42` -- against
-//! `erl -noshell -eval` to verify the pinned OTP is actually available and
-//! producing the expected result.
+//! This is a deliberate choice, not an oversight. The oracle entries assert
+//! against DREAM's `Term` values (atoms, tuples, bignums) whose textual
+//! round-trip a from-scratch generator would have to reconstruct exactly, and
+//! the hand-captured values with their per-entry OTP citations are the
+//! committed proof per ADR 0008. A future real regenerator would drive `erl`
+//! per entry and rewrite the TOML; until then the entries are maintained by
+//! hand and this probe guards the toolchain assumption. The `gen-` prefix is
+//! kept for command-name consistency with the other oracle subcommands.
 
 use std::process::Command;
 
@@ -55,12 +60,13 @@ pub fn gen_bif_oracle() -> Result<(), String> {
         ));
     }
 
-    eprintln!("gen-bif-oracle: spot-check passed (20 + 22 = 42 against OTP {otp_version})");
-    eprintln!("gen-bif-oracle: oracle still valid against OTP {otp_version}");
+    eprintln!("gen-bif-oracle: pre-flight probe passed (20 + 22 = 42 against OTP {otp_version})");
     eprintln!(
-        "gen-bif-oracle: to regenerate the oracle after an OTP bump, update \
-         crates/dreamvm-bif-erlang/tests/oracles/bif_oracle.toml manually \
-         and update the provenance block. See ADR 0008."
+        "gen-bif-oracle: this is a toolchain probe, not a regenerator -- the oracle \
+         entries are hand-captured (each carries its own OTP citation) and the \
+         differential test re-checks every value against DREAM. To update after an \
+         OTP bump, edit crates/dreamvm-bif-erlang/tests/oracles/bif_oracle.toml by \
+         hand and bump the provenance block. See ADR 0008."
     );
     Ok(())
 }

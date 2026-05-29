@@ -66,6 +66,7 @@ fn main() {
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("gen-fixtures") => exit_on_err(fixtures::cmd_gen_fixtures()),
         Some("verify-fixtures") => exit_on_err(fixtures::cmd_verify_fixtures()),
+        Some("verify-otp-fixtures") => exit_on_err(fixtures::cmd_verify_otp_fixtures()),
         Some("gen-bif-oracle") => exit_on_err(oracle::gen_bif_oracle()),
         Some("gen-interp-oracle") => exit_on_err(oracle::gen_interp_oracle()),
         Some("gen-process-oracle") => exit_on_err(oracle::gen_process_oracle()),
@@ -130,6 +131,9 @@ fn usage() {
     );
     eprintln!("  gen-all-oracles    run every gen-X-oracle and aggregate results");
     eprintln!("  verify-fixtures    verify .erl sha256 matches provenance (read-only; CI-safe)");
+    eprintln!(
+        "  verify-otp-fixtures  verify committed otp/*.beam match the pinned OTP install (drift check)"
+    );
 }
 
 fn cmd_preflight() -> Result<(), String> {
