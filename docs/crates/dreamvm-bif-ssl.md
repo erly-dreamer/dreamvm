@@ -1,7 +1,8 @@
 # dreamvm-bif-ssl
 
 Status: ready
-Milestone: v0.4 (C2)
+Milestone: v0.4 (C2); post-v0.4 audit (iodata send, option-error shapes,
+  function_clause guard, buffered recv, oracle reason-checks)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

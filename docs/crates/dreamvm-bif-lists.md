@@ -1,7 +1,8 @@
 # dreamvm-bif-lists
 
 Status: ready
-Milestone: v0.4 (A4)
+Milestone: v0.4 (A4); post-v0.4 audit (HO BIF front-guards, reverse/1
+  function_clause, sum/1 badarith, == vs =:= oracle pinning)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -133,6 +134,27 @@ Layer-6 crate per ADR 0002.
   code that references `dreamvm_bif_traits` symbols at expansion time. Not
   imported directly in `src/` but must remain in Cargo.toml.
 - `dreamvm-bif-macro` (proc-macro, compile-time only) -- `#[bif]` attribute.
+
+## Post-v0.4 audit additions
+
+### Higher-order BIF front-guards
+
+`map/2`, `filter/2`, `foldl/3`, `foldr/3`, `foreach/2`, `any/2`, `all/2`,
+`takewhile/2`, `dropwhile/2`, `partition/2`, `flatmap/2` now check
+`is_function(Fun, Arity)` at the entry guard and raise `error:function_clause`
+when the argument is not a fun of the right arity. Previously these BIFs would
+raise a less precise error (often `badarg`) or crash. OTP's list BIF stubs have
+explicit is_function guards in their Erlang wrappers.
+
+### `lists:reverse/1` error class
+
+`reverse/1` on a non-list argument raises `error:function_clause` (was
+`error:badarg`). Verified against live OTP 28.3.
+
+### `lists:sum/1` element error
+
+`sum/1` with a non-number element raises `error:badarith` (was `error:badarg`).
+Verified against live OTP 28.3.
 
 ## Open questions
 

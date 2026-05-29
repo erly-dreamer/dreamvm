@@ -1,7 +1,8 @@
 # dreamvm-node
 
-Status: ready (v0.3 C2 fix-pass shipped)
-Milestone: v0.3
+Status: ready
+Milestone: v0.3; post-v0.4 audit (forked registry removed, reverse dist exit hook,
+  REG_SEND via shared ProcessTable)
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
 
 ## What this crate is
@@ -93,12 +94,14 @@ distribution router. See "Design background".
   reason: v0.3 client-only. Inbound connection handling requires the acceptor
   half of the dist handshake in `erly-erldist-tokio`, which has an open bug at
   erly v0.1. Deferred to v0.5 with the multi-peer work.
-- **Node-down signal fan-out.** Engineering reason: when a peer disconnects,
-  DREAM should deliver exit signals to all local processes that are linked to
-  remote processes on that peer, and DOWN signals to all local monitoring
-  processes. The per-process link/monitor state is tracked in `dreamvm-process`
-  but the coordinator fan-out is a v0.4 concern (deferred with the inbound
-  acceptor work, which introduces symmetric node lifecycle).
+- **Node-down signal fan-out (peer disconnect).** Engineering reason: when a
+  remote peer disconnects, DREAM should deliver exit signals to all local
+  processes that are linked to remote processes on that peer, and DOWN signals
+  to all local monitoring processes. Note: the reverse direction (local process
+  exit -> notify remote peers) is implemented in `exit_local_process` (marked
+  done in the DoD above). The peer-disconnect direction requires the inbound
+  acceptor work (visible-node mode) to introduce symmetric node lifecycle;
+  deferred to v0.5.
 - **Cross-node monitor `{alias, demonitor}` semantics.** Engineering reason:
   needs the alias table from F1's deferred `monitor/3 alias` work; lands
   together at v0.4.

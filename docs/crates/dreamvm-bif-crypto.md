@@ -1,7 +1,8 @@
 # dreamvm-bif-crypto
 
 Status: ready
-Milestone: v0.4 (A2)
+Milestone: v0.4 (A2); post-v0.4 audit (iodata hash/mac, low_entropy RNG error,
+  oracle reason-checks, algorithm coverage)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

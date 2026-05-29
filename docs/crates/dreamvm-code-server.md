@@ -1,7 +1,8 @@
 # dreamvm-code-server
 
 Status: ready
-Milestone: v0.3; v0.4 (G3 async loader)
+Milestone: v0.3; v0.4 (G3 async loader); post-v0.4 audit (on_load detection
+  from Code chunk, not Attr chunk -- beam_asm.erl:113-122)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

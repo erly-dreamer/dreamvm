@@ -1,7 +1,8 @@
 # dreamvm-bif-inet
 
 Status: ready
-Milestone: v0.4 (A6)
+Milestone: v0.4 (A6); post-v0.4 audit (iodata send, atom/tuple addresses,
+  service-name port atoms, live peername/sockname, recv drain)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -141,3 +142,21 @@ deployment at v0.5.
   scheduler integration must ensure BIF calls that use `block_on` are
   dispatched onto a dedicated blocking thread (tokio's `spawn_blocking` or a
   dedicated OS thread pool).
+
+## Post-v0.4 audit additions
+
+- **iodata accepted in `gen_tcp:send/2`**: send now accepts iodata (nested
+  binary/list) in addition to a flat binary; matches OTP's `gen_tcp:send/2`
+  which calls `erlang:iolist_to_binary` before the OS write.
+- **Atom and tuple addresses in `connect/3,4`**: the host argument now accepts
+  `'localhost'` atom and `{byte,byte,byte,byte}` tuple IPv4 forms in addition
+  to dotted-string binary; matches OTP's `inet_parse:address` shape set.
+- **Service-name port atoms**: port arguments that are atoms (e.g., `http`,
+  `https`) are resolved to their numeric port via `getservbyname`; matches OTP
+  `inet:getservbyname/2`.
+- **Live `peername`/`sockname`**: `inet:peername/1` and `inet:sockname/1` now
+  query the kernel address from the live socket handle; the v0.4 stubs
+  returned placeholder tuples.
+- **`recv(_,0)` drains buffered data**: `gen_tcp:recv(Socket, 0)` drains all
+  available bytes (OTP semantics); the v0.4 stub raised badarg on a zero
+  length argument.

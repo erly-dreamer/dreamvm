@@ -1,7 +1,8 @@
 # dreamvm-bif-erlang
 
 Status: ready
-Milestone: v0.3 (F1: process BIF expansion landed); v0.4 (A5 sweep, G1b-G1f new BIFs)
+Milestone: v0.3 (F1: process BIF expansion landed); v0.4 (A5 sweep, G1b-G1f new BIFs);
+  post-v0.4 audit (error/2, badmap, raise/3 validation, port registration, fun_info/2)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -316,6 +317,55 @@ each process-BIF dispatch.
 `erlang:spawn/3` records a `SpawnIntent` on the spawned `Process`.
 `Scheduler::drain_spawn_intents` resolves the entry IP in the single
 loaded module. Cross-module spawn is a v0.3 code-server concern (B2).
+
+## Post-v0.4 audit additions
+
+### `erlang:error/2`
+
+Implements the 2-argument form `erlang:error(Reason, Args)`. `Args` is a list
+of argument terms associated with the error site; it is attached to the
+exception and surfaces in catch handlers. OTP source: `bif.c` `error_2`.
+Registered in `BIF_REGISTRY`; differential oracle entry pins the caught reason
+shape.
+
+### `erlang:fun_info/2`
+
+Returns `{Key, Value}` for fun inspection: `module`, `name`, `arity`, `type`
+(`local` | `external`), `env` (free-variable list), `pid` (creator pid).
+OTP source: `erl_bif_info.c:fun_info_2`. Depends on `FunClosure::kind`
+(local/external discriminant) and `FunClosure::creator` (creator pid),
+both added in the post-v0.4 FunClosure rework.
+
+### `badmap` error shapes for map BIFs
+
+`maps:get/2`, `maps:get/3`, `maps:put/3`, `maps:update/3`, and `maps:remove/2`
+raise `{badmap, Val}` (not `badarg`) when the map argument is not a map,
+matching OTP's `map.c` error paths. Uses `Exception::badmap_no_interner(val)`
+from `dreamvm-error`.
+
+### `raise/3` stacktrace validation
+
+`erlang:raise/3` validates the `Stacktrace` argument is a proper list of
+`{M, F, A, _}` 4-tuples; raises `badarg` if malformed. OTP source:
+`bif.c:raise_3`.
+
+### Port registration in `register/2` and `whereis/1`
+
+`register/2` now accepts a `Port` resource term in addition to `Pid`.
+`whereis/1` returns the registered port term. `ProcessTable::register_name`
+extended to hold `ErlPid | ErlPort`. OTP source: `register.c:175-231`.
+
+### `erlang:send/2` to down node
+
+The `!` / `erlang:send/2` BIF adapter absorbs `NoConnection` errors from
+`DreamNode::send` and returns the message term (OTP fire-and-forget semantics).
+RPC-style callers observing `NoConnection` via other paths are unaffected.
+
+### Deferred at post-v0.4 audit (with engineering reasons)
+
+- **`erlang:error/3`** (EEP-54 `error_info` map): no current Phoenix-path
+  consumer. The 2-argument form covers the v0.5 acceptance test. Deferred to
+  a v0.5 BIF-surface sweep.
 
 ## Dependencies
 

@@ -1,7 +1,8 @@
 # dreamvm-atom-table
 
 Status: ready
-Milestone: v0.1
+Milestone: v0.1; post-v0.4 audit (>255-byte NameTooLong guard was a panic, ord0
+  collation formula corrected, ADR-0004 AtomId->Atom doc fix)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

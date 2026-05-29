@@ -1,7 +1,8 @@
 # dreamvm-distribution
 
-Status: ready (C1+C2 shipped; C3 RPC deferred to v0.4 with engineering reason)
-Milestone: v0.3; v0.4 (P2 bignum wire format SMALL_BIG_EXT/LARGE_BIG_EXT; term_conv NativeRecord follow-ups)
+Status: ready
+Milestone: v0.3; v0.4 (P2 bignum wire format; C3 RPC deferred); post-v0.4 audit
+  (DFLAG_V4_NC, UNLINK_ID, DOP_EXIT link semantics, MONITOR_P, REG_SEND, oracle)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`; stays at 8 -- pure wire-format, no execution loop)
 
 ## What this crate is
@@ -205,18 +206,15 @@ the tokio runtime context. Per ADR 0002.
   from `dreamvm-sched`? Coordinate with `dreamvm-sched` at B-chunk start; sharing
   the sched's tokio runtime is preferred over a separate executor.
 
-### v0.3 post-mortem follow-ups (v0.4 pickup)
+### Post-v0.4 deferrals (v0.5 pickup)
 
-Items surfaced during the v0.3 buildout that don't block v0.3
-release but need v0.4 attention.
-
-- **Dist exit-reason validation missing** (post-mortem W).
+- **Dist exit-reason validation** (post-mortem W; assessed at post-v0.4 audit).
   `Signal::Down { reason }` is built from an ETF-decoded term;
   `term_conv` doesn't validate the shape. A malformed peer could
   ship junk that propagates through DOWN messages to the local
-  process. Security concern -- a peer is partially trusted (cookie-
-  authenticated) but not validated for term-shape correctness. v0.4
-  fix: when converting incoming EXIT / DOWN / EXIT2 reasons, validate
-  the shape against a small accept-list (atom; `{atom, [stacktrace
-  entries]}`; binary) and substitute `{error, malformed_reason}` on
-  divergence. Adds a `BEAM-compat deviations` entry below.
+  process. Engineering reason for deferral: a peer is
+  cookie-authenticated (partially trusted) at v0.3-v0.4; full
+  validation is a trust/resilience hardening item for v0.5 multi-tenant
+  scope. The fix shape (validate against atom / `{atom, [stack entries]}`
+  / binary; substitute `{error, malformed_reason}`) is documented here
+  for the v0.5 implementor.
