@@ -6,23 +6,18 @@
 //! [`ErpcHost`] decodes it, defers it, dispatches to the worker pool, builds
 //! the `{Res, return, Result}` exit term, and delivers it via `Node::exit`.
 //!
-//! ## What this asserts (and a known node-blocking limitation)
+//! ## What this asserts
 //!
-//! This test asserts the part `erly-erpc-host-blocking` owns end to end: a
-//! real OTP-issued erpc spawn request is decoded, dispatched, and produces
-//! exactly one drained result carrying the handler's return value. That
-//! exercises decode -> defer -> dispatch -> worker -> exit-term-build against a
-//! real OTP peer, which no mock can stand in for.
-//!
-//! It deliberately does NOT assert that the OTP caller's `erpc:call` unwraps
-//! the result, because that requires `erly-node-blocking` to send a remote
-//! `MONITOR_P_EXIT` when a spawn-accepted local pid exits (the OTP caller
-//! monitors the spawned process and reads the result from the `'DOWN'`
-//! reason). `erly-node-tokio` has this (`send_remote_monitor_down` /
-//! `accepted_spawn_monitor_fires_remote_down_on_exit`); `erly-node-blocking`
-//! does not yet -- its `propagate_exit_from_kill` fires DOWN only to LOCAL
-//! monitors. Closing that is layer-7 work outside this crate's scope; see the
-//! crate scope doc and the handoff notes.
+//! This test asserts the full erpc round-trip end to end: a real OTP-issued
+//! `erpc:call/4` lands as a `SPAWN_REQUEST`, is decoded, deferred, dispatched
+//! to the worker pool, and delivered back via `Node::exit`; and the OTP
+//! caller actually OBSERVES the handler's return value. The probe compares the
+//! `erpc:call` result against the handler's return and registers an `ok`
+//! sentinel only on a match -- so a green test proves the OTP caller unwrapped
+//! the result from the spawned process's `'DOWN'` reason
+//! (erpc.erl:305-310). That relies on `erly-node-blocking` emitting a remote
+//! `MONITOR_P_EXIT` when a spawn-accepted local pid exits, which it now does
+//! (`send_remote_monitor_down`, mirroring `erly-node-tokio`).
 //!
 //! Self-skips (returns early) when no BEAM toolchain / EPMD is available, per
 //! the project's `OtpFixture` discipline -- never `#[ignore]`.
@@ -218,16 +213,28 @@ fn real_otp_erpc_spawn_request_is_decoded_dispatched_and_drained() {
 
     let our_short = "erly_erpc_blocking";
     let our_name = node_name(&format!("{our_short}@127.0.0.1"));
+    let ok_sentinel = "erly_erpc_blocking_ok";
+    let error_sentinel = "erly_erpc_blocking_error";
 
-    // The probe issues a real erpc:call back into our node, then idles.
-    let erlang_source = r#"-module(erly_erpc_blocking_probe).
+    // The probe issues a real erpc:call back into our node and registers the
+    // ok sentinel ONLY if the call returns the handler's value -- proving the
+    // OTP caller observed the result via the spawned pid's 'DOWN' reason.
+    let erlang_source = format!(
+        r#"-module(erly_erpc_blocking_probe).
 -export([run/1]).
 
 run(Target) ->
-    catch erpc:call(Target, erlang, node, [], 5000),
-    receive _ -> ok after 60000 -> ok end."#;
+    Result = (catch erpc:call(Target, erlang, node, [], 5000)),
+    case Result of
+        blocking_ok ->
+            register({ok_sentinel}, self());
+        _ ->
+            register({error_sentinel}, self())
+    end,
+    receive _ -> ok after 60000 -> ok end."#,
+    );
     fixture
-        .compile_and_load(erlang_source)
+        .compile_and_load(&erlang_source)
         .expect("compile and load probe");
 
     // The handler records the decoded MFA it was asked to run, so we can assert
@@ -273,15 +280,22 @@ run(Target) ->
     )
     .expect("spawn probe");
 
-    // Drive the host until it drains the erpc result our handler produced.
+    // Drive the host until the OTP probe registers its ok sentinel -- which it
+    // does only when `erpc:call` returns the handler's value, proving the OTP
+    // caller observed the result through the spawned pid's MONITOR_P_EXIT
+    // 'DOWN' reason. The host must keep being pumped after the result drains so
+    // `Node::exit` fires the remote monitor-down to the waiting OTP caller.
     let deadline = Instant::now() + TIMEOUT;
     let mut total_drained = 0usize;
+    let mut ok_seen = false;
     while Instant::now() < deadline {
         total_drained += pump_host(&mut node, &mut host);
-        if total_drained >= 1 {
+        if fixture.wait_for_registered_name(ok_sentinel, Duration::from_millis(50)) {
+            ok_seen = true;
             break;
         }
     }
+    let error_seen = fixture.wait_for_registered_name(error_sentinel, Duration::from_millis(100));
     node.shutdown().ok();
 
     assert!(
@@ -291,5 +305,9 @@ run(Target) ->
     assert!(
         saw_calls.load(Ordering::SeqCst) >= 1,
         "handler never ran for the real OTP erpc spawn request"
+    );
+    assert!(
+        ok_seen,
+        "OTP erpc:call did not observe handler result; error sentinel seen: {error_seen}"
     );
 }
