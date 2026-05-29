@@ -91,6 +91,19 @@ A-tier (substrate; load-bearing foundation):
 B-tier (boot/config/logging; B1->B2, B3 parallel):
 - **B1** -- `dreamvm-application` (needs A1 to run `proc_lib`). See
   `docs/crates/dreamvm-application.md`.
+- **B1b** -- application-master-as-scheduler-process boot protocol. [landed]
+  Resolved B1's deferral #1 (the single hard G1 blocker): `start_application/2`
+  no longer runs the callback via synchronous `apply_fun` (which cannot park a
+  blocking receive). It redirects the caller into the BEAM-side
+  `dreamvm_app_master:boot/4` protocol -- the callback runs in a spawned master
+  process, so a real OTP app's `start/2` (`proc_lib:start_link(Sup)` + blocking
+  receive) parks/resumes normally. The master records `{ok, SupPid}` and the
+  start-type exit policy is now live (master<->controller link ->
+  `RunResult::NodeTerminated` on a `permanent`/`transient` master exit).
+  Scope-doc flipped to `ready`. Substrate touch points (additive): interp
+  redirect + `register_started/4`/`erlang:hibernate/0` intercepts; sched
+  `RunResult::NodeTerminated` + `apply_app_master_exit_policy`; controller
+  `master_exited`. See `docs/crates/dreamvm-application.md`.
 - **B2** -- `dreamvm-config` (depends on B1's env table). See
   `docs/crates/dreamvm-config.md`.
 - **B3** -- `dreamvm-logging` core. See

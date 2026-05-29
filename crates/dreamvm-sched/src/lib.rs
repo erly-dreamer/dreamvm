@@ -130,6 +130,18 @@ pub enum RunResult {
     ///
     /// The process is parked; it will be re-enqueued when a message arrives.
     Waiting(ErlPid),
+    /// A `permanent`/`transient` application's top supervisor (its application
+    /// master) exited abnormally, so the start-type policy takes the node down
+    /// (B1b). The term is the OTP `{application_terminated, App, Reason}`
+    /// shape. The driving loop stops and surfaces this; a real node maps it to
+    /// VM shutdown.
+    ///
+    /// OTP source: `application_controller:handle_info({'EXIT', Pid, Reason})`
+    /// returns `{stop, {application_terminated, AppName, Reason}}` for a
+    /// `permanent` app (or `transient` with a non-`normal` reason), which
+    /// terminates the `application_controller` `gen_server` and thus the node
+    /// (`application_controller.erl:1251`).
+    NodeTerminated(Term),
 }
 
 // ---------------------------------------------------------------------------
@@ -591,7 +603,16 @@ impl Scheduler {
                 // owned port. We close before `exit_process` so the port resources
                 // are freed before monitors/links see the death signal.
                 self.close_owned_ports(&erl_pid);
+                // B1b: a master exiting `normal` only takes the node down for a
+                // `permanent` app; check before exit_process consumes the pid.
+                let normal_atom = Term(dreamvm_term::Repr::Atom(
+                    self.atom_table.intern("normal").expect("atom table cap"),
+                ));
+                let node_down = self.apply_app_master_exit_policy(&erl_pid, &normal_atom);
                 self.table.exit_process(&erl_pid, ExitReason::Normal);
+                if let Some(reason) = node_down {
+                    return RunResult::NodeTerminated(reason);
+                }
                 RunResult::Exited(erl_pid, ExitReason::Normal, return_value)
             }
             Err(InterpError::WaitingForMessage { resume_ip }) => {
@@ -688,11 +709,23 @@ impl Scheduler {
                     // returns normally (`beam_emu.c:505-514`). Report it as
                     // `Exited` so callers (e.g. `run_entry`) see a successful
                     // exit rather than `Err`.
+                    // B1b: `exit(normal)` from a master only takes a permanent
+                    // app's node down.
+                    let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason_term);
                     self.table.exit_process(&erl_pid, ExitReason::Normal);
+                    if let Some(reason) = node_down {
+                        return RunResult::NodeTerminated(reason);
+                    }
                     RunResult::Exited(erl_pid, ExitReason::Normal, reason_term)
                 } else {
+                    // B1b: an abnormal master exit takes the node down for
+                    // permanent/transient apps (the start-type policy).
+                    let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason_term);
                     self.table
                         .exit_process(&erl_pid, ExitReason::Abnormal(reason_term));
+                    if let Some(reason) = node_down {
+                        return RunResult::NodeTerminated(reason);
+                    }
                     RunResult::Exception(erl_pid, InterpError::Exception(exc))
                 }
             }
@@ -724,6 +757,46 @@ impl Scheduler {
                 .close_ports_for_owner(pid.id() as u64, &handle);
         }
         // No tokio runtime: no ports can have been opened; nothing to close.
+    }
+
+    /// Apply the application start-type exit policy when a process exits (B1b).
+    ///
+    /// If `exited_pid` was an application master (linked to the
+    /// `application_controller`), the controller deregisters the app and
+    /// returns whether its start type takes the node down. When it does, this
+    /// returns `Some({application_terminated, App, Reason})` -- the OTP shape
+    /// the controller would `{stop, ...}` on (`application_controller.erl:1251`)
+    /// -- and the caller surfaces `RunResult::NodeTerminated`.
+    ///
+    /// `reason_term` is the master's exit reason (the supervisor's exit reason,
+    /// forwarded by `dreamvm_app_master:main_loop/1`).
+    fn apply_app_master_exit_policy(
+        &mut self,
+        exited_pid: &ErlPid,
+        reason_term: &Term,
+    ) -> Option<Term> {
+        let reason_atom = match &reason_term.0 {
+            dreamvm_term::Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
+            _ => None,
+        };
+        let (app_name, down) = self
+            .application_controller
+            .master_exited(exited_pid, reason_atom.as_deref())?;
+        if !down {
+            return None;
+        }
+        // OTP {application_terminated, AppName, Reason} -- the term the
+        // controller `{stop, ...}`s on (application_controller.erl:1251).
+        let atom = |s: &str| {
+            Term(dreamvm_term::Repr::Atom(
+                self.atom_table.intern(s).expect("atom table cap"),
+            ))
+        };
+        Some(Term(dreamvm_term::Repr::Tuple(vec![
+            atom("application_terminated"),
+            atom(&app_name),
+            reason_term.clone(),
+        ])))
     }
 
     /// Drain pending wakeups from `ProcessTable` into the run pool.
@@ -1086,6 +1159,10 @@ impl Scheduler {
                 // parked process is woken when its mailbox receives a
                 // matching message (via ProcessTable::send + Pool::wake).
                 RunResult::Waiting(_) => continue,
+                // B1b: a permanent/transient app's master died and the
+                // start-type policy takes the node down. Stop driving and
+                // surface it; a real node maps this to VM shutdown.
+                nt @ RunResult::NodeTerminated(_) => return nt,
             }
         }
     }
@@ -1161,6 +1238,15 @@ impl Scheduler {
                 }
                 RunResult::Yielded(_) => continue,
                 RunResult::Waiting(_) => continue,
+                // B1b: the node went down (a permanent/transient app's master
+                // died). Surface it as an exit-class exception carrying the
+                // `{application_terminated, App, Reason}` term so the driving
+                // call returns an error rather than silently draining.
+                RunResult::NodeTerminated(reason) => {
+                    return Err(InterpError::Exception(dreamvm_error::Exception::exit(
+                        reason,
+                    )));
+                }
             }
         }
     }
@@ -1470,6 +1556,89 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // B1b: the start-type exit policy fires scheduler-side.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn permanent_app_master_exit_takes_node_down() {
+        // B1b: when a process registered as a `permanent` application's master
+        // exits, the scheduler's start-type policy returns NodeTerminated with
+        // the OTP {application_terminated, App, Reason} shape. (A permanent app
+        // takes the node down on ANY exit, including normal -- OTP
+        // application_controller.erl:1249-1251.)
+        use dreamvm_application::StartType;
+        let atom_table = AtomTable::default();
+        let (module, _func_idx) = trivial_module(&atom_table, "permmaster", 0);
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        let entry = sched.spawn(
+            module.clone(),
+            EntryPoint {
+                function: sched.atom_table.intern("run").unwrap(),
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        // Register the spawned process as the master of a permanent app.
+        {
+            let (ctrl, _ets) = sched.application_env_mut();
+            // top_sup pid is irrelevant for the master-exit verdict.
+            ctrl.record_started("myapp", StartType::Permanent, entry.clone(), entry.clone());
+        }
+        // Drive: the master returns normally; the permanent policy takes the
+        // node down.
+        let result = sched.run_one();
+        match result {
+            RunResult::NodeTerminated(reason) => {
+                // {application_terminated, myapp, normal}
+                if let dreamvm_term::Repr::Tuple(elems) = &reason.0 {
+                    assert_eq!(elems.len(), 3);
+                    assert!(
+                        matches!(&elems[0].0, dreamvm_term::Repr::Atom(a)
+                            if a.atom().as_str() == "application_terminated"),
+                        "tag must be application_terminated, got {reason:?}"
+                    );
+                    assert!(
+                        matches!(&elems[1].0, dreamvm_term::Repr::Atom(a)
+                            if a.atom().as_str() == "myapp"),
+                        "app name must be myapp, got {reason:?}"
+                    );
+                } else {
+                    panic!("NodeTerminated reason must be a 3-tuple, got {reason:?}");
+                }
+            }
+            other => panic!("permanent master exit must yield NodeTerminated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn temporary_app_master_exit_does_not_take_node_down() {
+        // A `temporary` app's master exiting does NOT take the node down: the
+        // process exits normally and the scheduler reports Exited, not
+        // NodeTerminated (OTP application_controller.erl:1243-1245).
+        use dreamvm_application::StartType;
+        let atom_table = AtomTable::default();
+        let (module, _func_idx) = trivial_module(&atom_table, "tempmaster", 0);
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        let entry = sched.spawn(
+            module.clone(),
+            EntryPoint {
+                function: sched.atom_table.intern("run").unwrap(),
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        {
+            let (ctrl, _ets) = sched.application_env_mut();
+            ctrl.record_started("tmp", StartType::Temporary, entry.clone(), entry.clone());
+        }
+        let result = sched.run_one();
+        assert!(
+            matches!(result, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &entry),
+            "temporary master exit must be a normal Exited, got {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // Test: Scheduler::spawn enqueues a runnable task; pid returned
     // -----------------------------------------------------------------------
 
@@ -1661,6 +1830,7 @@ mod tests {
                 RunResult::Yielded(_) => {}
                 RunResult::Exception(_, err) => panic!("unexpected exception: {:?}", err),
                 RunResult::Waiting(_) => {}
+                RunResult::NodeTerminated(r) => panic!("unexpected node termination: {:?}", r),
             }
         }
 

@@ -1,7 +1,7 @@
 # dreamvm-application
 
-Status: in progress
-Milestone: v0.5 (B1)
+Status: ready
+Milestone: v0.5 (B1, B1b)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -120,13 +120,15 @@ start order and drives `application:start/1` per entry.
 
 The controller is a pure state machine over the process table + ETS registry;
 it deliberately does **not** depend on `dreamvm-interp` or `dreamvm-sched`.
-The interpreter (which depends on this crate) drives the `Mod:start/2`
-re-entry and threads the controller into the per-slot context, keeping the
-dependency edge one-way. The deferred application-master-as-scheduler-process
-work (below) is what would pull in the scheduler / runtime primitives; the
-as-built B1 surface does not, so the bif-trait/macro, `erly-app-runtime-tokio`,
-`erly-boot-script`, and `erly-childspec` deps the earlier plan anticipated are
-not present.
+The interpreter (which depends on this crate) drives the boot redirect and
+threads the controller into the per-slot context, keeping the dependency edge
+one-way. The B1b application-master protocol (below) runs as **BEAM code**
+(`dreamvm_app_master.beam`), not a new Rust runtime dependency: the only
+substrate additions are the interpreter's redirect into `boot/4` + the
+`register_started/4` intercept, and the scheduler's start-type exit-policy seam
+(`master_exited` -> `NodeTerminated`). So the bif-trait/macro,
+`erly-app-runtime-tokio`, `erly-boot-script`, and `erly-childspec` deps the
+earlier plan anticipated are still not present.
 
 ## Design as built (B1)
 
@@ -147,28 +149,79 @@ B2 calls) and any code reading `ac_tab` through the `ets:*` BIFs observe the
 same store. B1 owns the table lifecycle; B2 (`dreamvm-config`) owns the
 user-facing `application:get_env/set_env/...` BIFs.
 
-`start_application/2` runs the callback `Mod:start(Type, StartArgs)` via
-synchronous interpreter re-entry (`BifProcess::apply_fun`) and records the
-`{ok, SupPid}` it returns, with the controller pid as the (folded) application
-master / link target. The start type drives `exit_takes_node_down`.
+## Design as built (B1b): the application-master boot protocol
+
+`start_application/2` does **not** run the callback `Mod:start/2` synchronously.
+A real OTP app's `start/2` does `proc_lib:start_link(Sup, ...)` -- it SPAWNS its
+top supervisor and BLOCKS on the spawned child's init ack. A blocking receive
+reached from inside `apply_fun`'s native re-entry cannot park, so it surfaced as
+an interpreter fault (the B1 deferral). Mirroring OTP's `application_master`,
+the controller now starts the callback in its **own process**:
+
+- For a callback app, `start_application/2`'s interception REDIRECTS the calling
+  process into `dreamvm_app_master:boot(App, Mod, Type, Args)` -- a DREAM-shipped
+  BEAM module (`dreamvm_app_master.beam`). `boot/4` `spawn_link`s a master
+  process that runs `Mod:start(Type, Args)` directly and blocks awaiting the
+  master's ack. Because the master is a real scheduler process, the callback's
+  `proc_lib:start_link` + receive (and the supervisor's gen_server init) all
+  park and resume normally.
+- On `{ok, SupPid}` the master calls `application_controller:register_started(
+  App, Type, MasterPid, SupPid)` -- a second intercept that records the started
+  app and LINKS the master to the controller -- then acks the caller (so
+  `start_application/2` returns `ok`) and enters its main loop linked to the
+  supervisor. This mirrors `application_master:init/3` ->
+  `gen_server:cast({application_started, ...})` (`application_master.erl:143`,
+  `application_controller.erl:993`).
+
+The start-type exit policy is now **live**, wired scheduler-side. The master is
+linked to the controller; when it exits (e.g. the top supervisor crashed and the
+master forwards the EXIT), the scheduler's `apply_app_master_exit_policy` calls
+`ApplicationController::master_exited`, which finds the started app *by master
+pid*, deregisters it, and returns the `StartType::exit_takes_node_down` verdict.
+A `permanent` app (or `transient` with a non-`normal` reason) yields
+`RunResult::NodeTerminated({application_terminated, App, Reason})`; a real node
+maps that to VM shutdown. This mirrors
+`application_controller:handle_info({'EXIT', Pid, Reason})`
+(`application_controller.erl:1230`).
+
+> **Note for whoever makes the controller a real process.** The
+> master<->controller link established by `register_started/4` is currently
+> *decorative* for the exit policy: `apply_app_master_exit_policy` scans the
+> `started` list by master pid on *every* process exit, so node-down does not
+> depend on the link. The link only enqueues an (inert) exit signal into the
+> controller's **taskless, non-runnable placeholder** process -- safe today
+> purely because `Pool::wake` skips a process with no Task. If a future chunk
+> gives the controller a real Task (an `application_controller` `gen_server`
+> loop), that link would start cascading abnormal master exits *into* it.
+> Revisit the link then -- either have the controller's loop handle the
+> `{'EXIT', ...}` (the OTP shape) and drive the policy from there, or keep the
+> by-master-pid scan and drop the link. The link is kept now (not dropped)
+> because it is the OTP-faithful structure and the controller-as-process work is
+> a known later step; the scan is the actual mechanism.
+
+Production note: the boot path resolves `dreamvm_app_master` from the loaded
+module table, surfacing `undef` (loud) if it is absent. Auto-preloading the
+module on a running node rides along with `dreamvm-code-server`'s module-load
+path (D1); tests load it explicitly alongside the other behaviour fixtures.
 
 ## Definition of done
 
 - [x] `application_controller` registered process tracking loaded/started apps.
-- [~] `application:start/1,2` boot path drives the app callback `start/2`.
-      `start_application/2` runs `Mod:start/2` and records `{ok, SupPid}`;
-      end-to-end through `application:load/1` + `which_applications` +
-      `get_env` + `stop` is tested with a real OTP `application.beam` + a real
-      callback (`b1_app_driver`/`b1_simple_app`). Two gaps, both with engineering
-      reasons (see Deferred):
-      (a) the on-disk `.app`-file path of `application:start/1`
-      (`ensure_loaded` -> `code:where_is_file`) is `dreamvm-code-server` (D1)
-      territory; B1's boot uses the in-memory `{application, Name, Keys}`
-      resource term, which `application:load/1` accepts without disk I/O;
-      (b) running a callback whose `start/2` *spawns and synchronises* with a
-      child (a real supervisor tree via `proc_lib:start_link`) needs the
-      application-master-as-scheduler-process protocol, not synchronous
-      `apply_fun` re-entry.
+- [x] `application:start/1,2` boot path drives the app callback `start/2`.
+      **(B1b)** `start_application/2` redirects the caller into the
+      `dreamvm_app_master:boot/4` protocol, which spawns the callback as a real
+      scheduler process and records `{ok, SupPid}` via `register_started/4`.
+      Covered end-to-end two ways: `b1_app_driver`/`b1_simple_app` (a
+      non-spawning callback) and `b1b_app_driver`/`b1b_sup_app` (a callback
+      whose `start/2` SPAWNS a supervisor that blocks-then-acks -- the
+      `b1b_application_boot_spawning_supervisor` test proves the callback's
+      blocking receive parks + resumes WITHOUT faulting, booting to
+      `{ok, SupPid}` and showing `running`). One remaining gap, with an
+      engineering reason (see Deferred): the on-disk `.app`-file path of
+      `application:start/1` (`ensure_loaded` -> `code:where_is_file`) is
+      `dreamvm-code-server` (D1) territory; the boot uses the in-memory
+      `{application, Name, Keys}` resource term, which `application:load/1`
+      accepts without disk I/O.
 - [x] `application:stop/1`, `which_applications/0`, `loaded_applications/0`,
       `load/1,2`, `unload/1`, `is_running/1`, `get_env/2,3`, `set_env/3,4`,
       `unset_env/2`, `get_all_env/1`, `get_key/2`. (`get_key/2` covers the
@@ -183,9 +236,14 @@ master / link target. The start type drives `exit_takes_node_down`.
       Key}, Val}` shape is the accessor `dreamvm-config` (B2) reads/writes.
 - [x] Start-type exit policy (`permanent`/`transient`/`temporary`):
       `StartType::exit_takes_node_down` + `ApplicationController::exit_takes_node_down`
-      encode the OTP policy; unit-tested. The wiring that *acts* on the verdict
-      (linking the master to the controller and halting the node) is the
-      application-master-process work deferred below.
+      encode the OTP policy; unit-tested. **(B1b)** The wiring that *acts* on the
+      verdict is now live: `register_started/4` links the master to the
+      controller, and `ApplicationController::master_exited` +
+      `Scheduler::apply_app_master_exit_policy` halt the node
+      (`RunResult::NodeTerminated`) on a `permanent`/`transient` master exit.
+      Covered by `permanent_app_master_exit_takes_node_down` and
+      `temporary_app_master_exit_does_not_take_node_down` (dreamvm-sched) and the
+      `master_exited_*` controller unit tests.
 - [x] Needs binary matching (chunk A1) to run `proc_lib`-based behaviour
       modules; sequenced after A1 (merged).
 - [x] Differential-equivalent oracle coverage for started/loaded views +
@@ -203,36 +261,35 @@ master / link target. The start type drives `exit_takes_node_down`.
       over the constructed-term unit tests.)
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers,
       verify-fixtures).
-- [~] Scope doc flipped: kept `Status: in progress` because the application
-      master + supervisor-tree boot is deferred (below), not yet `ready`.
+- [x] Scope doc flipped to `ready`: the application-master protocol +
+      supervisor-tree boot + live start-type exit policy landed in B1b. The only
+      remaining out-of-crate dependency is the on-disk `.app` path (D1).
 
-## Open questions (resolved in B1)
+## Open questions (resolved in B1 / B1b)
 
 - *Whether the application master needs a dedicated Rust process or can be
-  folded into the controller's link table.* **Resolved: folded, at B1.** The
-  synchronous boot path records the controller pid as the master/link target
-  (`StartedApp.master`). A dedicated master *process* is only required to drive
-  the spawn-and-synchronise supervisor handshake and to *act* on the start-type
-  verdict (link the top supervisor, halt the node on a `permanent` exit) -- that
-  is the deferred work below. Until then the two-process master/group-leader
-  shape is not built.
+  folded into the controller's link table.* **Resolved: a real process, at
+  B1b.** B1 folded the master into the controller's link table for the
+  non-spawning case. B1b makes the master a real DREAM process
+  (`dreamvm_app_master:master_init/5`) so the spawn-and-synchronise supervisor
+  handshake parks/resumes, and so the master<->controller link drives the live
+  start-type exit policy. The master is a single process (group-leader / I/O
+  forwarding is not built -- the acceptance does not exercise application I/O
+  redirection).
 
-## Deferred (with engineering reason) -- B1 follow-up
+## Done (B1b) -- the former B1 follow-up
 
 - **Application-master-as-scheduler-process (supervisor-tree boot + live exit
-  policy).** A callback `start/2` that starts a real supervisor blocks in a
-  synchronous receive waiting for the spawned child's `init` ack
-  (`proc_lib:start_link` -> spawn + sync). DREAM runs the callback via
-  `apply_fun` interpreter re-entry, which executes on the calling process's
-  stack and cannot park-and-resume it to let the scheduler run the spawned
-  child -- a `WaitingForMessage` from inside `apply_fun` surfaces as an interp
-  fault. Driving it requires spawning the callback as a real scheduler process
-  (the application master), parking the `start_application` caller, and waking
-  it with the result -- i.e. a `gen_server:call`-from-native protocol. That
-  async-call-from-native primitive does not exist in the substrate yet (the same
-  gap any native code that must block on a BEAM reply hits). Engineering reason:
-  the primitive is shared substrate, larger than B1's scope, and the
-  controller + env + intercept surface is independently complete and testable
-  without it; the boot path is proven with a non-spawning callback. Sequence the
-  master-process protocol as a B1 follow-up once the async-call-from-native
-  primitive lands.
+  policy).** Resolved without the speculative "async-call-from-native"
+  primitive the B1 deferral anticipated: rather than blocking native code on a
+  BEAM reply, the `start_application/2` interception REDIRECTS the calling
+  process into a BEAM protocol (`dreamvm_app_master:boot/4`). The callback runs
+  in a spawned master process, so every blocking receive in the chain
+  (`proc_lib:start_link`, the supervisor's gen_server init, the master's own
+  init_loop) parks and resumes as normal scheduler processes -- no native stack
+  is ever blocked. The master records `{ok, SupPid}` via
+  `register_started/4` (which also links the master to the controller) and the
+  scheduler applies the start-type exit policy on the master's exit
+  (`master_exited` -> `RunResult::NodeTerminated`). One small shared-substrate
+  addition fell out of this: `erlang:hibernate/0` (gen_server's `loop_hibernate`
+  calls it; `gen_server.erl:2338`) is now intercepted as a park-on-receive.

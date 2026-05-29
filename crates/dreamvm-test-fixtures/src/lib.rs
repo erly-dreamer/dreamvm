@@ -28,6 +28,19 @@
 //! - `g1_supervisor` -- one_for_one supervisor wrapping g1_crasher.
 //! - `g1_app`      -- OTP application callback that starts g1_supervisor.
 //!
+//! ## v0.5 B1b fixtures: the application-master boot protocol
+//!
+//! - `dreamvm_app_master` -- DREAM's mirror of OTP `application_master`: the
+//!   `boot/4` protocol the `start_application/2` interception redirects into.
+//! - `b1b_sup_app`     -- application callback whose `start/2` SPAWNS a
+//!   supervisor that blocks-then-acks (`g1_supervisor_drv:start_link/0`).
+//! - `b1b_app_driver`  -- boots `b1b_sup_app` through the master protocol and
+//!   asserts which_applications/stop (proves the blocking receive parks).
+//! - `b1b_badboot_app` / `b1b_badboot_driver` -- crash-before-ack regression:
+//!   a callback returning `{ok, not_a_pid}` makes the master EXIT abnormally
+//!   before acking; `boot/4`'s `trap_exit` must catch it and return
+//!   `{error, _}` rather than killing the booting process.
+//!
 //! OTP behaviour modules (source: OTP 28.3 stdlib + kernel ebin):
 //! - `gen_server`, `gen`, `proc_lib`, `supervisor`, `gen_statem`
 //! - `application`, `code`, `error_logger`, `logger`
@@ -79,6 +92,21 @@ static B1_APP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/b1_app_driver.bea
 // v0.5 B1 minimal application callback (start/2 -> {ok, self()}; no supervisor
 // spawn-and-sync handshake).
 static B1_SIMPLE_APP_BEAM: &[u8] = include_bytes!("../fixtures/b1_simple_app.beam");
+// v0.5 B1b: DREAM's application_master boot protocol (mirrors OTP
+// application_master.erl) -- spawns the master, runs the callback, awaits the
+// init ack, records the start, applies the start-type exit policy.
+static DREAMVM_APP_MASTER_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_app_master.beam");
+// v0.5 B1b spawning-supervisor application callback (start/2 ->
+// g1_supervisor:start_link/0; SPAWNS + blocks-then-acks).
+static B1B_SUP_APP_BEAM: &[u8] = include_bytes!("../fixtures/b1b_sup_app.beam");
+// v0.5 B1b boot driver: application:start of the spawning-supervisor app
+// through the application_master protocol; proves the blocking receive parks.
+static B1B_APP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/b1b_app_driver.beam");
+// v0.5 B1b crash-before-ack regression: a callback returning {ok, NotAPid} so
+// the master EXITs abnormally before acking; boot/4's trap_exit must catch the
+// link death and return {error, _} rather than faulting the booting process.
+static B1B_BADBOOT_APP_BEAM: &[u8] = include_bytes!("../fixtures/b1b_badboot_app.beam");
+static B1B_BADBOOT_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/b1b_badboot_driver.beam");
 
 // ---------------------------------------------------------------------------
 // v0.4 A1a opcode-coverage fixtures.
@@ -262,6 +290,11 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // v0.5 B1 application boot driver + minimal callback.
         "b1_app_driver" => B1_APP_DRIVER_BEAM,
         "b1_simple_app" => B1_SIMPLE_APP_BEAM,
+        "dreamvm_app_master" => DREAMVM_APP_MASTER_BEAM,
+        "b1b_sup_app" => B1B_SUP_APP_BEAM,
+        "b1b_app_driver" => B1B_APP_DRIVER_BEAM,
+        "b1b_badboot_app" => B1B_BADBOOT_APP_BEAM,
+        "b1b_badboot_driver" => B1B_BADBOOT_DRIVER_BEAM,
         // v0.4 A1a opcode-coverage fixtures.
         "jump_test" => JUMP_TEST_BEAM,
         "function_clause_test" => FUNCTION_CLAUSE_TEST_BEAM,
@@ -351,6 +384,10 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "arith",
         "b1_app_driver",
         "b1_simple_app",
+        "b1b_app_driver",
+        "b1b_badboot_app",
+        "b1b_badboot_driver",
+        "b1b_sup_app",
         "bignum_arith",
         "bignum_inline",
         "bignum_literal",
@@ -358,6 +395,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bin_match",
         "compare",
         "cons_ops_test",
+        "dreamvm_app_master",
         "ets_basic_test",
         "exceptions",
         "factorial",
@@ -558,10 +596,15 @@ mod tests {
             "arith",
             "b1_app_driver",
             "b1_simple_app",
+            "b1b_app_driver",
+            "b1b_badboot_app",
+            "b1b_badboot_driver",
+            "b1b_sup_app",
             "bignum_arith",
             "bignum_literal",
             "compare",
             "cons_ops_test",
+            "dreamvm_app_master",
             "ets_basic_test",
             "exceptions",
             "factorial",

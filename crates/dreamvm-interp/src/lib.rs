@@ -16,7 +16,6 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
-use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::Exception;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_ir::{DreamModule, FReg, Instruction, Label, Operand, Register};
@@ -804,12 +803,35 @@ fn system_limit_exception() -> Exception {
 /// `ProcessBifCtx`. The `{ok, SupPid}` result is parsed and recorded via
 /// `ApplicationController::record_started`, mirroring OTP's
 /// `application_master:start_link` + `gen_server:cast({application_started,...})`.
+/// The outcome of an `application_controller:*` interception.
+///
+/// Most clauses are synchronous and produce a [`Value`](Self::Value) (placed
+/// in `X[0]`) or [`Raise`](Self::Raise) an exception. `start_application/2`
+/// with a callback module is asynchronous: it [`Redirect`](Self::Redirect)s
+/// the calling process into the `dreamvm_app_master:boot/4` BEAM protocol so
+/// the callback's `proc_lib:start_link`/`receive` park-and-resume on a real
+/// scheduler process (B1b -- the fix for the apply_fun-cannot-park deferral).
+enum AcOutcome {
+    /// Synchronous result -> `X[0]`.
+    Value(Term),
+    /// Synchronous failure -> raise.
+    Raise(Exception),
+    /// Redirect the caller into a loaded MFA (a local-style call). The
+    /// dispatch site loads `args` into `X[0..]` and jumps to `entry_ip` in
+    /// `module`, pushing/popping the return frame per the call shape.
+    Redirect {
+        module: Arc<DreamModule>,
+        entry_ip: usize,
+        args: Vec<Term>,
+    },
+}
+
 fn dispatch_application_controller<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     ctx: &mut ProcessBifCtx<'_>,
     func_name: &str,
     arity: u32,
-) -> Option<Result<Term, Exception>> {
+) -> Option<AcOutcome> {
     // The controller must be present for any interception. Without it we let
     // the call fall through to module_table (returns None).
     ctx.application.as_ref()?;
@@ -821,37 +843,43 @@ fn dispatch_application_controller<P: SchedulingPolicy>(
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
     let ok = || atom("ok");
 
+    // Wrap a synchronous `Result<Term, Exception>` clause into an `AcOutcome`.
+    let sync = |r: Result<Term, Exception>| match r {
+        Ok(t) => AcOutcome::Value(t),
+        Err(e) => AcOutcome::Raise(e),
+    };
+
     match (func_name, arity) {
         ("which_applications", 0) => {
             let ctrl = ctx.application.as_ref().unwrap();
-            Some(Ok(ctrl.which_applications(ctx.atom_table)))
+            Some(AcOutcome::Value(ctrl.which_applications(ctx.atom_table)))
         }
         ("loaded_applications", 0) => {
             let ctrl = ctx.application.as_ref().unwrap();
-            Some(Ok(ctrl.loaded_applications(ctx.atom_table)))
+            Some(AcOutcome::Value(ctrl.loaded_applications(ctx.atom_table)))
         }
         ("is_running", 1) => {
             let name = atom_name_of(&args[0])?;
             let ctrl = ctx.application.as_ref().unwrap();
-            Some(Ok(atom(if ctrl.is_running(&name) {
+            Some(AcOutcome::Value(atom(if ctrl.is_running(&name) {
                 "true"
             } else {
                 "false"
             })))
         }
-        ("load_application", 1) => Some(handle_load_application(ctx, &args[0])),
+        ("load_application", 1) => Some(sync(handle_load_application(ctx, &args[0]))),
         ("unload_application", 1) => {
             let name = atom_name_of(&args[0])?;
             let ets = ctx.ets_registry.as_deref_mut()?;
             let ctrl = ctx.application.as_mut().unwrap();
             ctrl.unload(&name, ets, ctx.atom_table);
-            Some(Ok(ok()))
+            Some(AcOutcome::Value(ok()))
         }
         ("get_env", 2) => {
             let name = atom_name_of(&args[0])?;
             let ets = ctx.ets_registry.as_deref()?;
             let ctrl = ctx.application.as_ref().unwrap();
-            Some(Ok(
+            Some(AcOutcome::Value(
                 match ctrl.get_env(&name, &args[1], ets, ctx.atom_table) {
                     Some(val) => Term(Repr::Tuple(vec![ok(), val])),
                     None => atom("undefined"),
@@ -862,38 +890,45 @@ fn dispatch_application_controller<P: SchedulingPolicy>(
             let name = atom_name_of(&args[0])?;
             let ets = ctx.ets_registry.as_deref()?;
             let ctrl = ctx.application.as_ref().unwrap();
-            Some(Ok(ctrl
-                .get_env(&name, &args[1], ets, ctx.atom_table)
-                .unwrap_or_else(|| args[2].clone())))
+            Some(AcOutcome::Value(
+                ctrl.get_env(&name, &args[1], ets, ctx.atom_table)
+                    .unwrap_or_else(|| args[2].clone()),
+            ))
         }
         ("get_all_env", 1) => {
             let name = atom_name_of(&args[0])?;
             let ets = ctx.ets_registry.as_deref()?;
             let ctrl = ctx.application.as_ref().unwrap();
-            Some(Ok(ctrl.get_all_env(&name, ets, ctx.atom_table)))
+            Some(AcOutcome::Value(ctrl.get_all_env(
+                &name,
+                ets,
+                ctx.atom_table,
+            )))
         }
         ("get_key", 2) => {
             let name = atom_name_of(&args[0])?;
             let key = atom_name_of(&args[1])?;
             let ctrl = ctx.application.as_ref().unwrap();
-            Some(Ok(match ctrl.get_key(&name, &key, ctx.atom_table) {
-                Some(val) => Term(Repr::Tuple(vec![ok(), val])),
-                None => atom("undefined"),
-            }))
+            Some(AcOutcome::Value(
+                match ctrl.get_key(&name, &key, ctx.atom_table) {
+                    Some(val) => Term(Repr::Tuple(vec![ok(), val])),
+                    None => atom("undefined"),
+                },
+            ))
         }
         ("set_env", 3) => {
             let name = atom_name_of(&args[0])?;
             let ets = ctx.ets_registry.as_deref_mut()?;
             let ctrl = ctx.application.as_mut().unwrap();
             ctrl.set_env(&name, args[1].clone(), args[2].clone(), ets, ctx.atom_table);
-            Some(Ok(ok()))
+            Some(AcOutcome::Value(ok()))
         }
         ("unset_env", 2) => {
             let name = atom_name_of(&args[0])?;
             let ets = ctx.ets_registry.as_deref_mut()?;
             let ctrl = ctx.application.as_mut().unwrap();
             ctrl.unset_env(&name, &args[1], ets, ctx.atom_table);
-            Some(Ok(ok()))
+            Some(AcOutcome::Value(ok()))
         }
         ("stop_application", 1) => {
             let name = atom_name_of(&args[0])?;
@@ -903,11 +938,19 @@ fn dispatch_application_controller<P: SchedulingPolicy>(
             // a full implementation; B1 records the deregistration so
             // which_applications no longer lists it. Returns ok per OTP.
             ctrl.stop_application(&name);
-            Some(Ok(ok()))
+            Some(AcOutcome::Value(ok()))
         }
         ("start_application", 2) => {
             Some(handle_start_application(process, ctx, &args[0], &args[1]))
         }
+        // B1b: `dreamvm_app_master:master_init/5` calls this once it has run the
+        // callback `Mod:start/2` and parsed `{ok, SupPid}`. It records the
+        // started app against the controller and links the master to the
+        // controller so the start-type exit policy fires when the master dies.
+        // Args: (App, Type, MasterPid, SupPid). Returns `ok`.
+        ("register_started", 4) => Some(sync(handle_register_started(
+            ctx, &args[0], &args[1], &args[2], &args[3],
+        ))),
         _ => None,
     }
 }
@@ -957,21 +1000,33 @@ fn handle_load_application(ctx: &mut ProcessBifCtx<'_>, arg: &Term) -> Result<Te
     if newly { Ok(ok) } else { Ok(already(&name)) }
 }
 
-/// `application_controller:start_application/2` (B1). Drives the callback
-/// `Mod:start/2` via `apply_fun` re-entry; see [`dispatch_application_controller`].
+/// `application_controller:start_application/2` (B1 / B1b).
+///
+/// B1b: a callback whose `start/2` spawns a supervisor and blocks on its init
+/// ack cannot be run on the caller's native stack (`apply_fun` cannot park a
+/// `WaitingForMessage`). Instead, the calling process is REDIRECTED into the
+/// `dreamvm_app_master:boot(App, Mod, Type, Args)` BEAM protocol -- a real
+/// scheduler process spawns the master, runs the callback, and parks/resumes
+/// like any other process. The master records the result via
+/// `register_started/4`. See `dreamvm_app_master.erl` and the
+/// `dreamvm-application` scope doc.
+///
+/// OTP source: `application_controller:start_application/2` ->
+/// `spawn_starter` -> `application_master:start_link/2`
+/// (`application_controller.erl:1442`, `application_master.erl:158`).
 fn handle_start_application<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     ctx: &mut ProcessBifCtx<'_>,
     app_arg: &Term,
     type_arg: &Term,
-) -> Result<Term, Exception> {
+) -> AcOutcome {
     use dreamvm_application::{StartOutcome, StartType};
 
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
     let ok = atom("ok");
 
     let Some(app) = atom_name_of(app_arg) else {
-        return Err(Exception::badarg_no_interner());
+        return AcOutcome::Raise(Exception::badarg_no_interner());
     };
     let start_type = atom_str(type_arg)
         .and_then(StartType::from_atom)
@@ -988,88 +1043,118 @@ fn handle_start_application<P: SchedulingPolicy>(
     };
     let outcome = match outcome {
         Ok(o) => o,
-        Err(e) => return Ok(e.to_error_term(ctx.atom_table)),
+        Err(e) => return AcOutcome::Value(e.to_error_term(ctx.atom_table)),
     };
 
     let (module, start_args) = match outcome {
         StartOutcome::AlreadyRunning => {
             // OTP: {error, {already_started, App}}.
-            return Ok(Term(Repr::Tuple(vec![
+            return AcOutcome::Value(Term(Repr::Tuple(vec![
                 atom("error"),
                 Term(Repr::Tuple(vec![atom("already_started"), atom(&app)])),
             ])));
         }
-        StartOutcome::NoCallback => return Ok(ok),
+        StartOutcome::NoCallback => return AcOutcome::Value(ok),
         StartOutcome::RunCallback {
             module, start_args, ..
         } => (module, start_args),
     };
 
-    // Phase 2: run `Mod:start(Type, StartArgs)` via apply_fun (interpreter
-    // re-entry). `apply_fun` resolves a closure by its entry *label*, not by
-    // MFA (external-fun MFA resolution lives only in the `call_fun` opcode), so
-    // we resolve the callback module's `start/2` entry label from the module
-    // table and build a local-style closure pointing at it.
-    let start_atom = ctx
+    // Phase 2 (B1b): redirect the caller into `dreamvm_app_master:boot/4`.
+    // Resolve the master module + its boot/4 entry IP from the module table.
+    let boot_atom = ctx
         .atom_table
-        .intern("start")
-        .expect("atom table cap interning start/2");
-    let entry_label = ctx
-        .module_table
-        .as_ref()
-        .and_then(|mt| mt.get(&module))
-        .and_then(|m| {
-            m.functions
-                .iter()
-                .find(|f| f.name == start_atom && f.arity == 2)
-                .map(|f| f.entry.0)
-        });
-    let Some(fun_label) = entry_label else {
-        // The callback module is not loaded or has no start/2 -> undef
-        // (OTP raises `undef` when the application callback module's start/2
-        // is missing). Surface as {error, {Mod, ...}} would mask the cause;
-        // raise undef so the failure is loud, matching C BEAM.
-        return Err(Exception::error(atom("undef")));
-    };
-    let callback_fun = Term::fun(FunClosure {
-        module: module.clone(),
-        function: start_atom,
-        arity: 2,
-        fun_label,
-        env: Vec::new(),
-        index: 0,
-        old_uniq: 0,
-        kind: dreamvm_term::FunKind::Local,
-        creator: None,
+        .intern("boot")
+        .expect("atom table cap interning boot/4");
+    let master_mod_idx = ctx
+        .atom_table
+        .intern("dreamvm_app_master")
+        .expect("atom table cap interning dreamvm_app_master");
+
+    let resolved = ctx.module_table.as_ref().and_then(|mt| {
+        let m = mt.get(&master_mod_idx)?;
+        let entry = m
+            .functions
+            .iter()
+            .find(|f| f.name == boot_atom && f.arity == 4)
+            .map(|f| f.entry)?;
+        let ip = *m.label_offsets.get(&entry)?;
+        Some((Arc::clone(m), ip))
     });
-    let type_atom = atom(start_type.as_atom_str());
-    let call_args = [type_atom, start_args];
 
-    let ret = process.apply_fun(&callback_fun, &call_args, Some(ctx))?;
-
-    // Phase 3: parse {ok, SupPid} | {ok, SupPid, _State}; record the started
-    // app. OTP's application_master links SupPid to the controller and casts
-    // {application_started,...}; B1 records the link target (controller pid)
-    // and the top supervisor pid.
-    let top_sup = match parse_start_ok(&ret) {
-        Some(pid) => pid,
-        None => {
-            // {error, Reason} from the callback propagates verbatim; any other
-            // shape is a bad return (OTP: {error,{bad_return,...}}).
-            if is_error_tuple(&ret) {
-                return Ok(ret);
-            }
-            return Ok(Term(Repr::Tuple(vec![
-                atom("error"),
-                Term(Repr::Tuple(vec![atom("bad_return"), ret])),
-            ])));
-        }
+    let Some((master_module, entry_ip)) = resolved else {
+        // The application_master module is not loaded -> undef. The boot
+        // protocol module is a DREAM-shipped fixture; its absence is a wiring
+        // bug, surfaced loud (matching how a missing callback module surfaces).
+        return AcOutcome::Raise(Exception::error(atom("undef")));
     };
+
+    // Build boot(App, Mod, Type, StartArgs).
+    let module_atom = Term(Repr::Atom(module));
+    let type_atom = atom(start_type.as_atom_str());
+    let boot_args = vec![atom(&app), module_atom, type_atom, start_args];
+
+    // The redirect site loads boot_args into X[0..4] and jumps; the process's
+    // own x_regs are mutated there, not here.
+    let _ = process; // process state is updated at the redirect site.
+    AcOutcome::Redirect {
+        module: master_module,
+        entry_ip,
+        args: boot_args,
+    }
+}
+
+/// `application_controller:register_started/4` (B1b). Called by
+/// `dreamvm_app_master:master_init/5` once the callback `Mod:start/2` returned
+/// `{ok, SupPid}`. Records the started application against the controller and
+/// LINKS the application master to the controller process so the master's exit
+/// triggers the start-type exit policy (see the scheduler's link-exit seam).
+///
+/// Args: `(App, Type, MasterPid, SupPid)`. Returns `ok`.
+///
+/// OTP source: `application_master:init/3` casts `{application_started, Name,
+/// {ok, self()}}` to the controller (`application_master.erl:143`), which
+/// updates `#state.running` with `{Name, MasterPid}`
+/// (`application_controller.erl:993` `handle_application_started`). The
+/// master<->controller link is established by `start_link` at
+/// `application_master.erl:159` (`spawn_link`); DREAM establishes it here at
+/// the recording moment.
+fn handle_register_started(
+    ctx: &mut ProcessBifCtx<'_>,
+    app_arg: &Term,
+    type_arg: &Term,
+    master_arg: &Term,
+    sup_arg: &Term,
+) -> Result<Term, Exception> {
+    use dreamvm_application::StartType;
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+
+    let Some(app) = atom_name_of(app_arg) else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let start_type = atom_str(type_arg)
+        .and_then(StartType::from_atom)
+        .unwrap_or(StartType::Temporary);
+    let Repr::Pid(master) = &master_arg.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let Repr::Pid(top_sup) = &sup_arg.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let master_pid = master.inner().clone();
+    let top_sup_pid = top_sup.inner().clone();
+
+    // Link the master to the controller so the controller observes the master's
+    // exit (the scheduler applies the start-type policy on that exit signal).
+    let controller_pid = {
+        let ctrl = ctx.application.as_ref().expect("controller present");
+        ctrl.controller_pid().clone()
+    };
+    ctx.table.link(&controller_pid, &master_pid);
 
     let ctrl = ctx.application.as_mut().expect("controller present");
-    let master = ctrl.controller_pid().clone();
-    ctrl.record_started(&app, start_type, master, top_sup);
-    Ok(ok)
+    ctrl.record_started(&app, start_type, master_pid, top_sup_pid);
+    Ok(atom("ok"))
 }
 
 /// Parse an OTP `.app` resource term `{application, Name, Opts}` into the name
@@ -1128,25 +1213,6 @@ fn parse_app_resource(term: &Term) -> Option<(String, dreamvm_application::AppKe
         }
     }
     Some((name, keys))
-}
-
-/// `{ok, Pid}` / `{ok, Pid, _State}` -> the `Pid`, else `None`.
-fn parse_start_ok(term: &Term) -> Option<erly_symbols::Pid> {
-    let Repr::Tuple(elems) = &term.0 else {
-        return None;
-    };
-    if elems.len() < 2 || atom_str(&elems[0]) != Some("ok") {
-        return None;
-    }
-    match &elems[1].0 {
-        Repr::Pid(p) => Some(p.inner().clone()),
-        _ => None,
-    }
-}
-
-/// Whether `term` is an `{error, _}` tuple.
-fn is_error_tuple(term: &Term) -> bool {
-    matches!(&term.0, Repr::Tuple(e) if e.len() == 2 && atom_str(&e[0]) == Some("error"))
 }
 
 /// The atom name of `term` as a `&str`, if it is an atom.
@@ -2188,6 +2254,22 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 let module_name = dest.module.atom().as_str();
                 let func_name = dest.function.atom().as_str();
                 let arg_count = *arity as usize;
+                // erlang:hibernate/0 intercept (B1b). gen_server's
+                // `loop_hibernate` calls `erlang:hibernate()` then immediately
+                // `receive`s (gen_server.erl:2338). OTP `erlang:hibernate/0`
+                // suspends the process, GC-shrinks the heap, and waits for the
+                // next message, resuming after the call. DREAM models this as a
+                // park-on-receive at the instruction after the call: the
+                // following `loop_rec`/receive then matches when a message
+                // arrives. (Heap-shrink is an optimisation, not a correctness
+                // requirement; the scheduler GCs at slot boundaries anyway.)
+                // OTP: `erts/emulator/beam/bif.c` `hibernate_0` ->
+                // `erts_hibernate` parks the process awaiting a message.
+                if module_name == "erlang" && func_name == "hibernate" && dest.arity == 0 {
+                    return Err(InterpError::WaitingForMessage {
+                        resume_ip: process.ip + 1,
+                    });
+                }
                 // Pdict intercept: erlang:get/1, erlang:put/2, erlang:erase/1.
                 //
                 // The static BIF registry carries stub bodies for these that return
@@ -2448,12 +2530,30 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // to the module_table path below so OTP's
                     // application_controller.beam clauses still resolve.
                     match ac_result {
-                        Ok(result) => {
+                        AcOutcome::Value(result) => {
                             process.x_regs[0] = result;
                             process.ip += 1;
                         }
-                        Err(exc) => {
+                        AcOutcome::Raise(exc) => {
                             raise_exc!(exc);
+                        }
+                        AcOutcome::Redirect {
+                            module: redir_mod,
+                            entry_ip,
+                            args,
+                        } => {
+                            // B1b: redirect into dreamvm_app_master:boot/4. Push
+                            // a return frame (so boot/4's result lands back here
+                            // as start_application/2's result) and jump.
+                            process.call_stack.push(ReturnFrame {
+                                return_ip: process.ip + 1,
+                                return_module: Some(Arc::clone(&cur_module)),
+                            });
+                            for (i, a) in args.into_iter().enumerate() {
+                                process.x_regs[i] = a;
+                            }
+                            cur_module = redir_mod;
+                            process.ip = entry_ip;
                         }
                     }
                 } else {
@@ -2792,6 +2892,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 let module_name = dest.module.atom().as_str();
                 let func_name = dest.function.atom().as_str();
                 let arg_count = *arity as usize;
+                // erlang:hibernate/0 intercept (B1b, tail-call form). See the
+                // CallExt arm for the rationale; park on receive at ip+1.
+                if module_name == "erlang" && func_name == "hibernate" && dest.arity == 0 {
+                    return Err(InterpError::WaitingForMessage {
+                        resume_ip: process.ip + 1,
+                    });
+                }
                 // Pdict intercept (tail-call path): same as CallExt but acts
                 // as a tail call (pop call stack / return if empty).
                 if module_name == "erlang"
@@ -3025,7 +3132,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // See the call-path arm for the rationale; the difference here
                     // is the tail-return (pop the current frame, no new frame).
                     match ac_result {
-                        Ok(result) => {
+                        AcOutcome::Value(result) => {
                             process.x_regs[0] = result;
                             match process.call_stack.pop() {
                                 Some(frame) => {
@@ -3037,8 +3144,23 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 None => return Ok(process.x_regs[0].clone()),
                             }
                         }
-                        Err(exc) => {
+                        AcOutcome::Raise(exc) => {
                             raise_exc!(exc);
+                        }
+                        AcOutcome::Redirect {
+                            module: redir_mod,
+                            entry_ip,
+                            args,
+                        } => {
+                            // B1b tail-call: jump into dreamvm_app_master:boot/4
+                            // WITHOUT pushing a frame (the caller tail-called
+                            // start_application/2, so boot/4 returns directly to
+                            // start_application's caller).
+                            for (i, a) in args.into_iter().enumerate() {
+                                process.x_regs[i] = a;
+                            }
+                            cur_module = redir_mod;
+                            process.ip = entry_ip;
                         }
                     }
                 } else {

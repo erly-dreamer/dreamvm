@@ -223,7 +223,17 @@ pub enum StartOutcome {
     /// The caller must run `module:start(TypeAtom, StartArgs)` under an
     /// application master, then call [`ApplicationController::record_started`]
     /// with the `{ok, SupPid}` it returns.
+    ///
+    /// B1b: the interpreter redirects the calling process into the
+    /// `dreamvm_app_master:boot/4` BEAM protocol with `(app, module,
+    /// type_atom, start_args)`, so the callback's own
+    /// `proc_lib:start_link`/`receive` park-and-resume on a real scheduler
+    /// process instead of faulting inside `apply_fun` (the B1 deferral). The
+    /// master records the result via `register_started/4`.
     RunCallback {
+        /// The application name (the master records the start back against the
+        /// controller under this name via `register_started/4`).
+        app: String,
         /// The callback module to invoke (`Mod:start/2`).
         module: AtomIndex,
         /// `StartArgs` -- the second argument to `start/2`.
@@ -397,6 +407,7 @@ impl ApplicationController {
                 Ok(StartOutcome::NoCallback)
             }
             Some(cb) => Ok(StartOutcome::RunCallback {
+                app: app.to_string(),
                 module: cb.module.clone(),
                 start_args: cb.start_args.clone(),
                 start_type,
@@ -440,19 +451,39 @@ impl ApplicationController {
         }
     }
 
-    /// The exit policy outcome for a started application's master/top-supervisor
-    /// exiting with `reason` (the atom name, or `None` for a non-atom reason
-    /// which is always abnormal).
+    /// An application master process exited. Find the started app whose master
+    /// is `master`, deregister it, and return `(app_name, node_down)`:
+    /// `node_down` is `true` if the start type takes the node down. Returns
+    /// `None` if no started app is mastered by `master` (already stopped, or
+    /// never tracked -- e.g. the master died during a normal `stop`).
     ///
-    /// Returns `true` if the node must be taken down. OTP
-    /// `application_master.erl` / `application_controller.erl` start-type table.
-    pub fn exit_takes_node_down(&self, app: &str, reason_atom: Option<&str>) -> Option<bool> {
-        let started = self.started.iter().find(|s| s.name == app)?;
+    /// B1b: this is the live wiring of the start-type exit policy. OTP's
+    /// `application_controller:handle_info({'EXIT', Pid, Reason}, S)`
+    /// (`application_controller.erl:1230`) matches the dying master pid in
+    /// `#state.running`, deletes it, and applies the `started`-list restart
+    /// type: `temporary` -> `{noreply, ...}`; `transient` clean only on
+    /// `Reason =:= normal`; otherwise `{stop, {application_terminated, ...}}`
+    /// which halts the controller and thus the node. DREAM's controller is a
+    /// Rust placeholder rather than a `gen_server` loop, so the scheduler calls
+    /// this when a controller-linked master exits and acts on the verdict.
+    pub fn master_exited(
+        &mut self,
+        master: &ErlPid,
+        reason_atom: Option<&str>,
+    ) -> Option<(String, bool)> {
+        let pos = self
+            .started
+            .iter()
+            .position(|s| s.master.as_ref() == Some(master))?;
+        let app = self.started.remove(pos);
         // OTP keys the transient clean case on `Reason =:= normal` ONLY;
-        // `shutdown` is abnormal for this purpose. See
-        // `application_controller.erl:1246` and the StartType doc above.
+        // `shutdown` is abnormal for this purpose (a terminating supervision
+        // tree exits with `shutdown`). See `application_controller.erl:1246`.
         let reason_is_normal = matches!(reason_atom, Some("normal"));
-        Some(started.start_type.exit_takes_node_down(reason_is_normal))
+        Some((
+            app.name,
+            app.start_type.exit_takes_node_down(reason_is_normal),
+        ))
     }
 
     // -- which_applications / loaded_applications ----------------------------
@@ -963,35 +994,51 @@ mod tests {
     }
 
     #[test]
-    fn exit_policy_reads_recorded_start_type_and_reason() {
+    fn master_exited_deregisters_and_returns_node_down_verdict() {
+        // B1b: when an application master exits, master_exited finds the app
+        // by master pid, deregisters it, and returns (name, node_down).
         let (mut ctrl, _ets, _atoms) = setup();
         ctrl.record_started("perm", StartType::Permanent, pid(1), pid(2));
         ctrl.record_started("trans", StartType::Transient, pid(3), pid(4));
+        ctrl.record_started("temp", StartType::Temporary, pid(5), pid(6));
 
+        // permanent master crash -> node down; app deregistered.
         assert_eq!(
-            ctrl.exit_takes_node_down("perm", Some("normal")),
-            Some(true)
+            ctrl.master_exited(&pid(1), Some("crash")),
+            Some(("perm".to_string(), true))
         );
+        assert!(!ctrl.is_running("perm"));
+        // A second call for the same (now-removed) master is None.
+        assert_eq!(ctrl.master_exited(&pid(1), Some("crash")), None);
+
+        // transient master with `normal` -> stays up; deregistered.
         assert_eq!(
-            ctrl.exit_takes_node_down("trans", Some("normal")),
-            Some(false)
+            ctrl.master_exited(&pid(3), Some("normal")),
+            Some(("trans".to_string(), false))
         );
+        assert!(!ctrl.is_running("trans"));
+
+        // temporary master crash -> stays up.
         assert_eq!(
-            ctrl.exit_takes_node_down("trans", Some("crash")),
-            Some(true)
+            ctrl.master_exited(&pid(5), Some("boom")),
+            Some(("temp".to_string(), false))
         );
-        // shutdown is NOT clean for transient: OTP keys the clean case on
-        // `Reason =:= normal` only, and a terminating supervision tree exits
-        // with `shutdown`. So shutdown takes the node down.
-        // (application_controller.erl:1246; application.erl:534)
+
+        // An unknown master pid is None (e.g. a worker, or already stopped).
+        assert_eq!(ctrl.master_exited(&pid(99), Some("crash")), None);
+    }
+
+    #[test]
+    fn master_exited_transient_shutdown_takes_node_down() {
+        // A terminating supervision tree exits with `shutdown`, which is NOT
+        // `normal`, so a transient app's master exiting `shutdown` takes the
+        // node down (application_controller.erl:1246; application.erl:534).
+        let (mut ctrl, _ets, _atoms) = setup();
+        ctrl.record_started("trans", StartType::Transient, pid(7), pid(8));
         assert_eq!(
-            ctrl.exit_takes_node_down("trans", Some("shutdown")),
-            Some(true)
+            ctrl.master_exited(&pid(7), Some("shutdown")),
+            Some(("trans".to_string(), true))
         );
-        // a non-atom reason is abnormal.
-        assert_eq!(ctrl.exit_takes_node_down("trans", None), Some(true));
-        // unknown app -> None.
-        assert_eq!(ctrl.exit_takes_node_down("ghost", Some("normal")), None);
     }
 
     // -- start_application outcomes ------------------------------------------
@@ -1024,8 +1071,12 @@ mod tests {
             .unwrap();
         match outcome {
             StartOutcome::RunCallback {
-                module, start_type, ..
+                app,
+                module,
+                start_type,
+                ..
             } => {
+                assert_eq!(app, "app");
                 assert_eq!(module, modidx);
                 assert_eq!(start_type, StartType::Permanent);
             }

@@ -1618,6 +1618,10 @@ mod tests {
             .expect("b1_app_driver.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("b1_simple_app"))
             .expect("b1_simple_app.beam must load");
+        // B1b: the application_master boot protocol the start_application
+        // interception redirects into.
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("dreamvm_app_master"))
+            .expect("dreamvm_app_master.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("lists").unwrap())
             .expect("otp/lists.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("application").unwrap())
@@ -1641,11 +1645,12 @@ mod tests {
         // The driver returns `pass` only if every step matches; any failure
         // returns a {fail, Step, Got} tuple that surfaces here.
         //
-        // The callback returns {ok, self()} without a supervisor spawn-and-sync
-        // handshake: the controller runs the callback via synchronous apply_fun
-        // re-entry, which cannot park the caller to drive a spawned child's
-        // init ack. The application-master-as-scheduler-process protocol that
-        // drives a real supervisor tree is deferred (see the scope doc).
+        // The callback returns {ok, self()} (no supervisor spawn). As of B1b
+        // the controller no longer runs the callback via synchronous apply_fun:
+        // it redirects the caller into the dreamvm_app_master:boot/4 protocol,
+        // so even this minimal callback now boots through a real master
+        // process. The spawning-supervisor variant is covered by
+        // `b1b_application_boot_spawning_supervisor` below.
         let vm = build_application_vm();
         let result = vm
             .run_scheduled("b1_app_driver", "run", &[])
@@ -1659,6 +1664,106 @@ mod tests {
             );
         } else {
             panic!("b1_app_driver:run/0 must return atom `pass`, got: {result:?}");
+        }
+    }
+
+    /// Load the module set for the B1b spawning-supervisor application boot.
+    ///
+    /// Extends the supervisor VM (gen_server + supervisor + g1 callbacks) with
+    /// the application shim, the master protocol, and the b1b fixtures.
+    fn build_b1b_application_vm() -> Vm {
+        let mut vm = build_supervisor_vm();
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("application").unwrap())
+            .expect("otp/application.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("dreamvm_app_master"))
+            .expect("dreamvm_app_master.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("b1b_sup_app"))
+            .expect("b1b_sup_app.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("b1b_app_driver"))
+            .expect("b1b_app_driver.beam must load");
+        vm
+    }
+
+    #[test]
+    fn b1b_application_boot_spawning_supervisor() {
+        // B1b DoD (the single hard G1 blocker): an OTP application whose
+        // start/2 SPAWNS a supervisor that blocks-then-acks boots to {ok,
+        // SupPid} through the application_master protocol -- i.e. the callback's
+        // blocking receive parked and resumed WITHOUT faulting, which B1's
+        // synchronous apply_fun re-entry could not do.
+        //
+        //   1. application:load({application, b1b_sup_app, [...]}) -> ok
+        //   2. application_controller:start_application(b1b_sup_app, permanent)
+        //      -> redirect into dreamvm_app_master:boot/4 -> spawn master ->
+        //      b1b_sup_app:start/2 = g1_supervisor:start_link/0 (spawns the
+        //      supervisor, which spawns g1_crasher; the boot chain parks/resumes
+        //      across several processes) -> master records {ok, SupPid}, acks
+        //      -> start_application returns ok.
+        //   3. which_applications/0 lists b1b_sup_app as running.
+        //   4. stop/1 deregisters it.
+        //   driver returns `pass`.
+        let vm = build_b1b_application_vm();
+        let result = vm
+            .run_scheduled("b1b_app_driver", "run", &[])
+            .expect("b1b_app_driver:run/0 must complete without error");
+
+        if let Repr::Atom(idx) = &result.0 {
+            assert_eq!(
+                idx.atom().as_str(),
+                "pass",
+                "b1b_app_driver:run/0 must return `pass` (the spawning-supervisor \
+                 callback's blocking receive parked + resumed), got: {result:?}"
+            );
+        } else {
+            panic!("b1b_app_driver:run/0 must return atom `pass`, got: {result:?}");
+        }
+    }
+
+    #[test]
+    fn b1b_application_boot_failure_returns_error_not_fault() {
+        // B1b crash-before-ack regression: a callback returning a bad shape
+        // ({ok, not_a_pid}) makes the application master EXIT abnormally before
+        // acking. boot/4 traps exits (mirroring application_master:init/3:124),
+        // so the master's link death arrives as a {'EXIT', Master, Reason}
+        // message and init_loop returns {error, Reason} -- the BOOTING PROCESS
+        // SURVIVES and application:start yields an error tuple, rather than the
+        // abnormal exit propagating over the spawn_link and killing the driver.
+        //
+        // If boot/4 did not trap exits, the driver would be killed and
+        // run_scheduled would surface a SchedulerError/CallError instead of the
+        // driver's own {error_ok, _} result.
+        let mut vm = build_gen_server_vm();
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("application").unwrap())
+            .expect("otp/application.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("dreamvm_app_master"))
+            .expect("dreamvm_app_master.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("b1b_badboot_app"))
+            .expect("b1b_badboot_app.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("b1b_badboot_driver"))
+            .expect("b1b_badboot_driver.beam must load");
+
+        let result = vm
+            .run_scheduled("b1b_badboot_driver", "run", &[])
+            .expect("b1b_badboot_driver:run/0 must COMPLETE (driver survives), not fault");
+
+        // The driver returns {error_ok, Reason} when application:start gave an
+        // {error, _} tuple. A bare atom or a {fail, _} means the boot did not
+        // fail cleanly.
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                let tag = match &elems[0].0 {
+                    Repr::Atom(a) => a.atom().as_str().to_string(),
+                    other => panic!("expected atom tag, got {other:?}"),
+                };
+                assert_eq!(
+                    tag, "error_ok",
+                    "bad-boot driver must return {{error_ok, Reason}} (application:start \
+                     yielded an error tuple, driver survived), got: {result:?}"
+                );
+            }
+            other => {
+                panic!("bad-boot driver must return a 2-tuple {{error_ok, Reason}}, got: {other:?}")
+            }
         }
     }
 
