@@ -187,6 +187,33 @@ directly.
   exercise `SelectVal` only at trivial case counts. The decision lands
   at v0.2 alongside the criterion harness and the broader opcode
   coverage that brings realistic case-table sizes into the picture.
+- **`deallocate` / `call_*_last` reduction cost.** OTP charges a single
+  reduction for `i_call_last` (`DISPATCH_REL` decrements `FCALLS` once;
+  `instrs.tab` `deallocate` adjusts only the stack pointer and never
+  dispatches). DREAM splits `call_last` / `call_ext_last` into a
+  `Deallocate` plus a `CallOnly` IR instruction, and `StandardCost`
+  charges one reduction per IR instruction -- so the split currently
+  costs two reductions where OTP costs one. *Engineering reason:* the
+  fix (making `Deallocate` zero-cost in the cost model) belongs to the
+  reduction-accounting / BIF-trapping sub-project, which is being landed
+  as one coherent piece rather than piecemeal. Threading a per-instruction
+  cost adjustment now -- ahead of that work -- would be an isolated tweak
+  to a model that the sub-project will revisit wholesale. Tracked there.
+  OTP source: `erts/emulator/beam/emu/instrs.tab` (deallocate) +
+  `macros.tab` (`DISPATCH` decrements `FCALLS`).
+- **`allocate_heap` heap_need.** The `allocate_heap` opcode carries a
+  `HeapNeed` word that drives OTP's pre-call heap-growth check
+  (`instrs.tab` `AH` / `NeedHeap`). DREAM's lowering currently discards
+  that operand: the IR has no `AllocateHeap` variant, so a future GC
+  cannot perform the pre-allocation heap check at the `allocate_heap`
+  site. `TestHeap` already carries `heap_need` for the parallel case.
+  *Engineering reason:* the heap-need value is only actionable once the
+  allocation-pressure GC trigger lands, which is part of the same
+  reduction-accounting / allocation-pressure sub-project (GC is deferred
+  to that coherent piece). Adding an `AllocateHeap` IR variant whose
+  `heap_need` no consumer reads would be an unused field pre-1.0 -- the
+  exact shape the simplicity discipline deletes. Lands with the GC
+  trigger work. OTP source: `erts/emulator/beam/emu/instrs.tab` (`AH`).
 
 ## Definition of done (v0.1)
 
@@ -251,12 +278,16 @@ directly.
   covers the happy path and at least one malformed-operand path
   (wrong tag, wrong arity, out-of-range index). Lives in
   `crates/dreamvm-ir/tests/`.
-- **Differential oracle:** golden `DreamModule` snapshot committed at
-  `crates/dreamvm-ir/tests/fixtures/factorial_ir.snap`. Regenerated via
-  `DREAMVM_UPDATE_SNAPSHOT=1 cargo test`; committed regeneration is a PR
-  gate. The oracle pins the exact instruction sequence, operand values,
-  BifRef indices, and label offsets so any lowering regression is
-  immediately visible.
+- **Golden snapshot (regression detection):** golden `DreamModule`
+  snapshot committed at `crates/dreamvm-ir/tests/fixtures/factorial_ir.snap`.
+  Regenerated via `DREAMVM_UPDATE_SNAPSHOT=1 cargo test`; committed
+  regeneration is a PR gate. The snapshot pins the exact instruction
+  sequence, operand values, BifRef indices, and label offsets so any
+  lowering regression is immediately visible. This is a regression
+  detector, not a differential oracle against C BEAM: per ADR 0008:85-89,
+  the IR's internal shape is DREAM-specific, so an oracle would compare
+  DREAM against its own model -- which is circular and therefore not
+  applicable here.
 
 ## Runtime stance
 

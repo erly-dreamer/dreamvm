@@ -12,6 +12,7 @@ dreamvm-term = { path = "../dreamvm-term" }
 erly-beam-disasm = { workspace = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
+num-bigint = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

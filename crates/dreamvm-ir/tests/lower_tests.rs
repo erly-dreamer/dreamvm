@@ -1683,3 +1683,57 @@ fn map_literal_out_of_order_keys_are_sorted_after_lowering() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Real fixture: BigInt ETF literal lowers without crashing the loader.
+//
+// `bignum_literal:pair/0` returns `{1 bsl 100, -(1 bsl 200)}`. That tuple is
+// too large for inline integer operands, so OTP emits it into the LitT chunk
+// as an ETF term carrying SMALL_BIG_EXT / LARGE_BIG_EXT entries. Before the
+// `E::BigInt` arm existed in `erly_etf_term_to_dream_term`, lowering this
+// module returned `IrError::OperandMismatch` ("unsupported literal term
+// shape"); the loader rejected a valid `.beam`.
+//
+// OTP source: erts/emulator/beam/external.c:4441-4480.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bignum_literal_fixture_lowers_with_correct_value() {
+    use num_bigint::BigInt as NumBigInt;
+
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("bignum_literal");
+    let module = parse_beam(bytes).expect("bignum_literal.beam must parse cleanly");
+    let dm = lower(&module, &lowerer, &make_bif_table())
+        .expect("bignum_literal.beam must lower without error (E::BigInt literal path)");
+
+    // The `pair/0` body builds `{2^100, -(2^200)}` into x0 via a Move from a
+    // tuple literal. Find the Move whose source is that tuple literal and
+    // check both bignum elements decoded with the right magnitude and sign.
+    let expected_a: NumBigInt = NumBigInt::from(1u8) << 100u32; // 2^100
+    let expected_b: NumBigInt = -(NumBigInt::from(1u8) << 200u32); // -(2^200)
+
+    let tuple_lit = dm
+        .instructions
+        .iter()
+        .find_map(|i| match i {
+            Instruction::Move {
+                src: Operand::Literal(Term(Repr::Tuple(elems))),
+                ..
+            } if elems.len() == 2 => Some(elems.clone()),
+            _ => None,
+        })
+        .expect("must lower a 2-tuple literal holding the two bignums");
+
+    assert_eq!(
+        tuple_lit[0],
+        Term::bigint(expected_a),
+        "first element must be 2^100"
+    );
+    assert_eq!(
+        tuple_lit[1],
+        Term::bigint(expected_b),
+        "second element must be -(2^200)"
+    );
+}

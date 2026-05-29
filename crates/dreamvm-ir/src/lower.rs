@@ -1834,6 +1834,10 @@ fn lower_operand_val(
                 env: Vec::new(),
                 index: lambda.index,
                 old_uniq: lambda.old_uniq,
+                // A FunT lambda reference is a local closure (NEW_FUN_EXT).
+                kind: dreamvm_term::FunKind::Local,
+                // Creator pid is stamped at make_fun runtime, not here.
+                creator: None,
             })))
         }
         other => Err(mismatch(
@@ -2240,26 +2244,48 @@ fn erly_etf_term_to_dream_term(
             Ok(Term(Repr::Map(sorted)))
         }
         E::Export(export) => {
-            // `fun M:F/A` literal -- a reference to an external function.
-            // Represent as a FunClosure with fun_label=0 and empty env.
-            // The interpreter dispatches external funs via ExtFunc resolution.
+            // `fun M:F/A` literal (EXPORT_EXT) -- a reference to an external
+            // function. Represented as an external FunClosure with no env; the
+            // interpreter dispatches it via ExtFunc resolution at call time
+            // (the `fun_label` is unused for external funs, hence the sentinel).
+            //
+            // OTP source: `erts/emulator/beam/erl_fun.h:87` (`is_external_fun`).
             let module = atom_table.lower_atom(&export.module);
             let function = atom_table.lower_atom(&export.function);
             Ok(Term::fun(dreamvm_term::FunClosure {
                 module,
                 function,
                 arity: u32::from(export.arity),
-                fun_label: 0,
+                // External funs dispatch by MFA, not by label. `u32::MAX` is the
+                // "resolve at call time" sentinel that CallFun/CallFun2 honour.
+                fun_label: u32::MAX,
                 env: Vec::new(),
                 index: 0,
                 old_uniq: 0,
+                kind: dreamvm_term::FunKind::External,
+                creator: None,
             }))
         }
         E::NewFun(new_fun) => {
-            // Compiled closure literal (embedded in LitT chunk).
-            // Represent as a FunClosure with the lambda's entry label.
+            // Compiled closure literal arriving via ETF (NEW_FUN_EXT) -- e.g. a
+            // `term_to_binary`/distribution round-trip. A local closure.
+            //
+            // `fun_label` is left at the "resolve at call time" sentinel
+            // (`u32::MAX`): an ETF-decoded fun carries `index` and `old_uniq`
+            // but no entry label, and the loader has no FunT table to map them
+            // against at this point (OTP resolves a NEW_FUN_EXT against the
+            // *loaded* module's fun table at decode/call time via
+            // `erts_fun_entry_get_or_make_stub`, not in the loader --
+            // `external.c` decode + `emu_load.c:629-668`). The modern OTP
+            // compiler never emits NEW_FUN_EXT into a `.beam` LitT chunk --
+            // every fun (including zero-free-var funs) is built by `make_fun3`,
+            // whose Lambda operand path resolves `fun_label` from the FunT entry
+            // -- so this arm is reached only for ETF-sourced funs.
+            //
+            // NEW_FUN_EXT carries no function-name atom; OTP derives the name
+            // from the resolved fun entry. Until the entry is resolved DREAM
+            // has no name, so `function` mirrors `module` as a placeholder.
             let module = atom_table.lower_atom(&new_fun.module);
-            // NewFun doesn't carry a function name atom -- use module as placeholder.
             let function = module.clone();
             let env: Result<Vec<Term>, IrError> = new_fun
                 .free_vars
@@ -2270,11 +2296,33 @@ fn erly_etf_term_to_dream_term(
                 module,
                 function,
                 arity: u32::from(new_fun.arity),
-                fun_label: 0, // entry label not known from literal; resolved at call time
+                fun_label: u32::MAX,
                 env: env?,
                 index: new_fun.index,
                 old_uniq: u32::try_from(new_fun.old_uniq).unwrap_or(0),
+                kind: dreamvm_term::FunKind::Local,
+                // NEW_FUN_EXT carries the creator pid on the wire; thread it
+                // through so a re-encode (term_to_binary) round-trips faithfully.
+                creator: Some(dreamvm_term::Pid::new(new_fun.pid.clone())),
             }))
+        }
+        E::BigInt(b) => {
+            // SMALL_BIG_EXT / LARGE_BIG_EXT literal: little-endian base-256
+            // digits plus a sign byte. OTP's decoder normalises a bignum that
+            // fits in a fixnum back to a small term (`bytes_to_big` returns a
+            // small when the value fits), so `Term::bigint` demotes to `Int`
+            // when the value fits in `i64` -- load-bearing for `=:=` and `Ord`
+            // consistency.
+            //
+            // OTP source: `erts/emulator/beam/external.c:4441-4480`
+            // (SMALL_BIG_EXT / LARGE_BIG_EXT decode -> `bytes_to_big`).
+            let sign = match b.sign {
+                erly_etf::Sign::Negative => num_bigint::Sign::Minus,
+                erly_etf::Sign::Positive => num_bigint::Sign::Plus,
+            };
+            Ok(Term::bigint(num_bigint::BigInt::from_bytes_le(
+                sign, &b.digits,
+            )))
         }
         other => Err(mismatch(
             op,
