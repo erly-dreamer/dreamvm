@@ -27,12 +27,13 @@ use erly_epmd::{
 
 use crate::error::{CloseStage, EpmdTokioError, TimeoutStage};
 
-/// OTP-matching per-reply deadline.
+/// Per-reply deadline applied to all connect and read operations.
 ///
-/// `erl_epmd.erl` installs a 10-second `after` clause on every reply-wait
-/// receive: `wait_for_reg_reply` (line 514), `wait_for_port_reply` (line 563),
-/// `wait_for_port_reply_cont` (line 586), and the names-reply path (line 635).
-/// Both connect and read operations observe this budget.
+/// For `port_please`, `kill`, and `register` this matches OTP's 10-second
+/// `after` clause: `wait_for_reg_reply` (line 514), `wait_for_port_reply`
+/// (line 563), `wait_for_port_reply_cont` (line 586). The `names` path is
+/// a defensive addition: OTP's `do_get_names`/`names_loop`
+/// (`erl_epmd.erl` ~660-689) uses bare `receive` with no `after` clause.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------
@@ -335,37 +336,50 @@ impl EpmdClient {
         let mut stream = self.connect().await?;
         write_all(&mut stream, &frame).await?;
 
-        // Read the fixed-size reply. Peek at the first byte to determine
-        // which variant (ALIVE2_X_RESP=118 or ALIVE2_RESP=121) to expect.
-        let tag_byte = read_exact_n(&mut stream, 1).await?;
-        let total = match tag_byte[0] {
-            118 => 6usize, // ALIVE2_X_RESP: tag(1) + result(1) + creation(4)
-            121 => 4usize, // ALIVE2_RESP:   tag(1) + result(1) + creation(2)
-            got => {
-                return Err(EpmdTokioError::Decode(
-                    erly_epmd::EpmdError::BadResponseTag {
-                        expected: &[118, 121],
-                        got,
-                    },
-                ));
-            }
-        };
+        // Read the fixed-size reply under a single shared deadline, mirroring
+        // OTP's `wait_for_reg_reply` which uses one `after 10000` for the
+        // entire reply receive (`erl_epmd.erl` ~489-517). Both the tag byte
+        // and the remainder share this budget so the total block cannot exceed
+        // REPLY_TIMEOUT regardless of how the daemon fragments the reply.
+        let reply = timeout(REPLY_TIMEOUT, async {
+            // Peek at the first byte to determine which variant to expect:
+            // ALIVE2_X_RESP (tag 118) or ALIVE2_RESP (tag 121).
+            let tag_byte = read_exact_n_inner(&mut stream, 1).await?;
+            let total = match tag_byte[0] {
+                118 => 6usize, // ALIVE2_X_RESP: tag(1) + result(1) + creation(4)
+                121 => 4usize, // ALIVE2_RESP:   tag(1) + result(1) + creation(2)
+                got => {
+                    return Err(EpmdTokioError::Decode(
+                        erly_epmd::EpmdError::BadResponseTag {
+                            expected: &[118, 121],
+                            got,
+                        },
+                    ));
+                }
+            };
 
-        let mut reply = tag_byte;
-        // The tag byte was already received; if the daemon closes while we read
-        // the remainder, BeforeReply (from read_exact_n's perspective) must be
-        // mapped to MidReply (from register's perspective: 1 byte already sent).
-        let rest = read_exact_n(&mut stream, total - 1)
-            .await
-            .map_err(|e| match e {
-                EpmdTokioError::Closed {
-                    stage: CloseStage::BeforeReply,
-                } => EpmdTokioError::Closed {
-                    stage: CloseStage::MidReply,
-                },
-                other => other,
-            })?;
-        reply.extend_from_slice(&rest);
+            let mut reply = tag_byte;
+            // The tag byte was already received; if the daemon closes while
+            // we read the remainder, BeforeReply (from read_exact_n_inner's
+            // perspective) must be mapped to MidReply (from register's
+            // perspective: 1 byte already sent).
+            let rest = read_exact_n_inner(&mut stream, total - 1)
+                .await
+                .map_err(|e| match e {
+                    EpmdTokioError::Closed {
+                        stage: CloseStage::BeforeReply,
+                    } => EpmdTokioError::Closed {
+                        stage: CloseStage::MidReply,
+                    },
+                    other => other,
+                })?;
+            reply.extend_from_slice(&rest);
+            Ok(reply)
+        })
+        .await
+        .unwrap_or(Err(EpmdTokioError::Timeout {
+            stage: TimeoutStage::Read,
+        }))?;
 
         let resp = decode_register_response(&reply).map_err(EpmdTokioError::Decode)?;
         finish_register(stream, resp, request)

@@ -90,8 +90,12 @@ impl EpmdRegistration {
 - `EpmdRegistration` keeps the TCP socket open for the node's
   lifetime; `Drop` triggers daemon unregistration.
 - Every method enforces a 10-second reply deadline on both
-  TCP connect and all reads, matching OTP's `after 10000`
-  guards in `erl_epmd.erl` (lines 514, 563, 586, 635).
+  TCP connect and all reads. For `port_please`, `kill`, and
+  `register` this matches OTP's `after 10000` guards in
+  `erl_epmd.erl` (lines 514, 563, 586). For `names` the
+  10-second deadline is a defensive addition: OTP's
+  `do_get_names`/`names_loop` (`erl_epmd.erl` ~660-689)
+  uses bare `receive` with no `after` clause.
   Timeouts surface as `EpmdTokioError::Timeout`.
 - Cancellation-safe across all async methods.
 - `NAMES_RESP` port-field cross-check mirroring OTP's

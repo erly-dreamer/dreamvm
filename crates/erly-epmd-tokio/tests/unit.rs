@@ -515,6 +515,70 @@ fn client_addr_roundtrip() {
 }
 
 // ---------------------------------------------------------------------------
+// register: single-deadline reply read
+// ---------------------------------------------------------------------------
+
+/// Verifies that when the daemon sends the tag byte and then closes, the
+/// register call surfaces `Closed(MidReply)` rather than a secondary
+/// timeout or a spurious decode error. This exercises the single-deadline
+/// async block: both the tag-byte read and the remainder read execute
+/// inside one `timeout(REPLY_TIMEOUT, async { ... })`, so a close between
+/// the two reads is still caught and correctly mapped from `BeforeReply`
+/// (from the inner read's perspective) to `MidReply` (from register's
+/// perspective: the tag was already received).
+///
+/// The full 10-second deadline path is not exercised in the unit suite
+/// (that would make tests unacceptably slow). What is verified here is
+/// structural: the error-mapping and propagation path through the shared
+/// async block behaves correctly when the connection drops mid-reply.
+#[tokio::test]
+async fn register_reply_close_after_tag_is_mid_reply() {
+    // Harness sends only the tag byte for ALIVE2_X_RESP (118), then closes.
+    let port = spawn_epmd_harness(|mut stream| {
+        use std::io::Write as _;
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .ok();
+        // Drain request bytes.
+        let mut buf = [0u8; 256];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        // Send just the tag byte and close immediately.
+        let _ = stream.write_all(&[118u8]);
+        // Drop closes the stream.
+    });
+    let port = port.port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let client = EpmdClient::new(addr);
+
+    let req = RegisterRequest::new("testnode".to_owned(), 7777);
+    let err = client
+        .register(&req)
+        .await
+        .expect_err("should fail mid-reply");
+    assert!(
+        matches!(
+            err,
+            EpmdTokioError::Closed {
+                stage: CloseStage::MidReply
+            }
+        ),
+        "expected Closed(MidReply) when tag arrives then connection closes, got: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Timeout: read timeout fires when daemon accepts but never replies
 // ---------------------------------------------------------------------------
 
