@@ -92,7 +92,6 @@
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
@@ -122,18 +121,23 @@ fn nonode_atom() -> &'static Atom {
     })
 }
 
-/// Global monotone counter for ref generation.
-static REF_COUNTER: AtomicU32 = AtomicU32::new(1);
-
-/// Issue a fresh unique `erly_symbols::Ref`.
+/// Issue a fresh unique `erly_symbols::Ref` for a monitor / `spawn_monitor`.
+///
+/// Draws from the single node-wide ref counter in `dreamvm-term`
+/// ([`dreamvm_term::next_ref_counter`]) shared with `make_ref/0` and timer
+/// refs, so a monitor ref can never be byte-identical to a `make_ref/0` call
+/// tag flowing through the same mailbox -- the silent-corruption hazard on
+/// the `gen_server` path. The 64-bit counter is split into low/high id words
+/// (`[lo, hi, 0]`), matching `make_ref/0`'s wire shape, so distinct counters
+/// stay distinct across the `u32::MAX` boundary.
 ///
 /// OTP uses a per-scheduler counter (`erl_process.h` `make_ref_` macro);
-/// DREAM uses a single global atomic since v0.3 is single-threaded.
-/// The ref carries `[counter, 0, 0]` as the id words; creation=0 matches
-/// the `nonode@nohost` convention.
+/// DREAM uses one global atomic since the node-drive loop is single-threaded.
+/// creation=0 matches the `nonode@nohost` convention.
 fn fresh_ref() -> ErlRef {
-    let n = REF_COUNTER.fetch_add(1, Ordering::Relaxed);
-    ErlRef::new(nonode_atom().clone(), 0, &[n, 0, 0])
+    let counter = dreamvm_term::next_ref_counter();
+    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+    ErlRef::new(nonode_atom().clone(), 0, &[lo, hi, 0])
         .expect("fresh_ref: ErlRef::new must succeed with valid inputs")
 }
 
@@ -4430,5 +4434,61 @@ mod tests {
         assert!(t.lookup("erlang", "unregister", 1).is_some());
         assert!(t.lookup("erlang", "whereis", 1).is_some());
         assert!(t.lookup("erlang", "registered", 0).is_some());
+    }
+
+    // -----------------------------------------------------------------------
+    // Unified node-wide ref counter -- collision regression (task #56)
+    // -----------------------------------------------------------------------
+
+    /// Refs minted from all three spaces -- `make_ref/0`, process monitor
+    /// (`fresh_ref`), and timer (`dreamvm_timer`) -- interleaved are NEVER
+    /// byte-identical.
+    ///
+    /// Before the unified counter, each of the three allocators started its
+    /// own counter at 1, so the first `make_ref/0`, first monitor ref, and
+    /// first timer ref were byte-identical `nonode@nohost`/creation-0 refs.
+    /// `make_ref/0` call tags and monitor refs flow through the same mailbox
+    /// and are matched against each other in `receive` clauses, so a colliding
+    /// pair silently mis-routes a `{'DOWN', Ref, ...}` as a `gen_server` call
+    /// reply (or vice versa). The single node-wide counter in `dreamvm-term`
+    /// dissolves that hazard: every minted ref is globally unique.
+    ///
+    /// Interleaving the three spaces is what exercises the regression: the old
+    /// per-space counters would emit `[1,0,0]` from each, and this loop would
+    /// surface those duplicates.
+    #[test]
+    fn unified_ref_counter_no_cross_space_collision() {
+        use std::collections::HashSet;
+
+        // The make_ref/0 BIF, the monitor-ref minter, and a timer-ref minter,
+        // pulled in round-robin so any per-space counter reuse shows up.
+        let mut wheel = dreamvm_timer::TimerWheel::new();
+        let mut seen: HashSet<erly_symbols::Ref> = HashSet::new();
+
+        let mint_make_ref = || match crate::stdlib::bif_make_ref_0_inner() {
+            Ok(Term(Repr::Ref(r))) => r.into_inner(),
+            other => panic!("make_ref/0 must return a Ref, got {other:?}"),
+        };
+        let mint_monitor = fresh_ref;
+        let mut mint_timer = || {
+            wheel
+                .start_abs(
+                    0,
+                    dest_pid_term(),
+                    Term::from(0i64),
+                    dreamvm_timer::DeliveryKind::Bare,
+                )
+                .clone()
+        };
+
+        for _ in 0..64 {
+            for r in [mint_make_ref(), mint_monitor(), mint_timer()] {
+                assert!(
+                    seen.insert(r.clone()),
+                    "duplicate ref minted across spaces: {r:?} \
+                     (unified node-wide counter must make every ref unique)"
+                );
+            }
+        }
     }
 }

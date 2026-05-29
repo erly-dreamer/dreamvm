@@ -230,6 +230,28 @@ G-tier (headline):
   `#[ignore]`d on that finding (authoritative TLS-dist proof stays C5's in-crate
   `tls_mutual_auth_roundtrip`) pending a daemon fix (spawn each handshake off the
   tick budget). See `docs/crates/dreamvm-acceptance.md`.
+- **#56** -- unified node-wide Ref counter + `erlang:monotonic_time/0`
+  (pull-forward-before-G1b correctness). [landed] Three independent Ref
+  allocators (`make_ref/0`'s `AtomicU64`, `fresh_ref`'s `AtomicU32`, the timer
+  crate's `AtomicU32`) each started at 1, so early in a node's life they minted
+  byte-identical `nonode@nohost`/creation-0 refs across spaces -- silent
+  corruption on the `gen_server` path (a `make_ref/0` call tag and a monitor ref
+  flow through the same mailbox and are matched against each other in `receive`,
+  so a colliding pair mis-routes a `{'DOWN', Ref, ...}` as a call reply).
+  Resolved with a single node-wide `AtomicU64` in `dreamvm-term`
+  (`next_ref_counter`/`ref_counter_words`, the common downward dependency of all
+  three callers -- no layer-DAG edge added), feeding `make_ref/0`, monitor/
+  `spawn_monitor`, and timer refs; the timer crate's own "unify at v0.5" note
+  pulled forward and extended to cover the make_ref space. Collision regression
+  in `dreamvm-bif-erlang/src/process.rs` interleaves all three and asserts
+  global uniqueness. Also added `erlang:monotonic_time/0` (native time unit ==
+  `monotonic_time(native)`; Elixir `System.monotonic_time/0` + `:telemetry`
+  span timing -- a latent `undef` on the LiveView/telemetry path) and tightened
+  the `unique_integer` `[positive]` doc (the guarantee holds only until the
+  `u64` counter crosses `i64::MAX`, where `as i64` wraps; academic but the
+  comment overstated it) + noted the unwired `multi_time_warp`/`time_offset`
+  monitor path. See `docs/crates/dreamvm-term.md`, `dreamvm-bif-erlang.md`,
+  `dreamvm-timer.md`.
 - **G1b** -- Phoenix-boot assertions: LiveView mount over HTTPS, cross-node
   PubSub broadcast, cross-node Presence diff, rolling hot reload with no dropped
   session. **Blocked on B1b** (`application:start/2` -> endpoint supervisor

@@ -512,37 +512,17 @@ pub fn bif_yield_0() -> Result<Term, Exception> {
 // erlang:make_ref/0 -- create a unique reference.
 // ---------------------------------------------------------------------------
 
-/// Global monotonic counter for `make_ref/0`.
-///
-/// OTP uses a per-scheduler counter incremented under a lock; DREAM uses a
-/// single global `AtomicU64` bumped with one `fetch_add(1)`. The three-word
-/// ref format (`{id0, id1, id2}`) is required by OTP's `NEWER_REFERENCE_EXT`
-/// wire format (REF_MAX_IDS = 5 since OTP 24; we use 3 words and zero-pad).
-///
-/// Uniqueness is load-bearing: `gen_server` call tags and monitor refs are
-/// minted here, and a duplicate ref would let one reply satisfy the wrong
-/// call. A single atomic counter (rather than two non-atomic words with a
-/// carry at the `u32::MAX` boundary) makes each ref a distinct `fetch_add`
-/// result -- no race window, no off-by-one at the wraparound. The counter
-/// starts at 1 so the first ref's `ids[0]` is non-zero (matching the prior
-/// behaviour). The 64-bit space is split into lo/hi words for DISPLAY only,
-/// the same shape `unique_integer` uses; the value never crosses a word
-/// boundary mid-mint. 2^64 refs is more than sufficient for single-VM use.
-static MAKE_REF_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Split a unique 64-bit ref counter into the two 32-bit ID words OTP's
-/// `NEWER_REFERENCE_EXT` wire format expects (`ids[0]` = low, `ids[1]` = high).
-/// This is a pure presentation split of an already-unique value: distinct
-/// counters always map to distinct `(lo, hi)` pairs, including across the
-/// `u32::MAX` boundary where the old two-counter scheme could race or skip.
-fn ref_counter_words(counter: u64) -> (u32, u32) {
-    (counter as u32, (counter >> 32) as u32)
-}
-
 /// `erlang:make_ref/0` -- create a globally unique reference.
 ///
 /// Returns a `Ref` with node=`nonode@nohost`, creation=0, and a monotonically
 /// increasing 64-bit counter split across two 32-bit ID words.
+///
+/// The counter is the single node-wide ref source in `dreamvm-term`
+/// ([`dreamvm_term::next_ref_counter`]) shared with process monitor refs and
+/// timer refs, so a `make_ref/0` call tag can never be byte-identical to a
+/// live monitor or timer ref. The three-word ref format (`{id0, id1, id2}`)
+/// is required by OTP's `NEWER_REFERENCE_EXT` wire format (REF_MAX_IDS = 5
+/// since OTP 24; we use 3 words and zero-pad).
 ///
 /// OTP source: `bif.c` `make_ref_0` / `erts_make_ref_inplace`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "make_ref", arity = 0, cost = 1)]
@@ -550,8 +530,8 @@ pub fn bif_make_ref_0() -> Result<Term, Exception> {
     // One atomic increment yields a globally unique 64-bit value. Split it into
     // two 32-bit ID words for the wire shape; this is a pure presentation split
     // of an already-unique number, so there is no carry race.
-    let counter = MAKE_REF_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let (lo, hi) = ref_counter_words(counter);
+    let counter = dreamvm_term::next_ref_counter();
+    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
 
     static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
     let node = NONODE
@@ -734,6 +714,24 @@ pub fn bif_monotonic_time_1(unit: Term) -> Result<Term, Exception> {
     Ok(Term(Repr::Int(result)))
 }
 
+/// `erlang:monotonic_time/0` -- monotonic clock in native time units.
+///
+/// OTP doc (`erlang:monotonic_time/0`): "Returns the current Erlang monotonic
+/// time in `native` time unit. This is a monotonically increasing time."
+/// It is exactly `monotonic_time(native)`. DREAM's native unit is nanosecond
+/// (1e9 Hz, matching OTP 28 on 64-bit), so `/0` returns the same value as the
+/// `nanosecond`/`native` branch of [`bif_monotonic_time_1`].
+///
+/// Elixir's `System.monotonic_time/0` dispatches here, and `:telemetry` uses
+/// it for span timing on the LiveView path -- a latent `undef` without `/0`.
+///
+/// OTP source: `erts/emulator/beam/erl_time_sup.c` (`monotonic_time_0` in
+/// `bif.c` dispatches to `erts_get_monotonic_time`).
+#[dreamvm_bif_macro::bif(module = "erlang", name = "monotonic_time", arity = 0, cost = 1)]
+pub fn bif_monotonic_time_0() -> Result<Term, Exception> {
+    Ok(Term(Repr::Int(monotonic_time_ns())))
+}
+
 // ---------------------------------------------------------------------------
 // Time BIFs: system_time, time_offset, convert_time_unit, unique_integer
 // ---------------------------------------------------------------------------
@@ -860,6 +858,12 @@ pub fn bif_system_time_1(unit: Term) -> Result<Term, Exception> {
 /// the wall-clock time at that epoch -- a large positive value (POSIX
 /// nanoseconds), matching OTP's contract rather than the prior placeholder 0.
 ///
+/// DREAM only implements no-time-warp mode: the offset is fixed for the life
+/// of the VM. OTP's `multi_time_warp` mode (where the offset changes and
+/// `erlang:monitor(time_offset, clock_service)` delivers a `CHANGE` message)
+/// is not wired -- a `monitor(time_offset, ...)` would never fire a change
+/// notification here. No real consumer needs it at v0.5.
+///
 /// OTP source: `erl_time_sup.c` `time_offset_0` / `get_time_offset`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "time_offset", arity = 0, cost = 1)]
 pub fn bif_time_offset_0() -> Result<Term, Exception> {
@@ -911,13 +915,16 @@ pub fn bif_convert_time_unit_3(
 /// - **uniqueness** (`[]`, all sets): each value is emitted exactly once
 ///   globally, so it is unique within any modifier set (OTP explicitly allows
 ///   the sets to *overlap*, so sharing one counter is conformant).
-/// - **positivity** (`[positive]`): values start at 1 and only increase, so
-///   they are always strictly positive (until i64 overflow, ~9.2e18 calls
-///   away -- unreachable in any real run; OTP would migrate to bignums there,
-///   a non-observable difference at these magnitudes).
+/// - **positivity** (`[positive]`): values start at 1 and increase, so they
+///   are strictly positive only until the `u64` counter crosses `i64::MAX`
+///   (~9.2e18 calls), at which point `as i64` wraps to negative and the
+///   `[positive]` guarantee is violated. The bound is `i64::MAX`, not `u64`
+///   overflow -- the `as i64` cast is the limiting factor. Reaching it is
+///   unreachable in any real run (~9.2e18 calls); OTP would have migrated to
+///   bignums long before, a non-observable difference at these magnitudes.
 /// - **monotonicity** (`[monotonic]`): `fetch_add` returns strictly increasing
-///   values, so later calls always return larger integers (OTP:
-///   "always larger than previously returned integers").
+///   values, so later calls return larger integers (OTP: "always larger than
+///   previously returned integers") -- subject to the same `i64::MAX` bound.
 static UNIQUE_INTEGER_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Pull the next unique integer from the global counter.
@@ -1287,32 +1294,5 @@ pub fn bif_bit_size(binary: Term) -> Result<Term, Exception> {
     match &binary.0 {
         Repr::Binary(bytes) => Ok(Term::from((bytes.len() as i64) * 8)),
         _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The lo/hi split of the ref counter must be injective across the
-    /// `u32::MAX` boundary -- the exact place the old two-counter scheme could
-    /// mint a duplicate or skip via a non-atomic carry. A single 64-bit counter
-    /// split this way never collides: distinct counters -> distinct (lo, hi).
-    #[test]
-    fn ref_counter_words_are_distinct_across_u32_boundary() {
-        let around = u32::MAX as u64;
-        // Walk a window straddling 2^32 - 1 .. 2^32 + a few.
-        let mut seen = std::collections::HashSet::new();
-        for c in (around - 3)..=(around + 3) {
-            let words = ref_counter_words(c);
-            assert!(
-                seen.insert(words),
-                "ref_counter_words collided at counter={c}: {words:?}"
-            );
-        }
-        // Spot-check the exact boundary values.
-        assert_eq!(ref_counter_words(u32::MAX as u64), (u32::MAX, 0));
-        assert_eq!(ref_counter_words(u32::MAX as u64 + 1), (0, 1));
-        assert_eq!(ref_counter_words(u32::MAX as u64 + 2), (1, 1));
     }
 }

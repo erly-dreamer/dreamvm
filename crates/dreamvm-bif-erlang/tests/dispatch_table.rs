@@ -181,9 +181,11 @@ fn registry_has_expected_entry_count() {
     // convert_time_unit/3, unique_integer/0,1.
     // v0.5 B4 counters BIFs (+6): counters:new/2, get/2, add/3, sub/3, put/3,
     // info/1.
+    // task #56 (+1): erlang:monotonic_time/0 (native-unit; Elixir
+    // System.monotonic_time/0 + :telemetry span timing).
     assert_eq!(
         BIF_REGISTRY.len(),
-        75,
+        76,
         "registry entry count changed; update this assertion if the change was intentional"
     );
 }

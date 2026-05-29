@@ -313,6 +313,37 @@ fn monotonic_time_rejects_bad_unit() {
 }
 
 #[test]
+fn monotonic_time_0_is_registered_and_native_unit() {
+    // erlang:monotonic_time/0 returns native time units, i.e. it is exactly
+    // monotonic_time(native). Elixir's System.monotonic_time/0 dispatches here
+    // and :telemetry uses it for span timing on the LiveView path. Read /0 and
+    // /1(native) back-to-back: they must agree within the inter-call drift.
+    let t = BifTable::new();
+    let zero = as_int(&call(&t, "monotonic_time", &[]).unwrap());
+    let native = as_int(&call(&t, "monotonic_time", &[atom_term("native")]).unwrap());
+    assert!(
+        native >= zero && native - zero < 1_000_000_000,
+        "monotonic_time/0={zero} must equal monotonic_time(native)={native} \
+         up to inter-call drift"
+    );
+}
+
+#[test]
+fn monotonic_time_0_never_decreases_across_calls() {
+    // Same monotonicity guarantee as /1: backed by Instant, never moves back.
+    let t = BifTable::new();
+    let mut prev = as_int(&call(&t, "monotonic_time", &[]).unwrap());
+    for _ in 0..1000 {
+        let now = as_int(&call(&t, "monotonic_time", &[]).unwrap());
+        assert!(
+            now >= prev,
+            "monotonic_time/0 went backward: {now} < {prev}"
+        );
+        prev = now;
+    }
+}
+
+#[test]
 fn system_time_approximates_monotonic_plus_offset() {
     // OTP invariant: system_time == monotonic_time + time_offset. DREAM keeps
     // system_time on the wall clock and monotonic on Instant, so the two sides

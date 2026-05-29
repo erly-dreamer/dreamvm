@@ -462,7 +462,7 @@ non-negative integer.
 
 ### `erlang:` time + `unique_integer` (in `src/stdlib.rs`)
 
-`monotonic_time/1`, `system_time/0,1`, `time_offset/0,1`,
+`monotonic_time/0,1`, `system_time/0,1`, `time_offset/0,1`,
 `convert_time_unit/3`, `unique_integer/0,1`. DREAM's native time unit is
 nanosecond
 (`1_000_000_000` Hz, matching OTP 28 on a 64-bit host; verified live:
@@ -476,14 +476,18 @@ nanosecond
   `i128` so sub-native conversions of nanosecond-magnitude
   `system_time` values do not overflow `i64` (OTP would use a bignum;
   `i128` yields the identical value for every result that fits `i64`).
-- `monotonic_time/1` is backed by `std::time::Instant` captured once at
+- `monotonic_time/0,1` is backed by `std::time::Instant` captured once at
   the VM time epoch (a `OnceLock<TimeEpoch>` on first use). `Instant` is
   truly monotonic (POSIX `CLOCK_MONOTONIC`), so the clock never moves
   backward across an NTP step -- OTP's hard guarantee for monotonic time
   (`erl_time_sup.c`; time-warp docs). The earlier `SystemTime::now()`
   backing could regress under a wall-clock adjustment, making elapsed
   math (LiveView intervals, `gen_server` timeouts, `proc_lib:stop/3`)
-  compute negative durations -- the bug B4's sweep surfaced.
+  compute negative durations -- the bug B4's sweep surfaced. `/0` returns
+  the native time unit (== nanosecond here), exactly `monotonic_time(native)`
+  (OTP `erlang:monotonic_time/0`); Elixir `System.monotonic_time/0` and
+  `:telemetry` span timing dispatch to it -- absent before task #56, a latent
+  `undef` on the LiveView/telemetry path.
 - `system_time/*` reports OS wall-clock via `std::time::SystemTime`
   (legitimate in VM crate code; the no-wall-clock rule applies to
   workflow scripts). `time_offset/*` returns the fixed offset captured
@@ -493,28 +497,44 @@ nanosecond
   (`erl_time_sup.c`: `erl_stime = erl_mtime + time_offset`) holds. DREAM
   is a no-time-warp node: the offset is constant for the VM's life. This
   replaces the earlier placeholder `0` offset, which violated OTP's
-  contract (a large real offset).
-- `unique_integer/*` is backed by one process-global `AtomicI64`
-  starting at 1, `fetch_add(1)` per call. A single shared counter
-  satisfies all modifier sets at once: uniqueness (each value emitted
-  once globally; OTP explicitly allows the sets to overlap), positivity
-  (`[positive]`: values start at 1 and only grow), and strict
-  monotonicity (`[monotonic]`). `unique_integer/1` validates the
-  modifier list (proper list of `positive`/`monotonic`; `badarg`
-  otherwise).
+  contract (a large real offset). Only no-time-warp mode is wired:
+  `multi_time_warp` (a changing offset with an
+  `erlang:monitor(time_offset, clock_service)` `CHANGE` notification) is
+  not implemented -- no real consumer needs it at v0.5.
+- `unique_integer/*` is backed by one process-global `AtomicU64`
+  starting at 1, `fetch_add(1)` per call (cast `as i64` on emit). A single
+  shared counter satisfies all modifier sets at once: uniqueness (each value
+  emitted once globally; OTP explicitly allows the sets to overlap),
+  positivity (`[positive]`), and strict monotonicity (`[monotonic]`). The
+  `[positive]`/monotonicity guarantees hold only until the `u64` counter
+  crosses `i64::MAX` (~9.2e18 calls), where the `as i64` cast wraps negative
+  -- the limiting bound is `i64::MAX`, not `u64` overflow. Unreachable in any
+  real run; OTP would migrate to bignums long before. `unique_integer/1`
+  validates the modifier list (proper list of `positive`/`monotonic`;
+  `badarg` otherwise).
 
 ### `erlang:make_ref/0` (in `src/stdlib.rs`)
 
-Backed by one process-global `AtomicU64` starting at 1, `fetch_add(1)`
-per call; the unique 64-bit value is split into two 32-bit ID words
-(`ids[0]` = low, `ids[1]` = high) for DISPLAY / `NEWER_REFERENCE_EXT`
-wire shape only (`ids[2]` stays 0). Ref uniqueness is load-bearing --
-`gen_server` call tags and monitor refs are minted here, so a duplicate
-would let one reply satisfy the wrong call. The single-counter design
-replaces an earlier two-`AtomicU32` scheme (lo + a separate hi
-load/add at the `u32::MAX` boundary), which had a race window plus an
-off-by-one carry that could mint duplicate or non-monotonic refs under
-the future multi-scheduler -- the second bug B4's sweep surfaced.
+Draws from the single node-wide ref counter in `dreamvm-term`
+(`next_ref_counter` / `ref_counter_words`), shared with process monitor /
+`spawn_monitor` refs (`fresh_ref`, this crate) and timer refs
+(`dreamvm-timer`). The unique 64-bit value is split into two 32-bit ID words
+(`ids[0]` = low, `ids[1]` = high) for the `NEWER_REFERENCE_EXT` wire shape
+(`ids[2]` stays 0). Ref uniqueness is load-bearing -- `gen_server` call tags
+and monitor refs are minted here, so a duplicate would let one reply satisfy
+the wrong call.
+
+Before task #56, three independent allocators (`make_ref/0`'s `AtomicU64`,
+`fresh_ref`'s `AtomicU32`, the timer crate's `AtomicU32`) each started at 1,
+so early in a node's life they produced byte-identical `nonode@nohost`/
+creation-0 refs across spaces. A `make_ref/0` call tag colliding with a live
+monitor ref is silent corruption on the `gen_server` path -- both flow
+through the same mailbox and are matched against each other in `receive`, so
+a `{'DOWN', Ref, ...}` gets mistaken for a call reply (or vice versa). Unlike
+the timer/monitor overlap (disjoint lookup tables, benign), make_ref/monitor
+is not benign. The unified counter dissolves the hazard: every minted ref is
+globally unique. The `ref_counter_words` split is injective across the
+`u32::MAX` boundary, so distinct counters always map to distinct refs.
 
 ### Test + oracle
 
@@ -525,12 +545,18 @@ deterministic cases (counters arithmetic + wrap, `convert_time_unit`
 rounding, `info` map shapes); the inherently-nondeterministic BIFs
 assert *properties* since exact values are nondeterministic:
 `system_time` plausible range; `unique_integer` positivity / strict
-monotonicity / uniqueness; `monotonic_time` never decreases across a
-long sequential read loop; `system_time ~= monotonic_time + time_offset`
-within a small window; `time_offset` is a large wall-clock value;
-`make_ref/0` uniqueness across 100k calls plus a unit test that the
-lo/hi word split is injective across the `u32::MAX` boundary (no panic,
-no collision). `cargo xtask gen-counters-oracle` (wired into
+monotonicity / uniqueness; `monotonic_time/0,1` never decreases across a
+long sequential read loop and `/0` equals `/1(native)` up to inter-call
+drift; `system_time ~= monotonic_time + time_offset` within a small window;
+`time_offset` is a large wall-clock value; `make_ref/0` uniqueness across
+100k calls. The unified-ref-counter collision regression lives in
+`src/process.rs` (`unified_ref_counter_no_cross_space_collision`): it
+interleaves `make_ref/0`, monitor (`fresh_ref`), and timer
+(`dreamvm_timer::TimerWheel`) ref minting and asserts no two are ever
+byte-identical -- the test the old per-space counters would fail. The
+lo/hi word-split injectivity test and the `next_ref_counter`
+strictly-increasing-uniqueness test live in `dreamvm-term` (where the shared
+counter now lives). `cargo xtask gen-counters-oracle` (wired into
 `gen-all-oracles`) re-verifies the deterministic cases live against the
 pinned OTP (ADR 0008).
 
