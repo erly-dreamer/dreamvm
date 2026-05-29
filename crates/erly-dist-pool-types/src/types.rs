@@ -210,10 +210,27 @@ pub enum PoolEvent {
 pub enum PeerDownReason {
     /// No inbound data within `net_ticktime`; peer is likely dead.
     PeerNotResponding,
-    /// The peer closed the connection cleanly.
+    /// A transport-level teardown of an established link: the peer sent EOF,
+    /// the transport failed (reset / broken pipe), or a post-handshake frame
+    /// failed to decode and the socket had to be torn down.
+    ///
+    /// This deliberately folds all of those causes into one reason, matching
+    /// how OTP maps a normal connection close (`am_normal`) onto
+    /// `nodedown_reason => connection_closed` (see
+    /// `erts/emulator/beam/dist.c`). erly does not separately produce OTP's
+    /// `shutdown` reason ("unspecified connection shutdown"), so there is no
+    /// `connection_closed`-vs-`shutdown` split to make at the erly layer; a
+    /// single `Closed` reason is the faithful mapping.
     Closed,
     /// A periodic liveness probe failed on a peer that had gone silent.
     /// Carries the stringified detail.
+    ///
+    /// This is an erly-level reason, not an OTP `nodedown_reason` mapping:
+    /// the liveness probe is the pool's own consumer-supplied health check,
+    /// layered *above* the distribution protocol. OTP has no `nodedown_reason`
+    /// counterpart -- a missed `net_ticktime` surfaces as
+    /// `PeerNotResponding`, whereas this reason is raised by an explicit
+    /// probe the pool ran against a peer that had gone quiet.
     LivenessProbeFailed(String),
     /// An adapter-level error broke the connection. Carries the stringified
     /// detail.
