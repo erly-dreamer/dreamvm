@@ -11,7 +11,7 @@
 
 use erly_erldist::{
     AuthStage, CloseReason, DFlag, DFlags, DistError, Framing, Handshake, HandshakeEvent,
-    HandshakeIdentity, HandshakeRole, HandshakeState, expand_mandatory_25_flag,
+    HandshakeIdentity, HandshakeRole, HandshakeState,
 };
 use erly_symbols::NodeName;
 
@@ -470,9 +470,17 @@ fn initiator_full_handshake_happy_path() {
         "should be AwaitingChallenge after ok status"
     );
 
-    // Step 2: feed send_challenge from acceptor
+    // Step 2: feed send_challenge from acceptor.
+    //
+    // The peer omits DFLAG_SPAWN (in DFlags::default() via DFLAG_DIST_HOPEFULLY,
+    // but not mandatory).  After the AND negotiation the negotiated set must NOT
+    // include Spawn -- the assertion genuinely depends on the AND logic.  Using
+    // DFlags::default() for both sides would make the assertion tautological
+    // (expand(default) & expand(default) == expand(default) regardless of
+    // whether the AND is correct).
+    let peer_flags = DFlags::default().clear(DFlag::Spawn);
     let challenge_frame = build_send_challenge(
-        DFlags::default().bits(),
+        peer_flags.bits(),
         acceptor_challenge,
         acceptor_creation,
         "peer@host",
@@ -514,12 +522,25 @@ fn initiator_full_handshake_happy_path() {
         } => {
             assert_eq!(peer.name, peer_name);
             assert_eq!(peer.creation, acceptor_creation);
-            // Negotiated flags = expand(local) AND expand(peer).  Both sides
-            // use DFlags::default() which sets Mandatory25Digest; expanding
-            // both sides includes the individual mandatory-25 bits (e.g.
-            // DFLAG_EXTENDED_REFERENCES = 0x04) implied by the digest shorthand.
-            let expected = expand_mandatory_25_flag(DFlags::default().bits());
-            assert_eq!(negotiated_flags.bits(), expected);
+            // Negotiated flags = expand(local) AND expand(peer).
+            // Local carries Spawn; peer does NOT.  The AND must drop Spawn.
+            // This assertion fails if the AND is skipped or inverted.
+            assert!(
+                !negotiated_flags.contains(DFlag::Spawn),
+                "Spawn is absent from the peer's flags: AND must drop it; \
+                 negotiated = {negotiated_flags:?}"
+            );
+            // Flags present in BOTH sides must survive negotiation.
+            assert!(
+                negotiated_flags.contains(DFlag::DistHdrAtomCache),
+                "DistHdrAtomCache is in both sides: must survive AND; \
+                 negotiated = {negotiated_flags:?}"
+            );
+            assert!(
+                negotiated_flags.contains(DFlag::BigCreation),
+                "BigCreation (via Mandatory25Digest expansion) is in both sides: \
+                 must survive AND; negotiated = {negotiated_flags:?}"
+            );
         }
         other => panic!("expected HandshakeComplete, got {other:?}"),
     }
@@ -744,12 +765,15 @@ fn acceptor_full_handshake_happy_path() {
 
     let mut hs = Handshake::with_accept_challenge(local, cookie, acceptor_challenge);
 
-    // Step 1: feed send_name from initiator
-    let send_name = build_send_name(
-        DFlags::default().bits(),
-        initiator_creation,
-        "initiator@host",
-    );
+    // Step 1: feed send_name from initiator.
+    //
+    // The initiator omits DFLAG_ALIAS (in DFlags::default() via
+    // DFLAG_DIST_HOPEFULLY, but not mandatory).  After the AND negotiation
+    // the negotiated set must NOT include Alias -- the assertion genuinely
+    // depends on the AND logic.  Using DFlags::default() for both sides would
+    // make the negotiated-flags assertion tautological.
+    let initiator_flags = DFlags::default().clear(DFlag::Alias);
+    let send_name = build_send_name(initiator_flags.bits(), initiator_creation, "initiator@host");
     let events = hs.feed_bytes(&send_name);
     assert_eq!(
         events.len(),
@@ -809,11 +833,26 @@ fn acceptor_full_handshake_happy_path() {
         } => {
             assert_eq!(peer.name, node("initiator@host"));
             assert_eq!(peer.creation, initiator_creation);
-            // Both sides use DFlags::default() with Mandatory25Digest; after
-            // expand_mandatory_25_flag on both sides the individual bits are
-            // present in the negotiated set.
-            let expected = expand_mandatory_25_flag(DFlags::default().bits());
-            assert_eq!(negotiated_flags.bits(), expected);
+            // Negotiated flags = expand(local) AND expand(peer).
+            // Initiator does NOT carry Alias; local (acceptor) does.
+            // The AND must drop Alias from the result.
+            // This assertion fails if the AND is skipped or inverted.
+            assert!(
+                !negotiated_flags.contains(DFlag::Alias),
+                "Alias is absent from the initiator's flags: AND must drop it; \
+                 negotiated = {negotiated_flags:?}"
+            );
+            // Flags present in BOTH sides must survive.
+            assert!(
+                negotiated_flags.contains(DFlag::DistHdrAtomCache),
+                "DistHdrAtomCache is in both sides: must survive AND; \
+                 negotiated = {negotiated_flags:?}"
+            );
+            assert!(
+                negotiated_flags.contains(DFlag::BigCreation),
+                "BigCreation (via Mandatory25Digest expansion) is in both sides: \
+                 must survive AND; negotiated = {negotiated_flags:?}"
+            );
         }
         other => panic!("expected HandshakeComplete, got {other:?}"),
     }
