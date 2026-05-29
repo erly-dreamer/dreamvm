@@ -170,14 +170,21 @@ that the handle/task surfaces speak, so they are direct, not transitive-only.
       `DreamNode::send_pg_protocol` / `broadcast` (REG_SEND to the scope name on
       a peer); the L9 coordinator owns the optional `PgHostHandle` and drives
       `peer_connected` on dial/accept + `peer_disconnected` on nodedown.
-      Caveat: the host's *self-initiated* sends (its `on_discover` reply,
-      `broadcast_update` fan-out) flow through the host's Mode-A erly
-      `node.send`, which has no transport, and `erly-pg-host-tokio`'s protocol
-      *encoders* are private, so DREAM cannot capture/re-encode those without an
-      upstream erly hook. The full two-live-node convergence over the socket is
-      G1; C7 proves both legs DREAM owns + the merged-overlay reads
-      (`dreamvm-node/tests/pg_host_wiring.rs`,
-      `dreamvm-bif-pg/tests/host_bif_dispatch.rs`).
+- [x] **Self-initiated outbound capture wired (ERLY-4) -- convergence closed.**
+      The host's *self-initiated* sends (its `on_discover` `local_data` reply,
+      the mutual discover-back, the `broadcast_update` join/leave fan-out, the
+      discover-on-connect probe) are produced inside the host's Mode-A erly node,
+      which has no peer transport, so erly previously dropped them silently. The
+      host task now calls `Node::enable_outbound_capture` and, each service
+      cycle, drains `Node::drain_captured_outbound` (the new erly seam),
+      forwarding each captured send as a [`PgOutbound`] over a `std::sync::mpsc`
+      (the outbound twin of [`PgHostEvents`], surfaced as [`PgOutboundEvents`]).
+      The L9 coordinator drains that receiver in its drive paths and re-emits
+      each as a REG_SEND to the scope name on the peer. This closes the
+      cross-node convergence loop that C7 could not prove: two live DREAM nodes
+      now learn each other's pg members over the wire
+      (`dreamvm-node/tests/pg_cross_node_convergence.rs`, the load-bearing
+      two-node test).
 - [x] Depends on ERLY-1 (peer-broadcast in `erly-pg-host-tokio`) and C3
       (multi-peer pool); sequenced after both.
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).

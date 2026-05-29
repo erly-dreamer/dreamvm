@@ -60,8 +60,10 @@ fn runtime() -> Runtime {
 }
 
 fn spawn_host(rt: &Runtime) -> (PgHostHandle, PgHostEvents) {
-    PgHostHandle::spawn(HOST_NODE, COOKIE, atom("pg"), rt.handle().clone())
-        .expect("host task spawns")
+    let (handle, events, _outbound) =
+        PgHostHandle::spawn(HOST_NODE, COOKIE, atom("pg"), rt.handle().clone())
+            .expect("host task spawns");
+    (handle, events)
 }
 
 /// Poll the event receiver until it yields at least one event or `tries`

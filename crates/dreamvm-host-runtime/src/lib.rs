@@ -54,9 +54,9 @@ mod error;
 mod handle;
 mod task;
 
-pub use command::{HostCommand, HostEvent};
+pub use command::{HostCommand, HostEvent, PgOutbound};
 pub use error::HostRuntimeError;
-pub use handle::{PgHostEvents, PgHostHandle, SupervisedPgHost};
+pub use handle::{PgHostEvents, PgHostHandle, PgOutboundEvents, SupervisedPgHost};
 
 #[cfg(test)]
 mod tests;

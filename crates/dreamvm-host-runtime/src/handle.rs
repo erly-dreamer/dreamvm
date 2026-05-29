@@ -31,7 +31,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
-use crate::command::{HostCommand, HostEvent, ScopeSnapshot};
+use crate::command::{HostCommand, HostEvent, PgOutbound, ScopeSnapshot};
 use crate::error::HostRuntimeError;
 use crate::task;
 
@@ -70,6 +70,14 @@ impl PgHostHandle {
     /// against (`pid.node() == node.name()`), and DREAM pids carry the DREAM
     /// node name.
     ///
+    /// # Returns
+    ///
+    /// The driving handle, the membership-notification receiver
+    /// ([`PgHostEvents`], the scheduler drains it), and the outbound-protocol
+    /// receiver ([`PgOutboundEvents`], the node coordinator drains it to re-emit
+    /// the host's `discover` / `local_data` / `update` sends over DREAM's
+    /// distribution -- the leg that closes cross-node convergence).
+    ///
     /// # Errors
     ///
     /// Returns [`HostRuntimeError::InvalidNodeName`] if `node_name` is not a
@@ -80,7 +88,7 @@ impl PgHostHandle {
         cookie: &str,
         scope: Atom,
         runtime: Handle,
-    ) -> Result<(Self, PgHostEvents), HostRuntimeError> {
+    ) -> Result<(Self, PgHostEvents, PgOutboundEvents), HostRuntimeError> {
         let name = NodeName::parse(node_name).map_err(|e| HostRuntimeError::InvalidNodeName {
             name: node_name.to_owned(),
             reason: e.to_string(),
@@ -88,6 +96,8 @@ impl PgHostHandle {
 
         let (command_tx, command_rx) = unbounded_channel::<HostCommand>();
         let (event_tx, event_rx): (StdSender<HostEvent>, StdReceiver<HostEvent>) = std_channel();
+        let (outbound_tx, outbound_rx): (StdSender<PgOutbound>, StdReceiver<PgOutbound>) =
+            std_channel();
 
         // Build the node + host on the runtime: PgHost::with_node is async
         // (it spawns the host's self mailbox), so it must run inside the
@@ -103,7 +113,7 @@ impl PgHostHandle {
             Ok::<_, HostRuntimeError>((node, pg))
         })?;
 
-        runtime.spawn(task::run(node, pg, command_rx, event_tx));
+        runtime.spawn(task::run(node, pg, command_rx, event_tx, outbound_tx));
 
         Ok((
             Self {
@@ -111,6 +121,7 @@ impl PgHostHandle {
                 runtime,
             },
             PgHostEvents { rx: event_rx },
+            PgOutboundEvents { rx: outbound_rx },
         ))
     }
 
@@ -284,6 +295,32 @@ impl PgHostEvents {
         let mut out = Vec::new();
         while let Ok(event) = self.rx.try_recv() {
             out.push(event);
+        }
+        out
+    }
+}
+
+/// The coordinator-side receiver for the host's self-initiated outbound pg
+/// protocol sends ([`PgOutbound`]).
+///
+/// The node coordinator (`dreamvm-node`) drains this each service cycle and
+/// re-emits each [`PgOutbound`] as a `DOP_REG_SEND` to the scope name on the
+/// peer over DREAM's distribution. This is the outbound twin of [`PgHostEvents`]
+/// and the leg that closes the cross-node convergence loop (the host's Mode-A
+/// erly node cannot carry these itself).
+pub struct PgOutboundEvents {
+    rx: StdReceiver<PgOutbound>,
+}
+
+impl PgOutboundEvents {
+    /// Drain all currently-buffered outbound pg sends. Never blocks.
+    ///
+    /// Returns the sends in arrival order. An empty `Vec` means none are
+    /// pending (or the host task has stopped).
+    pub fn drain(&self) -> Vec<PgOutbound> {
+        let mut out = Vec::new();
+        while let Ok(send) = self.rx.try_recv() {
+            out.push(send);
         }
         out
     }

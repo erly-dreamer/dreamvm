@@ -71,7 +71,7 @@ fn runtime() -> Runtime {
 /// Spawn a real host task and wrap it in a host-backed BIF dispatch table.
 fn dispatch(rt: &Runtime) -> (PgHostBifDispatch, PgHostHandle, Arc<AtomTable>) {
     let atom_table = Arc::new(AtomTable::new(256));
-    let (handle, _events) =
+    let (handle, _events, _outbound) =
         PgHostHandle::spawn(HOST_NODE, COOKIE, erl_atom("pg"), rt.handle().clone())
             .expect("host task spawns");
     let d = PgHostBifDispatch::new(handle.clone(), Arc::clone(&atom_table), erl_atom(HOST_NODE));

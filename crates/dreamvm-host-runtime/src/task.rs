@@ -44,12 +44,12 @@
 use std::collections::HashMap;
 use std::sync::mpsc::Sender as StdSender;
 
-use erly_node_tokio::{MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node};
+use erly_node_tokio::{CapturedMessage, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node};
 use erly_pg_host_tokio::{PgHost, PgHostError};
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::command::{HostCommand, HostEvent};
+use crate::command::{HostCommand, HostEvent, PgOutbound};
 use crate::error::HostRuntimeError;
 
 /// Run the host event loop to completion.
@@ -66,6 +66,7 @@ pub(crate) async fn run(
     mut pg: PgHost,
     mut command_rx: UnboundedReceiver<HostCommand>,
     event_tx: StdSender<HostEvent>,
+    outbound_tx: StdSender<PgOutbound>,
 ) {
     // The dedicated notification sink: one mailbox that stands in as the
     // PgHost subscriber for every DREAM subscription. Its pid never escapes
@@ -76,6 +77,19 @@ pub(crate) async fn run(
             trap_exit: false,
         })
         .await;
+
+    // Enable outbound capture on the host's Mode-A node: the host's
+    // self-initiated discover / local_data / update sends have no peer
+    // transport here (DREAM owns the wire), so erly would drop them. Capture
+    // queues them instead; we drain the queue each turn and forward each as a
+    // PgOutbound the coordinator re-emits over DREAM's distribution. This is
+    // what closes the cross-node convergence loop (ERLY-4 / G1).
+    node.enable_outbound_capture().await;
+
+    // The scope name + host pid are fixed for the host's lifetime; cache the
+    // strings once so the per-send hot path does no extra atom work.
+    let scope_name = pg.scope().as_str().to_owned();
+    let self_pid = pg.self_pid().clone();
 
     // Ref -> DREAM subscriber pid. Populated on MonitorScope / Monitor, pruned
     // on Demonitor, consulted when routing a harvested notification.
@@ -110,6 +124,48 @@ pub(crate) async fn run(
         // Harvest any notifications PgHost delivered to the sink during this
         // turn and forward them to the scheduler keyed by DREAM subscriber.
         drain_sink(&mut sink_mb, &subscribers, &event_tx);
+
+        // Drain any self-initiated outbound pg sends the host produced this
+        // turn (discover replies, mutual discover-back, broadcast deltas) and
+        // forward them to the coordinator for re-emission over the wire.
+        drain_outbound(&node, &scope_name, &self_pid, &outbound_tx).await;
+    }
+}
+
+/// Drain the host node's captured outbound sends and forward each as a
+/// [`PgOutbound`] for the coordinator to re-emit as a REG_SEND to the scope
+/// name on the peer.
+///
+/// Every captured send -- whether erly produced a directed `Send` to the peer's
+/// scope pid (`ToPid`, the discover reply / mutual discover-back / broadcast
+/// delta) or a `RegSend` to the scope name (`ToName`, the discover-on-connect
+/// probe) -- targets the peer's pg scope process. OTP's `data_publisher`
+/// addresses all of them to `{Scope, Node}`, so DREAM re-emits uniformly as a
+/// REG_SEND to the scope name on the captured peer node
+/// (`data_publisher.erl::do_send/2`).
+async fn drain_outbound(
+    node: &Node,
+    scope_name: &str,
+    self_pid: &ErlPid,
+    outbound_tx: &StdSender<PgOutbound>,
+) {
+    for captured in node.drain_captured_outbound().await {
+        let (payload, from) = match captured.message {
+            // A directed pid send: erly has no `from` (DOP_SEND carries none),
+            // so use the host's own pid, matching the `Peer` embedded in the
+            // term and what OTP's data_publisher sends from.
+            CapturedMessage::ToPid { payload, .. } => (payload, self_pid.clone()),
+            // A registered-name send already carries the host pid as `from`.
+            CapturedMessage::ToName { payload, from, .. } => (payload, from),
+        };
+        // A dropped receiver means the coordinator tore the bridge down (the
+        // host is shutting down anyway), so the send failing is benign.
+        let _ = outbound_tx.send(PgOutbound {
+            peer_node: captured.peer.as_str().to_owned(),
+            scope_name: scope_name.to_owned(),
+            from,
+            term: payload,
+        });
     }
 }
 

@@ -171,6 +171,42 @@ pub enum HostCommand {
     Shutdown,
 }
 
+/// A self-initiated pg protocol send the host produced for a peer, captured
+/// off the host's Mode-A erly node and surfaced to the DREAM coordinator so it
+/// can re-emit the term over DREAM's distribution.
+///
+/// # Why this exists
+///
+/// `PgHost` sends its `discover` / `local_data` / `update` terms via
+/// `Node::send(SendTarget::Remote*, ...)`. The host's erly node is Mode-A (no
+/// peer transport), so those sends are dropped at the erly layer -- DREAM owns
+/// the wire. With `Node::enable_outbound_capture` enabled, erly queues each such
+/// send instead of dropping it; the host task drains the queue every service
+/// cycle and forwards each as a [`PgOutbound`] over a [`std::sync::mpsc`] the
+/// coordinator drains -- the outbound twin of [`HostEvent`].
+///
+/// The coordinator re-emits each as a `DOP_REG_SEND` to the scope name on
+/// `peer_node` (the host's `discover` / `local_data` / `update` all target the
+/// peer's scope process, registered under the scope name). This is the leg that
+/// closes the cross-node convergence loop: without it a peer never learns this
+/// node's pg members.
+///
+/// OTP mapping: `data_publisher.erl` sends these to `{Scope, Node}` via
+/// `erlang:send/2`, encoded as `DOP_REG_SEND` (`dist.c` `DOP_REG_SEND`).
+#[derive(Debug, Clone)]
+pub struct PgOutbound {
+    /// The destination peer node name (e.g. `"dream2@127.0.0.1"`).
+    pub peer_node: String,
+    /// The scope's registered name to address on the peer.
+    pub scope_name: String,
+    /// The REG_SEND sender pid (the host's own pid, matching the `Peer`
+    /// embedded in the protocol term, as OTP's `data_publisher` does).
+    pub from: ErlPid,
+    /// The protocol term to deliver (`{discover, ...}` / `{local_data, ...}` /
+    /// `{update, ...}` or their v0 legacy forms).
+    pub term: EtfTerm,
+}
+
 /// An event the host task surfaces to the synchronous DREAM scheduler.
 ///
 /// Drained by the scheduler from a [`std::sync::mpsc::Receiver`], converted to
