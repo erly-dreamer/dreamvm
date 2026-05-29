@@ -1332,13 +1332,19 @@ fn drain_signals(
                 };
                 let died = if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     // A link-propagated exit (DOP_EXIT or local link death,
-                    // ERTS_SIG_Q_OP_EXIT_LINKED) removes the link from this
-                    // process's link set before delivery, matching
-                    // `erl_proc_sig_queue.c:4714` (`erts_link_tree_delete`).
-                    // A direct `exit/2` (ERTS_SIG_Q_OP_EXIT) leaves the link
-                    // intact.
-                    if link_exit {
-                        proc.links.remove(from.inner());
+                    // ERTS_SIG_Q_OP_EXIT_LINKED) is only acted on when the link
+                    // is still present in this process's link set. OTP looks the
+                    // link up (`erts_link_tree_lookup`) and, if it is gone,
+                    // ignores AND destroys the signal -- no death, no
+                    // `{'EXIT',...}` message (`erl_proc_sig_queue.c:4674-4682`,
+                    // `if (!lnk) ignore = destroy = !0;`). When the link is
+                    // present it is removed before delivery
+                    // (`erl_proc_sig_queue.c:4714`, `erts_link_tree_delete`).
+                    // A direct `exit/2` (ERTS_SIG_Q_OP_EXIT) never consults the
+                    // link set; it always applies.
+                    if link_exit && !proc.links.remove(from.inner()) {
+                        // Stale link: the signal has no effect. Continue draining.
+                        continue;
                     }
                     SignalDispatch::deliver_exit_signal(
                         proc,
@@ -9251,6 +9257,97 @@ mod tests {
         );
     }
 
+    /// A link-propagated Exit (`link_exit = true`) whose `from` pid is NOT in
+    /// the receiver's link set has no effect: the receiver is neither
+    /// terminated nor sent an `{'EXIT', From, Reason}` message.
+    ///
+    /// OTP `handle_exit_signal` for `op == ERTS_SIG_Q_OP_EXIT_LINKED` looks the
+    /// link up (`erts_link_tree_lookup`) and, when it is absent, sets
+    /// `ignore = destroy = !0` (`erl_proc_sig_queue.c:4674-4682`). The `ignore`
+    /// flag short-circuits both the trap-message conversion and the
+    /// termination arms, so a stale link death is dropped silently. A direct
+    /// `exit/2` (`op == ERTS_SIG_Q_OP_EXIT`) never consults the link set and is
+    /// covered by the composition matrix below.
+    ///
+    /// The receiver does NOT trap exits, so were the signal acted on it would
+    /// terminate with the abnormal reason; instead it parks on its empty
+    /// mailbox (`WaitingForMessage`), proving the signal was dropped.
+    #[test]
+    fn link_exit_for_absent_link_is_dropped() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ExitReason, ProcessTable, Signal, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let module = single_receive_module();
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let sender = make_signal_sender_pid();
+
+        // Receiver does NOT trap exits and has an EMPTY link set: `sender` is
+        // not linked. Queue a link-propagated abnormal exit from it.
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            assert!(
+                !proc.links.contains(sender.inner()),
+                "precondition: sender must not be in the receiver's link set"
+            );
+            proc.push_signal(Signal::Exit {
+                from: sender.clone(),
+                reason: ExitReason::Abnormal(Term::from(7i64)),
+                link_exit: true,
+                normal_kills: false,
+            });
+        }
+
+        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
+        process.ip = 0;
+
+        let mut ctx = ProcessBifCtx {
+            table: &mut process_table,
+            process_bif_table: &process_bif_table,
+            atom_table: &atom_table,
+            spawn_requests: Vec::new(),
+            wakeups: Vec::new(),
+            signal_wakeups: Vec::new(),
+            lists_ho_bif_table: None,
+            maps_ho_bif_table: None,
+            ets_bif_table: None,
+            ets_registry: None,
+            ets_ho_bif_table: None,
+            module_table: None,
+        };
+
+        let result = dispatch_loop::<LatencyPolicy>(
+            &mut process,
+            &module,
+            &bif_table,
+            Some(&mut ctx),
+            false,
+        );
+
+        // Dropped signal: the process survives and parks waiting on its empty
+        // mailbox. It must NOT terminate (no exit-class Exception).
+        assert!(
+            matches!(result, Err(InterpError::WaitingForMessage { .. })),
+            "stale link death must be dropped: receiver should park waiting, got {result:?}"
+        );
+
+        // And no `{'EXIT', ...}` message should have been delivered.
+        let mailbox_len = ctx
+            .table
+            .get(&caller_erl_pid)
+            .expect("process alive")
+            .mailbox
+            .len();
+        assert_eq!(
+            mailbox_len, 0,
+            "stale link death must not deliver an EXIT message"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Consolidated exit-signal composition matrix (#65)
     //
@@ -9445,6 +9542,13 @@ mod tests {
             if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
                 if *trap_exit {
                     SignalDispatch::process_flag_trap_exit(proc, true);
+                }
+                // A link-propagated exit is only acted on when the link is
+                // present in the receiver's set (OTP looks it up and ignores
+                // the signal if absent). These cells exercise the active-link
+                // path, so install the link before queuing the signal.
+                if *link_exit {
+                    proc.links.insert(sender.inner().clone());
                 }
                 proc.push_signal(Signal::Exit {
                     from: sender.clone(),
