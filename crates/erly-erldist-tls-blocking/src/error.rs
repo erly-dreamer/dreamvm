@@ -243,6 +243,15 @@ pub enum TlsDistBlockingError {
         /// The reason the connection closed.
         reason: CloseReason,
     },
+    /// The acceptor reported `not_allowed`: this node is not permitted to
+    /// connect (e.g. the acceptor declined a dynamic-name request, or an
+    /// explicit deny policy).
+    ///
+    /// Surface of `DistError::PeerStatusNotAllowed` at the TLS blocking adapter
+    /// boundary. Mirrors `DistBlockingError::PeerStatusNotAllowed` in the
+    /// plaintext sibling. OTP `dist_util.erl:1055-1057` raises
+    /// `{recv_status_failed, not_allowed}` on the initiator.
+    PeerStatusNotAllowed,
     /// Cookie digest mismatch; the peer used a different cookie.
     AuthFailed {
         /// Which handshake stage produced the failure.
@@ -385,6 +394,9 @@ impl fmt::Display for TlsDistBlockingError {
             }
             Self::ClosedDuringHandshake { reason } => {
                 write!(f, "connection closed during handshake: {reason}")
+            }
+            Self::PeerStatusNotAllowed => {
+                write!(f, "acceptor rejected connection with status 'not_allowed'")
             }
             Self::AuthFailed { stage } => {
                 write!(f, "authentication failed at {stage} stage (bad cookie)")

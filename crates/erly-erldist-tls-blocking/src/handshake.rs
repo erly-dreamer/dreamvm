@@ -309,6 +309,18 @@ fn run_initiator_dist_handshake(
                     });
                 }
                 HandshakeEvent::Closed { reason } => {
+                    // A `not_allowed` status from the acceptor surfaces as
+                    // `ProtocolError(PeerStatusNotAllowed)`; route it to the
+                    // dedicated variant so callers can match it without digging
+                    // through `CloseReason`. Mirrors the plaintext sibling's
+                    // `map_close_reason` (erly-erldist-blocking handshake.rs).
+                    // OTP `dist_util.erl:1055-1057` raises
+                    // `{recv_status_failed, not_allowed}`.
+                    if let erly_erldist::CloseReason::ProtocolError(err) = &reason
+                        && matches!(err.as_ref(), erly_erldist::DistError::PeerStatusNotAllowed)
+                    {
+                        return Err(TlsDistBlockingError::PeerStatusNotAllowed);
+                    }
                     return Err(TlsDistBlockingError::ClosedDuringHandshake { reason });
                 }
                 // StatusAlive: machine paused in AwaitingAliveDecision.

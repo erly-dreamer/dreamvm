@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
-use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+use erly_erldist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_erldist_tls_blocking::{
     ClientCertVerifier, ConfigError, ServerCertVerifier, TlsAcceptOptions, TlsClientMode,
     TlsConfig, TlsDistBlockingError, TlsListener, TlsServerConfig, TlsServerMode, VerifyError,
@@ -2613,5 +2613,71 @@ fn helper_allowed_versions_default_is_tls12_only() {
         server_cfg.allowed_versions[0].version,
         rustls::ProtocolVersion::TLSv1_2,
         "server helper default must be TLS 1.2 only"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0001: not_allowed status surfaces as PeerStatusNotAllowed
+// ---------------------------------------------------------------------------
+
+/// When the acceptor rejects a dynamic-name (`DFLAG_NAME_ME`) initiator with a
+/// `not_allowed` status frame, the sans-io state machine emits
+/// `HandshakeEvent::Closed { reason: ProtocolError(PeerStatusNotAllowed) }`.
+/// The initiator must surface this as the dedicated
+/// `TlsDistBlockingError::PeerStatusNotAllowed`, not the generic
+/// `ClosedDuringHandshake`. Mirrors the plaintext sibling's
+/// `dynamic_initiator_receives_not_allowed` (erly-erldist-blocking unit.rs).
+///
+/// OTP `dist_util.erl:1055-1057` raises `{recv_status_failed, not_allowed}`
+/// on the initiator when the acceptor sends `not_allowed`.
+#[test]
+fn dynamic_initiator_not_allowed_surfaces_as_peer_status_not_allowed() {
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    // No dynamic_name_assigner configured: the acceptor rejects a NameMe peer
+    // with a not_allowed status frame.
+    let opts = accept_opts(insecure_server_config(&generate_test_certs()));
+
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+
+    // The acceptor returns DynamicPeerNameNotAllowed; capture rather than
+    // expect so the assertion lives on the initiator side.
+    let server_handle = thread::spawn(move || listener.accept());
+
+    let dynamic_local = HandshakeIdentity::new(
+        NodeName::parse("undefined@127.0.0.1").expect("valid node name"),
+        0,
+        HandshakeRole::Initiator,
+        DFlags::default().set(DFlag::NameMe),
+    );
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+
+    let connect_opts = erly_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(10),
+        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: insecure_tls_config(),
+    };
+
+    let initiated = connect_at(addr, &dynamic_local, &peer, COOKIE, &connect_opts);
+
+    // Acceptor must reject the dynamic name.
+    let accepted = server_handle.join().expect("accept thread panicked");
+    assert!(
+        matches!(
+            accepted,
+            Err(TlsDistBlockingError::DynamicPeerNameNotAllowed)
+        ),
+        "acceptor should reject dynamic name with not_allowed; got {accepted:?}"
+    );
+
+    assert!(
+        matches!(initiated, Err(TlsDistBlockingError::PeerStatusNotAllowed)),
+        "dynamic initiator should receive PeerStatusNotAllowed; got {initiated:?}"
     );
 }
