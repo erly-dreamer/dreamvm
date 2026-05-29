@@ -887,15 +887,17 @@ pub(super) fn register(ctx: &erly_types::TypeCtx) {
                     ctx.user_type(tr("erlang", "bitstring_list", 0), vec![]),
                     ctx.user_type(tr("erlang", "byte", 0), vec![]),
                 ]),
-                ctx.union(vec![
-                    ctx.empty_list(),
-                    ctx.proper_list(ctx.union(vec![
+                ctx.improper_list_tail(
+                    ctx.union(vec![
                         ctx.user_type(tr("erlang", "bitstring", 0), vec![]),
                         ctx.user_type(tr("erlang", "bitstring_list", 0), vec![]),
                         ctx.user_type(tr("erlang", "byte", 0), vec![]),
-                    ])),
-                    ctx.user_type(tr("erlang", "bitstring", 0), vec![]),
-                ]),
+                    ]),
+                    ctx.union(vec![
+                        ctx.empty_list(),
+                        ctx.user_type(tr("erlang", "bitstring", 0), vec![]),
+                    ]),
+                ),
             ),
             ctx.empty_list(),
         ]),
@@ -1049,15 +1051,17 @@ pub(super) fn register(ctx: &erly_types::TypeCtx) {
                     ctx.user_type(tr("erlang", "byte", 0), vec![]),
                     ctx.user_type(tr("erlang", "iolist", 0), vec![]),
                 ]),
-                ctx.union(vec![
-                    ctx.empty_list(),
-                    ctx.proper_list(ctx.union(vec![
+                ctx.improper_list_tail(
+                    ctx.union(vec![
                         ctx.user_type(tr("erlang", "binary", 0), vec![]),
                         ctx.user_type(tr("erlang", "byte", 0), vec![]),
                         ctx.user_type(tr("erlang", "iolist", 0), vec![]),
-                    ])),
-                    ctx.user_type(tr("erlang", "binary", 0), vec![]),
-                ]),
+                    ]),
+                    ctx.union(vec![
+                        ctx.empty_list(),
+                        ctx.user_type(tr("erlang", "binary", 0), vec![]),
+                    ]),
+                ),
             ),
             ctx.empty_list(),
         ]),
@@ -1147,7 +1151,10 @@ pub(super) fn register(ctx: &erly_types::TypeCtx) {
     ctx.define_body(
         &tr("erlang", "maybe_improper_list", 0),
         0,
-        ctx.union(vec![ctx.cons(ctx.any(), ctx.any()), ctx.empty_list()]),
+        ctx.union(vec![
+            ctx.cons(ctx.any(), ctx.improper_list_tail(ctx.any(), ctx.any())),
+            ctx.empty_list(),
+        ]),
     );
     ctx.define_body(
         &tr("erlang", "memory_type", 0),
@@ -1262,7 +1269,7 @@ pub(super) fn register(ctx: &erly_types::TypeCtx) {
     ctx.define_body(
         &tr("erlang", "nonempty_maybe_improper_list", 0),
         0,
-        ctx.cons(ctx.any(), ctx.any()),
+        ctx.cons(ctx.any(), ctx.improper_list_tail(ctx.any(), ctx.any())),
     );
     ctx.define_body(
         &tr("erlang", "nonempty_string", 0),
@@ -5744,18 +5751,20 @@ pub(super) fn register(ctx: &erly_types::TypeCtx) {
                     ctx.user_type(tr("unicode", "charlist", 0), vec![]),
                     ctx.user_type(tr("unicode", "unicode_binary", 0), vec![]),
                 ]),
-                ctx.union(vec![
-                    ctx.empty_list(),
-                    ctx.proper_list(ctx.union(vec![
+                ctx.improper_list_tail(
+                    ctx.union(vec![
                         ctx.int_range(IntRange {
                             low: IntBound::Value(0),
                             high: IntBound::Value(1114111),
                         }),
                         ctx.user_type(tr("unicode", "charlist", 0), vec![]),
                         ctx.user_type(tr("unicode", "unicode_binary", 0), vec![]),
-                    ])),
-                    ctx.user_type(tr("unicode", "unicode_binary", 0), vec![]),
-                ]),
+                    ]),
+                    ctx.union(vec![
+                        ctx.empty_list(),
+                        ctx.user_type(tr("unicode", "unicode_binary", 0), vec![]),
+                    ]),
+                ),
             ),
             ctx.empty_list(),
         ]),
@@ -5805,18 +5814,20 @@ pub(super) fn register(ctx: &erly_types::TypeCtx) {
                     ctx.user_type(tr("unicode", "external_charlist", 0), vec![]),
                     ctx.user_type(tr("unicode", "external_unicode_binary", 0), vec![]),
                 ]),
-                ctx.union(vec![
-                    ctx.empty_list(),
-                    ctx.proper_list(ctx.union(vec![
+                ctx.improper_list_tail(
+                    ctx.union(vec![
                         ctx.int_range(IntRange {
                             low: IntBound::Value(0),
                             high: IntBound::Value(1114111),
                         }),
                         ctx.user_type(tr("unicode", "external_charlist", 0), vec![]),
                         ctx.user_type(tr("unicode", "external_unicode_binary", 0), vec![]),
-                    ])),
-                    ctx.user_type(tr("unicode", "external_unicode_binary", 0), vec![]),
-                ]),
+                    ]),
+                    ctx.union(vec![
+                        ctx.empty_list(),
+                        ctx.user_type(tr("unicode", "external_unicode_binary", 0), vec![]),
+                    ]),
+                ),
             ),
             ctx.empty_list(),
         ]),
@@ -5853,15 +5864,17 @@ pub(super) fn register(ctx: &erly_types::TypeCtx) {
                     ctx.user_type(tr("unicode", "latin1_char", 0), vec![]),
                     ctx.user_type(tr("unicode", "latin1_charlist", 0), vec![]),
                 ]),
-                ctx.union(vec![
-                    ctx.empty_list(),
-                    ctx.proper_list(ctx.union(vec![
+                ctx.improper_list_tail(
+                    ctx.union(vec![
                         ctx.user_type(tr("unicode", "latin1_binary", 0), vec![]),
                         ctx.user_type(tr("unicode", "latin1_char", 0), vec![]),
                         ctx.user_type(tr("unicode", "latin1_charlist", 0), vec![]),
-                    ])),
-                    ctx.user_type(tr("unicode", "latin1_binary", 0), vec![]),
-                ]),
+                    ]),
+                    ctx.union(vec![
+                        ctx.empty_list(),
+                        ctx.user_type(tr("unicode", "latin1_binary", 0), vec![]),
+                    ]),
+                ),
             ),
             ctx.empty_list(),
         ]),

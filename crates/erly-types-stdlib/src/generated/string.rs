@@ -521,14 +521,16 @@ fn build_next_codepoint_1(ctx: &TypeCtx) -> Signature {
                         low: IntBound::Value(0),
                         high: IntBound::Value(1114111),
                     }),
-                    ctx.union(vec![
-                        ctx.empty_list(),
-                        ctx.proper_list(ctx.int_range(IntRange {
+                    ctx.improper_list_tail(
+                        ctx.int_range(IntRange {
                             low: IntBound::Value(0),
                             high: IntBound::Value(1114111),
-                        })),
-                        ctx.user_type(tr("unicode", "chardata", 0), vec![]),
-                    ]),
+                        }),
+                        ctx.union(vec![
+                            ctx.empty_list(),
+                            ctx.user_type(tr("unicode", "chardata", 0), vec![]),
+                        ]),
+                    ),
                 ),
                 ctx.empty_list(),
                 ctx.tuple(vec![
@@ -548,11 +550,13 @@ fn build_next_grapheme_1(ctx: &TypeCtx) -> Signature {
             ret: ctx.union(vec![
                 ctx.cons(
                     ctx.user_type(tr("string", "grapheme_cluster", 0), vec![]),
-                    ctx.union(vec![
-                        ctx.empty_list(),
-                        ctx.proper_list(ctx.user_type(tr("string", "grapheme_cluster", 0), vec![])),
-                        ctx.user_type(tr("unicode", "chardata", 0), vec![]),
-                    ]),
+                    ctx.improper_list_tail(
+                        ctx.user_type(tr("string", "grapheme_cluster", 0), vec![]),
+                        ctx.union(vec![
+                            ctx.empty_list(),
+                            ctx.user_type(tr("unicode", "chardata", 0), vec![]),
+                        ]),
+                    ),
                 ),
                 ctx.empty_list(),
                 ctx.tuple(vec![
