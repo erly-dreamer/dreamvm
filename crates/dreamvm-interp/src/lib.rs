@@ -1302,8 +1302,21 @@ fn drain_signals(
             .and_then(|p| p.next_signal());
         match signal {
             None => break,
-            Some(Signal::Exit { from, reason, .. }) => {
+            Some(Signal::Exit {
+                from,
+                reason,
+                link_exit,
+            }) => {
                 let died = if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                    // A link-propagated exit (DOP_EXIT or local link death,
+                    // ERTS_SIG_Q_OP_EXIT_LINKED) removes the link from this
+                    // process's link set before delivery, matching
+                    // `erl_proc_sig_queue.c:4714` (`erts_link_tree_delete`).
+                    // A direct `exit/2` (ERTS_SIG_Q_OP_EXIT) leaves the link
+                    // intact.
+                    if link_exit {
+                        proc.links.remove(from.inner());
+                    }
                     SignalDispatch::deliver_exit_signal(proc, &from, reason, ctx.atom_table)
                 } else {
                     false
@@ -8871,5 +8884,114 @@ mod tests {
             }
             other => panic!("expected {{'EXIT', Pid, 99}}; got {other:?}"),
         }
+    }
+
+    /// A link-propagated exit (`link_exit = true`) drains with the link
+    /// removed from the receiver's link set, matching OTP
+    /// `erl_proc_sig_queue.c:4714` (`erts_link_tree_delete`).  A direct
+    /// `exit/2` (`link_exit = false`) leaves the link intact.
+    ///
+    /// The receiver traps exits so the abnormal exit becomes a mailbox
+    /// message rather than killing it, letting the drain run to completion
+    /// and the link state be inspected afterwards.
+    #[test]
+    fn link_exit_removes_link_direct_exit_keeps_it() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ExitReason, ProcessTable, Signal, SignalDispatch, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+
+        // Single-receive module: drain signals at LoopRec, then receive the
+        // resulting EXIT mailbox message and return it.
+        //   ip=0  Label(1)
+        //   ip=1  LoopRec { fail: Label(2), dst: X(0) }
+        //   ip=2  RemoveMessage
+        //   ip=3  Return
+        //   ip=4  Label(2)
+        //   ip=5  Wait { start: Label(1) }
+        let mod_name = atom_table.intern("link_exit_test").unwrap();
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize);
+        label_offsets.insert(Label(2), 4usize);
+        let module = DreamModule {
+            name: mod_name,
+            functions: Vec::new(),
+            instructions: vec![
+                Instruction::Label { n: 1 },
+                Instruction::LoopRec {
+                    fail: Label(2),
+                    dst: Register::X(0),
+                },
+                Instruction::RemoveMessage,
+                Instruction::Return,
+                Instruction::Label { n: 2 },
+                Instruction::Wait { start: Label(1) },
+            ],
+            label_offsets,
+        };
+
+        // Helper: spawn a trap_exit process with `sender` already in its link
+        // set, queue an Exit signal with the given `link_exit`, run it, and
+        // report whether the link survived.
+        let run = |link_exit: bool| -> bool {
+            let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+            let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+            let sender = make_signal_sender_pid();
+
+            if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+                SignalDispatch::process_flag_trap_exit(proc, true);
+                proc.links.insert(sender.inner().clone());
+                proc.push_signal(Signal::Exit {
+                    from: sender.clone(),
+                    reason: ExitReason::Abnormal(Term::from(7i64)),
+                    link_exit,
+                });
+            }
+
+            let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
+            process.ip = 0;
+
+            let mut ctx = ProcessBifCtx {
+                table: &mut process_table,
+                process_bif_table: &process_bif_table,
+                atom_table: &atom_table,
+                spawn_requests: Vec::new(),
+                wakeups: Vec::new(),
+                signal_wakeups: Vec::new(),
+                lists_ho_bif_table: None,
+                maps_ho_bif_table: None,
+                ets_bif_table: None,
+                ets_registry: None,
+                ets_ho_bif_table: None,
+                module_table: None,
+            };
+
+            dispatch_loop::<LatencyPolicy>(
+                &mut process,
+                &module,
+                &bif_table,
+                Some(&mut ctx),
+                false,
+            )
+            .expect("trap_exit process must survive an abnormal exit");
+
+            ctx.table
+                .get(&caller_erl_pid)
+                .expect("process alive")
+                .links
+                .contains(sender.inner())
+        };
+
+        assert!(
+            !run(true),
+            "link-propagated exit (link_exit=true) must remove the link"
+        );
+        assert!(
+            run(false),
+            "direct exit/2 (link_exit=false) must leave the link intact"
+        );
     }
 }
