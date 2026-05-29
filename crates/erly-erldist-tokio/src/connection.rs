@@ -170,6 +170,155 @@ impl DistConnection {
         }
     }
 
+    /// Poll for events, bounding the inbound read to at most `read_timeout`.
+    ///
+    /// The short-timeout sibling of [`AsyncAdapter::poll`]: where `poll` blocks
+    /// up to one full tick interval (`net_ticktime / tick_intensity`, ~15 s by
+    /// default) on a quiet peer, this returns `Ok(vec![])` after at most
+    /// `read_timeout` of silence -- so a concurrent multi-peer driver can poll
+    /// every peer with a short timeout and never let one idle peer stall the
+    /// loop. It still services ticks (the overdue-tick send and the dead-peer
+    /// deadline run on every call regardless of the read window), so a node
+    /// driven exclusively through this method stays net-tick-alive as long as
+    /// it is polled at least once per tick interval.
+    ///
+    /// The read window is clamped to `min(read_timeout, tick_interval)`: a
+    /// caller-supplied timeout longer than a tick gains nothing (the tick logic
+    /// re-runs each call anyway), and clamping keeps the dead-peer deadline check
+    /// timely.
+    ///
+    /// Cancellation safety matches [`AsyncAdapter::poll`]: dropping the future
+    /// mid-read may discard bytes already received from the OS. Because the read
+    /// is bounded internally rather than by an outer `timeout`, the common quiet
+    /// case (no bytes ready) returns cleanly with nothing lost.
+    pub async fn poll_with_timeout(
+        &mut self,
+        read_timeout: std::time::Duration,
+    ) -> Result<Vec<DistEvent>, DistTokioError> {
+        let clamped = read_timeout.min(self.state.tick_interval);
+        self.poll_inner(clamped).await
+    }
+
+    /// Shared poll body: send any overdue tick, then read inbound bytes with the
+    /// given `read_timeout` and feed them to the codec.
+    ///
+    /// `read_timeout` is the inbound-read window for this call only; the tick
+    /// schedule and dead-peer deadline are independent of it (a short window
+    /// just means the call returns sooner with no events when the peer is
+    /// quiet).
+    async fn poll_inner(
+        &mut self,
+        read_timeout: std::time::Duration,
+    ) -> Result<Vec<DistEvent>, DistTokioError> {
+        if self.state.closed_signaled {
+            return Err(DistTokioError::Closed);
+        }
+
+        // Return any already-buffered events.
+        if !self.state.event_queue.is_empty() {
+            return Ok(self.state.drain_event_queue_counted());
+        }
+
+        let stream = self.socket.as_mut().ok_or(DistTokioError::Closed)?;
+
+        // Check dead-peer deadline first.
+        if self.state.is_peer_not_responding() {
+            let events = self
+                .state
+                .signal_closed(NodeDownReason::NetTickTimeout, vec![]);
+            return Ok(events);
+        }
+
+        // Send a tick if overdue, then flush. Capture whether the connection
+        // was idle (no pending user data) BEFORE enqueueing the tick: a flush
+        // failure is attributable to the tick itself ONLY when the buffer held
+        // nothing but the tick. That mirrors the blocking driver's dedicated
+        // tick-send path and OTP's
+        // `?shutdown2(Data, {send_net_tick_failed, Error})`
+        // (`dist_util.erl:661`). When user data is also queued the failure is
+        // unattributable and folds to `ConnectionClosed`, as OTP does.
+        let tick_was_idle = self.state.write_buf.is_empty();
+        let tick_sent = self.state.should_send_tick();
+        if tick_sent {
+            self.state.enqueue_tick()?;
+        }
+
+        // Flush any pending writes (user data and/or the tick just enqueued).
+        if !self.state.write_buf.is_empty()
+            && flush_write_buf(stream, &mut self.state).await.is_err()
+        {
+            // The flush failed. Attribute the cause: a tick-only buffer
+            // (idle connection) folds to `SendNetTickFailed`; anything else
+            // (user data, possibly mixed with a tick) folds to
+            // `ConnectionClosed`, as OTP does. The typed transport error is
+            // not surfaced here, matching the EOF and net-tick-timeout close
+            // paths above.
+            let reason = if tick_sent && tick_was_idle {
+                NodeDownReason::SendNetTickFailed
+            } else {
+                NodeDownReason::ConnectionClosed
+            };
+            let events = self.state.signal_closed(reason, vec![]);
+            return Ok(events);
+        }
+
+        // Read with the given timeout, so we can service ticks even when the
+        // peer is quiet (and, with a short timeout, keep a concurrent driver
+        // responsive).
+        let mut buf = BytesMut::with_capacity(4096);
+
+        let n = match time::timeout(read_timeout, async {
+            use tokio::io::AsyncReadExt;
+            stream.read_buf(&mut buf).await
+        })
+        .await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(DistTokioError::Read(e)),
+            Err(_elapsed) => {
+                // Timeout: return empty (no data in this slice).
+                return Ok(vec![]);
+            }
+        };
+
+        if n == 0 {
+            // EOF: peer closed.
+            let events = self
+                .state
+                .signal_closed(NodeDownReason::ConnectionClosed, vec![]);
+            return Ok(events);
+        }
+
+        // Feed bytes into the codec.
+        let raw_events = self.state.feed_bytes(&buf[..n]);
+
+        let mut out = Vec::with_capacity(raw_events.len());
+        for event in raw_events {
+            match event {
+                DistEvent::BadFrame { source } => {
+                    return Err(self.state.signal_bad_frame(source));
+                }
+                DistEvent::Tick => {
+                    self.state.ticks_received += 1;
+                    self.state.push_lifecycle(DistConnectionEvent::TickReceived);
+                    // Ticks are not surfaced to the consumer.
+                }
+                other => {
+                    if matches!(other, DistEvent::Closed { .. }) {
+                        // The codec itself emitted Closed (shouldn't happen
+                        // post-handshake, but handle defensively).
+                        self.state.closed_signaled = true;
+                    } else {
+                        self.state.messages_received += 1;
+                    }
+                    out.push(other);
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
     /// Flush pending writes and close the connection gracefully.
     pub async fn close(mut self) -> Result<(), DistTokioError> {
         self.close_in_place().await
@@ -234,113 +383,12 @@ impl AsyncAdapter for DistConnection {
     /// may lose bytes already received from the OS. Consumers should drive
     /// `poll()` from a dedicated task.
     async fn poll(&mut self) -> Result<Vec<DistEvent>, DistTokioError> {
-        if self.state.closed_signaled {
-            return Err(DistTokioError::Closed);
-        }
-
-        // Return any already-buffered events.
-        if !self.state.event_queue.is_empty() {
-            return Ok(self.state.drain_event_queue_counted());
-        }
-
-        let stream = self.socket.as_mut().ok_or(DistTokioError::Closed)?;
-
-        // Check dead-peer deadline first.
-        if self.state.is_peer_not_responding() {
-            let events = self
-                .state
-                .signal_closed(NodeDownReason::NetTickTimeout, vec![]);
-            return Ok(events);
-        }
-
-        // Send a tick if overdue, then flush. Capture whether the connection
-        // was idle (no pending user data) BEFORE enqueueing the tick: a flush
-        // failure is attributable to the tick itself ONLY when the buffer held
-        // nothing but the tick. That mirrors the blocking driver's dedicated
-        // tick-send path and OTP's
-        // `?shutdown2(Data, {send_net_tick_failed, Error})`
-        // (`dist_util.erl:661`). When user data is also queued the failure is
-        // unattributable and folds to `ConnectionClosed`, as OTP does.
-        let tick_was_idle = self.state.write_buf.is_empty();
-        let tick_sent = self.state.should_send_tick();
-        if tick_sent {
-            self.state.enqueue_tick()?;
-        }
-
-        // Flush any pending writes (user data and/or the tick just enqueued).
-        if !self.state.write_buf.is_empty()
-            && flush_write_buf(stream, &mut self.state).await.is_err()
-        {
-            // The flush failed. Attribute the cause: a tick-only buffer
-            // (idle connection) folds to `SendNetTickFailed`; anything else
-            // (user data, possibly mixed with a tick) folds to
-            // `ConnectionClosed`, as OTP does. The typed transport error is
-            // not surfaced here, matching the EOF and net-tick-timeout close
-            // paths above.
-            let reason = if tick_sent && tick_was_idle {
-                NodeDownReason::SendNetTickFailed
-            } else {
-                NodeDownReason::ConnectionClosed
-            };
-            let events = self.state.signal_closed(reason, vec![]);
-            return Ok(events);
-        }
-
-        // Read with a timeout = tick_interval, so we can service ticks
-        // even when the peer is quiet.
+        // The trait poll reads with a timeout of one full tick interval (so a
+        // quiet peer still services ticks). `poll_inner` carries the body;
+        // `poll_with_timeout` is the short-timeout variant a concurrent
+        // multi-peer driver uses so no single quiet peer stalls the loop.
         let read_timeout = self.state.tick_interval;
-        let mut buf = BytesMut::with_capacity(4096);
-
-        let n = match time::timeout(read_timeout, async {
-            use tokio::io::AsyncReadExt;
-            stream.read_buf(&mut buf).await
-        })
-        .await
-        {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(DistTokioError::Read(e)),
-            Err(_elapsed) => {
-                // Timeout: return empty (no data in this slice).
-                return Ok(vec![]);
-            }
-        };
-
-        if n == 0 {
-            // EOF: peer closed.
-            let events = self
-                .state
-                .signal_closed(NodeDownReason::ConnectionClosed, vec![]);
-            return Ok(events);
-        }
-
-        // Feed bytes into the codec.
-        let raw_events = self.state.feed_bytes(&buf[..n]);
-
-        let mut out = Vec::with_capacity(raw_events.len());
-        for event in raw_events {
-            match event {
-                DistEvent::BadFrame { source } => {
-                    return Err(self.state.signal_bad_frame(source));
-                }
-                DistEvent::Tick => {
-                    self.state.ticks_received += 1;
-                    self.state.push_lifecycle(DistConnectionEvent::TickReceived);
-                    // Ticks are not surfaced to the consumer.
-                }
-                other => {
-                    if matches!(other, DistEvent::Closed { .. }) {
-                        // The codec itself emitted Closed (shouldn't happen
-                        // post-handshake, but handle defensively).
-                        self.state.closed_signaled = true;
-                    } else {
-                        self.state.messages_received += 1;
-                    }
-                    out.push(other);
-                }
-            }
-        }
-
-        Ok(out)
+        self.poll_inner(read_timeout).await
     }
 
     fn negotiated_flags(&self) -> DFlags {
