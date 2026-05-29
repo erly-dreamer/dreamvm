@@ -58,17 +58,31 @@ pub fn detect_mix(root: &Path) -> Result<Option<Project>, ProjectError> {
 
 // -- internal helpers ---------------------------------------------------------
 
-/// Umbrella if `apps_path:` appears on a non-comment line in `mix.exs` OR an
-/// `apps/` subdirectory exists at the project root.
+/// Umbrella if `apps_path:` with a non-`nil` value appears on a non-comment
+/// line in `mix.exs` OR an `apps/` subdirectory exists at the project root.
+///
+/// Mix's `umbrella?/1` tests `config[:apps_path] != nil`; an explicit
+/// `apps_path: nil` is therefore NOT an umbrella project.
 ///
 /// Lines whose first non-whitespace character is `#` (Elixir line comments)
 /// are excluded so a commented-out `# apps_path: "custom_apps"` in a
 /// single-app project does not trigger a false umbrella detection.
 fn sniff_umbrella(root: &Path, content: &str) -> bool {
+    // A non-nil `apps_path:` value is a non-whitespace token that is not
+    // the bare atom `nil`.  We accept anything that is not `nil` (or absent).
     let has_apps_path_key = content
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
-        .any(|l| l.contains("apps_path:"));
+        .any(|l| {
+            if let Some(idx) = l.find("apps_path:") {
+                let after = l[idx + "apps_path:".len()..].trim_start();
+                // Reject the bare `nil` atom as the value.  Accept everything
+                // else (a string path, another atom, etc.).
+                !after.is_empty() && !after.starts_with("nil")
+            } else {
+                false
+            }
+        });
     has_apps_path_key || root.join("apps").is_dir()
 }
 
@@ -81,9 +95,27 @@ fn sniff_umbrella(root: &Path, content: &str) -> bool {
 /// - A double-quoted atom (`app: :"my-app",`) -- the non-standard but
 ///   syntactically valid hyphenated form.
 ///
+/// Two structural guards are applied to reduce common false matches:
+///
+/// 1. **Line-comment stripping.** Each line is truncated at the first `#`
+///    character.  Elixir treats `#` as a comment delimiter outside strings;
+///    this removes `app: :old` from inline comment tails.  Residual gap:
+///    `"string with # app: :x"` -- string boundaries are not tracked; this is
+///    an acceptable heuristic limit for a substring scanner.
+///
+/// 2. **Curly-brace depth.** A running count of `{` / `}` depth is maintained
+///    as we scan the line.  An `app: :` found inside curly braces (depth > 0)
+///    is nested in a tuple -- the shape a dependency option takes, e.g.
+///    `{:dep, "~> 1.0", app: :other}`.  The project-level `app:` key is part
+///    of the keyword list returned by `project/0`, which uses `[...]` not
+///    `{...}`, so it appears at curly-brace depth 0.
+///    Square-bracket depth is intentionally NOT tracked; `[app: :my_app]`
+///    (the project keyword-list form) must be accepted at `[` depth 1.
+///    The depth counter does NOT cross line boundaries; a multi-line dep block
+///    opening on a prior line is a residual gap.
+///
 /// Lines whose first non-whitespace character is `#` (Elixir line comments)
-/// are skipped so a commented-out `# app: :old_name` above the real project
-/// stanza does not shadow the live declaration.
+/// are skipped entirely.
 ///
 /// Returns `None` when the pattern is absent (caller falls back to dir name).
 fn sniff_app_name(content: &str) -> Option<String> {
@@ -91,24 +123,52 @@ fn sniff_app_name(content: &str) -> Option<String> {
         if line.trim_start().starts_with('#') {
             continue;
         }
-        if let Some(idx) = line.find("app: :") {
-            let after_colon = &line[idx + "app: :".len()..];
-            if let Some(rest) = after_colon.strip_prefix('"') {
-                if let Some(end) = rest.find('"') {
-                    let name = &rest[..end];
-                    if !name.is_empty() {
-                        return Some(name.to_string());
-                    }
+
+        // Strip inline comment: everything from the first `#` onward.
+        let effective = match line.find('#') {
+            Some(pos) => &line[..pos],
+            None => line,
+        };
+
+        // Scan the effective portion, tracking curly-brace depth.
+        let mut brace_depth: usize = 0;
+        let mut remaining = effective;
+        while let Some(idx) = remaining.find("app: :") {
+            // Update brace depth from the characters before this match.
+            for ch in remaining[..idx].chars() {
+                match ch {
+                    '{' => brace_depth = brace_depth.saturating_add(1),
+                    '}' => brace_depth = brace_depth.saturating_sub(1),
+                    _ => {}
                 }
-                continue;
             }
-            let name: String = after_colon
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            if !name.is_empty() {
-                return Some(name);
+
+            // Only accept `app: :` outside curly-brace context (depth == 0).
+            // This rejects `{:dep, "~> 1.0", app: :other}` patterns.
+            if brace_depth == 0 {
+                let after_colon = &remaining[idx + "app: :".len()..];
+                if let Some(rest) = after_colon.strip_prefix('"') {
+                    if let Some(end) = rest.find('"') {
+                        let name = &rest[..end];
+                        if !name.is_empty() {
+                            return Some(name.to_string());
+                        }
+                    }
+                    // Malformed or empty quoted atom -- keep scanning.
+                    remaining = &remaining[idx + "app: :".len()..];
+                    continue;
+                }
+                let name: String = after_colon
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    return Some(name);
+                }
             }
+
+            // Advance past this occurrence and continue scanning the line.
+            remaining = &remaining[idx + "app: :".len()..];
         }
     }
     None
@@ -370,6 +430,51 @@ mod tests {
     fn sniff_not_umbrella() {
         let dir = tempfile::tempdir().unwrap();
         assert!(!sniff_umbrella(dir.path(), "[app: :my_app]"));
+    }
+
+    #[test]
+    fn sniff_umbrella_apps_path_nil_is_not_umbrella() {
+        // Mix's umbrella?/1 checks config[:apps_path] != nil.
+        // `apps_path: nil` must NOT trigger umbrella detection.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!sniff_umbrella(dir.path(), "apps_path: nil"));
+    }
+
+    // sniff_app_name: inline comment guard ----------------------------------
+
+    #[test]
+    fn sniff_app_name_inline_comment_ignored() {
+        // The `# app: :old_name` after the `#` is a comment in Elixir.
+        // Only the part before `#` is live code; no app: key is present.
+        let src = "[version: \"0.1.0\"] # app: :old_name\n";
+        assert_eq!(sniff_app_name(src), None);
+    }
+
+    #[test]
+    fn sniff_app_name_real_key_before_inline_comment() {
+        // The real key appears before the `#`; the text after is a comment.
+        let src = "  app: :real_app,  # was :old_app\n";
+        assert_eq!(sniff_app_name(src), Some("real_app".to_string()));
+    }
+
+    // sniff_app_name: brace-depth guard (F-0001 / F-0004) -------------------
+
+    #[test]
+    fn sniff_app_name_skips_app_key_inside_dep_tuple() {
+        // `app: :wrong_dep` is nested inside a `{...}` dep tuple.
+        // The real `app: :real_app` is at the top level (depth 0).
+        let src = "  deps: [{:foo, \"~> 1.0\", app: :wrong_dep}]\n  app: :real_app\n";
+        assert_eq!(sniff_app_name(src), Some("real_app".to_string()));
+    }
+
+    #[test]
+    fn sniff_app_name_skips_app_in_string_via_brace_depth() {
+        // An `app: :x` that happens to appear at depth 0 but inside a string
+        // literal is a residual gap (string-boundary awareness is out of scope
+        // for this heuristic).  This test documents the inline-comment guard
+        // only: `# app: :old` is stripped and the live key is found.
+        let src = "  app: :live_app  # doc: app: :old\n";
+        assert_eq!(sniff_app_name(src), Some("live_app".to_string()));
     }
 
     // detect_mix ---------------------------------------------------------------

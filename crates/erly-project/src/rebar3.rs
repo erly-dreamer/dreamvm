@@ -61,13 +61,20 @@ pub fn detect_rebar3(root: &Path) -> Result<Option<Project>, ProjectError> {
 
 // -- internal helpers ---------------------------------------------------------
 
-/// Multi-app if `project_app_dirs` appears in `rebar.config` OR an `apps/`
-/// subdirectory exists at the project root.
+/// Multi-app if `project_app_dirs` appears on a non-comment line in
+/// `rebar.config` OR an `apps/` subdirectory exists at the project root.
 ///
 /// `project_app_dirs` is the canonical rebar3 multi-app config key
 /// (`rebar_dir:project_app_dirs/2`; default `["apps/*", "lib/*", "."]`).
+///
+/// Lines whose first non-whitespace character is `%` (Erlang line comment)
+/// are excluded, mirroring the comment-skip in `parse_app_tuple_name`.
 fn sniff_multi_app(root: &Path, content: &str) -> bool {
-    content.contains("project_app_dirs") || root.join("apps").is_dir()
+    let key_present = content
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('%'))
+        .any(|l| l.contains("project_app_dirs"));
+    key_present || root.join("apps").is_dir()
 }
 
 /// Scan `src/*.app.src` for the application name in
@@ -119,12 +126,16 @@ fn parse_app_tuple_name(content: &str) -> Option<String> {
             .trim_end_matches('}')
             .trim();
 
-        // Quoted atom: `'...'`. Extract the content between the quotes.
+        // Quoted atom: `'...'`. Extract the content between the quotes,
+        // honoring `\'` escape sequences (Erlang allows escaped single-quotes
+        // inside quoted atoms, e.g. `'It\'s_Mine'` is the atom `It's_Mine`).
         if let Some(inner) = candidate.strip_prefix('\'') {
-            let end = inner.find('\'')?;
-            let name = &inner[..end];
+            let end = find_closing_quote(inner)?;
+            let raw = &inner[..end];
+            // Unescape `\'` -> `'`.
+            let name = raw.replace("\\'", "'");
             if !name.is_empty() {
-                return Some(name.to_string());
+                return Some(name);
             }
             continue;
         }
@@ -132,6 +143,27 @@ fn parse_app_tuple_name(content: &str) -> Option<String> {
         // Unquoted atom: alphanumeric + underscore only.
         if !candidate.is_empty() && candidate.chars().all(|c| c.is_alphanumeric() || c == '_') {
             return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+/// Find the byte offset of the unescaped closing `'` in `s`.
+///
+/// `s` is the content *after* the opening quote has been stripped.
+/// An escaped quote `\'` does NOT terminate the atom; scan past it.
+/// Returns `None` if no unescaped `'` is found.
+fn find_closing_quote(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            // Skip the escape character and the character it escapes.
+            i += 2;
+        } else if bytes[i] == b'\'' {
+            return Some(i);
+        } else {
+            i += 1;
         }
     }
     None
@@ -422,5 +454,29 @@ mod tests {
 
         let project = detect_rebar3(dir.path()).unwrap().unwrap();
         assert!(project.apps.is_empty());
+    }
+
+    // sniff_multi_app comment-skip (F-0005 issue 1) ---------------------------
+
+    #[test]
+    fn sniff_multi_app_commented_project_app_dirs_not_multi() {
+        // A `%`-commented `project_app_dirs` line must NOT trigger multi-app
+        // detection.  Mirror of the comment-skip in parse_app_tuple_name.
+        let dir = tempfile::tempdir().unwrap();
+        // No apps/ dir, so the is_dir() fallback also returns false.
+        assert!(!sniff_multi_app(
+            dir.path(),
+            "% {project_app_dirs, [\"apps/*\"]}.\n{erl_opts, [debug_info]}.\n"
+        ));
+    }
+
+    // parse_app_tuple_name: escaped-quote handling (F-0006) -------------------
+
+    #[test]
+    fn parse_app_tuple_name_quoted_atom_escaped_single_quote() {
+        // Erlang quoted atom containing an escaped single-quote:
+        // `'It\'s_Mine'` is the atom `It's_Mine`.
+        let src = "{application, 'It\\'s_Mine', [{vsn, \"1.0.0\"}]}.\n";
+        assert_eq!(parse_app_tuple_name(src), Some("It's_Mine".to_string()));
     }
 }
