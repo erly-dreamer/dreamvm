@@ -4,7 +4,9 @@ Status: ready
 Milestone: v0.3; v0.4 (G3 async loader); post-v0.4 audit (on_load detection
   from Code chunk, not Attr chunk -- beam_asm.erl:113-122); v0.5 D1 (runtime
   code search path + on-disk lazy loading + release-artifact ingestion;
-  boot.rs migrated onto erly-boot-script -- ADR 0010)
+  boot.rs migrated onto erly-boot-script -- ADR 0010); v0.5 D3 (`can_load`
+  prepare-time purge-state probe + `rollback_to_old` reverse-swap for the
+  cluster-reload rollback)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -79,6 +81,15 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   `erly-config`. Re-exported as DREAM-side entry points; `vm_args_code_dirs`
   projects a parsed `vm.args` into `-pa` / `-pz` code-path dirs. DREAM consumes
   erly's parsers; it does not reimplement them.
+- **Cluster-reload registry support** (v0.5 D3): `can_load(name)` -- the pure
+  purge-state predicate (`old` slot free) the `dreamvm-code-server-cluster`
+  coordinator queries at *prepare* time so a `prepared` vote implies the per-node
+  commit can install (closing D2's commit-time `NotPurged` hole). `rollback_to_old
+  (name)` -- the reverse swap: re-promote `old` -> `curr`, discarding the current
+  generation, returning `RollbackResult::{RolledBack, NoPriorGeneration}`. It
+  reuses the same restore mechanic as the `on_load` Keep=false rollback; a
+  `NoPriorGeneration` (nothing to revert to) leaves the registry untouched so the
+  caller can fail loud rather than silently corrupt.
 - Core BIFs: `code:load_file/1`, `code:load_binary/3`, `code:purge/1`,
   `code:soft_purge/1`, `code:ensure_loaded/1`, `code:is_loaded/1`,
   `code:module_info/1-2`, `code:which/1`.
@@ -126,7 +137,8 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 - [x] `PurgerState` sub-module implementing the `erts_code_purger` protocol.
 - [x] Differential oracle (13 entries in code_server_oracle.toml).
 - [x] `gen-code-server-oracle` xtask wired in.
-- [x] 48 unit tests + 2 oracle tests, all green (G3 adds 7 async_loader tests).
+- [x] 65 lib unit tests + 2 oracle tests, all green (G3 adds 7 async_loader
+  tests; D3 adds 6 `can_load` / `rollback_to_old` tests).
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 - [x] Async module loading: `async_loader::load_beam_file` using `tokio::fs::read`
   (G3 Item 1). Non-blocking path verified by 4 concurrent-load tests.
@@ -159,6 +171,11 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   chain cluster-wide. The prerequisites it named (multi-peer fan-out
   `DreamNode::broadcast` / `send_reg` from C3, nodedown abort from C4) all
   landed at v0.5.
+- [x] Cluster-reload registry support (v0.5 D3): `can_load` (prepare-time
+  purge-state probe) + `rollback_to_old` (reverse swap,
+  `RollbackResult::{RolledBack, NoPriorGeneration}`). 6 unit tests cover the
+  unregistered / curr-only / both-slots-occupied probe and the
+  re-promote / no-prior-generation / unregistered rollback paths.
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean (Z3 walk).
 
 ## Performance budget

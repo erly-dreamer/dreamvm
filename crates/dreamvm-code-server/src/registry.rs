@@ -125,6 +125,23 @@ pub enum LoadResult {
 }
 
 // ---------------------------------------------------------------------------
+// RollbackResult
+// ---------------------------------------------------------------------------
+
+/// Outcome of [`CodeServer::rollback_to_old`] -- re-promoting the prior
+/// generation after a hot reload must be undone (the D3 reverse 2PC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackResult {
+    /// An `old` generation existed and was re-promoted to `curr`. The current
+    /// (rolled-back) version was discarded.
+    RolledBack,
+    /// No `old` generation existed to roll back to (fresh first load, or the
+    /// old generation was already purged). Nothing was changed; the caller MUST
+    /// treat this as a failed rollback rather than silently proceeding.
+    NoPriorGeneration,
+}
+
+// ---------------------------------------------------------------------------
 // EnsureLoaded
 // ---------------------------------------------------------------------------
 
@@ -282,6 +299,64 @@ impl CodeServer {
                 LoadResult::NotPurged
             }
         }
+    }
+
+    /// Whether a [`CodeServer::load_module`] of `name` would succeed without a
+    /// preceding purge -- i.e. the `old` slot is free.
+    ///
+    /// This is the purge-state probe the cluster-reload coordinator needs at
+    /// *prepare* time so that a `prepared` vote actually implies the per-node
+    /// commit can install (closing the D2 commit-time `NotPurged` partial-commit
+    /// hole). A module that is unregistered or holds only a `curr` (no `old`) can
+    /// load; a module holding BOTH `curr` and `old` would return
+    /// [`LoadResult::NotPurged`] at commit, so it cannot.
+    ///
+    /// OTP analogue: `code_server.erl::load_code/4`'s prepare-old path returns
+    /// `{error, not_purged}` only when the old slot is occupied; this is the
+    /// pure predicate version of that branch.
+    pub fn can_load(&self, name: &Atom) -> bool {
+        match self.modules.get(name) {
+            None => true,
+            Some(entry) => entry.old.is_none(),
+        }
+    }
+
+    /// Reverse the most recent [`LoadResult::Upgraded`] swap: re-promote `old`
+    /// back to `curr`, discarding the current generation.
+    ///
+    /// This is the registry leg of a cluster-reload *rollback* (the D3 reverse
+    /// 2PC). After a hot reload installs v2 as `curr` (v1 demoted to `old`), an
+    /// operator- or failure-driven rollback re-promotes v1: `curr` is dropped and
+    /// `old` becomes `curr` again. The two-version model already retains the prior
+    /// generation until it is purged, so rollback is a swap, not a reload.
+    ///
+    /// Returns:
+    /// - [`RollbackResult::RolledBack`] when an `old` generation existed and was
+    ///   re-promoted (the common case: rolling back a still-unpurged upgrade).
+    /// - [`RollbackResult::NoPriorGeneration`] when there is no `old` to roll back
+    ///   to (a fresh first-ever load, or the old generation was already purged).
+    ///   The caller must treat this as a failed rollback -- there is nothing to
+    ///   restore, and silently leaving the broken `curr` in place is the hazard
+    ///   the resilience doc says to fail loud on.
+    ///
+    /// OTP analogue: there is no single `code:rollback/1` BIF; this mirrors the
+    /// `finish_after_on_load` Keep=false restore path (`code_server.erl:1360`,
+    /// `erts_code_purger.erl:166`) which re-promotes the previous current version
+    /// when a load is rejected. DREAM reuses that restore mechanic for a
+    /// post-commit cluster rollback.
+    pub fn rollback_to_old(&mut self, name: &Atom) -> RollbackResult {
+        let entry = match self.modules.get_mut(name) {
+            Some(e) => e,
+            None => return RollbackResult::NoPriorGeneration,
+        };
+        if entry.old.is_none() {
+            return RollbackResult::NoPriorGeneration;
+        }
+        // Re-promote old -> curr, discarding the current (rolled-back) version.
+        // Symmetric with the on_load Keep=false restore: repr follows curr.
+        entry.curr = entry.old.take();
+        entry.repr = entry.repr_old.take();
+        RollbackResult::RolledBack
     }
 
     // -----------------------------------------------------------------------
@@ -684,6 +759,89 @@ mod tests {
         let (dm3, repr3) = make_module("mymod");
         let result = cs.load_module(dm3, repr3);
         assert_eq!(result, LoadResult::NotPurged);
+    }
+
+    // -----------------------------------------------------------------------
+    // can_load: the prepare-time purge-state probe (D3 closes D2's NotPurged hole)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn can_load_is_true_for_unregistered_module() {
+        let cs = CodeServer::new();
+        assert!(cs.can_load(&make_atom("ghost")));
+    }
+
+    #[test]
+    fn can_load_is_true_when_only_curr_present() {
+        let mut cs = CodeServer::new();
+        let (dm, repr) = make_module("m");
+        cs.load_module(dm, repr);
+        assert!(cs.can_load(&make_atom("m")), "free old slot can load");
+    }
+
+    #[test]
+    fn can_load_is_false_when_both_slots_occupied() {
+        let mut cs = CodeServer::new();
+        for _ in 0..2 {
+            let (dm, repr) = make_module("m");
+            cs.load_module(dm, repr);
+        }
+        assert!(
+            !cs.can_load(&make_atom("m")),
+            "occupied old slot would NotPurged at commit; can_load must say no"
+        );
+        // And it agrees with what a real load would actually return.
+        let (dm3, repr3) = make_module("m");
+        assert_eq!(cs.load_module(dm3, repr3), LoadResult::NotPurged);
+    }
+
+    // -----------------------------------------------------------------------
+    // rollback_to_old: the registry leg of the D3 reverse 2PC
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rollback_re_promotes_old_to_curr() {
+        let mut cs = CodeServer::new();
+        let (dm1, repr1) = make_module("m");
+        let dm1_ptr = Arc::clone(&dm1);
+        cs.load_module(dm1, repr1);
+        let (dm2, repr2) = make_module("m");
+        assert_eq!(cs.load_module(dm2, repr2), LoadResult::Upgraded);
+
+        // Roll back: v1 (old) must become curr again, v2 discarded.
+        assert_eq!(
+            cs.rollback_to_old(&make_atom("m")),
+            RollbackResult::RolledBack
+        );
+        let entry = cs.entry(&make_atom("m")).unwrap();
+        assert!(
+            Arc::ptr_eq(entry.curr.as_ref().unwrap(), &dm1_ptr),
+            "curr must be v1 again after rollback"
+        );
+        assert!(entry.old.is_none(), "old slot empty after re-promotion");
+    }
+
+    #[test]
+    fn rollback_with_no_old_reports_no_prior_generation() {
+        let mut cs = CodeServer::new();
+        let (dm, repr) = make_module("m");
+        cs.load_module(dm, repr); // fresh load, no old
+        assert_eq!(
+            cs.rollback_to_old(&make_atom("m")),
+            RollbackResult::NoPriorGeneration,
+            "a fresh load has nothing to roll back to"
+        );
+        // curr is left intact (we do not blow away the only version).
+        assert!(cs.is_loaded(&make_atom("m")));
+    }
+
+    #[test]
+    fn rollback_of_unregistered_module_reports_no_prior_generation() {
+        let mut cs = CodeServer::new();
+        assert_eq!(
+            cs.rollback_to_old(&make_atom("ghost")),
+            RollbackResult::NoPriorGeneration
+        );
     }
 
     #[test]
