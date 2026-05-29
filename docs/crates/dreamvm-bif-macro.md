@@ -138,6 +138,27 @@ generated code references types in the consumer crate's context.
   `{rust_panic, Msg, Backtrace}` tuple lands at v0.3 when the process has a
   heap allocator for the message string.
 
+- **Charge-on-error-path placement** (reduction-cost sub-project). The
+  generated wrapper currently calls `process.charge_reductions(__cost)`
+  once, before the body, on every path (success, raised exception, panic).
+  The narrow correctness point is that C BEAM's `BIF_ERROR` does not
+  refund or re-charge on the error path -- but moving the whole charge into
+  the `Ok(Ok(t))` success arm only is NOT a clean independent fix, because
+  the single `__cost` conflates two OTP quantities that must be charged on
+  different paths: the fixed base call cost (pre-charged on ALL paths per
+  `bif_instrs.tab:246` `c_p->fcalls = FCALLS - 1` ahead of the body, and
+  NOT refunded by `BIF_ERROR` in `bif.h:230`) and the variable
+  `BUMP_REDS`-equivalent work cost (charged as the body does work, so a
+  BIF that hits `BIF_ERROR` early naturally never bumps it). Charging the
+  success-only `__cost` would wrongly drop the base call cost on the error
+  path, contradicting the pre-charge semantics. The correct disposition is
+  to split base from variable cost and charge each on the right path, which
+  is exactly the deferred reduction-cost model. Recorded as part of that
+  set; the OTP-faithful target design lives in
+  `docs/crates/dreamvm-bif-traits.md` ("Reduction-cost model" deferred
+  entry). OTP source: `erts/emulator/beam/emu/bif_instrs.tab:227-246`;
+  `erts/emulator/beam/bif.h:230-233`.
+
 ## Definition of done (v0.2)
 
 - `#[bif(module, name, arity, cost)]` macro attribute compiles and produces
