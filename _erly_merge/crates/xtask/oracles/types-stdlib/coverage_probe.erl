@@ -36,12 +36,19 @@ each_line() ->
             each_line()
     end.
 
-%% `erlang` is preloaded and `code:which/1` returns `preloaded`; its
-%% `.beam` lives in the erts ebin. Every other module resolves normally.
-beam_path(erlang) ->
-    filename:join([code:lib_dir(erts), "ebin", "erlang.beam"]);
+%% Preloaded modules (e.g. `erlang`, `init`, `zlib`, `prim_inet`, ...) are
+%% not stored in an application ebin visible to `code:which/1`; instead,
+%% `code:which/1` returns the atom `preloaded` for them. Their `.beam` files
+%% live under the erts ebin. All other modules resolve normally via
+%% `code:which/1`.
 beam_path(Module) ->
-    code:which(Module).
+    case code:which(Module) of
+        preloaded ->
+            filename:join([code:lib_dir(erts), "ebin",
+                           atom_to_list(Module) ++ ".beam"]);
+        Path ->
+            Path
+    end.
 
 specd(Module) ->
     case beam_lib:chunks(beam_path(Module), [abstract_code]) of

@@ -158,8 +158,8 @@ const COVERAGE_PROBE_REL: &str = "oracles/types-stdlib/coverage_probe.erl";
 /// [`MODULES`] on stdin (single source of truth -- no duplicate module list).
 pub fn check_types_stdlib_coverage() -> Result<(), String> {
     let probe = xtask_dir().join(COVERAGE_PROBE_REL);
-    let mut cmd = Command::new("escript");
-    cmd.arg(&probe);
+    let mut cmd = Command::new("mise");
+    cmd.args(["x", "--", "escript"]).arg(&probe);
 
     let stdin_lines: Vec<String> = MODULES.iter().map(|m| m.to_string()).collect();
     let lines = run_probe(cmd, &stdin_lines)?;
@@ -963,7 +963,11 @@ fn otp_provenance() -> Result<String, String> {
         .output()
         .map_err(|e| format!("spawning mise/erl for otp_release: {e}"))?;
     if !out.status.success() {
-        return Err("erl failed to report otp_release".to_string());
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "erl failed to report otp_release: stdout={stdout:?} stderr={stderr:?}"
+        ));
     }
     Ok(format!(
         "OTP-{}",
