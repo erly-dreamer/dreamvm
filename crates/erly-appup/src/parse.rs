@@ -60,11 +60,13 @@ pub fn from_term(term: &Term) -> Result<Appup, AppupError> {
 // Version and VersionMatch
 // ---------------------------------------------------------------------------
 
-/// Parse a term as an Erlang `string()` (charlist or String-type atom in
-/// some encoders, but per OTP's appup doc it is a `string()`, which is a
-/// charlist of character codes in ETF). In practice OTP's `file:consult`
-/// emits the version as a `Term::List` of small integers, or as a
-/// `Term::Binary` when encoded with certain erlang versions.
+/// Parse a term as an Erlang `string()` (charlist).
+///
+/// OTP's appup version fields are `string()` per the appup documentation;
+/// `file:consult` always emits them as a proper list of character codes.
+/// `systools_rc.erl` `check_lib_vsn/1` guards `is_list(LibVsn)` and
+/// throws `{error, {bad_lib_vsn, ...}}` for anything else, so a binary
+/// is not a valid version term.
 ///
 /// Per scope-doc Open Q2: v0.1 treats `string()` as UTF-8 (valid since
 /// semver-style version strings are ASCII). Returns `None` if the term
@@ -87,10 +89,6 @@ fn parse_version_string(term: &Term) -> Option<Version> {
             chars.map(Version)
         }
         Term::Nil => Some(Version(String::new())),
-        // Some ETF encoders might represent short strings as Binary
-        Term::Binary(bytes) => std::str::from_utf8(bytes)
-            .ok()
-            .map(|s| Version(s.to_string())),
         _ => None,
     }
 }

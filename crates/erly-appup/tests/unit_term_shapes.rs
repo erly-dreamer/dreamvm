@@ -498,6 +498,29 @@ fn test_load_object_code() {
     }
 }
 
+// OTP appup version fields are charlists; a binary is not a valid vsn.
+// systools_rc.erl check_lib_vsn/1 guards `is_list(LibVsn)`; file:consult
+// always returns a charlist. The Binary arm in parse_version_string was
+// speculative and OTP-divergent.
+#[test]
+fn test_load_object_code_binary_vsn_is_rejected() {
+    // {load_object_code, {myapp, <<"1.0">>, [mod_a]}}
+    // Before the fix, the Binary arm in parse_version_string accepted this
+    // and produced a spurious Ok; after the fix it must return an error.
+    let t = appup_with_upgrade(tuple(vec![
+        atom("load_object_code"),
+        tuple(vec![
+            atom("myapp"),
+            Term::Binary(b"1.0".to_vec()),
+            proper_list(vec![atom("mod_a")]),
+        ]),
+    ]));
+    assert!(
+        from_term(&t).is_err(),
+        "load_object_code with a binary vsn must be rejected; OTP requires a charlist"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Low-level: load / remove
 // ---------------------------------------------------------------------------
