@@ -122,7 +122,8 @@ impl ResourceDropHook for NoopResourceDropHook {
 /// last term reference to a NIF resource is collected, `driver_data_term_io`
 /// drops the resource handle and calls the resource type's destructor. DREAM's
 /// hook achieves the same semantics for `Repr::Resource` terms.
-/// OTP source: `erts/emulator/beam/erl_nif.c` -- `erts_nif_resource_dtor`.
+/// OTP source: `erts/emulator/beam/erl_nif.c:2955-2972` --
+/// `nif_resource_dtor_prologue` (line 2959) / `run_resource_dtor` (line 2972).
 ///
 /// ## Thread safety
 ///

@@ -22,7 +22,8 @@
 //! `Repr::Resource` term the GC collects, ensuring the wrapped Rust value
 //! is dropped deterministically rather than waiting for Arc refcount
 //! exhaustion.  See `dreamvm_gc::ForceCloseResourceDropHook` for the
-//! OTP analogy (`erl_nif.c`: `erts_nif_resource_dtor`).
+//! OTP analogy (`erts/emulator/beam/erl_nif.c:2955-2972`:
+//! `nif_resource_dtor_prologue` / `run_resource_dtor`).
 //!
 //! ## Layer
 //!

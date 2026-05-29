@@ -18,8 +18,8 @@ use dreamvm_term::Term;
 /// The closest OTP equivalent is a scheduled NIF (`enif_schedule_nif`) or a
 /// port driver's `output` callback: a Rust function called by the VM when a
 /// message arrives, with access to a term heap for producing results.
-/// OTP source: `erts/emulator/beam/erl_nif.c` -- `enif_schedule_nif`
-/// (lines around 3720 in OTP 26). DREAM's `RustProcess` is simpler: it is
+/// OTP source: `erts/emulator/beam/erl_nif.c:3538` -- `enif_schedule_nif`.
+/// DREAM's `RustProcess` is simpler: it is
 /// not a NIF (no C ABI) and it does not need to schedule sub-tasks; it just
 /// consumes messages.
 ///
