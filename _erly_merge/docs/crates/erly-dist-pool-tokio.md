@@ -444,6 +444,28 @@ These remain deferred-with-engineering-reason:
 
 ## Notes on design choices
 
+### Why this pool auto-reconnects when OTP's `net_kernel` does not
+
+OTP's `net_kernel` is passive on connection drops: the peer that
+wants the link back must re-establish it (only application code
+calling `connect_node` re-connects; there is no reconnect
+timer). This pool instead reconnects automatically under a
+configurable `ReconnectPolicy`. A BEAM-familiar consumer should
+not be surprised by that divergence -- it is deliberate.
+
+The rationale is identical to the blocking sibling's and lives
+in `docs/by-design.md` ("Why does `erly-dist-pool-blocking`
+auto-reconnect when OTP's `net_kernel` does not?"): a Rust-side
+pool has no BEAM supervision tree to drive reconnection from the
+application layer, so the reconnect loop lives in the pool
+itself; configurable policy (backoff, max attempts, give-up)
+keeps the shape composable without hardcoding one retry shape.
+On the tokio pool the loop runs on a per-peer reconnect-timer
+task rather than a coordinator tick. Consumers wanting OTP's
+passive posture set `ReconnectPolicy::None` (a dropped peer goes
+straight to `Failed` and stays there until re-armed via
+`add_peer`).
+
 ### Why `TaskPerPeer` default + `Multiplexed` config knob
 
 `TaskPerPeer` is the clearest answer for medium-N consumers:
