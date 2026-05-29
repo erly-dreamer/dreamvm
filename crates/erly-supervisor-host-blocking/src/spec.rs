@@ -73,16 +73,36 @@ pub enum Shutdown {
 /// by the release-handler to decide whether a child must be suspended during
 /// a code change.
 ///
-/// OTP derives the default `[M]` from the start MFA's module
-/// (`supervisor.erl:2182-2184`). `SupervisorHost` children start from an
-/// opaque closure with no MFA, so the consumer states the modules explicitly;
-/// there is no module name to derive a default from.
+/// OTP derives a default `[M]` from the start MFA's module when `modules` is
+/// omitted (`supervisor.erl:2182-2184`). `SupervisorHost` children start from
+/// an opaque `start_fn` closure with no MFA, so OTP's automatic `[M]`
+/// derivation cannot apply. The consumer must supply `modules` explicitly on
+/// every `ChildSpec`.
+///
+/// **Choosing the right variant for closure children:**
+///
+/// - Use [`Modules::Dynamic`] when the child's module set is not statically
+///   known -- this is the OTP-faithful choice for any closure-started child
+///   whose implementation modules cannot be named at spec construction time.
+///   OTP uses `dynamic` for `gen_event` managers and `supervisor_bridge`
+///   children for exactly this reason. If you are unsure, `Dynamic` is the
+///   correct default.
+/// - Use [`Modules::List`] only when you know the exact module(s) the child
+///   uses and want the release-handler to be able to suspend/resume it during
+///   a hot-code upgrade.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Modules {
     /// The explicit list of modules the child uses.
+    ///
+    /// Supply this when the implementation module(s) are statically known and
+    /// you want the release-handler to be able to act on them.
     List(Vec<Atom>),
-    /// The child has a dynamic set of callback modules (e.g. a `gen_event`
-    /// manager); OTP's atom `dynamic`.
+    /// The child has a dynamic or opaque set of callback modules.
+    ///
+    /// This is OTP's atom `dynamic`. Use it for closure-started children
+    /// whose module set is not statically known, `gen_event` managers, and
+    /// any child where the implementation modules cannot be enumerated at
+    /// spec construction time.
     Dynamic,
 }
 

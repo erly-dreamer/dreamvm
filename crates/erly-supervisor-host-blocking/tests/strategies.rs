@@ -876,6 +876,47 @@ fn which_children_reports_modules() {
     assert_eq!(evt.modules, Modules::Dynamic);
 }
 
+// ---------------------------------------------------------------------------
+// Closure child modules semantics
+// ---------------------------------------------------------------------------
+
+/// A closure-started child whose module set is not statically known must
+/// supply `Modules::Dynamic` in its `ChildSpec`.  OTP derives `[M]` from the
+/// start MFA's module (`supervisor.erl:2182-2184`); `SupervisorHost` children
+/// have no MFA, so OTP's automatic derivation cannot apply.  `Dynamic` is the
+/// OTP-faithful choice for any opaque closure child.
+///
+/// This test pins the semantic: when the consumer supplies `Modules::Dynamic`,
+/// `which_children` reports `Modules::Dynamic` -- erly does not coerce the
+/// value or silently substitute a module name.
+#[test]
+fn closure_child_without_static_modules_reports_dynamic() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+
+    // Closure child: no MFA -> Dynamic is the OTP-faithful modules sentinel.
+    let spec = ChildSpec {
+        id: atom("closure_worker"),
+        start_fn: Arc::new(simple_start_fn),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::Timeout(5_000),
+        child_type: ChildType::Worker,
+        modules: Modules::Dynamic,
+    };
+    sup.start_child(&mut node, spec).unwrap();
+
+    let which = sup.which_children();
+    let entry = which
+        .iter()
+        .find(|c| c.id == atom("closure_worker"))
+        .expect("child present");
+    assert_eq!(
+        entry.modules,
+        Modules::Dynamic,
+        "closure child with Modules::Dynamic must be reported as dynamic in which_children"
+    );
+}
+
 /// `simple_one_for_one`: `which_children` reports the id as the atom
 /// `undefined` (`supervisor.erl:1162-1167`), not the spec id.
 #[test]

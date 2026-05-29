@@ -30,9 +30,14 @@
   must-build-before-ready item (see below).
 - `Modules`: `List(Vec<Atom>)`, `Dynamic` -- maps to OTP's
   `modules() = [module()] | dynamic` (`supervisor.erl:351`); surfaced as
-  the fourth `which_children` element. Stated explicitly per child (host
-  children start from an opaque closure, so there is no MFA module to
-  derive a `[M]` default from as OTP does at `supervisor.erl:2182-2184`).
+  the fourth `which_children` element. Stated explicitly per child because
+  host children start from an opaque closure with no MFA; OTP's automatic
+  `[M]` derivation (`supervisor.erl:2182-2184`) cannot apply.
+  `Dynamic` is the OTP-faithful default for any closure child whose module
+  set is not statically known -- use `List` only when the exact modules are
+  known and release-handler visibility is needed. OTP uses `dynamic` for
+  the same reason with `gen_event` managers and `supervisor_bridge` style
+  children.
 - `start_child` -- named child start; rejected for `SimpleOneForOne`.
 - `start_dynamic_child` -- dynamic child start for `SimpleOneForOne`.
 - `terminate_child` -- send exit + remove; demonitor before removal.
