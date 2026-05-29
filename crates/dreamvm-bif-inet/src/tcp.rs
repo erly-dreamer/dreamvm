@@ -384,29 +384,66 @@ pub(crate) fn bif_accept_2_inner(
 ///
 /// Open an outbound TCP connection to `Host:Port`.
 ///
-/// `Host` accepts the OTP `connect/3` address forms that do not require DNS:
+/// `Host` accepts the full OTP `connect/3` address space:
 /// a binary or list IP-literal string (`"127.0.0.1"`), an IP-literal atom or
-/// the special atoms `any` / `loopback`, and an IPv4 4-tuple or IPv6 8-tuple.
-/// DNS resolution of non-literal names is deferred to v0.5.
+/// the special atoms `any` / `loopback`, an IPv4 4-tuple or IPv6 8-tuple, and
+/// -- as of A6 -- a string/atom DNS hostname (`"localhost"`,
+/// `"db.example.com"`), resolved via `tokio::net::lookup_host`.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:connect/3` (address guard at `connect/3`);
-/// `lib/kernel/src/inet.erl` `getaddrs_tm/3` (atom/tuple address handling).
+/// `lib/kernel/src/inet.erl` `getaddrs_tm/3` (atom/tuple address handling) and
+/// `inet_res` / `inet_gethost_native` (DNS resolution).
 pub(crate) fn bif_connect_3_inner(
     host_term: Term,
     port_term: Term,
     _opts: Term,
 ) -> Result<Term, Exception> {
-    let ip: IpAddr = parse_connect_host(&host_term)?;
+    let host = parse_connect_host(&host_term)?;
 
     let port: u16 = match &port_term.0 {
         Repr::Int(n) if (1..=65535).contains(n) => *n as u16,
         _ => return Err(badarg()),
     };
 
-    let addr = SocketAddr::new(ip, port);
-
     let handle = tokio_handle()?;
-    let result = handle.block_on(async { tokio::net::TcpStream::connect(addr).await });
+
+    let result = handle.block_on(async {
+        match host {
+            ConnectHost::Ip(ip) => {
+                // A literal address: a single connect attempt.
+                tokio::net::TcpStream::connect(SocketAddr::new(ip, port))
+                    .await
+                    .map_err(ConnectError::Io)
+            }
+            ConnectHost::Name(name) => {
+                // Resolve the hostname, then try each address in order until one
+                // connects -- OTP's `gen_tcp` connect loop tries the full
+                // `getaddrs_tm/3` list (e.g. both the IPv4 and IPv6 records for
+                // "localhost"). A resolution failure or empty result is
+                // `nxdomain` (OTP `inet:format_error(nxdomain)`); `getaddrinfo`
+                // reports failures with an inconsistent `io::ErrorKind`, so a
+                // failed lookup is nxdomain regardless of kind.
+                let addrs: Vec<SocketAddr> =
+                    match tokio::net::lookup_host((name.as_str(), port)).await {
+                        Ok(it) => it.collect(),
+                        Err(_) => return Err(ConnectError::NxDomain),
+                    };
+                if addrs.is_empty() {
+                    return Err(ConnectError::NxDomain);
+                }
+                let mut last_err = None;
+                for addr in addrs {
+                    match tokio::net::TcpStream::connect(addr).await {
+                        Ok(s) => return Ok(s),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                Err(ConnectError::Io(
+                    last_err.expect("non-empty addr list had an error"),
+                ))
+            }
+        }
+    });
 
     match result {
         Ok(stream) => {
@@ -414,25 +451,40 @@ pub(crate) fn bif_connect_3_inner(
             let (_key, rref) = register_socket(state);
             Ok(ok_tuple(Term::resource(rref)))
         }
-        Err(e) => Ok(error_tuple(io_error_term(&e))),
+        Err(ConnectError::NxDomain) => Ok(error_tuple(Term::atom(crate::atoms::atom_nxdomain()))),
+        Err(ConnectError::Io(e)) => Ok(error_tuple(io_error_term(&e))),
     }
 }
 
-/// Resolve a `connect/3` `Host` argument to an `IpAddr` without DNS.
+/// Outcome of a `connect/3` attempt: either an I/O error from the OS connect or
+/// a DNS resolution miss (mapped to `nxdomain`).
+enum ConnectError {
+    Io(std::io::Error),
+    NxDomain,
+}
+
+/// A parsed `connect/3` host: either a concrete IP literal (no DNS needed) or a
+/// hostname string that must be resolved by `tokio::net::lookup_host`.
+enum ConnectHost {
+    Ip(IpAddr),
+    Name(String),
+}
+
+/// Resolve a `connect/3` `Host` argument to a [`ConnectHost`].
 ///
-/// Accepts the non-DNS address forms OTP's `connect/3` guard admits:
-/// - binary or list IP-literal string (`"127.0.0.1"`, `<<"::1">>`);
+/// Recognised forms (OTP `getaddrs_tm/3` address space):
+/// - binary or list string: an IP literal (`"127.0.0.1"`, `"::1"`) is returned
+///   as [`ConnectHost::Ip`]; any other string is a DNS name returned as
+///   [`ConnectHost::Name`];
 /// - atom: the special `any` -> `0.0.0.0` and `loopback` -> `127.0.0.1`
-///   (per `lib/kernel/src/gen_tcp.erl:458-463`), or an IP-literal atom whose
-///   text parses as an address (OTP's `getaddrs_tm/3` does
-///   `atom_to_list` then re-dispatches, at `lib/kernel/src/inet.erl:3723`);
+///   (per `lib/kernel/src/gen_tcp.erl:458-463`); an IP-literal atom parses to
+///   an `Ip`; any other atom (`localhost`) is a DNS `Name` (OTP's
+///   `getaddrs_tm/3` does `atom_to_list` then re-dispatches, at
+///   `lib/kernel/src/inet.erl:3723`);
 /// - IPv4 4-tuple `{A,B,C,D}` with each octet 0..=255, or IPv6 8-tuple
 ///   `{A..H}` with each segment 0..=65535 (the `?ip` / `?ip6` validation in
 ///   `lib/kernel/src/inet.erl` `getaddrs_tm/3`).
-///
-/// Non-literal names (DNS) still raise `badarg` at v0.4; resolution is
-/// deferred to v0.5.
-fn parse_connect_host(host_term: &Term) -> Result<IpAddr, Exception> {
+fn parse_connect_host(host_term: &Term) -> Result<ConnectHost, Exception> {
     let host_str: String = match &host_term.0 {
         Repr::Binary(bytes) => match std::str::from_utf8(bytes) {
             Ok(s) => s.to_string(),
@@ -443,15 +495,19 @@ fn parse_connect_host(host_term: &Term) -> Result<IpAddr, Exception> {
             String::from_utf8(bytes).map_err(|_| badarg())?
         }
         Repr::Atom(a) => match a.atom().as_str() {
-            "any" => return Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-            "loopback" => return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            "any" => return Ok(ConnectHost::Ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED))),
+            "loopback" => return Ok(ConnectHost::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST))),
             other => other.to_string(),
         },
-        Repr::Tuple(elems) => return parse_ip_tuple(elems),
+        Repr::Tuple(elems) => return parse_ip_tuple(elems).map(ConnectHost::Ip),
         _ => return Err(badarg()),
     };
 
-    host_str.parse::<IpAddr>().map_err(|_| badarg())
+    // An IP literal resolves with no DNS; anything else is a hostname.
+    Ok(match host_str.parse::<IpAddr>() {
+        Ok(ip) => ConnectHost::Ip(ip),
+        Err(_) => ConnectHost::Name(host_str),
+    })
 }
 
 /// Parse an IPv4 4-tuple or IPv6 8-tuple of integers into an `IpAddr`.
@@ -509,7 +565,7 @@ pub(crate) fn bif_send_2_inner(socket_term: Term, data_term: Term) -> Result<Ter
     let data = extract_iodata(&data_term)?;
 
     let socket_res = lookup_socket(&rref).ok_or_else(badarg)?;
-    let inner_arc: Arc<Mutex<_>> = socket_res
+    let inner_arc = socket_res
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
@@ -551,7 +607,7 @@ pub(crate) fn bif_recv_2_inner(socket_term: Term, length_term: Term) -> Result<T
     };
 
     let socket_res = lookup_socket(&rref).ok_or_else(badarg)?;
-    let inner_arc: Arc<Mutex<_>> = socket_res
+    let inner_arc = socket_res
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
@@ -591,7 +647,7 @@ pub(crate) fn bif_recv_3_inner(
     };
 
     let socket_res = lookup_socket(&rref).ok_or_else(badarg)?;
-    let inner_arc: Arc<Mutex<_>> = socket_res
+    let inner_arc = socket_res
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
@@ -664,6 +720,65 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
 
     // OTP always returns ok, even for unknown/already-closed handles.
     Ok(Term::atom(atom_ok()))
+}
+
+// ---------------------------------------------------------------------------
+// gen_tcp:controlling_process/2
+// ---------------------------------------------------------------------------
+
+/// `gen_tcp:controlling_process(Socket, NewOwner) -> ok | {error, Reason}`
+///
+/// Transfer the controlling process of `Socket` to `NewOwner`. The controlling
+/// process is the target of active-mode socket messages
+/// (`{tcp, Socket, Data}`, `{tcp_closed, Socket}`); after a transfer those
+/// messages -- and any already queued to the old owner -- belong to `NewOwner`.
+///
+/// What this BIF does at A6:
+/// - validates `(Resource, Pid)` arguments (`badarg` on a non-socket / non-pid,
+///   matching OTP's `is_port(S), is_pid(NewOwner)` head guard);
+/// - records `NewOwner` as the socket's controlling pid on the resource
+///   (`SocketState::set_owner`), so the active-mode delivery loop targets the
+///   new owner once it is wired;
+/// - returns `{error, einval}` for an unknown/closed socket handle (OTP's
+///   `port_info(S, connected) =:= undefined` branch).
+///
+/// What requires the scheduler/process-model integration (tracked outside A6):
+/// the OTP owner-check (`{error, not_owner}` when the caller is not the current
+/// owner) needs the *caller* pid, which the BIF dispatch surface
+/// (`fn(&[Term]) -> ...`) does not thread down at this layer; and the flush of
+/// already-queued `{tcp, Socket, _}` messages from the old owner's mailbox to
+/// the new owner's mailbox (`inet:tcp_sync_input/3`) needs cross-process
+/// mailbox access, which lives above this crate in the layer DAG. Recording the
+/// owner pid here is the durable, layer-correct half of the transfer: the
+/// socket carries its controlling pid regardless of which scheduler chunk lands
+/// the message-delivery loop.
+///
+/// OTP: `lib/kernel/src/inet.erl:4584` (`tcp_controlling_process/2`), reached
+/// via `gen_tcp:controlling_process/2`
+/// (`lib/kernel/src/gen_tcp.erl:controlling_process/2`).
+pub(crate) fn bif_controlling_process_2_inner(
+    socket_term: Term,
+    pid_term: Term,
+) -> Result<Term, Exception> {
+    // Head guard: `is_port(S), is_pid(NewOwner)`. A non-socket or non-pid
+    // argument has no matching clause -> badarg.
+    let (rref, new_owner) = match (&socket_term.0, &pid_term.0) {
+        (Repr::Resource(r), Repr::Pid(p)) => (r.clone(), p.clone()),
+        _ => return Err(badarg()),
+    };
+
+    // Look up the socket. An unknown/closed handle is OTP's
+    // `port_info(S, connected) =:= undefined` -> `{error, einval}`.
+    let Some(socket_res) = lookup_socket(&rref) else {
+        return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+    };
+
+    // Record the new controlling process on the resource. `with_value` returns
+    // `Err` only if the resource was closed concurrently -> einval.
+    match socket_res.with_value(|ss| ss.set_owner(new_owner.clone())) {
+        Ok(()) => Ok(Term::atom(atom_ok())),
+        Err(_) => Ok(error_tuple(Term::atom(crate::atoms::atom_einval()))),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1372,14 +1487,27 @@ mod tests {
         let _ = bif_close_1_inner(listener_rref_t);
     }
 
-    /// A DNS-name atom (non-IP-literal) still raises `badarg` at v0.4
-    /// (resolution deferred), matching the existing string-host behaviour.
+    /// A DNS-name atom (non-IP-literal) is now resolved (A6 async DNS). An
+    /// unresolvable name returns `{error, nxdomain}` -- not `badarg` -- matching
+    /// OTP, where `getaddrs_tm/3` does `atom_to_list` then re-dispatches into
+    /// the resolver.
     #[test]
-    fn connect_dns_atom_host_still_badarg() {
+    fn connect_dns_atom_host_unresolvable_returns_nxdomain() {
         let rt = rt();
         let _g = rt.enter();
-        let r = bif_connect_3_inner(atom_term("no.such.host.invalid"), int(80), nil());
-        assert!(r.is_err(), "DNS-name atom must still badarg at v0.4");
+        let r = bif_connect_3_inner(atom_term("no-such-host.invalid"), int(80), nil())
+            .expect("connect must not raise");
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => match &elems[1].0 {
+                Repr::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "nxdomain",
+                    "unresolvable atom hostname must return {{error, nxdomain}}"
+                ),
+                _ => panic!("expected {{error, nxdomain}}, got {r:?}"),
+            },
+            _ => panic!("expected {{error, nxdomain}}, got {r:?}"),
+        }
     }
 
     /// `gen_tcp:connect/3` accepts an IPv4 4-tuple address `{127,0,0,1}`.
@@ -1568,6 +1696,314 @@ mod tests {
                 "expected error:no_runtime, got {exc:?}"
             ),
             other => panic!("expected no_runtime atom reason, got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // controlling_process / ownership transfer
+    // -----------------------------------------------------------------------
+
+    /// Build a `Repr::Pid` term with the given id (serial 0, creation 0).
+    fn pid_term(id: u32) -> Term {
+        let node: erly_symbols::Atom = "nonode@nohost".parse().expect("valid atom");
+        let inner = erly_symbols::Pid::new(node, id, 0, 0);
+        Term(Repr::Pid(dreamvm_term::Pid::new(inner)))
+    }
+
+    /// Read the recorded controlling pid off a socket resource term.
+    fn owner_of(socket_term: &Term) -> Option<dreamvm_term::Pid> {
+        let rref = match &socket_term.0 {
+            Repr::Resource(r) => r.clone(),
+            _ => panic!("expected a socket resource term"),
+        };
+        let res = lookup_socket(&rref).expect("socket must be registered");
+        res.with_value(|ss| ss.owner()).expect("resource open")
+    }
+
+    #[test]
+    fn controlling_process_records_new_owner() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port must succeed"))
+                as u16;
+
+        let _client = raw_connect_and_register(port);
+        let server = rref_term(&bif_accept_1_inner(listener_rref_t).expect("accept must succeed"));
+
+        // No owner recorded at accept time.
+        assert!(owner_of(&server).is_none(), "fresh socket has no owner");
+
+        // Transfer to a worker pid.
+        let worker = pid_term(7);
+        let result = bif_controlling_process_2_inner(server.clone(), worker.clone())
+            .expect("controlling_process must not raise");
+        assert!(is_ok_atom(&result), "controlling_process must return ok");
+
+        // Ownership is now recorded on the socket -- this is what the active-mode
+        // delivery loop reads to target {tcp, Socket, Data} at the new owner.
+        let recorded = owner_of(&server).expect("owner must be recorded");
+        let Repr::Pid(expected) = &worker.0 else {
+            unreachable!()
+        };
+        assert_eq!(&recorded, expected, "recorded owner must be the new pid");
+
+        // Re-targeting to a second pid overwrites the first (a worker may hand
+        // the socket on again).
+        let worker2 = pid_term(11);
+        bif_controlling_process_2_inner(server.clone(), worker2.clone())
+            .expect("second transfer must not raise");
+        let recorded2 = owner_of(&server).expect("owner must be recorded");
+        let Repr::Pid(expected2) = &worker2.0 else {
+            unreachable!()
+        };
+        assert_eq!(&recorded2, expected2, "re-target must overwrite the owner");
+    }
+
+    #[test]
+    fn controlling_process_bad_args_raise_badarg() {
+        let rt = rt();
+        let _g = rt.enter();
+        // Non-resource socket.
+        assert!(
+            bif_controlling_process_2_inner(int(1), pid_term(1)).is_err(),
+            "non-socket first arg must raise badarg"
+        );
+        // Non-pid new owner.
+        let listen = bif_listen_2_inner(int(0), nil()).expect("listen");
+        let lref = rref_term(&listen);
+        assert!(
+            bif_controlling_process_2_inner(lref, atom_term("not_a_pid")).is_err(),
+            "non-pid second arg must raise badarg"
+        );
+    }
+
+    #[test]
+    fn controlling_process_unknown_socket_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+        // A listener handle is a Resource but is not in SOCKET_TABLE, so it is an
+        // unknown *socket* handle -- OTP's port_info(connected) =:= undefined
+        // branch -> {error, einval}.
+        let listen = bif_listen_2_inner(int(0), nil()).expect("listen");
+        let lref = rref_term(&listen);
+        let result = bif_controlling_process_2_inner(lref, pid_term(1)).expect("must not raise");
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
+                (Repr::Atom(e), Repr::Atom(r)) => {
+                    assert_eq!(e.atom().as_str(), "error");
+                    assert_eq!(r.atom().as_str(), "einval");
+                }
+                _ => panic!("expected {{error, einval}}, got {result:?}"),
+            },
+            _ => panic!("expected {{error, einval}}, got {result:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // read/write half split: concurrent send while recv is in flight
+    // -----------------------------------------------------------------------
+
+    /// A `recv` parked waiting for bytes that have not arrived must not block a
+    /// `send` on the same socket. With the half split, recv holds only the
+    /// read-half mutex and send holds only the write-half mutex, so the two run
+    /// concurrently. The pre-split single-`Mutex<SocketInner>` design would
+    /// deadlock this `join!`: the parked recv held the only lock and the send
+    /// could never acquire it.
+    ///
+    /// This drives the resource-level `socket_recv` / `socket_send` futures
+    /// directly (via `clone_inner`) so the whole scenario runs on one runtime
+    /// and stays clear of the thread-local table's single-thread constraint.
+    #[test]
+    fn send_proceeds_while_recv_is_blocked() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen = bif_listen_2_inner(int(0), nil()).expect("listen");
+        let lref = rref_term(&listen);
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+
+        let client = raw_connect_and_register(port);
+        let server = rref_term(&bif_accept_1_inner(lref).expect("accept"));
+
+        // Grab the client's split handles and the server's read handle.
+        let client_inner = {
+            let r = match &client.0 {
+                Repr::Resource(r) => r.clone(),
+                _ => unreachable!(),
+            };
+            lookup_socket(&r)
+                .unwrap()
+                .with_value(|ss| ss.clone_inner())
+                .unwrap()
+        };
+        let server_inner = {
+            let r = match &server.0 {
+                Repr::Resource(r) => r.clone(),
+                _ => unreachable!(),
+            };
+            lookup_socket(&r)
+                .unwrap()
+                .with_value(|ss| ss.clone_inner())
+                .unwrap()
+        };
+
+        rt.block_on(async {
+            // The client recv parks: nothing is ever sent to the client. A
+            // generous timeout bounds the test if the split regresses.
+            let recv_fut = tokio::time::timeout(
+                std::time::Duration::from_millis(800),
+                socket_recv(&client_inner, 4),
+            );
+            // Concurrently, the client sends to the server. If send and recv
+            // contended on one lock this future could not even start until the
+            // recv released -- which it never does before timing out.
+            let send_fut = socket_send(&client_inner, b"ping".to_vec());
+
+            let (recv_res, send_res) = tokio::join!(recv_fut, send_fut);
+
+            // Send completed concurrently with the parked recv.
+            send_res.expect("concurrent send must succeed while recv is parked");
+
+            // The server sees the bytes the client sent during the blocked recv.
+            let got = socket_recv(&server_inner, 4)
+                .await
+                .expect("server recv must succeed");
+            assert_eq!(
+                got, b"ping",
+                "server must receive the concurrently-sent bytes"
+            );
+
+            // The client recv timed out (no bytes were ever sent to it).
+            assert!(
+                recv_res.is_err(),
+                "client recv must time out, not receive data"
+            );
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // drop hook: dropping the resource closes the underlying socket
+    // -----------------------------------------------------------------------
+
+    /// When the last `Resource` clone of a socket drops (no explicit
+    /// `gen_tcp:close/1`), the underlying fd is closed: the peer observes EOF.
+    #[test]
+    fn dropping_socket_resource_closes_the_fd() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen = bif_listen_2_inner(int(0), nil()).expect("listen");
+        let lref = rref_term(&listen);
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+
+        let client = raw_connect_and_register(port);
+        let server = rref_term(&bif_accept_1_inner(lref).expect("accept"));
+
+        // Drop the server socket WITHOUT calling close/1: remove it from the
+        // table so the only remaining clone drops. This is the implicit-drop
+        // path (process exits without close); the OwnedReadHalf/OwnedWriteHalf
+        // drop, closing the fd.
+        let server_key = match &server.0 {
+            Repr::Resource(r) => r.as_ptr() as usize,
+            _ => unreachable!(),
+        };
+        SOCKET_TABLE.with(|t| {
+            let removed = t.borrow_mut().remove(&server_key);
+            // Dropping `removed` here drops the last clone -> halves drop -> fd close.
+            drop(removed);
+        });
+        drop(server);
+
+        // The client now reads EOF (recv(0) maps EOF -> {error, closed}).
+        let result = bif_recv_3_inner(client, int(0), int(1000)).expect("recv must not raise");
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => match &elems[1].0 {
+                Repr::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "closed",
+                    "peer must observe a closed socket after the resource drops"
+                ),
+                _ => panic!("expected {{error, closed}}, got {result:?}"),
+            },
+            _ => panic!("expected {{error, closed}}, got {result:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // async DNS: string/atom hostnames resolve via tokio::net::lookup_host
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn connect_resolves_localhost_hostname() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        // Listen on loopback so a "localhost" connect lands on it.
+        let listen = bif_listen_2_inner(int(0), nil()).expect("listen");
+        let lref = rref_term(&listen);
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as i64;
+
+        // Accept on a background OS thread that drives the listener's inner
+        // handle via the shared runtime's `block_on` (the proven round-trip
+        // pattern -- `block_on` from a non-worker thread is allowed). The main
+        // thread then runs the hostname connect concurrently.
+        let listener_inner = {
+            let r = match &lref.0 {
+                Repr::Resource(r) => r.clone(),
+                _ => unreachable!(),
+            };
+            lookup_listener(&r)
+                .unwrap()
+                .with_value(|ls| ls.clone_inner())
+                .unwrap()
+        };
+        let accept_thread = std::thread::spawn(move || {
+            let _g = rt.enter();
+            rt.block_on(listener_accept(&listener_inner))
+                .map(|(stream, _peer)| {
+                    // Hold the accepted stream until the connect completes, then
+                    // drop it (closing the server side).
+                    drop(stream);
+                })
+        });
+
+        // Connect using a string hostname (not an IP literal): exercises the
+        // tokio::net::lookup_host path on the main thread.
+        let result = bif_connect_3_inner(binary(b"localhost"), int(port), nil())
+            .expect("connect must not raise");
+        assert!(
+            matches!(&result.0, Repr::Tuple(e) if e.len() == 2 && is_ok_atom(&e[0])),
+            "connect to localhost hostname must return {{ok, Socket}}, got {result:?}"
+        );
+
+        accept_thread
+            .join()
+            .expect("accept thread must not panic")
+            .expect("accept must succeed");
+    }
+
+    #[test]
+    fn connect_unresolvable_hostname_returns_nxdomain() {
+        let rt = rt();
+        let _g = rt.enter();
+        // A syntactically-valid but non-resolving name. `.invalid` is reserved
+        // by RFC 6761 to never resolve.
+        let result = bif_connect_3_inner(binary(b"no-such-host.invalid"), int(80), nil())
+            .expect("connect must not raise");
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => match &elems[1].0 {
+                Repr::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "nxdomain",
+                    "unresolvable hostname must return {{error, nxdomain}}"
+                ),
+                _ => panic!("expected {{error, nxdomain}}, got {result:?}"),
+            },
+            _ => panic!("expected {{error, nxdomain}}, got {result:?}"),
         }
     }
 }

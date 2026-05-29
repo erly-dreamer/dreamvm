@@ -578,7 +578,7 @@ pub(crate) fn bif_send_2_inner(socket_term: Term, data_term: Term) -> Result<Ter
     let data = extract_binary_or_list(&data_term)?;
 
     let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
-    let inner_arc: Arc<Mutex<_>> = socket_res
+    let inner_arc = socket_res
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
@@ -615,7 +615,7 @@ pub(crate) fn bif_recv_2_inner(socket_term: Term, length_term: Term) -> Result<T
     };
 
     let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
-    let inner_arc: Arc<Mutex<_>> = socket_res
+    let inner_arc = socket_res
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
@@ -655,7 +655,7 @@ pub(crate) fn bif_recv_3_inner(
     };
 
     let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
-    let inner_arc: Arc<Mutex<_>> = socket_res
+    let inner_arc = socket_res
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
@@ -758,7 +758,7 @@ pub(crate) fn bif_peercert_1_inner(socket_term: Term) -> Result<Term, Exception>
     };
 
     let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
-    let inner_arc: Arc<Mutex<_>> = socket_res
+    let inner_arc = socket_res
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
@@ -779,24 +779,47 @@ pub(crate) fn bif_peercert_1_inner(socket_term: Term) -> Result<Term, Exception>
 // ssl:controlling_process/2
 // ---------------------------------------------------------------------------
 
-/// `ssl:controlling_process(Socket, Pid) -> ok | {error, Reason}`
+/// `ssl:controlling_process(Socket, NewController) -> ok | {error, Reason}`
 ///
-/// Register a PID as the controlling process for a TLS socket.  At v0.4 the
-/// process model is not wired to TLS sockets (pid-to-socket notification
-/// requires the scheduler integration that lands at v0.5).  This BIF accepts
-/// any `Repr::Resource` socket and any `Repr::Pid` argument and returns `ok`
-/// without actually transferring ownership.  The correct v0.5 behaviour is:
-/// transfer socket control so that `{ssl, Socket, Data}` messages are
-/// delivered to the new owner.
+/// Transfer the controlling process of the TLS socket to `NewController` -- the
+/// target of active-mode `{ssl, Socket, Data}` / `{ssl_closed, Socket}`
+/// messages.
 ///
-/// OTP: `lib/ssl/src/ssl.erl:controlling_process/2`.
+/// What this BIF does at A6:
+/// - validates `(#sslsocket{}, pid())` (a non-resource socket or non-pid owner
+///   has no matching clause in OTP -> `function_clause`);
+/// - records `NewController` as the socket's controlling pid on the resource
+///   (`TlsSocketState::set_owner`), so the active-mode delivery loop targets
+///   the new owner once it is wired;
+/// - returns `{error, einval}` for an unknown/closed socket handle.
+///
+/// What requires the scheduler/process-model integration (tracked outside A6):
+/// the OTP owner-check needs the *caller* pid (not threaded down to this BIF
+/// surface), and the flush of already-queued `{ssl, Socket, _}` messages from
+/// the old owner's mailbox to the new owner needs cross-process mailbox access,
+/// which lives above this crate in the layer DAG. Recording the owner pid here
+/// is the durable, layer-correct half of the transfer. See the matching note in
+/// `dreamvm-bif-inet`.
+///
+/// OTP: `lib/ssl/src/ssl.erl:2745` (`controlling_process/2` ->
+/// `ssl_gen_statem:new_user/2`).
 pub(crate) fn bif_controlling_process_2_inner(
     socket_term: Term,
     pid_term: Term,
 ) -> Result<Term, Exception> {
-    match (&socket_term.0, &pid_term.0) {
-        (Repr::Resource(_), Repr::Pid(_)) => Ok(Term::atom(atom_ok())),
-        _ => Err(function_clause()),
+    let (rref, new_owner) = match (&socket_term.0, &pid_term.0) {
+        (Repr::Resource(r), Repr::Pid(p)) => (r.clone(), p.clone()),
+        _ => return Err(function_clause()),
+    };
+
+    // Unknown/closed socket handle -> einval.
+    let Some(socket_res) = lookup_tls_socket(&rref) else {
+        return Ok(error_tuple(Term::atom(atom_einval())));
+    };
+
+    match socket_res.with_value(|ss| ss.set_owner(new_owner.clone())) {
+        Ok(()) => Ok(Term::atom(atom_ok())),
+        Err(_) => Ok(error_tuple(Term::atom(atom_einval()))),
     }
 }
 
@@ -1722,5 +1745,172 @@ mod tests {
             ),
             other => panic!("expected no_runtime atom reason, got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // controlling_process / ownership transfer (TLS)
+    // -----------------------------------------------------------------------
+
+    /// Build a `Repr::Pid` term with the given id (serial 0, creation 0).
+    fn pid_term(id: u32) -> Term {
+        let node: erly_symbols::Atom = "nonode@nohost".parse().expect("valid atom");
+        let inner = erly_symbols::Pid::new(node, id, 0, 0);
+        Term(Repr::Pid(dreamvm_term::Pid::new(inner)))
+    }
+
+    /// Read the recorded controlling pid off a TLS socket resource term.
+    fn owner_of(socket_term: &Term) -> Option<dreamvm_term::Pid> {
+        let rref = match &socket_term.0 {
+            Repr::Resource(r) => r.clone(),
+            _ => panic!("expected a TLS socket resource term"),
+        };
+        let res = lookup_tls_socket(&rref).expect("socket must be registered");
+        res.with_value(|ss| ss.owner()).expect("resource open")
+    }
+
+    /// Establish a connected TLS server socket via a real handshake and return
+    /// `(listener_rref, server_rref, data_tx)`. The background client stays
+    /// alive while `data_tx` is held.
+    fn tls_connected_server() -> (Term, Term, std::sync::mpsc::SyncSender<Vec<u8>>) {
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-cp", &cert_pem);
+        let key_path = write_temp_pem("key-cp", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listener_rref_t = rref_term(&listen_result);
+        let port = listener_port(&listener_rref_t);
+
+        let (ready_rx, data_tx, _done_rx) = spawn_tls_client(port);
+        let accept_result =
+            bif_accept_1_inner(listener_rref_t.clone()).expect("accept must not raise");
+        let server_rref_t = rref_term(&accept_result);
+        ready_rx.recv().expect("client must signal ready");
+        (listener_rref_t, server_rref_t, data_tx)
+    }
+
+    #[test]
+    fn controlling_process_records_new_owner() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (listener, server, _data_tx) = tls_connected_server();
+
+        assert!(owner_of(&server).is_none(), "fresh TLS socket has no owner");
+
+        let worker = pid_term(7);
+        let result = bif_controlling_process_2_inner(server.clone(), worker.clone())
+            .expect("controlling_process must not raise");
+        assert!(is_ok_atom(&result), "controlling_process must return ok");
+
+        let recorded = owner_of(&server).expect("owner must be recorded");
+        let Repr::Pid(expected) = &worker.0 else {
+            unreachable!()
+        };
+        assert_eq!(&recorded, expected, "recorded owner must be the new pid");
+
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    #[test]
+    fn controlling_process_bad_args_raise_function_clause() {
+        let rt = rt();
+        let _g = rt.enter();
+        // Non-resource socket -> no matching clause in OTP.
+        assert!(
+            bif_controlling_process_2_inner(int(1), pid_term(1)).is_err(),
+            "non-socket first arg must raise function_clause"
+        );
+        // Non-pid new owner -> no matching clause.
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-cp-ba", &cert_pem);
+        let key_path = write_temp_pem("key-cp-ba", &key_pem);
+        let listen =
+            bif_listen_2_inner(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
+        let lref = rref_term(&listen);
+        assert!(
+            bif_controlling_process_2_inner(lref, atom_term("not_a_pid")).is_err(),
+            "non-pid second arg must raise function_clause"
+        );
+    }
+
+    #[test]
+    fn controlling_process_unknown_socket_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+        // A TLS listener handle is a Resource but is not in TLS_SOCKET_TABLE, so
+        // it is an unknown *socket* handle -> {error, einval}.
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-cp-ein", &cert_pem);
+        let key_path = write_temp_pem("key-cp-ein", &key_pem);
+        let listen =
+            bif_listen_2_inner(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
+        let lref = rref_term(&listen);
+        let result = bif_controlling_process_2_inner(lref, pid_term(1)).expect("must not raise");
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
+                (Repr::Atom(e), Repr::Atom(r)) => {
+                    assert_eq!(e.atom().as_str(), "error");
+                    assert_eq!(r.atom().as_str(), "einval");
+                }
+                _ => panic!("expected {{error, einval}}, got {result:?}"),
+            },
+            _ => panic!("expected {{error, einval}}, got {result:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // read/write half split (TLS): concurrent send while recv is parked
+    // -----------------------------------------------------------------------
+
+    /// A parked TLS `recv` must not block a concurrent TLS `send`. With the
+    /// `tokio::io::split` halves, recv holds only the read-half mutex and send
+    /// holds only the write-half mutex. The pre-split single-mutex design would
+    /// deadlock this `join!`.
+    #[test]
+    fn tls_send_proceeds_while_recv_is_blocked() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (listener, server, data_tx) = tls_connected_server();
+
+        let server_inner = {
+            let r = match &server.0 {
+                Repr::Resource(r) => r.clone(),
+                _ => unreachable!(),
+            };
+            lookup_tls_socket(&r)
+                .unwrap()
+                .with_value(|ss| ss.clone_inner())
+                .unwrap()
+        };
+
+        rt.block_on(async {
+            // The server recv parks: the client has sent nothing yet.
+            let recv_fut = tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                tls_socket_recv(&server_inner, 4),
+            );
+            // Concurrently the server writes back to the client. If send and
+            // recv shared one lock this could not run until recv released.
+            let send_fut = tls_socket_send(&server_inner, b"pong".to_vec());
+
+            let (recv_res, send_res) = tokio::join!(recv_fut, send_fut);
+            send_res.expect("concurrent TLS send must succeed while recv is parked");
+            assert!(
+                recv_res.is_err(),
+                "server recv must time out (no client data)"
+            );
+        });
+
+        // Now have the client send -- the server can still recv afterwards,
+        // proving the read half is intact after the concurrent send.
+        data_tx.send(b"data".to_vec()).expect("client data send");
+        let got = expect_ok_binary(bif_recv_2_inner(server.clone(), int(4)).expect("recv"));
+        assert_eq!(got, b"data");
+
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
     }
 }

@@ -55,7 +55,7 @@ const CLOSE_COST: u32 = 10;
 /// `ssl:peercert/1` -- memory read; minimal cost.
 const PEERCERT_COST: u32 = 3;
 
-/// `ssl:controlling_process/2` -- no-op at v0.4; minimal cost.
+/// `ssl:controlling_process/2` -- ownership re-target; minimal cost.
 const CONTROLLING_PROCESS_COST: u32 = 3;
 
 /// `ssl:setopts/2` -- accept-and-ignore at v0.4; low cost.
@@ -174,7 +174,9 @@ pub struct BifEntry {
 /// - `ssl:recv/3`                 -- receive bytes from TLS with timeout.
 /// - `ssl:close/1`                -- TLS close_notify + drop.
 /// - `ssl:peercert/1`             -- DER-encoded peer certificate.
-/// - `ssl:controlling_process/2`  -- no-op ownership transfer (wired at v0.5).
+/// - `ssl:controlling_process/2`  -- records the new controlling pid on the
+///   socket (active-message re-target half; the mailbox flush + delivery loop
+///   land with the scheduler/process-model integration).
 /// - `ssl:setopts/2`              -- accept-and-ignore socket options.
 /// - `ssl:getopts/2`              -- placeholder option values.
 ///
@@ -185,8 +187,10 @@ pub struct BifEntry {
 ///   need it. The rustls `ClientConfig` plumbing is not wired.
 /// - Full `ssl:setopts/2` enforcement -- actual kernel socket options deferred
 ///   to v0.5 per the same reasoning as `dreamvm-bif-inet`.
-/// - `ssl:controlling_process/2` ownership transfer -- requires v0.5 process
-///   model integration for `{ssl, Socket, Data}` message delivery.
+/// - `ssl:controlling_process/2` mailbox flush + active-message delivery loop
+///   -- the owner-pid re-target is done here; flushing already-queued
+///   `{ssl, Socket, _}` messages and delivering active messages to the owner
+///   require the scheduler/process-model integration above this crate's layer.
 /// - Mutual TLS (client certificate verification) -- server-side mTLS not
 ///   required for Phoenix's standard deployment; deferred to v0.5.
 /// - TLS session resumption -- correctness-irrelevant at v0.4 single-tenant.

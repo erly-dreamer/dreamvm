@@ -4,10 +4,9 @@
 //! `Repr::Resource` term handed back to Erlang code as the opaque listener
 //! handle.
 //!
-//! `SocketState` wraps a `tokio::net::TcpStream` (TCP connection). The stream
-//! is stored behind a `tokio::sync::Mutex` so that `recv` and `send`
-//! operations on the same socket from different BIF call sites are
-//! serialised correctly.
+//! `SocketState` wraps a connected `tokio::net::TcpStream`, split into
+//! independent read and write halves (`OwnedReadHalf` / `OwnedWriteHalf`) so
+//! that `recv` and `send` on the same socket can proceed concurrently.
 //!
 //! Both types implement `dreamvm_resources::ResourceState` via the blanket
 //! impl (`Send + Sync + 'static`). They are wrapped in
@@ -24,16 +23,58 @@
 //! the `Arc` from within `with_value`, then drive the async operation with
 //! `block_on` outside the closure.
 //!
+//! ## Design note: read/write split (A6 v0.5 follow-up)
+//!
+//! A connection process (Bandit/Phoenix per-connection worker, a WebSocket
+//! handler) reads and writes the same socket concurrently. At v0.4 a single
+//! `Mutex<SocketInner>` serialised send and recv: a blocking `recv` held the
+//! lock and stalled any concurrent `send`. The fix is `TcpStream::into_split`,
+//! which yields an `OwnedReadHalf` and an `OwnedWriteHalf` over the same fd.
+//! Each half lives behind its own `Mutex`, so `socket_recv` locks only the read
+//! half and `socket_send` locks only the write half -- the two paths never
+//! contend. This does not change the v0.4 `block_on` stance (full trap-resume
+//! is a separate chunk); it only removes the artificial cross-direction
+//! serialisation.
+//!
+//! ## Design note: ownership tracking (controlling_process/2)
+//!
+//! `gen_tcp:controlling_process/2` transfers the socket from the accepting
+//! process to a fresh connection worker. The new owner is the pid that future
+//! active-mode `{tcp, Socket, Data}` / `{tcp_closed, Socket}` messages must be
+//! delivered to. `SocketState` records the owner pid (`owner`); a successful
+//! `controlling_process/2` updates it. The owner is consulted by the active-mode
+//! delivery loop once the scheduler/process model wires socket-message delivery
+//! (the cross-crate integration tracked separately from A6). Recording it here
+//! is the durable, layer-correct half of the transfer: the socket carries its
+//! controlling pid regardless of which scheduler chunk lands the delivery loop.
+//!
+//! ## Design note: drop hook (A6 v0.5 follow-up)
+//!
+//! Closing a socket is driven by dropping its owned halves: when the last
+//! `Arc` clone of an `OwnedReadHalf` / `OwnedWriteHalf` drops, the OS fd closes.
+//! `gen_tcp:close/1` takes the halves explicitly (`socket_close`) for a
+//! deterministic close; a process that exits without calling `close/1` still
+//! releases the fd once the last clone drops. `ListenerInner` carries an
+//! explicit `Drop` to make the listener-fd close deterministic at the drop
+//! point. Note: while the thread-local `SOCKET_TABLE` / `LISTENER_TABLE` holds a
+//! clone (until `gen_tcp:close/1` removes it), the last clone does not drop on
+//! its own -- that table-pinning limitation is the separate `ResourceTable`
+//! v0.5 item, not the drop hook itself.
+//!
 //! ## OTP citations
 //!
 //! - `gen_tcp` socket lifecycle: `lib/kernel/src/gen_tcp.erl`
+//! - `gen_tcp:controlling_process/2`: `lib/kernel/src/inet.erl:4584`
+//!   (`tcp_controlling_process/2`).
 //! - Socket resource type: `erts/emulator/nifs/common/socket_nif.c`
 //!   `ESock_NativeSocketData` (the NIF resource wrapping the OS fd).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use dreamvm_term::Pid;
 use tokio::net::TcpListener;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::Mutex;
 
 // ---------------------------------------------------------------------------
@@ -43,6 +84,14 @@ use tokio::sync::Mutex;
 /// Internal mutable state for a TCP listener.
 pub(crate) struct ListenerInner {
     listener: Option<TcpListener>,
+}
+
+impl Drop for ListenerInner {
+    fn drop(&mut self) {
+        // Dropping the `TcpListener` closes the listening fd. The explicit take
+        // makes the close deterministic at the drop point (drop hook).
+        let _ = self.listener.take();
+    }
 }
 
 /// Resource state for a bound-and-listening TCP socket.
@@ -115,38 +164,81 @@ pub async fn listener_close(inner: &Arc<Mutex<ListenerInner>>) {
 // SocketState
 // ---------------------------------------------------------------------------
 
-/// Internal mutable state for a TCP socket.
+/// Internal mutable state for a connected TCP socket.
+///
+/// The stream is split into an independent read half and write half so that a
+/// `recv` in flight does not block a concurrent `send` (and vice versa). Each
+/// half lives behind its own `Mutex` and is reached through its own `Arc`, so
+/// the read and write paths share no lock: a blocking `recv` holds only the
+/// read-half mutex, leaving the write-half mutex free for a concurrent `send`.
+#[derive(Clone)]
 pub(crate) struct SocketInner {
-    pub(crate) stream: Option<tokio::net::TcpStream>,
+    pub(crate) read_half: Arc<Mutex<Option<OwnedReadHalf>>>,
+    pub(crate) write_half: Arc<Mutex<Option<OwnedWriteHalf>>>,
 }
 
 /// Resource state for a connected TCP socket.
 ///
-/// The inner `TcpStream` is wrapped in an `Arc<Mutex<...>>` for the same
-/// reason as `ListenerState`: BIF callers clone the `Arc` to bridge the
-/// `with_value` closure boundary.
+/// The inner halves are wrapped in an `Arc<Mutex<...>>` for the same reason as
+/// `ListenerState`: BIF callers clone the `Arc` to bridge the `with_value`
+/// closure boundary.
+///
+/// `owner` is the controlling process pid -- the target of active-mode socket
+/// messages. It is set at construction (the accepting/connecting process,
+/// when known) and re-targeted by `gen_tcp:controlling_process/2`.
 ///
 /// OTP: `gen_tcp:connect/3` and `gen_tcp:accept/1` both return an opaque
 /// socket handle. `lib/kernel/src/gen_tcp.erl`.
 pub struct SocketState {
-    /// Shared, async-lockable socket state.
-    inner: Arc<Mutex<SocketInner>>,
+    /// Shared, async-lockable socket halves. Cheap to clone (clones the two
+    /// inner `Arc`s); each half is reached and locked independently.
+    inner: SocketInner,
+    /// The controlling process pid (target of active-mode messages).
+    ///
+    /// `None` until a controlling process is assigned. `controlling_process/2`
+    /// sets it. A `std::sync::Mutex` (not tokio's) so it is readable/writable
+    /// synchronously from inside a `Resource::with_value` closure.
+    owner: std::sync::Mutex<Option<Pid>>,
 }
 
 impl SocketState {
-    /// Wrap a `TcpStream` in `SocketState`.
+    /// Wrap a `TcpStream` in `SocketState`, splitting it into read/write halves.
     pub fn new(stream: tokio::net::TcpStream) -> Self {
+        let (read_half, write_half) = stream.into_split();
         Self {
-            inner: Arc::new(Mutex::new(SocketInner {
-                stream: Some(stream),
-            })),
+            inner: SocketInner {
+                read_half: Arc::new(Mutex::new(Some(read_half))),
+                write_half: Arc::new(Mutex::new(Some(write_half))),
+            },
+            owner: std::sync::Mutex::new(None),
         }
     }
 
-    /// Clone the inner `Arc` so the caller can drive async operations outside
-    /// a `Resource::with_value` closure boundary.
-    pub(crate) fn clone_inner(&self) -> Arc<Mutex<SocketInner>> {
-        Arc::clone(&self.inner)
+    /// Clone the inner socket handles so the caller can drive async operations
+    /// outside a `Resource::with_value` closure boundary. The clone shares the
+    /// same underlying halves (clones the inner `Arc`s).
+    pub(crate) fn clone_inner(&self) -> SocketInner {
+        self.inner.clone()
+    }
+
+    /// Return the current controlling process pid, if one has been assigned.
+    ///
+    /// `#[cfg(test)]`: the recorded owner is set by `controlling_process/2`
+    /// today but read only by the ownership-transfer tests; the production
+    /// reader is the active-mode socket-message delivery loop, which lands with
+    /// the scheduler/process-model integration above this crate's layer. Gating
+    /// the getter to test builds keeps the lib free of an unused accessor
+    /// (`-D dead_code`) until that consumer exists.
+    #[cfg(test)]
+    pub(crate) fn owner(&self) -> Option<Pid> {
+        self.owner.lock().expect("owner mutex poisoned").clone()
+    }
+
+    /// Set the controlling process pid (the target of active-mode messages).
+    ///
+    /// Called by `gen_tcp:controlling_process/2` to re-target ownership.
+    pub(crate) fn set_owner(&self, pid: Pid) {
+        *self.owner.lock().expect("owner mutex poisoned") = Some(pid);
     }
 }
 
@@ -154,37 +246,37 @@ impl SocketState {
 ///
 /// OTP's `inet:peername/1` makes a `getpeername` syscall on each call rather
 /// than returning a value cached at construction; this mirrors that by
-/// querying the live `TcpStream::peer_addr()`. Returns `None` if the socket is
+/// querying the live read half's `peer_addr()`. Returns `None` if the socket is
 /// closed.
 ///
 /// OTP: `lib/kernel/src/inet.erl` `peername/1` -> `prim_inet:peername`.
-pub async fn socket_peer_addr(inner: &Arc<Mutex<SocketInner>>) -> Option<SocketAddr> {
-    let guard = inner.lock().await;
-    guard.stream.as_ref().and_then(|s| s.peer_addr().ok())
+pub async fn socket_peer_addr(inner: &SocketInner) -> Option<SocketAddr> {
+    let rh = inner.read_half.lock().await;
+    rh.as_ref().and_then(|s| s.peer_addr().ok())
 }
 
 /// Read the local address live from the kernel via a cloned arc.
 ///
 /// OTP's `inet:sockname/1` makes a `getsockname` syscall on each call; this
-/// mirrors that via the live `TcpStream::local_addr()`. Returns `None` if the
+/// mirrors that via the live read half's `local_addr()`. Returns `None` if the
 /// socket is closed.
 ///
 /// OTP: `lib/kernel/src/inet.erl` `sockname/1` -> `prim_inet:sockname`.
-pub async fn socket_local_addr(inner: &Arc<Mutex<SocketInner>>) -> Option<SocketAddr> {
-    let guard = inner.lock().await;
-    guard.stream.as_ref().and_then(|s| s.local_addr().ok())
+pub async fn socket_local_addr(inner: &SocketInner) -> Option<SocketAddr> {
+    let rh = inner.read_half.lock().await;
+    rh.as_ref().and_then(|s| s.local_addr().ok())
 }
 
 /// Send bytes via a cloned `SocketInner` arc.
 ///
+/// Locks only the write half, so a concurrent `socket_recv` (which locks the
+/// read half) is not blocked.
+///
 /// OTP: `gen_tcp:send/2` -- `lib/kernel/src/gen_tcp.erl:send/2`.
-pub async fn socket_send(
-    inner: &Arc<Mutex<SocketInner>>,
-    data: Vec<u8>,
-) -> Result<(), std::io::Error> {
+pub async fn socket_send(inner: &SocketInner, data: Vec<u8>) -> Result<(), std::io::Error> {
     use tokio::io::AsyncWriteExt;
-    let mut guard = inner.lock().await;
-    match &mut guard.stream {
+    let mut wh = inner.write_half.lock().await;
+    match &mut *wh {
         Some(s) => s.write_all(&data).await,
         None => Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
@@ -205,14 +297,13 @@ pub async fn socket_send(
 ///   without blocking on the network.
 /// - `length > 0`: read exactly `length` bytes.
 ///
+/// Locks only the read half, so a concurrent `socket_send` is not blocked.
+///
 /// OTP: `gen_tcp:recv/2,3` -- `lib/kernel/src/gen_tcp.erl:recv/2`.
-pub async fn socket_recv(
-    inner: &Arc<Mutex<SocketInner>>,
-    length: usize,
-) -> Result<Vec<u8>, std::io::Error> {
+pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, std::io::Error> {
     use tokio::io::AsyncReadExt;
-    let mut guard = inner.lock().await;
-    match &mut guard.stream {
+    let mut rh = inner.read_half.lock().await;
+    match &mut *rh {
         Some(s) => {
             if length == 0 {
                 // First read blocks until at least one byte (or EOF) arrives.
@@ -254,8 +345,12 @@ pub async fn socket_recv(
     }
 }
 
-/// Close a socket via a cloned `SocketInner` arc.
-pub async fn socket_close(inner: &Arc<Mutex<SocketInner>>) {
-    let mut guard = inner.lock().await;
-    let _ = guard.stream.take();
+/// Close a socket via a cloned `SocketInner` handle.
+///
+/// Takes both halves; dropping them closes the underlying fd. This is the
+/// deterministic drop-hook path (`gen_tcp:close/1`); an implicit drop of the
+/// last `Arc` clone of either half achieves the same close on its own.
+pub async fn socket_close(inner: &SocketInner) {
+    let _ = inner.read_half.lock().await.take();
+    let _ = inner.write_half.lock().await.take();
 }

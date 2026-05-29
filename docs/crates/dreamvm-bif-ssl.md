@@ -2,7 +2,8 @@
 
 Status: ready
 Milestone: v0.4 (C2); post-v0.4 audit (iodata send, option-error shapes,
-  function_clause guard, buffered recv, oracle reason-checks)
+  function_clause guard, buffered recv, oracle reason-checks); v0.5 A6
+  follow-ups (controlling_process/2 owner re-target, read/write half split)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -30,7 +31,8 @@ BIF list (all in module `ssl`):
 - `ssl:recv/3` -- read bytes with timeout.
 - `ssl:close/1` -- TLS close_notify + drop.
 - `ssl:peercert/1` -- DER-encoded peer certificate.
-- `ssl:controlling_process/2` -- ownership transfer (no-op at v0.4).
+- `ssl:controlling_process/2` -- ownership transfer (records the new
+  controlling pid on the socket; see the A6 follow-up section).
 - `ssl:setopts/2` -- accept-and-ignore socket options.
 - `ssl:getopts/2` -- placeholder option values.
 
@@ -148,30 +150,42 @@ Blocking stance at v0.4 (`Handle::block_on`); trap-resume at v0.5.
 - Scope doc at `Status: ready`.
 - All five preflight gates green.
 
-## v0.5 follow-ups
+## A6 v0.5 follow-ups -- landed
 
-These are known limitations at v0.4 single-tenant scope that must be
-addressed before multi-process workloads or multi-tenant deployment at v0.5.
+- **Read/write half split (done).** `TlsSocketState` now splits the
+  `TlsStream` into a `ReadHalf` / `WriteHalf` via `tokio::io::split` (the
+  duplex-split pattern for a single TLS object, where the rustls record state
+  is shared), each behind its own `Arc<Mutex<...>>`. `tls_socket_recv` locks
+  only the read half and `tls_socket_send` locks only the write half, so a
+  parked `recv` no longer blocks a concurrent `send`. Covered by
+  `tls_send_proceeds_while_recv_is_blocked`. Closing shuts down the write half
+  (close_notify) then takes both halves; an implicit drop of the last clone
+  closes the fd on its own.
 
-- **Mutex over `TlsSocketState` serialises send and recv on the same socket.**
-  Same duplex caveat as `dreamvm-bif-inet` (`SocketInner`). v0.5 should split
-  `TlsSocketState` into independent read and write halves so concurrent send
-  and recv from separate processes can proceed without serialisation.
+- **`ssl:controlling_process/2` (partial -- owner-pid re-target done).**
+  The BIF now records the new controlling process pid on the socket resource
+  (`TlsSocketState::set_owner`) and validates `(#sslsocket{}, pid)`
+  (`function_clause` otherwise) / unknown-handle (`{error, einval}`). Same
+  split as `dreamvm-bif-inet`: the owner-check (needs the caller pid) and the
+  flush of already-queued `{ssl, Socket, _}` messages + active-mode delivery
+  loop require the scheduler/process-model integration above this crate's
+  layer. Recording the owner pid is the durable, layer-correct half. Covered by
+  `controlling_process_records_new_owner` and the bad-arg / unknown-socket
+  tests. OTP: `ssl.erl:2745` (`controlling_process/2` ->
+  `ssl_gen_statem:new_user/2`).
+
+## v0.5 follow-ups -- still deferred
+
+- **Active-mode `{ssl, Socket, Data}` delivery + controlling_process flush.**
+  Same as `dreamvm-bif-inet`: there is no socket-to-mailbox pump and the BIF
+  surface cannot reach a process mailbox at L7. The owner pid recorded by
+  `controlling_process/2` is the input the future delivery loop reads.
 
 - **PEM temp files in tests are not cleaned up.**
   `write_temp_pem` writes to `/tmp/dreamvm-ssl-test-*.pem` but never removes
   the files. Cosmetic for development; a CI job on shared infrastructure may
   accumulate stale files. v0.5 cleanup: use `tempfile` crate or explicit
   `std::fs::remove_file` in test teardown.
-
-- **`ssl:controlling_process/2` is a no-op at v0.4.**
-  The BIF accepts any `(Resource, Pid)` and returns `ok` without actually
-  transferring socket ownership. Phoenix uses `controlling_process/2` to hand a
-  newly-accepted TLS socket to a fresh connection process; the message-delivery
-  contract (`{ssl, Socket, Data}` delivered to the new owner) is silently
-  broken at v0.4. This is a correctness gap that must be resolved before
-  multi-process Phoenix workloads at v0.5. Requires the v0.5 process model /
-  socket ownership integration.
 
 ## OTP citations
 

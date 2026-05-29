@@ -15,8 +15,8 @@ use erly_symbols::Atom;
 
 use crate::tcp::{
     bif_accept_1_inner, bif_accept_2_inner, bif_close_1_inner, bif_connect_3_inner,
-    bif_getopts_2_inner, bif_listen_2_inner, bif_peername_1_inner, bif_port_1_inner,
-    bif_recv_2_inner, bif_recv_3_inner, bif_send_2_inner, bif_setopts_2_inner,
+    bif_controlling_process_2_inner, bif_getopts_2_inner, bif_listen_2_inner, bif_peername_1_inner,
+    bif_port_1_inner, bif_recv_2_inner, bif_recv_3_inner, bif_send_2_inner, bif_setopts_2_inner,
     bif_sockname_1_inner,
 };
 
@@ -48,6 +48,9 @@ const RECV_COST: u32 = 20;
 
 /// `gen_tcp:close/1` -- close syscall; low cost.
 const CLOSE_COST: u32 = 5;
+
+/// `gen_tcp:controlling_process/2` -- ownership re-target; low cost.
+const CONTROLLING_PROCESS_COST: u32 = 5;
 
 /// `inet:setopts/2` -- setsockopt syscall; low cost.
 const SETOPTS_COST: u32 = 5;
@@ -108,6 +111,11 @@ fn shim_close_1(args: &[Term]) -> Result<Term, Exception> {
     bif_close_1_inner(args[0].clone())
 }
 
+fn shim_controlling_process_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_controlling_process_2_inner(args[0].clone(), args[1].clone())
+}
+
 fn shim_setopts_2(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_setopts_2_inner(args[0].clone(), args[1].clone())
@@ -166,6 +174,8 @@ pub struct BifEntry {
 /// - `gen_tcp:recv/2`     -- receive bytes.
 /// - `gen_tcp:recv/3`     -- receive bytes with timeout.
 /// - `gen_tcp:close/1`    -- close socket or listener.
+/// - `gen_tcp:controlling_process/2` -- record the new controlling pid on the
+///   socket (active-message re-target half).
 /// - `inet:setopts/2`     -- set socket options (accept-and-ignore at v0.4).
 /// - `inet:getopts/2`     -- get socket options (placeholder values at v0.4).
 /// - `inet:peername/1`    -- remote address.
@@ -238,6 +248,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: CLOSE_COST,
         func: shim_close_1,
+    },
+    BifEntry {
+        module: "gen_tcp",
+        function: "controlling_process",
+        arity: 2,
+        cost: CONTROLLING_PROCESS_COST,
+        func: shim_controlling_process_2,
     },
     BifEntry {
         module: "inet",

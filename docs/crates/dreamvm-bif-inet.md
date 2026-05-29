@@ -2,7 +2,9 @@
 
 Status: ready
 Milestone: v0.4 (A6); post-v0.4 audit (iodata send, atom/tuple addresses,
-  service-name port atoms, live peername/sockname, recv drain)
+  service-name port atoms, live peername/sockname, recv drain); v0.5 A6
+  follow-ups (controlling_process/2, read/write half split, drop-on-drop close,
+  async DNS)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -33,6 +35,8 @@ BIF list:
 - `gen_tcp:send/2` -- send bytes on a connected socket.
 - `gen_tcp:recv/2,3` -- receive bytes from a connected socket.
 - `gen_tcp:close/1` -- close a socket.
+- `gen_tcp:controlling_process/2` -- transfer the controlling process (records
+  the new owner pid on the socket; see the A6 follow-up section).
 - `inet:setopts/2` -- set socket options.
 - `inet:getopts/2` -- get socket options.
 - `inet:peername/1`, `inet:sockname/1` -- address info.
@@ -99,40 +103,70 @@ uses `tokio::net` or an erly adapter.
 - Scope doc at `Status: ready`.
 - All five preflight gates green.
 
-## v0.5 follow-ups
+## A6 v0.5 follow-ups -- landed
 
-These are known limitations that are acceptable at v0.4 single-tenant
-scope but must be addressed before multi-process workloads or multi-tenant
-deployment at v0.5.
+These were the v0.4 limitations the A6 follow-up chunk resolved.
 
-- **Mutex over `SocketInner` serialises send and recv on the same socket.**
-  Full-duplex operation (concurrent send + recv from separate processes) is
-  blocked at v0.4 because both paths acquire the same `Mutex<SocketInner>`.
-  v0.5 should split `SocketInner` into independent read and write halves (the
-  standard tokio `split()` / `into_split()` pattern) so send and recv can
-  proceed concurrently.
+- **Read/write half split (done).** `SocketState` now splits the `TcpStream`
+  into an `OwnedReadHalf` and an `OwnedWriteHalf` (`TcpStream::into_split`),
+  each behind its own `Arc<Mutex<...>>`. `socket_recv` locks only the read
+  half and `socket_send` locks only the write half, so a parked `recv` no
+  longer blocks a concurrent `send`. Covered by
+  `send_proceeds_while_recv_is_blocked`.
+
+- **Drop-on-drop close (done).** Closing a socket is driven by dropping its
+  owned halves: when the last `Arc` clone of a half drops, the OS fd closes.
+  `gen_tcp:close/1` takes the halves explicitly for a deterministic close; a
+  process that exits without `close/1` still releases the fd once the last
+  clone drops. `ListenerInner` carries an explicit `Drop` for a deterministic
+  listener close. Covered by `dropping_socket_resource_closes_the_fd`. (The
+  thread-local table still pins a clone until `close/1` removes it -- see the
+  `ResourceTable` deferral below.)
+
+- **Async DNS hostnames (done).** `gen_tcp:connect/3` now resolves string/atom
+  hostnames (`"localhost"`, `"db.example.com"`) via `tokio::net::lookup_host`
+  (no new dependency -- tokio's `net` feature). IP literals and `{A,B,C,D}` /
+  `{A..H}` tuples still resolve with no DNS. An unresolvable name returns
+  `{error, nxdomain}` (OTP `inet:format_error(nxdomain)`). Covered by
+  `connect_resolves_localhost_hostname` and
+  `connect_unresolvable_hostname_returns_nxdomain`.
+
+- **`gen_tcp:controlling_process/2` (partial -- owner-pid re-target done).**
+  The BIF now records the new controlling process pid on the socket resource
+  (`SocketState::set_owner`) and validates `(socket, pid)` / unknown-handle
+  (`{error, einval}`) per OTP `inet.erl:4584` (`tcp_controlling_process/2`).
+  The two halves that need the scheduler/process-model integration above this
+  crate's layer are *not* in A6: the OTP owner-check (`{error, not_owner}`)
+  needs the caller pid (the `fn(&[Term]) -> ...` BIF surface does not thread it
+  down at L6), and the flush of already-queued `{tcp, Socket, _}` messages from
+  the old owner's mailbox plus the active-mode `{tcp, Socket, Data}` delivery
+  loop need cross-process mailbox access. Recording the owner pid is the
+  durable, layer-correct half: the socket carries its controlling pid for the
+  delivery loop to read once it is wired. Covered by
+  `controlling_process_records_new_owner` and the bad-arg / unknown-socket
+  tests.
+
+## v0.5 follow-ups -- still deferred
+
+These remain acceptable at single-tenant scope and depend on cross-crate
+integration outside A6.
+
+- **Active-mode socket-message delivery + controlling_process mailbox flush.**
+  Active mode (`{active, true | once | N}`) is not delivered: there is no
+  socket-to-mailbox pump and the BIF surface cannot reach a process mailbox at
+  L6/L7. Wiring active-mode delivery (and the `tcp_sync_input` flush in
+  `controlling_process/2`) lands with the scheduler/process-model socket
+  integration. The owner pid recorded by `controlling_process/2` is the input
+  that loop reads.
 
 - **Thread-local resource tables keyed by `ResourceRef::as_ptr()`.**
   `LISTENER_TABLE` and `SOCKET_TABLE` in `tcp.rs` are `thread_local!`
   `HashMap<usize, Resource<T>>`. The key is the raw pointer address of the
   underlying `ResourceInner<T>`. At v0.5 these will be replaced by a
   typed-downcast `ResourceTable` API in `dreamvm-resources`, which provides
-  safe cross-thread access for multi-threaded scheduling.
-
-- **No `ResourceDropHook` wired; terms that drop without explicit close leak.**
-  `Resource<ListenerState>` and `Resource<SocketState>` have no
-  `ResourceDropHook` registered, so if a process exits without calling
-  `gen_tcp:close/1` the underlying TCP socket is not closed until the
-  `Resource` is garbage-collected. Aligns with the v0.3 post-mortem
-  `ResourceDropHook always None` finding. v0.5 should wire the drop hook to
-  call `listener_close` / `socket_close` respectively.
-
-- **Hostname resolution not implemented (only dotted IPv4 in `gen_tcp:connect`).**
-  The `connect/3,4` implementation parses the host argument as a dotted IPv4
-  address only. DNS hostname resolution (e.g., `"localhost"`,
-  `"myhost.example.com"`) is not wired. v0.5 should use tokio's async DNS
-  resolver (`tokio::net::lookup_host`) to support the full OTP `connect/3`
-  address spec.
+  safe cross-thread access for multi-threaded scheduling. This table also pins
+  a `Resource` clone until `gen_tcp:close/1` removes it, which is why an
+  implicit GC drop does not yet fire on its own.
 
 - **`Handle::block_on` caller-honored contract.**
   All async I/O in `tcp.rs` uses `Handle::current().block_on(...)`. Per the

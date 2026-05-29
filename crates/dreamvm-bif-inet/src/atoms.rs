@@ -29,3 +29,5 @@ cached_atom!(atom_timeout, "timeout");
 cached_atom!(atom_no_runtime, "no_runtime");
 cached_atom!(atom_true, "true");
 cached_atom!(atom_false, "false");
+cached_atom!(atom_einval, "einval");
+cached_atom!(atom_nxdomain, "nxdomain");

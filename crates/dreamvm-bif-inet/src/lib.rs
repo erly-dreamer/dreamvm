@@ -49,6 +49,8 @@
 //! - `gen_tcp:send/2`:      `lib/kernel/src/gen_tcp.erl:send/2`
 //! - `gen_tcp:recv/2,3`:    `lib/kernel/src/gen_tcp.erl:recv/2,3`
 //! - `gen_tcp:close/1`:     `lib/kernel/src/gen_tcp.erl:close/1`
+//! - `gen_tcp:controlling_process/2`: `lib/kernel/src/inet.erl:4584`
+//!   (`tcp_controlling_process/2`)
 //! - `inet:setopts/2`:      `lib/kernel/src/inet.erl:setopts/2`
 //! - `inet:getopts/2`:      `lib/kernel/src/inet.erl:getopts/2`
 //! - `inet:peername/1`:     `lib/kernel/src/inet.erl:peername/1`
