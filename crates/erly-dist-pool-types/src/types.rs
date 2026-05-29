@@ -132,8 +132,10 @@ pub enum PoolEvent {
     ///
     /// Fires on initial connect after `add_peer` and on every successful
     /// reconnect. Consumers distinguishing "first connect" from "reconnect"
-    /// correlate by tracking `PeerSnapshot::failure_count` (zero on cold
-    /// start, non-zero thereafter).
+    /// correlate by tracking [`PeerSnapshot::failure_count`] (zero on cold
+    /// start, non-zero thereafter); per its contract, the count advances on
+    /// each teardown / failed (re)connect and so identifies which connection
+    /// generation this `PeerUp` belongs to.
     PeerUp {
         /// The peer that came up.
         node: NodeName,
@@ -340,7 +342,28 @@ pub struct PeerSnapshot {
     pub state: PeerState,
     /// When the peer last reached `Up` state, if ever.
     pub connected_at: Option<Instant>,
-    /// Total number of times this peer has disconnected since `add_peer`.
+    /// Per-peer connection generation: the number of teardowns plus failed
+    /// (re)connect attempts observed since `add_peer`.
+    ///
+    /// # Contract
+    ///
+    /// This counter increments exactly once per connection teardown
+    /// (an established `Up` connection lost) or per failed connect /
+    /// reconnect attempt, and **never while a live connection remains `Up`**.
+    /// It is therefore a sanctioned per-connection generation signal:
+    /// consumers MAY treat any change in `failure_count` between two
+    /// observations of the same peer as proof that the established
+    /// connection was replaced -- even if both observations see the peer
+    /// `Up`, because a full `Up -> Down -> Up` cycle in the gap bumps the
+    /// count without leaving a `Down` snapshot to witness.
+    ///
+    /// `erly-cluster-fanout` relies on this contract: it tags each cached
+    /// per-peer `Rpc` with the `failure_count` seen when the `Rpc` was last
+    /// used and resets the `Rpc`'s per-connection state (`Rpc::on_disconnect`)
+    /// when the count advances, discarding state bound to the dead
+    /// connection. A future change that bumped `failure_count` while a peer
+    /// stayed `Up` would silently break that consumer (spuriously dropping
+    /// live in-flight calls); do not do it.
     pub failure_count: u32,
 }
 
