@@ -352,7 +352,7 @@ mod tests {
     use tracing::span::{Attributes, Id, Record};
     use tracing::{Event, Metadata, Subscriber};
 
-    #[derive(Default)]
+    #[derive(Default, Debug)]
     struct Captured {
         tracing_level: Option<tracing::Level>,
         otp_level: Option<String>,
@@ -382,6 +382,15 @@ mod tests {
         fn enabled(&self, _: &Metadata<'_>) -> bool {
             true
         }
+        // Report TRACE so the GLOBAL max-level gate (the fast-path `event!`
+        // macro checks before consulting any dispatcher) admits ERROR/WARN/INFO
+        // events. Without this the process-wide MAX_LEVEL stays OFF (no global
+        // subscriber installed in the lib-test process) and `event!`
+        // short-circuits, so the scoped `with_default` subscriber never sees the
+        // events -- the real cause of the former ~1/30 `left: 2` flake.
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::TRACE)
+        }
         fn new_span(&self, _: &Attributes<'_>) -> Id {
             Id::from_u64(1)
         }
@@ -403,29 +412,68 @@ mod tests {
 
     #[test]
     fn bridge_maps_levels_and_preserves_otp_level_field() {
+        // Why a PROCESS-GLOBAL subscriber (not `with_default`):
+        //
+        // The `event!` macro has a fast-path that checks the process-wide
+        // MAX_LEVEL gate BEFORE consulting any dispatcher. MAX_LEVEL is only
+        // raised by a GLOBAL subscriber's `max_level_hint` (a thread-local
+        // `with_default` does NOT update it -- `rebuild_interest_cache` walks
+        // the global dispatcher, not the thread-local one). With no global
+        // subscriber, MAX_LEVEL stays OFF and the macro silently drops events
+        // before the scoped subscriber is ever asked -- the real cause of the
+        // former ~1/30 `left: 2` flake (a mutex could never fix it).
+        //
+        // So we install the capturing subscriber as the global default, which
+        // sets MAX_LEVEL to its TRACE `max_level_hint`. This is sound because
+        // this is the ONLY test in the process that touches the tracing global:
+        // `subscriber::second_init_is_a_no_op` (the only other global-subscriber
+        // installer) is `#[ignore]`d out of the default run. `set_global_default`
+        // is process-permanent and single-shot; the capturing subscriber is
+        // inert for every other test (it only records the events it is handed).
         let out = Arc::new(StdMutex::new(Vec::new()));
         let subscriber = CapturingSubscriber { out: out.clone() };
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("bridge test owns the process tracing global; no other test sets it");
+        // Recompute MAX_LEVEL + callsite interests against the just-installed
+        // global subscriber so the macro fast-path admits the events.
+        tracing::callsite::rebuild_interest_cache();
 
-        tracing::subscriber::with_default(subscriber, || {
-            // critical -> tracing ERROR, otp.level = "critical"
-            bridge_to_tracing(&LogEvent::new(Level::Critical, "boom", Vec::new()));
-            // notice -> tracing INFO, otp.level = "notice"
-            bridge_to_tracing(&LogEvent::new(Level::Notice, "fyi", Vec::new()));
-            // warning -> tracing WARN
-            bridge_to_tracing(&LogEvent::new(Level::Warning, "careful", Vec::new()));
-        });
+        // Unique message markers so we can pick OUR events out of the global
+        // subscriber's stream without assuming we are the only emitter or any
+        // particular ordering (the global subscriber may also see events from
+        // other tests running concurrently in this process).
+        const CRIT: &str = "bridge-test-crit-7f3a";
+        const NOTICE: &str = "bridge-test-notice-7f3a";
+        const WARN: &str = "bridge-test-warn-7f3a";
+
+        // critical -> tracing ERROR, otp.level = "critical"
+        bridge_to_tracing(&LogEvent::new(Level::Critical, CRIT, Vec::new()));
+        // notice -> tracing INFO, otp.level = "notice"
+        bridge_to_tracing(&LogEvent::new(Level::Notice, NOTICE, Vec::new()));
+        // warning -> tracing WARN
+        bridge_to_tracing(&LogEvent::new(Level::Warning, WARN, Vec::new()));
 
         let captured = out.lock().expect("capture lock");
-        assert_eq!(captured.len(), 3);
+        let find = |msg: &str| {
+            captured
+                .iter()
+                .find(|c| c.message.as_deref() == Some(msg))
+                .unwrap_or_else(|| panic!("bridged event {msg:?} not captured; got {captured:?}"))
+        };
 
-        assert_eq!(captured[0].tracing_level, Some(tracing::Level::ERROR));
-        assert_eq!(captured[0].otp_level.as_deref(), Some("critical"));
-        assert_eq!(captured[0].message.as_deref(), Some("boom"));
+        // critical (OTP) -> tracing ERROR, otp.level preserved.
+        let crit = find(CRIT);
+        assert_eq!(crit.tracing_level, Some(tracing::Level::ERROR));
+        assert_eq!(crit.otp_level.as_deref(), Some("critical"));
 
-        assert_eq!(captured[1].tracing_level, Some(tracing::Level::INFO));
-        assert_eq!(captured[1].otp_level.as_deref(), Some("notice"));
+        // notice (OTP) -> tracing INFO.
+        let notice = find(NOTICE);
+        assert_eq!(notice.tracing_level, Some(tracing::Level::INFO));
+        assert_eq!(notice.otp_level.as_deref(), Some("notice"));
 
-        assert_eq!(captured[2].tracing_level, Some(tracing::Level::WARN));
-        assert_eq!(captured[2].otp_level.as_deref(), Some("warning"));
+        // warning (OTP) -> tracing WARN.
+        let warn = find(WARN);
+        assert_eq!(warn.tracing_level, Some(tracing::Level::WARN));
+        assert_eq!(warn.otp_level.as_deref(), Some("warning"));
     }
 }

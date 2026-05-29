@@ -300,6 +300,14 @@ move. See `docs/crates/dreamvm-cli.md`.
       tests `-p dreamvm-logging` + `-p dreamvm-cli`, check-layers). One
       pre-existing flaky TLS socket-timing test in `dreamvm-bif-ssl` is
       unrelated and passes in isolation.
+- [x] **(H1) tracing-init test flake fixed.** The scoped-subscriber bridge test
+      (`backend::tests::bridge_maps_levels_and_preserves_otp_level_field`) raced
+      the global subscriber-init test
+      (`subscriber::tests::second_init_is_a_no_op`) on tracing's process-global
+      callsite-interest cache (~1/20 miss). Both now take a shared crate-level
+      test guard (`crate::serialize_tracing_init_tests`), the same serialise
+      pattern `handler.rs` uses for the registry race. Verified green over 30
+      repeats.
 - [x] Scope doc flipped to `Status: ready`.
 
 ## Resolved questions (B3)

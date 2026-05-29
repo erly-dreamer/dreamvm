@@ -62,12 +62,30 @@ fn build_filter(default_directive: &str) -> EnvFilter {
 mod tests {
     use super::*;
 
+    /// `#[ignore]`d by default: this is the ONLY test that installs a
+    /// process-global `tracing` subscriber (`init` -> `try_init` ->
+    /// `set_global_default`). That registration is sticky and process-wide --
+    /// once it lands, tracing's global callsite-interest cache shadows the
+    /// scoped `with_default` subscriber that
+    /// `backend::tests::bridge_maps_levels_and_preserves_otp_level_field`
+    /// relies on, so the two cannot share a test process (a mutex cannot undo a
+    /// global registration). Isolating this test out of the default run keeps
+    /// the lib-test process free of any global subscriber, so the bridge test's
+    /// scoped capture is deterministic.
+    ///
+    /// Run it in its own process (which is also the only honest way to assert
+    /// "the FIRST init wins"):
+    ///   `cargo test -p dreamvm-logging --lib -- --ignored second_init_is_a_no_op`
     #[test]
+    #[ignore = "installs a process-global tracing subscriber; run in isolation \
+                (cargo test -p dreamvm-logging --lib -- --ignored \
+                second_init_is_a_no_op) so it does not shadow the scoped-subscriber \
+                bridge test via tracing's global callsite cache"]
     fn second_init_is_a_no_op() {
-        // The first init in the whole test process wins; whichever test runs
-        // first installs the subscriber. A subsequent init must report false
-        // and not panic. We call twice here to guarantee at least one
-        // already-set observation regardless of test ordering.
+        // The first init in this process installs the subscriber; a subsequent
+        // init must report false and not panic. We call twice here to guarantee
+        // at least one already-set observation even if some other test in a
+        // future shared process installed it first.
         let _ = init(Format::Text, "info");
         assert!(
             !init(Format::Text, "info"),
