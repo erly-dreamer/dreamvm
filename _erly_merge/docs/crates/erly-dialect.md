@@ -77,6 +77,9 @@ output. `erly-dialect` is where they converge.
 |-------|----------------|----------------|---------------|
 | Erlang atom `foo` | `foo` | `:foo` | `foo` |
 | Erlang atom `'Foo'` | `'Foo'` | `:'Foo'` | `'Foo'` |
+| Atom `nil` | `nil` | `nil` (bare, no colon) | `nil` |
+| Atom `true` | `true` | `true` (bare, no colon) | `true` |
+| Atom `false` | `false` | `false` (bare, no colon) | `false` |
 | Elixir module `Elixir.Foo.Bar` | `'Elixir.Foo.Bar'` | `Foo.Bar` | `'Elixir.Foo.Bar'` |
 | Gleam module `mod@sub` | `mod@sub` | `:mod@sub` | `mod/sub` |
 | Erlang module `lists` | `lists` | `:lists` | `lists` |
@@ -88,7 +91,7 @@ output. `erly-dialect` is where they converge.
 | Local pid (`nonode@nohost` or node matches) | `<0.42.0>` | `#PID<0.42.0>` | `<0.42.0>` |
 | Remote pid | `<node.42.0>` | `#PID<node.42.0>` | `<node.42.0>` |
 | Port | `#Port<node.id>` | `#Port<node.id>` | `#Port<node.id>` |
-| Reference | `#Ref<node.id0.id1>` | `#Ref<node.id0.id1>` | `#Ref<node.id0.id1>` |
+| Reference | `#Ref<node.id0.id1>` | `#Reference<node.id0.id1>` | `#Ref<node.id0.id1>` |
 | Map | `#{k => v}` | `%{k => v}` | `#{k => v}` |
 | List | `[a, b]` | `[a, b]` | `[a, b]` |
 | Tuple | `{a, b}` | `{a, b}` | `{a, b}` |
@@ -101,7 +104,7 @@ output. `erly-dialect` is where they converge.
 | BigInt (>16 bytes) | decimal (arbitrary-precision) | decimal | decimal |
 | Nil | `[]` | `[]` | `[]` |
 | Export (`fun M:F/A`) | `fun m:f/0` | `fun m:f/0` | `fun m:f/0` |
-| NewFun (`#Fun<M.I.A>`) | `#Fun<m.0.0>` | `#Fun<m.0.0>` | `#Fun<m.0.0>` |
+| NewFun (`#Fun<M.old_index.old_uniq>`) | `#Fun<m.3.7>` | `#Fun<m.3.7>` | `#Fun<m.3.7>` |
 | AtomCacheRef | `<<atom_cache_ref:N>>` | `<<atom_cache_ref:N>>` | `<<atom_cache_ref:N>>` |
 
 Notes:

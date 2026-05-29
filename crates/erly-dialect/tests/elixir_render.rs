@@ -301,9 +301,66 @@ fn elixir_port_same_as_erlang() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn elixir_reference() {
+fn elixir_reference_uses_reference_prefix() {
+    // Elixir's Inspect.Reference strips `#Ref` from Erlang's ref_to_list/1
+    // and substitutes `#Reference`.
+    // Source: inspect.ex:657-662 (`"#Reference" <> IO.iodata_to_binary(rest)`).
     let r = Ref::new(atom("mynode"), 1, &[1, 2, 3]).unwrap();
-    assert_eq!(elx().reference(&r, None).to_string(), "#Ref<mynode.1.2.3>");
+    assert_eq!(
+        elx().reference(&r, None).to_string(),
+        "#Reference<mynode.1.2.3>"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Atom special-cases: nil, true, false render bare (no colon prefix)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn elixir_atom_nil_renders_bare() {
+    // Elixir renders the atom `nil` as bare `nil`, not `:nil`.
+    // Source: macro.ex:2515-2516 -- inspect_atom(:literal, nil) -> "nil".
+    let a = atom("nil");
+    assert_eq!(elx().atom(&a).to_string(), "nil");
+}
+
+#[test]
+fn elixir_atom_true_renders_bare() {
+    // Elixir renders the atom `true` as bare `true`, not `:true`.
+    // Source: macro.ex:2515-2516 -- inspect_atom(:literal, true) -> "true".
+    let a = atom("true");
+    assert_eq!(elx().atom(&a).to_string(), "true");
+}
+
+#[test]
+fn elixir_atom_false_renders_bare() {
+    // Elixir renders the atom `false` as bare `false`, not `:false`.
+    // Source: macro.ex:2515-2516 -- inspect_atom(:literal, false) -> "false".
+    let a = atom("false");
+    assert_eq!(elx().atom(&a).to_string(), "false");
+}
+
+#[test]
+fn elixir_atom_truthy_name_still_gets_colon() {
+    // The special-case covers exactly nil/true/false; other atoms are unaffected.
+    let a = atom("truthy");
+    assert_eq!(elx().atom(&a).to_string(), ":truthy");
+}
+
+#[test]
+fn elixir_term_atom_nil_renders_bare() {
+    // Via term rendering path as well.
+    assert_eq!(elx().term(&Term::Atom(atom("nil"))).to_string(), "nil");
+}
+
+#[test]
+fn elixir_term_atom_true_renders_bare() {
+    assert_eq!(elx().term(&Term::Atom(atom("true"))).to_string(), "true");
+}
+
+#[test]
+fn elixir_term_atom_false_renders_bare() {
+    assert_eq!(elx().term(&Term::Atom(atom("false"))).to_string(), "false");
 }
 
 // ---------------------------------------------------------------------------

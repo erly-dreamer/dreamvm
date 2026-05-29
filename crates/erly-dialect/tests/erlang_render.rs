@@ -523,14 +523,39 @@ fn erlang_term_atom_cache_ref() {
 }
 
 // ---------------------------------------------------------------------------
-// NewFun display -- module atom must be canonical-quoted
+// NewFun display -- OTP-faithful: raw module atom, old_index, old_uniq
 // ---------------------------------------------------------------------------
 
 #[test]
-fn erlang_term_new_fun_module_atom_is_canonical_quoted() {
-    // NewFun whose module is an Elixir-style atom (starts with uppercase).
-    // Bare `Atom::Display` would emit `#Fun<Elixir.Foo.0.0>` without quotes;
-    // correct output is `#Fun<'Elixir.Foo'.0.0>`.
+fn erlang_term_new_fun_uses_old_index_and_old_uniq() {
+    // OTP #Fun<M.I.U> where I = old_index and U = old_uniq.
+    // Distinguishing values (index != old_index, arity != old_uniq) expose
+    // any regression that reads the wrong struct fields.
+    // Source: erl_printf_term.c:682-690 (PRINT_BUF for module, old_index, old_uniq).
+    let pid = Pid::new(atom("nonode@nohost"), 0, 0, 0);
+    let nf = NewFun {
+        size: 0,
+        arity: 2, // arity differs from old_uniq; wrong if arity used in U slot
+        uniq: [0u8; 16],
+        index: 5, // index differs from old_index; wrong if index used in I slot
+        module: atom("Elixir.Foo"),
+        old_index: 3, // printed in I position by OTP
+        old_uniq: 7,  // printed in U position by OTP
+        pid,
+        free_vars: vec![],
+    };
+    assert_eq!(
+        erl().term(&Term::NewFun(nf)).to_string(),
+        "#Fun<Elixir.Foo.3.7>"
+    );
+}
+
+#[test]
+fn erlang_term_new_fun_module_atom_is_not_quoted() {
+    // OTP writes the module via PRINT_BUF (raw atom bytes), not
+    // print_atom_name. An Elixir-style atom like `Elixir.Foo` must appear
+    // unquoted: `#Fun<Elixir.Foo.1.2>`, never `#Fun<'Elixir.Foo'.1.2>`.
+    // Source: erl_printf_term.c:683 uses erts_atom_get_name + PRINT_BUF.
     let pid = Pid::new(atom("nonode@nohost"), 0, 0, 0);
     let nf = NewFun {
         size: 0,
@@ -538,15 +563,17 @@ fn erlang_term_new_fun_module_atom_is_canonical_quoted() {
         uniq: [0u8; 16],
         index: 0,
         module: atom("Elixir.Foo"),
-        old_index: 0,
-        old_uniq: 0,
+        old_index: 1,
+        old_uniq: 2,
         pid,
         free_vars: vec![],
     };
-    assert_eq!(
-        erl().term(&Term::NewFun(nf)).to_string(),
-        "#Fun<'Elixir.Foo'.0.0>"
+    let rendered = erl().term(&Term::NewFun(nf)).to_string();
+    assert!(
+        !rendered.contains('\''),
+        "module atom must not be quoted; got: {rendered}"
     );
+    assert_eq!(rendered, "#Fun<Elixir.Foo.1.2>");
 }
 
 // ---------------------------------------------------------------------------

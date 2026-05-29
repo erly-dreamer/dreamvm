@@ -153,13 +153,23 @@ pub(crate) fn fmt_term(
             write!(f, "fun {}:{}/{}", m, fun, e.arity)
         }
         Term::NewFun(nf) => {
-            // Compiled fun -- `#Fun<Module.Index.Arity>`. The module is
-            // displayed with `push_atom_name` quoting so Elixir-style atoms
-            // (e.g. `Elixir.Foo`) appear as `'Elixir.Foo'`, matching OTP
-            // shell output. Bare `Atom::Display` would bypass quoting.
-            let mut m = String::new();
-            push_atom_name(&mut m, nf.module.as_str());
-            write!(f, "#Fun<{}.{}.{}>", m, nf.index, nf.arity)
+            // Compiled fun -- `#Fun<Module.old_index.old_uniq>`.
+            //
+            // OTP writes the module atom raw (no quoting): erl_printf_term.c:683
+            // uses `erts_atom_get_name(ap)` + `PRINT_BUF`, not `print_atom_name`.
+            // The export arm above uses `push_atom_name` quoting (correct for
+            // `fun M:F/A` source-text form); this arm must NOT.
+            //
+            // The two numeric slots are old_index and old_uniq (not index and
+            // arity): erl_printf_term.c:686,689 reference `fe->old_index` and
+            // `fe->old_uniq` explicitly.
+            write!(
+                f,
+                "#Fun<{}.{}.{}>",
+                nf.module.as_str(),
+                nf.old_index,
+                nf.old_uniq
+            )
         }
         // ATOM_CACHE_REF is a distribution-layer artifact; it should be
         // resolved before a term reaches display code.

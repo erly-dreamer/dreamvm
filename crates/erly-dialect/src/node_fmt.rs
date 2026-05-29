@@ -68,20 +68,22 @@ pub(crate) fn fmt_port(
 
 /// Render `r` in `dialect` into `f`.
 ///
-/// All three dialects use `#Ref<node.id0.id1...>` at v0.1.
+/// Erlang and Gleam dialects emit `#Ref<node.id0.id1...>`.
+/// Elixir emits `#Reference<node.id0.id1...>`: iex's `Inspect.Reference`
+/// strips the `#Ref` prefix returned by `:erlang.ref_to_list/1` and
+/// replaces it with `#Reference`.
+/// Source: elixir/lib/inspect.ex:657-662.
 pub(crate) fn fmt_ref(
     f: &mut fmt::Formatter<'_>,
-    _dialect: Dialect,
+    dialect: Dialect,
     r: &Ref,
     _local_node: Option<&NodeName>,
 ) -> fmt::Result {
-    // Per ADR 0021 rendering matrix: Ref is `#Ref<node.ids...>` in all dialects.
-    // The Elixir iex shell uses `#Reference<node.id0.id1>` for references;
-    // per ADR 0021 the matrix shows `#Ref<...>` uniformly. This matches the
-    // erly-symbols `Ref::Display` foundation format and the crashdump-engine
-    // convention. If iex byte-equality is needed, the deferred differential
-    // oracle will surface any divergence.
-    write!(f, "#Ref<{}", r.node())?;
+    let prefix = match dialect {
+        Dialect::Elixir => "#Reference<",
+        Dialect::Erlang | Dialect::Gleam => "#Ref<",
+    };
+    write!(f, "{}{}", prefix, r.node())?;
     for word in r.ids() {
         write!(f, ".{word}")?;
     }

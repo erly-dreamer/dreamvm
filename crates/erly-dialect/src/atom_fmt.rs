@@ -18,12 +18,21 @@ pub(crate) fn fmt_atom(f: &mut fmt::Formatter<'_>, dialect: Dialect, atom: &Atom
             f.write_str(&s)
         }
         Dialect::Elixir => {
-            // Elixir atoms are always colon-prefixed. The bare name uses the
-            // same quoting logic: `:foo`, `:'Foo'`, `:'hello world'`.
-            f.write_str(":")?;
-            let mut s = String::new();
-            push_atom_name(&mut s, atom.as_str());
-            f.write_str(&s)
+            // `nil`, `true`, and `false` render bare -- no colon prefix.
+            // Elixir's Inspect.Atom delegates to Macro.inspect_atom(:literal, atom),
+            // which special-cases `is_nil(atom) or is_boolean(atom)` and returns
+            // `Atom.to_string/1` directly without prepending `:`.
+            // Source: elixir/lib/macro.ex:2515-2516.
+            // All other atoms use the standard `:name` (or `:'name'`) form.
+            match atom.as_str() {
+                "nil" | "true" | "false" => f.write_str(atom.as_str()),
+                _ => {
+                    f.write_str(":")?;
+                    let mut s = String::new();
+                    push_atom_name(&mut s, atom.as_str());
+                    f.write_str(&s)
+                }
+            }
         }
     }
 }
