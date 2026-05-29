@@ -4,7 +4,9 @@
 //! and per-typed-projection happy-path tests with hand-crafted
 //! minimal dump fragments.
 
-use erly_crashdump::{CrashDumpError, WarningTag, from_bytes};
+use erly_crashdump::{
+    CrashDumpError, TermValue, WarningTag, from_bytes, parse_heap_entry, parse_inline_term,
+};
 
 // ===========================================================================
 // Error variant: InvalidUtf8
@@ -898,6 +900,133 @@ fn build_proc_dump(state: &str) -> Vec<u8> {
          =end\n"
     )
     .into_bytes()
+}
+
+// ===========================================================================
+// Truncation guard paths: base64 and hex heap-entry payloads
+//
+// OTP crash dumps are routinely truncated mid-value by OOM / disk-full.
+// The parsers must return None cleanly rather than panicking.
+// ===========================================================================
+
+// Yh (heap binary): declared size = 4 bytes -> b64 must be 8 chars.
+// Supply only 4 chars -> truncated.
+#[test]
+fn heap_binary_truncated_base64_returns_none() {
+    // Yh4: declares 4 bytes (hex), b64 should be "AAAA" (8 chars); give only 4.
+    let result = parse_heap_entry("AAAA:Yh4:AAAA");
+    assert!(
+        result.is_none(),
+        "truncated Yh base64 must return None, got {:?}",
+        result
+    );
+}
+
+// Yh with completely missing base64 payload.
+#[test]
+fn heap_binary_empty_base64_returns_none() {
+    // Yh1: declares 1 byte -> b64 must be 4 chars; give none.
+    let result = parse_heap_entry("AAAA:Yh1:");
+    assert!(
+        result.is_none(),
+        "empty Yh base64 must return None, got {:?}",
+        result
+    );
+}
+
+// E (external format): declared size = 3 bytes -> b64 must be 4 chars.
+// Supply only 2 chars -> truncated.
+#[test]
+fn external_format_truncated_base64_returns_none() {
+    // E3: declares 3 bytes; b64 must be 4 chars; give only "AA".
+    let result = parse_heap_entry("AAAA:E3:AA");
+    assert!(
+        result.is_none(),
+        "truncated E base64 must return None, got {:?}",
+        result
+    );
+}
+
+// E with size declared but no payload at all.
+#[test]
+fn external_format_missing_base64_returns_none() {
+    let result = parse_heap_entry("AAAA:E4:");
+    assert!(
+        result.is_none(),
+        "missing E base64 payload must return None, got {:?}",
+        result
+    );
+}
+
+// ===========================================================================
+// D (distributed external term) tag: happy path and truncation
+//
+// Wire shape: D<hex_attab_size>:<A-atom-tokens>E<hex_data_size>:<b64>
+// `parse_distributed_external_term` is dispatched from `parse_inline_term`.
+// ===========================================================================
+
+// Happy path: D with zero atoms and a 1-byte payload (0x83 = ETF magic).
+// base64("\x83") = "gw=="
+#[test]
+fn distributed_external_term_zero_atoms_happy_path() {
+    // D0: (empty atom table) E1:gw== (1 byte: 0x83)
+    let (term, rest) = parse_inline_term("D0:E1:gw==").expect("D0: should parse");
+    assert_eq!(
+        term,
+        TermValue::ExternalFormat(vec![0x83]),
+        "D0: should produce ExternalFormat([0x83])"
+    );
+    assert_eq!(rest, "", "parser should consume entire input");
+}
+
+// Happy path: D with two atoms in the atom table, 2-byte payload.
+// base64("\x83\x61") = "g2E=" (2 bytes)
+#[test]
+fn distributed_external_term_with_atoms_happy_path() {
+    // D2:A3:fooA3:bar  -- two atoms: "foo", "bar"
+    // E2:g2E=          -- 2 bytes: 0x83 0x61
+    let input = "D2:A3:fooA3:barE2:g2E=";
+    let (term, rest) = parse_inline_term(input).expect("D with two atoms should parse");
+    assert_eq!(
+        term,
+        TermValue::ExternalFormat(vec![0x83, 0x61]),
+        "D with atoms should produce ExternalFormat([0x83, 0x61])"
+    );
+    assert_eq!(rest, "");
+}
+
+// Truncation: D declares 1 atom but no atom follows -> parse_atom_term fails.
+#[test]
+fn distributed_external_term_truncated_atom_table_returns_none() {
+    let result = parse_inline_term("D1:E1:gw==");
+    assert!(
+        result.is_none(),
+        "D with missing atom in atom table must return None, got {:?}",
+        result
+    );
+}
+
+// Truncation: atom table present but payload base64 is cut short.
+// D0:E4: declares 4 bytes (b64 must be 8 chars); provide none.
+#[test]
+fn distributed_external_term_truncated_payload_returns_none() {
+    let result = parse_inline_term("D0:E4:");
+    assert!(
+        result.is_none(),
+        "D with truncated base64 payload must return None, got {:?}",
+        result
+    );
+}
+
+// Truncation: D tag present but everything after is empty.
+#[test]
+fn distributed_external_term_empty_returns_none() {
+    let result = parse_inline_term("D");
+    assert!(
+        result.is_none(),
+        "bare D with no content must return None, got {:?}",
+        result
+    );
 }
 
 // ===========================================================================
