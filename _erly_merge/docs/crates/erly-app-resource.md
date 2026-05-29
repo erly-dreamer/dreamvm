@@ -141,15 +141,18 @@ pub struct App {
 
 pub struct ModCallback {
     pub module: erly_symbols::Atom,
-    /// Start arguments passed to `Mod:start/2`. Arbitrary
-    /// terms; the parser does not interpret them.
-    pub args: Vec<erly_etf::Term>,
+    /// Start argument passed to `Mod:start/2`. OTP passes the
+    /// second tuple element as a single `term()`
+    /// (`application_master.erl:297-299`); not a list.
+    pub args: erly_etf::Term,
 }
 
 pub struct StartPhase {
     pub phase: erly_symbols::Atom,
-    /// Phase arguments passed to `Mod:start_phase/3`.
-    pub args: Vec<erly_etf::Term>,
+    /// Phase argument passed to `Mod:start_phase/3`. OTP passes
+    /// this as a single `term()` (`application_starter.erl:100-104`);
+    /// not a list.
+    pub args: erly_etf::Term,
 }
 
 /// Application `vsn` slot. Mix-style files use [`Vsn::Literal`];
