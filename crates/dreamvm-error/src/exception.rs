@@ -18,10 +18,10 @@
 //! | `badfun(V)`       | Error | `{badfun, V}`                | 10        |
 //! | `badarity(F, A)`  | Error | `{badarity, {F, A}}`         | 11        |
 //! | `badmap(V)`       | Error | `{badmap, V}`                | 18        |
-//! | `nocatch(V)`      | Error | `{nocatch, V}` (see below)   | –         |
-//! | `error(R)`        | Error | `R` (generic)                | –         |
-//! | `exit(R)`         | Exit  | `R`                          | –         |
-//! | `throw(V)`        | Throw | `V`                          | –         |
+//! | `nocatch(V)`      | Error | `{nocatch, V}` (see below)   | --         |
+//! | `error(R)`        | Error | `R` (generic)                | --         |
+//! | `exit(R)`         | Exit  | `R`                          | --         |
+//! | `throw(V)`        | Throw | `V`                          | --         |
 //!
 //! ## `undef` shape
 //!
