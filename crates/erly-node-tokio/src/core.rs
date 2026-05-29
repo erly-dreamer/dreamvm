@@ -173,6 +173,19 @@ impl NodeCore {
             .unwrap_or(false)
     }
 
+    /// Whether `pid` refers to a live process from this node's perspective.
+    ///
+    /// For a local pid (same node atom AND creation), returns whether it
+    /// currently has a subscribed mailbox. For a remote pid, returns `true`:
+    /// liveness of remote pids is the responsibility of the owning node.
+    pub(crate) fn is_process_alive(&self, pid: &Pid) -> bool {
+        if self.is_local_pid(pid) {
+            self.mailbox_manager.contains(pid)
+        } else {
+            true
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Name registry
     // -----------------------------------------------------------------------

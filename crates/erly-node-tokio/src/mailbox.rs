@@ -227,7 +227,6 @@ impl MailboxManager {
     }
 
     /// Whether `pid` has a live mailbox subscription.
-    #[allow(dead_code)]
     pub(crate) fn contains(&self, pid: &Pid) -> bool {
         self.slots.contains_key(pid)
     }

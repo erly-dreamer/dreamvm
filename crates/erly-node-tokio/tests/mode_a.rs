@@ -508,3 +508,75 @@ async fn killed_carries_from_pid() {
         other => panic!("expected Killed, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Node::is_local_pid and Node::is_process_alive
+//
+// Mirror the blocking sibling's liveness semantics
+// (erly-node-blocking/tests/unit.rs). is_local_pid is creation-aware:
+// the pid's node atom AND creation must match. is_process_alive treats a
+// local pid as alive iff it has a subscribed mailbox; a remote pid is
+// alive by convention (the owning node's responsibility).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn is_local_pid_true_for_locally_allocated_pid() {
+    let node = Node::new(test_config("erly-live@127.0.0.1")).unwrap();
+    let pid = node.local_pid().await;
+    assert!(
+        node.is_local_pid(&pid).await,
+        "locally-allocated pid must be local"
+    );
+}
+
+#[tokio::test]
+async fn is_local_pid_false_for_different_creation() {
+    // Same node name, different creation: NOT local -- must route via dist.
+    let node = Node::new(test_config("erly-live@127.0.0.1")).unwrap();
+    let pid = node.local_pid().await;
+    let stale = erly_symbols::Pid::new(pid.node().clone(), pid.id(), pid.serial(), 99);
+    assert!(
+        !node.is_local_pid(&stale).await,
+        "same-name but different-creation pid must not be local"
+    );
+    assert!(node.is_local_pid(&pid).await);
+}
+
+#[tokio::test]
+async fn is_process_alive_true_for_subscribed_local_pid() {
+    let node = Node::new(test_config("erly-live@127.0.0.1")).unwrap();
+    let pid = node.local_pid().await;
+    let _mb = node.subscribe(pid.clone()).await.expect("subscribe");
+    assert!(
+        node.is_process_alive(&pid).await,
+        "subscribed local pid is alive"
+    );
+}
+
+#[tokio::test]
+async fn is_process_alive_false_for_unsubscribed_local_pid() {
+    // Allocate but do NOT subscribe: no mailbox => not alive.
+    let node = Node::new(test_config("erly-live@127.0.0.1")).unwrap();
+    let pid = node.local_pid().await;
+    assert!(
+        !node.is_process_alive(&pid).await,
+        "unsubscribed local pid is not alive"
+    );
+}
+
+#[tokio::test]
+async fn is_process_alive_true_for_remote_pid() {
+    // A pid on a different node is always reported alive (liveness is the
+    // remote node's responsibility; OTP's global:where/1 returns remote
+    // pids without a liveness check, global.erl:2070-2082).
+    let node = Node::new(test_config("erly-live@127.0.0.1")).unwrap();
+    let remote = erly_symbols::Pid::new(Atom::from_utf8(b"remote@other").unwrap(), 7, 0, 1);
+    assert!(
+        !node.is_local_pid(&remote).await,
+        "sanity: remote pid is not local"
+    );
+    assert!(
+        node.is_process_alive(&remote).await,
+        "remote pid must be reported alive"
+    );
+}

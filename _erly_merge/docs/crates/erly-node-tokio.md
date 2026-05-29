@@ -36,6 +36,10 @@ loop.
 - `Node::connect_to_addr(peer, addr)` -- direct address variant
   (bypasses EPMD; used in tests).
 - `Node::local_pid()` / `Node::local_ref()` -- identity allocation.
+- `Node::is_local_pid(pid)` -- creation-aware locality check (node atom
+  AND creation must match). `Node::is_process_alive(pid)` -- erly's
+  analog of OTP `is_process_alive/1`: local pid alive iff it has a
+  subscribed mailbox, remote pid alive by convention.
 - `Node::register_name()` / `Node::unregister_name()` /
   `Node::whereis()` / `Node::registered_names()` -- name registry.
 - `Node::subscribe(pid)` / `Node::subscribe_with_options(pid, opts)` --
