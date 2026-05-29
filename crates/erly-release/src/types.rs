@@ -90,14 +90,39 @@ pub struct ApplicationDir<'a> {
 // Parsed .rel specification
 // ---------------------------------------------------------------------------
 
+/// Warnings produced by [`crate::from_rel_term`] that mirror OTP's
+/// `systools_make:mandatory_applications/4` return value.
+///
+/// Foundation crates return data, not logs.  Callers decide how to surface
+/// these to users.  A relup-context consumer (one building a hot-code upgrade
+/// with `systools:make_relup/3,4`) should treat [`RelWarning::MissingSasl`]
+/// as a fatal error: `systools_relup` promotes the `missing_sasl` warning to
+/// a hard error when the old or new release lacks `sasl`.  See
+/// `lib/sasl/src/systools_make.erl`, `mandatory_applications/4`, line 551-552.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelWarning {
+    /// The application list does not include `sasl`.
+    ///
+    /// OTP's `systools_make:mandatory_applications/4` returns
+    /// `{ok, [{warning, missing_sasl}]}` in this case.  Hot-code upgrade
+    /// generation via `systools:make_relup` treats this as a hard error;
+    /// plain release assembly (`systools:make_tar`) proceeds with the
+    /// warning.
+    MissingSasl,
+}
+
 /// The typed contents of a `.rel` release resource file.
 ///
 /// A `.rel` file contains exactly one Erlang term:
 /// `{release, {Name, Vsn}, {erts, EVsn}, [Application]}`.
 ///
-/// OTP requires that the application list contains `kernel` and `stdlib`.
-/// `from_rel_term` enforces this and returns
-/// [`ReleaseError::RelMissingCoreApp`] if either is absent.
+/// OTP requires that the application list contains `kernel` and `stdlib`
+/// both with start type `permanent`.  `from_rel_term` enforces this and
+/// returns [`ReleaseError::RelMissingCoreApp`] if either is absent or
+/// [`ReleaseError::RelMandatoryAppType`] if either has a non-permanent type.
+///
+/// Structural warnings (e.g. missing `sasl`) are collected in `warnings`
+/// rather than surfaced as errors so that callers can decide severity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelSpec {
     /// The release name (OTP `string()`).
@@ -108,6 +133,11 @@ pub struct RelSpec {
     pub erts_vsn: String,
     /// Applications listed in the `.rel`, in source order.
     pub applications: Vec<RelApplication>,
+    /// Non-fatal structural warnings.  Empty when the `.rel` is fully valid
+    /// for both release assembly and relup generation.  Check for
+    /// [`RelWarning::MissingSasl`] before attempting hot-code upgrade
+    /// workflows.
+    pub warnings: Vec<RelWarning>,
 }
 
 /// One application entry within a `.rel` application list.

@@ -68,7 +68,7 @@ pub mod error;
 
 pub use error::ReleaseError;
 pub use rel::from_rel_term;
-pub use types::{ApplicationDir, RelApplication, RelSpec, Release};
+pub use types::{ApplicationDir, RelApplication, RelSpec, RelWarning, Release};
 pub use walk::{decompress_if_gzip, from_tarball_bytes};
 
 /// Parse `.rel` source bytes directly into a typed [`RelSpec`].

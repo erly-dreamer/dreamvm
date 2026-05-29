@@ -24,7 +24,7 @@ use erly_etf::Term;
 use erly_symbols::Atom;
 
 use crate::error::ReleaseError;
-use crate::types::{RelApplication, RelSpec};
+use crate::types::{RelApplication, RelSpec, RelWarning};
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -143,11 +143,20 @@ pub fn from_rel_term(term: &Term) -> Result<RelSpec, ReleaseError> {
         }
     }
 
+    // OTP's mandatory_applications/4 (systools_make.erl:551-552) returns
+    // {ok, [{warning, missing_sasl}]} when sasl is absent.  Model that as data.
+    let sasl_atom = Atom::from_utf8(b"sasl").expect("'sasl' is a valid atom");
+    let mut warnings = Vec::new();
+    if !applications.iter().any(|a| a.name == sasl_atom) {
+        warnings.push(RelWarning::MissingSasl);
+    }
+
     Ok(RelSpec {
         name,
         vsn,
         erts_vsn,
         applications,
+        warnings,
     })
 }
 

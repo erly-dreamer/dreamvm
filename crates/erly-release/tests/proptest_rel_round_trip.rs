@@ -9,7 +9,7 @@
 //! that is out of scope per the spec doc).
 
 use erly_etf::Term;
-use erly_release::{ApplicationStartType, RelApplication, RelSpec, from_rel_term};
+use erly_release::{ApplicationStartType, RelApplication, RelSpec, RelWarning, from_rel_term};
 use erly_symbols::Atom;
 use proptest::prelude::*;
 
@@ -164,6 +164,7 @@ fn arb_rel_spec() -> impl Strategy<Value = RelSpec> {
                 vsn,
                 erts_vsn,
                 applications,
+                warnings: vec![],
             }
         })
 }
@@ -221,6 +222,7 @@ fn test_round_trip_two_elem_app() {
                 included_apps: vec![],
             },
         ],
+        warnings: vec![RelWarning::MissingSasl],
     };
     let term = rel_spec_to_term(&spec);
     let parsed = from_rel_term(&term).expect("round-trip");
@@ -229,6 +231,8 @@ fn test_round_trip_two_elem_app() {
 
 #[test]
 fn test_round_trip_three_elem_type() {
+    // sasl is present (with transient start type -- valid per OTP);
+    // warnings should be empty.
     let spec = RelSpec {
         name: "myapp".to_string(),
         vsn: "1.0".to_string(),
@@ -253,6 +257,7 @@ fn test_round_trip_three_elem_type() {
                 included_apps: vec![],
             },
         ],
+        warnings: vec![],
     };
     let term = rel_spec_to_term(&spec);
     let parsed = from_rel_term(&term).expect("round-trip");
@@ -288,6 +293,7 @@ fn test_round_trip_three_elem_inc_apps() {
                 ],
             },
         ],
+        warnings: vec![RelWarning::MissingSasl],
     };
     let term = rel_spec_to_term(&spec);
     let parsed = from_rel_term(&term).expect("round-trip");
@@ -320,6 +326,7 @@ fn test_round_trip_four_elem() {
                 included_apps: vec![Atom::from_utf8(b"mylib").unwrap()],
             },
         ],
+        warnings: vec![RelWarning::MissingSasl],
     };
     let term = rel_spec_to_term(&spec);
     let parsed = from_rel_term(&term).expect("round-trip");

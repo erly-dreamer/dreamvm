@@ -4,7 +4,7 @@
 //! enforcement, and structural validation of the top-level tuple.
 
 use erly_etf::Term;
-use erly_release::{ApplicationStartType, RelSpec, ReleaseError, from_rel_term};
+use erly_release::{ApplicationStartType, RelSpec, RelWarning, ReleaseError, from_rel_term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -265,6 +265,55 @@ fn test_missing_stdlib_is_error() {
     assert!(
         err_str.contains("stdlib"),
         "error should mention stdlib: {err_str}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests: missing-sasl warning
+// ---------------------------------------------------------------------------
+
+/// OTP's systools_make:mandatory_applications/4 (systools_make.erl:551-552)
+/// returns {ok, [{warning, missing_sasl}]} when sasl is absent.  Verify that
+/// from_rel_term surfaces this as RelWarning::MissingSasl in spec.warnings.
+#[test]
+fn test_missing_sasl_produces_warning() {
+    let term = rel_term(
+        "myapp",
+        "1.0.0",
+        "14.0",
+        vec![
+            app2("kernel", "9.0"),
+            app2("stdlib", "5.0"),
+            app2("myapp", "1.0.0"),
+        ],
+    );
+    let spec = from_rel_term(&term).expect("should parse Ok");
+    assert_eq!(
+        spec.warnings,
+        vec![RelWarning::MissingSasl],
+        "missing sasl must produce MissingSasl warning"
+    );
+}
+
+/// When sasl IS present, warnings must be empty.
+#[test]
+fn test_sasl_present_no_warning() {
+    let term = rel_term(
+        "myapp",
+        "1.0.0",
+        "14.0",
+        vec![
+            app2("kernel", "9.0"),
+            app2("stdlib", "5.0"),
+            app2("sasl", "4.2"),
+            app2("myapp", "1.0.0"),
+        ],
+    );
+    let spec = from_rel_term(&term).expect("should parse Ok");
+    assert!(
+        spec.warnings.is_empty(),
+        "sasl present: warnings must be empty, got: {:?}",
+        spec.warnings
     );
 }
 
