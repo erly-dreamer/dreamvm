@@ -96,8 +96,9 @@ pub enum GlobalError {
 ```
 
 The blocking wrapping (`erly-global-blocking::GlobalClientError`)
-re-surfaces both variants verbatim and adds four blocking-only
-variants (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
+re-surfaces both variants verbatim and adds five blocking-only
+variants (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`,
+`ZeroCreation`).
 `From<GlobalError> for GlobalClientError` lets blocking methods
 `?`-propagate.
 
