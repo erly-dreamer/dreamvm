@@ -597,6 +597,15 @@ where
     /// Snapshot is taken at call time in `NodeName` lexicographic order.
     /// Each `Up` peer receives an independent clone of `op` and runs
     /// concurrently. `per_peer_timeout` is applied per peer.
+    ///
+    /// When [`PoolConfig::fan_out_wait_connecting`] is `true`, peers that are
+    /// `Connecting` at snapshot time are not skipped immediately: each is
+    /// given up to `per_peer_timeout` to reach `Up`, after which `op` runs on
+    /// it. A connecting peer that does not reach `Up` within the deadline (it
+    /// stays connecting, fails to `Reconnecting` / `Failed`, or is removed) is
+    /// reported in `skipped` with its then-current [`SkipReason`]. This
+    /// mirrors the blocking pool's `fan_out_wait_connecting` knob. With the
+    /// flag `false` (the default), `Connecting` peers are skipped up front.
     pub async fn fan_out<F, R>(
         &self,
         op: F,
@@ -613,73 +622,148 @@ where
             + 'static,
         R: Send + 'static,
     {
-        let (up_peers, skipped_peers) = {
+        let (up_peers, connecting_peers, skipped_peers) = {
             let inner = self.inner.lock().unwrap();
+            let wait_connecting = inner.config.fan_out_wait_connecting;
             let mut sorted: Vec<NodeName> = inner.peer_order.clone();
             sorted.sort();
             let mut up = Vec::new();
+            let mut connecting = Vec::new();
             let mut skipped = Vec::new();
             for node in sorted {
                 if let Some(entry) = inner.peers.get(&node) {
                     if entry.is_up() {
                         up.push(node);
+                    } else if wait_connecting
+                        && matches!(entry.state, PeerInternalState::Connecting)
+                    {
+                        // Defer the skip decision: this peer gets a chance to
+                        // reach `Up` within `per_peer_timeout` below.
+                        connecting.push(node);
                     } else {
                         skipped.push((node.clone(), skip_reason(entry)));
                     }
                 }
             }
-            (up, skipped)
+            (up, connecting, skipped)
         };
 
+        // Outcome of one per-peer future. `Skipped` only arises on the
+        // wait-connecting path (a deferred peer that never reached `Up`).
+        enum Outcome<R> {
+            Success(R),
+            Failure(FanOutError),
+            Skipped(SkipReason),
+        }
+
         let pool = self.clone();
-        let mut futs: FuturesUnordered<_> = up_peers
-            .iter()
-            .map(|node| {
-                let node = node.clone();
-                let pool = pool.clone();
-                let op = op.clone();
-                async move {
-                    let result = tokio::time::timeout(per_peer_timeout, async {
-                        pool.with_peer(&node, move |adapter, rpc| op(adapter, rpc))
-                            .await
-                    })
-                    .await;
-                    match result {
-                        // Closure ran to completion.
-                        Ok(Ok(r)) => (node, Ok(r)),
+        let dispatch = move |node: NodeName, op: F, wait_for_up: bool| {
+            let pool = pool.clone();
+            async move {
+                let outcome = tokio::time::timeout(per_peer_timeout, async {
+                    if wait_for_up {
+                        // Poll for the deferred peer to reach `Up`. A terminal
+                        // transition (Reconnecting / Failed / removed) ends the
+                        // wait early with a skip; otherwise we keep waiting
+                        // until the outer timeout fires.
+                        loop {
+                            match pool.peer_fanout_state(&node) {
+                                PeerFanoutState::Up => break,
+                                PeerFanoutState::Connecting => {
+                                    // Light poll cadence: a connect may take a
+                                    // while, so sleep briefly rather than
+                                    // hot-spinning on yield_now.
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                }
+                                PeerFanoutState::Settled(reason) => {
+                                    return Outcome::Skipped(reason);
+                                }
+                            }
+                        }
+                    }
+                    match pool
+                        .with_peer(&node, move |adapter, rpc| op(adapter, rpc))
+                        .await
+                    {
+                        Ok(r) => Outcome::Success(r),
                         // `with_peer` failed to deliver: the peer was either
                         // not `Up` at dispatch (`NoSuchPeer`) or its actor
                         // exited mid-call (`PeerExited`). Both mean the peer
-                        // left between the start-of-call `Up` snapshot and
-                        // dispatch -- report as churn, not a timeout.
-                        Ok(Err(PoolError::NoSuchPeer { .. } | PoolError::PeerExited { .. })) => {
-                            (node, Err(FanOutError::PeerGone))
+                        // left between the snapshot and dispatch -- report as
+                        // churn, not a timeout.
+                        Err(PoolError::NoSuchPeer { .. } | PoolError::PeerExited { .. }) => {
+                            Outcome::Failure(FanOutError::PeerGone)
                         }
                         // `with_peer` only returns the two delivery-failure
                         // variants above; any other is an internal invariant
-                        // break. Map to `PeerGone` rather than masking it as
-                        // a timeout (the caller still learns delivery failed).
-                        Ok(Err(_)) => (node, Err(FanOutError::PeerGone)),
-                        // The per-peer deadline elapsed.
-                        Err(_elapsed) => (node, Err(FanOutError::Timeout)),
+                        // break. Map to `PeerGone` rather than masking it as a
+                        // timeout (the caller still learns delivery failed).
+                        Err(_) => Outcome::Failure(FanOutError::PeerGone),
                     }
+                })
+                .await;
+                match outcome {
+                    Ok(o) => (node, o),
+                    // The per-peer deadline elapsed. For a deferred connecting
+                    // peer this means it never came up in time -- report it as
+                    // skipped with its current reason rather than a timeout, so
+                    // the caller distinguishes "never got to run" from "ran and
+                    // timed out".
+                    Err(_elapsed) if wait_for_up => {
+                        let reason = match pool.peer_fanout_state(&node) {
+                            PeerFanoutState::Settled(reason) => reason,
+                            _ => SkipReason::Connecting,
+                        };
+                        (node, Outcome::Skipped(reason))
+                    }
+                    Err(_elapsed) => (node, Outcome::Failure(FanOutError::Timeout)),
                 }
-            })
+            }
+        };
+
+        let mut futs: FuturesUnordered<_> = up_peers
+            .into_iter()
+            .map(|node| dispatch(node, op.clone(), false))
+            .chain(
+                connecting_peers
+                    .into_iter()
+                    .map(|node| dispatch(node, op.clone(), true)),
+            )
             .collect();
 
         let mut successes = Vec::new();
         let mut failures = Vec::new();
-        while let Some((node, result)) = futs.next().await {
-            match result {
-                Ok(r) => successes.push((node, r)),
-                Err(e) => failures.push((node, e)),
+        let mut skipped = skipped_peers;
+        while let Some((node, outcome)) = futs.next().await {
+            match outcome {
+                Outcome::Success(r) => successes.push((node, r)),
+                Outcome::Failure(e) => failures.push((node, e)),
+                Outcome::Skipped(reason) => skipped.push((node, reason)),
             }
         }
 
         FanOutResult {
             successes,
             failures,
-            skipped: skipped_peers,
+            skipped,
+        }
+    }
+
+    /// Classify a peer for the `fan_out_wait_connecting` poll loop: still
+    /// `Connecting` (keep waiting), now `Up` (dispatch), or `Settled` into a
+    /// terminal non-`Up` state (skip with the reason).
+    fn peer_fanout_state(&self, node: &NodeName) -> PeerFanoutState {
+        let inner = self.inner.lock().unwrap();
+        match inner.peers.get(node) {
+            Some(entry) if entry.is_up() => PeerFanoutState::Up,
+            Some(PeerEntry {
+                state: PeerInternalState::Connecting,
+                ..
+            }) => PeerFanoutState::Connecting,
+            Some(entry) => PeerFanoutState::Settled(skip_reason(entry)),
+            // Removed mid-wait: treat as a skip (it is no longer a peer to
+            // operate on).
+            None => PeerFanoutState::Settled(SkipReason::Connecting),
         }
     }
 
@@ -1449,6 +1533,17 @@ fn skip_reason<A: AsyncAdapter>(entry: &PeerEntry<A>) -> SkipReason {
 /// departure. See the call site in [`run_supervisor`] for the full rationale.
 fn emit_clean_disconnect(current_up_epoch: Option<u64>, notice_epoch: u64) -> bool {
     !matches!(current_up_epoch, Some(e) if e != notice_epoch)
+}
+
+/// Classification of a peer during the `fan_out_wait_connecting` poll loop.
+enum PeerFanoutState {
+    /// The peer reached `Up`; dispatch the closure.
+    Up,
+    /// Still connecting; keep waiting (bounded by the per-peer timeout).
+    Connecting,
+    /// Transitioned to a terminal non-`Up` state (or was removed); skip it
+    /// with this reason.
+    Settled(SkipReason),
 }
 
 enum NextState {

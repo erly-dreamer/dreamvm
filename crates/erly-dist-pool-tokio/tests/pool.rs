@@ -382,6 +382,109 @@ async fn erpc_disabled_when_spawn_not_negotiated() {
 }
 
 // ---------------------------------------------------------------------------
+// fan_out_wait_connecting (F-0008): wired to honor the shared config flag,
+// matching the blocking pool. true -> a Connecting peer is given until the
+// per-peer timeout to reach Up before the closure runs; false (default) ->
+// Connecting peers are skipped up front.
+// ---------------------------------------------------------------------------
+
+/// Connector that sleeps `delay` before returning a healthy mock, so a peer
+/// stays `Connecting` long enough for fan_out to observe it mid-connect.
+fn slow_connect_pool(wait_connecting: bool, delay: Duration) -> Pool<MockAsyncAdapter> {
+    Pool::with_connector(
+        PoolConfig {
+            reconnect: ReconnectPolicy::None,
+            fan_out_wait_connecting: wait_connecting,
+            ..Default::default()
+        },
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        move |_node| async move {
+            tokio::time::sleep(delay).await;
+            let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+            Ok::<MockAsyncAdapter, ConnectError>(adapter)
+        },
+    )
+}
+
+#[tokio::test]
+async fn fan_out_waits_for_connecting_peer_when_configured() {
+    let pool = slow_connect_pool(true, Duration::from_millis(80));
+    let node = test_node("slowconn@localhost");
+    pool.add_peer(node.clone()).await;
+
+    // Call fan_out while the peer is still Connecting (connector still
+    // sleeping). With wait_connecting=true and a generous per-peer timeout,
+    // the closure should run once the peer reaches Up.
+    assert_eq!(pool.healthy_count(), 0, "peer should still be Connecting");
+    let result = pool
+        .fan_out(
+            |_adapter, _rpc| Box::pin(async move { 7u32 }),
+            Duration::from_secs(5),
+        )
+        .await;
+
+    assert_eq!(
+        result.successes.len(),
+        1,
+        "wait_connecting should let the peer come up and run; got: {result:?}"
+    );
+    assert!(result.skipped.is_empty(), "got: {result:?}");
+    assert_eq!(result.successes[0].1, 7u32);
+}
+
+#[tokio::test]
+async fn fan_out_skips_connecting_peer_by_default() {
+    let pool = slow_connect_pool(false, Duration::from_millis(80));
+    let node = test_node("slowskip@localhost");
+    pool.add_peer(node.clone()).await;
+
+    assert_eq!(pool.healthy_count(), 0, "peer should still be Connecting");
+    let result = pool
+        .fan_out(
+            |_adapter, _rpc| Box::pin(async move { 7u32 }),
+            Duration::from_secs(5),
+        )
+        .await;
+
+    assert!(
+        result.successes.is_empty(),
+        "default must not wait; got: {result:?}"
+    );
+    assert_eq!(result.skipped.len(), 1, "got: {result:?}");
+    assert!(matches!(
+        result.skipped[0].1,
+        erly_dist_pool_tokio::SkipReason::Connecting
+    ));
+}
+
+#[tokio::test]
+async fn fan_out_wait_connecting_skips_peer_that_never_comes_up() {
+    // wait_connecting=true but the per-peer timeout is shorter than the
+    // connector delay: the peer never reaches Up in time and is reported as
+    // skipped (still Connecting), not as a failure/timeout.
+    let pool = slow_connect_pool(true, Duration::from_secs(30));
+    let node = test_node("nevercon@localhost");
+    pool.add_peer(node.clone()).await;
+
+    assert_eq!(pool.healthy_count(), 0);
+    let result = pool
+        .fan_out(
+            |_adapter, _rpc| Box::pin(async move { 1u32 }),
+            Duration::from_millis(60),
+        )
+        .await;
+
+    assert!(result.successes.is_empty(), "got: {result:?}");
+    assert!(result.failures.is_empty(), "got: {result:?}");
+    assert_eq!(result.skipped.len(), 1, "got: {result:?}");
+    assert!(matches!(
+        result.skipped[0].1,
+        erly_dist_pool_tokio::SkipReason::Connecting
+    ));
+}
+
+// ---------------------------------------------------------------------------
 // poll_events: PeerUp emitted on connect
 // ---------------------------------------------------------------------------
 
