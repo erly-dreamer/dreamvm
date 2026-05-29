@@ -64,11 +64,17 @@ pub struct IoHost<S: IoSink> {
 }
 
 impl<S: IoSink> IoHost<S> {
-    /// Create an `IoHost` and register it as `group_leader` on the node.
+    /// Create an `IoHost`: allocate a local pid, subscribe an async mailbox,
+    /// and register the pid under the `group_leader` atom. Returns
+    /// `Err(AlreadyRegistered)` if the name is already taken.
     ///
-    /// Allocates a local pid, subscribes an async mailbox, and registers the
-    /// pid under the `group_leader` atom. Returns `Err(AlreadyRegistered)` if
-    /// the name is already taken.
+    /// The name registration is a DISCOVERY convenience (so a peer can fetch
+    /// the host pid via `{group_leader, ErlyNode}` / `whereis`); it does NOT
+    /// route any process's I/O here. OTP resolves I/O through the per-process
+    /// `group_leader()` BIF, not a registered name, so the consumer must point
+    /// target processes' group leader at [`pid`](Self::pid) on the OTP side
+    /// (e.g. `erlang:group_leader/2`). See the crate-level docs for the full
+    /// routing contract.
     pub async fn with_node(node: &Node, sink: S) -> Result<Self, IoHostError> {
         let gl_atom = group_leader_atom();
         let (self_pid, mailbox) = node

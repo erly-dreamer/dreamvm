@@ -6,9 +6,12 @@
 `erly-io-lib` at layer 2 for OTP-faithful format/write rendering)
 
 **Purpose:** Async counterpart of `erly-io-host-blocking`. `IoHost` registers a
-local pid as `group_leader` and handles inbound `io_protocol` messages from
-peer processes. Messages from connected peers to our local pids can arrive
-and are handled.
+local pid under the `group_leader` atom (a discovery convenience so peers can
+locate the host pid via `whereis`) and handles inbound `io_protocol` messages
+from peer processes whose `group_leader()` BIF field has been set to this
+pid. The registration alone does not route any process's I/O here; the
+consumer must point target processes' group leader at the host pid on the OTP
+side (e.g. `erlang:group_leader/2`).
 
 Primary use case: logging redirect -- peer-side IO output dispatched to a
 consumer-chosen sink.
