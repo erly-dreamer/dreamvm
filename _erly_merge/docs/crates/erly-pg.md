@@ -127,8 +127,8 @@ pub enum PgError {
 ```
 
 The blocking wrapping (`erly-pg-blocking::PgClientError`) re-surfaces
-these three variants verbatim and adds four blocking-only variants
-(`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
+these three variants verbatim and adds five blocking-only variants
+(`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).
 `From<PgError> for PgClientError` lets blocking methods
 `?`-propagate.
 
