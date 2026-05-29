@@ -164,6 +164,8 @@ impl<A: Adapter> FprofClient<A> {
 pub enum FprofClientError {
     Connect(DistBlockingError),
     Adapter(Box<dyn StdError + Send + Sync>),
+    BadRpc { call: &'static str, reason: Box<Term> },
+    OperationFailed { call: &'static str, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
     Decode(FprofError),          // reserved for callers using erly-fprof decode
     InvalidFilename(&'static str),
@@ -171,6 +173,7 @@ pub enum FprofClientError {
     SpawnNotNegotiated(SpawnNotNegotiated),
     RpcTimeout { call: &'static str },
     NodeDown  { call: &'static str },
+    ZeroCreation(ZeroCreation),
 }
 ```
 
