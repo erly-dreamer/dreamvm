@@ -23,15 +23,18 @@
 //!
 //! The plaintext `DistConnection` exposes `poll_with_timeout(read_window)` so
 //! the C4 concurrent-drive loop can gather a quiet peer with a short read
-//! window. `TlsDistConnection` exposes only the `AsyncAdapter::poll`, which
-//! reads for up to one tick interval. So for a TLS peer, [`DistTransport::poll_with_timeout`]
-//! falls back to the full-tick `poll`: correctness is preserved (events and
-//! ticks are still serviced) but the short-window responsiveness optimisation
-//! does not apply. A TLS peer in a concurrent `join_all` therefore behaves like
-//! the pre-C4 sequential read for its own future; since each peer's gather runs
-//! concurrently this does not stall *other* peers, only delays this peer's own
-//! empty-poll return to a tick interval. Threading a `poll_with_timeout` onto
-//! the TLS adapter is an erly follow-up tracked in the scope doc.
+//! window. `TlsDistConnection` exposes only the `AsyncAdapter::poll`, whose
+//! inbound read blocks up to one tick interval (~15s) on a quiet peer. Leaving
+//! that unbounded made every `poll_all` over a quiet TLS link block a full
+//! tick, so a TLS mesh's post-handshake convergence (settle polls, broadcast
+//! delivery, nodedown detection) crawled at ~15s per step -- the G1b
+//! "pathologically slow / hangs" mesh bug. [`DistTransport::poll_with_timeout`]
+//! now bounds the TLS arm by racing the full-tick `poll` against the caller's
+//! `read_timeout` (cancel-safe; see the method docs), so a quiet TLS peer
+//! yields promptly with no events while the net-tick still fires on every
+//! call. Threading a native `poll_with_timeout` onto the TLS adapter remains a
+//! possible erly follow-up, but the DREAM-side bound is sufficient and keeps
+//! the fix within `dreamvm-distribution`.
 //!
 //! # OTP citation
 //!
@@ -83,10 +86,24 @@ impl DistTransport {
 
     /// Poll for events with a bounded inbound-read window.
     ///
-    /// The plaintext transport honours `read_timeout` so the concurrent
-    /// multi-peer driver yields a quiet peer promptly. The TLS transport has no
-    /// timeout-bounded poll on the erly side yet, so it falls back to the
-    /// full-tick [`poll`](Self::poll) -- see the module docs.
+    /// The plaintext transport honours `read_timeout` natively (erly's
+    /// `poll_with_timeout`). The TLS transport exposes only the full-tick
+    /// `AsyncAdapter::poll`, whose inbound read blocks up to one tick interval
+    /// (~15s) on a quiet peer; left unbounded that stalls the concurrent
+    /// multi-peer driver for a full tick on every idle TLS link (the G1b
+    /// pathological-mesh-convergence bug). We bound it here by racing the
+    /// full-tick `poll` against a `read_timeout` deadline: when the deadline
+    /// wins, the in-flight `poll` future is dropped and we return "no events
+    /// this slice" -- the same empty-on-timeout contract as the plaintext arm.
+    ///
+    /// This is cancel-safe. erly's TLS `poll` does its tick-send and dead-peer
+    /// (net-tick-timeout) checks BEFORE it blocks on the socket read, so those
+    /// run on every call regardless of when we cancel; the cancellation only
+    /// ever interrupts a pending `read_buf`, which consumes no bytes until it
+    /// completes, so dropping it loses nothing and the next call re-reads. The
+    /// net-tick therefore still fires every call (preserving the idle-cluster
+    /// keepalive invariant), and a quiet TLS peer now yields promptly instead
+    /// of pinning the driver for a tick interval.
     pub async fn poll_with_timeout(
         &mut self,
         read_timeout: Duration,
@@ -96,7 +113,12 @@ impl DistTransport {
                 .poll_with_timeout(read_timeout)
                 .await
                 .map_err(DistError::from),
-            DistTransport::Tls(c) => c.poll().await.map_err(DistError::from),
+            DistTransport::Tls(c) => match tokio::time::timeout(read_timeout, c.poll()).await {
+                Ok(res) => res.map_err(DistError::from),
+                // Deadline won: the pending read is cancelled (cancel-safe, no
+                // bytes consumed); report no events for this slice.
+                Err(_elapsed) => Ok(Vec::new()),
+            },
         }
     }
 

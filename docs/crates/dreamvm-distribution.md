@@ -590,11 +590,28 @@ the tokio runtime context. Per ADR 0002.
   a large-cluster Presence state exceeding one frame would be silently dropped.
   v0.6 scale. Verify during G1b that the negotiated dflags exclude FRAGMENTS on
   both legs.
-- **C5 TLS `poll_with_timeout` full-tick fallback.** When the TLS dist poll
-  path finds no ready events it falls back to a full scheduler tick of latency.
-  Engineering reason: a correctness-neutral perf characteristic; the 3-node
-  acceptance cluster has low dist traffic and the tick cost is latency, not
-  function. Folds into Z4/v0.6 perf work.
+- **C5 TLS `poll_with_timeout` full-tick fallback -- RESOLVED (G1b blocker 2).**
+  The TLS arm of `DistTransport::poll_with_timeout` originally ignored the
+  caller's `read_timeout` and fell back to the full-tick `AsyncAdapter::poll`,
+  whose inbound read blocks up to one tick interval (~15s) on a quiet peer. This
+  was logged as a benign latency characteristic, but it was not: `DreamNode::
+  poll_all`'s concurrent gather drives every pooled peer through
+  `poll_events(POLL_READ_WINDOW=50ms)` -> `poll_with_timeout`, so a quiet TLS
+  link pinned *every* `poll_all` for a full tick. Post-handshake convergence over
+  a TLS mesh (settle polls, broadcast delivery, nodedown detection, daemon
+  off-tick-accept completion) therefore crawled at ~15s per step -- the 3-node
+  mesh took ~75s and the simultaneous-connect drain effectively hung. The fix
+  bounds the TLS arm by racing the full-tick `poll` against the caller's
+  `read_timeout` (`tokio::time::timeout`, cancel-safe: erly's TLS `poll` runs its
+  tick-send + dead-peer check before the blocking read, and a cancelled `read_buf`
+  consumes no bytes), returning an empty event slice on the deadline -- the same
+  contract as the plaintext arm. The net-tick still fires on every call, so the
+  idle-cluster keepalive invariant holds. After the fix the in-process 3-node TLS
+  mesh forms + converges in well under a second (a single link in ~2.5ms, three
+  settle polls in ~150ms total) and the acceptance `tls_dist_handshake_into_daemon`
+  passes. Threading a native `poll_with_timeout` onto the erly TLS adapter remains
+  a possible upstream follow-up, but the DREAM-side bound is sufficient. Guarded
+  by a wall-clock assertion in the in-process `tls_mesh` oracle.
 - **C4c `resolve()` fun-over-dist gap.** `NewFun.free_vars` and
   `NativeRecord.fields` are not walked by the local-identity pid-rewrite, so a
   fun or resource shipped over dist with a captured `nonode@nohost` pid in a free

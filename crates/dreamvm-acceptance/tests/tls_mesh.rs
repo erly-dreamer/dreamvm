@@ -216,9 +216,24 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
     }
 
     // A settle poll so every node's pool/flags are fully established.
+    //
+    // REGRESSION GUARD (G1b TLS-mesh convergence): each `poll_all` over a quiet
+    // TLS peer must return PROMPTLY (a short read window), not block for a full
+    // net-tick interval (~15s). Before the `DistTransport::poll_with_timeout`
+    // TLS bound, a quiet TLS peer pinned every poll for a tick, so these three
+    // settle polls alone took ~45s and the whole mesh test ran ~75s. Bound the
+    // settle phase well under one tick interval to fail loudly if that
+    // pathological per-poll stall ever returns.
+    let settle = std::time::Instant::now();
     for mn in &mut nodes {
         let _ = mn.node.poll_all(&mut mn.proc_table).await;
     }
+    assert!(
+        settle.elapsed() < Duration::from_secs(5),
+        "settle polls over a quiet TLS mesh must not block a net-tick interval \
+         (took {:?}); a regression in DistTransport::poll_with_timeout's TLS bound",
+        settle.elapsed()
+    );
 
     // 1. nodes/0 converges over the wire: each node sees the OTHER TWO, visible.
     for mn in &nodes {
