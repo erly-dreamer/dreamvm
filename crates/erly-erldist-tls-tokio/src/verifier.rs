@@ -57,9 +57,11 @@ fn call_server_hook_catching_panic(
         Ok(Err(e)) => Err(verify_err_to_rustls(e)),
         Err(payload) => {
             let msg = payload_to_string(payload.as_ref());
-            Err(verify_err_to_rustls(VerifyError {
-                reason: format!("verifier panicked: {msg}"),
-            }))
+            // A panic payload is arbitrary `Any`, not a typed `Error`, so
+            // there is no typed source to preserve here -- render it.
+            Err(verify_err_to_rustls(VerifyError::new(format!(
+                "verifier panicked: {msg}"
+            ))))
         }
     }
 }
@@ -82,9 +84,11 @@ fn call_client_hook_catching_panic(
         Ok(Err(e)) => Err(verify_err_to_rustls(e)),
         Err(payload) => {
             let msg = payload_to_string(payload.as_ref());
-            Err(verify_err_to_rustls(VerifyError {
-                reason: format!("verifier panicked: {msg}"),
-            }))
+            // A panic payload is arbitrary `Any`, not a typed `Error`, so
+            // there is no typed source to preserve here -- render it.
+            Err(verify_err_to_rustls(VerifyError::new(format!(
+                "verifier panicked: {msg}"
+            ))))
         }
     }
 }

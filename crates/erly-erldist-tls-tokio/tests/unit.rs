@@ -688,3 +688,55 @@ async fn health_check_failed_tick_send_records_send_net_tick_failed() {
         "expected PeerClosed {{ SendNetTickFailed }} on the lifecycle stream; got {lifecycle:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// VerifyError: typed source preservation via Error::source()
+// ---------------------------------------------------------------------------
+
+/// `VerifyError::with_source` must preserve the typed cause through
+/// `Error::source()` and allow downcast back to the original error type.
+///
+/// Mirrors the equivalent test in `erly-erldist-tls-blocking`. The fix
+/// widened `VerifyError` from a plain `reason: String` to carry an optional
+/// `Arc<dyn Error + Send + Sync>` source so the cert-verification cause is
+/// not silently stringified at the error boundary.
+#[test]
+fn verify_error_with_source_preserves_typed_cause() {
+    use std::error::Error;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct InnerError(String);
+    impl fmt::Display for InnerError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "inner: {}", self.0)
+        }
+    }
+    impl Error for InnerError {}
+
+    let inner = InnerError("root cause".to_owned());
+    let ve = VerifyError::with_source("outer reason", inner);
+
+    // source() must return Some.
+    let src = ve
+        .source()
+        .expect("with_source must expose the cause via Error::source()");
+
+    // Must downcast back to the concrete inner type.
+    let downcast = src
+        .downcast_ref::<InnerError>()
+        .expect("source must downcast to InnerError");
+    assert_eq!(downcast.0, "root cause");
+}
+
+/// `VerifyError::new` must carry no source.
+#[test]
+fn verify_error_new_has_no_source() {
+    use std::error::Error;
+
+    let ve = VerifyError::new("just a reason");
+    assert!(
+        ve.source().is_none(),
+        "VerifyError::new must carry no source"
+    );
+}

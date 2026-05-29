@@ -20,11 +20,52 @@ use erly_symbols::NodeName;
 
 /// Error returned by consumer-supplied cert verifier callbacks.
 ///
-/// Also produced synthetically when a verifier panics.
+/// Carries a human-readable `reason` and an optional typed `source`. OTP's
+/// `verify_fun` returns `{fail, Reason}` with an arbitrary term
+/// (`inet_tls_dist.erl:482-499`), preserving structure; the `source` field is
+/// the Rust analogue so a consumer's typed verification cause survives the
+/// error chain instead of being flattened to a string. Construct via
+/// [`VerifyError::new`] (no cause) or [`VerifyError::with_source`] (typed
+/// cause).
+///
+/// Also produced synthetically when a verifier panics: the panic payload is
+/// not a typed `Error`, so it is rendered to a `String` and wrapped as
+/// `"verifier panicked: ..."` via [`VerifyError::new`].
+///
+/// The `source` is held behind an `Arc` so `VerifyError` stays `Clone`: the
+/// adapter recovers a `VerifyError` from the rustls error chain (see
+/// `try_extract_verify_error`) by cloning the recovered value, and that clone
+/// must carry the typed source forward rather than dropping it.
 #[derive(Debug, Clone)]
 pub struct VerifyError {
     /// Human-readable reason for the verification failure.
     pub reason: String,
+    /// Optional typed cause, preserved through `Error::source`.
+    source: Option<std::sync::Arc<dyn std::error::Error + Send + Sync + 'static>>,
+}
+
+impl VerifyError {
+    /// Construct a `VerifyError` with no typed source.
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            source: None,
+        }
+    }
+
+    /// Construct a `VerifyError` carrying a typed source cause.
+    ///
+    /// The source is preserved through [`std::error::Error::source`] so
+    /// consumers can downcast back to the original error type.
+    pub fn with_source(
+        reason: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            reason: reason.into(),
+            source: Some(std::sync::Arc::new(source)),
+        }
+    }
 }
 
 impl fmt::Display for VerifyError {
@@ -33,7 +74,13 @@ impl fmt::Display for VerifyError {
     }
 }
 
-impl std::error::Error for VerifyError {}
+impl std::error::Error for VerifyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|s| s as &(dyn std::error::Error + 'static))
+    }
+}
 
 // ---------------------------------------------------------------------------
 // ServerCertVerifier (consumer-facing trait)
