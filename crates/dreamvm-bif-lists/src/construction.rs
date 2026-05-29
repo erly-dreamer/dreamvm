@@ -74,11 +74,26 @@ pub(crate) fn value_atom_term() -> Term {
 // ---------------------------------------------------------------------------
 // Reduction cost constants
 // ---------------------------------------------------------------------------
+//
+// DREAM charges a flat reduction cost per BIF dispatch. OTP instead charges
+// proportionally to work done within each BIF loop -- e.g. `lists_member_2`
+// (`erts/emulator/beam/erl_bif_lists.c:1114`) sets `max_iter = 16 * reds_left`
+// and bumps reductions by the elements consumed, trapping and re-scheduling on
+// long lists. So for large inputs DREAM's flat charge diverges from OTP's
+// per-element accounting, which shifts scheduler interleaving points (the
+// returned VALUES are unaffected -- these are deterministic BIFs).
+//
+// Reconciling the two models is a scheduler-level change (per-BIF trapping +
+// granular reduction bumps), not a layer-6 constant tweak, and there is no
+// layer-6 oracle that can observe scheduler interleaving. It is owned by the
+// reduction-accounting / BIF-trapping work, not this crate. The constants
+// below stay a deliberate, documented approximation until that lands.
 
-/// Cost for O(n) linear list traversal BIFs.
+/// Flat reduction charge for O(n) linear list-traversal BIFs. See the module
+/// note above: an approximation of OTP's per-element accounting.
 pub(crate) const LISTS_LINEAR_COST: u32 = 3;
 
-/// Cost for O(n log n) sort BIFs.
+/// Flat reduction charge for O(n log n) sort BIFs. See the module note above.
 pub(crate) const LISTS_SORT_COST: u32 = 5;
 
 // ---------------------------------------------------------------------------
@@ -151,18 +166,48 @@ pub fn bif_append_2(list1: Term, list2: Term) -> Result<Term, Exception> {
 
 /// `lists:append/1` -- concatenate a list of lists.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:251` `append([E]) -> E; append([H|T]) -> H ++ append(T); append([]) -> []`.
-/// Raises `badarg` on non-list input or if any element is not a list.
+/// OTP: `lib/stdlib/src/lists.erl:251`:
+/// ```text
+/// append([E]) -> E;
+/// append([H|T]) -> H ++ append(T);
+/// append([]) -> [].
+/// ```
+/// This faithfully mirrors the three clauses:
+/// - The LAST element is returned as-is via `append([E]) -> E`. It may be ANY
+///   term -- an improper list, a non-list, whatever. Verified against OTP 28.3:
+///   `lists:append([[1|2]]) -> [1|2]`, `lists:append([5]) -> 5`,
+///   `lists:append([abc]) -> abc`.
+/// - Each NON-last element `H` is joined via `H ++ append(T)` (`append/2`),
+///   which requires `H` to be a proper list and raises `badarg` otherwise.
+///   The right operand (the recursive tail) is taken as-is, so a final
+///   improper element flows through: `lists:append([[1,2],[3|4]]) -> [1,2,3|4]`.
+/// - A non-list / improper OUTER argument matches no clause and raises
+///   `function_clause`. Verified: `lists:append(foo) -> error:function_clause`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "append", arity = 1, cost = 3)]
 pub fn bif_append_1(list_of_lists: Term) -> Result<Term, Exception> {
-    let outer = term_to_vec(&list_of_lists).ok_or_else(Exception::badarg_no_interner)?;
-    // Collect all elements from all inner lists.
-    let mut result: Vec<Term> = Vec::new();
-    for inner_term in outer {
-        let inner = term_to_vec(&inner_term).ok_or_else(Exception::badarg_no_interner)?;
-        result.extend(inner);
+    append_1_inner(list_of_lists)
+}
+
+/// Recursive core of `append/1`, mirroring the OTP clauses exactly.
+fn append_1_inner(term: Term) -> Result<Term, Exception> {
+    match term.0 {
+        // append([]) -> []
+        Repr::Nil => Ok(Term(Repr::Nil)),
+        Repr::Cons(cell) => {
+            let (head, tail) = *cell;
+            match tail.0 {
+                // append([E]) -> E  (last element returned as-is, any term).
+                Repr::Nil => Ok(head),
+                // append([H|T]) -> H ++ append(T).
+                _ => {
+                    let rest = append_1_inner(tail)?;
+                    bif_append_2_inner(head, rest)
+                }
+            }
+        }
+        // Non-list outer argument: no clause matches -> function_clause.
+        _ => Err(Exception::function_clause_no_interner()),
     }
-    Ok(vec_to_list(result))
 }
 
 // ---------------------------------------------------------------------------
@@ -325,13 +370,12 @@ pub fn bif_flatten_2(list: Term, tail: Term) -> Result<Term, Exception> {
 
 /// `lists:last/1` -- return the last element of a non-empty list.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:467` `last([E|Es]) -> last(E, Es)`.
-/// Raises `badarg` (function_clause in OTP) on empty list or non-list.
-///
-/// Note: OTP raises `function_clause` on `last([])` and on non-list inputs;
-/// DREAM maps these to `badarg` (equivalent class in the interpreter's
-/// catch paths -- the distinction only matters for `erlang:error_info`
-/// which DREAM does not implement at v0.3).
+/// OTP: `lib/stdlib/src/lists.erl:467` `last([E|Es]) -> last(E, Es)`. This is a
+/// pure-Erlang function whose single head clause pattern-matches `[E|Es]`, so
+/// every invalid input (empty list OR non-list) raises `function_clause`, not
+/// `badarg`. Verified against OTP 28.3: `lists:last([])` and `lists:last(foo)`
+/// both raise `error:function_clause`. The reason atom is observable in a
+/// `try ... catch error:function_clause` clause.
 #[dreamvm_bif_macro::bif(module = "lists", name = "last", arity = 1, cost = 3)]
 pub fn bif_last_1(list: Term) -> Result<Term, Exception> {
     // Must be non-empty.
@@ -344,9 +388,9 @@ pub fn bif_last_1(list: Term) -> Result<Term, Exception> {
                 cur = cell.1;
             }
             Repr::Nil => {
-                return last.ok_or_else(Exception::badarg_no_interner);
+                return last.ok_or_else(Exception::function_clause_no_interner);
             }
-            _ => return Err(Exception::badarg_no_interner()),
+            _ => return Err(Exception::function_clause_no_interner()),
         }
     }
 }
@@ -357,19 +401,18 @@ pub fn bif_last_1(list: Term) -> Result<Term, Exception> {
 
 /// `lists:nth/2` -- return the Nth element of a list (1-indexed).
 ///
-/// OTP: `lib/stdlib/src/lists.erl:318` `nth(1, [H|_]) -> H`.
-/// N is 1-indexed; `nth(1, L)` returns the head. Raises `badarg` on
-/// N < 1, N > length, or non-list / non-integer arguments.
-///
-/// Note: OTP raises `function_clause` on `nth(0, [])` and `nth(2, [])`;
-/// DREAM maps these to `badarg` (equivalent class in the interpreter's
-/// catch paths -- the distinction only matters for `erlang:error_info`
-/// which DREAM does not implement at v0.3).
+/// OTP: `lib/stdlib/src/lists.erl:318` `nth(1, [H|_]) -> H; nth(N, [_|_]=L)
+/// when is_integer(N), N > 1 -> ...`. N is 1-indexed; `nth(1, L)` returns the
+/// head. Every invalid input raises `function_clause` (no clause matches),
+/// never `badarg`: N < 1, non-integer N, non-list, and N > length all fall
+/// through the head guards or the `nth_1` recursion base. Verified against
+/// OTP 28.3: `lists:nth(0, [a])`, `lists:nth(a, [a])`, `lists:nth(2, foo)`,
+/// and `lists:nth(5, [a])` all raise `error:function_clause`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "nth", arity = 2, cost = 3)]
 pub fn bif_nth_2(n: Term, list: Term) -> Result<Term, Exception> {
     let n_int = match n.0 {
         Repr::Int(v) if v >= 1 => v as usize,
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(Exception::function_clause_no_interner()),
     };
     let mut cur = list;
     let mut remaining = n_int;
@@ -382,7 +425,7 @@ pub fn bif_nth_2(n: Term, list: Term) -> Result<Term, Exception> {
                 }
                 cur = cell.1;
             }
-            _ => return Err(Exception::badarg_no_interner()),
+            _ => return Err(Exception::function_clause_no_interner()),
         }
     }
 }
@@ -532,18 +575,15 @@ pub fn bif_delete_2(elem: Term, list: Term) -> Result<Term, Exception> {
 /// `lists:droplast/1` -- return all but the last element of a list.
 ///
 /// OTP: `lib/stdlib/src/lists.erl:442` `droplast([_T]) -> []; droplast([H|T]) ->
-/// [H|droplast(T)]`. Raises `badarg` (function_clause in OTP) on empty
-/// list or non-list.
-///
-/// Note: OTP raises `function_clause` on `droplast([])` and on non-list inputs;
-/// DREAM maps these to `badarg` (equivalent class in the interpreter's
-/// catch paths -- the distinction only matters for `erlang:error_info`
-/// which DREAM does not implement at v0.3).
+/// [H|droplast(T)]`. Pure-Erlang clauses with no `[]` head, so every invalid
+/// input (empty list OR non-list) raises `function_clause`, not `badarg`.
+/// Verified against OTP 28.3: `lists:droplast([])` and `lists:droplast(foo)`
+/// both raise `error:function_clause`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "droplast", arity = 1, cost = 3)]
 pub fn bif_droplast_1(list: Term) -> Result<Term, Exception> {
-    let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
+    let mut elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
     if elems.is_empty() {
-        return Err(Exception::badarg_no_interner());
+        return Err(Exception::function_clause_no_interner());
     }
     elems.pop();
     Ok(vec_to_list(elems))
@@ -573,14 +613,16 @@ pub fn bif_duplicate_2(n: Term, elem: Term) -> Result<Term, Exception> {
 
 /// `lists:min/1` -- return the minimum element of a non-empty list.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:614` `min([H|T]) -> min(T, H)`.
-/// Uses BEAM term ordering (`Term::cmp`). Raises `badarg` on empty list
-/// or non-list.
+/// OTP: `lib/stdlib/src/lists.erl:614` `min([H|T]) -> min(T, H)`. Single head
+/// clause matching `[H|T]`, so every invalid input (empty list OR non-list)
+/// raises `function_clause`, not `badarg`. Uses BEAM term ordering
+/// (`Term::cmp`). Verified against OTP 28.3: `lists:min([])` and
+/// `lists:min(foo)` both raise `error:function_clause`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "min", arity = 1, cost = 3)]
 pub fn bif_min_1(list: Term) -> Result<Term, Exception> {
-    let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
+    let elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
     if elems.is_empty() {
-        return Err(Exception::badarg_no_interner());
+        return Err(Exception::function_clause_no_interner());
     }
     let mut min = elems[0].clone();
     for e in &elems[1..] {
@@ -597,14 +639,16 @@ pub fn bif_min_1(list: Term) -> Result<Term, Exception> {
 
 /// `lists:max/1` -- return the maximum element of a non-empty list.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:638` `max([H|T]) -> max(T, H)`.
-/// Uses BEAM term ordering (`Term::cmp`). Raises `badarg` on empty list
-/// or non-list.
+/// OTP: `lib/stdlib/src/lists.erl:638` `max([H|T]) -> max(T, H)`. Single head
+/// clause matching `[H|T]`, so every invalid input (empty list OR non-list)
+/// raises `function_clause`, not `badarg`. Uses BEAM term ordering
+/// (`Term::cmp`). Verified against OTP 28.3: `lists:max([])` raises
+/// `error:function_clause`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "max", arity = 1, cost = 3)]
 pub fn bif_max_1(list: Term) -> Result<Term, Exception> {
-    let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
+    let elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
     if elems.is_empty() {
-        return Err(Exception::badarg_no_interner());
+        return Err(Exception::function_clause_no_interner());
     }
     let mut max = elems[0].clone();
     for e in &elems[1..] {

@@ -1,9 +1,18 @@
 //! Search / lookup BIFs: `member/2`, `keyfind/3`, `keysearch/3`, `keymember/3`.
 //!
-//! All comparisons use `Term::cmp_equiv_eq` (BEAM `==` with numeric coercion).
-//! OTP source: `erts/emulator/beam/erl_bif_lists.c` `lists_member_2` (~line 1108)
-//! and `key_element_matches` (~line 95) use `CMP_EQ` (loose `==`).
-//! Switched from Rust `==` (which was =:=) in v0.4 A4 per post-mortem #3.
+//! `member/2` compares with BEAM `=:=` (exact equality): OTP
+//! `erts/emulator/beam/erl_bif_lists.c:1132` uses `(item == term) ||
+//! (non_immed_key && eq(item, term))`, and `eq()`
+//! (`erts/emulator/beam/utils.c:1125`) is exact term equality that does NOT
+//! coerce int vs float. So `member(1, [1.0])` and `member(1.0, [1])` are both
+//! `false`. The `non_immed_key` branch is a performance shortcut (immediate
+//! keys need only pointer equality); it does not change the result. We model
+//! `=:=` with Rust `PartialEq` on `Term`.
+//!
+//! The key family (`keyfind/3`, `keysearch/3`, `keymember/3`) compares the key
+//! with BEAM `==` (numeric coercion): OTP `erl_bif_lists.c:1369` uses `CMP_EQ`
+//! (`erts_cmp(.., exact=0)`), so those use `Term::cmp_equiv_eq`. Verified
+//! against OTP 28.3: `lists:keyfind(1, 1, [{1.0, a}]) -> {1.0, a}`.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -16,9 +25,10 @@ use crate::construction::{false_term, term_to_vec, true_term, value_atom_term};
 
 /// `lists:member/2` -- return `true` if `Elem` is in `List`.
 ///
-/// OTP: `erts/emulator/beam/erl_bif_lists.c:1108` `lists_member_2`.
-/// Uses `==` (structural equality, BEAM `=:=`). Returns `true` or `false`.
-/// Raises `badarg` if `List` is not a proper list.
+/// OTP: `erts/emulator/beam/erl_bif_lists.c:1108` `lists_member_2`. Compares
+/// with BEAM `=:=` (exact equality, no int/float coercion) -- see the
+/// module-level doc. Returns `true` or `false`. Raises `badarg` if `List` is
+/// not a proper list.
 ///
 /// BEAM `bif.tab` line 434: `bif lists:member/2`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "member", arity = 2, cost = 3)]
@@ -28,7 +38,8 @@ pub fn bif_member_2(elem: Term, list: Term) -> Result<Term, Exception> {
         match cur.0 {
             Repr::Nil => return Ok(false_term()),
             Repr::Cons(cell) => {
-                if cell.0.cmp_equiv_eq(&elem) {
+                // BEAM `=:=` (exact): Rust `PartialEq` on `Term` is `=:=`.
+                if cell.0 == elem {
                     return Ok(true_term());
                 }
                 cur = cell.1;

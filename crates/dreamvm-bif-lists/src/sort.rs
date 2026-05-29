@@ -5,11 +5,18 @@
 //! doc in `lib.rs` for the engineering reason. The interp returns `undef` for
 //! those MFAs, which is BEAM-faithful for unimplemented functions.
 //!
-// Deduplication in usort/1 and umerge/2 uses Rust's `dedup()` which calls
-// PartialEq (=:=). OTP's usort/umerge (no-fun forms) also use =:= for the
-// uniqueness comparison (the Erlang-level `=:=` operator, not `==`).
-// OTP source: `lib/stdlib/src/lists.erl` -- usort/1 body uses `=:=`.
-// No divergence issue with cmp_equiv_eq; no change needed here.
+// Deduplication in usort/1 and umerge/2 uses BEAM `==` (numeric coercion),
+// NOT `=:=`. OTP source: `lib/stdlib/src/lists.erl:2116`
+// `usort_1(X, [Y | L]) when X == Y -> usort_1(X, L);` and
+// `lib/stdlib/src/lists.erl:3457` `umerge2_1(..., H2) when H2 == HdM -> ...`
+// both guard with the `==` operator. So `usort([1, 1.0])` dedups to one
+// element. We model `==` via `Term::cmp_equiv_eq`, not Rust `PartialEq`
+// (which is `=:=`).
+//
+// Caveat: the ORDERING tie-break for `==`-equal-but-`=:=`-distinct elements
+// (e.g. `1` vs `1.0`) is governed by `Term`'s `Ord`, which forces `Int <
+// Float`. OTP's sort/merge are stable and keep input order on such ties.
+// That ordering divergence lives in `dreamvm-term`'s `Ord`, not here.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -87,7 +94,9 @@ pub fn bif_keysort_2(n: Term, list: Term) -> Result<Term, Exception> {
 pub fn bif_usort_1(list: Term) -> Result<Term, Exception> {
     let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     elems.sort();
-    elems.dedup();
+    // Dedup under BEAM `==` (numeric coercion), retaining the first occurrence.
+    // OTP `lists.erl:2116` guards `usort_1(X, [Y | L]) when X == Y`.
+    elems.dedup_by(|a, b| b.cmp_equiv_eq(a));
     Ok(vec_to_list(elems))
 }
 
@@ -128,10 +137,12 @@ pub fn bif_umerge_2(list1: Term, list2: Term) -> Result<Term, Exception> {
     let a = term_to_vec(&list1).ok_or_else(Exception::badarg_no_interner)?;
     let b = term_to_vec(&list2).ok_or_else(Exception::badarg_no_interner)?;
     let merged = merge_vecs(a, b);
-    // Dedup preserving first (List1 priority via merge semantics).
+    // Dedup under BEAM `==` (numeric coercion), preserving the first
+    // occurrence. OTP `lists.erl:3457` guards `umerge2_1(..., H2) when
+    // H2 == HdM`. Equal-under-`==` adjacent elements collapse to one.
     let mut result: Vec<Term> = Vec::new();
     for elem in merged {
-        if result.last() != Some(&elem) {
+        if result.last().is_none_or(|last| !last.cmp_equiv_eq(&elem)) {
             result.push(elem);
         }
     }

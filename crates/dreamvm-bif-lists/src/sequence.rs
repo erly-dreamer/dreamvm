@@ -38,8 +38,23 @@ pub fn bif_seq_2(first: Term, last: Term) -> Result<Term, Exception> {
         // e.g. seq(1, 0) -> []
         return Ok(Term(Repr::Nil));
     }
-    let count = (l - f + 1) as usize;
-    let elems: Vec<Term> = (0..count as i64).map(|i| Term::from(f + i)).collect();
+    // OTP computes the count with bignums, so it never overflows; an i64
+    // overflow here means the sequence is larger than DREAM can represent.
+    // OTP would hit a `system_limit` building such a list; DREAM raises
+    // `badarg` as the correctness bound (never a silently-wrapped value).
+    let count = match l.checked_sub(f).and_then(|d| d.checked_add(1)) {
+        Some(c) => c,
+        None => return Err(Exception::badarg_no_interner()),
+    };
+    let mut elems: Vec<Term> = Vec::with_capacity(count as usize);
+    let mut v = f;
+    for _ in 0..count {
+        elems.push(Term::from(v));
+        v = match v.checked_add(1) {
+            Some(next) => next,
+            None => break,
+        };
+    }
     Ok(vec_to_list(elems))
 }
 
@@ -89,7 +104,30 @@ pub fn bif_seq_3(first: Term, last: Term, inc: Term) -> Result<Term, Exception> 
     }
     // Compute N = (Last - First + Inc) div Inc.
     // OTP: `lib/stdlib/src/lists.erl:540` `N = (Last - First + Inc) div Inc`.
-    let n = ((l - f + i) / i).max(0) as usize;
-    let elems: Vec<Term> = (0..n as i64).map(|k| Term::from(f + k * i)).collect();
+    // OTP uses bignums and never overflows; an i64 overflow here means the
+    // sequence exceeds what DREAM can represent. OTP would hit `system_limit`
+    // building such a list; DREAM raises `badarg` as the correctness bound
+    // (never a silently-wrapped value).
+    let n = match l
+        .checked_sub(f)
+        .and_then(|d| d.checked_add(i))
+        .map(|num| (num / i).max(0))
+    {
+        Some(n) => n,
+        None => return Err(Exception::badarg_no_interner()),
+    };
+    let mut elems: Vec<Term> = Vec::with_capacity(n as usize);
+    let mut v = f;
+    for k in 0..n {
+        elems.push(Term::from(v));
+        // The last element does not need a successor; only advance if more
+        // remain, and treat overflow of `First + k*Inc` as `badarg`.
+        if k + 1 < n {
+            v = match v.checked_add(i) {
+                Some(next) => next,
+                None => return Err(Exception::badarg_no_interner()),
+            };
+        }
+    }
     Ok(vec_to_list(elems))
 }

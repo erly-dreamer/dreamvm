@@ -72,15 +72,21 @@ appears in practice but is correct by construction.
 - [x] Load-bearing `lists:*` BIFs implemented (38 entries in BIF_REGISTRY
       across construction, search/lookup, sort/merge, sequence, key ops, zip).
 - [x] `#[bif]`-annotated; no hand-written dispatch boilerplate.
-- [x] BEAM-faithful `badarg` semantics on type errors.
-- [x] Per-BIF oracle entries committed (82 entries in
-      `tests/oracles/lists_oracle.toml`; verified against OTP 28.3).
+- [x] BEAM-faithful error semantics on type errors: `badarg` for the BIF-class
+      functions, `function_clause` for the single-head-clause pure-Erlang
+      accessors (`last/1`, `nth/2`, `droplast/1`, `min/1`, `max/1`).
+- [x] Per-BIF oracle entries committed (94 entries in
+      `tests/oracles/lists_oracle.toml`; verified against OTP 28.3, including
+      exception class+reason and cross-type numeric coverage).
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 - [x] No regressions in existing test suite.
 - [x] Release-readiness walk at Z3 confirms the 7-item ADR 0005 checklist (clean).
 - [x] v0.4 A4: 11 higher-order BIFs implemented in `HO_BIF_REGISTRY` /
       `HoBifTable`; all 18 unit tests pass.
-- [x] v0.4 A4: `==` vs `=:=` cleanup -- key/search BIFs use `cmp_equiv_eq`.
+- [x] `==` vs `=:=` per OTP: key/search BIFs (`keyfind`, `keysearch`,
+      `keymember`) use `cmp_equiv_eq` (BEAM `==`, `CMP_EQ`); `member/2` uses
+      `=:=` (OTP `eq()` -- no int/float coercion); `usort`/`umerge` dedup under
+      `==`; `subtract/2` matches under `=:=`.
 - [x] v0.4 A4: interpreter dispatch wired (interp checks HO BIF tables as
       third fallback in `CallExt` / `CallExtOnly`).
 - [ ] HO BIF oracle entries (deferred; need `.beam` fixtures with real funs).
@@ -96,10 +102,15 @@ appears in practice but is correct by construction.
 
 ## Test strategy
 
-- **Differential oracle**: 82 entries in `tests/oracles/lists_oracle.toml`
-  against OTP 28.3, verified green by `cargo xtask gen-lists-oracle` (spot-checks
-  `reverse`, `sort`, `member`). Coverage: 38 BIFs shipped; every BIF has at
-  least one happy-path entry and the error paths (badarg) for the common cases.
+- **Differential oracle**: 94 entries in `tests/oracles/lists_oracle.toml`
+  against OTP 28.3, verified green by `cargo xtask gen-lists-oracle`, which
+  spot-checks representative values, the `function_clause` error class+reason
+  (`last([])`, `nth(5, ...)`), and cross-type `==`/`=:=` (`usort`, `umerge`,
+  `member`) against live `erl`. Coverage: 38 BIFs shipped; every BIF has at
+  least one happy-path entry and error-path entries (with class+reason) for the
+  common cases. Cross-type numeric `==`/`=:=` is additionally pinned by the
+  `cross_type_numeric` integration test, since the oracle TOML parser does not
+  yet accept float literals.
 - **Oracle gap (v0.3 scope boundary)**: higher-order BIFs (`foldl/3`, `foldr/3`,
   `map/2`, `filter/2`, `filtermap/2`, `foreach/2`, `all/2`, `any/2`, `partition/2`,
   `zipwith*/3-4`), `merge/3`, and `umerge/3` have no oracle entries because they

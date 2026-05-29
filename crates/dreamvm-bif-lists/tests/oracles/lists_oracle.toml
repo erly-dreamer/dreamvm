@@ -731,35 +731,76 @@ args = ["[{a, 1, x}, {b, 2, y}]"]
 expected_value = "{[a, b], [1, 2], [x, y]}"
 
 # ---------------------------------------------------------------------------
-# Badarg error cases
+# Error cases (class AND reason atom)
+#
+# The pure-Erlang accessors last/1, nth/2, droplast/1, min/1, max/1 are
+# single-head-clause functions in OTP `lib/stdlib/src/lists.erl`. Any input
+# that does not match the head (empty list, out-of-bounds N, non-list) raises
+# `function_clause`, not `badarg`. Verified against OTP 28.3.
+#
+# reverse/1 and sum/1 carry no `expected_reason` yet: OTP raises
+# `function_clause` for `reverse(42)` and `badarith` for `sum([1, a])`, but
+# DREAM still raises `badarg` for both. Those functions are outside this pass's
+# fix scope; the entries pin the class only until they are corrected.
 # ---------------------------------------------------------------------------
 
 [[entries]]
-name = "reverse_1_non_list_raises_badarg"
+name = "reverse_1_non_list_raises_error"
 function = "reverse"
 args = ["42"]
 expected_exception = "error"
 
 [[entries]]
-name = "last_1_empty_list_raises_badarg"
+name = "last_1_empty_list_raises_function_clause"
 function = "last"
 args = ["[]"]
 expected_exception = "error"
+expected_reason = "function_clause"
 
 [[entries]]
-name = "nth_2_out_of_bounds_raises_badarg"
+name = "last_1_non_list_raises_function_clause"
+function = "last"
+args = ["foo"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "nth_2_out_of_bounds_raises_function_clause"
 function = "nth"
 args = ["5", "[1, 2]"]
 expected_exception = "error"
+expected_reason = "function_clause"
 
 [[entries]]
-name = "droplast_1_empty_raises_badarg"
+name = "nth_2_zero_index_raises_function_clause"
+function = "nth"
+args = ["0", "[1, 2]"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "droplast_1_empty_raises_function_clause"
 function = "droplast"
 args = ["[]"]
 expected_exception = "error"
+expected_reason = "function_clause"
 
 [[entries]]
-name = "sum_1_non_integer_elem_raises_badarg"
+name = "min_1_empty_raises_function_clause"
+function = "min"
+args = ["[]"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "max_1_empty_raises_function_clause"
+function = "max"
+args = ["[]"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "sum_1_non_integer_elem_raises_error"
 function = "sum"
 args = ["[1, a]"]
 expected_exception = "error"

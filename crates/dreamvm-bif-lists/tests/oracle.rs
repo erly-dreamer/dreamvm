@@ -30,6 +30,12 @@ struct ListsOracleEntry {
     args: Vec<String>,
     expected_value: Option<String>,
     expected_exception: Option<String>,
+    /// Optional exception reason atom (e.g. `badarg`, `function_clause`),
+    /// asserted against the raised `Exception::value` when set. Mirrors the
+    /// shared `OracleEntry::expected_reason` field. Older entries omit it and
+    /// only pin the exception class.
+    #[serde(default)]
+    expected_reason: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -110,8 +116,32 @@ fn lists_oracle_passes() {
             }
 
             // Exception expected.
-            (Err(_), None, Some(_class_str)) => {
-                // BIF raised an exception as expected.
+            (Err(exc), None, Some(class_str)) => {
+                assert_eq!(
+                    exc.class.as_str(),
+                    class_str.as_str(),
+                    "oracle entry {:?}: lists:{}/{}({}) -- expected exception class {:?}, got {:?}",
+                    entry.name,
+                    entry.function,
+                    arity,
+                    entry.args.join(", "),
+                    class_str,
+                    exc.class.as_str(),
+                );
+                if let Some(reason_str) = &entry.expected_reason {
+                    let expected_reason = parse_expected(reason_str);
+                    assert_eq!(
+                        exc.value,
+                        expected_reason,
+                        "oracle entry {:?}: lists:{}/{}({}) -- expected exception reason {:?}, got {:?}",
+                        entry.name,
+                        entry.function,
+                        arity,
+                        entry.args.join(", "),
+                        reason_str,
+                        exc.value,
+                    );
+                }
             }
 
             // Mismatch: expected Ok but got Err.
