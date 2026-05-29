@@ -391,3 +391,60 @@ fn bit_size_badarg_on_nil() {
 fn bit_size_cost_is_1() {
     assert_eq!(find_bif("bit_size", 1).cost, 1);
 }
+
+// ---------------------------------------------------------------------------
+// map BIFs: badmap on non-map argument
+// ---------------------------------------------------------------------------
+
+fn map_term(pairs: Vec<(Term, Term)>) -> Term {
+    Term(Repr::Map(pairs))
+}
+
+/// Assert an exception is `error:{badmap, Expected}`.
+fn assert_badmap(ex: &dreamvm_error::Exception, expected: &Term) {
+    assert_eq!(ex.class, Class::Error, "badmap is the error class");
+    match &ex.value.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            match &elems[0].0 {
+                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "badmap", "tag must be badmap"),
+                other => panic!("expected badmap tag atom, got {other:?}"),
+            }
+            assert_eq!(&elems[1], expected, "badmap must carry the offending term");
+        }
+        other => panic!("expected {{badmap, _}} tuple, got {other:?}"),
+    }
+}
+
+// erlang:map_size/1 on a non-map raises {badmap, Map}.
+// OTP ref: erl_map.c:146-153.
+#[test]
+fn map_size_badmap_on_non_map() {
+    let arg = int(42);
+    let err = call("map_size", 1, std::slice::from_ref(&arg)).unwrap_err();
+    assert_badmap(&err, &arg);
+}
+
+#[test]
+fn map_size_ok_on_map() {
+    let m = map_term(vec![(atom_term("a"), int(1)), (atom_term("b"), int(2))]);
+    let result = call("map_size", 1, &[m]).unwrap();
+    assert_eq!(result, int(2));
+}
+
+// erlang:map_get/2 on a non-map raises {badmap, Map}.
+// OTP ref: erl_map.c:250-263.
+#[test]
+fn map_get_badmap_on_non_map() {
+    let arg = atom_term("not_a_map");
+    let err = call("map_get", 2, &[atom_term("k"), arg.clone()]).unwrap_err();
+    assert_badmap(&err, &arg);
+}
+
+// erlang:is_map_key/2 on a non-map raises {badmap, Map}.
+// OTP ref: erl_map.c:1185-1190.
+#[test]
+fn is_map_key_badmap_on_non_map() {
+    let arg = nil();
+    let err = call("is_map_key", 2, &[atom_term("k"), arg.clone()]).unwrap_err();
+    assert_badmap(&err, &arg);
+}

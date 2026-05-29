@@ -195,14 +195,15 @@ pub fn bif_tuple_size(tuple: Term) -> Result<Term, Exception> {
 
 /// `erlang:map_size/1` -- return the number of key-value pairs in a map.
 ///
-/// Raises `error:badarg` on non-map arguments.
+/// Raises `error:{badmap, Map}` on non-map arguments.
 ///
-/// OTP source: `erl_map.c` `map_size_1`.
+/// OTP source: `erl_map.c:146-153` (`map_size_1`): sets `fvalue = BIF_ARG_1`
+/// then `BIF_ERROR(BIF_P, BADMAP)`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "map_size", arity = 1, cost = 1)]
 pub fn bif_map_size(map: Term) -> Result<Term, Exception> {
     match &map.0 {
         Repr::Map(pairs) => Ok(Term::from(pairs.len() as i64)),
-        _ => Err(Exception::badarg_no_interner()),
+        _ => Err(Exception::badmap_no_interner(map)),
     }
 }
 
@@ -213,9 +214,10 @@ pub fn bif_map_size(map: Term) -> Result<Term, Exception> {
 /// `erlang:map_get/2` -- return the value associated with a key in a map.
 ///
 /// Raises `error:{badkey, Key}` if the key is not present.
-/// Raises `error:badarg` if the second argument is not a map.
+/// Raises `error:{badmap, Map}` if the second argument is not a map.
 ///
-/// OTP source: `erl_map.c` `map_get_2`.
+/// OTP source: `erl_map.c:250-263` (`maps_get_2`): on a non-map second arg
+/// sets `fvalue = BIF_ARG_2` then `BIF_ERROR(BIF_P, BADMAP)`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "map_get", arity = 2, cost = 1)]
 pub fn bif_map_get(key: Term, map: Term) -> Result<Term, Exception> {
     match &map.0 {
@@ -227,7 +229,7 @@ pub fn bif_map_get(key: Term, map: Term) -> Result<Term, Exception> {
             }
             Err(Exception::badkey_no_interner(key))
         }
-        _ => Err(Exception::badarg_no_interner()),
+        _ => Err(Exception::badmap_no_interner(map)),
     }
 }
 
@@ -237,9 +239,10 @@ pub fn bif_map_get(key: Term, map: Term) -> Result<Term, Exception> {
 
 /// `erlang:is_map_key/2` -- return `true` if key exists in map, `false` otherwise.
 ///
-/// Raises `error:badarg` if the second argument is not a map.
+/// Raises `error:{badmap, Map}` if the second argument is not a map.
 ///
-/// OTP source: `erl_map.c` `is_map_key_2`.
+/// OTP source: `erl_map.c:1185-1190` (`maps_is_key_2`): on a non-map second
+/// arg sets `fvalue = BIF_ARG_2` then `BIF_ERROR(BIF_P, BADMAP)`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_map_key", arity = 2, cost = 1)]
 pub fn bif_is_map_key(key: Term, map: Term) -> Result<Term, Exception> {
     match &map.0 {
@@ -247,7 +250,7 @@ pub fn bif_is_map_key(key: Term, map: Term) -> Result<Term, Exception> {
             let found = pairs.iter().any(|(k, _)| k == &key);
             Ok(bool_term(found))
         }
-        _ => Err(Exception::badarg_no_interner()),
+        _ => Err(Exception::badmap_no_interner(map)),
     }
 }
 
@@ -351,23 +354,80 @@ pub fn bif_raise(class: Term, reason: Term) -> Result<Term, Exception> {
     Err(exc)
 }
 
+/// Validate the structure of a `raise/3` stacktrace argument.
+///
+/// OTP's `raise_3` (`bif.c:1565-1614`) walks the stacktrace and rejects
+/// anything that is not a proper list of 2/3/4-tuples of the accepted shapes:
+///
+/// - `{Fun, Args}` -- element 1 must be a fun.
+/// - `{Fun, Args, Location}` -- element 1 a fun; `Location` a list or `[]`.
+/// - `{M, F, A}` -- elements 1 and 2 must be atoms.
+/// - `{M, F, A, Location}` -- elements 1 and 2 atoms; `Location` a list or `[]`.
+///
+/// The list must terminate in `[]` (proper list). Returns `false` on any
+/// violation, which the caller maps to `badarg`.
+fn stacktrace_is_valid(stacktrace: &Term) -> bool {
+    fn is_location(t: &Term) -> bool {
+        matches!(t.0, Repr::Nil | Repr::Cons(_))
+    }
+
+    let mut cur = stacktrace.clone();
+    loop {
+        match cur.0 {
+            Repr::Nil => return true,
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                let Repr::Tuple(elems) = &head.0 else {
+                    return false;
+                };
+                let ok = match elems.len() {
+                    // {Fun, Args}
+                    2 => matches!(elems[0].0, Repr::Fun(_)),
+                    // {Fun, Args, Location} | {M, F, A}
+                    3 => {
+                        if matches!(elems[0].0, Repr::Fun(_)) {
+                            is_location(&elems[2])
+                        } else {
+                            matches!(elems[0].0, Repr::Atom(_))
+                                && matches!(elems[1].0, Repr::Atom(_))
+                        }
+                    }
+                    // {M, F, A, Location}
+                    4 => {
+                        matches!(elems[0].0, Repr::Atom(_))
+                            && matches!(elems[1].0, Repr::Atom(_))
+                            && is_location(&elems[3])
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+                cur = tail;
+            }
+            // Improper list tail -- not a valid stacktrace.
+            _ => return false,
+        }
+    }
+}
+
 /// `erlang:raise/3` -- re-raise an exception with an explicit stacktrace.
 ///
 /// Public API: `erlang:raise(Class, Reason, Stacktrace)`. Re-raises the
-/// exception with the given class and reason. The stacktrace argument is
-/// accepted but ignored at v0.4; full stacktrace propagation is deferred
-/// to G2 (stacktrace materialisation).
+/// exception with the given class and reason.
 ///
-/// Returns `error:badarg` if Class is not one of `error`, `exit`, or `throw`.
-/// Per OTP: `erlang:raise/3` itself never returns normally -- it always either
-/// raises the given exception or raises `badarg`.
+/// Returns `error:badarg` if Class is not one of `error`, `exit`, or `throw`,
+/// or if the stacktrace argument is structurally invalid (per OTP's
+/// validation). Per OTP, `erlang:raise/3` itself never returns normally -- it
+/// always either raises the given exception or raises `badarg`.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `raise_3`.
-/// Stacktrace validation: OTP validates the stacktrace list structure and
-/// raises `badarg` on invalid entries. DREAM accepts any stacktrace term
-/// (deferred per the G2 scope note).
+/// Note: DREAM validates the stacktrace structure to match OTP's error
+/// behaviour, but does not yet attach a materialised stacktrace to the
+/// re-raised exception; trace materialisation lands with G2.
+///
+/// OTP source: `erts/emulator/beam/bif.c:1543-1614` (`raise_3`).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "raise", arity = 3, cost = 1)]
-pub fn bif_raise_3(class: Term, reason: Term, _stacktrace: Term) -> Result<Term, Exception> {
+pub fn bif_raise_3(class: Term, reason: Term, stacktrace: Term) -> Result<Term, Exception> {
     let exc = match &class.0 {
         Repr::Atom(idx) => match idx.atom().as_str() {
             "error" => Exception::error(reason),
@@ -377,6 +437,9 @@ pub fn bif_raise_3(class: Term, reason: Term, _stacktrace: Term) -> Result<Term,
         },
         _ => return Err(Exception::badarg_no_interner()),
     };
+    if !stacktrace_is_valid(&stacktrace) {
+        return Err(Exception::badarg_no_interner());
+    }
     Err(exc)
 }
 
