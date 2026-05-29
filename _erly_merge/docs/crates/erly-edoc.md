@@ -96,11 +96,14 @@ pub struct EdocTag {
     /// `returns`, `TODO` -> `todo`) are normalised to their
     /// canonical name.
     pub name: TagName,
-    /// The raw text following the tag marker, with leading
-    /// whitespace stripped and continuation lines joined
-    /// (each line gets its leading `%%` and following
-    /// whitespace stripped). Blank lines inside the body
-    /// are preserved as empty `\n`-separated entries.
+    /// The raw text following the tag marker, with
+    /// continuation lines joined by `\n`. The opening line's
+    /// body starts after the single separator char (space,
+    /// tab, or `:`); continuation lines preserve the
+    /// `%`-removed leading whitespace (each leading `%`
+    /// becomes a space per `remove_percent_chars`), matching
+    /// OTP's `scan_tag_lines` catch-all. An empty `%%`
+    /// continuation line contributes `"  "` (two spaces).
     pub body: String,
     /// Source line of the `@<tag>` marker (1-based).
     pub line: u32,
@@ -163,7 +166,13 @@ is added in a future release (to match the format-crate pattern), an
    bytes (per `edoc_tags.erl` lines 149-171). Nonempty.
    The first non-name character after `@` ends the
    recognition; the body starts after a single space, tab,
-   or `:`.
+   or `:`. OTP has two contexts with different new-tag
+   rules: at block start (`scan_tag`) the initial char may
+   be a letter, latin-1, OR `_`; inside an open tag
+   (`scan_tag_lines`, lines 196-211) a new tag opens only
+   on `@`+LETTER (or a `TODO:` line) -- no `_` arm, no digit
+   arm -- so `@_foo` / `@9x` / bare `@` / `@@` are body text
+   when a tag is already open.
 2. **Aliases normalised.** `@return` -> `Returns`,
    `@TODO` -> `Todo`. The canonical name is what the
    `TagName` enum carries.
@@ -266,7 +275,11 @@ is added in a future release (to match the format-crate pattern), an
   - alias normalisation: `@return body` -> `Returns`;
     `@TODO body` -> `Todo`
   - unknown tag: `@made_up body` -> `Unknown("made_up")`
-  - leading whitespace stripped from body
+  - opening-line body keeps post-separator text verbatim;
+    continuation lines preserve `%`-removed leading
+    whitespace (empty `%%` -> `"  "`)
+  - `@_foo` in a continuation stays body text (no spurious
+    `Unknown("_foo")`); `@_foo` as the first marker is a tag
   - tag with no body: `@hidden` -> `body: ""`
   - latin-1 / non-ASCII body characters preserved
 - Real-fixture tests against committed `.erl` files

@@ -21,15 +21,17 @@ fn triple_percent_continues_block() {
     // OTP's `remove_percent_chars/1` treats `%%%` the same as `%%`: each `%`
     // becomes a space, leading whitespace stripped, then scanned for tags. A
     // `%%%` line does NOT close an open block; it continues it.
-    // `%%% banner` has no tag marker, so its content (`"banner"`) is appended
-    // to the current tag's body as a continuation line.
+    // `%%% banner` has no tag marker, so it is appended to the current tag's
+    // body as a continuation line. OTP's `scan_tag_lines` catch-all preserves
+    // the percent-removed leading whitespace: `%%%` becomes three spaces, then
+    // the original ` banner` follows, giving four leading spaces.
     let src = "%% @doc first\n%%% banner\n%% @doc second\n";
     let sections = extract_docs(src);
     assert_eq!(sections.sections.len(), 1);
     let sec = &sections.sections[0];
     assert_eq!(sec.tags.len(), 2);
     assert_eq!(sec.tags[0].name, TagName::Doc);
-    assert_eq!(sec.tags[0].body, "first\nbanner");
+    assert_eq!(sec.tags[0].body, "first\n    banner");
     assert_eq!(sec.tags[1].name, TagName::Doc);
     assert_eq!(sec.tags[1].body, "second");
 }
@@ -89,10 +91,13 @@ fn leading_body_accumulated_across_continuation_lines() {
 
 #[test]
 fn tag_body_continues_past_next_continuation_lines() {
+    // OTP's `scan_tag_lines` catch-all preserves percent-removed leading
+    // whitespace: each `%% Line X.` continuation becomes "  " (from `%%`) plus
+    // the original " Line X.", i.e. three leading spaces.
     let src = "%% @doc Line A.\n%% Line B.\n%% Line C.\nfoo() -> ok.\n";
     let sections = extract_docs(src);
     let tag = &sections.sections[0].tags[0];
-    assert_eq!(tag.body, "Line A.\nLine B.\nLine C.");
+    assert_eq!(tag.body, "Line A.\n   Line B.\n   Line C.");
 }
 
 #[test]

@@ -38,12 +38,17 @@ fn single_doc_tag() {
 
 #[test]
 fn multiline_doc_tag_body_joined_with_newline() {
+    // OTP's `scan_tag_lines` catch-all (edoc_tags.erl:211) appends the original
+    // line `S` with leading whitespace PRESERVED, where each leading `%` was
+    // turned into a space by `remove_percent_chars` (edoc_extract.erl:535). The
+    // continuation `%% continued here.` becomes `"  " ++ " continued here."`,
+    // i.e. three leading spaces.
     let src = "%% @doc First line.\n%% continued here.\nfoo() -> ok.\n";
     let sections = extract_docs(src);
     assert_eq!(sections.sections.len(), 1);
     let tag = &sections.sections[0].tags[0];
     assert_eq!(tag.name, TagName::Doc);
-    assert_eq!(tag.body, "First line.\ncontinued here.");
+    assert_eq!(tag.body, "First line.\n   continued here.");
 }
 
 #[test]
@@ -177,7 +182,10 @@ fn single_percent_lines_are_edoc_eligible() {
     let sec = &sections.sections[0];
     assert_eq!(sec.tags.len(), 2);
     assert_eq!(sec.tags[0].name, TagName::Doc);
-    assert_eq!(sec.tags[0].body, "block one\nsingle percent");
+    // Continuation body preserves leading whitespace: the single `%` becomes
+    // one space, then the original ` single percent` follows verbatim, giving
+    // two leading spaces.
+    assert_eq!(sec.tags[0].body, "block one\n  single percent");
     assert_eq!(sec.tags[1].name, TagName::Doc);
     assert_eq!(sec.tags[1].body, "block two");
 }
@@ -266,4 +274,71 @@ fn at_sign_not_followed_by_valid_name_char_is_not_a_tag() {
     let sec = &sections.sections[0];
     assert_eq!(sec.tags.len(), 1);
     assert_eq!(sec.tags[0].name, TagName::Doc);
+}
+
+#[test]
+fn underscore_at_marker_in_continuation_stays_body_text() {
+    // Inside an open `@doc` tag, OTP's `scan_tag_lines` (edoc_tags.erl:201-211)
+    // opens a new tag only on `@`+LETTER. There is NO `_` arm, so `@_foo` falls
+    // to the catch-all and is appended as body text -- it must NOT create a
+    // spurious `Unknown("_foo")` tag.
+    let src = "%% @doc the doc body\n%% @_foo not a tag\nfoo() -> ok.\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let sec = &sections.sections[0];
+    assert_eq!(
+        sec.tags.len(),
+        1,
+        "@_foo in continuation must not open a tag: {sec:?}"
+    );
+    assert_eq!(sec.tags[0].name, TagName::Doc);
+    // `%% @_foo not a tag` -> `"  " ++ " @_foo not a tag"` appended verbatim.
+    assert_eq!(sec.tags[0].body, "the doc body\n   @_foo not a tag");
+    assert!(
+        !sec.tags
+            .iter()
+            .any(|t| t.name == TagName::Unknown("_foo".to_owned())),
+        "no spurious Unknown(\"_foo\") tag may be produced"
+    );
+}
+
+#[test]
+fn underscore_at_marker_as_first_tag_is_a_tag() {
+    // At block start (no tag open yet) OTP's `scan_tag` (edoc_tags.erl:158)
+    // DOES accept `_` as a valid tag-name initial. `@_foo` as the first marker
+    // of a block must still parse as a tag -- the continuation tightening must
+    // not regress this.
+    let src = "%% @_foo a private-ish tag\nfoo() -> ok.\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let sec = &sections.sections[0];
+    assert_eq!(sec.tags.len(), 1);
+    assert_eq!(sec.tags[0].name, TagName::Unknown("_foo".to_owned()));
+    assert_eq!(sec.tags[0].body, "a private-ish tag");
+}
+
+#[test]
+fn continuation_body_preserves_double_percent_leading_spaces() {
+    // `%% continued` continuation -> `remove_percent_chars` turns `%%` into two
+    // spaces, then the original ` continued` follows, giving three leading
+    // spaces. OTP's `scan_tag_lines` catch-all appends this verbatim.
+    let src = "%% @doc x\n%% continued\nfoo() -> ok.\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let tag = &sections.sections[0].tags[0];
+    assert_eq!(tag.name, TagName::Doc);
+    assert_eq!(tag.body, "x\n   continued");
+}
+
+#[test]
+fn empty_double_percent_line_in_body_contributes_two_spaces() {
+    // An empty `%%` continuation line: `remove_percent_chars` converts `%%`
+    // into two spaces and there is nothing after, so OTP appends "  " (two
+    // spaces) as a body line. F-0003: erly previously contributed "".
+    let src = "%% @doc first\n%%\n%% third\nfoo() -> ok.\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let tag = &sections.sections[0].tags[0];
+    assert_eq!(tag.name, TagName::Doc);
+    assert_eq!(tag.body, "first\n  \n   third");
 }
