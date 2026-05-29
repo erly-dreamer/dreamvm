@@ -61,4 +61,27 @@ pub enum SupervisorHostError {
     /// pid, not by spec id.
     #[error("SimpleOneForOne supervisor: terminate_child requires a pid, not an id")]
     SimpleOneForOneTerminateByPid,
+
+    /// A child spec or supervisor-flag combination is invalid.
+    ///
+    /// Mirrors OTP's `{bad_combination, ...}` / `{bad_start_spec, ...}` throws
+    /// from `validSignificant/3` and `validAutoShutdownForStrategy/2`
+    /// (`supervisor.erl:2080-2083`, `2207-2210`): a significant child under
+    /// `AutoShutdown::Never` or with a `Permanent` restart type, or
+    /// `AnySignificant` / `AllSignificant` on a `SimpleOneForOne` supervisor.
+    #[error("invalid child spec / supervisor flag combination: {reason}")]
+    InvalidChildSpec {
+        /// Human-readable description of the rejected combination.
+        reason: &'static str,
+    },
+
+    /// The supervisor's `auto_shutdown` policy was triggered: a significant
+    /// child terminated (without restart) and the policy condition was met.
+    ///
+    /// Mirrors OTP `do_auto_shutdown/2`'s `{shutdown, State}` result, which
+    /// makes the supervisor `gen_server` return `{stop, shutdown, State}`
+    /// (`supervisor.erl:1291-1292`, `1446-1470`). On this error the consumer
+    /// should tear down the supervisor (terminate its remaining children).
+    #[error("auto_shutdown triggered: a significant child terminated")]
+    AutoShutdownTriggered,
 }

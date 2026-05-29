@@ -54,6 +54,7 @@
 //!     shutdown: erly_supervisor_host_blocking::Shutdown::Timeout(5_000),
 //!     child_type: ChildType::Worker,
 //!     modules: erly_supervisor_host_blocking::Modules::Dynamic,
+//!     significant: false,
 //! })?;
 //!
 //! // Drive loop: react to monitor-down events.
@@ -77,5 +78,5 @@ mod spec;
 
 pub use error::SupervisorHostError;
 pub use host::{ChildCounts, ChildStatus, SupervisorHost, WhichChild};
-pub use restart::RestartStrategy;
+pub use restart::{AutoShutdown, RestartStrategy};
 pub use spec::{ChildSpec, ChildType, Modules, RestartType, Shutdown, StartFn};

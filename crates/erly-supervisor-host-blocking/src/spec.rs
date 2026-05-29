@@ -139,6 +139,25 @@ pub struct ChildSpec {
     /// The modules the child uses; surfaced in `which_children`. See
     /// [`Modules`].
     pub modules: Modules,
+
+    /// Whether this child is *significant* for the supervisor's
+    /// [`AutoShutdown`][crate::AutoShutdown] policy (OTP 24+'s `significant`
+    /// child-spec flag, `supervisor.erl:464`). Defaults to `false`.
+    ///
+    /// A significant child contributes to automatic self-shutdown: under
+    /// `AnySignificant` the supervisor stops when any significant child
+    /// terminates without restart; under `AllSignificant` when the last
+    /// significant child does.
+    ///
+    /// OTP enforces two combinations (`supervisor.erl:2207-2210`), checked at
+    /// `start_child` / `start_dynamic_child`:
+    ///
+    /// - `significant: true` with `auto_shutdown: Never` is rejected (a
+    ///   significant child is meaningless if the supervisor never auto-shuts).
+    /// - `significant: true` with `restart_type: Permanent` is rejected (a
+    ///   permanent child is always restarted, so it can never *trigger* a
+    ///   shutdown).
+    pub significant: bool,
 }
 
 impl std::fmt::Debug for ChildSpec {
@@ -149,6 +168,7 @@ impl std::fmt::Debug for ChildSpec {
             .field("shutdown", &self.shutdown)
             .field("child_type", &self.child_type)
             .field("modules", &self.modules)
+            .field("significant", &self.significant)
             .field("start_fn", &"<Arc<dyn Fn>>")
             .finish()
     }

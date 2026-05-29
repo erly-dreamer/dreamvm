@@ -11,7 +11,7 @@ use erly_node_blocking::{
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 use crate::error::SupervisorHostError;
-use crate::restart::{IntensityTracker, RestartStrategy};
+use crate::restart::{AutoShutdown, IntensityTracker, RestartStrategy};
 use crate::spec::{ChildEntry, ChildSpec, ChildType, Modules, RestartType, Shutdown};
 
 /// A local supervisor tree hosted by a [`Node`].
@@ -61,6 +61,10 @@ pub struct SupervisorHost {
     /// the in-progress group-restart loop while preserving OTP's
     /// process-one-signal-to-completion ordering.
     pending_redispatch: Vec<MailboxEvent>,
+    /// The automatic-shutdown policy (OTP 24+'s `auto_shutdown` flag). Defaults
+    /// to [`AutoShutdown::Never`] (OTP's default), set via
+    /// [`SupervisorHost::set_auto_shutdown`].
+    auto_shutdown: AutoShutdown,
 }
 
 impl SupervisorHost {
@@ -100,7 +104,31 @@ impl SupervisorHost {
             children: Vec::new(),
             monitor_map: HashMap::new(),
             pending_redispatch: Vec::new(),
+            auto_shutdown: AutoShutdown::Never,
         }
+    }
+
+    /// Set the automatic-shutdown policy (OTP 24+'s `auto_shutdown` flag).
+    ///
+    /// The default is [`AutoShutdown::Never`] (matching OTP). When set to
+    /// `AnySignificant` or `AllSignificant`, the supervisor self-shuts-down
+    /// (surfaced as [`SupervisorHostError::AutoShutdownTriggered`]) when
+    /// significant children terminate without being restarted, per
+    /// `do_auto_shutdown/2` (`supervisor.erl:1446-1470`).
+    ///
+    /// Rejects `AnySignificant` / `AllSignificant` on a `SimpleOneForOne`
+    /// supervisor with [`SupervisorHostError::InvalidChildSpec`], mirroring
+    /// OTP's `validAutoShutdownForStrategy/2` throw
+    /// (`supervisor.erl:2080-2083`).
+    pub fn set_auto_shutdown(&mut self, policy: AutoShutdown) -> Result<(), SupervisorHostError> {
+        if policy != AutoShutdown::Never && self.strategy == RestartStrategy::SimpleOneForOne {
+            return Err(SupervisorHostError::InvalidChildSpec {
+                reason: "auto_shutdown any_significant/all_significant is invalid for \
+                         simple_one_for_one",
+            });
+        }
+        self.auto_shutdown = policy;
+        Ok(())
     }
 
     /// Return a reference to the supervisor's own mailbox.
@@ -133,6 +161,7 @@ impl SupervisorHost {
                 id: spec.id.clone(),
             });
         }
+        self.validate_significant(&spec)?;
         let pid = Self::do_start(&spec, node)?;
         let idx = self.children.len();
         self.children.push(ChildEntry {
@@ -157,6 +186,7 @@ impl SupervisorHost {
         if self.strategy != RestartStrategy::SimpleOneForOne {
             return Err(SupervisorHostError::SimpleOneForOneRequiresDynamic);
         }
+        self.validate_significant(&spec)?;
         let pid = Self::do_start(&spec, node)?;
         let idx = self.children.len();
         self.children.push(ChildEntry {
@@ -389,6 +419,52 @@ impl SupervisorHost {
     // Internal helpers
     // -----------------------------------------------------------------------
 
+    /// Validate a child spec's `significant` flag against OTP's rules
+    /// (`supervisor.erl:2207-2210`): a significant child is rejected under
+    /// `AutoShutdown::Never` and with a `Permanent` restart type.
+    fn validate_significant(&self, spec: &ChildSpec) -> Result<(), SupervisorHostError> {
+        if !spec.significant {
+            return Ok(());
+        }
+        if self.auto_shutdown == AutoShutdown::Never {
+            return Err(SupervisorHostError::InvalidChildSpec {
+                reason: "a significant child requires auto_shutdown != never",
+            });
+        }
+        if spec.restart_type == RestartType::Permanent {
+            return Err(SupervisorHostError::InvalidChildSpec {
+                reason: "a significant child cannot be permanent (it would always restart)",
+            });
+        }
+        Ok(())
+    }
+
+    /// Evaluate the `auto_shutdown` policy after the child at `idx` has
+    /// terminated WITHOUT being restarted (OTP `do_auto_shutdown/2`,
+    /// `supervisor.erl:1446-1470`). Returns `true` when the supervisor should
+    /// self-shut-down.
+    ///
+    /// `idx` still refers to the just-terminated child (pid already `None`); for
+    /// `AllSignificant` the "any significant child still alive" check inspects
+    /// the remaining children (a child with a live pid).
+    fn auto_shutdown_triggered(&self, idx: usize) -> bool {
+        match self.auto_shutdown {
+            AutoShutdown::Never => false,
+            _ if !self.children[idx].spec.significant => false,
+            AutoShutdown::AnySignificant => true,
+            AutoShutdown::AllSignificant => {
+                // Shut down unless some OTHER significant child is still alive.
+                // OTP's `children_any` treats `pid = undefined` as not-alive
+                // (`supervisor.erl:1456-1457`).
+                !self
+                    .children
+                    .iter()
+                    .enumerate()
+                    .any(|(i, e)| i != idx && e.spec.significant && e.pid.is_some())
+            }
+        }
+    }
+
     /// Call `start_fn` on `spec` and return the child's pid.
     fn do_start(spec: &ChildSpec, node: &mut Node) -> Result<Pid, SupervisorHostError> {
         let id = spec.id.clone();
@@ -592,9 +668,18 @@ impl SupervisorHost {
         let should_restart = self.should_restart(idx, &reason);
 
         if !should_restart {
-            // Temporary or transient-normal: remove the spec if temporary.
+            // OTP's `do_restart` evaluates `do_auto_shutdown` on the non-restart
+            // paths (normal/shutdown exit, or temporary child;
+            // `supervisor.erl:1429-1444`). Check BEFORE removing a temporary
+            // child so `idx` still resolves and the "any significant alive"
+            // scan sees the correct set.
+            let shutdown = self.auto_shutdown_triggered(idx);
+            // Temporary children's specs are removed when they exit.
             if self.children[idx].spec.restart_type == RestartType::Temporary {
                 self.remove_child_at(node, idx);
+            }
+            if shutdown {
+                return Err(SupervisorHostError::AutoShutdownTriggered);
             }
             return Ok(());
         }

@@ -32,6 +32,27 @@ pub enum RestartStrategy {
     SimpleOneForOne,
 }
 
+/// The supervisor-level automatic-shutdown policy.
+///
+/// Maps to OTP `supervisor:auto_shutdown()`:
+/// `never | any_significant | all_significant` (`supervisor.erl:340`),
+/// introduced in OTP 24. When not [`AutoShutdown::Never`], the supervisor
+/// terminates itself when significant children terminate (and are not
+/// restarted), per `do_auto_shutdown/2` (`supervisor.erl:1446-1470`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutoShutdown {
+    /// Never self-shut-down. The OTP default. Significant children are
+    /// rejected under this policy (`supervisor.erl:2207-2208`).
+    #[default]
+    Never,
+    /// Shut down when ANY significant child terminates without being
+    /// restarted (`supervisor.erl:1450-1451`).
+    AnySignificant,
+    /// Shut down when the LAST active significant child terminates -- i.e. no
+    /// significant child remains running (`supervisor.erl:1452-1470`).
+    AllSignificant,
+}
+
 /// Sliding-window restart intensity tracker.
 ///
 /// Mirrors OTP `supervisor`'s intensity / period parameters. A restart is

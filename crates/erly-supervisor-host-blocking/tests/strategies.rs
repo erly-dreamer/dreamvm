@@ -29,8 +29,8 @@ use erly_node_blocking::{
     NodeConfig, NodeMode,
 };
 use erly_supervisor_host_blocking::{
-    ChildSpec, ChildStatus, ChildType, Modules, RestartStrategy, RestartType, Shutdown, StartFn,
-    SupervisorHost, SupervisorHostError,
+    AutoShutdown, ChildSpec, ChildStatus, ChildType, Modules, RestartStrategy, RestartType,
+    Shutdown, StartFn, SupervisorHost, SupervisorHostError,
 };
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
@@ -123,6 +123,7 @@ fn permanent_spec(id: &str) -> ChildSpec {
         shutdown: Shutdown::Timeout(5_000),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     }
 }
 
@@ -135,6 +136,7 @@ fn temporary_spec(id: &str) -> ChildSpec {
         shutdown: Shutdown::Timeout(5_000),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     }
 }
 
@@ -215,6 +217,7 @@ fn one_for_one_permanent_restarts_on_abnormal() {
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     sup.start_child(&mut node, spec).unwrap();
     assert_eq!(*counter.lock().unwrap(), 1); // initial start
@@ -256,6 +259,7 @@ fn one_for_one_permanent_restarts_on_normal() {
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     sup.start_child(&mut node, spec).unwrap();
     let which = sup.which_children();
@@ -287,6 +291,7 @@ fn transient_restarts_on_abnormal() {
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     sup.start_child(&mut node, spec).unwrap();
     let which = sup.which_children();
@@ -315,6 +320,7 @@ fn transient_not_restarted_on_normal() {
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     sup.start_child(&mut node, spec).unwrap();
     let which = sup.which_children();
@@ -346,6 +352,7 @@ fn transient_not_restarted_on_shutdown() {
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     sup.start_child(&mut node, spec).unwrap();
     let which = sup.which_children();
@@ -378,6 +385,7 @@ fn temporary_never_restarted_spec_removed() {
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     sup.start_child(&mut node, spec).unwrap();
     let which = sup.which_children();
@@ -413,6 +421,7 @@ fn one_for_all_restarts_all_on_failure() {
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     let spec_b = ChildSpec {
         id: atom("worker_b"),
@@ -421,6 +430,7 @@ fn one_for_all_restarts_all_on_failure() {
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     sup.start_child(&mut node, spec_a).unwrap();
     sup.start_child(&mut node, spec_b).unwrap();
@@ -469,6 +479,7 @@ fn rest_for_one_restarts_rest() {
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
 
     // children: [A(0), B(1), C(2)]
@@ -542,6 +553,7 @@ fn simple_one_for_one_dynamic_child_restarts() {
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     sup.start_dynamic_child(&mut node, spec).unwrap();
     assert_eq!(*counter.lock().unwrap(), 1);
@@ -576,6 +588,7 @@ fn intensity_exceeded_stops_supervisor() {
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     sup.start_child(&mut node, spec).unwrap();
 
@@ -656,6 +669,7 @@ fn which_children_returns_full_snapshot() {
         shutdown: Shutdown::Infinity,
         child_type: ChildType::Supervisor,
         modules: Modules::List(vec![atom("nested_sup_mod")]),
+        significant: false,
     };
     sup.start_child(&mut node, sup_spec).unwrap();
     sup.start_child(&mut node, temporary_spec("temp_worker"))
@@ -688,6 +702,7 @@ fn count_children_distinguishes_types() {
         shutdown: Shutdown::Infinity,
         child_type: ChildType::Supervisor,
         modules: Modules::List(vec![atom("nested_sup_mod")]),
+        significant: false,
     };
     sup.start_child(&mut node, sup_spec).unwrap();
     sup.start_child(&mut node, permanent_spec("worker_a"))
@@ -733,6 +748,7 @@ fn counting_spec(id: &str, restart: RestartType, counter: Arc<Mutex<u32>>) -> Ch
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     }
 }
 
@@ -865,6 +881,7 @@ fn simple_one_for_one_terminate_child_by_id_rejected() {
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     sup.start_dynamic_child(&mut node, spec).unwrap();
 
@@ -896,6 +913,7 @@ fn which_children_reports_modules() {
         shutdown: Shutdown::Infinity,
         child_type: ChildType::Worker,
         modules: Modules::Dynamic,
+        significant: false,
     };
     sup.start_child(&mut node, dyn_mods_spec).unwrap();
 
@@ -930,6 +948,7 @@ fn closure_child_without_static_modules_reports_dynamic() {
         shutdown: Shutdown::Timeout(5_000),
         child_type: ChildType::Worker,
         modules: Modules::Dynamic,
+        significant: false,
     };
     sup.start_child(&mut node, spec).unwrap();
 
@@ -959,6 +978,7 @@ fn simple_one_for_one_which_children_id_is_undefined() {
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     sup.start_dynamic_child(&mut node, spec).unwrap();
 
@@ -992,6 +1012,7 @@ fn terminate_child_waits_for_down_and_consumes_it() {
         shutdown: Shutdown::Timeout(5_000),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     sup.start_child(&mut node, spec).unwrap();
     assert_eq!(sup.count_children().active, 1);
@@ -1025,6 +1046,7 @@ fn shutdown_timeout_escalates_to_kill_for_trapping_child() {
         shutdown: Shutdown::Timeout(50),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     let trapper_pid = sup.start_child(&mut node, spec).unwrap();
 
@@ -1062,6 +1084,7 @@ fn brutal_kill_terminates_trapping_child() {
         shutdown: Shutdown::BrutalKill,
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     let pid = sup.start_child(&mut node, spec).unwrap();
 
@@ -1107,6 +1130,7 @@ fn one_for_all_group_restart_waits_for_each_death() {
                 shutdown: Shutdown::Timeout(5_000),
                 child_type: ChildType::Worker,
                 modules: test_modules(),
+                significant: false,
             },
         )
         .unwrap();
@@ -1176,6 +1200,7 @@ fn start_failure_defers_retry_instead_of_collapsing() {
         shutdown: Shutdown::Timeout(5_000),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     let pid = sup.start_child(&mut node, spec).unwrap();
 
@@ -1223,6 +1248,7 @@ fn repeated_retry_failures_trip_intensity() {
         shutdown: Shutdown::Timeout(5_000),
         child_type: ChildType::Worker,
         modules: test_modules(),
+        significant: false,
     };
     let pid = sup.start_child(&mut node, spec).unwrap();
 
@@ -1238,5 +1264,152 @@ fn repeated_retry_failures_trip_intensity() {
     assert!(
         matches!(err, SupervisorHostError::MaxRestartIntensityExceeded { .. }),
         "repeated start failures must eventually trip intensity, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// auto_shutdown / significant (OTP supervisor.erl:1446-1470, 2207-2210)
+// ---------------------------------------------------------------------------
+
+/// A significant child spec: `Transient` (significant cannot be `Permanent`),
+/// subscribed so `Node::exit` fires a real DOWN.
+fn significant_spec(id: &str) -> ChildSpec {
+    ChildSpec {
+        id: atom(id),
+        start_fn: Arc::new(subscribed_start_fn),
+        restart_type: RestartType::Transient,
+        shutdown: Shutdown::Timeout(5_000),
+        child_type: ChildType::Worker,
+        modules: test_modules(),
+        significant: true,
+    }
+}
+
+/// Deliver the supervisor's DOWN for `child_pid` (already monitored).
+fn drain_one(sup: &mut SupervisorHost, node: &mut Node) -> Result<(), SupervisorHostError> {
+    let event = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
+    sup.handle_mailbox_event(event, node)
+}
+
+/// `significant: true` with the default `AutoShutdown::Never` is rejected
+/// (`supervisor.erl:2207-2208`).
+#[test]
+fn significant_child_rejected_under_never() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let err = sup
+        .start_child(&mut node, significant_spec("sig"))
+        .unwrap_err();
+    assert!(
+        matches!(err, SupervisorHostError::InvalidChildSpec { .. }),
+        "significant child under auto_shutdown=never must be rejected, got {err:?}"
+    );
+}
+
+/// `significant: true` with `restart_type: Permanent` is rejected
+/// (`supervisor.erl:2209-2210`).
+#[test]
+fn significant_permanent_child_rejected() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    sup.set_auto_shutdown(AutoShutdown::AnySignificant).unwrap();
+    let spec = ChildSpec {
+        restart_type: RestartType::Permanent,
+        ..significant_spec("sig")
+    };
+    let err = sup.start_child(&mut node, spec).unwrap_err();
+    assert!(
+        matches!(err, SupervisorHostError::InvalidChildSpec { .. }),
+        "significant permanent child must be rejected, got {err:?}"
+    );
+}
+
+/// `AutoShutdown::AnySignificant` / `AllSignificant` is invalid on a
+/// `SimpleOneForOne` supervisor (`supervisor.erl:2080-2083`).
+#[test]
+fn auto_shutdown_rejected_for_simple_one_for_one() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
+    assert!(matches!(
+        sup.set_auto_shutdown(AutoShutdown::AnySignificant),
+        Err(SupervisorHostError::InvalidChildSpec { .. })
+    ));
+}
+
+/// `AutoShutdown::Never` (default): a significant-flagged-but-rejected child
+/// cannot exist, and a plain child exiting never triggers a shutdown.
+#[test]
+fn never_policy_does_not_trigger_shutdown() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let spec = ChildSpec {
+        id: atom("plain"),
+        start_fn: Arc::new(subscribed_start_fn),
+        restart_type: RestartType::Transient,
+        shutdown: Shutdown::Timeout(5_000),
+        child_type: ChildType::Worker,
+        modules: test_modules(),
+        significant: false,
+    };
+    let pid = sup.start_child(&mut node, spec).unwrap();
+    node.exit(pid, Term::Atom(atom("normal"))).unwrap();
+    drain_one(&mut sup, &mut node).expect("never policy must not auto-shut-down");
+}
+
+/// `AutoShutdown::AnySignificant`: the supervisor shuts down when a significant
+/// child terminates without restart (here a transient child exiting `normal`).
+#[test]
+fn any_significant_triggers_on_first_significant_down() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    sup.set_auto_shutdown(AutoShutdown::AnySignificant).unwrap();
+
+    // One non-significant and one significant child.
+    sup.start_child(
+        &mut node,
+        ChildSpec {
+            significant: false,
+            ..significant_spec("plain")
+        },
+    )
+    .unwrap();
+    let sig_pid = sup.start_child(&mut node, significant_spec("sig")).unwrap();
+
+    // Significant child exits normally (transient -> not restarted).
+    node.exit(sig_pid, Term::Atom(atom("normal"))).unwrap();
+    let err = drain_one(&mut sup, &mut node).unwrap_err();
+    assert!(
+        matches!(err, SupervisorHostError::AutoShutdownTriggered),
+        "any_significant must shut down on the significant child's down, got {err:?}"
+    );
+}
+
+/// `AutoShutdown::AllSignificant`: shutdown only when the LAST significant
+/// child terminates. The first significant down (with another still alive) does
+/// NOT trigger; the second (last) does.
+#[test]
+fn all_significant_triggers_only_on_last_significant_down() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    sup.set_auto_shutdown(AutoShutdown::AllSignificant).unwrap();
+
+    let sig_a = sup
+        .start_child(&mut node, significant_spec("sig_a"))
+        .unwrap();
+    let sig_b = sup
+        .start_child(&mut node, significant_spec("sig_b"))
+        .unwrap();
+
+    // First significant down: sig_b is still alive, so NO shutdown.
+    node.exit(sig_a, Term::Atom(atom("normal"))).unwrap();
+    drain_one(&mut sup, &mut node)
+        .expect("all_significant must not shut down while a significant child is alive");
+
+    // Last significant down: triggers shutdown.
+    node.exit(sig_b, Term::Atom(atom("normal"))).unwrap();
+    let err = drain_one(&mut sup, &mut node).unwrap_err();
+    assert!(
+        matches!(err, SupervisorHostError::AutoShutdownTriggered),
+        "all_significant must shut down on the last significant child's down, got {err:?}"
     );
 }
