@@ -198,13 +198,20 @@ modes. No `panic!` on input bytes; no `unwrap` outside tests.
 - `EmptyNodeName` -- the request builder rejected an empty node
   name. Reference: `epmd_srv.c:771-775` (daemon silently rejects
   `ALIVE2_REQ` with `bsize <= 13`). Encoder-side reject.
-- `NameLengthExceeded { len: usize, max: usize }` -- request
-  builder rejects names that exceed OTP's two-tier length cap:
-  byte length > 1020 (MAXSYMLEN = 255 * 4) or character count >
-  255. Reference: `epmd_srv.c:1378-1380` (post-decode validation
-  on `ALIVE2_REQ`); `epmd_srv.c:870` (parallel cap on
+- `NameLengthExceeded { kind: NameLimitKind, len: usize, max: usize }`
+  -- request builder rejects names that exceed OTP's two-tier
+  length cap. `kind` indicates which cap fired: `Bytes` (byte
+  length > 1020, MAXSYMLEN) or `Chars` (character count > 255).
+  Reference: `epmd_srv.c:1378-1380` (post-decode validation on
+  `ALIVE2_REQ`); `epmd_srv.c:870` (parallel cap on
   `PORT_PLEASE2_REQ`). We reject at encode time so a bad input
   never reaches the wire.
+- `TrailingBytes { decoder: &'static str, expected: usize, actual: usize }`
+  -- a reply decoder received more bytes than the fully-decoded
+  message requires. OTP's client uses exact-length pattern
+  matching and surfaces extra bytes as `{error, {garbage_from_epmd,
+  Garbage}}` (`erl_epmd.erl:489-510`). `decoder` names the entry
+  point that detected the trailer.
 - `NameContainsNul { position: usize }` -- request builder
   rejects names containing ASCII 0. Reference: `epmd_srv.c:807-811`
   (per-byte scan on `ALIVE2_REQ`); `epmd_srv.c:857-862` (parallel
@@ -226,6 +233,13 @@ modes. No `panic!` on input bytes; no `unwrap` outside tests.
   `NodeType` byte that is neither `Normal` (77) nor `Hidden` (72).
 - `UnknownProtocol { value: u8 }` -- a `PORT2_RESP` carried a
   `Protocol` byte that is not `TcpIpv4` (0).
+- `ExtraLengthExceeded { len: usize, max: usize }` -- the encoder
+  rejected a `RegisterRequest` whose `extra` field exceeded the
+  daemon's MAXSYMLEN (1020 bytes; `epmd_int.h:262`). The daemon's
+  `node_reg2` rejects `extralen > MAXSYMLEN` with a generic
+  rejection indistinguishable from a duplicate-name error;
+  rejected at encode time so the opaque daemon rejection is never
+  observed.
 
 Note on the registration-rejected path: `RegisterResponse`
 exposes `accepted() -> bool` and the `raw_result: u8` byte
