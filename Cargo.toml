@@ -48,6 +48,8 @@ members = [
     "crates/dreamvm-config",
     "crates/dreamvm-logging",
     "crates/dreamvm-host-runtime",
+    # v0.5 D2: cross-node hot reload 2PC coordinator (layer-9 sans-io state machine).
+    "crates/dreamvm-code-server-cluster",
     # All crates -- runtime, binary, test infra, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time

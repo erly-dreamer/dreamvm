@@ -114,7 +114,12 @@ D-tier (code loading + reload):
   `boot.rs` parser onto `erly-boot-script`. See
   `docs/crates/dreamvm-code-server.md`.
 - **D2** -- cross-node hot reload 2PC (layer-9 coordinator); depends
-  on C2 + C3.
+  on C2 + C3. [landed] New L9 crate `dreamvm-code-server-cluster`: the
+  sans-io `ClusterReload` 2PC state machine (prepare/commit/abort +
+  bounded-prepare self-abort), the term codec for the gossip messages,
+  and the `DreamNode::send_reg` directed-reply transport leg. The full
+  live 3-node rolling-reload-no-dropped-session assertion is G1's. See
+  `docs/crates/dreamvm-code-server-cluster.md`.
 - **D3** -- canary routing + rollback; LiveView-sessions-survive bar.
 
 K-tier:
@@ -255,7 +260,14 @@ pause (another agent is active there); promote to chunks when cleared.
 - pg `data_publisher` (OTP-29) vs legacy `sync` (OTP 23-28) wire-form
   compat -- resolve in ERLY-1.
 - Whether D2 needs `erly-node-tokio` `MailboxEvent::GenCall` (ERLY-3) --
-  confirm during D2.
+  RESOLVED (D2): no. The 2PC control messages travel as plain REG_SEND
+  casts (`DreamNode::broadcast` / `send_reg` -> `DistMessage::RegSend`)
+  with explicit `prepared` reply messages, not synchronous
+  `gen_server:call`s, so the existing REG_SEND inbound path suffices.
+  ERLY-3 only becomes relevant if a future chunk wants the cluster-server
+  reachable by synchronous call from BEAM (e.g. a blocking
+  `code:load_file_cluster/1` BIF). See
+  `docs/crates/dreamvm-code-server-cluster.md` open questions.
 - OTP 28.3 -> 29 coordination with erly (DREAM bumps deliberately).
 - Oracle generators as true regenerators vs spot-checkers -- deferred
   ADR-0008 decision; no forcing function this milestone.

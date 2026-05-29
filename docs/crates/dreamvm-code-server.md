@@ -95,10 +95,15 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 
 ### Deferred (with engineering reason)
 
-- **Hot code reload across a cluster.** Requires `dreamvm-distribution` and
-  cluster-wide coordination; deferred to v0.4. Engineering reason: single-node
-  hot reload is the v0.3 target; cross-node reload requires the distribution
-  layer to be stable.
+- **Hot code reload across a cluster.** Landed at v0.5 D2 in a *separate*
+  layer-9 crate, `dreamvm-code-server-cluster` (see its scope doc): a 2PC
+  coordinator (prepare/commit/abort + bounded-prepare self-abort) that gossips
+  via the C3 broadcast fan-out, stages the candidate, and on commit calls THIS
+  crate's two-version `CodeServer::load_module` swap + drives the G3
+  `code_change/3` chain cluster-wide. The coordination lives at L9 (it needs
+  `dreamvm-node`'s transport + nodedown); this crate stays the L7 registry it
+  commits into. NOT in this crate by design -- the 2PC is transport-aware
+  orchestration, the registry is pure two-version state.
 - **Full `.boot` file compatibility.** v0.3 supports the minimal boot sequence
   for Phoenix startup. Full `.rel` / `.script` coverage defers to v0.4.
   Engineering reason: full coverage requires Mnesia and other apps not yet
@@ -147,10 +152,13 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   landing at G1 when the interpreter opcode expansion is done. NOTE: the
   resolver + lazy loader (`ensure_loaded`, `which`) the BIFs will call now
   exist (D1); G1 wires the `#[bif]` shims on top.
-- [ ] Cluster-wide hot reload 2PC -- deferred to v0.5.
-  Engineering reason: requires `dreamvm-distribution` multi-peer fan-out and a
-  cluster-wide code_server coordination protocol. Neither exists at v0.4.
-  See Open Questions below.
+- [x] Cluster-wide hot reload 2PC -- landed at v0.5 D2 in the separate L9 crate
+  `dreamvm-code-server-cluster` (its own scope doc). That crate's `ClusterReload`
+  state machine stages the candidate and, on commit, calls this crate's
+  two-version `CodeServer::load_module` swap and drives the G3 `code_change/3`
+  chain cluster-wide. The prerequisites it named (multi-peer fan-out
+  `DreamNode::broadcast` / `send_reg` from C3, nodedown abort from C4) all
+  landed at v0.5.
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean (Z3 walk).
 
 ## Performance budget
@@ -226,14 +234,17 @@ applies to foundation layers 4-6, not layer 7).
 
 ## Open questions
 
-- **Cluster-wide hot reload 2PC** (deferred to v0.5):
+- **Cluster-wide hot reload 2PC** (resolved -- landed at v0.5 D2):
   Cluster-wide `code_change/3` semantics require broadcasting a load request to
   all connected nodes, collecting acknowledgements, and committing or rolling back
-  atomically. At v0.4 `dreamvm-distribution` has a single-peer connection model
-  with no broadcast mechanism. The v0.5 headline (multi-node Phoenix LiveView
-  cluster) will require this. Prerequisites: `dreamvm-distribution` multi-peer
-  fan-out + `dreamvm-node` cluster coordinator + a 2PC state machine in this
-  crate or a new `dreamvm-code-server-cluster` crate.
+  atomically. The open question of "in this crate or a new
+  `dreamvm-code-server-cluster` crate" resolved to a NEW layer-9 crate
+  (`dreamvm-code-server-cluster`): the 2PC is transport-aware orchestration that
+  needs `dreamvm-node`'s broadcast/send + nodedown (L9), so it cannot live in
+  this L7 registry crate without an upward layer violation. The new crate's
+  `ClusterReload` state machine commits into this crate's `CodeServer::load_module`
+  swap. Prerequisites all landed at v0.5: `DreamNode::broadcast` / `send_reg`
+  (C3), nodedown abort (C4).
 
 - **Process-stack scanning precision** (improved v0.3, full precision at v0.4):
   v0.3 uses `spawn_intent.module` as a conservative proxy: processes whose

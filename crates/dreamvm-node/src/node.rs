@@ -862,6 +862,39 @@ impl DreamNode {
         Ok(sent)
     }
 
+    /// Send a DREAM `Term` to a *registered name* on a *single* named peer.
+    ///
+    /// The directed counterpart of [`DreamNode::broadcast`]: where `broadcast`
+    /// fans out to every peer's registered name, this targets one peer. The D2
+    /// cross-node hot-reload 2PC uses it for a participant's `prepared` reply --
+    /// directed back to the coordinator node's cluster-server name, not fanned
+    /// out (only the coordinator tallies). Returns `Err(NoConnection)` if there
+    /// is no connection to `peer_node`.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c` `DOP_REG_SEND` (`erts_dsig_send_reg_msg`):
+    /// the same control tuple `broadcast` emits, addressed to one peer.
+    pub async fn send_reg(
+        &mut self,
+        peer_node: &str,
+        to_name: &str,
+        msg: &Term,
+        from: &DreamPid,
+    ) -> Result<(), NodeCoordError> {
+        let atom_table = Arc::clone(&self.atom_table);
+        let peer = self
+            .pool
+            .get_mut(peer_node)
+            .ok_or_else(|| NodeCoordError::NoConnection {
+                peer: peer_node.to_owned(),
+            })?;
+        peer.conn
+            .send_reg(to_name, from, msg, &atom_table)
+            .await
+            .map_err(Into::into)
+    }
+
     // -----------------------------------------------------------------------
     // Incoming signal routing
     // -----------------------------------------------------------------------
@@ -1592,6 +1625,21 @@ mod tests {
             .await
             .expect("broadcast must not error over an empty pool");
         assert_eq!(sent, 0);
+    }
+
+    /// `send_reg` to a peer that is not in the pool surfaces `NoConnection`
+    /// (the directed reg-send the D2 participant uses for its `prepared` reply).
+    #[tokio::test]
+    async fn send_reg_to_unconnected_peer_errors_no_connection() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let from = spawn_dream_pid();
+        let msg = dreamvm_term::Term(Repr::Int(1));
+        let err = node
+            .send_reg("absent@host", "some_name", &msg, &from)
+            .await
+            .expect_err("send_reg to an absent peer must error");
+        assert!(matches!(err, NodeCoordError::NoConnection { .. }));
     }
 
     fn spawn_dream_pid() -> dreamvm_term::Pid {

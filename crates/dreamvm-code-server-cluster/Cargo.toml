@@ -1,0 +1,31 @@
+[package]
+name = "dreamvm-code-server-cluster"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Cross-node hot code reload 2PC coordinator (layer-9, sans-io state machine) (v0.5 D2)"
+
+[dependencies]
+# The 2PC control messages ride as DREAM terms (REG_SEND broadcast payloads);
+# the state machine builds/parses those terms directly.
+dreamvm-term = { path = "../dreamvm-term" }
+# Intern the well-known registered name + message-tag atoms.
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+# Prepare-side validation decodes the candidate bytecode (D1's loader); commit
+# hands the parsed `ModuleRepr` back to the driver for IR lowering + install.
+dreamvm-loader = { path = "../dreamvm-loader" }
+# The two-version registry the driver commits the staged module into.
+dreamvm-code-server = { path = "../dreamvm-code-server" }
+erly-symbols = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# A real `.beam` candidate to stage/commit, plus an IR lowerer for the commit
+# leg (BifTable supplies the BifResolver; AtomTable the AtomLowerer).
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+dreamvm-ir = { path = "../dreamvm-ir" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+
+[lints]
+workspace = true

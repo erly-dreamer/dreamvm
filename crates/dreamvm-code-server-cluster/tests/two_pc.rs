@@ -1,0 +1,377 @@
+//! End-to-end 2PC cluster-reload drive with a constructed second participant.
+//!
+//! The full live test -- 3 real DREAM OS processes, EPMD, a LiveView session
+//! that survives the rolling reload -- is G1's acceptance harness. What D2 owns
+//! and proves here is the 2PC *protocol* itself: drive the coordinator and a
+//! constructed second participant through prepare -> commit, asserting that the
+//! commit installs the new module version into a REAL `CodeServer` two-version
+//! registry (not a mock), using a REAL `.beam` fixture as the candidate
+//! bytecode. The constructed participant stands in for the second node's state
+//! machine; the message hops are the term-encoded 2PC control messages the C3
+//! broadcast / send path would carry.
+//!
+//! Coverage:
+//! - `prepare -> all-prepared -> commit` installs the staged module on both
+//!   participants' code servers + emits the cluster-wide `code_change` drive.
+//! - `prepare -> error` aborts (a participant that fails validation drives the
+//!   coordinator to broadcast abort + roll back).
+//! - bounded-prepare self-abort: a prepared participant with no commit/abort
+//!   rolls back when its deadline elapses.
+//! - the wire codec round-trips through `encode_message` / `decode_message`
+//!   (the REG_SEND broadcast payload), so the protocol survives serialisation.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::{CodeServer, LoadResult};
+use dreamvm_code_server_cluster::{
+    ClusterReload, ClusterReloadAction, ClusterReloadConfig, ClusterReloadMsg, PrepareResult,
+    decode_message, encode_message,
+};
+use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_loader::ModuleRepr;
+use erly_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Lowering harness (the driver's Commit leg: ModuleRepr -> DreamModule).
+// ---------------------------------------------------------------------------
+
+struct TableLowerer<'a>(&'a AtomTable);
+
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &Atom) -> dreamvm_term::AtomIndex {
+        self.0.intern(atom.as_str()).expect("atom table cap")
+    }
+}
+
+fn lower_repr(
+    atom_table: &AtomTable,
+    bif_table: &BifTable,
+    repr: &ModuleRepr,
+) -> Result<DreamModule, dreamvm_ir::IrError> {
+    lower(repr, &TableLowerer(atom_table), bif_table)
+}
+
+/// The real candidate: the G3 code_change fixture. Its module name is
+/// `g3_code_change_test`; it is a gen_server with a `code_change/3` callback,
+/// so it is exactly the cluster-wide-code_change target the protocol exists for.
+fn candidate_bytecode() -> Vec<u8> {
+    dreamvm_test_fixtures::fixture_bytes("g3_code_change_test").to_vec()
+}
+
+const MODULE: &str = "g3_code_change_test";
+
+/// Execute a participant's `Commit` action against a real `CodeServer`,
+/// returning the registry load result. This is the driver's commit leg: lower
+/// the staged `ModuleRepr` to IR, then call the two-version swap.
+fn apply_commit(action: &ClusterReloadAction, cs: &mut CodeServer) -> Option<LoadResult> {
+    if let ClusterReloadAction::Commit { repr, .. } = action {
+        let atom_table = AtomTable::default();
+        let bif_table = BifTable::new();
+        let dream_module = lower_repr(&atom_table, &bif_table, repr).expect("fixture lowers to IR");
+        Some(cs.load_module(Arc::new(dream_module), Arc::clone(repr)))
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The happy path: prepare -> all-prepared -> commit installs on both nodes.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn full_2pc_prepare_commit_installs_new_version_on_both_participants() {
+    let now = Instant::now();
+    let atom_table = Arc::new(AtomTable::default());
+
+    // Two nodes: a@h is the coordinator (and a participant), b@h is the second
+    // participant (the constructed second node). Each owns a CodeServer.
+    let mut coord = ClusterReload::new("a@h", ClusterReloadConfig::default());
+    let mut part_b = ClusterReload::new("b@h", ClusterReloadConfig::default());
+    let mut cs_a = CodeServer::new();
+    let mut cs_b = CodeServer::new();
+
+    // Both nodes already run v1 of the module (so commit is an Upgrade, not a
+    // fresh Loaded -- the realistic hot-reload case with an old generation).
+    preload_v1(&mut cs_a);
+    preload_v1(&mut cs_b);
+
+    // --- Submit: coordinator broadcasts prepare to {a@h, b@h}. ---
+    let bytecode = candidate_bytecode();
+    let actions = coord
+        .submit(
+            1,
+            MODULE,
+            bytecode.clone(),
+            None,
+            vec!["a@h".to_string(), "b@h".to_string()],
+        )
+        .expect("submit");
+    let prepare_msg = expect_single_broadcast(&actions);
+
+    // The prepare rides the wire as a REG_SEND term; round-trip it.
+    let prepare_msg = wire_roundtrip(&prepare_msg, &atom_table);
+
+    // --- a@h (the coordinator's own participant copy) handles prepare. ---
+    // The coordinator node is also a participant: it stages its own copy. We
+    // model that with a separate participant machine for a@h.
+    let mut part_a = ClusterReload::new("a@h", ClusterReloadConfig::default());
+    let a_actions = part_a.on_message(prepare_msg.clone(), "a@h", now);
+    let a_reply = expect_prepared_ok(&a_actions, "a@h");
+
+    // --- b@h handles prepare: validates the real .beam, stages, replies ok. ---
+    let b_actions = part_b.on_message(prepare_msg, "a@h", now);
+    let b_reply = expect_prepared_ok(&b_actions, "b@h");
+
+    // --- Coordinator tallies both prepared replies. ---
+    assert!(
+        coord
+            .on_message(wire_roundtrip(&a_reply, &atom_table), "a@h", now)
+            .is_empty(),
+        "one of two prepared: no commit yet"
+    );
+    let commit_actions = coord.on_message(wire_roundtrip(&b_reply, &atom_table), "b@h", now);
+    let commit_msg = expect_single_broadcast(&commit_actions);
+    assert!(
+        matches!(commit_msg, ClusterReloadMsg::Commit { update_id: 1 }),
+        "all prepared -> coordinator commits"
+    );
+    assert!(coord.is_idle(), "coordinator idle after commit broadcast");
+
+    // --- Each participant handles commit: install + drive code_change. ---
+    let commit_msg = wire_roundtrip(&commit_msg, &atom_table);
+
+    let a_commit = part_a.on_message(commit_msg.clone(), "a@h", now);
+    assert_commit_then_code_change(&a_commit, &mut cs_a);
+
+    let b_commit = part_b.on_message(commit_msg, "a@h", now);
+    assert_commit_then_code_change(&b_commit, &mut cs_b);
+
+    // Both participants are idle and hold the new version as `curr` with v1 as
+    // `old` (the two-version swap = the per-node atomic install).
+    assert!(part_a.is_idle() && part_b.is_idle());
+    for cs in [&cs_a, &cs_b] {
+        let entry = cs.entry(&module_atom()).expect("module registered");
+        assert!(entry.curr.is_some(), "new version installed as curr");
+        assert!(entry.old.is_some(), "v1 retained as old after the swap");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Abort on a prepare error: a participant rejects, coordinator aborts.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prepare_error_drives_coordinator_abort_and_participant_rollback() {
+    let now = Instant::now();
+    let mut coord = ClusterReload::new("a@h", ClusterReloadConfig::default());
+    let mut part_b = ClusterReload::new("b@h", ClusterReloadConfig::default());
+
+    coord
+        .submit(
+            2,
+            MODULE,
+            candidate_bytecode(),
+            None,
+            vec!["a@h".to_string(), "b@h".to_string()],
+        )
+        .expect("submit");
+
+    // b@h receives a prepare carrying GARBAGE bytecode (not a valid .beam). It
+    // must reply {error, decode_failed} and stage nothing.
+    let bad_prepare = ClusterReloadMsg::Prepare {
+        update_id: 2,
+        module: MODULE.to_string(),
+        bytecode: vec![0xff, 0x00, 0x13, 0x37], // not a BEAM file
+        migration_fn: None,
+    };
+    let b_actions = part_b.on_message(bad_prepare, "a@h", now);
+    let reply = match &b_actions[..] {
+        [ClusterReloadAction::ReplyToCoordinator { msg, .. }] => msg.clone(),
+        other => panic!("expected a single prepared reply; got {other:?}"),
+    };
+    assert!(
+        matches!(
+            &reply,
+            ClusterReloadMsg::Prepared {
+                result: PrepareResult::Error(_),
+                ..
+            }
+        ),
+        "invalid bytecode must reply {{error, _}}"
+    );
+    assert!(part_b.is_idle(), "a failed prepare stages nothing");
+
+    // Coordinator sees the error -> abort broadcast + own rollback, then idle.
+    let coord_actions = coord.on_message(reply, "b@h", now);
+    assert!(
+        matches!(
+            coord_actions.as_slice(),
+            [
+                ClusterReloadAction::Broadcast {
+                    msg: ClusterReloadMsg::Abort { update_id: 2 }
+                },
+                ClusterReloadAction::Rollback { update_id: 2 },
+            ]
+        ),
+        "a prepare error aborts the whole update; got {coord_actions:?}"
+    );
+    assert!(coord.is_idle());
+}
+
+// ---------------------------------------------------------------------------
+// Bounded-prepare self-abort: a prepared node with no commit/abort rolls back.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bounded_prepare_self_aborts_after_timeout() {
+    let start = Instant::now();
+    // A short timeout so the test does not actually wait 60 s; we advance the
+    // monotonic clock by passing a later `now` into `tick`.
+    let config = ClusterReloadConfig {
+        prepare_timeout: Duration::from_millis(50),
+    };
+    let mut part = ClusterReload::new("b@h", config);
+
+    // Prepare with a real candidate -> staged, deadline armed at start+50ms.
+    let prepare = ClusterReloadMsg::Prepare {
+        update_id: 3,
+        module: MODULE.to_string(),
+        bytecode: candidate_bytecode(),
+        migration_fn: None,
+    };
+    let actions = part.on_message(prepare, "a@h", start);
+    expect_prepared_ok(&actions, "b@h");
+    assert!(!part.is_idle(), "participant is prepared, awaiting commit");
+
+    // Tick before the deadline: no self-abort.
+    let before = part.tick(start + Duration::from_millis(10));
+    assert!(before.is_empty(), "must not self-abort before the deadline");
+    assert!(!part.is_idle());
+
+    // Tick after the deadline: self-abort (rollback) + back to idle.
+    let after = part.tick(start + Duration::from_millis(100));
+    assert!(
+        matches!(
+            after.as_slice(),
+            [ClusterReloadAction::Rollback { update_id: 3 }]
+        ),
+        "deadline elapsed with no commit/abort must self-abort; got {after:?}"
+    );
+    assert!(part.is_idle(), "self-abort frees the slot");
+}
+
+// ---------------------------------------------------------------------------
+// A late commit after self-abort is a no-op (the slot is already released).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn commit_after_self_abort_is_ignored() {
+    let start = Instant::now();
+    let config = ClusterReloadConfig {
+        prepare_timeout: Duration::from_millis(10),
+    };
+    let mut part = ClusterReload::new("b@h", config);
+    let cs = CodeServer::new();
+
+    part.on_message(
+        ClusterReloadMsg::Prepare {
+            update_id: 4,
+            module: MODULE.to_string(),
+            bytecode: candidate_bytecode(),
+            migration_fn: None,
+        },
+        "a@h",
+        start,
+    );
+    // Self-abort.
+    let _ = part.tick(start + Duration::from_secs(1));
+    assert!(part.is_idle());
+
+    // A commit arriving late finds no staging -> no actions, nothing installed.
+    let late = part.on_message(ClusterReloadMsg::Commit { update_id: 4 }, "a@h", start);
+    assert!(late.is_empty(), "late commit after self-abort is a no-op");
+    assert!(
+        cs.entry(&module_atom()).is_none(),
+        "nothing installed by a no-op commit"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn module_atom() -> Atom {
+    Atom::from_utf8(MODULE.as_bytes()).expect("valid atom")
+}
+
+/// Preload a stand-in "v1" so commit is an Upgrade (curr=v2, old=v1).
+fn preload_v1(cs: &mut CodeServer) {
+    let bytecode = candidate_bytecode();
+    let repr = dreamvm_loader::parse_beam(&bytecode).expect("fixture parses");
+    let atom_table = AtomTable::default();
+    let bif_table = BifTable::new();
+    let dm = lower_repr(&atom_table, &bif_table, &repr).expect("fixture lowers");
+    let r = cs.load_module(Arc::new(dm), Arc::new(repr));
+    assert_eq!(r, LoadResult::Loaded, "v1 preloads as a fresh module");
+}
+
+/// Round-trip a message through the wire codec to prove it survives the
+/// REG_SEND broadcast serialisation that C3 carries.
+fn wire_roundtrip(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> ClusterReloadMsg {
+    let term = encode_message(msg, atom_table);
+    decode_message(&term).expect("our own encoding must decode")
+}
+
+fn expect_single_broadcast(actions: &[ClusterReloadAction]) -> ClusterReloadMsg {
+    match actions {
+        [ClusterReloadAction::Broadcast { msg }] => msg.clone(),
+        other => panic!("expected a single Broadcast action; got {other:?}"),
+    }
+}
+
+fn expect_prepared_ok(actions: &[ClusterReloadAction], from: &str) -> ClusterReloadMsg {
+    match actions {
+        [ClusterReloadAction::ReplyToCoordinator { msg, .. }] => {
+            assert!(
+                matches!(
+                    msg,
+                    ClusterReloadMsg::Prepared {
+                        result: PrepareResult::Prepared,
+                        from_node,
+                        ..
+                    } if from_node == from
+                ),
+                "expected a `prepared, ok` from {from}; got {msg:?}"
+            );
+            msg.clone()
+        }
+        other => panic!("expected a single ReplyToCoordinator; got {other:?}"),
+    }
+}
+
+/// A participant's commit must emit exactly `[Commit, DriveCodeChange]`, and the
+/// Commit must install the staged version into the code server (Upgrade, since
+/// v1 was preloaded).
+fn assert_commit_then_code_change(actions: &[ClusterReloadAction], cs: &mut CodeServer) {
+    match actions {
+        [
+            commit @ ClusterReloadAction::Commit { module, .. },
+            ClusterReloadAction::DriveCodeChange {
+                module: cc_module, ..
+            },
+        ] => {
+            assert_eq!(module, MODULE, "commit targets the reloaded module");
+            assert_eq!(cc_module, MODULE, "code_change drives the same module");
+            let result = apply_commit(commit, cs).expect("Commit action installs");
+            assert_eq!(
+                result,
+                LoadResult::Upgraded,
+                "commit upgrades over the preloaded v1 (two-version swap)"
+            );
+        }
+        other => panic!("expected [Commit, DriveCodeChange]; got {other:?}"),
+    }
+}

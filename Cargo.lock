@@ -946,6 +946,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-code-server-cluster"
+version = "0.4.0"
+dependencies = [
+ "dreamvm-atom-table",
+ "dreamvm-bif-erlang",
+ "dreamvm-code-server",
+ "dreamvm-ir",
+ "dreamvm-loader",
+ "dreamvm-term",
+ "dreamvm-test-fixtures",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "dreamvm-config"
 version = "0.4.0"
 dependencies = [
