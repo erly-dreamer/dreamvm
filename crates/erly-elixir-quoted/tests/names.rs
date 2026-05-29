@@ -160,6 +160,48 @@ fn nested_module_name_is_local_not_qualified() {
 }
 
 // ---------------------------------------------------------------------------
+// Quoted-atom module names (`:"my-module"`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn alias_quoted_atom_module_is_captured() {
+    let src = "defmodule M do\n  alias :\"my-module\"\nend";
+    let result = extract(src);
+    assert_eq!(
+        result.modules[0].alias_calls[0].module.parts,
+        ["my-module"],
+        "quoted-atom alias should yield the inner atom value"
+    );
+}
+
+#[test]
+fn import_quoted_atom_module_is_captured() {
+    let src = "defmodule M do\n  import :\"my-module\"\nend";
+    let result = extract(src);
+    assert_eq!(
+        result.modules[0].import_calls[0].module.parts,
+        ["my-module"]
+    );
+}
+
+#[test]
+fn require_quoted_atom_module_is_captured() {
+    let src = "defmodule M do\n  require :\"my-module\"\nend";
+    let result = extract(src);
+    assert_eq!(
+        result.modules[0].require_calls[0].module.parts,
+        ["my-module"]
+    );
+}
+
+#[test]
+fn use_quoted_atom_module_is_captured() {
+    let src = "defmodule M do\n  use :\"my-module\"\nend";
+    let result = extract(src);
+    assert_eq!(result.modules[0].use_calls[0].module.parts, ["my-module"]);
+}
+
+// ---------------------------------------------------------------------------
 // Non-literal module names are silently skipped
 // ---------------------------------------------------------------------------
 

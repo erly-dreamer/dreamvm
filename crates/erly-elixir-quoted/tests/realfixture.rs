@@ -290,3 +290,17 @@ fn simple_has_require_calls() {
         "simple fixture must have require calls"
     );
 }
+
+// ---------------------------------------------------------------------------
+// quoted_atom_modules.ex -- `:"my-module"` quoted-atom module references
+// ---------------------------------------------------------------------------
+
+#[test]
+fn quoted_atom_use_import_alias_require_all_captured() {
+    let src = fixture("quoted_atom_modules.ex");
+    let m = &extract(&src).modules[0];
+    assert_eq!(m.use_calls[0].module.parts, ["my-use-module"]);
+    assert_eq!(m.import_calls[0].module.parts, ["my-import-module"]);
+    assert_eq!(m.alias_calls[0].module.parts, ["my-alias-module"]);
+    assert_eq!(m.require_calls[0].module.parts, ["my-require-module"]);
+}

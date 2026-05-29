@@ -344,7 +344,8 @@ fn try_extract_import(call: tree_sitter::Node<'_>, source: &str) -> Option<Impor
 /// 1. `alias Foo.Bar` -- single entry, no expansion
 /// 2. `alias Foo.{Bar, Baz}` -- multi-entry, one AliasCall per path
 /// 3. `alias Foo, as: F` -- single entry with `as_alias`
-/// 4. `alias :math` -- Erlang-style single-segment atom name
+/// 4. `alias :math` / `alias :"my-module"` -- Erlang-style single-segment
+///    atom name (unquoted `atom` or quoted `quoted_atom` node)
 fn try_extract_alias(call: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall> {
     let Some(arguments) = call_arguments(call) else {
         return Vec::new();
@@ -378,9 +379,10 @@ fn try_extract_alias(call: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall
             // `alias Foo.{Bar, Baz}` -> dot(alias="Foo", ".", tuple(alias="Bar", alias="Baz"))
             expand_multi_alias(first_arg, source)
         }
-        "atom" => {
-            // `alias :math` -- Erlang module referenced by atom; delegate to
-            // the shared extract_module_name helper for consistent atom parsing.
+        "atom" | "quoted_atom" => {
+            // `alias :math` / `alias :"my-module"` -- Erlang module referenced
+            // by atom; delegate to the shared extract_module_name helper for
+            // consistent (quoted and unquoted) atom parsing.
             let Some(module) = extract_module_name(first_arg, source) else {
                 return Vec::new();
             };
@@ -542,13 +544,17 @@ fn do_block_body_span(do_block: tree_sitter::Node<'_>) -> ByteRange {
 
 /// Extract a `ModuleName` from a module-name node.
 ///
-/// Accepts two node kinds:
+/// Accepts three node kinds:
 ///
 /// - `"alias"` — an Elixir dotted path (`Foo.Bar`).  Split on '.' to get
 ///   the parts.
-/// - `"atom"` — an Erlang-style module atom (`atom` nodes include the leading
-///   colon: `:lists`, `:"my-module"`).  Strip the colon (and quotes if
-///   present) and return a single-segment name.
+/// - `"atom"` — an unquoted Erlang-style module atom (`:lists`).  The `atom`
+///   node text includes the leading colon; strip it and return a
+///   single-segment name.
+/// - `"quoted_atom"` — a quoted Erlang-style module atom (`:"my-module"`).
+///   tree-sitter-elixir emits this as a distinct named node kind from `atom`
+///   (`_atom -> choice(atom, quoted_atom)`); the inner value lives in a named
+///   `quoted_content` child.  Recover it as a single-segment name.
 ///
 /// Any other node kind returns `None` (non-literal name, silently skipped).
 fn extract_module_name(node: tree_sitter::Node<'_>, source: &str) -> Option<ModuleName> {
@@ -560,16 +566,23 @@ fn extract_module_name(node: tree_sitter::Node<'_>, source: &str) -> Option<Modu
             })
         }
         "atom" => {
-            // Atom nodes include the leading colon: `:lists`, `:"my-module"`.
+            // Unquoted atom nodes include the leading colon: `:lists`.
             let text = &source[node.start_byte()..node.end_byte()];
             let inner = text.strip_prefix(':')?;
-            // Quoted atoms: `:"my-module"` — strip the surrounding double quotes.
-            let cleaned = inner
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(inner);
             Some(ModuleName {
-                parts: vec![cleaned.to_owned()],
+                parts: vec![inner.to_owned()],
+            })
+        }
+        "quoted_atom" => {
+            // `:"my-module"` -> quoted_atom(`:`, `"`, quoted_content, `"`).
+            // The atom value is the text of the named `quoted_content` child.
+            let mut cursor = node.walk();
+            let content = node
+                .named_children(&mut cursor)
+                .find(|n| n.kind() == "quoted_content")?;
+            let value = &source[content.start_byte()..content.end_byte()];
+            Some(ModuleName {
+                parts: vec![value.to_owned()],
             })
         }
         _ => None,
