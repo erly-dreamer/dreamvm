@@ -8,19 +8,29 @@
 //!
 //! Each message is a tagged tuple whose first element is an atom tag:
 //!
-//! | Message     | Term shape                                                              |
-//! |-------------|-------------------------------------------------------------------------|
-//! | Prepare     | `{hot_reload_prepare, UpdateId, Module, Bytecode, MigrationFn}`          |
-//! | Prepared    | `{hot_reload_prepared, UpdateId, FromNode, ok}`                          |
-//! |             | `{hot_reload_prepared, UpdateId, FromNode, {error, Reason}}`            |
-//! | Commit      | `{hot_reload_commit, UpdateId}`                                          |
-//! | Abort       | `{hot_reload_abort, UpdateId}`                                           |
+//! | Message         | Term shape                                                          |
+//! |-----------------|---------------------------------------------------------------------|
+//! | Prepare         | `{hot_reload_prepare, UpdateId, Module, Bytecode, MigrationFn}`      |
+//! | Prepared        | `{hot_reload_prepared, UpdateId, FromNode, ok}`                      |
+//! |                 | `{hot_reload_prepared, UpdateId, FromNode, {error, Reason}}`        |
+//! | Commit          | `{hot_reload_commit, UpdateId}`                                      |
+//! | Abort           | `{hot_reload_abort, UpdateId}`                                       |
+//! | RollbackPrepare | `{hot_reload_rollback_prepare, UpdateId, Module, MigrationFn}`       |
+//! | RollbackCommit  | `{hot_reload_rollback_commit, UpdateId}`                            |
+//!
+//! The rollback (reverse-2PC) request tags carry no bytecode: a rollback reverts
+//! to the `old` generation already present in the two-version registry, so there
+//! is nothing to distribute. The `MigrationFn` rides the rollback prepare so the
+//! down-migration (`code_change({down, Vsn}, ...)`) can be driven. The rollback
+//! `prepared` reply and abort reuse the forward `hot_reload_prepared` /
+//! `hot_reload_abort` shapes.
 //!
 //! - `UpdateId` is a small integer ([`Repr::Int`]); the coordinator allocates it
 //!   per update so participants can correlate prepare/commit/abort.
 //! - `Module` is an atom (the module name); `Bytecode` is a binary (the raw
-//!   `.beam` bytes); `MigrationFn` is `undefined` (the atom) at D2 -- the canary
-//!   / reverse-migration seam is D3.
+//!   `.beam` bytes); `MigrationFn` is the migration-function name as an atom, or
+//!   `undefined` when none -- threaded through to drive `code_change` (and, on a
+//!   rollback, the reverse migration).
 //! - `FromNode` is the participant's node name as an atom, so the coordinator
 //!   can tally one `prepared` per expected node.
 //!
@@ -48,6 +58,12 @@ const TAG_PREPARE: &str = "hot_reload_prepare";
 const TAG_PREPARED: &str = "hot_reload_prepared";
 const TAG_COMMIT: &str = "hot_reload_commit";
 const TAG_ABORT: &str = "hot_reload_abort";
+// D3 reverse 2PC (rollback). The reply on a rollback prepare reuses the same
+// `hot_reload_prepared` shape (id + node + ok/{error,_}) -- the verdict vocabulary
+// is identical, only the request direction differs -- and abort reuses
+// `hot_reload_abort`. Only the two *request* tags are rollback-specific.
+const TAG_ROLLBACK_PREPARE: &str = "hot_reload_rollback_prepare";
+const TAG_ROLLBACK_COMMIT: &str = "hot_reload_rollback_commit";
 const ATOM_OK: &str = "ok";
 const ATOM_ERROR: &str = "error";
 const ATOM_UNDEFINED: &str = "undefined";
@@ -81,7 +97,8 @@ pub enum ClusterReloadMsg {
         module: String,
         /// The candidate `.beam` bytes.
         bytecode: Vec<u8>,
-        /// Optional migration-function name (`None` == `undefined`). D3 seam.
+        /// Optional migration-function name (`None` == `undefined`), carried
+        /// through to drive `code_change`.
         migration_fn: Option<String>,
     },
     /// Participant -> coordinator: prepare verdict.
@@ -100,6 +117,28 @@ pub enum ClusterReloadMsg {
     },
     /// Coordinator -> participants (or self-broadcast on error): roll back.
     Abort {
+        /// Correlation id.
+        update_id: UpdateId,
+    },
+    /// Coordinator -> participants: prepare a REVERSE migration (D3 rollback).
+    ///
+    /// Asks each participant to confirm it can revert `module` to its `old`
+    /// generation (the prior version is still present in the two-version
+    /// registry) AND that the reverse migration is possible. A participant with
+    /// no `old` generation to revert to, or one that cannot reverse-migrate,
+    /// votes `{error, Reason}` -- the rollback fails loud rather than leaving a
+    /// half-rolled-back cluster.
+    RollbackPrepare {
+        /// Per-update correlation id (a fresh id for the rollback).
+        update_id: UpdateId,
+        /// The module to revert to its prior generation.
+        module: String,
+        /// The migration-function name to drive the down-migration
+        /// (`code_change({down, Vsn}, State, Extra)`), or `None` == `undefined`.
+        migration_fn: Option<String>,
+    },
+    /// Coordinator -> participants: all confirmed; perform the reverse swap.
+    RollbackCommit {
         /// Correlation id.
         update_id: UpdateId,
     },
@@ -174,6 +213,26 @@ pub fn encode_message(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> Te
         ])),
         ClusterReloadMsg::Abort { update_id } => Term(Repr::Tuple(vec![
             atom(TAG_ABORT),
+            update_id_term(*update_id),
+        ])),
+        ClusterReloadMsg::RollbackPrepare {
+            update_id,
+            module,
+            migration_fn,
+        } => {
+            let migration = match migration_fn {
+                Some(name) => atom(name),
+                None => atom(ATOM_UNDEFINED),
+            };
+            Term(Repr::Tuple(vec![
+                atom(TAG_ROLLBACK_PREPARE),
+                update_id_term(*update_id),
+                atom(module),
+                migration,
+            ]))
+        }
+        ClusterReloadMsg::RollbackCommit { update_id } => Term(Repr::Tuple(vec![
+            atom(TAG_ROLLBACK_COMMIT),
             update_id_term(*update_id),
         ])),
     }
@@ -277,6 +336,35 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
         TAG_ABORT => {
             let update_id = decode_unary_id(elems, TAG_ABORT)?;
             Ok(ClusterReloadMsg::Abort { update_id })
+        }
+        TAG_ROLLBACK_PREPARE => {
+            if elems.len() != 4 {
+                return Err(MsgDecodeError::Malformed {
+                    tag: TAG_ROLLBACK_PREPARE,
+                    detail: "expected 4-tuple {tag, id, module, migration}",
+                });
+            }
+            let update_id = decode_update_id(&elems[1], TAG_ROLLBACK_PREPARE)?;
+            let module = decode_atom_str(&elems[2], TAG_ROLLBACK_PREPARE, "module")?;
+            let migration_fn = match &elems[3].0 {
+                Repr::Atom(idx) if idx.atom().as_str() == ATOM_UNDEFINED => None,
+                Repr::Atom(idx) => Some(idx.atom().as_str().to_string()),
+                _ => {
+                    return Err(MsgDecodeError::Malformed {
+                        tag: TAG_ROLLBACK_PREPARE,
+                        detail: "migration element must be an atom (fn name or undefined)",
+                    });
+                }
+            };
+            Ok(ClusterReloadMsg::RollbackPrepare {
+                update_id,
+                module,
+                migration_fn,
+            })
+        }
+        TAG_ROLLBACK_COMMIT => {
+            let update_id = decode_unary_id(elems, TAG_ROLLBACK_COMMIT)?;
+            Ok(ClusterReloadMsg::RollbackCommit { update_id })
         }
         _ => Err(MsgDecodeError::NotAClusterReloadMessage),
     }
@@ -393,6 +481,29 @@ mod tests {
     #[test]
     fn abort_roundtrips() {
         roundtrip(ClusterReloadMsg::Abort { update_id: 42 });
+    }
+
+    #[test]
+    fn rollback_prepare_roundtrips() {
+        roundtrip(ClusterReloadMsg::RollbackPrepare {
+            update_id: 11,
+            module: "my_mod".to_string(),
+            migration_fn: Some("migrate".to_string()),
+        });
+    }
+
+    #[test]
+    fn rollback_prepare_without_migration_roundtrips() {
+        roundtrip(ClusterReloadMsg::RollbackPrepare {
+            update_id: 12,
+            module: "my_mod".to_string(),
+            migration_fn: None,
+        });
+    }
+
+    #[test]
+    fn rollback_commit_roundtrips() {
+        roundtrip(ClusterReloadMsg::RollbackCommit { update_id: 13 });
     }
 
     #[test]

@@ -1,5 +1,27 @@
 //! `dreamvm-code-server-cluster`: cross-node hot code reload via a two-phase
-//! commit (2PC) protocol -- the v0.5 D2 chunk.
+//! commit (2PC) protocol -- the v0.5 D2 + D3 chunks.
+//!
+//! D2 ships the forward-reload 2PC base (prepare/commit/abort + bounded-prepare
+//! self-abort). D3 adds, on top of the same machine:
+//!
+//! - **Canary routing / per-process version pin.** A process running old code at
+//!   reload time stays on the OLD generation until it naturally transitions
+//!   (fully-qualified call / `code_change`), exactly per BEAM. The pin is
+//!   expressed through the existing two-version generation model -- the registry
+//!   retains `old` across a commit -- plus an additive `Process::pinned_code_gen`
+//!   field the driver sets; the machine never force-migrates an in-flight
+//!   process.
+//! - **Rollback (reverse 2PC).** [`ClusterReload::submit_rollback`] runs a second
+//!   2PC that re-promotes the prior generation (`old` -> `curr`) via
+//!   [`dreamvm_code_server::CodeServer::rollback_to_old`]. The old generation is
+//!   still present until purged, so rollback is a swap, not a re-distribution.
+//! - **Reverse-migration enforcement.** A rollback whose target node has no prior
+//!   generation to revert to (so a down-migration is structurally impossible)
+//!   FAILS LOUD: the participant emits [`ClusterReloadAction::ReverseMigrationFailed`]
+//!   and votes error, aborting the whole rollback rather than half-reverting.
+//! - **Purge-state gate at prepare (closes D2's `NotPurged` hole).** Both forward
+//!   and rollback prepares take a [`SlotStatus`] from the driver so a `prepared`
+//!   vote genuinely implies the per-node commit can install.
 //!
 //! # What this crate is
 //!
@@ -97,5 +119,6 @@ pub use codec::{
     encode_message,
 };
 pub use machine::{
-    ClusterReload, ClusterReloadAction, ClusterReloadConfig, ClusterReloadError, Role, UpdateId,
+    ClusterReload, ClusterReloadAction, ClusterReloadConfig, ClusterReloadError,
+    CodeChangeDirection, Role, SlotStatus, UpdateId,
 };

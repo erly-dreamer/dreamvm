@@ -28,7 +28,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{CodeServer, LoadResult};
 use dreamvm_code_server_cluster::{
     ClusterReload, ClusterReloadAction, ClusterReloadConfig, ClusterReloadMsg, PrepareResult,
-    decode_message, encode_message,
+    SlotStatus, decode_message, encode_message,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_loader::ModuleRepr;
@@ -118,21 +118,31 @@ fn full_2pc_prepare_commit_installs_new_version_on_both_participants() {
     // The coordinator node is also a participant: it stages its own copy. We
     // model that with a separate participant machine for a@h.
     let mut part_a = ClusterReload::new("a@h", ClusterReloadConfig::default());
-    let a_actions = part_a.on_message(prepare_msg.clone(), "a@h", now);
+    let a_actions = part_a.on_message(prepare_msg.clone(), "a@h", now, SlotStatus::Ready);
     let a_reply = expect_prepared_ok(&a_actions, "a@h");
 
     // --- b@h handles prepare: validates the real .beam, stages, replies ok. ---
-    let b_actions = part_b.on_message(prepare_msg, "a@h", now);
+    let b_actions = part_b.on_message(prepare_msg, "a@h", now, SlotStatus::Ready);
     let b_reply = expect_prepared_ok(&b_actions, "b@h");
 
     // --- Coordinator tallies both prepared replies. ---
     assert!(
         coord
-            .on_message(wire_roundtrip(&a_reply, &atom_table), "a@h", now)
+            .on_message(
+                wire_roundtrip(&a_reply, &atom_table),
+                "a@h",
+                now,
+                SlotStatus::Ready
+            )
             .is_empty(),
         "one of two prepared: no commit yet"
     );
-    let commit_actions = coord.on_message(wire_roundtrip(&b_reply, &atom_table), "b@h", now);
+    let commit_actions = coord.on_message(
+        wire_roundtrip(&b_reply, &atom_table),
+        "b@h",
+        now,
+        SlotStatus::Ready,
+    );
     let commit_msg = expect_single_broadcast(&commit_actions);
     assert!(
         matches!(commit_msg, ClusterReloadMsg::Commit { update_id: 1 }),
@@ -143,10 +153,10 @@ fn full_2pc_prepare_commit_installs_new_version_on_both_participants() {
     // --- Each participant handles commit: install + drive code_change. ---
     let commit_msg = wire_roundtrip(&commit_msg, &atom_table);
 
-    let a_commit = part_a.on_message(commit_msg.clone(), "a@h", now);
+    let a_commit = part_a.on_message(commit_msg.clone(), "a@h", now, SlotStatus::Ready);
     assert_commit_then_code_change(&a_commit, &mut cs_a);
 
-    let b_commit = part_b.on_message(commit_msg, "a@h", now);
+    let b_commit = part_b.on_message(commit_msg, "a@h", now, SlotStatus::Ready);
     assert_commit_then_code_change(&b_commit, &mut cs_b);
 
     // Both participants are idle and hold the new version as `curr` with v1 as
@@ -187,7 +197,7 @@ fn prepare_error_drives_coordinator_abort_and_participant_rollback() {
         bytecode: vec![0xff, 0x00, 0x13, 0x37], // not a BEAM file
         migration_fn: None,
     };
-    let b_actions = part_b.on_message(bad_prepare, "a@h", now);
+    let b_actions = part_b.on_message(bad_prepare, "a@h", now, SlotStatus::Ready);
     let reply = match &b_actions[..] {
         [ClusterReloadAction::ReplyToCoordinator { msg, .. }] => msg.clone(),
         other => panic!("expected a single prepared reply; got {other:?}"),
@@ -205,7 +215,7 @@ fn prepare_error_drives_coordinator_abort_and_participant_rollback() {
     assert!(part_b.is_idle(), "a failed prepare stages nothing");
 
     // Coordinator sees the error -> abort broadcast + own rollback, then idle.
-    let coord_actions = coord.on_message(reply, "b@h", now);
+    let coord_actions = coord.on_message(reply, "b@h", now, SlotStatus::Ready);
     assert!(
         matches!(
             coord_actions.as_slice(),
@@ -242,7 +252,7 @@ fn bounded_prepare_self_aborts_after_timeout() {
         bytecode: candidate_bytecode(),
         migration_fn: None,
     };
-    let actions = part.on_message(prepare, "a@h", start);
+    let actions = part.on_message(prepare, "a@h", start, SlotStatus::Ready);
     expect_prepared_ok(&actions, "b@h");
     assert!(!part.is_idle(), "participant is prepared, awaiting commit");
 
@@ -285,17 +295,246 @@ fn commit_after_self_abort_is_ignored() {
         },
         "a@h",
         start,
+        SlotStatus::Ready,
     );
     // Self-abort.
     let _ = part.tick(start + Duration::from_secs(1));
     assert!(part.is_idle());
 
     // A commit arriving late finds no staging -> no actions, nothing installed.
-    let late = part.on_message(ClusterReloadMsg::Commit { update_id: 4 }, "a@h", start);
+    let late = part.on_message(
+        ClusterReloadMsg::Commit { update_id: 4 },
+        "a@h",
+        start,
+        SlotStatus::Ready,
+    );
     assert!(late.is_empty(), "late commit after self-abort is a no-op");
     assert!(
         cs.entry(&module_atom()).is_none(),
         "nothing installed by a no-op commit"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// D3 canary routing: an in-flight process stays on OLD code across a reload.
+// ---------------------------------------------------------------------------
+
+/// Proves the canary-pin invariant at the registry + state-machine level: after
+/// a hot reload commits, the prior generation is STILL present (`old`), so a
+/// process mid-execution that is pinned to the old generation keeps resolving
+/// against it -- it is not force-migrated. This is the per-node mechanic the
+/// LiveView-sessions-survive bar rests on; the live 3-node session assertion is
+/// G1's (it needs real OS processes + a real LiveView WebSocket).
+#[test]
+fn in_flight_process_stays_on_old_generation_across_a_reload() {
+    use dreamvm_process::CodePin;
+
+    let now = Instant::now();
+    let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
+    let mut cs = CodeServer::new();
+    preload_v1(&mut cs); // v1 is curr
+
+    // Model a process that is mid-execution in v1 at reload time. The driver
+    // pins it to the OLD generation; BEAM keeps it on old code until it makes a
+    // fully-qualified call. We assert the pin names the module and the registry
+    // retains old after the swap.
+    let atom_table = AtomTable::default();
+    let pin = CodePin {
+        module: atom_table.intern(MODULE).expect("intern"),
+    };
+    assert_eq!(pin.module.atom().as_str(), MODULE, "pin names the module");
+
+    // Prepare + commit a forward reload (slot is Ready: only curr, old is free).
+    let prepare = ClusterReloadMsg::Prepare {
+        update_id: 1,
+        module: MODULE.to_string(),
+        bytecode: candidate_bytecode(),
+        migration_fn: None,
+    };
+    expect_prepared_ok(
+        &part.on_message(prepare, "a@h", now, SlotStatus::Ready),
+        "b@h",
+    );
+    let commit = part.on_message(
+        ClusterReloadMsg::Commit { update_id: 1 },
+        "a@h",
+        now,
+        SlotStatus::Ready,
+    );
+    assert_commit_then_code_change(&commit, &mut cs);
+
+    // After commit: v2 is curr, v1 is retained as `old`. A process pinned to the
+    // old generation can therefore still resolve its code -- it was NOT purged
+    // out from under the in-flight process. This is the canary window.
+    let entry = cs.entry(&module_atom()).expect("module registered");
+    assert!(entry.curr.is_some(), "v2 is the new current generation");
+    assert!(
+        entry.old.is_some(),
+        "v1 must remain as `old` so a pinned in-flight process keeps running it"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// D3 rollback (reverse 2PC): re-promote the prior generation on a real registry.
+// ---------------------------------------------------------------------------
+
+/// Drives a forward reload to commit (v1->v2), then a rollback that re-promotes
+/// v1 in a REAL `CodeServer`. Proves the reverse 2PC installs through the
+/// two-version swap, not a re-distribution of bytecode.
+#[test]
+fn full_rollback_re_promotes_the_prior_generation() {
+    use dreamvm_code_server::RollbackResult;
+
+    let now = Instant::now();
+    let atom_table = Arc::new(AtomTable::default());
+    let mut coord = ClusterReload::new("a@h", ClusterReloadConfig::default());
+    let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
+    let mut cs = CodeServer::new();
+    preload_v1(&mut cs);
+
+    // --- Forward reload to commit so the node holds curr=v2, old=v1. ---
+    let prepare = ClusterReloadMsg::Prepare {
+        update_id: 1,
+        module: MODULE.to_string(),
+        bytecode: candidate_bytecode(),
+        migration_fn: None,
+    };
+    expect_prepared_ok(
+        &part.on_message(prepare, "a@h", now, SlotStatus::Ready),
+        "b@h",
+    );
+    let commit = part.on_message(
+        ClusterReloadMsg::Commit { update_id: 1 },
+        "a@h",
+        now,
+        SlotStatus::Ready,
+    );
+    assert_commit_then_code_change(&commit, &mut cs);
+    let v2_curr = cs.lookup_current(&module_atom()).expect("v2 is curr");
+
+    // --- Rollback: coordinator submits a reverse 2PC. ---
+    let rb_actions = coord
+        .submit_rollback(2, MODULE, None, vec!["b@h".to_string()])
+        .expect("submit_rollback");
+    let rb_prepare = wire_roundtrip(&expect_single_broadcast(&rb_actions), &atom_table);
+
+    // The participant has an `old` (v1) to revert to, so its slot is Ready.
+    let rb_reply = expect_prepared_ok(
+        &part.on_message(rb_prepare, "a@h", now, SlotStatus::Ready),
+        "b@h",
+    );
+    let rb_commit_msg = expect_single_broadcast(&coord.on_message(
+        wire_roundtrip(&rb_reply, &atom_table),
+        "b@h",
+        now,
+        SlotStatus::Ready,
+    ));
+    assert!(
+        matches!(
+            rb_commit_msg,
+            ClusterReloadMsg::RollbackCommit { update_id: 2 }
+        ),
+        "all prepared on a rollback -> rollback_commit; got {rb_commit_msg:?}"
+    );
+
+    // --- Participant applies the rollback commit against the real registry. ---
+    let rb_commit = part.on_message(
+        wire_roundtrip(&rb_commit_msg, &atom_table),
+        "a@h",
+        now,
+        SlotStatus::Ready,
+    );
+    match rb_commit.as_slice() {
+        [
+            ClusterReloadAction::RollbackCommit { module, .. },
+            ClusterReloadAction::DriveCodeChange {
+                direction: dreamvm_code_server_cluster::CodeChangeDirection::Down,
+                ..
+            },
+        ] => {
+            assert_eq!(module, MODULE);
+            // Driver leg: re-promote old -> curr.
+            assert_eq!(
+                cs.rollback_to_old(&module_atom()),
+                RollbackResult::RolledBack
+            );
+        }
+        other => panic!("expected [RollbackCommit, DriveCodeChange(Down)]; got {other:?}"),
+    }
+
+    // curr is v1 again; old is empty.
+    let restored = cs
+        .lookup_current(&module_atom())
+        .expect("v1 restored as curr");
+    assert!(
+        !Arc::ptr_eq(&restored, &v2_curr),
+        "after rollback, curr is no longer v2"
+    );
+    assert!(
+        cs.entry(&module_atom()).unwrap().old.is_none(),
+        "old slot empty after re-promotion"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// D3 reverse-migration enforcement: a downgrade with no prior generation fails
+// loud rather than silently corrupting the cluster.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rollback_with_no_prior_generation_fails_loud() {
+    use dreamvm_code_server::RollbackResult;
+
+    let now = Instant::now();
+    let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
+    let mut cs = CodeServer::new();
+    preload_v1(&mut cs); // only curr=v1, no old -- nothing to revert to
+
+    // The driver computes the slot status from the registry: no `old`, so a
+    // rollback's reverse migration is structurally impossible -> Blocked.
+    let old_present = cs.entry(&module_atom()).unwrap().old.is_some();
+    let slot = if old_present {
+        SlotStatus::Ready
+    } else {
+        SlotStatus::Blocked
+    };
+    assert_eq!(slot, SlotStatus::Blocked, "no old generation to revert to");
+
+    let actions = part.on_message(
+        ClusterReloadMsg::RollbackPrepare {
+            update_id: 9,
+            module: MODULE.to_string(),
+            migration_fn: None,
+        },
+        "a@h",
+        now,
+        slot,
+    );
+    // Must fail loud (ReverseMigrationFailed) AND vote error so the coordinator
+    // aborts the whole rollback.
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [
+                ClusterReloadAction::ReverseMigrationFailed { reason, .. },
+                ClusterReloadAction::ReplyToCoordinator {
+                    msg: ClusterReloadMsg::Prepared { result: PrepareResult::Error(_), .. },
+                    ..
+                },
+            ] if reason == "no_reverse_migration"
+        ),
+        "no prior generation must fail loud + vote error; got {actions:?}"
+    );
+    assert!(part.is_idle(), "a rejected rollback stages nothing");
+
+    // Belt-and-braces: the registry itself reports nothing to roll back to.
+    assert_eq!(
+        cs.rollback_to_old(&module_atom()),
+        RollbackResult::NoPriorGeneration
+    );
+    assert!(
+        cs.is_loaded(&module_atom()),
+        "the broken state is left intact (curr untouched) -- not silently corrupted"
     );
 }
 

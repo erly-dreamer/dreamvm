@@ -132,7 +132,8 @@ pub enum ClusterReloadAction {
         repr: Arc<ModuleRepr>,
         /// The raw `.beam` bytes (retained for `module_info` / re-staging).
         bytecode: Vec<u8>,
-        /// Optional migration-function name carried from the prepare (D3 seam).
+        /// Optional migration-function name carried from the prepare, used to
+        /// drive `code_change` (and the reverse migration on a rollback).
         migration_fn: Option<String>,
     },
     /// After a successful [`ClusterReloadAction::Commit`], drive the sys-protocol
@@ -148,6 +149,32 @@ pub enum ClusterReloadAction {
         /// The `Extra` term passed to `code_change/3` (the migration tag); the
         /// `MigrationFn` from the prepare, or `undefined`.
         migration_fn: Option<String>,
+        /// Whether this is a forward upgrade or a reverse (downgrade) migration.
+        ///
+        /// For [`CodeChangeDirection::Down`] the driver passes `OldVsn =
+        /// {down, Vsn}` to `code_change/3`, matching OTP's downgrade convention
+        /// (`gen_server.erl::system_code_change/4` -> `Module:code_change/3` with
+        /// `OldVsn :: term() | {down, term()}`). A callback that returns anything
+        /// other than `{ok, NewState}` REJECTS the migration; the driver MUST
+        /// surface that loudly (see [`ClusterReloadAction::ReverseMigrationFailed`]).
+        direction: CodeChangeDirection,
+    },
+    /// D3 rollback commit: re-promote the prior generation of `module` in the
+    /// two-version registry (`CodeServer::rollback_to_old`), reversing a prior
+    /// hot-reload upgrade. Emitted on a `rollback_commit`, paired with a
+    /// [`ClusterReloadAction::DriveCodeChange`] in the `Down` direction.
+    ///
+    /// The driver MUST check the [`dreamvm_code_server::RollbackResult`]: a
+    /// `NoPriorGeneration` means there was nothing to roll back to and the
+    /// rollback FAILED -- the driver surfaces it loudly rather than leaving the
+    /// node on the broken current version. (The prepare phase already votes
+    /// against this case, so by commit it should not occur; the driver-side check
+    /// is the belt-and-braces invariant.)
+    RollbackCommit {
+        /// The module whose prior generation is re-promoted.
+        module: String,
+        /// The down-migration function name, or `None` == `undefined`.
+        migration_fn: Option<String>,
     },
     /// Drop the staged candidate for `update_id` and release the slot (abort or
     /// bounded-prepare self-abort). No registry mutation -- nothing was
@@ -156,6 +183,33 @@ pub enum ClusterReloadAction {
         /// The update being rolled back.
         update_id: UpdateId,
     },
+    /// A rollback could not be reverse-migrated and was REJECTED loud (D3).
+    ///
+    /// Emitted by a participant when a `rollback_prepare` cannot be honoured: the
+    /// node has no `old` generation to revert to (so a reverse migration is
+    /// structurally impossible). Per the resilience doc, a non-reverse-migratable
+    /// downgrade must fail loudly rather than silently leaving the cluster in a
+    /// half-rolled-back state. The driver logs/raises on this; the participant
+    /// also replies `{error, Reason}` so the coordinator aborts the whole
+    /// rollback.
+    ReverseMigrationFailed {
+        /// The update (rollback) that was rejected.
+        update_id: UpdateId,
+        /// The module that could not be reverse-migrated.
+        module: String,
+        /// Why the reverse migration is impossible (atom-friendly).
+        reason: String,
+    },
+}
+
+/// Which direction a `code_change/3` drive runs: a forward upgrade or a reverse
+/// (downgrade) migration. See [`ClusterReloadAction::DriveCodeChange`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeChangeDirection {
+    /// Forward upgrade: `OldVsn` is the prior version term.
+    Up,
+    /// Reverse downgrade: `OldVsn` is `{down, Vsn}` (OTP downgrade convention).
+    Down,
 }
 
 /// Errors from driving the state machine.
@@ -168,17 +222,80 @@ pub enum ClusterReloadError {
     AlreadyInFlight(UpdateId),
 }
 
+/// The per-node code-slot status the driver supplies at prepare time.
+///
+/// This is what closes D2's commit-time `NotPurged` partial-commit hole: the
+/// participant validates not just that the candidate *decodes* but that the
+/// per-node install can actually commit. The driver queries its `CodeServer`
+/// ([`dreamvm_code_server::CodeServer::can_load`] for a forward reload,
+/// the presence of an `old` generation for a rollback) and passes the verdict
+/// in. A `prepared` vote then truly implies "this node can commit" -- the 2PC
+/// safety property holds.
+///
+/// `ClusterReload` is sans-io and holds no `CodeServer` reference, so the slot
+/// status must be supplied by the driver; this enum is that injection point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotStatus {
+    /// The target module slot can accept the operation:
+    /// - forward reload: `CodeServer::can_load` is true (the `old` slot is free,
+    ///   so the install will not `NotPurged`);
+    /// - rollback: an `old` generation is present to revert to.
+    Ready,
+    /// The target slot cannot accept the operation:
+    /// - forward reload: both `curr` and `old` are occupied (commit would
+    ///   `NotPurged`); the participant votes `{error, not_purged}`;
+    /// - rollback: no `old` generation to revert to; the participant votes
+    ///   `{error, no_reverse_migration}` and emits `ReverseMigrationFailed`.
+    Blocked,
+}
+
+/// What a staged (prepared) participant is committed to do.
+#[derive(Debug, Clone)]
+enum StagedKind {
+    /// A forward reload: the validated candidate to install on commit.
+    Forward {
+        repr: Arc<ModuleRepr>,
+        bytecode: Vec<u8>,
+    },
+    /// A reverse migration (rollback): re-promote the prior generation on commit.
+    /// No candidate bytecode -- the `old` generation is already in the registry.
+    Rollback,
+}
+
+/// The payload-free discriminant of [`StagedKind`], used to match a `commit` to
+/// a forward staging and a `rollback_commit` to a rollback staging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagedKindTag {
+    Forward,
+    Rollback,
+}
+
 /// The validated candidate a participant holds between prepare and commit.
 #[derive(Debug, Clone)]
 struct Staged {
     module: String,
-    repr: Arc<ModuleRepr>,
-    bytecode: Vec<u8>,
     migration_fn: Option<String>,
+    kind: StagedKind,
     /// The coordinator node that sent the `prepare`. Retained so a participant
     /// can fast-path self-abort when *that* node goes down (the bounded-prepare
     /// timer remains the catch-all for losses it cannot attribute).
     coordinator: Option<String>,
+}
+
+impl Staged {
+    fn kind_tag(&self) -> StagedKindTag {
+        match self.kind {
+            StagedKind::Forward { .. } => StagedKindTag::Forward,
+            StagedKind::Rollback => StagedKindTag::Rollback,
+        }
+    }
+}
+
+/// Whether a coordinating instance is driving a forward reload or a rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoordKind {
+    Forward,
+    Rollback,
 }
 
 /// The per-update phase, distinct per role.
@@ -194,6 +311,10 @@ enum Phase {
     /// participant's staging. The coordinator only tracks the tally.
     Coordinating {
         update_id: UpdateId,
+        /// Whether this coordination drives a forward reload or a reverse
+        /// rollback -- determines whether all-prepared broadcasts a `commit` or a
+        /// `rollback_commit`.
+        kind: CoordKind,
         /// PEER node names we expect a `prepared` from -- the connected
         /// participants the `prepare` was broadcast to. This does NOT include
         /// the coordinator's own node: a coordinating instance never self-stages
@@ -282,6 +403,7 @@ impl ClusterReload {
         let module = module.into();
         self.phase = Phase::Coordinating {
             update_id,
+            kind: CoordKind::Forward,
             expected,
             prepared_ok: Vec::new(),
         };
@@ -295,6 +417,48 @@ impl ClusterReload {
         }])
     }
 
+    /// Submit a cluster-wide ROLLBACK as the coordinator: broadcast a
+    /// `rollback_prepare` (D3 reverse 2PC).
+    ///
+    /// Use this to undo a hot reload that was committed cluster-wide but must be
+    /// reverted (a post-commit failure signal, or an operator/automated
+    /// rollback). The prior generation is still present in every node's
+    /// two-version registry (until purged), so the rollback re-promotes `old` ->
+    /// `curr` rather than re-distributing bytecode. `migration_fn` names the
+    /// down-migration (`code_change({down, Vsn}, State, Extra)`).
+    ///
+    /// `expected` is the set of PEER participant nodes, same contract as
+    /// [`submit`](Self::submit). `update_id` MUST be fresh (a rollback is a new
+    /// 2PC update, not a re-use of the forward update's id).
+    ///
+    /// Returns the rollback-prepare broadcast, or
+    /// [`ClusterReloadError::AlreadyInFlight`] if an update is already running.
+    pub fn submit_rollback(
+        &mut self,
+        update_id: UpdateId,
+        module: impl Into<String>,
+        migration_fn: Option<String>,
+        expected: Vec<String>,
+    ) -> Result<Vec<ClusterReloadAction>, ClusterReloadError> {
+        if let Some(in_flight) = self.in_flight_id() {
+            return Err(ClusterReloadError::AlreadyInFlight(in_flight));
+        }
+        let module = module.into();
+        self.phase = Phase::Coordinating {
+            update_id,
+            kind: CoordKind::Rollback,
+            expected,
+            prepared_ok: Vec::new(),
+        };
+        Ok(vec![ClusterReloadAction::Broadcast {
+            msg: ClusterReloadMsg::RollbackPrepare {
+                update_id,
+                module,
+                migration_fn,
+            },
+        }])
+    }
+
     // -----------------------------------------------------------------------
     // Inbound message dispatch (both roles)
     // -----------------------------------------------------------------------
@@ -303,12 +467,17 @@ impl ClusterReload {
     ///
     /// `from_node` is the peer the message arrived from (for `prepare` it is the
     /// coordinator we must reply to). `now` is the current monotonic time, used
-    /// to arm the participant's bounded-prepare deadline.
+    /// to arm the participant's bounded-prepare deadline. `slot` is the driver's
+    /// per-node code-slot status for the target module (see [`SlotStatus`]); it
+    /// gates the prepare votes (forward + rollback) so that a `prepared` reply
+    /// truly implies the per-node commit can succeed. For non-prepare messages
+    /// (`prepared`, `commit`, `abort`, `rollback_commit`) `slot` is ignored.
     pub fn on_message(
         &mut self,
         msg: ClusterReloadMsg,
         from_node: &str,
         now: Instant,
+        slot: SlotStatus,
     ) -> Vec<ClusterReloadAction> {
         match msg {
             ClusterReloadMsg::Prepare {
@@ -316,7 +485,15 @@ impl ClusterReload {
                 module,
                 bytecode,
                 migration_fn,
-            } => self.on_prepare(update_id, module, bytecode, migration_fn, from_node, now),
+            } => self.on_prepare(
+                update_id,
+                module,
+                bytecode,
+                migration_fn,
+                from_node,
+                now,
+                slot,
+            ),
             ClusterReloadMsg::Prepared {
                 update_id,
                 from_node: replier,
@@ -324,16 +501,27 @@ impl ClusterReload {
             } => self.on_prepared(update_id, &replier, result),
             ClusterReloadMsg::Commit { update_id } => self.on_commit(update_id),
             ClusterReloadMsg::Abort { update_id } => self.on_abort(update_id),
+            ClusterReloadMsg::RollbackPrepare {
+                update_id,
+                module,
+                migration_fn,
+            } => self.on_rollback_prepare(update_id, module, migration_fn, from_node, now, slot),
+            ClusterReloadMsg::RollbackCommit { update_id } => self.on_rollback_commit(update_id),
         }
     }
 
     /// Participant: validate + stage the candidate, reply `prepared`.
     ///
-    /// Validation decodes the bytecode via [`dreamvm_loader::parse_beam`]; a
-    /// decode failure replies `{error, Reason}` and stages nothing (which drives
-    /// the coordinator's abort). A name mismatch (the bytecode's own module name
-    /// does not match the announced `module`) is also rejected -- a participant
-    /// must not stage a module under the wrong name.
+    /// Validation has two gates:
+    /// 1. The bytecode decodes via [`dreamvm_loader::parse_beam`] and its own
+    ///    module name matches the announced `module` (a decode failure or
+    ///    name mismatch replies `{error, _}` and stages nothing).
+    /// 2. The per-node code slot can actually commit ([`SlotStatus::Ready`]).
+    ///    A [`SlotStatus::Blocked`] slot (both `curr` and `old` occupied) would
+    ///    `NotPurged` at commit, so the participant votes `{error, not_purged}`
+    ///    *before* staging -- closing the D2 commit-time partial-commit hole so a
+    ///    `prepared` vote genuinely implies "this node can commit".
+    #[allow(clippy::too_many_arguments)]
     fn on_prepare(
         &mut self,
         update_id: UpdateId,
@@ -342,6 +530,7 @@ impl ClusterReload {
         migration_fn: Option<String>,
         coordinator_node: &str,
         now: Instant,
+        slot: SlotStatus,
     ) -> Vec<ClusterReloadAction> {
         // Serialise: if already busy with another update, reject this prepare so
         // the coordinator aborts rather than half-preparing across the cluster.
@@ -349,6 +538,13 @@ impl ClusterReload {
             && in_flight != update_id
         {
             return vec![self.reply_error(update_id, coordinator_node, "busy_with_another_update")];
+        }
+
+        // Gate 2 (purge-state): a blocked slot cannot commit; reject before
+        // staging. This is what makes `prepared` imply can-commit (closes the
+        // D2 NotPurged partial-commit hazard).
+        if slot == SlotStatus::Blocked {
+            return vec![self.reply_error(update_id, coordinator_node, "not_purged")];
         }
 
         match dreamvm_loader::parse_beam(&bytecode) {
@@ -363,9 +559,11 @@ impl ClusterReload {
                 }
                 let staged = Staged {
                     module: module.clone(),
-                    repr: Arc::new(repr),
-                    bytecode,
                     migration_fn,
+                    kind: StagedKind::Forward {
+                        repr: Arc::new(repr),
+                        bytecode,
+                    },
                     coordinator: Some(coordinator_node.to_string()),
                 };
                 self.phase = Phase::Prepared {
@@ -386,6 +584,65 @@ impl ClusterReload {
         }
     }
 
+    /// Participant: validate the reverse migration and stage a rollback.
+    ///
+    /// A rollback reverts `module` to its `old` generation (still present in the
+    /// two-version registry). The validation gate is [`SlotStatus`]: `Ready`
+    /// means an `old` generation is present to revert to; `Blocked` means there
+    /// is none, so the reverse migration is structurally impossible. Per the
+    /// resilience doc a non-reverse-migratable downgrade must FAIL LOUD -- the
+    /// participant emits [`ClusterReloadAction::ReverseMigrationFailed`] AND
+    /// replies `{error, no_reverse_migration}` so the coordinator aborts the
+    /// whole rollback rather than half-reverting the cluster.
+    fn on_rollback_prepare(
+        &mut self,
+        update_id: UpdateId,
+        module: String,
+        migration_fn: Option<String>,
+        coordinator_node: &str,
+        now: Instant,
+        slot: SlotStatus,
+    ) -> Vec<ClusterReloadAction> {
+        if let Some(in_flight) = self.in_flight_id()
+            && in_flight != update_id
+        {
+            return vec![self.reply_error(update_id, coordinator_node, "busy_with_another_update")];
+        }
+
+        if slot == SlotStatus::Blocked {
+            // No prior generation to revert to: the downgrade cannot happen.
+            // Fail loud (an explicit action) and vote error to abort the rollback.
+            return vec![
+                ClusterReloadAction::ReverseMigrationFailed {
+                    update_id,
+                    module,
+                    reason: "no_reverse_migration".to_string(),
+                },
+                self.reply_error(update_id, coordinator_node, "no_reverse_migration"),
+            ];
+        }
+
+        let staged = Staged {
+            module,
+            migration_fn,
+            kind: StagedKind::Rollback,
+            coordinator: Some(coordinator_node.to_string()),
+        };
+        self.phase = Phase::Prepared {
+            update_id,
+            staged,
+            deadline: now + self.config.prepare_timeout,
+        };
+        vec![ClusterReloadAction::ReplyToCoordinator {
+            coordinator_node: coordinator_node.to_string(),
+            msg: ClusterReloadMsg::Prepared {
+                update_id,
+                from_node: self.local_node.clone(),
+                result: PrepareResult::Prepared,
+            },
+        }]
+    }
+
     /// Coordinator: tally a `prepared` reply. On the first error, abort; once
     /// every expected node has replied `ok`, commit.
     fn on_prepared(
@@ -396,9 +653,9 @@ impl ClusterReload {
     ) -> Vec<ClusterReloadAction> {
         let Phase::Coordinating {
             update_id: coord_id,
+            kind,
             expected,
             prepared_ok,
-            ..
         } = &mut self.phase
         else {
             // Not coordinating (or already committed/aborted) -- a late/duplicate
@@ -408,10 +665,14 @@ impl ClusterReload {
         if *coord_id != update_id {
             return Vec::new(); // stale reply for a previous update
         }
+        let kind = *kind;
 
         match result {
             PrepareResult::Error(_) => {
-                // Any participant failed -> abort the whole update.
+                // Any participant failed -> abort the whole update. For a rollback
+                // this means the reverse migration could not be honoured on some
+                // node (it voted `no_reverse_migration`): abort loud, do not leave
+                // a half-rolled-back cluster.
                 self.phase = Phase::Idle;
                 vec![
                     ClusterReloadAction::Broadcast {
@@ -424,13 +685,15 @@ impl ClusterReload {
                 if !prepared_ok.iter().any(|n| n == replier) {
                     prepared_ok.push(replier.to_string());
                 }
-                // All expected nodes prepared? -> commit.
+                // All expected nodes prepared? -> commit (forward or rollback).
                 let all_prepared = expected.iter().all(|n| prepared_ok.contains(n));
                 if all_prepared {
                     self.phase = Phase::Idle;
-                    vec![ClusterReloadAction::Broadcast {
-                        msg: ClusterReloadMsg::Commit { update_id },
-                    }]
+                    let msg = match kind {
+                        CoordKind::Forward => ClusterReloadMsg::Commit { update_id },
+                        CoordKind::Rollback => ClusterReloadMsg::RollbackCommit { update_id },
+                    };
+                    vec![ClusterReloadAction::Broadcast { msg }]
                 } else {
                     Vec::new()
                 }
@@ -438,38 +701,72 @@ impl ClusterReload {
         }
     }
 
-    /// Participant: install the staged candidate and drive `code_change`.
+    /// Participant: install the staged candidate and drive `code_change` (forward).
+    ///
+    /// Only honours a forward-staged candidate. A `commit` that finds a
+    /// rollback-staged participant (a protocol mix-up) is ignored -- the matching
+    /// `rollback_commit` is the right trigger.
     fn on_commit(&mut self, update_id: UpdateId) -> Vec<ClusterReloadAction> {
-        let Phase::Prepared {
-            update_id: prepared_id,
-            ..
-        } = &self.phase
-        else {
-            // No staging for this update (already committed/aborted, or never
-            // prepared) -- a duplicate/late commit. Ignore.
-            return Vec::new();
+        let staged = match self.take_prepared_for(update_id, StagedKindTag::Forward) {
+            Some(s) => s,
+            None => return Vec::new(),
         };
-        if *prepared_id != update_id {
-            return Vec::new();
-        }
-
-        let staged = match std::mem::replace(&mut self.phase, Phase::Idle) {
-            Phase::Prepared { staged, .. } => staged,
-            _ => unreachable!("matched Prepared above"),
+        let (repr, bytecode) = match staged.kind {
+            StagedKind::Forward { repr, bytecode } => (repr, bytecode),
+            StagedKind::Rollback => unreachable!("take_prepared_for(Forward) guarantees Forward"),
         };
-
         vec![
             ClusterReloadAction::Commit {
                 module: staged.module.clone(),
-                repr: staged.repr,
-                bytecode: staged.bytecode,
+                repr,
+                bytecode,
                 migration_fn: staged.migration_fn.clone(),
             },
             ClusterReloadAction::DriveCodeChange {
                 module: staged.module,
                 migration_fn: staged.migration_fn,
+                direction: CodeChangeDirection::Up,
             },
         ]
+    }
+
+    /// Participant: re-promote the prior generation and drive the reverse
+    /// `code_change` (D3 rollback commit). Only honours a rollback-staged
+    /// participant.
+    fn on_rollback_commit(&mut self, update_id: UpdateId) -> Vec<ClusterReloadAction> {
+        let staged = match self.take_prepared_for(update_id, StagedKindTag::Rollback) {
+            Some(s) => s,
+            None => return Vec::new(),
+        };
+        vec![
+            ClusterReloadAction::RollbackCommit {
+                module: staged.module.clone(),
+                migration_fn: staged.migration_fn.clone(),
+            },
+            ClusterReloadAction::DriveCodeChange {
+                module: staged.module,
+                migration_fn: staged.migration_fn,
+                direction: CodeChangeDirection::Down,
+            },
+        ]
+    }
+
+    /// Take the staged candidate iff this instance is `Prepared` for `update_id`
+    /// with a matching [`StagedKindTag`]; otherwise leave the phase untouched and
+    /// return `None` (a late/duplicate commit, or a forward/rollback mismatch).
+    fn take_prepared_for(&mut self, update_id: UpdateId, want: StagedKindTag) -> Option<Staged> {
+        let matches = matches!(
+            &self.phase,
+            Phase::Prepared { update_id: id, staged, .. }
+                if *id == update_id && staged.kind_tag() == want
+        );
+        if !matches {
+            return None;
+        }
+        match std::mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Prepared { staged, .. } => Some(staged),
+            _ => unreachable!("guarded by the matches! above"),
+        }
     }
 
     /// Participant: roll back the staged candidate.
@@ -527,8 +824,9 @@ impl ClusterReload {
                 // If the down node was expected and had not yet prepared, we can
                 // never complete. (If it had already prepared, OTP-style we still
                 // abort: a committed-but-now-gone node may diverge; presumed
-                // abort is the safe call at D2. D3 can refine to "commit the
-                // survivors" with canary routing.)
+                // abort is the deliberate, conservative choice. "Commit the
+                // survivors" is a separately-deferred feature, not implied by
+                // D3's canary routing.)
                 let was_expected = expected.iter().any(|n| n == down_node);
                 if was_expected {
                     let _ = prepared_ok; // tally no longer matters; we abort
@@ -810,5 +1108,224 @@ mod tests {
         let actions = m.on_nodedown("d@h"); // not in expected set
         assert!(actions.is_empty());
         assert!(!m.is_idle());
+    }
+
+    // -----------------------------------------------------------------------
+    // D3: purge-state gate at prepare (closes the D2 NotPurged hole)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn prepare_on_blocked_slot_votes_not_purged_without_staging() {
+        let now = Instant::now();
+        let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
+        // A blocked slot (both curr+old occupied on the driver's CodeServer) must
+        // reject at prepare -- before any bytecode decode -- so `prepared` truly
+        // implies can-commit. Bytecode here is irrelevant (we never reach decode).
+        let actions = part.on_message(
+            ClusterReloadMsg::Prepare {
+                update_id: 1,
+                module: "mod".to_string(),
+                bytecode: vec![0xff, 0x00],
+                migration_fn: None,
+            },
+            "a@h",
+            now,
+            SlotStatus::Blocked,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [ClusterReloadAction::ReplyToCoordinator {
+                msg: ClusterReloadMsg::Prepared {
+                    result: PrepareResult::Error(reason), ..
+                },
+                ..
+            }] if reason == "not_purged"
+        ));
+        assert!(part.is_idle(), "a blocked prepare stages nothing");
+    }
+
+    // -----------------------------------------------------------------------
+    // D3: rollback (reverse 2PC) coordinator + participant
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn submit_rollback_broadcasts_rollback_prepare() {
+        let mut m = coordinator("a@h");
+        let actions = m
+            .submit_rollback(
+                7,
+                "mod",
+                Some("migrate".to_string()),
+                vec!["b@h".to_string()],
+            )
+            .expect("submit_rollback");
+        assert!(matches!(
+            actions.as_slice(),
+            [ClusterReloadAction::Broadcast {
+                msg: ClusterReloadMsg::RollbackPrepare { update_id: 7, .. }
+            }]
+        ));
+        assert_eq!(m.role(), Some(Role::Coordinator));
+    }
+
+    #[test]
+    fn rollback_all_prepared_broadcasts_rollback_commit() {
+        let mut m = coordinator("a@h");
+        m.submit_rollback(7, "mod", None, vec!["b@h".to_string()])
+            .unwrap();
+        let actions = m.on_prepared(7, "b@h", PrepareResult::Prepared);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [ClusterReloadAction::Broadcast {
+                    msg: ClusterReloadMsg::RollbackCommit { update_id: 7 }
+                }]
+            ),
+            "all prepared on a rollback must broadcast rollback_commit, not commit; got {actions:?}"
+        );
+        assert!(m.is_idle());
+    }
+
+    #[test]
+    fn participant_rollback_prepare_ready_stages_and_replies_ok() {
+        let now = Instant::now();
+        let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
+        let actions = part.on_message(
+            ClusterReloadMsg::RollbackPrepare {
+                update_id: 7,
+                module: "mod".to_string(),
+                migration_fn: Some("migrate".to_string()),
+            },
+            "a@h",
+            now,
+            SlotStatus::Ready,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [ClusterReloadAction::ReplyToCoordinator {
+                msg: ClusterReloadMsg::Prepared {
+                    result: PrepareResult::Prepared,
+                    ..
+                },
+                ..
+            }]
+        ));
+        assert_eq!(part.role(), Some(Role::Participant));
+    }
+
+    #[test]
+    fn participant_rollback_commit_emits_rollback_commit_and_down_migration() {
+        let now = Instant::now();
+        let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
+        part.on_message(
+            ClusterReloadMsg::RollbackPrepare {
+                update_id: 7,
+                module: "mod".to_string(),
+                migration_fn: Some("migrate".to_string()),
+            },
+            "a@h",
+            now,
+            SlotStatus::Ready,
+        );
+        let actions = part.on_message(
+            ClusterReloadMsg::RollbackCommit { update_id: 7 },
+            "a@h",
+            now,
+            SlotStatus::Ready,
+        );
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [
+                    ClusterReloadAction::RollbackCommit { module, .. },
+                    ClusterReloadAction::DriveCodeChange {
+                        direction: CodeChangeDirection::Down, ..
+                    },
+                ] if module == "mod"
+            ),
+            "rollback commit must re-promote + drive a DOWN code_change; got {actions:?}"
+        );
+        assert!(part.is_idle());
+    }
+
+    #[test]
+    fn rollback_prepare_blocked_fails_loud_and_votes_error() {
+        let now = Instant::now();
+        let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
+        // No `old` generation to revert to -> reverse migration is impossible.
+        let actions = part.on_message(
+            ClusterReloadMsg::RollbackPrepare {
+                update_id: 7,
+                module: "mod".to_string(),
+                migration_fn: None,
+            },
+            "a@h",
+            now,
+            SlotStatus::Blocked,
+        );
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [
+                    ClusterReloadAction::ReverseMigrationFailed { reason, module, .. },
+                    ClusterReloadAction::ReplyToCoordinator {
+                        msg: ClusterReloadMsg::Prepared { result: PrepareResult::Error(e), .. },
+                        ..
+                    },
+                ] if reason == "no_reverse_migration" && e == "no_reverse_migration" && module == "mod"
+            ),
+            "a non-reverse-migratable rollback must fail loud + vote error; got {actions:?}"
+        );
+        assert!(part.is_idle(), "a rejected rollback stages nothing");
+    }
+
+    #[test]
+    fn coordinator_aborts_rollback_on_reverse_migration_error_vote() {
+        let mut m = coordinator("a@h");
+        m.submit_rollback(7, "mod", None, vec!["b@h".to_string()])
+            .unwrap();
+        let actions = m.on_prepared(
+            7,
+            "b@h",
+            PrepareResult::Error("no_reverse_migration".to_string()),
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                ClusterReloadAction::Broadcast {
+                    msg: ClusterReloadMsg::Abort { update_id: 7 }
+                },
+                ClusterReloadAction::Rollback { update_id: 7 },
+            ]
+        ));
+        assert!(m.is_idle());
+    }
+
+    #[test]
+    fn forward_commit_does_not_fire_a_rollback_staged_participant() {
+        let now = Instant::now();
+        let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
+        part.on_message(
+            ClusterReloadMsg::RollbackPrepare {
+                update_id: 7,
+                module: "mod".to_string(),
+                migration_fn: None,
+            },
+            "a@h",
+            now,
+            SlotStatus::Ready,
+        );
+        // A forward `commit` must not drive a rollback-staged participant.
+        let actions = part.on_message(
+            ClusterReloadMsg::Commit { update_id: 7 },
+            "a@h",
+            now,
+            SlotStatus::Ready,
+        );
+        assert!(
+            actions.is_empty(),
+            "forward commit on rollback staging is a no-op"
+        );
+        assert!(!part.is_idle(), "the rollback staging is left intact");
     }
 }

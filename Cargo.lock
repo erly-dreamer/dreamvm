@@ -954,6 +954,7 @@ dependencies = [
  "dreamvm-code-server",
  "dreamvm-ir",
  "dreamvm-loader",
+ "dreamvm-process",
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "erly-symbols",

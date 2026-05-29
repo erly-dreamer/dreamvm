@@ -120,7 +120,19 @@ D-tier (code loading + reload):
   and the `DreamNode::send_reg` directed-reply transport leg. The full
   live 3-node rolling-reload-no-dropped-session assertion is G1's. See
   `docs/crates/dreamvm-code-server-cluster.md`.
-- **D3** -- canary routing + rollback; LiveView-sessions-survive bar.
+- **D3** -- canary routing + rollback + reverse-migration enforcement;
+  LiveView-sessions-survive bar. [landed] Builds on D2's `dreamvm-code-server-
+  cluster`. Canary = per-process pin onto the OLD generation (additive
+  `Process::pinned_code_gen` field + the two-version registry retaining `old`
+  across a commit -- an in-flight process is not force-migrated). Rollback = a
+  reverse 2PC (`submit_rollback` -> `RollbackCommit` re-promotes `old` -> `curr`
+  via the new `CodeServer::rollback_to_old`). Reverse-migration enforcement =
+  fail loud (`ReverseMigrationFailed` + error vote) when a node has no prior
+  generation. Also CLOSED D2's commit-time `NotPurged` partial-commit hole by
+  threading the driver's `SlotStatus` into `on_message` so a forward prepare on a
+  not-purgeable slot votes `{error, not_purged}` before staging. The live
+  active-LiveView-session-across-rolling-reload assertion is G1's (needs 3 real OS
+  processes + a WebSocket). B1b merge seam: the single additive process field.
 
 K-tier:
 - **K1** -- reduction-accounting sub-project as one unit (per-BIF

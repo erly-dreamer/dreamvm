@@ -26,6 +26,9 @@ thiserror = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+# The D3 canary-pin integration test names `CodePin` (the additive per-process
+# pin field); a dev-only edge to the L6 process crate, well below this L9 crate.
+dreamvm-process = { path = "../dreamvm-process" }
 
 [lints]
 workspace = true
