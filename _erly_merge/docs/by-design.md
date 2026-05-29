@@ -1483,3 +1483,28 @@ shapes: `BlockingRpcError::Adapter` on the blocking side and
 `BlockingRpcError::NodeDown` (or `AsyncRpcError::NodeDown`) on the
 async side. Both are covered by mock-adapter sequencing tests in their
 respective crates.
+
+## Why can `send_blocking` surface `Closed` where it once surfaced `PeerNotResponding`?
+
+**Question.** `erly-erldist-blocking`'s `send_blocking` used to return the
+specific `Err(PeerNotResponding)` when the peer died mid-send; it can now
+return the coarser `Err(Closed)` for the same situation. Why the change?
+
+**Answer.** `send_blocking`'s flush loop polls the connection while it
+drains the write buffer. That poll previously discarded any inbound events
+it surfaced -- a real bug: a `DistEvent::Message`/`Tick` arriving during a
+blocking send was silently lost. The fix re-queues those poll events onto
+the event queue so the caller's next `poll()` sees them. A consequence: when
+the poll detects closure mid-send, the closure now flows through the normal
+lifecycle path (a re-queued `DistEvent::Closed` carrying the `NodeDownReason`)
+and `send_blocking` returns `Err(Closed)` after the lifecycle event is
+queued, rather than synthesising the more specific `PeerNotResponding` at the
+call site.
+
+The precise cause is **not lost**: the re-queued `DistEvent::Closed` carries
+the `NodeDownReason` (`NetTickTimeout` for the not-responding case), so a
+consumer that reads the lifecycle stream still learns *why*. Surfacing the
+coarse `Closed` at the `send_blocking` boundary while keeping the precise
+reason on the lifecycle event is the deliberate trade-off: it preserves
+inbound events (correctness) over a more specific synchronous return code
+(diagnostic convenience that is still recoverable from the event stream).

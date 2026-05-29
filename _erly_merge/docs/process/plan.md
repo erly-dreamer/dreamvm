@@ -120,11 +120,14 @@ relevant scope doc when each is picked up.
 - **`erly-erpc-host-blocking` pool-death observability.** If all worker
   threads die, the host accepts + refuses forever with no signal;
   `JoinHandle`s are never observed. Investigate a health / closed signal.
-- **`Node` local-pid liveness primitive (both runtimes).** No cheap
-  synchronous "is this local pid alive" exists (surfaced via supervisor
-  F-0003). Investigate `Node::is_local_pid_alive`; would close F-0003 and
-  other small fidelity gaps -- weigh against the sync/async `count_children`
-  cost recorded in the F-0003 decline.
+- **`Node` local-pid liveness primitive -- BLOCKING DONE; tokio remains.**
+  `erly-node-blocking` now exposes `Node::is_local_pid` (creation-aware) and
+  `Node::is_process_alive` (local -> mailbox-subscription; remote -> true),
+  wired into `erly-global-host-blocking`'s `whereis_name`/`send`. The tokio
+  half is open: `erly-node-tokio` needs the async equivalent (`.lock().await`
+  on the `Arc<Mutex<NodeCore>>`), which would close supervisor-host-tokio
+  F-0003 -- weigh against the async `count_children` API-break cost recorded
+  in that decline.
 - **`erly-io-lib` consolidation sweep.** Now a faithful `io_lib:format` /
   `write` renderer exists, sweep for hand-rolled partial term-formatters
   (crashdump / trace / profiler output) that could delegate; pursue only
@@ -137,6 +140,48 @@ relevant scope doc when each is picked up.
   the raw atom always being wrapped by the ctx constructors (convention,
   not structure); investigate enforcing it structurally (crate-private raw
   ctor / a `SpawnedPid`-style newtype).
+
+### Discovered follow-ups (2026-05-29 design-review sweep)
+Surfaced while reconsidering this batch's design decisions.
+- **`erly-erldist-tokio` `SendNetTickFailed` gap.** The tokio dist transport
+  emits only `NetTickTimeout` + `ConnectionClosed`; it never emits
+  `SendNetTickFailed`, because it batches the keepalive tick into `write_buf`
+  with user data (so a flush failure is unattributable). The blocking driver
+  + OTP (`dist_util.erl:661`) + ADR 0026 all distinguish it. A fix is being
+  attempted (attribute a flush failure to `SendNetTickFailed` only when the
+  buffer held just the tick); if it needs a write-architecture change it is
+  deferred with that engineering reason. Until closed, the tokio adapter
+  cannot produce the `PeerDownReason::SendNetTickFailed` the pool map handles.
+- **Duplicated node-level `NodeDownReason`.** `erly-node-blocking` and
+  `erly-node-tokio` each define a byte-identical `NodeDownReason`
+  (`Closed`/`PeerNotResponding`/`TickTimeout`/`Error(Arc<dyn Error>)`) plus an
+  identical `From<erly_erldist::NodeDownReason>` impl plus a duplicated inline
+  `SendNetTickFailed` error-struct. Three types now share the name
+  `NodeDownReason` (these two + the distinct dist-level one in `erly-erldist`),
+  a real readability hazard. Consolidation needs a shared home: the two node
+  crates are siblings (neither depends on the other) and the node-level reason
+  is a different concern from the dist-level one, so it wants either a small
+  shared `erly-node-*types*` crate or a rename to disambiguate. Design call,
+  not mechanical. Clarity/DRY, no correctness impact.
+- **Sibling-repo references in committed docs/rustdoc (POLICY CALL).** ~10
+  `crates/*/src` rustdoc comments and ~11 `docs/` files (ADRs 0010/0011,
+  design 01/02, several scope docs, by-design, companion, plan) name
+  sibling-repo crates as "(in rizer-tools)" -- `rizer-spec-diff`,
+  `rizer-cover-report`, `rizer-hcr-safety` -- against
+  `feedback_no_outside_repo_paths`, in public rustdoc that ships. The clearest
+  instance (`erly-code-server-model::ModuleVersion`, which attributed
+  ownership to `rizer-hcr-safety (in rizer-tools)`) is already reworded as the
+  template. The rest needs a maintainer policy decision on SCOPE before a
+  sweep: src rustdoc + scope docs + plan are clear candidates to scrub; ADRs
+  are arguably historical record and the design/architecture docs may
+  intentionally describe the erly<->rizer ecosystem split. Do not blind-sweep
+  -- it would erase deliberate ecosystem context. Reword preserves intent
+  ("a higher-layer spec-diff analyzer") without naming the sibling crate/repo.
+- **`erly-erldist-blocking` `send_blocking` close-reason specificity (minor,
+  by-design).** The F-0004 inbound-requeue fix means `send_blocking` can now
+  return `Err(Closed)` where it previously returned `Err(PeerNotResponding)`
+  for a dead-peer-mid-send; the precise cause rides on the next poll's
+  `Closed` lifecycle event. Accepted trade-off; noted in by-design.md.
 
 ## Last completed
 
