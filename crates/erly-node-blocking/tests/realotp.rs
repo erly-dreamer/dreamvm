@@ -1005,6 +1005,175 @@ fn link_across_nodes_delivers_exit() {
     result.expect("all retry attempts failed");
 }
 
+/// Real-OTP differential for `NodePeerHandle` drop firing EXIT / DOWN.
+///
+/// `tests/unit.rs::node_peer_handle_drop_fires_exit_to_remote_linked_pid` is
+/// self-symmetric (erly encodes the EXIT, an in-process erly peer decodes it),
+/// which the project's test discipline flags as necessary-but-insufficient: a
+/// jointly-wrong encode+decode would still pass. This test closes that gap by
+/// putting a real OTP node on the receiving side.
+///
+/// Setup: erly hosts a client pid via `start_rpc`. A real OTP process links to
+/// (trapping exit) AND monitors that pid, then registers a `ready` sentinel.
+/// erly drops the `NodePeerHandle` -- the hosted process terminates with reason
+/// `normal`. OTP must observe `{'EXIT', ErlyPid, normal}` on the link
+/// (`erts_dsig_send_exit_tt` / DOP_EXIT, dist.c) and
+/// `{'DOWN', Ref, process, ErlyPid, normal}` on the monitor (DOP_MONITOR_P_EXIT,
+/// dist.c:1495-1546). Both arrive over the same dist connection erly's `poll`
+/// drives, so a single OTP probe selectively receives both and registers a
+/// distinct sentinel for each.
+///
+/// The probe runs on OTP via a Node-hosted `erlang:spawn/4`; the erly pid is
+/// passed inline as a spawn argument (the same inline-pid technique used by
+/// `process_info_responder_supported_key`), so OTP's `link/1` + `monitor/2`
+/// send a real DOP_LINK / DOP_MONITOR_P back to erly's Node, which records them
+/// in the link / monitor registries that `propagate_exit_from_kill` walks on
+/// teardown.
+#[test]
+fn node_peer_handle_drop_observed_by_real_otp() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("nodetest_hdrop")) {
+        Some(f) => f,
+        None => return,
+    };
+    let fixture_peer = fixture.peer_node_name();
+    let config = node_config_for_fixture("erly_hd", &fixture, NodeMode::Visible);
+    let mut node = Node::start(config).expect("Node::start failed");
+
+    let ready_sentinel = "erly_hd_ready";
+    let exit_sentinel = "erly_hd_exit_normal";
+    let down_sentinel = "erly_hd_down_normal";
+
+    // OTP probe: trap exits, link + monitor the erly pid, register `ready`, then
+    // selectively receive the link EXIT and the monitor DOWN, registering a
+    // distinct sentinel for each. A spawned helper carries each sentinel so the
+    // name survives after the probe's own receive returns (registered names die
+    // with their process).
+    let probe_source = format!(
+        r#"-module(erly_hd_probe).
+-export([start/1]).
+start(ErlyPid) when is_pid(ErlyPid) ->
+    process_flag(trap_exit, true),
+    true = link(ErlyPid),
+    Ref = monitor(process, ErlyPid),
+    register('{ready_sentinel}', self()),
+    wait(ErlyPid, Ref, false, false).
+wait(_ErlyPid, _Ref, true, true) ->
+    receive _ -> ok after 60000 -> ok end;
+wait(ErlyPid, Ref, GotExit0, GotDown0) ->
+    receive
+        {{'EXIT', ErlyPid, normal}} ->
+            spawn(fun() ->
+                register('{exit_sentinel}', self()),
+                receive _ -> ok after 60000 -> ok end
+            end),
+            wait(ErlyPid, Ref, true, GotDown0);
+        {{'DOWN', Ref, process, ErlyPid, normal}} ->
+            spawn(fun() ->
+                register('{down_sentinel}', self()),
+                receive _ -> ok after 60000 -> ok end
+            end),
+            wait(ErlyPid, Ref, GotExit0, true)
+    after 30000 ->
+        ok
+    end."#,
+    );
+
+    let outcome: Result<(), String> = try_with_retry(
+        5,
+        Duration::from_millis(300),
+        |_e: &String| true,
+        || {
+            if !node.peers().contains(&fixture_peer) {
+                node.connect(&fixture_peer)
+                    .map_err(|e| format!("connect: {e}"))?;
+            }
+            drain_node(&mut node, Duration::from_millis(400));
+
+            fixture
+                .compile_and_load(&probe_source)
+                .map_err(|e| format!("compile_and_load: {e:?}"))?;
+
+            // Host the client pid whose handle drop we are testing.
+            let (mut rpc, mut handle, client_pid, _mailbox) =
+                node.start_rpc(&fixture_peer, true)
+                    .map_err(|e| format!("start_rpc: {e}"))?;
+
+            // Spawn the probe on OTP with the erly pid inline, via the hosted
+            // RPC. `erlang:spawn/4` returns the probe pid.
+            let spawn_args = Term::List {
+                elements: vec![
+                    Term::Atom(atom("erly_hd_probe")),
+                    Term::Atom(atom("start")),
+                    Term::List {
+                        elements: vec![Term::Pid(client_pid.clone())],
+                        tail: Box::new(Term::Nil),
+                    },
+                ],
+                tail: Box::new(Term::Nil),
+            };
+            match drive_handle_rpc(
+                &mut handle,
+                &mut rpc,
+                atom("erlang"),
+                atom("spawn"),
+                spawn_args,
+            )? {
+                Term::Pid(_) => {}
+                other => return Err(format!("spawn(probe) returned {other:?}, expected pid")),
+            }
+
+            // Wait for the probe to finish link + monitor and register.
+            if !fixture.wait_for_registered_name(ready_sentinel, Duration::from_secs(10)) {
+                return Err("probe never registered ready sentinel".to_string());
+            }
+            drain_node(&mut node, Duration::from_millis(200));
+
+            // The hosted process terminates: drop the handle (and its Rpc).
+            drop(handle);
+            drop(rpc);
+
+            // Drive the node so the EXIT + MONITOR_P_EXIT reach OTP.
+            let deadline = Instant::now() + TIMEOUT;
+            let mut exit_seen = false;
+            let mut down_seen = false;
+            while Instant::now() < deadline && !(exit_seen && down_seen) {
+                node.poll(TICK);
+                if !exit_seen
+                    && fixture.wait_for_registered_name(exit_sentinel, Duration::from_millis(50))
+                {
+                    exit_seen = true;
+                }
+                if !down_seen
+                    && fixture.wait_for_registered_name(down_sentinel, Duration::from_millis(50))
+                {
+                    down_seen = true;
+                }
+            }
+
+            if !down_seen {
+                return Err(format!(
+                    "OTP monitor did not observe {{'DOWN', Ref, process, {client_pid:?}, normal}} \
+                     (exit_seen: {exit_seen})"
+                ));
+            }
+            if !exit_seen {
+                return Err(format!(
+                    "OTP link (trapping) did not observe {{'EXIT', {client_pid:?}, normal}}"
+                ));
+            }
+            Ok(())
+        },
+    );
+
+    outcome.expect("real OTP did not observe the dropped-handle EXIT + DOWN");
+    node.shutdown().ok();
+}
+
 /// Inbound gen_server:call decode and reply: OTP issues
 /// `gen_server:call({erly_target, OurNode}, ping)` from a temporary process;
 /// erly-node-blocking decodes the `'$gen_call'` envelope and replies `pong` via
