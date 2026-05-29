@@ -111,16 +111,13 @@ The original OTP severity is preserved as a `tracing` field
   surface to thread a process handle so metadata lives in the per-process
   dictionary (a thread-local read under M:N would LEAK one process's metadata
   onto another's events -- worse than dropping it). Wiring the read is
-  deliberately deferred until that substrate exists. Tracked as B3b. Until
-  then `set_process_metadata` should emit a one-time `tracing::warn!` so the
-  drop is not silent at runtime.
-- **Logger config/handler MFAs for Elixir `Logger.App` boot.**
-  `:logger.add_handlers/1`, `get_config/0`, `update_primary_config/1`,
-  `set_application_level/2`, `add_handler/3`, and
-  `error_logger:add_report_handler/1` are not yet in the BIF registry. Elixir's
-  `Logger.App` calls `add_handlers` at application start, so this is on the
-  Phoenix BOOT path (an undef there crashes the Logger app). Tracked as B3b;
-  needed before B1/G1 actually boots Phoenix's Logger application.
+  deliberately deferred until that substrate exists. **B3b update:** the drop
+  is now non-silent at runtime -- `set_process_metadata/1` and
+  `update_process_metadata/1` fire a one-time `tracing::warn!`
+  (`META_DROP_WARNED` `AtomicBool` latch in `bifs.rs`) the first time process
+  metadata is recorded, stating the metadata is not yet merged into emitted
+  events. The full per-process read stays deferred until the `wants_process`
+  BIF surface lands.
 
 ## Dependencies (v0.5 -- as landed in B3)
 
@@ -171,6 +168,36 @@ a build-order coupling to an unbuilt crate.
 - [x] `error_logger` compatibility surface (error/warning/info `_report/1,2`,
       `error_msg`/`warning_msg`/`info_msg`/`format`, `get_format_depth/0`)
       routed into the same emit path at the OTP-faithful levels.
+- [x] **(B3b) Logger config/handler MFAs for the Elixir `Logger.App` boot
+      path.** Verified against Elixir 1.19.4 `lib/logger/lib/logger/app.ex`
+      `start/2` (the authoritative caller). Added to the registry so starting
+      the Logger application does not hit an `undef`:
+      - **Real behaviour (feeds the `allow/2` gate):**
+        `logger:set_primary_config/2` (the `level` key), `set_primary_config/1`,
+        and `update_primary_config/1` apply the level to the backend primary
+        threshold; `get_primary_config/0` and `get_config/0` reflect the live
+        threshold in the OTP map shape; `add_handler/3` records the handler id +
+        level into the backend handler-config registry, `get_handler_config/1`
+        reads it back as `{ok, #{id, level, module}}`, and `remove_handler/1`
+        removes it (returning `{error,{not_found,Id}}` when absent, per OTP).
+        `error_logger:add_report_handler/1,2` register the module id at OTP's
+        `info` handler default and return `ok`.
+      - **Graceful no-op (returns `ok`, no `undef`, documented divergence):**
+        `add_primary_filter/2` and `remove_primary_filter/1` -- the OTP primary
+        filter is an Erlang `{Fun, Args}` predicate the native emit path does
+        not run, so the filter fun is not invoked (Elixir's
+        `:logger_process_level` / `:logger_translator` translation/redaction is
+        not applied; the DREAM level gate is unaffected). `set_application_level/2`
+        returns `{error,{not_loaded, App}}` -- DREAM does not run the application
+        controller's module index here, so it cannot enumerate an app's modules;
+        rather than silently claim success it returns OTP's own
+        module-list-unavailable answer. Per-module gating via
+        `set_module_level/2` (real) is unaffected.
+      - `get_config/0` map shape: `#{primary => PrimaryMap, handlers => [],
+        proxy => #{}, module_levels => []}`, matching OTP's
+        `logger.erl:1380` keys. `handlers` is empty because DREAM's default emit
+        path is the direct `tracing` bridge, not a `?LOGGER_TABLE` handler row;
+        registered handler ids are queried via `get_handler_config/1`.
 - [x] SASL report handling: reports framed with the `=ERROR REPORT=` /
       `=WARNING REPORT=` / `=INFO REPORT=` titles (`error_logger_tty_h.erl`
       `parse_event/2`) and rendered into the ring buffer. The

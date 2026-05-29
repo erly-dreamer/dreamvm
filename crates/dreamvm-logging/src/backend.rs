@@ -40,6 +40,11 @@ struct Backend {
     primary: RwLock<Threshold>,
     /// Per-module level overrides (`logger:set_module_level/2`).
     module_levels: RwLock<Vec<(String, Threshold)>>,
+    /// Registered handler config (`logger:add_handler/3`): the handler id and
+    /// the level threshold it was registered at. This backs `get_handler_config/1`
+    /// and `remove_handler/1` so the boot path's add/get/remove dance is faithful
+    /// without storing the full (non-`Send`-friendly) config `Term` globally.
+    handler_configs: RwLock<Vec<(String, Threshold)>>,
     /// The bounded ring buffer of recent rendered events.
     ring: Mutex<RingBuffer>,
 }
@@ -49,6 +54,7 @@ impl Backend {
         Backend {
             primary: RwLock::new(Threshold::default()),
             module_levels: RwLock::new(Vec::new()),
+            handler_configs: RwLock::new(Vec::new()),
             ring: Mutex::new(RingBuffer::with_capacity(capacity)),
         }
     }
@@ -112,6 +118,51 @@ pub fn set_module_level(module: &str, level: Threshold) {
     } else {
         mods.push((module.to_string(), level));
     }
+}
+
+/// Register (or replace) a handler config (`logger:add_handler/3`).
+///
+/// DREAM's default emit path is the direct `tracing` bridge; a handler
+/// registered here is recorded so the `add_handler` / `get_handler_config` /
+/// `remove_handler` boot dance round-trips faithfully (the level the handler
+/// was configured at is queryable). The handler module's own callback is not
+/// invoked -- the default bridge already emits every passing event. A re-add
+/// for the same id replaces the level, matching OTP's `add_handler` semantics.
+///
+/// OTP source: `logger.erl:849` `add_handler/3`.
+pub fn register_handler_config(id: &str, level: Threshold) {
+    let mut handlers = backend()
+        .handler_configs
+        .write()
+        .expect("logger handler-configs lock poisoned");
+    if let Some(entry) = handlers.iter_mut().find(|(h, _)| h == id) {
+        entry.1 = level;
+    } else {
+        handlers.push((id.to_string(), level));
+    }
+}
+
+/// Look up a registered handler's configured level (`logger:get_handler_config/1`).
+pub fn handler_config(id: &str) -> Option<Threshold> {
+    backend()
+        .handler_configs
+        .read()
+        .expect("logger handler-configs lock poisoned")
+        .iter()
+        .find(|(h, _)| h == id)
+        .map(|(_, t)| *t)
+}
+
+/// Remove a registered handler config (`logger:remove_handler/1`). Returns
+/// `true` if a handler with that id was present.
+pub fn unregister_handler_config(id: &str) -> bool {
+    let mut handlers = backend()
+        .handler_configs
+        .write()
+        .expect("logger handler-configs lock poisoned");
+    let before = handlers.len();
+    handlers.retain(|(h, _)| h != id);
+    handlers.len() != before
 }
 
 /// The effective threshold for a module: its override if set, else primary.
@@ -257,6 +308,25 @@ mod tests {
         assert!(!allow(Level::Info, None));
         // Restore the default for any test that does not take the lock.
         set_primary_level(Threshold::default());
+    }
+
+    #[test]
+    fn handler_config_register_query_unregister() {
+        // Unique id so this does not collide with handlers other tests register
+        // into the process-global registry.
+        let id = "backend-unit-handler-cfg";
+        assert!(handler_config(id).is_none(), "absent handler has no config");
+        register_handler_config(id, Threshold::Level(Level::Warning));
+        assert_eq!(handler_config(id), Some(Threshold::Level(Level::Warning)));
+        // Re-register replaces the level (add_handler re-add semantics).
+        register_handler_config(id, Threshold::All);
+        assert_eq!(handler_config(id), Some(Threshold::All));
+        assert!(unregister_handler_config(id), "present handler is removed");
+        assert!(
+            !unregister_handler_config(id),
+            "second removal reports absent"
+        );
+        assert!(handler_config(id).is_none());
     }
 
     #[test]

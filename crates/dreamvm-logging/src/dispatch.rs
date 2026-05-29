@@ -10,6 +10,7 @@ use dreamvm_error::Exception;
 use dreamvm_term::Term;
 
 use crate::bifs::{
+    bif_error_logger_add_report_handler_1_inner, bif_error_logger_add_report_handler_2_inner,
     bif_error_logger_error_msg_1_inner, bif_error_logger_error_msg_2_inner,
     bif_error_logger_error_report_1_inner, bif_error_logger_error_report_2_inner,
     bif_error_logger_format_2_inner, bif_error_logger_get_format_depth_0_inner,
@@ -17,18 +18,23 @@ use crate::bifs::{
     bif_error_logger_info_report_1_inner, bif_error_logger_info_report_2_inner,
     bif_error_logger_warning_msg_1_inner, bif_error_logger_warning_msg_2_inner,
     bif_error_logger_warning_report_1_inner, bif_error_logger_warning_report_2_inner,
+    bif_logger_add_handler_3_inner, bif_logger_add_primary_filter_2_inner,
     bif_logger_alert_1_inner, bif_logger_alert_2_inner, bif_logger_alert_3_inner,
     bif_logger_allow_2_inner, bif_logger_critical_1_inner, bif_logger_critical_2_inner,
     bif_logger_critical_3_inner, bif_logger_debug_1_inner, bif_logger_debug_2_inner,
     bif_logger_debug_3_inner, bif_logger_emergency_1_inner, bif_logger_emergency_2_inner,
     bif_logger_emergency_3_inner, bif_logger_error_1_inner, bif_logger_error_2_inner,
-    bif_logger_error_3_inner, bif_logger_format_report_1_inner,
+    bif_logger_error_3_inner, bif_logger_format_report_1_inner, bif_logger_get_config_0_inner,
+    bif_logger_get_handler_config_1_inner, bif_logger_get_primary_config_0_inner,
     bif_logger_get_process_metadata_0_inner, bif_logger_info_1_inner, bif_logger_info_2_inner,
     bif_logger_info_3_inner, bif_logger_log_2_inner, bif_logger_log_3_inner,
     bif_logger_log_4_inner, bif_logger_macro_log_3_inner, bif_logger_macro_log_4_inner,
     bif_logger_macro_log_5_inner, bif_logger_notice_1_inner, bif_logger_notice_2_inner,
-    bif_logger_notice_3_inner, bif_logger_set_module_level_2_inner,
-    bif_logger_set_process_metadata_1_inner, bif_logger_unset_process_metadata_0_inner,
+    bif_logger_notice_3_inner, bif_logger_remove_handler_1_inner,
+    bif_logger_remove_primary_filter_1_inner, bif_logger_set_application_level_2_inner,
+    bif_logger_set_module_level_2_inner, bif_logger_set_primary_config_1_inner,
+    bif_logger_set_primary_config_2_inner, bif_logger_set_process_metadata_1_inner,
+    bif_logger_unset_process_metadata_0_inner, bif_logger_update_primary_config_1_inner,
     bif_logger_update_process_metadata_1_inner, bif_logger_warning_1_inner,
     bif_logger_warning_2_inner, bif_logger_warning_3_inner,
 };
@@ -169,6 +175,43 @@ shim0!(
 );
 shim1!(shim_format_report_1, bif_logger_format_report_1_inner);
 
+// logger config + handler MFAs (Elixir Logger.App boot path)
+shim0!(
+    shim_get_primary_config_0,
+    bif_logger_get_primary_config_0_inner
+);
+shim0!(shim_get_config_0, bif_logger_get_config_0_inner);
+shim2!(
+    shim_set_primary_config_2,
+    bif_logger_set_primary_config_2_inner
+);
+shim1!(
+    shim_set_primary_config_1,
+    bif_logger_set_primary_config_1_inner
+);
+shim1!(
+    shim_update_primary_config_1,
+    bif_logger_update_primary_config_1_inner
+);
+shim2!(
+    shim_add_primary_filter_2,
+    bif_logger_add_primary_filter_2_inner
+);
+shim1!(
+    shim_remove_primary_filter_1,
+    bif_logger_remove_primary_filter_1_inner
+);
+shim3!(shim_add_handler_3, bif_logger_add_handler_3_inner);
+shim1!(shim_remove_handler_1, bif_logger_remove_handler_1_inner);
+shim1!(
+    shim_get_handler_config_1,
+    bif_logger_get_handler_config_1_inner
+);
+shim2!(
+    shim_set_application_level_2,
+    bif_logger_set_application_level_2_inner
+);
+
 // error_logger:* shims
 shim1!(
     shim_el_error_report_1,
@@ -198,6 +241,14 @@ shim2!(shim_el_info_msg_2, bif_error_logger_info_msg_2_inner);
 shim0!(
     shim_el_get_format_depth_0,
     bif_error_logger_get_format_depth_0_inner
+);
+shim1!(
+    shim_el_add_report_handler_1,
+    bif_error_logger_add_report_handler_1_inner
+);
+shim2!(
+    shim_el_add_report_handler_2,
+    bif_error_logger_add_report_handler_2_inner
 );
 
 // ---------------------------------------------------------------------------
@@ -471,6 +522,84 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 2,
         func: shim_format_report_1,
     },
+    // --- logger: config + handler MFAs (Elixir Logger.App boot path) ---
+    BifEntry {
+        module: "logger",
+        function: "get_primary_config",
+        arity: 0,
+        cost: 1,
+        func: shim_get_primary_config_0,
+    },
+    BifEntry {
+        module: "logger",
+        function: "get_config",
+        arity: 0,
+        cost: 2,
+        func: shim_get_config_0,
+    },
+    BifEntry {
+        module: "logger",
+        function: "set_primary_config",
+        arity: 2,
+        cost: 1,
+        func: shim_set_primary_config_2,
+    },
+    BifEntry {
+        module: "logger",
+        function: "set_primary_config",
+        arity: 1,
+        cost: 1,
+        func: shim_set_primary_config_1,
+    },
+    BifEntry {
+        module: "logger",
+        function: "update_primary_config",
+        arity: 1,
+        cost: 1,
+        func: shim_update_primary_config_1,
+    },
+    BifEntry {
+        module: "logger",
+        function: "add_primary_filter",
+        arity: 2,
+        cost: 1,
+        func: shim_add_primary_filter_2,
+    },
+    BifEntry {
+        module: "logger",
+        function: "remove_primary_filter",
+        arity: 1,
+        cost: 1,
+        func: shim_remove_primary_filter_1,
+    },
+    BifEntry {
+        module: "logger",
+        function: "add_handler",
+        arity: 3,
+        cost: 2,
+        func: shim_add_handler_3,
+    },
+    BifEntry {
+        module: "logger",
+        function: "remove_handler",
+        arity: 1,
+        cost: 1,
+        func: shim_remove_handler_1,
+    },
+    BifEntry {
+        module: "logger",
+        function: "get_handler_config",
+        arity: 1,
+        cost: 1,
+        func: shim_get_handler_config_1,
+    },
+    BifEntry {
+        module: "logger",
+        function: "set_application_level",
+        arity: 2,
+        cost: 1,
+        func: shim_set_application_level_2,
+    },
     // --- error_logger: legacy report/msg shims ---
     BifEntry {
         module: "error_logger",
@@ -569,6 +698,20 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 0,
         cost: 1,
         func: shim_el_get_format_depth_0,
+    },
+    BifEntry {
+        module: "error_logger",
+        function: "add_report_handler",
+        arity: 1,
+        cost: 2,
+        func: shim_el_add_report_handler_1,
+    },
+    BifEntry {
+        module: "error_logger",
+        function: "add_report_handler",
+        arity: 2,
+        cost: 2,
+        func: shim_el_add_report_handler_2,
     },
 ];
 

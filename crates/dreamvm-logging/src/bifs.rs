@@ -29,6 +29,7 @@
 //! (the legacy report shims and their level mapping).
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -87,6 +88,35 @@ fn as_atom_str(t: &Term) -> Option<&str> {
 
 thread_local! {
     static PROCESS_META: RefCell<Option<Term>> = const { RefCell::new(None) };
+}
+
+/// One-time latch for the "metadata stored but not merged into events" warning.
+///
+/// KNOWN DIVERGENCE (loud, not silent): OTP merges `'$logger_metadata$'` from
+/// the per-process dictionary into every emitted event (`logger.erl:1893`).
+/// DREAM stores process metadata (above) but `do_log` does not yet read it back
+/// onto the emit path. The correct fix needs the `wants_process` BIF surface to
+/// thread a process handle so metadata lives in the per-process dictionary (a
+/// raw thread-local read under M:N scheduling would leak one process's metadata
+/// onto another's events -- worse than dropping it). Until that substrate
+/// exists, this latch fires a single `tracing::warn!` the first time process
+/// metadata is set or updated, so the drop is observable at runtime rather than
+/// silent. See `docs/crates/dreamvm-logging.md` (Deferred).
+static META_DROP_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Emit the process-metadata-not-merged warning exactly once per VM run.
+fn warn_metadata_not_merged_once() {
+    if META_DROP_WARNED
+        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        tracing::warn!(
+            "logger process metadata is recorded but not yet merged into emitted \
+             events (e.g. Phoenix request_id correlation will be absent); pending \
+             the wants_process per-process-dictionary wiring -- see \
+             docs/crates/dreamvm-logging.md"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -496,6 +526,7 @@ pub fn bif_logger_set_process_metadata_1(meta: Term) -> Result<Term, Exception> 
     if !is_map(&meta) {
         return Err(badarg());
     }
+    warn_metadata_not_merged_once();
     PROCESS_META.with(|m| *m.borrow_mut() = Some(meta));
     Ok(atom_ok())
 }
@@ -519,6 +550,7 @@ pub fn bif_logger_update_process_metadata_1(meta: Term) -> Result<Term, Exceptio
     if !is_map(&meta) {
         return Err(badarg());
     }
+    warn_metadata_not_merged_once();
     PROCESS_META.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let merged = match borrow.as_ref() {
@@ -562,6 +594,275 @@ pub fn bif_logger_format_report_1(report: Term) -> Result<Term, Exception> {
         Term::nil(),
     ))));
     Ok(Term(Repr::Tuple(vec![Term::binary(b"~ts".to_vec()), args])))
+}
+
+// ---------------------------------------------------------------------------
+// logger config + handler MFAs (Elixir `Logger.App` boot path)
+// ---------------------------------------------------------------------------
+//
+// Elixir's `Logger.App.start/2` (Elixir 1.19 `lib/logger/lib/logger/app.ex`)
+// calls a handful of `:logger` config/handler functions at application start.
+// Without these in the registry an `undef` crashes the Logger application on
+// the Phoenix boot path. The full list it touches, in order:
+//
+//   logger:get_primary_config/0                  (app.ex:55)
+//   logger:set_primary_config/2 (level)          (app.ex:56)
+//   logger:set_primary_config/2 (metadata)       (app.ex:61, conditional)
+//   logger:add_primary_filter/2                  (app.ex:65,69)
+//   logger:get_handler_config/1 (:default)       (app.ex:135)
+//   logger:remove_handler/1 (:default)           (app.ex:136,157)
+//   logger:add_handler/3 (:default)              (app.ex:137 revert / :154)
+//   logger:remove_primary_filter/1               (Logger.App.stop/1, app.ex:93)
+//
+// Real behaviour where it is cheap and affects the `allow/2` gate
+// (set_primary_config level, update_primary_config level, add/get/remove
+// handler config). Graceful `ok` no-ops where a faithful impl needs substrate
+// DREAM does not run (filter funs are Erlang closures the native logger does
+// not execute; the application-controller module list for set_application_level).
+//
+// OTP source of truth: `lib/kernel/src/logger.erl` (the function bodies cited
+// per-BIF below).
+
+/// Look up a key in a map term by its atom name, returning the value if the map
+/// contains an atom key with that name.
+fn map_get_atom_key<'a>(map: &'a Term, key: &str) -> Option<&'a Term> {
+    let Repr::Map(pairs) = &map.0 else {
+        return None;
+    };
+    pairs
+        .iter()
+        .find(|(k, _)| as_atom_str(k) == Some(key))
+        .map(|(_, v)| v)
+}
+
+/// Build the OTP-shaped primary-config map for the current backend state.
+///
+/// OTP's `get_primary_config/0` returns a map with at least `level`,
+/// `filter_default`, `filters`, and `metadata` keys (`logger.erl:1075` reads
+/// the `?LOGGER_TABLE` primary entry minus `handlers`). DREAM reflects the live
+/// primary level and supplies OTP's defaults for the keys it does not model as
+/// dynamic state, so callers (notably Elixir, which reads `primary_config.metadata`
+/// at `app.ex:61`) see a well-formed map.
+fn primary_config_map() -> Term {
+    let level = threshold_atom(backend::primary_level());
+    pairs_to_map(vec![
+        (atom("level"), level),
+        (atom("filter_default"), atom("log")),
+        (atom("filters"), Term::nil()),
+        (atom("metadata"), empty_map()),
+    ])
+}
+
+/// The atom name for a configured threshold (`debug`..`emergency` | `all` | `none`).
+fn threshold_atom(t: Threshold) -> Term {
+    match t {
+        Threshold::None => atom("none"),
+        Threshold::All => atom("all"),
+        Threshold::Level(l) => atom(l.atom_name()),
+    }
+}
+
+fn pairs_to_map(pairs: Vec<(Term, Term)>) -> Term {
+    Term(Repr::Map(pairs))
+}
+
+/// Apply a primary-config map to the backend: if it carries a `level` key with
+/// a valid threshold atom, set the primary level (the only key that feeds the
+/// `allow/2` gate). Other keys (filter_default, filters, metadata) are accepted
+/// and ignored. Returns `Ok(ok)` always (matching OTP's `ok | {error,_}`, where
+/// a valid config returns `ok`).
+fn apply_primary_config_map(config: &Term) -> Term {
+    if let Some(level_term) = map_get_atom_key(config, "level")
+        && let Some(t) = as_atom_str(level_term).and_then(Threshold::from_atom_name)
+    {
+        backend::set_primary_level(t);
+    }
+    atom_ok()
+}
+
+/// `logger:get_primary_config/0`. OTP source: `logger.erl:1075`.
+#[dreamvm_bif_macro::bif(module = "logger", name = "get_primary_config", arity = 0, cost = 1)]
+pub fn bif_logger_get_primary_config_0() -> Result<Term, Exception> {
+    Ok(primary_config_map())
+}
+
+/// `logger:get_config/0` -> `#{primary, handlers, proxy, module_levels}`.
+///
+/// OTP source: `logger.erl:1380`. DREAM returns the live primary config plus
+/// empty handler/proxy/module_levels collections in the OTP map shape (the
+/// handler list is empty because DREAM's default emit path is the direct
+/// `tracing` bridge, not a `?LOGGER_TABLE` handler row; registered handler ids
+/// are queried via `get_handler_config/1`).
+#[dreamvm_bif_macro::bif(module = "logger", name = "get_config", arity = 0, cost = 2)]
+pub fn bif_logger_get_config_0() -> Result<Term, Exception> {
+    Ok(pairs_to_map(vec![
+        (atom("primary"), primary_config_map()),
+        (atom("handlers"), Term::nil()),
+        (atom("proxy"), empty_map()),
+        (atom("module_levels"), Term::nil()),
+    ]))
+}
+
+/// `logger:set_primary_config/2`: `(Key, Value) -> ok`.
+///
+/// OTP source: `logger.erl:875`. The `level` key feeds the `allow/2` gate and
+/// is applied; every other key (`metadata`, `filter_default`, `filters`) is
+/// accepted and recorded as a no-op (DREAM does not model those as dynamic
+/// state). Elixir calls this with `:level` (app.ex:56) and `:metadata`
+/// (app.ex:61).
+#[dreamvm_bif_macro::bif(module = "logger", name = "set_primary_config", arity = 2, cost = 1)]
+pub fn bif_logger_set_primary_config_2(key: Term, value: Term) -> Result<Term, Exception> {
+    if as_atom_str(&key) == Some("level")
+        && let Some(t) = as_atom_str(&value).and_then(Threshold::from_atom_name)
+    {
+        backend::set_primary_level(t);
+    }
+    Ok(atom_ok())
+}
+
+/// `logger:set_primary_config/1`: `(Config) -> ok`. Overwrites the primary
+/// config. OTP source: `logger.erl:893`. DREAM applies the `level` key (the
+/// gate input) and accepts the rest.
+#[dreamvm_bif_macro::bif(module = "logger", name = "set_primary_config", arity = 1, cost = 1)]
+pub fn bif_logger_set_primary_config_1(config: Term) -> Result<Term, Exception> {
+    if !is_map(&config) {
+        return Err(badarg());
+    }
+    Ok(apply_primary_config_map(&config))
+}
+
+/// `logger:update_primary_config/1`: merge `Config` over the existing primary
+/// config. OTP source: `logger.erl:990`. DREAM applies the `level` key if
+/// present (a merge that omits `level` leaves the gate threshold unchanged).
+#[dreamvm_bif_macro::bif(module = "logger", name = "update_primary_config", arity = 1, cost = 1)]
+pub fn bif_logger_update_primary_config_1(config: Term) -> Result<Term, Exception> {
+    if !is_map(&config) {
+        return Err(badarg());
+    }
+    Ok(apply_primary_config_map(&config))
+}
+
+/// `logger:add_primary_filter/2`: `(FilterId, Filter) -> ok`.
+///
+/// OTP source: `logger.erl:763`. Graceful no-op: a primary filter is an Erlang
+/// `{Fun, Args}` predicate applied to every event by the OTP logger pipeline.
+/// DREAM's native emit path does not run the OTP filter chain, so the filter
+/// fun is not invoked; the call returns `ok` so Elixir's `Logger.App` boot
+/// (which adds `:logger_process_level` and `:logger_translator` primary
+/// filters, app.ex:65/69) does not hit an `undef`. Recorded as a divergence in
+/// the scope doc: log-event translation/redaction those filters perform is not
+/// applied. The DREAM-internal `allow/2` level gate is unaffected.
+#[dreamvm_bif_macro::bif(module = "logger", name = "add_primary_filter", arity = 2, cost = 1)]
+pub fn bif_logger_add_primary_filter_2(_filter_id: Term, _filter: Term) -> Result<Term, Exception> {
+    Ok(atom_ok())
+}
+
+/// `logger:remove_primary_filter/1`: `(FilterId) -> ok`. OTP source:
+/// `logger.erl:806`. Graceful no-op (see `add_primary_filter/2`); used by
+/// `Logger.App.stop/1` (app.ex:93).
+#[dreamvm_bif_macro::bif(module = "logger", name = "remove_primary_filter", arity = 1, cost = 1)]
+pub fn bif_logger_remove_primary_filter_1(_filter_id: Term) -> Result<Term, Exception> {
+    Ok(atom_ok())
+}
+
+/// `logger:add_handler/3`: `(HandlerId, Module, Config) -> ok | {error,_}`.
+///
+/// OTP source: `logger.erl:849`. DREAM records the handler id + its configured
+/// level into the backend handler-config registry so `get_handler_config/1` /
+/// `remove_handler/1` round-trip. The handler module's callback is not invoked
+/// (the default `tracing` bridge already emits every passing event); this is the
+/// documented additive substitution. The `HandlerId` must be an atom (OTP guard).
+#[dreamvm_bif_macro::bif(module = "logger", name = "add_handler", arity = 3, cost = 2)]
+pub fn bif_logger_add_handler_3(
+    handler_id: Term,
+    _module: Term,
+    config: Term,
+) -> Result<Term, Exception> {
+    let Some(id) = as_atom_str(&handler_id) else {
+        return Err(badarg());
+    };
+    // The handler level defaults to `all` (OTP's handler default) unless the
+    // config map specifies one; this is what get_handler_config/1 reflects back.
+    let level = map_get_atom_key(&config, "level")
+        .and_then(as_atom_str)
+        .and_then(Threshold::from_atom_name)
+        .unwrap_or(Threshold::All);
+    backend::register_handler_config(id, level);
+    Ok(atom_ok())
+}
+
+/// `logger:remove_handler/1`: `(HandlerId) -> ok | {error,{not_found,Id}}`.
+///
+/// OTP source: `logger.erl:856`. Returns `ok` if a handler with that id was
+/// registered, else `{error, {not_found, HandlerId}}` (matching OTP; Elixir's
+/// `remove_erlang_handler` pattern-matches `:ok`, app.ex:136).
+#[dreamvm_bif_macro::bif(module = "logger", name = "remove_handler", arity = 1, cost = 1)]
+pub fn bif_logger_remove_handler_1(handler_id: Term) -> Result<Term, Exception> {
+    let Some(id) = as_atom_str(&handler_id) else {
+        return Err(badarg());
+    };
+    if backend::unregister_handler_config(id) {
+        Ok(atom_ok())
+    } else {
+        Ok(not_found_error(&handler_id))
+    }
+}
+
+/// `logger:get_handler_config/1`: `(HandlerId) -> {ok, Config} | {error,{not_found,Id}}`.
+///
+/// OTP source: `logger.erl:1084`. Returns `{ok, #{id => Id, level => Level,
+/// module => logger_std_h}}` for a registered handler, reflecting the level it
+/// was added at; `{error,{not_found,Id}}` otherwise.
+#[dreamvm_bif_macro::bif(module = "logger", name = "get_handler_config", arity = 1, cost = 1)]
+pub fn bif_logger_get_handler_config_1(handler_id: Term) -> Result<Term, Exception> {
+    let Some(id) = as_atom_str(&handler_id) else {
+        return Err(badarg());
+    };
+    match backend::handler_config(id) {
+        Some(level) => {
+            let config = pairs_to_map(vec![
+                (atom("id"), handler_id.clone()),
+                (atom("level"), threshold_atom(level)),
+                (atom("module"), atom("logger_std_h")),
+            ]);
+            Ok(Term(Repr::Tuple(vec![atom_ok(), config])))
+        }
+        None => Ok(not_found_error(&handler_id)),
+    }
+}
+
+/// `logger:set_application_level/2`: `(App, Level) -> ok | {error,{not_loaded,App}}`.
+///
+/// OTP source: `logger.erl:1232` -- it resolves `application:get_key(App,
+/// modules)` then calls `set_module_level/2` on each. DREAM does not run the
+/// application controller's module index here, so it cannot enumerate an app's
+/// modules; it returns `{error, {not_loaded, App}}` (OTP's own answer when the
+/// app's module list is unavailable) rather than silently claiming success.
+/// This is honest: it does not pretend to have set per-module levels it could
+/// not resolve. Per-module gating via `logger:set_module_level/2` (which DREAM
+/// implements for real) is unaffected.
+#[dreamvm_bif_macro::bif(module = "logger", name = "set_application_level", arity = 2, cost = 1)]
+pub fn bif_logger_set_application_level_2(app: Term, level: Term) -> Result<Term, Exception> {
+    // Validate the level argument (OTP would badarg an invalid level via the
+    // downstream set_module_level guard).
+    if as_atom_str(&level)
+        .and_then(Threshold::from_atom_name)
+        .is_none()
+    {
+        return Err(badarg());
+    }
+    Ok(Term(Repr::Tuple(vec![
+        atom("error"),
+        Term(Repr::Tuple(vec![atom("not_loaded"), app])),
+    ])))
+}
+
+/// Build `{error, {not_found, Id}}`.
+fn not_found_error(id: &Term) -> Term {
+    Term(Repr::Tuple(vec![
+        atom("error"),
+        Term(Repr::Tuple(vec![atom("not_found"), id.clone()])),
+    ]))
 }
 
 // ---------------------------------------------------------------------------
@@ -694,4 +995,43 @@ pub fn bif_error_logger_info_msg_2(format: Term, arglist: Term) -> Result<Term, 
 )]
 pub fn bif_error_logger_get_format_depth_0() -> Result<Term, Exception> {
     Ok(atom("unlimited"))
+}
+
+/// `error_logger:add_report_handler/1`: `(Module) -> ok`.
+///
+/// OTP source: `error_logger.erl:776` -> `add_report_handler(Module, [])`.
+/// In OTP this adds `error_logger` as a `logger` handler and registers
+/// `Module` as a `gen_event` handler on the `error_logger` event manager.
+/// DREAM registers the module name into the backend handler-config registry
+/// (at `info` level, OTP's `error_logger` handler default, `error_logger.erl:799`)
+/// so the call succeeds and the handler id round-trips. The legacy
+/// `{error_report, ...}` gen_event callback is not driven -- the SASL report
+/// path already flows through the same emit pipeline. Documented divergence.
+#[dreamvm_bif_macro::bif(
+    module = "error_logger",
+    name = "add_report_handler",
+    arity = 1,
+    cost = 2
+)]
+pub fn bif_error_logger_add_report_handler_1(module: Term) -> Result<Term, Exception> {
+    if let Some(id) = as_atom_str(&module) {
+        backend::register_handler_config(id, Threshold::Level(Level::Info));
+    }
+    Ok(atom_ok())
+}
+
+/// `error_logger:add_report_handler/2`: `(Module, Args) -> ok`. OTP source:
+/// `error_logger.erl:798`. `Args` is the gen_event init arg, irrelevant to
+/// DREAM's substitution; behaves as `add_report_handler/1`.
+#[dreamvm_bif_macro::bif(
+    module = "error_logger",
+    name = "add_report_handler",
+    arity = 2,
+    cost = 2
+)]
+pub fn bif_error_logger_add_report_handler_2(module: Term, _args: Term) -> Result<Term, Exception> {
+    if let Some(id) = as_atom_str(&module) {
+        backend::register_handler_config(id, Threshold::Level(Level::Info));
+    }
+    Ok(atom_ok())
 }
