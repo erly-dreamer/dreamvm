@@ -1,22 +1,55 @@
 defmodule DreamAcceptanceWeb.PageLive do
   @moduledoc """
-  A minimal LiveView that subscribes to a PubSub topic and renders a counter.
+  The acceptance LiveView: a shared counter plus a present-user roster.
 
-  This is the smallest live surface that exercises the v0.5 headline path:
-  a LiveView process, a PubSub subscription, and a broadcast-driven update.
-  The G1 harness drives a broadcast from one node and asserts the LiveView on
-  another node re-renders -- proving Phoenix.PubSub works across the DREAM
-  cluster.
+  This is the smallest live surface that exercises both v0.5 cluster
+  headlines:
+
+    * Phoenix.PubSub -- clicking "increment" (or a harness-driven broadcast)
+      publishes a `{:bump, by}` message on `@topic`; every LiveView
+      subscribed to that topic, on any node, re-renders with the new count.
+      The G1 harness bumps on one node and asserts a LiveView on another
+      node updates, proving PubSub spans the DREAM cluster.
+
+    * Phoenix.Presence -- on connect, each LiveView tracks itself under a
+      per-connection key on `@topic`. Presence replicates that membership
+      over PubSub, so a user connecting on node B appears in the present
+      list rendered on node A. The harness connects on one node and asserts
+      the present-user count rises on another.
+
+  DB-free: state is the assigns plus PubSub/Presence; no Ecto, no repo.
   """
 
   use Phoenix.LiveView
+
+  alias DreamAcceptanceWeb.Presence
 
   @topic "acceptance:counter"
 
   @impl true
   def mount(_params, _session, socket) do
-    if connected?(socket), do: Phoenix.PubSub.subscribe(DreamAcceptance.PubSub, @topic)
-    {:ok, assign(socket, count: 0)}
+    user_id = "user-#{System.unique_integer([:positive])}"
+
+    if connected?(socket) do
+      Phoenix.PubSub.subscribe(DreamAcceptance.PubSub, @topic)
+
+      {:ok, _ref} =
+        Presence.track(self(), @topic, user_id, %{
+          node: to_string(node()),
+          online_at: System.system_time(:second)
+        })
+    end
+
+    {:ok,
+     socket
+     |> assign(count: 0, user_id: user_id)
+     |> assign(present: present_list())}
+  end
+
+  @impl true
+  def handle_event("increment", _params, socket) do
+    Phoenix.PubSub.broadcast(DreamAcceptance.PubSub, @topic, {:bump, 1})
+    {:noreply, socket}
   end
 
   @impl true
@@ -25,9 +58,23 @@ defmodule DreamAcceptanceWeb.PageLive do
   end
 
   @impl true
+  def handle_info(%Phoenix.Socket.Broadcast{event: "presence_diff"}, socket) do
+    {:noreply, assign(socket, present: present_list())}
+  end
+
+  @impl true
   def render(assigns) do
     ~H"""
     <div id="counter">{@count}</div>
+    <button id="increment" phx-click="increment">increment</button>
+    <div id="present-count">{length(@present)}</div>
+    <ul id="present-list">
+      <li :for={user_id <- @present}>{user_id}</li>
+    </ul>
     """
+  end
+
+  defp present_list do
+    Presence.list(@topic) |> Map.keys() |> Enum.sort()
   end
 end
