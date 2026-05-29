@@ -120,8 +120,15 @@ fn is_defmodule_call(call: tree_sitter::Node<'_>, source: &str) -> bool {
 
 /// Try to extract a [`ModuleDef`] from a `defmodule` `call` node.
 ///
+/// Handles both `Kernel.defmodule/2` body shapes:
+///
+/// - Long-form `defmodule Foo do ... end` -> a `do_block` named child.
+/// - Short-form `defmodule Foo, do: body` -> no `do_block`; the body is the
+///   value of the `do:` pair inside the `keywords` of `arguments`.
+///
 /// Returns `None` if the module name argument is not a literal dotted-path
-/// (`alias` node); non-literal names are silently skipped.
+/// (`alias` node) or if there is no recognisable body; non-literal names are
+/// silently skipped.
 fn try_extract_module(call: tree_sitter::Node<'_>, source: &str) -> Option<ModuleDef> {
     // Named children of the call: identifier, arguments, [do_block]
     let arguments = call_arguments(call)?;
@@ -135,9 +142,6 @@ fn try_extract_module(call: tree_sitter::Node<'_>, source: &str) -> Option<Modul
         parts: name_text.split('.').map(|s| s.to_owned()).collect(),
     };
 
-    let do_block = call_do_block(call)?;
-    let body_span = do_block_body_span(do_block);
-
     let mut functions = Vec::new();
     let mut use_calls = Vec::new();
     let mut import_calls = Vec::new();
@@ -145,16 +149,34 @@ fn try_extract_module(call: tree_sitter::Node<'_>, source: &str) -> Option<Modul
     let mut require_calls = Vec::new();
     let mut nested = Vec::new();
 
-    walk_module_body(
-        do_block,
-        source,
-        &mut functions,
-        &mut use_calls,
-        &mut import_calls,
-        &mut alias_calls,
-        &mut require_calls,
-        &mut nested,
-    );
+    // Long-form (`do ... end`) carries a `do_block`; short-form (`do: body`)
+    // carries the body as the value of the `do:` keyword pair instead.
+    let body_span = if let Some(do_block) = call_do_block(call) {
+        walk_module_body(
+            do_block,
+            source,
+            &mut functions,
+            &mut use_calls,
+            &mut import_calls,
+            &mut alias_calls,
+            &mut require_calls,
+            &mut nested,
+        );
+        do_block_body_span(do_block)
+    } else {
+        let body = keyword_value(arguments, source, "do")?;
+        walk_short_form_body(
+            body,
+            source,
+            &mut functions,
+            &mut use_calls,
+            &mut import_calls,
+            &mut alias_calls,
+            &mut require_calls,
+            &mut nested,
+        );
+        byte_range(body)
+    };
 
     Some(ModuleDef {
         name,
@@ -185,44 +207,115 @@ fn walk_module_body(
 ) {
     let mut cursor = do_block.walk();
     for child in do_block.named_children(&mut cursor) {
-        if child.kind() != "call" {
-            continue;
+        dispatch_form(
+            child,
+            source,
+            functions,
+            use_calls,
+            import_calls,
+            alias_calls,
+            require_calls,
+            nested,
+        );
+    }
+}
+
+/// Walk the body of a short-form `defmodule Foo, do: body`.
+///
+/// The body is the value node of the `do:` keyword pair. It is either a
+/// single form (e.g. `defmodule Foo, do: :ok` -> an `atom`), or a `block`
+/// node when the body is parenthesised with multiple forms
+/// (`defmodule Foo, do: (use X; def y, do: 1)`). A `block`'s named children
+/// are the body forms; any other node is treated as a single form.
+#[allow(clippy::too_many_arguments)]
+fn walk_short_form_body(
+    body: tree_sitter::Node<'_>,
+    source: &str,
+    functions: &mut Vec<FunctionDef>,
+    use_calls: &mut Vec<UseCall>,
+    import_calls: &mut Vec<ImportCall>,
+    alias_calls: &mut Vec<AliasCall>,
+    require_calls: &mut Vec<RequireCall>,
+    nested: &mut Vec<ModuleDef>,
+) {
+    if body.kind() == "block" {
+        let mut cursor = body.walk();
+        for child in body.named_children(&mut cursor) {
+            dispatch_form(
+                child,
+                source,
+                functions,
+                use_calls,
+                import_calls,
+                alias_calls,
+                require_calls,
+                nested,
+            );
         }
-        let Some(ident) = call_identifier(child, source) else {
-            continue;
-        };
-        match ident {
-            "defmodule" => {
-                if let Some(m) = try_extract_module(child, source) {
-                    nested.push(m);
-                }
+    } else {
+        dispatch_form(
+            body,
+            source,
+            functions,
+            use_calls,
+            import_calls,
+            alias_calls,
+            require_calls,
+            nested,
+        );
+    }
+}
+
+/// Dispatch a single module-body form node, appending to the relevant
+/// collector. Non-`call` nodes and unrecognised call identifiers are ignored.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_form(
+    form: tree_sitter::Node<'_>,
+    source: &str,
+    functions: &mut Vec<FunctionDef>,
+    use_calls: &mut Vec<UseCall>,
+    import_calls: &mut Vec<ImportCall>,
+    alias_calls: &mut Vec<AliasCall>,
+    require_calls: &mut Vec<RequireCall>,
+    nested: &mut Vec<ModuleDef>,
+) {
+    if form.kind() != "call" {
+        return;
+    }
+    let Some(ident) = call_identifier(form, source) else {
+        return;
+    };
+    match ident {
+        "defmodule" => {
+            if let Some(m) = try_extract_module(form, source) {
+                nested.push(m);
             }
-            "def" | "defp" | "defmacro" | "defmacrop" | "defguard" | "defguardp" => {
-                if let Some(f) = try_extract_function(child, source) {
-                    functions.push(f);
-                }
-            }
-            "use" => {
-                if let Some(u) = try_extract_use(child, source) {
-                    use_calls.push(u);
-                }
-            }
-            "import" => {
-                if let Some(i) = try_extract_import(child, source) {
-                    import_calls.push(i);
-                }
-            }
-            "alias" => {
-                let mut expanded = try_extract_alias(child, source);
-                alias_calls.append(&mut expanded);
-            }
-            "require" => {
-                if let Some(r) = try_extract_require(child, source) {
-                    require_calls.push(r);
-                }
-            }
-            _ => {}
         }
+        "def" | "defp" | "defmacro" | "defmacrop" | "defguard" | "defguardp" => {
+            if let Some(f) = try_extract_function(form, source) {
+                functions.push(f);
+            }
+        }
+        "use" => {
+            if let Some(u) = try_extract_use(form, source) {
+                use_calls.push(u);
+            }
+        }
+        "import" => {
+            if let Some(i) = try_extract_import(form, source) {
+                import_calls.push(i);
+            }
+        }
+        "alias" => {
+            let mut expanded = try_extract_alias(form, source);
+            alias_calls.append(&mut expanded);
+        }
+        "require" => {
+            if let Some(r) = try_extract_require(form, source) {
+                require_calls.push(r);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -517,6 +610,43 @@ fn call_do_block(call: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
     let mut cursor = call.walk();
     call.named_children(&mut cursor)
         .find(|n| n.kind() == "do_block")
+}
+
+/// Find the value node of a `<name>:` keyword pair inside an `arguments` node.
+///
+/// `arguments` carries a `keywords` named child whose `pair` children each
+/// hold a `keyword` (e.g. `do: `) and a value. `keyword` node text includes
+/// the trailing `": "`, so it is trimmed before comparison. Returns the value
+/// node of the first matching pair, or `None`.
+fn keyword_value<'a>(
+    arguments: tree_sitter::Node<'a>,
+    source: &str,
+    name: &str,
+) -> Option<tree_sitter::Node<'a>> {
+    let mut cursor = arguments.walk();
+    let keywords = arguments
+        .named_children(&mut cursor)
+        .find(|n| n.kind() == "keywords")?;
+    let mut kw_cursor = keywords.walk();
+    for pair in keywords.named_children(&mut kw_cursor) {
+        if pair.kind() != "pair" {
+            continue;
+        }
+        // Skip structurally incomplete pairs (tree-sitter error recovery can
+        // produce them) rather than aborting -- a valid `do:` may follow a
+        // broken earlier pair.
+        let Some(keyword_node) = pair.named_child(0) else {
+            continue;
+        };
+        let Some(value_node) = pair.named_child(1) else {
+            continue;
+        };
+        let kw_text = &source[keyword_node.start_byte()..keyword_node.end_byte()];
+        if kw_text.trim_end().trim_end_matches(':') == name {
+            return Some(value_node);
+        }
+    }
+    None
 }
 
 /// Compute the body span from a `do_block` node.

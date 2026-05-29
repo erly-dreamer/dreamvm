@@ -304,3 +304,31 @@ fn quoted_atom_use_import_alias_require_all_captured() {
     assert_eq!(m.alias_calls[0].module.parts, ["my-alias-module"]);
     assert_eq!(m.require_calls[0].module.parts, ["my-require-module"]);
 }
+
+// ---------------------------------------------------------------------------
+// short_form_module.ex -- `defmodule Foo, do: body` one-liner modules
+// ---------------------------------------------------------------------------
+
+#[test]
+fn short_form_modules_are_captured() {
+    let src = fixture("short_form_module.ex");
+    let result = extract(&src);
+    let names: Vec<_> = result
+        .modules
+        .iter()
+        .map(|m| m.name.parts.clone())
+        .collect();
+    assert!(
+        names.contains(&vec!["ShortForm".to_owned(), "Leaf".to_owned()]),
+        "expected ShortForm.Leaf; got {:?}",
+        names
+    );
+    let rich = result
+        .modules
+        .iter()
+        .find(|m| m.name.parts == ["ShortForm", "Rich"])
+        .expect("expected ShortForm.Rich");
+    assert_eq!(rich.use_calls[0].module.parts, ["GenServer"]);
+    assert_eq!(rich.functions[0].name, "init");
+    assert_eq!(rich.alias_calls[0].module.parts, ["ShortForm", "Leaf"]);
+}

@@ -61,6 +61,64 @@ fn two_part_module_name_splits_correctly() {
 }
 
 // ---------------------------------------------------------------------------
+// Short-form defmodule (`defmodule Foo, do: body`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn short_form_defmodule_is_captured() {
+    let src = "defmodule Foo.Bar, do: :ok";
+    let result = extract(src);
+    assert_eq!(
+        result.modules.len(),
+        1,
+        "short-form module must be captured"
+    );
+    assert_eq!(result.modules[0].name.parts, ["Foo", "Bar"]);
+}
+
+#[test]
+fn short_form_defmodule_body_span_covers_value() {
+    let src = "defmodule Foo, do: :ok";
+    let result = extract(src);
+    let m = &result.modules[0];
+    let body = &src[m.body_span.start as usize..m.body_span.end as usize];
+    assert_eq!(body, ":ok", "body_span should cover the do: value");
+}
+
+#[test]
+fn short_form_defmodule_block_body_surfaces_nested_forms() {
+    // Parenthesised block body with multiple forms.
+    let src = "defmodule Foo, do: (use X\n  def a(), do: 1\n  alias Y)";
+    let result = extract(src);
+    let m = &result.modules[0];
+    assert_eq!(m.use_calls.len(), 1, "expected use X");
+    assert_eq!(m.use_calls[0].module.parts, ["X"]);
+    assert_eq!(m.functions.len(), 1, "expected def a");
+    assert_eq!(m.functions[0].name, "a");
+    assert_eq!(m.alias_calls.len(), 1, "expected alias Y");
+    assert_eq!(m.alias_calls[0].module.parts, ["Y"]);
+}
+
+#[test]
+fn short_form_defmodule_nested_module_surfaces() {
+    let src = "defmodule Outer, do: (defmodule Inner, do: :ok)";
+    let result = extract(src);
+    let outer = &result.modules[0];
+    assert_eq!(outer.name.parts, ["Outer"]);
+    assert_eq!(outer.nested.len(), 1, "expected nested Inner");
+    assert_eq!(outer.nested[0].name.parts, ["Inner"]);
+}
+
+#[test]
+fn long_form_defmodule_still_captured() {
+    // Regression guard: the long-form path must keep working.
+    let src = "defmodule Foo do\n  def a(), do: 1\nend";
+    let result = extract(src);
+    assert_eq!(result.modules.len(), 1);
+    assert_eq!(result.modules[0].functions.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
 // Nested defmodule
 // ---------------------------------------------------------------------------
 
