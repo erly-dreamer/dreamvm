@@ -277,32 +277,15 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
 
         // ----- on_load detection -----
         "on_load_attribute_detected" => {
-            // Verify extract_on_load_function finds the on_load attribute.
-            // OTP: code_server.erl:1351 schedule_on_load/4 checks this attribute.
-            let attrs = EtfTerm::List {
-                elements: vec![EtfTerm::Tuple(vec![
-                    EtfTerm::Atom(make_atom("on_load")),
-                    EtfTerm::List {
-                        elements: vec![EtfTerm::Atom(make_atom("my_init"))],
-                        tail: Box::new(EtfTerm::Nil),
-                    },
-                ])],
-                tail: Box::new(EtfTerm::Nil),
-            };
-            let repr = ModuleRepr {
-                name: make_atom("mymod"),
-                atoms: vec![],
-                exports: vec![],
-                imports: vec![],
-                locals: vec![],
-                functions: vec![],
-                literals: vec![],
-                line_table: None,
-                attributes: Some(attrs),
-                md5: [0u8; 16],
-            };
+            // OTP strips the on_load key from the Attr chunk and encodes an
+            // on_load instruction in the Code chunk (beam_asm.erl:101-122);
+            // the loader detects it there (emu_load.c:1474-1478). Detection
+            // must read a real OTP-compiled module, not a synthetic Attr term.
+            // Fixture: -on_load(init/0), compiled with the pinned OTP.
+            let bytes = include_bytes!("fixtures/on_load_test.beam");
+            let repr = dreamvm_loader::parse_beam(bytes).expect("on_load fixture parses");
             match CodeServer::on_load_function(&repr) {
-                Some(fn_name) if fn_name.as_str() == "my_init" => "ok".to_string(),
+                Some(fn_name) if fn_name.as_str() == "init" => "ok".to_string(),
                 other => format!("unexpected: {other:?}"),
             }
         }

@@ -342,19 +342,28 @@ impl CodeServer {
     // on_load support
     // -----------------------------------------------------------------------
 
-    /// Check whether a module's `ModuleRepr` declares an `on_load` attribute.
+    /// Find the module's `on_load` function, if it declares one.
     ///
-    /// OTP: `code_server.erl:1351` -- the `on_load` attribute is a list of
-    /// function names: `[{on_load,[FunctionName]}]` in the `Attr` chunk.
-    /// The actual call goes via `erlang:call_on_load_function(Mod)`.
+    /// OTP's compiler does NOT leave `on_load` in the `Attr` chunk. In
+    /// `beam_asm.erl:on_load/2` the `on_load` key is deleted from the
+    /// attribute proplist (`proplists:delete(on_load, Attr0)`, line 113)
+    /// and an `on_load` instruction is inserted into the Code chunk,
+    /// immediately after the on_load function's entry label
+    /// (`insert_on_load_instruction/2`, lines 117-122). The C loader detects
+    /// it from that instruction, not from Attr (`emu_load.c:1474-1478`).
     ///
-    /// Returns the function name if an `on_load` attribute is present, or
-    /// `None` if the module does not declare an `on_load`.
+    /// So scanning the Attr chunk never succeeds for any `erlc`-produced
+    /// `.beam`. We mirror C BEAM: walk the decoded function bodies and return
+    /// the name of the function whose body carries the `on_load` instruction.
+    /// `-on_load(F/0)` is always arity 0, and the instruction lives inside that
+    /// function, so the enclosing function's name IS the on_load function name.
+    ///
+    /// Returns `None` if no function carries the `on_load` instruction.
     pub fn on_load_function(repr: &ModuleRepr) -> Option<Atom> {
-        let attributes = repr.attributes.as_ref()?;
-        // The attributes term is a list of {key, [value, ...]} tuples.
-        // We look for a tuple whose first element is the atom `on_load`.
-        extract_on_load_function(attributes)
+        repr.functions
+            .iter()
+            .find(|f| f.instructions.iter().any(|ins| ins.op.name == "on_load"))
+            .map(|f| f.name.clone())
     }
 }
 
@@ -454,55 +463,6 @@ fn kill_processes_in_old(processes: &mut ProcessTable, module_name: &Atom) -> bo
     }
 
     killed
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers: on_load attribute extraction
-// ---------------------------------------------------------------------------
-
-/// Extract the `on_load` function name from an attributes ETF term.
-///
-/// The attributes chunk is an ETF-encoded list of `{Key, [Value]}` tuples.
-/// For `on_load`, the structure is:
-/// ```erlang
-/// [{on_load, [function_name/0]}]
-/// ```
-///
-/// OTP: `code_server.erl:1351` checks `{on_load, [Mod]}` in module attributes.
-/// The actual value stored is a list of function names (arity-0 functions).
-fn extract_on_load_function(attr_term: &erly_etf::Term) -> Option<Atom> {
-    // The attributes term is a list.
-    let items = match attr_term {
-        erly_etf::Term::List { elements, .. } => elements.as_slice(),
-        _ => return None,
-    };
-
-    for item in items {
-        // Each item should be a {Key, [Value]} tuple.
-        let tuple = match item {
-            erly_etf::Term::Tuple(elems) if elems.len() == 2 => elems,
-            _ => continue,
-        };
-
-        // Key must be atom `on_load`.
-        let key = match &tuple[0] {
-            erly_etf::Term::Atom(a) => a,
-            _ => continue,
-        };
-        if key.as_str() != "on_load" {
-            continue;
-        }
-
-        // Value should be a list with one element (the function name atom).
-        let vals = match &tuple[1] {
-            erly_etf::Term::List { elements, .. } => elements,
-            _ => continue,
-        };
-        if let Some(erly_etf::Term::Atom(fn_name)) = vals.first() {
-            return Some(fn_name.clone());
-        }
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -811,82 +771,62 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // on_load detection
+    // on_load detection (real OTP-compiled fixtures, ADR 0008)
+    //
+    // OTP strips the `on_load` key from the Attr chunk and encodes an `on_load`
+    // instruction in the Code chunk (`beam_asm.erl:101-122`). Detection must
+    // therefore read the Code chunk, not the attributes. These tests use real
+    // `.beam` bytes produced by the pinned OTP `erlc` (28.3); a constructed
+    // Attr term would never reproduce what `erlc` actually emits and would let
+    // the Attr-scan bug pass undetected.
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn on_load_function_absent_when_no_attribute() {
-        let repr = ModuleRepr {
-            name: make_atom("m"),
-            atoms: vec![],
-            exports: vec![],
-            imports: vec![],
-            locals: vec![],
-            functions: vec![],
-            literals: vec![],
-            line_table: None,
-            attributes: None,
-            md5: [0u8; 16],
-        };
-        assert!(CodeServer::on_load_function(&repr).is_none());
+    /// `tests/fixtures/on_load_test.beam` -- `-on_load(init/0)`, compiled
+    /// against the pinned OTP. The `on_load` instruction lives in `init/0`'s
+    /// body; the Attr chunk carries only `vsn` (no `on_load` key).
+    static ON_LOAD_TEST_BEAM: &[u8] = include_bytes!("../tests/fixtures/on_load_test.beam");
+
+    /// `factorial.beam` -- a module with no `-on_load` directive, used as the
+    /// negative case.
+    fn factorial_repr() -> ModuleRepr {
+        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+        dreamvm_loader::parse_beam(bytes).expect("factorial fixture parses")
     }
 
     #[test]
-    fn on_load_function_absent_when_different_attribute() {
-        // Attributes with `behaviour` but no `on_load`.
-        use erly_etf::Term as EtfTerm;
-        let attrs = EtfTerm::List {
-            elements: vec![EtfTerm::Tuple(vec![
-                EtfTerm::Atom(make_atom("behaviour")),
-                EtfTerm::List {
-                    elements: vec![EtfTerm::Atom(make_atom("gen_server"))],
-                    tail: Box::new(EtfTerm::Nil),
-                },
-            ])],
-            tail: Box::new(EtfTerm::Nil),
-        };
-        let repr = ModuleRepr {
-            name: make_atom("m"),
-            atoms: vec![],
-            exports: vec![],
-            imports: vec![],
-            locals: vec![],
-            functions: vec![],
-            literals: vec![],
-            line_table: None,
-            attributes: Some(attrs),
-            md5: [0u8; 16],
-        };
-        assert!(CodeServer::on_load_function(&repr).is_none());
-    }
+    fn on_load_detected_from_code_chunk_not_attr() {
+        let repr = dreamvm_loader::parse_beam(ON_LOAD_TEST_BEAM).expect("on_load fixture parses");
 
-    #[test]
-    fn on_load_function_found_when_attribute_present() {
-        use erly_etf::Term as EtfTerm;
-        let attrs = EtfTerm::List {
-            elements: vec![EtfTerm::Tuple(vec![
-                EtfTerm::Atom(make_atom("on_load")),
-                EtfTerm::List {
-                    elements: vec![EtfTerm::Atom(make_atom("my_init_fn"))],
-                    tail: Box::new(EtfTerm::Nil),
-                },
-            ])],
-            tail: Box::new(EtfTerm::Nil),
-        };
-        let repr = ModuleRepr {
-            name: make_atom("m"),
-            atoms: vec![],
-            exports: vec![],
-            imports: vec![],
-            locals: vec![],
-            functions: vec![],
-            literals: vec![],
-            line_table: None,
-            attributes: Some(attrs),
-            md5: [0u8; 16],
-        };
+        // The Attr chunk must NOT carry the on_load key (OTP deletes it);
+        // detection has to come from the Code-chunk instruction.
+        if let Some(attrs) = &repr.attributes {
+            let has_on_load_attr = match attrs {
+                erly_etf::Term::List { elements, .. } => elements.iter().any(|item| {
+                    matches!(item, erly_etf::Term::Tuple(t)
+                        if matches!(&t.first(), Some(erly_etf::Term::Atom(a)) if a.as_str() == "on_load"))
+                }),
+                _ => false,
+            };
+            assert!(
+                !has_on_load_attr,
+                "OTP strips on_load from Attr; fixture must not carry it"
+            );
+        }
+
         let fn_name = CodeServer::on_load_function(&repr);
-        assert!(fn_name.is_some());
-        assert_eq!(fn_name.unwrap().as_str(), "my_init_fn");
+        assert_eq!(
+            fn_name.map(|a| a.as_str().to_string()),
+            Some("init".to_string()),
+            "on_load function must be detected from the Code-chunk instruction"
+        );
+    }
+
+    #[test]
+    fn on_load_function_absent_when_no_directive() {
+        let repr = factorial_repr();
+        assert!(
+            CodeServer::on_load_function(&repr).is_none(),
+            "a module without -on_load must report no on_load function"
+        );
     }
 }

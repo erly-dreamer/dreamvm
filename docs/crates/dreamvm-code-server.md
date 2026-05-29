@@ -37,8 +37,14 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 - Hard purge: kills processes with old-generation frames via exit signal.
 - Process-stack scanning interface: asks `dreamvm-interp` / `dreamvm-process`
   for "does this process have a frame in old code?"
-- `on_load` hook: detect the `on_load` attribute in a loaded module and expose
-  `finish_after_on_load` for callers to commit or roll back the load. Actual
+- `on_load` hook: detect the `on_load` function in a loaded module and expose
+  `finish_after_on_load` for callers to commit or roll back the load. Detection
+  reads the Code chunk, not the Attr chunk: OTP's compiler deletes the `on_load`
+  key from the attributes (`beam_asm.erl:113`) and emits an `on_load`
+  instruction immediately after the function's entry label
+  (`beam_asm.erl:117-122`), which the loader recognises (`emu_load.c:1474-1478`).
+  `CodeServer::on_load_function` mirrors C BEAM by returning the name of the
+  function whose body carries that instruction. Actual
   hook execution (spawning a process to call the `on_load` function and awaiting
   the result) defers to G1 when `application:boot/1` integration drives the
   requirement. The failure-rollback semantics (restoring the previous version on
@@ -179,6 +185,16 @@ applies to foundation layers 4-6, not layer 7).
   `BifTable` + interpreter via `#[bif]`. Deferred to G1 when the OTP behaviour
   acceptance chunk drives which BIFs are actually needed to boot gen_server /
   supervisor / application.
+
+  `CodeServer::is_loaded` is an internal predicate that returns `bool`; it is
+  deliberately NOT the OTP-faithful return shape. OTP's `code:is_loaded/1`
+  returns `{file, Loaded} | false` where `Loaded` is the absolute `.beam` path,
+  or the atom `preloaded`, or `cover_compiled` (`lib/kernel/src/code.erl:744-756`).
+  Building that tuple is the `#[bif]` shim's responsibility when the BIF is
+  wired at G1: the shim calls `is_loaded`, and on `true` wraps the loaded path
+  (or `preloaded`) as `{file, _}`, passing `false` through unchanged. Keeping
+  the registry a plain predicate avoids threading filename/path state below the
+  BIF surface.
 
 - **Boot-script format confirmation** (resolved):
   `erly-etf::decode_with_prefix` covers all ETF term shapes used in OTP `.boot`

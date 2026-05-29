@@ -18,7 +18,8 @@
 # - Two-version model: code_server.erl::load_code/4
 # - Soft purge: erts_code_purger.erl:144 do_soft_purge/2
 # - Hard purge: erts_code_purger.erl:120 do_purge/2
-# - on_load detection: code_server.erl:1351 schedule_on_load/4
+# - on_load detection: Code-chunk on_load instruction (beam_asm.erl:101-122,
+#   emu_load.c:1474-1478); the compiler strips it from the Attr chunk
 
 [provenance]
 otp_version = "28.3"
@@ -110,8 +111,8 @@ expected_value = "ok"
 # ---------------------------------------------------------------------------
 
 [[entries]]
-name = "on_load_attribute_detected_in_module_repr"
-description = "extract_on_load_function finds on_load attribute; code_server.erl:1351"
+name = "on_load_detected_from_code_chunk"
+description = "on_load_function reads the Code-chunk on_load instruction; beam_asm.erl:117-122, emu_load.c:1474"
 oracle_tag = "on_load_attribute_detected"
 expected_value = "ok"
 
